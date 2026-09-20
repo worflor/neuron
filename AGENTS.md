@@ -20,9 +20,10 @@ neuron is a tray-resident replacement for Razer Synapse: an app and CLI over one
 core that speaks `razer_report` HID directly. An experimental Logitech HID++ dialect
 does read-only adoption without hardware verification. No account, no cloud, no telemetry,
 no kernel driver, no vendor SDK. Windows ships the app and CLI. Linux
-builds both from source, with a GUI and hidraw transport; its release is deferred
-while live input, overlays, audio, and hardware behavior are verified. Runtime
-backend work is on `codex/linux-runtime-parity`. Mac is unwritten.
+builds both from source, with a GUI, hidraw transport, evdev/uinput live input,
+GTK overlays, and PulseAudio-compatible audio; its release is deferred while live
+input, overlays, audio, and hardware behavior are verified. Runtime backend work
+is on `codex/linux-runtime-parity`. Mac is unwritten.
 
 The whole product is one primitive:
 

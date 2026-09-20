@@ -440,10 +440,11 @@ fn main() {
 
     // ── START LIVE DISPATCH (the headline) ────────────────────────────────
     // The device-event runtime starts here, on the REAL app-run path only (never from a test —
-    // tests construct State + glue but never reach main). A normal Windows launch arms input here
-    // so tray remaps work after logon and after Windows crash recovery. `--safe` stays disarmed. The
+    // tests construct State + glue but never reach main). A normal launch arms input here so tray
+    // remaps work after logon and after crash recovery; Linux arms the same way once evdev/uinput
+    // access exists. `--safe` stays disarmed. The
     // loop installs the GamingMode hook and posts last-trigger/active-layer back to the UI.
-    let input_supported = cfg!(windows);
+    let input_supported = neuron::controls::live_input_available();
     let armed = arm_live_dispatch(safe, input_supported);
     // Build the weak handle + set the view inside a SHORT borrow, then start the worker and store it
     // in a SEPARATE borrow (the worker must not be created while a borrow of `resident` is held).
@@ -458,7 +459,7 @@ fn main() {
         st.set_runtime_active(input_supported);
         st.set_status_line(
             if !input_supported {
-                "device settings and lighting are available; live remaps need a Linux input backend"
+                "live input unavailable: grant access to /dev/input and /dev/uinput"
             } else if respawned {
                 "recovered from a crash — live dispatch restored"
             } else if safe {
@@ -697,7 +698,7 @@ fn main() {
                 // LINK lamp: lights only while the live loop is alive.
                 if slow_due {
                     if let Some(live) = r.live.as_ref() {
-                        let running = input_supported && live.running();
+                        let running = neuron::controls::live_input_available() && live.running();
                         if st.get_runtime_active() != running {
                             st.set_runtime_active(running);
                         }
