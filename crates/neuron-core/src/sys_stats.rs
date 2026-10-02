@@ -34,10 +34,10 @@
 //! CPU-delta + smoothing + normalise math — EXCEPT one tiny seam: [`sample`], "read the raw counters
 //! this tick" → `((idle, kernel, user) ticks, mem-load %)`. The neutral [`run`] loop owns the delta
 //! and smoothing and just calls `sample()`. Adding a platform is therefore implementing ONE function:
-//! the Windows one ([`imp::sample`], `GetSystemTimes` + `GlobalMemoryStatusEx`) is selected on
-//! Windows; off-Windows the inert [`stub::sample`] returns `(None, None)` so the board idles honestly
-//! dark. (`mod stub` is ALWAYS compiled — never cfg-gated — so its surface is type-checked on every
-//! build, the same drift guard `audio.rs` uses; the porting TODOs sit on its `sample`.)
+//! Windows ([`imp::sample`], `GetSystemTimes` + `GlobalMemoryStatusEx`), Linux
+//! ([`linux::sample`], `/proc/stat` + `/proc/meminfo`); elsewhere the inert [`stub::sample`]
+//! returns `(None, None)` so the board idles honestly dark. (`mod stub` is ALWAYS compiled — never
+//! cfg-gated — so its surface is type-checked on every build, the same drift guard `audio.rs` uses.)
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -48,7 +48,9 @@ use std::time::{Duration, Instant};
 // only platform-specific line in the provider. Both modules define `sample`.
 #[cfg(windows)]
 use imp::sample;
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+use linux::sample;
+#[cfg(not(any(windows, target_os = "linux")))]
 use stub::sample;
 
 // ── the normalise + smoothing + delta MATH: platform-neutral, the neutral `run` loop calls these
@@ -265,7 +267,83 @@ mod imp {
     }
 }
 
-/// The inert off-Windows telemetry SAMPLER — no Win32 backend here, so there's nothing to read, and
+/// The Linux telemetry SAMPLER — the `/proc` twin of the Win32 one above. Two pure file reads per
+/// tick, no crate deps. `cpu` jiffies are recombined to the same `(idle, kernel-including-idle,
+/// user)` shape the neutral delta math expects; `/proc/meminfo`'s MemAvailable/MemTotal ratio
+/// matches `dwMemoryLoad` (fraction of physical RAM in use).
+#[cfg(target_os = "linux")]
+mod linux {
+    /// THE SEAM: one platform read per tick. Each is `None` if that read failed; the neutral loop
+    /// then skips that metric, never panics.
+    pub fn sample() -> (Option<(u64, u64, u64)>, Option<u32>) {
+        (read_cpu_ticks(), read_mem_load())
+    }
+
+    /// Aggregate the `cpu` line of /proc/stat — user nice system idle iowait irq softirq steal …
+    /// in USER_HZ — into `(idle, kernel, user)` where kernel INCLUDES idle (the Windows counter
+    /// shape: busy = kernel + user - idle). iowait counts as idle; irq/softirq/steal as kernel.
+    fn read_cpu_ticks() -> Option<(u64, u64, u64)> {
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        parse_cpu_line(stat.lines().next()?)
+    }
+
+    /// Pure parse of one /proc/stat `cpu` line — the unit-testable core of [`read_cpu_ticks`].
+    pub fn parse_cpu_line(line: &str) -> Option<(u64, u64, u64)> {
+        let mut fields = line.split_whitespace();
+        // "cpu" then the per-column jiffies; anything missing means a truncated read: skip the tick.
+        if fields.next()? != "cpu" {
+            return None;
+        }
+        let jiffy: Vec<u64> = fields.map(|f| f.parse::<u64>().ok()).collect::<Option<_>>()?;
+        let [user, nice, system, idle, iowait, irq, softirq, steal] = jiffy[..].try_into().ok()?;
+        Some((
+            idle.saturating_add(iowait),
+            system.saturating_add(idle).saturating_add(iowait)
+                .saturating_add(irq).saturating_add(softirq).saturating_add(steal),
+            user.saturating_add(nice),
+        ))
+    }
+
+    /// Memory load percent (0..100) from /proc/meminfo: 1 - MemAvailable/MemTotal — the same
+    /// "fraction of physical RAM in use" `GlobalMemoryStatusEx` reports, and the same honest
+    /// None (skip the tick) if the file or the two keys are missing.
+    fn read_mem_load() -> Option<u32> {
+        let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+        parse_mem_load(&info)
+    }
+
+    /// Pure parse of /proc/meminfo text — the unit-testable core of [`read_mem_load`].
+    pub fn parse_mem_load(info: &str) -> Option<u32> {
+        let mut total: Option<u64> = None;
+        let mut available: Option<u64> = None;
+        for line in info.lines().take(32) {
+            let Some((key, value)) = line.split_once(':') else { continue };
+            // Per-line failure must not abort the scan — one odd line (e.g. HugePages_Total's bare
+            // "0") just isn't a metric we want; MemTotal/MemAvailable are plain "N kB" rows.
+            let Some(kb) = value
+                .trim()
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            match key.trim() {
+                "MemTotal" => total = Some(kb),
+                "MemAvailable" => available = Some(kb),
+                _ => {}
+            }
+            if total.is_some() && available.is_some() { break; }
+        }
+        let (total, available) = (total?, available?);
+        if total == 0 {
+            return None;
+        }
+        Some(((1.0f64 - available.min(total) as f64 / total as f64) * 100.0).round() as u32)
+    }
+}
+
+/// The inert off-platform telemetry SAMPLER — no backend here, so there's nothing to read, and
 /// the neutral `run` loop publishes a steady `0.0` (the `pulse` board idles honestly dark rather than
 /// faking load). ALWAYS compiled (not cfg-gated) so its surface is type-checked on every build,
 /// mirroring `audio.rs`'s stub discipline; `#![allow(dead_code)]` because on Windows the live seam is
@@ -287,6 +365,52 @@ mod stub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The /proc parsers are pure: one real-format line each, plus the degenerate shapes that must
+    // honestly read as "skip this tick" rather than as zero-load.
+    #[cfg(target_os = "linux")]
+    mod linux_proc {
+        // The kernel's aggregate-first ordering: user nice system idle iowait irq softirq steal.
+        // busy = kernel + user - idle must count user+nice+system+irq+softirq+steal, never iowait.
+        #[test]
+        fn cpu_line_maps_to_the_windows_counter_shape() {
+            let (idle, kernel, user) =
+                super::linux::parse_cpu_line("cpu  100 20 30 500 40 5 5 10").expect("valid line");
+            assert_eq!(idle, 540); // idle + iowait
+            assert_eq!(user, 120); // user + nice
+            // kernel includes idle: system+idle+iowait+irq+softirq+steal
+            assert_eq!(kernel, 590);
+            // The neutral math then reports busy = kernel + user - idle over total = kernel + user:
+            let load = super::cpu_load_from_deltas(idle, kernel, user);
+            let total = kernel + user;
+            let busy = 100 + 20 + 30 + 5 + 5 + 10; // everything but idle+iowait
+            assert_eq!(busy, total - idle);
+            let expected = busy as f32 / total as f32;
+            assert!((load - expected).abs() < 1e-6, "load {load} vs expected {expected}");
+        }
+
+        #[test]
+        fn cpu_line_rejects_truncated_or_foreign_input() {
+            assert!(super::linux::parse_cpu_line("").is_none());
+            assert!(super::linux::parse_cpu_line("intr 1 2 3").is_none());
+            // fewer than the 8 aggregate columns = skip the tick
+            assert!(super::linux::parse_cpu_line("cpu  1 2 3 4 5 6 7").is_none());
+        }
+
+        #[test]
+        fn meminfo_load_is_available_over_total() {
+            let info = "MemTotal:       16000 kB\nMemFree:         1000 kB\nMemAvailable:   4000 kB\n";
+            assert_eq!(super::linux::parse_mem_load(info), Some(75));
+            // MemAvailable larger than MemTotal (counter skew) clamps to 0%, not negative.
+            let skew = "MemTotal:       10 kB\nMemAvailable:   20 kB\n";
+            assert_eq!(super::linux::parse_mem_load(skew), Some(0));
+            // missing either key → skip the tick
+            assert_eq!(super::linux::parse_mem_load("MemFree: 100 kB\n"), None);
+            // an unparseable line before the keys must not abort the scan
+            let odd = "HugePages_Total: 0\nMemTotal: 100 kB\nMemAvailable: 25 kB\n";
+            assert_eq!(super::linux::parse_mem_load(odd), Some(75));
+        }
+    }
 
     #[test]
     fn cpu_delta_busy_fraction() {

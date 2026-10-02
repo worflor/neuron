@@ -158,7 +158,12 @@ pub fn apply_audio_action(
 /// Apply a native audio Action through trusted endpoint reads and the process arm gate, then
 /// record its verified result for session Undo. This is the shared fallback used by direct and
 /// sequenced Actions, so audio mutations never bypass the receipt path.
-#[cfg(windows)]
+///
+/// Portable to every platform that fills `crate::audio`: the body speaks only that surface, and on
+/// Linux it lands on the PulseAudio-compatible mixer (Core Audio on Windows). The read-back in
+/// `apply_audio_action` is what makes it safe to widen — a mixer that accepts a write and reports a
+/// different value fails the action instead of claiming it.
+#[cfg(any(windows, target_os = "linux"))]
 pub fn apply_native_audio_action(action: &Action) -> String {
     use crate::audio::{self, VolumeCtl};
     let result = apply_audio_action(
@@ -201,13 +206,13 @@ pub fn apply_native_audio_action(action: &Action) -> String {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn apply_native_audio_action(action: &Action) -> String {
     match action {
-        Action::MicGain { .. } | Action::MicGainSet { .. } => "mic audio controls: windows-only".into(),
-        Action::MicMute { .. } => "mic mute: windows-only".into(),
-        Action::OutputGain { .. } => "output audio controls: windows-only".into(),
-        Action::OutputMute { .. } => "output mute: windows-only".into(),
+        Action::MicGain { .. } | Action::MicGainSet { .. } => "mic audio controls: unsupported on this platform".into(),
+        Action::MicMute { .. } => "mic mute: unsupported on this platform".into(),
+        Action::OutputGain { .. } => "output audio controls: unsupported on this platform".into(),
+        Action::OutputMute { .. } => "output mute: unsupported on this platform".into(),
         _ => "action is not an audio mutation".into(),
     }
 }

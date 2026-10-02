@@ -4015,7 +4015,11 @@ fn key_down(vk: i32) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn key_down(vk: i32) -> bool {
+    neuron::capture::key_down(vk)
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 fn key_down(_vk: i32) -> bool {
     false
 }

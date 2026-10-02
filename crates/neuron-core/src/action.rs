@@ -1312,7 +1312,7 @@ fn hold_mouse(button: MouseButtonKind, hold_ms: u32) -> String {
 #[cfg(not(any(windows, target_os = "linux")))]
 fn hold_mouse(_button: MouseButtonKind, hold_ms: u32) -> String {
     std::thread::sleep(std::time::Duration::from_millis(hold_ms as u64));
-    "hold mouse: windows-only".into()
+    "hold mouse: unsupported on this platform".into()
 }
 
 // ── GHOST-PASTE ─────────────────────────────────────────────────────────────────────────────────
@@ -1346,7 +1346,7 @@ fn ghost_paste(speed: GhostSpeed) -> String {
 
 #[cfg(not(windows))]
 fn ghost_paste(_speed: GhostSpeed) -> String {
-    "ghost-paste: windows-only".into()
+    "ghost-paste: unsupported on this platform".into()
 }
 
 /// Lock the workstation (the Win+L screen). Arm-gated so a test can never lock the dev out.
@@ -1365,9 +1365,24 @@ fn lock_workstation() -> String {
     }
 }
 
-#[cfg(not(windows))]
+// Lock/sleep route through logind on Linux: `loginctl lock-session` locks the CALLING session
+// (exactly the Windows verb's scope) and `loginctl suspend` is polkit-allowed for the active
+// seat user. Fixed argv, never a shell string; a missing logind reports honestly.
+#[cfg(target_os = "linux")]
 fn lock_workstation() -> String {
-    "lock: windows-only".into()
+    if !input_armed() {
+        return "lock [disarmed]".into();
+    }
+    match std::process::Command::new("loginctl").arg("lock-session").status() {
+        Ok(status) if status.success() => "locked".into(),
+        Ok(status) => format!("lock failed (exit {})", status.code().unwrap_or(-1)),
+        Err(err) => format!("lock failed ({err})"),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn lock_workstation() -> String {
+    "lock: unsupported on this platform".into()
 }
 
 /// Suspend the machine to standby. Arm-gated so a test never sleeps the dev's box. `SetSuspendState`
@@ -1387,9 +1402,23 @@ fn sleep_system() -> String {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn sleep_system() -> String {
-    "sleep: windows-only".into()
+    if !input_armed() {
+        return "sleep [disarmed]".into();
+    }
+    // logind carries out the suspend; exit status only says the REQUEST was accepted (the machine
+    // suspends asynchronously), so the message claims exactly that.
+    match std::process::Command::new("loginctl").arg("suspend").status() {
+        Ok(status) if status.success() => "sleeping".into(),
+        Ok(status) => format!("sleep failed (exit {})", status.code().unwrap_or(-1)),
+        Err(err) => format!("sleep failed ({err})"),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn sleep_system() -> String {
+    "sleep: unsupported on this platform".into()
 }
 
 /// Type a string as real keystrokes: Unicode scan-codes for printables (layout-independent, types
@@ -1522,16 +1551,16 @@ fn clipboard_text() -> ClipText {
 
 // ── OUTPUT FLIP ─────────────────────────────────────────────────────────────────────────────────
 
-/// Switch the default render endpoint to the next in `devices` (host-side OS setting). Delegates
-/// to the audio layer's hand-rolled `IPolicyConfig`.
-#[cfg(windows)]
+/// Switch the default render endpoint to the next in `devices` (host-side OS setting). Windows
+/// uses the audio layer's hand-rolled `IPolicyConfig`; Linux the pactl default-sink flip.
+#[cfg(any(windows, target_os = "linux"))]
 fn out_flip(devices: &[String]) -> String {
     crate::audio::flip_output(devices)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn out_flip(_devices: &[String]) -> String {
-    "output flip: windows-only".into()
+    "output flip: unsupported on this platform".into()
 }
 
 /// Press a key DOWN, hold it `hold_ms`, then release — the real-hold primitive macros use.
@@ -1570,10 +1599,49 @@ fn hold_key(name: &str, hold_ms: u32) -> String {
     format!("held [{name}] {hold_ms}ms (vk 0x{vk:02X})")
 }
 
-#[cfg(not(windows))]
+// The Linux twin of the RAII hold above: same chord-aware press, same reverse-order release, over
+// uinput instead of SendInput. `emit_key` is arm-gated, so a disarmed process holds nothing.
+#[cfg(target_os = "linux")]
+fn hold_key(name: &str, hold_ms: u32) -> String {
+    use std::time::Duration;
+    let (mods, key) = parse_combo(name);
+    let Some(key_code) = crate::linux_input::keycode_for_name(&key) else {
+        return format!("unknown key '{name}'");
+    };
+    // Modifiers arrive as Windows VKs from `parse_combo`; `keycode_for_vk` walks VK -> key name ->
+    // evdev code so both platforms feed the same portable combo grammar.
+    let Some(mut codes) = mods
+        .into_iter()
+        .map(crate::linux_input::keycode_for_vk)
+        .collect::<Option<Vec<u16>>>()
+    else {
+        return format!("unknown modifier in '{name}'");
+    };
+    codes.push(key_code);
+    struct Held(Vec<u16>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            for code in self.0.iter().rev() {
+                let _ = crate::linux_input::emit_key(*code, false);
+            }
+        }
+    }
+    let mut held = Held(Vec::with_capacity(codes.len()));
+    for code in codes {
+        if !crate::linux_input::emit_key(code, true) {
+            return "hold key: uinput unavailable".into();
+        }
+        held.0.push(code);
+    }
+    crate::timing::sleep_precise(Duration::from_millis(u64::from(hold_ms)));
+    drop(held);
+    format!("held [{name}] {hold_ms}ms")
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn hold_key(name: &str, hold_ms: u32) -> String {
     std::thread::sleep(std::time::Duration::from_millis(hold_ms as u64));
-    format!("hold '{name}': windows-only")
+    format!("hold '{name}': unsupported on this platform")
 }
 
 fn dev(d: &Option<String>) -> String {

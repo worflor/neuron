@@ -48,9 +48,9 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use imp::Sampler;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 use stub::Sampler;
 
 /// How many log-spaced bands the loudness is summed over — the weighting's frequency resolution.
@@ -601,11 +601,12 @@ fn analyze(ring: &[f32], rate: u32, dt: f32, st: &mut Loudness) -> Signal {
 
 // ───────────────────────────────────── the platform seam ─────────────────────────────────────────
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod imp {
     use crate::audio::{self, CaptureCtl};
 
-    /// The Windows PCM sampler — owns the live WASAPI capture stream and self-heals: a failed read
+    /// The PCM sampler — owns the live capture stream (WASAPI loopback on Windows, the parec
+    /// child on Linux — both behind `crate::audio::CaptureCtl`) and self-heals: a failed read
     /// drops the handle so the next tick re-opens the now-current endpoint (device flips, sleeps).
     pub struct Sampler {
         source: String,

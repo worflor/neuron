@@ -48,9 +48,9 @@ use std::time::{Duration, Instant};
 
 // The platform SAMPLER seam: a stateful handle exposing `open(source)` + `sample() -> Option<f32>`.
 // Picked by cfg — the only platform-specific line in the provider. Both modules define `Sampler`.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use imp::Sampler;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 use stub::Sampler;
 
 // ── the input boost + ballistic envelope: platform-neutral MATH the neutral `run` loop calls every
@@ -192,13 +192,14 @@ fn run(mut my_gen: u64, mut source: String) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod imp {
     use crate::audio::{self, MeterCtl};
 
-    /// The Windows audio-peak SAMPLER — the platform seam. Owns the live Core-Audio meter handle and
-    /// self-heals: a failed read drops the handle so the next [`sample`](Self::sample) re-resolves the
-    /// now-current endpoint. All timing/smoothing lives in the neutral `super::run` loop.
+    /// The audio-peak SAMPLER — the platform seam. Owns the live meter handle (Core Audio on
+    /// Windows, the parec loopback/mic stream on Linux — both behind `crate::audio::MeterCtl`) and
+    /// self-heals: a failed read drops the handle so the next [`sample`](Self::sample) re-resolves
+    /// the now-current endpoint. All timing/smoothing lives in the neutral `super::run` loop.
     pub struct Sampler {
         source: String,
         meter: Option<MeterCtl>,

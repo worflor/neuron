@@ -276,4 +276,28 @@ mod tests {
         let monitor = serde_json::json!({"name":"sink.monitor", "properties":{"device.class":"monitor"}});
         assert!(endpoint(&monitor, Flow::Capture).is_none());
     }
+
+    /// MANUAL live probe — needs a real desktop session (PulseAudio or PipeWire) with audio
+    /// PLAYING on the default output: `cargo test -p neuron --lib linux_live -- --ignored --nocapture`
+    /// Verifies the whole chain end-to-end: the default sink's monitor resolves, parec opens, PCM
+    /// flows, and the meter reads a nonzero peak. The twin of the Windows `live_loopback_probe`.
+    #[test]
+    #[ignore = "live PulseAudio/PipeWire meter probe — run manually with audio playing"]
+    fn linux_live_meter_probe() {
+        let meter = MeterCtl::open_default_render()
+            .expect("the default sink's monitor source should resolve on a live session");
+        let mut peaks = Vec::new();
+        for _ in 0..60 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if let Some(peak) = meter.try_peak() {
+                peaks.push(peak);
+            }
+        }
+        println!("live meter peaks: {peaks:?}");
+        assert!(!peaks.is_empty(), "parec should deliver samples from the monitor");
+        assert!(
+            peaks.iter().any(|p| *p > 0.05),
+            "with audio playing, the meter peak should move"
+        );
+    }
 }
