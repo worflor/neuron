@@ -105,6 +105,25 @@ pub fn foreground_app() -> Option<String> {
     linux::focused_app()
 }
 
+/// Which provider is answering the foreground question, for the interface that has to explain an
+/// empty answer: `bridge` (the shell extension's focus file), `x11` (EWMH, covering XWayland
+/// windows under GNOME), or `none`. Callers show a reason when it is `none` — a silent blank reads
+/// as a bug, and on this platform the cause is usually a missing piece the user can install.
+#[cfg(target_os = "linux")]
+pub fn focus_provider() -> &'static str {
+    linux::focus_provider()
+}
+
+#[cfg(windows)]
+pub fn focus_provider() -> &'static str {
+    "shell"
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn focus_provider() -> &'static str {
+    "none"
+}
+
 /// Linux focused-app resolution. No single API exists — Wayland compositors do not expose other
 /// apps' focus to third-party processes (by design), so this is a provider chain, ordered cheapest
 /// and most authoritative first:
@@ -132,6 +151,19 @@ mod linux {
 
     pub fn focused_app() -> Option<String> {
         focus_file().or_else(x11_active_exe)
+    }
+
+    /// Which provider is live, checked in chain order without the pid→exe resolution: "is a
+    /// provider answering" is a different question from "what is it answering", and the interface
+    /// asking it only needs to know whether to explain an empty value.
+    pub fn focus_provider() -> &'static str {
+        if focus_file_pair().is_some() {
+            "bridge"
+        } else if x11_active_window().is_some() {
+            "x11"
+        } else {
+            "none"
+        }
     }
 
     pub fn forget_memo() {
@@ -282,6 +314,32 @@ mod linux {
     /// `XA_ANY`, the "accept any type" sentinel for XGetWindowProperty's req_type.
     fn atom_any() -> x::Atom {
         0
+    }
+
+    /// The EWMH active window id — "is an X provider answering at all", one step short of resolving
+    /// the window's app. `None` means no display, no compliant WM, or nothing focused.
+    fn x11_active_window() -> Option<u64> {
+        let x = X11::open()?;
+        // SAFETY: XOpenDisplay(NULL) opens the caller's default display; the handle is closed at
+        // the end of this function on the same thread that opened it.
+        let d = unsafe { (x.open)(std::ptr::null()) };
+        if d.is_null() {
+            return None;
+        }
+        let root = unsafe { (x.root)(d) };
+        let active_atom = x.intern(d, b"_NET_ACTIVE_WINDOW");
+        let answer = if active_atom == 0 {
+            None
+        } else {
+            x.property(d, root, active_atom).and_then(|active| {
+                let window =
+                    u64::from_le_bytes(active[..8.min(active.len())].try_into().ok()?);
+                (window != 0).then_some(window)
+            })
+        };
+        // SAFETY: symmetric close of the handle opened above, same thread.
+        unsafe { (x.close)(d) };
+        answer
     }
 
     /// The X11 provider body: resolve the active window, then its pid → exe, falling back to

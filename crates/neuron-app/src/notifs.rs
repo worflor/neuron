@@ -1147,7 +1147,7 @@ fn range_fill(c: &Confirmation) -> (f32, f32) {
 /// card reads as "DPI" or "brightness" before a word is parsed. This is the card's ENTIRE type
 /// identity: colour is the live material accent (the user's theme), never a hardcoded per-kind hue.
 /// The app owns this mapping; core stays free of the overlay's icon set.
-fn kind_glyph(k: Kind) -> crate::overlay::WedgeGlyph {
+pub(crate) fn kind_glyph(k: Kind) -> crate::overlay::WedgeGlyph {
     use crate::overlay::WedgeGlyph as G;
     match k {
         // the same reticle family as DPI on purpose — it IS a precision-aim event; the card's

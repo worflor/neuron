@@ -53,6 +53,8 @@ mod lat_log;
 mod prof_log;
 #[cfg(windows)]
 mod purge;
+#[cfg(target_os = "linux")]
+mod purge_linux;
 mod raster;
 mod reconcile;
 mod runtime;
@@ -146,6 +148,49 @@ fn arm_live_dispatch(safe: bool, input_supported: bool) -> bool {
     input_supported && !safe
 }
 
+/// The sentence that explains a missing focus readout, or "" when a provider is answering.
+///
+/// Wayland compositors hide other clients' focus from apps by design, so on GNOME the answer only
+/// exists inside the shell — which is what the bundled bridge extension is for. Three states a
+/// user can act on, three sentences: EWMH alone on a Wayland session covers only XWayland windows,
+/// an extension that is installed but not loaded needs a log-out, and one that was never installed
+/// needs a copy first. Anything other than the truth here would send the user chasing the wrong fix.
+fn focus_hint() -> String {
+    let provider = neuron::app::focus_provider();
+    if provider == "bridge" {
+        return String::new();
+    }
+    #[cfg(windows)]
+    return String::new();
+    #[cfg(not(windows))]
+    {
+        const INSTALL: &str =
+            "GNOME hides other apps' focus from apps — install the Neuron Desktop Bridge (packaging/linux/gnome-shell), then log back in";
+        const RELOGIN: &str =
+            "the bridge is installed but not running — GNOME loads extensions at shell start, so log out and back in";
+        const XWAYLAND_ONLY: &str =
+            "XWayland windows only — the bridge adds native Wayland windows (log out and back in)";
+        let extensions_dir = std::env::var_os("XDG_DATA_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from(".local/share"))
+            .join("gnome-shell/extensions");
+        let installed = extensions_dir.join("neuron-focus@woflolabs").exists();
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "wayland");
+        match (provider, wayland) {
+            // Xorg: EWMH sees every window, so there is nothing to explain.
+            ("x11", false) => String::new(),
+            ("x11", true) if installed => XWAYLAND_ONLY.into(),
+            ("x11", true) => INSTALL.into(),
+            (_, true) if installed => RELOGIN.into(),
+            _ => INSTALL.into(),
+        }
+    }
+}
+
 fn main() {
     if std::env::args().any(|a| a == "--shutdown-existing") {
         std::process::exit(i32::from(!shutdown::signal_existing()));
@@ -227,6 +272,22 @@ fn main() {
     #[cfg(windows)]
     if std::env::args().any(|a| a == "--scan-synapse") {
         purge::scan_and_log();
+        return;
+    }
+
+    // The Linux purge/scan twins: Synapse does not exist here, so these detect and report the
+    // Linux-side owners that actually conflict (openrazer's drivers/daemon/udev rule). `--scan`
+    // never mutates; `--purge` additionally stops the openrazer USER daemon via systemd.
+    #[cfg(target_os = "linux")]
+    if std::env::args().any(|a| a == "--scan-synapse") {
+        let report = purge_linux::conflict_report();
+        purge_linux::write_scan_log(&report);
+        println!("{report}");
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::args().any(|a| a == "--purge-synapse") {
+        println!("{}", purge_linux::run_purge_and_log());
         return;
     }
 
@@ -526,6 +587,7 @@ fn main() {
         st.set_input_armed(armed);
         st.set_arm_stance(glue::arm_stance(neuron::writes::writes_paused(), armed));
         st.set_runtime_active(input_supported);
+        st.set_focus_hint(focus_hint().into());
         st.set_status_line(
             if !input_supported {
                 "live input unavailable: grant access to /dev/input and /dev/uinput"

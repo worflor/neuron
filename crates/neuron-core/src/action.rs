@@ -1329,6 +1329,7 @@ fn ghost_paste(speed: GhostSpeed) -> String {
         // Tell a genuinely empty clipboard apart from one another process is holding RIGHT NOW — the
         // old code reported both as "empty", which lied when the clipboard was just momentarily busy.
         ClipText::Text(_) | ClipText::Empty => return "ghost-paste: clipboard is empty".into(),
+        #[cfg(windows)]
         ClipText::Busy => return "ghost-paste: clipboard busy \u{2014} try again".into(),
     };
     let n = text.chars().count();
@@ -1624,6 +1625,9 @@ fn char_to_shifted_ascii(c: char) -> Option<(bool, u16)> {
 enum ClipText {
     Text(String),
     Empty,
+    /// Another process owns the clipboard right now. Windows only: an X11/Wayland selection has no
+    /// such signal — a wedged provider times out inside the call instead of reporting contention.
+    #[cfg(windows)]
     Busy,
 }
 

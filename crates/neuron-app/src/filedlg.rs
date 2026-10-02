@@ -85,7 +85,45 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Ou
     }
 }
 
-#[cfg(not(windows))]
+/// Run a native file-open dialog on Linux. GNOME's `zenity` and KDE's `kdialog` are the two
+/// desktop-standard pickers; whichever is installed answers. If neither is present the honest
+/// empty string is returned and the wizard's type-the-path fallback remains usable (the UI says
+/// so). Fixed argv only — never a shell string; `--file-selection` filters per the spec.
+#[cfg(target_os = "linux")]
+fn open_dialog() -> String {
+    // zenity filter syntax: --file-filter='Label | pattern1 pattern2'
+    let zenity = std::process::Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title=Select a Synapse export",
+            "--file-filter=Synapse exports | *.synapse3 *.ChromaEffects",
+            "--file-filter=All files | *",
+        ])
+        .output();
+    if let Ok(out) = zenity {
+        if out.status.success() {
+            return String::from_utf8_lossy(&out.stdout).trim().to_string();
+        }
+        // Nonzero: cancelled or zenity missing. An empty stdout means "cancelled" — but if the
+        // binary is absent, spawn() itself fails and we fall through to kdialog.
+        if !out.stdout.is_empty() {
+            return String::new();
+        }
+    }
+    let kdialog = std::process::Command::new("kdialog")
+        .args([
+            "--getopenfilename",
+            ".",
+            "Synapse exports (*.synapse3 *.ChromaEffects)",
+        ])
+        .output();
+    match kdialog {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn open_dialog() -> String {
     String::new()
 }

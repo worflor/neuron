@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Woflo Labs
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+"""Command-line front end for the Neuron Desktop Bridge (org.neuron.Desktop).
+
+GNOME on Wayland gives no third-party process a view of other clients' windows, and
+both screenshot routes out there are gated: org.gnome.Shell.Screenshot is allowlisted
+to the portal backend, and the Screenshot portal shows a dialog even when asked not to.
+The shell extension that ships beside this script runs inside the shell, where that
+information lives, and republishes the three facts an automation needs:
+
+    neuron-desktop ping                      is the bridge up, and which version
+    neuron-desktop windows                   every window: id, app, title, geometry
+    neuron-desktop shot /tmp/screen.png      full-screen capture (add --cursor)
+    neuron-desktop activate <id>             raise + focus a window by id
+
+Exit status is the answer: 0 worked, 1 the bridge is not there or refused. Failures
+print the shell's own wording on stderr, never a guess.
+"""
+
+import argparse
+import sys
+
+BUS_NAME = "org.neuron.Desktop"
+OBJECT_PATH = "/org/neuron/Desktop"
+TIMEOUT_MS = 15000
+
+
+def _bus():
+    from gi.repository import Gio
+    return Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+
+def _call(method, params, reply_signature):
+    """One D-Bus call. `params` is the argument tuple (empty for a no-argument method);
+    `reply_signature` is the single out-argument tuple, unpacked and returned."""
+    from gi.repository import GLib
+    connection = _bus()
+    arguments = GLib.Variant(tuple_signature(params), params) if params else None
+    reply = connection.call_sync(
+        BUS_NAME, OBJECT_PATH, BUS_NAME, method,
+        arguments, GLib.VariantType(reply_signature), Gio.DBusCallFlags.NONE, TIMEOUT_MS, None)
+    return reply.unpack()
+
+
+def tuple_signature(params):
+    """Signature for the argument tuple: 'b' per boolean, 's' per string, 't' per unsigned
+    64-bit window id — in the order the interface XML declares them."""
+    kinds = {"bool": "b", "str": "s", "int": "t"}
+    return "(" + "".join(kinds[type(p).__name__] for p in params) + ")"
+
+
+def cmd_ping(_args):
+    from gi.repository import Gio, GLib
+    reply = _bus().call_sync(
+        BUS_NAME, OBJECT_PATH, BUS_NAME, "Ping",
+        None, GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 5000, None)
+    print(f"neuron-desktop bridge version {reply.unpack()[0]}")
+    return 0
+
+
+def cmd_windows(_args):
+    print(_call("ListWindows", (), "(s)")[0])
+    return 0
+
+
+def cmd_shot(args):
+    ok, detail = _call("TakeScreenshot", (args.cursor, args.path), "(bs)")
+    if not ok:
+        print(f"neuron-desktop: capture failed: {detail}", file=sys.stderr)
+        return 1
+    print(detail)
+    return 0
+
+
+def cmd_activate(args):
+    ok, detail = _call("ActivateWindow", (args.id,), "(bs)")
+    if not ok:
+        print(f"neuron-desktop: {detail}", file=sys.stderr)
+        return 1
+    print(f"activated window {args.id}")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="neuron-desktop",
+        description="Window list, window activation, and screen capture via the Neuron "
+                    "Desktop Bridge. Requires the neuron-focus@woflolabs GNOME extension "
+                    "enabled, and a re-login after installing it (extensions load at shell "
+                    "start only).")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("ping", help="report bridge liveness and version").set_defaults(fn=cmd_ping)
+    sub.add_parser("windows", help="print every window as JSON").set_defaults(fn=cmd_windows)
+
+    shot = sub.add_parser("shot", help="capture the whole screen to a PNG")
+    shot.add_argument("path", help="destination file (its parent directory must exist)")
+    shot.add_argument("--cursor", action="store_true", help="include the mouse pointer")
+    shot.set_defaults(fn=cmd_shot)
+
+    activate = sub.add_parser("activate", help="raise and focus a window by id")
+    activate.add_argument("id", type=int, help="window id from `windows`")
+    activate.set_defaults(fn=cmd_activate)
+
+    args = parser.parse_args()
+    try:
+        return args.fn(args)
+    except Exception as err:  # noqa: BLE001 — naming the failure is this CLI's whole job
+        print(f"neuron-desktop: {err}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

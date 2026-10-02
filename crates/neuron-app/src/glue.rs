@@ -2159,7 +2159,16 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     st.set_purge_status(msg.clone().into());
                     st.set_status_line(msg.into());
                 }
-                #[cfg(not(windows))]
+                #[cfg(target_os = "linux")]
+                {
+                    // Synapse does not exist on Linux; the purge contract transfers to the Linux
+                    // owners that CAN conflict (openrazer). Runs the scan + scoped stop and shows
+                    // the exact report.
+                    let msg = crate::purge_linux::run_purge_and_log();
+                    st.set_purge_status(msg.clone().into());
+                    st.set_status_line("checked for Linux-side Razer owners".into());
+                }
+                #[cfg(not(any(windows, target_os = "linux")))]
                 {
                     st.set_purge_status("Synapse purge is Windows-only".into());
                 }

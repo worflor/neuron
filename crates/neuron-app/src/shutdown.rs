@@ -92,8 +92,8 @@ mod platform {
                 return Self(None);
             };
             let _ = std::fs::create_dir_all(path.parent().expect("socket path has a parent"));
-            // A crashed predecessor leaves the file behind. Probe it first: an ECONNREFUSED
-            // ping means nobody is listening — safe to unlink and rebind.
+            // A crashed predecessor leaves the file behind. Probe it first: a failed send means
+            // nobody is listening — safe to unlink and rebind.
             let stale = path.exists() && UnixDatagram::unbound()
                 .and_then(|s| {
                     let _ = s.connect(&path);
@@ -104,13 +104,28 @@ mod platform {
             if stale {
                 let _ = std::fs::remove_file(&path);
             }
-            Self(UnixDatagram::bind(&path).ok())
+            let socket = UnixDatagram::bind(&path).ok();
+            // NON-BLOCKING is load-bearing: `requested()` polls from the UI thread, exactly like
+            // the Windows arm's zero-timeout WaitForSingleObject. A blocking recv_from here would
+            // park the whole UI until someone asked the app to quit.
+            if let Some(socket) = socket.as_ref() {
+                if socket.set_nonblocking(true).is_err() {
+                    return Self(None);
+                }
+            }
+            Self(socket)
         }
 
         pub fn requested(&self) -> bool {
             let Some(socket) = self.0.as_ref() else { return false };
             let mut buf = [0u8; 16];
-            matches!(socket.recv_from(&mut buf), Ok((_, _)))
+            // Drain everything pending so a grouped shutdown leaves no datagram for the next poll;
+            // a WouldBlock (the common case) simply means "not requested".
+            let mut requested = false;
+            while let Ok((_, _)) = socket.recv_from(&mut buf) {
+                requested = true;
+            }
+            requested
         }
     }
 

@@ -40,6 +40,9 @@ export global State {
     in-out property <string> status-kind: "info";    // "info" | "listen" | "note" (provisional) | "err" (consequence)
     in-out property <bool> status-stale: false;      // message has aged out (dim it — freshness is honest)
     in-out property <string> focused-app: "—";       // app-aware switch input
+    // Why `focused-app` has no value, when it has none (Wayland hides other apps' focus from
+    // apps). Empty when a provider is answering. Display only — routing reads `focused-app`.
+    in-out property <string> focus-hint: "";
 
     // ── LIVE DISPATCH readouts (pushed from the worker thread) ───────────
     in-out property <string> live-last-trigger: "—"; // last trigger the engine fired

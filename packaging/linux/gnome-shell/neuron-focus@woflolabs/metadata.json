@@ -1,8 +1,8 @@
 {
   "uuid": "neuron-focus@woflolabs",
-  "name": "Neuron Focus",
-  "description": "Publishes the focused window's pid and title to the runtime dir so the Neuron tray app can drive app-aware profiles. No network, no UI, no data beyond that one file.",
-  "version": 1,
+  "name": "Neuron Desktop Bridge",
+  "description": "Publishes the focused window's pid and title for Neuron's app-aware profiles, and exposes a local D-Bus API (org.neuron.Desktop) for the window list, window activation, and screen capture that GNOME's Wayland compositor allows no other process to read. No network, no UI, no data beyond the one focus file and what a caller explicitly asks for.",
+  "version": 2,
   "shell-version": ["45", "46", "47", "48", "49", "50"],
   "url": "https://github.com/worflor/neuron"
 }

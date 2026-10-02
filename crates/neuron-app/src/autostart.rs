@@ -293,17 +293,93 @@ pub fn is_enabled() -> bool {
     })
 }
 
-#[cfg(not(windows))]
-pub fn set(_enabled: bool) -> String {
-    "autostart: Windows-only".into()
+/// Enable or disable autostart on Linux: a freedesktop autostart entry in the user's
+/// `~/.config/autostart` (honored by GNOME, KDE, XFCE and every other desktop that follows the
+/// spec). The Exec is the running binary's real path plus `--tray`, so a source-build launch
+/// registers the source-build binary and a packaged one registers the packaged one — the same
+/// "register what you are" rule the Windows task uses.
+#[cfg(target_os = "linux")]
+pub fn set(enabled: bool) -> String {
+    let Some(dir) = desktop_path().parent().map(std::path::Path::to_path_buf) else {
+        return "autostart: no config directory".into();
+    };
+    let exe = std::env::current_exe().ok();
+    set_in(&dir, enabled, exe.as_deref())
 }
 
-#[cfg(not(windows))]
+/// The write/remove itself, over a caller-chosen config directory: `set` supplies the real one,
+/// and tests supply a scratch directory instead of touching the user's autostart.
+#[cfg(target_os = "linux")]
+fn set_in(config_dir: &std::path::Path, enabled: bool, exe: Option<&std::path::Path>) -> String {
+    let dir = config_dir.join("autostart");
+    let path = dir.join("neuron.desktop");
+    if !enabled {
+        return match std::fs::remove_file(&path) {
+            Ok(()) => "autostart: off".into(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => "autostart: already off".into(),
+            Err(err) => format!("autostart: could not remove {} ({err})", path.display()),
+        };
+    }
+    let Some(exe) = exe else {
+        return "autostart: cannot resolve the running binary".into();
+    };
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        return format!("autostart: cannot create {} ({err})", dir.display());
+    }
+    let display = exe.display();
+    // %u is deliberately absent: the entry runs once per user session, and the Exec path is
+    // quoted per the desktop entry spec so a path with spaces still parses.
+    let body = format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=Neuron\n\
+         Comment=Anti-Synapse device control (tray resident)\n\
+         Exec=\"{display}\" --tray\n\
+         TryExec={display}\n\
+         Terminal=false\n\
+         X-GNOME-Autostart-enabled=true\n\
+         X-GNOME-Autostart-Delay=3\n"
+    );
+    match neuron::salvage::atomic_write(&path, body.as_bytes()) {
+        Ok(()) => "autostart: on (starts with your desktop session)".into(),
+        Err(err) => format!("autostart: could not write {} ({err})", path.display()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_path() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| std::path::PathBuf::from(".config"));
+    base.join("autostart").join("neuron.desktop")
+}
+
+/// Whether the autostart entry exists. The desktop spec has no "disabled but present" state a
+/// plain enable check could honor (`Hidden=true`/`X-GNOME-Autostart-enabled=false` are respected
+/// by the session but not by other tools), so [set] writes or removes the file and this reads it.
+#[cfg(target_os = "linux")]
+pub fn is_enabled() -> bool {
+    desktop_path().exists()
+}
+
+/// No Linux equivalent of the Windows Run key — nothing to reap.
+#[cfg(target_os = "linux")]
+pub fn reap_legacy_run_key() -> bool {
+    false
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn set(_enabled: bool) -> String {
+    "autostart: unsupported on this platform".into()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn is_enabled() -> bool {
     false
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn reap_legacy_run_key() -> bool {
     false
 }
@@ -363,5 +439,61 @@ mod tests {
             r"C:\Other\neuron-app.exe",
             SID
         ));
+    }
+
+    /// Scratch config directory for the Linux entry tests. Never the real one: these call the same
+    /// `set_in` the product calls, and a test that rewrote the user's autostart would be a test
+    /// that arms something.
+    #[cfg(target_os = "linux")]
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("neuron-autostart-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch config dir");
+        dir
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_entry_is_a_valid_autostart_desktop_file() {
+        let dir = scratch("write");
+        let exe = std::path::Path::new("/opt/neuron/bin/neuron-app");
+        assert!(set_in(&dir, true, Some(exe)).starts_with("autostart: on"));
+
+        let body = std::fs::read_to_string(dir.join("autostart/neuron.desktop")).expect("entry");
+        // Per the desktop entry spec: a Type, the Exec that actually runs, and no shell string.
+        assert!(body.starts_with("[Desktop Entry]\n"));
+        assert!(body.contains("Type=Application\n"));
+        assert!(body.contains("Exec=\"/opt/neuron/bin/neuron-app\" --tray\n"));
+        assert!(body.contains("TryExec=/opt/neuron/bin/neuron-app\n"));
+        assert!(body.contains("X-GNOME-Autostart-enabled=true\n"));
+        // `--tray` only means "start in tray mode"; whether the window opens is the user's
+        // start-minimized preference, same as the Windows task. Autostart must not encode it.
+        assert!(!body.contains("start_minimized"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_disable_removes_the_entry_and_is_idempotent() {
+        let dir = scratch("disable");
+        let exe = std::path::Path::new("/opt/neuron/bin/neuron-app");
+        set_in(&dir, true, Some(exe));
+        assert!(dir.join("autostart/neuron.desktop").exists());
+
+        assert_eq!(set_in(&dir, false, Some(exe)), "autostart: off");
+        assert!(!dir.join("autostart/neuron.desktop").exists());
+        assert_eq!(set_in(&dir, false, Some(exe)), "autostart: already off");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Enabling needs the real binary to point Exec at; without it the honest report is the
+    /// refusal, and no half-written entry is left behind for the session manager to launch.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_enable_without_a_binary_reports_and_writes_nothing() {
+        let dir = scratch("noexe");
+        assert!(set_in(&dir, true, None).starts_with("autostart: cannot"));
+        assert!(!dir.join("autostart/neuron.desktop").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1829,6 +1829,9 @@ fn post_status(weak: &slint::Weak<AppWindow>, status: &Arc<Mutex<LiveStatus>>) {
             st.set_hypershift_on(!snap.held_layers.is_empty());
             if !snap.focused_app.is_empty() {
                 st.set_focused_app(snap.focused_app.clone().into());
+                // A provider answered, so whatever was explaining the empty readout no longer
+                // applies — the hint and the value are mutually exclusive by construction.
+                st.set_focus_hint("".into());
                 crate::glue::note_focused_app(&app, &snap.focused_app);
             }
             if !snap.last_trigger.is_empty() {

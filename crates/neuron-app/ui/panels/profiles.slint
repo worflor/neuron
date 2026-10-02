@@ -335,6 +335,10 @@ export component ProfilesMenu inherits VerticalLayout {
             Rectangle {}
             // the live signal this routing switches on
             if State.focused-app != "" && State.focused-app != "—" : Stat { label: "now"; value: State.focused-app; }
+            // ...and, when nothing answers it, the reason and the fix, in the same slot. On a
+            // Wayland session no app can read another app's focus, so an empty readout with no
+            // explanation reads as a bug in neuron rather than a property of the desktop.
+            if State.focus-hint != "" : Mono { text: State.focus-hint; color: Theme.text-faint; }
         }
         // nothing to route to yet — reveal the whole apparatus only once a profile exists (no dead fields).
         // Only in the fully-empty state — with orphaned rules still listed below, "save a profile

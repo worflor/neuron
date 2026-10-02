@@ -63,6 +63,10 @@ cp "$cli" "$app" "$stage/"
 cp README.md LICENSE.md THIRD-PARTY-NOTICES.md SECURITY.md "$stage/"
 cp -R LICENSES skills "$stage/"
 cp packaging/linux/70-neuron.rules "$stage/"
+# The GNOME bridge ships with the package: the focus file is what app-aware profiles read, and
+# the window/screenshot API is the only route mutter leaves open to anything outside the shell.
+# Its README explains each part and how to enable it.
+cp -R packaging/linux/gnome-shell "$stage/"
 printf 'portable\n' > "$stage/portable.flag"
 cat > "$stage/SOURCE.txt" <<EOF
 Neuron $version — Linux x86_64 app and CLI
@@ -72,10 +76,25 @@ Build: local Linux release
 Working tree at packaging: $dirty
 ELF glibc symbol floor: $floor
 
-Run ./neuron-app for the GUI or ./neuron for the CLI. The GUI needs GTK 3,
-AppIndicator, libxdo, libxkbcommon-x11, pactl, parec and a graphical desktop session.
-On Ubuntu, libxkbcommon-x11 is provided by libxkbcommon-x11-0 and pactl/parec
-by pulseaudio-utils. Global hotkeys use X11.
+Run ./neuron-app for the GUI or ./neuron for the CLI.
+
+Runtime needs, as Fedora 44 / GNOME 50 names them:
+  GTK 3, libxdo, libxkbcommon-x11, pactl and parec (PipeWire's pulse shim)
+  uinput, for synthesized input — a kernel module, not a userspace daemon
+  an AppIndicator tray implementation where the desktop has no built-in one
+    (GNOME: gnome-shell-extension-appindicator)
+
+Wayland is the primary target, and the compositor gets no privileges: input is synthesized
+through uinput, device settings through hidraw. No Wayland session will let an app read
+another app's windows, so for focus-driven profiles on GNOME install the bundled bridge and
+log back in:
+
+  cp -R gnome-shell/neuron-focus@woflolabs ~/.local/share/gnome-shell/extensions/
+  gnome-extensions enable neuron-focus@woflolabs
+
+Elsewhere the names differ: Debian/Ubuntu ship libxkbcommon-x11 as libxkbcommon-x11-0,
+pactl and parec in pulseaudio-utils, and the X11 hotkey backend is libxdo. On an Xorg session
+the tray chord hotkeys need no extension.
 
 For non-root Razer hidraw/evdev access and uinput output, from this directory run:
   sudo modprobe uinput

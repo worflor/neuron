@@ -30,7 +30,6 @@
 //! versions.
 
 use crate::pocket::{ClipFormat, ClipState, Pocket};
-use std::io::Read;
 
 // The pocket's Windows ids, reused verbatim where Linux has a true equivalent.
 const CF_DIB: u32 = 8;
@@ -254,19 +253,6 @@ pub fn read_text() -> Option<String> {
     let bytes = read_bytes(target)?;
     let text = String::from_utf8_lossy(&bytes).trim_end_matches('\0').to_string();
     if text.is_empty() { None } else { Some(text) }
-}
-
-/// Plain-text write.
-pub fn write_text(text: &str) -> bool {
-    let _guard = crate::clipboard::clipboard_guard();
-    let bytes = text.as_bytes().to_vec();
-    if data_control::available() {
-        let _ = data_control::serve(vec![("text/plain;charset=utf-8".into(), bytes)]);
-        true
-    } else {
-        xsel::available()
-            && xsel::serve("UTF8_STRING", text.as_bytes())
-    }
 }
 
 // ── pocket snapshot/restore ──────────────────────────────────────────────────────────────────
@@ -576,9 +562,8 @@ mod tests {
         };
         println!("carried {} format(s)", carried.formats.len());
         assert!(carried.formats.iter().any(|f| f.id == CF_UNICODETEXT), "text carried as CF_UNICODETEXT");
-        assert!(write_text("neuron clipboard probe"), "the text write path should land");
-        let again = read_text().expect("wrote-then-read should round-trip");
-        assert_eq!(again, "neuron clipboard probe");
+        // The write half is the pocket restore below — the same provider write path the product
+        // uses, rather than a helper nothing calls.
         let restored = set_clipboard(&carried);
         println!("pocket restore: {restored}");
         assert!(restored, "the multi-format restore should land");
