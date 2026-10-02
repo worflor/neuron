@@ -68,10 +68,80 @@ mod platform {
 #[cfg(windows)]
 pub use platform::{signal_existing, Listener};
 
-#[cfg(not(windows))]
+// ── Linux: a datagram socket in the runtime dir ───────────────────────────────────────────────
+//
+// The named-event twin: one socket per user, bound at startup; `signal_existing` sends one
+// datagram; `requested` drains whatever arrived. Datagram (not stream) so there is no
+// connection state to manage, and a stale socket file from a crashed instance is detected and
+// unlinked — the Windows event object's auto-cleanup, hand-rolled.
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::os::unix::net::UnixDatagram;
+    use std::path::PathBuf;
+
+    fn socket_path() -> Option<PathBuf> {
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .map(|dir| PathBuf::from(dir).join("neuron/shutdown.sock"))
+    }
+
+    pub struct Listener(Option<UnixDatagram>);
+
+    impl Listener {
+        pub fn new() -> Self {
+            let Some(path) = socket_path() else {
+                return Self(None);
+            };
+            let _ = std::fs::create_dir_all(path.parent().expect("socket path has a parent"));
+            // A crashed predecessor leaves the file behind. Probe it first: an ECONNREFUSED
+            // ping means nobody is listening — safe to unlink and rebind.
+            let stale = path.exists() && UnixDatagram::unbound()
+                .and_then(|s| {
+                    let _ = s.connect(&path);
+                    Ok(s)
+                })
+                .and_then(|s| s.send(b"ping"))
+                .is_err();
+            if stale {
+                let _ = std::fs::remove_file(&path);
+            }
+            Self(UnixDatagram::bind(&path).ok())
+        }
+
+        pub fn requested(&self) -> bool {
+            let Some(socket) = self.0.as_ref() else { return false };
+            let mut buf = [0u8; 16];
+            matches!(socket.recv_from(&mut buf), Ok((_, _)))
+        }
+    }
+
+    impl Drop for Listener {
+        fn drop(&mut self) {
+            // Only remove the socket file THIS listener bound — a failed bind means another
+            // resident instance owns it, and unlinking its endpoint would break `--shutdown-existing`.
+            if self.0.take().is_some() {
+                if let Some(path) = socket_path() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    pub fn signal_existing() -> bool {
+        let Some(path) = socket_path() else { return false };
+        UnixDatagram::unbound()
+            .and_then(|s| s.send_to(b"shutdown", &path))
+            .map(|_| true)
+            .unwrap_or(false)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use platform::{signal_existing, Listener};
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub struct Listener;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl Listener {
     pub fn new() -> Self {
         Self
@@ -81,7 +151,7 @@ impl Listener {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn signal_existing() -> bool {
     false
 }

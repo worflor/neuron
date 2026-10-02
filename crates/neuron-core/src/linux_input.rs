@@ -8,7 +8,7 @@
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, Device, EventType, InputEvent, KeyCode, RelativeAxisCode};
 use std::sync::{mpsc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use crate::registry::CanonicalPid;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -167,6 +167,26 @@ static LEFT_DOWN: AtomicI32 = AtomicI32::new(0);
 static RIGHT_DOWN: AtomicI32 = AtomicI32::new(0);
 static RIGHT_UP: AtomicI32 = AtomicI32::new(0);
 
+// ── glyph-capture cursor freeze ───────────────────────────────────────────────────────────────
+//
+// While a glyph/radial capture is live, the trigger device's motion feeds the WEAVE — the pointer
+// itself must hold still (the Windows twin `ClipCursor`s it away). On Linux the equivalent is
+// dropping the grabbed device's REL events from the REPLAY (they still reach the capture channel
+// through `note_relative`), so the compositor's cursor freezes for that device mid-capture and
+// resumes untouched after.
+static MOTION_CAPTURE: AtomicBool = AtomicBool::new(false);
+
+/// Announce that a glyph capture is starting (`true`) or finished (`false`). Held for the whole
+/// capture; the listener checks it per REL event, so a capture that ends by timeout or cancel
+/// un-freezes the cursor on the next event.
+pub fn set_motion_capture(active: bool) {
+    MOTION_CAPTURE.store(active, Ordering::Relaxed);
+}
+
+pub fn motion_capture_active() -> bool {
+    MOTION_CAPTURE.load(Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy)]
 pub struct Motion { pub dx: i32, pub dy: i32, pub at_ms: u32 }
 
@@ -284,6 +304,44 @@ pub fn emit(event: InputEvent) -> bool {
 
 pub fn emit_key(code: u16, down: bool) -> bool {
     emit(InputEvent::new(EventType::KEY.0, code, i32::from(down)))
+}
+
+/// Absolute cursor placement on the virtual screen, the ydotool-free way: a relative pointer
+/// cannot ask the compositor where it is, but the screen EDGE is a reference everyone shares.
+/// Park the cursor against the top-left corner (any overshoot clamps), then step to the target
+/// with deltas small enough to sit in libinput's flat-acceleration zone — the recipe verified
+/// against a live GNOME session, where compositors instead remap ABS axes through their own
+/// tablet-space transforms. Target must be non-negative: the corner is (0,0) by construction.
+pub fn move_to_absolute(x: i32, y: i32) -> bool {
+    use evdev::RelativeAxisCode as R;
+    if x < 0 || y < 0 || !output_ready() {
+        return false;
+    }
+    // Corner park: generous enough to reach the edge from any position even with a
+    // lower-acceleration profile, small enough not to flood the input queue.
+    for _ in 0..30 {
+        let ok = emit_relative(R::REL_X, -200) & emit_relative(R::REL_Y, -200);
+        if !ok {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(6));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    // Step to (x, y) in the flat zone: 2-count deltas map ~1:1 to pixels.
+    let mut x = x;
+    let mut y = y;
+    while x != 0 || y != 0 {
+        let dx = x.signum() * x.abs().min(2);
+        let dy = y.signum() * y.abs().min(2);
+        let ok = (dx == 0 || emit_relative(R::REL_X, dx)) & (dy == 0 || emit_relative(R::REL_Y, dy));
+        if !ok {
+            return false;
+        }
+        x -= dx;
+        y -= dy;
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+    true
 }
 
 pub fn emit_relative(code: RelativeAxisCode, value: i32) -> bool {

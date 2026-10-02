@@ -32,7 +32,7 @@ KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess"
 # must open that node to deliver our synthesized keystrokes and motion. Without this rule the node
 # stays root-only, the compositor silently ignores the device, and every synthesized input vanishes
 # into a device nobody reads. Matched by name because virtual devices carry no vendor id.
-KERNEL=="event*", SUBSYSTEM=="input", ATTRS{name}=="neuron *", TAG+="uaccess"
+KERNEL=="event*", SUBSYSTEM=="input", ATTRS{name}=="neuron*", TAG+="uaccess"
 
 # On a distro without systemd-logind, `uaccess` does nothing. Use a group instead: comment out the
 # line above, uncomment this one, and make sure your user is in the `plugdev` group.

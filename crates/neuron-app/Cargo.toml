@@ -59,6 +59,8 @@ global-hotkey = "0.8"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
+# The native-fault phoenix handler (fork/exec/sigaction) and the shutdown socket live in main.
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 sha2 = "0.10" # Pin the broker and embedded Chroma setup bytes before requesting elevation.

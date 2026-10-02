@@ -46,6 +46,10 @@ enum QueuedEvent {
     Menu(MenuEvent),
     Icon,
     Hotkey(GlobalHotKeyEvent),
+    /// Straight from the evdev chord watcher (Wayland, where the X11 hotkey
+    /// manager cannot register): no OS hotkey id exists, just the action.
+    #[cfg(target_os = "linux")]
+    Action(TrayAction),
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -111,7 +115,12 @@ pub struct Tray {
     /// what the current menu shows (the diff key for `sync`).
     snapshot: RefCell<TraySnapshot>,
     events: RefCell<Option<Receiver<QueuedEvent>>>,
+    /// The event channel's sender, handed to `install_wake` (and the chord watcher at build).
+    channel: RefCell<Option<mpsc::SyncSender<QueuedEvent>>>,
     menu_clicked: Cell<bool>,
+    /// The Wayland chord-watcher's stop flag (None = the OS hotkey manager is live).
+    #[cfg(target_os = "linux")]
+    watcher_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -146,14 +155,31 @@ impl Tray {
         let mut hotkey_map = HashMap::new();
         let hotkeys = register_hotkeys(&mut hotkey_map);
 
+        // One event channel shared by every producer (menu, icon, OS hotkeys, chord watcher).
+        let (tx, rx) = mpsc::sync_channel(64);
+        // On Wayland the X11 hotkey manager cannot register; fall back to the evdev listener —
+        // the app already reads every keyboard for dispatch, so the same chords it sees can
+        // drive the tray. Same actions, same channel, no new OS surface.
+        #[cfg(target_os = "linux")]
+        let watcher_stop = if hotkeys.is_none() {
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            spawn_evdev_hotkeys(tx.clone(), stop.clone());
+            Some(stop)
+        } else {
+            None
+        };
+
         Ok(Tray {
             icon,
             _hotkeys: hotkeys,
             hotkey_map,
             menu_map: RefCell::new(map),
             snapshot: RefCell::new(snap),
-            events: RefCell::new(None),
+            events: RefCell::new(Some(rx)),
+            channel: RefCell::new(Some(tx)),
             menu_clicked: Cell::new(false),
+            #[cfg(target_os = "linux")]
+            watcher_stop,
         })
     }
 
@@ -161,8 +187,9 @@ impl Tray {
     /// can run slowly without delaying the controls people use from the tray.
     pub fn install_wake(&self, wake: impl Fn() + 'static) {
         EVENT_WAKE.with(|slot| *slot.borrow_mut() = Some(Box::new(wake)));
-        let (tx, rx) = mpsc::sync_channel(64);
-        *self.events.borrow_mut() = Some(rx);
+        // The channel was created in `build` (shared with the Wayland chord watcher); clone the
+        // sender for the OS-side handlers this wires up.
+        let tx = self.channel.borrow_mut().take().expect("install_wake runs once");
         let menu_tx = tx.clone();
         MenuEvent::set_event_handler(Some(move |ev| {
             if menu_tx.try_send(QueuedEvent::Menu(ev)).is_ok() {
@@ -218,6 +245,8 @@ impl Tray {
                         }
                     }
                     QueuedEvent::Icon => out.push(TrayAction::Open),
+                    #[cfg(target_os = "linux")]
+                    QueuedEvent::Action(a) => out.push(a),
                     QueuedEvent::Hotkey(ev) => {
                         if let Some(a) = self.hotkey_map.get(&format!("hk:{}", ev.id)) {
                             out.push(a.clone());
@@ -348,6 +377,64 @@ fn register_hotkeys(map: &mut HashMap<String, TrayAction>) -> Option<GlobalHotKe
         }
     }
     Some(mgr)
+}
+
+/// The Wayland hotkey fallback: watch the same chords through the evdev listener the live
+/// dispatcher already rides. An OBSERVER (no grabs, `esc_stops=false`), so it can never
+/// interfere with remaps: a chord fires its tray action exactly once per press — the letter's
+/// down edge is the completing event, and chords whose keys span two physical keyboards do not
+/// trigger (hits are per-device, matching how the OS hotkey sees one keyboard).
+#[cfg(target_os = "linux")]
+fn spawn_evdev_hotkeys(tx: mpsc::SyncSender<QueuedEvent>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use neuron::controls::listen_until;
+    let _ = neuron::worker::spawn_named("neuron-tray-hotkeys", move || {
+            const CTRL: (u16, u16) = (0x07, 0xE0);
+            const RCTRL: (u16, u16) = (0x07, 0xE4);
+            const ALT: (u16, u16) = (0x07, 0xE2);
+            const RALT: (u16, u16) = (0x07, 0xE6);
+            const H: (u16, u16) = (0x07, 0x0B);
+            const P: (u16, u16) = (0x07, 0x13);
+            const N: (u16, u16) = (0x07, 0x11);
+            let modifier = |hits: &[(u16, u16)], m: (u16, u16), other: (u16, u16)| {
+                hits.contains(&m) || hits.contains(&other)
+            };
+            listen_until(
+                None,
+                &stop,
+                false, // resident: ESC is a bindable key, not a quit signal
+                |ev| {
+                    let hits = ev.hits.as_slice();
+                    if !modifier(hits, CTRL, RCTRL) || !modifier(hits, ALT, RALT) {
+                        return;
+                    }
+                    let action = if hits.contains(&H) {
+                        Some(TrayAction::ToggleHyperShift)
+                    } else if hits.contains(&P) {
+                        Some(TrayAction::ToggleWritesPaused)
+                    } else if hits.contains(&N) {
+                        Some(TrayAction::Open)
+                    } else {
+                        None
+                    };
+                    if let Some(action) = action {
+                        let _ = tx.try_send(QueuedEvent::Action(action));
+                        wake_event_loop();
+                    }
+                },
+                || std::time::Duration::from_millis(50),
+            );
+    });
+}
+
+/// Stop the Wayland chord watcher with the tray (the OS hotkey manager needs no such help —
+/// dropping it unregisters).
+#[cfg(target_os = "linux")]
+impl Drop for Tray {
+    fn drop(&mut self) {
+        if let Some(stop) = self.watcher_stop.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 /// The tray icon bitmap — a small generated neuron mark (no asset file needed). A 32×32 RGBA: a true

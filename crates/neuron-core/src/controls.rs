@@ -2997,6 +2997,13 @@ mod linux {
         replay: Option<evdev::uinput::VirtualDevice>,
         packet: Vec<InputEvent>,
         retry_after: Instant,
+        /// Alt held on THIS keyboard — the gaming-mode chord state (the Win32 twin tracks the
+        /// same bit inside its hook proc; here it lives with the device whose events carry it).
+        alt_down: bool,
+        /// Keys whose PRESS the gaming-mode filter swallowed and whose replay therefore never
+        /// saw a down: their RELEASE must be eaten too, or the desktop gets a stray key-up for a
+        /// key it never saw pressed.
+        swallowed: HashSet<u16>,
     }
 
     impl Drop for Source {
@@ -3041,6 +3048,7 @@ mod linux {
                 stream: Stream::Evdev(NEXT_STREAM.fetch_add(1, Ordering::Relaxed)),
                 device, pid, hits: Vec::new(), replay: None,
                 packet: Vec::new(), retry_after: Instant::now(),
+                alt_down: false, swallowed: HashSet::new(),
             });
         }
     }
@@ -3048,9 +3056,14 @@ mod linux {
     fn reconcile_grab(source: &mut Source, allow_grab: bool) {
         // CanonicalPid is product-only; a same-numbered third-party device must never inherit
         // a Razer remap claim and become exclusively grabbed by accident.
-        let wanted = allow_grab && source.device.input_id().vendor() == 0x1532
-            && crate::intercept::linux_wants_grab(source.pid)
-            && crate::linux_input::output_ready();
+        let wanted = allow_grab && crate::linux_input::output_ready() && (
+            // a device-scoped remap claim (Razer only), or
+            (source.device.input_id().vendor() == 0x1532
+                && crate::intercept::linux_wants_grab(source.pid))
+            // an active gaming-mode policy: its chords are suppressed on EVERY keyboard, the way
+            // the Windows LL hook sees the whole desktop.
+            || (crate::hook::policy().any() && looks_like_keyboard(&source.device))
+        );
         if !wanted {
             if source.replay.is_some() {
                 let _ = source.device.ungrab();
@@ -3092,6 +3105,15 @@ mod linux {
         if event.event_type() != EventType::KEY {
             if event.event_type() == EventType::RELATIVE {
                 crate::linux_input::note_relative(event.code(), event.value());
+                // Mid-glyph-capture, a GRABBED device's motion feeds the weave but must not move
+                // the desktop cursor — the Linux ClipCursor. Un-grabbed devices pass through (the
+                // capture never claimed them), so only the drawing hand freezes.
+                if source.replay.is_some() && crate::linux_input::motion_capture_active()
+                    && matches!(event.code(), c if c == evdev::RelativeAxisCode::REL_X.0
+                        || c == evdev::RelativeAxisCode::REL_Y.0)
+                {
+                    return false;
+                }
             }
             if source.replay.is_some() {
                 source.packet.push(event);
@@ -3105,6 +3127,20 @@ mod linux {
                 source.packet.push(event);
             }
             return false;
+        }
+        // Gaming-mode chords die FIRST on a grabbed keyboard: no replay, no dispatch — the
+        // equivalent of the Windows LL hook eating the key before anything else sees it. The
+        // press being swallowed owns its release too (the desktop never saw the down).
+        if source.replay.is_some() {
+            if value == 1 {
+                if gaming_suppresses(source, code, true) {
+                    source.swallowed.insert(code);
+                    return false;
+                }
+            } else if source.swallowed.remove(&code) {
+                gaming_suppresses(source, code, false); // keep Alt tracking honest
+                return false;
+            }
         }
         let hit = crate::linux_input::hit_for_keycode(code);
         if value == 1 {
@@ -3134,6 +3170,45 @@ mod linux {
         super::note_held(&path.to_string_lossy(), ev.pid, ev.stream, &ev.hits);
         crate::latency::with_edge(Instant::now(), || on_event(&ev));
         esc_stops && code == evdev::KeyCode::KEY_ESC.0 && value == 1
+    }
+
+    /// A keyboard, not a mouse/remote/media keypad: carries letter keys. EVIOGRAB on the wrong
+    /// node (a power button, a lid switch) would break the machine's semantics for no gain.
+    fn looks_like_keyboard(device: &Device) -> bool {
+        device.supported_keys().is_some_and(|keys| keys.iter().any(|c| c == evdev::KeyCode::KEY_A))
+    }
+
+    /// evdev keycode -> the Windows VK the gaming-mode policy speaks. Only the keys the policy
+    /// cares about (Alt/Win/Tab/F4/Esc) are mapped; everything else is None (never suppressed).
+    fn gaming_vk(code: u16) -> Option<u32> {
+        use evdev::KeyCode as K;
+        Some(match code {
+            c if c == K::KEY_TAB.0 => 0x09,
+            c if c == K::KEY_F4.0 => 0x73,
+            c if c == K::KEY_ESC.0 => 0x1B,
+            c if c == K::KEY_LEFTMETA.0 => 0x5B,
+            c if c == K::KEY_RIGHTMETA.0 => 0x5C,
+            c if c == K::KEY_LEFTALT.0 => 0xA4,
+            c if c == K::KEY_RIGHTALT.0 => 0xA5,
+            _ => return None,
+        })
+    }
+
+    /// The gaming-mode filter on one KEY event of a GRABBED keyboard: update Alt tracking, then
+    /// ask the shared policy. A swallowed chord dies here — no replay to the desktop, no dispatch
+    /// to the engine — which is exactly what a Windows LL hook's `return 1` achieves.
+    fn gaming_suppresses(source: &mut Source, code: u16, down: bool) -> bool {
+        let Some(vk) = gaming_vk(code) else { return false };
+        let policy = crate::hook::policy();
+        if !policy.any() {
+            return false;
+        }
+        if matches!(vk, 0xA4 | 0xA5 | 0x12) {
+            source.alt_down = down;
+        }
+        let ev = crate::hook::KeyEvent { vk, down };
+        let mods = crate::hook::Mods { alt: source.alt_down };
+        crate::hook::decide(&policy, ev, mods)
     }
 
     fn flush_replay(source: &mut Source) {

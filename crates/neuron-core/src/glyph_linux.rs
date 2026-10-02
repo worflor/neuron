@@ -12,6 +12,21 @@ use crate::linux_input::{self, Motion};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+/// Freezes the grabbed trigger device's cursor for the lifetime of a capture (the Linux
+/// ClipCursor twin — see `linux_input::set_motion_capture`). A guard, not paired calls, so every
+/// exit — cancel, timeout, recognition, panic unwind — unfreezes.
+struct CaptureFreeze;
+impl Drop for CaptureFreeze {
+    fn drop(&mut self) {
+        crate::linux_input::set_motion_capture(false);
+    }
+}
+
+fn start_freeze() -> CaptureFreeze {
+    crate::linux_input::set_motion_capture(true);
+    CaptureFreeze
+}
+
 fn drain(
     rx: &Receiver<Motion>, acc: &mut (f64, f64), pts: &mut Vec<C>,
     stamps: &mut Vec<u32>, max_pts: usize,
@@ -80,6 +95,7 @@ fn capture_phrase_inner(
     trigger: ControlRef, phrase: &Phrase, cfg: &FeelConfig, max_pts: usize,
     stop: &(impl Fn() -> bool + ?Sized), stamped: bool, mut on_progress: impl FnMut(&[C]),
 ) -> (Vec<C>, Vec<u32>) {
+    let _freeze = start_freeze();
     let rx = linux_input::observe_motion();
     let mut watcher = PhraseWatcher::new(phrase.clone(), cfg);
     let started = Instant::now();
@@ -167,6 +183,7 @@ pub fn capture_slots_until(
         ctl: ControlRef, down: bool, down_at: Instant, last_release: Instant,
         taps: u8, dead: bool,
     }
+    let _freeze = start_freeze();
     let rx = linux_input::observe_motion();
     let started = Instant::now();
     let mut keys: Vec<KeyState> = Vec::new();

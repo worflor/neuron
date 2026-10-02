@@ -3677,6 +3677,7 @@ dependencies = [
  "global-hotkey",
  "gtk",
  "image",
+ "libc",
  "neuron",
  "neuron-host",
  "proptest",

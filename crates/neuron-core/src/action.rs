@@ -2462,7 +2462,15 @@ pub(crate) fn macro_mouse_to(x: i32, y: i32) -> String {
         win_mouse::move_absolute_screen(x, y);
         "ok".into()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        if crate::linux_input::move_to_absolute(x, y) {
+            "ok".into()
+        } else {
+            "[uinput unavailable]".into()
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (x, y);
         "[unsupported]".into()

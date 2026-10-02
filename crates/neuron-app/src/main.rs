@@ -311,6 +311,75 @@ fn main() {
             let _ = RegisterApplicationRestart(cmd.as_ptr(), 4 | 8);
         }
     }
+    // The Linux phoenix: no OS restart manager exists for user sessions, so the process stands
+    // in for one. SIGSEGV/SIGBUS/SIGABRT get a handler that re-execs THIS binary with
+    // `--tray --respawned` — fork+exec and `write` are the async-signal-safe subset, which is
+    // why the breadcrumb is one raw line and the flight recorder is NOT dumped from the
+    // handler. The anti-crash-loop rule the Windows restart manager enforces at 60 s is ours
+    // here: a fault inside the first second of uptime re-execs nothing (a spawn-crashing
+    // binary must not machine-gun the session).
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static START_SECS: AtomicU64 = AtomicU64::new(0);
+        START_SECS.store(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            Ordering::Relaxed,
+        );
+        unsafe extern "C" fn fault_relaunch(sig: libc::c_int) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let started = START_SECS.load(std::sync::atomic::Ordering::Relaxed);
+            if now.saturating_sub(started) > 1 {
+                // SAFETY: fork is async-signal-safe; the child immediately execs.
+                if libc::fork() == 0 {
+                    let exe = std::env::args().next().unwrap_or_default();
+                    // SAFETY: argv arrays are NUL-terminated; env is inherited.
+                    if let (Ok(exe_c), Ok(tray), Ok(resp)) = (
+                        std::ffi::CString::new(exe.as_bytes()),
+                        std::ffi::CString::new("--tray"),
+                        std::ffi::CString::new("--respawned"),
+                    ) {
+                        let ptrs = [exe_c.as_ptr(), tray.as_ptr(), resp.as_ptr(), std::ptr::null()];
+                        libc::execv(exe_c.as_ptr(), ptrs.as_ptr());
+                    }
+                    libc::_exit(127);
+                }
+            }
+            // One raw breadcrumb line so native deaths stay diagnosable without Event Viewer.
+            let sig_text = format!("[native fault] sig={sig}\n");
+            if let Ok(path) = std::ffi::CString::new(
+                crate::flight::crash_log_path().to_string_lossy().as_bytes().to_vec(),
+            ) {
+                // SAFETY: open(O_APPEND)/write/close on one small buffer — async-signal-safe.
+                let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o600);
+                if fd >= 0 {
+                    libc::write(fd, sig_text.as_ptr().cast(), sig_text.len());
+                    libc::close(fd);
+                }
+            }
+            libc::_exit(128 + sig);
+        }
+        if prefs::phoenix() {
+            for sig in [libc::SIGSEGV, libc::SIGBUS, libc::SIGABRT] {
+                // SAFETY: sigaction wiring a handler whose body only uses async-signal-safe calls.
+                unsafe {
+                    let mut mask: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&raw mut mask);
+                    let action = libc::sigaction {
+                        sa_sigaction: fault_relaunch as libc::sighandler_t,
+                        sa_mask: mask,
+                        sa_flags: 0,
+                        sa_restorer: None,
+                    };
+                    libc::sigaction(sig, &action, std::ptr::null_mut());
+                }
+            }
+        }
+    }
     flight::trace("life", "app start", 0);
 
     // Move the historical task name and Run-key launcher into the current Limited task. The task

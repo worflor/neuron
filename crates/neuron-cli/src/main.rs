@@ -1407,6 +1407,11 @@ fn profile_apply(reg: &Registry, name: &str) -> Result<()> {
     // its next `reconcile` and (de)installs the WH_KEYBOARD_LL suppression hook to match — so apply
     // works from the daemon's AppFocus->ProfileSwitch path AND the one-shot CLI `profile apply`.
     neuron::hook::set_policy(report.gaming_mode);
+    // Record the cursor — `apply` means "this profile is the active one" (the GUI's apply does
+    // this through its ProfileSwitch intent; a one-shot CLI apply used to skip it, so a profile
+    // applied from the terminal left the spine without its binds sidecar and the daemon without
+    // its gaming policy). One file, both binaries, no split-brain — see `profile::set_active`.
+    neuron::profile::set_active(name);
     if report.gaming_mode.any() {
         say!(
             "  gaming-mode -> policy active (host-side Alt+Tab/Win/Alt+F4 suppression {})",
@@ -3409,6 +3414,17 @@ fn run_listen(reg: &Registry, seconds: Option<u64>, rt: neuron::controls::Runtim
     // cursor itself covers all of them, instead of a rebuild bolted onto each switch site (the GUI
     // does the equivalent through its reload command).
     let mut spine_profile = neuron::profile::active();
+    // Startup parity with the tick branch below: a remembered gaming profile's host-side
+    // suppression must arm at launch, not only after the first profile SWITCH.
+    let startup_gaming = (!spine_profile.is_empty())
+        .then(|| neuron::profile::Profile::load(&spine_profile).ok())
+        .flatten();
+    if let Some(applied) = &startup_gaming {
+        neuron::hook::set_policy(applied.gaming_mode());
+    }
+    if neuron::hook::policy().any() {
+        println!("  (gaming-mode: host-side chord suppression active from profile '{spine_profile}')");
+    }
 
     // GamingMode suppression hook (Alt+Tab / Win / Alt+F4 / Alt+Esc). Installed HERE — on the thread that
     // pumps the Raw-Input message loop inside `controls::listen` — because a WH_KEYBOARD_LL hook only
@@ -3487,6 +3503,15 @@ fn run_listen(reg: &Registry, seconds: Option<u64>, rt: neuron::controls::Runtim
                 let now = neuron::profile::active();
                 if now != spine_profile {
                     spine_profile = now;
+                    // The profile's gaming-mode flags are HOST-side suppression (this daemon's
+                    // hook on Windows, this daemon's evdev grab/filter on Linux) — a profile
+                    // applied by ANOTHER process (a one-shot `neuron profile apply`, the GUI)
+                    // can only reach this daemon through the run root it left behind. Re-read
+                    // the policy from the newly active profile so the carrier matches what
+                    // apply() would have pushed, exactly like the GUI's own reconcile does.
+                    if let Ok(applied) = neuron::profile::Profile::load(&spine_profile) {
+                        neuron::hook::set_policy(applied.gaming_mode());
+                    }
                     *rt.borrow_mut() = neuron::controls::build_runtime();
                     #[cfg(target_os = "linux")]
                     {
