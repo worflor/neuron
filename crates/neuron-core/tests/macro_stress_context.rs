@@ -159,25 +159,43 @@ fn context_selection_capture_never_probes_clipboard() {
     assert_eq!(s.selection(), Some("synthetic-sel"));
 }
 
-/// CASE context_non_windows_stubs_return_none_or_false — on a non-Windows target every OS probe is a
-/// stub: capture() yields an all-None context with a null prev_window, and restore on ANY handle is
-/// false. (Compiles+runs only on non-Windows CI; the `cfg` keeps it correct there without affecting
-/// the Windows dev build.)
-#[cfg(not(windows))]
+/// CASE context_no_backend_platforms_are_all_none — on a platform whose OS probes are still
+/// stubs (macOS today), capture() yields an all-None context with a null prev_window and
+/// restore on any handle is false. Linux now HAS real foreground/title/clipboard providers
+/// whose values depend on the live session, so its probe is the repeatable/panic-free one
+/// (`context_capture_is_panic_free_and_repeatable`), not a fixed-None one.
+#[cfg(not(any(windows, target_os = "linux")))]
 #[test]
-fn context_non_windows_capture_is_all_none_and_restore_is_false() {
+fn context_no_backend_platforms_are_all_none() {
     let c = Context::capture();
-    assert_eq!(c.app(), None, "non-Windows foreground_app stub is None");
-    assert_eq!(c.title(), None, "non-Windows title stub is None");
-    assert_eq!(c.cwd(), None, "non-Windows explorer_path stub is None");
-    assert_eq!(c.clipboard(), None, "non-Windows clipboard stub is None");
-    assert_eq!(c.selection(), None, "non-Windows selection stub is None");
-    assert!(!c.prev_window().is_some(), "non-Windows foreground_window stub is the null handle");
+    assert_eq!(c.app(), None, "no-backend foreground_app stub is None");
+    assert_eq!(c.title(), None, "no-backend title stub is None");
+    assert_eq!(c.cwd(), None, "no-backend explorer_path stub is None");
+    assert_eq!(c.clipboard(), None, "no-backend clipboard stub is None");
+    assert_eq!(c.selection(), None, "no-backend selection stub is None");
+    assert_eq!(c.prev_window(), None, "no-backend foreground_window stub is the null handle");
 
-    // restore is a hard false on non-Windows even for a (would-be) live handle.
+    // restore is a hard false without a backend even for a (would-be) live handle.
     let live_ish = Context { prev_window: WindowHandle(0x1234_5678), ..Default::default() };
-    assert!(!live_ish.restore_foreground(), "non-Windows restore_foreground stub is always false");
+    assert!(!live_ish.restore_foreground(), "no-backend restore_foreground stub is always false");
     assert!(!c.restore_foreground());
+}
+
+/// CASE context_linux_probes_stay_well_formed — the Linux context reads the LIVE session, so the
+/// honest assertions are shape ones: the selection stays hard-None (the never-clobber guard),
+/// a window handle stays unavailable until a real window backend exists, and repeated captures
+/// never panic regardless of what the session holds.
+#[cfg(target_os = "linux")]
+#[test]
+fn context_linux_probes_stay_well_formed() {
+    for _ in 0..4 {
+        let c = Context::capture();
+        assert!(c.selection().is_none(), "capture never probes the selection");
+        assert!(!c.prev_window().is_some(), "no Linux foreground-window handle yet");
+        let _ = c.clipboard(); // Some or None — the session decides; must not panic either way
+    }
+    let live_ish = Context { prev_window: WindowHandle(0x1234_5678), ..Default::default() };
+    assert!(!live_ish.restore_foreground(), "restore needs a window backend Linux does not have yet");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────

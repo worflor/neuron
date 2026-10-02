@@ -1,0 +1,588 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+//! The Linux clipboard: one provider chain, two consumers.
+//!
+//! Consumers: plain TEXT (macro `ctx.clipboard`, ghost-paste, `Action::Clipboard` reads) and the
+//! full MULTI-FORMAT pocket snapshot/restore. Both go through here, so they share the process-wide
+//! clipboard lock with the same discipline the Win32 arm has (`clipboard::clipboard_guard`).
+//!
+//! Providers, in order:
+//! 1. **Wayland `ext`/`wlr`-data-control** (Sway, Hyprland, KDE…) — spoken natively through
+//!    `wl-clipboard-rs` (pure-Rust wire client, no system libraries), the only Wayland-native
+//!    clipboard channel a windowless process may use. Multiple MIME offers per snapshot, multi-type
+//!    restore, no subprocess.
+//! 2. **X selections through XWayland / X11 sessions** — `xclip` against the X server's
+//!    `CLIPBOARD` selection, which mutter (and every X11 WM) bridges into the Wayland clipboard.
+//!    This is the GNOME path: mutter ships no data-control, but its selection bridge is complete
+//!    for text and images. Fixed argv only — never a shell string.
+//!
+//! Both providers can be absent (a bare wlroots box with no XWayland, or a headless daemon host);
+//! every read then honestly reports empty/unavailable and every write reports `false`, so the
+//! pocket machinery degrades exactly the way a busy Win32 clipboard would.
+//!
+//! ## Pocket format ids — the Linux mapping
+//! Pocket bytes carry Windows `CF_*` ids (13 text, 8 DIB, 15 drop-list) so a pocket stashed on one
+//! OS restores on the other. Linux MIME types map onto those where a real equivalent exists, and
+//! the Linux-only formats that matter get fixed ids in the `0xC1xx` band (Windows' *registered*
+//! range floor) — documented in [`LINUX_MIME_IDS`] — so a `.pocket` file stays readable across
+//! versions.
+
+use crate::pocket::{ClipFormat, ClipState, Pocket};
+use std::io::Read;
+
+// The pocket's Windows ids, reused verbatim where Linux has a true equivalent.
+const CF_DIB: u32 = 8;
+const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
+
+/// Linux MIME types with stable pocket ids, outside the common `CF_*` set. The `0xC1xx` band is
+/// deliberately above Windows' registered-format floor; a Windows pocket whose registered id
+/// happens to collide is the (documented) one way this mapping can misread foreign data.
+const LINUX_MIME_IDS: &[(&str, u32)] = &[
+    ("text/html", 0xC100),
+    ("text/rtf", 0xC101),
+    ("image/png", 0xC102),
+];
+
+// Text targets in priority order: the first present wins. UTF8_STRING is what GTK/GNOME offer;
+// text/plain;charset=utf-8 and friends are the freedesktop spellings.
+const TEXT_TARGETS: &[&str] =
+    &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING", "TEXT", "COMPOUND_TEXT"];
+const BMP_TARGETS: &[&str] = &["image/bmp", "image/x-bmp", "image/x-ms-bmp"];
+const FILE_TARGETS: &[&str] = &["x-special/gnome-copied-files", "text/uri-list"];
+
+// ── provider 1: Wayland data-control ─────────────────────────────────────────────────────────
+
+mod data_control {
+    use std::io::Read;
+    use wl_clipboard_rs::copy::{self, MimeSource, MimeType as CopyMime, Options, ServeRequests, Source};
+    use wl_clipboard_rs::paste::{get_contents, get_mime_types, ClipboardType, Error, MimeType, Seat};
+
+    /// True when this compositor speaks ext/wlr-data-control at all. An empty clipboard is still
+    /// "available" (the protocol answered); only a missing protocol (GNOME) or a seat-less
+    /// connection demotes us to the X provider.
+    pub fn available() -> bool {
+        !matches!(
+            get_mime_types(ClipboardType::Regular, Seat::Unspecified),
+            Err(Error::MissingProtocol { .. }) | Err(Error::NoSeats)
+        )
+    }
+
+    /// The offered MIME type list, or an empty list for an empty clipboard.
+    pub fn mime_types() -> Vec<String> {
+        get_mime_types(ClipboardType::Regular, Seat::Unspecified).unwrap_or_default().into_iter().collect()
+    }
+
+    /// Read one offered MIME type's bytes (None = not offered / no protocol).
+    pub fn bytes(mime: &str) -> Option<Vec<u8>> {
+        let (mut pipe, _) = get_contents(
+            ClipboardType::Regular,
+            Seat::Unspecified,
+            MimeType::Specific(mime),
+        )
+        .ok()?;
+        let mut out = Vec::new();
+        pipe.read_to_end(&mut out).ok()?;
+        Some(out)
+    }
+
+    /// Offer the whole (mime, bytes) set as one selection; the crate's `copy_multi` serves every
+    /// type from one source list, so a pocket restore is a single atomic clipboard swap.
+    pub fn serve(types: Vec<(String, Vec<u8>)>) -> bool {
+        // A new selection replaces whatever was there — that IS the clear. Background mode lets
+        // the crate's helper process hold the selection after we return.
+        let mut options = Options::new();
+        options.foreground(false).serve_requests(ServeRequests::Unlimited);
+        let sources = types
+            .into_iter()
+            .map(|(mime, bytes)| {
+                MimeSource { source: Source::Bytes(bytes.into()), mime_type: CopyMime::Specific(mime) }
+            })
+            .collect();
+        copy::copy_multi(options, sources).is_ok()
+    }
+}
+
+// ── provider 2: X selections via xclip ───────────────────────────────────────────────────────
+
+mod xsel {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    /// One xclip query with a hard timeout — an X server hiccup must not hang a macro press.
+    fn run(args: &[&str], stdin: Option<&[u8]>, wait: Duration) -> Option<Vec<u8>> {
+        use std::sync::mpsc;
+        let (tx, rx) = mpsc::channel();
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let feeder = stdin.map(|s| s.to_vec());
+        let handle = crate::worker::spawn_detached("neuron-xclip", move || {
+            let mut cmd = Command::new("xclip");
+            cmd.args(&args);
+            match feeder {
+                Some(bytes) => {
+                    // Writes: stdin is the payload; stdout must NOT be piped — xclip forks a
+                    // child that inherits stdout and holds it open until the selection is
+                    // replaced, which would turn our wait into a hang.
+                    cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+                    let Ok(mut child) = cmd.spawn() else {
+                        let _ = tx.send(None);
+                        return;
+                    };
+                    if let Some(pipe) = child.stdin.as_mut() {
+                        let _ = pipe.write_all(&bytes);
+                    }
+                    // Close stdin so xclip sees EOF and takes ownership of the selection;
+                    // `take()` alone would keep the pipe handle (and the selection read)
+                    // open until after we wait on the process — a deadlock its timeout
+                    // would report as "unavailable".
+                    drop(child.stdin.take());
+                    let status = child.wait().ok();
+                    let _ = tx.send(
+                        status.filter(|s| s.success()).map(|_| Vec::new()),
+                    );
+                }
+                None => {
+                    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+                    let Ok(child) = cmd.spawn() else {
+                        let _ = tx.send(None);
+                        return;
+                    };
+                    let out = child.wait_with_output().ok();
+                    let _ = tx.send(out.filter(|o| o.status.success()).map(|o| o.stdout));
+                }
+            }
+        });
+        if !handle {
+            return None;
+        }
+        match rx.recv_timeout(wait) {
+            Ok(result) => result,
+            Err(_) => None, // xclip missing / hung: honestly unavailable
+        }
+    }
+
+    /// Is an X server reachable at all (X11 session or XWayland under Wayland)?
+    pub fn available() -> bool {
+        std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty())
+    }
+
+    /// The offered X targets (`xclip -o -t TARGETS`).
+    pub fn targets() -> Vec<String> {
+        let Some(out) = run(&["-selection", "clipboard", "-o", "-t", "TARGETS"], None, Duration::from_secs(3)) else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&out)
+            .lines()
+            .filter(|l| !l.is_empty() && *l != "TARGETS")
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// One target's bytes.
+    pub fn bytes(target: &str) -> Option<Vec<u8>> {
+        run(
+            &["-selection", "clipboard", "-o", "-t", target],
+            None,
+            Duration::from_secs(3),
+        )
+    }
+
+    /// Offer one target (xclip serves exactly one type per invocation; the daemon it forks
+    /// holds the selection until something else claims it).
+    pub fn serve(target: &str, bytes: &[u8]) -> bool {
+        run(
+            &["-selection", "clipboard", "-i", "-t", target],
+            Some(bytes),
+            Duration::from_secs(3),
+        )
+        .is_some()
+    }
+}
+
+// ── the provider facade ──────────────────────────────────────────────────────────────────────
+
+/// Offered "targets" unified across providers (mime types on Wayland, X atoms as strings on X).
+fn offered() -> Vec<String> {
+    if data_control::available() {
+        data_control::mime_types()
+    } else if xsel::available() {
+        xsel::targets()
+    } else {
+        Vec::new()
+    }
+}
+
+fn read_bytes(target: &str) -> Option<Vec<u8>> {
+    if data_control::available() {
+        data_control::bytes(target)
+    } else {
+        xsel::bytes(target)
+    }
+}
+
+fn serve_all(types: Vec<(String, Vec<u8>)>) -> bool {
+    if types.is_empty() {
+        return false;
+    }
+    if data_control::available() {
+        data_control::serve(types)
+    } else {
+        // xclip: one target per daemon; offering the list leaves only the last standing. Pick the
+        // best single type (text first) so a restore never silently empties the rest.
+        let pick = types
+            .iter()
+            .position(|(mime, _)| mime.starts_with("text/"))
+            .unwrap_or(0);
+        let (mime, bytes) = &types[pick];
+        xsel::serve(mime, bytes)
+    }
+}
+
+// ── text reads/writes (ctx.clipboard, ghost-paste, macro_clipboard_get) ──────────────────────
+
+/// Plain-text read: the first text target, decoded as UTF-8 (Wayland) or the X atom's own
+/// convention (UTF8_STRING / COMPOUND_TEXT are byte-compatible with UTF-8 for practical content).
+pub fn read_text() -> Option<String> {
+    let _guard = crate::clipboard::clipboard_guard();
+    let offered = offered();
+    let Some(target) = TEXT_TARGETS.iter().find(|t| offered.iter().any(|o| o == *t)) else {
+        return None;
+    };
+    let bytes = read_bytes(target)?;
+    let text = String::from_utf8_lossy(&bytes).trim_end_matches('\0').to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+/// Plain-text write.
+pub fn write_text(text: &str) -> bool {
+    let _guard = crate::clipboard::clipboard_guard();
+    let bytes = text.as_bytes().to_vec();
+    if data_control::available() {
+        let _ = data_control::serve(vec![("text/plain;charset=utf-8".into(), bytes)]);
+        true
+    } else {
+        xsel::available()
+            && xsel::serve("UTF8_STRING", text.as_bytes())
+    }
+}
+
+// ── pocket snapshot/restore ──────────────────────────────────────────────────────────────────
+
+/// Carry one target into a pocket format. Text is stored as UTF-16LE under `CF_UNICODETEXT` (the
+/// shape every other platform's pocket reader expects); BMP files lose their 14-byte file header
+/// to become `CF_DIB`; the freedesktop file-list becomes a synthesized `CF_HDROP`.
+fn carry(target: &str, bytes: &[u8]) -> Option<ClipFormat> {
+    let id = if TEXT_TARGETS.contains(&target) {
+        CF_UNICODETEXT
+    } else if BMP_TARGETS.contains(&target) {
+        CF_DIB
+    } else if FILE_TARGETS.contains(&target) {
+        CF_HDROP
+    } else if let Some((_, id)) = LINUX_MIME_IDS.iter().find(|(m, _)| *m == target) {
+        *id
+    } else {
+        return None; // a format we can't restore byte-identically is not carried
+    };
+    let bytes = match id {
+        CF_UNICODETEXT => utf16le_null(bytes),
+        CF_DIB => dib_from_bmp(bytes)?,
+        CF_HDROP => hdrop_from_uri_list(bytes, target)?,
+        _ => bytes.to_vec(),
+    };
+    Some(ClipFormat { id, bytes })
+}
+
+fn utf16le_null(bytes: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+/// Strip a BMP file's 14-byte header → the DIB bytes `CF_DIB` holds. Validates the "BM" magic so a
+/// mislabeled offer is refused rather than carried as garbage.
+fn dib_from_bmp(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 15 || &bytes[..2] != b"BM" {
+        return None;
+    }
+    Some(bytes[14..].to_vec())
+}
+
+/// Rebuild a BMP file header around DIB bytes so the `image/bmp` offer is a real file.
+fn bmp_from_dib(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let size = (14 + dib.len()) as u32;
+    let mut out = Vec::with_capacity(14 + dib.len());
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&14u32.to_le_bytes());
+    out.extend_from_slice(dib);
+    Some(out)
+}
+
+/// Parse the freedesktop file lists into a synthesized `CF_HDROP` (double-null-terminated
+/// UTF-16 wide list), the pocket's portable file-list form.
+fn hdrop_from_uri_list(bytes: &[u8], target: &str) -> Option<Vec<u8>> {
+    let body = String::from_utf8_lossy(bytes);
+    let uris: Vec<&str> = body
+        .lines()
+        .skip_while(|l| target == "x-special/gnome-copied-files" && l.trim() == "copy")
+        .map(|l| l.trim())
+        .filter(|l| l.starts_with("file://"))
+        .collect();
+    if uris.is_empty() {
+        return None;
+    }
+    let paths: Vec<String> = uris
+        .iter()
+        .filter_map(|u| percent_decode_path(u.trim_start_matches("file://")))
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+    // CF_HDROP layout: u32 count, u32 total-bytes, wide paths each NUL-terminated, final extra NUL.
+    let wide: Vec<Vec<u16>> = paths.iter().map(|p| p.encode_utf16().chain(std::iter::once(0)).collect()).collect();
+    let total = 6 + wide.iter().map(|w| w.len() * 2).sum::<usize>() + 2;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&(paths.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    for w in &wide {
+        for u in w {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    Some(out)
+}
+
+/// Rebuild the freedesktop `x-special/gnome-copied-files` body ("copy\n" + file URIs) from a
+/// synthesized `CF_HDROP`.
+fn uri_list_from_hdrop(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 6 {
+        return None;
+    }
+    let count = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+    let mut wide = Vec::new();
+    for unit in bytes[6..].chunks_exact(2) {
+        wide.push(u16::from_le_bytes([unit[0], unit[1]]));
+        if wide.last() == Some(&0) {
+            if wide.len() > 1 && wide[wide.len() - 2] == 0 {
+                break; // the double terminator
+            }
+        }
+    }
+    let mut text = String::from("copy\n");
+    let mut current = String::new();
+    let mut written = 0;
+    for &u in &wide {
+        if u == 0 {
+            if !current.is_empty() {
+                text.push_str(&percent_encode_path(&current));
+                text.push('\n');
+                written += 1;
+            }
+            current.clear();
+        } else {
+            current.push(char::from_u32(u32::from(u)).unwrap_or('\u{FFFD}'));
+        }
+    }
+    (written == count && count > 0).then(|| text.into_bytes())
+}
+
+/// Percent-decode a `file://` path body (the freedesktop form may percent-escape UTF-8 bytes).
+fn percent_decode_path(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() + 1 && i + 2 < bytes.len() + 1 {
+            let hex = bytes.get(i + 1..i + 3)?;
+            let hi = hex.first().and_then(|c| (*c as char).to_digit(16));
+            let lo = hex.get(1).and_then(|c| (*c as char).to_digit(16));
+            match (hi, lo) {
+                (Some(h), Some(l)) => {
+                    out.push((h * 16 + l) as u8);
+                    i += 3;
+                }
+                _ => {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn percent_encode_path(s: &str) -> String {
+    let mut out = String::from("file://");
+    for byte in s.as_bytes() {
+        match byte {
+            b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'/' | b'.' | b'_' | b'-' | b'~' | b'!' |
+            b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@' => {
+                out.push(*byte as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", byte)),
+        }
+    }
+    out
+}
+
+/// The full multi-format snapshot for pockets. Carries the formats it can restore byte-identically
+/// (text, BMP-as-DIB, file lists, plus the documented Linux MIME band); anything else reads as
+/// `Uncarryable` when it was the only thing there — the same refusal the Win32 arm gives a
+/// handle-only clipboard, never a silent drop.
+pub fn read_clip_state() -> ClipState {
+    let _guard = crate::clipboard::clipboard_guard();
+    let offered = offered();
+    if offered.is_empty() {
+        return ClipState::Empty;
+    }
+    let mut formats = Vec::new();
+    for target in &offered {
+        if let Some(bytes) = read_bytes(target) {
+            if let Some(carried) = carry(target, &bytes) {
+                if !carried.bytes.is_empty() {
+                    formats.push(carried);
+                }
+            }
+        }
+    }
+    if formats.is_empty() {
+        ClipState::Uncarryable
+    } else {
+        ClipState::Carryable(Pocket { formats })
+    }
+}
+
+/// Restore a pocket: rebuild each carried format into its Linux offer, in one selection on
+/// Wayland (multi-MIME) or the best single type on X. An EMPTY pocket clears the clipboard —
+/// the exchange semantics (live content moves into the slot, the slot's emptiness moves out)
+/// need the write to succeed even when "what moves out" is nothing.
+pub fn set_clipboard(pocket: &Pocket) -> bool {
+    let _guard = crate::clipboard::clipboard_guard();
+    let mut types = Vec::new();
+    for format in &pocket.formats {
+        let (mime, bytes) = match format.id {
+            CF_UNICODETEXT => {
+                // Pockets carry UTF-16; Linux offers are UTF-8.
+                let units: Vec<u16> = format
+                    .bytes
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let text: String = String::from_utf16_lossy(&units);
+                ("text/plain;charset=utf-8".to_string(), text.into_bytes())
+            }
+            CF_DIB => ("image/bmp".to_string(), bmp_from_dib(&format.bytes).unwrap_or_else(|| format.bytes.clone())),
+            CF_HDROP => ("x-special/gnome-copied-files".to_string(), uri_list_from_hdrop(&format.bytes).unwrap_or_else(|| format.bytes.clone())),
+            id => {
+                let Some((mime, _)) = LINUX_MIME_IDS.iter().find(|(_, i)| *i == id) else {
+                    continue;
+                };
+                (mime.to_string(), format.bytes.clone())
+            }
+        };
+        types.push((mime, bytes));
+    }
+    if types.is_empty() {
+        // Clear: an empty offer list is the "the pocket holds nothing" restore. On data-control
+        // a real clear exists; on X an offered empty text reads as an empty clipboard.
+        if data_control::available() {
+            use wl_clipboard_rs::copy::{clear, ClipboardType, Seat};
+            return clear(ClipboardType::Regular, Seat::All).is_ok();
+        }
+        return xsel::available() && xsel::serve("UTF8_STRING", b"");
+    }
+    serve_all(types)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bmp_round_trips_through_dib() {
+        // 14-byte BMP file header + a minimal 40-byte DIB header + payload
+        let mut bmp = vec![b'B', b'M', 0, 0, 0, 0, 0, 0, 0, 0, 14, 0, 0, 0];
+        bmp.extend_from_slice(&[40u8; 40]);
+        bmp.extend_from_slice(&[1, 2, 3]);
+        let dib = dib_from_bmp(&bmp).expect("BM magic strips to DIB");
+        assert_eq!(dib, &bmp[14..]);
+        let mut expected = bmp.clone();
+        expected[2..6].copy_from_slice(&(bmp.len() as u32).to_le_bytes());
+        let rebuilt = bmp_from_dib(&dib).expect("header rebuilds");
+        assert_eq!(rebuilt, expected);
+        // Not a BMP: refused, never carried as garbage.
+        assert!(dib_from_bmp(b"PNG data").is_none());
+        assert!(dib_from_bmp(b"BM").is_none());
+    }
+
+    #[test]
+    fn uri_lists_round_trip_into_hdrop() {
+        let body = b"copy\nfile:///home/a%20b/one.txt\nfile:///tmp/two.png\n";
+        let hdrop = hdrop_from_uri_list(body, "x-special/gnome-copied-files").expect("parse");
+        let back = uri_list_from_hdrop(&hdrop).expect("rebuild");
+        assert_eq!(
+            String::from_utf8_lossy(&back),
+            "copy\nfile:///home/a%20b/one.txt\nfile:///tmp/two.png\n"
+        );
+        // nothing file-shaped: refused
+        assert!(hdrop_from_uri_list(b"hello", "x-special/gnome-copied-files").is_none());
+    }
+
+    #[test]
+    fn text_carries_as_utf16_with_nul() {
+        let carried = carry("UTF8_STRING", b"hi").expect("text target carried");
+        assert_eq!(carried.id, CF_UNICODETEXT);
+        assert_eq!(carried.bytes, [104, 0, 105, 0, 0, 0]);
+    }
+
+    #[test]
+    fn pocket_ids_are_stable_and_documented() {
+        // The band must stay above Windows' registered floor and never collide the CF_* set.
+        for &(_, id) in LINUX_MIME_IDS {
+            assert!(id >= 0xC000, "linux mime ids stay in the registered band");
+            assert!(!matches!(id, 1 | 8 | 13 | 15 | 17));
+        }
+    }
+
+    /// MANUAL live probe — needs a desktop session with a clipboard (any Wayland compositor with
+    /// data-control, or an X11/XWayland reachable with xclip installed). Set text on the
+    /// clipboard first (e.g. `echo hello | xclip -selection clipboard -i`), then run:
+    /// `cargo test -p neuron --lib linux_live_clipboard -- --ignored --nocapture`
+    #[test]
+    #[ignore = "live clipboard probe — run manually with text on the clipboard"]
+    fn linux_live_clipboard_probe() {
+        let text = read_text().expect("text placed on the clipboard before the run should read back");
+        println!("read from the live clipboard: {text:?}");
+        let state = read_clip_state();
+        let carried = match state {
+            ClipState::Carryable(p) => p,
+            ClipState::Empty => panic!("clipboard holds text yet read as empty"),
+            // This provider never reports contention (a selection has no "busy" state), so a Busy
+            // here would mean the read path changed under the probe — worth failing loudly.
+            ClipState::Busy => panic!("clipboard reads as busy on this provider"),
+            ClipState::Uncarryable => panic!("clipboard holds text yet read as uncarryable"),
+        };
+        println!("carried {} format(s)", carried.formats.len());
+        assert!(carried.formats.iter().any(|f| f.id == CF_UNICODETEXT), "text carried as CF_UNICODETEXT");
+        assert!(write_text("neuron clipboard probe"), "the text write path should land");
+        let again = read_text().expect("wrote-then-read should round-trip");
+        assert_eq!(again, "neuron clipboard probe");
+        let restored = set_clipboard(&carried);
+        println!("pocket restore: {restored}");
+        assert!(restored, "the multi-format restore should land");
+        let back = read_text().expect("restore round-trips text");
+        assert_eq!(back.trim_end_matches('\0'), text.trim_end_matches('\0'));
+    }
+}

@@ -91,14 +91,265 @@ pub fn forget_foreground_memo() {
     {
         *FOREGROUND_MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
+    #[cfg(target_os = "linux")]
+    {
+        linux::forget_memo();
+    }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub(crate) use linux::focus_file_pair as linux_focus_file_pair;
+
+#[cfg(target_os = "linux")]
 pub fn foreground_app() -> Option<String> {
-    None
+    linux::focused_app()
 }
 
-#[cfg(all(test, windows))]
+/// Linux focused-app resolution. No single API exists — Wayland compositors do not expose other
+/// apps' focus to third-party processes (by design), so this is a provider chain, ordered cheapest
+/// and most authoritative first:
+///
+/// 1. **The focus file** (`$XDG_RUNTIME_DIR/neuron/focus.json`), written by the tiny bundled GNOME
+///    shell extension (see `packaging/linux/gnome-shell/`). Running INSIDE the shell, it sees
+///    native Wayland windows' focus directly; it rewrites the file atomically on every focus change
+///    and on a 3 s beat, so a stale file honestly reads as "unknown" instead of freezing on the
+///    last answer a dead shell wrote.
+/// 2. **X11/EWMH** (`_NET_ACTIVE_WINDOW` → `_NET_WM_PID` → `/proc/<pid>/exe`, with `WM_CLASS` as
+///    the fallback name). On an Xorg session this sees every window; under GNOME Wayland it covers
+///    XWayland windows — which includes most games. The X client is dlopen'd, never a link-time
+///    dependency, so the same binary runs on a headless box with no libX11 at all.
+///
+/// Both providers end in an exe NAME (lowercased basename), matching what the Windows arm reports
+/// and what `Trigger::AppFocus` needles match against.
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::sync::Mutex;
+
+    /// Single-slot memo, the Windows arm's discipline: the expensive half of a resolve is the
+    /// property reads + `/proc` walk, and the answer is stable per pid (an exe cannot change while
+    /// its pid lives). One slot — the foreground window is singular by definition.
+    static MEMO: Mutex<Option<(u32, String)>> = Mutex::new(None);
+
+    pub fn focused_app() -> Option<String> {
+        focus_file().or_else(x11_active_exe)
+    }
+
+    pub fn forget_memo() {
+        MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    }
+
+    /// The focused window's pid + title as the shell extension reports them — shared with
+    /// `macros::context` (the title half of a context capture). `None` when no live extension.
+    pub(crate) fn focus_file_pair() -> Option<(u32, Option<String>)> {
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")?;
+        let mut path = std::path::PathBuf::from(dir);
+        path.push("neuron/focus.json");
+        let meta = std::fs::metadata(&path).ok()?;
+        // The extension refreshes the file every 3 s. Older than 10 s means the shell died or the
+        // extension was unloaded — report unknown rather than serving a frozen name forever.
+        if meta.modified().ok()?.elapsed().ok()? > std::time::Duration::from_secs(10) {
+            return None;
+        }
+        let body = std::fs::read_to_string(&path).ok()?;
+        let doc: serde_json::Value = serde_json::from_str(&body).ok()?;
+        Some((
+            doc.get("pid")?.as_u64()? as u32,
+            doc.get("title").and_then(serde_json::Value::as_str).map(str::to_string),
+        ))
+    }
+
+    /// Focus-file provider: the pid comes from the shell (trustworthy — it owns the focus), the
+    /// exe name from `/proc`.
+    fn focus_file() -> Option<String> {
+        let (pid, _) = focus_file_pair()?;
+        exe_for_pid(pid)
+    }
+
+    /// `/proc/<pid>/exe` basename, lowercased — the same string shape the Windows arm produces.
+    /// `None` if the process is gone (a stale pid reads as unknown, never a guessed name).
+    pub(crate) fn exe_for_pid(pid: u32) -> Option<String> {
+        let link = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let name = link.file_name()?.to_string_lossy().to_lowercase();
+        if name.is_empty() { None } else { Some(name) }
+    }
+
+    // ── the X11/EWMH provider: libX11 dlopen'd, one Display per call ──────────────────────────
+    //
+    // Why dlopen and not a link dep: a headless daemon box has no X, and the CLI must load there.
+    // Why one Display per call: an Xlib Display is thread-bound; opening per call (on the calling
+    // thread) needs no XInitThreads and no cached state, and the 1.2 s AppFocus cadence plus
+    // per-press context captures make a ~0.3 ms local connect immaterial.
+    mod x {
+        pub type Atom = u64;
+        pub type Window = u64;
+    }
+
+    struct X11 {
+        open: unsafe extern "C" fn(*const u8) -> *mut core::ffi::c_void,
+        close: unsafe extern "C" fn(*mut core::ffi::c_void) -> i32,
+        intern: unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, i32) -> x::Atom,
+        root: unsafe extern "C" fn(*mut core::ffi::c_void) -> x::Window,
+        get_prop: unsafe extern "C" fn(
+            *mut core::ffi::c_void, x::Window, x::Atom, i64, i64, i32, x::Atom,
+            *mut x::Atom, *mut i32, *mut u64, *mut u64, *mut *mut u8,
+        ) -> i32,
+        free: unsafe extern "C" fn(*mut core::ffi::c_void) -> i32,
+    }
+
+    impl X11 {
+        fn open() -> Option<Self> {
+            let mut lib = std::ptr::null_mut();
+            for name in [b"libX11.so.6\0".as_ptr(), b"libX11.so\0".as_ptr()] {
+                // SAFETY: dlopen with a null-terminated literal name; the handle lives for the
+                // process (Xlib is effectively resident once loaded).
+                let handle = unsafe { libc::dlopen(name.cast(), libc::RTLD_LAZY) };
+                if !handle.is_null() {
+                    lib = handle;
+                    break;
+                }
+            }
+            if lib.is_null() {
+                return None;
+            }
+            // SAFETY: dlsym with null-terminated literal names; every symbol is checked non-null.
+            let sym = |name: &'static [u8]| -> Option<usize> {
+                let mut name = name.to_vec();
+                name.push(0);
+                let ptr = unsafe { libc::dlsym(lib, name.as_ptr().cast()) };
+                (!ptr.is_null()).then(|| ptr as usize)
+            };
+            /// Transmute a dlsym'd address to the specific fn-pointer type its field demands —
+            /// one helper, instantiated per call site.
+            // SAFETY: a dlsym'd void* is a function pointer of exactly the type we asked the
+            // X11 headers to define; every fn pointer is one machine word, so copying usize's
+            // bytes into it is the address, and the address is known non-null.
+            unsafe fn fp<T>(ptr: usize) -> T { std::mem::transmute_copy::<usize, T>(&ptr) }
+            Some(Self {
+                // SAFETY: each dlsym address is non-null and is the function pointer its field
+                // declares — the X11 ABI defines these exact signatures.
+                open: unsafe { fp(sym(b"XOpenDisplay")?) },
+                close: unsafe { fp(sym(b"XCloseDisplay")?) },
+                intern: unsafe { fp(sym(b"XInternAtom")?) },
+                root: unsafe { fp(sym(b"XDefaultRootWindow")?) },
+                get_prop: unsafe { fp(sym(b"XGetWindowProperty")?) },
+                free: unsafe { fp(sym(b"XFree")?) },
+            })
+        }
+
+        /// Read one window property as raw bytes (format-8) or as one `long` item (formats 32).
+        /// `None` = property missing, empty, or of the wrong shape.
+        fn property(&self, d: *mut core::ffi::c_void, win: x::Window, atom: x::Atom) -> Option<Vec<u8>> {
+            let mut type_ = 0u64;
+            let mut format = 0i32;
+            let mut items = 0u64;
+            let mut after = 0u64;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: XGetWindowProperty only writes through the six out-pointers below and the
+            // returned buffer it owns (freed two lines later); every scalar argument is an XID.
+            let ok = unsafe {
+                (self.get_prop)(
+                    d, win, atom, 0, 64, 0, atom_any(),
+                    &raw mut type_, &raw mut format, &raw mut items,
+                    &raw mut after, &raw mut data,
+                )
+            };
+            if ok == 0 || items == 0 || data.is_null() {
+                if !data.is_null() {
+                    // SAFETY: `data` is Xlib's own allocation from the call above.
+                    unsafe { (self.free)(data.cast()) };
+                }
+                return None;
+            }
+            // Format 32 = one `long` per item on the wire as xlib returns it; format 8 = bytes.
+            let byte_len = items as usize * usize::try_from(format).ok()?.div_ceil(8).max(1);
+            // SAFETY: the returned buffer owns at least `byte_len` readable bytes per Xlib's
+            // contract; we copy before freeing.
+            let out = unsafe { std::slice::from_raw_parts(data, byte_len) }.to_vec();
+            // SAFETY: Xlib owns the buffer; freeing exactly once here.
+            unsafe { (self.free)(data.cast()) };
+            Some(out)
+        }
+
+        fn intern(&self, d: *mut core::ffi::c_void, name: &[u8]) -> x::Atom {
+            let mut name = name.to_vec();
+            name.push(0);
+            // SAFETY: null-terminated literal atom name; only_if_exists=1 so an absent atom
+            // yields None (0) instead of creating one.
+            unsafe { (self.intern)(d, name.as_ptr(), 1) }
+        }
+    }
+
+    /// `XA_ANY`, the "accept any type" sentinel for XGetWindowProperty's req_type.
+    fn atom_any() -> x::Atom {
+        0
+    }
+
+    /// The X11 provider body: resolve the active window, then its pid → exe, falling back to
+    /// WM_CLASS's name field when the pid path comes up empty.
+    fn x11_active_exe() -> Option<String> {
+        let x = X11::open()?;
+        // SAFETY: XOpenDisplay(NULL) opens the caller's default display; the handle is closed at
+        // the end of this function on the same thread that opened it.
+        let d = unsafe { (x.open)(std::ptr::null()) };
+        if d.is_null() {
+            return None;
+        }
+        let answer = active_exe_on(&x, d);
+        // SAFETY: symmetric close of the handle opened above, same thread.
+        unsafe { (x.close)(d) };
+        answer
+    }
+
+    fn active_exe_on(x: &X11, d: *mut core::ffi::c_void) -> Option<String> {
+        let root = unsafe { (x.root)(d) };
+        let active_atom = x.intern(d, b"_NET_ACTIVE_WINDOW");
+        let pid_atom = x.intern(d, b"_NET_WM_PID");
+        let class_atom = x.intern(d, b"WM_CLASS");
+        if active_atom == 0 || pid_atom == 0 {
+            return None; // no EWMH-compliant WM on this display
+        }
+        let active = x.property(d, root, active_atom)?;
+        let window = u64::from_le_bytes(active[..8.min(active.len())].try_into().ok()?);
+        if window == 0 {
+            return None; // no window has focus on this display
+        }
+        if let Some(pid_bytes) = x.property(d, window, pid_atom) {
+            let pid = u64::from_le_bytes(pid_bytes[..8.min(pid_bytes.len())].try_into().ok()?) as u32;
+            if pid != 0 {
+                if let Some(name) = memoized_exe(pid) {
+                    return Some(name);
+                }
+            }
+        }
+        // No (or unusable) _NET_WM_PID: WM_CLASS's second field is the app name ("instance\0class\0"
+        // on the wire — the class, not the per-window instance, is the stable identifier).
+        let class = x.property(d, window, class_atom)?;
+        let field = class_fields(&class).or_else(|| class.split(|&b| b == 0).next())?;
+        let name = String::from_utf8_lossy(field).to_lowercase();
+        if name.is_empty() { None } else { Some(name) }
+    }
+
+    pub(crate) fn class_fields<'a>(class: &'a [u8]) -> Option<&'a [u8]> {
+        let mut fields = class.split(|&b| b == 0).filter(|f| !f.is_empty());
+        fields.nth(1)
+    }
+
+    pub(crate) fn memoized_exe(pid: u32) -> Option<String> {
+        if let Some((m_pid, name)) = MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+            if *m_pid == pid {
+                return Some(name.clone());
+            }
+        }
+        let name = exe_for_pid(pid)?;
+        // Memoize only a SUCCESSFUL resolve — caching a failure would pin "unknown" for as long
+        // as that window kept focus, exactly the Windows arm's reasoning.
+        *MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((pid, name.clone()));
+        Some(name)
+    }
+}
+
+
+#[cfg(test)]
 mod tests {
     /// The memo must not change the ANSWER, only the cost. Two back-to-back calls have to agree —
     /// and the second is the one served from the memo, so this is what pins that the fast path
@@ -123,5 +374,78 @@ mod tests {
             after.is_some(),
             "a cleared memo changed whether the foreground app could be resolved at all"
         );
+    }
+
+    /// Linux: the WM_CLASS parser must prefer the class field and never the per-window instance —
+    /// the class ("zenity", "firefox") is the stable identifier app rules match against.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wm_class_parser_takes_the_class_field() {
+        let full = b"instance\0RealClass\0";
+        // split-on-NUL: the class field comes back without its terminator
+        assert_eq!(super::linux::class_fields(full), Some(b"RealClass".as_slice()));
+        // some X clients send only one field; the instance then is all there is
+        let single = b"lone\0";
+        assert!(super::linux::class_fields(single).is_none());
+        // no trailing NUL, no empty
+        assert!(super::linux::class_fields(b"").is_none());
+        assert!(super::linux::class_fields(b"\0\0").is_none());
+    }
+
+    /// Linux: the focus file must read as unknown when it is stale (the shell died without cleaning
+    /// up) and as the reported pid + title when it is fresh. Takes the env lock: it repoints
+    /// XDG_RUNTIME_DIR for the duration, which pactl-speaking tests also read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn focus_file_is_only_trusted_while_fresh() {
+        let _g = crate::runroot::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!("neuron-focus-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("neuron")).expect("test dir");
+        let previous = std::env::var_os("XDG_RUNTIME_DIR");
+        std::env::set_var("XDG_RUNTIME_DIR", &dir);
+        let result = std::panic::catch_unwind(|| {
+            let file = dir.join("neuron/focus.json");
+            std::fs::write(&file, r#"{"pid":1234,"title":"hi","at":0}"#).expect("write");
+            // backdate the mtime so the freshness gate must reject it
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+            let f = std::fs::File::options().write(true).open(&file).expect("open");
+            f.set_modified(old).expect("backdate");
+            assert!(super::linux::focus_file_pair().is_none(), "a stale focus file must read as unknown");
+            std::fs::write(&file, r#"{"pid":1234,"title":"hi","at":0}"#).expect("write");
+            assert_eq!(super::linux::focus_file_pair(), Some((1234, Some("hi".into()))));
+            std::fs::remove_file(&file).expect("remove");
+            assert!(super::linux::focus_file_pair().is_none(), "a missing focus file is unknown");
+        });
+        if let Some(prev) = previous {
+            std::env::set_var("XDG_RUNTIME_DIR", prev);
+        } else {
+            std::env::remove_var("XDG_RUNTIME_DIR");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// Linux: `/proc/<pid>/exe` resolution works for a pid that exists (ours), reads as unknown for
+    /// one that cannot, and the memo must serve the same name twice without re-walking /proc.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exe_resolution_and_memo_agree() {
+        super::linux::forget_memo();
+        let pid = std::process::id();
+        let name = super::linux::exe_for_pid(pid).expect("our own pid resolves");
+        assert!(!name.is_empty() && !name.contains('/'));
+        // A reserved pid (0) can never resolve: unknown, never a guess.
+        assert!(super::linux::exe_for_pid(0).is_none());
+        // The memo serves the resolved name and survives a manual clear in both directions.
+        let first = super::linux::memoized_exe(pid).expect("memoized resolve");
+        let second = super::linux::memoized_exe(pid).expect("memo hit");
+        assert_eq!(first, second);
+        super::linux::forget_memo();
+        let third = super::linux::memoized_exe(pid).expect("post-clear resolve");
+        assert_eq!(third, name);
     }
 }

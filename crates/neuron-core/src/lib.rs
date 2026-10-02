@@ -45,6 +45,8 @@ pub mod capture;
 pub mod cast;
 pub mod clipboard;
 pub mod clipboard_transform;
+#[cfg(target_os = "linux")]
+pub(crate) mod clipboard_linux;
 pub mod confirm;
 pub mod controls;
 pub mod curtain;

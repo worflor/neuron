@@ -1319,7 +1319,7 @@ fn hold_mouse(_button: MouseButtonKind, hold_ms: u32) -> String {
 
 /// Read the clipboard, then type it as keystrokes on a worker thread (so a long paste at a calm
 /// pace never blocks the dispatch tick). Arm-gated like every synthesis. Returns immediately.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn ghost_paste(speed: GhostSpeed) -> String {
     if !input_armed() {
         return "ghost-paste [disarmed]".into();
@@ -1332,9 +1332,14 @@ fn ghost_paste(speed: GhostSpeed) -> String {
         ClipText::Busy => return "ghost-paste: clipboard busy \u{2014} try again".into(),
     };
     let n = text.chars().count();
+    if let Some(refusal) = ghost_precheck(&text) {
+        return refusal;
+    }
     // Report the TRUTH: if the OS refuses the typing thread (resource exhaustion), no keystrokes
     // go out, so don't claim typing started — same honesty the sequence path keeps.
-    if !crate::worker::spawn_detached("neuron-ghost-paste", move || ghost_type(&text, speed)) {
+    if !crate::worker::spawn_detached("neuron-ghost-paste", move || {
+            ghost_type(&text, speed);
+        }) {
         return "ghost-paste: couldn't start typing (system busy)".into();
     }
     format!(
@@ -1344,7 +1349,7 @@ fn ghost_paste(speed: GhostSpeed) -> String {
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn ghost_paste(_speed: GhostSpeed) -> String {
     "ghost-paste: unsupported on this platform".into()
 }
@@ -1421,11 +1426,11 @@ fn sleep_system() -> String {
     "sleep: unsupported on this platform".into()
 }
 
-/// Type a string as real keystrokes: Unicode scan-codes for printables (layout-independent, types
-/// anything), real Enter/Tab for newlines/tabs, jittered per-key timing so the cadence reads
-/// organic. Re-checks the arm gate before EVERY key, so a `--safe` flip mid-paste stops it dead.
-#[cfg(windows)]
-fn ghost_type(text: &str, speed: GhostSpeed) {
+/// Type a string as real keystrokes with jittered, organic per-key timing. The engine below owns
+/// the cadence and the arm-gate re-check before EVERY key (so a `--safe` flip mid-paste stops it
+/// dead); each platform supplies the single-char emitter.
+#[cfg(any(windows, target_os = "linux"))]
+fn ghost_engine(text: &str, speed: GhostSpeed, mut type_char: impl FnMut(char) -> bool) -> usize {
     use std::time::Duration;
     let (base, jit) = speed.timing();
     // a cheap xorshift seeded with wall-clock entropy so the cadence VARIES between pastes (the old
@@ -1454,21 +1459,26 @@ fn ghost_type(text: &str, speed: GhostSpeed) {
     };
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
+    let mut typed = 0usize;
     while i < chars.len() {
         if !input_armed() {
-            return;
+            break;
         }
         let c = chars[i];
-        match c {
-            '\r' => {
-                unsafe { win_key::tap(0x0D) }; // Enter
-                if chars.get(i + 1) == Some(&'\n') {
-                    i += 1; // \r\n is one newline
-                }
+        if c == '\r' {
+            // \r and \r\n are ONE newline keypress; emitting both would double-tap Enter.
+            if !type_char('\n') {
+                break;
             }
-            '\n' => unsafe { win_key::tap(0x0D) },
-            '\t' => unsafe { win_key::tap(0x09) },
-            _ => unsafe { win_key::unicode(c) },
+            typed += 1;
+            if chars.get(i + 1) == Some(&'\n') {
+                i += 1;
+            }
+        } else {
+            if !type_char(c) {
+                break;
+            }
+            typed += 1;
         }
         i += 1;
         let mut d = delay();
@@ -1484,17 +1494,133 @@ fn ghost_type(text: &str, speed: GhostSpeed) {
         }
         if d > 0 {
             std::thread::sleep(Duration::from_millis(d));
-        } else if i % 64 == 0 {
+        } else if typed % 64 == 0 {
             // Instant pace still takes a 1ms breather every so often, so a huge paste can't outrun
             // the target's input queue and drop/reorder characters.
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+    typed
+}
+
+/// The Windows emitter: Unicode scan-codes for printables (layout-independent, types anything),
+/// real Enter/Tab for newlines/tabs. Never refuses a char.
+#[cfg(windows)]
+fn ghost_type(text: &str, speed: GhostSpeed) {
+    ghost_engine(text, speed, |c| {
+        match c {
+            '\n' => unsafe { win_key::tap(0x0D) },
+            '\t' => unsafe { win_key::tap(0x09) },
+            c => unsafe { win_key::unicode(c) },
+        }
+        true
+    });
+}
+
+/// The Linux emitter: evdev keys with a real Shift for the shifted half of ASCII — the same
+/// keystrokes a keyboard sends, so every Wayland and X11 surface that accepts a keyboard accepts
+/// it. Non-ASCII stops the run honestly: uinput cannot inject arbitrary Unicode without an
+/// input-method protocol the compositors do not grant to third parties.
+#[cfg(target_os = "linux")]
+fn ghost_type(text: &str, speed: GhostSpeed) -> usize {
+    ghost_engine(text, speed, |c| {
+        let tap = |code: Option<u16>| -> bool {
+            let Some(code) = code else { return false };
+            crate::linux_input::emit_key(code, true) && crate::linux_input::emit_key(code, false)
+        };
+        if c == '\n' {
+            return tap(crate::linux_input::keycode_for_name("enter"));
+        }
+        if c == '\t' {
+            return tap(crate::linux_input::keycode_for_name("tab"));
+        }
+        // (needs-shift, US-layout key VK) -> the portable key name the bind grammar shares.
+        let Some((shifted, vk)) = char_to_shifted_ascii(c) else { return false };
+        let name = crate::action::key_param_for_vk(vk);
+        let (Some(code), Some(shift)) =
+            (crate::linux_input::keycode_for_name(&name), crate::linux_input::keycode_for_name("shift"))
+        else {
+            return false;
+        };
+        if shifted && !crate::linux_input::emit_key(shift, true) {
+            return false;
+        }
+        let ok = crate::linux_input::emit_key(code, true) && crate::linux_input::emit_key(code, false);
+        if shifted {
+            let _ = crate::linux_input::emit_key(shift, false);
+        }
+        ok
+    })
+}
+
+/// The Windows typer can emit any Unicode char, so the precheck never refuses.
+#[cfg(windows)]
+fn ghost_precheck(_text: &str) -> Option<String> {
+    None
+}
+
+/// The Linux precheck: refuse up front when any char is off the US-keyboard ASCII set — better
+/// than typing half a sentence and stopping mid-word. Names the first culprit honestly.
+#[cfg(target_os = "linux")]
+fn ghost_precheck(text: &str) -> Option<String> {
+    if let Some(c) = text.chars().find(|c| {
+        !matches!(c, '\n' | '\t') && char_to_shifted_ascii(*c).is_none()
+    }) {
+        return Some(format!(
+            "ghost-paste: '{c}' has no Linux keystroke (IME-less text injection covers US-ASCII) — nothing sent"
+        ));
+    }
+    None
+}
+
+/// One ASCII char -> (needs-shift, Windows VK): the ghost typer's per-key mapping. `None` for
+/// anything not on a US keyboard — the caller refuses rather than approximating.
+#[cfg(target_os = "linux")]
+fn char_to_shifted_ascii(c: char) -> Option<(bool, u16)> {
+    Some(match c {
+        'a'..='z' => (false, 0x41 + (c as u16 - 'a' as u16)),
+        'A'..='Z' => (true, 0x41 + (c as u16 - 'A' as u16)),
+        '0'..='9' => (false, 0x30 + (c as u16 - '0' as u16)),
+        ' ' => (false, 0x20),
+        '!' => (true, 0x31),
+        '@' => (true, 0x32),
+        '#' => (true, 0x33),
+        '$' => (true, 0x34),
+        '%' => (true, 0x35),
+        '^' => (true, 0x36),
+        '&' => (true, 0x37),
+        '*' => (true, 0x38),
+        '(' => (true, 0x39),
+        ')' => (true, 0x30),
+        '-' => (false, 0xBD),
+        '_' => (true, 0xBD),
+        '=' => (false, 0xBB),
+        '+' => (true, 0xBB),
+        '[' => (false, 0xDB),
+        '{' => (true, 0xDB),
+        ']' => (false, 0xDD),
+        '}' => (true, 0xDD),
+        ';' => (false, 0xBA),
+        ':' => (true, 0xBA),
+        '\'' => (false, 0xDE),
+        '"' => (true, 0xDE),
+        '`' => (false, 0xC0),
+        '~' => (true, 0xC0),
+        ',' => (false, 0xBC),
+        '<' => (true, 0xBC),
+        '.' => (false, 0xBE),
+        '>' => (true, 0xBE),
+        '/' => (false, 0xBF),
+        '?' => (true, 0xBF),
+        '\\' => (false, 0xDC),
+        '|' => (true, 0xDC),
+        _ => return None,
+    })
 }
 
 /// What [`clipboard_text`] found: real text, an empty/non-text clipboard, or one another process is
 /// holding right now (contended — worth telling the user apart from a truly empty clipboard).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 enum ClipText {
     Text(String),
     Empty,
@@ -1503,6 +1629,17 @@ enum ClipText {
 
 /// The current clipboard as text (`CF_UNICODETEXT`). Retries the open briefly so a momentary
 /// contention reads as [`ClipText::Busy`] rather than a false [`ClipText::Empty`].
+#[cfg(target_os = "linux")]
+fn clipboard_text() -> ClipText {
+    match crate::clipboard_linux::read_text() {
+        Some(text) => ClipText::Text(text),
+        // Linux selections don't expose Win32-style contention: an absent or empty clipboard
+        // both read as empty here, and a wedged X server times out inside the provider rather
+        // than blocking a macro press.
+        None => ClipText::Empty,
+    }
+}
+
 #[cfg(windows)]
 fn clipboard_text() -> ClipText {
     use windows_sys::Win32::System::DataExchange::{

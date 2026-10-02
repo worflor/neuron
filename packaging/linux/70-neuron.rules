@@ -27,8 +27,16 @@ KERNEL=="event*", SUBSYSTEM=="input", ATTRS{idVendor}=="1532", TAG+="uaccess"
 # user access without giving an unattended service or every local account synthetic input.
 KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess"
 
+# The uinput grant above only lets us CREATE virtual devices. Each one the kernel instantiates
+# gets its own /dev/input/event* node, and the DESKTOP COMPOSITOR — running as the session user —
+# must open that node to deliver our synthesized keystrokes and motion. Without this rule the node
+# stays root-only, the compositor silently ignores the device, and every synthesized input vanishes
+# into a device nobody reads. Matched by name because virtual devices carry no vendor id.
+KERNEL=="event*", SUBSYSTEM=="input", ATTRS{name}=="neuron *", TAG+="uaccess"
+
 # On a distro without systemd-logind, `uaccess` does nothing. Use a group instead: comment out the
 # line above, uncomment this one, and make sure your user is in the `plugdev` group.
 #KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1532", MODE="0660", GROUP="plugdev"
 #KERNEL=="event*", SUBSYSTEM=="input", ATTRS{idVendor}=="1532", MODE="0660", GROUP="input"
 #KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="input"
+#KERNEL=="event*", SUBSYSTEM=="input", ATTRS{name}=="neuron *", MODE="0660", GROUP="input"

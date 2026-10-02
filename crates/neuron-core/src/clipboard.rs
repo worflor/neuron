@@ -22,11 +22,17 @@
 #[cfg(windows)]
 static CLIPBOARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+// The Linux clipboard has no Win32-style single-owner window, but OUR usage has the same race:
+// a macro's context probe can run against the same selection a pocket restore is swapping, and
+// an xclip read must not observe a half-landed restore. One lock, same discipline.
+#[cfg(target_os = "linux")]
+static CLIPBOARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Acquire the process-wide clipboard lock. A poisoned lock still yields the guard so a prior
 /// panic in an unrelated clipboard user never wedges every later clipboard access (the critical
 /// sections this guards are unsafe FFI that itself never panics, so there is no corrupt state to
 /// protect against).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn clipboard_guard() -> std::sync::MutexGuard<'static, ()> {
     CLIPBOARD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }

@@ -1,0 +1,8 @@
+{
+  "uuid": "neuron-focus@woflolabs",
+  "name": "Neuron Focus",
+  "description": "Publishes the focused window's pid and title to the runtime dir so the Neuron tray app can drive app-aware profiles. No network, no UI, no data beyond that one file.",
+  "version": 1,
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "url": "https://github.com/worflor/neuron"
+}

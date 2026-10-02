@@ -258,7 +258,15 @@ fn restore_foreground(h: WindowHandle) -> bool {
 
 // --- non-Windows stubs ---------------------------------------------------------------------
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn foreground_window_title() -> Option<String> {
+    // The shell extension's focus file carries the focused window's title alongside the pid —
+    // the one place a Wayland-native window's title is visible to us. X11/EWMH titles would need
+    // an X round trip per query; the Windows arm's context capture calls this per press, so the
+    // file (already read for the pid) is the right cost. None when the extension is absent.
+    crate::app::linux_focus_file_pair().and_then(|(_, title)| title)
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 fn foreground_window_title() -> Option<String> {
     None
 }
@@ -266,7 +274,11 @@ fn foreground_window_title() -> Option<String> {
 fn explorer_path(_app: Option<&str>, _title: Option<&str>) -> Option<std::path::PathBuf> {
     None
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn clipboard_text() -> Option<String> {
+    crate::clipboard_linux::read_text()
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 fn clipboard_text() -> Option<String> {
     None
 }
