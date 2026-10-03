@@ -236,7 +236,7 @@ enum Cmd {
         #[command(subcommand)]
         action: GestureCmd,
     },
-    /// Mic and speaker volume and mute (Windows Core Audio)
+    /// Mic and speaker volume and mute (Core Audio / PulseAudio)
     ///
     /// The OS audio path, so it works on any endpoint, not only Razer ones.
     Audio {

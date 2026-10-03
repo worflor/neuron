@@ -42,6 +42,13 @@ const DesktopIface = `
       <arg type="b" name="ok" direction="out"/>
       <arg type="s" name="error" direction="out"/>
     </method>
+    <method name="TakeWindowScreenshot">
+      <arg type="b" name="include_frame" direction="in"/>
+      <arg type="b" name="include_cursor" direction="in"/>
+      <arg type="s" name="path" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+      <arg type="s" name="path_or_error" direction="out"/>
+    </method>
     <method name="ListWindows">
       <arg type="s" name="json" direction="out"/>
     </method>
@@ -106,6 +113,30 @@ export default class NeuronDesktopExtension {
             const stream = await file.replace(null, false, Gio.FileCreateFlags.NONE, null);
             try {
                 await shooter.screenshot(includeCursor, stream);
+            } finally {
+                stream.close(null);
+            }
+            invocation.return_value(new GLib.Variant('(bs)', [true, path]));
+        } catch (e) {
+            invocation.return_value(new GLib.Variant('(bs)', [false, `${e.message}`]));
+        }
+    }
+
+    /**
+     * Capture the FOCUSED window to a PNG. Shell.Screenshot.screenshot_window() takes no window
+     * argument — mutter's implementation grabs `meta_display_get_focus_window` — so this method is
+     * named for what it does rather than taking an id it cannot honor. A caller that wanted a
+     * specific window must activate it first (ActivateWindow), which is exactly the ordering a
+     * screenshot action already has.
+     */
+    async TakeWindowScreenshotAsync(params, invocation) {
+        const [includeFrame, includeCursor, path] = params;
+        try {
+            const shooter = new Shell.Screenshot();
+            const file = Gio.File.new_for_path(path);
+            const stream = await file.replace(null, false, Gio.FileCreateFlags.NONE, null);
+            try {
+                await shooter.screenshot_window(includeFrame, includeCursor, stream);
             } finally {
                 stream.close(null);
             }

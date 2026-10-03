@@ -38,8 +38,14 @@ EWMH, and the two providers are chained (file first, EWMH second).
 |---|---|---|
 | `Ping` | — | `u` version |
 | `TakeScreenshot` | `b` include_cursor, `s` path | `b` ok, `s` path or error |
+| `TakeWindowScreenshot` | `b` include_frame, `b` include_cursor, `s` path | `b` ok, `s` path or error |
 | `ListWindows` | — | `s` JSON (screen geometry + every window) |
 | `ActivateWindow` | `t` id | `b` ok, `s` error |
+
+`TakeWindowScreenshot` takes no window id because mutter's own `screenshot_window` grabs
+`meta_display_get_focus_window` — it cannot capture any other window. Neuron's screenshot action
+therefore resolves the window at capture time; the CLI's `--window` flag means "whatever is focused
+now".
 
 `neuron-desktop` in this directory is the command-line front end:
 
@@ -47,6 +53,7 @@ EWMH, and the two providers are chained (file first, EWMH second).
 neuron-desktop ping
 neuron-desktop windows
 neuron-desktop shot /tmp/screen.png --cursor
+neuron-desktop shot /tmp/window.png --window
 neuron-desktop activate 31415926
 ```
 
@@ -69,6 +76,15 @@ gnome-extensions enable neuron-focus@woflolabs
 **Then log out and back in.** GNOME Shell only loads extensions at startup; there is no
 runtime reload. Neuron retries `EnableExtension` on every start, so a user who installs the
 extension and logs back in never has to think about it again.
+
+## One caveat about the XWayland fallback
+
+Running a Wayland app with `env -u WAYLAND_DISPLAY` forces the X11 backend, and on GNOME 50 that
+path delivers pointer *motion* but not button events to the window (motion and keyboard arrive;
+`down`/`up` do not). Controls therefore read as hover-only in an XWayland-rendered app — measured
+with a throwaway `pointer-event` probe, on the same session where the same uinput click activates a
+GTK window. Verify GUI behaviour on the native Wayland path; use the XWayland run only to look at
+pixels.
 
 ## Pointing the pointer (the other half of automation)
 

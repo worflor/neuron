@@ -62,11 +62,21 @@ pub fn capture(target: CaptureTarget, path: Option<&str>, clipboard: bool) -> St
     capture_resolved(target, window_rect, path, clipboard)
 }
 
+/// Run one capture on the platform backend and hand the finished image to [`commit_capture`], which
+/// owns everything that is NOT the grab: the exclusive save, the clipboard commit, and the result
+/// line. Split that way because the two backends end in different bytes — a GDI blit on Windows, a
+/// GNOME shell extension's PNG on Linux — while the guarantees around them stay identical.
 fn capture_resolved(target: CaptureTarget, window_rect: Option<Rect>, path: Option<&str>, clipboard: bool) -> String {
     if !crate::action::input_armed() { return "screenshot [disarmed]".into(); }
     if !clipboard && path.is_none() { return "screenshot: choose the clipboard or a PNG path".into(); }
     #[cfg(not(windows))]
-    { let _ = (target, path, clipboard); return "screenshot: capture is unsupported on this platform".into(); }
+    {
+        let _ = window_rect; // no retained window handle off-Windows — see `screenshot_linux`
+        #[cfg(target_os = "linux")]
+        { return crate::screenshot_linux::capture(target, path, clipboard); }
+        #[cfg(not(target_os = "linux"))]
+        { let _ = (target, path, clipboard); return "screenshot: capture is unsupported on this platform".into(); }
+    }
     #[cfg(windows)]
     {
         let rect = match target {
@@ -78,50 +88,86 @@ fn capture_resolved(target: CaptureTarget, window_rect: Option<Rect>, path: Opti
         if !crate::action::input_armed() { return "screenshot [disarmed]".into(); }
         let (width, height) = match rect.dimensions() { Ok(dims) => dims, Err(error) => return format!("screenshot: {error}") };
         let pixels = match windows::capture_rect(rect, width, height) { Some(pixels) => pixels, None => return "screenshot: screen capture failed".into() };
-        let mut file_error = None;
-        let saved_path = if let Some(requested_path) = path {
-            if !crate::action::input_armed() { return "screenshot [disarmed]".into(); }
+        // Encoded only when a file was asked for: a clipboard-only capture never needed a PNG, so
+        // an encoder failure must not take the clipboard copy down with it.
+        let (png, png_error) = if path.is_some() {
             match encode_png(&pixels) {
-                Ok(png) => {
-                    let result = if requested_path.is_empty() {
-                        save_default(&png)
-                    } else {
-                        let path = PathBuf::from(requested_path);
-                        save_exclusive(&path, &png).map(|()| path)
-                    };
-                    match result { Ok(path) => Some(path), Err(error) => { file_error = Some(error); None } }
-                }
-                Err(error) => { file_error = Some(format!("PNG encoding failed: {error}")); None }
+                Ok(png) => (Some(png), None),
+                Err(error) => (None, Some(format!("PNG encoding failed: {error}"))),
             }
-        } else { None };
-        if !clipboard && file_error.is_some() {
-            return format!("screenshot: {}", file_error.unwrap_or_default());
-        }
-        if clipboard {
-            let (original, sequence) = match crate::pocket::snapshot_for_action() {
-                Ok(snapshot) => snapshot,
-                Err("busy") => return capture_failure_with_file("clipboard is busy", saved_path.as_deref(), file_error.as_deref()),
-                Err("unsupported") => return capture_failure_with_file("clipboard format cannot be preserved", saved_path.as_deref(), file_error.as_deref()),
-                Err(_) => return capture_failure_with_file("clipboard is unavailable", saved_path.as_deref(), file_error.as_deref()),
-            };
-            if !crate::action::input_armed() { return capture_failure_with_file("disarmed before clipboard commit", saved_path.as_deref(), file_error.as_deref()); }
-            let dib = match to_dib(&pixels) { Some(dib) => dib, None => return capture_failure_with_file("DIB conversion failed", saved_path.as_deref(), file_error.as_deref()) };
-            let replacement = crate::pocket::Pocket { formats: vec![crate::pocket::ClipFormat { id: 8, bytes: dib }] };
-            if let Err(error) = crate::pocket::replace_at_sequence(&replacement, &original, sequence) {
-                let failure = match error {
-                    "changed" => "clipboard changed; capture not copied",
-                    "disarmed" => "clipboard write disarmed",
-                    "write-failed" => "clipboard write failed; original restored",
-                    "rollback-failed" => "clipboard write and rollback failed; contents may be incomplete",
-                    _ => "clipboard is busy; capture not copied",
-                };
-                return capture_failure_with_file(failure, saved_path.as_deref(), file_error.as_deref());
-            }
-        }
-        let where_to = if let Some(path) = saved_path { format!(" saved to {}", path.display()) } else { String::new() };
-        format!("screenshot {}×{}{}{}{}", width, height, if clipboard { " copied" } else { "" }, where_to,
-            file_error.map_or(String::new(), |error| format!("; PNG output failed: {error}")))
+        } else {
+            (None, None)
+        };
+        // CF_DIB (8): the format every Windows clipboard reader understands for a bitmap.
+        let image = to_dib(&pixels).map(|dib| (8u32, dib));
+        commit_capture(png, png_error, width, height, path, clipboard, image)
     }
+}
+
+
+/// Commit a finished capture: save the PNG where asked (never overwriting), put the image on the
+/// clipboard if asked, and report what happened. `image` is the clipboard payload in whatever form
+/// THIS platform's clipboard speaks — a DIB on Windows, the PNG's own bytes under
+/// the Linux `image/png` pocket id — so the clipboard commit stays one piece of policy rather than
+/// two copies of it.
+pub(crate) fn commit_capture(
+    png: Option<Vec<u8>>,
+    png_error: Option<String>,
+    width: u32,
+    height: u32,
+    path: Option<&str>,
+    clipboard: bool,
+    image: Option<(u32, Vec<u8>)>,
+) -> String {
+    // An encoder that failed is a FILE failure, not a capture failure: the image is still on screen
+    // and may still go to the clipboard.
+    let mut file_error = png_error;
+    let saved_path = if let Some(requested_path) = path {
+        if !crate::action::input_armed() { return "screenshot [disarmed]".into(); }
+        let saved = png.map(|png| {
+            if requested_path.is_empty() {
+                save_default(&png)
+            } else {
+                let path = PathBuf::from(requested_path);
+                save_exclusive(&path, &png).map(|()| path)
+            }
+        });
+        // `None` here means the encoder already failed and `file_error` says so.
+        match saved {
+            Some(Ok(path)) => Some(path),
+            Some(Err(error)) => { file_error = Some(error); None }
+            None => None,
+        }
+    } else { None };
+    if !clipboard && file_error.is_some() {
+        return format!("screenshot: {}", file_error.clone().unwrap_or_default());
+    }
+    if clipboard {
+        let Some((clip_id, bytes)) = image else {
+            return capture_failure_with_file("clipboard format is unavailable on this platform", saved_path.as_deref(), file_error.as_deref());
+        };
+        let (original, sequence) = match crate::pocket::snapshot_for_action() {
+            Ok(snapshot) => snapshot,
+            Err("busy") => return capture_failure_with_file("clipboard is busy", saved_path.as_deref(), file_error.as_deref()),
+            Err("unsupported") => return capture_failure_with_file("clipboard format cannot be preserved", saved_path.as_deref(), file_error.as_deref()),
+            Err(_) => return capture_failure_with_file("clipboard is unavailable", saved_path.as_deref(), file_error.as_deref()),
+        };
+        if !crate::action::input_armed() { return capture_failure_with_file("disarmed before clipboard commit", saved_path.as_deref(), file_error.as_deref()); }
+        let replacement = crate::pocket::Pocket { formats: vec![crate::pocket::ClipFormat { id: clip_id, bytes }] };
+        if let Err(error) = crate::pocket::replace_at_sequence(&replacement, &original, sequence) {
+            let failure = match error {
+                "changed" => "clipboard changed; capture not copied",
+                "disarmed" => "clipboard write disarmed",
+                "write-failed" => "clipboard write failed; original restored",
+                "rollback-failed" => "clipboard write and rollback failed; contents may be incomplete",
+                _ => "clipboard is busy; capture not copied",
+            };
+            return capture_failure_with_file(failure, saved_path.as_deref(), file_error.as_deref());
+        }
+    }
+    let where_to = if let Some(path) = saved_path { format!(" saved to {}", path.display()) } else { String::new() };
+    format!("screenshot {width}×{height}{}{}{}", if clipboard { " copied" } else { "" }, where_to,
+        file_error.map_or(String::new(), |error| format!("; PNG output failed: {error}")))
 }
 
 fn capture_failure(reason: &str, saved_path: Option<&std::path::Path>) -> String {

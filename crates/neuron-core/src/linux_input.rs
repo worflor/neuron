@@ -385,6 +385,19 @@ mod tests {
         }
     }
 
+    /// The reverse map is not a convenience: the private-button pool (firmware-assigned F13..F24)
+    /// is identified by HID usage, so an event that arrives as a keycode has to find its way back or
+    /// a failed button restore cannot be honoured on this platform at all. Round-trip every entry.
+    #[test]
+    fn the_reverse_key_map_answers_for_every_key_it_maps() {
+        for &(usage, code) in KEYS {
+            assert_eq!(usage_for_keycode(code.0), Some(usage), "usage 0x{usage:02x}");
+        }
+        // And it is honest about what it does not know: a keycode outside the table is unknown,
+        // never silently reported as another key's usage.
+        assert_eq!(usage_for_keycode(0xFFFF), None);
+    }
+
     #[test]
     fn mouse_and_consumer_pages_are_distinct() {
         assert_eq!(hit_for_keycode(KeyCode::BTN_SIDE.0), (0x09, 4));

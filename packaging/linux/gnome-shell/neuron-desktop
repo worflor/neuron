@@ -13,6 +13,7 @@ information lives, and republishes the three facts an automation needs:
     neuron-desktop ping                      is the bridge up, and which version
     neuron-desktop windows                   every window: id, app, title, geometry
     neuron-desktop shot /tmp/screen.png      full-screen capture (add --cursor)
+    neuron-desktop shot /tmp/window.png --window   the focused window instead
     neuron-desktop activate <id>             raise + focus a window by id
 
 Exit status is the answer: 0 worked, 1 the bridge is not there or refused. Failures
@@ -35,7 +36,7 @@ def _bus():
 def _call(method, params, reply_signature):
     """One D-Bus call. `params` is the argument tuple (empty for a no-argument method);
     `reply_signature` is the single out-argument tuple, unpacked and returned."""
-    from gi.repository import GLib
+    from gi.repository import Gio, GLib
     connection = _bus()
     arguments = GLib.Variant(tuple_signature(params), params) if params else None
     reply = connection.call_sync(

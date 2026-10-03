@@ -102,6 +102,8 @@ pub mod safety;
 pub mod session_undo;
 pub mod scene;
 pub mod screenshot;
+#[cfg(target_os = "linux")]
+mod screenshot_linux;
 pub mod screen_ambient;
 pub mod sensors;
 pub mod setup;
