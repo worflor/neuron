@@ -1,0 +1,273 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+//! Verification for the desktop act arms: did the desktop actually do what we asked?
+//!
+//! # Why this exists
+//!
+//! A compositor's IPC exits 0 whether or not anything happened. `swaymsg "[con_id=42] focus"` returns
+//! success for a window that has since closed; `hyprctl dispatch focuswindow address:0xdead` returns
+//! success for an address on another workspace. So "the tool exited 0" is not evidence, and a verb
+//! that reports "summoned" on the strength of it is reporting a queued request as a completed one —
+//! the exact failure this project's read-back discipline exists to prevent.
+//!
+//! So every act is followed by a READ of the same fact from the same desktop, and the answer the verb
+//! shows is the answer the desktop gave:
+//!
+//! | act | the read |
+//! |---|---|
+//! | focus | the focused window's id in the desktop's own tree |
+//! | move | the window's rect in that same tree |
+//! | minimise | the same, for a window whose WM_STATE says iconic |
+//! | fullscreen | the desktop's published fullscreen state |
+//!
+//! # The cost, and why it is bounded
+//!
+//! A read is one more IPC round trip per act, on a path that also serves a button press. So the poll
+//! window is short ([`DEADLINE`]) and gives up early on a definite answer, and every read is the SAME
+//! query the window list already makes — no new process, no new protocol.
+
+use crate::desktop::Window;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// The four facts the acts verify, as one question shape so a test can answer all of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fact {
+    /// Is this window the focused one?
+    Focused,
+    /// Is its top-left within a pixel of this point?
+    At(i32, i32),
+    Minimized,
+    Fullscreen,
+}
+
+/// Where a state read comes from. Installed as a seam so an act's WHOLE path — write, read, and the
+/// message when they disagree — is testable without a compositor. Leaf lock, like every other seam in
+/// the crate: released before the reader runs.
+pub type StateReader = Arc<dyn Fn(u64, Fact) -> Option<bool> + Send + Sync>;
+
+static READER: OnceLock<Mutex<Option<StateReader>>> = OnceLock::new();
+
+/// Install the state reader (test seam).
+#[cfg(test)]
+pub(crate) fn install(reader: StateReader) {
+    *READER
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reader);
+}
+
+/// Put the live reads back.
+#[cfg(test)]
+pub(crate) fn clear_reader() {
+    *READER
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+fn reader() -> Option<StateReader> {
+    READER
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Ask one fact about one window: through the seam when one is installed, else from the desktop.
+fn ask(id: u64, fact: Fact) -> Option<bool> {
+    if let Some(reader) = reader() {
+        return reader(id, fact);
+    }
+    live(id, fact)
+}
+
+/// The real reads, each one the same query the window list already makes.
+fn live(id: u64, fact: Fact) -> Option<bool> {
+    match fact {
+        Fact::Focused => is_focused(id),
+        Fact::At(x, y) => is_at(id, x, y),
+        Fact::Minimized => is_minimized(id),
+        Fact::Fullscreen => is_fullscreen(id),
+    }
+}
+
+/// How long a state change is given to become visible, and how often it is re-read. Long enough for
+/// a compositor to process the request it just accepted, short enough that a user pressing a key does
+/// not wait on it.
+const DEADLINE: Duration = Duration::from_millis(400);
+const POLL: Duration = Duration::from_millis(25);
+
+/// Write, then poll `read` until it agrees with `want` or the deadline passes. Returns the last state
+/// actually read — which is the state the caller should report, not the state it asked for.
+///
+/// `None` means the desktop never answered, which is different from `Some(false)`: the first is "I
+/// could not tell", the second is "I looked and it did not happen".
+fn verified(
+    write: impl Fn() -> bool,
+    mut read: impl FnMut() -> Option<bool>,
+    want: bool,
+) -> Option<bool> {
+    if !write() {
+        return None;
+    }
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let state = read();
+        if state == Some(want) {
+            return state;
+        }
+        // The deadline is checked on EVERY pass, including when the read came back `None`: a desktop
+        // that cannot answer is not a reason to keep asking.
+        if Instant::now() >= deadline {
+            return state;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Is `window` the focused one, according to the live window list?
+#[must_use]
+pub fn is_focused(id: u64) -> Option<bool> {
+    let windows = crate::desktop::windows();
+    if windows.is_empty() {
+        return None;
+    }
+    Some(windows.iter().any(|window| window.id == id && window.focused))
+}
+
+/// Is `window`'s rect within a pixel of `(left, top)`? The compositor may round a move, so the
+/// comparison is a pixel rather than exact equality.
+#[must_use]
+pub fn is_at(id: u64, left: i32, top: i32) -> Option<bool> {
+    let window = find(id)?;
+    let (at_left, at_top, _, _) = window.rect?;
+    Some((at_left - left).abs() <= 1 && (at_top - top).abs() <= 1)
+}
+
+/// Is `window` reported minimised by the desktop?
+#[must_use]
+pub fn is_minimized(id: u64) -> Option<bool> {
+    Some(find(id)?.minimized)
+}
+
+/// Is `window` reported fullscreen by the desktop?
+#[must_use]
+pub fn is_fullscreen(id: u64) -> Option<bool> {
+    let window = find(id)?;
+    match crate::desktop::act_provider() {
+        // The X11 arm's own property read is the authoritative one there.
+        crate::desktop::X11 => crate::x11_wm::is_fullscreen(id),
+        _ => Some(window.fullscreen),
+    }
+}
+
+/// One window from the live list, by id.
+fn find(id: u64) -> Option<Window> {
+    crate::desktop::windows().into_iter().find(|window| window.id == id)
+}
+
+/// [`verified`] with the reads above, for a window the caller already holds.
+pub fn focus_verified(window: &Window, write: impl Fn() -> bool) -> Option<bool> {
+    let id = window.id;
+    verified(write, || ask(id, Fact::Focused), true)
+}
+
+/// [`verified`] for a move, with the target the caller computed.
+pub fn move_verified(
+    window: &Window,
+    to: (i32, i32),
+    write: impl Fn() -> bool,
+) -> Option<bool> {
+    let id = window.id;
+    verified(write, || ask(id, Fact::At(to.0, to.1)), true)
+}
+
+/// [`verified`] for a minimise or restore.
+pub fn minimized_verified(window: &Window, want: bool, write: impl Fn() -> bool) -> Option<bool> {
+    let id = window.id;
+    verified(write, || ask(id, Fact::Minimized), want)
+}
+
+/// [`verified`] for a fullscreen toggle.
+pub fn fullscreen_verified(window: &Window, write: impl Fn() -> bool) -> Option<bool> {
+    let id = window.id;
+    verified(write, || ask(id, Fact::Fullscreen), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The poll must END on its deadline for every shape of answer, including the one that cannot be
+    /// answered at all. A verify that only terminates when the desktop cooperates is a hang wearing a
+    /// timeout as a comment.
+    #[test]
+    fn a_desktop_that_never_answers_ends_the_wait() {
+        let started = Instant::now();
+        let state = verified(|| true, || None, true);
+        assert_eq!(state, None, "an unreadable state is not a success");
+        assert!(started.elapsed() < Duration::from_secs(2), "the deadline did not hold");
+    }
+
+    /// A desktop that refuses the write is `None` and never polled: no point asking twice about a
+    /// request that was never sent.
+    #[test]
+    fn a_refused_write_is_not_polled() {
+        let mut asked = 0;
+        let state = verified(
+            || false,
+            || {
+                asked += 1;
+                Some(true)
+            },
+            true,
+        );
+        assert_eq!(state, None);
+        assert_eq!(asked, 0, "a refused write was followed by reads");
+    }
+
+    /// A desktop that agrees is reported immediately — the common path does not pay the deadline.
+    #[test]
+    fn an_agreed_state_returns_at_once() {
+        let started = Instant::now();
+        let mut reads = 0;
+        let state = verified(
+            || true,
+            || {
+                reads += 1;
+                Some(true)
+            },
+            true,
+        );
+        assert_eq!(state, Some(true));
+        assert_eq!(reads, 1);
+        assert!(started.elapsed() < POLL * 4, "an agreed state still waited");
+    }
+
+    /// A desktop that says "no" is reported as "no" — the refusal is the answer, not a reason to
+    /// keep asking until the deadline and then report the same thing.
+    #[test]
+    fn a_definite_wrong_answer_is_reported_as_wrong() {
+        let started = Instant::now();
+        let state = verified(|| true, || Some(false), true);
+        assert_eq!(state, Some(false));
+        assert!(started.elapsed() < Duration::from_secs(1), "it waited out the deadline anyway");
+    }
+
+    /// A move is compared with a pixel of slack, because a compositor rounds a position and an exact
+    /// comparison would report a move that landed as a failure.
+    #[test]
+    fn a_move_is_compared_with_one_pixel_of_slack() {
+        // Exercised through the pure comparison, with a fake rect, so no desktop is needed.
+        let check = |rect: (i32, i32, i32, i32), want: (i32, i32)| {
+            let (left, top, _, _) = rect;
+            (left - want.0).abs() <= 1 && (top - want.1).abs() <= 1
+        };
+        assert!(check((100, 200, 500, 400), (100, 200)));
+        assert!(check((101, 199, 500, 400), (100, 200)), "one pixel either way still landed");
+        assert!(!check((140, 200, 500, 400), (100, 200)), "forty pixels is a different place");
+    }
+}

@@ -705,6 +705,7 @@ mod linux {
                 app_id,
                 focused: win == self.active,
                 minimized,
+                fullscreen: crate::x11_wm::is_fullscreen(win).unwrap_or(false),
                 rect: attributes.map(|attrs| {
                     (attrs.x, attrs.y, attrs.x + attrs.width, attrs.y + attrs.height)
                 }),

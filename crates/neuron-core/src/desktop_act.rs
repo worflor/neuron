@@ -27,12 +27,16 @@
 //! seam ([`install`]), so the arm-by-arm behaviour — the exact command line, the order, the honest
 //! failure — is tested without a compositor, a session bus, or a display.
 //!
-//! # Every state change is verified
+//! # Every state change is verified, by every arm
 //!
-//! The X11 arm's verification primitives were checked against `xprop` on a live XWayland server,
-//! state by state, because a queued request is not evidence. The other arms' verification is the
-//! desktop's own: the shell agent reads the window back, and a tiling compositor's answer is its
-//! tree.
+//! A compositor's IPC exits 0 whether or not anything happened, so "the tool exited 0" is not
+//! evidence and every act here is followed by a READ of the same fact from the same desktop
+//! ([`crate::desktop_verify`]). The X11 arm's reads were checked against `xprop` on a live XWayland
+//! server, state by state; the wlroots and Hyprland arms read the same tree their window list comes
+//! from; the shell agent reads the window back through the Meta API.
+//!
+//! When a read disagrees, the message says what the desktop did, not what was requested: "swaymsg
+//! accepted the focus but 42 is not focused" is a sentence a user can act on, and "summoned" is not.
 
 use crate::desktop::Window;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -250,19 +254,22 @@ pub(crate) fn activate_in(provider: &str, window: &Window) -> Result<(), ActErro
         p if p == crate::desktop::SWAY || p == crate::desktop::I3 => {
             let tool = if p == crate::desktop::SWAY { "swaymsg" } else { "i3-msg" };
             let criteria = format!("[con_id={}] focus", window.id);
-            ipc(tool, &[criteria]).then_some(()).ok_or_else(|| {
-                format!(
-                    "{} refused to focus window {} (is it still open?)",
-                    tool,
-                    window.id
-                )
-            })
+            // Verified against the same tree the window list comes from: the compositor's exit status
+            // says the request was accepted, not that the focus moved.
+            match crate::desktop_verify::focus_verified(window, || ipc(tool, &[criteria.clone()])) {
+                Some(true) => Ok(()),
+                Some(false) => Err(format!("{tool} accepted the focus but {} is not focused", window.id)),
+                None => Err(format!("{tool} refused to focus window {} (is it still open?)", window.id)),
+            }
         }
         p if p == crate::desktop::HYPRLAND => {
             let target = format!("address:{:#x}", window.id);
-            ipc("hyprctl", &["dispatch".into(), "focuswindow".into(), target.clone()])
-                .then_some(())
-                .ok_or_else(|| format!("Hyprland refused to focus window {target}"))
+            let dispatch = vec!["dispatch".to_string(), "focuswindow".to_string(), target.clone()];
+            match crate::desktop_verify::focus_verified(window, || ipc("hyprctl", &dispatch)) {
+                Some(true) => Ok(()),
+                Some(false) => Err(format!("Hyprland accepted the focus but {target} is not focused")),
+                None => Err(format!("Hyprland refused to focus window {target}")),
+            }
         }
         _ => Err(no_agent()),
     }
@@ -338,22 +345,41 @@ pub(crate) fn move_to_in(provider: &str, window: &Window, x: i32, y: i32) -> Res
             let moved = commands
                 .iter()
                 .all(|command| ipc(tool, std::slice::from_ref(command)));
-            moved.then_some(()).ok_or_else(|| {
-                format!("{tool} did not move the window (is it on this output?)")
-            })
+            // Verified against where the window actually ended up, not against the commands having
+            // been accepted: a move can be refused by the layout and still exit 0.
+            match crate::desktop_verify::move_verified(window, (x, y), || moved) {
+                Some(true) => Ok(()),
+                Some(false) => Err(format!(
+                    "{tool} accepted the move but the window is not at ({x}, {y}) — is it on this output?"
+                )),
+                None => Err(format!("{tool} refused the move (is the window still open?)")),
+            }
         }
         p if p == crate::desktop::HYPRLAND => {
-            // Hyprland's move is a DELTA, so the target comes from the window's own rect.
-            let dx = (x + (right - left) / 2 - left).to_string();
-            let dy = (y + (bottom - top) / 2 - top).to_string();
+            // `movewindowpixel` takes a relative delta by default and an ABSOLUTE position with its
+            // `exact` form — Hyprland's own `resizeparams` grammar, documented as "exact followed by
+            // an exact vec2". The absolute form is what this needs: a delta's origin is the pointer
+            // on that compositor, so a delta computed from the window's rect would land somewhere
+            // else and still exit 0.
             let target = format!("address:{:#x}", window.id);
             let moved = ipc(
                 "hyprctl",
-                &["dispatch".into(), "movewindowpixel".into(), dx, dy, target.clone()],
-            ) && ipc("hyprctl", &["dispatch".into(), "focuswindow".into(), target]);
-            moved
-                .then_some(())
-                .ok_or_else(|| "Hyprland did not move the window (is it floating?)".into())
+                &[
+                    "dispatch".into(),
+                    "movewindowpixel".into(),
+                    "exact".into(),
+                    x.to_string(),
+                    y.to_string(),
+                    target.clone(),
+                ],
+            ) && ipc("hyprctl", &["dispatch".into(), "focuswindow".into(), target.clone()]);
+            match crate::desktop_verify::move_verified(window, (x, y), || moved) {
+                Some(true) => Ok(()),
+                Some(false) => Err(format!(
+                    "Hyprland accepted the move but {target} is not at ({x}, {y}) — is it floating?"
+                )),
+                None => Err(format!("Hyprland refused to move {target} (is it floating?)")),
+            }
         }
         _ => Err(no_agent()),
     }
@@ -436,15 +462,23 @@ pub(crate) fn toggle_fullscreen_in(provider: &str, window: &Window) -> Result<bo
         p if p == crate::desktop::SWAY || p == crate::desktop::I3 => {
             let tool = if p == crate::desktop::SWAY { "swaymsg" } else { "i3-msg" };
             let criteria = format!("[con_id={}] fullscreen", window.id);
-            ipc(tool, &[criteria])
-                .then_some(true)
-                .ok_or_else(|| format!("{tool} did not fullscreen the window"))
+            let dispatched = || ipc(tool, &[criteria.clone()]);
+            match crate::desktop_verify::fullscreen_verified(window, dispatched) {
+                Some(true) => Ok(true),
+                Some(false) => Err(format!("{tool} accepted it but the window is not fullscreen")),
+                None => Err(format!("{tool} refused to fullscreen the window")),
+            }
         }
         p if p == crate::desktop::HYPRLAND => {
             let target = format!("address:{:#x}", window.id);
-            ipc("hyprctl", &["dispatch".into(), "fullscreen".into(), "0".into(), target])
-                .then_some(true)
-                .ok_or_else(|| "Hyprland did not fullscreen the window".into())
+            let dispatched = || {
+                ipc("hyprctl", &["dispatch".into(), "fullscreen".into(), "0".into(), target.clone()])
+            };
+            match crate::desktop_verify::fullscreen_verified(window, dispatched) {
+                Some(true) => Ok(true),
+                Some(false) => Err(format!("Hyprland accepted it but {target} is not fullscreen")),
+                None => Err(format!("Hyprland refused to fullscreen {target}")),
+            }
         }
         _ => Err(no_agent()),
     }
@@ -523,6 +557,26 @@ mod tests {
         calls().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
+    /// Install a state reader that agrees with whatever the act asked for, so an arm's whole path —
+    /// write, read back, report — runs with no compositor present.
+    fn desktop_agrees() {
+        crate::desktop_verify::install(std::sync::Arc::new(|_id, fact| {
+            use crate::desktop_verify::Fact;
+            Some(match fact {
+                Fact::Focused => true,
+                Fact::At(..) => true,
+                Fact::Minimized => true,
+                Fact::Fullscreen => true,
+            })
+        }));
+    }
+
+    /// A desktop that agrees with nothing: every verification ends in the honest "accepted but…" half
+    /// of the message, which is the branch that used to be untested because nothing ever disagreed.
+    fn desktop_disagrees() {
+        crate::desktop_verify::install(std::sync::Arc::new(|_id, _fact| Some(false)));
+    }
+
     fn forget() {
         calls().lock().unwrap().clear();
     }
@@ -569,6 +623,7 @@ mod tests {
     #[test]
     fn each_desktop_gets_the_command_line_it_actually_understands() {
         let _guard = record(true);
+        desktop_agrees();
         let window = window();
 
         activate_in(crate::desktop::SWAY, &window).expect("sway focus");
@@ -598,14 +653,13 @@ mod tests {
         );
         forget();
 
-        // Hyprland's move is a DELTA from where the window already is: the same (300,300) centre on a
-        // window at (100,200)-(500,400) is +200,+100. Computing it from the rect is what lets one
-        // implementation serve both the absolute and the relative compositor.
+        // Hyprland gets the ABSOLUTE form, so both compositors receive a position rather than one a
+        // delta and one a point: the same (100, 200) top-left, the same focus.
         move_to_in(crate::desktop::HYPRLAND, &window, 300, 300).expect("hypr move");
         assert_eq!(
             recorded(),
             [
-                "hyprctl dispatch movewindowpixel 200 100 address:0x2a",
+                "hyprctl dispatch movewindowpixel exact 100 200 address:0x2a",
                 "hyprctl dispatch focuswindow address:0x2a",
             ]
         );
@@ -622,6 +676,28 @@ mod tests {
         hyprland_warp(300, 300).expect("hypr cursor");
         assert_eq!(recorded(), ["hyprctl dispatch movecursor 300 300"]);
 
+        crate::desktop_verify::clear_reader();
+        release();
+    }
+
+    /// The compositor's exit status is not evidence: a desktop that accepts a request and does not do
+    /// it must produce the "accepted but…" message, not a success. This is the branch that made
+    /// "summoned" a lie on every compositor.
+    #[test]
+    fn an_accepted_request_that_did_not_happen_is_reported_as_not_happening() {
+        let _guard = record(true);
+        desktop_disagrees();
+        let window = window();
+        for error in [
+            activate_in(crate::desktop::SWAY, &window).unwrap_err(),
+            move_to_in(crate::desktop::I3, &window, 300, 300).unwrap_err(),
+            toggle_fullscreen_in(crate::desktop::HYPRLAND, &window).unwrap_err(),
+        ] {
+            assert!(error.contains("accepted"), "{error}");
+            // The message names what the desktop says, not what we wanted.
+            assert!(error.contains("focused") || error.contains("not at") || error.contains("fullscreen"), "{error}");
+        }
+        crate::desktop_verify::clear_reader();
         release();
     }
 
@@ -629,6 +705,7 @@ mod tests {
     #[test]
     fn a_refusing_compositor_is_named_rather_than_claimed_as_done() {
         let _guard = record(false);
+        desktop_agrees();
         let window = window();
         let errors = [
             activate_in(crate::desktop::SWAY, &window).unwrap_err(),
@@ -645,6 +722,7 @@ mod tests {
         assert!(errors[2].contains("address:0x2a"), "{}", errors[2]);
         assert!(errors[3].contains("i3-msg"), "{}", errors[3]);
         assert!(errors[4].contains("Hyprland"), "{}", errors[4]);
+        crate::desktop_verify::clear_reader();
         release();
     }
 
@@ -653,6 +731,7 @@ mod tests {
     #[test]
     fn every_gap_names_the_desktop_and_the_alternative() {
         let _guard = record(true);
+        desktop_agrees();
         let window = window();
         let gaps = [
             (set_minimized_in(crate::desktop::SWAY, &window, true), "scratchpad"),
@@ -667,6 +746,7 @@ mod tests {
             let error = result.unwrap_err();
             assert!(error.contains(expected), "missing the alternative {expected:?}: {error}");
         }
+        crate::desktop_verify::clear_reader();
         release();
     }
 
@@ -675,9 +755,11 @@ mod tests {
     #[test]
     fn a_window_without_a_rect_refuses_the_move() {
         let _guard = record(true);
+        desktop_agrees();
         let error = move_to_in(crate::desktop::SWAY, &Window::default(), 5, 5).unwrap_err();
         assert!(error.contains("did not say where"), "{error}");
         assert!(recorded().is_empty(), "nothing was asked of a desktop");
+        crate::desktop_verify::clear_reader();
         release();
     }
 
@@ -686,6 +768,7 @@ mod tests {
     #[test]
     fn a_desktop_with_no_agent_gets_one_consistent_reason() {
         let _guard = record(true);
+        desktop_agrees();
         let window = Window::default();
         let errors = [
             activate_in(crate::desktop::NONE, &window).unwrap_err(),
@@ -697,6 +780,7 @@ mod tests {
             assert_eq!(error, &errors[0], "the no-agent reason must not drift per verb");
             assert!(error.contains("desktop"), "{error}");
         }
+        crate::desktop_verify::clear_reader();
         release();
     }
 
@@ -706,6 +790,7 @@ mod tests {
     #[test]
     fn only_the_x11_arm_publishes_window_state() {
         let _guard = record(true);
+        desktop_agrees();
         let window = window();
         for provider in [
             crate::desktop::SWAY,
@@ -720,6 +805,7 @@ mod tests {
             is_topmost_in(crate::desktop::X11, &Window { id: 1, ..Window::default() }),
             Some(_) | None
         ));
+        crate::desktop_verify::clear_reader();
         release();
     }
 }

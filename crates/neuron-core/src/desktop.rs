@@ -160,6 +160,10 @@ pub struct Window {
     pub app_id: String,
     pub focused: bool,
     pub minimized: bool,
+    /// Fullscreen, as the desktop publishes it. Only agents that report it set it; `None`-shaped
+    /// knowledge is not invented here, which is why the act arms read the X11 arm's own property
+    /// rather than trusting this field there.
+    pub fullscreen: bool,
     /// Frame geometry in logical pixels, `(left, top, right, bottom)`. Absent where the desktop
     /// does not report it.
     pub rect: Option<(i32, i32, i32, i32)>,
@@ -326,6 +330,7 @@ fn sway_walk(node: &Value, out: &mut Vec<Window>) {
                 app_id: app_id.to_string(),
                 focused: obj.get("focused").and_then(Value::as_bool).unwrap_or(false),
                 minimized: false,
+                fullscreen: false,
                 rect: sway_rect(obj),
             });
         }
@@ -372,6 +377,7 @@ pub fn i3_windows() -> Option<Vec<Window>> {
             app_id: class.to_string(),
             focused: node.get("focus").and_then(Value::as_bool).unwrap_or(false),
             minimized: false,
+            fullscreen: false,
             rect: None,
         });
     }
@@ -394,6 +400,7 @@ pub fn hyprland_focused() -> Option<Window> {
         app_id: doc.get("class").and_then(Value::as_str).unwrap_or_default().to_string(),
         focused: true,
         minimized: false,
+        fullscreen: doc.get("fullscreen").and_then(Value::as_u64).unwrap_or(0) == 1,
         rect: hyprland_rect(&doc),
     })
 }
@@ -436,6 +443,7 @@ pub fn bridge_windows() -> Vec<Window> {
                 app_id: window.get("app").and_then(Value::as_str).unwrap_or_default().to_string(),
                 focused: window.get("focused").and_then(Value::as_bool).unwrap_or(false),
                 minimized: window.get("minimized").and_then(Value::as_bool).unwrap_or(false),
+                fullscreen: window.get("fullscreen").and_then(Value::as_bool).unwrap_or(false),
                 rect: Some((
                     window.get("x").and_then(Value::as_i64)? as i32,
                     window.get("y").and_then(Value::as_i64)? as i32,
@@ -484,6 +492,7 @@ fn focused_from_file() -> Option<Window> {
         app_id: String::new(),
         focused: true,
         minimized: false,
+        fullscreen: false,
         rect: None,
     })
 }
