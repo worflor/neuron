@@ -143,6 +143,31 @@ impl Caps {
     }
 }
 
+/// How long ONE window verb may take, end to end.
+///
+/// This is the number that matters to the interface. Every step of a verb — the dispatch, the move's
+/// second and third commands, each poll of the read-back — spends what is left of THIS budget rather than
+/// asking for its own, so a verb's cost does not grow with the number of steps it happens to take on a
+/// given desktop. It is generous enough for a sway move (three dispatches, each its own subprocess) plus
+/// a few read-back polls, and short enough that a compositor which has stopped answering cannot hold a
+/// button press: the dispatch thread runs this while holding the device session borrowed.
+pub const VERB_BUDGET: std::time::Duration = std::time::Duration::from_millis(900);
+
+/// One verb's deadline, threaded through every step it takes.
+#[derive(Clone, Copy)]
+struct Budget(std::time::Instant);
+
+impl Budget {
+    /// Start a verb's budget now.
+    fn start() -> Self {
+        Budget(std::time::Instant::now() + VERB_BUDGET)
+    }
+
+    fn until(self) -> std::time::Instant {
+        self.0
+    }
+}
+
 /// Why a verb could not run here. Every message names the desktop AND what to do instead, because
 /// "unavailable" on its own sends a user hunting for a setting that does not exist.
 pub type ActError = String;
@@ -196,10 +221,18 @@ fn installed() -> Option<Transport> {
 /// one is installed it is this function's whole body, and when it is not, the call goes straight to
 /// the shared policy. No third copy of "how long may a desktop tool take".
 fn ipc(program: &str, args: &[String]) -> bool {
+    ipc_within(&Budget::start(), program, args)
+}
+
+/// One compositor command, spending what is left of `budget`.
+///
+/// The budget is the verb's, not this call's: that is what makes a three-command move cost one budget
+/// instead of three.
+fn ipc_within(budget: &Budget, program: &str, args: &[String]) -> bool {
     if let Some(call) = installed() {
         return call(program, args);
     }
-    crate::ipc::ask(program, args).is_ok()
+    crate::ipc::ask_until(program, args, budget.until()).is_ok()
 }
 
 /// Which agent can act, as one word.
@@ -235,6 +268,8 @@ pub fn activate(window: &Window) -> Result<(), ActError> {
 }
 
 pub(crate) fn activate_in(provider: &str, window: &Window) -> Result<(), ActError> {
+    // One budget for the whole verb: the dispatch, and every poll of the read-back after it.
+    let budget = Budget::start();
     match provider {
         p if p == crate::desktop::BRIDGE => {
             bridge_apply_in(p, window, serde_json::json!(["activate"]))
@@ -249,7 +284,11 @@ pub(crate) fn activate_in(provider: &str, window: &Window) -> Result<(), ActErro
             let criteria = format!("[con_id={}] focus", window.id);
             // Verified against the same tree the window list comes from: the compositor's exit status
             // says the request was accepted, not that the focus moved.
-            match crate::desktop_verify::focus_verified(window, || ipc(tool, &[criteria.clone()])) {
+            match crate::desktop_verify::focus_verified_until(
+                budget.until(),
+                window,
+                || ipc_within(&budget, tool, &[criteria.clone()]),
+            ) {
                 Some(true) => Ok(()),
                 Some(false) => Err(format!("{tool} accepted the focus but {} is not focused", window.id)),
                 None => Err(format!("{tool} refused to focus window {} (is it still open?)", window.id)),
@@ -258,7 +297,9 @@ pub(crate) fn activate_in(provider: &str, window: &Window) -> Result<(), ActErro
         p if p == crate::desktop::HYPRLAND => {
             let target = format!("address:{:#x}", window.id);
             let dispatch = vec!["dispatch".to_string(), "focuswindow".to_string(), target.clone()];
-            match crate::desktop_verify::focus_verified(window, || ipc("hyprctl", &dispatch)) {
+            match crate::desktop_verify::focus_verified_until(budget.until(), window, || {
+                ipc_within(&budget, "hyprctl", &dispatch)
+            }) {
                 Some(true) => Ok(()),
                 Some(false) => Err(format!("Hyprland accepted the focus but {target} is not focused")),
                 None => Err(format!("Hyprland refused to focus window {target}")),
@@ -274,6 +315,7 @@ pub fn set_minimized(window: &Window, minimized: bool) -> Result<(), ActError> {
 }
 
 pub(crate) fn set_minimized_in(provider: &str, window: &Window, minimized: bool) -> Result<(), ActError> {
+    let budget = Budget::start();
     match provider {
         p if p == crate::desktop::BRIDGE => {
             // The extension reads the window back after the op, so this second read is the CLIENT's own
@@ -292,7 +334,7 @@ pub(crate) fn set_minimized_in(provider: &str, window: &Window, minimized: bool)
                     false
                 }
             };
-            match crate::desktop_verify::minimized_verified(window, minimized, dispatched) {
+            match crate::desktop_verify::minimized_verified_until(budget.until(), window, minimized, dispatched) {
                 Some(true) => Ok(()),
                 _ => Err(refusal.take().unwrap_or_else(|| {
                     format!(
@@ -333,6 +375,9 @@ pub fn move_to(window: &Window, x: i32, y: i32) -> Result<(), ActError> {
 }
 
 pub(crate) fn move_to_in(provider: &str, window: &Window, x: i32, y: i32) -> Result<(), ActError> {
+    // A move is the longest verb on any desktop — three dispatches on sway, two on Hyprland, plus the
+    // read-back polls — so its budget covers all of them rather than restarting per step.
+    let budget = Budget::start();
     // The move target is the window's centre on the pointer: a window whose top-left lands on the
     // cursor is not "summoned to my hand", it is half off-screen.
     let Some((left, top, right, bottom)) = window.rect else {
@@ -359,10 +404,10 @@ pub(crate) fn move_to_in(provider: &str, window: &Window, x: i32, y: i32) -> Res
             ];
             let moved = commands
                 .iter()
-                .all(|command| ipc(tool, std::slice::from_ref(command)));
+                .all(|command| ipc_within(&budget, tool, std::slice::from_ref(command)));
             // Verified against where the window actually ended up, not against the commands having
             // been accepted: a move can be refused by the layout and still exit 0.
-            match crate::desktop_verify::move_verified(window, (x, y), || moved) {
+            match crate::desktop_verify::move_verified_until(budget.until(), window, (x, y), || moved) {
                 Some(true) => Ok(()),
                 Some(false) => Err(format!(
                     "{tool} accepted the move but the window is not at ({x}, {y}) — is it on this output?"
@@ -377,7 +422,8 @@ pub(crate) fn move_to_in(provider: &str, window: &Window, x: i32, y: i32) -> Res
             // on that compositor, so a delta computed from the window's rect would land somewhere
             // else and still exit 0.
             let target = format!("address:{:#x}", window.id);
-            let moved = ipc(
+            let moved = ipc_within(
+                &budget,
                 "hyprctl",
                 &[
                     "dispatch".into(),
@@ -387,8 +433,8 @@ pub(crate) fn move_to_in(provider: &str, window: &Window, x: i32, y: i32) -> Res
                     y.to_string(),
                     target.clone(),
                 ],
-            ) && ipc("hyprctl", &["dispatch".into(), "focuswindow".into(), target.clone()]);
-            match crate::desktop_verify::move_verified(window, (x, y), || moved) {
+            ) && ipc_within(&budget, "hyprctl", &["dispatch".into(), "focuswindow".into(), target.clone()]);
+            match crate::desktop_verify::move_verified_until(budget.until(), window, (x, y), || moved) {
                 Some(true) => Ok(()),
                 Some(false) => Err(format!(
                     "Hyprland accepted the move but {target} is not at ({x}, {y}) — is it floating?"
@@ -466,6 +512,7 @@ pub fn toggle_fullscreen(window: &Window) -> Result<bool, ActError> {
 }
 
 pub(crate) fn toggle_fullscreen_in(provider: &str, window: &Window) -> Result<bool, ActError> {
+    let budget = Budget::start();
     match provider {
         p if p == crate::desktop::BRIDGE => {
             bridge_apply_in(p, window, serde_json::json!(["fullscreen"]))?;
@@ -477,8 +524,8 @@ pub(crate) fn toggle_fullscreen_in(provider: &str, window: &Window) -> Result<bo
         p if p == crate::desktop::SWAY || p == crate::desktop::I3 => {
             let tool = if p == crate::desktop::SWAY { "swaymsg" } else { "i3-msg" };
             let criteria = format!("[con_id={}] fullscreen", window.id);
-            let dispatched = || ipc(tool, &[criteria.clone()]);
-            match crate::desktop_verify::fullscreen_verified(window, dispatched) {
+            let dispatched = || ipc_within(&budget, tool, &[criteria.clone()]);
+            match crate::desktop_verify::fullscreen_verified_until(budget.until(), window, dispatched) {
                 Some(true) => Ok(true),
                 Some(false) => Err(format!("{tool} accepted it but the window is not fullscreen")),
                 None => Err(format!("{tool} refused to fullscreen the window")),
@@ -487,9 +534,13 @@ pub(crate) fn toggle_fullscreen_in(provider: &str, window: &Window) -> Result<bo
         p if p == crate::desktop::HYPRLAND => {
             let target = format!("address:{:#x}", window.id);
             let dispatched = || {
-                ipc("hyprctl", &["dispatch".into(), "fullscreen".into(), "0".into(), target.clone()])
+                ipc_within(
+                    &budget,
+                    "hyprctl",
+                    &["dispatch".into(), "fullscreen".into(), "0".into(), target.clone()],
+                )
             };
-            match crate::desktop_verify::fullscreen_verified(window, dispatched) {
+            match crate::desktop_verify::fullscreen_verified_until(budget.until(), window, dispatched) {
                 Some(true) => Ok(true),
                 Some(false) => Err(format!("Hyprland accepted it but {target} is not fullscreen")),
                 None => Err(format!("Hyprland refused to fullscreen {target}")),
@@ -762,6 +813,30 @@ mod tests {
             // The message names what the desktop says, not what we wanted.
             assert!(error.contains("focused") || error.contains("not at") || error.contains("fullscreen"), "{error}");
         }
+        crate::desktop_verify::clear_reader();
+        release();
+    }
+
+    /// A verb costs ONE budget however many steps it takes — the property that keeps a button press from
+    /// stalling while it holds the device session borrowed.
+    ///
+    /// The slowest arm is sway's move: three dispatches and a read-back poll. With a per-step budget each of
+    /// those could take the full window and the verb would take four times it. This measures it: a
+    /// recorder that answers instantly for the write, and a desktop that never agrees, so the verb must run
+    /// out of BUDGET rather than out of steps.
+    #[test]
+    fn a_verb_spends_one_budget_however_many_steps_it_takes() {
+        let _guard = record(true);
+        crate::desktop_verify::install(std::sync::Arc::new(|_id, _fact| Some(false)));
+        let window = window();
+        let started = std::time::Instant::now();
+        let error = move_to_in(crate::desktop::I3, &window, 300, 300).unwrap_err();
+        let took = started.elapsed();
+        assert!(error.contains("accepted"), "{error}");
+        assert!(
+            took < VERB_BUDGET * 2,
+            "one move took {took:?}, more than the {VERB_BUDGET:?} it is allowed"
+        );
         crate::desktop_verify::clear_reader();
         release();
     }

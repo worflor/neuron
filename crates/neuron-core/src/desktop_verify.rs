@@ -109,6 +109,20 @@ const POLL: Duration = Duration::from_millis(25);
 /// `None` means the desktop never answered, which is different from `Some(false)`: the first is "I
 /// could not tell", the second is "I looked and it did not happen".
 pub fn verified(
+    write: impl FnMut() -> bool,
+    read: impl FnMut() -> Option<bool>,
+    want: bool,
+) -> Option<bool> {
+    verified_until(Instant::now() + DEADLINE, write, read, want)
+}
+
+/// [`verified`], bounded by the deadline the CALLER already has.
+///
+/// The reason this takes one: a verb that dispatches two commands and then polls would otherwise budget
+/// [`DEADLINE`] three times over, so the cost of a button press would grow with the number of steps it
+/// takes rather than being one number the interface can reason about.
+pub fn verified_until(
+    deadline: Instant,
     mut write: impl FnMut() -> bool,
     mut read: impl FnMut() -> Option<bool>,
     want: bool,
@@ -116,7 +130,6 @@ pub fn verified(
     if !write() {
         return None;
     }
-    let deadline = Instant::now() + DEADLINE;
     loop {
         let state = read();
         if state == Some(want) {
@@ -191,8 +204,17 @@ fn find(id: u64) -> Option<Window> {
 
 /// [`verified`] with the reads above, for a window the caller already holds.
 pub fn focus_verified(window: &Window, write: impl FnMut() -> bool) -> Option<bool> {
+    focus_verified_until(Instant::now() + DEADLINE, window, write)
+}
+
+/// [`focus_verified`], bounded by the caller's deadline.
+pub fn focus_verified_until(
+    deadline: Instant,
+    window: &Window,
+    write: impl FnMut() -> bool,
+) -> Option<bool> {
     let id = window.id;
-    verified(write, || ask(id, Fact::Focused), true)
+    verified_until(deadline, write, || ask(id, Fact::Focused), true)
 }
 
 /// [`verified`] for a move, with the target the caller computed.
@@ -201,20 +223,49 @@ pub fn move_verified(
     to: (i32, i32),
     write: impl FnMut() -> bool,
 ) -> Option<bool> {
+    move_verified_until(Instant::now() + DEADLINE, window, to, write)
+}
+
+/// [`move_verified`], bounded by the caller's deadline.
+pub fn move_verified_until(
+    deadline: Instant,
+    window: &Window,
+    to: (i32, i32),
+    write: impl FnMut() -> bool,
+) -> Option<bool> {
     let id = window.id;
-    verified(write, || ask(id, Fact::At(to.0, to.1)), true)
+    verified_until(deadline, write, || ask(id, Fact::At(to.0, to.1)), true)
 }
 
 /// [`verified`] for a minimise or restore.
 pub fn minimized_verified(window: &Window, want: bool, write: impl FnMut() -> bool) -> Option<bool> {
+    minimized_verified_until(Instant::now() + DEADLINE, window, want, write)
+}
+
+/// [`minimized_verified`], bounded by the caller's deadline.
+pub fn minimized_verified_until(
+    deadline: Instant,
+    window: &Window,
+    want: bool,
+    write: impl FnMut() -> bool,
+) -> Option<bool> {
     let id = window.id;
-    verified(write, || ask(id, Fact::Minimized), want)
+    verified_until(deadline, write, || ask(id, Fact::Minimized), want)
 }
 
 /// [`verified`] for a fullscreen toggle.
 pub fn fullscreen_verified(window: &Window, write: impl FnMut() -> bool) -> Option<bool> {
+    fullscreen_verified_until(Instant::now() + DEADLINE, window, write)
+}
+
+/// [`fullscreen_verified`], bounded by the caller's deadline.
+pub fn fullscreen_verified_until(
+    deadline: Instant,
+    window: &Window,
+    write: impl FnMut() -> bool,
+) -> Option<bool> {
     let id = window.id;
-    verified(write, || ask(id, Fact::Fullscreen), true)
+    verified_until(deadline, write, || ask(id, Fact::Fullscreen), true)
 }
 
 #[cfg(test)]

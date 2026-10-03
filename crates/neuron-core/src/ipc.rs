@@ -76,10 +76,25 @@ fn installed() -> Option<Spawn> {
 /// `args` are passed as-is: no shell, no interpolation, so a window title or an app id can never
 /// become shell syntax.
 pub fn ask(program: &str, args: &[String]) -> Result<String, String> {
+    ask_until(program, args, std::time::Instant::now() + TIMEOUT)
+}
+
+/// [`ask`], bounded by an ABSOLUTE deadline instead of its own window.
+///
+/// This is what makes a multi-step operation bounded as a whole: an act that dispatches two commands and
+/// then polls for the result asked for [`TIMEOUT`] three times would take three times the deadline in the
+/// worst case, which is the difference between a button press that feels instant and one that stalls the
+/// dispatch executor while it holds the device session borrowed. Each step takes the time left.
+pub fn ask_until(
+    program: &str,
+    args: &[String],
+    deadline: std::time::Instant,
+) -> Result<String, String> {
     if let Some(spawn) = installed() {
         return spawn(program, args);
     }
-    run(program, args, TIMEOUT)
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    run(program, args, left)
 }
 
 /// The real spawn: piped stdout and stderr, both drained on worker threads, killed at the deadline.
