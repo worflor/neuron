@@ -41,8 +41,12 @@ KERNEL=="event*", SUBSYSTEM=="input", ATTRS{name}=="neuron*", TAG+="uaccess"
 # none — which reads as "no controller" rather than as "no permission".
 KERNEL=="event*", SUBSYSTEM=="input", ENV{ID_INPUT_JOYSTICK}=="1", TAG+="uaccess"
 
-# On a distro without systemd-logind, `uaccess` does nothing. Use a group instead: comment out the
-# line above, uncomment this one, and make sure your user is in the `plugdev` group.
+# On a distro without systemd-logind, `uaccess` does nothing — elogind implements the seat ACLs
+# differently, and on an init system with neither there is nothing to do it with. Use a group instead:
+# comment out the line you are replacing, uncomment its twin below, and put your user in that group.
+# The group names here are the common ones (`plugdev` on Debian-family, `input` upstream); neither is
+# guaranteed to exist, so check yours — a rule pointing at a group nobody is in grants nothing, silently.
+# `MODULES` is the other half on a distro that ships uinput as a package rather than a module.
 #KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1532", MODE="0660", GROUP="plugdev"
 #KERNEL=="event*", SUBSYSTEM=="input", ATTRS{idVendor}=="1532", MODE="0660", GROUP="input"
 #KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="input"

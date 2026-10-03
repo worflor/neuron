@@ -242,7 +242,7 @@ that bridge is gnome's. the same verbs work on other desktops through their own 
 
 screenshots run through a chain too: the bridge where it exists, then the desktop's own screenshot tool (grim, spectacle, or an X11 tool), each verified by reading back the image it wrote. the xdg portal is last and asks every time. region selection has no linux implementation yet and says so.
 
-gamepads read through the kernel's own gamepad abi, so every vendor's pad works through one path rather than one per vendor, and `neuron pads` shows live sticks and buttons. rumble on linux pads is not implemented.
+gamepads read through the kernel's own gamepad abi, so every vendor's pad works through one path rather than one per vendor, and `neuron pads` shows live sticks and buttons. rumble rides the same interface — the pad's two motors, uploaded once and updated thereafter — so `neuron rumble --tour` walks a pad that has them. trigger motors are not driven on linux: the interface sets two strengths and an xbox pad's triggers are neither.
 
 everything else — settings, lighting, input, clipboard, audio — needs no extension. if you try a source build, [tell me what happened](https://github.com/worflor/neuron/issues). mac seam is unwritten.
 
