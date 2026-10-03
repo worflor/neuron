@@ -26,6 +26,8 @@
 
 mod autostart;
 mod beacon;
+#[cfg(target_os = "linux")]
+mod bridge_enable;
 mod binding_list;
 mod buttonfw;
 mod capture;
@@ -228,6 +230,13 @@ fn main() {
     // install used to keep every profile/macro/gesture in `target\release`, where a routine
     // `cargo clean` destroys them (and the `backups/` safety net with them, since it lived in
     // there too). Copies once, never clobbers, no-ops afterwards.
+    // Keep the bundled GNOME Desktop Bridge enabled if it is installed. Cheap, silent, and only ever
+    // touches neuron's own extension — see the module for why that is safe to do without asking.
+    #[cfg(target_os = "linux")]
+    if !std::env::args().any(|a| a == "--no-desktop-bridge") {
+        bridge_enable::ensure_enabled();
+    }
+
     match neuron::runroot::adopt_legacy_run_root() {
         Ok(Some((from, to))) => {
             eprintln!("[neuron] carried config forward: {} -> {}", from.display(), to.display());

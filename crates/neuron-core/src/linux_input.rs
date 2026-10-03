@@ -375,6 +375,48 @@ pub fn virtual_for_device(device: &Device) -> std::io::Result<VirtualDevice> {
 
 #[cfg(test)]
 mod tests {
+    /// The shipped udev rule and its documented non-systemd fallback must differ ONLY in the tag
+    /// clause. The fallback said `ATTRS{name}=="neuron *"` while the live rule said `"neuron*"` and
+    /// the devices register as "neuron virtual input" / "neuron replay input" — so a user who
+    /// followed the comment lost synthesized input entirely, silently, on the compositors the rule
+    /// exists for. Read both lines out of the shipped file and compare their match expressions.
+    #[test]
+    fn the_documented_udev_fallback_matches_the_live_rule() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packaging/linux/70-neuron.rules");
+        let body = std::fs::read_to_string(path).expect("the shipped udev rules");
+        // The MATCH expression is everything up to the permission clause: the fallback differs from
+        // the live rule by its permissions (group vs seat tag) and by nothing else.
+        let match_of = |line: &str| -> String {
+            let start = line.find("KERNEL==").expect("a KERNEL match");
+            let tail = &line[start..];
+            // Either permission clause ends the match expression: the `uaccess` tag, or a MODE/GROUP
+            // pair. Those are the ONLY differences the fallback is allowed to have.
+            let cut = tail
+                .find("TAG+=")
+                .or_else(|| tail.find("MODE="))
+                .or_else(|| tail.find("GROUP="))
+                .unwrap_or(tail.len());
+            tail[..cut].trim().trim_end_matches(',').to_string()
+        };
+        let live: Vec<String> = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#') && line.contains("KERNEL=="))
+            .map(match_of)
+            .collect();
+        let fallback: Vec<String> = body
+            .lines()
+            .filter(|line| line.trim_start().starts_with("#KERNEL=="))
+            .map(match_of)
+            .collect();
+        assert_eq!(live.len(), 4, "the live rule set changed: {live:?}");
+        assert_eq!(fallback.len(), 4, "the documented fallback set changed: {fallback:?}");
+        // Every documented rule must match a live one, in the same order minus the `plugdev` pair.
+        assert_eq!(fallback[0], live[0], "hidraw fallback drifted");
+        assert_eq!(fallback[1], live[1], "event fallback drifted");
+        assert_eq!(fallback[2], live[2], "uinput fallback drifted");
+        assert_eq!(fallback[3], live[3], "our virtual-node fallback drifted");
+    }
+
     use super::*;
 
     #[test]

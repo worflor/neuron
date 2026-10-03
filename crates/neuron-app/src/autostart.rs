@@ -355,6 +355,15 @@ pub fn set_mechanism(enabled: bool, session: neuron::desktop::Session) -> String
 /// tested on a machine that honours only one of them.
 #[cfg(target_os = "linux")]
 pub fn set_with(mechanism: Mechanism, enabled: bool, exe: &std::path::Path) -> String {
+    // Clear the OTHER registration first, whatever happens next. Two live registrations mean two
+    // copies of a tray app on two desktops, each with its own dispatchers and its own claim on the
+    // device — and the mechanism is a preference about which file to KEEP, not about which files are
+    // allowed to exist.
+    let other = match mechanism {
+        Mechanism::DesktopFile => Mechanism::SystemdUserUnit,
+        Mechanism::SystemdUserUnit => Mechanism::DesktopFile,
+    };
+    forget(other);
     match mechanism {
         Mechanism::DesktopFile => {
             let Some(dir) = desktop_path().parent().map(std::path::Path::to_path_buf) else {
@@ -363,6 +372,26 @@ pub fn set_with(mechanism: Mechanism, enabled: bool, exe: &std::path::Path) -> S
             set_in(&dir, enabled, Some(exe))
         }
         Mechanism::SystemdUserUnit => set_unit(enabled, exe),
+    }
+}
+
+/// Remove one mechanism's registration without touching the other, and say nothing about failures: it
+/// is cleanup before a write, and a registration that was never there is the normal case.
+#[cfg(target_os = "linux")]
+fn forget(mechanism: Mechanism) {
+    match mechanism {
+        Mechanism::DesktopFile => {
+            let _ = std::fs::remove_file(desktop_path());
+        }
+        Mechanism::SystemdUserUnit => {
+            let _ = std::fs::remove_file(unit_path());
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "disable", "--now", UNIT_NAME])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
     }
 }
 
@@ -409,23 +438,32 @@ fn set_unit(enabled: bool, exe: &std::path::Path) -> String {
     }
 }
 
+/// The command line BOTH mechanisms launch: the tray, never the main window.
+///
+/// One function for both formats, because they agree: a desktop entry's `Exec=` and a systemd unit's
+/// `ExecStart=` both split on whitespace unless the whole binary is quoted, so a path with a space is
+/// quoted the same way in each. The flag lives here too — the systemd arm shipped without it, which
+/// meant the full window popped open at every login on exactly the desktops that read the unit.
+#[cfg(target_os = "linux")]
+fn tray_command(exe: &std::path::Path) -> String {
+    let exe = exe.display().to_string();
+    let exe = if exe.contains(' ') { format!("\"{exe}\"") } else { exe };
+    format!("{exe} --tray")
+}
+
 /// The unit itself. `graphical-session.target` is the freedesktop activation point every
 /// systemd-integrated desktop pulls in when a graphical session starts — so the tray starts with
 /// the session, not at boot into a headless user manager with no display.
 ///
 /// `After=graphical-session-pre.target` and no `WantedBy=default.target`: the unit must never be
 /// pulled into a session-less login, where a tray app has nothing to draw on and would exit into a
-/// restart loop. It is a one-shot (`Type=oneshot`, `RemainAfterExit=no`) start, so a second login
-/// cannot accumulate copies.
+/// restart loop. `RemainAfterExit=yes` marks the start as done, so a `daemon-reload` does not run it
+/// again — the process it started is the tray itself, and nothing re-launches it.
 #[cfg(target_os = "linux")]
 const UNIT_NAME: &str = "neuron-autostart.service";
 
 #[cfg(target_os = "linux")]
 fn unit_file(exe: &std::path::Path) -> String {
-    // systemd splits ExecStart on whitespace unless the whole first argument is quoted, so a path
-    // with a space needs the quotes and nothing else does.
-    let exe = exe.display().to_string();
-    let exe = if exe.contains(' ') { format!("\"{exe}\"") } else { exe };
     format!(
         "[Unit]\n\
          Description=Neuron (tray resident)\n\
@@ -442,7 +480,7 @@ fn unit_file(exe: &std::path::Path) -> String {
          \n\
          [Install]\n\
          WantedBy=graphical-session.target\n",
-        exe
+        tray_command(exe)
     )
 }
 
@@ -475,18 +513,19 @@ fn set_in(config_dir: &std::path::Path, enabled: bool, exe: Option<&std::path::P
         return format!("autostart: cannot create {} ({err})", dir.display());
     }
     let display = exe.display();
-    // %u is deliberately absent: the entry runs once per user session, and the Exec path is
-    // quoted per the desktop entry spec so a path with spaces still parses.
+    // %u is deliberately absent: the entry runs once per user session. `Exec` is the SAME command
+    // line the systemd arm launches, from the same builder, quoting included.
     let body = format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=Neuron\n\
          Comment=Anti-Synapse device control (tray resident)\n\
-         Exec=\"{display}\" --tray\n\
+         Exec={}\n\
          TryExec={display}\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n\
-         X-GNOME-Autostart-Delay=3\n"
+         X-GNOME-Autostart-Delay=3\n",
+        tray_command(exe)
     );
     match neuron::salvage::atomic_write(&path, body.as_bytes()) {
         Ok(()) => format!("autostart: on ({})", Mechanism::DesktopFile.label()),
@@ -588,8 +627,41 @@ mod tests {
     fn a_path_with_a_space_is_quoted() {
         let unit = unit_file(std::path::Path::new("/home/a b/My Apps/neuron-app"));
         assert!(
-            unit.contains("ExecStart=\"/home/a b/My Apps/neuron-app\""),
+            unit.contains("ExecStart=\"/home/a b/My Apps/neuron-app\" --tray"),
             "{unit}"
+        );
+    }
+
+    /// Autostart launches the TRAY on every mechanism. The systemd arm shipped `ExecStart=<exe>` with
+    /// no flag, so on sway and Hyprland — the desktops that exist because they read the unit instead
+    /// of the desktop file — the full window popped open at every login.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_autostart_mechanism_launches_the_tray() {
+        let exe = std::path::Path::new("/opt/neuron/neuron-app");
+        assert_eq!(tray_command(exe), "/opt/neuron/neuron-app --tray");
+        let unit = unit_file(exe);
+        assert!(unit.contains("ExecStart=/opt/neuron/neuron-app --tray"), "{unit}");
+        // And the desktop-file arm uses the same builder, so the two cannot drift again.
+        let scratch = std::env::temp_dir().join("neuron-autostart-command-test");
+        let _ = std::fs::create_dir_all(&scratch);
+        let written = set_in(&scratch, true, Some(exe));
+        assert!(written.starts_with("autostart: on"), "{written}");
+        let body = std::fs::read_to_string(scratch.join("autostart/neuron.desktop")).expect("entry");
+        assert!(body.contains(&format!("Exec={}\n", tray_command(exe))), "{body}");
+        assert!(body.contains(&tray_command(exe)), "the same command both arms use");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// The quoting is per PATH, not per line: a space in the binary needs quotes in both formats,
+    /// and the flags stay outside them. One builder, so the two cannot drift.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_quoted_path_keeps_its_flags_outside() {
+        assert_eq!(tray_command(std::path::Path::new("/opt/neuron/neuron-app")), "/opt/neuron/neuron-app --tray");
+        assert_eq!(
+            tray_command(std::path::Path::new("/home/a b/neuron-app")),
+            "\"/home/a b/neuron-app\" --tray"
         );
     }
 
@@ -677,7 +749,10 @@ mod tests {
         // Per the desktop entry spec: a Type, the Exec that actually runs, and no shell string.
         assert!(body.starts_with("[Desktop Entry]\n"));
         assert!(body.contains("Type=Application\n"));
-        assert!(body.contains("Exec=\"/opt/neuron/bin/neuron-app\" --tray\n"));
+        // The Exec line is the SAME builder the systemd unit uses: quote the binary only when its
+        // path needs it (both the desktop-entry spec and systemd split on whitespace otherwise).
+        assert!(body.contains(&format!("Exec={}\n", tray_command(exe))), "{body}");
+        assert!(body.contains(" --tray\n"), "{body}");
         assert!(body.contains("TryExec=/opt/neuron/bin/neuron-app\n"));
         assert!(body.contains("X-GNOME-Autostart-enabled=true\n"));
         // `--tray` only means "start in tray mode"; whether the window opens is the user's

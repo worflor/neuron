@@ -13,9 +13,11 @@
 //!
 //! # Read-only, on purpose
 //!
-//! Every probe here observes: it opens no uinput device, writes no clipboard, changes no preference
-//! and spawns nothing but the compositor's own query tools. It is safe to run mid-session, on
-//! someone else's machine, over a remote shell.
+//! Every probe here observes. It writes no clipboard, changes no preference and creates no input
+//! device; two probes DO open a file for reading or writing without creating anything (`/dev/uinput`
+//! and the Razer event nodes, both plain opens that grant no capability beyond the read), and a few
+//! spawn the compositor's own query tools. It is safe to run mid-session, on someone else's machine,
+//! over a remote shell.
 
 use crate::out;
 use anyhow::Result;
@@ -207,30 +209,83 @@ fn screenshot_seam() -> Seam {
     }
 }
 
-/// AUTOSTART — what is registered, and whether it points at a binary that exists. A stale entry is
-/// the quietest failure in this file.
+/// AUTOSTART — every registration that exists, and whether each points at a binary that does.
+///
+/// BOTH mechanisms, always: the desktop-entry arm and the systemd user arm are alternatives, and a
+/// session that reads one while the other's file is still on disk would start a second copy of a
+/// tray app on the next login of the other desktop. A report that only looked at the desktop file
+/// said "not registered" on exactly the sessions that use the unit.
 #[cfg(target_os = "linux")]
 fn autostart_seam() -> Seam {
-    let entry = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config")))
-        .unwrap_or_else(|| std::path::PathBuf::from(".config"))
-        .join("autostart/neuron.desktop");
-    if !entry.exists() {
-        return Seam::blocked("autostart", "not registered (the app's ON LAUNCH selector writes it)");
-    }
-    let body = std::fs::read_to_string(&entry).unwrap_or_default();
-    match autostart_binary(&body) {
-        Some(exe) if std::path::Path::new(&exe).exists() => {
-            Seam::ok("autostart", format!("{} → {exe}", entry.display()))
+    let config = || {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config")))
+            .unwrap_or_else(|| std::path::PathBuf::from(".config"))
+    };
+    let entry = config().join("autostart/neuron.desktop");
+    let unit = config().join("systemd/user/neuron-autostart.service");
+
+    let mut found: Vec<String> = Vec::new();
+    let mut broken: Vec<String> = Vec::new();
+
+    if entry.exists() {
+        let body = std::fs::read_to_string(&entry).unwrap_or_default();
+        match autostart_binary(&body) {
+            Some(exe) if std::path::Path::new(&exe).exists() => {
+                found.push(format!("desktop file → {exe}"))
+            }
+            Some(exe) => broken.push(format!("desktop file → {exe} (missing binary)")),
+            // A file with no Exec line is worse than none: something wrote it, and starting it would
+            // do nothing. Say so rather than calling the seam ready.
+            None => broken.push("desktop file has no Exec line".to_string()),
         }
-        Some(exe) => {
-            Seam::blocked("autostart", format!("{} → {exe} (missing)", entry.display()))
-        }
-        // A file with no Exec line is worse than none: something wrote it, and starting it would
-        // do nothing. Say so rather than calling the seam ready.
-        None => Seam::blocked("autostart", format!("{} has no Exec line", entry.display())),
     }
+    if unit.exists() {
+        let body = std::fs::read_to_string(&unit).unwrap_or_default();
+        let enabled = std::process::Command::new("systemctl")
+            .args(["--user", "is-enabled", "neuron-autostart.service"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .unwrap_or_default();
+        match unit_binary(&body) {
+            Some(exe) if std::path::Path::new(&exe).exists() => {
+                found.push(format!("systemd unit ({enabled}) → {exe}"))
+            }
+            Some(exe) => broken.push(format!("systemd unit ({enabled}) → {exe} (missing binary)")),
+            None => broken.push(format!("systemd unit ({enabled}) has no ExecStart line")),
+        }
+    }
+
+    // Both registered at once is the dangerous case, so it is named as its own failure.
+    if found.len() > 1 {
+        broken.push("both mechanisms registered — two copies would start".into());
+    }
+    if !broken.is_empty() {
+        return Seam::blocked("autostart", format!("{} · {}", found.join(" · "), broken.join(" · ")));
+    }
+    if found.is_empty() {
+        return Seam::blocked(
+            "autostart",
+            "not registered (the app's ON LAUNCH selector writes it)",
+        );
+    }
+    Seam::ok("autostart", found.join(" · "))
+}
+
+/// The binary a systemd unit launches: `ExecStart=` with the quoting systemd needs for a path with a
+/// space, so the report names the same binary the unit would run.
+#[cfg(target_os = "linux")]
+fn unit_binary(body: &str) -> Option<String> {
+    let exec = body.lines().find_map(|line| line.strip_prefix("ExecStart="))?.trim();
+    let word = match exec.strip_prefix('"') {
+        Some(rest) => rest.find('"').map(|end| &rest[..end])?,
+        None => exec.split_whitespace().next()?,
+    };
+    (!word.is_empty()).then(|| word.to_string())
 }
 
 /// The binary an autostart file launches: the `Exec` line's first word, with the quoting a desktop
@@ -467,6 +522,21 @@ mod tests {
         // A file with no Exec line launches nothing, and that is a blocked seam, not a ready one.
         assert_eq!(autostart_binary("[Desktop Entry]\nType=Application\n"), None);
         assert_eq!(autostart_binary(""), None);
+    }
+
+    /// The systemd unit's binary is read with systemd's quoting, because a path with a space is the
+    /// case a naive reader gets wrong — and the report names the binary the unit would actually run.
+    #[test]
+    fn the_units_binary_is_read_through_systemd_quoting() {
+        assert_eq!(
+            unit_binary("[Service]\nExecStart=/opt/neuron/neuron-app --tray\n").as_deref(),
+            Some("/opt/neuron/neuron-app")
+        );
+        assert_eq!(
+            unit_binary("[Service]\nExecStart=\"/home/a b/neuron-app\" --tray\n").as_deref(),
+            Some("/home/a b/neuron-app")
+        );
+        assert_eq!(unit_binary("[Service]\nType=oneshot\n"), None);
     }
 
     /// A locked session must be visible as such: it is the one condition that makes every other
