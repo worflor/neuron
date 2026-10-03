@@ -28,6 +28,8 @@ mod autostart;
 mod beacon;
 #[cfg(target_os = "linux")]
 mod bridge_enable;
+#[cfg(target_os = "linux")]
+mod overlay_region_linux;
 mod binding_list;
 mod buttonfw;
 mod capture;

@@ -58,7 +58,10 @@ tray-icon = "0.24"
 global-hotkey = "0.8"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.18"
+# `v3_24` is what exposes GtkEventControllerKey, which the region selector needs to answer Escape —
+# and every version gate gtk-rs has is satisfied by the GTK 4 we build against. Without it the binding
+# simply does not exist, and a selection overlay that cannot be cancelled is a trap.
+gtk = { version = "0.18", features = ["v3_24"] }
 # The native-fault phoenix handler (fork/exec/sigaction) and the shutdown socket live in main.
 libc = "0.2"
 

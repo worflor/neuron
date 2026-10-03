@@ -88,10 +88,37 @@ enum Cmd {
     Quit,
 }
 
+/// What a command does to the window being up or down.
+///
+/// Pure, because "does the second notification appear at all" is the bug this exists for: visibility
+/// lived only in the `hide` arm of the command match, so nothing could ever raise a window again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Visibility {
+    Raise,
+    Lower,
+    Stay,
+}
+
+/// The command's visibility effect. Every command that gives the surface something to draw raises it —
+/// including a plain `Push`, because a weave surface that was hidden and is now given points would
+/// otherwise draw into nothing — and only `End` and `Quit` take it down.
+#[must_use]
+fn visibility_of(cmd: &Cmd) -> Visibility {
+    match cmd {
+        Cmd::End | Cmd::Quit => Visibility::Lower,
+        Cmd::Push(_) | Cmd::Hint(_) | Cmd::Recognized(_) => Visibility::Raise,
+        Cmd::Begin(_) | Cmd::Stack(..) => Visibility::Raise,
+    }
+}
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static QUEUE: OnceLock<Mutex<VecDeque<(u64, Cmd)>>> = OnceLock::new();
 
 fn send(id: u64, cmd: Cmd) {
+    // The proof tap renders here rather than in `apply`, so a proof run needs no window, no GTK tick and
+    // no event loop — it is a harness for looking at frames, and on a machine with no display those are
+    // the only thing it can give. The frames come out of the same `draw` the window uses.
+    record(&cmd);
     QUEUE
         .get_or_init(|| Mutex::new(VecDeque::new()))
         .lock()
@@ -166,6 +193,16 @@ struct Surface {
     /// which shape this window is: a centred square for the weave surfaces, a full-height column for
     /// the notification stack. Chosen by the first command and kept for the window's life.
     column: bool,
+    /// Whether the window is up. Derived from the command stream rather than assumed: `show_all` is
+    /// needed the first time (the child drawing area starts hidden) and only `show` afterwards.
+    shown: bool,
+    /// The window's height in pixels, which the proof tap needs to render a frame the same size the
+    /// window is.
+    height: i32,
+    /// The window's last top-left, so a placement that has not changed asks the window manager for
+    /// nothing. A card stack pushes this command every tick, and a move request per tick is a
+    /// ConfigureRequest per tick on X11 and a request the Wayland protocol has no way to satisfy.
+    origin: Option<(i32, i32)>,
 }
 
 impl Surface {
@@ -205,10 +242,18 @@ impl Surface {
         let frame = Rc::new(RefCell::new(Frame::default()));
         let draw_frame = frame.clone();
         area.connect_draw(move |_, ctx| {
-            let mut frame = draw_frame.borrow_mut();
-            frame.frame = frame.frame.wrapping_add(1);
-            draw(ctx, &frame, h as f64);
-            drop(frame);
+            // A panic inside a glib signal marshal is an ABORT, not an unwind: the marshaller is
+            // `extern "C"` and does not catch. So the draw is contained here, where a failed frame is one
+            // missed frame, rather than left to take the process — and the phoenix — down with it. Every
+            // other callback in this app is walled the same way; this one was not.
+            let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut frame = draw_frame.borrow_mut();
+                frame.frame = frame.frame.wrapping_add(1);
+                draw(ctx, &frame, h as f64);
+            }));
+            if drawn.is_err() {
+                eprintln!("[neuron] an overlay frame failed to draw; the surface keeps its last one");
+            }
             gtk::glib::Propagation::Proceed
         });
         Some(Self {
@@ -216,7 +261,44 @@ impl Surface {
             area,
             frame,
             column,
+            height: h,
+            shown: false,
+            origin: None,
         })
+    }
+
+    /// Put the window on screen, once, and keep the bookkeeping honest.
+    ///
+    /// Visibility is a function of the command stream, not a one-way transition at creation: a GTK window
+    /// starts hidden, `End` hides it, and a later `Begin`/`Stack` has to raise it again. Showing once at
+    /// creation and hiding on the first `End` — which is what this did, and there was no `show()` at all
+    /// — means every card after the first is drawn into a window nobody can see, and those cards are the
+    /// only proof a user has that a write landed.
+    fn raise(&mut self) {
+        if self.shown {
+            self.window.show();
+            return;
+        }
+        self.window.show_all();
+        self.shown = true;
+    }
+
+    /// Take it down, keeping the flag so a later `raise` goes back through `show_all`.
+    fn lower(&mut self) {
+        if !self.shown {
+            return;
+        }
+        self.window.hide();
+        self.shown = false;
+    }
+
+    /// Move the window only when it is not already there.
+    fn move_to(&mut self, at: (i32, i32)) {
+        if self.origin == Some(at) {
+            return;
+        }
+        self.window.move_(at.0, at.1);
+        self.origin = Some(at);
     }
 
     /// Centre the weave square on the pointer, or on the monitor's middle when this session will not
@@ -227,47 +309,32 @@ impl Surface {
     /// screen on Wayland (measured on GNOME 50 / GTK 4), which is a plausible lie: the square landed
     /// in the display's top-left corner on every Wayland session. The seam knows which desktops can
     /// answer at all, and refuses honestly on the ones that cannot.
-    fn center_on_pointer(&self) {
-        let Some(display) = gtk::gdk::Display::default() else {
+    fn center_on_pointer(&mut self) {
+        let Some(at) = weave_origin(neuron::desktop_act::cursor(), primary_monitor().as_ref().map(monitor_rect))
+        else {
             return;
         };
-        let Some(monitor) = display.primary_monitor().or_else(|| display.monitor(0)) else {
-            return;
-        };
-        let bounds = monitor.geometry();
-        let middle = (
-            bounds.x() + bounds.width() / 2,
-            bounds.y() + bounds.height() / 2,
-        );
-        let at = neuron::desktop_act::cursor().unwrap_or(middle);
-        self.window.move_(at.0 - WEAVE / 2, at.1 - WEAVE / 2);
+        self.move_to(at);
     }
 
     /// Put the card column on `place` (fractions of the monitor): the column block is centred on x,
     /// clamped on-screen, and the cards grow DOWN from the top half or UP from the bottom half — the
     /// same corner rule the Windows renderer uses, so a corner placement hugs that corner and a
     /// centre placement sits centred.
-    fn place_column(&self, place: (f32, f32)) {
-        let Some(display) = gtk::gdk::Display::default() else {
+    fn place_column(&mut self, place: (f32, f32)) {
+        let Some(bounds) = primary_monitor().as_ref().map(monitor_rect) else {
             return;
         };
-        let Some(monitor) = display.primary_monitor().or_else(|| display.monitor(0)) else {
-            return;
-        };
-        let bounds = monitor.geometry();
-        let anchor_x = bounds.x() + (place.0.clamp(0.0, 1.0) * bounds.width() as f32) as i32;
-        let x = (anchor_x - COLUMN_CX as i32)
-            .clamp(bounds.x(), bounds.x() + bounds.width() - COLUMN_W)
-            .max(bounds.x() - (COLUMN_W - COLUMN_CX as i32));
-        self.window.move_(x, bounds.y());
         self.frame.borrow_mut().top_corner = place.1 < 0.5;
+        self.move_to((column_x(place.0, bounds), bounds.y));
     }
 
-    fn apply(&self, cmd: Cmd) {
+    fn apply(&mut self, cmd: Cmd) {
         // Placement work (`center_on_pointer` / `place_column`) runs OUTSIDE the frame borrow: it
         // reaches into GDK and reads back the placement, and a RefCell must not be live across it.
         let mut place = None;
         let mut recenter = false;
+        let visibility = visibility_of(&cmd);
         {
             let mut frame = self.frame.borrow_mut();
             match cmd {
@@ -290,8 +357,16 @@ impl Surface {
                     frame.tail = tail;
                     place = Some(at);
                 }
-                Cmd::End | Cmd::Quit => self.window.hide(),
+                Cmd::End | Cmd::Quit => {}
             }
+        }
+        // Raise BEFORE placing, so the first frame is already where it belongs: a window moved while
+        // hidden is a request the window manager may answer only after the map, which reads as a card
+        // that lands in the wrong place for a moment.
+        match visibility {
+            Visibility::Raise => self.raise(),
+            Visibility::Lower => self.lower(),
+            Visibility::Stay => {}
         }
         if let Some(at) = place {
             self.place_column(at);
@@ -320,6 +395,10 @@ fn ensure_gtk_tick() {
                 while gtk::events_pending() {
                     gtk::main_iteration_do(false);
                 }
+                // A region selector asked for a drag. This is the only thread that may touch GTK, so the
+                // request is served here rather than by the caller; the selector runs its own bounded
+                // pump and answers through the channel it was sent with.
+                crate::overlay_region_linux::serve_pending();
             },
         );
         *slot.borrow_mut() = Some(timer);
@@ -355,14 +434,14 @@ fn pump() {
                 }
             }
             if all.contains_key(&id) {
-                if let Some(surface) = all.get(&id) {
+                if let Some(surface) = all.get_mut(&id) {
                     surface.apply(cmd);
                 }
             } else {
                 let monitor_h = gtk::gdk::Display::default()
                     .and_then(|display| display.primary_monitor().or_else(|| display.monitor(0)))
                     .map_or(WEAVE, |monitor| monitor.geometry().height());
-                if let Some(surface) = Surface::new(want_column, monitor_h) {
+                if let Some(mut surface) = Surface::new(want_column, monitor_h) {
                     ensure_gtk_tick();
                     surface.apply(cmd);
                     all.insert(id, surface);
@@ -373,6 +452,234 @@ fn pump() {
 }
 
 // ── drawing primitives ─────────────────────────────────────────────────────────────────────────
+
+// ── the notification PROOF TAP ─────────────────────────────────────────────────────────────────
+// Windows records composed frames out of its renderer. The Linux renderer draws into a GTK window, whose
+// pixels a client cannot read back, so this tap renders each command into an offscreen surface through
+// the SAME `draw` the window uses and writes that as a PNG.
+//
+// That is a real proof and not a substitute for one: it exercises the notification engine, the card
+// layout and the renderer together, which is exactly what `--notif-proof` is for. It is not proof of
+// VISIBILITY — that only a human looking at the screen can do — and the arm says so when it runs.
+
+/// Where recorded frames go, and how many have been written.
+struct ProofTap {
+    dir: std::path::PathBuf,
+    /// Kept after a disarm, because the harness reads the count AFTER disarming: `proof_disarm` then
+    /// `proof_frames` is the order every caller uses, and a disarm that destroyed the counter reported
+    /// zero frames for a run that wrote a hundred.
+    armed: bool,
+    written: u32,
+    /// The nearest-neighbour magnification the harness asks for. Applied by the caller's crop on
+    /// Windows; on Linux the frames are written at their own size, because a magnified card column is
+    /// 1408px wide and nobody reviews that.
+    scale: u32,
+}
+
+static PROOF: std::sync::OnceLock<Mutex<Option<ProofTap>>> = std::sync::OnceLock::new();
+
+fn proof() -> &'static Mutex<Option<ProofTap>> {
+    PROOF.get_or_init(|| Mutex::new(None))
+}
+
+/// Arm the tap. See [`crate::overlay::proof_arm`].
+pub(crate) fn proof_arm(dir: &str, scale: u32) {
+    let dir = std::path::PathBuf::from(dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let mut tap = proof()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *tap = Some(ProofTap {
+        dir,
+        armed: true,
+        written: 0,
+        scale: scale.max(1),
+    });
+}
+
+/// How many frames have been written so far.
+pub(crate) fn proof_frames() -> u32 {
+    proof()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map_or(0, |tap| tap.written)
+}
+
+/// Stop recording. The counter survives, so a caller can read the total after disarming.
+pub(crate) fn proof_disarm() {
+    if let Some(tap) = proof()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        tap.armed = false;
+    }
+}
+
+/// Render one command offscreen and write it, if the tap is armed. Called from [`send`], so it sees every
+/// command the engine produces.
+fn record(cmd: &Cmd) {
+    // The same shape rule `pump` uses: a stack is the card column, everything else the weave square. The
+    // column is as tall as the monitor would be, which is why a recorded column has empty space below it
+    // rather than a card that ends mid-window.
+    let column = matches!(cmd, Cmd::Stack(..));
+    // A fixed height rather than the monitor's: a proof run must not need a display — this path has no
+    // window and no GTK tick — and a recorded frame is a picture of the CARDS, which fit well inside 900
+    // pixels. Asking GDK here crashed the harness on a headless run with "GDK has not been initialized",
+    // which is the whole reason the tap moved out of `apply`.
+    let height = WEAVE;
+    let (dir, index, scale) = {
+        let mut guard = proof()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(tap) = guard.as_mut().filter(|tap| tap.armed) else {
+            return;
+        };
+        let index = tap.written;
+        (tap.dir.clone(), index, tap.scale)
+    };
+    // The shadow frame is built from the command, exactly as the live one is: a recorder that drew
+    // something else would be proof of the recorder.
+    let mut frame = Frame::default();
+    match cmd {
+        Cmd::Begin(mode) => {
+            frame.mode = Some(mode.clone());
+            frame.top_corner = column;
+        }
+        Cmd::Push(points) => frame.points = points.clone(),
+        Cmd::Hint(hint) => frame.hint = hint.clone(),
+        Cmd::Recognized(hit) => frame.recognized = Some(*hit),
+        Cmd::Stack(slots, mode, _, digest, tail) => {
+            frame.mode = Some(WeaveMode::NotifyStack);
+            frame.slots = slots.clone();
+            frame.notification_mode = *mode;
+            frame.digest = Some(digest.clone());
+            frame.tail = *tail;
+            frame.top_corner = column;
+        }
+        Cmd::End | Cmd::Quit => return,
+    }
+    let width = if column { COLUMN_W } else { WEAVE };
+    let mut surface = match gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, width, height) {
+        Ok(surface) => surface,
+        Err(_) => return,
+    };
+    if let Ok(ctx) = gtk::cairo::Context::new(&surface) {
+        ctx.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+        let _ = ctx.paint();
+        draw(&ctx, &frame, f64::from(height));
+    }
+    let _ = scale;
+    let path = dir.join(format!("frame-{index:04}.png"));
+    // Counted only once the file is on disk, so the harness's total is what can be looked at.
+    if write_png_surface(&mut surface, &path) {
+        if let Some(tap) = proof()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            tap.written = tap.written.max(index + 1);
+        }
+    }
+}
+
+/// Write an `ImageSurface` to a PNG. Test-and-harness glue: the shipping renderer has no PNG path, and
+/// gdk-pixbuf's `from_surface` lives in the Cairo interop module this build does not enable.
+/// Returns whether the file is on disk, so a caller can count what it can show rather than what it tried.
+fn write_png_surface(surface: &mut gtk::cairo::ImageSurface, path: &std::path::Path) -> bool {
+    let (w, h) = (surface.width(), surface.height());
+    let stride = surface.stride() as usize;
+    let Ok(data) = surface.data() else { return false };
+    let bytes: &[u8] = &data;
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let i = y as usize * stride + x as usize * 4;
+            let (b, g, r) = (bytes[i], bytes[i + 1], bytes[i + 2]);
+            rgb.extend_from_slice(&[r, g, b]);
+        }
+    }
+    let rowstride = w as usize * 3;
+    let pixbuf = gtk::gdk::gdk_pixbuf::Pixbuf::from_bytes(
+        &gtk::glib::Bytes::from_owned(rgb),
+        gtk::gdk::gdk_pixbuf::Colorspace::Rgb,
+        false,
+        8,
+        w,
+        h,
+        rowstride as i32,
+    );
+    match pixbuf.savev(path.to_str().unwrap_or_default(), "png", &[]) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("[neuron] proof frame {} not written: {error}", path.display());
+            false
+        }
+    }
+}
+
+/// A monitor's rectangle in desktop coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rect {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+/// The primary monitor, or the first one, as this session reports it. `None` when there is no display
+/// at all — the honest answer on a headless session, and every placement below then declines.
+fn primary_monitor() -> Option<gtk::gdk::Monitor> {
+    let display = gtk::gdk::Display::default()?;
+    display.primary_monitor().or_else(|| display.monitor(0))
+}
+
+fn monitor_rect(monitor: &gtk::gdk::Monitor) -> Rect {
+    let geometry = monitor.geometry();
+    Rect {
+        x: geometry.x(),
+        y: geometry.y(),
+        width: geometry.width(),
+        height: geometry.height(),
+    }
+}
+
+/// Where the weave square's top-left goes: centred on the pointer, or on the monitor's middle when
+/// this session will not say where the pointer is.
+///
+/// Pure, because "where did the square land" is the question a user asks when it landed in a corner, and
+/// that was the bug: asking GDK off an event returns `(0, 0)` with a valid screen on Wayland, so the square
+/// sat in the display's top-left on every compositor session. [`neuron::desktop_act::cursor`] answers per
+/// desktop and refuses honestly on the ones that cannot.
+#[must_use]
+fn weave_origin(pointer: Option<(i32, i32)>, bounds: Option<Rect>) -> Option<(i32, i32)> {
+    let bounds = bounds?;
+    let (px, py) = pointer.unwrap_or((bounds.x + bounds.width / 2, bounds.y + bounds.height / 2));
+    Some((px - WEAVE / 2, py - WEAVE / 2))
+}
+
+/// The card column's left edge for a placement fraction: the column is centred on the anchor, then pulled
+/// back on-screen when the anchor would push it off.
+///
+/// Pure, because the clamp is the part that is wrong when it is wrong, and it can be tested without a
+/// display.
+#[must_use]
+fn column_x(place_x: f32, bounds: Rect) -> i32 {
+    let anchor = bounds.x + (place_x.clamp(0.0, 1.0) * bounds.width as f32) as i32;
+    // Centred on the anchor, then clamped to the monitor. This used to carry a second `.max` for a
+    // "leftward pull" — which could never do anything, because the clamp had already put the answer at
+    // or above `bounds.x`. It read as a safeguard and was dead code, which is the kind that hides a real
+    // bug: at `place_x == 0` the column now sits fully on screen, a little right of the anchor.
+    //
+    // The upper bound is `max(0)`-ed because a monitor NARROWER than the column inverts the range, and
+    // `clamp` panics on `min > max`. A narrow monitor is a real thing — a 800×600 panel, a virtual
+    // desktop squeezed into one column — and the honest answer for a surface wider than its screen is
+    // that it starts at the screen's edge and is clipped by the rest.
+    let left = bounds.x;
+    let right = bounds.x + (bounds.width - COLUMN_W).max(0);
+    (anchor - COLUMN_CX as i32).clamp(left, right)
+}
 
 /// A rounded-rectangle path, centred on (cx, cy). Cairo has no rounded-rect primitive, and this is
 /// the shape every card, chip and pill in the design language is built from.
@@ -1296,6 +1603,107 @@ fn draw(ctx: &gtk::cairo::Context, frame: &Frame, h: f64) {
 mod tests {
     use super::*;
 
+    /// A command that gives the surface something to draw brings it back up, and only the two commands
+    /// that end a surface take it down.
+    ///
+    /// This is the whole of the bug that made every notification after the first invisible: visibility
+    /// lived only in the `hide` arm of the command match, so no command could ever raise a window again
+    /// — and the confirmation cards are the only proof a user has that a write landed.
+    #[test]
+    fn a_command_that_draws_raises_the_window_again() {
+        let drawing = [
+            Cmd::Begin(crate::overlay::WeaveMode::Dial {
+                value: "50".into(),
+                device: "mouse".into(),
+                fill: 0.5,
+                glow: 0.0,
+                mic: false,
+                muted: false,
+            }),
+            Cmd::Push(vec![(1.0, 2.0)]),
+            Cmd::Hint(None),
+            Cmd::Recognized(true),
+            Cmd::Stack(
+                vec![],
+                0,
+                (0.5, 0.5),
+                DigestView {
+                    count: 0,
+                    glyphs: Vec::new(),
+                    title: String::new(),
+                    value: String::new(),
+                    alpha: 1.0,
+                    reveal: 1.0,
+                },
+                0,
+            ),
+        ];
+        for (index, cmd) in drawing.iter().enumerate() {
+            assert_eq!(
+                visibility_of(cmd),
+                Visibility::Raise,
+                "drawing command {index} has to raise the window"
+            );
+        }
+        assert_eq!(visibility_of(&Cmd::End), Visibility::Lower);
+        assert_eq!(visibility_of(&Cmd::Quit), Visibility::Lower);
+    }
+
+    /// The weave square lands on the pointer, and on the monitor's middle when the desktop cannot say
+    /// where the pointer is — never in a corner, which is what asking GDK off an event produced.
+    #[test]
+    fn the_weave_square_is_centred_on_the_pointer_or_the_middle() {
+        let screen = Some(Rect { x: 0, y: 0, width: 1920, height: 1080 });
+        assert_eq!(
+            weave_origin(Some((1000, 500)), screen),
+            Some((1000 - WEAVE / 2, 500 - WEAVE / 2)),
+            "on the pointer"
+        );
+        assert_eq!(
+            weave_origin(None, screen),
+            Some((960 - WEAVE / 2, 540 - WEAVE / 2)),
+            "no pointer means the middle, not the origin"
+        );
+        // A monitor whose origin is not zero — the second screen of a pair, or an X11 virtual desktop.
+        let right = Some(Rect { x: 1920, y: 0, width: 1920, height: 1080 });
+        assert_eq!(
+            weave_origin(None, right),
+            Some((1920 + 960 - WEAVE / 2, 540 - WEAVE / 2)),
+            "the middle of THAT monitor"
+        );
+        // No display at all: no placement, rather than a guess at (0,0).
+        assert_eq!(weave_origin(Some((10, 10)), None), None);
+    }
+
+    /// The card column is centred on the placement anchor and never pushed off the monitor.
+    #[test]
+    fn the_card_column_stays_on_the_monitor() {
+        let screen = Rect { x: 0, y: 0, width: 1920, height: 1080 };
+        let centred = column_x(0.5, screen);
+        assert_eq!(
+            centred,
+            960 - COLUMN_CX as i32,
+            "a centre placement centres the column"
+        );
+        // Both edges: an anchor near either side pulls the column back rather than off-screen.
+        assert_eq!(column_x(0.0, screen), 0, "the left anchor sits the column fully on screen");
+        assert!(
+            column_x(1.0, screen) <= screen.width - COLUMN_W,
+            "the right edge stays on screen: {}",
+            column_x(1.0, screen)
+        );
+        assert!(column_x(0.99, screen) >= 0, "and the left edge");
+        // Out-of-range fractions are clamped rather than trusted: a placement pref is user data.
+        assert_eq!(column_x(-5.0, screen), column_x(0.0, screen));
+        assert_eq!(column_x(9.0, screen), column_x(1.0, screen));
+        // A monitor narrower than the column: no placement is fully on screen, and `clamp` panics on an
+        // inverted range, so this is the case that crashes a small display today.
+        let narrow = Rect { x: 0, y: 0, width: 200, height: 600 };
+        assert_eq!(column_x(0.5, narrow), 0, "it starts at the edge and is clipped, not a panic");
+        let narrow_right = Rect { x: 1000, y: 0, width: 120, height: 600 };
+        assert_eq!(column_x(0.5, narrow_right), 1000, "on the far monitor, at ITS edge");
+    }
+
     /// Save through GdkPixbuf, which the app already links: cairo-rs only exposes `write_to_png`
     /// behind a feature the shipping app has no reason to enable. Test-only glue — the renderer has
     /// no PNG path of its own.
@@ -1328,6 +1736,55 @@ mod tests {
         pixbuf
             .savev(path.to_str().expect("utf-8 path"), "png", &[])
             .unwrap_or_else(|err| panic!("write {}: {err}", path.display()));
+    }
+
+    /// WINDOW LIFECYCLE — the regression test for "the overlay never shows".
+    ///
+    /// `is_visible` is GTK's own answer to "did you ask this window to be on screen", which is exactly the
+    /// state this bug lived in: no code called `show()` at all, so every card after the first was drawn
+    /// into a window nobody could see. Whether the COMPOSITOR then maps a keep-above window is a separate
+    /// question a human answers by looking — this pins the half that is code.
+    ///
+    /// Needs a display, so it is one of the ignored tests:
+    /// ```text
+    /// cargo test -p neuron-app --bin neuron-app -- --ignored overlay::linux::tests::a_card_column_comes_back
+    /// ```
+    #[test]
+    #[ignore = "needs a display — drives real GTK windows"]
+    fn a_card_column_comes_back_after_it_was_taken_down() {
+        if gtk::init().is_err() {
+            eprintln!("no display; skipping");
+            return;
+        }
+        let Some(mut surface) = Surface::new(true, 800) else {
+            eprintln!("no display; skipping");
+            return;
+        };
+        let digest = DigestView {
+            count: 0,
+            glyphs: Vec::new(),
+            title: String::new(),
+            value: String::new(),
+            alpha: 1.0,
+            reveal: 1.0,
+        };
+        let stack = |i: u32| Cmd::Stack(vec![], 0, (0.5, 0.02), digest.clone(), i);
+
+        // A GTK window starts hidden, and a card brings it up.
+        assert!(!surface.shown, "a fresh surface is not up");
+        surface.apply(stack(0));
+        assert!(surface.shown && surface.window.is_visible(), "the first card shows");
+
+        // The stack empties: it goes away.
+        surface.apply(Cmd::End);
+        assert!(!surface.shown && !surface.window.is_visible(), "an empty stack hides");
+
+        // And a LATER card shows again — the case that was broken, and the one a user notices.
+        surface.apply(stack(1));
+        assert!(surface.shown && surface.window.is_visible(), "the second card shows too");
+
+        surface.apply(Cmd::Quit);
+        assert!(!surface.window.is_visible(), "quitting takes it down");
     }
 
     /// RENDER HARNESS — writes each surface to a PNG so the design can be looked at without a device,
