@@ -46,6 +46,32 @@ pub mod capture;
 pub mod bridge;
 pub mod cast;
 pub mod clipboard;
+
+/// The suite's lock for process-global seams.
+///
+/// Several seams in this crate are process-global by nature — the IPC spawn policy
+/// ([`ipc`]), the GNOME Desktop Bridge transport ([`bridge`]), the desktop-act command recorder
+/// ([`desktop_act`]) — because that is the only shape a real desktop has. Tests that install one of
+/// them take THIS lock, and the lock is the reason there is one: two guards over one global is a
+/// flake that presents as a product bug, and a test that silently runs against another test's stub is
+/// how a broken reply parser stays green.
+///
+/// Not `#[cfg(test)]`: an integration test in `tests/` drives the same seams, and a lock the
+/// integration suite cannot take is a lock it will deadlock on.
+#[doc(hidden)]
+pub mod testkit {
+    use std::sync::{Mutex, OnceLock};
+
+    /// Take it before installing a process-global seam, and hold it for the whole test.
+    pub fn seam_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+/// One bounded subprocess helper for every Linux seam that shells out (see [`ipc`]).
+pub mod ipc;
 pub mod clipboard_transform;
 #[cfg(target_os = "linux")]
 pub(crate) mod clipboard_linux;
@@ -55,6 +81,11 @@ pub mod curtain;
 pub mod device;
 #[cfg(target_os = "linux")]
 pub mod desktop;
+#[cfg(target_os = "linux")]
+pub mod desktop_act;
+pub mod pointer_seen;
+#[cfg(target_os = "linux")]
+pub mod x11_wm;
 pub mod dialect;
 pub mod dpi_origin;
 pub mod discover;

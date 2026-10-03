@@ -32,8 +32,6 @@
 //! which agent would fix it.
 
 use serde_json::Value;
-use std::process::Command;
-use std::time::Duration;
 
 /// What the session's desktop is, for the fixes that differ per family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,42 +176,13 @@ pub const PROVIDER_HYPRLAND: &str = "hyprland";
 pub const PROVIDER_X11: &str = "x11";
 pub const PROVIDER_NONE: &str = "none";
 
-/// The IPC commands are asked on a focus cadence (and once per context capture), so they get a
-/// ceiling: a wedged compositor must not wedge neuron.
-const IPC_TIMEOUT: Duration = Duration::from_millis(400);
-
-/// Run one fixed-argv query and hand back its stdout. `None` when the tool is absent, fails, or
-/// takes too long — a missing compositor tool is a normal state, not an error to report upward.
+/// Ask one compositor tool a question. The deadline and the pipe draining live in [`crate::ipc`], so
+/// every Linux seam that shells out has one discipline rather than three: a tool that hangs is
+/// killed, and an answer bigger than a pipe buffer (a real `swaymsg -t get_tree -r` on a busy session
+/// is several hundred KiB) arrives whole instead of deadlocking and being reported as "no desktop".
 fn query(program: &str, args: &[&str]) -> Option<String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    // A deadline rather than an unbounded wait: `wait_with_output` blocks forever if the tool hangs,
-    // and this runs on a thread that also serves a button press.
-    let deadline = std::time::Instant::now() + IPC_TIMEOUT;
-    loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            if !status.success() {
-                return None;
-            }
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let argv: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+    crate::ipc::ask(program, &argv).ok()
 }
 
 /// The sway tree, as windows. `swaymsg -t get_tree -r` returns the whole layout tree; this keeps the
@@ -369,6 +338,43 @@ fn focused_from_file() -> Option<Window> {
         minimized: false,
         rect: None,
     })
+}
+
+/// Which agent can be ASKED TO ACT on a window, which is a different question from which one names
+/// the focused window.
+///
+/// A focus file says "this pid is focused" and nothing about whether that agent will raise a window;
+/// the GNOME bridge can do everything, a KWin script that only publishes focus can do nothing, and
+/// sway's IPC can do some things and not others. So the act chain is resolved by what each agent
+/// actually supports, in the same order as the focus chain, and it is resolved SEPARATELY on purpose:
+/// a desktop can answer focus from one agent and act through another.
+pub const ACT_BRIDGE: &str = "bridge";
+pub const ACT_SWAY: &str = "sway";
+pub const ACT_I3: &str = "i3";
+pub const ACT_HYPRLAND: &str = "hyprland";
+pub const ACT_X11: &str = "x11";
+pub const ACT_NONE: &str = "none";
+
+/// The agent that can address a window here, in chain order.
+#[must_use]
+pub fn act_provider() -> &'static str {
+    // The shell bridge first: it is the only agent that can do everything, so if it is up it wins.
+    if crate::bridge::present() {
+        return ACT_BRIDGE;
+    }
+    if std::env::var_os("SWAYSOCK").is_some() && sway_msg(&["-t", "get_tree", "-r"]).is_some() {
+        return ACT_SWAY;
+    }
+    if std::env::var_os("I3SOCK").is_some() && i3_windows().is_some() {
+        return ACT_I3;
+    }
+    if hyprland_focused().is_some() {
+        return ACT_HYPRLAND;
+    }
+    if !crate::app::x11_windows().is_empty() {
+        return ACT_X11;
+    }
+    ACT_NONE
 }
 
 /// Which agent is answering focus, in chain order and without the pid→exe resolution: "is

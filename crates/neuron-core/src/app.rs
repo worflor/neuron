@@ -101,7 +101,27 @@ pub fn forget_foreground_memo() {
 pub(crate) use linux::focus_file_pair as linux_focus_file_pair;
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{exe_for_pid, x11_active_window, x11_focused_window, x11_windows};
+pub(crate) use linux::{
+    exe_for_pid, x11_active_window, x11_focused_window, x11_windows, X11,
+};
+
+/// Where the pointer is, when this platform can say for certain. `None` everywhere it cannot — which
+/// on Linux means every Wayland session, where the compositor tells a client only about motion on its
+/// own surfaces. The caller falls back to [`crate::pointer_seen`], which is last-known rather than
+/// certain, and says which one it got.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn x11_pointer() -> Option<(i32, i32)> {
+    crate::x11_wm::pointer_position()
+}
+
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub fn x11_pointer() -> Option<(i32, i32)> {
+    None
+}
+
+#[cfg(target_os = "linux")]
 
 #[cfg(target_os = "linux")]
 pub fn foreground_app() -> Option<String> {
@@ -193,147 +213,54 @@ mod linux {
         ))
     }
 
-    /// Every X window that is a real application window, as desktop windows: mapped, visible, with
-    /// a name. XWayland clients are the whole of this list under a Wayland compositor, and the whole
-    /// desktop on Xorg — the same truth EWMH has always given an X tool, now shaped like every other
-    /// provider's answer.
-    pub(crate) fn x11_windows() -> Vec<crate::desktop::Window> {
-        x11_window_list()
-    }
-
-    /// The X11 arm's focused window, in the same shape.
-    pub(crate) fn x11_focused_window() -> Option<crate::desktop::Window> {
-        x11_window_list().into_iter().find(|window| window.focused)
-    }
-
-    /// `XEnumWindows` with a callback: the only way to walk a display's windows from C, so the
-    /// closure does the filtering and this owns the Xlib state.
-    fn x11_window_list() -> Vec<crate::desktop::Window> {
-        struct Search {
-            x: *const X11,
-            pid_atom: x::Atom,
-            class_atom: x::Atom,
-            active_atom: x::Atom,
-            windows: Vec<crate::desktop::Window>,
-        }
-        extern "C" fn collect(
-            d: *mut core::ffi::c_void,
-            win: x::Window,
-            arg: *mut core::ffi::c_void,
-        ) -> i32 {
-            // SAFETY: `arg` is the `Search` this call was made with, and the Xlib function
-            // signatures are the ones declared above.
-            unsafe {
-                let search = &mut *arg.cast::<Search>();
-                let x = &*search.x;
-                if search.windows.len() >= 64 {
-                    return 0; // 64 is a wall, not a taskbar
-                }
-                let Some(title) = window_title(x, d, win) else { return 1 };
-                if title.trim().is_empty() {
-                    return 1;
-                }
-                let attributes = x.get_attributes.and_then(|get| {
-                    let mut attrs = XWindowAttributes::default();
-                    // SAFETY: `attrs` is ours and the call only fills it.
-                    (get)(d, win, &raw mut attrs).eq(&0).then_some(attrs)
-                });
-                // IsViewable == 2: unmapped windows and icon windows are not candidates.
-                if attributes.as_ref().is_some_and(|attrs| attrs.map_state != 2) {
-                    return 1;
-                }
-                let pid = x
-                    .property(d, win, search.pid_atom)
-                    .and_then(|bytes| <[u8; 4]>::try_from(bytes.as_slice()).ok())
-                    .map(u32::from_ne_bytes)
-                    .unwrap_or_default();
-                let app_id = x
-                    .property(d, win, search.class_atom)
-                    .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
-                    .map(|class| class.split('\0').nth(1).unwrap_or(&class).to_string())
-                    .unwrap_or_default();
-                let active = x.property(d, (x.root)(d), search.active_atom)
-                    .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
-                    .map(u64::from_ne_bytes)
-                    .unwrap_or_default();
-                search.windows.push(crate::desktop::Window {
-                    id: win,
-                    pid,
-                    title: title.clone(),
-                    app_id,
-                    focused: win == active,
-                    minimized: false,
-                    rect: attributes.map(|attrs| {
-                        (attrs.x, attrs.y, attrs.x + attrs.width, attrs.y + attrs.height)
-                    }),
-                });
-                1
-            }
-        }
-
-        let Some(x) = X11::open() else { return Vec::new() };
-        let Some(walk) = x.enum_windows else { return Vec::new() };
-        // SAFETY: XOpenDisplay(NULL) opens the caller's default display; closed on the same thread
-        // at the end of this function.
-        let d = unsafe { (x.open)(std::ptr::null()) };
-        if d.is_null() {
-            return Vec::new();
-        }
-        let mut search = Search {
-            x: &raw const x,
-            pid_atom: x.intern(d, b"_NET_WM_PID"),
-            class_atom: x.intern(d, b"WM_CLASS"),
-            active_atom: atom_active_window(d, &x),
-            windows: Vec::new(),
-        };
-        // SAFETY: the callback matches XEnumWindows' signature and only reads what `search` owns.
-        unsafe { walk(d, collect as *mut core::ffi::c_void, (&raw mut search).cast()) };
-        let mut windows = search.windows;
-        windows.sort_by_key(|window| window.id);
-        // SAFETY: symmetric close of the handle opened above, same thread.
-        unsafe { (x.close)(d) };
-        windows
-    }
-
-    /// A window's title, or `None` when it has none (a dock icon, a menu).
-    fn window_title(x: &X11, d: *mut core::ffi::c_void, win: x::Window) -> Option<String> {
-        if let Some(fetch) = x.fetch_name {
-            let mut name: *mut u8 = std::ptr::null_mut();
-            // SAFETY: on success XFetchName allocates a buffer Xlib owns; it is freed below.
-            if unsafe { fetch(d, win, &raw mut name) } != 0 && !name.is_null() {
-                // SAFETY: Xlib's buffer is NUL-terminated; copy then free exactly once.
-                let text = unsafe { std::ffi::CStr::from_ptr(name.cast()) }
-                    .to_string_lossy()
-                    .to_string();
-                // SAFETY: the allocation came from the call above.
-                unsafe { (x.free)(name.cast()) };
-                return Some(text);
-            }
-        }
-        // `_NET_WM_NAME` is the UTF-8 title modern apps set; XFetchName only speaks Latin-1.
-        let atom = x.intern(d, b"_NET_WM_NAME");
-        let utf8 = x.intern(d, b"UTF8_STRING");
-        x.property_with_type(d, win, atom, utf8)
-            .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
-    }
-
-    /// `/proc/<pid>/exe` basename, lowercased — the same string shape the Windows arm produces.
-    /// `None` if the process is gone (a stale pid reads as unknown, never a guessed name).
-    pub(crate) fn exe_for_pid(pid: u32) -> Option<String> {
-        let link = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-        let name = link.file_name()?.to_string_lossy().to_lowercase();
-        if name.is_empty() { None } else { Some(name) }
-    }
-
-    // ── the X11/EWMH provider: libX11 dlopen'd, one Display per call ──────────────────────────
+// ── the X11/EWMH provider: libX11 dlopen'd, one Display per call ──────────────────────────
     //
     // Why dlopen and not a link dep: a headless daemon box has no X, and the CLI must load there.
-    // Why one Display per call: an Xlib Display is thread-bound; opening per call (on the calling
-    // thread) needs no XInitThreads and no cached state, and the 1.2 s AppFocus cadence plus
-    // per-press context captures make a ~0.3 ms local connect immaterial.
+    // Why one Display per call: an Xlib Display is thread-bound, and the 1.2 s AppFocus cadence plus
+    // per-press context captures make a ~0.3 ms local connect immaterial. One Display PER CALL does
+    // not make the library thread-safe, though — see `X11::init_library`, which is what does.
     mod x {
         pub type Atom = u64;
         pub type Window = u64;
+    }
+
+    /// `XA_ANY`, the "accept any type" sentinel for XGetWindowProperty's req_type.
+    fn atom_any() -> x::Atom {
+        0
+    }
+
+    /// `Success` in X11 is **0** (`#define Success 0` in X.h), and a non-zero `Status` is an error
+    /// code. Reading that the C way — "non-zero is fine" — discards every successful reply and
+    /// reports every property as absent, which is a silent lie rather than a failure. Measured
+    /// against a live XWayland server, where `_NET_WM_STATE` demonstrably held values while this
+    /// constant said it did not.
+    const X_SUCCESS: i32 = 0;
+
+    /// `dlsym` for a NUL-terminated literal name, as an address or `None`.
+    ///
+    /// # SAFETY
+    /// `lib` must be a live `dlopen` handle and `name` a NUL-terminated symbol name.
+    unsafe fn dlsym_opt(lib: *mut core::ffi::c_void, name: &[u8]) -> Option<usize> {
+        let mut name = name.to_vec();
+        name.push(0);
+        // SAFETY: the caller guarantees the handle and the literal name.
+        let ptr = unsafe { libc::dlsym(lib, name.as_ptr().cast()) };
+        (!ptr.is_null()).then_some(ptr as usize)
+    }
+
+    /// Protocol errors Xlib has reported, counted rather than acted on. See
+    /// [`X11::init_library`] for why the default handler's `exit(1)` cannot be allowed to stand.
+    static PROTOCOL_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn protocol_errors() -> u64 {
+        PROTOCOL_ERRORS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The installed `XErrorHandler`: count, and return. Returning a non-null handler pointer keeps
+    /// Xlib from restoring its default, so nothing downstream can `exit(1)` behind our back.
+    extern "C" fn count_error(_display: *mut core::ffi::c_void, _error: *mut core::ffi::c_void) -> i32 {
+        PROTOCOL_ERRORS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        0
     }
 
     /// One window's map state, the `State*` field of `XWindowAttributes` (Xlib is a 64-bit ABI here:
@@ -366,54 +293,169 @@ mod linux {
         screen: *mut core::ffi::c_void,
     }
 
-    struct X11 {
-        open: unsafe extern "C" fn(*const u8) -> *mut core::ffi::c_void,
-        close: unsafe extern "C" fn(*mut core::ffi::c_void) -> i32,
-        intern: unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, i32) -> x::Atom,
-        root: unsafe extern "C" fn(*mut core::ffi::c_void) -> x::Window,
-        enum_windows: Option<
-            unsafe extern "C" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, *mut core::ffi::c_void) -> i32,
+    pub(crate) struct X11 {
+        pub(crate) open: unsafe extern "C" fn(*const u8) -> *mut core::ffi::c_void,
+        pub(crate) close: unsafe extern "C" fn(*mut core::ffi::c_void) -> i32,
+        pub(crate) intern: unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, i32) -> x::Atom,
+        pub(crate) root: unsafe extern "C" fn(*mut core::ffi::c_void) -> x::Window,
+        /// `XQueryTree`: the children of one window. This is how libX11 enumerates — there is no
+        /// `XEnumWindows` in Xlib (that name is an Xt/Xmu fiction, and a build that links one gets
+        /// an unresolved symbol or a silent empty list). Walking the tree a few levels deep reaches
+        /// every mapped client under any compliant WM.
+        pub(crate) query_tree: Option<
+            unsafe extern "C" fn(
+                *mut core::ffi::c_void,
+                x::Window,
+                *mut x::Window,
+                *mut x::Window,
+                *mut *mut x::Window,
+                *mut u32,
+            ) -> i32,
         >,
-        fetch_name: Option<
+        pub(crate) fetch_name: Option<
             unsafe extern "C" fn(*mut core::ffi::c_void, x::Window, *mut *mut u8) -> i32,
         >,
-        get_attributes: Option<
+        pub(crate) get_attributes: Option<
             unsafe extern "C" fn(*mut core::ffi::c_void, x::Window, *mut XWindowAttributes) -> i32,
         >,
-        get_prop: unsafe extern "C" fn(
+        /// `XSendEvent(Display*, Window w, Bool propagate, long event_mask, XEvent*)` — the event
+        /// is the LAST argument and the mask is a `long`, per Xlib.h. Verified against a live
+        /// server: guessing the order here is a segfault inside libX11, not a compile error.
+        pub(crate) send_event: Option<
+            unsafe extern "C" fn(
+                *mut core::ffi::c_void,
+                x::Window,
+                i32,
+                i64,
+                *mut core::ffi::c_void,
+            ) -> i32,
+        >,
+        pub(crate) flush: Option<unsafe extern "C" fn(*mut core::ffi::c_void) -> i32>,
+        pub(crate) query_pointer: Option<
+            unsafe extern "C" fn(
+                *mut core::ffi::c_void,
+                x::Window,
+                *mut x::Window,
+                *mut x::Window,
+                *mut i32,
+                *mut i32,
+                *mut i32,
+                *mut i32,
+                *mut u32,
+            ) -> i32,
+        >,
+        /// `XMapWindow`: the client-side map request. Not a window-manager request — the server maps
+        /// any window — but a compliant WM watching SubstructureNotify acts on it, and it is the only
+        /// restore that works when a WM ignores `WM_CHANGE_STATE` with NormalState (the XWayland WM
+        /// on this box does exactly that).
+        pub(crate) map_window: Option<unsafe extern "C" fn(*mut core::ffi::c_void, x::Window) -> i32>,
+        pub(crate) warp_pointer: Option<
+            unsafe extern "C" fn(
+                *mut core::ffi::c_void,
+                x::Window,
+                x::Window,
+                i32,
+                i32,
+                i32,
+                i32,
+                u32,
+            ) -> i32,
+        >,
+        pub(crate) get_prop: unsafe extern "C" fn(
             *mut core::ffi::c_void, x::Window, x::Atom, i64, i64, i32, x::Atom,
             *mut x::Atom, *mut i32, *mut u64, *mut u64, *mut *mut u8,
         ) -> i32,
-        free: unsafe extern "C" fn(*mut core::ffi::c_void) -> i32,
+        pub(crate) free: unsafe extern "C" fn(*mut core::ffi::c_void) -> i32,
     }
 
     impl X11 {
-        fn open() -> Option<Self> {
-            let mut lib = std::ptr::null_mut();
-            for name in [b"libX11.so.6\0".as_ptr(), b"libX11.so\0".as_ptr()] {
-                // SAFETY: dlopen with a null-terminated literal name; the handle lives for the
-                // process (Xlib is effectively resident once loaded).
-                let handle = unsafe { libc::dlopen(name.cast(), libc::RTLD_LAZY) };
-                if !handle.is_null() {
-                    lib = handle;
-                    break;
+        /// The one-time library setup a multi-threaded Xlib user owes, plus the error handler that
+        /// decides what a protocol error means to us.
+        ///
+        /// **Threads.** libX11 keeps global state — the display list, the IO and error handler
+        /// tables, locale and XKB globals, its allocator hooks — none of it protected unless
+        /// `XInitThreads()` succeeds. One `Display` per call does NOT make that safe: this process
+        /// opens displays on the dispatch thread, on the GUI thread and in the diagnostics bench at
+        /// once, and a race inside libX11 is a hang or heap corruption in the middle of a button
+        /// press. So it is called once, before the first display, and a failure means NO display is
+        /// opened at all rather than running unsafely and quietly.
+        ///
+        /// **Errors.** Xlib's DEFAULT error handler prints the error and calls `exit(1)`. That is the
+        /// wrong contract for a window sweep: a window destroyed between the tree walk and its
+        /// property read is an ordinary race (users close windows), and it arrives as `BadWindow` on
+        /// a request whose window has since died. Under the default handler that kills the tray app
+        /// with no crash log and no cause. So the handler counts, and [`Self::errors_since`] lets a
+        /// caller turn "the window is gone" into the benign answer it already gives for an unreadable
+        /// one.
+        fn init_library() -> bool {
+            static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *READY.get_or_init(|| {
+                // SAFETY: null-terminated literal names; the handle lives for the process.
+                let Some(lib) = [b"libX11.so.6\0".as_ptr(), b"libX11.so\0".as_ptr()]
+                    .iter()
+                    .find_map(|name| {
+                        let handle = unsafe { libc::dlopen(name.cast(), libc::RTLD_LAZY) };
+                        (!handle.is_null()).then_some(handle)
+                    })
+                else {
+                    return false;
+                };
+                // SAFETY: both symbols are looked up by literal name and checked non-null.
+                unsafe {
+                    if let Some(init) = dlsym_opt(lib, b"XInitThreads") {
+                        // XInitThreads takes no arguments and must precede every other Xlib call;
+                        // this is that first call, once per process. The address came from dlsym for
+                        // this exact name, so it is that function.
+                        let init: unsafe extern "C" fn() -> i32 = std::mem::transmute_copy(&init);
+                        if init() == 0 {
+                            return false;
+                        }
+                    }
+                    if let Some(set_handler) = dlsym_opt(lib, b"XSetErrorHandler") {
+                        // XSetErrorHandler takes an XErrorHandler and returns the previous one;
+                        // `count_error` matches that signature and is a `fn` item, so its address is
+                        // the handler Xlib will call. Installed before any display is opened, so no
+                        // request can reach the default handler.
+                        let set_handler: unsafe extern "C" fn(usize) -> usize =
+                            std::mem::transmute_copy(&set_handler);
+                        set_handler(count_error as usize);
+                    }
                 }
-            }
-            if lib.is_null() {
+                true
+            })
+        }
+
+        /// The protocol-error count as it stands. Pass it to [`Self::errors_since`] after a group of
+        /// reads to learn whether anything the caller read has gone away underneath it.
+        pub(crate) fn error_mark() -> u64 {
+            protocol_errors()
+        }
+
+        /// How many protocol errors arrived since `mark`.
+        pub(crate) fn errors_since(mark: u64) -> u64 {
+            protocol_errors().saturating_sub(mark)
+        }
+
+        pub(crate) fn open() -> Option<Self> {
+            if !Self::init_library() {
                 return None;
             }
-            // SAFETY: dlsym with null-terminated literal names; every symbol is checked non-null.
-            let sym = |name: &'static [u8]| -> Option<usize> {
-                let mut name = name.to_vec();
-                name.push(0);
-                let ptr = unsafe { libc::dlsym(lib, name.as_ptr().cast()) };
-                (!ptr.is_null()).then(|| ptr as usize)
-            };
+            // SAFETY: null-terminated literal names; the handle lives for the process (Xlib is
+            // effectively resident once loaded).
+            let lib = [b"libX11.so.6\0".as_ptr(), b"libX11.so\0".as_ptr()]
+                .iter()
+                .find_map(|name| {
+                    let handle = unsafe { libc::dlopen(name.cast(), libc::RTLD_LAZY) };
+                    (!handle.is_null()).then_some(handle)
+                })?;
+            // SAFETY: `lib` is the handle above and every name is a literal.
+            let sym = |name: &'static [u8]| -> Option<usize> { unsafe { dlsym_opt(lib, name) } };
             /// Transmute a dlsym'd address to the specific fn-pointer type its field demands —
             /// one helper, instantiated per call site.
-            // SAFETY: a dlsym'd void* is a function pointer of exactly the type we asked the
-            // X11 headers to define; every fn pointer is one machine word, so copying usize's
-            // bytes into it is the address, and the address is known non-null.
+            //
+            // SAFETY: a dlsym'd void* is a function pointer of exactly the type we asked the X11
+            // headers to define; every fn pointer is one machine word, so copying usize's bytes into
+            // it is the address, and the address is known non-null.
             unsafe fn fp<T>(ptr: usize) -> T { std::mem::transmute_copy::<usize, T>(&ptr) }
             Some(Self {
                 // SAFETY: each dlsym address is non-null and is the function pointer its field
@@ -422,106 +464,306 @@ mod linux {
                 close: unsafe { fp(sym(b"XCloseDisplay")?) },
                 intern: unsafe { fp(sym(b"XInternAtom")?) },
                 root: unsafe { fp(sym(b"XDefaultRootWindow")?) },
-                // Optional: the focus path only needs the four above, so a libX11 without these
-                // (a stripped server library) still answers focus questions.
-                enum_windows: sym(b"XEnumWindows").map(|p| unsafe { fp(p) }),
+                // Optional: the focus path only needs the four above, so a libX11 without these (a
+                // stripped server library) still answers focus questions — it just cannot enumerate
+                // or act on a window, and the capability report says so.
+                query_tree: sym(b"XQueryTree").map(|p| unsafe { fp(p) }),
                 fetch_name: sym(b"XFetchName").map(|p| unsafe { fp(p) }),
                 get_attributes: sym(b"XGetWindowAttributes").map(|p| unsafe { fp(p) }),
+                send_event: sym(b"XSendEvent").map(|p| unsafe { fp(p) }),
+                flush: sym(b"XFlush").map(|p| unsafe { fp(p) }),
+                query_pointer: sym(b"XQueryPointer").map(|p| unsafe { fp(p) }),
+                map_window: sym(b"XMapWindow").map(|p| unsafe { fp(p) }),
+                warp_pointer: sym(b"XWarpPointer").map(|p| unsafe { fp(p) }),
                 get_prop: unsafe { fp(sym(b"XGetWindowProperty")?) },
                 free: unsafe { fp(sym(b"XFree")?) },
             })
         }
 
+        /// Read one window property as raw bytes (format-8) or as one `long` item (formats 32).
+        /// `None` = property missing, empty, or unreadable — including unreadable because the window
+        /// died between the sweep and this read, which the installed error handler turns into an
+        /// ordinary miss instead of a process exit.
+        pub(crate) fn property(&self, d: *mut core::ffi::c_void, win: x::Window, atom: x::Atom) -> Option<Vec<u8>> {
+            let (_, _, _, _, out) = self.raw_property(d, win, atom, 64);
+            (!out.is_empty()).then_some(out)
+        }
+
         /// The same read, but only when the property's own type matches — `WM_CLASS` answers as
         /// `STRING`, a UTF-8 title as `UTF8_STRING`, and a caller that wants the UTF-8 one must not
         /// accept a Latin-1 buffer wearing the same atom.
-        fn property_with_type(
+        pub(crate) fn property_with_type(
             &self,
             d: *mut core::ffi::c_void,
             win: x::Window,
             atom: x::Atom,
             want: x::Atom,
         ) -> Option<Vec<u8>> {
-            let mut type_ = 0u64;
-            let mut format = 0i32;
-            let mut items = 0u64;
-            let mut after = 0u64;
-            let mut data = std::ptr::null_mut();
-            // SAFETY: see `property` — the same call, with a type hint instead of AnyPropertyType.
-            let ok = unsafe {
-                (self.get_prop)(
-                    d, win, atom, 0, 64, 0, want,
-                    &raw mut type_, &raw mut format, &raw mut items,
-                    &raw mut after, &raw mut data,
-                )
-            };
-            if ok == 0 || items == 0 || data.is_null() || type_ != want {
-                if !data.is_null() {
-                    // SAFETY: `data` is Xlib's own allocation from the call above.
-                    unsafe { (self.free)(data.cast()) };
-                }
+            let (_, type_, _, _, out) = self.raw_property(d, win, atom, 64);
+            if out.is_empty() || type_ != want {
                 return None;
             }
-            let byte_len = items as usize * usize::try_from(format).ok()?.div_ceil(8).max(1);
-            // SAFETY: the returned buffer owns at least `byte_len` readable bytes.
-            let out = unsafe { std::slice::from_raw_parts(data, byte_len) }.to_vec();
-            // SAFETY: Xlib owns the buffer; freed exactly once here.
-            unsafe { (self.free)(data.cast()) };
             Some(out)
         }
 
-        /// Read one window property as raw bytes (format-8) or as one `long` item (formats 32).
-        /// `None` = property missing, empty, or of the wrong shape.
-        fn property(&self, d: *mut core::ffi::c_void, win: x::Window, atom: x::Atom) -> Option<Vec<u8>> {
+        /// One CARD32 property as a native integer — `_NET_WM_PID`, `_NET_ACTIVE_WINDOW`.
+        ///
+        /// Xlib widens each 32-bit item to a `long` in the returned buffer (8 bytes on LP64), and has
+        /// done so in every version since the 1990s — but a reader that assumes a fixed width is one
+        /// format away from reading garbage. The two sites that used to disagree about this
+        /// produced `pid = 0` from one of them, which silently demoted an `AppFocus` rule to a
+        /// `WM_CLASS` guess. So: take the low four bytes of whatever came back, native order, and
+        /// refuse an empty property.
+        pub(crate) fn card32(&self, d: *mut core::ffi::c_void, win: x::Window, atom: x::Atom) -> Option<u32> {
+            let bytes = self.property(d, win, atom)?;
+            let mut word = [0u8; 4];
+            for (slot, byte) in word.iter_mut().zip(bytes.iter()) {
+                *slot = *byte;
+            }
+            Some(u32::from_ne_bytes(word))
+        }
+
+        /// The raw numbers one property read produced: `Status`, the property's own type and format,
+        /// how many items it holds, and the bytes. `property` collapses all of that to an `Option`,
+        /// which is right for a caller and useless for finding out WHY a read came back empty.
+        pub(crate) fn raw_property(
+            &self,
+            d: *mut core::ffi::c_void,
+            win: x::Window,
+            atom: x::Atom,
+            long_length: i64,
+        ) -> (i32, u64, i32, u64, Vec<u8>) {
             let mut type_ = 0u64;
             let mut format = 0i32;
             let mut items = 0u64;
             let mut after = 0u64;
             let mut data = std::ptr::null_mut();
             // SAFETY: XGetWindowProperty only writes through the six out-pointers below and the
-            // returned buffer it owns (freed two lines later); every scalar argument is an XID.
+            // returned buffer it owns (freed before returning); every scalar argument is an XID.
             let ok = unsafe {
                 (self.get_prop)(
-                    d, win, atom, 0, 64, 0, atom_any(),
+                    d, win, atom, 0, long_length, 0, atom_any(),
                     &raw mut type_, &raw mut format, &raw mut items,
                     &raw mut after, &raw mut data,
                 )
             };
-            if ok == 0 || items == 0 || data.is_null() {
+            if ok != X_SUCCESS || items == 0 || data.is_null() {
                 if !data.is_null() {
-                    // SAFETY: `data` is Xlib's own allocation from the call above.
+                    // SAFETY: `data` is Xlib's allocation from the call above.
                     unsafe { (self.free)(data.cast()) };
                 }
-                return None;
+                return (ok, type_, format, items, Vec::new());
             }
-            // Format 32 = one `long` per item on the wire as xlib returns it; format 8 = bytes.
-            let byte_len = items as usize * usize::try_from(format).ok()?.div_ceil(8).max(1);
+            let byte_len = items as usize * usize::try_from(format).unwrap_or(0).div_ceil(8).max(1);
             // SAFETY: the returned buffer owns at least `byte_len` readable bytes per Xlib's
             // contract; we copy before freeing.
             let out = unsafe { std::slice::from_raw_parts(data, byte_len) }.to_vec();
-            // SAFETY: Xlib owns the buffer; freeing exactly once here.
+            // SAFETY: Xlib owns the buffer; freed exactly once here.
             unsafe { (self.free)(data.cast()) };
-            Some(out)
+            (ok, type_, format, items, out)
         }
 
-        fn intern(&self, d: *mut core::ffi::c_void, name: &[u8]) -> x::Atom {
+        pub(crate) fn intern(&self, d: *mut core::ffi::c_void, name: &[u8]) -> x::Atom {
             let mut name = name.to_vec();
             name.push(0);
-            // SAFETY: null-terminated literal atom name; only_if_exists=1 so an absent atom
-            // yields None (0) instead of creating one.
+            // SAFETY: null-terminated literal atom name; only_if_exists=1 so an absent atom yields
+            // None (0) instead of creating one.
             unsafe { (self.intern)(d, name.as_ptr(), 1) }
         }
-    }
 
-    /// `XA_ANY`, the "accept any type" sentinel for XGetWindowProperty's req_type.
-    fn atom_any() -> x::Atom {
-        0
+        pub(crate) fn root_window(&self, d: *mut core::ffi::c_void) -> x::Window {
+            // SAFETY: reads the default root window of the display the caller holds.
+            unsafe { (self.root)(d) }
+        }
     }
 
     /// `_NET_ACTIVE_WINDOW`, interned per display handle. An atom lookup is a round trip, and the
-    /// enumeration asks once per window.
+    /// enumeration asks once per pass.
     fn atom_active_window(d: *mut core::ffi::c_void, x: &X11) -> x::Atom {
         x.intern(d, b"_NET_ACTIVE_WINDOW")
+    }
+
+    /// `/proc/<pid>/exe` basename, lowercased — the same string shape the Windows arm produces.
+    /// `None` if the process is gone (a stale pid reads as unknown, never a guessed name).
+    pub(crate) fn exe_for_pid(pid: u32) -> Option<String> {
+        let link = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let name = link.file_name()?.to_string_lossy().to_lowercase();
+        if name.is_empty() { None } else { Some(name) }
+    }
+
+    /// Every X window that is a real application window, as desktop windows: mapped, with a name.
+    /// XWayland clients are the whole of this list under a Wayland compositor, and the whole desktop
+    /// on Xorg — the same truth EWMH has always given an X tool, now shaped like every other
+    /// provider's answer.
+    pub(crate) fn x11_windows() -> Vec<crate::desktop::Window> {
+        x11_window_list()
+    }
+
+    /// The X11 arm's focused window, in the same shape.
+    pub(crate) fn x11_focused_window() -> Option<crate::desktop::Window> {
+        x11_window_list().into_iter().find(|window| window.focused)
+    }
+
+    /// One enumeration pass: the atoms interned once, the active window, and what was found.
+    struct Search<'a> {
+        x: &'a X11,
+        pid_atom: x::Atom,
+        class_atom: x::Atom,
+        active: u64,
+        windows: Vec<crate::desktop::Window>,
+    }
+
+    impl<'a> Search<'a> {
+        /// The tree walk. `XQueryTree` hands back a child array the caller must free, so each level is
+        /// one short window: root's children, then each of those' children (the WM's reparenting
+        /// frames are where a managed client actually lives), and no deeper.
+        fn descend(
+            &mut self,
+            d: *mut core::ffi::c_void,
+            parent: x::Window,
+            walk: unsafe extern "C" fn(
+                *mut core::ffi::c_void,
+                x::Window,
+                *mut x::Window,
+                *mut x::Window,
+                *mut *mut x::Window,
+                *mut u32,
+            ) -> i32,
+            depth: u32,
+            max_depth: u32,
+            max_windows: usize,
+        ) {
+            if depth > max_depth || self.windows.len() >= max_windows {
+                return;
+            }
+            let mut root_return: x::Window = 0;
+            let mut parent_return: x::Window = 0;
+            let mut children: *mut x::Window = std::ptr::null_mut();
+            let mut count: u32 = 0;
+            // SAFETY: the out-params match XQueryTree's documented sizes; `children` comes back as
+            // an Xlib-owned array freed right below, or stays null when the call fails.
+            let ok = unsafe { walk(d, parent, &raw mut root_return, &raw mut parent_return, &raw mut children, &raw mut count) };
+            if ok == 0 || children.is_null() {
+                return;
+            }
+            // SAFETY: `children` points at `count` XIDs owned by Xlib.
+            let kids: &[x::Window] = unsafe { std::slice::from_raw_parts(children, count as usize) };
+            for &child in kids {
+                if self.windows.len() >= max_windows {
+                    break;
+                }
+                self.consider(d, child);
+                self.descend(d, child, walk, depth + 1, max_depth, max_windows);
+            }
+            // SAFETY: freeing the array XQueryTree allocated, once, after the last read above.
+            unsafe { (self.x.free)(children.cast()) };
+        }
+
+        /// One window's entry, if it is one of ours: viewable and named. An unnamed window is a dock
+        /// icon, a menu, a tooltip or a WM artefact, and listing those would bury the real windows in
+        /// noise the summon cycle would then walk.
+        fn consider(&mut self, d: *mut core::ffi::c_void, win: x::Window) {
+            let Some(title) = window_title(self.x, d, win) else { return };
+            if title.trim().is_empty() {
+                return;
+            }
+            let attributes = self.x.get_attributes.and_then(|get| {
+                let mut attrs = XWindowAttributes::default();
+                // SAFETY: `attrs` is ours and the call only fills the struct we handed it.
+                unsafe { (get)(d, win, &raw mut attrs) == 0 }.then_some(attrs)
+            });
+            // IsViewable == 2: unmapped windows and icon windows are not candidates. A window whose
+            // attributes cannot be read is kept — an unreadable window is still a window, and the
+            // alternative is silently hiding it.
+            if attributes.as_ref().is_some_and(|attrs| attrs.map_state != 2) {
+                return;
+            }
+            // Every read from here on can race a window that closes underneath us. The protocol
+            // error counter turns that race into a fact we can check instead of a dead process: if
+            // anything errored while reading THIS window, it is gone, and a gone window is not
+            // listed.
+            let mark = X11::error_mark();
+            let pid = self.x.card32(d, win, self.pid_atom).unwrap_or_default();
+            let app_id = self
+                .x
+                .property(d, win, self.class_atom)
+                .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+                // WM_CLASS is `instance NUL class NUL`; the CLASS half is the app's own name, which
+                // is the one that matches an exe name rather than the instance.
+                .and_then(|class| class.split('\0').nth(1).map(str::to_string))
+                .unwrap_or_default();
+            // The WM's own view of minimisation, not the map state: a WM iconifies by unmapping, so
+            // map state alone cannot tell "minimised" from "on another workspace".
+            let minimized = crate::x11_wm::is_minimized(win).unwrap_or(false);
+            if X11::errors_since(mark) > 0 {
+                return;
+            }
+            self.windows.push(crate::desktop::Window {
+                id: win,
+                pid,
+                title,
+                app_id,
+                focused: win == self.active,
+                minimized,
+                rect: attributes.map(|attrs| {
+                    (attrs.x, attrs.y, attrs.x + attrs.width, attrs.y + attrs.height)
+                }),
+            });
+        }
+    }
+
+    /// The sweep itself: open, walk, close.
+    fn x11_window_list() -> Vec<crate::desktop::Window> {
+        /// How deep to walk: root → frame → client is two hops; a menu or a dock icon adds one.
+        const MAX_DEPTH: u32 = 3;
+        /// A ceiling, so a pathological tree cannot turn a focus query into a long one. 256 windows is
+        /// a wall, not a taskbar.
+        const MAX_WINDOWS: usize = 256;
+
+        let Some(x) = X11::open() else { return Vec::new() };
+        let Some(walk) = x.query_tree else { return Vec::new() };
+        // SAFETY: XOpenDisplay(NULL) opens the caller's default display; closed on the same thread at
+        // the end of this function.
+        let d = unsafe { (x.open)(std::ptr::null()) };
+        if d.is_null() {
+            return Vec::new();
+        }
+        let root = x.root_window(d);
+        let active_atom = atom_active_window(d, &x);
+        let mut search = Search {
+            x: &x,
+            pid_atom: x.intern(d, b"_NET_WM_PID"),
+            class_atom: x.intern(d, b"WM_CLASS"),
+            active: x.card32(d, root, active_atom).unwrap_or_default() as u64,
+            windows: Vec::new(),
+        };
+        search.descend(d, root, walk, 0, MAX_DEPTH, MAX_WINDOWS);
+        let mut windows = std::mem::take(&mut search.windows);
+        windows.sort_by_key(|window| window.id);
+        // SAFETY: symmetric close of the handle opened above, same thread.
+        unsafe { (x.close)(d) };
+        windows
+    }
+
+    /// A window's title, or `None` when it has none (a dock icon, a menu).
+    fn window_title(x: &X11, d: *mut core::ffi::c_void, win: x::Window) -> Option<String> {
+        if let Some(fetch) = x.fetch_name {
+            let mut name: *mut u8 = std::ptr::null_mut();
+            // SAFETY: on success XFetchName allocates a buffer Xlib owns; it is freed below.
+            if unsafe { fetch(d, win, &raw mut name) } != 0 && !name.is_null() {
+                // SAFETY: Xlib's buffer is NUL-terminated; copy then free exactly once.
+                let text = unsafe { std::ffi::CStr::from_ptr(name.cast()) }.to_string_lossy().to_string();
+                // SAFETY: the allocation came from the call above.
+                unsafe { (x.free)(name.cast()) };
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+        // `_NET_WM_NAME` is the UTF-8 title modern apps set; XFetchName only speaks Latin-1.
+        let atom = x.intern(d, b"_NET_WM_NAME");
+        let utf8 = x.intern(d, b"UTF8_STRING");
+        x.property_with_type(d, win, atom, utf8).map(|bytes| String::from_utf8_lossy(&bytes).to_string())
     }
 
     /// The EWMH active window id — "is an X provider answering at all", one step short of resolving
@@ -539,11 +781,9 @@ mod linux {
         let answer = if active_atom == 0 {
             None
         } else {
-            x.property(d, root, active_atom).and_then(|active| {
-                let window =
-                    u64::from_le_bytes(active[..8.min(active.len())].try_into().ok()?);
-                (window != 0).then_some(window)
-            })
+            // `_NET_ACTIVE_WINDOW` is one CARD32 on the ROOT window, read through the one helper every
+            // single-value property goes through.
+            x.card32(d, root, active_atom).map(|window| window as u64).filter(|window| *window != 0)
         };
         // SAFETY: symmetric close of the handle opened above, same thread.
         unsafe { (x.close)(d) };

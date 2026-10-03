@@ -2,25 +2,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 //
-// One extension, two jobs, one underlying fact: mutter gives no third-party process any view of
-// other clients' windows on Wayland. There is no foreign-toplevel protocol, no wmctrl path, and
-// the Screenshot D-Bus API is allowlisted to the portal backend (see
-// DBusSenderChecker in gnome-shell js/ui/screenshot.js) — so from outside the shell, seeing a
-// window, activating it, or capturing the screen is simply not available. Anything that needs
-// that has to run inside the shell.
+// The Neuron Desktop Bridge — the agent that runs INSIDE gnome-shell and republishes what the shell
+// alone can read. See packaging/linux/gnome-shell/README.md for why each of these exists at all.
 //
-// Job one is the product's: every focus change (and a 3 s heartbeat) rewrites
-// $XDG_RUNTIME_DIR/neuron/focus.json atomically with the focused window's pid and title, and
-// disable() removes it, so Neuron can never mistake a dead extension for a live answer. Neuron
-// also reads X11/EWMH directly for XWayland windows, so this file is only consulted for
-// Wayland-native focus.
-//
-// Job two is the desktop bridge: a small local D-Bus API (org.neuron.Desktop) for the window
-// facts and the screen capture the shell alone can read. It exists because automation on this
-// desktop otherwise has no way to see what it is doing — see the README next to this file.
+// Every method answers (ok, detail): one shape, on purpose. The Rust client parses exactly that, and
+// a test asserts the two lists agree, because a third reply shape here is a client that reads every
+// answer as a failure and reports a working bridge as absent.
 
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 
@@ -34,7 +25,24 @@ const DesktopIface = `
 <node>
   <interface name="org.neuron.Desktop">
     <method name="Ping">
-      <arg type="u" name="version" direction="out"/>
+      <arg type="b" name="ok" direction="out"/>
+      <arg type="s" name="version" direction="out"/>
+    </method>
+    <method name="ApplyWindow">
+      <arg type="s" name="id" direction="in"/>
+      <arg type="s" name="ops_json" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+      <arg type="s" name="error" direction="out"/>
+    </method>
+    <method name="ToggleAbove">
+      <arg type="s" name="id" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+      <arg type="s" name="now_above" direction="out"/>
+    </method>
+    <method name="WindowState">
+      <arg type="s" name="id" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+      <arg type="s" name="state_json" direction="out"/>
     </method>
     <method name="TakeScreenshot">
       <arg type="b" name="include_cursor" direction="in"/>
@@ -50,16 +58,11 @@ const DesktopIface = `
       <arg type="s" name="path_or_error" direction="out"/>
     </method>
     <method name="ListWindows">
-      <arg type="s" name="json" direction="out"/>
-    </method>
-    <method name="ActivateWindow">
-      <arg type="t" name="id" direction="in"/>
       <arg type="b" name="ok" direction="out"/>
-      <arg type="s" name="error" direction="out"/>
+      <arg type="s" name="json" direction="out"/>
     </method>
   </interface>
 </node>`;
-
 export default class NeuronDesktopExtension {
     enable() {
         this._focusId = global.display.connect('notify::focus-window', () => this._refresh());
@@ -93,10 +96,117 @@ export default class NeuronDesktopExtension {
         }
     }
 
-    // ── org.neuron.Desktop ───────────────────────────────────────────────
+// ── org.neuron.Desktop ───────────────────────────────────────────────
 
     PingAsync(params, invocation) {
-        invocation.return_value(new GLib.Variant('(u)', [2]));
+        invocation.return_value(new GLib.Variant('(bs)', [true, '2']));
+    }
+
+    /**
+     * Apply a list of operations to one window, as JSON: `["activate"]`, `["minimize"]`,
+     * `["unminimize"]`, `["move", x, y]`, `["fullscreen"]`. One method for the whole family, so
+     * the client's dispatch surface stays one shape.
+     *
+     * Every operation is READ BACK after it runs (`minimized`, `above`, `fullscreen`, and the
+     * frame rect for a move) and the reply is refused if the shell did not actually do it: a
+     * queued Meta call that a window manager constraint vetoed must not read as a pin. The id is
+     * a string because it is a uint64 XID and JSON cannot hold one exactly.
+     */
+    ApplyWindowAsync(params, invocation) {
+        const [id, opsJson] = params;
+        const win = this._window(id);
+        if (!win) {
+            invocation.return_value(new GLib.Variant('(bs)', [false, `no window with id ${id}`]));
+            return;
+        }
+        let ops;
+        try {
+            ops = JSON.parse(opsJson);
+        } catch (e) {
+            invocation.return_value(new GLib.Variant('(bs)', [false, `ops are not JSON: ${e.message}`]));
+            return;
+        }
+        if (!Array.isArray(ops) || ops.length === 0) {
+            invocation.return_value(new GLib.Variant('(bs)', [false, 'no operations given']));
+            return;
+        }
+        for (const op of ops) {
+            const [name, a, b] = op;
+            const now = global.get_current_time();
+            if (name === 'activate') {
+                const workspace = win.get_workspace();
+                if (workspace && workspace.index() !== global.workspace_manager.get_active_workspace_index()) {
+                    workspace.activate(now);
+                }
+                win.activate(now);
+            } else if (name === 'minimize') {
+                win.minimize();
+                if (!win.minimized) {
+                    invocation.return_value(new GLib.Variant('(bs)', [false, 'the shell did not minimise it']));
+                    return;
+                }
+            } else if (name === 'unminimize') {
+                win.unminimize();
+                if (win.minimized) {
+                    invocation.return_value(new GLib.Variant('(bs)', [false, 'the shell did not restore it']));
+                    return;
+                }
+            } else if (name === 'move') {
+                // Meta takes the window's top-left in a scale-invariant coordinate space; the
+                // caller works in logical pixels, which is the same space on every scale.
+                win.move_frame(false, Math.round(a), Math.round(b));
+                const rect = win.get_frame_rect();
+                if (Math.abs(rect.x - a) > 2 || Math.abs(rect.y - b) > 2) {
+                    invocation.return_value(new GLib.Variant('(bs)', [false, 'the shell did not move it']));
+                    return;
+                }
+            } else if (name === 'fullscreen') {
+                win.make_fullscreen();
+                if (!win.is_fullscreen()) {
+                    invocation.return_value(new GLib.Variant('(bs)', [false, 'the shell did not fullscreen it']));
+                    return;
+                }
+            } else {
+                invocation.return_value(new GLib.Variant('(bs)', [false, `unknown operation ${name}`]));
+                return;
+            }
+        }
+        invocation.return_value(new GLib.Variant('(bs)', [true, this._state(win)]));
+    }
+
+    /**
+     * Flip always-on-top and answer the NEW state, read back from the window. `above` is the
+     * property Meta publishes for it; reading it back is what makes the client's "pinned on top"
+     * claim true rather than requested.
+     */
+    ToggleAboveAsync(params, invocation) {
+        const [id] = params;
+        const win = this._window(id);
+        if (!win) {
+            invocation.return_value(new GLib.Variant('(bs)', [false, `no window with id ${id}`]));
+            return;
+        }
+        if (win.is_above())
+            win.unmake_above();
+        else
+            win.make_above();
+        const now = win.is_above();
+        invocation.return_value(new GLib.Variant('(bs)', [now, now ? 'true' : 'false']));
+    }
+
+    /**
+     * One window's state as JSON: minimised, above, fullscreen, maximised, its frame rect and the
+     * workspace. This is the read half of the act layer's read-back discipline — without it the
+     * client can write state but never verify it, and a pin preview would be guessing.
+     */
+    WindowStateAsync(params, invocation) {
+        const [id] = params;
+        const win = this._window(id);
+        if (!win) {
+            invocation.return_value(new GLib.Variant('(bs)', [false, `no window with id ${id}`]));
+            return;
+        }
+        invocation.return_value(new GLib.Variant('(bs)', [true, JSON.stringify(this._state(win))]));
     }
 
     /**
@@ -126,8 +236,8 @@ export default class NeuronDesktopExtension {
      * Capture the FOCUSED window to a PNG. Shell.Screenshot.screenshot_window() takes no window
      * argument — mutter's implementation grabs `meta_display_get_focus_window` — so this method is
      * named for what it does rather than taking an id it cannot honor. A caller that wanted a
-     * specific window must activate it first (ActivateWindow), which is exactly the ordering a
-     * screenshot action already has.
+     * specific window must activate it first (ApplyWindow ["activate"]), which is exactly the
+     * ordering a screenshot action already has.
      */
     async TakeWindowScreenshotAsync(params, invocation) {
         const [includeFrame, includeCursor, path] = params;
@@ -150,6 +260,10 @@ export default class NeuronDesktopExtension {
      * Every window the shell knows about, as JSON: geometry in logical pixels so it can be fed
      * straight to a pointer tool, plus the app id and workspace. The screen block carries the
      * scale factor because a screenshot's pixel size is logical size times scale.
+     *
+     * The act layer needs the numeric id (to address a window at all), the pid, the app id, the
+     * geometry (to move a window's centre somewhere) and the state flags — so all of it is here,
+     * and one call answers for the whole desktop rather than one round trip per window.
      */
     ListWindowsAsync(params, invocation) {
         const tracker = Shell.WindowTracker.get_default();
@@ -165,6 +279,9 @@ export default class NeuronDesktopExtension {
                 wm_class: win.get_wm_class() ?? '',
                 workspace: win.get_workspace()?.index() ?? -1,
                 minimized: win.minimized,
+                above: win.is_above(),
+                fullscreen: win.is_fullscreen(),
+                maximized: win.is_maximized(),
                 focused: win === global.display.focus_window,
                 skip_taskbar: win.is_skip_taskbar(),
                 x: rect.x,
@@ -182,28 +299,36 @@ export default class NeuronDesktopExtension {
             },
             windows,
         };
-        invocation.return_value(new GLib.Variant('(s)', [JSON.stringify(doc)]));
+        invocation.return_value(new GLib.Variant('(bs)', [true, JSON.stringify(doc)]));
     }
 
-    /**
-     * Raise and focus a window by its id, moving it to this workspace first if it lives on
-     * another one. Returns the honest error rather than pretending when the id is stale —
-     * callers pass ids they just listed, and a stale one means the user closed the window.
-     */
-    ActivateWindowAsync(params, invocation) {
-        const [id] = params;
-        const win = Shell.WindowTracker.get_default().get_window_list()
-            .find(w => w.get_id() === id);
-        if (!win) {
-            invocation.return_value(new GLib.Variant('(bs)', [false, `no window with id ${id}`]));
-            return;
-        }
-        const workspace = win.get_workspace();
-        if (workspace && workspace.index() !== global.workspace_manager.get_active_workspace_index()) {
-            workspace.activate(global.get_current_time());
-        }
-        win.activate(global.get_current_time());
-        invocation.return_value(new GLib.Variant('(bs)', [true, '']));
+    // ── internals ────────────────────────────────────────────────────────
+
+    /** Find a window by the string id a caller holds. `None` when it is gone. */
+    _window(id) {
+        return Shell.WindowTracker.get_default().get_window_list()
+            .find(w => String(w.get_id()) === id);
+    }
+
+    /** One window's state, the shape both `WindowState` and a successful `ApplyWindow` answer with. */
+    _state(win) {
+        const rect = win.get_frame_rect();
+        return JSON.stringify({
+            id: String(win.get_id()),
+            pid: win.get_pid() ?? 0,
+            title: win.get_title() ?? '',
+            minimized: win.minimized,
+            above: win.is_above(),
+            fullscreen: win.is_fullscreen(),
+            maximized: win.is_maximized(),
+            on_all_workspaces: win.is_on_all_workspaces(),
+            workspace: win.get_workspace()?.index() ?? -1,
+            focused: win === global.display.focus_window,
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        });
     }
 
     // ── focus file for Neuron's app-aware profiles ───────────────────────

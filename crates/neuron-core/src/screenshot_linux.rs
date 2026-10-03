@@ -160,9 +160,8 @@ mod tests {
 
     /// The stub bridge: it answers with a real PNG written where it was asked to, and records every
     /// call so a test can assert what neuron asked for — not merely that something happened.
-    static CALLS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-
     fn calls() -> &'static Mutex<Vec<String>> {
+        static CALLS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
         CALLS.get_or_init(|| Mutex::new(Vec::new()))
     }
 
@@ -170,12 +169,13 @@ mod tests {
     /// makes it refuse the way the shell does, with a message.
     fn stub(failure: Option<String>) {
         calls().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-        crate::bridge::install(Arc::new(move |args: &[&str]| {
+        crate::bridge::install(Arc::new(move |args: &[String]| {
             calls().lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(args.join(" "));
             if let Some(message) = failure.clone() {
                 return Ok(format!("(false, '{message}'),"));
             }
             let path = args.last().expect("a path argument");
+            crate::bridge::forget_presence();
             std::fs::write(path, png(64, 32)).expect("write the stub image");
             Ok(format!("(true, '{path}'),"))
         }));
@@ -197,11 +197,11 @@ mod tests {
         out
     }
 
-    /// The bridge transport is process-wide, so these tests cannot overlap.
-    static BRIDGE_LOCK: Mutex<()> = Mutex::new(());
-
+    /// The bridge transport is process-wide and shared with `bridge`'s own tests, so these take
+    /// the ONE lock that guards it — two locks guarding one seam is a flake waiting to happen, and a
+    /// test that runs against the wrong stub is how a broken reply parser stayed green.
     fn exclusive() -> std::sync::MutexGuard<'static, ()> {
-        BRIDGE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::testkit::seam_lock()
     }
 
     /// The arm gate comes FIRST, so a disarmed capture never reaches the shell. The suite runs
@@ -253,7 +253,7 @@ mod tests {
     #[test]
     fn a_claim_without_a_file_is_a_failure() {
         let _guard = exclusive();
-        crate::bridge::install(Arc::new(|_args: &[&str]| {
+        crate::bridge::install(Arc::new(|_args: &[String]| {
             Ok("(true, '/tmp/neuron-no-such-shot.png'),".into())
         }));
         let error = grab(CaptureTarget::Screen).expect_err("nothing was written");
