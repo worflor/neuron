@@ -42,6 +42,8 @@ pub mod bindings;
 pub mod buttons;
 pub mod capability;
 pub mod capture;
+#[cfg(target_os = "linux")]
+pub mod bridge;
 pub mod cast;
 pub mod clipboard;
 pub mod clipboard_transform;
@@ -51,6 +53,8 @@ pub mod confirm;
 pub mod controls;
 pub mod curtain;
 pub mod device;
+#[cfg(target_os = "linux")]
+pub mod desktop;
 pub mod dialect;
 pub mod dpi_origin;
 pub mod discover;

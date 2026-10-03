@@ -1,0 +1,419 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+//! `neuron seams`: what this machine's desktop will and will not tell Neuron, right now.
+//!
+//! Every Linux backend is a conversation with a compositor that has no obligation to answer, and the
+//! failure mode of all of them is the same: silence. A user whose app-aware profiles do not fire
+//! cannot tell a rule that is wrong from a desktop that will not say what is focused. This command
+//! reports the whole seam in one place — session, focus, windows, screenshots, input, devices, audio,
+//! clipboard, autostart, the bridge — each with the provider that is answering, or the reason none
+//! is.
+//!
+//! # Read-only, on purpose
+//!
+//! Every probe here observes: it opens no uinput device, writes no clipboard, changes no preference
+//! and spawns nothing but the compositor's own query tools. It is safe to run mid-session, on
+//! someone else's machine, over a remote shell.
+
+use crate::out;
+use anyhow::Result;
+use serde_json::json;
+
+/// One seam's verdict: a provider, a count, or the reason it is unavailable.
+struct Seam {
+    name: &'static str,
+    value: String,
+    /// `true` when the seam can do its job here; a seam that is merely present but blocked (a
+    /// bridge that is installed and not loaded) reports `false` with a value that says why.
+    ready: bool,
+}
+
+impl Seam {
+    fn ok(name: &'static str, value: impl Into<String>) -> Self {
+        Self { name, value: value.into(), ready: true }
+    }
+    fn blocked(name: &'static str, value: impl Into<String>) -> Self {
+        Self { name, value: value.into(), ready: false }
+    }
+}
+
+/// The report. Linux has the seams; elsewhere it is the one line that says so.
+pub fn report() -> Result<()> {
+    let seams = seams();
+    let ready = seams.iter().filter(|seam| seam.ready).count();
+    let document = json!({
+        "platform": platform(),
+        "session": session_facts(),
+        "seams": seams.iter().map(|seam| json!({ "name": seam.name, "value": seam.value, "ready": seam.ready })).collect::<Vec<_>>(),
+        "ready": ready,
+        "total": seams.len(),
+    });
+    out::emit(&document, || {
+        for seam in &seams {
+            println!("{:<16} {}", seam.name, seam.value);
+        }
+        println!("{ready} of {} seams ready", seams.len());
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn seams() -> Vec<Seam> {
+    vec![Seam::ok("platform", "this command reports the Linux desktop seam")]
+}
+
+#[cfg(not(target_os = "linux"))]
+fn platform() -> &'static str {
+    if cfg!(windows) { "windows" } else { "other" }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn session_facts() -> serde_json::Value {
+    json!({})
+}
+
+#[cfg(target_os = "linux")]
+fn platform() -> &'static str {
+    "linux"
+}
+
+#[cfg(target_os = "linux")]
+fn session_facts() -> serde_json::Value {
+    json!({
+        "desktop": std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+        "type": std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
+        "family": format!("{:?}", neuron::desktop::Session::detect()).to_lowercase(),
+        "wayland_display": std::env::var("WAYLAND_DISPLAY").ok(),
+        "display": std::env::var("DISPLAY").ok(),
+        "xdg_runtime_dir": std::env::var("XDG_RUNTIME_DIR").unwrap_or_default(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn seams() -> Vec<Seam> {
+    vec![
+        focus_seam(),
+        windows_seam(),
+        screenshot_seam(),
+        autostart_seam(),
+        input_output_seam(),
+        input_sources_seam(),
+        devices_seam(),
+        audio_seam(),
+        clipboard_seam(),
+        bridge_seam(),
+    ]
+}
+
+/// FOCUS — which agent answers "what is focused", and what it says. The seam most Linux profiles
+/// depend on and the one that fails silently everywhere else.
+#[cfg(target_os = "linux")]
+fn focus_seam() -> Seam {
+    let provider = neuron::app::focus_provider();
+    if provider == neuron::desktop::PROVIDER_NONE {
+        return Seam::blocked("focus", format!("nothing answers — {}", neuron::desktop::Session::detect().agent_hint()));
+    }
+    match neuron::desktop::focused_exe() {
+        Some(app) => Seam::ok("focus", format!("{provider} · {app}")),
+        // A provider is present but has no window to name (a lock screen, a layer shell): that is a
+        // live seam with nothing focused, not a broken one.
+        None => Seam::ok("focus", format!("{provider} · nothing focused right now")),
+    }
+}
+
+/// WINDOWS — how much of this desktop's window list Neuron can see. On X11 that is everything; on
+/// Wayland it is whatever the agent exposes.
+#[cfg(target_os = "linux")]
+fn windows_seam() -> Seam {
+    let windows = neuron::desktop::windows();
+    if windows.is_empty() {
+        return Seam::blocked("windows", "no window list from this desktop (same cause as focus)");
+    }
+    let sample = windows
+        .first()
+        .map(|window| {
+            let label = if window.app_id.is_empty() { window.title.clone() } else { window.app_id.clone() };
+            label.chars().take(28).collect::<String>()
+        })
+        .unwrap_or_default();
+    Seam::ok("windows", format!("{} visible · e.g. {sample}", windows.len()))
+}
+
+/// SCREENSHOT — the first capture path that would work, in fidelity order. Named so a user knows
+/// whether a capture would be exact or would ask them.
+#[cfg(target_os = "linux")]
+fn screenshot_seam() -> Seam {
+    let path = neuron::screenshot::linux_capture_path();
+    if path == "none" {
+        Seam::blocked("screenshot", "no capture path for this session")
+    } else if path.starts_with("portal") {
+        Seam::blocked("screenshot", format!("{path}"))
+    } else {
+        Seam::ok("screenshot", path)
+    }
+}
+
+/// AUTOSTART — what is registered, and whether it points at a binary that exists. A stale entry is
+/// the quietest failure in this file.
+#[cfg(target_os = "linux")]
+fn autostart_seam() -> Seam {
+    let entry = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config")))
+        .unwrap_or_else(|| std::path::PathBuf::from(".config"))
+        .join("autostart/neuron.desktop");
+    if !entry.exists() {
+        return Seam::blocked("autostart", "not registered (the app's ON LAUNCH selector writes it)");
+    }
+    let body = std::fs::read_to_string(&entry).unwrap_or_default();
+    match autostart_binary(&body) {
+        Some(exe) if std::path::Path::new(&exe).exists() => {
+            Seam::ok("autostart", format!("{} → {exe}", entry.display()))
+        }
+        Some(exe) => {
+            Seam::blocked("autostart", format!("{} → {exe} (missing)", entry.display()))
+        }
+        // A file with no Exec line is worse than none: something wrote it, and starting it would
+        // do nothing. Say so rather than calling the seam ready.
+        None => Seam::blocked("autostart", format!("{} has no Exec line", entry.display())),
+    }
+}
+
+/// The binary an autostart file launches: the `Exec` line's first word, with the quoting a desktop
+/// file allows around it. Split out from the probe so the reading is tested against the shapes a
+/// desktop file really carries (quoted paths with spaces, flags after the binary, a missing line).
+#[cfg(target_os = "linux")]
+fn autostart_binary(body: &str) -> Option<String> {
+    let exec = body.lines().find_map(|line| line.strip_prefix("Exec="))?.trim();
+    let first = first_word(exec)?;
+    Some(first.to_string())
+}
+
+/// The first whitespace-delimited word of an `Exec` line, honouring the double quoting a desktop
+/// file uses for a path with spaces. Not a shell parser on purpose: an `Exec` line is not a shell
+/// command, and treating it as one is how `neuron autostart` would end up quoting nonsense.
+#[cfg(target_os = "linux")]
+fn first_word(exec: &str) -> Option<&str> {
+    match exec.strip_prefix('"') {
+        Some(rest) => rest.find('"').map(|end| &rest[..end]).filter(|word| !word.is_empty()),
+        None => exec.split_whitespace().next(),
+    }
+}
+
+/// INPUT OUTPUT — the synthesized-input side. Opening `/dev/uinput` observes without creating a
+/// device: a uinput device only exists between UI_DEV_CREATE and UI_DEV_DESTROY.
+#[cfg(target_os = "linux")]
+fn input_output_seam() -> Seam {
+    let path = std::path::Path::new("/dev/uinput");
+    if !path.exists() {
+        return Seam::blocked("input output", "/dev/uinput missing — load the uinput module");
+    }
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(_) => Seam::ok("input output", "/dev/uinput writable"),
+        Err(error) => Seam::blocked("input output", format!("/dev/uinput not writable ({error}) — install the udev rule")),
+    }
+}
+
+/// INPUT SOURCES — the Razer input nodes Neuron can grab, and neuron's own virtual ones.
+///
+/// Scoped to the hardware that matters, on purpose. Every `/dev/input/event*` on a Linux box
+/// includes the keyboard, the touchpad and the lid switch; neuron's udev rules deliberately do NOT
+/// grant access to other vendors' devices, so counting all of them would report "install the rule"
+/// on a machine where the rule is installed and working, and nothing is plugged in. What decides
+/// whether live input can arm is whether a RAZER node is readable.
+#[cfg(target_os = "linux")]
+fn input_sources_seam() -> Seam {
+    let mut razer_nodes = 0usize;
+    let mut razer_readable = 0usize;
+    let mut virtual_readable = 0usize;
+    let mut virtual_total = 0usize;
+    if let Ok(entries) = std::fs::read_dir("/sys/class/input") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.starts_with("event") {
+                continue;
+            }
+            let node = std::path::Path::new("/dev/input").join(name);
+            let readable = std::fs::OpenOptions::new().read(true).open(&node).is_ok();
+            match input_node_vendor(&entry.path()) {
+                Some(0x1532) => {
+                    razer_nodes += 1;
+                    razer_readable += usize::from(readable);
+                }
+                None => {
+                    // A virtual device of ours carries the name neuron registered it with.
+                    let own = std::fs::read_to_string(entry.path().join("device/name"))
+                        .is_ok_and(|device_name| device_name.trim().to_lowercase().starts_with("neuron"));
+                    if own {
+                        virtual_total += 1;
+                        virtual_readable += usize::from(readable);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut value = Vec::new();
+    value.push(match (razer_nodes, razer_readable) {
+        (0, _) => "no Razer input node (is the mouse plugged in?)".to_string(),
+        (nodes, readable) if nodes == readable => format!("{nodes} Razer event node(s) readable"),
+        (nodes, readable) => format!(
+            "{readable} of {nodes} Razer event nodes readable — install the udev rule"
+        ),
+    });
+    if virtual_total > 0 {
+        value.push(format!(
+            "{virtual_readable} of {virtual_total} neuron virtual node(s) readable{}",
+            if virtual_readable == virtual_total { "" } else { " — the compositor cannot read synthesized input" }
+        ));
+    }
+    let ready = razer_readable > 0 && virtual_readable == virtual_total;
+    if ready { Seam::ok("input sources", value.join(" · ")) } else { Seam::blocked("input sources", value.join(" · ")) }
+}
+
+/// The USB vendor id behind an input event node, found by walking up from the node's device link:
+/// `input/eventN -> input/inputN -> the USB interface -> the USB device`. Absent for anything not on
+/// a USB bus (ACPI buttons, the laptop's own keyboard, PCI audio input), which is the correct
+/// answer for "is this neuron's hardware".
+#[cfg(target_os = "linux")]
+fn input_node_vendor(event_link: &std::path::Path) -> Option<u16> {
+    let mut dir = std::fs::read_link(event_link.join("device")).ok()?;
+    for _ in 0..5 {
+        if let Ok(text) = std::fs::read_to_string(dir.join("idVendor")) {
+            return u16::from_str_radix(text.trim(), 16).ok();
+        }
+        dir = dir.parent()?.to_path_buf();
+    }
+    None
+}
+
+/// DEVICES — the Razer hardware itself, which is the one seam no amount of desktop work can fake.
+/// Names come from the registry, so a device the definitions do not cover is reported as unknown
+/// rather than dropped.
+#[cfg(target_os = "linux")]
+fn devices_seam() -> Seam {
+    let Ok(infos) = neuron::transport::enumerate() else {
+        return Seam::blocked("devices", "enumeration failed (is /dev/hidraw readable?)");
+    };
+    let razer: Vec<&neuron::transport::HidDeviceInfo> = infos
+        .iter()
+        .filter(|info| neuron::transport::is_razer(info))
+        .collect();
+    if razer.is_empty() {
+        return Seam::blocked("devices", "no Razer device on the bus");
+    }
+    let registry = neuron::registry::Registry::load();
+    let mut names: Vec<String> = Vec::new();
+    for info in &razer {
+        let name = registry
+            .as_ref()
+            .ok()
+            .and_then(|registry| registry.find_for_pipe(info))
+            .map(|def| def.name.clone())
+            .unwrap_or_else(|| format!("unrecognized {:#06x}", info.pid));
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Seam::ok("devices", names.join(", "))
+}
+
+/// AUDIO — the mixer Neuron controls. The PulseAudio protocol is the seam (PipeWire speaks it), so
+/// the probe is whether the server answers and what it calls its devices.
+#[cfg(target_os = "linux")]
+fn audio_seam() -> Seam {
+    if neuron::screenshot::which("pactl").is_none() {
+        return Seam::blocked("audio", "pactl not found — install the PulseAudio client tools");
+    }
+    let render = neuron::audio::endpoints(neuron::audio::Flow::Render);
+    let capture = neuron::audio::endpoints(neuron::audio::Flow::Capture);
+    if render.is_empty() && capture.is_empty() {
+        return Seam::blocked("audio", "the mixer answered, but with no endpoints");
+    }
+    Seam::ok(
+        "audio",
+        format!(
+            "{} sink(s), {} source(s)",
+            render.len(),
+            capture.len()
+        ),
+    )
+}
+
+/// CLIPBOARD — which provider this session has. Data-control is the modern one (wlroots, some
+/// compositors); the X11 selection is the universal fallback an XWayland session always has.
+#[cfg(target_os = "linux")]
+fn clipboard_seam() -> Seam {
+    let mut providers = Vec::new();
+    match neuron::clipboard::linux_provider() {
+        "data-control" => providers.push("data-control"),
+        "x11" => providers.push("x11-selection"),
+        "none" => {}
+        other => providers.push(other),
+    }
+    for tool in ["xclip", "xsel", "wl-copy"] {
+        if neuron::screenshot::which(tool).is_some() {
+            providers.push(tool);
+        }
+    }
+    if providers.is_empty() {
+        Seam::blocked("clipboard", "no clipboard provider found (install xclip or wl-clipboard)")
+    } else {
+        Seam::ok("clipboard", providers.join(" · "))
+    }
+}
+
+/// BRIDGE — the bundled GNOME agent: installed on disk, and loaded right now. Those are different
+/// questions, and only the second one decides whether a screenshot can happen.
+#[cfg(target_os = "linux")]
+fn bridge_seam() -> Seam {
+    let dir = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".local/share")))
+        .unwrap_or_else(|| std::path::PathBuf::from(".local/share"))
+        .join("gnome-shell/extensions/neuron-focus@woflolabs");
+    let installed = dir.exists();
+    if neuron::bridge::present() {
+        Seam::ok("bridge", "installed and answering")
+    } else if installed {
+        Seam::blocked("bridge", "installed but not loaded — GNOME loads extensions at shell start, so log out and back in")
+    } else {
+        Seam::blocked("bridge", "not installed (packaging/linux/gnome-shell; works on GNOME only)")
+    }
+}
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// The autostart file is the quietest failure in this report: a stale entry starts nothing and
+    /// says nothing. The Exec line's reading is pinned against the shapes desktop files really have.
+    #[test]
+    fn the_autostart_binary_is_the_first_word_of_the_exec_line() {
+        let plain = "[Desktop Entry]\nType=Application\nExec=/home/u/.local/bin/neuron --tray\n";
+        assert_eq!(autostart_binary(plain).as_deref(), Some("/home/u/.local/bin/neuron"));
+        // A path with a space is quoted in a desktop file, and the quotes are not part of the name.
+        let quoted = "Exec=\"/opt/My Apps/neuron\" --tray\n";
+        assert_eq!(autostart_binary(quoted).as_deref(), Some("/opt/My Apps/neuron"));
+        // A file with no Exec line launches nothing, and that is a blocked seam, not a ready one.
+        assert_eq!(autostart_binary("[Desktop Entry]\nType=Application\n"), None);
+        assert_eq!(autostart_binary(""), None);
+    }
+
+    /// The vendor walk finds Razer on a USB device and finds nothing on an ACPI one, which is what
+    /// separates "neuron's mouse is here" from "this is the laptop's own keyboard".
+    #[test]
+    fn a_vendor_walk_that_finds_nothing_is_absent_not_zero() {
+        assert_eq!(input_node_vendor(std::path::Path::new("/nonexistent/event99")), None);
+    }
+
+    /// The report never fails: a machine with no display, no devices and no tools is a set of facts,
+    /// not an error, so every seam must still produce a verdict.
+    #[test]
+    fn every_seam_produces_a_verdict_even_on_a_bare_machine() {
+        for seam in seams() {
+            assert!(!seam.value.is_empty(), "{} reported nothing", seam.name);
+        }
+    }
+}

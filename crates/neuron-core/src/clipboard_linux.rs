@@ -244,6 +244,22 @@ fn serve_all(types: Vec<(String, Vec<u8>)>) -> bool {
 
 /// Plain-text read: the first text target, decoded as UTF-8 (Wayland) or the X atom's own
 /// convention (UTF8_STRING / COMPOUND_TEXT are byte-compatible with UTF-8 for practical content).
+/// Which provider this session's clipboard reads and writes through, named for the interface and
+/// for a seam report: `data-control` (a compositor speaking ext/wlr-data-control), `x11` (the
+/// X11 selection, which any XWayland session has), or `none` (no provider answered). A read-only
+/// question — it asks whether the protocol or the tool is reachable, and never touches the
+/// clipboard's contents.
+#[must_use]
+pub fn provider_name() -> &'static str {
+    if data_control::available() {
+        "data-control"
+    } else if xsel::available() {
+        "x11"
+    } else {
+        "none"
+    }
+}
+
 pub fn read_text() -> Option<String> {
     let _guard = crate::clipboard::clipboard_guard();
     let offered = offered();

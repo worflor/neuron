@@ -53,6 +53,63 @@ impl Rect {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pixels { pub width: u32, pub height: u32, pub bgra: Vec<u8> }
 
+/// The first screenshot path that would actually work on this session, named for the interface and
+/// for a seam report.
+///
+/// The order is by fidelity and then by quietness: the GNOME Desktop Bridge is exact and silent;
+/// a compositor's own screenshot tool is exact on that compositor; an X11 session can be read
+/// directly; and the portal is last because it asks the user. `"none"` is the honest answer when
+/// this build has no path for the session it is running in — which is what a caller must show
+/// rather than letting a click report a capture that never happened.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn linux_capture_path() -> &'static str {
+    if crate::bridge::present() {
+        return "gnome-bridge";
+    }
+    if which("grim").is_some() {
+        return "grim";
+    }
+    if which("spectacle").is_some() {
+        return "spectacle";
+    }
+    if std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind == "x11") && std::env::var_os("DISPLAY").is_some() {
+        return "x11";
+    }
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return "portal (asks you every time)";
+    }
+    "none"
+}
+
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub fn linux_capture_path() -> &'static str {
+    "platform-specific"
+}
+
+/// Whether `name` is on PATH. One lookup, no shell — the seam report and the compositor probes both
+/// need this, and neither may run a shell to find out.
+#[must_use]
+pub fn which(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable(candidate))
+}
+
+fn is_executable(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 /// Run one screenshot action. `path` is created exclusively so an existing file is never replaced.
 pub fn capture(target: CaptureTarget, path: Option<&str>, clipboard: bool) -> String {
     #[cfg(windows)]

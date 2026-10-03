@@ -15,6 +15,7 @@ mod live;
 mod macro_cmd;
 mod out;
 mod profile_cmd;
+mod seams_cmd;
 mod setup_cmd;
 mod spec;
 
@@ -312,6 +313,12 @@ enum Cmd {
     Reload,
     /// Version, run root, app running, active profile, counts
     Status,
+    /// What this machine's desktop will and will not tell Neuron (Linux)
+    ///
+    /// Every Linux seam in one place: session, focus, windows, screenshots, input, devices, audio,
+    /// clipboard, autostart, the GNOME Desktop Bridge — each with the provider that is answering, or
+    /// the reason none is. Every probe is read-only, so it is safe on someone else's machine.
+    Seams,
     /// Everything an agent can name: actions, triggers, lighting
     ///
     /// Pass --json for the full machine-readable form.
@@ -977,7 +984,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Feel", &["feel"]),
     ("Input", &["bind", "control", "action", "trigger", "cast", "gesture", "radial", "macro", "pocket", "run", "watch", "pads", "rumble", "audio", "twin"]),
     ("Lighting", &["lighting"]),
-    ("Setup", &["profile", "config", "dump", "apply", "reload", "status", "catalog", "import"]),
+    ("Setup", &["profile", "config", "dump", "apply", "reload", "status", "seams", "catalog", "import"]),
 ];
 
 /// Exit for a command line clap rejected: help and version as clap prints them, anything else as
@@ -1172,6 +1179,7 @@ fn run() -> Result<()> {
         Cmd::Apply(a) => setup_cmd::apply(a)?,
         Cmd::Reload => setup_cmd::reload()?,
         Cmd::Status => setup_cmd::status()?,
+        Cmd::Seams => seams_cmd::report()?,
         Cmd::Catalog => setup_cmd::catalog()?,
         Cmd::Run { seconds, safe } => run_daemon(&reg, seconds, safe),
         Cmd::Lighting { action } => lighting_cmd(&reg, action)?,

@@ -150,26 +150,25 @@ fn arm_live_dispatch(safe: bool, input_supported: bool) -> bool {
 
 /// The sentence that explains a missing focus readout, or "" when a provider is answering.
 ///
-/// Wayland compositors hide other clients' focus from apps by design, so on GNOME the answer only
-/// exists inside the shell — which is what the bundled bridge extension is for. Three states a
-/// user can act on, three sentences: EWMH alone on a Wayland session covers only XWayland windows,
-/// an extension that is installed but not loaded needs a log-out, and one that was never installed
-/// needs a copy first. Anything other than the truth here would send the user chasing the wrong fix.
+/// No Wayland compositor tells an application which window is focused, so on every one of them the
+/// answer needs a small agent — and which agent depends on the desktop. The hint is therefore built
+/// from what this session IS and what IS answering, never from a hard-coded desktop name: the
+/// desktop module knows what each family can be told, and this only adds the two states that are
+/// about neuron's own bundled agent (installed-but-not-loaded, XWayland-only coverage).
 fn focus_hint() -> String {
     let provider = neuron::app::focus_provider();
-    if provider == "bridge" {
+    if provider == neuron::desktop::PROVIDER_FILE
+        || provider == neuron::desktop::PROVIDER_SWAY
+        || provider == neuron::desktop::PROVIDER_I3
+        || provider == neuron::desktop::PROVIDER_HYPRLAND
+    {
         return String::new();
     }
     #[cfg(windows)]
     return String::new();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
-        const INSTALL: &str =
-            "GNOME hides other apps' focus from apps — install the Neuron Desktop Bridge (packaging/linux/gnome-shell), then log back in";
-        const RELOGIN: &str =
-            "the bridge is installed but not running — GNOME loads extensions at shell start, so log out and back in";
-        const XWAYLAND_ONLY: &str =
-            "XWayland windows only — the bridge adds native Wayland windows (log out and back in)";
+        let session = neuron::desktop::Session::detect();
         let extensions_dir = std::env::var_os("XDG_DATA_HOME")
             .map(std::path::PathBuf::from)
             .or_else(|| {
@@ -177,17 +176,28 @@ fn focus_hint() -> String {
             })
             .unwrap_or_else(|| std::path::PathBuf::from(".local/share"))
             .join("gnome-shell/extensions");
-        let installed = extensions_dir.join("neuron-focus@woflolabs").exists();
-        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
-            || std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "wayland");
-        match (provider, wayland) {
-            // Xorg: EWMH sees every window, so there is nothing to explain.
-            ("x11", false) => String::new(),
-            ("x11", true) if installed => XWAYLAND_ONLY.into(),
-            ("x11", true) => INSTALL.into(),
-            (_, true) if installed => RELOGIN.into(),
-            _ => INSTALL.into(),
+        let bridge_installed = extensions_dir.join("neuron-focus@woflolabs").exists();
+        const RELOGIN: &str =
+            "the bridge is installed but not running — GNOME loads extensions at shell start, so log out and back in";
+        const XWAYLAND_ONLY: &str =
+            "XWayland windows only — an agent for this desktop adds its native windows";
+        if session == neuron::desktop::Session::X11 {
+            return String::new(); // EWMH sees everything here; nothing to explain
         }
+        match provider {
+            // Something IS answering, but only for XWayland clients: the truth is partial, and the
+            // user deserves to know which half works.
+            neuron::desktop::PROVIDER_X11 => {
+                if bridge_installed { RELOGIN.into() } else { XWAYLAND_ONLY.into() }
+            }
+            // Nothing is answering: name the agent THIS desktop would need.
+            _ => session.agent_hint().to_string(),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = provider;
+        String::new()
     }
 }
 

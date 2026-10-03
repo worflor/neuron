@@ -30,86 +30,17 @@
 //!   so instead of quietly returning the whole screen.
 
 use crate::screenshot::{CaptureTarget, commit_capture};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::path::PathBuf;
 
-const BUS_NAME: &str = "org.neuron.Desktop";
-const OBJECT_PATH: &str = "/org/neuron/Desktop";
 /// The Linux pocket id registered for `image/png` (see `clipboard_linux::LINUX_MIME_IDS`). A PNG on a
 /// Linux clipboard is served as PNG: there is no DIB convention to join, and re-encoding would lose
 /// the extension's exact bytes.
 const CLIP_PNG: u32 = 0xC102;
 
-/// One bridge call: the gdbus argv after `--dest`/`--object-path`, returning the method's stdout.
-///
-/// Installed as a seam so the whole capture flow can be exercised against a stub — including the
-/// arm gate, the exclusive save and the clipboard commit — with no session bus and no shell. Tests
-/// install one; production runs [`gdbus`].
-type BridgeCall = std::sync::Arc<dyn Fn(&[&str]) -> Result<String, String> + Send + Sync>;
-static BRIDGE: OnceLock<Mutex<Option<BridgeCall>>> = OnceLock::new();
-
-fn bridge(args: &[&str]) -> Result<String, String> {
-    let installed = BRIDGE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(call) = installed.as_ref() {
-        return call(args);
-    }
-    drop(installed);
-    gdbus(args)
-}
-
-/// Install the bridge transport. Test-only seam; production always speaks `gdbus`.
-#[cfg(test)]
-fn install_bridge(call: BridgeCall) {
-    *BRIDGE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(call);
-}
-
-fn gdbus(args: &[&str]) -> Result<String, String> {
-    let mut argv = vec!["call", "--session", "--dest", BUS_NAME, "--object-path", OBJECT_PATH];
-    argv.extend_from_slice(args);
-    let output = Command::new("gdbus").args(&argv).output().map_err(|error| {
-        format!("gdbus could not run ({error}) — is glib2's gdbus installed?")
-    })?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
-        let detail = detail.trim();
-        let reason = if detail.contains("ServiceUnknown") || detail.contains("not activatable") {
-            "the GNOME Desktop Bridge is not running — install the extension, enable it, and log back in"
-        } else if detail.is_empty() {
-            "the GNOME Desktop Bridge refused the call"
-        } else {
-            return Err(format!("the GNOME Desktop Bridge failed: {detail}"));
-        };
-        return Err(reason.into());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-/// The `(ok, detail)` pair every capture method returns: `(true, '/path')` or `(false, 'why')`.
+/// Ask the bridge for one capture and get its PNG back. The client itself — the bus name, the gdbus
+/// transport, the `(ok, detail)` parsing — lives in [`crate::bridge`], shared with every other seam.
 fn call_capture(method: &str, args: &[&str]) -> Result<String, String> {
-    let mut argv = vec!["--method".to_string(), format!("{BUS_NAME}.{method}")];
-    argv.extend(args.iter().map(|arg| (*arg).to_string()));
-    let borrowed: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let raw = bridge(&borrowed)?;
-    parse_pair(&raw)
-}
-
-/// `(true, '/tmp/x.png'),` → `Ok("/tmp/x.png")`; `(false, 'why'),` → `Err("why")`.
-///
-/// gdbus prints a GVariant tuple with its own punctuation: single quotes, a trailing comma, and a
-/// detail string that may itself contain commas or quotes. So read the boolean, then take everything
-/// between the FIRST and LAST quote character — whatever kind it is — instead of splitting on
-/// separators that may live inside the message.
-fn parse_pair(raw: &str) -> Result<String, String> {
-    let ok = raw.trim_start().starts_with("(true");
-    let quote = raw.find(['\'', '"']).ok_or_else(|| format!("unreadable bridge reply: {raw}"))?;
-    let closer = if raw.as_bytes()[quote] == b'\'' { b'\'' } else { b'"' };
-    let rest = &raw[quote + 1..];
-    let end = rest
-        .rfind(closer as char)
-        .ok_or_else(|| format!("unreadable bridge reply: {raw}"))?;
-    let detail = rest[..end].replace("\\'", "'").replace("\\\"", "\"");
-    if ok { Ok(detail) } else { Err(detail) }
+    crate::bridge::call(method, args)
 }
 
 /// Run one Linux capture. Returns the same result line shape every platform produces.
@@ -203,16 +134,20 @@ fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32), &'static str> {
     Ok((width, height))
 }
 
-/// The bridge's focused-window fact, read through the same client (used by tests and by any caller
-/// that wants to name the window it is about to capture).
-#[cfg(test)]
-fn focused_window_id() -> Option<String> {
-    let raw = bridge(&["--method", &format!("{BUS_NAME}.ListWindows")]).ok()?;
+/// The bridge's focused-window fact, read through the shared client — the same answer a caller gets
+/// from [`crate::bridge::call`], with the window's own id attached.
+pub fn focused_window_id() -> Option<String> {
+    let raw = crate::bridge::call("ListWindows", &[]).ok()?;
     let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
     doc.get("windows")?
         .as_array()?
         .iter()
-        .find(|window| window.get("focused").and_then(serde_json::Value::as_bool).unwrap_or(false))
+        .find(|window| {
+            window
+                .get("focused")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        })
         .and_then(|window| window.get("id"))
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
@@ -226,31 +161,18 @@ mod tests {
     /// The stub bridge: it answers with a real PNG written where it was asked to, and records every
     /// call so a test can assert what neuron asked for — not merely that something happened.
     static CALLS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-    static REPLY: OnceLock<Mutex<Option<&'static str>>> = OnceLock::new();
 
     fn calls() -> &'static Mutex<Vec<String>> {
         CALLS.get_or_init(|| Mutex::new(Vec::new()))
     }
 
-    fn reply() -> &'static Mutex<Option<&'static str>> {
-        REPLY.get_or_init(|| Mutex::new(None))
-    }
-
-    /// The bridge seam is process-wide, so these tests cannot overlap. Same rule as every other
-    /// process-global fixture in this suite: take the lock, do the work, drop it.
-    static BRIDGE_LOCK: Mutex<()> = Mutex::new(());
-
-    fn exclusive() -> std::sync::MutexGuard<'static, ()> {
-        BRIDGE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Install the stub. `failure` makes the bridge refuse the way the shell does, with a message.
-    fn stub(failure: Option<&'static str>) {
+    /// Install the stub: it writes a real PNG where asked and replies `(true, '<path>')`. `failure`
+    /// makes it refuse the way the shell does, with a message.
+    fn stub(failure: Option<String>) {
         calls().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-        *reply().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = failure;
-        install_bridge(Arc::new(|args: &[&str]| {
+        crate::bridge::install(Arc::new(move |args: &[&str]| {
             calls().lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(args.join(" "));
-            if let Some(message) = *reply().lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            if let Some(message) = failure.clone() {
                 return Ok(format!("(false, '{message}'),"));
             }
             let path = args.last().expect("a path argument");
@@ -275,6 +197,13 @@ mod tests {
         out
     }
 
+    /// The bridge transport is process-wide, so these tests cannot overlap.
+    static BRIDGE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+        BRIDGE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// The arm gate comes FIRST, so a disarmed capture never reaches the shell. The suite runs
     /// disarmed by contract — a test may never arm input — so this is also the shape of the gate
     /// every other test here sees, and it is why the plumbing is tested through `grab` instead.
@@ -297,8 +226,7 @@ mod tests {
         let asked = calls().lock().unwrap()[0].clone();
         assert!(asked.contains("org.neuron.Desktop.TakeScreenshot"), "{asked}");
         // The scratch file the bridge wrote is cleaned up: the run root holds no half-finished shot.
-        let scratch = scratch_path(CaptureTarget::Window); // any path shape; the file is gone
-        assert!(!scratch.exists());
+        assert!(!scratch_path(CaptureTarget::Screen).exists());
     }
 
     /// The window grab asks for the focused window — mutter's window screenshot reads the focused
@@ -316,7 +244,7 @@ mod tests {
     #[test]
     fn a_refusing_bridge_is_named() {
         let _guard = exclusive();
-        stub(Some("the focused window vanished"));
+        stub(Some("the focused window vanished".into()));
         let error = grab(CaptureTarget::Screen).expect_err("the stub refuses");
         assert_eq!(error, "the focused window vanished");
     }
@@ -325,7 +253,9 @@ mod tests {
     #[test]
     fn a_claim_without_a_file_is_a_failure() {
         let _guard = exclusive();
-        install_bridge(Arc::new(|_args: &[&str]| Ok("(true, '/tmp/neuron-no-such-shot.png'),".into())));
+        crate::bridge::install(Arc::new(|_args: &[&str]| {
+            Ok("(true, '/tmp/neuron-no-such-shot.png'),".into())
+        }));
         let error = grab(CaptureTarget::Screen).expect_err("nothing was written");
         assert!(error.contains("no image was readable"), "{error}");
     }
@@ -334,48 +264,21 @@ mod tests {
     /// through to a whole-screen capture the user did not ask for.
     #[test]
     fn region_capture_names_what_works_instead_of_pretending() {
-        let _guard = exclusive();
         assert!(unsupported(CaptureTarget::Region).expect("region is unimplemented").contains("screen and window"));
         assert!(unsupported(CaptureTarget::Screen).is_none());
         assert!(unsupported(CaptureTarget::Window).is_none());
-    }
-
-    /// gdbus prints a GVariant tuple, and an error message may carry commas and quotes of its own.
-    #[test]
-    fn the_bridge_reply_parser_handles_punctuation_in_the_message() {
-        let _guard = exclusive();
-        assert_eq!(parse_pair("(true, '/tmp/a.png'),").expect("gdbus quoting"), "/tmp/a.png");
-        assert_eq!(
-            parse_pair("(false, 'no window, not focused'),").expect_err("false is an error"),
-            "no window, not focused"
-        );
-        // A double-quoted reply (what a JSON-minded reader would write) parses the same way.
-        assert_eq!(parse_pair(r#"(true, "/tmp/a.png"),"#).expect("double quoting"), "/tmp/a.png");
-        assert!(parse_pair("nothing recognisable").is_err(), "garbage in, error out");
-    }
-
-    /// The window list's own `focused` flag is what a caller reads to name the window it will grab.
-    #[test]
-    fn focused_window_id_reads_the_bridges_own_flag() {
-        let _guard = exclusive();
-        install_bridge(Arc::new(|_args: &[&str]| {
-            Ok(r#"{"screen":{"width":1920},"windows":[{"id":"41","focused":false},{"id":"42","focused":true}]}"#.into())
-        }));
-        assert_eq!(focused_window_id().as_deref(), Some("42"));
     }
 
     /// Dimensions come out of the IHDR, so the result line can report a size for an image this
     /// process never rasterized — and a non-PNG is refused rather than reported as 0×0.
     #[test]
     fn dimensions_come_from_the_png_header_and_only_from_a_png() {
-        let _guard = exclusive();
         assert_eq!(png_dimensions(&png(64, 32)).expect("ihdr"), (64, 32));
         assert!(png_dimensions(b"not a png at all").is_err());
         assert!(png_dimensions(&[]).is_err());
     }
 
-    /// The focus file's whole purpose is the same fact the window list carries; a caller that reads
-    /// both must see one answer, so the test asserts the bridge client is the only source here.
+    /// One round trip per capture: the grab is not allowed to become a conversation.
     #[test]
     fn one_bridge_call_per_grab() {
         let _guard = exclusive();

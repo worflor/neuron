@@ -33,6 +33,21 @@ static CLIPBOARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// sections this guards are unsafe FFI that itself never panics, so there is no corrupt state to
 /// protect against).
 #[cfg(any(windows, target_os = "linux"))]
+/// Which clipboard provider this session has — `data-control`, `x11`, `none`, or
+/// `platform-specific` where Linux's provider chain does not exist. Read-only, and the thing a
+/// seam report names.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn linux_provider() -> &'static str {
+    crate::clipboard_linux::provider_name()
+}
+
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub fn linux_provider() -> &'static str {
+    "platform-specific"
+}
+
 pub fn clipboard_guard() -> std::sync::MutexGuard<'static, ()> {
     CLIPBOARD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
