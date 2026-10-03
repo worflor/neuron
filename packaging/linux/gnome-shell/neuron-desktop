@@ -8,19 +8,31 @@ GNOME on Wayland gives no third-party process a view of other clients' windows, 
 both screenshot routes out there are gated: org.gnome.Shell.Screenshot is allowlisted
 to the portal backend, and the Screenshot portal shows a dialog even when asked not to.
 The shell extension that ships beside this script runs inside the shell, where that
-information lives, and republishes the three facts an automation needs:
+information lives, and republishes the things only a window manager can do:
 
     neuron-desktop ping                      is the bridge up, and which version
     neuron-desktop windows                   every window: id, app, title, geometry
+    neuron-desktop state <id>                one window's real state, read back
+    neuron-desktop activate <id>             raise + focus a window by id
+    neuron-desktop minimize <id>             iconify it
+    neuron-desktop restore <id>              bring it back
+    neuron-desktop fullscreen <id>           fullscreen it
+    neuron-desktop pin <id>                  toggle always-on-top, print the new state
+    neuron-desktop move <id> <x> <y>         put its top-left at a point
+    neuron-desktop pointer                   where the pointer is
     neuron-desktop shot /tmp/screen.png      full-screen capture (add --cursor)
     neuron-desktop shot /tmp/window.png --window   the focused window instead
-    neuron-desktop activate <id>             raise + focus a window by id
 
-Exit status is the answer: 0 worked, 1 the bridge is not there or refused. Failures
-print the shell's own wording on stderr, never a guess.
+Every method answers `(ok, detail)`, so every failure here prints the shell's own
+wording rather than a guess. Exit status is the answer: 0 worked, 1 the bridge is not
+there or refused.
+
+Window ids are strings: they are uint64 XIDs and a shell would round one through a
+Python int just fine, but the interface declares them as strings so no client has to.
 """
 
 import argparse
+import json
 import sys
 
 BUS_NAME = "org.neuron.Desktop"
@@ -33,83 +45,160 @@ def _bus():
     return Gio.bus_get_sync(Gio.BusType.SESSION, None)
 
 
-def _call(method, params, reply_signature):
+def _call(method, params, reply_signature="(bs)", timeout=TIMEOUT_MS):
     """One D-Bus call. `params` is the argument tuple (empty for a no-argument method);
-    `reply_signature` is the single out-argument tuple, unpacked and returned."""
+    `reply_signature` is the out-argument tuple, unpacked and returned."""
     from gi.repository import Gio, GLib
     connection = _bus()
     arguments = GLib.Variant(tuple_signature(params), params) if params else None
     reply = connection.call_sync(
         BUS_NAME, OBJECT_PATH, BUS_NAME, method,
-        arguments, GLib.VariantType(reply_signature), Gio.DBusCallFlags.NONE, TIMEOUT_MS, None)
+        arguments, GLib.VariantType(reply_signature), Gio.DBusCallFlags.NONE, timeout, None)
     return reply.unpack()
 
 
 def tuple_signature(params):
-    """Signature for the argument tuple: 'b' per boolean, 's' per string, 't' per unsigned
-    64-bit window id — in the order the interface XML declares them."""
-    kinds = {"bool": "b", "str": "s", "int": "t"}
+    """Signature for the argument tuple: 'b' per boolean, 's' per string — in the order the
+    interface XML declares them. Window ids are strings, so they need no special case."""
+    kinds = {"bool": "b", "str": "s", "int": "i"}
     return "(" + "".join(kinds[type(p).__name__] for p in params) + ")"
 
 
+def plain(error):
+    """A GLib error's own words, without the quark.
+
+    A D-Bus failure reaches Python as `g-dbus-error-quark: GDBus.Error:...ServiceUnknown: The name
+    is not activatable`, and a script whose whole job is naming failures in words a user can act on
+    should not open its mouth with a quark.
+    """
+    text = str(error)
+    if ": " in text and text.startswith("g-dbus-error-quark"):
+        text = text.split(": ", 2)[-1] if text.count(": ") >= 2 else text
+    return text
+
+
+def ask(method, *params):
+    """Call a method and insist on its `(ok, detail)` contract: a refused bridge is a
+    non-zero exit carrying the shell's words, never a value the caller might mistake for
+    success."""
+    ok, detail = _call(method, params)
+    if not ok:
+        print(f"neuron-desktop: {detail}", file=sys.stderr)
+        raise SystemExit(1)
+    return detail
+
+
 def cmd_ping(_args):
-    from gi.repository import Gio, GLib
-    reply = _bus().call_sync(
-        BUS_NAME, OBJECT_PATH, BUS_NAME, "Ping",
-        None, GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 5000, None)
-    print(f"neuron-desktop bridge version {reply.unpack()[0]}")
+    # A `(false, …)` reply means the extension is LOADED and declining — which is a different
+    # answer from no reply at all, and the difference is the whole reason the two are kept apart.
+    try:
+        ok, detail = _call("Ping", (), timeout=5000)
+    except Exception as err:  # noqa: BLE001 — naming the failure is this CLI's whole job
+        print(f"neuron-desktop: the bridge is not answering ({plain(err)})", file=sys.stderr)
+        print("neuron-desktop: install and ENABLE neuron-focus@woflolabs, then log out and back in",
+              file=sys.stderr)
+        return 1
+    if not ok:
+        print(f"neuron-desktop: the bridge answered but refused: {detail}", file=sys.stderr)
+        return 1
+    print(f"neuron-desktop bridge version {detail}")
     return 0
 
 
 def cmd_windows(_args):
-    print(_call("ListWindows", (), "(s)")[0])
+    print(ask("ListWindows"))
+    return 0
+
+
+def cmd_state(args):
+    print(ask("WindowState", args.id))
+    return 0
+
+
+def cmd_apply(args):
+    """One verb → one operation. The shell applies and then READS BACK, so a refusal means
+    the operation really did not take."""
+    ops = json.dumps(args.op)
+    detail = ask("ApplyWindow", args.id, ops)
+    if args.show_state and detail.startswith("{"):
+        print(detail)
+    else:
+        print(f"ok: {' '.join(args.op)}")
+    return 0
+
+
+def cmd_pin(args):
+    print("pinned on top" if ask("ToggleAbove", args.id) == "true" else "no longer on top")
+    return 0
+
+
+def cmd_pointer(_args):
+    print(ask("PointerPosition"))
     return 0
 
 
 def cmd_shot(args):
-    ok, detail = _call("TakeScreenshot", (args.cursor, args.path), "(bs)")
-    if not ok:
-        print(f"neuron-desktop: capture failed: {detail}", file=sys.stderr)
-        return 1
-    print(detail)
-    return 0
-
-
-def cmd_activate(args):
-    ok, detail = _call("ActivateWindow", (args.id,), "(bs)")
-    if not ok:
-        print(f"neuron-desktop: {detail}", file=sys.stderr)
-        return 1
-    print(f"activated window {args.id}")
+    method = "TakeWindowScreenshot" if args.window else "TakeScreenshot"
+    params = (False, args.cursor, args.path) if args.window else (args.cursor, args.path)
+    print(ask(method, *params))
     return 0
 
 
 def main():
     parser = argparse.ArgumentParser(
         prog="neuron-desktop",
-        description="Window list, window activation, and screen capture via the Neuron "
-                    "Desktop Bridge. Requires the neuron-focus@woflolabs GNOME extension "
-                    "enabled, and a re-login after installing it (extensions load at shell "
-                    "start only).")
+        description="Windows and the screen through the Neuron Desktop Bridge. Requires the "
+                    "neuron-focus@woflolabs GNOME extension enabled, and a re-login after "
+                    "installing it (extensions load at shell start only).")
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("ping", help="report bridge liveness and version").set_defaults(fn=cmd_ping)
     sub.add_parser("windows", help="print every window as JSON").set_defaults(fn=cmd_windows)
+    sub.add_parser("pointer", help="print the pointer position as x,y").set_defaults(fn=cmd_pointer)
 
-    shot = sub.add_parser("shot", help="capture the whole screen to a PNG")
+    state = sub.add_parser("state", help="print one window's state as JSON")
+    state.add_argument("id", help="window id from `windows`")
+    state.set_defaults(fn=cmd_state)
+
+    for name, op, help_text in [
+        ("activate", ["activate"], "raise and focus a window"),
+        ("minimize", ["minimize"], "iconify a window"),
+        ("restore", ["unminimize"], "bring a window back"),
+        ("fullscreen", ["fullscreen"], "fullscreen a window"),
+    ]:
+        verb = sub.add_parser(name, help=help_text)
+        verb.add_argument("id", help="window id from `windows`")
+        verb.set_defaults(fn=cmd_apply, op=op)
+
+    pin = sub.add_parser("pin", help="toggle always-on-top and print the new state")
+    pin.add_argument("id", help="window id from `windows`")
+    pin.set_defaults(fn=cmd_pin)
+
+    move = sub.add_parser("move", help="put a window's top-left at a point")
+    move.add_argument("id", help="window id from `windows`")
+    move.add_argument("x", type=int, help="logical pixels")
+    move.add_argument("y", type=int, help="logical pixels")
+    move.add_argument("--show-state", action="store_true",
+                      help="print the state the shell read back instead of a summary")
+    move.set_defaults(fn=cmd_apply, op=None)  # replaced below, once x and y are known
+
+    shot = sub.add_parser("shot", help="capture the screen or the focused window to a PNG")
     shot.add_argument("path", help="destination file (its parent directory must exist)")
     shot.add_argument("--cursor", action="store_true", help="include the mouse pointer")
+    shot.add_argument("--window", action="store_true", help="capture the focused window")
     shot.set_defaults(fn=cmd_shot)
 
-    activate = sub.add_parser("activate", help="raise and focus a window by id")
-    activate.add_argument("id", type=int, help="window id from `windows`")
-    activate.set_defaults(fn=cmd_activate)
-
     args = parser.parse_args()
+    # `move` is the one verb whose operation needs its arguments, so it builds its own.
+    if args.command == "move":
+        args.op = ["move", args.x, args.y]
+    args.show_state = getattr(args, "show_state", False)
     try:
         return args.fn(args)
+    except SystemExit:
+        raise
     except Exception as err:  # noqa: BLE001 — naming the failure is this CLI's whole job
-        print(f"neuron-desktop: {err}", file=sys.stderr)
+        print(f"neuron-desktop: {plain(err)}", file=sys.stderr)
         return 1
 
 

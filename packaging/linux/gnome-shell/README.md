@@ -1,7 +1,8 @@
 # Neuron Desktop Bridge (`neuron-focus@woflolabs`)
 
-A GNOME Shell extension with two jobs, both of which exist because **mutter deliberately shows
-nothing to processes outside the shell**.
+A GNOME Shell extension with three jobs, all of which exist because **mutter deliberately shows
+nothing to processes outside the shell**: naming the focused window, doing the things only a window
+manager can do to another client's window, and reading the screen.
 
 ## What mutter withholds
 
@@ -32,15 +33,38 @@ EWMH, and the two providers are chained (file first, EWMH second).
 
 ## Job two — the desktop bridge (what automation needs)
 
-`org.neuron.Desktop` on the session bus, at `/org/neuron/Desktop`:
+`org.neuron.Desktop` on the session bus, at `/org/neuron/Desktop`.
 
-| method | in | out |
-|---|---|---|
-| `Ping` | — | `u` version |
-| `TakeScreenshot` | `b` include_cursor, `s` path | `b` ok, `s` path or error |
-| `TakeWindowScreenshot` | `b` include_frame, `b` include_cursor, `s` path | `b` ok, `s` path or error |
-| `ListWindows` | — | `s` JSON (screen geometry + every window) |
-| `ActivateWindow` | `t` id | `b` ok, `s` error |
+**Every method answers one shape: `(b ok, s detail)`.** That is deliberate. A client that has to cope
+with a different reply shape per method has a different way to be wrong for each, and the shape
+nobody tests is the one that breaks: an earlier version answered `Ping` with a bare `u`, the client's
+parser expected a pair, and `present()` was permanently false — which reads on a loaded session as
+"the extension is not installed". Neuron's client pins this shape against this file's own XML in a
+test, so a method added on one side and forgotten on the other is a failing test rather than a
+runtime `UnknownMethod`.
+
+| method | in | out | what it does |
+|---|---|---|---|
+| `Ping` | — | `b, s` | `(true, '2')` — the version, as the detail |
+| `ListWindows` | — | `b, s` | JSON: screen geometry + every window with its id, pid, app id, geometry and state |
+| `WindowState` | `s` id | `b, s` | one window's state as JSON — the read half of the act family, so a client can verify what it wrote |
+| `ApplyWindow` | `s` id, `s` ops_json | `b, s` | `["activate"]`, `["minimize"]`, `["unminimize"]`, `["move", x, y]`, `["fullscreen"]`, applied in order and **read back** — a refused reply means the shell did not do it |
+| `ToggleAbove` | `s` id | `b, s` | flip always-on-top and answer the **new** state, read from the window |
+| `PointerPosition` | — | `b, s` | `"x,y"` in logical pixels |
+| `TakeScreenshot` | `b` include_cursor, `s` path | `b, s` | the whole screen to `path` |
+| `TakeWindowScreenshot` | `b` include_frame, `b` include_cursor, `s` path | `b, s` | the focused window to `path` |
+
+Window ids are strings because they are `uint64` XIDs and JSON cannot hold one exactly.
+
+`PointerPosition` exists because a Wayland compositor sends no "where is the pointer" request at all,
+and the obvious client-side answer is worse than nothing: `gdk_device_get_position` returns
+`(0, 0)` **with a valid screen** off an event (measured on GNOME 50 / GTK 4), so a caller cannot even
+detect that it was not told. The shell receives every pointer event, so it knows. `global.get_pointer()`
+is the shell's own accessor — the shipped window-list extension uses it the same way.
+
+Every window verb that mutates something reads the result back before replying, because a Meta call
+that a window-manager constraint vetoes still returns. That is what makes an `(ok, detail)` reply
+worth having.
 
 `TakeWindowScreenshot` takes no window id because mutter's own `screenshot_window` grabs
 `meta_display_get_focus_window` — it cannot capture any other window. Neuron's screenshot action
@@ -74,8 +98,13 @@ gnome-extensions enable neuron-focus@woflolabs
 ```
 
 **Then log out and back in.** GNOME Shell only loads extensions at startup; there is no
-runtime reload. Neuron retries `EnableExtension` on every start, so a user who installs the
-extension and logs back in never has to think about it again.
+runtime reload, and nothing can fake that: until the next login, `neuron seams` reports the bridge
+as absent, because it is.
+
+Enabling is the one step that does not need you, and Neuron does it: on every start it checks
+whether the extension's directory is on disk and calls `EnableExtension` if it is not — for this
+extension only, never touching another one, never disabling anything, and never asking. It reports
+*enabled*, never *loaded*: those are different states and only the re-login moves between them.
 
 ## One caveat about the XWayland fallback
 
