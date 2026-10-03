@@ -122,10 +122,10 @@ impl Caps {
     #[must_use]
     pub fn for_provider(provider: &str) -> Self {
         match provider {
-            crate::desktop::ACT_BRIDGE => Self::GNOME,
-            crate::desktop::ACT_SWAY | crate::desktop::ACT_I3 => Self::WLROOTS,
-            crate::desktop::ACT_HYPRLAND => Self::HYPRLAND,
-            crate::desktop::ACT_X11 => Self::X11,
+            crate::desktop::BRIDGE => Self::GNOME,
+            crate::desktop::SWAY | crate::desktop::I3 => Self::WLROOTS,
+            crate::desktop::HYPRLAND => Self::HYPRLAND,
+            crate::desktop::X11 => Self::X11,
             _ => Self::NONE,
         }
     }
@@ -207,11 +207,11 @@ fn provider() -> &'static str {
 /// the shell side. `Err` carries the shell's own wording, which is the most useful thing available: a
 /// Meta API that refuses says why (no such window, fullscreen, minimisation not allowed).
 fn bridge_apply(window: &Window, ops: serde_json::Value) -> Result<(), ActError> {
-    bridge_apply_in(crate::desktop::ACT_BRIDGE, window, ops)
+    bridge_apply_in(crate::desktop::BRIDGE, window, ops)
 }
 
 fn bridge_apply_in(provider: &str, window: &Window, ops: serde_json::Value) -> Result<(), ActError> {
-    if provider != crate::desktop::ACT_BRIDGE {
+    if provider != crate::desktop::BRIDGE {
         return Err(no_agent());
     }
     let id = window.id.to_string();
@@ -239,16 +239,16 @@ pub fn activate(window: &Window) -> Result<(), ActError> {
 
 pub(crate) fn activate_in(provider: &str, window: &Window) -> Result<(), ActError> {
     match provider {
-        p if p == crate::desktop::ACT_BRIDGE => {
+        p if p == crate::desktop::BRIDGE => {
             bridge_apply_in(p, window, serde_json::json!(["activate"]))
         }
-        p if p == crate::desktop::ACT_X11 => match crate::x11_wm::activate_verified(window.id) {
+        p if p == crate::desktop::X11 => match crate::x11_wm::activate_verified(window.id) {
             Some(true) => Ok(()),
             Some(false) => Err("the X window manager saw the request and did not act on it".into()),
             None => Err("no X window manager answered the request".into()),
         },
-        p if p == crate::desktop::ACT_SWAY || p == crate::desktop::ACT_I3 => {
-            let tool = if p == crate::desktop::ACT_SWAY { "swaymsg" } else { "i3-msg" };
+        p if p == crate::desktop::SWAY || p == crate::desktop::I3 => {
+            let tool = if p == crate::desktop::SWAY { "swaymsg" } else { "i3-msg" };
             let criteria = format!("[con_id={}] focus", window.id);
             ipc(tool, &[criteria]).then_some(()).ok_or_else(|| {
                 format!(
@@ -258,7 +258,7 @@ pub(crate) fn activate_in(provider: &str, window: &Window) -> Result<(), ActErro
                 )
             })
         }
-        p if p == crate::desktop::ACT_HYPRLAND => {
+        p if p == crate::desktop::HYPRLAND => {
             let target = format!("address:{:#x}", window.id);
             ipc("hyprctl", &["dispatch".into(), "focuswindow".into(), target.clone()])
                 .then_some(())
@@ -275,25 +275,25 @@ pub fn set_minimized(window: &Window, minimized: bool) -> Result<(), ActError> {
 
 pub(crate) fn set_minimized_in(provider: &str, window: &Window, minimized: bool) -> Result<(), ActError> {
     match provider {
-        p if p == crate::desktop::ACT_BRIDGE => bridge_apply_in(
+        p if p == crate::desktop::BRIDGE => bridge_apply_in(
             p,
             window,
             serde_json::json!([if minimized { "minimize" } else { "unminimize" }]),
         ),
-        p if p == crate::desktop::ACT_X11 => match crate::x11_wm::set_minimized(window.id, minimized) {
+        p if p == crate::desktop::X11 => match crate::x11_wm::set_minimized(window.id, minimized) {
             Some(true) => Ok(()),
             Some(false) => Err("the X window manager did not change the window's state".into()),
             None => Err("no X window manager answered the request".into()),
         },
-        p if p == crate::desktop::ACT_HYPRLAND && minimized => Err(cannot(
+        p if p == crate::desktop::HYPRLAND && minimized => Err(cannot(
             "minimise a window",
             "Hyprland has no minimise; `movetoworkspacesilent special` plus a special workspace is the usual stand-in",
         )),
-        p if p == crate::desktop::ACT_HYPRLAND => Err(cannot(
+        p if p == crate::desktop::HYPRLAND => Err(cannot(
             "restore a minimised window",
             "Hyprland has no minimise, so it has no restore either — the window is on the workspace you sent it to",
         )),
-        p if p == crate::desktop::ACT_SWAY || p == crate::desktop::ACT_I3 => Err(cannot(
+        p if p == crate::desktop::SWAY || p == crate::desktop::I3 => Err(cannot(
             "minimise a window",
             "this window manager has no minimise; move the container to a scratchpad workspace instead",
         )),
@@ -318,17 +318,17 @@ pub(crate) fn move_to_in(provider: &str, window: &Window, x: i32, y: i32) -> Res
     };
     let (x, y) = (x - (right - left) / 2, y - (bottom - top) / 2);
     match provider {
-        p if p == crate::desktop::ACT_BRIDGE => {
+        p if p == crate::desktop::BRIDGE => {
             bridge_apply_in(p, window, serde_json::json!(["move", x, y]))
         }
-        p if p == crate::desktop::ACT_X11 => Err(cannot(
+        p if p == crate::desktop::X11 => Err(cannot(
             "move a window to a point",
             "X11 has no such client request — the window manager owns placement (wmctrl, xdotool, or your WM's own key)",
         )),
         // Pixel moves apply to FLOATING containers on a tiling WM, so the window leaves the tiling
         // first. That is what "summon it to my hand" means on a tiling window manager.
-        p if p == crate::desktop::ACT_SWAY || p == crate::desktop::ACT_I3 => {
-            let tool = if p == crate::desktop::ACT_SWAY { "swaymsg" } else { "i3-msg" };
+        p if p == crate::desktop::SWAY || p == crate::desktop::I3 => {
+            let tool = if p == crate::desktop::SWAY { "swaymsg" } else { "i3-msg" };
             let criteria = format!("[con_id={}]", window.id);
             let commands = [
                 format!("{criteria} floating enable"),
@@ -342,7 +342,7 @@ pub(crate) fn move_to_in(provider: &str, window: &Window, x: i32, y: i32) -> Res
                 format!("{tool} did not move the window (is it on this output?)")
             })
         }
-        p if p == crate::desktop::ACT_HYPRLAND => {
+        p if p == crate::desktop::HYPRLAND => {
             // Hyprland's move is a DELTA, so the target comes from the window's own rect.
             let dx = (x + (right - left) / 2 - left).to_string();
             let dy = (y + (bottom - top) / 2 - top).to_string();
@@ -369,7 +369,7 @@ pub fn toggle_topmost(window: &Window) -> Result<bool, ActError> {
 
 pub(crate) fn toggle_topmost_in(provider: &str, window: &Window) -> Result<bool, ActError> {
     match provider {
-        p if p == crate::desktop::ACT_BRIDGE => {
+        p if p == crate::desktop::BRIDGE => {
             let id = window.id.to_string();
             let detail = crate::bridge::call("ToggleAbove", &[&id])
                 .map_err(|why| format!("the GNOME Desktop Bridge refused: {why}"))?;
@@ -377,13 +377,13 @@ pub(crate) fn toggle_topmost_in(provider: &str, window: &Window) -> Result<bool,
             // verified rather than the one we asked for.
             Ok(detail.trim() == "true")
         }
-        p if p == crate::desktop::ACT_X11 => crate::x11_wm::set_above_verified(window.id, None)
+        p if p == crate::desktop::X11 => crate::x11_wm::set_above_verified(window.id, None)
             .ok_or_else(|| "no X window manager answered the request".to_string()),
-        p if p == crate::desktop::ACT_HYPRLAND => Err(cannot(
+        p if p == crate::desktop::HYPRLAND => Err(cannot(
             "keep a window always on top",
             "Hyprland's `pin` shows it on every workspace instead — that is the closest thing it has",
         )),
-        p if p == crate::desktop::ACT_SWAY || p == crate::desktop::ACT_I3 => Err(cannot(
+        p if p == crate::desktop::SWAY || p == crate::desktop::I3 => Err(cannot(
             "keep a window always on top",
             "this window manager has no such state; fullscreen, or a floating window on a scratchpad, is the usual answer",
         )),
@@ -401,7 +401,7 @@ pub fn is_topmost(window: &Window) -> Option<bool> {
 
 pub(crate) fn is_topmost_in(provider: &str, window: &Window) -> Option<bool> {
     match provider {
-        p if p == crate::desktop::ACT_X11 => crate::x11_wm::is_above(window.id),
+        p if p == crate::desktop::X11 => crate::x11_wm::is_above(window.id),
         _ => None,
     }
 }
@@ -414,7 +414,7 @@ pub fn is_minimized(window: &Window) -> Option<bool> {
 
 pub(crate) fn is_minimized_in(provider: &str, window: &Window) -> Option<bool> {
     match provider {
-        p if p == crate::desktop::ACT_X11 => crate::x11_wm::is_minimized(window.id),
+        p if p == crate::desktop::X11 => crate::x11_wm::is_minimized(window.id),
         _ => None,
     }
 }
@@ -426,21 +426,21 @@ pub fn toggle_fullscreen(window: &Window) -> Result<bool, ActError> {
 
 pub(crate) fn toggle_fullscreen_in(provider: &str, window: &Window) -> Result<bool, ActError> {
     match provider {
-        p if p == crate::desktop::ACT_BRIDGE => {
+        p if p == crate::desktop::BRIDGE => {
             bridge_apply_in(p, window, serde_json::json!(["fullscreen"]))?;
             Ok(true)
         }
-        p if p == crate::desktop::ACT_X11 => crate::x11_wm::set_fullscreen_verified(window.id, true)
+        p if p == crate::desktop::X11 => crate::x11_wm::set_fullscreen_verified(window.id, true)
             .map(|_| true)
             .ok_or_else(|| "no X window manager answered the request".to_string()),
-        p if p == crate::desktop::ACT_SWAY || p == crate::desktop::ACT_I3 => {
-            let tool = if p == crate::desktop::ACT_SWAY { "swaymsg" } else { "i3-msg" };
+        p if p == crate::desktop::SWAY || p == crate::desktop::I3 => {
+            let tool = if p == crate::desktop::SWAY { "swaymsg" } else { "i3-msg" };
             let criteria = format!("[con_id={}] fullscreen", window.id);
             ipc(tool, &[criteria])
                 .then_some(true)
                 .ok_or_else(|| format!("{tool} did not fullscreen the window"))
         }
-        p if p == crate::desktop::ACT_HYPRLAND => {
+        p if p == crate::desktop::HYPRLAND => {
             let target = format!("address:{:#x}", window.id);
             ipc("hyprctl", &["dispatch".into(), "fullscreen".into(), "0".into(), target])
                 .then_some(true)
@@ -470,7 +470,7 @@ pub fn warp_cursor(x: i32, y: i32) -> Result<(), ActError> {
             .then_some(())
             .ok_or_else(|| "the X server refused the pointer warp".into());
     }
-    if provider() == crate::desktop::ACT_HYPRLAND {
+    if provider() == crate::desktop::HYPRLAND {
         return hyprland_warp(x, y);
     }
     Err(cannot(
@@ -541,26 +541,26 @@ mod tests {
     /// verbs make in the interface, so they are pinned rather than re-derived per call.
     #[test]
     fn the_capability_matrix_matches_what_each_desktop_actually_has() {
-        let x11 = Caps::for_provider(crate::desktop::ACT_X11);
+        let x11 = Caps::for_provider(crate::desktop::X11);
         assert!(x11.focus && x11.minimize && x11.topmost && x11.fullscreen);
         assert!(x11.cursor && x11.cursor_warp, "X11 owns the pointer");
         assert!(!x11.move_to, "X11 has no client-side window move — that is WM policy");
 
-        let wlroots = Caps::for_provider(crate::desktop::ACT_SWAY);
+        let wlroots = Caps::for_provider(crate::desktop::SWAY);
         assert!(wlroots.move_to, "sway and i3 move floating containers absolutely");
         assert!(!wlroots.minimize, "no minimise in the i3/sway protocol");
         assert!(!wlroots.topmost, "no always-on-top concept on a tiling WM");
-        assert_eq!(wlroots, Caps::for_provider(crate::desktop::ACT_I3), "same protocol, same powers");
+        assert_eq!(wlroots, Caps::for_provider(crate::desktop::I3), "same protocol, same powers");
 
-        let hypr = Caps::for_provider(crate::desktop::ACT_HYPRLAND);
+        let hypr = Caps::for_provider(crate::desktop::HYPRLAND);
         assert!(hypr.move_to && hypr.fullscreen && hypr.cursor_warp);
         assert!(!hypr.minimize && !hypr.topmost, "pin is not always-on-top, and there is no minimise");
 
-        let gnome = Caps::for_provider(crate::desktop::ACT_BRIDGE);
+        let gnome = Caps::for_provider(crate::desktop::BRIDGE);
         assert!(gnome.focus && gnome.minimize && gnome.topmost && gnome.move_to);
         assert!(!gnome.cursor_warp, "mutter will not warp the pointer for a third party");
 
-        assert_eq!(Caps::for_provider(crate::desktop::ACT_NONE), Caps::NONE);
+        assert_eq!(Caps::for_provider(crate::desktop::NONE), Caps::NONE);
         assert_eq!(Caps::for_provider("something-nobody-has-heard-of"), Caps::NONE);
     }
 
@@ -571,15 +571,15 @@ mod tests {
         let _guard = record(true);
         let window = window();
 
-        activate_in(crate::desktop::ACT_SWAY, &window).expect("sway focus");
+        activate_in(crate::desktop::SWAY, &window).expect("sway focus");
         assert_eq!(recorded(), ["swaymsg [con_id=42] focus"]);
         forget();
 
-        activate_in(crate::desktop::ACT_I3, &window).expect("i3 focus");
+        activate_in(crate::desktop::I3, &window).expect("i3 focus");
         assert_eq!(recorded(), ["i3-msg [con_id=42] focus"]);
         forget();
 
-        activate_in(crate::desktop::ACT_HYPRLAND, &window).expect("hypr focus");
+        activate_in(crate::desktop::HYPRLAND, &window).expect("hypr focus");
         assert_eq!(recorded(), ["hyprctl dispatch focuswindow address:0x2a"]);
         forget();
 
@@ -587,7 +587,7 @@ mod tests {
         // pointer at (300,300) with a 400x200 window at (100,200) means a top-left of (100, 200) —
         // 300 minus half the width, and 300 minus half the height. A window whose CORNER landed on the
         // pointer would sit with its centre 200px past the cursor, off the intended spot.
-        move_to_in(crate::desktop::ACT_I3, &window, 300, 300).expect("i3 move");
+        move_to_in(crate::desktop::I3, &window, 300, 300).expect("i3 move");
         assert_eq!(
             recorded(),
             [
@@ -601,7 +601,7 @@ mod tests {
         // Hyprland's move is a DELTA from where the window already is: the same (300,300) centre on a
         // window at (100,200)-(500,400) is +200,+100. Computing it from the rect is what lets one
         // implementation serve both the absolute and the relative compositor.
-        move_to_in(crate::desktop::ACT_HYPRLAND, &window, 300, 300).expect("hypr move");
+        move_to_in(crate::desktop::HYPRLAND, &window, 300, 300).expect("hypr move");
         assert_eq!(
             recorded(),
             [
@@ -611,11 +611,11 @@ mod tests {
         );
         forget();
 
-        toggle_fullscreen_in(crate::desktop::ACT_HYPRLAND, &window).expect("hypr fullscreen");
+        toggle_fullscreen_in(crate::desktop::HYPRLAND, &window).expect("hypr fullscreen");
         assert_eq!(recorded(), ["hyprctl dispatch fullscreen 0 address:0x2a"]);
         forget();
 
-        toggle_fullscreen_in(crate::desktop::ACT_SWAY, &window).expect("sway fullscreen");
+        toggle_fullscreen_in(crate::desktop::SWAY, &window).expect("sway fullscreen");
         assert_eq!(recorded(), ["swaymsg [con_id=42] fullscreen"]);
         forget();
 
@@ -631,11 +631,11 @@ mod tests {
         let _guard = record(false);
         let window = window();
         let errors = [
-            activate_in(crate::desktop::ACT_SWAY, &window).unwrap_err(),
-            activate_in(crate::desktop::ACT_I3, &window).unwrap_err(),
-            activate_in(crate::desktop::ACT_HYPRLAND, &window).unwrap_err(),
-            move_to_in(crate::desktop::ACT_I3, &window, 0, 0).unwrap_err(),
-            toggle_fullscreen_in(crate::desktop::ACT_HYPRLAND, &window).unwrap_err(),
+            activate_in(crate::desktop::SWAY, &window).unwrap_err(),
+            activate_in(crate::desktop::I3, &window).unwrap_err(),
+            activate_in(crate::desktop::HYPRLAND, &window).unwrap_err(),
+            move_to_in(crate::desktop::I3, &window, 0, 0).unwrap_err(),
+            toggle_fullscreen_in(crate::desktop::HYPRLAND, &window).unwrap_err(),
             hyprland_warp(0, 0).unwrap_err(),
         ];
         // Each names the tool or the window it could not move, so a user can tell "not installed"
@@ -655,13 +655,13 @@ mod tests {
         let _guard = record(true);
         let window = window();
         let gaps = [
-            (set_minimized_in(crate::desktop::ACT_SWAY, &window, true), "scratchpad"),
-            (set_minimized_in(crate::desktop::ACT_I3, &window, true), "scratchpad"),
-            (set_minimized_in(crate::desktop::ACT_HYPRLAND, &window, true), "special"),
-            (set_minimized_in(crate::desktop::ACT_HYPRLAND, &window, false), "workspace"),
-            (move_to_in(crate::desktop::ACT_X11, &window, 0, 0), "window manager"),
-            (toggle_topmost_in(crate::desktop::ACT_SWAY, &window).map(|_| ()), "fullscreen"),
-            (toggle_topmost_in(crate::desktop::ACT_HYPRLAND, &window).map(|_| ()), "pin"),
+            (set_minimized_in(crate::desktop::SWAY, &window, true), "scratchpad"),
+            (set_minimized_in(crate::desktop::I3, &window, true), "scratchpad"),
+            (set_minimized_in(crate::desktop::HYPRLAND, &window, true), "special"),
+            (set_minimized_in(crate::desktop::HYPRLAND, &window, false), "workspace"),
+            (move_to_in(crate::desktop::X11, &window, 0, 0), "window manager"),
+            (toggle_topmost_in(crate::desktop::SWAY, &window).map(|_| ()), "fullscreen"),
+            (toggle_topmost_in(crate::desktop::HYPRLAND, &window).map(|_| ()), "pin"),
         ];
         for (result, expected) in gaps {
             let error = result.unwrap_err();
@@ -675,7 +675,7 @@ mod tests {
     #[test]
     fn a_window_without_a_rect_refuses_the_move() {
         let _guard = record(true);
-        let error = move_to_in(crate::desktop::ACT_SWAY, &Window::default(), 5, 5).unwrap_err();
+        let error = move_to_in(crate::desktop::SWAY, &Window::default(), 5, 5).unwrap_err();
         assert!(error.contains("did not say where"), "{error}");
         assert!(recorded().is_empty(), "nothing was asked of a desktop");
         release();
@@ -688,10 +688,10 @@ mod tests {
         let _guard = record(true);
         let window = Window::default();
         let errors = [
-            activate_in(crate::desktop::ACT_NONE, &window).unwrap_err(),
-            set_minimized_in(crate::desktop::ACT_NONE, &window, true).unwrap_err(),
-            toggle_topmost_in(crate::desktop::ACT_NONE, &window).unwrap_err(),
-            toggle_fullscreen_in(crate::desktop::ACT_NONE, &window).unwrap_err(),
+            activate_in(crate::desktop::NONE, &window).unwrap_err(),
+            set_minimized_in(crate::desktop::NONE, &window, true).unwrap_err(),
+            toggle_topmost_in(crate::desktop::NONE, &window).unwrap_err(),
+            toggle_fullscreen_in(crate::desktop::NONE, &window).unwrap_err(),
         ];
         for error in &errors {
             assert_eq!(error, &errors[0], "the no-agent reason must not drift per verb");
@@ -708,16 +708,16 @@ mod tests {
         let _guard = record(true);
         let window = window();
         for provider in [
-            crate::desktop::ACT_SWAY,
-            crate::desktop::ACT_I3,
-            crate::desktop::ACT_HYPRLAND,
-            crate::desktop::ACT_BRIDGE,
+            crate::desktop::SWAY,
+            crate::desktop::I3,
+            crate::desktop::HYPRLAND,
+            crate::desktop::BRIDGE,
         ] {
             assert_eq!(is_topmost_in(provider, &window), None, "{provider} claims to read topmost");
         }
         // The X11 arm is the one that answers, and it answers from the WM's published property.
         assert!(matches!(
-            is_topmost_in(crate::desktop::ACT_X11, &Window { id: 1, ..Window::default() }),
+            is_topmost_in(crate::desktop::X11, &Window { id: 1, ..Window::default() }),
             Some(_) | None
         ));
         release();

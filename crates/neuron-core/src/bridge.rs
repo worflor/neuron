@@ -51,6 +51,11 @@ pub type Transport = std::sync::Arc<dyn Fn(&[String]) -> Result<String, String> 
 static TRANSPORT: OnceLock<Mutex<Option<Transport>>> = OnceLock::new();
 
 /// Install the transport. Leaf lock: released before the callable runs, never held across a callback.
+///
+/// Compiled into the shipped binary on purpose: an integration test in `tests/` drives the same
+/// bridge paths, and a seam that only exists under `cfg(test)` is a seam those tests cannot install —
+/// which is how a reply parser stays broken while every unit test passes.
+#[allow(dead_code)]
 pub(crate) fn install(transport: Transport) {
     *TRANSPORT
         .get_or_init(|| Mutex::new(None))
@@ -58,7 +63,8 @@ pub(crate) fn install(transport: Transport) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(transport);
 }
 
-/// Put the real `gdbus` transport back.
+/// Put the real `gdbus` transport back. See [`install`] on why this is not `cfg(test)`.
+#[allow(dead_code)]
 pub(crate) fn clear() {
     *TRANSPORT
         .get_or_init(|| Mutex::new(None))

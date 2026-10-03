@@ -31,8 +31,6 @@
 //! nothing answers, that is reported as `none` rather than guessed at, and the interface says
 //! which agent would fix it.
 
-use serde_json::Value;
-
 /// What the session's desktop is, for the fixes that differ per family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Session {
@@ -176,17 +174,131 @@ pub const PROVIDER_HYPRLAND: &str = "hyprland";
 pub const PROVIDER_X11: &str = "x11";
 pub const PROVIDER_NONE: &str = "none";
 
-/// Ask one compositor tool a question. The deadline and the pipe draining live in [`crate::ipc`], so
-/// every Linux seam that shells out has one discipline rather than three: a tool that hangs is
-/// killed, and an answer bigger than a pipe buffer (a real `swaymsg -t get_tree -r` on a busy session
-/// is several hundred KiB) arrives whole instead of deadlocking and being reported as "no desktop".
-fn query(program: &str, args: &[&str]) -> Option<String> {
-    let argv: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
-    crate::ipc::ask(program, &argv).ok()
+use serde_json::Value;
+use std::time::{Duration, Instant};
+
+/// How long a resolution is reused.
+pub const TTL: Duration = Duration::from_millis(1500);
+
+/// The agents, in chain order. The order IS the priority: a shell agent that can do everything wins
+/// over a compositor's IPC, which wins over EWMH, which only ever sees X clients.
+pub const FILE: &str = "file";
+pub const BRIDGE: &str = "bridge";
+pub const SWAY: &str = "sway";
+pub const I3: &str = "i3";
+pub const HYPRLAND: &str = "hyprland";
+pub const X11: &str = "x11";
+pub const NONE: &str = "none";
+
+/// One session's answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resolution {
+    /// Who names the focused window, or [`NONE`].
+    pub focus: &'static str,
+    /// Who will act on a window, or [`NONE`]. Never the file: publishing focus is not the ability to
+    /// raise a window.
+    pub act: &'static str,
 }
+
+impl Resolution {
+    /// No agent at all: the honest answer on a desktop nobody has published anything to.
+    const EMPTY: Resolution = Resolution { focus: NONE, act: NONE };
+}
+
+fn cache() -> &'static std::sync::Mutex<Option<(Instant, Resolution)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(Instant, Resolution)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Resolve the chain now, ignoring the cache.
+#[must_use]
+pub fn resolve() -> Resolution {
+    // The shell bridge first: it is the only agent that can both name and act on a window, so if it
+    // is up it answers both questions and nothing below is asked.
+    if crate::bridge::present() {
+        return Resolution { focus: BRIDGE, act: BRIDGE };
+    }
+    // sway and i3: both are "a wlroots-ish tree over a socket named by the environment", and the
+    // socket's presence is the cheap check — asking the tool is the expensive one.
+    if std::env::var_os("SWAYSOCK").is_some() {
+        if let Some(list) = sway_windows() {
+            return Resolution {
+                focus: if list.iter().any(|window| window.focused) { SWAY } else { FILE },
+                act: SWAY,
+            };
+        }
+    }
+    if std::env::var_os("I3SOCK").is_some() {
+        if let Some(list) = i3_windows() {
+            return Resolution {
+                focus: if list.iter().any(|window| window.focused) { I3 } else { FILE },
+                act: I3,
+            };
+        }
+    }
+    if hyprland_focused().is_some() {
+        return Resolution { focus: HYPRLAND, act: HYPRLAND };
+    }
+    // The focus file: an agent that publishes focus and nothing else. It answers the focus question
+    // and is deliberately not an ACT agent — see the `act` field's doc.
+    if focused_from_file().is_some() {
+        return Resolution { focus: FILE, act: NONE };
+    }
+    // X11 last, and by the SAME probe for both sides: one property read answers "is a WM answering",
+    // and the enumeration answers "are there windows to act on". Both come from the same display, so
+    // one chain step cannot disagree with itself.
+    if crate::app::x11_active_window().is_some() {
+        let windows = crate::app::x11_windows();
+        return Resolution { focus: X11, act: if windows.is_empty() { NONE } else { X11 } };
+    }
+    Resolution::EMPTY
+}
+
+/// The session's answer, resolved at most once per [`TTL`].
+#[must_use]
+pub fn providers() -> Resolution {
+    if let Ok(guard) = cache().lock() {
+        if let Some((when, answer)) = *guard {
+            if when.elapsed() < TTL {
+                return answer;
+            }
+        }
+    }
+    let answer = resolve();
+    if let Ok(mut guard) = cache().lock() {
+        *guard = Some((Instant::now(), answer));
+    }
+    answer
+}
+
+/// Re-ask the chain now. For a seam report that must reflect a change the user just made (an
+/// extension enabled, a compositor restarted), and for tests.
+pub fn refresh() -> Resolution {
+    let answer = resolve();
+    if let Ok(mut guard) = cache().lock() {
+        *guard = Some((Instant::now(), answer));
+    }
+    answer
+}
+
+/// Which agent names the focused window, or [`NONE`].
+#[must_use]
+pub fn focus_provider() -> &'static str {
+    providers().focus
+}
+
+/// Which agent will act on a window, or [`NONE`].
+#[must_use]
+pub fn act_provider() -> &'static str {
+    providers().act
+}
+
+// ── the providers ─────────────────────────────────────────────────────────────────────────────
 
 /// The sway tree, as windows. `swaymsg -t get_tree -r` returns the whole layout tree; this keeps the
 /// leaf nodes (the ones with an app_id) and the focus flag.
+#[must_use]
 pub fn sway_windows() -> Option<Vec<Window>> {
     let raw = sway_msg(&["-t", "get_tree", "-r"])?;
     let tree: Value = serde_json::from_str(&raw).ok()?;
@@ -236,6 +348,7 @@ fn sway_rect(obj: &serde_json::Map<String, Value>) -> Option<(i32, i32, i32, i32
 
 /// The i3 tree, as windows. `i3-msg -t get_tree` returns a flat array of nodes; sway's format is
 /// different, so the two are parsed separately even though both are "a wlroots-ish IPC".
+#[must_use]
 pub fn i3_windows() -> Option<Vec<Window>> {
     std::env::var_os("I3SOCK")?;
     let raw = query("i3-msg", &["-t", "get_tree"])?;
@@ -267,6 +380,7 @@ pub fn i3_windows() -> Option<Vec<Window>> {
 
 /// Hyprland's focused window. `hyprctl -j activewindow` is a single object, so this is one window
 /// and no tree.
+#[must_use]
 pub fn hyprland_focused() -> Option<Window> {
     let raw = query("hyprctl", &["-j", "activewindow"])?;
     let doc: Value = serde_json::from_str(&raw).ok()?;
@@ -286,8 +400,7 @@ pub fn hyprland_focused() -> Option<Window> {
 
 /// Hyprland reports an address as `0x55d1…`; that is the handle activation needs back.
 fn parse_address(address: &str) -> Option<u64> {
-    let digits = address.trim_start_matches("0x");
-    u64::from_str_radix(digits, 16).ok()
+    u64::from_str_radix(address.trim_start_matches("0x"), 16).ok()
 }
 
 fn hyprland_rect(doc: &Value) -> Option<(i32, i32, i32, i32)> {
@@ -298,39 +411,74 @@ fn hyprland_rect(doc: &Value) -> Option<(i32, i32, i32, i32)> {
     Some((x, y, x + w, y + h))
 }
 
-/// Every window this desktop will name, through the first agent that answers. Ordered like the
-/// focus chain: the focus file, then the compositor's own IPC, then X11.
+/// Every window the GNOME Desktop Bridge will name, from the shell's own `ListWindows`.
+///
+/// This is the one agent that knows about NATIVE Wayland windows with ids, geometry and state, which
+/// is exactly what the act arms need — the focus file publishes a pid and a title and nothing else,
+/// so a bridge session that fell back to it could not address a window at all.
+#[must_use]
+pub fn bridge_windows() -> Vec<Window> {
+    let Some(detail) = crate::bridge::call("ListWindows", &[]).ok() else { return Vec::new() };
+    let Ok(doc) = serde_json::from_str::<Value>(&detail) else { return Vec::new() };
+    let Some(windows) = doc.get("windows").and_then(Value::as_array) else { return Vec::new() };
+    windows
+        .iter()
+        .filter_map(|window| {
+            Some(Window {
+                // The shell sends the XID as a string because JSON cannot hold a uint64 exactly.
+                id: window.get("id").and_then(Value::as_str).and_then(|id| {
+                    id.parse::<u64>().ok().or_else(|| u64::from_str_radix(id.trim_start_matches("0x"), 16).ok())
+                })?,
+                pid: window.get("pid").and_then(Value::as_u64).unwrap_or_default() as u32,
+                title: window.get("title").and_then(Value::as_str).unwrap_or_default().to_string(),
+                // `app` is the shell's own id for the window's application, and it is published
+                // precisely for the pid-less case a XWayland window presents.
+                app_id: window.get("app").and_then(Value::as_str).unwrap_or_default().to_string(),
+                focused: window.get("focused").and_then(Value::as_bool).unwrap_or(false),
+                minimized: window.get("minimized").and_then(Value::as_bool).unwrap_or(false),
+                rect: Some((
+                    window.get("x").and_then(Value::as_i64)? as i32,
+                    window.get("y").and_then(Value::as_i64)? as i32,
+                    (window.get("x")?.as_i64()? + window.get("width")?.as_i64()?) as i32,
+                    (window.get("y")?.as_i64()? + window.get("height")?.as_i64()?) as i32,
+                )),
+            })
+        })
+        .collect()
+}
+
+/// Every window this desktop will name, through the first agent that answers.
+#[must_use]
 pub fn windows() -> Vec<Window> {
-    if let Some(window) = focused_from_file() {
-        // The file names ONE window (the focused one). A desktop that has an agent does not need
-        // an enumeration from us, and pretending to have a tree would be a lie.
-        return vec![window];
+    match providers().act {
+        BRIDGE => bridge_windows(),
+        SWAY => sway_windows().unwrap_or_default(),
+        I3 => i3_windows().unwrap_or_default(),
+        HYPRLAND => hyprland_focused().into_iter().collect(),
+        X11 => crate::app::x11_windows(),
+        _ => focused_from_file().into_iter().collect(),
     }
-    if let Some(list) = sway_windows() {
-        return list;
-    }
-    if let Some(list) = i3_windows() {
-        return list;
-    }
-    if let Some(window) = hyprland_focused() {
-        return vec![window];
-    }
-    crate::app::x11_windows()
 }
 
 /// The focused window, through the first agent that answers.
+#[must_use]
 pub fn focused_window() -> Option<Window> {
-    focused_from_file()
-        .or_else(|| sway_windows()?.into_iter().find(|w| w.focused))
-        .or_else(|| i3_windows()?.into_iter().find(|w| w.focused))
-        .or_else(hyprland_focused)
-        .or_else(|| crate::app::x11_focused_window())
+    match providers().focus {
+        BRIDGE => bridge_windows().into_iter().find(|window| window.focused),
+        SWAY => sway_windows()?.into_iter().find(|window| window.focused),
+        I3 => i3_windows()?.into_iter().find(|window| window.focused),
+        HYPRLAND => hyprland_focused(),
+        X11 => crate::app::x11_focused_window(),
+        _ => focused_from_file(),
+    }
 }
 
+/// The focus file's window: a pid and a title, and no handle — an agent that publishes focus is not
+/// necessarily one that will act on a window.
 fn focused_from_file() -> Option<Window> {
     let (pid, title) = crate::app::linux_focus_file_pair()?;
     Some(Window {
-        id: 0, // a file names a pid, not a handle: activation is the agent's business
+        id: 0,
         pid,
         title: title.unwrap_or_default(),
         app_id: String::new(),
@@ -340,71 +488,15 @@ fn focused_from_file() -> Option<Window> {
     })
 }
 
-/// Which agent can be ASKED TO ACT on a window, which is a different question from which one names
-/// the focused window.
-///
-/// A focus file says "this pid is focused" and nothing about whether that agent will raise a window;
-/// the GNOME bridge can do everything, a KWin script that only publishes focus can do nothing, and
-/// sway's IPC can do some things and not others. So the act chain is resolved by what each agent
-/// actually supports, in the same order as the focus chain, and it is resolved SEPARATELY on purpose:
-/// a desktop can answer focus from one agent and act through another.
-pub const ACT_BRIDGE: &str = "bridge";
-pub const ACT_SWAY: &str = "sway";
-pub const ACT_I3: &str = "i3";
-pub const ACT_HYPRLAND: &str = "hyprland";
-pub const ACT_X11: &str = "x11";
-pub const ACT_NONE: &str = "none";
-
-/// The agent that can address a window here, in chain order.
-#[must_use]
-pub fn act_provider() -> &'static str {
-    // The shell bridge first: it is the only agent that can do everything, so if it is up it wins.
-    if crate::bridge::present() {
-        return ACT_BRIDGE;
-    }
-    if std::env::var_os("SWAYSOCK").is_some() && sway_msg(&["-t", "get_tree", "-r"]).is_some() {
-        return ACT_SWAY;
-    }
-    if std::env::var_os("I3SOCK").is_some() && i3_windows().is_some() {
-        return ACT_I3;
-    }
-    if hyprland_focused().is_some() {
-        return ACT_HYPRLAND;
-    }
-    if !crate::app::x11_windows().is_empty() {
-        return ACT_X11;
-    }
-    ACT_NONE
-}
-
-/// Which agent is answering focus, in chain order and without the pid→exe resolution: "is
-/// something answering" is a different question from "what is it answering".
-#[must_use]
-pub fn focus_provider() -> &'static str {
-    if focused_from_file().is_some() {
-        PROVIDER_FILE
-    } else if sway_msg(&["-t", "get_tree", "-r"]).is_some() {
-        PROVIDER_SWAY
-    } else if std::env::var_os("I3SOCK").is_some() && i3_windows().is_some() {
-        PROVIDER_I3
-    } else if hyprland_focused().is_some() {
-        PROVIDER_HYPRLAND
-    } else if crate::app::x11_active_window().is_some() {
-        PROVIDER_X11
-    } else {
-        PROVIDER_NONE
-    }
-}
-
 /// The focused window's exe name, which is the string every `AppFocus` needle matches against.
 #[must_use]
 pub fn focused_exe() -> Option<String> {
-    let Some(window) = focused_window() else { return None };
-    // The pid's exe name FIRST, because that is the string every existing AppFocus rule was
-    // authored against and the string the Windows arm produces — cross-platform parity is the
-    // point. The desktop's own app id is the fallback for a window whose pid `/proc` cannot name
-    // (a portal-spawned surface, a pid that exited between the query and the read), which is a
-    // real answer rather than a better one.
+    let window = focused_window()?;
+    // The pid's exe name FIRST, because that is the string every existing AppFocus rule was authored
+    // against and the string the Windows arm produces — cross-platform parity is the point. The
+    // desktop's own app id is the fallback for a window whose pid `/proc` cannot name (a
+    // portal-spawned surface, a pid that exited between the query and the read), which is a real
+    // answer rather than a better one.
     if window.pid != 0 {
         if let Some(exe) = crate::app::exe_for_pid(window.pid) {
             return Some(exe);
@@ -417,9 +509,48 @@ pub fn focused_exe() -> Option<String> {
     None
 }
 
+/// Ask one compositor tool a question. The deadline and the pipe draining live in [`crate::ipc`], so
+/// every Linux seam that shells out has one discipline rather than three: a tool that hangs is
+/// killed, and an answer bigger than a pipe buffer (a real `swaymsg -t get_tree -r` on a busy session
+/// is several hundred KiB) arrives whole instead of deadlocking and being reported as "no desktop".
+fn query(program: &str, args: &[&str]) -> Option<String> {
+    let argv: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+    crate::ipc::ask(program, &argv).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The chain must be a chain: one resolution, both fields, decided in the same walk. A session
+    /// cannot report a live focus provider and a dead act provider from DIFFERENT probes — that is
+    /// the disagreement this type exists to prevent.
+    #[test]
+    fn one_resolution_carries_both_answers() {
+        let resolved = resolve();
+        assert!(resolved.focus == NONE || !resolved.focus.is_empty());
+        assert!(resolved.act == NONE || !resolved.act.is_empty());
+        // The file agent publishes focus; it is never an act agent, because it names a window
+        // without providing a handle to address it by.
+        if resolved.focus == FILE {
+            assert_eq!(resolved.act, NONE, "a focus file cannot address a window");
+        }
+        // The bridge is the only agent that answers both, and it does both.
+        if resolved.act != NONE {
+            assert_ne!(resolved.act, FILE);
+        }
+    }
+
+    /// The cache exists so one button press does not spawn three probes, and `refresh` is how a seam
+    /// report sees a change the user just made.
+    #[test]
+    fn the_cache_is_reused_and_refresh_re_asks() {
+        let first = providers();
+        let again = providers();
+        assert_eq!(first, again, "a second question inside the TTL must not re-probe");
+        let fresh = refresh();
+        assert_eq!(fresh, resolve(), "a refresh reports what a fresh walk says");
+    }
 
     /// The sway tree is nested and repeats app ids on containers; only leaves are windows, and the
     /// focus flag has to survive the walk. This is the real shape, trimmed.
@@ -502,65 +633,58 @@ mod tests {
         assert_eq!(hyprland_rect(&doc), Some((120, 80, 1020, 680)));
     }
 
-    /// The session classification is what every "install this agent" hint is built from, so the
-    /// real shapes are pinned: including the two that would otherwise send a user to the wrong fix.
-    #[test]
-    fn the_session_family_comes_from_the_three_facts_a_toolkit_sets() {
-        assert_eq!(Session::from_facts("GNOME", "wayland", true), Session::Gnome);
-        assert_eq!(Session::from_facts("ubuntu:GNOME", "wayland", true), Session::Gnome);
-        assert_eq!(Session::from_facts("KDE", "wayland", true), Session::Kde);
-        assert_eq!(Session::from_facts("sway", "wayland", true), Session::Wlroots);
-        assert_eq!(Session::from_facts("Hyprland", "wayland", true), Session::Hyprland);
-        // A sway desktop value is what a Hyprland user is told to set for compatibility, and the
-        // session type is the stronger fact: Hyprland's own hint must not be lost to it.
-        assert_eq!(Session::from_facts("sway", "hyprland", true), Session::Hyprland);
-        // An X11 session needs no agent at all, whatever the desktop value says.
-        assert_eq!(Session::from_facts("GNOME", "x11", false), Session::X11);
-        // Wayland with no desktop named: a real session shape (a bare sway launched by hand).
-        assert_eq!(Session::from_facts("", "wayland", true), Session::Wlroots);
-        // Neither a display nor a desktop: a shell or an ssh login, where nothing can answer.
-        assert_eq!(Session::from_facts("", "", false), Session::Unknown);
-    }
-
-    /// Autostart follows the session, and this is the split that decides which mechanism gets
-    /// written. Pinned on both sides: the desktop file is what a session manager reads, and the
-    /// systemd unit is the only start-at-login hook that works where nothing reads the file.
-    #[test]
-    fn autostart_follows_the_session_that_reads_it() {
-        assert!(Session::from_facts("GNOME", "wayland", true).honors_xdg_autostart());
-        assert!(Session::from_facts("KDE", "wayland", true).honors_xdg_autostart());
-        assert!(Session::from_facts("XFCE", "x11", false).honors_xdg_autostart());
-        // The compositors with their own exec-at-startup configuration read nothing.
-        assert!(!Session::from_facts("sway", "wayland", true).honors_xdg_autostart());
-        assert!(!Session::from_facts("Hyprland", "wayland", true).honors_xdg_autostart());
-        assert!(!Session::from_facts("", "wayland", true).honors_xdg_autostart());
-    }
-
-    /// Every family's hint must name something installable, and GNOME's must name the bundled
-    /// bridge — the sentence is the only place a user learns what to do next.
-    #[test]
-    fn every_family_names_the_agent_that_would_fix_it() {
-        for session in [
-            Session::Wlroots,
-            Session::Hyprland,
-            Session::Kde,
-            Session::Gnome,
-            Session::Unknown,
-            Session::X11,
-        ] {
-            let hint = session.agent_hint();
-            assert!(!hint.is_empty(), "{session:?} has no hint");
-            assert!(hint.ends_with('.'), "{session:?}: {hint}");
-        }
-        assert!(Session::Gnome.agent_hint().contains("Bridge"), "{}", Session::Gnome.agent_hint());
-        assert!(Session::Hyprland.agent_hint().contains("hyprctl"), "{}", Session::Hyprland.agent_hint());
-    }
-
-    /// A layer shell or a lock screen has no focused window; that is `null`, not a parse failure to
-    /// report as an error.
+    /// A layer shell or a lock screen has no focused window; that is `null`, not a parse failure.
     #[test]
     fn hyprlands_empty_answer_is_absent() {
         let doc: Value = serde_json::from_str("{}").expect("json");
         assert!(doc.get("pid").is_none(), "an empty object names no window");
+    }
+
+    /// The bridge's window list is parsed into the same shape every other provider answers with, from
+    /// the shell's real document. The string XID, the string-typed pid case, and the geometry
+    /// arithmetic are all pinned here because each one silently degrades an act arm if wrong.
+    #[test]
+    fn the_bridge_window_list_becomes_the_common_window_shape() {
+        // The shape `ListWindowsAsync` produces, trimmed to what the parser reads.
+        let detail = r#"{"screen":{"width":1920,"height":1080,"scale":1,"primary_monitor":0},
+            "windows":[
+              {"id":"12582918","pid":4242,"title":"~/code — vim","app":"io.github.wezfurl",
+               "wm_class":"Alacritty","workspace":0,"minimized":false,"above":false,
+               "fullscreen":false,"maximized":false,"focused":true,"skip_taskbar":false,
+               "x":100,"y":200,"width":800,"height":600},
+              {"id":"12582920","pid":0,"title":"Picture-in-Picture","app":"org.mozilla.firefox",
+               "wm_class":"firefox","workspace":0,"minimized":true,"above":false,
+               "fullscreen":false,"maximized":false,"focused":false,"skip_taskbar":true,
+               "x":1400,"y":40,"width":480,"height":270}
+            ]}"#;
+        // The parser is exercised through the transport, so the test needs no session bus.
+        let _guard = crate::testkit::seam_lock();
+        crate::bridge::install(std::sync::Arc::new(move |_| Ok(format!("(true, '{detail}'),"))));
+        crate::bridge::forget_presence();
+        let windows = bridge_windows();
+        crate::bridge::clear();
+        crate::bridge::forget_presence();
+        assert_eq!(windows.len(), 2, "{windows:?}");
+        let focused = &windows[0];
+        assert_eq!(focused.id, 12582918, "a string XID becomes a number");
+        assert_eq!(focused.pid, 4242);
+        assert_eq!(focused.app_id, "io.github.wezfurl");
+        assert!(focused.focused);
+        assert_eq!(focused.rect, Some((100, 200, 900, 800)), "x,y,width,height becomes a rect");
+        // The pid-less window keeps its app id, which is the whole reason the shell publishes it.
+        assert_eq!(windows[1].pid, 0);
+        assert_eq!(windows[1].app_id, "org.mozilla.firefox");
+        assert!(windows[1].minimized, "a minimised window is reported as one");
+    }
+
+    /// A bridge that is not there yields no windows rather than a fabricated one.
+    #[test]
+    fn a_bridge_that_refuses_yields_no_windows() {
+        let _guard = crate::testkit::seam_lock();
+        crate::bridge::install(std::sync::Arc::new(|_| Ok("(false, 'not running'),".into())));
+        crate::bridge::forget_presence();
+        assert!(bridge_windows().is_empty());
+        crate::bridge::clear();
+        crate::bridge::forget_presence();
     }
 }

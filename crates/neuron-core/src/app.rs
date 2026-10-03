@@ -268,7 +268,7 @@ mod linux {
     /// its documented offset rather than guessed from a Rust mirror).
     #[repr(C)]
     #[derive(Default)]
-    struct XWindowAttributes {
+    pub(crate) struct XWindowAttributes {
         x: i32,
         y: i32,
         width: i32,
