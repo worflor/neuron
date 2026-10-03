@@ -408,13 +408,12 @@ mod tests {
             .filter(|line| line.trim_start().starts_with("#KERNEL=="))
             .map(match_of)
             .collect();
-        assert_eq!(live.len(), 4, "the live rule set changed: {live:?}");
-        assert_eq!(fallback.len(), 4, "the documented fallback set changed: {fallback:?}");
-        // Every documented rule must match a live one, in the same order minus the `plugdev` pair.
-        assert_eq!(fallback[0], live[0], "hidraw fallback drifted");
-        assert_eq!(fallback[1], live[1], "event fallback drifted");
-        assert_eq!(fallback[2], live[2], "uinput fallback drifted");
-        assert_eq!(fallback[3], live[3], "our virtual-node fallback drifted");
+        assert_eq!(live.len(), 5, "the live rule set changed: {live:?}");
+        assert_eq!(fallback.len(), 5, "the documented fallback set changed: {fallback:?}");
+        // Every documented rule must match a live one, in the same order.
+        for (index, (documented, live)) in fallback.iter().zip(live.iter()).enumerate() {
+            assert_eq!(documented, live, "fallback rule {index} drifted from the live one");
+        }
     }
 
     use super::*;

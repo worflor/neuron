@@ -105,6 +105,7 @@ fn seams() -> Vec<Seam> {
         devices_seam(),
         audio_seam(),
         clipboard_seam(),
+        pads_seam(),
         bridge_seam(),
     ]
 }
@@ -403,6 +404,65 @@ fn input_node_vendor(event_node: &std::path::Path) -> Option<u16> {
         dir = dir.parent()?.to_path_buf();
     }
     None
+}
+
+/// GAMEPADS — the pads this session can read, and the rule that makes them readable.
+///
+/// A pad's node is root-only by default, so an unreadable pad is INVISIBLE rather than refused — and
+/// "no gamepad" sends the reader looking at their controller instead of at their permissions. So the
+/// report distinguishes the three cases: pads that work, devices that report no sticks, and gamepad
+/// nodes this user cannot open at all.
+#[cfg(target_os = "linux")]
+fn pads_seam() -> Seam {
+    let (found, skipped) = neuron::pad_linux::discover();
+    if !found.is_empty() {
+        let names: Vec<String> = found.iter().map(|pad| pad.key.clone()).collect();
+        let mut seam = Seam::ok("pads", names.join(", "));
+        if !skipped.is_empty() {
+            seam.value = format!("{} · skipped: {}", seam.value, skipped.join("; "));
+        }
+        return seam;
+    }
+    let unreadable = unreadable_gamepad_nodes();
+    if unreadable > 0 {
+        return Seam::blocked(
+            "pads",
+            format!(
+                "{unreadable} gamepad node(s) present but unreadable — packaging/linux/70-neuron.rules \
+                 grants access to nodes udev marks ID_INPUT_JOYSTICK"
+            ),
+        );
+    }
+    Seam::ok("pads", "none attached")
+}
+
+/// Gamepad nodes that exist but this user cannot open.
+///
+/// Enumeration only reports a node whose device directory is readable, and opening is the permission
+/// test, so "present" has to be answered from the filesystem: a node whose directory this user can see
+/// but whose stream is not openable is exactly the case the udev rule fixes.
+#[cfg(target_os = "linux")]
+fn unreadable_gamepad_nodes() -> usize {
+    std::fs::read_dir("/sys/class/input")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let is_event = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("event"));
+            if !is_event {
+                return false;
+            }
+            let node = format!("/dev/input/{}", entry.file_name().to_string_lossy());
+            // A joystick-classified node: the kernel's own classification, which is what the udev rule
+            // matches on and what `pad_linux` decides a pad by.
+            let looks_like_a_pad = std::fs::read_to_string(entry.path().join("device/capabilities/ev"))
+                .is_ok_and(|caps| caps.split_whitespace().next().is_some_and(|ev| ev.contains('3')));
+            looks_like_a_pad && std::fs::File::open(&node).is_err()
+        })
+        .count()
 }
 
 /// DEVICES — the Razer hardware itself, which is the one seam no amount of desktop work can fake.

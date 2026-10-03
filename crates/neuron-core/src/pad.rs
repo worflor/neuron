@@ -120,9 +120,11 @@ impl StandardPad {
     }
 }
 
-/// Start this platform's standard-pad sources (idempotent). Windows: GameInput, for pads whose
-/// HID reaches no background process. A new platform adds its native gamepad API here (Linux
-/// evdev, macOS GameController) and everything above the [`StandardPad`] is already shared.
+/// Start this platform's standard-pad sources (idempotent). Windows: GameInput, for pads whose HID
+/// reaches no background process. Linux: evdev, which is the kernel's own gamepad ABI — every vendor
+/// driver reports `BTN_SOUTH`…`BTN_NORTH` and `ABS_X`/`ABS_Y` through it, so one arm covers every
+/// pad rather than one arm per vendor. A new platform adds its native gamepad API here (macOS
+/// GameController) and everything above the [`StandardPad`] is already shared.
 pub fn start_platform_sources() {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     STARTED.get_or_init(|| {
@@ -131,6 +133,8 @@ pub fn start_platform_sources() {
             crate::hid_haptics::register();
             crate::gameinput::start();
         }
+        #[cfg(target_os = "linux")]
+        crate::pad_linux::start();
     });
 }
 

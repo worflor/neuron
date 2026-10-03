@@ -444,9 +444,57 @@ pub fn pads(seconds: u64, rumble: bool) {
     );
 }
 
-#[cfg(not(windows))]
+/// Live pad report off the evdev source: every pad's sticks as they change, for `seconds`.
+///
+/// The same shared state the Windows arm prints — [`crate::analog::sticks`] and
+/// [`crate::sensors::snapshot`] — so the two platforms report identically and the only difference is
+/// where the readings come from.
+#[cfg(target_os = "linux")]
+pub fn pads(seconds: u64, _rumble: bool) {
+    crate::pad_linux::start();
+    let (found, skipped) = crate::pad_linux::discover();
+    if found.is_empty() {
+        println!("no gamepad this session can read.");
+    } else {
+        for pad in &found {
+            println!("  {}", pad.key);
+        }
+    }
+    for reason in &skipped {
+        println!("  skipped {reason}");
+    }
+    if found.is_empty() {
+        // The permission answer is the useful one: a pad the user cannot read is invisible above, and
+        // the rule that fixes it is one line of packaging.
+        println!(
+            "  a pad needs read access to its node: packaging/linux/70-neuron.rules grants it to \
+             nodes udev marks ID_INPUT_JOYSTICK"
+        );
+        return;
+    }
+    let mut last = std::collections::HashMap::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    println!("\nwatching for {seconds}s — move a stick or press a button:");
+    while std::time::Instant::now() < deadline {
+        for (path, stick) in crate::analog::sticks() {
+            let key = format!("{path} stick {:04x}/{:04x}", stick.axes.0, stick.axes.1);
+            let line = format!("({:+.2}, {:+.2})", stick.x, stick.y);
+            if last.get(&key) != Some(&line) {
+                println!("  {key}: {line}");
+                last.insert(key, line);
+            }
+        }
+        for entry in crate::sensors::snapshot() {
+            println!("  {} {}: {}", entry.device, entry.key, crate::sensors::describe(&entry.reading));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    println!("done.");
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn pads(_seconds: u64, _rumble: bool) {
-    println!("pad reporting is Windows-only for now");
+    println!("pad reporting needs a gamepad API this platform has not got yet");
 }
 
 #[cfg(target_os = "linux")]
