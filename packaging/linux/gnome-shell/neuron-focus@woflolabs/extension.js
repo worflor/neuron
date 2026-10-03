@@ -44,6 +44,10 @@ const DesktopIface = `
       <arg type="b" name="ok" direction="out"/>
       <arg type="s" name="state_json" direction="out"/>
     </method>
+    <method name="PointerPosition">
+      <arg type="b" name="ok" direction="out"/>
+      <arg type="s" name="xy" direction="out"/>
+    </method>
     <method name="TakeScreenshot">
       <arg type="b" name="include_cursor" direction="in"/>
       <arg type="s" name="path" direction="in"/>
@@ -300,6 +304,30 @@ export default class NeuronDesktopExtension {
             windows,
         };
         invocation.return_value(new GLib.Variant('(bs)', [true, JSON.stringify(doc)]));
+    }
+
+    /**
+     * Where the pointer is, as `"x,y"` in logical pixels.
+     *
+     * This is the reason the bridge exists for pointer work at all: a Wayland compositor sends no
+     * "where is the pointer" request to a client, and GDK's own answer off an event is `(0, 0)` with
+     * a valid screen — measured on GNOME 50, which is a plausible lie rather than an obvious failure.
+     * The shell, on the other hand, receives every pointer event, so it knows.
+     *
+     * `global.get_pointer()` is the shell's own accessor (the window-list extension uses it the same
+     * way, at `global.get_stage().get_actor_at_pos`), and it answers `[x, y, modifier_mask]`.
+     */
+    PointerPositionAsync(params, invocation) {
+        try {
+            const [x, y] = global.get_pointer();
+            if (!Number.isFinite(x) || !Number.isFinite(y)) {
+                invocation.return_value(new GLib.Variant('(bs)', [false, 'no pointer position']));
+                return;
+            }
+            invocation.return_value(new GLib.Variant('(bs)', [true, `${Math.round(x)},${Math.round(y)}`]));
+        } catch (e) {
+            invocation.return_value(new GLib.Variant('(bs)', [false, `${e.message}`]));
+        }
     }
 
     // ── internals ────────────────────────────────────────────────────────

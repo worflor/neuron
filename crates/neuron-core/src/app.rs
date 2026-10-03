@@ -105,10 +105,11 @@ pub(crate) use linux::{
     exe_for_pid, x11_active_window, x11_focused_window, x11_windows, X11,
 };
 
-/// Where the pointer is, when this platform can say for certain. `None` everywhere it cannot — which
-/// on Linux means every Wayland session, where the compositor tells a client only about motion on its
-/// own surfaces. The caller falls back to [`crate::pointer_seen`], which is last-known rather than
-/// certain, and says which one it got.
+/// Where the pointer is, when this X server can say for certain. `None` everywhere it cannot, which
+/// is the only honest answer available: GTK's own query returns `(0, 0)` with a valid screen on a
+/// Wayland session rather than reporting failure, so it cannot be used as a fallback. The caller —
+/// [`crate::desktop_act::cursor`] — falls back to the desktop's own answer instead, which is exact
+/// where a desktop has one.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn x11_pointer() -> Option<(i32, i32)> {

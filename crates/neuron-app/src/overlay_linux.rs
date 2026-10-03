@@ -219,7 +219,14 @@ impl Surface {
         })
     }
 
-    /// Centre the weave square on the pointer (or the monitor's middle with no pointer).
+    /// Centre the weave square on the pointer, or on the monitor's middle when this session will not
+    /// say where the pointer is.
+    ///
+    /// The question goes to [`neuron::desktop_act::cursor`] — the same seam the hover picks and the
+    /// tether use — rather than to GDK, because GDK's answer off an event is `(0, 0)` with a valid
+    /// screen on Wayland (measured on GNOME 50 / GTK 4), which is a plausible lie: the square landed
+    /// in the display's top-left corner on every Wayland session. The seam knows which desktops can
+    /// answer at all, and refuses honestly on the ones that cannot.
     fn center_on_pointer(&self) {
         let Some(display) = gtk::gdk::Display::default() else {
             return;
@@ -228,18 +235,12 @@ impl Surface {
             return;
         };
         let bounds = monitor.geometry();
-        let (x, y) = display
-            .default_seat()
-            .and_then(|seat| seat.pointer())
-            .map(|pointer| {
-                let (_, x, y) = pointer.position();
-                (x, y)
-            })
-            .unwrap_or((
-                bounds.x() + bounds.width() / 2,
-                bounds.y() + bounds.height() / 2,
-            ));
-        self.window.move_(x - WEAVE / 2, y - WEAVE / 2);
+        let middle = (
+            bounds.x() + bounds.width() / 2,
+            bounds.y() + bounds.height() / 2,
+        );
+        let at = neuron::desktop_act::cursor().unwrap_or(middle);
+        self.window.move_(at.0 - WEAVE / 2, at.1 - WEAVE / 2);
     }
 
     /// Put the card column on `place` (fractions of the monitor): the column block is centred on x,

@@ -87,7 +87,6 @@ pub mod desktop_act;
 pub mod screenshot_tools;
 #[cfg(target_os = "linux")]
 pub mod desktop_verify;
-pub mod pointer_seen;
 #[cfg(target_os = "linux")]
 pub mod x11_wm;
 pub mod dialect;

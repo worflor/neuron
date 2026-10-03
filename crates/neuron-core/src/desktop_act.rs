@@ -61,8 +61,9 @@ pub struct Caps {
 
 impl Caps {
     /// sway and i3: a tiling window manager with focus and floating-window moves. No minimise (it is
-    /// not in their protocol) and no always-on-top (not a concept there — a floating window on a
-    /// scratchpad workspace is the equivalent, and that is the user's config to make, not ours).
+    /// not in their protocol), no always-on-top (not a concept there — a floating window on a
+    /// scratchpad workspace is the equivalent, and that is the user's config to make, not ours), and
+    /// no pointer position: neither publishes one, so a hover pick honestly cannot resolve.
     const WLROOTS: Caps = Caps {
         focus: true,
         move_to: true,
@@ -73,7 +74,8 @@ impl Caps {
         cursor_warp: false,
     };
 
-    /// Hyprland: focus, move (relative), fullscreen, and a pointer warp. `pin` shows a window on every
+    /// Hyprland: focus, move (absolute), fullscreen, and both halves of the pointer — it publishes
+    /// `cursorpos` for a read and a `movecursor` dispatcher for a write. `pin` shows a window on every
     /// workspace and forces it floating — not always-on-top, and named as what it is.
     const HYPRLAND: Caps = Caps {
         focus: true,
@@ -81,7 +83,7 @@ impl Caps {
         minimize: false,
         topmost: false,
         fullscreen: true,
-        cursor: false,
+        cursor: true,
         cursor_warp: true,
     };
 
@@ -486,15 +488,57 @@ pub(crate) fn toggle_fullscreen_in(provider: &str, window: &Window) -> Result<bo
 
 /// Where the pointer is, or `None` when this session will not say.
 ///
-/// The X11 arm is exact. On Wayland the compositor tells a client only about pointer motion on that
-/// client's own surfaces, so the answer is the last position a GTK client on this display reported
-/// ([`crate::pointer_seen`]). `None` rather than `(0, 0)`: a hover pick must never act on a guess.
+/// # Why GDK is not the source
+///
+/// The obvious answer is `gdk_device_get_position`, and it is wrong in the worst way on Wayland:
+/// measured on GNOME 50 / GTK 4, it returns a **non-null screen with `(0, 0)`** off an event — a
+/// plausible-looking lie, not a failure a caller can detect. Under X11 the same call is exact. A
+/// pointer-anchored verb that acted on that answer would move a window to the display's top-left
+/// corner, and nothing would say why.
+///
+/// So the position comes from something that actually knows it, per desktop, and `None` otherwise:
+///
+/// | desktop | source | exact? |
+/// |---|---|---|
+/// | X11 / XWayland sessions | `XQueryPointer` | yes |
+/// | GNOME | the shell agent's `PointerPosition` (`global.get_pointer()`, which the window-list extension uses the same way) | yes |
+/// | Hyprland | `hyprctl -j cursorpos` | yes |
+/// | sway, i3 | nothing publishes it | **`None`** |
+///
+/// `None` is the load-bearing answer: a hover pick or a tether anchor that cannot see the pointer says
+/// so, rather than picking the screen's top-left corner for the user.
 #[must_use]
 pub fn cursor() -> Option<(i32, i32)> {
     match crate::app::x11_pointer() {
         exact @ Some(_) => exact,
-        None => crate::pointer_seen::last(),
+        None => match provider() {
+            crate::desktop::BRIDGE => bridge_cursor(),
+            crate::desktop::HYPRLAND => hyprland_cursor(),
+            _ => None,
+        },
     }
+}
+
+/// The shell's own pointer position, parsed from its `"x,y"` answer.
+fn bridge_cursor() -> Option<(i32, i32)> {
+    parse_pair_of_numbers(&crate::bridge::call("PointerPosition", &[]).ok()?)
+}
+
+/// Exactly two integers and a comma, and nothing else. A third field, a missing one, or a
+/// non-number is absence — a parse failure must never become the origin.
+fn parse_pair_of_numbers(text: &str) -> Option<(i32, i32)> {
+    let (x, y) = text.split_once(',')?;
+    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+}
+
+/// Hyprland's pointer position, which its IPC publishes as a small JSON object.
+fn hyprland_cursor() -> Option<(i32, i32)> {
+    let raw = crate::ipc::ask("hyprctl", &["-j".into(), "cursorpos".into()]).ok()?;
+    hyprland_point(&serde_json::from_str(&raw).ok()?)
+}
+
+fn hyprland_point(doc: &serde_json::Value) -> Option<(i32, i32)> {
+    Some((doc.get("x")?.as_i64()? as i32, doc.get("y")?.as_i64()? as i32))
 }
 
 /// Move the pointer. Only a desktop that owns its pointer gets a real answer.
@@ -603,11 +647,12 @@ mod tests {
         let wlroots = Caps::for_provider(crate::desktop::SWAY);
         assert!(wlroots.move_to, "sway and i3 move floating containers absolutely");
         assert!(!wlroots.minimize, "no minimise in the i3/sway protocol");
+        assert!(!wlroots.cursor, "neither sway nor i3 publishes a pointer position");
         assert!(!wlroots.topmost, "no always-on-top concept on a tiling WM");
         assert_eq!(wlroots, Caps::for_provider(crate::desktop::I3), "same protocol, same powers");
 
         let hypr = Caps::for_provider(crate::desktop::HYPRLAND);
-        assert!(hypr.move_to && hypr.fullscreen && hypr.cursor_warp);
+        assert!(hypr.move_to && hypr.fullscreen && hypr.cursor_warp && hypr.cursor);
         assert!(!hypr.minimize && !hypr.topmost, "pin is not always-on-top, and there is no minimise");
 
         let gnome = Caps::for_provider(crate::desktop::BRIDGE);
@@ -782,6 +827,48 @@ mod tests {
         }
         crate::desktop_verify::clear_reader();
         release();
+    }
+
+    /// Where the pointer is, per desktop, parsed from what each tool actually answers: the shell
+    /// sends `"x,y"` in logical pixels, Hyprland sends a two-key JSON object. Both are parsed here
+    /// rather than trusted, because a parse failure that fell back to the origin would be the exact
+    /// bug this chain exists to end.
+    #[test]
+    fn the_pointer_answers_are_parsed_not_trusted() {
+        let _guard = record(true);
+        let (x, y) = parse_pair_of_numbers("1242,905").expect("the shell's pair");
+        assert_eq!((x, y), (1242, 905));
+        // Whitespace is the shell's formatting, not a different answer.
+        assert_eq!(parse_pair_of_numbers(" 12 , 34 ").expect("padded"), (12, 34));
+        for junk in ["", "1242", "a,b", "1242,", ",905", "1242,905,7"] {
+            assert!(
+                parse_pair_of_numbers(junk).is_none(),
+                "{junk:?} must not parse into a position"
+            );
+        }
+
+        // The bridge's shape, end to end through the transport.
+        crate::bridge::install(std::sync::Arc::new(|_| Ok("(true, '1242,905'),".into())));
+        crate::bridge::forget_presence();
+        assert_eq!(bridge_cursor(), Some((1242, 905)));
+        crate::bridge::install(std::sync::Arc::new(|_| Ok("(true, 'nonsense'),".into())));
+        assert_eq!(bridge_cursor(), None, "an unparsable position is absent, not the origin");
+        crate::bridge::install(std::sync::Arc::new(|_| Ok("(false, 'no pointer position'),".into())));
+        assert_eq!(bridge_cursor(), None);
+        crate::bridge::clear();
+        crate::bridge::forget_presence();
+        release();
+    }
+
+    /// Hyprland's answer, parsed from the JSON its dispatcher family prints.
+    #[test]
+    fn hyprlands_pointer_position_parses() {
+        let doc: serde_json::Value =
+            serde_json::from_str(r#"{"x":960,"y":540}"#).expect("cursorpos");
+        assert_eq!(hyprland_point(&doc), Some((960, 540)));
+        // A shell with no cursor position answers `{}`, which is absent and not the origin.
+        assert_eq!(hyprland_point(&serde_json::Value::Null), None);
+        assert_eq!(hyprland_point(&serde_json::from_str("{}").expect("json")), None);
     }
 
     /// The state reads are honest about what they cannot see: only the X11 arm publishes these

@@ -37,6 +37,7 @@ pub const METHODS: &[&str] = &[
     "ApplyWindow",
     "ToggleAbove",
     "WindowState",
+    "PointerPosition",
     "ListWindows",
     "TakeScreenshot",
     "TakeWindowScreenshot",
