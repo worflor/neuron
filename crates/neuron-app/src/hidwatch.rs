@@ -235,7 +235,7 @@ pub fn start() {
                 // The notifier already invalidated a signalled change. This comparison is the
                 // backstop for missed notifications and unavailable notifier registration.
                 if !woken {
-                    neuron::hid_haptics::hid_topology_changed();
+                    neuron::haptics::topology_changed();
                 }
                 topology = Some(next);
             }
