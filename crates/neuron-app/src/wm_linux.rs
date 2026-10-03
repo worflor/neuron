@@ -52,6 +52,34 @@ fn focused_handle() -> Option<isize> {
 }
 
 /// A short, friendly title: the window's own, or its app when the window has none worth showing.
+/// The innermost window whose rect contains `(x, y)`.
+///
+/// "Innermost" is the smallest containing rect, which on every desktop here is the topmost one: a dialog
+/// over its app, a panel over the window behind it. No compositor publishes a stacking order to a third
+/// party, so area is the only signal available — and a window that does not contain the point is not
+/// under the pointer however small it is.
+///
+/// Pure, because this is the whole of hover-pick correctness on Linux: the verb it feeds can terminate a
+/// process, and it terminates whichever window this names.
+fn innermost_at(windows: &[Window], x: i32, y: i32) -> Option<&Window> {
+    windows
+        .iter()
+        .filter(|window| {
+            window.rect
+                .is_some_and(|(left, top, right, bottom)| x >= left && x < right && y >= top && y < bottom)
+        })
+        // Smallest area wins; a window with no rect sorts last, and the id breaks a tie so the answer is
+        // deterministic for two windows of identical size.
+        .min_by_key(|window| {
+            window.rect.map_or((i64::MAX, i64::MAX), |(left, top, right, bottom)| {
+                (
+                    ((right - left) as i64) * ((bottom - top) as i64),
+                    window.id as i64,
+                )
+            })
+        })
+}
+
 fn friendly_title(window: &Window) -> String {
     let title = window.title.trim();
     if !title.is_empty() {
@@ -221,21 +249,7 @@ impl WmOs for Linux {
     /// the honest answer — and on a tiling compositor that is exactly the right one anyway.
     fn under_cursor(&self) -> Option<isize> {
         let (x, y) = self.cursor()?;
-        neuron::desktop::windows()
-            .into_iter()
-            .filter(|window| {
-                window.rect.is_some_and(|(left, top, right, bottom)| {
-                    x >= left && x < right && y >= top && y < bottom
-                })
-            })
-            // The smallest containing window is the innermost one: a panel inside a window, a
-            // dialog over its app. `min_by_key` on area keeps that deterministic.
-            .min_by_key(|window| {
-                window.rect.map_or(i64::MAX, |(left, top, right, bottom)| {
-                    ((right - left) as i64) * ((bottom - top) as i64)
-                })
-            })
-            .map(|window| window.id as isize)
+        innermost_at(&neuron::desktop::windows(), x, y).map(|window| window.id as isize)
     }
 
     /// Windows "mostly hidden behind others". No compositor publishes which windows are covered,
@@ -458,6 +472,47 @@ mod tests {
             advertised,
             "the preview gate must be the matrix, not a second opinion about this desktop"
         );
+    }
+
+    /// Hover-pick correctness, without a desktop: the innermost containing window wins, a window that does
+    /// not contain the point is never picked however small it is, and the answer is deterministic when
+    /// two windows are the same size. This decides which window `banish` and `kill` act on.
+    #[test]
+    fn the_innermost_window_under_the_point_is_the_one_picked() {
+        let window = |id, rect: Option<(i32, i32, i32, i32)>| Window { id, rect, ..Window::default() };
+        let app = window(1, Some((0, 0, 1920, 1080)));
+        let dialog = window(2, Some((800, 400, 1200, 700)));
+        let tiny_elsewhere = window(3, Some((10, 10, 20, 20)));
+        let no_rect = window(4, None);
+        let desktop = vec![app.clone(), dialog.clone(), tiny_elsewhere.clone(), no_rect.clone()];
+
+        // Inside both the app and the dialog: the smaller one is on top, so the dialog is the pick.
+        assert_eq!(innermost_at(&desktop, 900, 500).map(|w| w.id), Some(2));
+        // Inside only the app: the app.
+        assert_eq!(innermost_at(&desktop, 100, 100).map(|w| w.id), Some(1));
+        // Over the tiny window and nothing else: it IS the pick — small beats nothing.
+        assert_eq!(innermost_at(&desktop, 15, 15).map(|w| w.id), Some(3));
+        // A point no window covers is no window, not the smallest one.
+        assert!(innermost_at(&desktop, 3000, 3000).is_none());
+        // A window with no geometry is never "under" anything.
+        assert!(innermost_at(&[no_rect], 5, 5).is_none());
+        // Two windows of identical size: the same answer every time.
+        let twin = vec![window(10, Some((0, 0, 100, 100))), window(11, Some((0, 0, 100, 100)))];
+        assert_eq!(innermost_at(&twin, 50, 50).map(|w| w.id), Some(10));
+    }
+
+    /// Every window the desktop names must get a title a status line can print: no empty string, ever,
+    /// because `could not banish  — this window manager has no minimise` reads like a bug in neuron.
+    #[test]
+    fn every_window_gets_something_to_call_itself() {
+        let titled = Window { id: 1, title: "kitty".into(), ..Window::default() };
+        assert_eq!(friendly_title(&titled), "kitty");
+        // Whitespace is not a title.
+        let blank = Window { id: 2, title: "   ".into(), app_id: "kitty".into(), ..Window::default() };
+        assert_eq!(friendly_title(&blank), "kitty", "the app id is better than a blank title");
+        let nothing = Window { id: 3, ..Window::default() };
+        assert_eq!(friendly_title(&nothing), "window");
+        assert!(!friendly_title(&nothing).is_empty());
     }
 
     #[test]

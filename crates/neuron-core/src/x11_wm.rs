@@ -293,41 +293,19 @@ fn map(win: u64) -> bool {
     })
 }
 
-/// How long a verified state change is allowed to take, and how often it is re-read. A window
-/// manager processes a ClientMessage asynchronously, so the write is queued and the read-back
-/// follows it; a state that has not landed by the deadline is reported as not-having-landed rather
-/// than as a success.
-const VERIFY_WINDOW: std::time::Duration = std::time::Duration::from_millis(400);
-const VERIFY_POLL: std::time::Duration = std::time::Duration::from_millis(25);
-
 /// Send `write`, then poll `read` until it agrees with `want` or the deadline passes.
 ///
-/// This is the project's read-back discipline applied to a window manager: a queued EWMH request is
-/// not evidence that anything happened, and the interface must be able to say "the window manager
-/// did not do it" instead of "pinned". Returns the last state actually read.
+/// The project's read-back discipline applied to a window manager, and the SAME implementation the other
+/// desktops' verbs use ([`crate::desktop_verify::verified`]) — it used to be a second copy here with its
+/// own constants and no tests of its own, which is how two deadlines drifted apart and why one arm's
+/// failure paths were never exercised at all. The X11 arm's verification primitives are the ones checked
+/// against `xprop` on a live server; the loop around them is now shared, so its tests are too.
 fn verified(
-    write: impl Fn() -> bool,
-    read: impl Fn() -> Option<bool>,
+    write: impl FnMut() -> bool,
+    read: impl FnMut() -> Option<bool>,
     want: bool,
 ) -> Option<bool> {
-    if !write() {
-        return None;
-    }
-    let deadline = std::time::Instant::now() + VERIFY_WINDOW;
-    loop {
-        let state = read();
-        if state == Some(want) {
-            return state;
-        }
-        // The deadline is checked EVERY pass, including the passes where the read came back `None`.
-        // A window with no published state (unmanaged, already gone) must end the wait like any other
-        // answer — an unreadable state is not a reason to keep waiting, and treating it as one turns
-        // a 400 ms verify into a hang.
-        if std::time::Instant::now() >= deadline {
-            return state;
-        }
-        std::thread::sleep(VERIFY_POLL);
-    }
+    crate::desktop_verify::verified(write, read, want)
 }
 
 /// Raise and focus `win`, verified: `_NET_ACTIVE_WINDOW`, then read `_NET_ACTIVE_WINDOW` back until

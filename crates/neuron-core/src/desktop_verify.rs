@@ -103,9 +103,12 @@ const POLL: Duration = Duration::from_millis(25);
 /// Write, then poll `read` until it agrees with `want` or the deadline passes. Returns the last state
 /// actually read — which is the state the caller should report, not the state it asked for.
 ///
+/// One implementation for every desktop, including the X11 arm ([`crate::x11_wm`]): a second copy with
+/// its own deadline is a second thing to keep in step, and the copy that existed had no tests of its own.
+///
 /// `None` means the desktop never answered, which is different from `Some(false)`: the first is "I
 /// could not tell", the second is "I looked and it did not happen".
-fn verified(
+pub fn verified(
     mut write: impl FnMut() -> bool,
     mut read: impl FnMut() -> Option<bool>,
     want: bool,

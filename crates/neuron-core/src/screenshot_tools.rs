@@ -74,10 +74,14 @@ pub fn paths() -> Vec<Path_> {
     out
 }
 
-/// Is this an X11 session? The session type is the honest question; a `DISPLAY` under Wayland is the
-/// XWayland one, where a root-window capture would miss every native window.
+/// Is this an X11 session?
+///
+/// Asked of [`crate::desktop::Session`], which is the one place that reads `XDG_SESSION_TYPE` — this
+/// module used to compare the variable itself, case-sensitively, so a session reporting `X11` would get
+/// the EWMH act arms (which find a display) and no screenshot tools at all: a desktop that can raise
+/// windows and cannot photograph one.
 fn is_x11_session() -> bool {
-    std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind == "x11") && std::env::var_os("DISPLAY").is_some()
+    crate::desktop::Session::detect() == crate::desktop::Session::X11
 }
 
 /// The first path that would work, or `None`. One answer for the report and for [`capture`].
