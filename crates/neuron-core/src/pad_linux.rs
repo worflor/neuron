@@ -559,6 +559,37 @@ mod tests {
     /// The pad's key has to survive a round trip through a string, because it is what the supervisor
     /// hands a worker and what every shared slot is keyed by. Two identical pads on one desk differ
     /// only by node, so the node has to be part of the key.
+    /// The supervisor's three cases, without a kernel: a pad appearing needs a worker, the same pad
+    /// appearing again does not (which is what stops two workers publishing the same pad's state), and a
+    /// pad whose worker has ENDED needs one again — the case that made an unreadable pad invisible for the
+    /// rest of the session.
+    #[test]
+    fn a_pad_needs_a_worker_when_it_has_none_and_again_when_its_worker_ends() {
+        let mut live: std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>> =
+            std::collections::HashMap::new();
+        let found = vec!["pad a [/dev/input/event26]".to_string()];
+
+        // Nothing live: the pad needs a worker.
+        assert_eq!(wants_worker(&found, &live), found);
+
+        // A live worker owns it: no second worker, or two would publish the same pad's state.
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        live.insert(found[0].clone(), alive.clone());
+        assert!(wants_worker(&found, &live).is_empty(), "a live worker means no second one");
+
+        // The worker ended — a panic, an unplug, a node that would not open: the pad is wanted again.
+        alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(wants_worker(&found, &live), found, "a dead worker means a retry");
+
+        // Two pads, one live: only the other one is wanted.
+        let second = "pad b [/dev/input/event30]".to_string();
+        live.insert(
+            found[0].clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        assert_eq!(wants_worker(&[found[0].clone(), second.clone()], &live), vec![second]);
+    }
+
     #[test]
     fn a_pad_key_round_trips_and_separates_identical_pads() {
         let one = format!("{} [{}]", "PowerA Xbox One wired controller", "/dev/input/event26");
@@ -590,6 +621,7 @@ mod tests {
 // ── the live arm: enumerate, listen, publish ───────────────────────────────────────────────────
 
 use crate::worker;
+use std::sync::Arc;
 
 /// How often pads are looked for. A pad plugged in mid-session has to appear without a restart, and a
 /// pad that leaves has to let go of anything it held — both of which are ordinary events on a desk,
@@ -704,18 +736,48 @@ fn looks_like_a_pad(keys: &[K]) -> bool {
         .any(|key| matches!(*key, K::BTN_SOUTH | K::BTN_NORTH | K::BTN_DPAD_UP))
 }
 
+/// Which of the pads found by a scan need a worker right now: the ones with no live worker of their own.
+///
+/// Extracted from [`supervise`] so the three cases that matter are three unit tests rather than three
+/// things a live session has to be caught doing — a pad appearing, the same pad appearing again, and a
+/// pad whose worker has ended.
+#[must_use]
+fn wants_worker(
+    found: &[String],
+    live: &std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
+) -> Vec<String> {
+    found
+        .iter()
+        .filter(|key| {
+            !live
+                .get(*key)
+                .is_some_and(|alive| alive.load(std::sync::atomic::Ordering::SeqCst))
+        })
+        .cloned()
+        .collect()
+}
+
 /// Watch for pads arriving and leaving.
 ///
-/// A worker owns one pad and its own state, and releases everything it holds when its device read
-/// fails — which is what an unplug looks like. So the supervisor only has to notice a name appearing,
-/// and does nothing about one disappearing: there is no cross-thread state to reconcile, which is why
-/// it needs no handshake.
+/// # The set is LIVENESS, not attempts
+///
+/// Each entry is a flag the pad's own worker clears when it ends, and the supervisor starts a worker for
+/// any pad whose flag has fallen. The first version of this pushed the key into a `Vec` and never removed
+/// it, which had two consequences: a pad whose node could not be opened on the first scan — udev has not
+/// applied the rule yet, or a Bluetooth pad paired a second after the tray started — stayed invisible for
+/// the rest of the session, and the comment above the loop described pruning that no code performed.
+/// Liveness fixes both: the worker clears the flag on every exit path, so a retry happens.
+///
+/// # The worker owns the release, not the loop
+///
+/// The pad's sticks and held buttons are released by the worker through
+/// [`worker::spawn_notify`]'s completion callback, so a panic inside the pad's own code releases them
+/// too. A release written at the end of the worker's body is skipped by a panic, and a bind held by a pad
+/// that crashed stays held until something else says it is not — with no way to clear it. That is the
+/// worst outcome this subsystem has, and it is why the cleanup is attached to the spawn.
 fn supervise() {
-    // One entry per worker this supervisor started. A pad that leaves keeps its entry until the worker
-    // itself notices — the worker's device read is what fails on an unplug — and the entry is pruned
-    // when the pad is gone from a scan AND its thread has ended, which `Vec::retain` cannot see, so the
-    // list is only ever used to avoid starting a second worker for the same pad.
-    let mut started: Vec<String> = Vec::new();
+    let mut live: std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>> =
+        std::collections::HashMap::new();
     let mut next_scan = std::time::Instant::now();
     loop {
         if std::time::Instant::now() >= next_scan {
@@ -724,16 +786,31 @@ fn supervise() {
             if !skipped.is_empty() {
                 eprintln!("[pads] {}", skipped.join("; "));
             }
+            // A worker that has ended stops being the owner of its pad, so its entry is dropped and the
+            // next scan starts another one — which is what makes a pad that failed to open retry.
+            live.retain(|_, alive| alive.load(std::sync::atomic::Ordering::SeqCst));
+            let keys: Vec<String> = found.iter().map(|pad| pad.key.clone()).collect();
             for pad in found {
-                if started.contains(&pad.key) {
+                if !wants_worker(&keys, &live).contains(&pad.key) {
                     continue;
                 }
-                started.push(pad.key.clone());
-                let name = pad.key.clone();
-                // A spawn refusal must not retry every scan: `started` remembers the pad, so a refusal
-                // is reported once and the pad is picked up on the next session instead of looping.
-                if !worker::spawn_detached("neuron-pad", move || listen(pad)) {
-                    eprintln!("[pads] no thread for {name}");
+                let key = pad.key.clone();
+                let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                live.insert(key.clone(), alive.clone());
+                let worker_alive = alive.clone();
+                let release_key = key.clone();
+                let started = worker::spawn_notify(
+                    "neuron-pad",
+                    move || listen(pad),
+                    move |_| {
+                        // Every exit, including a panic and a refusal to spawn: the pad is no longer
+                        // ours, so nothing it held may stay held.
+                        worker_alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                        release(&release_key);
+                    },
+                );
+                if !started {
+                    eprintln!("[pads] no thread for {key}");
                 }
             }
         }
@@ -741,10 +818,13 @@ fn supervise() {
     }
 }
 
-/// One pad's worker: feed every event through [`Feed`], publish on change, release on the way out.
+/// One pad's worker: feed every event through [`Feed`], publish on change. Its own device read failing is
+/// what an unplug looks like, and the completion callback above does the releasing.
 fn listen(pad: Pad) {
     let Ok(mut node) = evdev::Device::open(&pad.node) else {
-        eprintln!("[pads] {} is no longer readable", pad.key);
+        // The common case on Linux: the pad enumerated but udev has not applied its rule yet. Say so once
+        // and let the supervisor come back — the alternative is a pad invisible until the tray restarts.
+        eprintln!("[pads] {} is not readable yet; looking again", pad.key);
         return;
     };
     let mut feed = Feed::new(pad.map);
@@ -784,7 +864,6 @@ fn listen(pad: Pad) {
             });
         }
     }
-    release(&pad.key);
 }
 
 /// Let go of everything a pad held: its sticks, its sensors, and any button it was holding down — the

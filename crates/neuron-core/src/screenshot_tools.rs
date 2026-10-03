@@ -19,11 +19,18 @@
 //! same read the bridge path uses — a tool that exits 0 without writing a file is a failure, and
 //! [`grab`] reports it as one.
 //!
-//! # The order
+//! # The order, and what is NOT in it
 //!
 //! The bridge first (exact, silent, and knows the monitor scale), then the compositor's own tool, then
 //! the X11 tools on an X11 session, and the portal last — or not at all: the portal asks the user every
 //! single time, which is not a seam, it is an interruption.
+//!
+//! **There is no region path here.** An earlier version listed `region (grim+slurp)` whenever both
+//! binaries were on `PATH`, which is exactly the failure this module was written to end: a name in a
+//! report with no arm behind it, and a click that reported a refusal instead of a capture. A region
+//! selector is a drag on the screen by a program that owns one — neuron will grow its own over its
+//! overlay rather than shell out to another — and until that exists [`capture`] says so and names the
+//! alternative.
 
 use crate::screenshot::{CaptureTarget, Pixels, Rect};
 use std::path::{Path, PathBuf};
@@ -58,9 +65,6 @@ pub fn paths() -> Vec<Path_> {
                 break;
             }
         }
-    }
-    if crate::screenshot::which("slurp").is_some() && crate::screenshot::which("grim").is_some() {
-        out.push(Path_ { name: "region (grim+slurp)", exact: true });
     }
     if out.is_empty() && std::env::var_os("WAYLAND_DISPLAY").is_some() {
         // The portal always asks. It is named so the report can say "exact, if you answer the
@@ -114,16 +118,16 @@ fn screen(path: &Path) -> Result<Pixels, String> {
         // one-shot rather than a UI it opens and waits for.
         return run_tool(
             &spectacle,
-            &["-b".into(), "-n".into(), "-o".into(), display_arg(&path)],
+            &["-b".into(), "-n".into(), "-o".into(), path.display().to_string()],
             &path,
         );
     }
     if let Some(grim) = crate::screenshot::which("grim") {
         // grim writes the PNG itself when given a path, and `-` means stdout.
-        return run_tool(&grim, &[display_arg(&path)], &path);
+        return run_tool(&grim, &[path.display().to_string()], &path);
     }
     if is_x11_session() {
-        for (tool, args) in x11_tool_args() {
+        for (tool, args) in x11_tool_args(&path) {
             return run_tool(&tool, &args, &path);
         }
     }
@@ -139,7 +143,7 @@ fn focused_window(path: &Path) -> Result<Pixels, String> {
         // every desktop here.
         return run_tool(
             &spectacle,
-            &["-b".into(), "-n".into(), "-a".into(), "-o".into(), display_arg(&path)],
+            &["-b".into(), "-n".into(), "-a".into(), "-o".into(), path.display().to_string()],
             &path,
         );
     }
@@ -154,7 +158,7 @@ fn focused_window(path: &Path) -> Result<Pixels, String> {
             if let Some(import) = crate::screenshot::which("import") {
                 return run_tool(
                     &import,
-                    &["-window".into(), window.to_string(), display_arg(&path)],
+                    &["-window".into(), window.to_string(), path.display().to_string()],
                     &path,
                 );
             }
@@ -163,30 +167,25 @@ fn focused_window(path: &Path) -> Result<Pixels, String> {
     Err("no window-capture tool on this session".into())
 }
 
-/// The X11 tools' own argument shapes, in the order they are tried. `maim` and `import` take a path;
-/// `scrot` takes `-o` for a file.
-fn x11_tool_args() -> Vec<(PathBuf, Vec<String>)> {
+/// The X11 tools' own argument shapes, in the order they are tried.
+///
+/// Every one of them takes a FILE, and the file is the whole point: an earlier version passed
+/// `/dev/stdout` while the child was given `Stdio::null()`, so the tool wrote to `/dev/null`, exited 0,
+/// and the failure blamed the tool for neuron's own redirection. Writing to the scratch path is also the
+/// only form that can be read back — and reading back is the verification.
+fn x11_tool_args(path: &Path) -> Vec<(PathBuf, Vec<String>)> {
+    let file = path.display().to_string();
     let mut out = Vec::new();
     if let Some(maim) = crate::screenshot::which("maim") {
-        out.push((maim, vec!["/dev/stdout".into()]));
+        out.push((maim, vec![file.clone()]));
     }
     if let Some(scrot) = crate::screenshot::which("scrot") {
-        out.push((scrot, vec!["-o".into(), "/dev/stdout".into()]));
+        out.push((scrot, vec!["-o".into(), file.clone()]));
     }
     if let Some(import) = crate::screenshot::which("import") {
-        out.push((import, vec!["-window".into(), "root".into(), "/dev/stdout".into()]));
+        out.push((import, vec!["-window".into(), "root".into(), file]));
     }
     out
-}
-
-/// Some tools take `-` and some take `/dev/stdout`; both spell "the standard output", and which one
-/// is right is the tool's own convention.
-fn display_arg(path: &Path) -> String {
-    if path.as_os_str() == "-" {
-        "/dev/stdout".into()
-    } else {
-        path.display().to_string()
-    }
 }
 
 /// Run one capture tool writing into `file`, then read the file back and decode it.
@@ -196,25 +195,19 @@ fn display_arg(path: &Path) -> String {
 /// compositor mid-restart — and a capture that reports success there is a lie with a file name on it.
 /// So: the tool's exit status, then the file's PNG header, then its pixels.
 fn run_tool(tool: &Path, args: &[String], file: &Path) -> Result<Pixels, String> {
-    let status = std::process::Command::new(tool)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|error| format!("{} could not run ({error})", tool.display()))?;
-    if !status.success() {
+    // Through the shared policy, like every other spawn on this seam: a deadline (a capture tool that
+    // hangs must not hang the screenshot worker — `spectacle` without its flags opens a window and waits)
+    // and a killed-and-reaped child on timeout. The tool's own message comes back in the error, which is
+    // what tells a user which tool is missing or what it refused.
+    let name = tool.display().to_string();
+    if let Err(why) = crate::ipc::ask(tool.to_string_lossy().as_ref(), args) {
         let _ = std::fs::remove_file(file);
-        return Err(format!(
-            "{} refused the capture (exit {})",
-            tool.display(),
-            status.code().unwrap_or(-1)
-        ));
+        return Err(why);
     }
     let bytes = std::fs::read(file).map_err(|error| {
         format!(
             "{} exited 0 but wrote no image to {} ({error})",
-            tool.display(),
+            name,
             file.display()
         )
     })?;
@@ -268,7 +261,7 @@ mod tests {
         // bridge, and the portal is the only inexact one.
         for path in &paths {
             match path.name {
-                "gnome-bridge" | "grim" | "spectacle" | "x11-tool" | "region (grim+slurp)" => {
+                "gnome-bridge" | "grim" | "spectacle" | "x11-tool" => {
                     assert!(path.exact, "{} claims to be inexact", path.name)
                 }
                 other => assert!(!path.exact, "{other} is listed as exact with no arm behind it"),

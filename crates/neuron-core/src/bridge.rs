@@ -49,19 +49,18 @@ pub const METHODS: &[&str] = &[
 /// which carries the deadline. `pub(crate)` rather than `#[cfg(test)]`: the act layer's tests drive
 /// the GNOME arm through this same seam, and an integration test in `tests/` needs it too.
 pub type Transport = std::sync::Arc<dyn Fn(&[String]) -> Result<String, String> + Send + Sync>;
+#[cfg(test)]
 static TRANSPORT: OnceLock<Mutex<Option<Transport>>> = OnceLock::new();
 
 /// Install the transport. Leaf lock: released before the callable runs, never held across a callback.
 ///
-/// Compiled into the shipped binary on purpose: an integration test in `tests/` drives the same
-/// bridge paths, and a seam that only exists under `cfg(test)` is a seam those tests cannot install —
-/// which is how a reply parser stays broken while every unit test passes.
-///
-/// It also DROPS the [`present`] cache, because a cache that survives a new transport is a cache
-/// holding the previous one's answer: the seam changed, so every reading taken through it is stale.
-/// Without this, a test that installs a stub and forgets that something already asked would be
-/// measuring the other test's bridge — which is a flake wearing the costume of a product bug.
-#[allow(dead_code)]
+/// Test-only, and it DROPS the [`present`] cache: a cache that survives a new transport is a cache
+/// holding the previous one's answer, so a test that installed a stub without noticing that something had
+/// already asked would be measuring the other test's bridge — a flake wearing the costume of a product
+/// bug. (An earlier version shipped this in the release binary behind `#[allow(dead_code)]`, justified by
+/// an integration test in `tests/` that does not exist and could not: `pub(crate)` is unreachable from
+/// there.)
+#[cfg(test)]
 pub(crate) fn install(transport: Transport) {
     *TRANSPORT
         .get_or_init(|| Mutex::new(None))
@@ -70,8 +69,8 @@ pub(crate) fn install(transport: Transport) {
     forget_presence();
 }
 
-/// Put the real `gdbus` transport back. See [`install`] on why this is not `cfg(test)`.
-#[allow(dead_code)]
+/// Put the real `gdbus` transport back. See [`install`].
+#[cfg(test)]
 pub(crate) fn clear() {
     *TRANSPORT
         .get_or_init(|| Mutex::new(None))
@@ -80,6 +79,7 @@ pub(crate) fn clear() {
     forget_presence();
 }
 
+#[cfg(test)]
 fn installed() -> Option<Transport> {
     TRANSPORT
         .get_or_init(|| Mutex::new(None))
@@ -125,6 +125,8 @@ pub fn call_raw(method: &str, args: &[&str]) -> Reply {
         format!("{BUS_NAME}.{method}"),
     ];
     argv.extend(args.iter().map(|arg| (*arg).to_string()));
+    // The installed transport exists only under test; in a shipped build this is the one real path.
+    #[cfg(test)]
     let raw = match installed() {
         Some(call) => match call(&argv) {
             Ok(raw) => raw,
@@ -134,6 +136,11 @@ pub fn call_raw(method: &str, args: &[&str]) -> Reply {
             Ok(raw) => raw,
             Err(why) => return Reply::Unreachable(why),
         },
+    };
+    #[cfg(not(test))]
+    let raw = match crate::ipc::run("gdbus", &argv, CALL_TIMEOUT) {
+        Ok(raw) => raw,
+        Err(why) => return Reply::Unreachable(why),
     };
     Reply::Answer(parse_pair(&raw))
 }

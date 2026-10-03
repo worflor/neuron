@@ -106,7 +106,7 @@ const POLL: Duration = Duration::from_millis(25);
 /// `None` means the desktop never answered, which is different from `Some(false)`: the first is "I
 /// could not tell", the second is "I looked and it did not happen".
 fn verified(
-    write: impl Fn() -> bool,
+    mut write: impl FnMut() -> bool,
     mut read: impl FnMut() -> Option<bool>,
     want: bool,
 ) -> Option<bool> {
@@ -148,9 +148,26 @@ pub fn is_at(id: u64, left: i32, top: i32) -> Option<bool> {
 }
 
 /// Is `window` reported minimised by the desktop?
+///
+/// The shell is asked directly when it is the agent: its `WindowState` is the window's own `minimized`
+/// flag, read by mutter, which is the same source its own `ApplyWindow` verification reads — so this is
+/// an independent read of the same fact rather than the answer the write already gave.
 #[must_use]
 pub fn is_minimized(id: u64) -> Option<bool> {
+    if crate::desktop::act_provider() == crate::desktop::BRIDGE {
+        if let Some(state) = bridge_minimized(id) {
+            return Some(state);
+        }
+    }
     Some(find(id)?.minimized)
+}
+
+/// The shell's own read of one window's minimised flag.
+fn bridge_minimized(id: u64) -> Option<bool> {
+    let id = id.to_string();
+    let detail = crate::bridge::call("WindowState", &[&id]).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(detail.trim()).ok()?;
+    doc.get("minimized").and_then(serde_json::Value::as_bool)
 }
 
 /// Is `window` reported fullscreen by the desktop?
@@ -170,7 +187,7 @@ fn find(id: u64) -> Option<Window> {
 }
 
 /// [`verified`] with the reads above, for a window the caller already holds.
-pub fn focus_verified(window: &Window, write: impl Fn() -> bool) -> Option<bool> {
+pub fn focus_verified(window: &Window, write: impl FnMut() -> bool) -> Option<bool> {
     let id = window.id;
     verified(write, || ask(id, Fact::Focused), true)
 }
@@ -179,20 +196,20 @@ pub fn focus_verified(window: &Window, write: impl Fn() -> bool) -> Option<bool>
 pub fn move_verified(
     window: &Window,
     to: (i32, i32),
-    write: impl Fn() -> bool,
+    write: impl FnMut() -> bool,
 ) -> Option<bool> {
     let id = window.id;
     verified(write, || ask(id, Fact::At(to.0, to.1)), true)
 }
 
 /// [`verified`] for a minimise or restore.
-pub fn minimized_verified(window: &Window, want: bool, write: impl Fn() -> bool) -> Option<bool> {
+pub fn minimized_verified(window: &Window, want: bool, write: impl FnMut() -> bool) -> Option<bool> {
     let id = window.id;
     verified(write, || ask(id, Fact::Minimized), want)
 }
 
 /// [`verified`] for a fullscreen toggle.
-pub fn fullscreen_verified(window: &Window, write: impl Fn() -> bool) -> Option<bool> {
+pub fn fullscreen_verified(window: &Window, write: impl FnMut() -> bool) -> Option<bool> {
     let id = window.id;
     verified(write, || ask(id, Fact::Fullscreen), true)
 }

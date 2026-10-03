@@ -275,11 +275,33 @@ pub fn set_minimized(window: &Window, minimized: bool) -> Result<(), ActError> {
 
 pub(crate) fn set_minimized_in(provider: &str, window: &Window, minimized: bool) -> Result<(), ActError> {
     match provider {
-        p if p == crate::desktop::BRIDGE => bridge_apply_in(
-            p,
-            window,
-            serde_json::json!([if minimized { "minimize" } else { "unminimize" }]),
-        ),
+        p if p == crate::desktop::BRIDGE => {
+            // The extension reads the window back after the op, so this second read is the CLIENT's own
+            // verification of what the shell reported — the same write-then-poll shape every other arm
+            // uses, against the shell's own `WindowState`.
+            //
+            // The dispatch's own refusal is kept and returned verbatim when it happens: the verifier
+            // reports "the write did not take", which is true but not what the user needs to read, and the
+            // shell's wording ("no window with that id") is.
+            let ops = if minimized { "minimize" } else { "unminimize" };
+            let mut refusal: Option<String> = None;
+            let dispatched = || match bridge_apply_in(p, window, serde_json::json!([ops])) {
+                Ok(()) => true,
+                Err(why) => {
+                    refusal = Some(why);
+                    false
+                }
+            };
+            match crate::desktop_verify::minimized_verified(window, minimized, dispatched) {
+                Some(true) => Ok(()),
+                _ => Err(refusal.take().unwrap_or_else(|| {
+                    format!(
+                        "the GNOME Desktop Bridge accepted the request but the window is not {}",
+                        if minimized { "minimised" } else { "restored" }
+                    )
+                })),
+            }
+        }
         p if p == crate::desktop::X11 => match crate::x11_wm::set_minimized(window.id, minimized) {
             Some(true) => Ok(()),
             Some(false) => Err("the X window manager did not change the window's state".into()),
@@ -500,13 +522,16 @@ pub(crate) fn toggle_fullscreen_in(provider: &str, window: &Window) -> Result<bo
 /// so, rather than picking the screen's top-left corner for the user.
 #[must_use]
 pub fn cursor() -> Option<(i32, i32)> {
-    match crate::app::x11_pointer() {
-        exact @ Some(_) => exact,
-        None => match provider() {
-            crate::desktop::BRIDGE => bridge_cursor(),
-            crate::desktop::HYPRLAND => hyprland_cursor(),
-            _ => None,
-        },
+    // By PROVIDER, not by "is there an X display". Every Wayland session has an XWayland display, so
+    // asking X11 first reported the mirror pointer as the pointer: a `summon here` moved a window to
+    // where the pointer used to be and the user was told it landed — while this module's own table said
+    // sway publishes nothing and the capability matrix said `cursor: false`. Only an X11 SESSION owns its
+    // pointer through EWMH; under a compositor, the compositor's own answer is the real one.
+    match provider() {
+        crate::desktop::X11 => crate::app::x11_pointer(),
+        crate::desktop::BRIDGE => bridge_cursor(),
+        crate::desktop::HYPRLAND => hyprland_cursor(),
+        _ => None,
     }
 }
 
@@ -532,20 +557,24 @@ fn hyprland_point(doc: &serde_json::Value) -> Option<(i32, i32)> {
     Some((doc.get("x")?.as_i64()? as i32, doc.get("y")?.as_i64()? as i32))
 }
 
-/// Move the pointer. Only a desktop that owns its pointer gets a real answer.
+/// Move the pointer. Only a desktop that owns its pointer gets a real answer, and by the same
+/// provider rule as [`cursor`]: warping the XWayland pointer under a compositor moves a mirror, not the
+/// pointer the user is looking at.
 pub fn warp_cursor(x: i32, y: i32) -> Result<(), ActError> {
-    if crate::app::x11_pointer().is_some() {
-        return crate::x11_wm::warp_pointer(x, y)
+    match provider() {
+        crate::desktop::X11 => crate::x11_wm::warp_pointer(x, y)
             .then_some(())
-            .ok_or_else(|| "the X server refused the pointer warp".into());
+            .ok_or_else(|| "the X server refused the pointer warp".into()),
+        crate::desktop::HYPRLAND => hyprland_warp(x, y),
+        _ if crate::app::x11_pointer().is_some() => Err(cannot(
+            "move the pointer from an app",
+            "this session's compositor owns its pointer — the XWayland pointer here is a mirror"
+        )),
+        _ => Err(cannot(
+            "move the pointer from an app",
+            "a Wayland compositor gives that to the client it is pointing at — bind it in the compositor instead"
+        )),
     }
-    if provider() == crate::desktop::HYPRLAND {
-        return hyprland_warp(x, y);
-    }
-    Err(cannot(
-        "move the pointer from an app",
-        "a Wayland compositor gives that to the client it is pointing at — bind it in the compositor instead",
-    ))
 }
 
 /// Hyprland's own pointer move. Its IPC exposes one (`dispatch movecursor x y`), which makes the

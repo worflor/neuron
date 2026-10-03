@@ -83,60 +83,107 @@ fn grab(target: CaptureTarget) -> Result<Vec<u8>, String> {
     bridge_capture(target)
 }
 
-/// The compositor's own screenshot tool. Separate from [`bridge_capture`] because the two have
-/// different contracts: the bridge answers with a PNG it has already written, while a tool is a
-/// program that writes a file and exits — and this one is the path every desktop without a shell
-/// agent takes.
+/// The compositor's own screenshot tool. Separate from [`bridge_capture`] because the two have different
+/// contracts: the bridge answers with a PNG it has already written, while a tool is a program that
+/// writes a file and exits — and this is the path every desktop without a shell agent takes.
 fn tool_capture(target: CaptureTarget) -> Result<Vec<u8>, String> {
-    let scratch = scratch_path(target);
-    if let Some(parent) = scratch.parent() {
-        if let Err(error) = std::fs::create_dir_all(parent) {
-            return Err(format!("no scratch folder for the capture ({error})"));
-        }
-    }
-    let pixels = crate::screenshot_tools::capture(target, &scratch).map_err(|error| {
-        let _ = std::fs::remove_file(&scratch);
-        error
-    })?;
-    // The tool wrote a PNG; neuron keeps ownership of where the bytes go from here, and the scratch
-    // copy does not outlive the capture.
-    let encoded = crate::screenshot::encode_png(&pixels).map_err(|error| {
-        let _ = std::fs::remove_file(&scratch);
-        error
-    })?;
-    let _ = std::fs::remove_file(&scratch);
-    Ok(encoded)
+    let scratch = Scratch::new(target)?;
+    let pixels = crate::screenshot_tools::capture(target, scratch.path())?;
+    // The tool wrote a PNG; neuron owns where the bytes go from here, and the scratch copy does not
+    // outlive this function.
+    crate::screenshot::encode_png(&pixels)
 }
 
-/// The bridge's own capture, unchanged: it writes the PNG and we read it back.
+/// The bridge's own capture: it writes the PNG and we read it back.
+///
+/// A scratch file in the run root means an existing destination is never touched (the commit creates it
+/// exclusively) and nothing half-finished is left anywhere the user looks — on either outcome, because
+/// the [`Scratch`] guard removes the file as it goes out of scope rather than on the paths someone
+/// remembered to write.
 fn bridge_capture(target: CaptureTarget) -> Result<Vec<u8>, String> {
-    // The bridge writes the PNG; neuron keeps ownership of where it lands. A scratch file in the run
-    // root means an existing destination is never touched (the commit creates it exclusively) and a
-    // failed capture leaves nothing anywhere the user looks.
-    let scratch = scratch_path(target);
-    if let Some(parent) = scratch.parent() {
-        if let Err(error) = std::fs::create_dir_all(parent) {
-            return Err(format!("no scratch folder for the capture ({error})"));
-        }
-    }
-    let read_back = |error: String| {
-        let _ = std::fs::remove_file(&scratch);
-        error
-    };
+    let scratch = Scratch::new(target)?;
     let args: Vec<String> = match target {
         // (include_cursor, path) for the screen; (include_frame, include_cursor, path) for a window.
-        CaptureTarget::Window => vec!["false".into(), "false".into(), scratch.display().to_string()],
-        _ => vec!["false".into(), scratch.display().to_string()],
+        CaptureTarget::Window => vec!["false".into(), "false".into(), scratch.path().display().to_string()],
+        _ => vec!["false".into(), scratch.path().display().to_string()],
     };
     let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
     let method = match target {
         CaptureTarget::Window => "TakeWindowScreenshot",
         _ => "TakeScreenshot",
     };
-    call_capture(method, &borrowed).map_err(&read_back)?;
-    std::fs::read(&scratch).map_err(|error| {
-        read_back(format!("the bridge reported a capture but no image was readable there ({error})"))
-    })
+    call_capture(method, &borrowed)?;
+    scratch.read()
+}
+
+/// A scratch file inside the run root's screenshot folder, removed when it goes out of scope.
+///
+/// A guard rather than a removal on each error path, because the success path is the one that is easy to
+/// forget and did: every bridge capture left a `bridge-screen-<nanos>.png` in the user's run root,
+/// unbounded, in the same directory real saves go to. Attached to the SCOPE, both cases are correct
+/// without either being remembered.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    /// A fresh scratch file for this capture, with its folder created.
+    fn new(target: CaptureTarget) -> Result<Self, String> {
+        let path = scratch_path(target);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("no scratch folder for the capture ({error})"))?;
+        }
+        Ok(Scratch(path))
+    }
+
+    /// The path to hand the tool that writes the capture.
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    /// The bytes, which removes the file on the way out whatever happens to them. `self` is consumed
+    /// rather than borrowed so the read cannot happen after the removal.
+    fn read(self) -> Result<Vec<u8>, String> {
+        let path = &self.0;
+        std::fs::read(path).map_err(|error| {
+            format!(
+                "the capture tool reported success but no image was readable at {} ({error})",
+                path.display()
+            )
+        })
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// How many capture scratch files the run root is holding right now. The only honest way to ask "did the
+/// scratch file get cleaned up": the path is minted per capture, so the only stable question is about the
+/// directory it lands in.
+fn scratch_files() -> usize {
+    std::fs::read_dir(scratch_dir())
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("bridge-") || name.starts_with("tool-"))
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// The folder [`scratch_path`] mints into.
+fn scratch_dir() -> PathBuf {
+    scratch_path(CaptureTarget::Screen)
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// A scratch path inside the run root's screenshot folder, one per capture in flight.
@@ -261,6 +308,7 @@ mod tests {
     #[test]
     fn the_screen_grab_asks_the_bridge_and_returns_its_png() {
         let _guard = exclusive();
+        let before = scratch_files();
         stub(None);
         let bytes = grab(CaptureTarget::Screen).expect("the stub answers");
         assert_eq!(bytes, png(64, 32));
@@ -269,8 +317,10 @@ mod tests {
         let asked = calls().lock().unwrap().clone();
         assert!(asked[0].contains("org.neuron.Desktop.Ping"), "{asked:?}");
         assert!(asked[1].contains("org.neuron.Desktop.TakeScreenshot"), "{asked:?}");
-        // The scratch file the bridge wrote is cleaned up: the run root holds no half-finished shot.
-        assert!(!scratch_path(CaptureTarget::Screen).exists());
+        // The run root holds no half-finished shot — asserted through the DIRECTORY, not through a
+        // recomputed path. `scratch_path` mints a fresh nanosecond name on every call, so checking one
+        // after the fact is vacuously true whether or not the file the capture actually used leaked.
+        assert_eq!(scratch_files(), before, "a scratch capture file was left behind");
     }
 
     /// The window grab asks for the focused window — mutter's window screenshot reads the focused
@@ -283,6 +333,19 @@ mod tests {
         let asked = calls().lock().unwrap().clone();
         assert!(asked[0].contains("org.neuron.Desktop.Ping"), "{asked:?}");
         assert!(asked[1].contains("org.neuron.Desktop.TakeWindowScreenshot"), "{asked:?}");
+    }
+
+    /// Temporary: the directory count has to actually SEE a leaked file, or the assertion above is
+    /// decorative again. Left in the tree only if it earns its place.
+    #[test]
+    fn the_scratch_count_sees_a_leaked_file() {
+        let _guard = exclusive();
+        let before = scratch_files();
+        let leak = scratch_dir().join("bridge-screen-9999999999999999999.png");
+        std::fs::write(&leak, b"not really a png").expect("write");
+        assert_eq!(scratch_files(), before + 1, "the count must see a file that is really there");
+        let _ = std::fs::remove_file(&leak);
+        assert_eq!(scratch_files(), before, "and see it gone again");
     }
 
     /// A bridge that refuses is reported as itself — no "saved to", no pretend path.

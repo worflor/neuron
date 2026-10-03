@@ -111,10 +111,10 @@ export default class NeuronDesktopExtension {
      * `["unminimize"]`, `["move", x, y]`, `["fullscreen"]`. One method for the whole family, so
      * the client's dispatch surface stays one shape.
      *
-     * Every operation is READ BACK after it runs (`minimized`, `above`, `fullscreen`, and the
-     * frame rect for a move) and the reply is refused if the shell did not actually do it: a
-     * queued Meta call that a window manager constraint vetoed must not read as a pin. The id is
-     * a string because it is a uint64 XID and JSON cannot hold one exactly.
+     * Every operation is READ BACK after it runs — `focused`, `minimized`, `fullscreen`, and the
+     * frame rect for a move — and the reply is refused if the shell did not actually do it: a queued
+     * Meta call that a constraint vetoed must not read as a pin, a focus or a fullscreen. The id is a
+     * string because it is a uint64 XID and JSON cannot hold one exactly.
      */
     ApplyWindowAsync(params, invocation) {
         const [id, opsJson] = params;
@@ -143,6 +143,14 @@ export default class NeuronDesktopExtension {
                     workspace.activate(now);
                 }
                 win.activate(now);
+                // READ BACK, like every other operation here. `activate` is the most-used verb this
+                // extension has and the only one that used to report success on the strength of the
+                // request: a window on another workspace, or one the shell's focus-stealing prevention
+                // refuses, does not take, and "activated" would be a claim nobody checked.
+                if (global.display.focus_window !== win) {
+                    invocation.return_value(new GLib.Variant('(bs)', [false, 'the shell did not focus it']));
+                    return;
+                }
             } else if (name === 'minimize') {
                 win.minimize();
                 if (!win.minimized) {
@@ -168,6 +176,12 @@ export default class NeuronDesktopExtension {
                 win.make_fullscreen();
                 if (!win.is_fullscreen()) {
                     invocation.return_value(new GLib.Variant('(bs)', [false, 'the shell did not fullscreen it']));
+                    return;
+                }
+            } else if (name === 'unfullscreen') {
+                win.unmake_fullscreen();
+                if (win.is_fullscreen()) {
+                    invocation.return_value(new GLib.Variant('(bs)', [false, 'the shell did not unfullscreen it']));
                     return;
                 }
             } else {
