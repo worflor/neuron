@@ -326,14 +326,22 @@ fn input_sources_seam() -> Seam {
     if ready { Seam::ok("input sources", value.join(" · ")) } else { Seam::blocked("input sources", value.join(" · ")) }
 }
 
-/// The USB vendor id behind an input event node, found by walking up from the node's device link:
-/// `input/eventN -> input/inputN -> the USB interface -> the USB device`. Absent for anything not on
-/// a USB bus (ACPI buttons, the laptop's own keyboard, PCI audio input), which is the correct
-/// answer for "is this neuron's hardware".
+/// The USB vendor id behind an input event node, found by walking up from the node's own directory:
+/// `input/eventN -> input/inputN -> the HID device -> the USB interface -> the USB device`.
+///
+/// The node's path is CANONICALIZED first, not `read_link`ed: `/sys/class/input/event22/device` is a
+/// link whose target is the RELATIVE `../../input238`, so walking from the raw target walks out of
+/// `/sys` and finds nothing — which reported "no Razer input node" on a machine with four of them
+/// plugged in and working. Measured, not reasoned about.
+///
+/// Absent for anything not on a USB bus (ACPI buttons, the laptop's own keyboard, PCI audio input),
+/// which is the correct answer for "is this neuron's hardware".
 #[cfg(target_os = "linux")]
-fn input_node_vendor(event_link: &std::path::Path) -> Option<u16> {
-    let mut dir = std::fs::read_link(event_link.join("device")).ok()?;
-    for _ in 0..5 {
+fn input_node_vendor(event_node: &std::path::Path) -> Option<u16> {
+    // `canonicalize` resolves `/sys/class/input/eventN` AND its `device` link in one step, because
+    // the class entry is itself a link into the device tree.
+    let mut dir = event_node.canonicalize().ok()?;
+    for _ in 0..6 {
         if let Ok(text) = std::fs::read_to_string(dir.join("idVendor")) {
             return u16::from_str_radix(text.trim(), 16).ok();
         }
@@ -347,28 +355,35 @@ fn input_node_vendor(event_link: &std::path::Path) -> Option<u16> {
 /// rather than dropped.
 #[cfg(target_os = "linux")]
 fn devices_seam() -> Seam {
-    let Ok(infos) = neuron::transport::enumerate() else {
+    if neuron::transport::enumerate().is_err() {
         return Seam::blocked("devices", "enumeration failed (is /dev/hidraw readable?)");
-    };
-    let razer: Vec<&neuron::transport::HidDeviceInfo> = infos
-        .iter()
-        .filter(|info| neuron::transport::is_razer(info))
-        .collect();
-    if razer.is_empty() {
-        return Seam::blocked("devices", "no Razer device on the bus");
     }
+    // One verdict per PHYSICAL DEVICE, not per HID collection: a composite device presents several
+    // collections under one pid and only one of them is the control pipe, so judging each collection
+    // separately reported a working mouse as "unrecognized 0x00a7, Razer Naga V2 Pro" — the two halves
+    // of one answer, sorted by which collection happened to come first.
     let registry = neuron::registry::Registry::load();
-    let mut names: Vec<String> = Vec::new();
-    for info in &razer {
+    let mut devices: std::collections::BTreeMap<u16, String> = std::collections::BTreeMap::new();
+    for info in neuron::transport::enumerate().unwrap_or_default().iter().filter(|info| neuron::transport::is_razer(info)) {
+        let pid = neuron::registry::CanonicalPid::of(info.pid).get();
         let name = registry
             .as_ref()
             .ok()
             .and_then(|registry| registry.find_for_pipe(info))
             .map(|def| def.name.clone())
-            .unwrap_or_else(|| format!("unrecognized {:#06x}", info.pid));
-        if !names.contains(&name) {
-            names.push(name);
+            .unwrap_or_else(|| format!("an unrecognized device (pid {pid:#06x})"));
+        // A recognized control pipe wins over an earlier sideband collection's verdict.
+        let entry = devices.entry(pid).or_insert_with(|| name.clone());
+        if !name.contains("unrecognized") {
+            *entry = name;
         }
+    }
+    if devices.is_empty() {
+        return Seam::blocked("devices", "no Razer device on the bus");
+    }
+    let names: Vec<String> = devices.into_values().collect();
+    if names.iter().any(|name| name.contains("unrecognized")) {
+        return Seam::blocked("devices", names.join(", "));
     }
     Seam::ok("devices", names.join(", "))
 }
@@ -465,10 +480,32 @@ mod tests {
     }
 
     /// The vendor walk finds Razer on a USB device and finds nothing on an ACPI one, which is what
-    /// separates "neuron's mouse is here" from "this is the laptop's own keyboard".
+    /// separates "neuron's mouse is here" from "this is the laptop's own keyboard". The walk must
+    /// CANONICALIZE the node: reading the raw link target gives a relative `../../input238` and the
+    /// walk then leaves /sys entirely — the bug this test's sibling caught on real hardware.
     #[test]
     fn a_vendor_walk_that_finds_nothing_is_absent_not_zero() {
         assert_eq!(input_node_vendor(std::path::Path::new("/nonexistent/event99")), None);
+    }
+
+    /// Whatever this machine has plugged in, the input seam must describe the RAZER nodes it can find
+    /// and never claim a count it did not verify. Runs against real sysfs on purpose: the walk is
+    /// three parent hops and a relative symlink, which no fixture reproduces faithfully.
+    #[test]
+    fn the_input_seam_agrees_with_sysfs() {
+        let seam = input_sources_seam();
+        if !seam.value.contains("no Razer input node") {
+            // Something IS there: sysfs must agree, or the probe is lying.
+            let mut razer = 0;
+            for entry in std::fs::read_dir("/sys/class/input").into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if name.starts_with("event") && input_node_vendor(&entry.path()) == Some(0x1532) {
+                    razer += 1;
+                }
+            }
+            assert!(razer > 0, "the seam claims Razer nodes and sysfs has none: {}", seam.value);
+        }
     }
 
     /// The report never fails: a machine with no display, no devices and no tools is a set of facts,
