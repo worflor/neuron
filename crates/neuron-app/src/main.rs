@@ -155,50 +155,49 @@ fn arm_live_dispatch(safe: bool, input_supported: bool) -> bool {
 /// from what this session IS and what IS answering, never from a hard-coded desktop name: the
 /// desktop module knows what each family can be told, and this only adds the two states that are
 /// about neuron's own bundled agent (installed-but-not-loaded, XWayland-only coverage).
+#[cfg(target_os = "linux")]
 fn focus_hint() -> String {
-    let provider = neuron::app::focus_provider();
-    if provider == neuron::desktop::PROVIDER_FILE
-        || provider == neuron::desktop::PROVIDER_SWAY
-        || provider == neuron::desktop::PROVIDER_I3
-        || provider == neuron::desktop::PROVIDER_HYPRLAND
+    let provider = neuron::desktop::focus_provider();
+    if provider != neuron::desktop::NONE
+        && provider != neuron::desktop::X11
     {
         return String::new();
     }
-    #[cfg(windows)]
-    return String::new();
-    #[cfg(target_os = "linux")]
-    {
-        let session = neuron::desktop::Session::detect();
-        let extensions_dir = std::env::var_os("XDG_DATA_HOME")
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))
-            })
-            .unwrap_or_else(|| std::path::PathBuf::from(".local/share"))
-            .join("gnome-shell/extensions");
-        let bridge_installed = extensions_dir.join("neuron-focus@woflolabs").exists();
-        const RELOGIN: &str =
-            "the bridge is installed but not running — GNOME loads extensions at shell start, so log out and back in";
-        const XWAYLAND_ONLY: &str =
-            "XWayland windows only — an agent for this desktop adds its native windows";
-        if session == neuron::desktop::Session::X11 {
-            return String::new(); // EWMH sees everything here; nothing to explain
-        }
-        match provider {
-            // Something IS answering, but only for XWayland clients: the truth is partial, and the
-            // user deserves to know which half works.
-            neuron::desktop::PROVIDER_X11 => {
-                if bridge_installed { RELOGIN.into() } else { XWAYLAND_ONLY.into() }
-            }
-            // Nothing is answering: name the agent THIS desktop would need.
-            _ => session.agent_hint().to_string(),
-        }
+    let session = neuron::desktop::Session::detect();
+    let extensions_dir = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from(".local/share"))
+        .join("gnome-shell/extensions");
+    let bridge_installed = extensions_dir.join("neuron-focus@woflolabs").exists();
+    const RELOGIN: &str =
+        "the bridge is installed but not running — GNOME loads extensions at shell start, so log out and back in";
+    const XWAYLAND_ONLY: &str =
+        "XWayland windows only — an agent for this desktop adds its native windows";
+    if session == neuron::desktop::Session::X11 {
+        return String::new(); // EWMH sees everything here; nothing to explain
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        let _ = provider;
-        String::new()
+    match provider {
+        // Something IS answering, but only for XWayland clients: the truth is partial, and the
+        // user deserves to know which half works.
+        neuron::desktop::X11 => {
+            if bridge_installed { RELOGIN.into() } else { XWAYLAND_ONLY.into() }
+        }
+        // Nothing is answering: name the agent THIS desktop would need.
+        _ => session.agent_hint().to_string(),
     }
+}
+
+#[cfg(windows)]
+fn focus_hint() -> String {
+    String::new()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn focus_hint() -> String {
+    String::new()
 }
 
 fn main() {

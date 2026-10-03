@@ -39,23 +39,57 @@
 //! `teleport.rs`) that are themselves `#[cfg(windows)]` and not yet seam-extracted. Off-Windows the
 //! verbs all run and honestly report "no window"; a full cross-platform app awaits those siblings.
 
+//! WINDOW QUICK-ACTIONS — bindable primitives that move, hide, raise and remember windows.
+//!
+//! These are the prebuilt verbs the spine offers for living in a desk full of windows: summon a
+//! window to your hand, banish what's in your way, pin a reference on top, tether a warpstone you
+//! snap back to. All host-side, no overlay surface, so they fire from any trigger — key, wedge,
+//! glyph, app rule — the same as every other [`Action`].
+//!
+//! ## Shape — portable verbs over a compile-checked per-OS primitive SEAM
+//! The whole file used to be `#![cfg(windows)]`, which welded the verbs (and their safety gates) to
+//! Windows and stopped their callers compiling off-Windows. The verbs, the enums, the summon CYCLE
+//! map, the tether `stones`, every pick-resolution and PREVIEW path, and — load-bearing — every
+//! SAFETY GATE (kill's safe-mode suppression, self-guard, and critical-process denylist; banish's
+//! fallbacks; the pin/tether preview honesty) live in this PORTABLE layer, and call a small set of OS
+//! window PRIMITIVES (`focused`, `under_cursor`, `minimize`, `terminate`, …) through the [`WmOs`]
+//! trait. Three backends implement it: [`imp::Win`] is the real Win32, [`imp::Linux`] is the real
+//! Linux desktop seam, and [`stub::Null`] is an honest no-op. The verbs reach the live one through
+//! [`os()`] — all zero-sized, so `impl WmOs` is a zero-cost dispatch. The window handle stays an
+//! opaque `isize`: the portable logic never inspects it, only routes it back through the trait.
+//!
+//! Why a TRAIT and not two free-fn modules + a `use … as os` alias: a backend's bodies need not touch
+//! any platform API to compile-check, so the no-op is **always compiled** (NOT cfg-gated) and the
+//! compiler type-checks all three against the SAME signatures the verbs call. Drift between what a
+//! verb needs and what a backend provides breaks the build on EVERY target, instead of silently
+//! passing on Windows and surfacing the first time someone builds off-Windows. Parity is
+//! type-enforced, not maintained by hand.
+//!
+//! ## Why the acts return `Result`
+//!
+//! A Linux desktop can REFUSE, and it refuses for reasons worth reading: sway has no minimise,
+//! Hyprland's `pin` is not always-on-top, X11 has no client-side "put this window here". So the acts
+//! return `Result` and the error lands in the status line verbatim. On Windows the calls cannot fail
+//! in a way the user could act on, so that backend returns `Ok` — its failures are already reported by
+//! its own status path. A verb that a desktop cannot do says WHICH desktop and WHAT to use instead.
+
 use neuron::action::{SummonMode, WindowPick};
 
-/// The OS window PRIMITIVES every verb routes through — the parity-enforced seam. Both backends
-/// ([`imp::Win`] on Windows, [`stub::Null`] always) implement this against the SAME signatures the
-/// verbs call, so the compiler catches any drift on every target (see the module doc). Methods take
-/// `&self`; the implementors are zero-sized, so the receiver is free.
+/// The OS window PRIMITIVES every verb routes through — the parity-enforced seam. All three backends
+/// implement it against the SAME signatures the verbs call, so the compiler catches any drift on every
+/// target. Methods take `&self`; the implementors are zero-sized, so the receiver is free.
 trait WmOs {
     /// Every window matching `needle` as `(hwnd, title)`, frontmost first (the summon CYCLE source).
     fn matches(&self, needle: &str) -> Vec<(isize, String)>;
-    /// `ShellExecuteW("open", name)` — the Win+R resolve; returns the legacy "HINSTANCE > 32" bool.
+    /// Run `name` as an app: the Win+R resolve. The caller holds the arm gate.
     fn shell_open(&self, name: &str) -> bool;
-    /// The live cursor position in screen pixels.
-    fn cursor_pos(&self) -> (i32, i32);
-    /// Bring `hwnd` to the foreground (teleport's topmost-flip + arm-gated input handoff).
-    fn focus(&self, hwnd: isize);
-    /// Pull `hwnd` to a real screen point (the summon-here move).
-    fn summon_to(&self, hwnd: isize, to: (i32, i32), cross_desktop: bool);
+    /// The live cursor position in screen pixels, or `None` when this platform will not say. `None`
+    /// is not `(0, 0)`: a hover pick must never act on a guess about where the pointer is.
+    fn cursor(&self) -> Option<(i32, i32)>;
+    /// Bring `hwnd` to the foreground (teleport's topmost-flip + arm-gated input handoff on Windows).
+    fn focus(&self, hwnd: isize) -> Result<(), String>;
+    /// Pull `hwnd` so its centre lands on a screen point (the summon-here move).
+    fn summon_to(&self, hwnd: isize, to: (i32, i32)) -> Result<(), String>;
     /// The lowercased exe file-stem owning `hwnd` (the kill denylist key).
     fn exe_stem(&self, hwnd: isize) -> String;
     /// The PID owning `hwnd` (0 if it can't be found).
@@ -70,35 +104,44 @@ trait WmOs {
     fn under_cursor(&self) -> Option<isize>;
     /// Every visible top-level window mostly HIDDEN behind others (the declutter sweep).
     fn occluded(&self) -> Vec<isize>;
+    /// Can this platform SEE which windows are covered at all? An empty [`Self::occluded`] means
+    /// "your desk is clear" only when this is true; otherwise it means nobody can tell, and the verb
+    /// says so instead of congratulating the user on a tidy desk that may be a pile.
+    fn sees_occlusion(&self) -> bool;
     /// Is `hwnd` still a live window?
     fn is_window(&self, hwnd: isize) -> bool;
     /// Is `hwnd` the foreground window right now?
     fn is_foreground(&self, hwnd: isize) -> bool;
     /// Restore `hwnd` if it is minimised.
-    fn restore_if_min(&self, hwnd: isize);
+    fn restore_if_min(&self, hwnd: isize) -> Result<(), String>;
     /// Minimise `hwnd`.
-    fn minimize(&self, hwnd: isize);
+    fn minimize(&self, hwnd: isize) -> Result<(), String>;
     /// Release any leftover cursor clip after banishing `hwnd`.
     fn free_cursor(&self, hwnd: isize);
     /// Is `hwnd` currently always-on-top? (read-only — the bit `toggle_topmost` flips.)
     fn is_topmost(&self, hwnd: isize) -> bool;
     /// Flip `hwnd`'s always-on-top bit; returns the NEW state (true = now topmost).
-    fn toggle_topmost(&self, hwnd: isize) -> bool;
+    fn toggle_topmost(&self, hwnd: isize) -> Result<bool, String>;
     /// `hwnd`'s screen rect as `(left, top, right, bottom)`.
     fn window_rect(&self, hwnd: isize) -> Option<(i32, i32, i32, i32)>;
     /// Warp the cursor to `(x, y)` and HOLD it there for a breath against the post-warp burst.
-    fn pin_cursor(&self, x: i32, y: i32);
+    fn pin_cursor(&self, x: i32, y: i32) -> Result<(), String>;
     /// A short, friendly window title for status lines (the exe stem if title is empty/huge).
     fn title_of(&self, hwnd: isize) -> String;
 }
 
-/// The live backend the verbs call: the real Win32 on Windows, the always-compiled no-op elsewhere.
-/// Both implementors are zero-sized, so returning `impl WmOs` by value is a zero-cost selection.
+/// The live backend the verbs call: Win32 on Windows, the Linux desktop seam on Linux, the
+/// always-compiled no-op elsewhere. All implementors are zero-sized, so returning `impl WmOs` by value
+/// is a zero-cost selection.
 #[cfg(windows)]
 fn os() -> impl WmOs {
     imp::Win
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn os() -> impl WmOs {
+    imp_linux::Linux
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 fn os() -> impl WmOs {
     stub::Null
 }
@@ -107,6 +150,18 @@ fn os() -> impl WmOs {
 /// report the SAME three messages it always did: `Err(())` = the handle wouldn't open (access
 /// denied), `Ok(true)` = terminated, `Ok(false)` = the terminate call failed.
 type TerminateOutcome = Result<bool, ()>;
+
+/// Why this platform cannot say which windows are buried. One sentence in one place, so the
+/// declutter sweep's message is the same wherever it runs.
+#[cfg(target_os = "linux")]
+fn no_occlusion_reason() -> &'static str {
+    imp_linux::OCCLUDED_IS_HONEST
+}
+
+#[cfg(not(target_os = "linux"))]
+fn no_occlusion_reason() -> &'static str {
+    "this platform does not report window coverage"
+}
 
 // ── SUMMON ──────────────────────────────────────────────────────────────────────────────────────
 
@@ -152,8 +207,8 @@ pub fn summon(needle: &str, mode: SummonMode) -> String {
 /// Per-app cursor for the bound-key summon CYCLE: the last window brought forward for a needle, so
 /// the next press advances to a different one (the wheel fans the matches; a key walks them).
 fn summon_cycle() -> &'static std::sync::Mutex<std::collections::HashMap<String, isize>> {
-    static C: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, isize>>> =
-        std::sync::OnceLock::new();
+    use std::sync::OnceLock;
+    static C: OnceLock<std::sync::Mutex<std::collections::HashMap<String, isize>>> = OnceLock::new();
     C.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -162,36 +217,38 @@ fn summon_cycle() -> &'static std::sync::Mutex<std::collections::HashMap<String,
 pub(crate) fn summon_hwnd(hwnd: isize, mode: SummonMode) -> String {
     let title = os().title_of(hwnd);
     match mode {
-        SummonMode::Here => {
-            let c = os().cursor_pos();
-            // `cross_desktop` true is safe even for a current-desktop window (the move is a no-op).
-            os().summon_to(hwnd, c, true);
-            format!("summoned {title} \u{2192} here")
-        }
-        SummonMode::Focus => {
-            os().restore_if_min(hwnd);
-            os().focus(hwnd);
-            format!("summoned {title}")
-        }
+        SummonMode::Here => match os().cursor() {
+            Some(at) => match os().summon_to(hwnd, at) {
+                Ok(()) => format!("summoned {title} \u{2192} here"),
+                Err(why) => format!("could not summon {title} here — {why}"),
+            },
+            // A platform that will not say where the pointer is cannot be asked to put a window
+            // under it, and guessing would move a window somewhere the user did not point.
+            None => format!("could not summon {title} here — this desktop will not say where the pointer is"),
+        },
+        SummonMode::Focus => match os().focus(hwnd) {
+            Ok(()) => format!("summoned {title}"),
+            Err(why) => format!("could not summon {title} — {why}"),
+        },
         SummonMode::Toggle => {
             if os().is_foreground(hwnd) {
-                os().minimize(hwnd);
-                format!("{title} dropped")
+                match os().minimize(hwnd) {
+                    Ok(()) => format!("{title} dropped"),
+                    Err(why) => format!("could not drop {title} — {why}"),
+                }
             } else {
-                os().restore_if_min(hwnd);
-                os().focus(hwnd);
-                format!("{title} raised")
+                match os().restore_if_min(hwnd).and_then(|()| os().focus(hwnd)) {
+                    Ok(()) => format!("{title} raised"),
+                    Err(why) => format!("could not raise {title} — {why}"),
+                }
             }
         }
     }
 }
 
 /// LAUNCH an app by name when none of its windows are open — the "summon it into existence" half.
-/// `ShellExecuteW("open", name)` resolves exactly like Win+R / the Start search: it consults the
-/// App Paths registry key and PATH, so a bare `brave`/`code`/`wt` finds the real exe without a full
-/// path. Spawning a process is a real side-effect, so it honours the SAME arm gate as `Run`/scripts
-/// (a launch a window-verb couldn't already do must not fire in safe mode). `ShellExecute` returns a
-/// value > 32 on success; anything else (most often "not found") is reported honestly.
+/// Spawning a process is a real side-effect, so it honours the SAME arm gate as `Run`/scripts
+/// (a launch a window-verb couldn't already do must not fire in safe mode).
 fn launch(needle: &str) -> String {
     let name = needle.trim();
     if name.is_empty() {
@@ -218,28 +275,47 @@ pub fn banish(pick: WindowPick) -> String {
         WindowPick::Focused => match os().focused() {
             Some(h) => {
                 let t = os().title_of(h);
-                os().minimize(h);
-                os().free_cursor(h);
-                format!("banished {t}")
+                match os().minimize(h) {
+                    Ok(()) => {
+                        os().free_cursor(h);
+                        format!("banished {t}")
+                    }
+                    Err(why) => format!("could not banish {t} — {why}"),
+                }
             }
             None => "nothing focused to banish".into(),
         },
         WindowPick::Hover => match os().under_cursor() {
             Some(h) => {
                 let t = os().title_of(h);
-                os().minimize(h);
-                os().free_cursor(h);
-                format!("banished {t} (under cursor)")
+                match os().minimize(h) {
+                    Ok(()) => {
+                        os().free_cursor(h);
+                        format!("banished {t} (under cursor)")
+                    }
+                    Err(why) => format!("could not banish {t} — {why}"),
+                }
             }
             None => "no window under the cursor".into(),
         },
         WindowPick::Behind => {
             let buried = os().occluded();
-            for &h in &buried {
-                os().minimize(h);
+            if buried.is_empty() {
+                // An empty list here means the platform cannot SEE what is buried, which is not the
+                // same as a clear desk. The backend says which it is, so the line does too.
+                return if os().sees_occlusion() {
+                    "nothing's buried \u{2014} your desk is clear".into()
+                } else {
+                    format!("nothing buried that this desktop will name ({})", no_occlusion_reason())
+                };
             }
-            match buried.len() {
-                0 => "nothing's buried \u{2014} your desk is clear".into(),
+            let mut kept = 0usize;
+            for &h in &buried {
+                if os().minimize(h).is_ok() {
+                    kept += 1;
+                }
+            }
+            match kept {
                 1 => "banished 1 buried window".into(),
                 n => format!("banished {n} buried windows"),
             }
@@ -314,11 +390,10 @@ pub fn pin(pick: WindowPick) -> String {
         return "no window to pin".into();
     };
     let t = os().title_of(hwnd);
-    let now_top = os().toggle_topmost(hwnd);
-    if now_top {
-        format!("\u{1f4cc} {t} pinned on top")
-    } else {
-        format!("{t} unpinned")
+    match os().toggle_topmost(hwnd) {
+        Ok(true) => format!("\u{1f4cc} {t} pinned on top"),
+        Ok(false) => format!("{t} unpinned"),
+        Err(why) => format!("could not pin {t} — {why}"),
     }
 }
 
@@ -562,10 +637,12 @@ pub fn wormhole(slot: &str) -> String {
 fn capture() -> Option<Anchor> {
     let hwnd = os().focused()?;
     let r = os().window_rect(hwnd)?;
-    let c = os().cursor_pos();
+    // No pointer means no anchor: a warpstone that remembers a guessed offset is worse than none,
+    // because it lands the cursor somewhere the user never put it.
+    let (x, y) = os().cursor()?;
     Some(Anchor {
         hwnd,
-        rel: (c.0 - r.0, c.1 - r.1),
+        rel: (x - r.0, y - r.1),
     })
 }
 
@@ -573,14 +650,21 @@ fn capture() -> Option<Anchor> {
 /// cursor back on the same spot inside it — and make the landing STICK even while the physical
 /// mouse keeps moving.
 fn warp_to(a: Anchor) {
-    os().restore_if_min(a.hwnd);
-    os().focus(a.hwnd);
+    // The stone's value is the window, not the cursor: restore and raise even where the platform
+    // cannot move the pointer, and report the cursor's fate separately.
+    let _ = os().restore_if_min(a.hwnd);
+    let raised = os().focus(a.hwnd);
     if let Some(r) = os().window_rect(a.hwnd) {
         let (x, y) = (r.0 + a.rel.0, r.1 + a.rel.1);
         // clamp into the window so a shrunk window never parks the cursor off it
         let x = x.clamp(r.0, r.2 - 1);
         let y = y.clamp(r.1, r.3 - 1);
-        os().pin_cursor(x, y);
+        let _ = os().pin_cursor(x, y);
+    }
+    // A tether reports what happened through its own message; the raise's own error is the one the
+    // user needs when the stone's window is gone.
+    if let Err(why) = raised {
+        eprintln!("[wm] tether could not raise its window: {why}");
     }
 }
 
@@ -592,6 +676,10 @@ fn warp_to(a: Anchor) {
 // verbs degrade to "no window" off-Windows, and — crucially — is ALWAYS compiled, so the compiler
 // type-checks BOTH backends against the trait on every target (the parity guarantee). The verbs pick
 // the live one through `os()`, calling `os().focused()` etc. without a cfg in their bodies.
+
+#[cfg(target_os = "linux")]
+#[path = "wm_linux.rs"]
+mod imp_linux;
 
 #[cfg(windows)]
 mod imp {
@@ -623,18 +711,26 @@ mod imp {
             rc as isize > 32
         }
 
-        fn cursor_pos(&self) -> (i32, i32) {
+        fn cursor(&self) -> Option<(i32, i32)> {
             let mut c = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+            // SAFETY: a POINT out-param; GetCursorPos fills both fields and cannot fail for a
+            // non-NULL out-param.
             unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&raw mut c) };
-            (c.x, c.y)
+            // (0,0) is a real place a cursor can be, and a failed GetCursorPos leaves the POINT at
+            // the origin — so a zero is reported as unknown rather than as a position.
+            (c.x != 0 || c.y != 0).then_some((c.x, c.y))
         }
 
-        fn focus(&self, hwnd: isize) {
+        fn focus(&self, hwnd: isize) -> Result<(), String> {
             crate::teleport::force_foreground(hwnd);
+            Ok(())
         }
 
-        fn summon_to(&self, hwnd: isize, to: (i32, i32), cross_desktop: bool) {
-            let _ = crate::teleport::summon(hwnd, to, cross_desktop);
+        fn summon_to(&self, hwnd: isize, to: (i32, i32)) -> Result<(), String> {
+            // `cross_desktop` is always true here and always was: the arm the verbs call is the
+            // "summon it to my hand" one, and the Win32 move refuses to cross desktops anyway.
+            let _ = crate::teleport::summon(hwnd, to, true);
+            Ok(())
         }
 
         fn exe_stem(&self, hwnd: isize) -> String {
@@ -714,6 +810,12 @@ mod imp {
         /// Every visible, titled, non-tool top-level window that is mostly HIDDEN behind others —
         /// found by sampling its interior against the live z-order (`WindowFromPoint` resolves to the
         /// root that actually owns each pixel). A window <30% visible is "behind" and gets swept.
+        fn sees_occlusion(&self) -> bool {
+            // `EnumWindows` walks the z-order back-to-front on Windows, so coverage is computable
+            // here — which is the one platform where the declutter sweep has something to say.
+            true
+        }
+
         fn occluded(&self) -> Vec<isize> {
             use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT};
             use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -777,16 +879,20 @@ mod imp {
             }
         }
 
-        fn restore_if_min(&self, hwnd: isize) {
+        fn restore_if_min(&self, hwnd: isize) -> Result<(), String> {
             use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_RESTORE};
             if is_iconic(hwnd) {
+                // SAFETY: ShowWindow on a window handle the verbs already resolved.
                 unsafe { ShowWindow(hwnd as _, SW_RESTORE) };
             }
+            Ok(())
         }
 
-        fn minimize(&self, hwnd: isize) {
+        fn minimize(&self, hwnd: isize) -> Result<(), String> {
             use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
+            // SAFETY: as above — ShowWindow on a resolved handle.
             unsafe { ShowWindow(hwnd as _, SW_MINIMIZE) };
+            Ok(())
         }
 
         /// Free the cursor after banishing `hwnd`. A fullscreen game that `ClipCursor`-confined the
@@ -825,11 +931,12 @@ mod imp {
             unsafe { (GetWindowLongW(hwnd as _, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST != 0 }
         }
 
-        fn toggle_topmost(&self, hwnd: isize) -> bool {
+        fn toggle_topmost(&self, hwnd: isize) -> Result<bool, String> {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
             };
             let was = self.is_topmost(hwnd);
+            // SAFETY: SetWindowPos on a resolved handle, with no move and no size change.
             unsafe {
                 let after = if was { HWND_NOTOPMOST } else { HWND_TOPMOST };
                 SetWindowPos(
@@ -842,7 +949,7 @@ mod imp {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
             }
-            !was
+            Ok(!was)
         }
 
         fn window_rect(&self, hwnd: isize) -> Option<(i32, i32, i32, i32)> {
@@ -857,7 +964,7 @@ mod imp {
         /// post-warp motion: the landing wins, then the hand has the cursor back. A held-still mouse
         /// never notices (re-pinning to the same spot is invisible) — the case that already worked is
         /// byte-unchanged.
-        fn pin_cursor(&self, x: i32, y: i32) {
+        fn pin_cursor(&self, x: i32, y: i32) -> Result<(), String> {
             use windows_sys::Win32::Foundation::POINT;
             use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
             // Off the caller's (dispatch) thread so a warp never blocks the worker. Re-assert the landing
@@ -883,6 +990,7 @@ mod imp {
                     }
                 }
             });
+            Ok(())
         }
 
         fn title_of(&self, hwnd: isize) -> String {
@@ -985,11 +1093,15 @@ mod stub {
         fn shell_open(&self, _name: &str) -> bool {
             false
         }
-        fn cursor_pos(&self) -> (i32, i32) {
-            (0, 0)
+        fn cursor(&self) -> Option<(i32, i32)> {
+            None
         }
-        fn focus(&self, _hwnd: isize) {}
-        fn summon_to(&self, _hwnd: isize, _to: (i32, i32), _cross_desktop: bool) {}
+        fn focus(&self, _hwnd: isize) -> Result<(), String> {
+            Ok(())
+        }
+        fn summon_to(&self, _hwnd: isize, _to: (i32, i32)) -> Result<(), String> {
+            Ok(())
+        }
         fn exe_stem(&self, _hwnd: isize) -> String {
             String::new()
         }
@@ -1021,19 +1133,28 @@ mod stub {
         fn is_foreground(&self, _hwnd: isize) -> bool {
             false
         }
-        fn restore_if_min(&self, _hwnd: isize) {}
-        fn minimize(&self, _hwnd: isize) {}
+        fn restore_if_min(&self, _hwnd: isize) -> Result<(), String> {
+            Ok(())
+        }
+        fn minimize(&self, _hwnd: isize) -> Result<(), String> {
+            Ok(())
+        }
         fn free_cursor(&self, _hwnd: isize) {}
+        fn sees_occlusion(&self) -> bool {
+            false
+        }
         fn is_topmost(&self, _hwnd: isize) -> bool {
             false
         }
-        fn toggle_topmost(&self, _hwnd: isize) -> bool {
-            false
+        fn toggle_topmost(&self, _hwnd: isize) -> Result<bool, String> {
+            Ok(false)
         }
         fn window_rect(&self, _hwnd: isize) -> Option<(i32, i32, i32, i32)> {
             None
         }
-        fn pin_cursor(&self, _x: i32, _y: i32) {}
+        fn pin_cursor(&self, _x: i32, _y: i32) -> Result<(), String> {
+            Ok(())
+        }
         fn title_of(&self, _hwnd: isize) -> String {
             "window".into()
         }

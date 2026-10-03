@@ -169,6 +169,25 @@ if ($Mode -in @('quick', 'full')) {
     Invoke-Gate 'test' { cargo test --workspace @scope @lock }
 }
 
+# ── the other platform, checked from this one ───────────────────────────────────────────────
+#
+# Windows is the release target, and `cargo test` on a Linux box compiles NOTHING behind
+# `#[cfg(windows)]` — so a change to the Win32 arm, or a Linux-only helper referenced from
+# shared code, breaks the shipping build without a single local failure. That is not hypothetical:
+# a Linux-only `desktop` module referenced from `main.rs` and `autostart.rs` survived several green
+# local runs and a green commit, and was caught only by cross-checking the target.
+#
+# `cargo check` needs no linker, so this is cheap and safe on any machine that has the target's
+# standard library. When it is not installed this lane says so and passes: it is a local safety
+# net, not a requirement to install anything to work on neuron.
+$crossTarget = 'x86_64-pc-windows-msvc'
+$crossInstalled = rustup target list --installed 2>$null
+if ($crossInstalled -match [regex]::Escape($crossTarget)) {
+    Invoke-Advisory "cross-check: $crossTarget" { cargo check --workspace --target $crossTarget @scope }
+} else {
+    Write-Host "cross-check: $crossTarget not installed (rustup target add $crossTarget to enable)" -ForegroundColor DarkGray
+}
+
 # Clippy: the workspace lints catch real bugs (unwrap/expect in prod code, panics, etc).
 # Keep it a gate now that the baseline is clear. The workspace lint policy permits
 # necessary OS FFI while pure modules can forbid unsafe code locally.

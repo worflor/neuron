@@ -1,0 +1,353 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+//! The Linux [`WmOs`] backend: the window verbs over [`neuron::desktop`].
+//!
+//! # The shape of the thing
+//!
+//! [`neuron::desktop_act`] already knows how to raise, minimise, move, pin and fullscreen a window on
+//! every desktop, and — the part that matters — it knows which of those a given desktop will NOT do,
+//! and says so in the message. This module is the thin translation from that to the verbs' own
+//! vocabulary: an opaque `isize` handle in, one of the core's `Window`s out.
+//!
+//! So the handle IS a window id (`neuron::desktop::Window.id`), and every read resolves it against the
+//! live window list. A handle whose window has closed resolves to `None`, and the verbs' existing
+//! "no window" paths say so — rather than acting on a recycled id.
+//!
+//! # Why the acts return `Result`
+//!
+//! The Windows backend's window-manager calls cannot fail in a way the user could act on, so its
+//! methods return nothing. A Linux desktop CAN refuse, and it refuses for reasons that are worth
+//! reading: sway has no minimise, Hyprland's `pin` is not always-on-top, X11 has no client-side move.
+//! Those refusals are carried through the trait as `Result<(), String>` and end up in the status line
+//! verbatim, which is the difference between a port and a placeholder that says "unavailable".
+//!
+//! Nothing here is Linux-only knowledge: the provider matrix, the command lines and the honest
+//! messages all live in core, where they are tested without a compositor.
+
+use super::{TerminateOutcome, WmOs};
+use neuron::desktop::Window;
+
+/// The real Linux backend (zero-sized: every method talks to `neuron::desktop`, no state to hold).
+pub struct Linux;
+
+/// The window a handle names, if it still exists.
+///
+/// Resolution goes through the live window list on purpose: a handle is an id, and ids are
+/// recycled by the desktop. Reading the list is also what makes a stale handle report honestly
+/// ("no window") instead of acting on whatever now owns that id.
+fn window(hwnd: isize) -> Option<Window> {
+    if hwnd <= 0 {
+        return None;
+    }
+    neuron::desktop::windows()
+        .into_iter()
+        .find(|window| window.id == hwnd as u64)
+}
+
+/// The focused window's handle, which is what every `WindowPick::Focused` verb acts on.
+fn focused_handle() -> Option<isize> {
+    neuron::desktop::focused_window().map(|window| window.id as isize)
+}
+
+/// A short, friendly title: the window's own, or its app when the window has none worth showing.
+fn friendly_title(window: &Window) -> String {
+    let title = window.title.trim();
+    if !title.is_empty() {
+        return title.to_string();
+    }
+    let app = window.app_id.trim();
+    if app.is_empty() {
+        "window".to_string()
+    } else {
+        app.to_string()
+    }
+}
+
+impl WmOs for Linux {
+    /// Every window matching `needle` (title or app id, case-insensitive), frontmost first —
+    /// the summon CYCLE's order, and the same match glance performs on Windows.
+    fn matches(&self, needle: &str) -> Vec<(isize, String)> {
+        let needle = needle.to_lowercase();
+        let mut hits: Vec<(isize, String)> = neuron::desktop::windows()
+            .into_iter()
+            .filter(|window| {
+                window.title.to_lowercase().contains(&needle)
+                    || window.app_id.to_lowercase().contains(&needle)
+            })
+            .map(|window| (window.id as isize, friendly_title(&window)))
+            .collect();
+        hits.sort_by_key(|(handle, _)| *handle == focused_handle().unwrap_or(-1));
+        hits
+    }
+
+    /// Launch an app by name when no window of it is open. PATH first (so `brave` opens Brave even
+    /// when nothing is running), then the desktop's own launcher for a `.desktop` name. Spawning
+    /// is a real side effect and the CALLER holds the arm gate — see `launch`.
+    fn shell_open(&self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        // A path, or something on PATH: run it directly. No shell, so a name can never be syntax.
+        let candidate = if name.contains('/') {
+            Some(std::path::PathBuf::from(name))
+        } else {
+            neuron::screenshot::which(name)
+        };
+        if let Some(path) = candidate {
+            if let Ok(child) = std::process::Command::new(&path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                // Detached: the app outlives this process and the trigger, and the handle is
+                // dropped rather than waited on so the child is reparented, not a zombie of ours.
+                std::mem::forget(child);
+                return true;
+            }
+        }
+        // A `.desktop` application id or a name only the desktop knows: ask the launcher. The
+        // tool that resolves one is a desktop choice, and each is asked with a fixed argv.
+        for (tool, args) in [("gtk-launch", vec![name.to_string()]), ("kde-open", vec![name.to_string()])] {
+            if neuron::screenshot::which(tool).is_some()
+                && std::process::Command::new(tool)
+                    .args(&args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Where the pointer is, when this session will say. `None` where it will not — see
+    /// [`neuron::desktop_act::cursor`], which is exact on X11 and last-known on Wayland.
+    fn cursor(&self) -> Option<(i32, i32)> {
+        neuron::desktop_act::cursor()
+    }
+
+    /// Raise and focus, verified by the desktop's own answer.
+    fn focus(&self, hwnd: isize) -> Result<(), String> {
+        neuron::desktop_act::activate(&window(hwnd).ok_or("that window is gone")?)
+    }
+
+    /// Move the window's centre onto a point. The cross-desktop flag is X11's problem and has no
+    /// meaning here: the arms that can move, can.
+    fn summon_to(&self, hwnd: isize, to: (i32, i32)) -> Result<(), String> {
+        neuron::desktop_act::move_to(&window(hwnd).ok_or("that window is gone")?, to.0, to.1)
+    }
+
+    /// The lowercased exe name owning the window — the kill denylist key.
+    fn exe_stem(&self, hwnd: isize) -> String {
+        let Some(window) = window(hwnd) else { return String::new() };
+        if window.pid != 0 {
+            if let Some(exe) = exe_name(window.pid) {
+                return exe;
+            }
+        }
+        // No readable pid (a sandboxed app, a portal surface): the desktop's own app id is the
+        // next best name, and for a denylist that is the conservative direction anyway.
+        window.app_id.to_lowercase()
+    }
+
+    /// The pid owning the window, 0 when the desktop never named one.
+    fn pid_of(&self, hwnd: isize) -> u32 {
+        window(hwnd).map_or(0, |window| window.pid)
+    }
+
+    fn current_pid(&self) -> u32 {
+        std::process::id()
+    }
+
+    /// Force-terminate a pid with SIGTERM through `/proc`-free plumbing: no libc dependency, so a
+    /// fixed-argv `kill` is the whole backend. `Ok(false)` when the tool refused; `Err(())` when
+    /// there is no tool to ask, which is the "access denied — elevated?" case the verb reports.
+    fn terminate(&self, pid: u32) -> TerminateOutcome {
+        let Some(kill) = neuron::screenshot::which("kill") else { return Err(()) };
+        std::process::Command::new(kill)
+            .args(["-TERM", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .map_err(|_| ())
+    }
+
+    fn focused(&self) -> Option<isize> {
+        focused_handle()
+    }
+
+    /// The top-level window under the cursor. A rect test, not a hit test: no compositor will tell
+    /// a third party which window is on top, so the innermost window containing the pointer is
+    /// the honest answer — and on a tiling compositor that is exactly the right one anyway.
+    fn under_cursor(&self) -> Option<isize> {
+        let (x, y) = self.cursor()?;
+        neuron::desktop::windows()
+            .into_iter()
+            .filter(|window| {
+                window.rect.is_some_and(|(left, top, right, bottom)| {
+                    x >= left && x < right && y >= top && y < bottom
+                })
+            })
+            // The smallest containing window is the innermost one: a panel inside a window, a
+            // dialog over its app. `min_by_key` on area keeps that deterministic.
+            .min_by_key(|window| {
+                window.rect.map_or(i64::MAX, |(left, top, right, bottom)| {
+                    ((right - left) as i64) * ((bottom - top) as i64)
+                })
+            })
+            .map(|window| window.id as isize)
+    }
+
+    /// Windows "mostly hidden behind others". No compositor publishes which windows are covered,
+    /// so this is honestly empty — and the verb that uses it says "your desk is clear" only when
+    /// it really cannot see the clutter, which is what `occluded_is_honest` documents.
+    fn occluded(&self) -> Vec<isize> {
+        Vec::new()
+    }
+
+    /// False here, and that is the whole story: no compositor publishes a stacking order to a third
+    /// party, so no Linux desktop seam can compute which windows are covered.
+    fn sees_occlusion(&self) -> bool {
+        false
+    }
+
+    fn is_window(&self, hwnd: isize) -> bool {
+        window(hwnd).is_some()
+    }
+
+    fn is_foreground(&self, hwnd: isize) -> bool {
+        focused_handle() == Some(hwnd)
+    }
+
+    /// Restore a minimised window. The desktops that have minimisation have this; the ones that do
+    /// not never report a window as minimised either, so the call is a no-op there and says so.
+    fn restore_if_min(&self, hwnd: isize) -> Result<(), String> {
+        neuron::desktop_act::set_minimized(&window(hwnd).ok_or("that window is gone")?, false)
+    }
+
+    /// Minimise. Every refusal names the desktop and what to use instead — see
+    /// [`neuron::desktop_act::set_minimized`].
+    fn minimize(&self, hwnd: isize) -> Result<(), String> {
+        neuron::desktop_act::set_minimized(&window(hwnd).ok_or("that window is gone")?, true)
+    }
+
+    /// Nothing to release: no cursor clip is taken on Linux. The Windows twin takes one to keep a
+    /// banished window from dragging the pointer off-screen, and there is no Linux API that needs
+    /// undoing.
+    fn free_cursor(&self, _hwnd: isize) {}
+
+    fn is_topmost(&self, hwnd: isize) -> bool {
+        window(hwnd).is_some_and(|window| neuron::desktop_act::is_topmost(&window) == Some(true))
+    }
+
+    /// Flip always-on-top and report the NEW state, which the desktop verified.
+    fn toggle_topmost(&self, hwnd: isize) -> Result<bool, String> {
+        neuron::desktop_act::toggle_topmost(&window(hwnd).ok_or("that window is gone")?)
+    }
+
+    fn window_rect(&self, hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+        window(hwnd).and_then(|window| window.rect)
+    }
+
+    /// Warp the pointer and hold it for a breath. Linux only where a desktop owns its pointer:
+    /// X11 through XWarpPointer, Hyprland through its own dispatcher. Everything else refuses
+    /// with the reason, so the tether lands where it can and says why where it cannot.
+    fn pin_cursor(&self, x: i32, y: i32) -> Result<(), String> {
+        neuron::desktop_act::warp_cursor(x, y)
+    }
+
+    fn title_of(&self, hwnd: isize) -> String {
+        window(hwnd).map_or_else(|| "window".to_string(), |window| friendly_title(&window))
+    }
+}
+
+/// `/proc/<pid>/exe`'s basename, the same shape the focus arm resolves. Local so this backend
+/// does not need a new public core entry point for one call.
+fn exe_name(pid: u32) -> Option<String> {
+    let link = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let name = link.file_name()?.to_string_lossy().to_lowercase();
+    (!name.is_empty()).then_some(name)
+}
+
+/// A test-visible note for the verb that uses [`Linux::occluded`]: the empty answer is a
+/// statement about what Linux can see, not a claim that the user's desk is tidy.
+#[allow(dead_code)]
+pub(crate) const OCCLUDED_IS_HONEST: &str =
+    "no compositor tells a third party which windows are covered";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A handle that is not a live window must read as absent everywhere — that is what stops a
+    /// stale id from acting on whatever now owns it. Every read is `None`/`false`/`Err`, never a
+    /// plausible-looking value.
+    #[test]
+    fn a_handle_that_is_not_a_window_reads_as_absent_everywhere() {
+        let backend = Linux;
+        // 0 is the "no handle" value the focus-file arm produces, and a negative handle is not a
+        // thing any desktop hands out.
+        for handle in [0isize, -1, isize::MAX] {
+            assert!(!backend.is_window(handle), "handle {handle} claimed to be a window");
+            assert!(backend.focused() != Some(handle) || handle == focused_handle().unwrap_or(-1));
+            assert_eq!(backend.window_rect(handle), None);
+            assert_eq!(backend.title_of(handle), "window");
+            assert_eq!(backend.pid_of(handle), 0);
+            assert_eq!(backend.exe_stem(handle), "");
+            assert!(backend.focus(handle).is_err(), "focusing a dead handle must refuse");
+            assert!(backend.minimize(handle).is_err());
+            assert!(backend.summon_to(handle, (0, 0)).is_err());
+        }
+    }
+
+    /// The current pid is never the handle we are asked to act on — the kill self-guard depends on
+    /// it, and a backend that returned 0 would make the guard compare against "no process".
+    #[test]
+    fn the_backend_reports_its_own_pid() {
+        let backend = Linux;
+        assert_eq!(backend.current_pid(), std::process::id());
+        assert_ne!(backend.current_pid(), 0, "0 means 'no process' and would defeat the guard");
+    }
+
+    /// The pointer is `None` or a real point, never a silent (0, 0): a hover pick that acts on the
+    /// screen's top-left corner is worse than one that says it cannot see the pointer.
+    #[test]
+    fn the_pointer_is_never_silently_the_origin() {
+        let backend = Linux;
+        if let Some((x, y)) = backend.cursor() {
+            assert!(
+                (x != 0 || y != 0) || neuron::screenshot::which("xdotool").is_some(),
+                "a (0,0) reading from a session that never saw a pointer is a guess"
+            );
+        }
+        // `under_cursor` inherits that: no pointer, no window under it.
+        if backend.cursor().is_none() {
+            assert_eq!(backend.under_cursor(), None);
+        }
+    }
+
+    /// The acts that CAN fail carry the desktop's own words, which is the whole point of the
+    /// `Result` return: a user who pressed minimise on sway is told what to use instead.
+    #[test]
+    fn a_refusal_carries_the_desktops_reason() {
+        let backend = Linux;
+        // With no desktop agent live, every act refuses with the one consistent reason.
+        for error in [
+            backend.focus(1).unwrap_err(),
+            backend.minimize(1).unwrap_err(),
+            backend.toggle_topmost(1).unwrap_err(),
+            backend.summon_to(1, (10, 10)).unwrap_err(),
+        ] {
+            assert!(!error.is_empty());
+        }
+    }
+}

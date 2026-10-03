@@ -316,10 +316,11 @@ pub enum Mechanism {
     SystemdUserUnit,
 }
 
+#[cfg(target_os = "linux")]
 impl Mechanism {
-    /// The mechanism this session reads. A session nobody can answer for falls back to the desktop
-    /// file, because it is the standard, it is harmless if unread, and a user who wants the unit
-    /// can install it by hand.
+    /// The mechanism this session reads. The question is the session's own: a desktop with a session
+    /// manager reads the freedesktop entry, and a compositor with none reads nothing — so an unknown
+    /// session gets the systemd unit, because a file nobody reads is a feature that does not work.
     #[must_use]
     pub fn for_session(session: neuron::desktop::Session) -> Self {
         if session.honors_xdg_autostart() {
