@@ -64,22 +64,13 @@ pub struct Pixels { pub width: u32, pub height: u32, pub bgra: Vec<u8> }
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn linux_capture_path() -> &'static str {
-    if crate::bridge::present() {
-        return "gnome-bridge";
+    // The SAME table the capture dispatches on, so a name cannot appear here without an arm behind
+    // it. The old version named grim and spectre on any machine that merely had them on PATH, while
+    // the only implemented backend was the bridge — so the report said "ready" and a click failed.
+    match crate::screenshot_tools::first() {
+        Some(path) => path.name,
+        None => "none",
     }
-    if which("grim").is_some() {
-        return "grim";
-    }
-    if which("spectacle").is_some() {
-        return "spectacle";
-    }
-    if std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind == "x11") && std::env::var_os("DISPLAY").is_some() {
-        return "x11";
-    }
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        return "portal (asks you every time)";
-    }
-    "none"
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -294,7 +285,7 @@ fn resolve_window_target(
     }
 }
 
-fn encode_png(pixels: &Pixels) -> Result<Vec<u8>, String> {
+pub fn encode_png(pixels: &Pixels) -> Result<Vec<u8>, String> {
     let expected = usize::try_from(pixels.width).ok().and_then(|w| usize::try_from(pixels.height).ok().and_then(|h| w.checked_mul(h))).and_then(|n| n.checked_mul(4))
         .filter(|bytes| *bytes <= MAX_CAPTURE_BYTES).ok_or_else(|| "invalid pixel dimensions".to_string())?;
     if pixels.bgra.len() != expected { return Err("pixel buffer does not match dimensions".into()); }
@@ -337,6 +328,32 @@ fn default_path() -> PathBuf {
 
 fn chrono_free_timestamp() -> String {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().to_string()
+}
+
+/// Decode PNG bytes into [`Pixels`], or `None` when the bytes are not an image this can use.
+///
+/// Shared with the compositor-tool capture arms: the bridge path brings back decoded pixels, and the
+/// tool paths bring back PNG files, and the two have to meet at the same shape — with the same
+/// verification, which is that the decode itself fails on anything that is not a real image.
+#[must_use]
+pub fn png_to_pixels(bytes: &[u8]) -> Option<Pixels> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().ok()?;
+    let mut data = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut data).ok()?;
+    if info.color_type != png::ColorType::Rgb || info.bit_depth != png::BitDepth::Eight {
+        // Only 8-bit RGB is what the rest of the pipeline writes DIBs and clipboard images from; a
+        // tool that wrote RGBA or 16-bit is not silently misread as if it were RGB.
+        return None;
+    }
+    let width = info.width;
+    let height = info.height;
+    // RGB → BGRA, which is the one layout every consumer here expects.
+    let mut bgra = Vec::with_capacity(data.len() / 3 * 4);
+    for pixel in data.chunks_exact(3) {
+        bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+    }
+    Some(Pixels { width, height, bgra })
 }
 
 fn save_exclusive(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {

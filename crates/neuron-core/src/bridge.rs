@@ -55,12 +55,18 @@ static TRANSPORT: OnceLock<Mutex<Option<Transport>>> = OnceLock::new();
 /// Compiled into the shipped binary on purpose: an integration test in `tests/` drives the same
 /// bridge paths, and a seam that only exists under `cfg(test)` is a seam those tests cannot install —
 /// which is how a reply parser stays broken while every unit test passes.
+///
+/// It also DROPS the [`present`] cache, because a cache that survives a new transport is a cache
+/// holding the previous one's answer: the seam changed, so every reading taken through it is stale.
+/// Without this, a test that installs a stub and forgets that something already asked would be
+/// measuring the other test's bridge — which is a flake wearing the costume of a product bug.
 #[allow(dead_code)]
 pub(crate) fn install(transport: Transport) {
     *TRANSPORT
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(transport);
+    forget_presence();
 }
 
 /// Put the real `gdbus` transport back. See [`install`] on why this is not `cfg(test)`.
@@ -70,6 +76,7 @@ pub(crate) fn clear() {
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    forget_presence();
 }
 
 fn installed() -> Option<Transport> {
@@ -90,9 +97,22 @@ const CALL_TIMEOUT: Duration = Duration::from_millis(400);
 /// Caching it turns a `gdbus` spawn per press into one per [`PRESENT_TTL`].
 const PRESENT_TTL: Duration = Duration::from_secs(5);
 
-/// Call one bridge method and return its `detail`: `Ok(detail)` when the shell said yes, `Err(detail)`
-/// when it said no or could not be reached. The detail is the shell's own wording.
-pub fn call(method: &str, args: &[&str]) -> Result<String, String> {
+/// One call's outcome, with silence and refusal kept apart.
+///
+/// They are different facts and collapsing them is how a working bridge reads as an absent one: a
+/// `(false, 'the focused window vanished')` reply MEANS the extension is loaded and answering, while a
+/// `ServiceUnknown` bus error means it is not. Both surface as an `Err(String)` through [`call`], which
+/// is right for a caller that wants the message and wrong for one that wants to know whether the bridge
+/// is there at all.
+pub enum Reply {
+    /// The bridge answered. `Err(detail)` is the shell saying no, in its own words.
+    Answer(Result<String, String>),
+    /// Nothing answered: no transport, no bus, no such name.
+    Unreachable(String),
+}
+
+/// Ask one method, keeping the two failures apart.
+pub fn call_raw(method: &str, args: &[&str]) -> Reply {
     let mut argv = vec![
         "call".to_string(),
         "--session".to_string(),
@@ -105,10 +125,25 @@ pub fn call(method: &str, args: &[&str]) -> Result<String, String> {
     ];
     argv.extend(args.iter().map(|arg| (*arg).to_string()));
     let raw = match installed() {
-        Some(call) => call(&argv)?,
-        None => crate::ipc::run("gdbus", &argv, CALL_TIMEOUT)?,
+        Some(call) => match call(&argv) {
+            Ok(raw) => raw,
+            Err(why) => return Reply::Unreachable(why),
+        },
+        None => match crate::ipc::run("gdbus", &argv, CALL_TIMEOUT) {
+            Ok(raw) => raw,
+            Err(why) => return Reply::Unreachable(why),
+        },
     };
-    parse_pair(&raw)
+    Reply::Answer(parse_pair(&raw))
+}
+
+/// Call one bridge method and return its `detail`: `Ok(detail)` when the shell said yes, `Err(detail)`
+/// when it said no or could not be reached. The detail is the shell's own wording.
+pub fn call(method: &str, args: &[&str]) -> Result<String, String> {
+    match call_raw(method, args) {
+        Reply::Answer(answer) => answer,
+        Reply::Unreachable(why) => Err(why),
+    }
 }
 
 /// The [`present`] cache: when the answer was measured, and what it was.
@@ -133,7 +168,10 @@ pub fn present() -> bool {
             }
         }
     }
-    let answer = call("Ping", &[]).is_ok();
+    // "Present" means ANSWERING, not "said yes". A bridge that replies `(false, …)` is loaded and
+    // loaded is the whole question; treating a refusal as absence is how the report tells a user to
+    // log out on a session where their extension is already running.
+    let answer = matches!(call_raw("Ping", &[]), Reply::Answer(_));
     if let Ok(mut guard) = presence_cache().lock() {
         *guard = Some((Instant::now(), answer));
     }
@@ -250,20 +288,43 @@ mod tests {
         }
     }
 
+    /// `present` means ANSWERING, which is not the same as "said yes". A bridge that replies
+    /// `(false, 'no window')` is loaded and running — reporting it absent sends the user to log out on
+    /// a session where their extension is already up, which is the worst kind of wrong.
+    #[test]
+    fn presence_means_answering_not_agreeing() {
+        let _guard = exclusive();
+        forget_presence();
+        install(Arc::new(|_| Ok("(false, 'no window with that id'),".into())));
+        assert!(present(), "a refusal is an ANSWER: the bridge is up and said no");
+        install(Arc::new(|_| Err("ServiceUnknown: the name is not activatable".into())));
+        forget_presence();
+        assert!(!present(), "silence is absence");
+        clear();
+    }
+
     /// `present` follows the bridge, with the cache: a change in the answer is picked up, a repeated
     /// question inside the TTL is not asked again (which is what keeps it off the hot path).
     #[test]
-    fn presence_follows_the_bridge_and_is_cached() {
+    fn presence_is_cached_inside_its_window() {
         let _guard = exclusive();
         forget_presence();
-        install(Arc::new(|_| Ok("(false, 'the bridge is not running'),".into())));
-        assert!(!present(), "a refusal is not presence");
         install(Arc::new(|_| Ok("(true, '2'),".into())));
-        forget_presence();
         assert!(present(), "a real (ok, detail) reply is presence");
         // Cached: a transport that would now refuse is not consulted inside the TTL.
-        install(Arc::new(|_| panic!("asked again inside the cache window")));
-        assert!(present());
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = asked.clone();
+        install(Arc::new(move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("(true, '2'),".into())
+        }));
+        assert!(present(), "installing a transport re-asks it rather than serving the old answer");
+        assert!(present(), "and the new answer is then cached");
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the second question inside the TTL did not reach the transport"
+        );
         forget_presence();
         clear();
     }

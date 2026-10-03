@@ -73,9 +73,43 @@ fn unsupported(target: CaptureTarget) -> Option<String> {
     }
 }
 
-/// The grab itself: ask the bridge for a PNG and read it back. Touches nothing but the shell, which
-/// is why it is separable from the arm gate and directly testable.
+/// The grab itself, through whichever backend this session has: the GNOME Desktop Bridge, or the
+/// desktop's own screenshot tool. Touches nothing but the shell or a screenshot program, which is why
+/// it is separable from the arm gate and directly testable.
 fn grab(target: CaptureTarget) -> Result<Vec<u8>, String> {
+    if !crate::bridge::present() {
+        return tool_capture(target);
+    }
+    bridge_capture(target)
+}
+
+/// The compositor's own screenshot tool. Separate from [`bridge_capture`] because the two have
+/// different contracts: the bridge answers with a PNG it has already written, while a tool is a
+/// program that writes a file and exits — and this one is the path every desktop without a shell
+/// agent takes.
+fn tool_capture(target: CaptureTarget) -> Result<Vec<u8>, String> {
+    let scratch = scratch_path(target);
+    if let Some(parent) = scratch.parent() {
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            return Err(format!("no scratch folder for the capture ({error})"));
+        }
+    }
+    let pixels = crate::screenshot_tools::capture(target, &scratch).map_err(|error| {
+        let _ = std::fs::remove_file(&scratch);
+        error
+    })?;
+    // The tool wrote a PNG; neuron keeps ownership of where the bytes go from here, and the scratch
+    // copy does not outlive the capture.
+    let encoded = crate::screenshot::encode_png(&pixels).map_err(|error| {
+        let _ = std::fs::remove_file(&scratch);
+        error
+    })?;
+    let _ = std::fs::remove_file(&scratch);
+    Ok(encoded)
+}
+
+/// The bridge's own capture, unchanged: it writes the PNG and we read it back.
+fn bridge_capture(target: CaptureTarget) -> Result<Vec<u8>, String> {
     // The bridge writes the PNG; neuron keeps ownership of where it lands. A scratch file in the run
     // root means an existing destination is never touched (the commit creates it exclusively) and a
     // failed capture leaves nothing anywhere the user looks.
@@ -167,7 +201,11 @@ mod tests {
 
     /// Install the stub: it writes a real PNG where asked and replies `(true, '<path>')`. `failure`
     /// makes it refuse the way the shell does, with a message.
+    ///
+    /// The presence cache is dropped on the way in: a capture now ASKS whether the bridge is up before
+    /// choosing a backend, and a cached `false` from an earlier test would send it to the tool arms.
     fn stub(failure: Option<String>) {
+        crate::bridge::forget_presence();
         calls().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         crate::bridge::install(Arc::new(move |args: &[String]| {
             calls().lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(args.join(" "));
@@ -213,7 +251,10 @@ mod tests {
         stub(None);
         let line = capture(CaptureTarget::Screen, Some("/tmp/neuron-never.png"), true);
         assert_eq!(line, "screenshot [disarmed]");
-        assert!(calls().lock().unwrap().is_empty(), "the bridge must not be called");
+        assert!(
+            calls().lock().unwrap().is_empty(),
+            "not even the presence Ping: a disarmed capture touches nothing"
+        );
     }
 
     /// The screen grab: the bridge is asked for the screen, and its PNG comes back whole.
@@ -223,8 +264,11 @@ mod tests {
         stub(None);
         let bytes = grab(CaptureTarget::Screen).expect("the stub answers");
         assert_eq!(bytes, png(64, 32));
-        let asked = calls().lock().unwrap()[0].clone();
-        assert!(asked.contains("org.neuron.Desktop.TakeScreenshot"), "{asked}");
+        // Two calls: the Ping that chose this backend, then the capture itself. Asserting the second
+        // alone would miss a capture that asked a tool first and then the bridge.
+        let asked = calls().lock().unwrap().clone();
+        assert!(asked[0].contains("org.neuron.Desktop.Ping"), "{asked:?}");
+        assert!(asked[1].contains("org.neuron.Desktop.TakeScreenshot"), "{asked:?}");
         // The scratch file the bridge wrote is cleaned up: the run root holds no half-finished shot.
         assert!(!scratch_path(CaptureTarget::Screen).exists());
     }
@@ -236,8 +280,9 @@ mod tests {
         let _guard = exclusive();
         stub(None);
         grab(CaptureTarget::Window).expect("the stub answers");
-        let asked = calls().lock().unwrap()[0].clone();
-        assert!(asked.contains("org.neuron.Desktop.TakeWindowScreenshot"), "{asked}");
+        let asked = calls().lock().unwrap().clone();
+        assert!(asked[0].contains("org.neuron.Desktop.Ping"), "{asked:?}");
+        assert!(asked[1].contains("org.neuron.Desktop.TakeWindowScreenshot"), "{asked:?}");
     }
 
     /// A bridge that refuses is reported as itself — no "saved to", no pretend path.
@@ -284,6 +329,10 @@ mod tests {
         let _guard = exclusive();
         stub(None);
         grab(CaptureTarget::Screen).expect("the stub answers");
-        assert_eq!(calls().lock().unwrap().len(), 1, "exactly one round trip per capture");
+        assert_eq!(
+            calls().lock().unwrap().len(),
+            2,
+            "one Ping to choose the backend and one capture, and no more"
+        );
     }
 }
