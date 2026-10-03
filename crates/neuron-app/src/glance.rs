@@ -28,7 +28,9 @@ pub fn count(_needle: &str) -> usize {
 
 #[cfg(not(windows))]
 pub fn toggle(_target: &str) -> String {
-    "glance: windows-only".into()
+    // The tile-drag portal is a Win32 window being thrown around; the desktop bridge can list and
+    // focus a window, but it cannot host that surface yet.
+    "glance: the drag portal is Windows-only — on GNOME the desktop bridge lists and focuses windows, but the tile-drag picker has no Linux implementation yet".into()
 }
 
 #[cfg(not(windows))]

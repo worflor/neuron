@@ -98,7 +98,10 @@ pub fn raise() -> String {
 
 #[cfg(not(windows))]
 pub fn raise() -> String {
-    "curtain: windows-only".into()
+    // A curtain neuron draws is a window, and on a Wayland desktop an ordinary window cannot be
+    // trusted to cover every other one. The desktop's own screen lock CAN, and it is one keystroke
+    // away — so name it instead of leaving the user with a dead action.
+    "curtain: not on Linux — a client-side window cannot cover a Wayland desktop; lock the session instead (Super+L)".into()
 }
 
 /// The worker body: build the opaque virtual-screen window, cut in (static→black), watch for the

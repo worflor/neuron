@@ -575,7 +575,9 @@ pub fn commit(snap: &Snapshot, ddx: f64, ddy: f64, chosen: Option<isize>) -> Str
 
 #[cfg(not(windows))]
 pub fn commit(_snap: &Snapshot, _ddx: f64, _ddy: f64, _chosen: Option<isize>) -> String {
-    "teleport: windows-only".into()
+    // Teleport moves a WINDOW across desktops, which is Win32 window placement. The desktop's own
+    // workspace switcher is the feature here; name it so the gesture can be re-pointed at it.
+    "teleport: window placement across desktops is Windows-only — use the desktop's own workspace switcher (Super+Page Up/Down on GNOME)".into()
 }
 
 /// Commit a REALM pick: focus the window (Windows switches desktops natively) and land the
@@ -593,7 +595,7 @@ pub fn commit_at(x: i32, y: i32, hwnd: isize) -> String {
 
 #[cfg(not(windows))]
 pub fn commit_at(_x: i32, _y: i32, _hwnd: isize) -> String {
-    "teleport: windows-only".into()
+    "teleport: window placement across desktops is Windows-only — use the desktop's own workspace switcher (Super+Page Up/Down on GNOME)".into()
 }
 
 // ── SCRY — the live peek (haptic-touch for windows) ─────────────────────────────────────────────
@@ -1039,7 +1041,7 @@ fn paint_scry_frame(px: &mut crate::raster::PixelBuf, pw: i32, ph: i32) {
 
 #[cfg(not(windows))]
 pub fn summon(_hwnd: isize, _to: (i32, i32), _cross_desktop: bool) -> String {
-    "summon: windows-only".into()
+    "summon: moving a window to a point is Windows-only window placement — Super+drag, or the desktop's own window move, does it here".into()
 }
 
 /// SUMMON: bring a window to a real screen point (the weave origin). `cross_desktop` pulls it

@@ -67,6 +67,8 @@ cp packaging/linux/70-neuron.rules "$stage/"
 # the window/screenshot API is the only route mutter leaves open to anything outside the shell.
 # Its README explains each part and how to enable it.
 cp -R packaging/linux/gnome-shell "$stage/"
+# A __pycache__ here would be a stale .pyc of the bridge's client shipped as part of a release.
+rm -rf "$stage"/gnome-shell/__pycache__
 printf 'portable\n' > "$stage/portable.flag"
 cat > "$stage/SOURCE.txt" <<EOF
 Neuron $version — Linux x86_64 app and CLI

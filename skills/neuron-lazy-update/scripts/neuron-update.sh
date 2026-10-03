@@ -236,9 +236,27 @@ make_backup() {
     return 0
 }
 
+# Prune the directories an install emptied. An install that leaves `skills/neuron-cli/` behind
+# looks like a broken install to anything that probes for files, and the next install then writes
+# into a directory nobody remembers creating. Deepest first, and only with `rmdir`, so a directory
+# that still holds ANYTHING — the user's own files, the backup tree — is left exactly as it was.
+prune_emptied_dirs() {
+    local root="$1" dir
+    shift
+    for dir in $(printf '%s\n' "$@" | awk '{ print gsub("/", "/") " " $0 }' | sort -rn | cut -d' ' -f2-); do
+        case "$dir" in
+            "$root" | "$root/$BACKUP_ROOT" | "$root/$BACKUP_ROOT/"*) continue ;;
+        esac
+        [ -d "$dir" ] && rmdir -- "$dir" 2>/dev/null && :
+    done
+    return 0
+}
+
 remove_created_files() {
     local root="$1" manifest="$2" rel digest actual path parent component rest
+    local -a chain
     PRESERVED_CREATED=0
+    PRUNED_DIRS=()
     [ -f "$manifest" ] || return 1
     while IFS= read -r -d '' rel; do
         IFS= read -r -d '' digest || return 1
@@ -250,6 +268,7 @@ remove_created_files() {
         path="$root/$rel"
         parent="$root"
         rest="$(dirname -- "$rel")"
+        chain=()
         if [ "$rest" != '.' ]; then
             while [ -n "$rest" ]; do
                 component="${rest%%/*}"
@@ -259,6 +278,7 @@ remove_created_files() {
                     PRESERVED_CREATED=1
                     continue 2
                 fi
+                chain+=("$parent")
             done
         fi
         if [ -e "$path" ] || [ -L "$path" ]; then
@@ -270,10 +290,16 @@ remove_created_files() {
         fi
         if [ -L "$path" ] || [ -f "$path" ]; then
             rm -f -- "$path" || return 1
+            # EVERY directory on the way down, so an install that shipped skills/a/b/c leaves none
+            # of a, b or c behind once the files are gone.
+            [ "${#chain[@]}" -gt 0 ] && PRUNED_DIRS+=("${chain[@]}")
         elif [ -e "$path" ]; then
             PRESERVED_CREATED=1
         fi
     done < "$manifest"
+    if [ "${#PRUNED_DIRS[@]}" -gt 0 ]; then
+        prune_emptied_dirs "$root" "${PRUNED_DIRS[@]}"
+    fi
     return 0
 }
 
