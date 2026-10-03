@@ -276,6 +276,12 @@ impl WmOs for Linux {
     /// undoing.
     fn free_cursor(&self, _hwnd: isize) {}
 
+    /// From the capability matrix, which is the one place that knows what each desktop has: a tiling
+    /// window manager has no such state, and Hyprland's `pin` is a different thing wearing its name.
+    fn has_topmost(&self) -> bool {
+        neuron::desktop_act::Caps::here().topmost
+    }
+
     fn is_topmost(&self, hwnd: isize) -> bool {
         window(hwnd).is_some_and(|window| neuron::desktop_act::is_topmost(&window) == Some(true))
     }
@@ -437,6 +443,21 @@ mod tests {
         let backend = Linux;
         // Past the kernel's maximum pid, so `kill` cannot address anything and answers ESRCH.
         assert_eq!(backend.terminate(i32::MAX as u32), Ok(true));
+    }
+
+    /// The pin preview exists only where the state does. On this box (GNOME, whose bridge is not loaded
+    /// yet) the chain resolves to the X11 arm, which does publish `_NET_WM_STATE_ABOVE`, so a preview is
+    /// offered; on a tiling window manager it would be refused — and this asserts the answer comes from
+    /// the matrix rather than from a second opinion about the desktop.
+    #[test]
+    fn the_pin_gate_follows_the_capability_matrix() {
+        let backend = Linux;
+        let advertised = neuron::desktop_act::Caps::here().topmost;
+        assert_eq!(
+            backend.has_topmost(),
+            advertised,
+            "the preview gate must be the matrix, not a second opinion about this desktop"
+        );
     }
 
     #[test]

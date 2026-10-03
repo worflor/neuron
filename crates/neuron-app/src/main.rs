@@ -166,14 +166,7 @@ fn focus_hint() -> String {
         return String::new();
     }
     let session = neuron::desktop::Session::detect();
-    let extensions_dir = std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))
-        })
-        .unwrap_or_else(|| std::path::PathBuf::from(".local/share"))
-        .join("gnome-shell/extensions");
-    let bridge_installed = extensions_dir.join("neuron-focus@woflolabs").exists();
+    let bridge_installed = bridge_enable::bridge_installed();
     const RELOGIN: &str =
         "the bridge is installed but not running — GNOME loads extensions at shell start, so log out and back in";
     const XWAYLAND_ONLY: &str =

@@ -125,6 +125,10 @@ trait WmOs {
     fn minimize(&self, hwnd: isize) -> Result<(), String>;
     /// Release any leftover cursor clip after banishing `hwnd`.
     fn free_cursor(&self, hwnd: isize);
+    /// Does this platform have an always-on-top state at all? `false` where it does not — a tiling
+    /// window manager, Hyprland's `pin`-is-not-the-same-thing — and the pin preview then offers nothing
+    /// rather than offering a verb whose only answer would be a refusal.
+    fn has_topmost(&self) -> bool;
     /// Is `hwnd` currently always-on-top? (read-only — the bit `toggle_topmost` flips.)
     fn is_topmost(&self, hwnd: isize) -> bool;
     /// Flip `hwnd`'s always-on-top bit; returns the NEW state (true = now topmost).
@@ -476,6 +480,12 @@ pub fn pin(pick: WindowPick) -> String {
 /// ALREADY pinned — so the wedge can say "unpin" on a pinned window instead of always claiming
 /// "pin" (the same label-lies-about-the-press bug the tether had). `Behind` → focused, like `pin()`.
 pub fn pin_preview(pick: WindowPick) -> Option<(String, bool)> {
+    // A desktop with no always-on-top state has no pin to preview, and a preview that says "pin" and then
+    // answers "this window manager has no such state" is exactly the lie this gate exists to stop. The
+    // platform knowledge lives in the backend; the gate itself is portable.
+    if !os().has_topmost() {
+        return None;
+    }
     let hwnd = match pick {
         WindowPick::Hover => os().under_cursor(),
         _ => os().focused(),
@@ -1014,6 +1024,10 @@ mod imp {
             });
         }
 
+        fn has_topmost(&self) -> bool {
+            true
+        }
+
         fn is_topmost(&self, hwnd: isize) -> bool {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 GetWindowLongW, GWL_EXSTYLE, WS_EX_TOPMOST,
@@ -1238,6 +1252,9 @@ mod stub {
         }
         fn free_cursor(&self, _hwnd: isize) {}
         fn sees_occlusion(&self) -> bool {
+            false
+        }
+        fn has_topmost(&self) -> bool {
             false
         }
         fn is_topmost(&self, _hwnd: isize) -> bool {

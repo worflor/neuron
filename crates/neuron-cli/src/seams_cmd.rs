@@ -423,13 +423,14 @@ fn pads_seam() -> Seam {
         }
         return seam;
     }
-    let unreadable = unreadable_gamepad_nodes();
+    // No pad is readable. Say what IS outside reach without claiming to know what it is.
+    let unreadable = unreadable_input_nodes();
     if unreadable > 0 {
         return Seam::blocked(
             "pads",
             format!(
-                "{unreadable} gamepad node(s) present but unreadable — packaging/linux/70-neuron.rules \
-                 grants access to nodes udev marks ID_INPUT_JOYSTICK"
+                "no readable gamepad; {unreadable} input node(s) are outside this user's reach — \
+                 packaging/linux/70-neuron.rules grants access to nodes udev marks ID_INPUT_JOYSTICK"
             ),
         );
     }
@@ -438,29 +439,28 @@ fn pads_seam() -> Seam {
 
 /// Gamepad nodes that exist but this user cannot open.
 ///
-/// Enumeration only reports a node whose device directory is readable, and opening is the permission
-/// test, so "present" has to be answered from the filesystem: a node whose directory this user can see
-/// but whose stream is not openable is exactly the case the udev rule fixes.
+/// # Why this does not try to recognise a pad
+///
+/// An earlier version answered from `/sys/class/input/eventN/device/capabilities/ev`, testing whether the
+/// hex bitmask "contained a 3" — which is not "is EV_ABS set" and certainly not "is this a gamepad". It
+/// got both directions wrong on this machine: every keyboard (they have absolute axes for brightness
+/// keys) counted as an unreadable pad, and the one real pad did not count. Even a correct bitmask test
+/// would not settle it, because a keyboard and a pad both have absolute axes.
+///
+/// So it does not recognise anything. A node this user cannot open cannot be asked what it is, and an
+/// unanswerable question is reported as unanswerable: the seam says how many input nodes are outside its
+/// reach and names the rule that opens gamepads, which is the fact and the fix. [`pads_seam`] still lists
+/// every pad it CAN read, so a working pad is never in doubt.
 #[cfg(target_os = "linux")]
-fn unreadable_gamepad_nodes() -> usize {
-    std::fs::read_dir("/sys/class/input")
+fn unreadable_input_nodes() -> usize {
+    std::fs::read_dir("/dev/input")
         .into_iter()
         .flatten()
         .flatten()
         .filter(|entry| {
-            let is_event = entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with("event"));
-            if !is_event {
-                return false;
-            }
-            let node = format!("/dev/input/{}", entry.file_name().to_string_lossy());
-            // A joystick-classified node: the kernel's own classification, which is what the udev rule
-            // matches on and what `pad_linux` decides a pad by.
-            let looks_like_a_pad = std::fs::read_to_string(entry.path().join("device/capabilities/ev"))
-                .is_ok_and(|caps| caps.split_whitespace().next().is_some_and(|ev| ev.contains('3')));
-            looks_like_a_pad && std::fs::File::open(&node).is_err()
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("event") && std::fs::File::open(entry.path()).is_err()
         })
         .count()
 }

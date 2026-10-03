@@ -79,8 +79,19 @@ export default class NeuronDesktopExtension {
 
         this._dbus = Gio.DBusExportedObject.wrapJSObject(DesktopIface, this);
         this._dbus.export(Gio.DBus.session, OBJECT_PATH);
-        this._nameId = Gio.bus_own_name(Gio.BusType.SESSION, BUS_NAME,
-            Gio.BusNameOwnerFlags.REPLACE, null, null);
+        // All SIX arguments: `bus_own_name(busType, name, flags, onBusAcquired, onNameAcquired,
+        // onNameLost)`. GJS reports a short call as `At least 6 arguments required`, and it did — which
+        // put the extension in `State: ERROR` on the first enable, with every method unreachable and
+        // nothing but a journal line to say why. The callbacks that matter say why the name was not
+        // taken, so a second instance is visible instead of silent.
+        this._nameId = Gio.bus_own_name(
+            Gio.BusType.SESSION,
+            BUS_NAME,
+            Gio.BusNameOwnerFlags.REPLACE,
+            null,
+            () => console.log('[neuron-bridge] org.neuron.Desktop is answering on the session bus'),
+            () => console.error('[neuron-bridge] lost org.neuron.Desktop — another instance may hold it'),
+        );
     }
 
     disable() {

@@ -184,8 +184,7 @@ use std::time::{Duration, Instant};
 /// How long a resolution is reused.
 pub const TTL: Duration = Duration::from_millis(1500);
 
-/// The agents, in chain order. The order IS the priority: a shell agent that can do everything wins
-/// over a compositor's IPC, which wins over EWMH, which only ever sees X clients.
+/// The agents, named. Every arm, the report and the seam hints use these names.
 pub const FILE: &str = "file";
 pub const BRIDGE: &str = "bridge";
 pub const SWAY: &str = "sway";
@@ -193,6 +192,63 @@ pub const I3: &str = "i3";
 pub const HYPRLAND: &str = "hyprland";
 pub const X11: &str = "x11";
 pub const NONE: &str = "none";
+
+/// THE CHAIN, in priority order: `(provider, what answers)`. One list, walked by [`resolve`].
+///
+/// The order is the priority, and it is deliberately not "cheapest first":
+///
+/// 1. **`BRIDGE`** — inside the shell, so it sees native Wayland windows, their real state, and the
+///    pointer. The only agent that answers both questions at once.
+/// 2. **`SWAY`, `I3`** — the compositor's own tree over its own socket, which sees native windows but
+///    knows nothing the compositor does not publish.
+/// 3. **`HYPRLAND`** — the same idea through a JSON dispatcher.
+/// 4. **`FILE`** — an agent that PUBLISHES focus and nothing else. It answers the focus question and is
+///    never an act agent: it names a window without providing a handle to address it by, which is why a
+///    bridge session falling back to it could not act on anything.
+/// 5. **`X11`** — last. EWMH is real and exact, but under a Wayland compositor it only ever describes
+///    XWayland clients, so answering from it before a compositor that knows everything would be answering
+///    about a minority of the desktop.
+///
+/// An earlier version documented this order as file-first while implementing bridge-first, which is the
+/// worst kind of wrong in a function that decides which arm every other verb runs on: a reader debugging
+/// "why is my rule matching the file instead of sway" gets the opposite of the truth.
+pub const CHAIN: &[(&str, &str)] = &[
+    (BRIDGE, "the GNOME Desktop Bridge on the session bus"),
+    (SWAY, "sway's IPC socket (SWAYSOCK) and its window tree"),
+    (I3, "i3's IPC socket (I3SOCK) and its window tree"),
+    (HYPRLAND, "hyprctl's active-window query"),
+    (FILE, "the focus file an agent publishes"),
+    (X11, "the X11 EWMH property `_NET_ACTIVE_WINDOW` on a display"),
+];
+
+/// Ask one agent whether it is answering, and what it answers. `None` when it is not there.
+fn probe(provider: &'static str) -> Option<Resolution> {
+    match provider {
+        // The shell bridge: the only agent that can both name and act on a window, so if it is up it
+        // answers both questions and nothing below is asked.
+        BRIDGE => crate::bridge::present().then_some(Resolution { focus: BRIDGE, act: BRIDGE }),
+        // sway and i3 are "a wlroots-ish tree over a socket named by the environment": the socket's
+        // presence is the cheap check, asking the tool is the expensive one. A tree with nothing focused
+        // still names windows, so the focus side falls through to whatever published the file.
+        SWAY | I3 if std::env::var_os(if provider == SWAY { "SWAYSOCK" } else { "I3SOCK" }).is_some() => {
+            let list = if provider == SWAY { sway_windows() } else { i3_windows() }?;
+            Some(Resolution {
+                focus: if list.iter().any(|window| window.focused) { provider } else { FILE },
+                act: provider,
+            })
+        }
+        HYPRLAND => hyprland_focused().map(|_| Resolution { focus: HYPRLAND, act: HYPRLAND }),
+        FILE => focused_from_file().map(|_| Resolution { focus: FILE, act: NONE }),
+        // X11 last, and by the SAME probe for both sides: one property read answers "is a WM
+        // answering", and the enumeration answers "are there windows to act on". Both come from the same
+        // display, so one chain step cannot disagree with itself.
+        X11 => crate::app::x11_active_window().map(|_| Resolution {
+            focus: X11,
+            act: if crate::app::x11_windows().is_empty() { NONE } else { X11 },
+        }),
+        _ => None,
+    }
+}
 
 /// One session's answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,43 +274,10 @@ fn cache() -> &'static std::sync::Mutex<Option<(Instant, Resolution)>> {
 /// Resolve the chain now, ignoring the cache.
 #[must_use]
 pub fn resolve() -> Resolution {
-    // The shell bridge first: it is the only agent that can both name and act on a window, so if it
-    // is up it answers both questions and nothing below is asked.
-    if crate::bridge::present() {
-        return Resolution { focus: BRIDGE, act: BRIDGE };
-    }
-    // sway and i3: both are "a wlroots-ish tree over a socket named by the environment", and the
-    // socket's presence is the cheap check — asking the tool is the expensive one.
-    if std::env::var_os("SWAYSOCK").is_some() {
-        if let Some(list) = sway_windows() {
-            return Resolution {
-                focus: if list.iter().any(|window| window.focused) { SWAY } else { FILE },
-                act: SWAY,
-            };
+    for (provider, _) in CHAIN {
+        if let Some(answer) = probe(provider) {
+            return answer;
         }
-    }
-    if std::env::var_os("I3SOCK").is_some() {
-        if let Some(list) = i3_windows() {
-            return Resolution {
-                focus: if list.iter().any(|window| window.focused) { I3 } else { FILE },
-                act: I3,
-            };
-        }
-    }
-    if hyprland_focused().is_some() {
-        return Resolution { focus: HYPRLAND, act: HYPRLAND };
-    }
-    // The focus file: an agent that publishes focus and nothing else. It answers the focus question
-    // and is deliberately not an ACT agent — see the `act` field's doc.
-    if focused_from_file().is_some() {
-        return Resolution { focus: FILE, act: NONE };
-    }
-    // X11 last, and by the SAME probe for both sides: one property read answers "is a WM answering",
-    // and the enumeration answers "are there windows to act on". Both come from the same display, so
-    // one chain step cannot disagree with itself.
-    if crate::app::x11_active_window().is_some() {
-        let windows = crate::app::x11_windows();
-        return Resolution { focus: X11, act: if windows.is_empty() { NONE } else { X11 } };
     }
     Resolution::EMPTY
 }
@@ -548,6 +571,56 @@ mod tests {
         if resolved.act != NONE {
             assert_ne!(resolved.act, FILE);
         }
+    }
+
+    /// The chain's ORDER is the priority, and it is the documented one because the documentation and the
+    /// code are the same list. A shell agent that sees native Wayland windows and their real state beats a
+    /// compositor IPC that does the same job with more round trips; EWMH comes last because under a
+    /// compositor it only ever describes XWayland clients; and the focus file is never an ACT agent,
+    /// because publishing a window's name is not the ability to address it.
+    #[test]
+    fn the_chain_runs_in_the_documented_order() {
+        let order: Vec<&str> = CHAIN.iter().map(|(provider, _)| *provider).collect();
+        assert_eq!(
+            order,
+            vec![BRIDGE, SWAY, I3, HYPRLAND, FILE, X11],
+            "the chain's priority is documented above and pinned here"
+        );
+        // Every entry says what answers it, and names itself, so the list is readable as the doc it is.
+        for (provider, source) in CHAIN {
+            assert!(!source.is_empty(), "{provider} does not say what answers it");
+            let spelled = match *provider {
+                BRIDGE => "bridge",
+                SWAY => "sway",
+                I3 => "i3",
+                HYPRLAND => "hypr",
+                FILE => "focus",
+                X11 => "X11",
+                other => panic!("an entry nobody can spell: {other}"),
+            };
+            assert!(
+                source.to_lowercase().contains(&spelled.to_lowercase()),
+                "{provider}'s entry ({source:?}) does not mention how it is detected"
+            );
+        }
+        // And no entry appears twice: a chain that walked the same agent twice would ask it twice.
+        let mut seen: Vec<&str> = CHAIN.iter().map(|(provider, _)| *provider).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), CHAIN.len());
+    }
+
+    /// Every arm's names are chain names, so a `match` over one cannot silently disagree with the other:
+    /// an agent that exists is in the chain, and the chain is walked.
+    #[test]
+    fn every_agent_is_in_the_chain() {
+        for provider in [BRIDGE, SWAY, I3, HYPRLAND, FILE, X11] {
+            assert!(
+                CHAIN.iter().any(|(in_chain, _)| *in_chain == provider),
+                "{provider} is used by an arm but is not in the chain"
+            );
+        }
+        assert!(!CHAIN.iter().any(|(provider, _)| *provider == NONE), "NONE is an answer, not an agent");
     }
 
     /// The cache exists so one button press does not spawn three probes, and `refresh` is how a seam
