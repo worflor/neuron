@@ -207,15 +207,6 @@ fn provider() -> &'static str {
     crate::desktop::act_provider()
 }
 
-/// Ask the GNOME Desktop Bridge to apply operations to one window and report what it says.
-///
-/// The op list is JSON so one D-Bus method covers every verb; see the extension's `ApplyWindow` for
-/// the shell side. `Err` carries the shell's own wording, which is the most useful thing available: a
-/// Meta API that refuses says why (no such window, fullscreen, minimisation not allowed).
-fn bridge_apply(window: &Window, ops: serde_json::Value) -> Result<(), ActError> {
-    bridge_apply_in(crate::desktop::BRIDGE, window, ops)
-}
-
 fn bridge_apply_in(provider: &str, window: &Window, ops: serde_json::Value) -> Result<(), ActError> {
     if provider != crate::desktop::BRIDGE {
         return Err(no_agent());

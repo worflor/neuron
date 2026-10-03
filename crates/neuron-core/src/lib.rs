@@ -90,6 +90,8 @@ pub mod desktop_verify;
 #[cfg(target_os = "linux")]
 pub mod pad_linux;
 #[cfg(target_os = "linux")]
+pub mod pad_rumble_linux;
+#[cfg(target_os = "linux")]
 pub mod x11_wm;
 pub mod dialect;
 pub mod dpi_origin;

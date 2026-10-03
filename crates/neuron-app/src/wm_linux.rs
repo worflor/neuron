@@ -97,30 +97,21 @@ impl WmOs for Linux {
             neuron::screenshot::which(name)
         };
         if let Some(path) = candidate {
-            if let Ok(child) = std::process::Command::new(&path)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                // Detached: the app outlives this process and the trigger, and the handle is
-                // dropped rather than waited on so the child is reparented, not a zombie of ours.
-                std::mem::forget(child);
+            if detach(&path, &[]) {
                 return true;
             }
         }
-        // A `.desktop` application id or a name only the desktop knows: ask the launcher. The
-        // tool that resolves one is a desktop choice, and each is asked with a fixed argv.
-        for (tool, args) in [("gtk-launch", vec![name.to_string()]), ("kde-open", vec![name.to_string()])] {
-            if neuron::screenshot::which(tool).is_some()
-                && std::process::Command::new(tool)
-                    .args(&args)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .is_ok()
-            {
+        // A `.desktop` application id, or a name only the desktop knows. `gio launch` is the one
+        // standards-based resolver — it searches the XDG data directories for a matching desktop file —
+        // so it covers every desktop that ships one, including the ones no per-desktop tool here knows
+        // about. `gtk-launch` and `kde-open` are the fallbacks for a session without `gio`.
+        for (tool, args) in [
+            ("gio", vec!["launch".to_string(), name.to_string()]),
+            ("gtk-launch", vec![name.to_string()]),
+            ("kde-open", vec![name.to_string()]),
+        ] {
+            let Some(path) = neuron::screenshot::which(tool) else { continue };
+            if detach(&path, &args) {
                 return true;
             }
         }
@@ -169,16 +160,56 @@ impl WmOs for Linux {
     /// Force-terminate a pid with SIGTERM through `/proc`-free plumbing: no libc dependency, so a
     /// fixed-argv `kill` is the whole backend. `Ok(false)` when the tool refused; `Err(())` when
     /// there is no tool to ask, which is the "access denied — elevated?" case the verb reports.
+    /// Force-terminate a pid, and report whether it is actually gone.
+    ///
+    /// **SIGKILL, not SIGTERM.** This verb exists for the app that will not close, and `SIGTERM` is the
+    /// polite request such an app is entitled to ignore — a hung one reports "☠ killed" while still
+    /// running. `SIGKILL` is the hard stop Windows' own `TerminateProcess` is, so both platforms now mean
+    /// the same thing by this verb.
+    ///
+    /// The call is `libc::kill`, not a spawned `kill` binary: nothing to be missing from `PATH`, no second
+    /// process to wait on, and no shell alias able to change what the verb sends.
     fn terminate(&self, pid: u32) -> TerminateOutcome {
-        let Some(kill) = neuron::screenshot::which("kill") else { return Err(()) };
-        std::process::Command::new(kill)
-            .args(["-TERM", &pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .map_err(|_| ())
+        // Kernel and init: the one thing a kill verb must never be aimed at from a button.
+        if pid <= 1 {
+            return Ok(false);
+        }
+        // SAFETY: `kill(2)` with a validated pid and SIGKILL touches no memory. A pid that has already
+        // exited answers ESRCH, which the branch below turns into the outcome the verb promises.
+        let sent = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        if sent != 0 {
+            let already_gone = std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            return if already_gone { Ok(true) } else { Err(()) };
+        }
+        Ok(super::wait_gone(pid, std::time::Duration::from_millis(500)))
+    }
+
+    /// Session-critical processes on a Linux desktop: the shell, the session manager, the display
+    /// server, and the session's audio and bus. Killing any of them takes the whole session — the panel
+    /// with it, every window, the running app — which is what a hover-misfire aimed at a panel must
+    /// never be able to cause.
+    ///
+    /// Matched on the executable's file stem, so it covers a session's real names rather than one
+    /// desktop's: init is `systemd` whatever it is running, and each desktop's shell is its own name.
+    fn is_session_critical(&self, stem: &str) -> Option<String> {
+        // Matched case-insensitively: the caller's stem is lowercased, but a desktop whose process name
+        // is not (`Xorg`) must not depend on that having happened first.
+        let stem = stem.to_lowercase();
+        let stem = stem.as_str();
+        const CRITICAL: &[&str] = &[
+            // init and the session manager
+            "systemd", "systemd-logind", "systemd-user", "init", "upstart", "runit",
+            // display servers and compositors
+            "xorg", "x", "xwayland", "weston", "wayfire", "sway", "hyprland", "labwc", "cage",
+            // desktop shells and session pieces
+            "gnome-shell", "gnome-session", "plasmashell", "xfce4-session", "xfdesktop", "xfwm4",
+            "cinnamon", "mate-session", "lxqt-session", "budgie-panel", "cosmic-comp", "sddm", "gdm",
+            "lightdm",
+            // what a user's session would lose its audio or its bus without
+            "pulseaudio", "pipewire", "wireplumber", "dbus-daemon",
+        ];
+        CRITICAL.contains(&stem)
+            .then(|| "refusing to kill a session-critical process".to_string())
     }
 
     fn focused(&self) -> Option<isize> {
@@ -270,6 +301,31 @@ impl WmOs for Linux {
     }
 }
 
+/// Start `path`, let it outlive this process, and do not leave a zombie behind.
+///
+/// Dropping a `Child` handle does not reap: the launched app stays a zombie in this process's table
+/// until neuron itself exits, one per app ever summoned. `mem::forget` — which this used to do, with a
+/// comment claiming it prevented exactly that — leaks the handle instead, which is the same zombie with
+/// the bookkeeping gone. So the handle goes to a worker that waits on it: the app runs detached in the
+/// sense that matters (nothing here blocks on it), and the table stays clean when it exits.
+fn detach(path: &std::path::Path, args: &[String]) -> bool {
+    let Ok(mut child) = std::process::Command::new(path)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    neuron::worker::spawn_detached("neuron-launch", move || {
+        // An app summoned this way may run for the rest of the session; the thread that reaps it costs
+        // nothing while it sleeps.
+        let _ = child.wait();
+    });
+    true
+}
+
 /// `/proc/<pid>/exe`'s basename, the same shape the focus arm resolves. Local so this backend
 /// does not need a new public core entry point for one call.
 fn exe_name(pid: u32) -> Option<String> {
@@ -337,6 +393,52 @@ mod tests {
 
     /// The acts that CAN fail carry the desktop's own words, which is the whole point of the
     /// `Result` return: a user who pressed minimise on sway is told what to use instead.
+    /// The kill verb's refusals are the whole safety argument of this backend, so they are pinned:
+    /// every process whose death takes the session with it must be on the list, and the answer is
+    /// phrased as a refusal rather than as a permission problem.
+    #[test]
+    fn nothing_that_would_take_the_session_is_killable() {
+        let backend = Linux;
+        for stem in [
+            "systemd", "systemd-logind", "init", "gnome-shell", "gnome-session", "plasmashell",
+            "xfce4-session", "cinnamon", "mate-session", "lxqt-session", "sway", "hyprland",
+            "Xorg", "xwayland", "pipewire", "pulseaudio", "dbus-daemon", "gdm", "sddm",
+        ] {
+            let refusal = backend
+                .is_session_critical(stem)
+                .unwrap_or_else(|| panic!("{stem} is session-critical and must be refused"));
+            assert!(refusal.contains("refusing"), "{stem}: {refusal}");
+        }
+    }
+
+    /// The list must not swallow ordinary applications, or the verb stops working: every app a user
+    /// would actually want to kill has to pass.
+    #[test]
+    fn ordinary_apps_are_still_killable() {
+        let backend = Linux;
+        for stem in ["firefox", "code", "foot", "kitty", "discord", "steam", "obs", "vlc", "htop"] {
+            assert_eq!(backend.is_session_critical(stem), None, "{stem} should be killable");
+        }
+    }
+
+    /// The pid guards: nothing this verb sends can reach the kernel's init or pid 0, whatever a window
+    /// hands it.
+    #[test]
+    fn the_pid_guards_refuse_the_kernel_and_init() {
+        let backend = Linux;
+        assert_eq!(backend.terminate(0), Ok(false));
+        assert_eq!(backend.terminate(1), Ok(false));
+    }
+
+    /// A pid that is already gone is the outcome the verb promises, not a failure — a user who pressed
+    /// twice should see "killed", not an error.
+    #[test]
+    fn an_already_dead_pid_reports_as_killed() {
+        let backend = Linux;
+        // Past the kernel's maximum pid, so `kill` cannot address anything and answers ESRCH.
+        assert_eq!(backend.terminate(i32::MAX as u32), Ok(true));
+    }
+
     #[test]
     fn a_refusal_carries_the_desktops_reason() {
         let backend = Linux;

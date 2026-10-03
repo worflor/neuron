@@ -31,6 +31,7 @@
 //! compositor: a payload larger than a pipe buffer, a non-zero exit, and a hang are all reproducible.
 //! The transport is a leaf lock — released before the replacement is called, never held across it.
 
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -113,9 +114,16 @@ pub fn run(program: &str, args: &[String], timeout: Duration) -> Result<String, 
         std::thread::sleep(Duration::from_millis(2));
     };
 
-    // Only now that the child is gone (exited, or killed) are the readers at EOF.
-    let out = out_reader.map(collect).unwrap_or_default();
-    let err = err_reader.map(collect).unwrap_or_default();
+    // Collect the readers with the SAME deadline rather than an unbounded join.
+    //
+    // A reader ends at EOF, which happens only when every process holding the write end closes it — and
+    // a tool that forks (`sh -c 'some-daemon &'`, `hyprctl` before its socket is up) leaves a grandchild
+    // holding stdout for its whole life. An unbounded join on that reader therefore outlives the deadline
+    // by an unbounded amount, which is how "every call is bounded" stops being true. What arrived by the
+    // deadline is what we have; the orphaned reader ends on its own when the grandchild does.
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let out = out_reader.map(|reader| collect(reader, remaining)).unwrap_or_default();
+    let err = err_reader.map(|reader| collect(reader, remaining)).unwrap_or_default();
     match status {
         Some(status) if status.success() => Ok(String::from_utf8_lossy(&out).to_string()),
         Some(_) => {
@@ -129,29 +137,62 @@ pub fn run(program: &str, args: &[String], timeout: Duration) -> Result<String, 
     }
 }
 
-/// Join one reader, treating a panic or an absent thread as an empty read.
-fn collect(handle: std::thread::JoinHandle<Vec<u8>>) -> Vec<u8> {
-    handle.join().unwrap_or_default()
+/// Collect one reader's chunks within `budget`, stopping at EOF (the channel closing) or when the budget
+/// runs out — whichever comes first. A chunk that arrived before the deadline is kept even if more never
+/// will: a tool that prints its answer and then hangs has still answered.
+///
+/// The reader thread is deliberately NOT joined: after a timeout it is blocked on a pipe some other
+/// process still holds, and joining it would trade an unbounded wait for the thing this module exists to
+/// prevent. It ends by itself when that process exits.
+fn collect(reader: mpsc::Receiver<Vec<u8>>, budget: Duration) -> Vec<u8> {
+    let deadline = std::time::Instant::now() + budget;
+    let mut out = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return out;
+        }
+        match reader.recv_timeout(left) {
+            Ok(chunk) => out.extend_from_slice(&chunk),
+            // EOF: the reader finished and dropped its sender.
+            Err(mpsc::RecvTimeoutError::Disconnected) => return out,
+            // Out of time, with whatever arrived so far kept.
+            Err(mpsc::RecvTimeoutError::Timeout) => return out,
+        }
+    }
 }
 
-/// Drain one pipe to EOF on a named worker thread.
+/// Drain one pipe on a named worker thread, sending each chunk as it is read.
 ///
-/// Returns the HANDLE, not the bytes: the bytes are only complete once the child has closed the pipe,
-/// and the caller decides when that has happened. `None` when the thread could not be spawned, which
-/// the caller treats as an empty read — propagating a spawn failure would report a tool's real answer
-/// as nothing.
-fn read_pipe<R>(name: &str, mut pipe: Option<R>) -> Option<std::thread::JoinHandle<Vec<u8>>>
+/// Sending per chunk rather than once at the end is what makes a forking tool's answer available at
+/// all: a tool that leaves a grandchild holding the write end never reaches EOF, so a reader that only
+/// reported at EOF would report nothing until that grandchild died.
+///
+/// Returns the RECEIVER, not the bytes. `None` when the thread could not be spawned, which the caller
+/// treats as an empty read — propagating a spawn failure would report a tool's real answer as nothing.
+fn read_pipe<R>(name: &str, mut pipe: Option<R>) -> Option<mpsc::Receiver<Vec<u8>>>
 where
     R: std::io::Read + Send + 'static,
 {
+    let (sender, receiver) = mpsc::channel();
     crate::worker::spawn_named(name, move || {
-        let mut buffer = Vec::new();
         if let Some(pipe) = pipe.as_mut() {
-            let _ = std::io::Read::read_to_end(pipe, &mut buffer);
+            let mut chunk = [0u8; 4096];
+            loop {
+                match std::io::Read::read(pipe, &mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        if sender.send(chunk[..read].to_vec()).is_err() {
+                            // The collector is gone: the deadline passed, so nobody wants the rest.
+                            break;
+                        }
+                    }
+                }
+            }
         }
-        buffer
     })
     .ok()
+    .map(|_| receiver)
 }
 
 #[cfg(test)]
@@ -208,12 +249,40 @@ mod tests {
         assert!(error.contains("did not answer"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(5), "the deadline did not hold");
         // Nothing left behind: the shell and its child are both gone once run() returns.
+        //
+        // The pattern is ANCHORED, because an unanchored `pgrep -f sleep` matches the very shell running
+        // this check — its own command line contains the string — and then reports survivors that were
+        // never started.
         let survivors = std::process::Command::new("sh")
-            .args(["-c", "pgrep -c -f 'sleep 30' || true"])
+            .args(["-c", "pgrep -c -x -f '^sleep 30$' || true"])
             .output()
             .expect("pgrep");
         let count: i32 = String::from_utf8_lossy(&survivors.stdout).trim().parse().unwrap_or(0);
-        assert!(count <= 1, "a killed tool left {count} behind");
+        assert_eq!(count, 0, "a killed tool left {count} behind");
+    }
+
+    /// The deadline bounds the WHOLE call, including the wait for the pipes. A tool that leaves a
+    /// grandchild holding its stdout would otherwise keep a reader blocked long after the deadline, and
+    /// an unbounded join would turn "bounded" into "however long that grandchild lives". `sleep 30 &`
+    /// builds exactly that: the shell exits at once, the sleep keeps the write end open for 30 seconds,
+    /// and the tool's own answer still has to arrive inside the budget.
+    #[test]
+    fn a_forking_tool_cannot_outlive_the_deadline() {
+        let _guard = exclusive();
+        let started = std::time::Instant::now();
+        let answer = run(
+            "sh",
+            &["-c".into(), "sleep 30 & echo ready".into()],
+            Duration::from_millis(600),
+        )
+        .expect("the tool's own answer arrives");
+        assert!(started.elapsed() < Duration::from_secs(3), "the deadline did not bound the whole call");
+        assert_eq!(answer.trim(), "ready", "the line the tool printed before forking");
+        // The orphaned sleep is left to exit on its own rather than joined, which is the point; it is
+        // cleaned up here so it cannot leak into another test's survivor count.
+        let _ = std::process::Command::new("sh")
+            .args(["-c", "pkill -x -f '^sleep 30$' || true"])
+            .status();
     }
 
     /// The seam is a leaf: the replacement runs with the lock released, so a caller that itself takes

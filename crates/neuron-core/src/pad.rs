@@ -134,7 +134,12 @@ pub fn start_platform_sources() {
             crate::gameinput::start();
         }
         #[cfg(target_os = "linux")]
-        crate::pad_linux::start();
+        {
+            // The rumble sink first: a pad's worker claims its motors as it opens the node, and a
+            // claim with no sink registered would be a motor nobody can drive.
+            crate::haptics::register(crate::pad_rumble_linux::sink());
+            crate::pad_linux::start();
+        }
     });
 }
 

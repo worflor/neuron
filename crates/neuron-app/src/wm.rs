@@ -98,6 +98,13 @@ trait WmOs {
     fn current_pid(&self) -> u32;
     /// Force-terminate `pid`. See [`TerminateOutcome`].
     fn terminate(&self, pid: u32) -> TerminateOutcome;
+    /// Is `stem` a process whose death would take this session with it — the shell, the session
+    /// manager, the display server? `Some(reason)` to refuse, `None` to allow.
+    ///
+    /// This lives in the backend because the names are the backend's: `explorer` and `dwm` on Windows,
+    /// `systemd` and `gnome-shell` here. A list in the portable layer would be a list that matched
+    /// nothing on either platform.
+    fn is_session_critical(&self, stem: &str) -> Option<String>;
     /// The foreground top-level window, if any.
     fn focused(&self) -> Option<isize>;
     /// The top-level window under the cursor (shell/desktop/tool surfaces excluded).
@@ -146,9 +153,88 @@ fn os() -> impl WmOs {
     stub::Null
 }
 
+/// Session-critical processes on Windows. `TerminateProcess` on any of these crashes or locks the whole
+/// session: the shell, the desktop window manager, and the services the logon depends on. Windows
+/// protects most of them at the OS level too, but the verb gives a CLEAR reason here instead of a
+/// confusing "access denied — elevated?".
+#[cfg(windows)]
+fn win_critical() -> &'static [&'static str] {
+    &[
+        "system",
+        "smss",
+        "csrss",
+        "wininit",
+        "winlogon",
+        "services",
+        "lsass",
+        "dwm",
+        "explorer",
+        "fontdrvhost",
+    ]
+}
+
+/// Whether `pid` stops existing within `budget`.
+///
+/// The one place the verb's promise — "killed" means gone — is actually checked, on both platforms. A
+/// process that has exited but not been reaped by its parent still has a `/proc` entry on Linux and a
+/// handle that still signals on Windows, so this is deliberately about the process object, not about a
+/// signal having been accepted.
+fn wait_gone(pid: u32, budget: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        if !alive(pid) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Is `pid` still a live process? Platform-specific and deliberately separate from the wait above, so
+/// the wait's contract has one obvious answer per platform.
+#[cfg(windows)]
+fn alive(pid: u32) -> bool {
+    // SAFETY: OpenHandle on a pid we were given by the verb; a handle that cannot be opened is a
+    // process that no longer exists for our purposes.
+    unsafe {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &raw mut code) != 0;
+        let _ = CloseHandle(handle);
+        ok && code == STILL_ACTIVE as u32
+    }
+}
+
+/// Is `pid` still a live process? `/proc/<pid>` is the test: the directory is removed when the process
+/// is gone, whether it exited on its own or was killed.
+#[cfg(target_os = "linux")]
+fn alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn alive(_pid: u32) -> bool {
+    false
+}
+
 /// Outcome of asking the OS to terminate a process — kept three-state so the shared `kill` verb can
-/// report the SAME three messages it always did: `Err(())` = the handle wouldn't open (access
-/// denied), `Ok(true)` = terminated, `Ok(false)` = the terminate call failed.
+/// report three distinguishable messages:
+///
+/// - `Err(())` — the request could not be made at all (no handle, no permission, no such tool).
+/// - `Ok(true)` — **the process is gone.** Not "the call returned", and not "a polite request was
+///   sent": a verb that reports a kill on the strength of a queued `SIGTERM` reports one that has not
+///   happened, and the app it was aimed at may well be the hung one that ignores polite requests.
+///   Backends therefore wait, bounded, for the pid to disappear and report what they observed.
+/// - `Ok(false)` — the request was made and the process is still there.
 type TerminateOutcome = Result<bool, ()>;
 
 /// Why this platform cannot say which windows are buried. One sentence in one place, so the
@@ -350,25 +436,14 @@ pub fn kill(pick: WindowPick) -> String {
     if pid == os().current_pid() {
         return "won't kill Neuron itself".into();
     }
-    // Refuse to force-terminate a session-critical process: killing the shell or a core Windows
-    // service crashes/locks the whole session, and a hover-misfire must never be able to do that.
-    // (`exe_stem` is the lowercased filename stem — "explorer", "dwm", … .) Windows protects most of
-    // these at the OS level too, but here we give a CLEAR reason instead of a confusing "access
-    // denied — elevated?".
-    const PROTECTED: &[&str] = &[
-        "system",
-        "smss",
-        "csrss",
-        "wininit",
-        "winlogon",
-        "services",
-        "lsass",
-        "dwm",
-        "explorer",
-        "fontdrvhost",
-    ];
-    if PROTECTED.contains(&stem.as_str()) {
-        return format!("refusing to kill a critical system process ({stem})");
+    // Refuse to force-terminate a session-critical process: killing the shell or a session manager
+    // takes the whole session with it, and a hover-misfire must never be able to do that. WHAT is
+    // critical is the backend's knowledge and only the backend's — the Windows list is `explorer`,
+    // `dwm`, `winlogon`, and this session's are `systemd`, `gnome-shell`, `sway`, `Xorg`. A shared
+    // list would be a list that matches nothing on the platform it was written for and nothing on
+    // the other, which is how a Linux hover-misfire ends up killing the compositor.
+    if let Some(reason) = os().is_session_critical(&stem) {
+        return format!("{reason} ({stem})");
     }
     match os().terminate(pid) {
         Err(()) => format!("can't terminate {stem} (access denied \u{2014} elevated?)"),
@@ -425,19 +500,38 @@ fn stones() -> &'static std::sync::Mutex<std::collections::HashMap<String, Ancho
     S.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// One stone's anchor, read out under the lock and checked OUTSIDE it.
+///
+/// The check is a window-liveness question, and on Linux that question costs a compositor query — a
+/// subprocess. Holding the map's lock across it would block every other reader of the stones (the UI
+/// thread that draws the teleport map, the radial's preview) for as long as the desktop takes to
+/// answer, which is the "leaf lock, released before the callback" discipline the core seams state and
+/// test for. So: copy under, check after.
+fn live_stone(key: &str) -> Option<Anchor> {
+    let anchor = stones()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(key)
+        .copied();
+    anchor.filter(|a| os().is_window(a.hwnd))
+}
+
+/// Every live anchor, read out under the lock and checked outside it. Order is arbitrary.
+fn live_stones() -> Vec<Anchor> {
+    let anchors: Vec<Anchor> = stones()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .copied()
+        .collect();
+    anchors.into_iter().filter(|a| os().is_window(a.hwnd)).collect()
+}
+
 /// The windows currently holding a tether anchor (any slot) — so the teleport map can SHOW where
 /// your warpstones are while you aim. Dead/closed windows are filtered out (a stone whose window
-/// is gone is as good as unset, exactly as [`tether`] treats it). Order is arbitrary (`HashMap`).
+/// is gone is as good as unset, exactly as [`tether`] treats it).
 pub fn tether_hwnds() -> Vec<isize> {
-    stones()
-        .lock()
-        .map(|s| {
-            s.values()
-                .map(|a| a.hwnd)
-                .filter(|&h| os().is_window(h))
-                .collect()
-        })
-        .unwrap_or_default()
+    live_stones().into_iter().map(|anchor| anchor.hwnd).collect()
 }
 
 /// What pressing the tether on `slot` would do RIGHT NOW — the wedge label predicts the action at
@@ -458,12 +552,7 @@ pub enum TetherPreview {
 pub fn tether_preview(slot: &str) -> TetherPreview {
     let key = slot.trim().to_string();
     // a stone whose window has since closed is as good as unset — exactly tether()'s `existing`.
-    let existing = stones()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key)
-        .copied()
-        .filter(|a| os().is_window(a.hwnd));
+    let existing = live_stone(&key);
     match existing {
         Some(a) if os().is_foreground(a.hwnd) => TetherPreview::Release {
             title: os().title_of(a.hwnd),
@@ -488,12 +577,7 @@ pub fn tether(slot: &str) -> String {
         format!(" [{key}]")
     };
     // a stone whose window has since closed is as good as unset.
-    let existing = stones()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key)
-        .copied()
-        .filter(|a| os().is_window(a.hwnd));
+    let existing = live_stone(&key);
 
     match existing {
         // standing ON the tethered window → let it go (this is the untether the toggle never had)
@@ -549,15 +633,7 @@ pub enum WormholePreview {
 /// foreground checks [`wormhole`] commits with, so the wedge never lies.
 pub fn wormhole_preview(slot: &str) -> WormholePreview {
     let (ka, kb) = wormhole_keys(slot);
-    let live = |k: &str| {
-        stones()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(k)
-            .copied()
-            .filter(|a| os().is_window(a.hwnd))
-    };
-    let (a, b) = (live(&ka), live(&kb));
+    let (a, b) = (live_stone(&ka), live_stone(&kb));
     match (a, b) {
         // both ends set: a press swaps to the side you're NOT on (default → A when at neither).
         (Some(a), Some(b)) => {
@@ -751,6 +827,15 @@ mod imp {
             unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() }
         }
 
+        fn is_session_critical(&self, stem: &str) -> Option<String> {
+            // Case-insensitively, like the Linux backend: the name a process reports is not guaranteed to
+            // be lowercased by the caller, and a refusal that misses on capitalisation is no refusal.
+            let stem = stem.to_lowercase();
+            super::win_critical()
+                .contains(&stem.as_str())
+                .then(|| "refusing to kill a critical system process".to_string())
+        }
+
         fn terminate(&self, pid: u32) -> TerminateOutcome {
             unsafe {
                 use windows_sys::Win32::System::Threading::{
@@ -760,9 +845,14 @@ mod imp {
                 if h.is_null() {
                     return Err(());
                 }
+                // SAFETY: a process handle opened for termination; TerminateProcess on it is the hard
+                // stop this verb promises, and CloseHandle releases it on every path below.
                 let ok = TerminateProcess(h, 1) != 0;
                 windows_sys::Win32::Foundation::CloseHandle(h);
-                Ok(ok)
+                // `TerminateProcess` returning true means the call was accepted, and Windows delivers it
+                // at once for every process that can be terminated — but the verb's contract is that
+                // the process is GONE, so wait for the handle to stop signalling a live object.
+                Ok(ok && super::wait_gone(pid, std::time::Duration::from_millis(500)))
             }
         }
 
@@ -1117,6 +1207,13 @@ mod stub {
         }
         fn terminate(&self, _pid: u32) -> TerminateOutcome {
             Err(())
+        }
+        fn is_session_critical(&self, stem: &str) -> Option<String> {
+            // The honest no-op backend refuses everything, so the one answer it gives here is "yes,
+            // that would be critical" — a backend that cannot see the session should not authorise a
+            // kill on a guess.
+            let _ = stem;
+            Some("this platform cannot tell what is session-critical".to_string())
         }
         fn focused(&self) -> Option<isize> {
             None
