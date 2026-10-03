@@ -97,6 +97,28 @@ impl Session {
         Self::Unknown
     }
 
+    /// Does this session READ `~/.config/autostart/*.desktop`?
+    ///
+    /// XDG autostart is the freedesktop standard, but it is a standard with no enforcement: it is
+    /// honoured by the desktops that ship a session manager (GNOME, KDE Plasma, XFCE, MATE,
+    /// Cinnamon, Budgie, LXQt, Unity) and ignored outright by the wlroots compositors and the
+    /// tiling WMs (sway, Hyprland, river, wayfire, dwl, i3, XMonad, Qtile), which have their own
+    /// exec-at-startup configuration instead. A tool that writes only the desktop file is a tool
+    /// that does not autostart on half of Wayland — so the mechanism follows the session.
+    #[must_use]
+    pub fn honors_xdg_autostart(self) -> bool {
+        match self {
+            // X11 sessions come from an X session manager, which reads the standard.
+            Self::X11 => true,
+            // wlroots and Hyprland do not; an unknown Wayland session is assumed not to either,
+            // because writing a file nobody reads is worse than the extra systemd unit.
+            Self::Wlroots | Self::Hyprland | Self::Unknown => false,
+            // The two desktops with real session managers, and the rest of the Unix world as an
+            // X11 session.
+            Self::Kde | Self::Gnome => true,
+        }
+    }
+
     /// The agent that answers focus questions here, named for the interface. Used by the hint an
     /// empty readout shows, so the sentence names the thing the user can actually install.
     #[must_use]
@@ -492,6 +514,20 @@ mod tests {
         assert_eq!(Session::from_facts("", "wayland", true), Session::Wlroots);
         // Neither a display nor a desktop: a shell or an ssh login, where nothing can answer.
         assert_eq!(Session::from_facts("", "", false), Session::Unknown);
+    }
+
+    /// Autostart follows the session, and this is the split that decides which mechanism gets
+    /// written. Pinned on both sides: the desktop file is what a session manager reads, and the
+    /// systemd unit is the only start-at-login hook that works where nothing reads the file.
+    #[test]
+    fn autostart_follows_the_session_that_reads_it() {
+        assert!(Session::from_facts("GNOME", "wayland", true).honors_xdg_autostart());
+        assert!(Session::from_facts("KDE", "wayland", true).honors_xdg_autostart());
+        assert!(Session::from_facts("XFCE", "x11", false).honors_xdg_autostart());
+        // The compositors with their own exec-at-startup configuration read nothing.
+        assert!(!Session::from_facts("sway", "wayland", true).honors_xdg_autostart());
+        assert!(!Session::from_facts("Hyprland", "wayland", true).honors_xdg_autostart());
+        assert!(!Session::from_facts("", "wayland", true).honors_xdg_autostart());
     }
 
     /// Every family's hint must name something installable, and GNOME's must name the bundled

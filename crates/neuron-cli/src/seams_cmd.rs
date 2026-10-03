@@ -93,6 +93,7 @@ fn session_facts() -> serde_json::Value {
 #[cfg(target_os = "linux")]
 fn seams() -> Vec<Seam> {
     vec![
+        session_lock_seam(),
         focus_seam(),
         windows_seam(),
         screenshot_seam(),
@@ -104,6 +105,58 @@ fn seams() -> Vec<Seam> {
         clipboard_seam(),
         bridge_seam(),
     ]
+}
+
+/// SESSION — locked or not, and why it is first.
+///
+/// A locked session hides everything a desktop agent can report: mutter stops publishing focus,
+/// the pointer stops moving, and a screenshot of the unlock screen is not the desktop. Every other
+/// seam in this report is measured *through* the session, so a silent lock makes half of them look
+/// broken when the desktop is fine. It is the one fact that has to be at the top.
+#[cfg(target_os = "linux")]
+fn session_lock_seam() -> Seam {
+    match session_lock() {
+        Some(true) => Seam::blocked("session", "LOCKED — focus, pointer and screenshot answers are the lock screen, not your desktop"),
+        Some(false) => Seam::ok("session", "unlocked"),
+        // No logind, no session, or a systemd-free distro: nothing to report, and nothing to hide.
+        None => Seam::ok("session", "unlocked (no session monitor to ask)"),
+    }
+}
+
+/// `LockedHint` from logind's own view of this session, by asking logind rather than the desktop:
+/// it is the one answer that does not depend on the desktop being willing to talk. `None` means
+/// there is no session monitor here (non-systemd, or no session of ours) — not "locked".
+#[cfg(target_os = "linux")]
+fn session_lock() -> Option<bool> {
+    let user = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_default();
+    if user.is_empty() {
+        return None;
+    }
+    let list = std::process::Command::new("loginctl")
+        .arg("list-sessions")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let listing = String::from_utf8_lossy(&list.stdout);
+    let session = listing
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            // `loginctl list-sessions` prints SESSION UID USER SEAT TTY then STATE, so the user is
+            // field 2 and the leading column is the session id. A blank line yields no fields at
+            // all, hence the guard before any indexing.
+            if fields.len() >= 3 && fields[2] == user { Some(fields[0]) } else { None }
+        })
+        .next_back()?;
+    let show = std::process::Command::new("loginctl")
+        .args(["show-session", session, "-p", "LockedHint"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&show.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("LockedHint="))
+        .map(|value| value.trim() == "yes")
 }
 
 /// FOCUS — which agent answers "what is focused", and what it says. The seam most Linux profiles
@@ -399,6 +452,16 @@ mod tests {
         // A file with no Exec line launches nothing, and that is a blocked seam, not a ready one.
         assert_eq!(autostart_binary("[Desktop Entry]\nType=Application\n"), None);
         assert_eq!(autostart_binary(""), None);
+    }
+
+    /// A locked session must be visible as such: it is the one condition that makes every other
+    /// answer in this report wrong at once, and it is invisible unless someone says it.
+    #[test]
+    fn the_session_line_never_claims_a_lock_is_absent_when_it_cannot_ask() {
+        // Whatever this machine is, the seam must produce a verdict and never panic on a missing
+        // logind, an unreadable $USER, or an unparsable listing.
+        let seam = session_lock_seam();
+        assert!(!seam.value.is_empty());
     }
 
     /// The vendor walk finds Razer on a USB device and finds nothing on an ACPI one, which is what

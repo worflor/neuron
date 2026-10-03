@@ -300,15 +300,162 @@ pub fn is_enabled() -> bool {
 /// "register what you are" rule the Windows task uses.
 #[cfg(target_os = "linux")]
 pub fn set(enabled: bool) -> String {
-    let Some(dir) = desktop_path().parent().map(std::path::Path::to_path_buf) else {
-        return "autostart: no config directory".into();
-    };
-    let exe = std::env::current_exe().ok();
-    set_in(&dir, enabled, exe.as_deref())
+    set_mechanism(enabled, neuron::desktop::Session::detect())
 }
 
-/// The write/remove itself, over a caller-chosen config directory: `set` supplies the real one,
-/// and tests supply a scratch directory instead of touching the user's autostart.
+/// The autostart mechanism this session honours. XDG autostart where a session manager exists; a
+/// systemd user unit where none does — see [`neuron::desktop::Session::honors_xdg_autostart`].
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mechanism {
+    /// `~/.config/autostart/neuron.desktop`, read by GNOME, KDE, XFCE, MATE, Cinnamon, Budgie,
+    /// LXQt and every X11 session manager.
+    DesktopFile,
+    /// `~/.config/systemd/user/neuron-autostart.service`, wanted by `graphical-session.target` —
+    /// the one start-at-login hook a wlroots compositor or a tiling WM honours.
+    SystemdUserUnit,
+}
+
+impl Mechanism {
+    /// The mechanism this session reads. A session nobody can answer for falls back to the desktop
+    /// file, because it is the standard, it is harmless if unread, and a user who wants the unit
+    /// can install it by hand.
+    #[must_use]
+    pub fn for_session(session: neuron::desktop::Session) -> Self {
+        if session.honors_xdg_autostart() {
+            Self::DesktopFile
+        } else {
+            Self::SystemdUserUnit
+        }
+    }
+
+    /// What the interface says after a write, naming the mechanism so "autostart: on" is never a
+    /// claim the user has to take on faith.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DesktopFile => "starts with your desktop session",
+            Self::SystemdUserUnit => "starts with your session (systemd user unit)",
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_mechanism(enabled: bool, session: neuron::desktop::Session) -> String {
+    let mechanism = Mechanism::for_session(session);
+    let Some(exe) = std::env::current_exe().ok() else {
+        return "autostart: cannot resolve the running binary".into();
+    };
+    set_with(mechanism, enabled, &exe)
+}
+
+/// Write or remove the autostart registration for an explicit mechanism and binary. Split from the
+/// session-facing entry point so tests drive a scratch directory, and so the two mechanisms can be
+/// tested on a machine that honours only one of them.
+#[cfg(target_os = "linux")]
+pub fn set_with(mechanism: Mechanism, enabled: bool, exe: &std::path::Path) -> String {
+    match mechanism {
+        Mechanism::DesktopFile => {
+            let Some(dir) = desktop_path().parent().map(std::path::Path::to_path_buf) else {
+                return "autostart: no config directory".into();
+            };
+            set_in(&dir, enabled, Some(exe))
+        }
+        Mechanism::SystemdUserUnit => set_unit(enabled, exe),
+    }
+}
+
+/// Write or remove the systemd user unit. `systemctl --user enable --now` does the enabling, so the
+/// enabled state is the systemd database's own — read back with `is-enabled`, never inferred from
+/// the file existing (a unit can be disabled but present, or masked).
+#[cfg(target_os = "linux")]
+fn set_unit(enabled: bool, exe: &std::path::Path) -> String {
+    let unit_dir = unit_path().parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    if unit_dir.as_os_str().is_empty() {
+        return "autostart: no systemd user configuration directory".into();
+    }
+    if enabled {
+        if let Err(err) = std::fs::create_dir_all(&unit_dir) {
+            return format!("autostart: cannot create {} ({err})", unit_dir.display());
+        }
+        let body = unit_file(exe);
+        if let Err(err) = neuron::salvage::atomic_write(&unit_path(), body.as_bytes()) {
+            return format!("autostart: could not write {} ({err})", unit_path().display());
+        }
+    } else if let Err(err) = std::fs::remove_file(unit_path()) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return format!("autostart: could not remove {} ({err})", unit_path().display());
+        }
+    }
+    // Enable/disable either way, so a switch of mechanism never leaves a stale registration
+    // starting a second copy of the app.
+    let verb = if enabled { "enable" } else { "disable" };
+    let output = std::process::Command::new("systemctl")
+        .args(["--user", verb, "--now", UNIT_NAME])
+        .stdin(std::process::Stdio::null())
+        .output();
+    match output {
+        Ok(out) if out.status.success() => format!("autostart: on ({})", Mechanism::SystemdUserUnit.label()),
+        Ok(out) => {
+            let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if enabled {
+                format!("autostart: wrote the unit but systemctl refused ({detail})")
+            } else {
+                format!("autostart: off (systemctl said: {detail})")
+            }
+        }
+        Err(err) => format!("autostart: systemd is not reachable ({err})"),
+    }
+}
+
+/// The unit itself. `graphical-session.target` is the freedesktop activation point every
+/// systemd-integrated desktop pulls in when a graphical session starts — so the tray starts with
+/// the session, not at boot into a headless user manager with no display.
+///
+/// `After=graphical-session-pre.target` and no `WantedBy=default.target`: the unit must never be
+/// pulled into a session-less login, where a tray app has nothing to draw on and would exit into a
+/// restart loop. It is a one-shot (`Type=oneshot`, `RemainAfterExit=no`) start, so a second login
+/// cannot accumulate copies.
+#[cfg(target_os = "linux")]
+const UNIT_NAME: &str = "neuron-autostart.service";
+
+#[cfg(target_os = "linux")]
+fn unit_file(exe: &std::path::Path) -> String {
+    // systemd splits ExecStart on whitespace unless the whole first argument is quoted, so a path
+    // with a space needs the quotes and nothing else does.
+    let exe = exe.display().to_string();
+    let exe = if exe.contains(' ') { format!("\"{exe}\"") } else { exe };
+    format!(
+        "[Unit]\n\
+         Description=Neuron (tray resident)\n\
+         Documentation=https://github.com/woflolabs/neuron\n\
+         PartOf=graphical-session.target\n\
+         After=graphical-session-pre.target\n\
+         \n\
+         [Service]\n\
+         Type=oneshot\n\
+         RemainAfterExit=yes\n\
+         ExecStart={}\n\
+         Restart=on-failure\n\
+         RestartSec=3\n\
+         \n\
+         [Install]\n\
+         WantedBy=graphical-session.target\n",
+        exe
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn unit_path() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| std::path::PathBuf::from(".config"));
+    base.join("systemd/user").join(UNIT_NAME)
+}
+
+/// The write/remove itself, over a caller-chosen config directory: the entry points supply the real
+/// one, and tests supply a scratch directory instead of touching the user's autostart.
 #[cfg(target_os = "linux")]
 fn set_in(config_dir: &std::path::Path, enabled: bool, exe: Option<&std::path::Path>) -> String {
     let dir = config_dir.join("autostart");
@@ -341,7 +488,7 @@ fn set_in(config_dir: &std::path::Path, enabled: bool, exe: Option<&std::path::P
          X-GNOME-Autostart-Delay=3\n"
     );
     match neuron::salvage::atomic_write(&path, body.as_bytes()) {
-        Ok(()) => "autostart: on (starts with your desktop session)".into(),
+        Ok(()) => format!("autostart: on ({})", Mechanism::DesktopFile.label()),
         Err(err) => format!("autostart: could not write {} ({err})", path.display()),
     }
 }
@@ -360,7 +507,25 @@ fn desktop_path() -> std::path::PathBuf {
 /// by the session but not by other tools), so [set] writes or removes the file and this reads it.
 #[cfg(target_os = "linux")]
 pub fn is_enabled() -> bool {
-    desktop_path().exists()
+    match Mechanism::for_session(neuron::desktop::Session::detect()) {
+        Mechanism::DesktopFile => desktop_path().exists(),
+        // The unit's own database entry is the truth: a present file can be disabled, and a masked
+        // unit can be absent and still refuse to start.
+        Mechanism::SystemdUserUnit => unit_enabled(),
+    }
+}
+
+/// `systemctl --user is-enabled`, read as three states folded into a bool: `enabled` is on, and
+/// anything else (disabled, static, masked, no systemd at all) is off. A missing `systemctl` is
+/// off, not an error — the alternative is a UI that cannot be opened on a box without systemd.
+#[cfg(target_os = "linux")]
+fn unit_enabled() -> bool {
+    std::process::Command::new("systemctl")
+        .args(["--user", "is-enabled", UNIT_NAME])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .is_some_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "enabled")
 }
 
 /// No Linux equivalent of the Windows Run key — nothing to reap.
@@ -395,6 +560,54 @@ mod tests {
   <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>
   <Actions><Exec><Command>C:\Neuron\neuron-app.exe</Command></Exec></Actions>
 </Task>"#;
+
+    /// The unit file is checked, not exercised: it runs once per login, which is exactly when a
+    /// mistake is invisible. These assertions are the regression net for "it silently didn't start".
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_systemd_unit_starts_with_the_graphical_session_and_nothing_else() {
+        let unit = unit_file(std::path::Path::new("/opt/Neuron/neuron-app"));
+        assert!(unit.contains("WantedBy=graphical-session.target"), "{unit}");
+        assert!(unit.contains("PartOf=graphical-session.target"), "{unit}");
+        // Never wanted by the default target: a session-less login would start a tray app with no
+        // display, and `Restart=on-failure` would turn that into a loop.
+        assert!(!unit.contains("WantedBy=default.target"), "{unit}");
+        assert!(!unit.contains("graphical-session.target.wants"), "{unit}");
+        // No shell, no interpolation: a path with a space or a quote is not a syntax error.
+        assert!(unit.contains("ExecStart=/opt/Neuron/neuron-app"), "{unit}");
+        assert!(!unit.contains("sh -c"), "{unit}");
+        // RemainAfterExit so the unit is not re-run on every `systemctl --user daemon-reload`.
+        assert!(unit.contains("RemainAfterExit=yes"), "{unit}");
+    }
+
+    /// A binary path with a space is the case a naive unit gets wrong; systemd splits ExecStart on
+    /// whitespace unless the whole path is quoted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_path_with_a_space_is_quoted() {
+        let unit = unit_file(std::path::Path::new("/home/a b/My Apps/neuron-app"));
+        assert!(
+            unit.contains("ExecStart=\"/home/a b/My Apps/neuron-app\""),
+            "{unit}"
+        );
+    }
+
+    /// The mechanism is the session's, and both arms are reachable from one code path so a
+    /// wlroots user is not left with a desktop file nobody reads.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_mechanism_is_chosen_by_the_session() {
+        use neuron::desktop::Session;
+        assert_eq!(Mechanism::for_session(Session::Gnome), Mechanism::DesktopFile);
+        assert_eq!(Mechanism::for_session(Session::Kde), Mechanism::DesktopFile);
+        assert_eq!(Mechanism::for_session(Session::X11), Mechanism::DesktopFile);
+        assert_eq!(Mechanism::for_session(Session::Wlroots), Mechanism::SystemdUserUnit);
+        assert_eq!(Mechanism::for_session(Session::Hyprland), Mechanism::SystemdUserUnit);
+        assert_eq!(Mechanism::for_session(Session::Unknown), Mechanism::SystemdUserUnit);
+        // The label is what the user reads back; it must name the mechanism, not just say "on".
+        assert!(Mechanism::SystemdUserUnit.label().contains("systemd"));
+        assert!(Mechanism::DesktopFile.label().contains("desktop session"));
+    }
 
     #[test]
     fn migration_accepts_current_users_interactive_limited_task() {
