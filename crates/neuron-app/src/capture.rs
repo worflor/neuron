@@ -640,7 +640,13 @@ mod tests {
             ),
         ) {
             use neuron::controls::Stream;
-            let streams = [Stream::Pointer, Stream::Keyboard, Stream::Pad, Stream::Collection(7), Stream::Deferred];
+            let streams = [
+                Stream::Pointer,
+                Stream::Keyboard,
+                Stream::Pad(crate::controls::pad_stream("a pad")),
+                Stream::Collection(7),
+                Stream::Deferred,
+            ];
             let pages = [0x09u16, 0x07, neuron::analog::AXIS_POS_PAGE];
             let mut state = ControlCaptureState::default();
             let mut last: std::collections::HashMap<Option<neuron::registry::CanonicalPid>, Vec<(u16, u16)>> = std::collections::HashMap::default();

@@ -37,8 +37,12 @@ pub enum Stream {
     Pointer,
     /// One HID collection's reports, by [`collection_id`] of its path.
     Collection(u32),
-    /// A pad delivered by a platform pad API.
-    Pad,
+    /// A pad delivered by a platform pad API, by the hash of its per-pad unique string (`pad.path` on
+    /// Windows, display name + node on Linux — see [`pad_stream`]). One id per pad, because held state
+    /// is keyed on `(pid, stream)`: a shared bucket let two pads cross-release each other's holds (pad
+    /// A holding SOUTH and pad B pressing EAST published one release for A's button and one press for
+    /// B's), and one pad's release cleared every pad's held state.
+    Pad(u64),
     /// Firmware-assigned private keys, delivered by the keyboard hook ([`crate::buttons`]).
     Private,
     /// One Linux evdev event node. A device's keyboard and mouse nodes report independent
@@ -765,6 +769,21 @@ pub struct HoldEdges {
     down: DownByStream,
 }
 
+/// The pad stream id for the platform's per-pad unique string.
+///
+/// Pure, and stable within a session (a `DefaultHasher` is not stable ACROSS runs, which does not
+/// matter: held state never outlives the process). Every producer of a pad event and the release that
+/// lets go of one must go through this, or two identical pads — which share a product id and whose
+/// distinguishing string is the only thing that differs — collide into one held-state bucket and
+/// cross-release each other's holds.
+#[must_use]
+pub fn pad_stream(key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
 type DownByStream = std::collections::HashMap<
     (Option<crate::registry::CanonicalPid>, Stream),
     Vec<(u16, u16)>,
@@ -1254,7 +1273,12 @@ mod held_observation_tests {
         assert!(stream_carries_keys(Stream::RawInput));
         assert!(stream_carries_keys(Stream::Evdev(7)), "this is the Linux keyboard stream");
         // Not the button and axis streams: a stick is not a key contact.
-        for stream in [Stream::Deferred, Stream::Pointer, Stream::Collection(3), Stream::Pad] {
+        for stream in [
+            Stream::Deferred,
+            Stream::Pointer,
+            Stream::Collection(3),
+            Stream::Pad(pad_stream("a pad")),
+        ] {
             assert!(!stream_carries_keys(stream), "{stream:?} is not keys");
         }
     }
@@ -3243,7 +3267,14 @@ mod linux {
                 && crate::intercept::linux_wants_grab(source.pid))
             // an active gaming-mode policy: its chords are suppressed on EVERY keyboard, the way
             // the Windows LL hook sees the whole desktop.
-            || (crate::hook::policy().any() && looks_like_keyboard(&source.device))
+            //
+            // Gated on the shared arm switch (`takes_private_keys`), which the Windows twin is: the
+            // LL hook's identical suppression is checked per edge (see `hook_edge`), so a policy that
+            // survives a disarm grabs nothing there. This branch consulted only the policy cell, so in
+            // Device mode with any game profile every keyboard was EVIOCGRABbed and its Win/Alt/F4
+            // chords died while input was DISARMED — and app-focus auto-switch installs a gaming
+            // policy on every profile switch, so that is a mainstream state, not an exotic one.
+            || (crate::intercept::takes_private_keys() && crate::hook::policy().any() && looks_like_keyboard(&source.device))
         );
         let decision = next_grab(
             wanted,
@@ -3421,6 +3452,16 @@ mod linux {
     /// to the engine — which is exactly what a Windows LL hook's `return 1` achieves.
     fn gaming_suppresses(source: &mut Source, code: u16, down: bool) -> bool {
         let Some(vk) = gaming_vk(code) else { return false };
+        // The per-edge gate, which is what the Windows twin does (`hook_edge` checks the same two
+        // things before it swallows a key). The grab gate above already refuses a grab while disarmed,
+        // but a disarm that lands WHILE a grab is live would otherwise keep suppressing keys until the
+        // next pass re-evaluates the grab — a window where the user's Win/Alt/F4 die with the product
+        // nominally paused.
+        // `takes_private_keys` is the shared gate — the same `!standing_down() && input_armed()` the
+        // Windows twin checks per edge.
+        if !crate::intercept::takes_private_keys() {
+            return false;
+        }
         let policy = crate::hook::policy();
         if !policy.any() {
             return false;
@@ -3693,6 +3734,39 @@ mod linux_wake_tests {
             started.elapsed()
         );
         close_wake_event(wake);
+    }
+}
+
+#[cfg(test)]
+mod pad_stream_tests {
+    use crate::controls::pad_stream;
+
+    /// Two pads get two streams, and identical pads still do.
+    ///
+    /// This is the cross-release fix. Held state is keyed on `(pid, stream)`, and a shared `Stream::Pad`
+    /// bucket meant pad A holding SOUTH and pad B pressing EAST published one release for A's button and
+    /// one press for B's — one player's button releasing the other's held action — and one pad's release
+    /// cleared every pad's held state. The pad key is display name + node, which two identical pads
+    /// cannot collide on, so its hash is the discriminator; the product id is not, because identical pads
+    /// share one.
+    #[test]
+    fn two_pads_get_two_streams_and_identical_pads_still_do() {
+        let a = pad_stream("/dev/input/event12");
+        let b = pad_stream("/dev/input/event13");
+        assert_ne!(a, b, "different nodes, different streams");
+
+        // Two identical pads: same name, different node behind it. The key carries both halves.
+        let same_name_1 = pad_stream("Controller (uinput) /dev/input/event12");
+        let same_name_2 = pad_stream("Controller (uinput) /dev/input/event13");
+        assert_ne!(
+            same_name_1, same_name_2,
+            "identical pads on different nodes must not share a held-state bucket"
+        );
+
+        // The same pad always gets the same id, which is what makes a release match its own hold.
+        assert_eq!(pad_stream("/dev/input/event12"), a, "stable within a session");
+        // And a Windows pad's device path works the same way.
+        assert_ne!(pad_stream(r"\\?\HID#VID_1038&PID_1402"), pad_stream(r"\\?\HID#VID_1038&PID_1403"));
     }
 }
 

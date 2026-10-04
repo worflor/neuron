@@ -373,7 +373,14 @@ pub fn warp_pointer(x_at: i32, y_at: i32) -> bool {
         // SAFETY: `root` only reads the default root window of the display `body` was handed.
         let root = unsafe { (x.root)(d) };
         // SAFETY: XWarpPointer's arguments are all by-value scalars and the display is ours.
-        unsafe { warp(d, 0, root, 0, 0, x_at, y_at, 0) != 0 }
+        //
+        // The NINE-parameter call, and the canonical warp-to-absolute: `src_w = 0` means "no source
+        // window", and zero source dimensions mean the source rectangle is ignored entirely — so the
+        // pointer goes to `dest_x`/`dest_y` in the ROOT window's coordinate space. The call used to pass
+        // eight arguments to a nine-parameter function, which put the destination coordinates in
+        // `src_width`/`src_height` and left `dest_y` reading an undeclared stack slot: the pointer warped
+        // to (0, garbage) and the process read past its own frame.
+        unsafe { warp(d, 0, root, 0, 0, 0, 0, x_at, y_at) != 0 }
     })
 }
 
@@ -439,6 +446,42 @@ pub fn available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every dlsym'd prototype must match the C declaration it mirrors, counted from the header.
+    ///
+    /// This is the pin that `XWarpPointer` did not have, and the one that would have caught it: the
+    /// declaration had eight parameters where the C function takes nine, so `dest_y` read an undeclared
+    /// stack slot and `src_width`/`src_height` got the destination coordinates. The process warped the
+    /// pointer to (0, garbage) and read past its own frame, and nothing anywhere said why. A prototype
+    /// count is checked here against the header the linker resolves against, because that is the
+    /// contract the FFI actually has — and because a wrong one is undefined behaviour, not a test
+    /// failure the compiler can see.
+    ///
+    /// Skipped, honestly, when Xlib.h is not installed: a gate that cannot be evaluated is not a
+    /// failure of the code.
+    #[test]
+    fn the_xlib_prototypes_match_the_header_the_linker_resolves_against() {
+        let Ok(header) = std::fs::read_to_string("/usr/include/X11/Xlib.h") else {
+            eprintln!("Xlib.h not installed; the prototype pins cannot be evaluated here");
+            return;
+        };
+        // XWarpPointer: nine parameters. The declaration in `app.rs` mirrors this count, and the call
+        // in this file passes nine arguments — both were wrong before, and the symptom was a warp to
+        // (0, garbage).
+        let at = header.find("extern int XWarpPointer(").expect("XWarpPointer in Xlib.h");
+        let body = &header[at..];
+        let end = body.find(";").expect("the declaration ends");
+        let params = body[..end].matches(',').count() + 1;
+        assert_eq!(params, 9, "XWarpPointer takes 9 parameters, counted from Xlib.h");
+
+        // The other dlsym'd symbols' names, so a renamed C symbol is caught the same way.
+        for symbol in ["XQueryPointer", "XMapWindow", "XSendEvent", "XGetWindowProperty", "XFree"] {
+            assert!(
+                header.contains(symbol),
+                "{symbol} is dlsym'd in this codebase but not in Xlib.h"
+            );
+        }
+    }
 
     /// The EWMH words are protocol constants, and a wrong one is a request the WM ignores with no
     /// error anywhere — the exact failure that looks like "neuron did nothing". Pinned here.

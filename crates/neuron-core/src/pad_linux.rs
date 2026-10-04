@@ -861,8 +861,11 @@ fn listen(pad: Pad) {
             crate::controls::inject_event(crate::controls::ControlEvent {
                 // A gamepad node carries no pid: there is no process behind it to name, and a pad bind
                 // is chosen by its button rather than by a product id. `None` says that honestly.
+                // The STREAM is what carries this pad's identity (the pad key hashes to it, and the
+                // key is display name + node, which two identical pads cannot collide on) — a shared
+                // bucket let two pads cross-release each other's holds.
                 pid: None,
-                stream: crate::controls::Stream::Pad,
+                stream: crate::controls::Stream::Pad(crate::controls::pad_stream(&pad.key)),
                 hits,
                 raw: Vec::new(),
             });
@@ -877,7 +880,9 @@ fn release(key: &str) {
     crate::analog::publish_sticks(key, Vec::new());
     crate::controls::inject_event(crate::controls::ControlEvent {
         pid: None,
-        stream: crate::controls::Stream::Pad,
+        // The same stream id `listen` published, or the release would not match the pad's held entry
+        // and a hold would outlive the pad.
+        stream: crate::controls::Stream::Pad(crate::controls::pad_stream(key)),
         hits: Vec::new(),
         raw: Vec::new(),
     });
