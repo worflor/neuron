@@ -63,10 +63,13 @@ mod data_control {
     /// "available" (the protocol answered); only a missing protocol (GNOME) or a seat-less
     /// connection demotes us to the X provider.
     pub fn available() -> bool {
-        !matches!(
-            get_mime_types(ClipboardType::Regular, Seat::Unspecified),
-            Err(Error::MissingProtocol { .. }) | Err(Error::NoSeats)
-        )
+        // Available means THE PROTOCOL ANSWERED. The test used to deny-list two specific errors and treat
+        // everything else as yes — so a stale `WAYLAND_DISPLAY`, a missing `XDG_RUNTIME_DIR`, a compositor
+        // that died, or a seat that is not there all read as "data-control available": the X11 fallback was
+        // never consulted even on a session with a perfectly good XWayland, every read came back empty, every
+        // write failed, and `neuron seams` printed the provider as working. The library has several more
+        // error variants than the two this named, and each one means the same thing here.
+        matches!(get_mime_types(ClipboardType::Regular, Seat::Unspecified), Ok(_))
     }
 
     /// The offered MIME type list, or an empty list for an empty clipboard.
@@ -164,8 +167,16 @@ mod xsel {
     }
 
     /// Is an X server reachable at all (X11 session or XWayland under Wayland)?
+    /// Is the X11 fallback actually usable?
+    ///
+    /// The question this is asked is "can this session's clipboard be served over X11", and answering it
+    /// from `DISPLAY` alone answers a different one: a stale `DISPLAY` over ssh, a session with XWayland
+    /// disabled, or a box without `xclip` installed all have `DISPLAY` set and no working provider — and
+    /// `neuron seams` printed `clipboard  x11-selection` as **ok** on every one of them. So the tool has to
+    /// be there, not just the display.
     pub fn available() -> bool {
         std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty())
+            && crate::screenshot::which("xclip").is_some()
     }
 
     /// The offered X targets (`xclip -o -t TARGETS`).
@@ -485,8 +496,20 @@ pub fn set_clipboard(pocket: &Pocket) -> bool {
                 let text: String = String::from_utf16_lossy(&units);
                 ("text/plain;charset=utf-8".to_string(), text.into_bytes())
             }
-            CF_DIB => ("image/bmp".to_string(), bmp_from_dib(&format.bytes).unwrap_or_else(|| format.bytes.clone())),
-            CF_HDROP => ("x-special/gnome-copied-files".to_string(), uri_list_from_hdrop(&format.bytes).unwrap_or_else(|| format.bytes.clone())),
+            // A format that cannot be rebuilt byte-identically is DROPPED, not served as-is. The fallback
+            // this replaces was the asymmetry that cost the user their clipboard on the next paste: a DIB
+            // that does not decode was offered as `image/bmp` (a headerless blob), an HDROP that does not
+            // decode was offered as `x-special/gnome-copied-files` (a raw count-and-offsets blob), and
+            // `serve_all` reported success. `carry` already refuses to take such a format in the other
+            // direction; this is the same rule applied here.
+            CF_DIB => match bmp_from_dib(&format.bytes) {
+                Some(bmp) => ("image/bmp".to_string(), bmp),
+                None => continue,
+            },
+            CF_HDROP => match uri_list_from_hdrop(&format.bytes) {
+                Some(uris) => ("x-special/gnome-copied-files".to_string(), uris),
+                None => continue,
+            },
             id => {
                 let Some((mime, _)) = LINUX_MIME_IDS.iter().find(|(_, i)| *i == id) else {
                     continue;
@@ -497,6 +520,13 @@ pub fn set_clipboard(pocket: &Pocket) -> bool {
         types.push((mime, bytes));
     }
     if types.is_empty() {
+        // A CLEAR is only a clear when the pocket is genuinely empty. The two cases used to be the same
+        // branch, so a pocket holding only formats this platform cannot represent — a Windows CF_BITMAP, a
+        // CF_LOCALE, any registered id above 0xC200 — wiped the user's live clipboard and reported success,
+        // on the one path whose contract is "never destroy what you did not ask to destroy".
+        if !clear_is_honest(pocket) {
+            return false;
+        }
         // Clear: an empty offer list is the "the pocket holds nothing" restore. On data-control
         // a real clear exists; on X an offered empty text reads as an empty clipboard.
         if data_control::available() {
@@ -508,8 +538,41 @@ pub fn set_clipboard(pocket: &Pocket) -> bool {
     serve_all(types)
 }
 
+/// Is clearing the clipboard the honest response to this pocket?
+///
+/// Pure, and the whole of the decision the restore path makes. `pocket.formats.is_empty()` is a pocket that
+/// holds nothing; a pocket that holds only formats this platform cannot represent is a pocket we cannot
+/// restore, and answering "clear" to it destroys what the user actually had — the one thing this path must
+/// never do. Refusing instead lets the caller's rollback put the real clipboard back.
+#[must_use]
+fn clear_is_honest(pocket: &Pocket) -> bool {
+    pocket.formats.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
+    /// A restore must never destroy what it could not reproduce. This is the one rule the pocket write path
+    /// exists to keep, and it was decided by "did I end up with anything to offer" — so a pocket holding
+    /// only formats Linux cannot represent (a Windows CF_BITMAP, a CF_LOCALE, any id above 0xC200) cleared
+    /// the user's live clipboard and returned true.
+    #[test]
+    fn only_a_genuinely_empty_pocket_may_clear_the_clipboard() {
+        use crate::pocket::{ClipFormat, Pocket};
+        let empty = Pocket::default();
+        assert!(clear_is_honest(&empty), "a pocket that holds nothing restores as a clear");
+
+        for &unmappable in &[0x0002u32, 0x0001, 0x0400, 0xC201] {
+            let pocket = Pocket {
+                formats: vec![ClipFormat { id: unmappable, bytes: vec![0, 1, 2, 3] }],
+            };
+            assert!(
+                !clear_is_honest(&pocket),
+                "a pocket holding only format {unmappable:#06x} cannot be restored here, so clearing would \
+                 destroy the clipboard instead"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

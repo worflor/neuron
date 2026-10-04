@@ -541,6 +541,9 @@ pub fn listen(
 #[cfg(target_os = "linux")]
 pub fn listen(seconds: Option<u64>, on_event: impl FnMut(&ControlEvent), mut on_tick: impl FnMut()) {
     static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // Grabs, because this is the daemon: it is the input owner when it runs. Which means it must not be
+    // run alongside another grabbing pump in the same session — `neuron watch` (below) is the non-grabbing
+    // one for that, and the tray subscribes rather than pumping.
     linux::listen(seconds, &NEVER, true, true, on_event, move || {
         on_tick();
         std::time::Duration::from_millis(5)
@@ -667,7 +670,13 @@ pub fn listen_until(
     on_event: impl FnMut(&ControlEvent),
     on_tick: impl FnMut() -> std::time::Duration,
 ) {
-    linux::listen(seconds, stop, esc_stops, !esc_stops, on_event, on_tick);
+    // One listener owns the grabs. This entry point always grants it, because every caller of it wants the
+    // FULL pump — the resident dispatcher, the CLI daemon — and there is exactly one of those per process.
+    //
+    // It used to derive that from `!esc_stops`, so a caller that wanted "resident, but do not touch my
+    // keyboard" got a second grabbing listener: two EVIOCGRABs, two replay paths, every keystroke twice.
+    // A subscriber that must not grab is [`observe_controls`], and it is passive by construction.
+    linux::listen(seconds, stop, esc_stops, true, on_event, on_tick);
 }
 
 // ─────────────────────────── the live spine: configs -> one Engine ───────────────────────────

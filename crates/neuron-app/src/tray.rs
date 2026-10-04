@@ -385,44 +385,57 @@ fn register_hotkeys(map: &mut HashMap<String, TrayAction>) -> Option<GlobalHotKe
 /// down edge is the completing event, and chords whose keys span two physical keyboards do not
 /// trigger (hits are per-device, matching how the OS hotkey sees one keyboard).
 #[cfg(target_os = "linux")]
+/// Watch for the tray's own hotkey chords by SUBSCRIBING to the resident input pump.
+///
+/// # Why not a listener of its own
+///
+/// This used to call `controls::listen_until`, which on Linux is the full input pump: it opens every
+/// `/dev/input/event*` node and then asks each one whether it may grab it. The argument this call passed as
+/// "resident: ESC is a bindable key, not a quit signal" is the same argument the pump reads as "may grab" —
+/// so the comment and the flag said opposite things, and the watcher took a second EVIOCGRAB on every
+/// keyboard. Two listeners, two grabs, two replay paths: every non-suppressed keystroke and mouse event
+/// reached the desktop twice, which is what a gaming-guard user sees as "the keyboard echoes".
+///
+/// The subscription is the same one the GUI's press-to-bind capture uses: the resident pump is already
+/// decoding these events and publishing them, so a second reader of the same fds was never needed. One
+/// listener, one grab, any number of subscribers.
 fn spawn_evdev_hotkeys(tx: mpsc::SyncSender<QueuedEvent>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
-    use neuron::controls::listen_until;
+    use neuron::controls::observe_controls;
     let _ = neuron::worker::spawn_named("neuron-tray-hotkeys", move || {
-            const CTRL: (u16, u16) = (0x07, 0xE0);
-            const RCTRL: (u16, u16) = (0x07, 0xE4);
-            const ALT: (u16, u16) = (0x07, 0xE2);
-            const RALT: (u16, u16) = (0x07, 0xE6);
-            const H: (u16, u16) = (0x07, 0x0B);
-            const P: (u16, u16) = (0x07, 0x13);
-            const N: (u16, u16) = (0x07, 0x11);
-            let modifier = |hits: &[(u16, u16)], m: (u16, u16), other: (u16, u16)| {
-                hits.contains(&m) || hits.contains(&other)
+        const CTRL: (u16, u16) = (0x07, 0xE0);
+        const RCTRL: (u16, u16) = (0x07, 0xE4);
+        const ALT: (u16, u16) = (0x07, 0xE2);
+        const RALT: (u16, u16) = (0x07, 0xE6);
+        const H: (u16, u16) = (0x07, 0x0B);
+        const P: (u16, u16) = (0x07, 0x13);
+        const N: (u16, u16) = (0x07, 0x11);
+        let modifier = |hits: &[(u16, u16)], m: (u16, u16), other: (u16, u16)| {
+            hits.contains(&m) || hits.contains(&other)
+        };
+        // Dropping this unregisters the sink, which is also how the loop below ends.
+        let controls = observe_controls();
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            // A short wait so the stop flag is noticed promptly; the events themselves arrive as they
+            // happen, so this is a liveness poll and not a cadence.
+            let Ok(ev) = controls.recv_timeout(std::time::Duration::from_millis(100)) else { continue };
+            let hits = ev.hits.as_slice();
+            if !modifier(hits, CTRL, RCTRL) || !modifier(hits, ALT, RALT) {
+                continue;
+            }
+            let action = if hits.contains(&H) {
+                Some(TrayAction::ToggleHyperShift)
+            } else if hits.contains(&P) {
+                Some(TrayAction::ToggleWritesPaused)
+            } else if hits.contains(&N) {
+                Some(TrayAction::Open)
+            } else {
+                None
             };
-            listen_until(
-                None,
-                &stop,
-                false, // resident: ESC is a bindable key, not a quit signal
-                |ev| {
-                    let hits = ev.hits.as_slice();
-                    if !modifier(hits, CTRL, RCTRL) || !modifier(hits, ALT, RALT) {
-                        return;
-                    }
-                    let action = if hits.contains(&H) {
-                        Some(TrayAction::ToggleHyperShift)
-                    } else if hits.contains(&P) {
-                        Some(TrayAction::ToggleWritesPaused)
-                    } else if hits.contains(&N) {
-                        Some(TrayAction::Open)
-                    } else {
-                        None
-                    };
-                    if let Some(action) = action {
-                        let _ = tx.try_send(QueuedEvent::Action(action));
-                        wake_event_loop();
-                    }
-                },
-                || std::time::Duration::from_millis(50),
-            );
+            if let Some(action) = action {
+                let _ = tx.try_send(QueuedEvent::Action(action));
+                wake_event_loop();
+            }
+        }
     });
 }
 

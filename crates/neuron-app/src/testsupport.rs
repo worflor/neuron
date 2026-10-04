@@ -328,6 +328,92 @@ mod conventions {
         );
     }
 
+    // ── convention regression: exactly one input pump may grab the keyboard ────────────────────
+    //
+    // On Linux the input pump opens every `/dev/input/event*` node and asks each one for EVIOCGRAB when a
+    // gaming-mode policy wants it, then replays the pass-through through a virtual device of its own. Two
+    // such pumps in one session mean two grabs and two replay paths, so every non-suppressed keystroke and
+    // mouse event reaches the desktop twice.
+    //
+    // This happened: the tray's Wayland hotkey watcher called `controls::listen_until` and passed `false`
+    // for `esc_stops` with a comment saying "resident, and do not touch my keyboard" — while the pump read
+    // that same flag as "may grab". The flag now always grants the grab, and a watcher subscribes through
+    // `observe_controls` instead.
+    //
+    // The sweep is deliberately narrow: the grab argument is the FOURTH positional parameter of
+    // `linux::listen`, so this checks that every call site either grants it as the constant `true` or passes
+    // `false` with a comment on the line. A new caller has to say which of the two it is.
+    #[test]
+    fn one_input_pump_owns_the_keyboard_grab() {
+        let path = workspace_root().join("crates/neuron-core/src/controls.rs");
+        let content = std::fs::read_to_string(&path).expect("controls.rs");
+        let production = strip_test_region(&content);
+
+        // The grab is the FOURTH argument of `linux::listen`, so the call's argument list is parsed rather
+        // than the line scanned: the arguments span lines and a window wide enough to hold them also holds
+        // the closure body, where a `true` belonging to something else would be counted as a grant.
+        let mut owners = Vec::new();
+        let mut watchers = Vec::new();
+        let mut cursor = 0usize;
+        while let Some(at) = production[cursor..].find("linux::listen(") {
+            let open = cursor + at + "linux::listen".len();
+            let arguments = match argument_list(&production, open) {
+                Some(arguments) => arguments,
+                None => break,
+            };
+            cursor = open;
+            let line = production[..open].lines().count();
+            match arguments.get(3).map(String::as_str) {
+                Some("true") => owners.push(line),
+                Some("false") => watchers.push(line),
+                other => panic!(
+                    "controls.rs:{line} calls linux::listen with {:?} as its grab argument — pass `true` (an \
+                     input owner) or `false` (a watcher), literally",
+                    other.unwrap_or("nothing")
+                ),
+            }
+        }
+        assert_eq!(
+            owners.len(),
+            2,
+            "exactly two entry points may grab the keyboard: the resident pump (`listen_until`) and the CLI \
+             daemon (`listen`). A third means a second EVIOCGRAB in one session, so every keystroke reaches \
+             the desktop twice. Owners at lines {owners:?}; watchers at {watchers:?}"
+        );
+    }
+
+    /// The top-level arguments of a call whose opening paren is at `open`, or `None` if the source ends
+    /// first. Split on commas that are not inside a nested pair, so a closure argument stays whole.
+    fn argument_list(source: &str, open: usize) -> Option<Vec<String>> {
+        let mut depth = 0usize;
+        let mut arguments = Vec::new();
+        let mut current = String::new();
+        for ch in source[open..].chars() {
+            match ch {
+                '(' | '[' | '{' => {
+                    depth += 1;
+                    if depth > 1 {
+                        current.push(ch);
+                    }
+                }
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        arguments.push(current.trim().to_string());
+                        return Some(arguments);
+                    }
+                    current.push(ch);
+                }
+                ',' if depth == 1 => {
+                    arguments.push(current.trim().to_string());
+                    current.clear();
+                }
+                _ => current.push(ch),
+            }
+        }
+        None
+    }
+
     // ── convention regression: every production subprocess goes through the bounded IPC ─────────
     //
     // `neuron::ipc::run` is the project's one subprocess policy: a deadline, pipes drained as they
