@@ -166,7 +166,7 @@ fn with_state(body: impl FnOnce(&crate::app::X11, *mut core::ffi::c_void) -> Opt
 /// With one display open: intern the atoms, run `body`, close. The open-per-call discipline the
 /// focus arm uses — an Xlib Display is thread-bound, and these are all single short calls.
 
-/// Raise and focus `win`: the `_NET_ACTIVE_WINDOW` request, with source indication 2 ("pager") —
+/// Raise and focus `win`: the `_NET_ACTIVE_WINDOW` request, with source indication 2 (pager) —
 /// the value every WM honours for a request that is not a click, because a plain source of 1 is
 /// treated as a timestamped user click and a request with no timestamp gets ignored.
 pub fn activate(win: u64) -> bool {
@@ -196,7 +196,7 @@ pub fn set_above(win: u64, on: Option<bool>) -> bool {
             Some(false) => STATE_REMOVE,
             None => 2,
         };
-        request(d, x, win, atoms.net_wm_state, [action, atoms.state_above, 0, 1, 0])
+        request(d, x, win, atoms.net_wm_state, [action, atoms.state_above, 0, 2, 0])
     })
 }
 
@@ -205,7 +205,7 @@ pub fn set_fullscreen(win: u64, on: bool) -> bool {
     with_display(|x, d| {
         let atoms = Atoms::intern(x, d);
         let action = if on { STATE_ADD } else { STATE_REMOVE };
-        request(d, x, win, atoms.net_wm_state, [action, atoms.state_fullscreen, 0, 1, 0])
+        request(d, x, win, atoms.net_wm_state, [action, atoms.state_fullscreen, 0, 2, 0])
     })
 }
 

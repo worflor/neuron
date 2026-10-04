@@ -934,6 +934,14 @@ mod imp {
             }
         }
 
+        /// Microphone capture is not implemented on Windows in this build; the Linux audio_level
+        /// seam uses `CaptureCtl::open_capture` directly. This stub exists so the cross-platform
+        /// `audio_level::Sampler::open_meter` can compile on Windows.
+        #[must_use]
+        pub fn open_mic(_id: &str) -> Option<Self> {
+            None
+        }
+
         /// Open the meter on an EXACT endpoint id (capture OR render) — so a channel strip can show
         /// the live level of the specific device it controls, not just the default output. Mirror of
         /// [`VolumeCtl::open`], activating the meter interface instead of the volume one.

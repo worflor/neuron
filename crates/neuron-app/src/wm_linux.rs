@@ -19,7 +19,7 @@
 //!
 //! The Windows backend's window-manager calls cannot fail in a way the user could act on, so its
 //! methods return nothing. A Linux desktop CAN refuse, and it refuses for reasons that are worth
-//! reading: sway has no minimise, Hyprland's `pin` is not always-on-top, X11 has no client-side move.
+//! reading: sway has no minimise, Hyprland's `pin` is not always-on-top; X11 _NET_MOVERESIZE_WINDOW exists for client-side moves but is not yet implemented in Neuron.
 //! Those refusals are carried through the trait as `Result<(), String>` and end up in the status line
 //! verbatim, which is the difference between a port and a placeholder that says "unavailable".
 //!

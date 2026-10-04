@@ -223,12 +223,15 @@ also set an explicit PNG `path` and `clipboard` destination. The native screensh
 Windows-only. Headless CLI/daemon screen and window captures report their completion to stderr;
 region selection requires the resident app overlay and is refused immediately by the CLI/daemon.
 
-### config, status, reload
+### config, status, reload, seams
 
 `config path`; `config app list|get KEY|set KEY VALUE|unset KEY` for the GUI's `app.toml` (notifications,
 accents, phoenix, start_minimized, the CONNECTIONS settings, ...; values are type- and range-checked;
 secrets such as the OBS password are never read or written here). `status` gives version, run root,
-whether the app runs, the active profile and counts. `reload` signals the app.
+whether the app runs, the active profile and counts. `reload` signals the app. `seams` reports the
+Linux desktop seam resolution: which provider names the focused window, which one acts on windows,
+and for each act verb whether the resolved provider can do it or says what to use instead. On Windows
+it reports the single available act provider (Win32).
 
 ### dump, apply: the whole setup
 

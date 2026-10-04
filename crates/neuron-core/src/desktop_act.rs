@@ -87,8 +87,10 @@ impl Caps {
         cursor_warp: true,
     };
 
-    /// X11: EWMH covers focus, minimise, above and fullscreen; there is no client-side move, and the
-    /// pointer is real — the one place on Linux where the pointer is exact rather than last-known.
+    /// X11: EWMH covers focus, minimise, above and fullscreen. _NET_MOVERESIZE_WINDOW (EWMH §4.2)
+    /// exists for client-side window moves, but is not yet implemented in Neuron; move_to is false
+    /// until it is. The pointer is exact here — the one place on Linux where the pointer position
+    /// is real rather than last-known.
     const X11: Caps = Caps {
         focus: true,
         move_to: false,
