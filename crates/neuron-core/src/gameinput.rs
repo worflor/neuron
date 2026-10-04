@@ -398,7 +398,7 @@ fn run() {
                         motion.release();
                     }
                 }
-                let dev = analog.device(&pad.path);
+                let dev = analog.device(&pad.path, Some(crate::registry::CanonicalPid::of(pad.pid)));
                 let mut hits = standard.button_hits();
                 hits.extend(dev.observe(&standard.values(), epoch.elapsed().as_millis() as u64));
                 crate::analog::publish_sticks(&pad.path, dev.sticks());

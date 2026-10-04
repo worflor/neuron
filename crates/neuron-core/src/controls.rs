@@ -4089,7 +4089,8 @@ pub(crate) mod win {
                                             crate::layout::note_report(vid, pid);
                                             hits.extend(pad.button_hits());
                                             let now = analog_epoch.elapsed().as_millis() as u64;
-                                            let dev = analog.device(&path);
+                                            // The HID report names the device's pid, so its sticks can say which device they are.
+                                            let dev = analog.device(&path, Some(crate::registry::CanonicalPid::of(pid)));
                                             hits.extend(dev.observe(&pad.values(), now));
                                             crate::analog::publish_sticks(&path, dev.sticks());
                                         } else {
@@ -4116,7 +4117,10 @@ pub(crate) mod win {
                                                     }
                                                 }
                                                 let now = analog_epoch.elapsed().as_millis() as u64;
-                                                let dev = analog.device(&path);
+                                                // The HID report names the device's pid, so its sticks can say which device they are.
+                                                // This branch has no decoded pid, so the identity comes from
+                                                // the HID path — which is where it lives on Windows.
+                                                let dev = analog.device(&path, super::source_pid(&pid_from_path(&path)));
                                                 hits.extend(dev.observe(&values, now));
                                                 sticks = dev.sticks();
                                             }
