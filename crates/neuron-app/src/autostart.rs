@@ -707,7 +707,13 @@ mod tests {
         assert_eq!(Mechanism::for_session(Session::X11), Mechanism::DesktopFile);
         assert_eq!(Mechanism::for_session(Session::Wlroots), Mechanism::SystemdUserUnit);
         assert_eq!(Mechanism::for_session(Session::Hyprland), Mechanism::SystemdUserUnit);
-        assert_eq!(Mechanism::for_session(Session::Unknown), Mechanism::SystemdUserUnit);
+        // Every desktop that ships a session manager takes the desktop file, INCLUDING an unknown one:
+        // the session manager is the thing that decides, and a user on a session nobody here can name is
+        // more likely to have one than not. The old answer here sent every unnamed Wayland session to the
+        // systemd unit, which is a unit that session manager may ignore entirely.
+        assert_eq!(Mechanism::for_session(Session::Unknown), Mechanism::DesktopFile);
+        assert_eq!(Mechanism::for_session(Session::Cosmic), Mechanism::DesktopFile);
+        assert_eq!(Mechanism::for_session(Session::Xfce), Mechanism::DesktopFile);
         // The label is what the user reads back; it must name the mechanism, not just say "on".
         assert!(Mechanism::SystemdUserUnit.label().contains("systemd"));
         assert!(Mechanism::DesktopFile.label().contains("desktop session"));
