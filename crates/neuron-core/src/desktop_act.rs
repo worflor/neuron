@@ -416,11 +416,19 @@ pub(crate) fn move_to_in(provider: &str, window: &Window, x: i32, y: i32) -> Res
             }
         }
         p if p == crate::desktop::HYPRLAND => {
-            // `movewindowpixel` takes a relative delta by default and an ABSOLUTE position with its
-            // `exact` form — Hyprland's own `resizeparams` grammar, documented as "exact followed by
-            // an exact vec2". The absolute form is what this needs: a delta's origin is the pointer
-            // on that compositor, so a delta computed from the window's rect would land somewhere
-            // else and still exit 0.
+            // `movewindowpixel` takes ONE argument: `exact X Y,window` — the position and the window
+            // selector joined by a comma, no space after it (the official `hyprland` crate builds
+            // `movewindowpixel{sep}{pos},{win}`, and Hyprland's own issue #2246 ends with "no space
+            // after comma allowed"). This used to be six argv entries — `exact`, the two coordinates
+            // and the selector as separate words — which hyprctl read as a position arg of `exact`
+            // and then stray words: the command either errored or, worse, acted on the ACTIVE window,
+            // which is exactly the wrong-window case this chain exists to prevent. A window on another
+            // output would have been moved instead of this one, and the read-back would have reported
+            // it as a failure of the target rather than a move of the wrong one.
+            //
+            // The `exact` form is the ABSOLUTE position; the default is a delta whose origin is the
+            // pointer on that compositor, so a delta computed from the window's rect would land
+            // somewhere else and still exit 0.
             let target = format!("address:{:#x}", window.id);
             let moved = ipc_within(
                 &budget,
@@ -428,10 +436,7 @@ pub(crate) fn move_to_in(provider: &str, window: &Window, x: i32, y: i32) -> Res
                 &[
                     "dispatch".into(),
                     "movewindowpixel".into(),
-                    "exact".into(),
-                    x.to_string(),
-                    y.to_string(),
-                    target.clone(),
+                    format!("exact {x} {y},{target}"),
                 ],
             ) && ipc_within(&budget, "hyprctl", &["dispatch".into(), "focuswindow".into(), target.clone()]);
             match crate::desktop_verify::move_verified_until(budget.until(), window, (x, y), || moved) {
@@ -523,6 +528,15 @@ pub(crate) fn toggle_fullscreen_in(provider: &str, window: &Window) -> Result<bo
             .ok_or_else(|| "no X window manager answered the request".to_string()),
         p if p == crate::desktop::SWAY || p == crate::desktop::I3 => {
             let tool = if p == crate::desktop::SWAY { "swaymsg" } else { "i3-msg" };
+            // `[con_id] fullscreen` is a TOGGLE, so the current state decides whether to dispatch at
+            // all. Dispatching unconditionally and then verifying "is it fullscreen" meant an
+            // already-fullscreen window was toggled OUT of fullscreen and reported as a failure — the
+            // one case where the verb's answer was a lie in the direction that looks like a bug. The
+            // window's own `fullscreen` field is the desktop's published state, which is the same fact
+            // the read-back polls; consulting it first is what makes the toggle a decision.
+            if window.fullscreen {
+                return Ok(true);
+            }
             let criteria = format!("[con_id={}] fullscreen", window.id);
             let dispatched = || ipc_within(&budget, tool, &[criteria.clone()]);
             match crate::desktop_verify::fullscreen_verified_until(budget.until(), window, dispatched) {
@@ -775,7 +789,12 @@ mod tests {
         assert_eq!(
             recorded(),
             [
-                "hyprctl dispatch movewindowpixel exact 100 200 address:0x2a",
+                // ONE argument: `exact X Y,window`, comma-joined, no space after the comma. The
+                // official `hyprland` crate builds `movewindowpixel{sep}{pos},{win}`; Hyprland's
+                // issue #2246 ends with "no space after comma allowed". The six-word form this used
+                // to pin was read as a position arg of `exact` plus stray words, and either errored
+                // or moved the ACTIVE window — the wrong-window case the chain exists to prevent.
+                "hyprctl dispatch movewindowpixel exact 100 200,address:0x2a",
                 "hyprctl dispatch focuswindow address:0x2a",
             ]
         );

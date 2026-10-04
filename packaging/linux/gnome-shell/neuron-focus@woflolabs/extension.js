@@ -217,12 +217,19 @@ export default class NeuronDesktopExtension {
             invocation.return_value(new GLib.Variant('(bs)', [false, `no window with id ${id}`]));
             return;
         }
-        if (win.is_above())
+        // The reply is (ok, now_above): ok is whether the TOGGLE succeeded, and now_above is the
+        // state the window is in afterwards. This used to answer with the new state in the ok slot,
+        // so unpinning a window — a successful toggle to "not above" — came back as (false, 'false'),
+        // which the client reads as "the shell refused". Every unpin errored, and the pin preview
+        // could never be taken down.
+        const was = win.is_above();
+        if (was)
             win.unmake_above();
         else
             win.make_above();
         const now = win.is_above();
-        invocation.return_value(new GLib.Variant('(bs)', [now, now ? 'true' : 'false']));
+        const ok = now != was;
+        invocation.return_value(new GLib.Variant('(bs)', [ok, now ? 'true' : 'false']));
     }
 
     /**

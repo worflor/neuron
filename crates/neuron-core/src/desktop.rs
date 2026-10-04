@@ -400,7 +400,20 @@ fn sway_msg(args: &[&str]) -> Option<String> {
 
 fn sway_walk(node: &Value, out: &mut Vec<Window>) {
     let Some(obj) = node.as_object() else { return };
-    if let Some(app_id) = obj.get("app_id").and_then(Value::as_str) {
+    // sway publishes `app_id: null` and `shell: "xwayland"` for XWayland windows — the class lives in
+    // `window_properties.class` instead. Requiring a string app_id made every XWayland window
+    // invisible to summon/banish/kill, and on a Wayland session most games are XWayland. The class
+    // fallback is the same field the sway bar itself shows for those windows.
+    let app_id = obj
+        .get("app_id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            obj.get("window_properties")
+                .and_then(|props| props.get("class"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or_default();
+    if !app_id.is_empty() {
         // A floating/split container can repeat its app_id on the parent; only real leaves carry
         // a pid, and only leaves are windows.
         if let Some(pid) = obj.get("pid").and_then(Value::as_u64) {
@@ -410,8 +423,14 @@ fn sway_walk(node: &Value, out: &mut Vec<Window>) {
                 title: obj.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
                 app_id: app_id.to_string(),
                 focused: obj.get("focused").and_then(Value::as_bool).unwrap_or(false),
-                minimized: false,
-                fullscreen: false,
+                minimized: obj.get("minimized").and_then(Value::as_bool).unwrap_or(false),
+                // sway publishes `fullscreen_mode` on every node: 0 is not fullscreen, 1 is. This was
+                // hardcoded to false, which made the act arm's read-back poll a value that could never
+                // be true — a successful fullscreen was reported as "accepted but it did not happen".
+                fullscreen: obj
+                    .get("fullscreen_mode")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|mode| mode != 0),
                 rect: sway_rect(obj),
             });
         }
@@ -439,30 +458,52 @@ pub fn i3_windows() -> Option<Vec<Window>> {
     std::env::var_os("I3SOCK")?;
     let raw = query("i3-msg", &["-t", "get_tree"])?;
     let tree: Value = serde_json::from_str(&raw).ok()?;
-    let nodes = tree.as_array()?;
+    // GET_TREE answers with ONE root node, not an array of them — i3's `src/ipc.c` calls
+    // `dump_node(gen, croot, false)` on the single root container. Reading it as an array made
+    // `i3_windows()` return None on every real i3 session, so the whole i3 arm was invisible.
     let mut out = Vec::new();
-    for node in nodes {
-        // i3 names a node "leaf" when it holds an application.
-        if node.get("type").and_then(Value::as_str) != Some("leaf") {
-            continue;
-        }
-        let class = node
+    i3_walk(&tree, &mut out);
+    Some(out)
+}
+
+/// Walk i3's tree, which is `nodes` (tiled) and `floating_nodes` (floating) at every level.
+///
+/// The protocol facts are i3's own (`src/ipc.c` and docs/ipc.html): a node's type is one of
+/// root, output, workspace, con, floating_con or dockarea — there is no "leaf" — and a node is a
+/// WINDOW when its `window` field is the X11 window id rather than null. i3 publishes no `pid`
+/// (that is a Sway extension), so the pid here is honestly 0, and `app_id` is Sway's name for the
+/// same field: i3's class lives in `window_properties.class`.
+fn i3_walk(node: &Value, out: &mut Vec<Window>) {
+    let Some(obj) = node.as_object() else { return };
+    if obj.get("window").and_then(Value::as_u64).is_some() {
+        let class = obj
             .get("window_properties")
             .and_then(|props| props.get("class"))
             .and_then(Value::as_str)
             .unwrap_or_default();
         out.push(Window {
-            id: node.get("id").and_then(Value::as_u64).unwrap_or_default(),
-            pid: node.get("pid").and_then(Value::as_u64).unwrap_or_default() as u32,
-            title: node.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
+            id: obj.get("id").and_then(Value::as_u64).unwrap_or_default(),
+            // i3 does not publish a pid. 0 is the honest answer, not a guess at one.
+            pid: 0,
+            title: obj.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
             app_id: class.to_string(),
-            focused: node.get("focus").and_then(Value::as_bool).unwrap_or(false),
+            focused: obj.get("focused").and_then(Value::as_bool).unwrap_or(false),
             minimized: false,
-            fullscreen: false,
-            rect: None,
+            // i3 publishes `fullscreen_mode` on every node: 0 none, 1 on output, 2 global.
+            fullscreen: obj
+                .get("fullscreen_mode")
+                .and_then(Value::as_u64)
+                .is_some_and(|mode| mode != 0),
+            rect: sway_rect(obj),
         });
     }
-    Some(out)
+    for key in ["nodes", "floating_nodes"] {
+        if let Some(nodes) = obj.get(key).and_then(Value::as_array) {
+            for child in nodes {
+                i3_walk(child, out);
+            }
+        }
+    }
 }
 
 /// Hyprland's focused window. `hyprctl -j activewindow` is a single object, so this is one window
@@ -772,33 +813,88 @@ mod tests {
         assert_eq!(focused.rect, Some((0, 0, 800, 600)));
     }
 
-    /// i3's tree is flat and marks leaves by type, not by app id — a shape that would parse as zero
-    /// windows if the sway walker were reused.
+    /// i3's tree is ONE root node, nested, and a window is a node whose `window` field is the X11
+    /// window id — not a "leaf" type (i3 has no such type) and not an array of nodes.
+    ///
+    /// The fixture is i3's own documented shape (docs/ipc.html, trimmed): a root, an output, a
+    /// workspace, a tiled con holding a window, and a floating con in `floating_nodes`. The old test
+    /// pinned an array of `type: "leaf"` nodes with a `pid` — a shape no i3 has ever produced, which
+    /// is why `i3_windows()` returned None on every real i3 session while its test stayed green.
     #[test]
-    fn the_i3_tree_keeps_only_leaves() {
+    fn the_i3_tree_is_one_root_and_a_window_is_a_node_with_an_x11_id() {
         let tree: Value = serde_json::from_str(
-            r#"[
-              {"id":1,"name":"root","type":"root","focused":false},
-              {"id":2,"name":"split","type":"con","focused":false},
-              {"id":3,"name":"editor","type":"leaf","focused":true,"pid":77,
-               "window_properties":{"class":"nvim"}}
-            ]"#,
+            r#"{
+              "id": 6875648, "name": "root", "type": "root", "focused": false,
+              "nodes": [
+                { "id": 6878320, "name": "LVDS1", "type": "output", "focused": false,
+                  "nodes": [
+                    { "id": 6880464, "name": "1", "type": "workspace", "focused": false,
+                      "fullscreen_mode": 0,
+                      "nodes": [
+                        { "id": 6929968, "name": "nvim", "type": "con", "focused": true,
+                          "window": 12582918, "fullscreen_mode": 1,
+                          "window_properties": { "class": "nvim", "instance": "nvim" },
+                          "rect": { "x": 0, "y": 18, "width": 1280, "height": 782 } }
+                      ],
+                      "floating_nodes": [
+                        { "id": 6931312, "name": "popup", "type": "floating_con", "focused": false,
+                          "window": 12582919, "fullscreen_mode": 0,
+                          "window_properties": { "class": "xpad" },
+                          "rect": { "x": 100, "y": 100, "width": 200, "height": 100 } }
+                      ] }
+                  ] }
+              ]
+            }"#,
         )
         .expect("tree");
-        let nodes = tree.as_array().expect("array");
-        let leaves: Vec<&Value> = nodes
-            .iter()
-            .filter(|node| node.get("type").and_then(Value::as_str) == Some("leaf"))
-            .collect();
-        assert_eq!(leaves.len(), 1);
-        assert_eq!(leaves[0].get("pid").and_then(Value::as_u64), Some(77));
-        assert_eq!(
-            leaves[0]
-                .get("window_properties")
-                .and_then(|props| props.get("class"))
-                .and_then(Value::as_str),
-            Some("nvim")
-        );
+        // The root is an object, not an array — the shape the old code read with `as_array()?`.
+        assert!(tree.is_object(), "GET_TREE answers with one root node");
+        let mut out = Vec::new();
+        i3_walk(&tree, &mut out);
+        assert_eq!(out.len(), 2, "the tiled window and the floating one");
+
+        let nvim = out.iter().find(|w| w.app_id == "nvim").expect("the tiled window");
+        assert_eq!(nvim.id, 6929968);
+        assert_eq!(nvim.pid, 0, "i3 publishes no pid; 0 is the honest answer");
+        assert!(nvim.focused);
+        assert!(nvim.fullscreen, "fullscreen_mode 1 is fullscreen");
+        assert_eq!(nvim.rect, Some((0, 18, 1280, 800)));
+
+        let popup = out.iter().find(|w| w.app_id == "xpad").expect("the floating window");
+        assert!(!popup.fullscreen, "fullscreen_mode 0 is not fullscreen");
+        assert_eq!(popup.rect, Some((100, 100, 300, 200)));
+    }
+
+    /// sway publishes `app_id: null` and `shell: "xwayland"` for XWayland windows — the class lives
+    /// in `window_properties.class` — and `fullscreen_mode` on every node.
+    ///
+    /// Both were unread: requiring a string app_id made every XWayland window invisible to
+    /// summon/banish/kill (and on a Wayland session most games are XWayland), and hardcoding
+    /// fullscreen to false made the act arm's read-back poll a value that could never be true, so a
+    /// successful fullscreen was reported as "accepted but it did not happen".
+    #[test]
+    fn sway_publishes_xwayland_windows_by_their_class_and_their_fullscreen_mode() {
+        let tree: Value = serde_json::from_str(
+            r#"{
+              "id":1,"name":"root","type":"output","focused":false,"app_id":null,
+              "nodes":[
+                {"id":2,"name":"term","type":"con","focused":false,"app_id":"foot",
+                  "nodes":[
+                    {"id":3,"name":"game","type":"leaf","pid":0,"app_id":null,
+                     "shell":"xwayland","fullscreen_mode":1,"focused":true,
+                     "window_properties":{"class":"steam_app_12345"},
+                     "rect":{"x":0,"y":0,"width":1920,"height":1080}}
+                  ]}
+              ]}"#,
+        )
+        .expect("tree");
+        let mut out = Vec::new();
+        sway_walk(&tree, &mut out);
+        assert_eq!(out.len(), 1, "an XWayland window is still a window");
+        let game = &out[0];
+        assert_eq!(game.app_id, "steam_app_12345", "the class is the app id for XWayland");
+        assert!(game.fullscreen, "fullscreen_mode 1 is fullscreen, not a hardcoded false");
+        assert_eq!(game.pid, 0, "sway publishes pid 0 for XWayland windows");
     }
 
     /// Hyprland's answer is one object whose pid may arrive as a number OR as a string (it changes

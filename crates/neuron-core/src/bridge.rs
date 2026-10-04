@@ -296,6 +296,40 @@ mod tests {
         }
     }
 
+    /// `ToggleAbove` answers (ok, now_above) — and `ok` is whether the TOGGLE succeeded, not the new
+    /// state.
+    ///
+    /// The extension used to put the new state in the ok slot, so unpinning a window — a successful
+    /// toggle to "not above" — came back as `(false, 'false')`, which the client reads as "the shell
+    /// refused" (`parse_pair` maps `(false, …)` to `Err`). Every unpin errored, and a pin preview could
+    /// never be taken down. The pin test passed because pinning answers `(true, 'true')`, which is the
+    /// same under both readings — the shape only differs on the way back down.
+    #[test]
+    fn toggle_above_answers_the_toggles_success_not_the_new_state() {
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../packaging/linux/gnome-shell/neuron-focus@woflolabs/extension.js"
+        ))
+        .expect("the bundled extension source");
+        let body: String = source
+            .lines()
+            .map(|line| match line.find("//") {
+                Some(at) => line[..at].to_string(),
+                None => line.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            body.contains("const ok = now != was;"),
+            "ToggleAbove must answer with the toggle's SUCCESS in the ok slot. Answering with the new \
+             state makes every unpin read as a refusal, because the client maps (false, …) to Err."
+        );
+        assert!(
+            body.contains("[ok, now ? 'true' : 'false']"),
+            "the second element must be the state the window is in AFTER the toggle"
+        );
+    }
+
     /// The enumeration the shipped extension performs must be an API the shell actually exposes.
     ///
     /// The method-list test above is self-referential by construction: it checks the client against the
