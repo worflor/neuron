@@ -59,6 +59,28 @@ pub fn request_instrument(id: u32) {
     INSTRUMENT_REQ.store(id, Ordering::SeqCst);
 }
 
+/// Does this platform run the live weave — the cast capture that turns a primed instrument into
+/// something on screen?
+///
+/// One answer, asked by the callers that are about to claim an instrument is on its way. The weave
+/// service is a Win32 raw-input capture today: off Windows its loop waits for prompts and does nothing
+/// else, so a request written into [`INSTRUMENT_REQ`] was read by nobody and the status line still said
+/// "primed". Five verbs reported success for an instrument that could not appear.
+#[must_use]
+pub fn instruments_live() -> bool {
+    cfg!(windows)
+}
+
+/// What to say instead, where they are not. Phrased as the sibling refusal (`glance::toggle`): what is
+/// missing, and what the platform does instead.
+#[must_use]
+pub fn instrument_refusal(what: &str) -> String {
+    format!(
+        "{what}: the live cast capture is Windows-only — the trigger still binds, and the {what} will work \
+         as soon as neuron drives this compositor directly; nothing on screen was opened"
+    )
+}
+
 /// The primed dial's target code, read when instrument 3 lands.
 static DIAL_TARGET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 

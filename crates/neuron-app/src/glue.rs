@@ -5371,20 +5371,30 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let w = app.as_weak();
         // the try-buttons: open an instrument for real, right now — the playground IS the app.
         app.global::<State>().on_try_teleport(move || {
-            crate::beacon::request_instrument(1);
+            // The playground says the same thing the trigger path says, because it IS the same path — and
+            // on a platform with no live cast capture it says the honest refusal instead of "primed".
+            let line: SharedString = if crate::beacon::instruments_live() {
+                crate::beacon::request_instrument(1);
+                "teleport primed \u{2014} hold your trigger and drag the ghost \u{00b7} rest on a window to peek \u{00b7} esc backs out".into()
+            } else {
+                crate::beacon::instrument_refusal("teleport").into()
+            };
             if let Some(app) = w.upgrade() {
-                app.global::<State>()
-                    .set_status_line("teleport primed \u{2014} hold your trigger and drag the ghost \u{00b7} rest on a window to peek \u{00b7} esc backs out".into());
+                app.global::<State>().set_status_line(line);
             }
         });
     });
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
         app.global::<State>().on_try_whiteboard(move || {
-            crate::beacon::request_instrument(2);
+            let line: SharedString = if crate::beacon::instruments_live() {
+                crate::beacon::request_instrument(2);
+                "whiteboard opening \u{2014} hold your trigger to ink \u{00b7} esc closes (ink stays)".into()
+            } else {
+                crate::beacon::instrument_refusal("whiteboard").into()
+            };
             if let Some(app) = w.upgrade() {
-                app.global::<State>()
-                    .set_status_line("whiteboard opening \u{2014} hold your trigger to ink \u{00b7} esc closes (ink stays)".into());
+                app.global::<State>().set_status_line(line);
             }
         });
     });

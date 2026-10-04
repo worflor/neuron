@@ -1567,14 +1567,23 @@ fn run_intent_recording(
     // button, app rule — the n-style promise.
     match intent {
         Intent::Teleport => {
+            if !crate::beacon::instruments_live() {
+                return crate::beacon::instrument_refusal("teleport");
+            }
             crate::beacon::request_instrument(1);
             return "teleport primed \u{2014} hold the trigger and drag the ghost".into();
         }
         Intent::Whiteboard => {
+            if !crate::beacon::instruments_live() {
+                return crate::beacon::instrument_refusal("whiteboard");
+            }
             crate::beacon::request_instrument(2);
             return "whiteboard opening".into();
         }
         Intent::Knockback => {
+            if !crate::beacon::instruments_live() {
+                return crate::beacon::instrument_refusal("knockback");
+            }
             crate::beacon::request_instrument(5);
             return "knockback \u{2014} the familiar wakes; drum on the trigger".into();
         }
@@ -1596,6 +1605,9 @@ fn run_intent_recording(
         Intent::Echo => return "echo is handled by the dispatch executor".into(),
         // DIAL: prime the analog knob — the next hold slides it (app weave service).
         Intent::Dial(target) => {
+            if !crate::beacon::instruments_live() {
+                return crate::beacon::instrument_refusal("dial");
+            }
             crate::beacon::prime_dial(*target);
             return "dial primed \u{2014} hold the trigger and slide (up = more)".into();
         }
@@ -1610,6 +1622,9 @@ fn run_intent_recording(
         Intent::Undo => return undo_latest(devices),
         // CONTROL CENTER: prime the system-state glance — the next hold opens it.
         Intent::Control => {
+            if !crate::beacon::instruments_live() {
+                return crate::beacon::instrument_refusal("control center");
+            }
             crate::beacon::request_instrument(6);
             return "control center primed \u{2014} hold the trigger to glance".into();
         }

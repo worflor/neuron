@@ -210,7 +210,19 @@ fn main() {
         }
     };
     #[cfg(not(windows))]
-    let shutdown_listener = Some(shutdown::Listener::new());
+    let shutdown_listener = {
+        let listener = shutdown::Listener::new();
+        // Said out loud, because a silent failure here is invisible in exactly the way that hurts: this
+        // instance runs fine and simply cannot be asked to quit by the next one. The Windows arm above
+        // reports the same fact the same way.
+        if !listener.is_bound() {
+            eprintln!(
+                "neuron-app: no shutdown endpoint — another instance is already running, or this session has no \
+                 runtime dir; --shutdown-existing will not reach this one"
+            );
+        }
+        Some(listener)
+    };
     let safe = std::env::args().any(|a| a == "--safe");
     let respawned = std::env::args().any(|a| a == "--respawned");
     let startup_mode = initial_runtime_mode(safe);
@@ -385,75 +397,10 @@ fn main() {
             let _ = RegisterApplicationRestart(cmd.as_ptr(), 4 | 8);
         }
     }
-    // The Linux phoenix: no OS restart manager exists for user sessions, so the process stands
-    // in for one. SIGSEGV/SIGBUS/SIGABRT get a handler that re-execs THIS binary with
-    // `--tray --respawned` — fork+exec and `write` are the async-signal-safe subset, which is
-    // why the breadcrumb is one raw line and the flight recorder is NOT dumped from the
-    // handler. The anti-crash-loop rule the Windows restart manager enforces at 60 s is ours
-    // here: a fault inside the first second of uptime re-execs nothing (a spawn-crashing
-    // binary must not machine-gun the session).
+    // The Linux phoenix — see `mod phoenix`.
     #[cfg(target_os = "linux")]
-    {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static START_SECS: AtomicU64 = AtomicU64::new(0);
-        START_SECS.store(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
-            Ordering::Relaxed,
-        );
-        unsafe extern "C" fn fault_relaunch(sig: libc::c_int) {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let started = START_SECS.load(std::sync::atomic::Ordering::Relaxed);
-            if now.saturating_sub(started) > 1 {
-                // SAFETY: fork is async-signal-safe; the child immediately execs.
-                if libc::fork() == 0 {
-                    let exe = std::env::args().next().unwrap_or_default();
-                    // SAFETY: argv arrays are NUL-terminated; env is inherited.
-                    if let (Ok(exe_c), Ok(tray), Ok(resp)) = (
-                        std::ffi::CString::new(exe.as_bytes()),
-                        std::ffi::CString::new("--tray"),
-                        std::ffi::CString::new("--respawned"),
-                    ) {
-                        let ptrs = [exe_c.as_ptr(), tray.as_ptr(), resp.as_ptr(), std::ptr::null()];
-                        libc::execv(exe_c.as_ptr(), ptrs.as_ptr());
-                    }
-                    libc::_exit(127);
-                }
-            }
-            // One raw breadcrumb line so native deaths stay diagnosable without Event Viewer.
-            let sig_text = format!("[native fault] sig={sig}\n");
-            if let Ok(path) = std::ffi::CString::new(
-                crate::flight::crash_log_path().to_string_lossy().as_bytes().to_vec(),
-            ) {
-                // SAFETY: open(O_APPEND)/write/close on one small buffer — async-signal-safe.
-                let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o600);
-                if fd >= 0 {
-                    libc::write(fd, sig_text.as_ptr().cast(), sig_text.len());
-                    libc::close(fd);
-                }
-            }
-            libc::_exit(128 + sig);
-        }
-        if prefs::phoenix() {
-            for sig in [libc::SIGSEGV, libc::SIGBUS, libc::SIGABRT] {
-                // SAFETY: sigaction wiring a handler whose body only uses async-signal-safe calls.
-                unsafe {
-                    let mut mask: libc::sigset_t = std::mem::zeroed();
-                    libc::sigemptyset(&raw mut mask);
-                    let action = libc::sigaction {
-                        sa_sigaction: fault_relaunch as libc::sighandler_t,
-                        sa_mask: mask,
-                        sa_flags: 0,
-                        sa_restorer: None,
-                    };
-                    libc::sigaction(sig, &action, std::ptr::null_mut());
-                }
-            }
-        }
-    }
+    phoenix::install();
+
     flight::trace("life", "app start", 0);
 
     // Move the historical task name and Run-key launcher into the current Limited task. The task
@@ -1335,5 +1282,211 @@ mod startup_policy_tests {
         assert_eq!(status_kind("python installed"), "info");
         assert_eq!(status_kind("capture cancelled"), "info");
         assert_eq!(status_kind("ready"), "info");
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod phoenix {
+// The Linux phoenix: no OS restart manager exists for user sessions, so the process stands in for
+// one. SIGSEGV/SIGBUS/SIGABRT get a handler that re-execs THIS binary with `--tray --respawned`.
+//
+// # The handler allocates NOTHING
+//
+// `fork`, `execv`, `write`, `open`, `close` and `_exit` are async-signal-safe. `malloc` is not, and
+// neither is anything built on it. This handler used to `format!` a breadcrumb, build three
+// `CString`s and ask `std::env::args()` for the executable — all AFTER the fork, in a process with
+// dozens of live threads. If another thread held the allocator's lock when the fault arrived (or the
+// fault arrived inside the allocator, which is exactly what a SIGSEGV in a hot path can be), the child
+// deadlocked holding it, the respawn never happened, and the breadcrumb never got written either — the
+// one thing the handler exists to leave behind. So everything is prepared before the handler is
+// installed: the executable path, the argument vector, the log path and the start time all exist as
+// plain data by the time a signal can arrive, and the handler's only work is syscalls.
+//
+// The anti-crash-loop rule the Windows restart manager enforces at 60 s is ours here: a fault inside
+// the first second of uptime re-execs nothing, so a spawn-crashing binary cannot machine-gun the
+// session.
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::OnceLock;
+
+    /// Monotonic seconds since some fixed point, read with the syscall directly so the handler never
+    /// touches the `Instant` machinery (which allocates its first reading per thread).
+    fn monotonic_secs() -> u64 {
+        let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+        // SAFETY: `ts` is a live, correctly aligned `timespec`, and CLOCK_MONOTONIC is one of the two
+        // clocks POSIX allows a signal handler to read.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) } != 0 {
+            return 0;
+        }
+        ts.tv_sec as u64
+    }
+
+    /// Everything the handler needs, built once at startup and read-only afterwards.
+    ///
+    /// A `*const c_char` is not `Sync`, and this is the one place where saying so is correct: the
+    /// pointers are written once, before any handler exists, and only read afterwards.
+    struct Relaunch {
+        /// Owns the three strings `argv` points into. It has to: a pointer to a `CString` that has
+        /// been dropped is a pointer to freed memory, and a version of this struct that kept only the
+        /// vector was caught by the test below reading its own executable path back as garbage — a crash
+        /// handler that execs freed memory restarts the process into nothing.
+        _exe: std::ffi::CString,
+        _tray: std::ffi::CString,
+        _respawned: std::ffi::CString,
+        argv: [*const libc::c_char; 4],
+        log: std::ffi::CString,
+        started: u64,
+    }
+
+    // SAFETY: `argv` points into the `CString`s this struct owns, both built in `prepare` before the
+    // signal handlers are installed; nothing writes to them afterwards, and `log` is only read. Both
+    // traits are needed because a `static` requires `Sync`, and a static's initialiser must be `Send`.
+    unsafe impl Sync for Relaunch {}
+    // SAFETY: as above — the value is immutable once `prepare` returns.
+    unsafe impl Send for Relaunch {}
+
+    static RELAUNCH: OnceLock<Relaunch> = OnceLock::new();
+    static PREPARED: AtomicBool = AtomicBool::new(false);
+    static START_SECS: AtomicU64 = AtomicU64::new(0);
+
+    /// Build the handler's data. Runs at startup, in the ordinary world, where allocating is fine.
+    fn prepare() -> bool {
+        if PREPARED.load(Ordering::Relaxed) {
+            return RELAUNCH.get().is_some();
+        }
+        let exe = std::env::current_exe().or_else(|_| {
+            std::env::args().next().map(std::path::PathBuf::from).ok_or(std::io::Error::other("no argv0"))
+        });
+        let (Ok(exe), Ok(tray), Ok(respawned), Ok(log)) = (
+            exe.and_then(|exe| {
+                std::ffi::CString::new(exe.to_string_lossy().as_bytes())
+                    .map_err(|error| std::io::Error::other(error.to_string()))
+            }),
+            std::ffi::CString::new("--tray"),
+            std::ffi::CString::new("--respawned"),
+            std::ffi::CString::new(crate::flight::crash_log_path().to_string_lossy().as_bytes().to_vec()),
+        ) else {
+            eprintln!("neuron-app: crash restart unavailable (no executable path or log path)");
+            return false;
+        };
+        let argv = [exe.as_ptr(), tray.as_ptr(), respawned.as_ptr(), std::ptr::null()];
+        let _ = RELAUNCH.set(Relaunch {
+            _exe: exe,
+            _tray: tray,
+            _respawned: respawned,
+            argv,
+            log,
+            started: monotonic_secs(),
+        });
+        START_SECS.store(monotonic_secs(), Ordering::Relaxed);
+        PREPARED.store(true, Ordering::Relaxed);
+        RELAUNCH.get().is_some()
+    }
+
+    unsafe extern "C" fn fault_relaunch(sig: libc::c_int) {
+        // `get`, never `get_or_init`: a `get_or_init` here would take a lock and possibly allocate,
+        // which is the thing this handler must not do.
+        if let Some(relaunch) = RELAUNCH.get() {
+            if monotonic_secs().saturating_sub(relaunch.started) > 1 {
+                // SAFETY: fork is async-signal-safe, and the child execs before returning.
+                if libc::fork() == 0 {
+                    // SAFETY: the vector is NUL-terminated (`argv[3]` is a null pointer) and every
+                    // entry points into a `CString` that outlives this call — it lives in a static.
+                    unsafe { libc::execv(relaunch.argv[0], relaunch.argv.as_ptr()) };
+                    libc::_exit(127);
+                }
+            }
+        }
+        // One raw breadcrumb line, assembled in a stack buffer so the fault is still recorded even
+        // when the respawn above was skipped or failed.
+        let mut line = [0u8; 64];
+        let prefix = b"[native fault] sig=";
+        line[..prefix.len()].copy_from_slice(prefix);
+        let mut at = prefix.len();
+        let mut value = sig.unsigned_abs().max(1);
+        let mut digits = [0u8; 12];
+        let mut written = 0;
+        while value > 0 {
+            digits[written] = b'0' + (value % 10) as u8;
+            written += 1;
+            value /= 10;
+        }
+        for index in (0..written).rev() {
+            line[at] = digits[index];
+            at += 1;
+        }
+        line[at] = b'\n';
+        at += 1;
+        if let Some(relaunch) = RELAUNCH.get() {
+            // SAFETY: open/write/close on one stack buffer — the async-signal-safe subset.
+            unsafe {
+                let fd = libc::open(
+                    relaunch.log.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+                    0o600,
+                );
+                if fd >= 0 {
+                    libc::write(fd, line.as_ptr().cast(), at);
+                    libc::close(fd);
+                }
+            }
+        }
+        libc::_exit(128 + sig);
+    }
+
+    /// Install the handlers. Called once at startup; the arm is the user's preference.
+    pub(crate) fn install() {
+    if crate::prefs::phoenix() && prepare() {
+        for sig in [libc::SIGSEGV, libc::SIGBUS, libc::SIGABRT] {
+            // SAFETY: sigaction wiring a handler whose body uses only async-signal-safe calls.
+            unsafe {
+                let mut mask: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&raw mut mask);
+                let action = libc::sigaction {
+                    sa_sigaction: fault_relaunch as libc::sighandler_t,
+                    sa_mask: mask,
+                    sa_flags: 0,
+                    sa_restorer: None,
+                };
+                libc::sigaction(sig, &action, std::ptr::null_mut());
+            }
+        }
+    }
+    }
+
+#[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The respawn's argument vector is `argv[0] --tray --respawned NULL`, every entry NUL-terminated,
+        /// and the executable is this binary — because a handler that execs the wrong path after a crash
+        /// turns a crash into an application that never comes back.
+        #[test]
+        fn the_relaunch_data_is_prepared_and_points_at_this_binary() {
+            assert!(prepare(), "the handler must have data, or it cannot respawn anything");
+            let relaunch = RELAUNCH.get().expect("prepared");
+            // SAFETY: every entry points into a `CString` built by `prepare`, so each is NUL-terminated
+            // and live for the life of the process.
+            let (exe, tray, respawned) = unsafe {
+                (
+                    std::ffi::CStr::from_ptr(relaunch.argv[0]),
+                    std::ffi::CStr::from_ptr(relaunch.argv[1]),
+                    std::ffi::CStr::from_ptr(relaunch.argv[2]),
+                )
+            };
+            let exe = exe.to_string_lossy().to_string();
+            // Whatever this binary is called — the app, or the test harness that borrowed its path.
+            assert_eq!(
+                exe,
+                std::env::current_exe().expect("current_exe").to_string_lossy(),
+                "the respawn path must be THIS executable, or a crash restarts into nothing"
+            );
+            assert_eq!(tray, c"--tray");
+            assert_eq!(respawned, c"--respawned");
+            assert!(relaunch.argv[3].is_null(), "the vector is NUL-terminated");
+            assert!(
+                !relaunch.log.as_bytes().contains(&0),
+                "a NUL inside the log path would truncate it"
+            );
+        }
     }
 }
