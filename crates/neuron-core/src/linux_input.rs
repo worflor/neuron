@@ -319,7 +319,8 @@ pub fn move_to_absolute(x: i32, y: i32) -> bool {
     }
     // Corner park: generous enough to reach the edge from any position even with a
     // lower-acceleration profile, small enough not to flood the input queue.
-    for _ in 0..30 {
+    const PARK_STEPS: u32 = 30;
+    for _ in 0..PARK_STEPS {
         let ok = emit_relative(R::REL_X, -200) & emit_relative(R::REL_Y, -200);
         if !ok {
             return false;
@@ -328,20 +329,56 @@ pub fn move_to_absolute(x: i32, y: i32) -> bool {
     }
     std::thread::sleep(std::time::Duration::from_millis(60));
     // Step to (x, y) in the flat zone: 2-count deltas map ~1:1 to pixels.
+    //
+    // The step count is BOUNDED, and that is the whole safety argument for this function. The loop used to
+    // be `while x != 0 || y != 0`, which is an unbounded loop whose iteration count IS the coordinate: a
+    // macro that asked for `(2000000000, 2000000000)` — which passes the `i32` clamp at the call site —
+    // ran for roughly seventy days on a thread that never returned, emitting two billion relative motion
+    // events into the compositor's queue. And because the Python side gives up on `_act(timeout=…)`, a
+    // macro looping on the call would start a FRESH one of those threads every iteration: unbounded threads
+    // and unbounded synthesized input, which is precisely what the arm gate exists to bound.
+    //
+    // So: the budget is declared here, the loop counts against it, and a target that cannot be walked
+    // within it is REFUSED rather than partially travelled. The budget is generous for any real screen
+    // (see [`steps_for`], which derives the budget from the coordinate rather than guessing).
+    const STEP: i32 = 2;
+    let budget = steps_for(x, y);
     let mut x = x;
     let mut y = y;
-    while x != 0 || y != 0 {
-        let dx = x.signum() * x.abs().min(2);
-        let dy = y.signum() * y.abs().min(2);
+    let mut taken = 0u32;
+    while (x != 0 || y != 0) && taken < budget {
+        let dx = x.signum() * x.abs().min(STEP);
+        let dy = y.signum() * y.abs().min(STEP);
         let ok = (dx == 0 || emit_relative(R::REL_X, dx)) & (dy == 0 || emit_relative(R::REL_Y, dy));
         if !ok {
             return false;
         }
         x -= dx;
         y -= dy;
+        taken += 1;
         std::thread::sleep(std::time::Duration::from_millis(3));
     }
-    true
+    // Anything left over is a target too far to walk: report failure, never a partial move reported as
+    // success.
+    x == 0 && y == 0
+}
+
+/// How many steps this move is allowed, derived from the distance rather than picked.
+///
+/// One step covers `STEP` pixels, so the honest cost is `distance / STEP`, plus a margin for the tail.
+/// The cap exists so a caller cannot buy unbounded work with a coordinate: the number is bounded by the
+/// largest legitimate screen we support, not by what was asked for.
+#[must_use]
+pub fn steps_for(x: i32, y: i32) -> u32 {
+    /// The largest screen we will walk to, in pixels. A desktop larger than this is refused by the bound
+    /// rather than walked — see [`MAX_STEPS_FOR`].
+    const MAX_PX: i32 = 16_384;
+    const STEP: i32 = 2;
+    let distance = (x.unsigned_abs()).max(y.unsigned_abs());
+    if distance > MAX_PX as u32 {
+        return 0;
+    }
+    (distance as u32) / STEP as u32 + 1
 }
 
 pub fn emit_relative(code: RelativeAxisCode, value: i32) -> bool {
@@ -373,10 +410,42 @@ pub fn virtual_for_device(device: &Device) -> std::io::Result<VirtualDevice> {
     builder.build()
 }
 
+
 #[cfg(test)]
 mod tests {
+    use super::steps_for;
+
+    /// A synthesized move is bounded by what a screen can be, not by what a caller asked for.
+    ///
+    /// The loop this budget guards was `while x != 0 || y != 0`, so its iteration count WAS the
+    /// coordinate: a macro asking for `(2000000000, 2000000000)` — which passes the `i32` clamp at the
+    /// call site — ran for about seventy days emitting two billion motion events, and a macro looping on
+    /// the call started a fresh thread of those every iteration.
+    #[test]
+    fn a_synthesized_move_has_a_budget_and_a_coordinate_past_it_gets_none() {
+        // A real screen: 4K, walked two pixels per step, and the budget covers it with room to spare.
+        let budget = steps_for(3840, 2160);
+        assert!(budget >= 3840 / 2, "a 4K screen must be walkable: {budget} steps");
+        assert!(budget < 8_000, "and the budget is not itself unbounded: {budget}");
+
+        // The attack: a coordinate no display has. Refused outright, not slowly walked.
+        assert_eq!(steps_for(i32::MAX, i32::MAX), 0, "an impossible coordinate gets no budget");
+        assert_eq!(steps_for(i32::MAX, 0), 0);
+        assert_eq!(steps_for(0, i32::MAX), 0);
+        assert_eq!(steps_for(2_000_000_000, 2_000_000_000), 0);
+
+        // Monotone, and never zero for a real target — including the origin, which needs no stepping.
+        assert_eq!(steps_for(0, 0), 1);
+        assert!(steps_for(100, 0) < steps_for(1000, 0), "further is further");
+        assert!(steps_for(1000, 1000) < steps_for(2000, 2000));
+        // Both axes step in the same iteration, so the budget is the LARGER axis — a diagonal costs no
+        // more than its longer side, which is the point of stepping them together.
+        assert_eq!(steps_for(1000, 0), steps_for(1000, 1000));
+    }
+
     /// The shipped udev rule and its documented non-systemd fallback must differ ONLY in the tag
-    /// clause. The fallback said `ATTRS{name}=="neuron *"` while the live rule said `"neuron*"` and
+    /// or the MODE/GROUP clause. The fallback said `ATTRS{name}=="neuron *"` while the live rule said
+    /// `"neuron*"` and
     /// the devices register as "neuron virtual input" / "neuron replay input" — so a user who
     /// followed the comment lost synthesized input entirely, silently, on the compositors the rule
     /// exists for. Read both lines out of the shipped file and compare their match expressions.

@@ -414,6 +414,70 @@ mod conventions {
         None
     }
 
+    // ── convention regression: a tested pure function must be the one production calls ───────────
+    //
+    // AGENTS.md: "Tests may never arm input — a test whose only job is enforcing that exists", and the
+    // converse matters just as much: a test that pins a function production does not call is not a test,
+    // it is a comment. This happened. `plan_poll` — the pure, tested poll plan carrying the wake fd and
+    // the cadence — was called only from its own test file, because a `git checkout` while measuring a
+    // baseline had reverted the pump's call site. The suite stayed green, the wake channel stayed dead,
+    // and two commits' worth of comment described code that was not there.
+    //
+    // The check: for each function this project deliberately extracted to be testable (the `plan_*`
+    // helpers and `desktop_verify::verified`), a non-test caller must exist somewhere in the workspace.
+    #[test]
+    fn an_extracted_testable_helper_is_the_one_production_calls() {
+        // (file, extracted function) pairs that exist to be tested rather than to be inlined.
+        let helpers = [
+            ("crates/neuron-core/src/controls.rs", "plan_poll"),
+            ("crates/neuron-core/src/desktop_act.rs", "verified_until"),
+            ("crates/neuron-core/src/x11_wm.rs", "verified"),
+            ("crates/neuron-core/src/desktop.rs", "honors_xdg_autostart"),
+            ("crates/neuron-core/src/screenshot.rs", "crop"),
+            ("crates/neuron-core/src/linux_input.rs", "steps_for"),
+            ("crates/neuron-core/src/clipboard_linux.rs", "clear_is_honest"),
+        ];
+        let root = workspace_root();
+        let mut files = Vec::new();
+        for name in ["neuron-app", "neuron-core", "neuron-cli", "neuron-host"] {
+            collect_rs_files(&root.join("crates").join(name).join("src"), &mut files);
+        }
+        let mut orphans = Vec::new();
+        for (relative, function) in helpers {
+            let declaring = root.join(relative);
+            // Production callers: the same function name, in a file that is not the declaring one, outside
+            // any `#[cfg(test)]` region.
+            let mut called_from = Vec::new();
+            for file in &files {
+                if file == &declaring || file.to_string_lossy().contains("/tests/") {
+                    continue;
+                }
+                let Ok(content) = std::fs::read_to_string(file) else { continue };
+                if !strip_test_region(&content).contains(function) {
+                    continue;
+                }
+                // The declaring file's own non-test code counts too — a helper can be private and used
+                // where it lives.
+                if file == &declaring && !strip_test_region(&content).contains(function) {
+                    continue;
+                }
+                called_from.push(file.file_name().unwrap_or_default().to_string_lossy().to_string());
+            }
+            let own_production = std::fs::read_to_string(&declaring)
+                .map(|c| strip_test_region(&c).contains(&format!("{function}(")))
+                .unwrap_or(false);
+            if called_from.is_empty() && !own_production {
+                orphans.push(format!("{relative}::{function}"));
+            }
+        }
+        assert!(
+            orphans.is_empty(),
+            "these are extracted to be tested, but nothing in production calls them — so their tests pin a \
+             path the product never takes: {}",
+            orphans.join(", ")
+        );
+    }
+
     // ── convention regression: every production subprocess goes through the bounded IPC ─────────
     //
     // `neuron::ipc::run` is the project's one subprocess policy: a deadline, pipes drained as they

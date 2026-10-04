@@ -2632,6 +2632,56 @@ fn run_cross_invoke(
     }
 }
 
+/// How many macro acts may run at once.
+///
+/// Bounded, because every act synthesizes input: the number running is the number of things writing to
+/// the user's keyboard and mouse, and the Python host gives up on an act after its timeout while a macro
+/// loops — so an uncapped version starts a NEW worker thread per iteration, which is unbounded threads and
+/// unbounded synthesized input out of a config file.
+///
+/// Not one, though: concurrent acts are part of the protocol (`crates/neuron-core/tests/macro_stress_act.rs`
+/// exercises many workers issuing acts at once, and rid correlation is what keeps their replies apart), so
+/// serialising them would break a tested contract. Eight is comfortably above what any real macro needs
+/// and comfortably below what a loop can reach.
+const MAX_CONCURRENT_ACTS: u32 = 8;
+
+/// The right to run one act. Holds a `&'static` counter rather than a lock guard, because the permit has
+/// to travel INTO the worker thread (a `MutexGuard` is not `Send`) and because it must be released on every
+/// exit including a panic in the verb — which `Drop` gives us for free.
+struct ActPermit {
+    live: &'static std::sync::atomic::AtomicU32,
+}
+
+impl Drop for ActPermit {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Take an act slot if the ceiling allows, without waiting.
+///
+/// A refused act is told so in the same frame shape a completed one uses, because the macro is blocked on
+/// exactly that shape — a refusal that sends nothing is a hung macro, which is the thing this exists to
+/// avoid.
+fn try_act() -> Option<ActPermit> {
+    use std::sync::atomic::Ordering;
+    static LIVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    // A compare-exchange loop rather than a fetch_add-then-check, so the ceiling cannot be overshot by
+    // two threads arriving at once.
+    loop {
+        let live = LIVE.load(Ordering::Acquire);
+        if live >= MAX_CONCURRENT_ACTS {
+            return None;
+        }
+        if LIVE
+            .compare_exchange(live, live + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Some(ActPermit { live: &LIVE });
+        }
+    }
+}
+
 fn run_act(
     _mode: MacroMode,
     _macro_id: &str,
@@ -3079,17 +3129,43 @@ fn reader_loop(
                 // RUNS the verb and returns its outcome; `done` sends the frame exactly once,
                 // whether the verb completed, panicked, or the thread was refused (synthesizing a
                 // failure result in the latter cases) — so the macro can never hang waiting.
+                // One act at a time per macro host. The Python side bounds each act with a timeout, so a
+                // macro that calls in a loop would otherwise start a FRESH worker thread every iteration
+                // — unbounded threads and unbounded synthesized input from a config file, which is exactly
+                // what the arm gate exists to bound. The counter is what makes that loop impossible.
+                let Some(permit) = try_act() else {
+                    // Refuse rather than queue: a queue is unbounded memory by another name, and a macro
+                    // that outruns its own timeout deserves to be told so. The frame shape is the same one
+                    // the worker's completion sends, because the macro blocks on exactly that shape.
+                    if let Some(writer) = writer.upgrade() {
+                        let _ = writer.send(&json!({
+                            "t": "act_result",
+                            "rid": rid,
+                            "ok": false,
+                            "msg": "too many macro acts are already running — this macro is calling faster than its acts finish",
+                        }));
+                    }
+                    return;
+                };
+                // The permit must outlive the worker, and `spawn_notify`'s completion closure runs on every
+                // exit path, so the permit is released there rather than left to a panic to strand.
                 crate::worker::spawn_notify(
                     "macro-host-act",
-                    move || run_act(
+                    move || {
+                        // The permit is dropped here, inside the worker, so every exit releases it —
+                        // including a panic in the verb, and including a thread that never runs because the
+                        // spawn was refused (the closure, and therefore the permit, is dropped with it).
+                        let _permit = permit;
+                        run_act(
                         mode,
                         &macro_id,
                         &verb,
                         &arg,
                         mock,
-                        accepted_authority,
-                        arm_generation,
-                    ),
+                            accepted_authority,
+                            arm_generation,
+                        )
+                    },
                     move |outcome| {
                         let (ok, msg) = outcome.unwrap_or_else(|| {
                             (false, "act worker could not run (thread refused or panicked)".into())
@@ -3109,6 +3185,39 @@ fn reader_loop(
     beacon_deliver(&beacon, BeaconEvent::RetireDomain { mode });
     shared.mark_dead();
 }
+
+    /// The act ceiling holds, concurrent acts are still allowed, and a slot comes back — including after
+    /// a panic in the verb.
+    ///
+    /// The refusal is the safety property: a macro that calls faster than its acts finish must be told so
+    /// rather than allowed to start an unbounded number of synthesizing threads. Serialising instead would
+    /// have broken a tested contract — `macro_stress_act` runs many workers issuing acts at once, and rid
+    /// correlation is what keeps their replies apart.
+    #[test]
+    fn acts_are_capped_but_concurrent_and_a_slot_always_comes_back() {
+        let held: Vec<ActPermit> = (0..MAX_CONCURRENT_ACTS).map(|_| try_act().expect("within the ceiling")).collect();
+        assert_eq!(held.len(), MAX_CONCURRENT_ACTS as usize);
+        assert!(
+            try_act().is_none(),
+            "the ceiling is a ceiling: one more act is refused while {} are running",
+            MAX_CONCURRENT_ACTS
+        );
+        // Several at once is fine — that is the protocol.
+        drop(held);
+        let concurrent: Vec<ActPermit> = (0..4).map(|_| try_act().expect("concurrency is allowed")).collect();
+        assert_eq!(concurrent.len(), 4);
+        drop(concurrent);
+
+        // A panic releases its slot, because the permit's Drop does it. Through the project's thread
+        // primitive even here: a raw spawn is the one place the convention gate would be argued with.
+        let panicking = crate::worker::spawn_named("test-act-panic", || {
+            let _permit = try_act().expect("the worker got a slot");
+            panic!("the verb exploded");
+        })
+        .expect("a thread");
+        assert!(panicking.join().is_err(), "the worker did panic, as arranged");
+        assert!(try_act().is_some(), "a panicking act must not strand a slot");
+    }
 
 /// Build a [`ParseError::Host`] from any displayable message (the non-syntax failure path).
 fn host_err(msg: impl std::fmt::Display) -> ParseError {

@@ -56,9 +56,8 @@ const FILE_TARGETS: &[&str] = &["x-special/gnome-copied-files", "text/uri-list"]
 
 mod data_control {
     use crate::clipboard_linux::read_bounded;
-    use std::io::Read;
     use wl_clipboard_rs::copy::{self, MimeSource, MimeType as CopyMime, Options, ServeRequests, Source};
-    use wl_clipboard_rs::paste::{get_contents, get_mime_types, ClipboardType, Error, MimeType, Seat};
+    use wl_clipboard_rs::paste::{get_contents, get_mime_types, ClipboardType, MimeType, Seat};
 
     /// True when this compositor speaks ext/wlr-data-control at all. An empty clipboard is still
     /// "available" (the protocol answered); only a missing protocol (GNOME) or a seat-less
@@ -623,7 +622,7 @@ mod tests {
     /// is the case that froze every clipboard consumer in neuron while it held the process-wide lock.
     #[test]
     fn a_clipboard_read_ends_at_its_deadline() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         use std::os::fd::AsRawFd;
         use std::time::Duration;
 

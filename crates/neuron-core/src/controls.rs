@@ -3396,7 +3396,11 @@ mod linux {
         seconds: Option<u64>, stop: &AtomicBool, esc_stops: bool, allow_grab: bool,
         mut on_event: impl FnMut(&ControlEvent), mut on_tick: impl FnMut() -> Duration,
     ) {
-        let (inject_id, injected, _) = super::inject_register();
+        // The wake fd is the pump's interrupt, and binding it to `_` here is what made the whole wake
+        // channel dead code: `plan_poll` put it in the set and was called only from tests, so a green suite
+        // was covering a path the pump never took. Every non-evdev producer — a macro key, a gamepad button,
+        // `send_live`, a reload — was paced by the cadence instead.
+        let (inject_id, injected, wake) = super::inject_register();
         let started = Instant::now();
         let mut last_scan = crate::timing::ago(Duration::from_secs(3));
         let mut sources = HashMap::<PathBuf, Source>::new();
@@ -3429,13 +3433,35 @@ mod linux {
                 if let Some(source) = sources.remove(&path) { forget_source(&path, &source, &mut on_event); }
             }
             if end_on_escape { break; }
-            let cadence = on_tick().min(Duration::from_millis(50));
-            let mut fds: Vec<libc::pollfd> = sources.values().map(|source| libc::pollfd {
-                fd: source.device.as_raw_fd(), events: libc::POLLIN, revents: 0,
-            }).collect();
-            let timeout = cadence.as_millis().clamp(1, 50) as i32;
+            // The cadence is the caller's hint, honoured as given — no clamp. It was clamped to 50 ms,
+            // which made a 1 s idle cadence unreachable and had the pump waking twenty times a second for
+            // the life of the session to expire state nothing had changed. With the wake fd in the set,
+            // work that must be prompt has a way to SAY so instead of being bought with a short timeout.
+            let cadence = on_tick();
+            let (mut fds, timeout) = plan_poll(
+                sources.values().map(|source| source.device.as_raw_fd()),
+                wake as std::os::fd::RawFd,
+                cadence,
+            );
             // SAFETY: poll only borrows the contiguous pollfd array for the duration of this call.
-            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout); }
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+            if ready < 0 {
+                // A signal is not a failure and must not skip the rest of the pass; anything else would
+                // spin this loop at full speed, since the timeout was the only thing pacing it.
+                let interrupted = std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR);
+                if !interrupted {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                continue;
+            }
+            // Drain the wake, or it stays readable and every poll after this returns at once. The injected
+            // queue below is what it was announcing.
+            if ready > 0 && fds.last().is_some_and(|last| last.revents & libc::POLLIN != 0) {
+                let mut token: u64 = 0;
+                // SAFETY: `wake` is this pump's own eventfd (guarded by `wake >= 0` in `plan_poll`), open
+                // O_NONBLOCK, and `token` is a live u64.
+                unsafe { libc::read(wake as libc::c_int, (&raw mut token).cast(), 8) };
+            }
         }
         super::inject_unregister(inject_id);
     }
@@ -3450,7 +3476,6 @@ mod linux {
 /// `neuron pads`) never traverses the pump's wait.
 #[cfg(all(test, target_os = "linux"))]
 mod linux_wake_tests {
-    use super::*;
     use crate::controls::{Injected, close_wake_event, create_wake_event, signal_listeners};
     use crate::controls::linux::plan_poll;
     use std::time::{Duration, Instant};
@@ -3513,6 +3538,7 @@ mod linux_wake_tests {
     }
 }
 
+#[cfg(test)]
 mod plan_poll_tests {
     use super::plan_poll;
     use std::time::Duration;

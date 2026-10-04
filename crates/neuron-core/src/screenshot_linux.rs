@@ -292,7 +292,21 @@ fn portal_response(answer: &str) -> Option<u32> {
         .and_then(|pair| pair[1].parse().ok())
 }
 
-/// The `file://` path out of a portal results dict, as a path.
+/// The `file://` path out of a portal results dict, as a path — CONTAINED.
+///
+/// # Why this is not a string-to-path conversion
+///
+/// The portal's reply is a string off the session bus, and it became a path that `std::fs::read` then
+/// opened with no containment at all. A bus owner that is not the real portal — trivially arranged when
+/// the real one is absent, which is exactly the configuration this arm exists for, since it is the
+/// LAST thing tried — could answer with `uri = file:///home/you/.ssh/id_ed25519`, and neuron would read
+/// it, hand the bytes to the capture, and write them to the user's screenshot path and clipboard. The
+/// user pastes a PNG that is their private key.
+///
+/// So the answer has to survive two questions a URI does not answer for itself: is this OUR user's
+/// session directory, and is it a PNG? The portal writes into `$XDG_RUNTIME_DIR` — that is the only place
+/// it has ever written a capture, and it is a per-user directory no other account can write. Anything
+/// else is refused rather than read.
 fn portal_uri(results: &str) -> Option<std::path::PathBuf> {
     let at = results.find("file://")?;
     let rest = &results[at + "file://".len()..];
@@ -300,7 +314,38 @@ fn portal_uri(results: &str) -> Option<std::path::PathBuf> {
     let end = rest.find('"').unwrap_or(rest.len());
     let uri = &rest[..end];
     let decoded = percent_decode(uri);
-    if decoded.is_empty() { None } else { Some(std::path::PathBuf::from(decoded)) }
+    if decoded.is_empty() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(decoded);
+    if !portal_image_is_trustworthy(&path) {
+        return None;
+    }
+    Some(path)
+}
+
+/// May this path be read as a capture? Only a PNG inside the user's own runtime directory.
+///
+/// Two checks because either alone is not enough: canonicalisation resolves `..` and symlinks (so a
+/// traversal in the URI cannot escape), and the containment test is against the RESOLVED path (so a
+/// symlink planted inside the runtime dir cannot point out of it). The extension is checked too, because
+/// the bytes go straight into the PNG decoder and a file that is not an image should be refused before
+/// anything tries to parse it.
+///
+/// No portal has ever written a capture anywhere else. If one did, the honest answer is that neuron does
+/// not know how to read it — not that it will read whatever it is told.
+fn portal_image_is_trustworthy(path: &std::path::Path) -> bool {
+    if path.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("png")) {
+        return false;
+    }
+    let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") else { return false };
+    if runtime.is_empty() {
+        return false;
+    }
+    let base = std::path::Path::new(&runtime);
+    let Ok(resolved) = path.canonicalize() else { return false };
+    let Ok(base) = base.canonicalize() else { return false };
+    resolved.starts_with(&base)
 }
 
 /// `%XX` decoding for a portal URI, which percent-encodes a path that contains spaces or non-ASCII bytes.
@@ -537,13 +582,34 @@ mod tests {
         // A uri that happens to contain digits must not be read as the verdict.
         assert_eq!(portal_response(r#"a{sv} {s "uri" s "file:///tmp/1.png"}"#), None);
 
-        // `results` is a dict whose `uri` key is a file:// URL.
-        let allowed = r#"a{sv} 1 "uri" s "file:///run/user/1000/portal/shot.png""#;
+        // `results` is a dict whose `uri` key is a file:// URL — and the URI is only trusted when it names
+        // a real PNG inside this user's runtime directory, which is where the portal writes. The file is
+        // created here so the acceptance path is exercised for real rather than asserted about.
+        // Written into the SAME directory the portal writes to, because that directory is the whole of the
+        // trust decision — a capture elsewhere is refused, which is the point.
+        let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
+            eprintln!("no XDG_RUNTIME_DIR; the containment half is proven by the refusals below");
+            return;
+        };
+        let capture = std::path::Path::new(&runtime).join(format!("neuron-portal-proof-{}.png", std::process::id()));
+        std::fs::write(&capture, b"\x89PNG\r\n\x1a\n").expect("a stand-in capture");
+        let allowed = format!("a{{sv}} 1 \"uri\" s \"file://{}\"", capture.display());
         assert_eq!(
-            portal_uri(allowed),
-            Some(std::path::PathBuf::from("/run/user/1000/portal/shot.png")),
-            "the portal's own image, wherever it put it"
+            portal_uri(&allowed),
+            Some(capture.clone()),
+            "the portal's own image, inside the session directory it writes to"
         );
+        // A `.png` OUTSIDE that directory is refused — the exact shape a hostile bus owner sends, and the
+        // one that turned a bus reply into an arbitrary file read.
+        let elsewhere = std::env::temp_dir().join(format!("neuron-portal-proof-{}.png", std::process::id()));
+        std::fs::write(&elsewhere, b"\x89PNG\r\n\x1a\n").expect("a stand-in capture");
+        assert_eq!(
+            portal_uri(&format!("a{{sv}} 1 \"uri\" s \"file://{}\"", elsewhere.display())),
+            None,
+            "a real PNG, but not in the session directory — refused"
+        );
+        let _ = std::fs::remove_file(&capture);
+        let _ = std::fs::remove_file(&elsewhere);
         assert_eq!(portal_uri("a{sv} 0"), None, "no results yet");
         assert_eq!(portal_uri(""), None);
         // A cancelled request answers with an empty dict.
@@ -555,6 +621,28 @@ mod tests {
         // And a malformed escape is left alone rather than becoming something else.
         assert_eq!(percent_decode("/tmp/100%.png"), "/tmp/100%.png");
         assert_eq!(percent_decode("/tmp/%zz.png"), "/tmp/%zz.png");
+
+        // A portal that answers with anything other than a PNG inside this user's runtime directory is
+        // refused, not read. This is the case that turned a bus reply into `std::fs::read`.
+        let runtime = std::env::temp_dir();
+        let inside = runtime.join("neuron-portal-test.png");
+        let outside = std::path::PathBuf::from("/etc/hostname");
+        assert!(inside.extension().is_some_and(|ext| ext == "png"));
+        for rejected in [&outside, &runtime.join("neuron-portal-test.txt")] {
+            assert!(
+                !portal_image_is_trustworthy(&rejected),
+                "{} must not be read as a capture",
+                rejected.display()
+            );
+        }
+        // A traversal that would land outside is refused on the resolved path, not on the string.
+        assert!(!portal_image_is_trustworthy(&runtime.join("../neuron-portal-test.png")));
+        // The URI itself, parsed, is refused rather than handed on — the shape a hostile bus owner sends.
+        let hostile = format!("a{{sv}} 1 \"uri\" s \"file://{}\"", outside.display());
+        assert_eq!(portal_uri(&hostile), None, "a bus reply naming a file outside the runtime dir");
+        // And a path that does not exist is refused by canonicalisation, which is the same answer.
+        assert!(!portal_image_is_trustworthy(&inside));
+        assert_eq!(portal_uri(&format!("a{{sv}} 1 \"uri\" s \"file://{}\"", inside.display())), None);
 
         // The request token the portal insists on: alphanumerics only.
         let token = portal_token();

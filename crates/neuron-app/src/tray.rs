@@ -157,9 +157,12 @@ impl Tray {
 
         // One event channel shared by every producer (menu, icon, OS hotkeys, chord watcher).
         let (tx, rx) = mpsc::sync_channel(64);
-        // On Wayland the X11 hotkey manager cannot register; fall back to the evdev listener —
-        // the app already reads every keyboard for dispatch, so the same chords it sees can
-        // drive the tray. Same actions, same channel, no new OS surface.
+        // On Wayland the X11 hotkey manager cannot bind, so the chords are watched through the resident
+        // input pump instead: it already reads every keyboard for dispatch, so the same chords it sees
+        // drive the tray. Same actions, same channel, no new OS surface and — the point — no second grab.
+        //
+        // What the user gets when NEITHER path can bind is said out loud, because the alternative is a
+        // tray whose three advertised chords do nothing with no explanation anywhere.
         #[cfg(target_os = "linux")]
         let watcher_stop = if hotkeys.is_none() {
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -168,6 +171,14 @@ impl Tray {
         } else {
             None
         };
+
+        #[cfg(target_os = "linux")]
+        if hotkeys.is_none() && tray_action_label(&hotkey_map).is_none() {
+            eprintln!(
+                "[neuron] no tray hotkeys are bound (Ctrl+Alt+H/P/N do nothing) — this session is \
+                 Wayland, so the chords need a compositor keybinding or an X session; the tray MENU works"
+            );
+        }
 
         Ok(Tray {
             icon,
@@ -353,8 +364,37 @@ fn build_menu(snap: &TraySnapshot) -> (Menu, HashMap<String, TrayAction>) {
     (menu, map)
 }
 
-/// Register OS-wide hotkeys (best-effort; failures are non-fatal — the tray menu still works).
-/// Ctrl+Alt+H toggles `HyperShift`, Ctrl+Alt+P pauses writes, Ctrl+Alt+N opens the window.
+/// Did the tray end up with a working path to its own chords?
+///
+/// Pure, because it is the difference between "the tray has hotkeys" and "the tray has a menu", and the
+/// answer decides whether the fallback watcher spawned. `true` when either the OS manager bound something
+/// or the chord watcher is running.
+#[must_use]
+fn chords_are_live(hotkeys_bound: bool, watcher_running: bool) -> bool {
+    hotkeys_bound || watcher_running
+}
+
+/// The first bound chord's label, for a sentence about what works. `None` when nothing is bound.
+fn tray_action_label(map: &HashMap<String, TrayAction>) -> Option<&str> {
+    map.keys().any(|key| key.starts_with("hk:")).then_some("OS hotkeys")
+}
+
+/// Register OS-wide hotkeys. `Ctrl+Alt+H` toggles `HyperShift`, `Ctrl+Alt+P` pauses writes, `Ctrl+Alt+N`
+/// opens the window.
+///
+/// Returns the manager ONLY when at least one bind landed, which is the question the caller actually needs.
+///
+/// # Why a manager is not the answer
+///
+/// `GlobalHotKeyManager::new()` succeeds on a Wayland session that has no X display at all: it only
+/// spawns a thread, and the X connection is made on that thread — where its failure kills the thread. Each
+/// `register` then talks to a dead receiver, which `recv` reports as an error the crate swallows, so
+/// `register` returns `Ok(())` for every key. The caller got `Some(manager)`, put three phantom entries in
+/// its map, and therefore believed it had hotkeys: the Wayland evdev fallback below never spawned,
+/// `Ctrl+Alt` did nothing, and nothing anywhere said why. So the decision is made on what BOUND.
+///
+/// Returns `None` on "nothing bound", which is what makes the caller fall back and — importantly — what
+/// lets it say so out loud.
 #[cfg(any(windows, target_os = "linux"))]
 fn register_hotkeys(map: &mut HashMap<String, TrayAction>) -> Option<GlobalHotKeyManager> {
     use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -376,7 +416,7 @@ fn register_hotkeys(map: &mut HashMap<String, TrayAction>) -> Option<GlobalHotKe
             map.insert(format!("hk:{}", hk.id()), action);
         }
     }
-    Some(mgr)
+    (map.keys().any(|key| key.starts_with("hk:"))).then_some(mgr)
 }
 
 /// The Wayland hotkey fallback: watch the same chords through the evdev listener the live
