@@ -15,6 +15,8 @@ import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
 const FOCUS_PATH = `${GLib.get_user_runtime_dir()}/neuron/focus.json`;
 const FOCUS_TMP = `${FOCUS_PATH}.tmp`;
 
@@ -297,7 +299,14 @@ export default class NeuronDesktopExtension {
     ListWindowsAsync(params, invocation) {
         const tracker = Shell.WindowTracker.get_default();
         const windows = [];
-        for (const win of tracker.get_window_list()) {
+        // The enumeration is `Meta.Display.get_tab_list`, not a WindowTracker method. `Shell.WindowTracker`
+        // exposes exactly get_default / get_app_from_pid / get_focus_app / get_startup_sequences /
+        // get_window_app — there is no get_window_list on it, verified against the Shell 51 introspection
+        // data (and against the C class, which is the same from 45 to 51). This is also the call GNOME's
+        // own altTab and the window-calls extension use, so it is the established shape rather than a
+        // novel one. `null` for the workspace is every window on the display, not this workspace's —
+        // a remap that names a window on another workspace must still find it.
+        for (const win of global.display.get_tab_list(Meta.TabList.NORMAL, null)) {
             const app = tracker.get_window_app(win);
             const rect = win.get_frame_rect();
             windows.push({
@@ -324,7 +333,14 @@ export default class NeuronDesktopExtension {
                 width: global.screen_width,
                 height: global.screen_height,
                 scale: St.ThemeContext.get_for_stage(global.stage).scale_factor,
-                primary_monitor: global.primary_monitor?.index ?? -1,
+                // The primary monitor lives on `Main.layoutManager`, not on `Shell.Global` — the
+                // Shell.Global property list is session-mode / backend / context / display / compositor /
+                // workspace-manager / screen-width / screen-height / stage / window-group /
+                // top-window-group / window-manager / settings / datadir / userdatadir / focus-manager /
+                // frame-timestamps / frame-finish-timestamp / switcheroo-control / force-animations /
+                // automation-script, read out of shell-global.c. There is no primary_monitor on it, so
+                // this call threw on every session and the screenshot block answered with a GJS error.
+                primary_monitor: Main.layoutManager.primaryMonitor?.index ?? -1,
             },
             windows,
         };
@@ -359,7 +375,8 @@ export default class NeuronDesktopExtension {
 
     /** Find a window by the string id a caller holds. `None` when it is gone. */
     _window(id) {
-        return Shell.WindowTracker.get_default().get_window_list()
+        // See ListWindowsAsync: the enumeration is the display's tab list.
+        return global.display.get_tab_list(Meta.TabList.NORMAL, null)
             .find(w => String(w.get_id()) === id);
     }
 

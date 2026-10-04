@@ -254,11 +254,15 @@ mod tests {
         let paths = paths();
         crate::bridge::clear();
         crate::bridge::forget_presence();
-        // With a bridge present it is first and exact, because it is the only one that is also silent.
+        // With a bridge present it is first and exact. The LIST LENGTH is not asserted here, because
+        // that is a fact about the machine, not about the seam: on a box with `grim` installed the list
+        // is [gnome-bridge, grim], and on one without it the bridge is alone. The comment used to claim
+        // "the bridge does everything" and pin `len() == 1`, which was true on the machine that wrote it
+        // and false on any other — an environmental assumption pinned as if it were the contract. The
+        // contract is the invariant the loop below checks: every listed name has an arm behind it.
         if let Some(first) = paths.first() {
             if first.name == "gnome-bridge" {
-                assert!(first.exact);
-                assert_eq!(paths.len(), 1, "the bridge does everything: {:?}", paths);
+                assert!(first.exact, "the bridge is the only arm that is also silent");
             }
         }
         // Nothing in the list may be a name without an arm: every entry here is a real tool or the

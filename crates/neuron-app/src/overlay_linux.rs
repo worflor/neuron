@@ -76,6 +76,10 @@ const ACCENT: (f64, f64, f64) = (0.24, 0.95, 0.74);
 
 /// The weave surface's fixed square (radial, dial, ask wheel, control centre).
 const WEAVE: i32 = 900;
+/// How far a layer-shell surface sits from the edge it hugs, in pixels — the same breathing room the
+/// X11 popup placement gives the notification column, and the margin the compositor clamps to the
+/// output when the screen is too small to honour it.
+const LAYER_MARGIN: i32 = 40;
 const WEAVE_CENTER: f64 = WEAVE as f64 / 2.0;
 
 enum Cmd {
@@ -241,6 +245,10 @@ struct Surface {
     /// nothing. A card stack pushes this command every tick, and a move request per tick is a
     /// ConfigureRequest per tick on X11 and a request the Wayland protocol has no way to satisfy.
     origin: Option<(i32, i32)>,
+    /// The layer-shell edge this surface is anchored to, when the compositor supports the protocol.
+    /// `None` on the GTK-window arm — the fallback arm, and the one whose placement this struct's
+    /// `origin` cache is for.
+    layer_edge: Option<crate::layer_shell::Edge>,
 }
 
 impl Surface {
@@ -269,6 +277,33 @@ impl Surface {
                 window.set_visual(Some(&visual));
             }
         }
+        // The layer-shell arm, asked BEFORE the window is realized — the C contract is that
+        // `gtk_layer_init_for_window` must precede realize, and after realize the surface maps as an
+        // ordinary toplevel and nothing here can fix it. On a compositor that supports the protocol
+        // (sway, Hyprland, KDE, the wlroots family) this is what makes the surface an overlay at all:
+        // compositor-placed, anchored to an edge, absent from the window tree so a tiling compositor
+        // cannot tile it into the user's layout and the shell cannot close it. Verified against a live
+        // headless sway: the surface negotiates (`is_layer_window`), takes the requested anchors and
+        // margins, and does NOT appear in `swaymsg -t get_tree`.
+        //
+        // On GNOME — which has never implemented the protocol — `supported()` is false, the window stays
+        // a toplevel, and the GTK-window arm below is the documented fallback. Mutter places it and the
+        // shell manages it; the honest statement of that is in `docs/STATUS.md`, not in a comment that
+        // claims a surface which is not one.
+        #[cfg(target_os = "linux")]
+        if crate::layer_shell::supported() {
+            let edge = if column {
+                crate::layer_shell::Edge::TopLeft
+            } else {
+                crate::layer_shell::Edge::Centred
+            };
+            if !crate::layer_shell::place(&window, edge, LAYER_MARGIN) {
+                // A compositor that said yes and then refused the surface is not a session this arm
+                // covers; the window maps as a toplevel and the caller must know which one it got.
+                eprintln!("[neuron] layer-shell said supported but the surface was not placed; \\
+                           the overlay maps as a plain toplevel on this session");
+            }
+        }
         window.connect_realize(|window| {
             make_input_transparent(window);
         });
@@ -292,6 +327,7 @@ impl Surface {
             }
             gtk::glib::Propagation::Proceed
         });
+        let borrowed_window = window.clone();
         Some(Self {
             window,
             area,
@@ -300,6 +336,15 @@ impl Surface {
             height: h,
             shown: false,
             origin: None,
+            layer_edge: if crate::layer_shell::is_layer_window(&borrowed_window) {
+                Some(if column {
+                    crate::layer_shell::Edge::TopLeft
+                } else {
+                    crate::layer_shell::Edge::Centred
+                })
+            } else {
+                None
+            },
         })
     }
 
@@ -335,12 +380,32 @@ impl Surface {
     }
 
     /// Move the window only when it is not already there.
+    /// Move the window only when it is not already there.
+    ///
+    /// The `origin` cache is not an optimisation only. On Wayland a post-map move does nothing at all
+    /// (the Wayland backend skips the move branch for a `GDK_WINDOW_TYPE_TOPLEVEL`), so re-issuing one
+    /// per tick would be a ConfigureRequest per tick on X11 and a discarded call per tick here. Both
+    /// are waste; the cache is what makes the placement a decision rather than a poll.
     fn move_to(&mut self, at: (i32, i32)) {
+        // A layer surface is placed by the compositor through its anchors and margins, which decided
+        // where it goes at map time. `gtk_window_move` is a call the layer protocol has no answer for,
+        // so the compositor owns this and the overlay's own origin bookkeeping is not consulted.
+        if self.layer_edge.is_some() {
+            return;
+        }
         if self.origin == Some(at) {
             return;
         }
         self.window.move_(at.0, at.1);
         self.origin = Some(at);
+        // Once, and only when it happens: the user has seen a card land somewhere the pointer is not,
+        // and silence about why is the part that makes it look like a bug.
+        if self.shown && wayland_session() {
+            eprintln!(
+                "[neuron] this compositor keeps a mapped window where it put it (Wayland has no \\
+                 post-map move), so the overlay stays where its first placement put it"
+            );
+        }
     }
 
     /// Centre the weave square on the pointer, or on the monitor's middle when this session will not
@@ -348,7 +413,7 @@ impl Surface {
     ///
     /// The question goes to [`neuron::desktop_act::cursor`] — the same seam the hover picks and the
     /// tether use — rather than to GDK, because GDK's answer off an event is `(0, 0)` with a valid
-    /// screen on Wayland (measured on GNOME 50 / GTK 4), which is a plausible lie: the square landed
+    /// screen on Wayland (measured on GNOME 50 / GTK 3), which is a plausible lie: the square landed
     /// in the display's top-left corner on every Wayland session. The seam knows which desktops can
     /// answer at all, and refuses honestly on the ones that cannot.
     fn center_on_pointer(&mut self) {

@@ -296,6 +296,61 @@ mod tests {
         }
     }
 
+    /// The enumeration the shipped extension performs must be an API the shell actually exposes.
+    ///
+    /// The method-list test above is self-referential by construction: it checks the client against the
+    /// extension's own XML, so a JS body that calls a method GNOME Shell does not have sails through it
+    /// while every window verb dies on a real session with a raw GJS error. This reads the BODY of the
+    /// shipped file and pins the calls that matter:
+    ///
+    /// - `Shell.WindowTracker` has no `get_window_list` — verified against the Shell 51 introspection
+    ///   data (the C class is the same from 45 to 51); the enumeration is
+    ///   `global.display.get_tab_list(Meta.TabList.NORMAL, null)`, which is what GNOME's own altTab and
+    ///   the window-calls extension use.
+    /// - `Shell.Global` has no `primary_monitor` property (read out of shell-global.c's property list);
+    ///   it lives on `Main.layoutManager`.
+    ///
+    /// A test cannot run GJS, so the enforcement is the shipped artifact's own text — which is where a
+    /// reintroduced imagined API shows up first, before any session is logged into.
+    #[test]
+    fn the_extension_enumerates_windows_through_the_api_the_shell_exposes() {
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../packaging/linux/gnome-shell/neuron-focus@woflolabs/extension.js"
+        ))
+        .expect("the bundled extension source");
+        let code_only = |line: &str| -> String {
+            // Same comment-blind rule the testsupport conventions use: a gate that can match a doc
+            // comment proves only that somebody wrote about the fix.
+            match line.find("//") {
+                Some(at) => line[..at].to_string(),
+                None => line.to_string(),
+            }
+        };
+        let body: String = source.lines().map(code_only).collect::<Vec<_>>().join("\n");
+        assert!(
+            !body.contains("get_window_list"),
+            "the extension calls Shell.WindowTracker.get_window_list(), which does not exist on any \
+             supported shell — every window verb would throw TypeError on a real session while Ping \
+             answers, so the chain would resolve act = BRIDGE and surface raw GJS errors. Enumerate \
+             through global.display.get_tab_list(Meta.TabList.NORMAL, null)."
+        );
+        assert!(
+            body.contains("global.display.get_tab_list(Meta.TabList.NORMAL, null)"),
+            "the enumeration must be the display's tab list, with a null workspace — the call GNOME's \
+             own altTab uses, and the one that reaches every window on the display"
+        );
+        assert!(
+            !body.contains("global.primary_monitor"),
+            "Shell.Global has no primary_monitor property (see shell-global.c's property list); the \
+             primary monitor is Main.layoutManager.primaryMonitor"
+        );
+        assert!(
+            body.contains("Main.layoutManager.primaryMonitor"),
+            "the screen block needs the primary monitor index, which lives on Main.layoutManager"
+        );
+    }
+
     /// `present` means ANSWERING, which is not the same as "said yes". A bridge that replies
     /// `(false, 'no window')` is loaded and running — reporting it absent sends the user to log out on
     /// a session where their extension is already up, which is the worst kind of wrong.
