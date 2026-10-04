@@ -2874,7 +2874,29 @@ fn create_wake_event() -> isize {
     h as isize
 }
 
-#[cfg(not(windows))]
+/// The Linux wake primitive: an eventfd, which is exactly the shape `poll` wants and `signal_listeners`
+/// can write from any thread.
+///
+/// This returned 0 on every non-Windows build, and `signal_listeners` was a no-op beside it, so the whole
+/// wake channel was Windows-only — which is why polling the fd changed nothing measurable when it was
+/// first added (18/14/18 ms before, 19/17/27 ms after, on the one end-to-end path this box can time),
+/// because nothing was ever written to it.
+///
+/// It matters because the pump now honours the caller's cadence instead of clamping it to 50 ms: with a 1 s
+/// idle cadence and no way to interrupt the wait, a tray command would sit for up to a second. The wake and
+/// the honoured cadence are one change, not two.
+/// `EFD_NONBLOCK` because the write side can be called from a producer that must never block — the
+/// counter saturates instead, and the reader drains it. `EFD_CLOEXEC` so a spawned tool inherits none of
+/// it.
+#[cfg(target_os = "linux")]
+fn create_wake_event() -> isize {
+    // SAFETY: `eventfd` with a valid initial value of 0; the flags are the documented set. Returns a
+    // non-negative fd or -1, both fine to stash as a bit pattern (-1 is "no wake", which the poll plan skips).
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    fd as isize
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 #[allow(dead_code)]
 fn create_wake_event() -> isize {
     0
@@ -2894,7 +2916,16 @@ fn close_wake_event(handle: isize) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn close_wake_event(handle: isize) {
+    if handle >= 0 {
+        // SAFETY: `handle` is an fd this module created, closed exactly once, under the INJECT lock, after
+        // the owning pump has unregistered its sink and stopped polling it.
+        unsafe { libc::close(handle as libc::c_int) };
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 #[allow(dead_code)]
 fn close_wake_event(_handle: isize) {}
 
@@ -2916,7 +2947,25 @@ fn signal_listeners(sinks: &[(u64, std::sync::mpsc::Sender<Injected>, isize)]) {
     }
 }
 
-#[cfg(not(windows))]
+/// Bump every Linux listener's eventfd, which is what makes `poll` return.
+///
+/// One `write` of eight bytes per sink, and a saturated counter is harmless: the reader only needs to know
+/// that SOMETHING arrived, and it drains the queue itself.
+#[cfg(target_os = "linux")]
+fn signal_listeners(sinks: &[(u64, std::sync::mpsc::Sender<Injected>, isize)]) {
+    let one: u64 = 1;
+    for (_, _, wake) in sinks {
+        if *wake >= 0 {
+            // SAFETY: `wake` is a live eventfd owned by the registry (closed only by `inject_unregister`
+            // under the INJECT lock the caller holds), opened EFD_NONBLOCK so this write cannot block.
+            unsafe {
+                libc::write(*wake as libc::c_int, (&raw const one).cast(), 8);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn signal_listeners(_sinks: &[(u64, std::sync::mpsc::Sender<Injected>, isize)]) {}
 
 /// Wake EVERY registered listen loop by signaling its wake event. Called by every producer of
@@ -3390,6 +3439,79 @@ mod linux {
         }
         super::inject_unregister(inject_id);
     }
+
+/// The Linux wake channel, end to end through the kernel: mint an eventfd, signal it the way a producer
+/// does, and see `poll` return.
+///
+/// This is the test that was missing when the whole channel was Windows-only, and it is the one piece of
+/// this that CAN be proven on a machine with no input hardware: `create_wake_event`, `signal_listeners` and
+/// the drain in the pump are three lines of real syscalls, and here they run against the real kernel. What
+/// it cannot prove is a latency delta end to end — the one path this box can measure (a synthetic pad into
+/// `neuron pads`) never traverses the pump's wait.
+#[cfg(all(test, target_os = "linux"))]
+mod linux_wake_tests {
+    use super::*;
+    use crate::controls::{Injected, close_wake_event, create_wake_event, signal_listeners};
+    use crate::controls::linux::plan_poll;
+    use std::time::{Duration, Instant};
+
+    /// The wake handle is an `isize` bit pattern everywhere it is stashed (0 or a Windows HANDLE included);
+    /// `poll` wants the fd itself.
+    fn fd(wake: isize) -> std::os::fd::RawFd {
+        wake as std::os::fd::RawFd
+    }
+
+    #[test]
+    fn a_signalled_wake_returns_poll_immediately() {
+        let wake = create_wake_event();
+        assert!(wake >= 0, "a Linux pump must be able to mint a wake fd, got {wake}");
+        let sinks: Vec<(u64, std::sync::mpsc::Sender<Injected>, isize)> =
+            vec![(1, std::sync::mpsc::channel().0, wake)];
+
+        // Nothing signalled: poll waits out its (short) timeout and returns zero, the ordinary idle pass.
+        let (mut fds, timeout) = plan_poll(std::iter::empty(), fd(wake), Duration::from_millis(5));
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        assert_eq!(ready, 0, "an unsignalled wake does not wake the pump");
+
+        // Signalled the way a producer signals it.
+        signal_listeners(&sinks);
+        let started = Instant::now();
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 1000) };
+        let took = started.elapsed();
+        assert_eq!(ready, 1, "a signalled wake ends the wait");
+        assert!(took < Duration::from_millis(200), "and it ends it at once, not at the timeout ({took:?})");
+
+        // And the pump drains it, so the next wait is an ordinary idle wait again. A wake left readable
+        // would make every poll after it return instantly — a busy loop wearing a wake channel's clothes.
+        let mut token: u64 = 0;
+        // SAFETY: `wake` is the eventfd just minted, and `token` is a live u64.
+        assert_eq!(unsafe { libc::read(fd(wake), (&raw mut token).cast(), 8) }, 8);
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        assert_eq!(ready, 0, "a drained wake is quiet again");
+
+        close_wake_event(wake);
+    }
+
+    /// The counter saturates rather than blocking a producer: `EFD_NONBLOCK` means a producer that signals
+    /// faster than the pump drains gets a short write and carries on, which is what a wake channel must do.
+    #[test]
+    fn signalling_never_blocks_the_producer() {
+        let wake = create_wake_event();
+        assert!(wake >= 0);
+        let sinks: Vec<(u64, std::sync::mpsc::Sender<Injected>, isize)> =
+            vec![(1, std::sync::mpsc::channel().0, wake)];
+        let started = Instant::now();
+        for _ in 0..10_000 {
+            signal_listeners(&sinks);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "ten thousand signals took {:?}; a producer must never wait on the pump",
+            started.elapsed()
+        );
+        close_wake_event(wake);
+    }
+}
 
 mod plan_poll_tests {
     use super::plan_poll;
