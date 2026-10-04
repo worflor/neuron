@@ -186,6 +186,44 @@ struct Frame {
     frame: u32,
 }
 
+/// Make this window transparent to the pointer, on every backend.
+///
+/// # Why `set_pass_through` alone is a lie
+///
+/// `gdk_window_set_pass_through(TRUE)` sets one bit on the `GdkWindow`, and the single reader of that bit
+/// is `point_in_input_window` — a coordinate hit-test used to re-pick which child window owns an event
+/// that has *already* arrived at this toplevel. That is an X11-shaped model. The Wayland backend never
+/// runs it: `pointer_handle_button` in `gdk/wayland/gdkdevice-wayland.c` takes the compositor's hit-test
+/// answer verbatim (`event->button.window = seat->pointer_info.focus`) and delivers to it. There is no
+/// `pass_through` field in any backend directory of the GTK 3.24 tree, no vfunc for it, and no MR
+/// proposing one. So on Wayland the call is a no-op that reads as success.
+///
+/// The consequence for this overlay was the whole surface eating input: a 900×900 always-on-top square
+/// centred on the pointer, invisible to the user, swallowing every click in that square.
+///
+/// # What actually works
+///
+/// An EMPTY, NON-NULL input region. `gtk_widget_input_shape_combine_region` reaches
+/// `gdk_wayland_window_input_shape_combine_region`, which stores the region and `wl_region_from_cairo_region`
+/// turns an empty one into a valid EMPTY `wl_region` — and `wl_surface_set_input_region` with an empty
+/// region means, per the protocol, "input events happening outside of this region will try the next surface
+/// in the server surface stack". GTK declares this supported on Wayland
+/// (`gdk_wayland_display_supports_input_shapes` returns TRUE).
+///
+/// `None` is the opposite of what is wanted: it resets the region to infinite, i.e. the whole surface eats
+/// input. Hence `Some(&empty)`.
+///
+/// `set_pass_through` is still called, because on X11 it is the correct and only route, and it costs one bit.
+fn make_input_transparent(window: &gtk::Window) {
+    if let Some(surface) = window.window() {
+        surface.set_pass_through(true);
+    }
+    // `input_shape_combine_region` needs the widget to own a GdkWindow; before realize it does not, and
+    // the call would be a no-op warning. `connect_realize` and `raise` are both past that point.
+    let empty = gtk::cairo::Region::create();
+    window.input_shape_combine_region(Some(&empty));
+}
+
 struct Surface {
     window: gtk::Window,
     area: gtk::DrawingArea,
@@ -232,9 +270,7 @@ impl Surface {
             }
         }
         window.connect_realize(|window| {
-            if let Some(surface) = window.window() {
-                surface.set_pass_through(true);
-            }
+            make_input_transparent(window);
         });
         let area = gtk::DrawingArea::new();
         area.set_size_request(w, h);
@@ -281,6 +317,12 @@ impl Surface {
         }
         self.window.show_all();
         self.shown = true;
+        // Re-apply the input region AFTER showing, not once at realize. See `make_input_transparent`: on
+        // Wayland GTK destroys the surface when a window is hidden and does not re-send the region to
+        // the replacement, so a surface raised for the second time in its life is an ordinary input-eating
+        // rectangle again. That is upstream bug 4166, still open, and it is the difference between a
+        // notification stack that works and one that eats every click below it.
+        make_input_transparent(&self.window);
     }
 
     /// Take it down, keeping the flag so a later `raise` goes back through `show_all`.
@@ -643,6 +685,15 @@ fn monitor_rect(monitor: &gtk::gdk::Monitor) -> Rect {
         width: geometry.width(),
         height: geometry.height(),
     }
+}
+
+/// Is this a Wayland session?
+///
+/// Read from the environment because that is the same question `neuron::desktop` asks and the same answer it
+/// acts on: a Wayland session is the one where a mapped window cannot be repositioned, and the one where an
+/// input region (not `pass_through`) is what makes a surface transparent to the pointer.
+fn wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
 }
 
 /// Where the weave square's top-left goes: centred on the pointer, or on the monitor's middle when

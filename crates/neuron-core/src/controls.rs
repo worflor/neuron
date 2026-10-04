@@ -3142,6 +3142,14 @@ mod linux {
         /// saw a down: their RELEASE must be eaten too, or the desktop gets a stray key-up for a
         /// key it never saw pressed.
         swallowed: HashSet<u16>,
+        /// What the mirror is holding: the PHYSICAL evdev keycode -> the TARGET keycode the replay
+        /// actually pushed for it. The release packet and the repeats are built from this, and from
+        /// nothing else — the physical `hits` set above is HID (page, usage) pairs of what the USER is
+        /// holding, which is a different fact: for a remapped key the mirror holds a code `hits` never
+        /// contained, so releasing from `hits` would let go of the wrong key entirely (a held A
+        /// released as a 6, because A's HID page is 0x07). This is the mapping every uinput tool keeps
+        /// for release-on-teardown, and it is the one the mirror's own packet must round-trip through.
+        held_targets: HashMap<u16, u16>,
     }
 
     impl Drop for Source {
@@ -3186,9 +3194,44 @@ mod linux {
                 stream: Stream::Evdev(NEXT_STREAM.fetch_add(1, Ordering::Relaxed)),
                 device, pid, hits: Vec::new(), replay: None,
                 packet: Vec::new(), retry_after: Instant::now(),
-                alt_down: false, swallowed: HashSet::new(),
+                alt_down: false, swallowed: HashSet::new(), held_targets: HashMap::new(),
             });
         }
+    }
+
+    /// What the grab boundary should do on this pass.
+    ///
+    /// Extracted because the boundary is where input is lost, and it is invisible from the outside: a
+    /// stuck modifier and a working remap produce the same logs.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Grab {
+        /// Nothing to do — already in the state asked for, or a retry is still pending.
+        Hold,
+        /// Wanted, but the device has keys down: come back. See the note at the call site.
+        Defer,
+        /// No longer wanted: let go of the device and take the mirror's key state down with it.
+        LetGo,
+        /// Wanted and the device is quiet: take the grab.
+        Take,
+    }
+
+    /// The grab decision, given what this source looks like right now.
+    ///
+    /// The ordering matters and is the protocol: a device that no longer wants the grab ALWAYS lets go,
+    /// whatever else is true (a held key must not keep a grab alive — the keys would strand on the
+    /// mirror), and a device that wants the grab but has keys down DEFERS rather than taking it.
+    fn next_grab(wanted: bool, grabbed: bool, retry_pending: bool, held_keys: usize) -> Grab {
+        if !wanted {
+            return if grabbed { Grab::LetGo } else { Grab::Hold };
+        }
+        if grabbed || retry_pending {
+            return Grab::Hold;
+        }
+        // The grab trap: a grab taken mid-key strands that key for the session.
+        if held_keys > 0 {
+            return Grab::Defer;
+        }
+        Grab::Take
     }
 
     fn reconcile_grab(source: &mut Source, allow_grab: bool) {
@@ -3202,15 +3245,28 @@ mod linux {
             // the Windows LL hook sees the whole desktop.
             || (crate::hook::policy().any() && looks_like_keyboard(&source.device))
         );
-        if !wanted {
-            if source.replay.is_some() {
-                let _ = source.device.ungrab();
-                source.replay = None;
-                crate::linux_input::note_grab(source.pid, false);
+        let decision = next_grab(
+            wanted,
+            source.replay.is_some(),
+            Instant::now() < source.retry_after,
+            source.hits.len(),
+        );
+        match decision {
+            Grab::Hold => return,
+            Grab::Defer => {
+                source.retry_after = Instant::now() + Duration::from_millis(40);
+                return;
             }
-            return;
+            Grab::LetGo => {
+                let _ = source.device.ungrab();
+                release_mirror(source);
+                crate::linux_input::note_grab(source.pid, false);
+                return;
+            }
+            Grab::Take => {}
         }
-        if source.replay.is_some() || Instant::now() < source.retry_after {
+        if !source.hits.is_empty() {
+            source.retry_after = Instant::now() + Duration::from_millis(40);
             return;
         }
         // The replay device must exist before EVIOCGRAB. On any failure the physical device
@@ -3235,6 +3291,10 @@ mod linux {
         on_event: &mut impl FnMut(&ControlEvent),
     ) -> bool {
         if event.event_type() == EventType::SYNCHRONIZATION {
+            if event.code() == SynchronizationCode::SYN_DROPPED.0 {
+                desync(source, on_event);
+                return false;
+            }
             if event.code() == SynchronizationCode::SYN_REPORT.0 && !source.packet.is_empty() {
                 flush_replay(source);
             }
@@ -3270,7 +3330,15 @@ mod linux {
                 return false;
             }
             if source.replay.is_some() {
-                source.packet.push(event);
+                // The repeat is replayed against what the mirror HOLDS, not as the source sent it. The
+                // mirror is a uinput keyboard and declares no EV_REP, so libinput generates no repeats of
+                // its own — the source's repeats are the only ones the desktop gets. Forwarding the
+                // PHYSICAL code would repeat a key the desktop never saw down (the mirror holds the
+                // remapped target), which is the same wrong-key shape the release packet had.
+                let repeat = source.held_targets.get(&code).map(|target| {
+                    InputEvent::new(EventType::KEY.0, *target, event.value())
+                });
+                source.packet.push(repeat.unwrap_or(event));
             }
             return false;
         }
@@ -3302,6 +3370,14 @@ mod linux {
                 let out_code = if output.scancode & crate::intercept::MOUSE_PHYSKEY_BASE != 0 {
                     0x10F + (output.scancode & !crate::intercept::MOUSE_PHYSKEY_BASE)
                 } else { output.scancode };
+                // Record what the mirror was told, at the only place it is told. `held_targets` is what
+                // the release packet and the repeats are built from; recording the PHYSICAL hit here
+                // instead is what made a held A release as a 6.
+                if output.down {
+                    source.held_targets.insert(code, out_code);
+                } else {
+                    source.held_targets.remove(&code);
+                }
                 source.packet.push(InputEvent::new(EventType::KEY.0, out_code, i32::from(output.down)));
             }
             // A bound action can spend tens of milliseconds on HID or audio I/O. Physical
@@ -3361,11 +3437,93 @@ mod linux {
         if source.packet.is_empty() { return; }
         if source.replay.as_mut().is_some_and(|dev| dev.emit(&source.packet).is_err()) {
             let _ = source.device.ungrab();
-            source.replay = None;
+            release_mirror(source);
             crate::linux_input::note_grab(source.pid, false);
             source.retry_after = Instant::now() + Duration::from_secs(2);
         }
         source.packet.clear();
+    }
+
+    /// The source has lost sync with the kernel: `SYN_DROPPED` means a run of events went missing and the
+    /// releases inside it will never arrive.
+    ///
+    /// The rule is one line and it is the whole fix: **unknown is not held.** Everything this pump believes
+    /// about the device's keys came from a stream that has just admitted it lost part of itself, so every
+    /// key it thinks is down is released — in our state, in the engine's, and on the mirror the compositor
+    /// is looking at.
+    ///
+    /// Without this the consequences are silent and permanent, not a dropped event:
+    /// - a modifier stays down, so every later chord is modified;
+    /// - a Turbo bound to the stuck trigger keeps synthesizing input at its clamped rate for the rest of
+    ///   the session, because the release that would stop it is the one that was dropped;
+    /// - the device stays registered as held, so `observe_controls` reports a control the user is not
+    ///   touching.
+    ///
+    /// The grab is kept. A desynchronised device is still the device the user is typing on, and dropping
+    /// the grab mid-word would swallow the keystrokes that are about to arrive.
+    fn desync(source: &mut Source, on_event: &mut impl FnMut(&ControlEvent)) {
+        release_mirror_keys(source);
+        source.hits.clear();
+        source.swallowed.clear();
+        source.held_targets.clear();
+        source.packet.clear();
+        source.alt_down = false;
+        let ev = ControlEvent {
+            pid: Some(source.pid),
+            stream: source.stream,
+            hits: Vec::new(),
+            raw: Vec::new(),
+        };
+        // The same call `forget_source` makes, and for the same reason: the engine must be told the held
+        // set is empty, or its own edge tracking keeps waiting for releases that will never come.
+        super::note_held(&source.path.to_string_lossy(), ev.pid, ev.stream, &[]);
+        on_event(&ev);
+    }
+
+    /// Take the mirror's key state down to nothing, then remove it.
+    ///
+    /// Destroying a uinput device and relying on the compositor to notice is a bet: whether libinput
+    /// releases the keys of a device that vanishes is the compositor's business, not ours, and a
+    /// compositor that does not leaves the user's Shift down after we let go. The explicit releases cost
+    /// one packet and make the boundary ours: whatever the compositor does next, it was told.
+    ///
+    /// Nothing is released for a key we never pressed — `hits` is the same set the replay was built
+    /// from, so this cannot release a key the desktop never saw down. The scan code is left at 0,
+    /// which is what the kernel itself sends for a release with no scan context.
+    fn release_mirror(source: &mut Source) {
+        release_mirror_keys(source);
+        source.replay = None;
+    }
+
+    /// Release everything the mirror believes is down, and keep the mirror.
+    ///
+    /// Used where the grab must survive what we just told the compositor: the mirror's key state and the
+    /// engine's held state have to agree, and agreeing by dropping the device out of the middle is not
+    /// available.
+    fn release_mirror_keys(source: &mut Source) {
+        let Some(replay) = source.replay.as_mut() else { return };
+        let packet = mirror_releases(&source.held_targets);
+        if !packet.is_empty() {
+            let _ = replay.emit(&packet);
+        }
+    }
+
+    /// The release packet that matches exactly what the mirror is holding.
+    ///
+    /// `held` is the physical -> target map the replay built, so the codes here are EVDEV KEYCODES — the
+    /// same numbers the mirror was told to press, which is the whole contract: releasing from the
+    /// physical hit set instead would let go of the wrong key (a held A is `(0x07, 0x04)` in HID terms,
+    /// and 0x07 is KEY_6 in evdev's table — the desktop would see a 6 go up and the A stay down).
+    ///
+    /// Pure, because the two ways this can be wrong are both invisible afterwards: a key released twice,
+    /// or a key released that was never pressed. One release per distinct target code, value 0, no scan
+    /// code — which is what the kernel itself sends for a release with no scan context.
+    fn mirror_releases(held: &HashMap<u16, u16>) -> Vec<InputEvent> {
+        let mut seen = HashSet::new();
+        held.values()
+            .filter(|target| seen.insert(**target))
+            .map(|target| InputEvent::new(EventType::KEY.0, *target, 0))
+            .collect()
     }
 
 /// The poll set and timeout for one wait: every open node, plus the wake fd, and the caller's cadence as
@@ -3535,6 +3693,91 @@ mod linux_wake_tests {
             started.elapsed()
         );
         close_wake_event(wake);
+    }
+}
+
+#[cfg(test)]
+mod replay_boundary_tests {
+    use super::mirror_releases;
+    use evdev::{EventType, KeyCode};
+    use std::collections::HashMap;
+
+    /// The release packet carries EVDEV keycodes — the same numbers the mirror was told to press.
+    ///
+    /// This is the shape-rot-proof. The map the replay builds is physical -> target; the physical hit set
+    /// is HID `(page, usage)` pairs. The two look identical to a `(u16, u16)` destructure, and the first
+    /// time this was written the release packet was built from the HID pairs: a held A "released" evdev
+    /// 0x07 — which is KEY_6 — and the A stayed down on the compositor. The test round-trips a real key
+    /// through [`hit_for_keycode`] so both shapes cannot both compile against this contract.
+    #[test]
+    fn the_mirror_release_packet_carries_evdev_keycodes_not_hid_pages() {
+        // The HID facts first, so the test fails loudly if the mapping table moves under it: a letter's
+        // usage page is 0x07, and that page is what a (page, usage)-shaped destructure would emit.
+        let a = crate::linux_input::hit_for_keycode(KeyCode::KEY_A.0);
+        assert_eq!(a.0, 0x07, "A's HID usage page — the value the wrong shape would emit");
+        assert_eq!(a.1, 0x04, "A's HID usage");
+
+        let held: HashMap<u16, u16> = [(KeyCode::KEY_A.0, KeyCode::KEY_A.0)].into_iter().collect();
+        let released = mirror_releases(&held);
+        assert_eq!(released.len(), 1);
+        assert_eq!(
+            released[0].code(),
+            KeyCode::KEY_A.0,
+            "the SAME evdev code the mirror was told to press — not the HID page, not the usage"
+        );
+        assert_eq!(released[0].value(), 0, "a release is 0; a 1 here would press it again");
+        assert_eq!(released[0].event_type(), EventType::KEY);
+
+        // A remapped key: the mirror holds the TARGET, and the release must name the target — that is
+        // the case desync exists for, since it is the one path that keeps the grab and the mirror, so
+        // this packet is the only release the desktop ever gets for that key.
+        let remapped: HashMap<u16, u16> = [(KeyCode::KEY_A.0, KeyCode::KEY_F13.0)].into_iter().collect();
+        let out = mirror_releases(&remapped);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].code(), KeyCode::KEY_F13.0, "the target the desktop is holding");
+
+        // A duplicate target (what a desynchronised map cannot produce, but a hand-edited one can) is
+        // released once.
+        let dupes: HashMap<u16, u16> = [(30u16, 42u16), (31u16, 42u16)].into_iter().collect();
+        assert_eq!(mirror_releases(&dupes).len(), 1, "each distinct target once");
+        assert!(mirror_releases(&HashMap::new()).is_empty(), "nothing held, nothing released");
+    }
+}
+
+#[cfg(test)]
+mod grab_boundary_tests {
+    use super::next_grab;
+    use super::Grab;
+
+    /// The grab boundary, not the grab, is where input is lost.
+    ///
+    /// A grab taken while a key is down strands that key for the session: libinput still holds the press
+    /// it already saw on the PHYSICAL device, the pump keeps the release for itself, so the compositor
+    /// believes the key is down until logout. No replay fixes it — the mirror is a different device, and
+    /// the compositor's record of the physical one is what is stuck. So the pump does not take the grab
+    /// until the device is quiet, and lets go immediately when a grab is no longer wanted (a held key
+    /// must not keep a grab alive, or those keys strand on the mirror instead).
+    #[test]
+    fn a_grab_defers_while_a_key_is_down_and_always_lets_go() {
+        // The normal case: wanted, quiet, not yet grabbed → take it.
+        assert_eq!(next_grab(true, false, false, 0), Grab::Take);
+        // Wanted with a key down → defer. This is the whole fix.
+        assert_eq!(next_grab(true, false, false, 1), Grab::Defer);
+        assert_eq!(next_grab(true, false, false, 7), Grab::Defer);
+        // Already grabbed → nothing to do, held keys or not: the mirror carries them and their releases
+        // will be replayed.
+        assert_eq!(next_grab(true, true, false, 0), Grab::Hold);
+        assert_eq!(next_grab(true, true, false, 3), Grab::Hold);
+        // A pending retry is respected, so a device that failed to grab is not hammered.
+        assert_eq!(next_grab(true, false, true, 0), Grab::Hold);
+
+        // Not wanted → let go, even with keys held. The mirror's state comes down with the grab, and a
+        // held key must not be the reason a grab outlives its reason.
+        assert_eq!(next_grab(false, true, false, 0), Grab::LetGo);
+        assert_eq!(next_grab(false, true, true, 4), Grab::LetGo);
+        // Not wanted and not grabbed → nothing.
+        assert_eq!(next_grab(false, false, false, 0), Grab::Hold);
+        assert_eq!(next_grab(false, false, false, 2), Grab::Hold);
     }
 }
 

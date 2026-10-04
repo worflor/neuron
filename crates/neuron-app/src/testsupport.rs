@@ -224,6 +224,21 @@ mod conventions {
     /// is skipped by brace matching, a statement item (`use`, `const`) to its terminating `;`.
     /// Braces inside line comments and string literals are ignored, since either would unbalance the
     /// count and swallow the rest of the file — reinstating the very bug this replaces.
+    /// Production code with TEST REGIONS and COMMENTS removed.
+    ///
+    /// Comments have to go because a source gate that can match a doc comment proves only that somebody
+    /// wrote about the fix — which is exactly what happened the first time this was written: the gate
+    /// passed with the one line of real code deleted, because the surrounding comment named both the
+    /// function and the `Some(&empty)` argument. The comment above the fix is the same words as the fix,
+    /// and a gate that cannot tell them apart cannot fail.
+    fn production_code(src: &str) -> String {
+        strip_test_region(src)
+            .lines()
+            .map(code_only)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn strip_test_region(src: &str) -> String {
         let lines: Vec<&str> = src.lines().collect();
         let mut kept = String::with_capacity(src.len());
@@ -412,6 +427,87 @@ mod conventions {
             }
         }
         None
+    }
+
+    // ── convention regression: a click-through overlay must not rely on pass_through alone ─────────
+    //
+    // `gdk_window_set_pass_through` reads as the answer and is a documented no-op on Wayland: it sets one
+    // bit whose only reader is a coordinate hit-test that re-picks which child window owns an event which
+    // has already arrived, and the Wayland backend never runs it — `pointer_handle_button` takes the
+    // compositor's answer verbatim. So a 900x900 always-on-top square centred on the pointer ate every
+    // click under it, on every Wayland session, with nothing logged.
+    //
+    // The suite cannot observe input transparency (it would need a compositor and a real pointer), so the
+    // property is enforced in the only place it is visible: the shipped code must set a real input region,
+    // and it must be a NON-NULL empty one, because `None` is the opposite of what is wanted — it resets the
+    // region to infinite.
+    #[test]
+    fn a_click_through_overlay_sets_an_input_region_and_not_only_pass_through() {
+        let overlay = workspace_root().join("crates/neuron-app/src/overlay_linux.rs");
+        let production = production_code(&std::fs::read_to_string(&overlay).expect("overlay_linux.rs"));
+        assert!(
+            production.contains("input_shape_combine_region"),
+            "the overlay surface relies on pass_through alone, which does nothing on Wayland. Set an \
+             EMPTY input region too: that is what wl_surface_set_input_region needs to skip the surface."
+        );
+        assert!(
+            production.contains("Some(&empty)"),
+            "the input region must be Some(empty). Passing None RESETS the region to infinite, which is \
+             the whole problem: a surface that eats every click under it."
+        );
+        // And it must be re-applied after a hide/show, because GTK destroys the surface and does not send
+        // the region again (upstream GTK bug 4166, still open).
+        let raise_at = production.find("fn raise(").expect("raise");
+        let raise = &production[raise_at..(raise_at + 1_400).min(production.len())];
+        assert!(
+            raise.contains("make_input_transparent"),
+            "raise() shows the window again without re-applying the input region, so every surface raised \
+             for the second time in its life is an ordinary input-eating rectangle."
+        );
+    }
+
+    // ── convention regression: a dropped event stream must release what it holds ───────────────────
+    //
+    // `SYN_DROPPED` is the kernel saying a run of events went missing, so the releases inside it will
+    // never arrive. Handled or not, nothing crashes and nothing logs: a modifier just stays down, and a
+    // Turbo bound to the stuck trigger keeps synthesizing input for the rest of the session because the
+    // release that would stop it is the one that was dropped. The suite cannot see this — it needs a
+    // device that bursts — so the property is enforced where it can be seen at all: the shipped handler
+    // has to exist, in the pump's own code rather than in a test.
+    #[test]
+    fn a_desynchronised_input_stream_is_not_left_holding_keys() {
+        let source = std::fs::read_to_string(workspace_root().join("crates/neuron-core/src/controls.rs"))
+            .expect("controls.rs");
+        let production = production_code(&source);
+        assert!(
+            production.contains("SynchronizationCode::SYN_DROPPED"),
+            "the pump reads SYN_REPORT but never SYN_DROPPED, so a dropped stream keeps every key it \
+             held forever. Handle it: the held set must be released, or a stuck modifier and an \
+             unstoppable Turbo are the symptom."
+        );
+        // And the handler must do more than swallow it — the engine's own held state is a second copy.
+        assert!(
+            production.contains("fn desync(") && production.contains("note_held("),
+            "handling SYN_DROPPED without telling the engine leaves ITS held set stuck, which is the \
+             copy that fires the repeat and the Turbo."
+        );
+        // And the mirror's release packet must be built from what the mirror actually pushed — the
+        // physical->target map. The physical hit set is HID (page, usage) pairs, and feeding those here
+        // released a held A as a 6, because A's HID page is 0x07 and evdev 0x07 is KEY_6.
+        assert!(
+            production.contains("mirror_releases(&source.held_targets)"),
+            "the mirror's release packet must be built from the physical->target map the replay built. \
+             Feeding it the physical hit set releases a REMAPPED key as a different key: a held A stays \
+             down and a 6 goes up. This is the only release the desktop ever gets for that key while the \
+             grab is live."
+        );
+        // The repeats too: the mirror declares no EV_REP, so the source's repeats are the only ones the
+        // desktop gets, and they must be replayed on the TARGET key.
+        assert!(
+            production.contains("held_targets.get(&code)"),
+            "a remapped key's autorepeat must be replayed against what the mirror holds. Forwarding the \
+             physical code repeats a key the desktop never saw down."
+        );
     }
 
     // ── convention regression: a tested pure function must be the one production calls ───────────
