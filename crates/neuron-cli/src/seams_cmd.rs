@@ -30,14 +30,23 @@ struct Seam {
     /// `true` when the seam can do its job here; a seam that is merely present but blocked (a
     /// bridge that is installed and not loaded) reports `false` with a value that says why.
     ready: bool,
+    /// `true` when this seam does not apply to this session at all — a GNOME extension on a KDE box. Such
+    /// a row is excluded from the score, because a row that can never go green is not a failure: it is a
+    /// feature for a different desktop, and counting it made `neuron seams` say a working KDE setup was
+    /// one seam short of ready.
+    not_applicable: bool,
 }
 
 impl Seam {
     fn ok(name: &'static str, value: impl Into<String>) -> Self {
-        Self { name, value: value.into(), ready: true }
+        Self { name, value: value.into(), ready: true, not_applicable: false }
     }
     fn blocked(name: &'static str, value: impl Into<String>) -> Self {
-        Self { name, value: value.into(), ready: false }
+        Self { name, value: value.into(), ready: false, not_applicable: false }
+    }
+    /// A seam for a different desktop: reported for what it is, and kept out of the score.
+    fn na(name: &'static str, value: impl Into<String>) -> Self {
+        Self { name, value: value.into(), ready: false, not_applicable: true }
     }
 }
 
@@ -45,6 +54,8 @@ impl Seam {
 pub fn report() -> Result<()> {
     let seams = seams();
     let ready = seams.iter().filter(|seam| seam.ready).count();
+    // Only the seams that apply are in the denominator, so "n/a" rows do not read as shortfalls.
+    let applicable = seams.iter().filter(|seam| !seam.not_applicable).count();
     let document = json!({
         "platform": platform(),
         "session": session_facts(),
@@ -56,7 +67,14 @@ pub fn report() -> Result<()> {
         for seam in &seams {
             println!("{:<16} {}", seam.name, seam.value);
         }
-        println!("{ready} of {} seams ready", seams.len());
+        println!(
+            "{ready} of {applicable} seams ready{}",
+            if applicable < seams.len() {
+                format!(" ({} not applicable to this session)", seams.len() - applicable)
+            } else {
+                String::new()
+            }
+        );
     })
 }
 
@@ -557,6 +575,12 @@ fn clipboard_seam() -> Seam {
 /// questions, and only the second one decides whether a screenshot can happen.
 #[cfg(target_os = "linux")]
 fn bridge_seam() -> Seam {
+    // The session decides whether this row means anything. On KDE, sway or a bare X11 box the GNOME
+    // extension cannot load, cannot be installed usefully and cannot be made to work — so the row is
+    // reported as not applicable rather than as a permanent failure that counts against the score.
+    if neuron::desktop::Session::detect() != neuron::desktop::Session::Gnome {
+        return Seam::na("bridge", "n/a — the Desktop Bridge is a GNOME extension, and this session is not GNOME");
+    }
     let dir = std::env::var_os("XDG_DATA_HOME")
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".local/share")))

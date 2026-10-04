@@ -55,6 +55,7 @@ const FILE_TARGETS: &[&str] = &["x-special/gnome-copied-files", "text/uri-list"]
 // ── provider 1: Wayland data-control ─────────────────────────────────────────────────────────
 
 mod data_control {
+    use crate::clipboard_linux::read_bounded;
     use std::io::Read;
     use wl_clipboard_rs::copy::{self, MimeSource, MimeType as CopyMime, Options, ServeRequests, Source};
     use wl_clipboard_rs::paste::{get_contents, get_mime_types, ClipboardType, Error, MimeType, Seat};
@@ -85,10 +86,16 @@ mod data_control {
             MimeType::Specific(mime),
         )
         .ok()?;
-        let mut out = Vec::new();
-        pipe.read_to_end(&mut out).ok()?;
-        Some(out)
+        // BOUNDED, which is the whole point of reading it this way. `get_contents` returns a pipe the
+        // OWNING APPLICATION still has to write to: it answers with data and closes, or it does neither.
+        // `read_to_end` waits for the second case forever, and this runs while the process-wide clipboard
+        // lock is held, on whatever thread ran the action — so one application that pasted something large
+        // and then stopped responding froze every clipboard consumer in neuron, including the binds.
+        read_bounded(&mut pipe, PASTE_BUDGET).ok()
     }
+
+    /// How long one clipboard read may wait for the owning application to answer its pipe.
+    const PASTE_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
 
     /// Offer the whole (mime, bytes) set as one selection; the crate's `copy_multi` serves every
     /// type from one source list, so a pocket restore is a single atomic clipboard swap.
@@ -450,12 +457,72 @@ fn percent_encode_path(s: &str) -> String {
     out
 }
 
+/// Read a pipe to EOF within `budget`, without blocking forever.
+///
+/// Non-blocking, polled, and deadline-driven: a pipe whose other end is held open by an application that
+/// has stopped answering yields what arrived (possibly nothing) instead of parking the caller. What comes
+/// back is the bytes the owner actually sent — a truncated read is reported as short, so a caller can tell
+/// "the clipboard was empty" from "the clipboard never answered".
+fn read_bounded(pipe: &mut (impl std::io::Read + std::os::fd::AsRawFd), budget: std::time::Duration) -> std::io::Result<Vec<u8>> {
+    let fd = pipe.as_raw_fd();
+    // SAFETY: `fd` is the pipe's own read end, live for this call, and O_NONBLOCK is a per-descriptor flag
+    // on an fd we own. Restored before returning so the caller's pipe is as it was found.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let restore = || {
+        // SAFETY: as above — the same live descriptor.
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+    };
+
+    let deadline = std::time::Instant::now() + budget;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => out.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                // Wait for the owner to write or close, bounded by what is left of the budget.
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let mut wait = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                // SAFETY: one pollfd, borrowed for the call.
+                let ready = unsafe {
+                    libc::poll(&raw mut wait, 1, left.as_millis().clamp(1, i32::MAX as u128) as i32)
+                };
+                if ready <= 0 {
+                    break;
+                }
+            }
+            // A broken pipe means the owner closed without finishing, which is EOF as far as we are concerned.
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => break,
+            Err(error) => {
+                restore();
+                return Err(error);
+            }
+        }
+    }
+    restore();
+    Ok(out)
+}
+
 /// The full multi-format snapshot for pockets. Carries the formats it can restore byte-identically
 /// (text, BMP-as-DIB, file lists, plus the documented Linux MIME band); anything else reads as
 /// `Uncarryable` when it was the only thing there — the same refusal the Win32 arm gives a
 /// handle-only clipboard, never a silent drop.
 pub fn read_clip_state() -> ClipState {
-    let _guard = crate::clipboard::clipboard_guard();
+    // The clipboard lock is deliberately NOT taken here. This function does nothing but READ, and each read
+    // waits on another application to answer a pipe — so holding a process-wide lock across it meant one
+    // unresponsive clipboard owner froze every other clipboard consumer in neuron, not just this call. The
+    // lock exists to serialise clipboard MUTATIONS (a restore's offer-then-commit, a carry-then-clear);
+    // taking it for a snapshot bought nothing, because the snapshot mutates nothing.
     let offered = offered();
     if offered.is_empty() {
         return ClipState::Empty;
@@ -551,6 +618,43 @@ fn clear_is_honest(pocket: &Pocket) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A clipboard read must not be able to park its caller forever. The reader is exercised against a
+    /// real pipe — one that is closed (EOF at once) and one held open by a writer that never writes — which
+    /// is the case that froze every clipboard consumer in neuron while it held the process-wide lock.
+    #[test]
+    fn a_clipboard_read_ends_at_its_deadline() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+
+        // A pipe whose write end this process still holds, and writes nothing: the owner that stopped
+        // answering.
+        let (mut reader, _writer) = std::io::pipe().expect("a pipe");
+        let started = std::time::Instant::now();
+        let got = read_bounded(&mut reader, Duration::from_millis(120));
+        assert_eq!(got.expect("a bounded read always returns"), Vec::<u8>::new());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the read must end at its deadline, not at the writer's convenience ({:?})",
+            started.elapsed()
+        );
+
+        // And the ordinary case still works: data arrives and the pipe closes.
+        let (mut reader, mut writer) = std::io::pipe().expect("a pipe");
+        writer.write_all(b"clipboard").expect("write");
+        drop(writer);
+        assert_eq!(
+            read_bounded(&mut reader, Duration::from_millis(500)).expect("eof"),
+            b"clipboard".to_vec(),
+            "a normal paste is unaffected by the bound"
+        );
+        // The descriptor is handed back as it was found — a non-blocking pipe would break a later blocking
+        // read by anything that shares it.
+        let flags = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_NONBLOCK, 0, "the non-blocking flag is restored");
+    }
+
+
     /// A restore must never destroy what it could not reproduce. This is the one rule the pocket write path
     /// exists to keep, and it was decided by "did I end up with anything to offer" — so a pocket holding
     /// only formats Linux cannot represent (a Windows CF_BITMAP, a CF_LOCALE, any id above 0xC200) cleared

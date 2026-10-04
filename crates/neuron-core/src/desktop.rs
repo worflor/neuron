@@ -34,6 +34,18 @@
 /// What the session's desktop is, for the fixes that differ per family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Session {
+    /// COSMIC's compositor, which ships a session manager and reads XDG autostart.
+    Cosmic,
+    /// Budgie, on Wayland: a session manager that reads XDG autostart.
+    Budgie,
+    /// Cinnamon, on Wayland: a session manager that reads XDG autostart.
+    Cinnamon,
+    /// Xfce's Wayland compositor: a session manager that reads XDG autostart.
+    Xfce,
+    /// LXQt's session: reads XDG autostart.
+    Lxqt,
+    /// MATE's session: reads XDG autostart.
+    Mate,
     /// A Wayland session on a wlroots compositor (sway, river, wayfire, labwc…).
     Wlroots,
     /// Hyprland's own IPC.
@@ -82,13 +94,43 @@ impl Session {
         if desktop.contains("sway") || desktop.contains("wlroots") || desktop.contains("river") {
             return Self::Wlroots;
         }
+        if desktop.contains("cosmic") {
+            return Self::Cosmic;
+        }
+        if desktop.contains("budgie") {
+            // Before GNOME on purpose: Budgie on Wayland reports `Budgie:GNOME` because it runs the GNOME
+            // session stack, and it is not GNOME — it has its own session manager and its own autostart.
+            return Self::Budgie;
+        }
+        if desktop.contains("cinnamon") {
+            return Self::Cinnamon;
+        }
+        if desktop.contains("xfce") {
+            return Self::Xfce;
+        }
+        if desktop.contains("lxqt") {
+            return Self::Lxqt;
+        }
+        if desktop.contains("mate") {
+            return Self::Mate;
+        }
         if desktop.contains("gnome") || desktop.contains("unity") {
             return Self::Gnome;
         }
-        if wayland {
-            // An unnamed Wayland session: assume the family whose agent is easiest to install and
-            // let the chain decide for real.
+        if desktop.contains("wayfire") || desktop.contains("dwl") || desktop.contains("labwc")
+            || desktop.contains("wayfire")
+        {
             return Self::Wlroots;
+        }
+        if wayland {
+            // An unnamed Wayland session is UNKNOWN, and it used to be reported as wlroots — which is a
+            // guess that was wrong about COSMIC, Budgie-Wayland, XFCE-Wayland, Cinnamon-Wayland, Miriway
+            // and a GNOME nested under sway, all of which are not wlroots. Two things followed from the
+            // guess, and both were user-visible: the focus hint told the user to install `swaymsg`, which
+            // cannot help there, and `honors_xdg_autostart` answered "no", so autostart was written as a
+            // systemd unit on desktops that do ship a session manager and do read `~/.config/autostart`.
+            // The chain decides what is really answering; this only says what the session IS.
+            return Self::Unknown;
         }
         Self::Unknown
     }
@@ -106,12 +148,17 @@ impl Session {
         match self {
             // X11 sessions come from an X session manager, which reads the standard.
             Self::X11 => true,
-            // wlroots and Hyprland do not; an unknown Wayland session is assumed not to either,
-            // because writing a file nobody reads is worse than the extra systemd unit.
-            Self::Wlroots | Self::Hyprland | Self::Unknown => false,
-            // The two desktops with real session managers, and the rest of the Unix world as an
-            // X11 session.
-            Self::Kde | Self::Gnome => true,
+            // wlroots and Hyprland do not.
+            Self::Wlroots | Self::Hyprland => false,
+            // Every desktop that ships a session manager DOES — which is most of them, and this arm used to
+            // reach "no" for any Wayland session it could not name, so those desktops got a systemd unit
+            // their session manager ignores.
+            Self::Kde | Self::Gnome | Self::Cosmic | Self::Budgie | Self::Cinnamon | Self::Xfce
+            | Self::Lxqt | Self::Mate => true,
+            // An unknown session: the standard's answer is that the desktop file is the portable one and
+            // the systemd unit is the fallback, so the desktop file wins. A user on a session nobody here
+            // can name is more likely to have a session manager than not.
+            Self::Unknown => true,
         }
     }
 
@@ -124,6 +171,17 @@ impl Session {
             Self::Wlroots => {
                 "your compositor does not tell apps what is focused — an agent that writes \
                  $XDG_RUNTIME_DIR/neuron/focus.json (or swaymsg/i3-msg access) fixes it."
+            }
+            // The named non-wlroots desktops: each gets the agent its own project publishes, or the
+            // portable focus file when it has none. What they must NOT be told is to install swaymsg —
+            // that hint is what the old "any Wayland is wlroots" guess produced.
+            Self::Cosmic => {
+                "COSMIC does not tell apps what is focused — an agent writing \
+                 $XDG_RUNTIME_DIR/neuron/focus.json fixes it."
+            }
+            Self::Budgie | Self::Cinnamon | Self::Xfce | Self::Lxqt | Self::Mate => {
+                "this desktop does not tell apps what is focused — an agent writing \
+                 $XDG_RUNTIME_DIR/neuron/focus.json is what fixes it."
             }
             Self::Hyprland => {
                 "Hyprland does not tell apps what is focused — `hyprctl activewindow` is asked \
@@ -557,6 +615,52 @@ mod tests {
     /// The chain must be a chain: one resolution, both fields, decided in the same walk. A session
     /// cannot report a live focus provider and a dead act provider from DIFFERENT probes — that is
     /// the disagreement this type exists to prevent.
+    /// The session a user is actually on decides autostart, and an unnamed Wayland session is NOT a wlroots
+    /// one. Every Wayland catch-all used to answer `Wlroots`, which sent COSMIC, Budgie-Wayland,
+    /// XFCE-Wayland, Cinnamon-Wayland and a nested GNOME down the "no session manager here" path — so
+    /// autostart was written as a systemd unit on desktops that do read `~/.config/autostart`, and the focus
+    /// hint told them to install `swaymsg`.
+    #[test]
+    fn an_unnamed_wayland_session_is_not_assumed_to_be_wlroots() {
+        // The desktops that are genuinely wlroots family, by name.
+        for desktop in ["sway", "wlroots", "river", "wayfire", "dwl", "labwc"] {
+            assert_eq!(
+                Session::from_facts(desktop, "wayland", true),
+                Session::Wlroots,
+                "{desktop} IS wlroots"
+            );
+        }
+        // Desktops that ship a session manager, and read XDG autostart because of it.
+        for (desktop, session) in [
+            ("COSMIC", Session::Cosmic),
+            ("Budgie:GNOME", Session::Budgie),
+            ("X-Cinnamon", Session::Cinnamon),
+            ("XFCE", Session::Xfce),
+            ("LXQt", Session::Lxqt),
+            ("MATE", Session::Mate),
+        ] {
+            let seen = Session::from_facts(desktop, "wayland", true);
+            assert_eq!(seen, session, "{desktop}");
+            assert!(
+                seen.honors_xdg_autostart(),
+                "{desktop} ships a session manager, so the desktop file is the mechanism it reads"
+            );
+        }
+        // An unnamed Wayland session: unknown, and the desktop file — because the standard's portable
+        // choice beats a unit a session nobody can name may ignore.
+        let unknown = Session::from_facts("", "wayland", true);
+        assert_eq!(unknown, Session::Unknown, "not a guess about the family");
+        assert!(unknown.honors_xdg_autostart(), "the portable mechanism wins when nothing is known");
+        // And its hint must not tell a stranger to install sway tooling.
+        assert!(
+            !unknown.agent_hint().contains("swaymsg"),
+            "a hint that names a wlroots tool on an unknown session is the bug: {}",
+            unknown.agent_hint()
+        );
+        // The genuinely wlroots ones keep the swaymsg hint, because there it is right.
+        assert!(Session::Wlroots.agent_hint().contains("swaymsg"));
+    }
+
     #[test]
     fn one_resolution_carries_both_answers() {
         let resolved = resolve();
