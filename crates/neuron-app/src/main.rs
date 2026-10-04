@@ -225,6 +225,13 @@ fn main() {
         }
         Some(listener)
     };
+    // SIGTERM/SIGINT must reach the teardown contract, not skip it. Session end, `systemctl --user
+    // stop` and the autostart unit's own stop all send SIGTERM, whose default action kills the process
+    // on the spot — devices left in driver mode, a keyboard left remapped to private F13–F24 keys.
+    // The handler only sets a flag; the UI tick quits the loop and the normal teardown runs.
+    #[cfg(target_os = "linux")]
+    crate::shutdown::install_terminators();
+
     let safe = std::env::args().any(|a| a == "--safe");
     let respawned = std::env::args().any(|a| a == "--respawned");
     let startup_mode = initial_runtime_mode(safe);
@@ -682,7 +689,13 @@ fn main() {
         slint::TimerMode::Repeated,
         Duration::from_millis(500),
         move || {
-            if shutdown_listener.as_ref().is_some_and(shutdown::Listener::requested) {
+            // Two ways to be asked to quit: the shutdown socket (another instance, the CLI) and a
+            // SIGTERM/SIGINT (session end, systemctl stop). Both must reach the same teardown.
+            #[cfg(target_os = "linux")]
+            let terminating = crate::shutdown::terminating();
+            #[cfg(not(target_os = "linux"))]
+            let terminating = false;
+            if terminating || shutdown_listener.as_ref().is_some_and(shutdown::Listener::requested) {
                 flight::trace("life", "graceful shutdown requested", 0);
                 if let Err(err) = slint::quit_event_loop() {
                     eprintln!("neuron-app: failed to honor graceful shutdown: {err}");

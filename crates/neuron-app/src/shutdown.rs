@@ -376,6 +376,52 @@ mod platform {
     }
 }
 
+/// The SIGTERM/SIGINT flag.
+///
+/// Session end, `systemctl --user stop`, and the autostart unit's own stop all send SIGTERM, whose
+/// DEFAULT action is to kill the process on the spot — which skips the whole teardown contract:
+/// devices left in driver mode, a keyboard left remapped to private F13–F24 keys, no tray cleanup.
+/// That is the difference between "the app quit" and "the app was killed", and on a box where the
+/// session ends every day it is the normal path, not an exotic one.
+///
+/// The handler's entire body is one atomic store, which is async-signal-safe; the UI tick reads the
+/// flag and quits the event loop, so the normal teardown runs. A handler that called
+/// `slint::quit_event_loop()` directly would be calling into the event loop from a signal context,
+/// which is undefined behaviour — the flag is what makes this safe.
+#[cfg(target_os = "linux")]
+static TERMINATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Has a SIGTERM or SIGINT arrived? The UI tick asks this every 500 ms.
+#[cfg(target_os = "linux")]
+pub(crate) fn terminating() -> bool {
+    TERMINATING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Install the SIGTERM/SIGINT handler. Called once at startup.
+///
+/// The handler is `extern "C"` and does nothing but set the flag — no allocation, no locking, no
+/// event-loop call. `sa_mask` is empty and `SA_RESTART` is deliberately NOT set: a signal arriving
+/// during a blocking read should interrupt it, not restart it into a wait that cannot see the flag.
+#[cfg(target_os = "linux")]
+pub(crate) fn install_terminators() {
+    unsafe extern "C" fn on_terminate(_sig: libc::c_int) {
+        TERMINATING.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    unsafe {
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut mask);
+        let action = libc::sigaction {
+            sa_sigaction: on_terminate as libc::sighandler_t,
+            sa_mask: mask,
+            sa_flags: 0,
+            sa_restorer: None,
+        };
+        for sig in [libc::SIGTERM, libc::SIGINT] {
+            libc::sigaction(sig, &action, std::ptr::null_mut());
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub use platform::{signal_existing, Listener};
 
