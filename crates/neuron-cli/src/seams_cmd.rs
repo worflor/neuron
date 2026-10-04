@@ -115,6 +115,7 @@ fn seams() -> Vec<Seam> {
     vec![
         session_lock_seam(),
         focus_seam(),
+        act_seam(),
         windows_seam(),
         screenshot_seam(),
         autostart_seam(),
@@ -195,6 +196,40 @@ fn focus_seam() -> Seam {
         // A provider is present but has no window to name (a lock screen, a layer shell): that is a
         // live seam with nothing focused, not a broken one.
         None => Seam::ok("focus", format!("{provider} · nothing focused right now")),
+    }
+}
+
+/// ACT — who will raise, move, minimise or fullscreen a window, and what that one cannot do.
+///
+/// The focus seam says who NAMES the focused window; this says who will ACT on it, which is a
+/// different question with a different answer (publishing focus is not the ability to raise a
+/// window). It used to be missing, so the report named the focus provider and a user had no way to
+/// know whether a summon would work — the per-verb "use instead" strings exist in
+/// `desktop_act` but nothing surfaced them.
+#[cfg(target_os = "linux")]
+fn act_seam() -> Seam {
+    let resolution = neuron::desktop::providers();
+    if resolution.act == neuron::desktop::PROVIDER_NONE {
+        return Seam::blocked(
+            "act",
+            format!("nothing will act on a window — {}", neuron::desktop::Session::detect().agent_hint()),
+        );
+    }
+    Seam::ok("act", format!("{} · {}", resolution.act, act_gaps(resolution.act)))
+}
+
+/// What this act provider cannot do, in the words the verb itself uses.
+///
+/// Static, because these are the refusals `desktop_act` already returns — the seam report is where
+/// a user reads them before trying, not after.
+#[cfg(target_os = "linux")]
+fn act_gaps(provider: &str) -> &'static str {
+    match provider {
+        "hyprland" => "no minimise, no always-on-top (pin is the closest)",
+        "sway" | "i3" => "no minimise, no always-on-top",
+        "x11" => "no client-side window move",
+        "bridge" => "every verb, read back",
+        _ => "unknown",
     }
 }
 

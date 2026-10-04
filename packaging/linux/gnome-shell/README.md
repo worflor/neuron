@@ -90,6 +90,14 @@ The bridge does nothing else: no network, no recording, no history. Flatpak apps
 reach it — the sandbox denies arbitrary session-bus names by default — which is the
 correct posture and matches every other local D-Bus service on the bus.
 
+**Honesty note:** any non-Flatpak process on the session bus can call `TakeScreenshot`,
+`TakeWindowScreenshot`, `ListWindows`, and `PointerPosition` without a sender check —
+the same capabilities GNOME removed from `org.gnome.Shell.Screenshot` (allowlisted to two
+bus names). `wrapJSObject` auto-dispatch forecloses a sender check without switching to a
+manual `method_call` handler. Ecosystem precedent (`window-calls`, `wdotool`'s extension)
+makes the same tradeoff; the arm gate on the portal path does not yet gate the bridge's
+capture family. This is a documented gap, not a secret.
+
 ## Install
 
 ```bash

@@ -281,6 +281,10 @@ impl MeterCtl {
     pub fn open_default_render() -> Option<Self> {
         Some(Self { capture: CaptureCtl::open_loopback_default()? })
     }
+    /// Open a microphone capture meter using the given capture endpoint ID (a PulseAudio source name).
+    pub fn open_mic(id: &str) -> Option<Self> {
+        Some(Self { capture: CaptureCtl::open_capture(id)? })
+    }
     pub fn open(id: &str) -> Option<Self> {
         let monitor = list(Flow::Render).into_iter()
             .find(|value| value.get("name").and_then(Value::as_str) == Some(id))?

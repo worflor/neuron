@@ -72,7 +72,7 @@ rm -rf "$stage"/gnome-shell/__pycache__
 printf 'portable\n' > "$stage/portable.flag"
 cat > "$stage/SOURCE.txt" <<EOF
 Neuron $version — Linux x86_64 app and CLI
-Repository: https://github.com/worflor/neuron
+Repository: https://github.com/woflolabs/neuron
 Commit: $head
 Build: local Linux release
 Working tree at packaging: $dirty
@@ -81,10 +81,11 @@ ELF glibc symbol floor: $floor
 Run ./neuron-app for the GUI or ./neuron for the CLI.
 
 Runtime needs, as Fedora 44 / GNOME 50 names them:
-  GTK 3, libxdo, libxkbcommon-x11, pactl and parec (PipeWire's pulse shim)
+  GTK 3, pactl and parec (PipeWire's pulse shim), xclip (clipboard fallback)
   uinput, for synthesized input — a kernel module, not a userspace daemon
   an AppIndicator tray implementation where the desktop has no built-in one
     (GNOME: gnome-shell-extension-appindicator)
+  gdbus, busctl, gnome-extensions, python3-gi (for the GNOME Desktop Bridge)
 
 Wayland is the primary target, and the compositor gets no privileges: input is synthesized
 through uinput, device settings through hidraw. No Wayland session will let an app read
@@ -95,7 +96,7 @@ log back in:
   gnome-extensions enable neuron-focus@woflolabs
 
 Elsewhere the names differ: Debian/Ubuntu ship libxkbcommon-x11 as libxkbcommon-x11-0,
-pactl and parec in pulseaudio-utils, and the X11 hotkey backend is libxdo. On an Xorg session
+pactl and parec in pulseaudio-utils, and the X11 hotkey backend is xdotool. On an Xorg session
 the tray chord hotkeys need no extension.
 
 For non-root Razer hidraw/evdev access and uinput output, from this directory run:

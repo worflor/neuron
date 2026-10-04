@@ -713,7 +713,7 @@ Mitigation:
 
 ### Risk: Cross-Platform Runtime Boundary
 
-The core HID path identity is backend-owned. Linux has hidraw, evdev/uinput input capture and synthesis, a GTK/Cairo overlay, and PulseAudio-compatible control and capture. The hidraw and evdev/uinput paths have not been verified on real Razer hardware, and overlay placement depends on the compositor. The app must report unavailable live input when device access is missing rather than claiming it is armed.
+The core HID path identity is backend-owned. Linux has hidraw, evdev/uinput input capture and synthesis, a GTK/Cairo overlay, and PulseAudio-compatible control and capture. The hidraw path is verified on real Razer hardware (Fedora 44 / GNOME 50: enumeration, `info`, `battery`, DPI, polling and brightness each read back the value written — see `docs/STATUS.md`); the evdev/uinput path is verified on real input hardware and against a live compositor, but not against a Razer device specifically, and overlay placement depends on the compositor. The app must report unavailable live input when device access is missing rather than claiming it is armed.
 
 Mitigation:
 
@@ -726,10 +726,10 @@ Mitigation:
 | Subsystem | Current state | Remaining check |
 |---|---|---|
 | Engine and trigger resolution | Portable core | Keep platform effects behind existing seams. |
-| HID transport | Windows verified; Linux hidraw implemented | Exercise Linux feature reports on real Razer hardware. |
+| HID transport | Windows verified; Linux hidraw verified on real Razer hardware (read-back on Fedora 44) | Re-run after any transport change; the evdev/uinput path is not Razer-specific. |
 | Main GUI and tray | Windows daily-driven; Linux Slint window and GTK tray build | Exercise Linux desktop behavior outside WSL2. |
 | OS audio control | Windows implemented | Linux backend on `codex/linux-runtime-parity` needs integration and desktop testing. |
-| Live input and dispatch | Windows implemented | Linux evdev/uinput work is on the parity branch; test with real input hardware. |
+| Live input and dispatch | Windows implemented | Linux evdev/uinput verified on real input hardware and a live compositor; test with a Razer device specifically. |
 | Overlays and window instruments | Windows implemented | Linux overlay prototype needs the Windows visual renderer and compositor testing. |
 | macOS | No backend | Transport, input, audio, surfaces and window management. |
 

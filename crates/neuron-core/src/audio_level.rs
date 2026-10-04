@@ -248,7 +248,7 @@ mod imp {
         /// no default output, …).
         fn open_meter(&self) -> Option<MeterCtl> {
             if self.source.eq_ignore_ascii_case("mic") {
-                audio::resolve_capture(None).and_then(|ep| MeterCtl::open(&ep.id))
+                audio::resolve_capture(None).and_then(|ep| audio::MeterCtl::open_mic(&ep.id))
             } else {
                 MeterCtl::open_default_render()
             }
