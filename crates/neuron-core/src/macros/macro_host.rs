@@ -2782,18 +2782,17 @@ fn run_act(
             let v = ctl.nudge(arg.as_f64().unwrap_or(0.0) as f32 / 100.0);
             return (true, format!("{} vol -> {}%", ep.name, (v * 100.0).round() as i32));
         }
-        let s = match arg.as_str().unwrap_or("toggle") {
-            "on" => {
-                ctl.set_mute(true);
-                true
-            }
-            "off" => {
-                ctl.set_mute(false);
-                false
-            }
+        // The answer is what the mixer is in afterwards, not what was asked of it: with no `pactl` or no
+        // server the old code reported "mute -> off" for a toggle whose write never happened.
+        let written = match arg.as_str().unwrap_or("toggle") {
+            "on" => ctl.set_mute(true),
+            "off" => ctl.set_mute(false),
             _ => ctl.toggle_mute(),
         };
-        return (true, format!("{} mute -> {}", ep.name, if s { "ON" } else { "off" }));
+        return match written.state() {
+            Some(state) => (true, format!("{} mute -> {}", ep.name, if state { "ON" } else { "off" })),
+            None => (false, format!("{}: the mixer did not answer", ep.name)),
+        };
     }
 
     // ── BRIGHTNESS: lighting brightness write ────────────────────────────────────────────────────

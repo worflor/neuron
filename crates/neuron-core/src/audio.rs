@@ -51,6 +51,51 @@ pub use linux::*;
 #[cfg(not(any(windows, target_os = "linux")))]
 pub use stub::*;
 
+/// What a mute write did.
+///
+/// Tri-state because the two failure shapes are not the same and a caller must be able to tell them:
+/// "it was already like that" is a success with nothing to do, "nobody answered" is a failure that must
+/// not be reported as either a success or a state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MuteWrite {
+    /// The write landed and reads back in this state.
+    Changed(bool),
+    /// The endpoint was already in this state; nothing was written.
+    Already(bool),
+    /// No endpoint, no mixer, or no answer — the state is unknown, not the requested one.
+    NoAnswer,
+}
+
+impl MuteWrite {
+    /// The state in effect, when we know it. `None` is the honest answer for a mixer that did not answer.
+    #[must_use]
+    pub fn state(self) -> Option<bool> {
+        match self {
+            Self::Changed(state) | Self::Already(state) => Some(state),
+            Self::NoAnswer => None,
+        }
+    }
+
+    /// Did the request succeed — including the no-op case?
+    #[must_use]
+    pub fn is_ok(self) -> bool {
+        !matches!(self, Self::NoAnswer)
+    }
+
+    /// The sentence a status line prints. Names what happened rather than what was asked for.
+    #[must_use]
+    pub fn report(self, endpoint: &str) -> String {
+        match self {
+            Self::Changed(true) => format!("{endpoint} muted"),
+            Self::Changed(false) => format!("{endpoint} unmuted"),
+            Self::Already(state) => {
+                format!("{endpoint} already {}", if state { "muted" } else { "unmuted" })
+            }
+            Self::NoAnswer => format!("{endpoint}: the mixer did not answer"),
+        }
+    }
+}
+
 /// One audio endpoint (a capture or render device) as the OS sees it.
 #[derive(Clone, Debug)]
 pub struct Endpoint {
@@ -242,6 +287,43 @@ mod identity_tests {
 }
 
 #[cfg(test)]
+mod mute_write_tests {
+    use super::MuteWrite;
+
+    /// The three outcomes a mute write can have, and the sentence each one prints.
+    ///
+    /// The write was a `bool`, and both "it was already like that" and "the mixer did not answer" came
+    /// back `false`. So the panel's mute button reported failure for a no-op, the mic-tap's self-write
+    /// window was armed on a write that never happened, and — worst — `toggle_mute` returned the state it
+    /// INTENDED whatever the write said, so with no `pactl` and no server the UI announced a mute that was
+    /// not there.
+    #[test]
+    fn a_mute_write_says_what_happened() {
+        // Changed: the write landed, and this is the state.
+        assert_eq!(MuteWrite::Changed(true).state(), Some(true));
+        assert_eq!(MuteWrite::Changed(false).state(), Some(false));
+        assert!(MuteWrite::Changed(true).is_ok());
+        assert_eq!(MuteWrite::Changed(true).report("mic"), "mic muted");
+        assert_eq!(MuteWrite::Changed(false).report("mic"), "mic unmuted");
+
+        // Already: a success with nothing to do, which is NOT a transition.
+        assert_eq!(MuteWrite::Already(true).state(), Some(true));
+        assert!(MuteWrite::Already(true).is_ok(), "already-muted is not a failure");
+        assert_eq!(MuteWrite::Already(true).report("mic"), "mic already muted");
+
+        // NoAnswer: unknown, not the requested state. This is the one that must never be reported as a
+        // state, and must never arm a self-write window.
+        assert_eq!(MuteWrite::NoAnswer.state(), None, "an unanswered write knows nothing");
+        assert!(!MuteWrite::NoAnswer.is_ok());
+        let report = MuteWrite::NoAnswer.report("mic");
+        assert!(report.contains("did not answer"), "{report}");
+        assert!(
+            !report.contains("muted"),
+            "and it must not read as a mute that did not happen: {report}"
+        );
+    }}
+
+#[cfg(test)]
 mod resolution_tests {
     use super::{pick_by_needles, pick_render, Endpoint, Flow};
 
@@ -357,6 +439,9 @@ mod resolution_tests {
 
 #[cfg(windows)]
 mod imp {
+    // The shared mute-write answer, so both platform arms return the same three outcomes.
+    use super::MuteWrite;
+
     use super::{Endpoint, Flow};
     use std::ffi::c_void;
     use windows_sys::core::{GUID, HRESULT};
@@ -756,30 +841,36 @@ mod imp {
         /// Set the mute state. Returns `true` only if the OS state ACTUALLY CHANGED — i.e. the write
         /// both was needed (the endpoint didn't already hold `mute`) AND succeeded (`SetMute`'s
         /// HRESULT is checked). Callers use that to arm the mic-tap self-write window ONLY on a real
-        /// transition: a redundant OR failed write produces no edge for the dispatch poll to see, so
-        /// it must not open a window that would shadow a genuine tap, nor publish a value we didn't
-        /// actually set.
+        /// The same three answers the Linux arm gives, from the same three questions. The bool this
+        /// returned could not say "already" from "failed", and `toggle_mute` returned the value it AIMED
+        /// to set — so the panel could announce a mute that was not there.
         ///
-        /// The redundant-write skip fires ONLY on a TRUSTED read (`try_get_mute` returned `Some`).
-        /// If the read failed we do not know the state, so we attempt the write rather than assume
-        /// it's already correct — the safe direction, since a needless write is harmless but a
-        /// skipped needed one leaves the mic wrong.
-        pub fn set_mute(&self, mute: bool) -> bool {
-            if self.try_get_mute() == Some(mute) {
-                return false; // trusted read says already there — no transition
+        /// The redundant-write skip fires only on a TRUSTED read (`try_get_mute` returned `Some`). If
+        /// the read failed the state is unknown, so the write is attempted rather than assumed done — the
+        /// safe direction, since a needless write is harmless and a skipped needed one leaves the mic wrong.
+        pub fn set_mute(&self, mute: bool) -> MuteWrite {
+            match self.try_get_mute() {
+                Some(state) if state == mute => return MuteWrite::Already(mute),
+                None => return MuteWrite::NoAnswer,
+                _ => {}
             }
-            unsafe {
+            let landed = unsafe {
                 let vt = vtbl::<IAudioEndpointVolumeVtbl>(self.vol);
-                ((*vt).set_mute)(self.vol, i32::from(mute), std::ptr::null()) >= 0 // true only if it landed
+                ((*vt).set_mute)(self.vol, i32::from(mute), std::ptr::null()) >= 0
+            };
+            // Read back, like every other write on this seam: the COM call returning success is a request
+            // accepted, and the endpoint is the only thing that knows whether it did it.
+            match self.try_get_mute() {
+                Some(state) if state == mute && landed => MuteWrite::Changed(mute),
+                Some(state) if state == mute => MuteWrite::Already(mute),
+                _ => MuteWrite::NoAnswer,
             }
         }
-        pub fn toggle_mute(&self) -> bool {
-            // Flip relative to the current state (best-effort read; `get_mute` → `false` on a failed
-            // read, so a toggle from an unknown state still moves it). Returns the value we AIMED to
-            // set; `set_mute` reports whether it actually landed for the self-write-window callers.
-            let next = !self.get_mute();
-            self.set_mute(next);
-            next
+        pub fn toggle_mute(&self) -> MuteWrite {
+            // Flip relative to the current state. An unknown state is not a state to flip from: the
+            // honest answer is that nobody answered.
+            let Some(current) = self.try_get_mute() else { return MuteWrite::NoAnswer };
+            self.set_mute(!current)
         }
     }
 

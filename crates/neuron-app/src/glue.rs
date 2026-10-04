@@ -1975,25 +1975,29 @@ pub fn install(app: &AppWindow) -> SharedRt {
                         // endpoint touches neither.
                         let is_default_mic = st.get_selected_device_kind() == "mic"
                             && neuron::audio::resolve_capture(None).is_some_and(|e| e.id == id);
-                        let muted = ctl.toggle_mute(); // a toggle always changes state
-                        if is_default_mic {
-                            // Open the self-write window (a toggle IS a real transition) so the
-                            // detector doesn't fire MicTap for our own write; the ~1s window opens
-                            // well inside the ~400ms cache lag, so no race. Then push the pill so the
-                            // UI reflects it instantly rather than waiting for the poll.
+                        // The mixer answers what it is in afterwards, and it may answer "nothing":
+                        // no `pactl`, no server, a deadline. The old line here was
+                        // `let muted = ctl.toggle_mute(); // a toggle always changes state` — which is
+                        // true on Core Audio and not here, so with no mixer the panel said "endpoint
+                        // muted", the lighting flipped, and the next genuine external tap was suppressed
+                        // by a window armed for a write that never happened.
+                        let written = ctl.toggle_mute();
+                        let Some(muted) = written.state() else {
+                            st.set_status_line(written.report("endpoint").into());
+                            patch_selected_audio_detail(&st);
+                            return;
+                        };
+                        if is_default_mic && written.is_ok() {
+                            // Open the self-write window only on a real transition, so the detector does
+                            // not fire MicTap for our own write; the ~1s window opens well inside the
+                            // ~400ms cache lag, so no race. Then push the pill so the UI reflects it
+                            // instantly rather than waiting for the poll.
                             neuron::mic_state::note_self_mute_write();
                             publish_mic_state(muted);
                         }
                         st.set_device_muted(muted);
                         patch_selected_audio_detail(&st);
-                        st.set_status_line(
-                            if muted {
-                                "endpoint muted".to_string()
-                            } else {
-                                "endpoint unmuted".to_string()
-                            }
-                            .into(),
-                        );
+                        st.set_status_line(written.report("endpoint").into());
                     }
                 }
             }

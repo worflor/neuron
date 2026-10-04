@@ -3337,7 +3337,7 @@ fn undo_latest(devices: &mut DeviceSession<'_>) -> String {
             neuron::session_undo::restore_transaction(&record.entry, read, |state| {
                 if !neuron::safety::input_armed() { return Err("undo is disarmed".into()); }
                 let neuron::session_undo::State::Audio(value) = state else { return Err("undo entry is not audio".into()); };
-                let ok = match value { AudioValue::Volume(v) => ctl.set_volume(*v), AudioValue::Mute(v) => ctl.set_mute(*v) };
+                let ok = match value { AudioValue::Volume(v) => ctl.set_volume(*v), AudioValue::Mute(v) => ctl.set_mute(*v).is_ok() };
                 if ok { Ok(()) } else { Err(format!("audio endpoint '{id}' restore failed")) }
             }).map_err(|e| format!("undo: audio endpoint '{id}': {e}"))
         }

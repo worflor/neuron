@@ -1247,11 +1247,12 @@ fn momentary_press(
     };
     if let Some((id, ctl)) = open_mic(device.as_deref()) {
         let (while_held, on_release) = mode.states(ctl.get_mute());
-        // Open the self-write window only if the write CHANGES the OS state (`set_mute` returns that).
-        // A no-op write is no transition, so the dispatch poll sees no edge and a window would only
-        // shadow a genuine tap. A real transition's ~1s window opens well inside the ~400ms cache lag
-        // before the poll could sample it, so there's no race despite arming after the write.
-        let changed = ctl.set_mute(while_held);
+        // Open the self-write window only on a real TRANSITION. A write that found the state already
+        // right is not one, and neither is a write the mixer did not answer — so the window is armed on
+        // `MuteWrite::Changed` and nothing else. (The old bool could not say these apart.) A real
+        // transition's ~1s window opens well inside the ~400ms cache lag before the poll could sample it,
+        // so there's no race despite arming after the write.
+        let changed = matches!(ctl.set_mute(while_held), neuron::audio::MuteWrite::Changed(_));
         note_mic_write_if_default(&id, changed);
         held.borrow_mut()
             .insert(trigger.clone(), (device, on_release));
@@ -1262,7 +1263,7 @@ fn momentary_press(
 fn momentary_release(held: &MomentaryMap, trigger: &neuron::engine::Trigger) {
     if let Some((device, restore)) = held.borrow_mut().remove(trigger) {
         if let Some((id, ctl)) = open_mic(device.as_deref()) {
-            let changed = ctl.set_mute(restore);
+            let changed = matches!(ctl.set_mute(restore), neuron::audio::MuteWrite::Changed(_));
             note_mic_write_if_default(&id, changed); // only on a real transition — see momentary_press
         }
     }
@@ -1273,7 +1274,7 @@ fn momentary_release(held: &MomentaryMap, trigger: &neuron::engine::Trigger) {
 fn momentary_release_all(held: &MomentaryMap) {
     for (_, (device, restore)) in held.borrow_mut().drain() {
         if let Some((id, ctl)) = open_mic(device.as_deref()) {
-            let changed = ctl.set_mute(restore);
+            let changed = matches!(ctl.set_mute(restore), neuron::audio::MuteWrite::Changed(_));
             note_mic_write_if_default(&id, changed); // only on a real transition — see momentary_press
         }
     }

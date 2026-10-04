@@ -5,7 +5,7 @@
 //! PulseAudio protocol control through pactl/parec. PipeWire's PulseAudio compatibility server
 //! exposes the same interface. Commands receive fixed argv fields, never shell-interpreted text.
 
-use super::{Endpoint, Flow};
+use super::{Endpoint, Flow, MuteWrite};
 use serde_json::Value;
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
@@ -115,17 +115,38 @@ impl VolumeCtl {
     /// The fallible read — see [`Self::try_get_volume`].
     pub fn try_get_mute(&self) -> Option<bool> { self.current().map(|endpoint| endpoint.muted) }
 
-    pub fn set_mute(&self, mute: bool) -> bool {
-        if self.current().is_some_and(|endpoint| endpoint.muted == mute) { return false; }
+    /// Set the mute state, answering WHAT HAPPENED rather than whether a call was made.
+    ///
+    /// Three outcomes, because a bool cannot tell them apart and every caller here was reporting a bool:
+    /// `Changed` (the write landed and reads back), `Already` (it was already in that state, which is a
+    /// success), and `NoAnswer` (no endpoint, no `pactl`, a server that is not up, a deadline). The old
+    /// `false` covered BOTH "already muted" and "the write failed", so a caller could not tell a
+    /// no-op from a lie.
+    pub fn set_mute(&self, mute: bool) -> MuteWrite {
+        let Some(current) = self.current() else { return MuteWrite::NoAnswer };
+        if current.muted == mute {
+            return MuteWrite::Already(mute);
+        }
         let command = format!("set-{}-mute", self.noun());
-        pactl(&[&command, &self.id, if mute { "1" } else { "0" }]).is_some()
-            && self.current().is_some_and(|endpoint| endpoint.muted == mute)
+        let sent = pactl(&[&command, &self.id, if mute { "1" } else { "0" }]).is_some();
+        // Read back, like every other write on this seam: a `pactl` that exited 0 is a request accepted,
+        // and the mixer is the only thing that knows whether it did it.
+        if sent && self.current().is_some_and(|endpoint| endpoint.muted == mute) {
+            MuteWrite::Changed(mute)
+        } else {
+            MuteWrite::NoAnswer
+        }
     }
 
-    pub fn toggle_mute(&self) -> bool {
-        let next = !self.get_mute();
-        self.set_mute(next);
-        next
+    /// Flip the mute state, reporting the state that is actually in effect afterwards.
+    ///
+    /// It used to return the value it INTENDED, whatever `set_mute` said — so with `pactl` missing or the
+    /// server down, the panel said "endpoint muted", the lighting pattern flipped, and the next genuine
+    /// external tap was suppressed by a window armed for a write that never happened.
+    pub fn toggle_mute(&self) -> MuteWrite {
+        // No endpoint to read means no state to flip, and saying "changed" would be inventing one.
+        let Some(current) = self.current() else { return MuteWrite::NoAnswer };
+        self.set_mute(!current.muted)
     }
 }
 
