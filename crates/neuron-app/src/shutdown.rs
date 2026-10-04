@@ -93,24 +93,23 @@ mod platform {
     const PING: &[u8] = b"ping";
     const PONG: &[u8] = b"pong";
 
-    /// A socket path in the run root, used by the liveness probe and by the protocol test. In the run
-    /// root rather than the session's runtime dir because the probe must not touch the real endpoint:
-    /// a probe against the live socket would be read by the running app, which is the bug being fixed.
+    /// A socket path for the liveness probe and the protocol test, in a temp directory of this process's
+    /// own.
+    ///
+    /// Not the run root: that directory is shared state the suite resets on purpose (the persistence
+    /// audits pin and clear it), so a socket living there can be deleted out from under a live test — which
+    /// is exactly what happened, and looked for all the world like a protocol bug. Not the session's runtime
+    /// dir either: a probe against the real endpoint would be read by the running app, which is the bug
+    /// being fixed.
     fn scratch(name: &str) -> PathBuf {
         use std::sync::atomic::{AtomicU32, Ordering};
         static SEQ: AtomicU32 = AtomicU32::new(0);
-        let dir = neuron::runroot::run_root().join("shutdown-probe");
+        let dir = std::env::temp_dir().join(format!("neuron-shutdown-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::create_dir_all(&dir);
-        // Unique per call: `bind` fails on a path that exists, and two probes in one process (or two
-        // tests) would otherwise collide on the first one's leftover file — which is a probe that always
-        // says "nobody is home", i.e. a second instance stealing a live socket.
-        let path = dir.join(format!(
-            "{}-{name}-{}.sock",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_file(&path);
-        path
+        // Unique per call: `bind` fails on a path that exists, and two probes would otherwise collide on
+        // the first one's leftover file — which is a probe that always says "nobody is home", i.e. a second
+        // instance stealing a live socket.
+        dir.join(format!("{name}.sock"))
     }
 
     /// Is this datagram a shutdown request, or something else — the probe's ping, or a message from a
@@ -244,7 +243,12 @@ mod platform {
         if socket.connect(path).is_err() {
             return false;
         }
-        let _ = socket.set_read_timeout(Some(std::time::Duration::from_millis(400)));
+        // Generous, because this decides whether a running application keeps its endpoint. The reader
+        // wakes every [`READ_WAIT`] (200 ms) to check its stop flag, so the answer is normally immediate —
+        // but this runs while the app is starting, when the machine is busiest, and a probe that gives up
+        // too early concludes "nobody is home" and steals a live socket. Waiting longer costs a slow start
+        // on the rare broken case; giving up early costs a duplicate instance.
+        let _ = socket.set_read_timeout(Some(std::time::Duration::from_millis(1500)));
         if socket.send(PING).is_err() {
             return false;
         }

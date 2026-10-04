@@ -1138,6 +1138,22 @@ fn publish_control_observation(
         .retain(|(_, tx)| tx.send(ev.clone()).is_ok());
 }
 
+/// Does this stream carry KEY contacts, as opposed to buttons and axes?
+///
+/// Three streams do, and the test used to name two of them: `Keyboard` and `RawInput` — the two Windows
+/// ones. Linux input arrives as `Stream::Evdev(_)`, which the test excluded, so a keyboard read through
+/// evdev published no key edges at all. The shipped `wildlife` pattern (a screen-edge trail driven by key
+/// contacts) therefore never received an event on Linux, and its fallback — which engages when no
+/// registry is live — never engaged either, because the pump registers a registry. A dead animation with
+/// no visible cause.
+///
+/// The payload is already filtered to the key page inside the reader, so admitting the evdev stream here
+/// cannot inject axes.
+#[must_use]
+fn stream_carries_keys(stream: Stream) -> bool {
+    matches!(stream, Stream::Keyboard | Stream::RawInput | Stream::Evdev(_))
+}
+
 /// Record one input source's full current down-set (the same snapshot shape [`HoldEdges`] diffs).
 /// An empty set removes the entry, so the list stays bounded by "devices with something held".
 pub(crate) fn note_held(
@@ -1149,7 +1165,7 @@ pub(crate) fn note_held(
     let mut set = hits.to_vec();
     normalize_hits(&mut set);
     let mut g = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if stream == Stream::Keyboard || stream == Stream::RawInput {
+    if stream_carries_keys(stream) {
         let prior = g.iter().find(|(s, _, _)| s == source).map(|(_, prior_pid, prior_hits)| (*prior_pid, prior_hits.clone()));
         for (edge_pid, page, usage, down) in held_key_edges(prior, pid, &set) {
             crate::capture::observe_key_edge(edge_pid, page, usage, down);
@@ -1218,6 +1234,22 @@ fn held_key_edges(
 
 #[cfg(test)]
 mod held_observation_tests {
+    use super::*;
+
+    /// The evdev stream carries key contacts, so a keyboard read through evdev drives the patterns that
+    /// listen for them. Naming only the Windows streams left the shipped `wildlife` pattern dead on Linux
+    /// with no visible cause, and its fallback unreachable because the pump registers a registry anyway.
+    #[test]
+    fn an_evdev_stream_carries_key_contacts() {
+        assert!(stream_carries_keys(Stream::Keyboard));
+        assert!(stream_carries_keys(Stream::RawInput));
+        assert!(stream_carries_keys(Stream::Evdev(7)), "this is the Linux keyboard stream");
+        // Not the button and axis streams: a stick is not a key contact.
+        for stream in [Stream::Deferred, Stream::Pointer, Stream::Collection(3), Stream::Pad] {
+            assert!(!stream_carries_keys(stream), "{stream:?} is not keys");
+        }
+    }
+
     use super::held_key_edges;
 
     #[test]
@@ -3171,6 +3203,14 @@ mod linux {
         let code = event.code();
         let value = event.value();
         if value != 0 && value != 1 {
+            // Anything but a clean down/up is an AUTO-REPEAT (evdev value 2). A repeat of a key this
+            // source swallowed must die like the press did: the down and the up were both eaten, so the
+            // desktop never learned the key was down, and a repeat arriving now reappears out of
+            // nowhere — gaming mode's Win/Alt suppression quietly stopped working the moment autorepeat
+            // kicked in, which is about a quarter second into holding the key.
+            if value == 2 && source.swallowed.contains(&code) {
+                return false;
+            }
             if source.replay.is_some() {
                 source.packet.push(event);
             }

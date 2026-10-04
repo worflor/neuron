@@ -78,15 +78,24 @@ fn scan() -> Vec<Conflict> {
     found
 }
 
+/// How long a systemd stop may take before the arm gives up on it. Generous, because a daemon asked to
+/// shut down cleanly can take a moment; bounded, because it is a subprocess.
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// One-line-per-conflict report for the UI and the scan log. Always succeeds: an empty machine
 /// reports the honest truth.
 pub fn conflict_report() -> String {
-    let found = scan();
+    report_of(&scan())
+}
+
+/// The report itself, over conflicts already found — so ONE scan can produce both the report and the
+/// decision, and the two cannot disagree.
+fn report_of(found: &[Conflict]) -> String {
     if found.is_empty() {
         return "no Linux-side Razer owners conflict with neuron".into();
     }
     let mut out = String::new();
-    for conflict in &found {
+    for conflict in found {
         out.push_str(&format!("found {}: {}", conflict.what, conflict.detail));
         if let Some(remedy) = conflict.remedy {
             out.push_str(&format!(" — {remedy}"));
@@ -102,25 +111,41 @@ pub fn conflict_report() -> String {
 /// call, matching the honesty rule for device-adjacent changes.
 pub fn run_purge_and_log() -> String {
     let mut lines = vec!["Synapse purge — Linux: Synapse itself does not exist here.".to_string()];
-    lines.push(format!("scan: {}", conflict_report()));
+    // Scanned ONCE. The report and the stop decision used to come from two independent scans, so the
+    // printed report and what the arm actually acted on could disagree.
+    let conflicts = scan();
+    lines.push(format!("scan: {}", report_of(&conflicts)));
 
-    let daemon_running = scan().iter().any(|c| c.what == "openrazer daemon");
-    if daemon_running {
-        let stopped = std::process::Command::new("systemctl")
-            .args(["--user", "stop", "openrazer-daemon"])
-            .status();
-        match stopped {
-            Ok(status) if status.success() => {
-                lines.push("stopped the openrazer user daemon (systemctl --user stop openrazer-daemon)".into())
+    let daemon = conflicts.iter().find(|conflict| conflict.what == "openrazer daemon");
+    match daemon {
+        None => lines.push("nothing to stop — no competing daemon is running".into()),
+        Some(conflict) => {
+            // The scope decides the only command that can work: a packaged daemon is a SYSTEM unit on
+            // every current distro, and `--user` on it exits 5 ("unit not found") — which is what this
+            // printed as the remedy.
+            let system_scoped = conflict.detail.contains("system scope");
+            let stop_command = if system_scoped {
+                "sudo systemctl stop openrazer-daemon"
+            } else {
+                "systemctl --user stop openrazer-daemon"
+            };
+            // Bounded: `systemctl stop` waits for the unit's own TimeoutStopSec — 90 seconds by default —
+            // and talks to a bus that can be wedged, so an unbounded wait here froze the whole app from a
+            // button labelled "purge".
+            let mut argv = vec!["systemctl".to_string()];
+            if !system_scoped {
+                argv.push("--user".to_string());
             }
-            Ok(status) => lines.push(format!(
-                "could not stop openrazer-daemon (exit {}); stop it manually: systemctl --user stop openrazer-daemon",
-                status.code().unwrap_or(-1)
-            )),
-            Err(err) => lines.push(format!("could not run systemctl ({err}); stop the daemon manually")),
+            argv.extend(["stop".to_string(), "openrazer-daemon".to_string()]);
+            match neuron::ipc::run("systemctl", &argv, STOP_TIMEOUT) {
+                Ok(_) => lines.push(format!("stopped the openrazer daemon ({stop_command})")),
+                Err(why) => {
+                    lines.push(format!(
+                        "could not stop openrazer-daemon ({why}); stop it manually: {stop_command}"
+                    ))
+                }
+            }
         }
-    } else {
-        lines.push("nothing to stop — no competing daemon is running".into());
     }
     let report = lines.join("\n");
     write_scan_log(&report);

@@ -42,6 +42,10 @@ pub const EXTENSION: &str = "neuron-focus@woflolabs";
 const SHELL: &str = "org.gnome.Shell";
 const IFACE: &str = "org.gnome.Shell.Extensions";
 
+/// How long the extension state is allowed to take to answer. Generous for a shell that is busy, short
+/// enough that startup cannot be held hostage by one that is stuck.
+const ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// Where that interface is exported, most recent first.
 ///
 /// Measured on GNOME Shell 50.5: `/org/gnome/Shell`. The historical path is kept second because it costs
@@ -104,13 +108,13 @@ pub fn extensions_dir() -> Option<std::path::PathBuf> {
 /// `gnome-extensions info` is the interface of record, and its own `Enabled:` field is the answer. When
 /// that tool is absent the shell is asked directly, over D-Bus.
 fn enabled() -> bool {
+    // Through the bounded IPC, like every other call in this module — and this one runs on the MAIN
+    // THREAD before the event loop exists, so an unbounded wait here is an app that never opens. A busy
+    // gnome-shell that takes a second to answer `info` was enough to hang startup.
     if let Some(tool) = neuron::screenshot::which("gnome-extensions") {
-        if let Ok(out) = std::process::Command::new(tool)
-            .args(["info", EXTENSION])
-            .stdin(std::process::Stdio::null())
-            .output()
-        {
-            return enabled_by_tool(&String::from_utf8_lossy(&out.stdout));
+        let argv = ["info".to_string(), EXTENSION.to_string()];
+        if let Ok(report) = neuron::ipc::run(tool.to_string_lossy().as_ref(), &argv, ASK_TIMEOUT) {
+            return enabled_by_tool(&report);
         }
     }
     call("GetExtensionInfo", EXTENSION)

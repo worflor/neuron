@@ -53,6 +53,36 @@ impl Rect {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pixels { pub width: u32, pub height: u32, pub bgra: Vec<u8> }
 
+/// Crop `pixels` to `rect`, in the pixels' own coordinates.
+///
+/// Pure, and the only geometry a Linux region capture needs: the grab on every desktop here is a full
+/// screen (no compositor will hand out a sub-rectangle of one), and the rect the user dragged is the only
+/// thing that says which part of it they meant. A rect outside the image is an ERROR rather than an empty
+/// image, because an empty capture that reports success is the one result nobody can use.
+///
+/// The rect is intersected with the image, so a drag that ran off the edge — which the selector allows, and
+/// must, since the pointer can leave the screen — captures what is actually there.
+#[must_use]
+pub fn crop(pixels: &Pixels, rect: Rect) -> Result<Pixels, String> {
+    let image = Rect { left: 0, top: 0, right: pixels.width as i32, bottom: pixels.height as i32 };
+    let rect = rect
+        .intersection(image)
+        .map_err(|_| "the selected region is entirely outside the captured image".to_string())?;
+    let (width, height) = rect
+        .dimensions()
+        .map_err(|error| format!("the selected region is {error}"))?;
+    let mut bgra = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for row in rect.top as u32..(rect.top as u32 + height) {
+        let start = (row * pixels.width + rect.left as u32) as usize * 4;
+        let end = start + (width as usize) * 4;
+        let Some(slice) = pixels.bgra.get(start..end.min(pixels.bgra.len())) else {
+            return Err("the selected region runs past the captured image".into());
+        };
+        bgra.extend_from_slice(slice);
+    }
+    Ok(Pixels { width, height, bgra })
+}
+
 /// The first screenshot path that would actually work on this session, named for the interface and
 /// for a seam report.
 ///
@@ -394,7 +424,7 @@ where F: Fn() -> Option<Rect> + Send + Sync + 'static {
     *REGION_SELECTOR.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::sync::Arc::new(selector));
 }
 
-fn select_region() -> Option<Rect> {
+pub fn select_region() -> Option<Rect> {
     let selector = REGION_SELECTOR.get()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()?;
     selector()
 }

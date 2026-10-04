@@ -11,9 +11,21 @@ use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Mutex};
 
+/// How long one `pactl` call may take.
+///
+/// Bounded, and that is the whole point: `pactl` is a client that connects to a PulseAudio or PipeWire
+/// server, and a wedged server (or a hung client) turns an unbounded `.output()` into a permanent block —
+/// on the DISPATCH worker, where a stuck audio action stops every other binding too. Windows has the same
+/// hazard through COM, which is why `beacon::audio_cache` exists there; the shape is the same on this side,
+/// just cheaper when it works.
+const PACTL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1200);
+
+/// Ask the mixer something. `None` for "no answer" — a missing `pactl`, a server that is not up, a call
+/// that ran out of time — which every caller already treats as "this session has no such endpoint" rather
+/// than as a zero.
 fn pactl(args: &[&str]) -> Option<String> {
-    let output = Command::new("pactl").args(args).output().ok()?;
-    output.status.success().then(|| String::from_utf8(output.stdout).ok()).flatten()
+    let owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+    crate::ipc::ask("pactl", &owned).ok()
 }
 
 fn list(flow: Flow) -> Vec<Value> {

@@ -47,6 +47,9 @@ fn call_capture(method: &str, args: &[&str]) -> Result<String, String> {
 pub fn capture(target: CaptureTarget, path: Option<&str>, clipboard: bool) -> String {
     if !crate::action::input_armed() { return "screenshot [disarmed]".into(); }
     if let Some(line) = unsupported(target) { return line; }
+    if matches!(target, CaptureTarget::Region) {
+        return region_capture(path, clipboard);
+    }
     let bytes = match grab(target) {
         Ok(bytes) => bytes,
         Err(error) => return format!("screenshot: {error}"),
@@ -66,21 +69,259 @@ pub fn capture(target: CaptureTarget, path: Option<&str>, clipboard: bool) -> St
 /// The sentence for a mode this backend does not implement. A mode with no implementation says so
 /// and names the ones that have one — the alternative (silently capturing the whole screen) is the
 /// failure this exists to prevent.
+///
+/// `Region` is no longer one of them: the selector lives in the app (GTK needs its own thread), the core
+/// owns this function, and the two meet at the `select_region` seam — which had been installed and
+/// unused on this platform, so the action fired and refused while a working selector sat next to it.
 fn unsupported(target: CaptureTarget) -> Option<String> {
     match target {
-        CaptureTarget::Screen | CaptureTarget::Window => None,
-        CaptureTarget::Region => Some("screenshot: region selection is not available on Linux yet — screen and window captures are".into()),
+        CaptureTarget::Screen | CaptureTarget::Window | CaptureTarget::Region => None,
     }
+}
+
+/// A region capture: ask for the rect, grab the screen, crop to it.
+///
+/// The order is the design. The rect is chosen FIRST and the screen is captured AFTER, so the selector is
+/// never in the picture — which is the entire reason a region selector exists, and why freezing a frame
+/// to drag over (the other obvious implementation) is wrong: the desktop keeps moving under a stale
+/// picture and the crop shows a desktop that no longer exists.
+fn region_capture(path: Option<&str>, clipboard: bool) -> String {
+    let Some(rect) = crate::screenshot::select_region() else {
+        return "screenshot: region selection cancelled or unavailable".into();
+    };
+    // The gate again: the user just spent time choosing a region, and disarming during that must not
+    // still produce a capture.
+    if !crate::action::input_armed() {
+        return "screenshot [disarmed]".into();
+    }
+    let pixels = match grab_pixels(CaptureTarget::Screen) {
+        Ok(pixels) => pixels,
+        Err(error) => return format!("screenshot: {error}"),
+    };
+    let cropped = match crate::screenshot::crop(&pixels, rect) {
+        Ok(cropped) => cropped,
+        Err(error) => return format!("screenshot: {error}"),
+    };
+    let (width, height) = (cropped.width, cropped.height);
+    let encoded = match crate::screenshot::encode_png(&cropped) {
+        Ok(encoded) => encoded,
+        Err(error) => return format!("screenshot: {error}"),
+    };
+    let image = clipboard.then(|| (CLIP_PNG, encoded.clone()));
+    commit_capture(Some(encoded), None, width, height, path, clipboard, image)
+}
+
+/// The whole screen as PIXELS, whichever backend this session has.
+///
+/// A region capture has to crop, and cropping is pixel work: the bridge answers PNG bytes, so those are
+/// decoded here. That decode is the one extra cost a region capture pays over a plain screen one.
+fn grab_pixels(target: CaptureTarget) -> Result<crate::screenshot::Pixels, String> {
+    if crate::bridge::present() {
+        let bytes = bridge_capture(target)?;
+        return crate::screenshot::png_to_pixels(&bytes)
+            .ok_or_else(|| "the bridge returned an image this build cannot decode".into());
+    }
+    let scratch = Scratch::new(target)?;
+    crate::screenshot_tools::capture(target, scratch.path())
 }
 
 /// The grab itself, through whichever backend this session has: the GNOME Desktop Bridge, or the
 /// desktop's own screenshot tool. Touches nothing but the shell or a screenshot program, which is why
 /// it is separable from the arm gate and directly testable.
 fn grab(target: CaptureTarget) -> Result<Vec<u8>, String> {
-    if !crate::bridge::present() {
-        return tool_capture(target);
+    if crate::bridge::present() {
+        return bridge_capture(target);
     }
-    bridge_capture(target)
+    // A window capture through a tool is the tool's own business — grim and spectacle both need to be told
+    // which window, and they are asked to by their own arguments — so this falls through to the portal
+    // only when the tool chain has nothing at all.
+    match tool_capture(target) {
+        Ok(bytes) => Ok(bytes),
+        Err(tool_error) => portal_capture().map_err(|portal_error| {
+            format!("{portal_error} (and no screenshot tool answered either: {tool_error})")
+        }),
+    }
+}
+
+/// The XDG desktop portal, and the LAST thing this chain tries.
+///
+/// # Why it is last
+///
+/// It is the only capture route that works on a bare Wayland session — a compositor with no screenshot
+/// tool installed leaves `grim`/`spectacle` absent and no shell agent to ask — and it is the only one that
+/// **asks**. Every arm above is silent; the portal puts a dialog in front of the user for every single
+/// capture. That is not a bug in the protocol, it is how consent works, so it goes last: any session where
+/// a silent arm exists gets the silent one.
+///
+/// # What it costs
+///
+/// Two `busctl` calls and a poll between them, all through the bounded IPC. The poll is the user's own
+/// decision time — a portal dialog nobody clicks is a capture that never returns — so the deadline here is
+/// minutes, not milliseconds, and it is the one place in the capture chain that waits on a human.
+///
+/// # The protocol, as much of it as this needs
+///
+/// `org.freedesktop.portal.Screenshot` takes a parent window token and an options dict, and answers with an
+/// object path, not an image. The image arrives on a SECOND call: `org.freedesktop.portal.Request.Get` for
+/// `response` (0 = the user allowed, 1 = cancelled, 2 = dismissed) and `results`, whose `uri` key holds a
+/// `file://` URL to a PNG the portal wrote. Reading `results` before the user has answered returns an
+/// empty dict, which is the poll condition rather than an error.
+///
+/// `handle_token` must be alphanumeric — the portal's own rule — so the token here is digits and letters
+/// from the clock and this process's id.
+fn portal_capture() -> Result<Vec<u8>, String> {
+    /// How long to wait for the user to answer the portal's own dialog.
+    const USER_DECISION: std::time::Duration = std::time::Duration::from_secs(120);
+    const POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+    if crate::screenshot::which("busctl").is_none() {
+        return Err("the XDG portal needs `busctl` (the systemd user tools)".into());
+    }
+    let token = portal_token();
+    let asked = crate::ipc::run(
+        "busctl",
+        &[
+            "--user".to_string(),
+            "call".to_string(),
+            "org.freedesktop.portal.Desktop".to_string(),
+            "/org/freedesktop/portal/desktop".to_string(),
+            "org.freedesktop.portal.Screenshot".to_string(),
+            "Screenshot".to_string(),
+            // Empty parent window token: we have no XID or Wayland handle to parent the dialog to, and
+            // an empty token means "no parent", which every portal implementation accepts.
+            "sa{sv}".to_string(),
+            "''".to_string(),
+            "2".to_string(),
+            "handle_token".to_string(),
+            "s".to_string(),
+            token.clone(),
+            // interactive=false: the portal's own button is the consent. Passing true would add a second
+            // one and confuse the user about what is being asked.
+            "interactive".to_string(),
+            "b".to_string(),
+            "false".to_string(),
+        ],
+        PORTAL_CALL_TIMEOUT,
+    )
+    .map_err(|why| format!("the XDG portal refused the request ({why})"))?;
+    // The answer is an object path in parentheses, e.g. `o "/org/freedesktop/portal/desktop/request/abc"`.
+    let request = asked
+        .split('"')
+        .nth(1)
+        .ok_or_else(|| format!("the XDG portal answered something unreadable ({asked:?})"))?
+        .to_string();
+
+    // Poll the request's two properties. Which one answers first is not guaranteed: `response` carries
+    // the verdict and `results` the image, and a portal may unexport the request object the moment it has
+    // answered — so asking for either can fail on a request that DID finish. Asking for both, and taking
+    // whichever has an answer, is what makes this independent of that race.
+    let deadline = std::time::Instant::now() + USER_DECISION;
+    loop {
+        if let Ok(results) = portal_property(&request, "results") {
+            if let Some(path) = portal_uri(&results) {
+                return read_portal_image(&path);
+            }
+        }
+        if let Ok(answer) = portal_property(&request, "response") {
+            match portal_response(&answer) {
+                Some(0) => {
+                    // Allowed, but the results did not arrive yet — one more turn of the loop.
+                }
+                Some(_) => return Err("the XDG portal request was not allowed (the user cancelled it)".into()),
+                None => {}
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("the XDG portal dialog was never answered".into());
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Read one property of the portal's request object.
+fn portal_property(request: &str, property: &str) -> Result<String, String> {
+    crate::ipc::run(
+        "busctl",
+        &[
+            "--user".to_string(),
+            "get-property".to_string(),
+            "org.freedesktop.portal.Desktop".to_string(),
+            request.to_string(),
+            "org.freedesktop.portal.Request".to_string(),
+            property.to_string(),
+        ],
+        PORTAL_CALL_TIMEOUT,
+    )
+}
+
+/// The bytes behind a portal `file://` image, read back and checked for size — a capture that produces no
+/// image is a failure, not a capture.
+fn read_portal_image(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("could not read the portal's image at {} ({error})", path.display()))?;
+    if bytes.is_empty() {
+        return Err(format!("the XDG portal wrote an empty image at {}", path.display()));
+    }
+    Ok(bytes)
+}
+
+/// How long one portal bus call may take. Short, because it is a D-Bus method on the portal — not the
+/// user's decision, which `portal_capture` waits for separately.
+const PORTAL_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2000);
+
+/// The portal's request token, which must be alphanumeric.
+fn portal_token() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64);
+    format!("neuron{now:x}{:x}", std::process::id())
+}
+
+/// The verdict out of a `busctl get-property` answer for `response`, or `None` when the property carries
+/// no number yet.
+///
+/// `busctl` prints a `u` as `u 1`, so the parse is a token scan for that shape rather than a substring
+/// match: "1" appears inside every response the portal can give, and a dictionary elsewhere in the answer
+/// must not be read as the verdict.
+fn portal_response(answer: &str) -> Option<u32> {
+    answer
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .find(|pair| pair[0] == "u")
+        .and_then(|pair| pair[1].parse().ok())
+}
+
+/// The `file://` path out of a portal results dict, as a path.
+fn portal_uri(results: &str) -> Option<std::path::PathBuf> {
+    let at = results.find("file://")?;
+    let rest = &results[at + "file://".len()..];
+    // busctl prints the URI as a string literal inside the dict; the closing quote ends it.
+    let end = rest.find('"').unwrap_or(rest.len());
+    let uri = &rest[..end];
+    let decoded = percent_decode(uri);
+    if decoded.is_empty() { None } else { Some(std::path::PathBuf::from(decoded)) }
+}
+
+/// `%XX` decoding for a portal URI, which percent-encodes a path that contains spaces or non-ASCII bytes.
+/// Pure, so the awkward cases are unit tests rather than a live dialog.
+fn percent_decode(uri: &str) -> String {
+    let bytes = uri.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+            if let Some(byte) = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The compositor's own screenshot tool. Separate from [`bridge_capture`] because the two have different
@@ -282,6 +523,78 @@ mod tests {
         out
     }
 
+    /// The portal's two answers, parsed from the exact shapes `busctl` prints. This is the whole of the
+    /// portal arm's protocol handling, and it is the part a live dialog cannot be asked about twice: a
+    /// capture the user cancels must say so, and a capture the user allows must find its image.
+    #[test]
+    fn the_portals_answers_are_parsed_not_guessed() {
+        // `response` is a u, printed as `u 0` (allowed) or `u 1` (cancelled).
+        assert_eq!(portal_response("u 0"), Some(0));
+        assert_eq!(portal_response("u 1"), Some(1));
+        assert_eq!(portal_response("u 2"), Some(2));
+        assert_eq!(portal_response("a{sv} 0"), None, "an empty answer is not a verdict");
+        assert_eq!(portal_response(""), None);
+        // A uri that happens to contain digits must not be read as the verdict.
+        assert_eq!(portal_response(r#"a{sv} {s "uri" s "file:///tmp/1.png"}"#), None);
+
+        // `results` is a dict whose `uri` key is a file:// URL.
+        let allowed = r#"a{sv} 1 "uri" s "file:///run/user/1000/portal/shot.png""#;
+        assert_eq!(
+            portal_uri(allowed),
+            Some(std::path::PathBuf::from("/run/user/1000/portal/shot.png")),
+            "the portal's own image, wherever it put it"
+        );
+        assert_eq!(portal_uri("a{sv} 0"), None, "no results yet");
+        assert_eq!(portal_uri(""), None);
+        // A cancelled request answers with an empty dict.
+        assert_eq!(portal_uri(r#"a{sv} 1 "cancelled" b true"#), None);
+
+        // Percent-encoded paths — a user's home with a space in it is the common case.
+        assert_eq!(percent_decode("/tmp/My%20Shots/a%2Bb.png"), "/tmp/My Shots/a+b.png");
+        assert_eq!(percent_decode("/tmp/plain.png"), "/tmp/plain.png");
+        // And a malformed escape is left alone rather than becoming something else.
+        assert_eq!(percent_decode("/tmp/100%.png"), "/tmp/100%.png");
+        assert_eq!(percent_decode("/tmp/%zz.png"), "/tmp/%zz.png");
+
+        // The request token the portal insists on: alphanumerics only.
+        let token = portal_token();
+        assert!(token.chars().all(|c| c.is_ascii_alphanumeric()), "{token}");
+    }
+
+    /// The crop is the whole of a region capture on this platform, so it is tested as geometry rather
+    /// than as pixels: a drag that runs off the edge captures what is there, a rect that misses entirely
+    /// is an error rather than an empty image, and the bytes that come out are the right ones.
+    #[test]
+    fn a_region_capture_crops_to_the_dragged_rect() {
+        use crate::screenshot::{Pixels, Rect, crop};
+        // A 4×2 image where every pixel encodes its own row and column, so a wrong crop is visible.
+        let image = Pixels {
+            width: 4,
+            height: 2,
+            bgra: (0..8)
+                .flat_map(|cell| [cell as u8, 0, 0, 255])
+                .collect(),
+        };
+        let middle = Rect { left: 1, top: 0, right: 3, bottom: 2 };
+        let cropped = crop(&image, middle).expect("a rect inside the image crops");
+        assert_eq!((cropped.width, cropped.height), (2, 2));
+        assert_eq!(
+            cropped.bgra.chunks_exact(4).map(|px| px[0]).collect::<Vec<_>>(),
+            vec![1, 2, 5, 6],
+            "columns 1-2 of both rows, in order"
+        );
+        // A drag that ran off the right edge keeps the part that exists.
+        let overhang = Rect { left: 2, top: 1, right: 99, bottom: 99 };
+        let cropped = crop(&image, overhang).expect("an overhanging rect crops to what is there");
+        assert_eq!((cropped.width, cropped.height), (2, 1));
+        assert_eq!(cropped.bgra.chunks_exact(4).map(|px| px[0]).collect::<Vec<_>>(), vec![6, 7]);
+        // Entirely outside is an ERROR: an empty capture that reports success is unusable.
+        let elsewhere = Rect { left: 50, top: 50, right: 60, bottom: 60 };
+        assert!(crop(&image, elsewhere).is_err(), "a rect with no overlap must not capture nothing");
+        // And a zero-area drag (a click, not a drag) is not a region.
+        assert!(crop(&image, Rect { left: 1, top: 1, right: 1, bottom: 1 }).is_err());
+    }
+
     /// The bridge transport is process-wide and shared with `bridge`'s own tests, so these take
     /// the ONE lock that guards it — two locks guarding one seam is a flake waiting to happen, and a
     /// test that runs against the wrong stub is how a broken reply parser stayed green.
@@ -368,13 +681,14 @@ mod tests {
         assert!(error.contains("no image was readable"), "{error}");
     }
 
-    /// The region mode says it is unimplemented and names the modes that work — it must never fall
-    /// through to a whole-screen capture the user did not ask for.
+    /// Every capture mode has an arm here now, so `unsupported` has nothing left to refuse — and the
+    /// test that used to pin region's refusal would have passed while a working selector sat unused next to
+    /// it, which is what happened.
     #[test]
-    fn region_capture_names_what_works_instead_of_pretending() {
-        assert!(unsupported(CaptureTarget::Region).expect("region is unimplemented").contains("screen and window"));
+    fn every_capture_mode_has_an_arm_here() {
         assert!(unsupported(CaptureTarget::Screen).is_none());
         assert!(unsupported(CaptureTarget::Window).is_none());
+        assert!(unsupported(CaptureTarget::Region).is_none(), "the selector is installed; use it");
     }
 
     /// Dimensions come out of the IHDR, so the result line can report a size for an image this

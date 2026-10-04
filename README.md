@@ -240,7 +240,7 @@ on gnome, a wayland session will not let any app read another app's windows, so 
 
 that bridge is gnome's. the same verbs work on other desktops through their own mechanisms — sway and i3 over their socket, hyprctl, x11/ewmh on a plain X session, and `neuron seams` will tell you which of them your session is using and what it can do. where a desktop genuinely cannot do something, the verb says which desktop and what to use instead, rather than reporting "unavailable".
 
-screenshots run through a chain too: the bridge where it exists, then the desktop's own screenshot tool (grim, spectacle, or an X11 tool), each verified by reading back the image it wrote. the xdg portal is last and asks every time. region selection has no linux implementation yet and says so.
+screenshots run through a chain too: the bridge where it exists, then the desktop's own screenshot tool (grim, spectacle, or an X11 tool), each verified by reading back the image it wrote. the xdg portal is last and asks every time. region selection is a rubber-band drag over the screen with escape to cancel, and the rect is chosen before the capture so the selector is never in the picture.
 
 gamepads read through the kernel's own gamepad abi, so every vendor's pad works through one path rather than one per vendor, and `neuron pads` shows live sticks and buttons. rumble rides the same interface — the pad's two motors, uploaded once and updated thereafter — so `neuron rumble --tour` walks a pad that has them. trigger motors are not driven on linux: the interface sets two strengths and an xbox pad's triggers are neither.
 

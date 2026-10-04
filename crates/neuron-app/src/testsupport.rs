@@ -328,6 +328,68 @@ mod conventions {
         );
     }
 
+    // ── convention regression: every production subprocess goes through the bounded IPC ─────────
+    //
+    // `neuron::ipc::run` is the project's one subprocess policy: a deadline, pipes drained as they
+    // arrive, and a killed-and-reaped child on timeout. A raw `Command` that is waited on by hand has
+    // none of that, and on Linux the children here are a compositor, a session bus and a shell — all of
+    // which can stop answering, at which point `.status()` and `.output()` are a permanent hang.
+    //
+    // TWO exemptions, no more:
+    //   * `ipc.rs` — the whole file (the policy's own implementation, which builds one `Command`).
+    //   * a line carrying a `subprocess-exempt:` marker comment, which must say why waiting is correct
+    //     there. There is exactly one legitimate case today: the interactive file dialog, whose child
+    //     waits for the USER, not for the system.
+    // Test code is exempt through the same `strip_test_region` truncation the other sweeps use.
+    #[test]
+    fn all_production_subprocesses_go_through_the_bounded_ipc() {
+        let root = workspace_root();
+        let crates_dir = root.join("crates");
+        let mut files = Vec::new();
+        for name in ["neuron-app", "neuron-core", "neuron-host", "neuron-cli"] {
+            let src = crates_dir.join(name).join("src");
+            assert!(
+                src.is_dir(),
+                "expected crate src dir at {} — path resolution is broken",
+                src.display()
+            );
+            collect_rs_files(&src, &mut files);
+        }
+        assert!(
+            files.len() > 20,
+            "the sweep under {} found only {} .rs file(s) — path resolution is broken",
+            crates_dir.display(),
+            files.len(),
+        );
+
+        let policy = crates_dir.join("neuron-core").join("src").join("ipc.rs");
+
+        let mut offenders = Vec::new();
+        let mut exempt = Vec::new();
+        for file in &files {
+            if file == &policy {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(file) else { continue };
+            for line in raw_command_spawns(file) {
+                let text = content.lines().nth(line - 1).unwrap_or_default();
+                if text.contains("subprocess-exempt:") {
+                    exempt.push(format!("{}:{line}", file.display()));
+                    continue;
+                }
+                offenders.push(format!("{}:{line} ({})", file.display(), text.trim()));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "every production subprocess must go through neuron::ipc::run/ask (a deadline, drained pipes, \
+             a killed-and-reaped child); a raw Command waited on by hand can hang forever. Mark a line \
+             `subprocess-exempt: <why>` if waiting is genuinely correct there.\n{}\n-- marked exempt --\n{}",
+            offenders.join("\n"),
+            exempt.join("\n"),
+        );
+    }
+
     // ── convention regression: every production thread goes through the worker primitive ───────
     //
     // A raw `std::thread::spawn`/`thread::spawn` hands back an unnamed OS thread — invisible to
@@ -497,6 +559,68 @@ mod conventions {
     /// `thread::spawn` and `thread::Builder` — NOT bare `.spawn(`, so `Command::spawn` (subprocess,
     /// e.g. the macro_host/purge sidecars) never trips this. There is no per-line exemption: the
     /// only allowed homes for raw thread creation are the `worker.rs` files, handled by the caller.
+    /// Every place production code spawns a child process WITHOUT going through `neuron::ipc`.
+    ///
+    /// A subprocess with no deadline is the one thing on this project that can wedge a process
+    /// forever: `Command::status()` waits for a child that never exits, `output()` waits for pipes a
+    /// hung child never closes, and on Linux the tools here include a compositor, a session bus and a
+    /// shell — all of which have been observed to stop answering. Three startup paths did exactly this
+    /// (`gnome-extensions info` on the main thread before the event loop, `systemctl --user
+    /// is-enabled` from the UI, `systemctl --user stop` in the purge arm) while `neuron::ipc`'s module
+    /// doc claimed every call goes through it. Nothing enforced the claim: this repo has source sweeps for
+    /// raw `thread::spawn` and bare `PoisonError::unwrap`, and none for `Command`.
+    fn raw_command_spawns(path: &Path) -> Vec<usize> {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let production = strip_test_region(&content);
+
+        // The construction itself is not the problem — `ipc::run` builds a `Command` too. What matters is
+        // that the child is WAITED on by hand, so the sweep looks for the two waiting calls.
+        let raw_lines: Vec<&str> = production.lines().collect();
+        let mut haystack = String::with_capacity(production.len());
+        let mut line_at: Vec<usize> = Vec::with_capacity(production.len());
+        for (i, line) in raw_lines.iter().enumerate() {
+            let code = match line.find("//") {
+                Some(idx) => &line[..idx],
+                None => *line,
+            };
+            for ch in code.chars().filter(|c| !c.is_whitespace()) {
+                haystack.push(ch);
+                line_at.push(i + 1);
+            }
+        }
+
+        let mut hits = Vec::new();
+        for needle in [".status()", ".wait()", ".wait_with_output()", ".output()"] {
+            let mut start = 0;
+            while let Some(pos) = haystack[start..].find(needle) {
+                let abs = start + pos;
+                let line = line_at.get(abs).copied().unwrap_or(0);
+                // A wait that is not on a `Command` — a `JoinHandle::wait` does not exist, but a
+                // `Child` produced by something other than a spawn site does.
+                if looks_like_a_child_wait(&haystack, abs) {
+                    hits.push(line);
+                }
+                start = abs + 1;
+            }
+        }
+        hits.sort_unstable();
+        hits.dedup();
+        hits
+    }
+
+    /// Is the wait at `abs` the hand-wait for a child this code spawned? True when the same statement
+    /// chain that holds the wait also holds a `Command`, which is what a `Command::new(..).status()`
+    /// looks like once whitespace is squeezed out.
+    fn looks_like_a_child_wait(haystack: &str, abs: usize) -> bool {
+        // Look back over the statement: up to the previous `;` or `{`, which is as far as a chained
+        // builder reaches in practice.
+        let start = haystack[..abs].rfind([';', '{']).map_or(0, |at| at + 1);
+        let statement = &haystack[start..abs];
+        statement.contains("Command::new") || statement.contains(".spawn()")
+    }
+
     fn bare_thread_spawns(path: &Path) -> Vec<usize> {
         let Ok(content) = std::fs::read_to_string(path) else {
             return Vec::new();

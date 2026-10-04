@@ -78,7 +78,7 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Ou
 ";
     let out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-STA", "-Command", SCRIPT])
-        .output();
+        .output(); // subprocess-exempt: zenity/kdialog wait for the USER to pick a file — a deadline here would cancel the dialog
     match out {
         Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         Err(_) => String::new(),
@@ -99,7 +99,7 @@ fn open_dialog() -> String {
             "--file-filter=Synapse exports | *.synapse3 *.ChromaEffects",
             "--file-filter=All files | *",
         ])
-        .output();
+        .output(); // subprocess-exempt: zenity/kdialog wait for the USER to pick a file — a deadline here would cancel the dialog
     if let Ok(out) = zenity {
         if out.status.success() {
             return String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -116,7 +116,7 @@ fn open_dialog() -> String {
             ".",
             "Synapse exports (*.synapse3 *.ChromaEffects)",
         ])
-        .output();
+        .output(); // subprocess-exempt: zenity/kdialog wait for the USER to pick a file — a deadline here would cancel the dialog
     match kdialog {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
         _ => String::new(),

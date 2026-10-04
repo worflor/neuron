@@ -1379,10 +1379,15 @@ fn lock_workstation() -> String {
     if !input_armed() {
         return "lock [disarmed]".into();
     }
-    match std::process::Command::new("loginctl").arg("lock-session").status() {
-        Ok(status) if status.success() => "locked".into(),
-        Ok(status) => format!("lock failed (exit {})", status.code().unwrap_or(-1)),
-        Err(err) => format!("lock failed ({err})"),
+    // Bounded: `loginctl` talks to a session bus, and this runs on the dispatch worker — a bus that has
+    // stopped answering would otherwise stop every other binding too.
+    match crate::ipc::run(
+        "loginctl",
+        &["lock-session".to_string()],
+        std::time::Duration::from_millis(1500),
+    ) {
+        Ok(_) => "locked".into(),
+        Err(why) => format!("lock failed ({why})"),
     }
 }
 
@@ -1415,10 +1420,14 @@ fn sleep_system() -> String {
     }
     // logind carries out the suspend; exit status only says the REQUEST was accepted (the machine
     // suspends asynchronously), so the message claims exactly that.
-    match std::process::Command::new("loginctl").arg("suspend").status() {
-        Ok(status) if status.success() => "sleeping".into(),
-        Ok(status) => format!("sleep failed (exit {})", status.code().unwrap_or(-1)),
-        Err(err) => format!("sleep failed ({err})"),
+    // Bounded, for the same reason.
+    match crate::ipc::run(
+        "loginctl",
+        &["suspend".to_string()],
+        std::time::Duration::from_millis(1500),
+    ) {
+        Ok(_) => "sleeping".into(),
+        Err(why) => format!("sleep failed ({why})"),
     }
 }
 

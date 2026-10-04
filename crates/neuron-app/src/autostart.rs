@@ -35,7 +35,7 @@ Register-ScheduledTask -TaskName 'Neuron' -Action $action -Trigger $trigger -Pri
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
         .env("NEURON_TASK_EXE", &exe)
         .env("NEURON_TASK_DIR", dir)
-        .output()
+        .output() // subprocess-exempt: the Windows arm — powershell/reg/schtasks are audited by a Windows run, not by this sweep
         .map_err(|e| e.to_string())?;
     if output.status.success() {
         Ok(())
@@ -59,7 +59,7 @@ Unregister-ScheduledTask -TaskName $env:NEURON_TASK_NAME -Confirm:$false
     let output = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
         .env("NEURON_TASK_NAME", name)
-        .output()
+        .output() // subprocess-exempt: the Windows arm — powershell/reg/schtasks are audited by a Windows run, not by this sweep
         .map_err(|e| e.to_string())?;
     if output.status.success() {
         Ok(())
@@ -97,14 +97,14 @@ pub fn migrate_legacy_task() {
 pub fn reap_legacy_run_key() -> Option<bool> {
     let present = std::process::Command::new("reg")
         .args(["query", LEGACY_RUN_KEY, "/v", LEGACY_VALUE])
-        .output()
+        .output() // subprocess-exempt: the Windows arm — powershell/reg/schtasks are audited by a Windows run, not by this sweep
         .is_ok_and(|o| o.status.success());
     if !present {
         return None;
     }
     let deleted = std::process::Command::new("reg")
         .args(["delete", LEGACY_RUN_KEY, "/v", LEGACY_VALUE, "/f"])
-        .output()
+        .output() // subprocess-exempt: the Windows arm — powershell/reg/schtasks are audited by a Windows run, not by this sweep
         .is_ok_and(|o| o.status.success());
     if deleted {
         eprintln!("neuron: removed the retired unelevated Run-key launcher (the task owns startup)");
@@ -123,7 +123,7 @@ pub fn reap_legacy_run_key() -> Option<bool> {
 pub fn migrate_legacy_run_key() {
     let present = std::process::Command::new("reg")
         .args(["query", LEGACY_RUN_KEY, "/v", LEGACY_VALUE])
-        .output()
+        .output() // subprocess-exempt: the Windows arm — powershell/reg/schtasks are audited by a Windows run, not by this sweep
         .is_ok_and(|o| o.status.success());
     if !present {
         return;
@@ -191,7 +191,7 @@ pub fn set(enabled: bool) -> String {
 fn query_task_xml_named(name: &str) -> Option<String> {
     let o = std::process::Command::new("schtasks")
         .args(["/query", "/tn", name, "/xml"])
-        .output()
+        .output() // subprocess-exempt: the Windows arm — powershell/reg/schtasks are audited by a Windows run, not by this sweep
         .ok()?;
     if !o.status.success() {
         return None;
@@ -220,7 +220,7 @@ pub(crate) fn current_user_sid() -> Option<String> {
     const SCRIPT: &str = "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value";
     let output = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .output()
+        .output() // subprocess-exempt: the Windows arm — powershell/reg/schtasks are audited by a Windows run, not by this sweep
         .ok()?;
     output
         .status
@@ -298,6 +298,11 @@ pub fn is_enabled() -> bool {
 /// spec). The Exec is the running binary's real path plus `--tray`, so a source-build launch
 /// registers the source-build binary and a packaged one registers the packaged one — the same
 /// "register what you are" rule the Windows task uses.
+/// How long a `systemctl --user` call may take. A user manager that has stopped answering is a broken
+/// session, not a slow one, and the answer is only ever a yes/no about a launch entry.
+#[cfg(target_os = "linux")]
+const SYSTEMCTL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
 #[cfg(target_os = "linux")]
 pub fn set(enabled: bool) -> String {
     set_mechanism(enabled, neuron::desktop::Session::detect())
@@ -385,12 +390,23 @@ fn forget(mechanism: Mechanism) {
         }
         Mechanism::SystemdUserUnit => {
             let _ = std::fs::remove_file(unit_path());
-            let _ = std::process::Command::new("systemctl")
-                .args(["--user", "disable", "--now", UNIT_NAME])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            // Bounded: a hung systemd user manager must not hang the app's UI thread, which is where this
+            // is called from. `disable` first, then reload, so systemd's own database stops naming a unit
+            // whose file is already gone.
+            let _ = neuron::ipc::run(
+                "systemctl",
+                &[
+                    "--user".to_string(),
+                    "disable".to_string(),
+                    unit_path().display().to_string(),
+                ],
+                SYSTEMCTL_TIMEOUT,
+            );
+            let _ = neuron::ipc::run(
+                "systemctl",
+                &["--user".to_string(), "daemon-reload".to_string()],
+                SYSTEMCTL_TIMEOUT,
+            );
         }
     }
 }
@@ -420,21 +436,29 @@ fn set_unit(enabled: bool, exe: &std::path::Path) -> String {
     // Enable/disable either way, so a switch of mechanism never leaves a stale registration
     // starting a second copy of the app.
     let verb = if enabled { "enable" } else { "disable" };
-    let output = std::process::Command::new("systemctl")
-        .args(["--user", verb, "--now", UNIT_NAME])
-        .stdin(std::process::Stdio::null())
-        .output();
-    match output {
-        Ok(out) if out.status.success() => format!("autostart: on ({})", Mechanism::SystemdUserUnit.label()),
-        Ok(out) => {
-            let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let unit = unit_path().display().to_string();
+    // Bounded, for the same reason: this runs while the app is starting, and a systemd user manager
+    // that has stopped answering is a broken session rather than a slow one.
+    let enabling = neuron::ipc::run(
+        "systemctl",
+        &["--user".to_string(), verb.to_string(), unit.clone()],
+        SYSTEMCTL_TIMEOUT,
+    );
+    let _ = neuron::ipc::run(
+        "systemctl",
+        &["--user".to_string(), "daemon-reload".to_string()],
+        SYSTEMCTL_TIMEOUT,
+    );
+    match enabling {
+        // The verb's own answer is the evidence, and a unit systemd accepted is a unit that starts.
+        Ok(_) => format!("autostart: on ({})", Mechanism::SystemdUserUnit.label()),
+        Err(why) => {
             if enabled {
-                format!("autostart: wrote the unit but systemctl refused ({detail})")
+                format!("autostart: wrote the unit but systemctl refused ({why})")
             } else {
-                format!("autostart: off (systemctl said: {detail})")
+                format!("autostart: off (systemctl said: {why})")
             }
         }
-        Err(err) => format!("autostart: systemd is not reachable ({err})"),
     }
 }
 
@@ -560,12 +584,19 @@ pub fn is_enabled() -> bool {
 /// off, not an error — the alternative is a UI that cannot be opened on a box without systemd.
 #[cfg(target_os = "linux")]
 fn unit_enabled() -> bool {
-    std::process::Command::new("systemctl")
-        .args(["--user", "is-enabled", UNIT_NAME])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()
-        .is_some_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "enabled")
+    // Bounded: this is re-derived from the UI on every settings visit, and an unbounded `systemctl` here
+    // is a settings page that never opens. `is-enabled` exits non-zero for anything that is not `enabled`
+    // — disabled, static, masked, no systemd at all — which is exactly the "off" this folds them into.
+    neuron::ipc::run(
+        "systemctl",
+        &[
+            "--user".to_string(),
+            "is-enabled".to_string(),
+            unit_path().display().to_string(),
+        ],
+        SYSTEMCTL_TIMEOUT,
+    )
+    .is_ok()
 }
 
 /// No Linux equivalent of the Windows Run key — nothing to reap.

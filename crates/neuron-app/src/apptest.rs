@@ -77,7 +77,7 @@ fn gui_tests_in_fresh_processes() {
     let exe = std::env::current_exe().expect("current test executable");
     let listing = Command::new(&exe)
         .args(["--list", "--ignored", "apptest::"])
-        .output()
+        .output() // subprocess-exempt: this launches this test binary and must wait for it to finish — the harness IS the wait
         .expect("list isolated GUI tests");
     assert!(listing.status.success(), "libtest could not list the GUI tests");
     let names: Vec<_> = String::from_utf8_lossy(&listing.stdout)
@@ -92,7 +92,7 @@ fn gui_tests_in_fresh_processes() {
         let output = Command::new(&exe)
             .args(["--ignored", "--exact", &name])
             .env("NEURON_REQUIRE_GUI", "1")
-            .output()
+            .output() // subprocess-exempt: this launches this test binary and must wait for it to finish — the harness IS the wait
             .expect("launch isolated GUI test");
         if !output.status.success() || !String::from_utf8_lossy(&output.stdout).contains("running 1 test") {
             failures.push(format!(

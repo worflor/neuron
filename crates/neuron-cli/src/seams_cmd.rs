@@ -135,12 +135,14 @@ fn session_lock() -> Option<bool> {
     if user.is_empty() {
         return None;
     }
-    let list = std::process::Command::new("loginctl")
-        .arg("list-sessions")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    let listing = String::from_utf8_lossy(&list.stdout);
+    // Bounded, like every other spawn in the tree: `neuron seams` is a diagnostic, and a diagnostic that
+    // hangs on a wedged session bus is the one moment a user cannot afford it.
+    let listing = neuron::ipc::run(
+        "loginctl",
+        &["list-sessions".to_string()],
+        std::time::Duration::from_millis(1500),
+    )
+    .ok()?;
     let session = listing
         .lines()
         .filter_map(|line| {
@@ -151,13 +153,13 @@ fn session_lock() -> Option<bool> {
             if fields.len() >= 3 && fields[2] == user { Some(fields[0]) } else { None }
         })
         .next_back()?;
-    let show = std::process::Command::new("loginctl")
-        .args(["show-session", session, "-p", "LockedHint"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&show.stdout)
-        .lines()
+    let show = neuron::ipc::run(
+        "loginctl",
+        &["show-session".to_string(), session.to_string(), "-p".to_string(), "LockedHint".to_string()],
+        std::time::Duration::from_millis(1500),
+    )
+    .ok()?;
+    show.lines()
         .find_map(|line| line.strip_prefix("LockedHint="))
         .map(|value| value.trim() == "yes")
 }
@@ -244,14 +246,17 @@ fn autostart_seam() -> Seam {
     }
     if unit.exists() {
         let body = std::fs::read_to_string(&unit).unwrap_or_default();
-        let enabled = std::process::Command::new("systemctl")
-            .args(["--user", "is-enabled", "neuron-autostart.service"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-            .unwrap_or_default();
+        let enabled = neuron::ipc::run(
+            "systemctl",
+            &[
+                "--user".to_string(),
+                "is-enabled".to_string(),
+                "neuron-autostart.service".to_string(),
+            ],
+            std::time::Duration::from_millis(1500),
+        )
+        .map(|out| out.trim().to_string())
+        .unwrap_or_default();
         match unit_binary(&body) {
             Some(exe) if std::path::Path::new(&exe).exists() => {
                 found.push(format!("systemd unit ({enabled}) → {exe}"))
