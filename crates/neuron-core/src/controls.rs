@@ -3319,6 +3319,30 @@ mod linux {
         source.packet.clear();
     }
 
+/// The poll set and timeout for one wait: every open node, plus the wake fd, and the caller's cadence as
+    /// the ceiling.
+    ///
+    /// Pure, because "is the wake fd in the set" and "is the hint honoured" are the two properties the
+    /// latency fix rests on, and neither is visible from a test any other way. The floor is 1 ms because
+    /// `poll` takes an `int` and a zero timeout turns a cadence into a busy loop.
+    fn plan_poll(
+        device_fds: impl Iterator<Item = std::os::fd::RawFd>,
+        wake: std::os::fd::RawFd,
+        cadence: std::time::Duration,
+    ) -> (Vec<libc::pollfd>, i32) {
+        let mut fds: Vec<libc::pollfd> = device_fds
+            .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
+            .collect();
+        // The wake fd goes LAST so the drain check can look at `fds.last()` without searching, and only
+        // when there is one: a pump without a wake (an embedded test, a platform with no eventfd) must not
+        // hand `poll` a negative fd, which some kernels treat as a real descriptor.
+        if wake >= 0 {
+            fds.push(libc::pollfd { fd: wake, events: libc::POLLIN, revents: 0 });
+        }
+        let timeout = cadence.as_millis().clamp(1, i32::MAX as u128) as i32;
+        (fds, timeout)
+    }
+
     pub fn listen(
         seconds: Option<u64>, stop: &AtomicBool, esc_stops: bool, allow_grab: bool,
         mut on_event: impl FnMut(&ControlEvent), mut on_tick: impl FnMut() -> Duration,
@@ -3366,6 +3390,43 @@ mod linux {
         }
         super::inject_unregister(inject_id);
     }
+
+mod plan_poll_tests {
+    use super::plan_poll;
+    use std::time::Duration;
+
+    /// The wake fd is in the set. This is the whole fix: without it, a macro key or a gamepad button waits
+    /// out the timeout — up to 50 ms — because nothing else can interrupt the wait.
+    #[test]
+    fn the_wake_fd_is_polled() {
+        let (fds, _) = plan_poll([7, 9].into_iter(), 42, Duration::from_millis(50));
+        let watched: Vec<i32> = fds.iter().map(|entry| entry.fd).collect();
+        assert_eq!(watched, vec![7, 9, 42], "every node, then the wake");
+        assert!(fds.iter().all(|entry| entry.events & libc::POLLIN != 0), "all for reading");
+    }
+
+    /// A pump with no wake fd must not hand `poll` a negative descriptor.
+    #[test]
+    fn no_wake_fd_means_no_entry() {
+        let (fds, _) = plan_poll([7].into_iter(), -1, Duration::from_millis(50));
+        assert_eq!(fds.len(), 1);
+        assert_eq!(fds[0].fd, 7);
+    }
+
+    /// The caller's cadence is the timeout, not a 50 ms ceiling. The clamp used to make a 1 s idle cadence
+    /// unreachable, so the pump woke twenty times a second forever to expire state nothing had changed.
+    #[test]
+    fn the_cadence_hint_is_the_timeout() {
+        let (_, idle) = plan_poll(std::iter::empty(), -1, Duration::from_secs(1));
+        assert_eq!(idle, 1000, "a one-second idle cadence is honoured, not clamped to 50");
+        let (_, quick) = plan_poll(std::iter::empty(), -1, Duration::from_millis(5));
+        assert_eq!(quick, 5);
+        // A zero cadence would be a busy loop, so there is a floor of one millisecond.
+        let (_, floor) = plan_poll(std::iter::empty(), -1, Duration::ZERO);
+        assert_eq!(floor, 1, "never zero: `poll(0)` is a spin");
+    }
+}
+
 }
 
 #[cfg(windows)]
