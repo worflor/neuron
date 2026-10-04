@@ -489,7 +489,7 @@ thread_local! {
     static GTK_TICK: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
 }
 
-fn ensure_gtk_tick() {
+pub(crate) fn ensure_gtk_tick() {
     GTK_TICK.with(|slot| {
         if slot.borrow().is_some() {
             return;

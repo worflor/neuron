@@ -607,7 +607,7 @@ pub use imp::SpellOverlay;
 
 #[cfg(target_os = "linux")]
 #[path = "overlay_linux.rs"]
-mod linux;
+pub(crate) mod linux;
 
 #[cfg(target_os = "linux")]
 pub use linux::SpellOverlay;

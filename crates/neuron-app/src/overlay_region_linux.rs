@@ -65,6 +65,12 @@ fn requests() -> &'static Mutex<Vec<Sender<Option<Rect>>>> {
 /// Ask for a region, from a thread that does not own GTK. `None` if the user cancelled, the selector could
 /// not be built, or nobody answered in time — never a guessed rectangle.
 pub fn select_region() -> Option<Rect> {
+    // The request is drained by the toolkit thread's GTK tick, so the tick has to EXIST before the
+    // request is posted. It used to be created only as a side effect of a card or weave surface being
+    // built, which meant a region selection on a fresh session — no card, no weave, nothing — posted
+    // into a queue nobody drained until the 65 s timeout. The selector now guarantees the pump it
+    // depends on, rather than inheriting one from an unrelated subsystem.
+    crate::overlay::linux::ensure_gtk_tick();
     let (reply, answer) = channel();
     requests()
         .lock()
@@ -142,6 +148,12 @@ fn run_selector() -> Option<Rect> {
     let right = monitors.iter().map(|m| m.x() + m.width()).max().unwrap_or(0);
     let bottom = monitors.iter().map(|m| m.y() + m.height()).max().unwrap_or(0);
     window.set_default_size(right - left, bottom - top);
+    // The draw and rect math below assumes the window's top-left IS the virtual desktop's (left, top),
+    // so the window has to be put there. Correct by luck at (0,0) — the common single-monitor layout —
+    // and wrong on any layout whose leftmost monitor has negative coordinates, where the capture region
+    // would be offset from the selection. On Wayland a post-map move is a request the protocol has no
+    // answer for, so this is best-effort there; on X11 it is the window manager's to honour.
+    window.move_(left, top);
     if let Some(screen) = gtk::prelude::GtkWindowExt::screen(&window) {
         if let Some(visual) = screen.rgba_visual() {
             window.set_visual(Some(&visual));
@@ -184,11 +196,14 @@ fn run_selector() -> Option<Rect> {
     }
 
     // Escape cancels, through a key-press event — this build binds GTK 3, where a key controller object does
-    // not exist and a widget takes key events directly. The window is focusable for exactly this: it never
-    // takes focus away from the user's application, it only needs somewhere for Escape to arrive.
+    // not exist and a widget takes key events directly. The handler is on the WINDOW, not the drawing area:
+    // a GtkDrawingArea is not focusable, so a toplevel with no focusable child delivers key events to
+    // itself and never down to the area — which made "esc to cancel" unreachable code on every platform,
+    // while the window sat there focusable with nothing listening. The window never takes focus away from
+    // the user's application; it only needs somewhere for Escape to arrive.
     {
         let state = state.clone();
-        area.connect_key_press_event(move |_, event| {
+        window.connect_key_press_event(move |_, event| {
             use gtk::gdk::EventType as T;
             if event.event_type() == T::KeyPress && *event.keyval() == ESCAPE_KEYSYM {
                 let mut state = state.borrow_mut();
@@ -199,7 +214,7 @@ fn run_selector() -> Option<Rect> {
                 gtk::glib::Propagation::Proceed
             }
         });
-        area.add_events(gtk::gdk::EventMask::KEY_PRESS_MASK);
+        window.add_events(gtk::gdk::EventMask::KEY_PRESS_MASK);
     }
 
     // The drag itself: `GestureDrag` reports the anchor, then a delta per update, then the end — which is

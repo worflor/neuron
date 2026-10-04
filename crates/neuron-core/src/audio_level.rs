@@ -111,6 +111,24 @@ fn inner() -> &'static Mutex<Inner> {
 }
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(16); // ~60Hz, frame-rate-independent
+/// How long a meter that failed to open waits before it is asked again.
+///
+/// Long enough that a missing mic costs one `pactl` every two seconds rather than three every 16 ms,
+/// short enough that plugging a mic in is noticed promptly.
+const METER_RETRY_AFTER: Duration = Duration::from_secs(2);
+
+/// May the meter be (re)opened, given when it last failed?
+///
+/// Pure, because the alternative was a retry storm: a meter that could not open was re-resolved every
+/// 16 ms tick — three `pactl` subprocesses per tick, ~180 spawns a second, for the rest of the session,
+/// for a meter that was never going to open. The first failure still retries immediately (a mic
+/// plugged in between ticks must be picked up at once); after that the retry backs off.
+fn meter_may_retry(last_failure: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    match last_failure {
+        None => true,
+        Some(at) => now.duration_since(at) >= METER_RETRY_AFTER,
+    }
+}
 const IDLE_STOP_MS: u64 = 2000; // stop the thread if no `level()` read in ~2s
 
 /// Start the sampler on `source` ("speakers" = system output [default], "mic" = capture), or
@@ -203,6 +221,14 @@ mod imp {
     pub struct Sampler {
         source: String,
         meter: Option<MeterCtl>,
+        /// When the meter last failed to open, so the retry can back off.
+        ///
+        /// A meter that is not there (no mic, pactl missing, the endpoint unplugged mid-session) used
+        /// to be re-resolved EVERY 16 ms tick — three `pactl` subprocesses per tick, ~180 spawns a
+        /// second, forever, for a meter that cannot open. The retry is still immediate on the first
+        /// failure (a mic plugged in between ticks must be picked up at once) and then backs off to a
+        /// cadence that asks the same question at a rate a human would.
+        last_failure: Option<std::time::Instant>,
     }
 
     impl Sampler {
@@ -212,6 +238,7 @@ mod imp {
             let mut s = Sampler {
                 source: source.to_string(),
                 meter: None,
+                last_failure: None,
             };
             s.meter = s.open_meter();
             s
@@ -227,13 +254,31 @@ mod imp {
             }
         }
 
+        /// May this tick try to open the meter? Pure, so the backoff is pinned by a test.
+        ///
+        /// The first failure retries on the very next tick — a mic plugged in between ticks has to be
+        /// picked up at once, and a transient pactl failure should not cost the user their meter for
+        /// the session. After that the retry backs off to [`METER_RETRY_AFTER`], which asks the same
+        /// question at a rate a human would rather than 60 times a second.
+        fn may_retry(&self) -> bool {
+            super::meter_may_retry(self.last_failure, std::time::Instant::now())
+        }
+
         /// THE SEAM: read the raw peak (0.0..=1.0) for this tick, or `None` when no signal is available
         /// — either the handle hasn't resolved yet, or the endpoint was invalidated (a default-device
         /// change / sleep), in which case the handle is dropped so the next call re-opens the
         /// now-current endpoint. The neutral loop applies the boost + envelope.
         pub fn sample(&mut self) -> Option<f32> {
             if self.meter.is_none() {
-                self.meter = self.open_meter(); // (re)resolve a handle each tick until one opens
+                if !self.may_retry() {
+                    return None;
+                }
+                self.meter = self.open_meter();
+                // (re)resolve a handle until one opens; a failure is remembered so the retry backs off
+                // instead of spawning three pactl processes every 16 ms for the rest of the session.
+                if self.meter.is_none() {
+                    self.last_failure = Some(std::time::Instant::now());
+                }
             }
             match self.meter.as_ref()?.try_peak() {
                 Some(p) => Some(p),
@@ -277,6 +322,30 @@ mod stub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A meter that cannot open must not be re-resolved 60 times a second.
+    ///
+    /// This is the retry storm, measured in spawns rather than in ticks: each failed open costs three
+    /// `pactl` subprocesses (one to resolve the endpoint, two to search the sink and source lists), so
+    /// an unconditional retry is ~180 spawns a second for a meter that was never going to open. The
+    /// first failure retries immediately — a mic plugged in between ticks has to be picked up at once —
+    /// and after that the retry backs off to one ask every two seconds.
+    #[test]
+    fn a_meter_that_cannot_open_retries_once_and_then_backs_off() {
+        let now = std::time::Instant::now();
+        assert!(meter_may_retry(None, now), "the first attempt is always allowed");
+        // A failure just happened: the very next tick must NOT retry.
+        assert!(
+            !meter_may_retry(Some(now), now),
+            "a failure retries on the next tick, not 60 times a second"
+        );
+        // But it gives up for a while — the storm was the retry, not the meter.
+        let soon = now + METER_RETRY_AFTER / 2;
+        assert!(!meter_may_retry(Some(now), soon), "the retry backs off");
+        // And after the backoff, one more ask.
+        let later = now + METER_RETRY_AFTER;
+        assert!(meter_may_retry(Some(now), later), "the retry is not given up on");
+    }
 
     #[test]
     fn boost_scales_then_clamps() {
