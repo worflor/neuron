@@ -2500,7 +2500,7 @@ mod tests {
             let f = decode_device(bytes, class).expect("record present");
             assert_eq!(f.effect, Effect::Other(13));
             assert_eq!(effect_name(f.effect_code), "Suspend");
-            assert!(f.cells.is_empty());
+            assert_eq!(f.cells.len(), 0);
         }
     }
 

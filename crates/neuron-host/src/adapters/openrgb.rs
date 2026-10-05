@@ -866,7 +866,7 @@ mod tests {
         evil.extend_from_slice(&0u32.to_le_bytes());
         evil.extend_from_slice(&ids::UPDATELEDS.to_le_bytes());
         evil.extend_from_slice(&(u32::MAX).to_le_bytes()); // 4GB "payload"
-        assert!(c.feed(&evil, &mut k, now()).is_empty());
+        assert_eq!(c.feed(&evil, &mut k, now()).len(), 0);
         // The connection stays usable afterwards.
         let reply = c.feed(&packet(0, ids::REQUEST_CONTROLLER_COUNT, &[]), &mut k, now());
         assert_eq!(u32le(&reply[16..20]), 1);

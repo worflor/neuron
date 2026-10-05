@@ -818,7 +818,7 @@ mod tests {
         let mut k = kernel();
         let now = Instant::now();
         let mut srv = srv();
-        assert!(srv.sessions(now).is_empty());
+        assert_eq!(srv.sessions(now).len(), 0);
         let id = open_session(&mut srv, &mut k, now);
         let live = srv.sessions(now);
         assert_eq!(live.len(), 1);
@@ -836,7 +836,7 @@ mod tests {
             now,
         );
         assert_eq!(r.status, 200);
-        assert!(srv.sessions(now).is_empty());
+        assert_eq!(srv.sessions(now).len(), 0);
     }
 
     #[test]

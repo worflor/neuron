@@ -954,7 +954,7 @@ mod tests {
         feed.frame(&f);
         feed.idle(1200);
         assert_eq!(feed.scene.rest().ambient, None);
-        assert!(feed.scene.rest().roles.is_empty());
+        assert_eq!(feed.scene.rest().roles.len(), 0);
     }
 
     #[test]
@@ -1149,7 +1149,7 @@ mod tests {
         let f: Vec<Rgb> = (0..N).map(|i| ((i * 2) as u8, 255 - (i * 2) as u8, (i % 7 * 30) as u8)).collect();
         feed.frame(&f);
         feed.idle(1200);
-        assert!(feed.scene.looks().is_empty());
+        assert_eq!(feed.scene.looks().len(), 0);
     }
 
     #[test]

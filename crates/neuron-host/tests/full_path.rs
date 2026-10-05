@@ -79,7 +79,7 @@ fn wire_bytes_to_device_frames_with_clean_fallback() {
         payload.extend_from_slice(&[255, 0, 0, 0]);
     }
     let reply = conn.feed(&packet(0, ids::UPDATELEDS, &payload), &mut client_side, Instant::now());
-    assert!(reply.is_empty());
+    assert_eq!(reply.len(), 0);
 
     assert!(
         eventually(&sink, Duration::from_secs(2), |f| f

@@ -105,7 +105,7 @@ impl ClientSlots {
 
     fn reserve(&self) -> Option<ClientSlot> {
         self.0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 (active < MAX_ADAPTER_CLIENTS).then_some(active + 1)
             })
             .ok()

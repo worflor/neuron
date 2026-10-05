@@ -273,7 +273,7 @@ fn screenshot_seam() -> Seam {
     if path == "none" {
         Seam::blocked("screenshot", "no capture path for this session")
     } else if path.starts_with("portal") {
-        Seam::blocked("screenshot", format!("{path}"))
+        Seam::blocked("screenshot", path.to_string())
     } else {
         Seam::ok("screenshot", path)
     }
@@ -303,7 +303,7 @@ fn autostart_seam() -> Seam {
         let body = std::fs::read_to_string(&entry).unwrap_or_default();
         match autostart_binary(&body) {
             Some(exe) if std::path::Path::new(&exe).exists() => {
-                found.push(format!("desktop file → {exe}"))
+                found.push(format!("desktop file → {exe}"));
             }
             Some(exe) => broken.push(format!("desktop file → {exe} (missing binary)")),
             // A file with no Exec line is worse than none: something wrote it, and starting it would
@@ -326,7 +326,7 @@ fn autostart_seam() -> Seam {
         .unwrap_or_default();
         match unit_binary(&body) {
             Some(exe) if std::path::Path::new(&exe).exists() => {
-                found.push(format!("systemd unit ({enabled}) → {exe}"))
+                found.push(format!("systemd unit ({enabled}) → {exe}"));
             }
             Some(exe) => broken.push(format!("systemd unit ({enabled}) → {exe} (missing binary)")),
             None => broken.push(format!("systemd unit ({enabled}) has no ExecStart line")),
@@ -557,8 +557,7 @@ fn devices_seam() -> Seam {
             .as_ref()
             .ok()
             .and_then(|registry| registry.find_for_pipe(info))
-            .map(|def| def.name.clone())
-            .unwrap_or_else(|| format!("an unrecognized device (pid {pid:#06x})"));
+            .map_or_else(|| format!("an unrecognized device (pid {pid:#06x})"), |def| def.name.clone());
         // A recognized control pipe wins over an earlier sideband collection's verdict.
         let entry = devices.entry(pid).or_insert_with(|| name.clone());
         if !name.contains("unrecognized") {
@@ -684,7 +683,7 @@ mod tests {
         // Whatever this machine is, the seam must produce a verdict and never panic on a missing
         // logind, an unreadable $USER, or an unparsable listing.
         let seam = session_lock_seam();
-        assert!(!seam.value.is_empty());
+        assert_ne!(seam.value, "");
     }
 
     /// The act row is derived from the named provider's matrix, not the live session's.

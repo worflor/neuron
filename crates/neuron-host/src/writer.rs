@@ -226,7 +226,7 @@ impl WriterPauser {
         // double-release can never wrap the counter and strand the writer parked.
         let _ = self
             .pause
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| (v > 0).then(|| v - 1));
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| (v > 0).then(|| v - 1));
     }
 }
 

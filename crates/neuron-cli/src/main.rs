@@ -4696,7 +4696,7 @@ mod tests {
     #[test]
     fn parses_dpi_stages_empty_is_read_only() {
         match parse(&["neuron", "dpi-stages"]) {
-            Cmd::DpiStages { stages, .. } => assert!(stages.is_empty()),
+            Cmd::DpiStages { stages, .. } => assert_eq!(stages.len(), 0),
             _ => panic!("expected DpiStages"),
         }
     }
@@ -4916,8 +4916,8 @@ mod tests {
         buf[3..10].copy_from_slice(&[0x01, 0x06, 0x40, 0x06, 0x40, 0x00, 0x00]); // 1600
         assert_eq!(decode_dpi_stages(&buf), vec![1600]);
         // too short to hold the header at all → empty, no panic.
-        assert!(decode_dpi_stages(&[0x01, 0x00]).is_empty());
-        assert!(decode_dpi_stages(&[]).is_empty());
+        assert_eq!(decode_dpi_stages(&[0x01, 0x00]).len(), 0);
+        assert_eq!(decode_dpi_stages(&[]).len(), 0);
         assert_eq!(decode_dpi_active(&[0x00]), None);
     }
 
