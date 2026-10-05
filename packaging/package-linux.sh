@@ -91,9 +91,9 @@ OPTIONAL, on the compositors that support wlr-layer-shell (sway, Hyprland, KDE, 
   gtk-layer-shell — dlopen'd, so its absence is the overlay falling back to a plain
   window, never a failure to start. Do not make it a hard package dependency.
 
-Elsewhere the names differ: Debian/Ubuntu ship libxkbcommon-x11 as libxkbcommon-x11-0,
-pactl and parec in pulseaudio-utils, and the X11 hotkey backend is xdotool. On an Xorg session
-the tray chord hotkeys need no extension.
+Elsewhere the names differ: Debian/Ubuntu ship libxkbcommon-x11 as libxkbcommon-x11-0 and
+pactl and parec in pulseaudio-utils. Tray chords bind over the X11 protocol itself (no helper
+binary); on an Xorg session the tray chord hotkeys need no extension.
 
 For non-root Razer hidraw/evdev access and uinput output, from this directory run:
   sudo modprobe uinput
