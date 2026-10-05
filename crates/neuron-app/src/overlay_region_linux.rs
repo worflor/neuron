@@ -66,10 +66,10 @@ fn requests() -> &'static Mutex<Vec<Sender<Option<Rect>>>> {
 /// not be built, or nobody answered in time — never a guessed rectangle.
 pub fn select_region() -> Option<Rect> {
     // The request is drained by the toolkit thread's GTK tick, so the tick has to EXIST before the
-    // request is posted. It used to be created only as a side effect of a card or weave surface being
-    // built, which meant a region selection on a fresh session — no card, no weave, nothing — posted
-    // into a queue nobody drained until the 65 s timeout. The selector now guarantees the pump it
-    // depends on, rather than inheriting one from an unrelated subsystem.
+    // request is posted. A tick created only as a side effect of a card or weave surface would leave a
+    // region selection on a fresh session — no card, no weave, nothing — posted into a queue nobody
+    // drains until the 65 s timeout. The selector guarantees the pump it depends on, rather than
+    // inheriting one from an unrelated subsystem.
     crate::overlay::linux::ensure_gtk_tick();
     let (reply, answer) = channel();
     requests()

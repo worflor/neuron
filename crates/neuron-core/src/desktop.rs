@@ -15,10 +15,8 @@
 //! # The chain
 //!
 //! Ordered by how authoritative the answer is — see [`CHAIN`], which is the single walked table and
-//! whose order IS the documented priority (bridge → sway → i3 → hyprland → file → x11). The module
-//! doc used to say "cheapest first" with the file leading, while the table implemented bridge-first;
-//! the stale paragraph misled about the function every verb runs on, so the order is stated once, in
-//! the table, not here.
+//! whose order IS the documented priority (bridge → sway → i3 → hyprland → file → x11). The order
+//! is stated once, in the table, not here.
 //!
 //! The agents: the bundled GNOME extension's focus file (`$XDG_RUNTIME_DIR/neuron/focus.json`); the
 //! compositor's own IPC for trees that publish one — sway and i3 over their sockets (i3's IPC is the
@@ -122,13 +120,13 @@ impl Session {
             return Self::Wlroots;
         }
         if wayland {
-            // An unnamed Wayland session is UNKNOWN, and it used to be reported as wlroots — which is a
-            // guess that was wrong about COSMIC, Budgie-Wayland, XFCE-Wayland, Cinnamon-Wayland, Miriway
-            // and a GNOME nested under sway, all of which are not wlroots. Two things followed from the
-            // guess, and both were user-visible: the focus hint told the user to install `swaymsg`, which
-            // cannot help there, and `honors_xdg_autostart` answered "no", so autostart was written as a
-            // systemd unit on desktops that do ship a session manager and do read `~/.config/autostart`.
-            // The chain decides what is really answering; this only says what the session IS.
+            // An unnamed Wayland session is UNKNOWN — reporting it as wlroots would be a guess wrong
+            // about COSMIC, Budgie-Wayland, XFCE-Wayland, Cinnamon-Wayland, Miriway and a GNOME nested
+            // under sway. The guess has two user-visible consequences: the focus hint names `swaymsg`,
+            // which cannot help there, and `honors_xdg_autostart` answers "no", so autostart is written
+            // as a systemd unit on desktops that do ship a session manager and do read
+            // `~/.config/autostart`. The chain decides what is really answering; this only says what
+            // the session IS.
             return Self::Unknown;
         }
         Self::Unknown
@@ -271,9 +269,9 @@ pub const NONE: &str = "none";
 ///    XWayland clients, so answering from it before a compositor that knows everything would be answering
 ///    about a minority of the desktop.
 ///
-/// An earlier version documented this order as file-first while implementing bridge-first, which is the
-/// worst kind of wrong in a function that decides which arm every other verb runs on: a reader debugging
-/// "why is my rule matching the file instead of sway" gets the opposite of the truth.
+/// The table and the doc must never disagree about this order: it decides which arm every other verb
+/// runs on, and a reader debugging "why is my rule matching the file instead of sway" gets the opposite
+/// of the truth from a stale paragraph.
 pub const CHAIN: &[(&str, &str)] = &[
     (BRIDGE, "the GNOME Desktop Bridge on the session bus"),
     (SWAY, "sway's IPC socket (SWAYSOCK) and its window tree"),
@@ -662,10 +660,9 @@ mod tests {
     /// cannot report a live focus provider and a dead act provider from DIFFERENT probes — that is
     /// the disagreement this type exists to prevent.
     /// The session a user is actually on decides autostart, and an unnamed Wayland session is NOT a wlroots
-    /// one. Every Wayland catch-all used to answer `Wlroots`, which sent COSMIC, Budgie-Wayland,
-    /// XFCE-Wayland, Cinnamon-Wayland and a nested GNOME down the "no session manager here" path — so
-    /// autostart was written as a systemd unit on desktops that do read `~/.config/autostart`, and the focus
-    /// hint told them to install `swaymsg`.
+    /// one: answering `Wlroots` sends COSMIC, Budgie-Wayland, XFCE-Wayland, Cinnamon-Wayland and a nested
+    /// GNOME down the "no session manager here" path — autostart written as a systemd unit on desktops
+    /// that do read `~/.config/autostart`, and the focus hint telling them to install `swaymsg`.
     #[test]
     fn an_unnamed_wayland_session_is_not_assumed_to_be_wlroots() {
         // The desktops that are genuinely wlroots family, by name.

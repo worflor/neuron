@@ -3936,8 +3936,7 @@ pub(crate) mod win {
     // every surviving pump, so the re-registration lands on the next wait return instead of
     // whenever the cadence happens to elapse. That wake is load-bearing, not a nicety — the pump
     // blocks now, so an unaccompanied flag is only noticed after `plan_wait`'s timeout, up to
-    // IDLE_CADENCE (1000 ms). (This note used to say "~5 ms"; that was true of the old fixed 5 ms
-    // poll loop and went stale the day the pump started blocking.) A spurious raise (e.g. the
+    // IDLE_CADENCE (1000 ms). A spurious raise (e.g. the
     // resident pump's own shutdown) costs one redundant re-registration — a no-op.
     static REARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

@@ -358,12 +358,11 @@ mod linux {
         /// on this box does exactly that).
         pub(crate) map_window: Option<unsafe extern "C" fn(*mut core::ffi::c_void, x::Window) -> i32>,
         /// `XWarpPointer`'s NINE parameters, in the order Xlib.h declares them: display, src_w,
-        /// dest_w, src_x, src_y, src_width, src_height, dest_x, dest_y. This used to be declared with
-        /// eight and called with eight, which made `dest_y` read an undeclared stack slot and put
-        /// `src_width`/`src_height` where `x`/`y` belonged — the pointer warped to (0, garbage) and the
-        /// process read past its own frame. An unpinned prototype is undefined behaviour, not a
-        /// mistake the compiler can see; the test that pins this declaration against Xlib.h is in
-        /// `x11_wm`.
+        /// dest_w, src_x, src_y, src_width, src_height, dest_x, dest_y. Eight here would make `dest_y`
+        /// read an undeclared stack slot and put `src_width`/`src_height` where `x`/`y` belong — the
+        /// pointer warping to (0, garbage) while the process reads past its own frame. An unpinned
+        /// prototype is undefined behaviour, not a mistake the compiler can see; the test that pins
+        /// this declaration against Xlib.h is in `x11_wm`.
         pub(crate) warp_pointer: Option<
             unsafe extern "C" fn(
                 *mut core::ffi::c_void,

@@ -223,9 +223,9 @@ mod imp {
         meter: Option<MeterCtl>,
         /// When the meter last failed to open, so the retry can back off.
         ///
-        /// A meter that is not there (no mic, pactl missing, the endpoint unplugged mid-session) used
-        /// to be re-resolved EVERY 16 ms tick — three `pactl` subprocesses per tick, ~180 spawns a
-        /// second, forever, for a meter that cannot open. The retry is still immediate on the first
+        /// A meter that is not there (no mic, pactl missing, the endpoint unplugged mid-session)
+        /// re-resolving EVERY 16 ms tick would cost three `pactl` subprocesses per tick — ~180 spawns
+        /// a second, forever, for a meter that cannot open. The retry stays immediate on the first
         /// failure (a mic plugged in between ticks must be picked up at once) and then backs off to a
         /// cadence that asks the same question at a rate a human would.
         last_failure: Option<std::time::Instant>,

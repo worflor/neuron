@@ -330,13 +330,13 @@ pub fn move_to_absolute(x: i32, y: i32) -> bool {
     std::thread::sleep(std::time::Duration::from_millis(60));
     // Step to (x, y) in the flat zone: 2-count deltas map ~1:1 to pixels.
     //
-    // The step count is BOUNDED, and that is the whole safety argument for this function. The loop used to
-    // be `while x != 0 || y != 0`, which is an unbounded loop whose iteration count IS the coordinate: a
-    // macro that asked for `(2000000000, 2000000000)` — which passes the `i32` clamp at the call site —
-    // ran for roughly seventy days on a thread that never returned, emitting two billion relative motion
-    // events into the compositor's queue. And because the Python side gives up on `_act(timeout=…)`, a
-    // macro looping on the call would start a FRESH one of those threads every iteration: unbounded threads
-    // and unbounded synthesized input, which is precisely what the arm gate exists to bound.
+    // The step count is BOUNDED, and that is the whole safety argument for this function. An unbounded
+    // `while x != 0` loop has an iteration count that IS the coordinate: `(2000000000, 2000000000)`
+    // passes the `i32` clamp at the call site and would run roughly seventy days on a thread that never
+    // returns, emitting two billion relative motion events into the compositor's queue — and because the
+    // Python side gives up on `_act(timeout=…)`, a macro looping on the call would start a FRESH one of
+    // those threads every iteration: unbounded threads and unbounded synthesized input, which is precisely
+    // what the arm gate exists to bound.
     //
     // So: the budget is declared here, the loop counts against it, and a target that cannot be walked
     // within it is REFUSED rather than partially travelled. The budget is generous for any real screen
@@ -417,10 +417,9 @@ mod tests {
 
     /// A synthesized move is bounded by what a screen can be, not by what a caller asked for.
     ///
-    /// The loop this budget guards was `while x != 0 || y != 0`, so its iteration count WAS the
-    /// coordinate: a macro asking for `(2000000000, 2000000000)` — which passes the `i32` clamp at the
-    /// call site — ran for about seventy days emitting two billion motion events, and a macro looping on
-    /// the call started a fresh thread of those every iteration.
+    /// Without the budget the loop's iteration count IS the coordinate: `(2000000000, 2000000000)`
+    /// passes the `i32` clamp at the call site and means about seventy days emitting two billion motion
+    /// events, with a macro looping on the call starting a fresh thread of those every iteration.
     #[test]
     fn a_synthesized_move_has_a_budget_and_a_coordinate_past_it_gets_none() {
         // A real screen: 4K, walked two pixels per step, and the budget covers it with room to spare.

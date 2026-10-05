@@ -213,12 +213,12 @@ mod conventions {
     ///
     /// Test code is exempt from these conventions on purpose — a poisoned lock in a test SHOULD
     /// panic loudly, and a test may spawn a raw thread. What matters is where the exemption STOPS.
-    /// This used to truncate at the FIRST `#[cfg(test)]` and treat the rest of the file as tests, on
-    /// the stated assumption that every file had exactly one, opening a trailing `mod tests`. That
-    /// assumption was wrong: more than twenty files carry a `#[cfg(test)]`-gated helper or `use`
-    /// well before their test module — `glue.rs` has four markers, `logos.rs` nine — so everything
-    /// after the first one, often most of the file, was silently exempt from all three conventions.
-    /// It never failed; it just quietly stopped looking.
+    /// Truncating at the FIRST `#[cfg(test)]` would treat the rest of the file as tests, on the
+    /// assumption that every file has exactly one, opening a trailing `mod tests`. More than twenty
+    /// files carry a `#[cfg(test)]`-gated helper or `use` well before their test module — `glue.rs`
+    /// has four markers, `logos.rs` nine — so everything after the first one, often most of the file,
+    /// would be silently exempt from all three conventions. It would never fail; it would just
+    /// quietly stop looking.
     ///
     /// So skip each gated ITEM instead of the tail of the file: a braced item (`mod`, `fn`, `impl`)
     /// is skipped by brace matching, a statement item (`use`, `const`) to its terminating `;`.
@@ -350,10 +350,10 @@ mod conventions {
     // such pumps in one session mean two grabs and two replay paths, so every non-suppressed keystroke and
     // mouse event reaches the desktop twice.
     //
-    // This happened: the tray's Wayland hotkey watcher called `controls::listen_until` and passed `false`
-    // for `esc_stops` with a comment saying "resident, and do not touch my keyboard" — while the pump read
-    // that same flag as "may grab". The flag now always grants the grab, and a watcher subscribes through
-    // `observe_controls` instead.
+    // The shape this guards against: a watcher calling `controls::listen_until` and passing `false`
+    // for `esc_stops` with a comment saying "resident, and do not touch my keyboard" — while the pump
+    // reads that same flag as "may grab". The flag always grants the grab, and a watcher subscribes
+    // through `observe_controls` instead.
     //
     // The sweep is deliberately narrow: the grab argument is the FOURTH positional parameter of
     // `linux::listen`, so this checks that every call site either grants it as the constant `true` or passes
@@ -514,10 +514,9 @@ mod conventions {
     //
     // AGENTS.md: "Tests may never arm input — a test whose only job is enforcing that exists", and the
     // converse matters just as much: a test that pins a function production does not call is not a test,
-    // it is a comment. This happened. `plan_poll` — the pure, tested poll plan carrying the wake fd and
-    // the cadence — was called only from its own test file, because a `git checkout` while measuring a
-    // baseline had reverted the pump's call site. The suite stayed green, the wake channel stayed dead,
-    // and two commits' worth of comment described code that was not there.
+    // it is a comment. `plan_poll` — the pure, tested poll plan carrying the wake fd and the cadence —
+    // was once called only from its own test file while the pump built its poll set inline: the suite
+    // stayed green and the wake channel stayed dead, with comments describing code that was not there.
     //
     // The check: for each function this project deliberately extracted to be testable (the `plan_*`
     // helpers and `desktop_verify::verified`), a non-test caller must exist somewhere in the workspace.

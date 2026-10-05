@@ -37,6 +37,17 @@
 //!
 //! When a read disagrees, the message says what the desktop did, not what was requested: "swaymsg
 //! accepted the focus but 42 is not focused" is a sentence a user can act on, and "summoned" is not.
+//!
+//! # Deliberately outside the arm gate
+//!
+//! These verbs spawn `gdbus`/`swaymsg`/`hyprctl` with no `input_armed()` check, and that is the
+//! designed line, not an oversight: the arm gate guards SYNTHESIZED INPUT — keystrokes, clicks and
+//! spawned processes acting AS the user — while raising or moving a window is visible, attributable
+//! and reversible, in parity with the un-gated Win32 verbs (`SetWindowPos`, `ShowWindow`). The one
+//! destructive, unrecoverable verb — kill (force-terminate) — IS arm-gated at the `wm::kill` layer,
+//! where safe mode suppresses it. A future verb that deletes, quits or otherwise destroys goes behind
+//! the gate with kill; everything that merely rearranges windows stays out, stated here so the next
+//! reader does not "fix" it.
 
 use crate::desktop::Window;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -421,12 +432,11 @@ pub(crate) fn move_to_in(provider: &str, window: &Window, x: i32, y: i32) -> Res
             // `movewindowpixel` takes ONE argument: `exact X Y,window` — the position and the window
             // selector joined by a comma, no space after it (the official `hyprland` crate builds
             // `movewindowpixel{sep}{pos},{win}`, and Hyprland's own issue #2246 ends with "no space
-            // after comma allowed"). This used to be six argv entries — `exact`, the two coordinates
-            // and the selector as separate words — which hyprctl read as a position arg of `exact`
-            // and then stray words: the command either errored or, worse, acted on the ACTIVE window,
-            // which is exactly the wrong-window case this chain exists to prevent. A window on another
-            // output would have been moved instead of this one, and the read-back would have reported
-            // it as a failure of the target rather than a move of the wrong one.
+            // after comma allowed"). As separate argv words hyprctl reads a position arg of `exact`
+            // plus stray words: the command either errors or, worse, acts on the ACTIVE window, which
+            // is exactly the wrong-window case this chain exists to prevent. A window on another
+            // output would be moved instead of this one, and the read-back would report it as a
+            // failure of the target rather than a move of the wrong one.
             //
             // The `exact` form is the ABSOLUTE position; the default is a delta whose origin is the
             // pointer on that compositor, so a delta computed from the window's rect would land

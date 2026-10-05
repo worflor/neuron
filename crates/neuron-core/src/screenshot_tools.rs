@@ -25,11 +25,10 @@
 //! the X11 tools on an X11 session, and the portal last — or not at all: the portal asks the user every
 //! single time, which is not a seam, it is an interruption.
 //!
-//! **There is no region path here.** An earlier version listed `region (grim+slurp)` whenever both
-//! binaries were on `PATH`, which is exactly the failure this module was written to end: a name in a
-//! report with no arm behind it, and a click that reported a refusal instead of a capture. A region
-//! selector is a drag on the screen by a program that owns one — neuron will grow its own over its
-//! overlay rather than shell out to another — and until that exists [`capture`] says so and names the
+//! **There is no region path here.** A name in a report with no arm behind it is the failure this
+//! module was written to end: a click that reports a refusal instead of a capture. A region
+//! selector is a drag on the screen by a program that owns one — neuron grows its own over its
+//! overlay rather than shelling out to another — and until that exists [`capture`] says so and names the
 //! alternative.
 
 use crate::screenshot::{CaptureTarget, Pixels, Rect};
@@ -173,10 +172,10 @@ fn focused_window(path: &Path) -> Result<Pixels, String> {
 
 /// The X11 tools' own argument shapes, in the order they are tried.
 ///
-/// Every one of them takes a FILE, and the file is the whole point: an earlier version passed
-/// `/dev/stdout` while the child was given `Stdio::null()`, so the tool wrote to `/dev/null`, exited 0,
-/// and the failure blamed the tool for neuron's own redirection. Writing to the scratch path is also the
-/// only form that can be read back — and reading back is the verification.
+/// Every one of them takes a FILE, and the file is the whole point: passing `/dev/stdout` while the
+/// child is given `Stdio::null()` sends the tool's output to `/dev/null`, exits 0, and blames the tool
+/// for neuron's own redirection. Writing to the scratch path is also the only form that can be read
+/// back — and reading back is the verification.
 fn x11_tool_args(path: &Path) -> Vec<(PathBuf, Vec<String>)> {
     let file = path.display().to_string();
     let mut out = Vec::new();
@@ -256,10 +255,10 @@ mod tests {
         crate::bridge::forget_presence();
         // With a bridge present it is first and exact. The LIST LENGTH is not asserted here, because
         // that is a fact about the machine, not about the seam: on a box with `grim` installed the list
-        // is [gnome-bridge, grim], and on one without it the bridge is alone. The comment used to claim
-        // "the bridge does everything" and pin `len() == 1`, which was true on the machine that wrote it
-        // and false on any other — an environmental assumption pinned as if it were the contract. The
-        // contract is the invariant the loop below checks: every listed name has an arm behind it.
+        // is [gnome-bridge, grim], and on one without it the bridge is alone. Pinning `len() == 1` would
+        // be true on one machine and false on any other — an environmental assumption pinned as if it were
+        // the contract. The contract is the invariant the loop below checks: every listed name has an arm
+        // behind it.
         if let Some(first) = paths.first() {
             if first.name == "gnome-bridge" {
                 assert!(first.exact, "the bridge is the only arm that is also silent");

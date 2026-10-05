@@ -239,9 +239,9 @@ fn portal_capture() -> Result<Vec<u8>, String> {
         let response = portal_property(&request, "response");
 
         // BOTH unreadable in the same tick means the portal has unexported the request object — the
-        // exact unexport race the comment above names, and the case that used to loop the full
-        // USER_DECISION window while the user stared at an "Allow" they had already clicked. The
-        // request is gone, so the answer will never arrive: fail now, naming what happened.
+        // exact unexport race the comment above names. Looping on would hold the user at an "Allow"
+        // they already clicked for the full USER_DECISION window; the request is gone, so the answer
+        // will never arrive: fail now, naming what happened.
         if results.is_err() && response.is_err() {
             return Err("the XDG portal request object was unexported before its answer arrived".into());
         }
@@ -815,9 +815,9 @@ mod tests {
         assert!(error.contains("no image was readable"), "{error}");
     }
 
-    /// Every capture mode has an arm here now, so `unsupported` has nothing left to refuse — and the
-    /// test that used to pin region's refusal would have passed while a working selector sat unused next to
-    /// it, which is what happened.
+    /// Every capture mode has an arm here, so `unsupported` has nothing left to refuse. A test that
+    /// pinned region's refusal would pass while a working selector sat unused next to it — the arm,
+    /// not the refusal, is what gets pinned.
     #[test]
     fn every_capture_mode_has_an_arm_here() {
         assert!(unsupported(CaptureTarget::Screen).is_none());

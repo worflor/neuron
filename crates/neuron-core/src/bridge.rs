@@ -57,9 +57,8 @@ static TRANSPORT: OnceLock<Mutex<Option<Transport>>> = OnceLock::new();
 /// Test-only, and it DROPS the [`present`] cache: a cache that survives a new transport is a cache
 /// holding the previous one's answer, so a test that installed a stub without noticing that something had
 /// already asked would be measuring the other test's bridge — a flake wearing the costume of a product
-/// bug. (An earlier version shipped this in the release binary behind `#[allow(dead_code)]`, justified by
-/// an integration test in `tests/` that does not exist and could not: `pub(crate)` is unreachable from
-/// there.)
+/// bug. Shipped in the release binary only behind `#[cfg(test)]`: `pub(crate)` is unreachable from an
+/// integration test in `tests/`, so a `#[allow(dead_code)]` justification naming one would be fiction.
 #[cfg(test)]
 pub(crate) fn install(transport: Transport) {
     *TRANSPORT
@@ -299,11 +298,11 @@ mod tests {
     /// `ToggleAbove` answers (ok, now_above) — and `ok` is whether the TOGGLE succeeded, not the new
     /// state.
     ///
-    /// The extension used to put the new state in the ok slot, so unpinning a window — a successful
-    /// toggle to "not above" — came back as `(false, 'false')`, which the client reads as "the shell
-    /// refused" (`parse_pair` maps `(false, …)` to `Err`). Every unpin errored, and a pin preview could
-    /// never be taken down. The pin test passed because pinning answers `(true, 'true')`, which is the
-    /// same under both readings — the shape only differs on the way back down.
+    /// Putting the new state in the ok slot makes unpinning — a successful toggle to "not above" —
+    /// come back as `(false, 'false')`, which the client reads as "the shell refused" (`parse_pair`
+    /// maps `(false, …)` to `Err`): every unpin errors and a pin preview can never be taken down. A
+    /// pin-only test passes under both readings, since pinning answers `(true, 'true')` — the shape
+    /// only differs on the way back down, which is what this pins.
     #[test]
     fn toggle_above_answers_the_toggles_success_not_the_new_state() {
         let source = std::fs::read_to_string(concat!(

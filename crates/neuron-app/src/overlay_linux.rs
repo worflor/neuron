@@ -783,10 +783,10 @@ fn weave_origin(pointer: Option<(i32, i32)>, bounds: Option<Rect>) -> Option<(i3
 #[must_use]
 fn column_x(place_x: f32, bounds: Rect) -> i32 {
     let anchor = bounds.x + (place_x.clamp(0.0, 1.0) * bounds.width as f32) as i32;
-    // Centred on the anchor, then clamped to the monitor. This used to carry a second `.max` for a
-    // "leftward pull" — which could never do anything, because the clamp had already put the answer at
-    // or above `bounds.x`. It read as a safeguard and was dead code, which is the kind that hides a real
-    // bug: at `place_x == 0` the column now sits fully on screen, a little right of the anchor.
+    // Centred on the anchor, then clamped to the monitor. No second `.max` for a "leftward pull":
+    // the clamp already puts the answer at or above `bounds.x`, so an extra max would read as a
+    // safeguard while being dead code — the kind that hides a real bug. At `place_x == 0` the column
+    // sits fully on screen, a little right of the anchor.
     //
     // The upper bound is `max(0)`-ed because a monitor NARROWER than the column inverts the range, and
     // `clamp` panics on `min > max`. A narrow monitor is a real thing — a 800×600 panel, a virtual
