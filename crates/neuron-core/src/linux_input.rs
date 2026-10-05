@@ -161,7 +161,7 @@ fn output_device() -> std::io::Result<VirtualDevice> {
 static OUTPUT: OnceLock<Mutex<Option<VirtualDevice>>> = OnceLock::new();
 static GRABBED: OnceLock<Mutex<HashMap<CanonicalPid, usize>>> = OnceLock::new();
 static DOWN: OnceLock<Mutex<HashMap<PathBuf, HashSet<u16>>>> = OnceLock::new();
-static MOTION: OnceLock<Mutex<Vec<mpsc::Sender<Motion>>>> = OnceLock::new();
+static MOTION: OnceLock<Mutex<Vec<mpsc::SyncSender<Motion>>>> = OnceLock::new();
 static WHEEL: AtomicI32 = AtomicI32::new(0);
 static LEFT_DOWN: AtomicI32 = AtomicI32::new(0);
 static RIGHT_DOWN: AtomicI32 = AtomicI32::new(0);
@@ -195,8 +195,16 @@ fn motion_stamp() -> u32 {
     EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u32
 }
 
+/// Motion events buffered per subscriber before the pump starts dropping.
+ ///
+ /// Large enough that a subscriber draining every few milliseconds (the glyph capture drains every
+ /// 3 ms) never loses one; small enough that a subscriber that STOPS draining cannot grow memory
+ /// without bound. Motion is inherently lossy — `drain` accumulates deltas — so a dropped event
+ /// degrades a stroke, it never corrupts state.
+const MOTION_BUFFER: usize = 1024;
+
 pub fn observe_motion() -> mpsc::Receiver<Motion> {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(MOTION_BUFFER);
     MOTION.get_or_init(|| Mutex::new(Vec::new()))
         .lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(tx);
     rx
@@ -216,7 +224,9 @@ pub fn note_relative(code: u16, value: i32) {
     if let Some(motion) = motion {
         MOTION.get_or_init(|| Mutex::new(Vec::new()))
             .lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|tx| tx.send(motion).is_ok());
+            // `try_send`: never block the pump on a slow subscriber, and evict dead or full ones —
+            // a wedged receiver used to accumulate an unbounded backlog per dropped frame.
+            .retain(|tx| tx.try_send(motion).is_ok());
     }
 }
 
@@ -414,6 +424,37 @@ pub fn virtual_for_device(device: &Device) -> std::io::Result<VirtualDevice> {
 #[cfg(test)]
 mod tests {
     use super::steps_for;
+    use super::{note_relative, observe_motion};
+    use evdev::RelativeAxisCode;
+
+    /// A subscriber that stops draining cannot wedge the pump or grow memory without bound.
+    ///
+    /// The old channel was unbounded: every motion event queued behind a wedged receiver, forever.
+    /// Now the pump `try_send`s into a 1024-deep buffer and evicts on full — so 5000 events into a
+    /// neglected subscription must finish fast (no block, ever) and a fresh subscriber must still
+    /// receive new events afterwards.
+    #[test]
+    fn a_neglected_motion_subscriber_neither_blocks_nor_starves_the_next_one() {
+        let _neglected = observe_motion(); // never drained
+        let started = std::time::Instant::now();
+        for _ in 0..5000 {
+            note_relative(RelativeAxisCode::REL_X.0, 1);
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "5000 undrained events must not block the pump"
+        );
+        // The neglected subscription was evicted when its buffer filled; a fresh one works.
+        let fresh = observe_motion();
+        note_relative(RelativeAxisCode::REL_X.0, 7);
+        let got: Vec<_> = fresh.try_iter().collect();
+        assert!(
+            got.iter().any(|m| m.dx == 7),
+            "a new subscriber receives events after the flood"
+        );
+    }
+
+
 
     /// A synthesized move is bounded by what a screen can be, not by what a caller asked for.
     ///
