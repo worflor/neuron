@@ -455,39 +455,46 @@ fn register_hotkeys(map: &mut HashMap<String, TrayAction>) -> Option<GlobalHotKe
 /// The subscription is the same one the GUI's press-to-bind capture uses: the resident pump is already
 /// decoding these events and publishing them, so a second reader of the same fds was never needed. One
 /// listener, one grab, any number of subscribers.
+/// The chord the tray answers to, as HID (page, usage) pairs — the same shape the pump publishes.
+///
+/// Ctrl/Alt in either handedness plus the letter's down edge: H toggles HyperShift, P pauses writes,
+/// N opens the window. `None` for anything else, including bare modifiers (Ctrl+Alt alone is not a
+/// chord) and a letter without both modifiers. Pure, so the exact triples a real keyboard produces
+/// are pinned by a test instead of trusted to two matching constant tables.
+#[cfg(target_os = "linux")]
+fn chord_action(hits: &[(u16, u16)]) -> Option<TrayAction> {
+    const CTRL: (u16, u16) = (0x07, 0xE0);
+    const RCTRL: (u16, u16) = (0x07, 0xE4);
+    const ALT: (u16, u16) = (0x07, 0xE2);
+    const RALT: (u16, u16) = (0x07, 0xE6);
+    const H: (u16, u16) = (0x07, 0x0B);
+    const P: (u16, u16) = (0x07, 0x13);
+    const N: (u16, u16) = (0x07, 0x11);
+    let modifier = |m: (u16, u16), other: (u16, u16)| hits.contains(&m) || hits.contains(&other);
+    if !modifier(CTRL, RCTRL) || !modifier(ALT, RALT) {
+        return None;
+    }
+    if hits.contains(&H) {
+        Some(TrayAction::ToggleHyperShift)
+    } else if hits.contains(&P) {
+        Some(TrayAction::ToggleWritesPaused)
+    } else if hits.contains(&N) {
+        Some(TrayAction::Open)
+    } else {
+        None
+    }
+}
+
 fn spawn_evdev_hotkeys(tx: mpsc::SyncSender<QueuedEvent>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
     use neuron::controls::observe_controls;
     let _ = neuron::worker::spawn_named("neuron-tray-hotkeys", move || {
-        const CTRL: (u16, u16) = (0x07, 0xE0);
-        const RCTRL: (u16, u16) = (0x07, 0xE4);
-        const ALT: (u16, u16) = (0x07, 0xE2);
-        const RALT: (u16, u16) = (0x07, 0xE6);
-        const H: (u16, u16) = (0x07, 0x0B);
-        const P: (u16, u16) = (0x07, 0x13);
-        const N: (u16, u16) = (0x07, 0x11);
-        let modifier = |hits: &[(u16, u16)], m: (u16, u16), other: (u16, u16)| {
-            hits.contains(&m) || hits.contains(&other)
-        };
         // Dropping this unregisters the sink, which is also how the loop below ends.
         let controls = observe_controls();
         while !stop.load(std::sync::atomic::Ordering::Relaxed) {
             // A short wait so the stop flag is noticed promptly; the events themselves arrive as they
             // happen, so this is a liveness poll and not a cadence.
             let Ok(ev) = controls.recv_timeout(std::time::Duration::from_millis(100)) else { continue };
-            let hits = ev.hits.as_slice();
-            if !modifier(hits, CTRL, RCTRL) || !modifier(hits, ALT, RALT) {
-                continue;
-            }
-            let action = if hits.contains(&H) {
-                Some(TrayAction::ToggleHyperShift)
-            } else if hits.contains(&P) {
-                Some(TrayAction::ToggleWritesPaused)
-            } else if hits.contains(&N) {
-                Some(TrayAction::Open)
-            } else {
-                None
-            };
-            if let Some(action) = action {
+            if let Some(action) = chord_action(ev.hits.as_slice()) {
                 let _ = tx.try_send(QueuedEvent::Action(action));
                 wake_event_loop();
             }
@@ -534,4 +541,42 @@ fn load_icon() -> anyhow::Result<tray_icon::Icon> {
         }
     }
     Ok(tray_icon::Icon::from_rgba(rgba, W, W)?)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::{chord_action, TrayAction};
+
+    /// The exact triples a real keyboard produces, through the pump's HID mapping.
+    ///
+    /// evdev 29/56/35 (leftctrl/leftalt/h) arrive as HID (0x07, 0xE0/0xE2/0x0B) — verified live with
+    /// a uinput probe: the compositor receives all six edges symmetrically. What this pins is the
+    /// watcher's reading of those triples: both handednesses, each letter to its action, and nothing
+    /// firing for bare modifiers or a letter without its modifiers.
+    #[test]
+    fn the_tray_chords_fire_on_ctrl_alt_plus_their_letter_and_nothing_else() {
+        let h = |ctrl: (u16, u16), alt: (u16, u16), letter: (u16, u16)| vec![ctrl, alt, letter];
+        // Left-handed and right-handed, all three letters.
+        assert!(matches!(
+            chord_action(&h((0x07, 0xE0), (0x07, 0xE2), (0x07, 0x0B))),
+            Some(TrayAction::ToggleHyperShift)
+        ));
+        assert!(matches!(
+            chord_action(&h((0x07, 0xE4), (0x07, 0xE6), (0x07, 0x13))),
+            Some(TrayAction::ToggleWritesPaused)
+        ));
+        assert!(matches!(
+            chord_action(&h((0x07, 0xE0), (0x07, 0xE2), (0x07, 0x11))),
+            Some(TrayAction::Open)
+        ));
+        // Bare modifiers are not a chord.
+        assert!(matches!(chord_action(&[(0x07, 0xE0), (0x07, 0xE2)]), None));
+        // A letter without both modifiers is typing, not a chord.
+        assert!(matches!(chord_action(&[(0x07, 0x0B)]), None));
+        assert!(matches!(chord_action(&[(0x07, 0xE0), (0x07, 0x0B)]), None));
+        // Some other key with the modifiers held is not ours.
+        assert!(matches!(chord_action(&[(0x07, 0xE0), (0x07, 0xE2), (0x07, 0x04)]), None));
+        // Nothing held at all.
+        assert!(matches!(chord_action(&[]), None));
+    }
 }

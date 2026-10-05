@@ -3195,8 +3195,24 @@ mod linux {
         on_event(&ev);
     }
 
+    /// The stream id for an evdev node path, stable across pump lifetimes.
+    ///
+    /// Pure registry (path → id, minted once): a reopened listener scanning the same nodes gets the
+    /// SAME ids, so process-global held state keyed on `(pid, stream)` reconciles instead of
+    /// duplicating. Minting from a per-scan counter meant every pump restart re-issued ids — old
+    /// `(pid, stream)` entries were never cleared (their sources were dropped with the old pump, not
+    /// forgotten), so held controls re-fired as new presses and the held map grew per restart.
+    fn stream_for(path: &PathBuf) -> u64 {
+        use std::sync::atomic::Ordering;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        static INTERNED: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, u64>>> =
+            std::sync::OnceLock::new();
+        let map = INTERNED.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let mut map = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *map.entry(path.clone()).or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
     fn scan(sources: &mut HashMap<PathBuf, Source>, on_event: &mut impl FnMut(&ControlEvent)) {
-        static NEXT_STREAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let devices: Vec<(PathBuf, Device)> = evdev::enumerate().collect();
         let seen: HashSet<&PathBuf> = devices.iter().map(|(path, _)| path).collect();
         let gone: Vec<PathBuf> = sources.keys().filter(|path| !seen.contains(*path)).cloned().collect();
@@ -3213,9 +3229,10 @@ mod linux {
                 continue;
             }
             let pid = CanonicalPid::of(device.input_id().product());
+            let stream = Stream::Evdev(stream_for(&path));
             sources.insert(path.clone(), Source {
                 path,
-                stream: Stream::Evdev(NEXT_STREAM.fetch_add(1, Ordering::Relaxed)),
+                stream,
                 device, pid, hits: Vec::new(), replay: None,
                 packet: Vec::new(), retry_after: Instant::now(),
                 alt_down: false, swallowed: HashSet::new(), held_targets: HashMap::new(),
@@ -3767,6 +3784,29 @@ mod pad_stream_tests {
         assert_eq!(pad_stream("/dev/input/event12"), a, "stable within a session");
         // And a Windows pad's device path works the same way.
         assert_ne!(pad_stream(r"\\?\HID#VID_1038&PID_1402"), pad_stream(r"\\?\HID#VID_1038&PID_1403"));
+    }
+}
+
+#[cfg(test)]
+mod stream_intern_tests {
+    use super::stream_for;
+    use std::path::PathBuf;
+
+    /// A reopened listener scanning the same nodes gets the SAME stream ids.
+    ///
+    /// Held state is keyed on `(pid, stream)` process-wide while sources live per pump run: minting
+    /// ids from a per-scan counter meant every pump restart re-issued them, so old held entries were
+    /// never cleared and held controls re-fired as new presses while the map grew per restart.
+    #[test]
+    fn stream_ids_are_stable_per_node_path_across_scans() {
+        let a = PathBuf::from("/dev/input/event3");
+        let b = PathBuf::from("/dev/input/event7");
+        assert_eq!(stream_for(&a), stream_for(&a), "same node, same stream, every scan");
+        assert_ne!(stream_for(&a), stream_for(&b), "different nodes, different streams");
+        // And stability is not first-come luck: re-resolving after others keeps every answer.
+        let a_again = stream_for(&a);
+        let _ = stream_for(&PathBuf::from("/dev/input/event11"));
+        assert_eq!(stream_for(&a), a_again);
     }
 }
 
