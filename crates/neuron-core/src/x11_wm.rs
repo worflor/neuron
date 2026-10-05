@@ -123,7 +123,7 @@ fn request(
             d,
             root,
             0, // False: do not propagate on to the other clients watching the root
-            (0x0008_0000 | 0x0002_0000) as i64, // SubstructureNotifyMask | SubstructureRedirectMask
+            i64::from(0x0008_0000 | 0x0002_0000), // SubstructureNotifyMask | SubstructureRedirectMask
             (&raw mut message).cast(),
         )
     };
@@ -469,7 +469,7 @@ mod tests {
         // (0, garbage).
         let at = header.find("extern int XWarpPointer(").expect("XWarpPointer in Xlib.h");
         let body = &header[at..];
-        let end = body.find(";").expect("the declaration ends");
+        let end = body.find(';').expect("the declaration ends");
         let params = body[..end].matches(',').count() + 1;
         assert_eq!(params, 9, "XWarpPointer takes 9 parameters, counted from Xlib.h");
 

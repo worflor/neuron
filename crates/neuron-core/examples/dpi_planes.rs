@@ -24,8 +24,8 @@ fn dump(d: &Device, name: &str, id: u8, size: u8) {
             Ok(a) => {
                 let stages = writes::decode_dpi_stages(&a);
                 if stages.is_empty() && size == 0x07 {
-                    let x = ((a[1] as u16) << 8) | a[2] as u16;
-                    let y = ((a[3] as u16) << 8) | a[4] as u16;
+                    let x = (u16::from(a[1]) << 8) | u16::from(a[2]);
+                    let y = (u16::from(a[3]) << 8) | u16::from(a[4]);
                     println!("{name} {plane}: {x}x{y}");
                 } else {
                     println!(

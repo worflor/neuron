@@ -488,10 +488,7 @@ mod tests {
     #[test]
     fn every_supported_target_maps_to_a_triple() {
         for t in supported_targets() {
-            let mapped = target_to_triple(t)
-                .unwrap_or_else(|| panic!("supported target {t} must map"));
-            // PBS triples equal the Rust triples for our supported set.
-            assert_eq!(mapped, t, "{t} should map to itself");
+            assert_eq!(target_to_triple(t), Some(t), "supported target {t} must map to itself");
         }
     }
 

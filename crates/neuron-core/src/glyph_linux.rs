@@ -36,8 +36,10 @@ fn drain(
         if motion.dx == 0 && motion.dy == 0 { continue; }
         acc.0 += f64::from(motion.dx);
         acc.1 += f64::from(motion.dy);
-        pts.push(C::new(acc.0, acc.1));
-        stamps.push(motion.at_ms);
+        let point = C::new(acc.0, acc.1);
+        let stamp = motion.at_ms;
+        pts.push(point);
+        stamps.push(stamp);
         if pts.len() >= max_pts.max(2) {
             let mut keep = 0;
             for index in (0..pts.len()).step_by(2) {
@@ -46,8 +48,10 @@ fn drain(
                 keep += 1;
             }
             if !(pts.len() - 1).is_multiple_of(2) {
-                pts[keep] = *pts.last().expect("nonempty path");
-                stamps[keep] = *stamps.last().expect("nonempty stamps");
+                // `point`/`stamp` are the values just pushed above, so the tail always exists —
+                // no second lookup that could fail.
+                pts[keep] = point;
+                stamps[keep] = stamp;
                 keep += 1;
             }
             pts.truncate(keep);

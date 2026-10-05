@@ -256,11 +256,10 @@ pub fn usage_name(page: u16, usage: u16) -> &'static str {
         (0x01, 0x91) => "D-pad ↓",
         (0x01, 0x92) => "D-pad →",
         (0x01, 0x93) => "D-pad ←",
-        (0x01, 0x85) => "Menu",
+        (0x01, 0x85) | (0x0C, 0x40) => "Menu",
         (0x01, 0x86) => "App Menu",
         (0x0C, 0x223) => "Home",
         (0x0C, 0x224) => "Back",
-        (0x0C, 0x40) => "Menu",
         _ => "?",
     }
 }
@@ -1207,18 +1206,15 @@ pub(crate) fn note_held(
         }
         _ if set.is_empty() => {}
         pos => {
-            match pos {
-                Some(i) => {
-                    if g[i].1 != pid || g[i].2 != set {
-                        g[i].1 = pid;
-                        g[i].2 = set.clone();
-                        changed = true;
-                    }
-                }
-                None => {
-                    g.push((source.to_string(), pid, set.clone()));
+            if let Some(i) = pos {
+                if g[i].1 != pid || g[i].2 != set {
+                    g[i].1 = pid;
+                    g[i].2 = set.clone();
                     changed = true;
                 }
+            } else {
+                g.push((source.to_string(), pid, set.clone()));
+                changed = true;
             }
         }
     }
@@ -1291,7 +1287,7 @@ mod held_observation_tests {
         let pid_b = Some(crate::registry::CanonicalPid::of(0x7A72));
         let first = held_key_edges(None, pid_a, &[(0x07, 0x04), (0x09, 1)]);
         assert_eq!(first, [(pid_a, 0x07, 0x04, true)]);
-        assert!(held_key_edges(Some((pid_a, vec![(0x07, 0x04)])), pid_a, &[(0x07, 0x04)]).is_empty());
+        assert_eq!(held_key_edges(Some((pid_a, vec![(0x07, 0x04)])), pid_a, &[(0x07, 0x04)]), []);
         assert_eq!(held_key_edges(Some((pid_a, vec![(0x07, 0x04)])), pid_a, &[]), [(pid_a, 0x07, 0x04, false)]);
         assert_eq!(held_key_edges(Some((pid_a, vec![(0x07, 0x04)])), pid_b, &[(0x07, 0x05)]), [(pid_a, 0x07, 0x04, false), (pid_b, 0x07, 0x05, true)]);
     }
@@ -3632,7 +3628,7 @@ mod linux {
             let mut end_on_escape = false;
             let mut dead = Vec::new();
             for (path, source) in &mut sources {
-                let fetched = source.device.fetch_events().map(|events| events.collect::<Vec<_>>());
+                let fetched = source.device.fetch_events().map(std::iter::Iterator::collect::<Vec<_>>);
                 let events = match fetched {
                     Ok(events) => events,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,

@@ -112,6 +112,7 @@ impl Rgb {
     }
 }
 
+#[allow(clippy::float_cmp)] // max is one of r/g/b by construction — exact routing, not approximation
 fn rgb_to_hsv(c: Rgb) -> (f32, f32, f32) {
     let (r, g, b) = (f32::from(c.r) / 255.0, f32::from(c.g) / 255.0, f32::from(c.b) / 255.0);
     let max = r.max(g).max(b);

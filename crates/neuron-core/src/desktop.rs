@@ -141,6 +141,9 @@ impl Session {
     /// exec-at-startup configuration instead. A tool that writes only the desktop file is a tool
     /// that does not autostart on half of Wayland — so the mechanism follows the session.
     #[must_use]
+    // Each desktop keeps its own autostart rationale (tiling-WM gap, session-manager reach) —
+    // parallel arms by design, not by accident.
+    #[allow(clippy::match_same_arms)]
     pub fn honors_xdg_autostart(self) -> bool {
         match self {
             // An X11 session under a DESKTOP (GNOME/KDE/XFCE/...) comes from an X session manager,
@@ -1003,7 +1006,7 @@ mod tests {
         let _guard = crate::testkit::seam_lock();
         crate::bridge::install(std::sync::Arc::new(|_| Ok("(false, 'not running'),".into())));
         crate::bridge::forget_presence();
-        assert!(bridge_windows().is_empty());
+        assert_eq!(bridge_windows(), []);
         crate::bridge::clear();
         crate::bridge::forget_presence();
     }

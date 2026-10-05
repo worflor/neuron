@@ -201,7 +201,7 @@ mod tests {
     #[test]
     fn a_resting_pad_is_two_sticks_and_two_triggers_with_nothing_pressed() {
         let mut d = Device::default();
-        assert!(run(&mut d, &StandardPad::default(), 0, 1_000).is_empty());
+        assert_eq!(run(&mut d, &StandardPad::default(), 0, 1_000), []);
         assert_eq!(d.sticks().len(), 2, "left and right sticks pair up");
     }
 

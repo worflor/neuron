@@ -166,12 +166,12 @@ mod tests {
     #[test]
     fn corrupt_file_reads_as_empty_not_a_crash() {
         let f: FileShape = toml::from_str("devices = 3").unwrap_or_default();
-        assert!(f.devices.is_empty());
+        assert_eq!(f.devices.len(), 0);
     }
 
     #[test]
     fn empty_intent_is_reported_empty() {
         assert!(FeelIntent::default().is_empty());
-        assert!(!FeelIntent { dpi: Some((800, 800)), ..Default::default() }.is_empty());
+        assert_ne!(FeelIntent { dpi: Some((800, 800)), ..Default::default() }, FeelIntent::default());
     }
 }

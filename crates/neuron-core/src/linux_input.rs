@@ -302,7 +302,7 @@ pub fn emit(event: InputEvent) -> bool {
     if !crate::action::input_armed() || !output_ready() {
         return false;
     }
-    let output = OUTPUT.get().expect("output initialized");
+    let Some(output) = OUTPUT.get() else { return false };
     let mut guard = output.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(device) = guard.as_mut() else { return false };
     if device.emit(&[event]).is_err() {

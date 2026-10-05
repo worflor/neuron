@@ -250,7 +250,7 @@ mod tests {
 
         delete(&saved.slug).unwrap();
         assert!(load(&saved.slug).is_err());
-        assert!(list().unwrap().is_empty());
+        assert_eq!(list().unwrap(), []);
         assert!(delete(&saved.slug).is_err(), "deleting it twice is an error, not a silent no-op");
     }
 
@@ -292,7 +292,7 @@ mod tests {
         let bad = vec![LayerDef { pattern: "no-such-pattern".into(), ..LayerDef::default() }];
         assert!(save("Broken", &[], &bad).is_err());
         assert!(!effect_path("broken").exists(), "a refused save must leave no file behind");
-        assert!(list().unwrap().is_empty());
+        assert_eq!(list().unwrap(), []);
         assert!(save("   ", &[], &stack()).is_err(), "an unnameable effect is refused");
     }
 
@@ -307,7 +307,7 @@ mod tests {
         std::fs::write(effects_dir().join("notes.txt"), "ignored: not an effect").unwrap();
 
         let listed: Vec<String> = list().unwrap().into_iter().map(|(s, _, _)| s).collect();
-        assert_eq!(listed, vec![good.slug.clone(), other.slug], "sorted by name; the bad file is skipped");
+        assert_eq!(listed, vec![good.slug, other.slug], "sorted by name; the bad file is skipped");
 
         // A file that won't parse still READS as absent (so the tile never claims to be a look you can
         // load)… but it is still DELETABLE, because removing the broken file is exactly how a user

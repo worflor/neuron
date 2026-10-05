@@ -347,8 +347,7 @@ impl LightingDef {
                 let c = color.unwrap_or(Rgb::new(0, 255, 0));
                 // OpenRazer standard_matrix_effect_* — exact arg layout + FIXED data_size per effect.
                 let (mut args, size): (Vec<u8>, u8) = match e {
-                    Effect::Off => (vec![id], 0x01),
-                    Effect::Spectrum => (vec![id], 0x01),
+                    Effect::Off | Effect::Spectrum => (vec![id], 0x01),
                     Effect::Static => (vec![id, c.r, c.g, c.b], 0x04),
                     // wave: [WAVE, direction] (1=left,2=right); default to 0x01.
                     Effect::Wave => (vec![id, 0x01], 0x02),
@@ -749,8 +748,8 @@ pub fn vk_to_name(vk: i32) -> Option<&'static str> {
         0xA3 => "RCTRL",
         0xA4 => "LALT",
         0xA5 => "RALT",
-        0x5B => "WIN", // VK_LWIN
-        0x5C => "WIN", // VK_RWIN → the board has one WIN key
+        // VK_LWIN + VK_RWIN → the board has one WIN key.
+        0x5B | 0x5C => "WIN",
         0x5D => "MENU",
         // arrows
         0x25 => "LEFT",
@@ -1208,7 +1207,7 @@ pub fn changed_rows_into(prev: Option<&[Rgb]>, cur: &[Rgb], cols: usize, out: &m
             out.push(row); // no comparable previous frame → resend every row.
             continue;
         }
-        let p = prev.unwrap();
+        let Some(p) = prev else { out.push(row); continue };
         let start = row * cols;
         let end = (start + cols).min(cur.len());
         if cur[start..end] != p[start..end] {
@@ -1252,7 +1251,7 @@ pub fn pace(
         (deadline, deadline - now)
     } else {
         let lag = now - deadline;
-        let clamped = if lag > dt { deadline + lag.checked_sub(dt).unwrap() } else { deadline };
+        let clamped = if lag > dt { deadline + lag.saturating_sub(dt) } else { deadline };
         (clamped, Duration::ZERO)
     }
 }
@@ -1646,7 +1645,7 @@ mod tests {
         assert!(reps.is_empty(), "zero-col device emits no rows, never an underflowed stop_col");
         // an empty frame on a normal device is also safe (every row's span is empty → skipped).
         let d2 = matrix_def();
-        assert!(d2.frame_reports(&[]).is_empty());
+        assert_eq!(d2.frame_reports(&[]), []);
     }
 
     #[test]
@@ -1706,7 +1705,7 @@ mod tests {
     #[test]
     fn changed_rows_zero_cols_is_empty() {
         let cur = vec![Rgb::BLACK; 6];
-        assert!(changed_rows(None, &cur, 0).is_empty());
+        assert_eq!(changed_rows(None, &cur, 0).len(), 0);
     }
 
     #[test]

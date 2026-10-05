@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! End-to-end proof of the BEACON layer against the REAL python sidecar — the full prime→activate
 //! protocol round trip, with no GUI and no human:
 //!   * NO-UI HONESTY — with no beacon listener installed, a macro's `ask` is auto-dismissed and
@@ -85,7 +87,7 @@ fn beacon_protocol_round_trips_without_a_gui() {
                         macro_host().answer(pid, verdict);
                         break;
                     }
-                    Ok(_) => continue, // retire/notify noise is fine
+                    Ok(_) => {}, // retire/notify noise is fine
                     Err(e) => panic!("no Ask event arrived: {e}"),
                 }
             }

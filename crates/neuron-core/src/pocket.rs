@@ -188,8 +188,8 @@ impl Pocket {
         // Kind sets the oscillator count → a recognizable structural family; bytes set the rest.
         let banks = (match kind {
             PocketKind::Text => 4,
-            PocketKind::Files => 5,
             PocketKind::Image => 6,
+            // Files and anything future take the default 5.
             _ => 5,
         } + usize::from(self.formats.len() > 2))
         .max(2);
@@ -1867,7 +1867,7 @@ mod tests {
         assert_eq!(a1.len(), 128);
         assert_eq!(a1, a2, "same content must draw the same sigil");
         assert_ne!(a1, b, "different content must draw a different sigil");
-        assert!(Pocket::empty().sigil_path(128).is_empty());
+        assert_eq!(Pocket::empty().sigil_path(128), []);
         // stays within the normalized box
         assert!(a1
             .iter()

@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! Cold registration uses acknowledged control-plane flow. A catalog larger than the live writer
 //! queue must warm completely instead of overflowing that queue and killing a healthy sidecar.
+
 
 use neuron::macros::{macro_host, Context};
 

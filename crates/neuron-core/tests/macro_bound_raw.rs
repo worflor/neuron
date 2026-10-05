@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! End-to-end authority proof for the two Python macro domains. One test owns this integration-test
 //! process so its process-global MacroHost, run-root override and macro-state override cannot race a
 //! sibling test. No hardware is touched and input stays disarmed for the entire run.
+
 
 use neuron::macros::{macro_host, Context};
 use std::time::Duration;
@@ -43,7 +46,7 @@ fn bound_and_raw_are_distinct_authority_domains() {
 
     // The first scan establishes the one-time migration marker while the directory is empty.
     // Everything registered after this point is genuinely new source and absence of a pragma means BOUND.
-    assert!(neuron::macros::macro_host::scan_macro_dir().is_empty());
+    assert_eq!(neuron::macros::macro_host::scan_macro_dir(), []);
 
     // Check is a compiler-policy pass, not merely syntax. BOUND gets a precise RAW-required
     // diagnostic before any candidate executes; the same code is valid when source opts RAW.
@@ -90,7 +93,7 @@ def macro(ctx):
     )
     .expect("register BOUND same-domain caller");
     assert!(
-        host.invoke("bound_same_domain", &ctx).contains("8"),
+        host.invoke("bound_same_domain", &ctx).contains('8'),
         "same-domain BOUND invoke lost native Python return semantics"
     );
 
@@ -133,15 +136,15 @@ def macro(ctx):
         "def macro(ctx):\n    n = neuron.load('n', 0) + 1\n    neuron.store('n', n)\n    return n\n",
     )
     .expect("register BOUND state macro");
-    assert!(host.invoke("state_bridge", &ctx).contains("1"));
-    assert!(host.invoke("state_bridge", &ctx).contains("2"));
+    assert!(host.invoke("state_bridge", &ctx).contains('1'));
+    assert!(host.invoke("state_bridge", &ctx).contains('2'));
     host.register(
         "state_bridge",
         "# neuron: raw\ndef macro(ctx):\n    return neuron.load('n', 0)\n",
     )
     .expect("switch state macro to RAW");
     assert!(
-        host.invoke("state_bridge", &ctx).contains("2"),
+        host.invoke("state_bridge", &ctx).contains('2'),
         "mode switch lost the macro's persistent state"
     );
 
@@ -180,7 +183,7 @@ def macro(ctx):
         "COUNT = [0]\ndef macro(ctx):\n    COUNT[0] += 1\n    return COUNT[0]\n",
     )
     .expect("register BOUND survivor");
-    assert!(host.invoke("bound_survivor", &ctx).contains("1"));
+    assert!(host.invoke("bound_survivor", &ctx).contains('1'));
     host.register(
         "raw_crash",
         "# neuron: raw\nimport os\ndef macro(ctx):\n    os._exit(23)\n",
@@ -189,7 +192,7 @@ def macro(ctx):
     let _ = host.fire_async("raw_crash", &ctx);
     std::thread::sleep(Duration::from_millis(250));
     assert!(
-        host.invoke("bound_survivor", &ctx).contains("2"),
+        host.invoke("bound_survivor", &ctx).contains('2'),
         "RAW process death reset or disturbed the BOUND interpreter"
     );
 

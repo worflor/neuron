@@ -79,7 +79,7 @@ impl Field {
     }
 
     fn mid(&self) -> f32 {
-        (self.logical_min as f32 + self.logical_max as f32) / 2.0
+        f32::midpoint(self.logical_min as f32, self.logical_max as f32)
     }
 }
 
@@ -281,13 +281,12 @@ impl Device {
     /// at `now` milliseconds. Returns the digital controls currently down.
     pub fn observe(&mut self, values: &[(Field, i32)], now: u64) -> Vec<(u16, u16)> {
         for &(field, v) in values.iter().filter(|(f, _)| f.is_control()) {
-            match self.fields.iter_mut().find(|s| s.field == field) {
-                Some(s) => s.observe(v, now),
-                None => {
-                    let mut s = FieldState::new(field, v, now);
-                    s.observe(v, now);
-                    self.fields.push(s);
-                }
+            if let Some(s) = self.fields.iter_mut().find(|s| s.field == field) {
+                s.observe(v, now);
+            } else {
+                let mut s = FieldState::new(field, v, now);
+                s.observe(v, now);
+                self.fields.push(s);
             }
         }
         self.down()
@@ -628,7 +627,7 @@ mod tests {
         let mut d = Device::default();
         run(&mut d, &[(Z, 0)], 0, 1_000);
         assert_eq!(d.observe(&[(Z, 360)], 1_008), vec![(AXIS_POS_PAGE, 0x0132)], "a third of the travel");
-        assert!(d.observe(&[(Z, 150)], 1_016).is_empty());
+        assert_eq!(d.observe(&[(Z, 150)], 1_016), []);
     }
 
     #[test]
@@ -636,7 +635,7 @@ mod tests {
         let slider = Field { page: 0x01, usage: 0x36, logical_min: 0, logical_max: 1000 };
         let mut d = Device::default();
         assert!(run(&mut d, &[(slider, 800)], 0, 3_000).is_empty(), "never seen at rest");
-        assert!(d.sticks().is_empty());
+        assert_eq!(d.sticks(), []);
         assert!(d.shapes().contains(&(0x0136, Shape::Unknown)));
         run(&mut d, &[(slider, 0)], 3_008, 4_000);
         assert!(d.shapes().contains(&(0x0136, Shape::RestsLow)));
@@ -675,8 +674,8 @@ mod tests {
     #[test]
     fn non_control_fields_are_ignored() {
         let mut d = Device::default();
-        assert!(d.observe(&[(BATTERY, 200)], 0).is_empty());
-        assert!(d.shapes().is_empty());
+        assert_eq!(d.observe(&[(BATTERY, 200)], 0), []);
+        assert_eq!(d.shapes(), []);
     }
 
     #[test]

@@ -1361,7 +1361,7 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         for cap in Capability::ALL {
             let l = cap.label();
-            assert!(!l.is_empty());
+            assert_ne!(l, "");
             assert!(seen.insert(l), "duplicate capability label: {l}");
         }
         assert_eq!(seen.len(), Capability::ALL.len());

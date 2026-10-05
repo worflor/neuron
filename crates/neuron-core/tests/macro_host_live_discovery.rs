@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! A macro copied onto disk after its authority lane is warm must be discovered, registered, and
 //! fired by the trigger that found it. The input path may queue that work but may not drop it.
+
 
 use neuron::macros::{macro_host, Context};
 use std::time::{Duration, Instant};

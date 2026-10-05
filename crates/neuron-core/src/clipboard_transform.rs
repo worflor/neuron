@@ -146,6 +146,7 @@ pub fn pattern_from_example(prefix: &str, segment: &str, suffix: &str, name: &st
 
 /// Generate one regex with several ordered, named ranges and escaped fixed text between them.
 pub fn pattern_from_selections(sample: &str, variables: &[VariableSelection]) -> Result<String, TransformError> {
+    use std::fmt::Write as _;
     if variables.is_empty() { return Err(TransformError::InvalidOperation("mark at least one sample variable".into())); }
     let mut names = std::collections::HashSet::new();
     let mut pattern = String::new();
@@ -162,7 +163,7 @@ pub fn pattern_from_selections(sample: &str, variables: &[VariableSelection]) ->
         if !names.insert(variable.name.as_str()) { return Err(TransformError::InvalidOperation("capture names must be unique".into())); }
         pattern.push_str(&escape_regex_literal(&sample[cursor..start]));
         let fragment = variable_fragment(&sample[start..end], &variable.name, &variable.kind, &variable.delimiter)?;
-        pattern.push_str(&format!("(?P<{}>{fragment})", variable.name));
+        let _ = write!(pattern,"(?P<{}>{fragment})", variable.name);
         cursor = end;
     }
     pattern.push_str(&escape_regex_literal(&sample[cursor..]));
@@ -530,7 +531,11 @@ fn url_encode(input: &str) -> Result<String, TransformError> {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
             out.push_char(byte as char)?;
         } else {
-            out.push_str(&format!("%{byte:02X}"))?;
+            // Percent-encode without an intermediate `format!`: the two hex digits, bounded.
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push_char('%')?;
+            out.push_char(HEX[(byte >> 4) as usize] as char)?;
+            out.push_char(HEX[(byte & 0xF) as usize] as char)?;
         }
     }
     Ok(out.finish())

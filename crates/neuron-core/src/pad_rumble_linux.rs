@@ -62,7 +62,7 @@ fn with_slots<R>(body: impl FnOnce(&mut HashMap<String, Effect>) -> R) -> R {
 /// Forget every uploaded effect, which ends their playback. For the topology-change hook: a pad that
 /// went away must stop rumbling without waiting for a process to close its fd.
 pub fn forget_all() {
-    with_slots(|map| map.clear());
+    with_slots(std::collections::HashMap::clear);
 }
 
 /// The kernel's two motor strengths from a rumble request, each 0..=65535.
@@ -109,8 +109,7 @@ fn open(device: &str) -> Option<Device> {
 fn has_motors(device: &Device) -> bool {
     device
         .supported_ff()
-        .map(|set: &AttributeSetRef<FFEffectCode>| set.iter().any(|effect| effect == FFEffectCode::FF_RUMBLE))
-        .unwrap_or(false)
+        .is_some_and(|set: &AttributeSetRef<FFEffectCode>| set.iter().any(|effect| effect == FFEffectCode::FF_RUMBLE))
 }
 
 /// The Linux force-feedback sink.
@@ -141,21 +140,20 @@ impl Sink for FfSink {
         }
         // The effect is uploaded once per pad and updated thereafter.
         let existing = with_slots(|map| map.get(device).cloned());
-        let effect = match existing {
-            Some(effect) => effect,
-            None => {
-                let Some(mut node) = open(device) else { return false };
-                if !has_motors(&node) {
-                    return false;
+        let effect = if let Some(effect) = existing {
+            effect
+        } else {
+            let Some(mut node) = open(device) else { return false };
+            if !has_motors(&node) {
+                return false;
+            }
+            match node.upload_ff_effect(data(&rumble)) {
+                Ok(uploaded) => {
+                    let effect = Arc::new(Mutex::new(uploaded));
+                    with_slots(|map| map.insert(device.to_string(), effect.clone()));
+                    effect
                 }
-                match node.upload_ff_effect(data(&rumble)) {
-                    Ok(uploaded) => {
-                        let effect = Arc::new(Mutex::new(uploaded));
-                        with_slots(|map| map.insert(device.to_string(), effect.clone()));
-                        effect
-                    }
-                    Err(_) => return false,
-                }
+                Err(_) => return false,
             }
         };
         let mut guard = effect.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

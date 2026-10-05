@@ -919,6 +919,8 @@ pub fn validate_action(id: &str, param: &str) -> Result<(), String> {
         "lighting-layer" => parse_lighting_edit(p)
             .map(|_| ())
             .ok_or_else(|| "lighting-layer needs a valid JSON or TOML operation object".into()),
+        // No argument to validate, like every other unlisted action below — parallel by design.
+        #[allow(clippy::match_same_arms)]
         "undo" => Ok(()),
         // profile: up/down/blank cycles (always ok); a name must be an existing profile.
         "profile" => {
@@ -3153,7 +3155,7 @@ mod tests {
     #[test]
     fn add_gui_rule_appends_and_tags_layer() {
         let _g = cwd_guard();
-        assert!(load_gui_rules().is_empty());
+        assert_eq!(load_gui_rules(), []);
         let n = add_gui_rule(
             Trigger::Input {
                 page: 0x0C,
@@ -3507,7 +3509,7 @@ mod tests {
     #[test]
     fn check_action_finds_what_the_gui_validators_find() {
         let refs = Refs { macros: Some(["m1".to_string()].into()), profiles: Some(["game".to_string()].into()) };
-        assert!(check_action(&Action::Key { key: "ctrl+s".into() }, &refs).is_empty());
+        assert_eq!(check_action(&Action::Key { key: "ctrl+s".into() }, &refs), []);
         assert!(has_errors(&check_action(&Action::Key { key: "nonsense".into() }, &refs)));
         assert!(has_errors(&check_action(&Action::DpiSet { dpi: 5 }, &refs)));
         assert!(has_errors(&check_action(&Action::Sequence { steps: vec![] }, &refs)));
@@ -3520,9 +3522,9 @@ mod tests {
             script: crate::action::ScriptRef { id: id.into(), kind: crate::action::ScriptKind::Python },
         };
         assert!(has_errors(&check_action(&script("gone"), &refs)));
-        assert!(check_action(&script("m1"), &refs).is_empty());
+        assert_eq!(check_action(&script("m1"), &refs), []);
         assert!(has_errors(&check_action(&Action::ProfileSwitch { name: "nope".into() }, &refs)));
-        assert!(check_action(&Action::ProfileSwitch { name: "game".into() }, &refs).is_empty());
+        assert_eq!(check_action(&Action::ProfileSwitch { name: "game".into() }, &refs), []);
         let nested = Action::Sequence { steps: vec![step(Action::Key { key: "bogus".into() }, 0, 0)] };
         let issues = check_action(&nested, &refs);
         assert!(issues[0].message.starts_with("step 1:"), "{issues:?}");
@@ -3547,7 +3549,7 @@ mod tests {
         assert!(anonymous.iter().any(|i| i.severity == Severity::Warning && i.message.contains("@pid")), "{anonymous:?}");
         assert!(!has_errors(&anonymous), "a warning never blocks a write");
         let scoped = crate::registry::CanonicalPid::of(0x0221);
-        assert!(check_rule(&Rule::new(macro_key(Some(scoped)), Action::Echo), &refs).is_empty());
+        assert_eq!(check_rule(&Rule::new(macro_key(Some(scoped)), Action::Echo), &refs), []);
     }
 
     #[test]
@@ -3631,7 +3633,7 @@ mod tests {
         assert!(rename_gesture("missing", "x").is_err());
         assert_eq!(CastConfig::load().gestures.get("alpha"), Some(&Action::Echo), "the binding followed");
         delete_gesture("alpha").unwrap();
-        assert!(CastConfig::load().gestures.is_empty());
+        assert_eq!(CastConfig::load().gestures.len(), 0);
         assert_eq!(crate::gesture::Vault::load().templates.len(), 1);
         assert!(delete_gesture("alpha").is_err());
         assert_eq!(clear_gestures().unwrap(), 1);

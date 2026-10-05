@@ -216,7 +216,7 @@ impl Interceptor {
             if now_us.saturating_sub(front.at_us) < window_us {
                 break;
             }
-            let p = self.pending.pop_front().expect("front just peeked");
+            let Some(p) = self.pending.pop_front() else { break };
             out.push(Inject {
                 scancode: p.scancode,
                 down: p.down,
@@ -1288,7 +1288,7 @@ mod tests {
         i.set_remaps([eq_to_g()]);
         i.on_hook(0x0D, true, 1000);
         // No Raw-Input arrived. Before the window, nothing expires.
-        assert!(i.expire(1003, 5000).is_empty());
+        assert_eq!(i.expire(1003, 5000), []);
         // After the window, the swallowed key is replayed as-is (never lost).
         assert_eq!(
             i.expire(7000, 5000),
@@ -1334,7 +1334,7 @@ mod tests {
         assert!(i.on_hook(0x0D, false, 1001));
         assert_eq!(i.expire(20_000, 8_000), vec![Inject { scancode: 0x0D, down: false }]);
         assert_eq!(i.on_rawinput(0x0D, false, naga()), Some(Inject { scancode: 0x22, down: false }));
-        assert!(i.drain_transition().is_empty());
+        assert_eq!(i.drain_transition(), []);
     }
 
     #[test]
@@ -1381,7 +1381,7 @@ mod tests {
         assert_eq!(i.on_rawinput(0x0D, false, naga()), Some(Inject { scancode: 0x22, down: false }));
         assert!(i.on_hook(0x0D, false, 20_001));
         assert_eq!(i.on_rawinput(0x0D, false, kbd()), Some(Inject { scancode: 0x30, down: false }));
-        assert!(i.drain_transition().is_empty());
+        assert_eq!(i.drain_transition(), []);
     }
 
     #[test]
@@ -1617,7 +1617,7 @@ mod tests {
         i.set_remaps([Remap { pid: naga(), from: 0x02, to: KeyOut::Swallow }]);
         assert!(i.on_hook(0x02, true, 1000));
         assert_eq!(i.on_rawinput(0x02, true, naga()), None);
-        assert!(i.drain_transition().is_empty());
+        assert_eq!(i.drain_transition(), []);
     }
 
     #[test]

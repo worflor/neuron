@@ -178,8 +178,7 @@ fn setter_hunt(info: &transport::HidDeviceInfo) -> anyhow::Result<()> {
                         return;
                     }
                 }
-                ReadStep::Data(_) => {}
-                ReadStep::Idle => {}
+                ReadStep::Data(_) | ReadStep::Idle => {}
                 ReadStep::Gone => return,
             }
         }
@@ -434,8 +433,7 @@ fn trymute(info: &transport::HidDeviceInfo) -> anyhow::Result<()> {
                 ReadStep::Data(n) if n >= 3 && buf[0] == 0x05 && buf[1] == 0x11 => {
                     let _ = tx.send(buf[2]);
                 }
-                ReadStep::Data(_) => {}
-                ReadStep::Idle => {}
+                ReadStep::Data(_) | ReadStep::Idle => {}
                 ReadStep::Gone => return,
             }
         }
@@ -584,8 +582,7 @@ fn discover(info: &transport::HidDeviceInfo) -> anyhow::Result<()> {
                         return;
                     }
                 }
-                ReadStep::Data(_) => {}
-                ReadStep::Idle => {}
+                ReadStep::Data(_) | ReadStep::Idle => {}
                 ReadStep::Gone => return,
             }
         }
@@ -670,8 +667,7 @@ fn input_watch(info: &transport::HidDeviceInfo) -> anyhow::Result<()> {
                         return;
                     }
                 }
-                ReadStep::Data(_) => {}
-                ReadStep::Idle => {}
+                ReadStep::Data(_) | ReadStep::Idle => {}
                 ReadStep::Gone => return,
             }
         }

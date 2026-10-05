@@ -186,13 +186,11 @@ pub fn import_mapping_log(text: &str) -> Imported {
         let dev = row_pid.map(crate::registry::CanonicalPid::of);
         let trigger = if let Some(sc) = input.strip_prefix("SC ") {
             let (sc, ext) = scan_pair(sc);
-            match sc.and_then(|sc| usage_for_scancode(sc, ext)) {
-                Some(usage) => Trigger::Input { page: 0x07, usage: u16::from(usage), pid: dev },
-                None => {
-                    unhandled += 1;
-                    continue;
-                }
-            }
+            let Some(usage) = sc.and_then(|sc| usage_for_scancode(sc, ext)) else {
+                unhandled += 1;
+                continue;
+            };
+            Trigger::Input { page: 0x07, usage: u16::from(usage), pid: dev }
         } else if let Some(n) = input.strip_prefix("MBTN ").and_then(hex_u8) {
             Trigger::Input { page: 0x09, usage: u16::from(n), pid: dev }
         } else {
@@ -1204,8 +1202,7 @@ fn hid_usage_default_scancode(usage: u16) -> Option<u16> {
         46 => 13,
         47 => 26,
         48 => 27,
-        49 => 43,
-        50 => 43,
+        49 | 50 => 43,
         51 => 39,
         52 => 40,
         53 => 41,
@@ -1225,21 +1222,17 @@ fn hid_usage_default_scancode(usage: u16) -> Option<u16> {
         67 => 68,
         68 => 87,
         69 => 88,
-        79 => 77,
-        80 => 75,
-        81 => 80,
-        82 => 72,
+        79 | 94 => 77,
+        80 | 92 => 75,
+        81 | 90 => 80,
+        82 | 96 => 72,
         85 => 55,
         86 => 74,
         87 => 78,
         89 => 79,
-        90 => 80,
         91 => 81,
-        92 => 75,
         93 => 76,
-        94 => 77,
         95 => 71,
-        96 => 72,
         97 => 73,
         98 => 82,
         99 => 83,
@@ -1359,8 +1352,7 @@ fn scalar(xml: &str, tag: &str) -> Option<String> {
                 // `<Tag></Tag>` lands here) -> no text.
                 return None;
             }
-            Ok(Event::Eof) => return None,
-            Err(_) => return None,
+            Ok(Event::Eof) | Err(_) => return None,
             _ => {}
         }
         buf.clear();
@@ -1428,8 +1420,7 @@ fn split_blocks(xml: &str, tag: &str) -> Vec<String> {
                     current.push_str(&String::from_utf8_lossy(t.as_ref()));
                 }
             }
-            Ok(Event::Eof) => break,
-            Err(_) => break,
+            Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
         buf.clear();
@@ -2129,6 +2120,7 @@ mod tests {
     /// dep — the frozen dep set stays unchanged).
     #[test]
     fn prop_scalar_and_split_blocks_round_trip() {
+        use std::fmt::Write as _;
         // simple deterministic PRNG
         let mut state: u64 = 0x9E3779B97F4A7C15;
         let mut next = || {
@@ -2161,7 +2153,7 @@ mod tests {
             let mut expected = Vec::new();
             for i in 0..n {
                 let v = format!("{val}{i}");
-                doc.push_str(&format!("<S><{tag}>{v}</{tag}></S>"));
+                let _ = write!(doc,"<S><{tag}>{v}</{tag}></S>");
                 expected.push(v);
             }
             doc.push_str("</L>");

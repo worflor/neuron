@@ -736,8 +736,8 @@ mod tests {
         doc.apps = Some(AppRules::default());
         let rep = apply(&doc, ApplyOpts { prune: true, ..Default::default() }).unwrap();
         assert!(rep.applied, "{rep:?}");
-        assert!(crate::profile::list().is_empty());
-        assert!(crate::macros::macro_host::list_macros().is_empty());
+        assert_eq!(crate::profile::list().len(), 0);
+        assert_eq!(crate::macros::macro_host::list_macros().len(), 0);
         let after = crate::manage::app_table().unwrap();
         assert!(after.get("notif_volume").is_none());
         assert_eq!(after["host_obs_password"].as_str(), Some("s3cret"), "the secret survives a prune");

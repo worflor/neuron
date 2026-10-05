@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! NON-DESTRUCTIVE stress tests for the macro **Context** dimension of the "protocol" group.
 //!
 //! The Context is the world a macro reacts to: foreground app/title, the Explorer/terminal cwd, the
@@ -27,6 +29,7 @@
 //! on purpose: they share the process-global cwd + the one warm sidecar, so running them as separate
 //! parallel tests would race the cwd. The pure-Rust cases (no cwd change, no sidecar) are individual
 //! parallel-safe tests.
+
 
 use neuron::macros::context::WindowHandle;
 use neuron::macros::{macro_host, Context, MacroHost};

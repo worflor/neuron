@@ -1381,15 +1381,14 @@ pub fn set_snap_tap(d: &Device, pairs: &[SnapTapPair], enable: bool) -> Result<(
 pub fn lighting_landed(d: &Device, def: &DeviceDef, expected_effect: u8) -> Option<bool> {
     let cmd = def.command("lighting_state")?;
     let got = d.exec_dynamic(cmd.class, cmd.id, cmd.size, &cmd.args).ok()?;
-    match cmd.class {
-        // MATRIX: [varstore, led, effect, …] — the effect byte is the exact landed proof.
-        0x0F => Some(got[2] == expected_effect),
+    // MATRIX: [varstore, led, effect, …] — the effect byte is the exact landed proof.
+    if cmd.class == 0x0F {
+        Some(got[2] == expected_effect)
+    } else {
         // LEGACY (and any other era): coarse — the 0x03/0x88 state has no clean effect byte, so a
         // nonzero state = lit = landed; an all-zero state = the write no-op'd. Honest and blunt.
-        _ => {
-            let size = (cmd.size as usize).clamp(1, got.len());
-            Some(got[..size].iter().any(|&b| b != 0))
-        }
+        let size = (cmd.size as usize).clamp(1, got.len());
+        Some(got[..size].iter().any(|&b| b != 0))
     }
 }
 
@@ -1880,7 +1879,7 @@ mod tests {
             Action::Noop,
             false,
         );
-        assert!(remap.assignment.is_empty());
+        assert_eq!(remap.assignment.len(), 0);
     }
 
     #[test]

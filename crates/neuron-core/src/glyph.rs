@@ -71,7 +71,7 @@ impl C {
     #[must_use]
     pub fn sqrt(self) -> C {
         let r = self.abs();
-        let re = ((r + self.re) * 0.5).max(0.0).sqrt();
+        let re = (f64::midpoint(r, self.re)).max(0.0).sqrt();
         let mut im = ((r - self.re) * 0.5).max(0.0).sqrt();
         if self.im < 0.0 {
             im = -im;
@@ -368,8 +368,11 @@ pub fn resample_uniform(points: &[C], n: usize) -> Vec<C> {
             i += 1;
         }
     }
+    // `points` holds at least two entries here (shorter inputs returned above), so the tail
+    // exists and padding repeats it rather than looking it up per push.
+    let pad = points[points.len() - 1];
     while out.len() < n {
-        out.push(*points.last().unwrap());
+        out.push(pad);
     }
     out.truncate(n);
     out
@@ -793,7 +796,7 @@ pub fn exemplar_path(z: &[C], cfg: &GlyphConfig) -> Vec<[f32; 2]> {
         miny = miny.min(c.im);
         maxy = maxy.max(c.im);
     }
-    let (cx, cy) = ((minx + maxx) * 0.5, (miny + maxy) * 0.5);
+    let (cx, cy) = (f64::midpoint(minx, maxx), f64::midpoint(miny, maxy));
     let s = (maxx - minx).max(maxy - miny).max(1.0);
     p.iter()
         .map(|c| [((c.re - cx) / s) as f32, ((c.im - cy) / s) as f32])
@@ -833,7 +836,7 @@ pub fn synth_spiral(n: usize, r0: f64, rho: f64, omega: f64) -> Vec<C> {
 #[must_use]
 pub fn synth_line_then_circle(line_n: usize, circ_n: usize, r: f64, omega: f64) -> Vec<C> {
     let mut v = synth_line(line_n);
-    let last = *v.last().unwrap();
+    let Some(&last) = v.last() else { return v; };
     let circ = synth_circle(circ_n, r, omega);
     let shift = last.sub(circ[0]);
     for p in circ {
@@ -850,7 +853,7 @@ pub fn synth_vee(n: usize, size: f64) -> Vec<C> {
     for i in 0..half {
         v.push(C::new(size * i as f64, size * i as f64));
     }
-    let apex = *v.last().unwrap();
+    let Some(&apex) = v.last() else { return v; };
     for i in 1..=half {
         v.push(C::new(apex.re + size * i as f64, apex.im - size * i as f64));
     }
@@ -862,7 +865,7 @@ pub fn synth_vee(n: usize, size: f64) -> Vec<C> {
 pub fn synth_ess(n: usize, r: f64, omega: f64) -> Vec<C> {
     let half = n / 2;
     let mut v = synth_circle(half, r, omega);
-    let last = *v.last().unwrap();
+    let Some(&last) = v.last() else { return v; };
     let b = synth_circle(half, r, -omega);
     let sh = last.sub(b[0]);
     for p in b {
@@ -2024,7 +2027,7 @@ mod tests {
             x1 = x1.max(c.re);
             y1 = y1.max(c.im);
         }
-        let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+        let (cx, cy) = (f64::midpoint(x0, x1), f64::midpoint(y0, y1));
         let s = (x1 - x0).max(y1 - y0).max(1e-9);
         z.iter()
             .map(|c| C::new((c.re - cx) / s, (c.im - cy) / s))
@@ -2089,7 +2092,7 @@ mod tests {
                 apex = i;
             }
         }
-        let local = (steps[apex - 1] + steps[apex.min(steps.len() - 1)]) * 0.5;
+        let local = f64::midpoint(steps[apex - 1], steps[apex.min(steps.len() - 1)]);
         assert!(
             local < median * 0.7,
             "apex not densified: local step {local} vs median {median}"

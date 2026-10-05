@@ -152,6 +152,7 @@ pub fn breathe_shape(phase: f32) -> f32 {
 /// Derive a hue (degrees, 0..360) from an Rgb. A greyscale/near-black colour has no hue, so it falls
 /// back to a pleasant aurora green (≈150°) rather than collapsing to red.
 #[must_use]
+#[allow(clippy::float_cmp)] // max is one of r/g/b by construction — exact routing, not approximation
 pub fn rgb_hue(c: Rgb) -> f32 {
     let r = f32::from(c.r) / 255.0;
     let g = f32::from(c.g) / 255.0;

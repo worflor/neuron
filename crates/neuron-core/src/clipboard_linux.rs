@@ -125,8 +125,8 @@ mod xsel {
         use std::sync::atomic::{AtomicI32, Ordering};
         use std::sync::mpsc;
         let (tx, rx) = mpsc::channel();
-        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        let feeder = stdin.map(|s| s.to_vec());
+        let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
+        let feeder = stdin.map(<[u8]>::to_vec);
         // The child's pid, shared so the TIMEOUT path can kill what the worker is waiting on. Without
         // this, a wedged X server left a live xclip process AND a live worker thread behind on every
         // timed-out call — the same leak `ipc` exists to prevent, reproduced one crate over.
@@ -135,8 +135,7 @@ mod xsel {
         let handle = crate::worker::spawn_detached("neuron-xclip", move || {
             let mut cmd = Command::new("xclip");
             cmd.args(&args);
-            match feeder {
-                Some(bytes) => {
+            if let Some(bytes) = feeder {
                     // Writes: stdin is the payload; stdout must NOT be piped — xclip forks a
                     // child that inherits stdout and holds it open until the selection is
                     // replaced, which would turn our wait into a hang.
@@ -156,10 +155,9 @@ mod xsel {
                     drop(child.stdin.take());
                     let status = child.wait().ok();
                     let _ = tx.send(
-                        status.filter(|s| s.success()).map(|_| Vec::new()),
+                        status.filter(std::process::ExitStatus::success).map(|_| Vec::new()),
                     );
-                }
-                None => {
+                } else {
                     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
                     let Ok(child) = cmd.spawn() else {
                         let _ = tx.send(None);
@@ -169,26 +167,24 @@ mod xsel {
                     let out = child.wait_with_output().ok();
                     let _ = tx.send(out.filter(|o| o.status.success()).map(|o| o.stdout));
                 }
-            }
             worker_pid.store(0, Ordering::Release);
         });
         if !handle {
             return None;
         }
-        match rx.recv_timeout(wait) {
-            Ok(result) => result,
-            Err(_) => {
-                // The deadline fired with no answer: kill the child so the wedged X server costs ONE
-                // lost query rather than a leaked process per call. `wait()` in the worker reaps it
-                // and the worker exits; pid 0 means it already finished on its own.
-                let running = pid.load(Ordering::Acquire);
-                if running > 0 {
-                    // SAFETY: `running` is a pid this process spawned and still owns; SIGKILL is the
-                    // one signal a wedged xclip cannot handle or ignore.
-                    unsafe { libc::kill(running, libc::SIGKILL) };
-                }
-                None
+        if let Ok(result) = rx.recv_timeout(wait) {
+            result
+        } else {
+            // The deadline fired with no answer: kill the child so the wedged X server costs ONE
+            // lost query rather than a leaked process per call. `wait()` in the worker reaps it
+            // and the worker exits; pid 0 means it already finished on its own.
+            let running = pid.load(Ordering::Acquire);
+            if running > 0 {
+                // SAFETY: `running` is a pid this process spawned and still owns; SIGKILL is the
+                // one signal a wedged xclip cannot handle or ignore.
+                unsafe { libc::kill(running, libc::SIGKILL) };
             }
+            None
         }
     }
 
@@ -390,7 +386,7 @@ fn hdrop_from_uri_list(bytes: &[u8], target: &str) -> Option<Vec<u8>> {
     let uris: Vec<&str> = body
         .lines()
         .skip_while(|l| target == "x-special/gnome-copied-files" && l.trim() == "copy")
-        .map(|l| l.trim())
+        .map(str::trim)
         .filter(|l| l.starts_with("file://"))
         .collect();
     if uris.is_empty() {
@@ -462,15 +458,12 @@ fn percent_decode_path(s: &str) -> Option<String> {
             let hex = bytes.get(i + 1..i + 3)?;
             let hi = hex.first().and_then(|c| (*c as char).to_digit(16));
             let lo = hex.get(1).and_then(|c| (*c as char).to_digit(16));
-            match (hi, lo) {
-                (Some(h), Some(l)) => {
-                    out.push((h * 16 + l) as u8);
-                    i += 3;
-                }
-                _ => {
-                    out.push(bytes[i]);
-                    i += 1;
-                }
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
             }
         } else {
             out.push(bytes[i]);
@@ -481,14 +474,17 @@ fn percent_decode_path(s: &str) -> Option<String> {
 }
 
 fn percent_encode_path(s: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::from("file://");
     for byte in s.as_bytes() {
         match byte {
             b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'/' | b'.' | b'_' | b'-' | b'~' | b'!' |
             b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@' => {
-                out.push(*byte as char)
+                out.push(*byte as char);
             }
-            _ => out.push_str(&format!("%{:02X}", byte)),
+            _ => {
+                let _ = write!(out, "%{byte:02X}");
+            },
         }
     }
     out

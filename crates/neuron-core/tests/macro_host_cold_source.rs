@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! The macro editor's unsaved-source path must retain its first action while its authority lane
 //! starts. This has its own test process so no earlier test can accidentally prewarm that lane.
+
 
 use neuron::macros::{macro_host, Context};
 use std::time::{Duration, Instant};

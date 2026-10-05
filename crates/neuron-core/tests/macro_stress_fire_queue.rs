@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! NON-DESTRUCTIVE stress tests for the FIRE-QUEUE dimension of the macro system — the per-macro
 //! SERIAL worker + bounded `queue.Queue(maxsize=256)` that live in the python sidecar
 //! (`runtime/host/neuron_host.py`), driven through the Rust [`MacroHost`].
@@ -33,6 +35,7 @@
 //! (`neuron.notify`), not the 400-line log ring, so the ring's cap can't lose a completion.
 //!
 //! Skips cleanly (not a failure) when no python runtime is resolvable.
+
 
 use neuron::macros::macro_host::FIRE_BUDGET;
 use neuron::macros::{macro_host, BeaconEvent, Context, MacroHost};
@@ -81,7 +84,7 @@ fn recv_ask(rx: &Receiver<BeaconEvent>, dur: Duration) -> (u64, String) {
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
             Ok(BeaconEvent::Ask { pid, macro_id, .. }) => return (pid, macro_id),
-            Ok(_) => continue,
+            Ok(_) => {},
             Err(_) => panic!("timed out waiting for an Ask event"),
         }
     }
@@ -97,7 +100,7 @@ fn wait_retire_all(rx: &Receiver<BeaconEvent>, dur: Duration) -> bool {
         }
         match rx.recv_timeout(left) {
             Ok(BeaconEvent::RetireDomain { mode: neuron::macros::MacroMode::Raw }) => return true,
-            Ok(_) => continue,
+            Ok(_) => {},
             Err(_) => return false,
         }
     }
@@ -223,7 +226,7 @@ fn fire_queue_stress_e2e() {
 
         // no respawn: every completion reports the SAME sidecar pid.
         let pids: Vec<u64> = notifs.iter().filter_map(|(_, t)| num_after(t, "pid=")).collect();
-        assert!(!pids.is_empty());
+        assert_ne!(pids.len(), 0);
         assert!(pids.iter().all(|p| *p == pids[0]), "queue overflow must NOT respawn the sidecar");
 
         // post-overflow the queue accepts a fresh fire on the next press.
@@ -349,7 +352,7 @@ fn fire_queue_stress_e2e() {
         assert!(host.fire_async("fqc", &cx("afterC")).contains("dispatched"));
         let after = drain_notifies(&rx2, Duration::from_millis(900), Duration::from_secs(15));
         assert!(
-            after.iter().any(|(_, t)| t.contains("done afterC") && num_after(t, "pid=") == Some(new_pid as u64)),
+            after.iter().any(|(_, t)| t.contains("done afterC") && num_after(t, "pid=") == Some(u64::from(new_pid))),
             "the respawned sidecar serves a fresh fire on the new pid: {after:?}"
         );
         for id in ["fqc", "fqc_pid", "fqc_boom"] {
@@ -428,8 +431,7 @@ fn fire_queue_stress_e2e() {
                     host.answer(pid, Some(0));
                 }
                 Ok(BeaconEvent::Notify { macro_id, text }) => notifs.push((macro_id, text)),
-                Ok(_) => {}
-                Err(_) => {}
+                Ok(_) | Err(_) => {}
             }
         }
         let find = |app: &str| notifs.iter().find(|(_, t)| t.contains(&format!("app={app} "))).map(|(_, t)| t.clone());

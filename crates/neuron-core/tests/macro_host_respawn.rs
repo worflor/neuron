@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! Proof that a DEAD sidecar never hangs the caller, and that the Macro Host recovers — against
 //! the REAL python sidecar (modeled on `macro_host_e2e.rs`; same skip-cleanly-with-no-python
 //! contract, same private-temp-cwd isolation).
@@ -27,6 +29,7 @@
 //!
 //! Skips cleanly (not a failure) when no python runtime is resolvable, exactly like the other e2e
 //! sidecar tests in this file's neighborhood.
+
 
 use neuron::macros::{macro_host, Context};
 use std::sync::mpsc;
@@ -87,8 +90,7 @@ fn dead_sidecar_never_blocks_and_the_next_use_heals_it() {
     let killed = std::process::Command::new("kill")
         .args(["-9", &pid_before.to_string()])
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+        .is_ok_and(|s| s.success());
     assert!(killed, "could not externally kill the sidecar (pid {pid_before}) — test can't proceed");
 
     // give the OS + the host's stdout-reader thread a moment to notice the death (EOF/broken

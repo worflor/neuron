@@ -704,6 +704,9 @@ mod tests {
         assert!(dest.join(MIGRATION_MARKER).is_file());
 
         let (copy_tx, copy_rx) = std::sync::mpsc::channel();
+        // `dest` is borrowed again below after both threads join, while the spawned worker needs
+        // its own copy — the clone is load-bearing, not redundant.
+        #[allow(clippy::redundant_clone)]
         let b_root = dest.clone();
         let b_legacy = legacy.clone();
         let second = std::thread::spawn(move || {
@@ -807,7 +810,7 @@ mod tests {
         std::fs::write(&b, "second source").unwrap();
 
         let gate = std::sync::Arc::new(std::sync::Barrier::new(3));
-        let workers: Vec<_> = [a.clone(), b.clone()]
+        let workers: Vec<_> = [a, b]
             .into_iter()
             .map(|tmp| {
                 let gate = gate.clone();

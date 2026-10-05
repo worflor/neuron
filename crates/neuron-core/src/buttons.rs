@@ -232,16 +232,15 @@ pub fn plan_for(def: &DeviceDef, rules: &[Rule], held: Option<crate::controls::C
                     },
                     _ => None,
                 };
-                match firmware {
-                    Some((mods, usage)) => Role::Performed { mods, usage },
-                    None => {
-                        let private = private_by_stock.get(&stock_usage).copied().or_else(|| {
-                            let usage = next_private()?;
-                            private_by_stock.insert(stock_usage, usage);
-                            Some(usage)
-                        });
-                        private.map_or(Role::Stock, |usage| Role::Private { usage })
-                    }
+                if let Some((mods, usage)) = firmware {
+                    Role::Performed { mods, usage }
+                } else {
+                    let private = private_by_stock.get(&stock_usage).copied().or_else(|| {
+                        let usage = next_private()?;
+                        private_by_stock.insert(stock_usage, usage);
+                        Some(usage)
+                    });
+                    private.map_or(Role::Stock, |usage| Role::Private { usage })
                 }
             };
             ButtonPlan { id, stock_usage, role }
@@ -771,7 +770,7 @@ mod tests {
         // The '=' button emitting its stock key means the firmware lost its function.
         assert_eq!(t.translate(pid, "unit-a", 0x2E), (0x2E, true));
         assert!(!t.performs(pid, 0x2E), "the host performs its binds again until re-applied");
-        assert!(t.private_keys().is_empty());
+        assert_eq!(t.private_keys(), []);
     }
 
     #[test]
@@ -795,7 +794,7 @@ mod tests {
         let performed = plan(&naga(), &[bind(0x2E, key("g"), None)], None, &mut Default::default());
         let mut t = Table::default();
         t.0.insert(DeviceKey { pid, instance: "unit-a".into() }, performed.clone());
-        t.0.insert(DeviceKey { pid, instance: "unit-b".into() }, performed.clone());
+        t.0.insert(DeviceKey { pid, instance: "unit-b".into() }, performed);
         assert!(t.performs(pid, 0x2E));
         assert!(t.covers(pid, 0x2E));
 

@@ -430,6 +430,6 @@ mod tests {
             encrypted: true,
             head: String::new(),
         };
-        assert!(extract(&f).is_empty());
+        assert_eq!(extract(&f), []);
     }
 }

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! NON-DESTRUCTIVE stress tests for the `act` DIMENSION of the macro system — the device/audio/
 //! brightness/sense bridge a macro reaches through `neuron.dpi/profile/battery/…`. The path under
 //! test is the full round-trip:
@@ -39,6 +41,7 @@
 //! the cwd/env are process-global, so this is ONE serial `#[test]` with sequential phases.
 //!
 //! Skips cleanly (not a failure) when no python runtime is resolvable.
+
 
 use neuron::macros::{macro_host, Context, MacroHost};
 use std::time::Duration;

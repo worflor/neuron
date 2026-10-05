@@ -40,7 +40,7 @@ impl Rect {
     pub fn dimensions(self) -> Result<(u32, u32), &'static str> {
         let width = i64::from(self.right) - i64::from(self.left);
         let height = i64::from(self.bottom) - i64::from(self.top);
-        if width <= 0 || height <= 0 || width > u32::MAX as i64 || height > u32::MAX as i64 {
+        if width <= 0 || height <= 0 || width > i64::from(u32::MAX) || height > i64::from(u32::MAX) {
             return Err("capture rectangle is empty or invalid");
         }
         let (width, height) = (width as u32, height as u32);
@@ -217,7 +217,7 @@ pub(crate) fn commit_capture(
         }
     } else { None };
     if !clipboard && file_error.is_some() {
-        return format!("screenshot: {}", file_error.clone().unwrap_or_default());
+        return format!("screenshot: {}", file_error.unwrap_or_default());
     }
     if clipboard {
         let Some((clip_id, bytes)) = image else {
@@ -407,7 +407,7 @@ fn save_default(bytes: &[u8]) -> Result<PathBuf, String> {
         let path = base.with_file_name(name);
         match save_exclusive(&path, bytes) {
             Ok(()) => return Ok(path),
-            Err(error) if error.starts_with("file already exists:") => continue,
+            Err(error) if error.starts_with("file already exists:") => {},
             Err(error) => return Err(error),
         }
     }

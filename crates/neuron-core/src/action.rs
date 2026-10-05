@@ -979,9 +979,8 @@ impl Action {
     #[must_use]
     pub fn needs_context(&self) -> bool {
         match self {
-            Action::Script { .. } => true,
+            Action::Script { .. } | Action::Screenshot { target: crate::screenshot::CaptureTarget::Window, .. } => true,
             Action::ClipboardTransform { ops } => ops.iter().any(|op| matches!(op, crate::clipboard_transform::TransformOp::Macro { .. })),
-            Action::Screenshot { target: crate::screenshot::CaptureTarget::Window, .. } => true,
             Action::Sequence { steps } => steps.iter().any(|s| s.action.needs_context()),
             Action::Turbo { action, .. } => action.needs_context(),
             _ => false,
@@ -1313,7 +1312,7 @@ fn hold_mouse(button: MouseButtonKind, hold_ms: u32) -> String {
     if !crate::linux_input::emit_key(code, true) {
         return "hold mouse: uinput unavailable".into();
     }
-    std::thread::sleep(std::time::Duration::from_millis(hold_ms as u64));
+    std::thread::sleep(std::time::Duration::from_millis(u64::from(hold_ms)));
     let _ = crate::linux_input::emit_key(code, false);
     format!("held mouse {button:?} {hold_ms}ms")
 }
@@ -1827,7 +1826,7 @@ fn run_cmd(cmd: &str) -> String {
 pub fn vk_for(name: &str) -> Option<u16> {
     let n = name.trim().to_lowercase();
     if n.len() == 1 {
-        let ch = n.chars().next().unwrap();
+        let ch = n.chars().next()?;
         if ch.is_ascii_alphabetic() {
             return Some(ch.to_ascii_uppercase() as u16); // 'A'..'Z' == VK
         }

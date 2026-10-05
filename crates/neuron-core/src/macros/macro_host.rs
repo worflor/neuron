@@ -296,7 +296,7 @@ impl Shared {
             if now >= deadline {
                 break;
             }
-            let (next, _) = self.cv.wait_timeout(state, deadline - now).unwrap_or_else(|e| e.into_inner());
+            let (next, _) = self.cv.wait_timeout(state, deadline - now).unwrap_or_else(std::sync::PoisonError::into_inner);
             state = next;
         }
         !state.dead && state.arm_ack_generation.is_some_and(|ack| ack >= generation)
@@ -875,9 +875,8 @@ impl MacroHost {
                 link.writer.upgrade(), link.shared.upgrade(), link.process.upgrade(),
             ) else { continue };
             if synchronize_arm(&writer, &shared, on, generation, ARM_ACK_TIMEOUT, || {
-                process.terminate()
+                process.terminate();
             }) {
-                continue;
             }
         }
     }
@@ -1369,8 +1368,7 @@ impl MacroHost {
             Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => v
                 .get("value")
                 .and_then(Value::as_str)
-                .map(|s| format!("macro '{id}': {s}"))
-                .unwrap_or_else(|| format!("macro '{id}' ran")),
+                .map_or_else(|| format!("macro '{id}' ran"), |s| format!("macro '{id}': {s}")),
             Ok(v) => format!(
                 "macro '{id}' error: {}",
                 v.get("error")
@@ -1427,11 +1425,10 @@ impl MacroHost {
         }
         if let Ok(mut g) = self.inner.try_lock() {
             let warm = lane_session(&g, mode)
-                .map(|s| {
+                .is_some_and(|s| {
                     let st = s.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     st.warm && !st.dead
-                })
-                .unwrap_or(false);
+                });
             if warm {
                 let Some(s) = lane_session_mut(&mut g, mode) else {
                     return format!("macro '{id}' session ended before the fire was sent");
@@ -2013,13 +2010,12 @@ impl MacroHost {
                 };
                 let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
                 let lane_is_live = lane_session(g, mode)
-                    .map(|s| {
+                    .is_some_and(|s| {
                         let state = s.shared.state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         state.warm && !state.dead
-                    })
-                    .unwrap_or(false);
+                    });
                 if lane_is_live {
                     match self.register_live_definition(g, &id, &src, generation, mode) {
                         Ok(options) => {
@@ -2120,8 +2116,7 @@ impl MacroHost {
     fn ensure_lane_locked(&self, g: &mut Inner, mode: MacroMode) -> Result<(), String> {
         self.sync_manifest(g);
         let dead = lane_session(g, mode)
-            .map(|s| s.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).dead)
-            .unwrap_or(true);
+            .is_none_or(|s| s.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).dead);
         if !dead {
             return Ok(());
         }
@@ -2289,7 +2284,7 @@ fn spawn_session(
             MacroMode::Bound => "macro-host-writer-bound",
         };
         crate::worker::spawn_named(name, move || {
-            pipe_writer_loop(stdin, writer_state, frames, wake_rx)
+            pipe_writer_loop(stdin, writer_state, frames, wake_rx);
         }).ok()
     };
     if writer_thread.is_none() {
@@ -2309,7 +2304,7 @@ fn spawn_session(
             MacroMode::Bound => "macro-host-reader-bound",
         };
         crate::worker::spawn_named(name, move || {
-            reader_loop(stdout, shared, beacon, writer_weak, mode)
+            reader_loop(stdout, shared, beacon, writer_weak, mode);
         })
         .ok()
     };
@@ -2362,7 +2357,7 @@ fn spawn_session(
             if now >= deadline {
                 break;
             }
-            let (g, _) = shared.cv.wait_timeout(st, deadline - now).unwrap_or_else(|e| e.into_inner());
+            let (g, _) = shared.cv.wait_timeout(st, deadline - now).unwrap_or_else(std::sync::PoisonError::into_inner);
             st = g;
         }
         if !st.warm {
@@ -2466,7 +2461,7 @@ fn macro_state_write(id: &str, map: &serde_json::Map<String, Value>) -> Result<(
             }
         }
     }
-    Err(last.map(|e| e.to_string()).unwrap_or_else(|| "state write failed".into()))
+    Err(last.map_or_else(|| "state write failed".into(), |e| e.to_string()))
 }
 
 fn run_state_act(id: &str, verb: &str, arg: &Value) -> Option<(bool, String)> {
@@ -2803,14 +2798,14 @@ fn run_act(
             text.map(|text| crate::action::macro_type_ghost(text, speed))
         }
         "click" => arg.as_str().map(crate::action::macro_click),
-        "scroll" => arg.as_i64().map(|n| crate::action::macro_scroll(n.clamp(i32::MIN as i64, i32::MAX as i64) as i32)),
+        "scroll" => arg.as_i64().map(|n| crate::action::macro_scroll(n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)),
         "mouse_move" => {
             let dx = arg.get("dx").and_then(Value::as_i64);
             let dy = arg.get("dy").and_then(Value::as_i64);
             match (dx, dy) {
                 (Some(dx), Some(dy)) => Some(crate::action::macro_mouse_move(
-                    dx.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                    dy.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                    dx.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                    dy.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
                 )),
                 _ => None,
             }
@@ -2820,8 +2815,8 @@ fn run_act(
             let y = arg.get("y").and_then(Value::as_i64);
             match (x, y) {
                 (Some(x), Some(y)) => Some(crate::action::macro_mouse_to(
-                    x.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                    y.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                    x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                    y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
                 )),
                 _ => None,
             }
@@ -3903,7 +3898,7 @@ mod tests {
             let state = Arc::clone(&state);
             let gate = Arc::clone(&gate);
             crate::worker::spawn_named("test-blocked-macro-writer", move || {
-                pipe_writer_loop(BlockingWrite { entered: entered_tx, gate }, state, frames, wake_rx)
+                pipe_writer_loop(BlockingWrite { entered: entered_tx, gate }, state, frames, wake_rx);
             }).unwrap()
         };
         assert!(writer.send(&json!({"t": "register", "source": "x"}))); // occupy write_all
@@ -3994,7 +3989,7 @@ mod tests {
         let thread = {
             let bytes = Arc::clone(&bytes);
             crate::worker::spawn_named("test-arm-before-fire-writer", move || {
-                pipe_writer_loop(CaptureWrite(bytes), state, frames, wake_rx)
+                pipe_writer_loop(CaptureWrite(bytes), state, frames, wake_rx);
             }).unwrap()
         };
 

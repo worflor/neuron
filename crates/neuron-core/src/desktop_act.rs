@@ -731,10 +731,7 @@ mod tests {
         crate::desktop_verify::install(std::sync::Arc::new(|_id, fact| {
             use crate::desktop_verify::Fact;
             Some(match fact {
-                Fact::Focused => true,
-                Fact::At(..) => true,
-                Fact::Minimized => true,
-                Fact::Fullscreen => true,
+                Fact::Focused | Fact::At(..) | Fact::Minimized | Fact::Fullscreen => true,
             })
         }));
     }
@@ -878,9 +875,7 @@ mod tests {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .is_empty()
                 }
-                Fact::Focused => true,
-                Fact::At(..) => true,
-                Fact::Minimized => true,
+                Fact::Focused | Fact::At(..) | Fact::Minimized => true,
             })
         }));
         let window = window();

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! Proof that the BUNDLED `CPython` is real and runs — with NO system Python involved.
 //!
 //!   * [`bundled_python_materializes_and_runs`] — `ensure_runtime()` extracts the embedded

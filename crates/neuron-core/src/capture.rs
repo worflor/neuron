@@ -147,7 +147,7 @@ pub fn key_down(vk: i32) -> bool {
 }
 #[cfg(target_os = "linux")]
 pub fn key_down(vk: i32) -> bool {
-    if SUPPRESS_KEY_READS.with(|s| s.get()) {
+    if SUPPRESS_KEY_READS.with(std::cell::Cell::get) {
         return false;
     }
     crate::linux_input::physical_key_down(vk)
@@ -447,11 +447,11 @@ mod tests {
         let mut ring = ObservationRing { events: std::collections::VecDeque::new(), sequence: 0, dropped: 0 };
         let mut cursor = ring.sequence;
         ring.push(None, 0x07, 0x05, true, 1.0);
-        assert!(ring.read(&mut cursor, true).0.is_empty());
-        assert!(ring.read(&mut cursor, false).0.is_empty());
+        assert_eq!(ring.read(&mut cursor, true).0, []);
+        assert_eq!(ring.read(&mut cursor, false).0, []);
         ring.push(None, 0x07, 0x06, true, 2.0);
-        assert!(ring.read(&mut cursor, true).0.is_empty());
-        assert!(ring.read(&mut cursor, false).0.is_empty());
+        assert_eq!(ring.read(&mut cursor, true).0, []);
+        assert_eq!(ring.read(&mut cursor, false).0, []);
     }
 
     #[test]

@@ -610,13 +610,14 @@ fn comment_safe(s: &str) -> String {
 }
 
 fn emit_cmd(out: &mut String, table: &str, c: &CommandSpec) {
-    out.push_str(&format!("[{table}]\nclass = 0x{:02X}\nid = 0x{:02X}\nsize = 0x{:02X}\n", c.class, c.id, c.size));
+    use std::fmt::Write as _;
+    let _ = writeln!(out,"[{table}]\nclass = 0x{:02X}\nid = 0x{:02X}\nsize = 0x{:02X}", c.class, c.id, c.size);
     if !c.args.is_empty() {
         let args: Vec<String> = c.args.iter().map(|b| format!("0x{b:02X}")).collect();
-        out.push_str(&format!("args = [{}]\n", args.join(", ")));
+        let _ = writeln!(out,"args = [{}]", args.join(", "));
     }
     if let Some(tx) = c.transaction_id {
-        out.push_str(&format!("transaction_id = 0x{tx:02X}\n"));
+        let _ = writeln!(out,"transaction_id = 0x{tx:02X}");
     }
     out.push('\n');
 }
@@ -684,52 +685,51 @@ pub fn emit_toml(s: &Synthesis) -> String {
 /// byte-shaped identically to a synthesized one — only the notes differ. Producing the file from
 /// the def means the healed tx (already set on `def`) appears in the `transaction_id = …` line.
 fn emit(d: &DeviceDef, notes: &EmitNotes) -> String {
+    use std::fmt::Write as _;
     let mut out = String::new();
-    out.push_str(&format!(
+    let _ = write!(out,
         "# Device definition — {} (AUTO-SYNTHESIZED by probing the device's getter space\n\
          # through its wire dialect; every command below answered on the real hardware).\n",
         comment_safe(&d.name)
-    ));
+    );
     if !notes.serial.is_empty() {
-        out.push_str(&format!("# Probed unit serial: {}\n", comment_safe(&notes.serial)));
+        let _ = writeln!(out,"# Probed unit serial: {}", comment_safe(&notes.serial));
     }
-    out.push_str(&format!(
+    let _ = write!(out,
         "# Measured command round-trip: ~{}ms -> stream_wait_us = {}.\n\
          # This file is CONFIG, not discovery: edit freely (it is never overwritten), or copy\n\
          # it into devices/ to promote it to a curated def that shadows this one.\n\
          # HEURISTIC fields worth checking on a new board:\n",
         notes.roundtrip_ms, d.stream_wait_us
-    ));
+    );
     for line in &notes.heuristic_lines {
         out.push_str(line);
         out.push('\n');
     }
     out.push('\n');
-    out.push_str(&format!("name = \"{}\"\n", toml_escape(&d.name)));
-    out.push_str(&format!("codename = \"{}\"\n", toml_escape(&d.codename)));
+    let _ = writeln!(out,"name = \"{}\"", toml_escape(&d.name));
+    let _ = writeln!(out,"codename = \"{}\"", toml_escape(&d.codename));
     // `dialect` serde-defaults to "razer" on load, so razer auto files OMIT it (zero on-disk churn —
     // the generalization renames nothing and rewrites no bytes for the existing family). A non-razer
     // def MUST emit it: without the tag a reload would default it to "razer" and route the device's
     // bytes through the wrong exec loop. ("razer" is the serde default in `registry::default_dialect`.)
     if d.dialect != "razer" {
-        out.push_str(&format!("dialect = \"{}\"\n", toml_escape(&d.dialect)));
+        let _ = writeln!(out,"dialect = \"{}\"", toml_escape(&d.dialect));
     }
-    out.push_str(&format!("vendor_id = 0x{:04X}\n", d.vendor_id));
-    out.push_str(&format!("transaction_id = 0x{:02X}\n", d.transaction_id));
+    let _ = writeln!(out,"vendor_id = 0x{:04X}", d.vendor_id);
+    let _ = writeln!(out,"transaction_id = 0x{:02X}", d.transaction_id);
     if d.stream_wait_us > 0 {
-        out.push_str(&format!("stream_wait_us = {}\n", d.stream_wait_us));
+        let _ = writeln!(out,"stream_wait_us = {}", d.stream_wait_us);
     }
     out.push('\n');
     for m in &d.modes {
-        out.push_str(&format!(
-            "[[modes]]\nname = \"{}\"\nproduct_id = 0x{:04X}\n\n",
+        let _ = writeln!(out,"[[modes]]\nname = \"{}\"\nproduct_id = 0x{:04X}\n",
             toml_escape(&m.name), m.product_id
-        ));
+        );
     }
-    out.push_str(&format!(
-        "[control_interface]\nusage_page = 0x{:04X}\nusage = 0x{:04X}\nfeature_report_len = {}\n\n",
+    let _ = writeln!(out,"[control_interface]\nusage_page = 0x{:04X}\nusage = 0x{:04X}\nfeature_report_len = {}\n",
         d.control_interface.usage_page, d.control_interface.usage, d.control_interface.feature_report_len
-    ));
+    );
     if d.commands.is_empty() {
         // `commands` has no `#[serde(default)]` (a load-time typo'd/truncated table should fail
         // loudly, not silently deserialize to empty) — so a genuinely EMPTY map (e.g. razer-audio's
@@ -745,13 +745,12 @@ fn emit(d: &DeviceDef, notes: &EmitNotes) -> String {
             Protocol::Matrix => "matrix",
             Protocol::Legacy => "legacy",
         };
-        out.push_str(&format!(
-            "[lighting]\nprotocol = \"{proto}\"\nrows = {}\ncols = {}   # HEURISTIC guess — refine for full custom-frame coverage\nvarstore = 0x{:02X}\nled_id = 0x{:02X}\ncustom_id = 0x{:02X}\n\n",
+        let _ = writeln!(out,"[lighting]\nprotocol = \"{proto}\"\nrows = {}\ncols = {}   # HEURISTIC guess — refine for full custom-frame coverage\nvarstore = 0x{:02X}\nled_id = 0x{:02X}\ncustom_id = 0x{:02X}\n",
             l.rows, l.cols, l.varstore, l.led_id, l.custom_id
-        ));
+        );
         out.push_str("[lighting.effects]\n");
         for (k, v) in &l.effects {
-            out.push_str(&format!("{k} = 0x{v:02X}\n"));
+            let _ = writeln!(out,"{k} = 0x{v:02X}");
         }
         out.push('\n');
         emit_cmd(&mut out, "lighting.effect", &l.effect);
@@ -808,7 +807,7 @@ pub fn heal_auto_tx(dialect_id: &str, pid: u16, def: &DeviceDef, verified_tx: u8
     // reload expects it. create_dir_all mirrors adopt_filtered (the dir already exists since the
     // def was loaded from it, but a mid-run delete must not turn the heal into a panic).
     let file = auto_def_path(dialect_id, pid);
-    std::fs::create_dir_all(file.parent().expect("auto path has a parent"))
+    std::fs::create_dir_all(file.parent().ok_or_else(|| anyhow::anyhow!("auto path has no parent"))?)
         .and_then(|()| std::fs::write(&file, text))
         .with_context(|| format!("healing {} failed", file.display()))?;
     Ok(())
@@ -941,7 +940,7 @@ fn adopt_filtered(reg: &Registry, only: Option<&[AdoptKey]>) -> Result<Adoption>
         // different exec loops. Assignment makes the mismatch unrepresentable instead.)
         synth.def.dialect = d.id().to_string();
         tried.push(key);
-        let write = std::fs::create_dir_all(file.parent().expect("auto path has a parent"))
+        let write = std::fs::create_dir_all(file.parent().ok_or_else(|| anyhow::anyhow!("auto path has no parent"))?)
             .and_then(|()| std::fs::write(&file, emit_toml(&synth)));
         match write {
             Ok(()) => out.adopted.push(Adopted {

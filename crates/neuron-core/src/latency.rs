@@ -495,6 +495,7 @@ pub fn write_crash_summary(w: &mut dyn std::io::Write) {
 /// "this is fast" are very different answers, and hiding the first would let a mis-wired
 /// instrument read as a clean bill of health.
 pub fn report() -> String {
+    use std::fmt::Write as _;
     let mut out = String::from(
         "stage             count      mean      p50      p90      p99      max\n\
          ---------------------------------------------------------------------\n",
@@ -502,11 +503,10 @@ pub fn report() -> String {
     for h in STAGES {
         let n = h.count();
         if n == 0 {
-            out.push_str(&format!("{:<16} {:>6}   (no samples)\n", h.label, 0));
+            let _ = writeln!(out,"{:<16} {:>6}   (no samples)", h.label, 0);
             continue;
         }
-        out.push_str(&format!(
-            "{:<16} {:>6} {:>9} {:>8} {:>8} {:>8} {:>8}\n",
+        let _ = writeln!(out,"{:<16} {:>6} {:>9} {:>8} {:>8} {:>8} {:>8}",
             h.label,
             n,
             fmt_us(h.mean_us()),
@@ -514,7 +514,7 @@ pub fn report() -> String {
             fmt_us(h.quantile_us(0.90)),
             fmt_us(h.quantile_us(0.99)),
             fmt_us(h.max_us()),
-        ));
+        );
     }
     out
 }

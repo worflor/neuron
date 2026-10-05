@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! NON-DESTRUCTIVE stress tests for the PYRUNTIME dimension — the bundled-CPython lifecycle the macro
 //! sidecar runs on: extraction (atomic, idempotent, concurrent-safe), the slim runtime's stdlib
 //! completeness, host-script co-location, and the warm sidecar's spawn / crash / respawn / circuit-
@@ -25,6 +27,7 @@
 //! reachable contracts (idempotence, atomic-temp cleanup) and recommend the seam in the report.
 //!
 //! Skips cleanly (not a failure) when no python runtime is resolvable.
+
 
 use neuron::macros::{ensure_runtime, macro_host, BeaconEvent, Context, MacroHost};
 use std::path::Path;
@@ -77,7 +80,7 @@ fn cx(app: &str) -> Context {
 struct Defer<F: FnMut()>(F);
 impl<F: FnMut()> Drop for Defer<F> {
     fn drop(&mut self) {
-        (self.0)()
+        (self.0)();
     }
 }
 
@@ -231,7 +234,7 @@ fn recv_ask(rx: &Receiver<BeaconEvent>, dur: Duration) -> (u64, String) {
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
             Ok(BeaconEvent::Ask { pid, macro_id, .. }) => return (pid, macro_id),
-            Ok(_) => continue,
+            Ok(_) => {},
             Err(_) => panic!("timed out waiting for an Ask event"),
         }
     }
@@ -247,7 +250,7 @@ fn wait_retire_all(rx: &Receiver<BeaconEvent>, dur: Duration) -> bool {
         }
         match rx.recv_timeout(left) {
             Ok(BeaconEvent::RetireDomain { mode: neuron::macros::MacroMode::Raw }) => return true,
-            Ok(_) => continue,
+            Ok(_) => {},
             Err(_) => return false,
         }
     }
@@ -416,7 +419,7 @@ fn pyruntime_sidecar_stress_e2e() {
         );
         // no corruption: the kept prefix is "LONGLINE-" followed only by the 'X' payload.
         assert!(
-            line.strip_prefix("LONGLINE-").map(|tail| tail.bytes().all(|b| b == b'X')).unwrap_or(false),
+            line.strip_prefix("LONGLINE-").is_some_and(|tail| tail.bytes().all(|b| b == b'X')),
             "the truncated line must be clean (prefix + only the payload bytes): {:?}",
             &line[..line.len().min(40)]
         );
@@ -474,7 +477,7 @@ fn pyruntime_sidecar_stress_e2e() {
         assert_ne!(new, 0);
         // the reader hit EOF and the host transparently re-warmed: a fire works on the new pid.
         let r = host.invoke("pr_pid", &cx("after5"));
-        assert_eq!(num_after(&r, "pid="), Some(new as u64), "the respawned sidecar serves invokes: {r}");
+        assert_eq!(num_after(&r, "pid="), Some(u64::from(new)), "the respawned sidecar serves invokes: {r}");
         // ensure_runtime is idempotent across the respawn — NO re-extraction, identical paths.
         let new_rt = ensure_runtime().expect("runtime resolves after respawn");
         assert_eq!(new_rt.python, old_rt.python, "ensure_runtime() must reuse the extracted interpreter across respawns");
@@ -514,7 +517,7 @@ fn pyruntime_sidecar_stress_e2e() {
             n.iter().any(|(_, t)| t.contains(&format!("mockkey='{KEY_NO_OP}'"))),
             "a mock fire suppresses input even under armed (per-fire gate): {n:?}"
         );
-        assert_eq!(num_after(&host.invoke("pr_pid", &cx("p")), "pid="), Some(new as u64), "same respawned pid throughout");
+        assert_eq!(num_after(&host.invoke("pr_pid", &cx("p")), "pid="), Some(u64::from(new)), "same respawned pid throughout");
         host.set_armed(false);
         host.unregister("pr_armed");
         host.unregister("pr_mockkey");

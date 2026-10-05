@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! End-to-end proof of the Macro Host's load-bearing claims against the REAL python sidecar:
 //!   * WARM PERSISTENCE — one sidecar serves many fires with NO respawn (the same os.getpid()
 //!     every time), so a trigger never pays a spawn/import cost. This is the real-time guarantee.

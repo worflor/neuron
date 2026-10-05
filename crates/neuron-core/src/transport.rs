@@ -274,7 +274,7 @@ impl WireLock {
         #[cfg(windows)]
         let os_held = self.os.as_ref().is_some_and(windows_hid::OsWireMutex::acquire);
         #[cfg(target_os = "linux")]
-        let os_held = self.os.as_ref().is_some_and(|m| m.acquire());
+        let os_held = self.os.as_ref().is_some_and(hidraw::OsWireFlock::acquire);
         WireGuard {
             _local: local,
             #[cfg(windows)]

@@ -342,7 +342,7 @@ impl<'a> DeviceSession<'a> {
         Ok(self
             .by_command
             .get(key)
-            .expect("device cache was just populated"))
+            .ok_or_else(|| anyhow::anyhow!("device cache was just populated"))?)
     }
 
     /// Resolve and cache the first connected device exposing `cmd`.

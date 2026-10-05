@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! NON-DESTRUCTIVE stress tests for the POCKET subsystem (`neuron::pocket`) — the macro spine's
 //! "portable clipboard" register. The 21 stress cases below cover the gaps the audit flagged: the
 //! arm/disarm gate, the full `activate()` move table (stash / restore / swap / nothing), durable vs
@@ -19,6 +21,7 @@
 //! the process cwd are all PROCESS-GLOBAL, so the phases run serially (no intra-process races), the
 //! way the project's other sidecar/e2e tests are structured.
 
+
 use neuron::pocket::{
     self, activate, generation, sigil_of, sigil_svg_of, view_of, views, ClipFormat, Pocket,
 };
@@ -32,7 +35,7 @@ const DISK_DIR: &str = "runtime/pockets";
 
 /// UTF-16LE bytes (NUL-terminated) — a CF_UNICODETEXT payload, like the OS clipboard holds.
 fn utf16le(s: &str) -> Vec<u8> {
-    let mut b: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let mut b: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
     b.extend_from_slice(&[0, 0]);
     b
 }

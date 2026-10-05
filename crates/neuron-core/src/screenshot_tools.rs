@@ -271,7 +271,7 @@ mod tests {
         for path in &paths {
             match path.name {
                 "gnome-bridge" | "grim" | "spectacle" | "x11-tool" => {
-                    assert!(path.exact, "{} claims to be inexact", path.name)
+                    assert!(path.exact, "{} claims to be inexact", path.name);
                 }
                 other => assert!(!path.exact, "{other} is listed as exact with no arm behind it"),
             }

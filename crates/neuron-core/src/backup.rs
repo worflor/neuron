@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn identical_snapshots_have_no_diff() {
         let s = snap(vec![(0x00, 0x82, "AA"), (0x07, 0x83, "01 2C")]);
-        assert!(s.diff(&s.clone()).is_empty());
+        assert_eq!(s.diff(&s.clone()), []);
     }
 
     #[test]

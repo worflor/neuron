@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! Part A — deterministic micro-bench of the lighting render path (NO GUI).
 //!
 //! Times, in MICROSECONDS, with a warmup then N≈2000 iterations (avg · p50 · max):
@@ -16,6 +18,7 @@
 //!
 //! 6×22 is the real BlackWidow Chroma V2 matrix (132 cells), so these numbers are the per-call
 //! cost the live page pays.
+
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};

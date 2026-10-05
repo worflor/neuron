@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! NON-DESTRUCTIVE stress tests for the macro PARSER + codegen — the two-way bridge between a macro's
 //! Python source and the typed [`MacroNode`] tree (`parse_macro` in the warm `CPython` sidecar; the
 //! Rust inverse [`nodes_to_source`]). Covers the audit gaps: deep expression/flow nesting, Unicode in
@@ -12,6 +14,7 @@
 //! with input DISARMED, and the macros dir is isolated to a private temp cwd and cleaned up. The
 //! pure-Rust phases (codegen + summarize) need no sidecar and run unconditionally; the round-trip /
 //! parse-load phases need the bundled `CPython` and skip cleanly if it can't materialize.
+
 
 use neuron::macros::macro_host::FIRE_BUDGET;
 use neuron::macros::{

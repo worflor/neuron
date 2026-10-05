@@ -347,8 +347,9 @@ fn backup_degraded_bytes(path: &Path, raw: &[u8]) {
                         let _ = std::fs::remove_file(&tmp);
                         return;
                     }
-                    Ok(_) => continue, // occupied by a DIFFERENT original — never clobber, advance
-                    Err(_) => continue, // unreadable slot — occupancy UNKNOWN, treat as occupied, skip
+                    // Occupied by a DIFFERENT original (never clobber), or unreadable
+                    // (occupancy UNKNOWN — treat as occupied): either way skip this slot.
+                    Ok(_) | Err(_) => {}
                 }
             }
             Err(_) => {
@@ -428,7 +429,6 @@ fn write_tmp(dir: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> 
                 // a stale same-named temp survived (crash / PID reuse) — never reuse it, try the
                 // next sequence number instead.
                 last_err = Some(e);
-                continue;
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
@@ -454,7 +454,7 @@ fn preserve_unreadable_original(path: &Path) {
                 eprintln!("neuron: preserved the unreadable original as {} (hard link)", slot.display());
                 return;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue, // occupied — never clobber
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}, // occupied — never clobber
             Err(e) => {
                 eprintln!(
                     "neuron: could not link a backup of {} ({e}) — proceeding WITHOUT one; the \
@@ -488,7 +488,7 @@ fn write_to_temp_fallback(path: &Path, raw: &[u8]) {
                 eprintln!("neuron: preserved the malformed original as {} instead", candidate.display());
                 return;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue, // reused name — advance
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}, // reused name — advance
             Err(e2) => {
                 eprintln!(
                     "neuron: could not back up {} either ({e2}) — proceeding WITHOUT a backup; \
@@ -563,10 +563,9 @@ fn next_bad_slot(path: &Path, bytes: &[u8]) -> BadSlot {
                     "neuron: backup slot {} is unreadable ({e}); leaving it untouched",
                     p.display()
                 );
-                continue;
             }
             Ok(existing) if existing == bytes => return BadSlot::AlreadySaved, // already safe
-            Ok(_) => continue,                                  // occupied by a DIFFERENT original — keep it
+            Ok(_) => {}, // occupied by a DIFFERENT original — keep scanning
         }
     }
     BadSlot::Full // all nine slots hold distinct originals; no sibling slot may be overwritten
@@ -638,7 +637,6 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 last_err = Some(e);
-                continue;
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp); // don't leave a stray temp on failure

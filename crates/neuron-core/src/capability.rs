@@ -531,7 +531,7 @@ mod tests {
         let err = set_brightness(&d, 50, Store::Persist)
             .expect_err("a write without a getter must stop before transport I/O");
         assert!(err.to_string().contains("has no read-back getter"));
-        assert!(phantom.asked().is_empty());
+        assert_eq!(phantom.asked(), []);
     }
 
     #[test]
@@ -548,7 +548,7 @@ mod tests {
         let err = set_brightness(&d, 50, Store::Persist)
             .expect_err("a malformed verification prefix must stop before transport I/O");
         assert!(err.to_string().contains("invalid verification prefix"));
-        assert!(phantom.asked().is_empty());
+        assert_eq!(phantom.asked(), []);
     }
 
     #[test]

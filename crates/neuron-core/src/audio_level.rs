@@ -280,13 +280,12 @@ mod imp {
                     self.last_failure = Some(std::time::Instant::now());
                 }
             }
-            match self.meter.as_ref()?.try_peak() {
-                Some(p) => Some(p),
+            if let Some(p) = self.meter.as_ref()?.try_peak() {
+                Some(p)
+            } else {
                 // a failure HRESULT means the endpoint died → drop the handle so the next tick re-opens.
-                None => {
-                    self.meter = None;
-                    None
-                }
+                self.meter = None;
+                None
             }
         }
     }

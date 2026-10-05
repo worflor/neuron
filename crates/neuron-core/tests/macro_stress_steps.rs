@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! NON-DESTRUCTIVE EXECUTION stress tests for every macro STEP type, run against the REAL warm
 //! CPython sidecar. The audit found ~11% execution coverage (only Ask/Notify were ever executed);
 //! this drives every action (Type/Press/KeyPress/Click/Scroll/MoveTo/Copy/Paste/Open/Focus/Wait/
@@ -19,6 +21,7 @@
 //!
 //! ONE monolithic test: the sidecar, the macro log ring, and the cwd are process-global, so phases
 //! run serially — the established pattern for this project's sidecar e2e tests.
+
 
 use neuron::macros::{macro_host, BeaconEvent, Context, MacroHost};
 use std::sync::mpsc::Receiver;
@@ -94,7 +97,7 @@ fn ask_run(
                 info = (text, options, detail);
                 break pid;
             }
-            Ok(_) => continue, // skip notify / retire noise
+            Ok(_) => {}, // skip notify / retire noise
             Err(e) => panic!("no Ask beacon arrived for {id}: {e}"),
         }
     };
@@ -345,7 +348,7 @@ fn run_step_phases(host: &MacroHost) {
     let r = run(host, "s_set_use", "def macro(ctx):\n    x = 'hello'\n    return x\n", &dflt);
     assert!(r.contains("hello"), "set var then use: {r}");
     let r = run(host, "s_set_over", "def macro(ctx):\n    x = 1\n    x = 2\n    return str(x)\n", &dflt);
-    assert!(r.contains("2"), "overwrite var: {r}");
+    assert!(r.contains('2'), "overwrite var: {r}");
     let r = run(host, "s_set_undef", "def macro(ctx):\n    return str(undefined_var)\n", &dflt);
     assert!(r.contains("error"), "undefined var raises NameError surfaced as an error: {r}");
     let logs = run_logs(host, "s_stop", "def macro(ctx):\n    neuron.notify('BEFORE')\n    return\n    neuron.notify('AFTER')\n", &dflt);
@@ -464,7 +467,7 @@ fn run_step_phases(host: &MacroHost) {
             let pid = loop {
                 match rx.recv_timeout(Duration::from_secs(15)) {
                     Ok(BeaconEvent::Ask { pid, .. }) => break pid,
-                    Ok(_) => continue,
+                    Ok(_) => {},
                     Err(e) => panic!("combo foreach-ask: missing prompt: {e}"),
                 }
             };

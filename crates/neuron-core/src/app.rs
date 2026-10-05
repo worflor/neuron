@@ -750,7 +750,7 @@ mod linux {
             x: &x,
             pid_atom: x.intern(d, b"_NET_WM_PID"),
             class_atom: x.intern(d, b"WM_CLASS"),
-            active: x.card32(d, root, active_atom).unwrap_or_default() as u64,
+            active: u64::from(x.card32(d, root, active_atom).unwrap_or_default()),
             windows: Vec::new(),
         };
         search.descend(d, root, walk, 0, MAX_DEPTH, MAX_WINDOWS);
@@ -799,7 +799,7 @@ mod linux {
         } else {
             // `_NET_ACTIVE_WINDOW` is one CARD32 on the ROOT window, read through the one helper every
             // single-value property goes through.
-            x.card32(d, root, active_atom).map(|window| window as u64).filter(|window| *window != 0)
+            x.card32(d, root, active_atom).map(u64::from).filter(|window| *window != 0)
         };
         // SAFETY: symmetric close of the handle opened above, same thread.
         unsafe { (x.close)(d) };

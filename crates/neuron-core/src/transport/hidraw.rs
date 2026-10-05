@@ -161,7 +161,7 @@ const BUS_BLUETOOTH: u16 = 0x0005;
 fn stable_hash(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
-        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
 }
@@ -522,7 +522,7 @@ impl OsWireFlock {
     /// [`acquire`](Self::acquire) with an explicit wait budget — the production path always uses
     /// `WIRE_FLOCK_WAIT_MS`; tests use short budgets to prove blocking without stalling the suite.
     pub(super) fn acquire_for(&self, ms: u32) -> bool {
-        let deadline = Instant::now() + Duration::from_millis(ms as u64);
+        let deadline = Instant::now() + Duration::from_millis(u64::from(ms));
         loop {
             let ret = unsafe { libc::flock(self.fd, libc::LOCK_EX | libc::LOCK_NB) };
             if ret == 0 {
@@ -663,7 +663,7 @@ mod tests {
         // For len=91 (the razer_report feature length): dir=3, type='H'=0x48, nr=0x07, size=91.
         let got = feature_ioctl(HIDIOCGFEATURE_NR, 91);
         let want: u32 = (3u32 << 30) | (91u32 << 16) | (0x48u32 << 8) | 0x07;
-        assert_eq!(got, want as libc::c_ulong);
+        assert_eq!(got, libc::c_ulong::from(want));
     }
 
     #[test]
@@ -799,7 +799,7 @@ mod tests {
         );
 
         // A missing class root is an empty bus, not a failure.
-        assert!(enumerate_in(&base.join("class").join("nope")).expect("enumerate").is_empty());
+        assert_eq!(enumerate_in(&base.join("class").join("nope")).expect("enumerate").len(), 0);
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -66,7 +66,7 @@ impl Capture {
     pub fn write(&self, platform: &str) -> std::io::Result<std::path::PathBuf> {
         let path = Self::path(self.pid, platform);
         std::fs::create_dir_all(Self::dir())?;
-        let json = serde_json::to_string_pretty(self).expect("a Capture always serializes");
+        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         std::fs::write(&path, format!("{json}\n"))?;
         Ok(path)
     }

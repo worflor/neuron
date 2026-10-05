@@ -731,7 +731,7 @@ mod tests {
 
     #[test]
     fn roundtrip_empty_and_single() {
-        assert!(encode(&[]).is_empty());
+        assert_eq!(encode(&[]).len(), 0);
         round_trip(&[0x42]);
     }
 

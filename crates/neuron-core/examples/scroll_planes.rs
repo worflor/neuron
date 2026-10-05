@@ -41,7 +41,7 @@ fn main() -> anyhow::Result<()> {
             let read = |id| d.exec_dynamic(0x15, id, 0x02, &[0x00]).ok().map(|a| a[..6].to_vec());
             let now = (writes::device_mode(&d), read(0x80), read(0x81), read(0x87));
             if last.as_ref() != Some(&now) {
-                println!("{:?}", now);
+                println!("{now:?}");
                 last = Some(now);
             }
             std::thread::sleep(std::time::Duration::from_millis(250));

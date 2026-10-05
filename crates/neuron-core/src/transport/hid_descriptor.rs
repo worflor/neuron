@@ -471,11 +471,11 @@ mod tests {
     #[test]
     fn truncated_descriptor_does_not_panic() {
         let caps = parse(&[0x05]); // Usage Page item claiming 1 byte of data that isn't there
-        assert!(caps.is_empty());
+        assert_eq!(caps, []);
         let caps = parse(&[0xA1]); // Collection item, same story
-        assert!(caps.is_empty());
+        assert_eq!(caps, []);
         let caps = parse(&[]);
-        assert!(caps.is_empty());
+        assert_eq!(caps, []);
     }
 
     /// A descriptor declaring the largest Report Size and Report Count the item encoding allows,

@@ -274,8 +274,9 @@ impl Profile {
                     // profile file absent — but a rules-only sidecar may still occupy the key.
                     match std::fs::symlink_metadata(Self::rules_path(n)) {
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true, // truly absent → free
-                        Err(_) => false, // present-but-uninspectable → RESERVED
-                        Ok(_) => false, // orphan sidecar: no display name to verify → always RESERVED
+                        // An orphan sidecar (no display name to verify) or an uninspectable path:
+                        // either way the key is RESERVED, never a target.
+                        _ => false,
                     }
                 }
                 Err(_) => false, // present-but-uninspectable (e.g. permission denied) → RESERVED, never a target
@@ -694,7 +695,7 @@ impl Profile {
             let mut any = false;
             for (def, pid, path) in lit_devices(devices.registry()) {
                 if let Ok(d) = Device::open_path(def.clone(), pid, &path) {
-                    let l = def.lighting.clone().expect("lit device has lighting");
+                    let Some(l) = def.lighting.clone() else { continue };
                     let cells = crate::pattern::Compositor::from_defs(&self.lighting)
                         .render(l.rows, l.cols, 0.0);
                     let mut canvas = lighting::Canvas::new(l.rows, l.cols);
@@ -753,6 +754,7 @@ impl ApplyReport {
     /// match. Reporting what a write did NOT do is the same rule the device-write ledger follows.
     #[must_use]
     pub fn summary(&self) -> String {
+        use std::fmt::Write as _;
         let mut parts = self.applied.clone();
         if self.gaming_mode.any() {
             parts.push(format!(
@@ -772,7 +774,7 @@ impl ApplyReport {
         }
         let mut line = parts.join(", ");
         if !self.skipped.is_empty() {
-            line.push_str(&format!(" · skipped {}", self.skipped.join("; ")));
+            let _ = write!(line," · skipped {}", self.skipped.join("; "));
         }
         line
     }
@@ -1589,7 +1591,7 @@ mod tests {
             disable_alt_tab: true,
             ..Default::default()
         };
-        assert!(!p.is_empty());
+        assert_eq!(p.is_empty(), false);
         assert_eq!(p.summary(), "gaming");
     }
 
@@ -1633,7 +1635,7 @@ mod tests {
             name: "e".into(),
             ..Default::default()
         };
-        assert!(empty.is_empty());
+        assert_eq!(empty.is_empty(), true);
         assert_eq!(empty.summary(), "(empty)");
     }
 
@@ -1694,7 +1696,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         let _pin = crate::runroot::RunDirPin::to(&tmp);
         std::fs::create_dir_all(profiles_dir()).unwrap();
-        std::fs::create_dir(Profile::path("fps")).unwrap(); // remove_file must fail on a directory
+        std::fs::create_dir_all(Profile::path("fps")).unwrap(); // remove_file must fail on a directory
         let rules = b"# keep the user's binds\nrules = []\n";
         std::fs::write(Profile::rules_path("fps"), rules).unwrap();
 

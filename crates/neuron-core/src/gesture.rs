@@ -85,7 +85,7 @@ impl Vault {
             .iter()
             .find(|t| t.name == name)
             .map(|t| t.exemplar.as_slice())
-            .unwrap_or(&[])
+            .unwrap_or_default()
     }
 
     /// The CLOSEST template regardless of threshold — the autopredict primitive. Returns

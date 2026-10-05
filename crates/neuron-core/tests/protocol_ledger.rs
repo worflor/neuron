@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! The protocol ledger (`protocol/ledger.toml`) is the evidence record for every wire fact neuron
 //! relies on. These tests keep it honest: every opcode the device defs declare or the core sends
 //! has an entry, every grade is backed by the evidence it claims, and every write that isn't proven
 //! on hardware or on the wire is gated (or its missing gate is declared as debt).
+
 
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};

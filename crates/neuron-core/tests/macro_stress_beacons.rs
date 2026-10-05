@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! NON-DESTRUCTIVE stress tests for the BEACON dimension of the macro system — the two-part
 //! "prime, then activate" surface (`neuron.ask`/`choose`/`confirm`) and the radial answer-wheel
 //! geometry that the GUI uses to turn a flick into an option index.
@@ -19,6 +21,7 @@
 //!     key/click/device write can occur and the repo's macros dir is never touched.
 //!
 //! Skips cleanly (not a failure) when no python runtime is resolvable.
+
 
 use neuron::glyph::C;
 use neuron::macros::{macro_host, BeaconEvent, Context};
@@ -213,7 +216,7 @@ fn recv_ask(rx: &Receiver<BeaconEvent>, dur: Duration) -> AskInfo {
             Ok(BeaconEvent::Ask { pid, macro_id, text, options, detail, timeout_ms }) => {
                 return (pid, macro_id, text, options, detail, timeout_ms)
             }
-            Ok(_) => continue,
+            Ok(_) => {},
             Err(_) => panic!("timed out waiting for an Ask event"),
         }
     }
@@ -394,7 +397,7 @@ fn beacon_stress_e2e() {
                     retired = Some(pid);
                     break;
                 }
-                Ok(_) => continue,
+                Ok(_) => {},
                 Err(_) => break,
             }
         }
@@ -425,7 +428,7 @@ fn beacon_stress_e2e() {
         loop {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(BeaconEvent::Retire { pid: p }) if p == pid => break,
-                Ok(_) => continue,
+                Ok(_) => {},
                 Err(_) => panic!("expected a Retire for the timed-out prompt"),
             }
         }
@@ -530,7 +533,7 @@ fn beacon_stress_e2e() {
                     assert_eq!(Some(pid), short_pid, "only the SHORT prompt may retire");
                     break;
                 }
-                Ok(_) => continue,
+                Ok(_) => {},
                 Err(_) => panic!("expected the short prompt to retire on timeout"),
             }
         }
@@ -716,7 +719,7 @@ fn beacon_stress_e2e() {
                 Ok(BeaconEvent::RetireDomain { mode: neuron::macros::MacroMode::Bound }) => {
                     panic!("RAW crash retired the healthy BOUND prompt domain");
                 }
-                Ok(_) => continue,
+                Ok(_) => {},
                 Err(_) => break,
             }
         }

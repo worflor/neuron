@@ -1018,7 +1018,7 @@ mod tests {
         // the carried sample joins the next tick's first group
         decimate_into(&mut carry, &[7.0], 2, &mut out);
         assert_eq!(out, vec![3.0, 7.0, 2.0, 6.0]);
-        assert!(carry.is_empty());
+        assert_eq!(carry.len(), 0);
         // factor 1 is a plain append (no carry involvement)
         decimate_into(&mut carry, &[9.0, 9.0], 1, &mut out);
         assert_eq!(&out[4..], &[9.0, 9.0]);

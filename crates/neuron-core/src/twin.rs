@@ -335,7 +335,7 @@ impl Familiar {
         // ── 6. sync from mutual cross-surprise ─────────────────────────────
         // both directions low (each predicts the other) → high sync.
         const SYNC_SCALE: f32 = 6.0; // bits/byte that maps to "totally unpredictable"
-        let cross = ((pt_surprise + tp_surprise) * 0.5 / SYNC_SCALE).clamp(0.0, 1.0);
+        let cross = (f32::midpoint(pt_surprise, tp_surprise) / SYNC_SCALE).clamp(0.0, 1.0);
         let instant_sync = 1.0 - cross;
         self.sync = self.sync * 0.6 + instant_sync * 0.4;
 
@@ -492,7 +492,7 @@ impl Familiar {
     /// phrase and dare them to answer it whole.
     fn braid_storm(&mut self) -> Knockback {
         let mut ranked: Vec<&Motif> = self.ring.iter().collect();
-        ranked.sort_by(|a, b| b.total_energy().partial_cmp(&a.total_energy()).unwrap());
+        ranked.sort_by(|a, b| b.total_energy().partial_cmp(&a.total_energy()).unwrap_or(std::cmp::Ordering::Equal));
         let picks: Vec<Motif> = ranked.into_iter().take(3).cloned().collect();
         let ceil = self.mirror.ceiling();
         let voice = picks
@@ -762,9 +762,8 @@ fn clamp_density(onsets: &mut [Onset], max_density: f32) {
     if onsets.len() < 2 || max_density <= 0.0 {
         return;
     }
-    let dur = onsets
-        .last()
-        .unwrap()
+    let Some(last) = onsets.last() else { return };
+    let dur = last
         .t_ms
         .saturating_sub(onsets[0].t_ms)
         .max(1);

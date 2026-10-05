@@ -476,7 +476,7 @@ mod tests {
         let fire = build_layer(&m).unwrap();
         assert_eq!(fire.pattern, "heat");
         assert_eq!(fire.blend, Blend::Add);
-        assert!(check_layer(&fire).is_empty());
+        assert_eq!(check_layer(&fire), []);
 
         m = LayerMods { pattern: Some("uniform".into()), color: Some("ff0000".into()), ..LayerMods::default() };
         let red = build_layer(&m).unwrap();
@@ -552,7 +552,7 @@ mod tests {
         let moved = edit_stack(&pushed, &Edit::Move { from: 2, to: 0 }).unwrap();
         assert_eq!(moved[0], pushed[2], "destination is the final index after removal");
         let cleared = edit_stack(&moved, &Edit::Region { index: 0, cells: Vec::new() }).unwrap();
-        assert!(cleared[0].region.is_empty());
+        assert_eq!(cleared[0].region.len(), 0);
         assert!(edit_stack(&base, &Edit::Push { preset: Some("missing".into()), layer: None }).is_err());
         assert!(edit_stack(&base, &Edit::Pop).is_ok());
         assert!(edit_stack(&[], &Edit::Pop).is_err());
@@ -589,7 +589,7 @@ mod tests {
             after["presets"].as_array().unwrap().len() == pattern::presets().len(),
             "a corrupt saved effect must not take the preset catalog down with it"
         );
-        assert!(after["user_effects"].as_array().unwrap().is_empty());
+        assert_eq!(after["user_effects"].as_array().unwrap().len(), 0);
     }
 
     #[test]
@@ -602,7 +602,7 @@ mod tests {
         assert_eq!(profile.load().unwrap(), vec![layer.clone()]);
 
         let dev = LightTarget::Device(0x0221);
-        assert!(dev.load().unwrap().is_empty());
+        assert_eq!(dev.load().unwrap(), []);
         crate::manage::set_app_pref("phoenix", "false").unwrap();
         dev.save(std::slice::from_ref(&layer)).unwrap();
         assert_eq!(dev.load().unwrap(), vec![layer]);

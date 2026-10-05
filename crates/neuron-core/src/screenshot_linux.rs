@@ -210,7 +210,7 @@ fn portal_capture() -> Result<Vec<u8>, String> {
             "2".to_string(),
             "handle_token".to_string(),
             "s".to_string(),
-            token.clone(),
+            token,
             // interactive=false: the portal's own button is the consent. Passing true would add a second
             // one and confuse the user about what is being asked.
             "interactive".to_string(),
@@ -253,11 +253,11 @@ fn portal_capture() -> Result<Vec<u8>, String> {
         }
         if let Ok(answer) = response {
             match portal_response(&answer) {
-                Some(0) => {
-                    // Allowed, but the results did not arrive yet — one more turn of the loop.
+                Some(0) | None => {
+                    // Allowed-but-waiting, or a response that did not parse — one more turn
+                    // of the loop either way.
                 }
                 Some(_) => return Err("the XDG portal request was not allowed (the user cancelled it)".into()),
-                None => {}
             }
         }
         if std::time::Instant::now() >= deadline {
@@ -510,7 +510,7 @@ mod tests {
     /// stable question is about the directory it lands in.
     fn scratch_files() -> usize {
         std::fs::read_dir(scratch_dir())
-            .map(|entries| {
+            .map_or(0, |entries| {
                 entries
                     .flatten()
                     .filter(|entry| {
@@ -521,15 +521,13 @@ mod tests {
                     })
                     .count()
             })
-            .unwrap_or(0)
     }
 
     /// The folder the production scratch-path helper mints into.
     fn scratch_dir() -> std::path::PathBuf {
         super::scratch_path(super::CaptureTarget::Screen)
             .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf)
     }
 
 

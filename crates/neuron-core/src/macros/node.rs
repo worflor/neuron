@@ -261,6 +261,7 @@ const INDENT: &str = "    ";
 /// string value. Mirrors what Python's own `repr`/`ast.unparse` would accept on the way back in.
 #[must_use]
 pub fn py_str_literal(s: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -271,7 +272,7 @@ pub fn py_str_literal(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             // other ASCII control chars -> \xNN so the literal stays printable + valid.
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if (c as u32) < 0x20 => { let _ = write!(out,"\\x{:02x}", c as u32); },
             c => out.push(c),
         }
     }
@@ -320,19 +321,19 @@ fn emit_block(nodes: &[MacroNode], level: usize, out: &mut String) {
 
 /// Emit one node at `level`.
 fn emit_node(node: &MacroNode, level: usize, out: &mut String) {
+    use std::fmt::Write as _;
     match node {
         // ── actions ──────────────────────────────────────────────────────────────────────────
         MacroNode::Type { text, ghost, speed } => {
             indent(level, out);
             if *ghost {
                 let speed = speed.as_deref().unwrap_or("borderline");
-                out.push_str(&format!(
-                    "neuron.type_ghost({}, {})\n",
+                let _ = writeln!(out,"neuron.type_ghost({}, {})",
                     value_to_source(text),
                     py_str_literal(speed)
-                ));
+                );
             } else {
-                out.push_str(&format!("neuron.type_text({})\n", value_to_source(text)));
+                let _ = writeln!(out,"neuron.type_text({})", value_to_source(text));
             }
         }
         MacroNode::Press { keys } => {
@@ -342,31 +343,30 @@ fn emit_node(node: &MacroNode, level: usize, out: &mut String) {
                 .collect::<Vec<_>>()
                 .join(", ");
             indent(level, out);
-            out.push_str(&format!("neuron.hotkey({args})\n"));
+            let _ = writeln!(out,"neuron.hotkey({args})");
         }
         MacroNode::KeyPress { name } => {
             indent(level, out);
-            out.push_str(&format!("neuron.key({})\n", py_str_literal(name)));
+            let _ = writeln!(out,"neuron.key({})", py_str_literal(name));
         }
         MacroNode::Click { button } => {
             indent(level, out);
-            out.push_str(&format!("neuron.click({})\n", py_str_literal(button)));
+            let _ = writeln!(out,"neuron.click({})", py_str_literal(button));
         }
         MacroNode::Scroll { amount } => {
             indent(level, out);
-            out.push_str(&format!("neuron.scroll({})\n", value_to_source(amount)));
+            let _ = writeln!(out,"neuron.scroll({})", value_to_source(amount));
         }
         MacroNode::MoveTo { x, y } => {
             indent(level, out);
-            out.push_str(&format!(
-                "neuron.mouse_to({}, {})\n",
+            let _ = writeln!(out,"neuron.mouse_to({}, {})",
                 value_to_source(x),
                 value_to_source(y)
-            ));
+            );
         }
         MacroNode::Copy { text } => {
             indent(level, out);
-            out.push_str(&format!("neuron.clipboard_set({})\n", value_to_source(text)));
+            let _ = writeln!(out,"neuron.clipboard_set({})", value_to_source(text));
         }
         MacroNode::Paste => {
             indent(level, out);
@@ -375,24 +375,23 @@ fn emit_node(node: &MacroNode, level: usize, out: &mut String) {
         MacroNode::Open { command, capture } => {
             indent(level, out);
             match capture {
-                Some(name) => out.push_str(&format!(
-                    "{name} = neuron.run({}, wait=True)\n",
+                Some(name) => { let _ = writeln!(out,"{name} = neuron.run({}, wait=True)",
                     value_to_source(command)
-                )),
-                None => out.push_str(&format!("neuron.run({})\n", value_to_source(command))),
+                ); },
+                None => { let _ = writeln!(out,"neuron.run({})", value_to_source(command)); },
             }
         }
         MacroNode::Focus { window } => {
             indent(level, out);
-            out.push_str(&format!("neuron.focus({})\n", value_to_source(window)));
+            let _ = writeln!(out,"neuron.focus({})", value_to_source(window));
         }
         MacroNode::Wait { ms } => {
             indent(level, out);
-            out.push_str(&format!("neuron.sleep({})\n", value_to_source(ms)));
+            let _ = writeln!(out,"neuron.sleep({})", value_to_source(ms));
         }
         MacroNode::Notify { text } => {
             indent(level, out);
-            out.push_str(&format!("neuron.notify({})\n", value_to_source(text)));
+            let _ = writeln!(out,"neuron.notify({})", value_to_source(text));
         }
 
         // ── flow ─────────────────────────────────────────────────────────────────────────────
@@ -406,13 +405,12 @@ fn emit_node(node: &MacroNode, level: usize, out: &mut String) {
             // omit description= when it is the empty string literal (the unset default).
             let describe = !matches!(description, Value::Str { s } if s.is_empty());
             if describe {
-                out.push_str(&format!(
-                    "if neuron.ask({}, description={}):\n",
+                let _ = writeln!(out,"if neuron.ask({}, description={}):",
                     value_to_source(question),
                     value_to_source(description)
-                ));
+                );
             } else {
-                out.push_str(&format!("if neuron.ask({}):\n", value_to_source(question)));
+                let _ = writeln!(out,"if neuron.ask({}):", value_to_source(question));
             }
             emit_block(yes, level + 1, out);
             if !no.is_empty() {
@@ -423,7 +421,7 @@ fn emit_node(node: &MacroNode, level: usize, out: &mut String) {
         }
         MacroNode::If { cond, then_, else_ } => {
             indent(level, out);
-            out.push_str(&format!("if {}:\n", value_to_source(cond)));
+            let _ = writeln!(out,"if {}:", value_to_source(cond));
             emit_block(then_, level + 1, out);
             if !else_.is_empty() {
                 indent(level, out);
@@ -433,22 +431,22 @@ fn emit_node(node: &MacroNode, level: usize, out: &mut String) {
         }
         MacroNode::RepeatN { count, body } => {
             indent(level, out);
-            out.push_str(&format!("for _ in range({}):\n", value_to_source(count)));
+            let _ = writeln!(out,"for _ in range({}):", value_to_source(count));
             emit_block(body, level + 1, out);
         }
         MacroNode::RepeatWhile { cond, body } => {
             indent(level, out);
-            out.push_str(&format!("while {}:\n", value_to_source(cond)));
+            let _ = writeln!(out,"while {}:", value_to_source(cond));
             emit_block(body, level + 1, out);
         }
         MacroNode::ForEach { var, source, body } => {
             indent(level, out);
-            out.push_str(&format!("for {var} in {}:\n", value_to_source(source)));
+            let _ = writeln!(out,"for {var} in {}:", value_to_source(source));
             emit_block(body, level + 1, out);
         }
         MacroNode::SetVar { name, value } => {
             indent(level, out);
-            out.push_str(&format!("{name} = {}\n", value_to_source(value)));
+            let _ = writeln!(out,"{name} = {}", value_to_source(value));
         }
         MacroNode::Stop => {
             indent(level, out);

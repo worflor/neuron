@@ -235,8 +235,8 @@ fn execute_pocket_request(request: PocketRequest) -> Result<PocketReply, String>
         PocketRequest::Inspect { slot } => {
             pocket::validate_slot_name(&slot).map_err(str::to_string)?;
             let durable = pocket::metadata().into_iter().find(|(name, _, _, _)| name == &slot).is_some_and(|(_, durable, _, _)| durable);
-            let contents = pocket::inspect_bounded(&slot, MAX_POCKET_BYTES).map_err(|e| e.to_string())?.map(WirePocket::encode).transpose()?;
-            Ok(PocketReply::Pocket { slot: slot.clone(), durable, contents })
+            let contents = pocket::inspect_bounded(&slot, MAX_POCKET_BYTES)?.map(WirePocket::encode).transpose()?;
+            Ok(PocketReply::Pocket { slot, durable, contents })
         }
         PocketRequest::Delete { slot } => pocket::delete(&slot).map(|removed| PocketReply::Deleted { removed }),
         PocketRequest::History => Ok(PocketReply::History { entries: pocket::history_metadata().into_iter().map(|(index, formats, bytes)| HistoryMetadata { index, kind: metadata_kind(&formats).into(), formats, bytes }).collect() }),
@@ -393,13 +393,13 @@ mod tests {
     #[test]
     fn commands_round_trip_in_order_and_the_claim_empties_the_queue() {
         let _r = crate::authoring::test_run_root();
-        assert!(take().is_empty());
+        assert_eq!(take(), []);
         send(&Command::Reload).unwrap();
         send(&Command::ApplyProfile { name: "game".into() }).unwrap();
         assert!(pending());
         assert_eq!(take(), vec![Command::Reload, Command::ApplyProfile { name: "game".into() }]);
         assert!(!pending(), "claiming removes the queue: that is the acknowledgement");
-        assert!(take().is_empty());
+        assert_eq!(take(), []);
     }
 
     #[test]

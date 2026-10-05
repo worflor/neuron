@@ -2314,7 +2314,7 @@ impl Pattern for Flow {
                 // intensity: a SEPARATE, slower luminance undulation so bands stand out in depth.
                 let b1 = (nx * 1.1 - t2 * TAU * 0.8).sin();
                 let b2 = (ny * 1.7 + t3 * TAU * 1.3).sin();
-                let lum = 0.5 + 0.5 * (b1 * 0.6 + b2 * 0.4);
+                let lum = 0.5 + f32::midpoint(b1 * 0.6, b2 * 0.4);
                 let v = (0.30 + 0.70 * lum).clamp(0.0, 1.0);
                 cells[y * c + x] = Cell::new(u, v);
             }
@@ -2553,7 +2553,7 @@ fn heat_shimmer(x: usize, y: usize, t: f32, temp: f32) -> f32 {
     let (xf, yf) = (x as f32, y as f32);
     let a = (t * 6.5 + xf * 1.7 + yf * 0.9).sin();
     let b = (t * 9.3 + xf * 0.6 - yf * 1.3 + 2.0).sin();
-    let mix = 0.5 + 0.5 * (0.6 * a + 0.4 * b);
+    let mix = 0.5 + f32::midpoint(0.6 * a, 0.4 * b);
     let depth = 0.03 + 0.15 * temp.clamp(0.0, 1.0);
     (1.0 - depth + depth * mix).clamp(0.0, 1.0)
 }
@@ -3594,7 +3594,7 @@ mod tests {
     #[test]
     fn unknown_pattern_key_is_graceful() {
         assert!(make_pattern("nope").is_none());
-        assert!(pattern_params("nope").is_empty());
+        assert_eq!(pattern_params("nope").len(), 0);
         assert!(default_spectrum("nope").is_none());
         assert!(pattern_def("nope").is_none());
     }
@@ -3953,7 +3953,7 @@ mod tests {
         assert_eq!(d.spectrum, def.spectrum);
         assert_eq!(d.blend, def.blend);
         assert_eq!(d.enabled, def.enabled);
-        assert!(d.params.is_empty());
+        assert_eq!(d.params.0.len(), 0);
     }
 
     // ── the full registry — all thirteen shapes present ─────────────────────────────────────────
@@ -4931,7 +4931,7 @@ mod tests {
         // a partially-overhanging rect clamps to a sub-rect (rows 2..=3, cols 4..=5), not the full board.
         assert_eq!(region_from_rect(2, 4, 99, 99, 4, 6), vec![2 * 6 + 4, 2 * 6 + 5, 3 * 6 + 4, 3 * 6 + 5]);
         // a degenerate board → empty, no panic.
-        assert!(region_from_rect(0, 0, 0, 0, 0, 0).is_empty());
+        assert_eq!(region_from_rect(0, 0, 0, 0, 0, 0).len(), 0);
     }
 
     // ── Lighting Physics Upgrades (Touch Physics, Starlight, Fire, Ripple) ────────────────────────

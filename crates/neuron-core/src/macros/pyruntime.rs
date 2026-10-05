@@ -30,7 +30,6 @@
 //! resolves the sibling. python-build-standalone honours normal `sys.path` (unlike the Windows
 //! *embeddable* zip, which needs a `._pth`), so NO PYTHONPATH / `_pth` surgery is required.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -211,9 +210,8 @@ fn extract_interpreter(py_dir: &Path) -> Result<(), String> {
 /// Write `bytes` to `path` only if the file is absent or its contents differ — so the common warm
 /// path does no IO, and an app update with new host-script bytes refreshes them.
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Ok(mut f) = std::fs::File::open(path) {
-        let mut cur = Vec::new();
-        if f.read_to_end(&mut cur).is_ok() && cur == bytes {
+    if let Ok(cur) = std::fs::read(path) {
+        if cur == bytes {
             return Ok(());
         }
     }

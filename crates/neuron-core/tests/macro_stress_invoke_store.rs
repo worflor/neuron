@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! NON-DESTRUCTIVE stress tests for the INVOKE + STORE dimension of the macro system:
 //!   * `neuron.invoke(...)` — cross-macro composition (the sidecar holds every macro as a live fn):
 //!     synchronous return-value flow, fire-and-forget, the 16-deep cycle guard, missing targets,
@@ -20,6 +22,7 @@
 //! env var is set BEFORE the first host call so the sidecar inherits it at spawn.
 //!
 //! Skips cleanly (not a failure) when no python runtime is resolvable.
+
 
 use neuron::macros::{macro_host, Context};
 use serde_json::Value;
