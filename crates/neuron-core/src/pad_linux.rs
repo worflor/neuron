@@ -620,7 +620,7 @@ fn listen(pad: Pad) {
         hits.extend(device.observe(&pad_state.values(), now_ms()));
         crate::analog::publish_sticks(&pad.key, device.sticks());
         if last != hits {
-            last = hits.clone();
+            last.clone_from(&hits);
             crate::controls::inject_event(crate::controls::ControlEvent {
                 // A gamepad node carries no pid: there is no process behind it to name, and a pad bind
                 // is chosen by its button rather than by a product id. `None` says that honestly.

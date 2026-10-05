@@ -61,8 +61,6 @@ mod tests {
     #[test]
     fn umbrella_reexports_resolve() {
         // The whole weave system is reachable through the one umbrella, radial included.
-        let _radial: Option<RadialItem> = None;
-        let _vault_ty: Option<Vault> = None;
         assert_eq!(Weave::Radial.label(), "radial (simple)");
         assert_eq!(Weave::Glyph.label(), "glyph (rich)");
         // The resolver's default mode is Auto (branches radial vs glyph on geometry).

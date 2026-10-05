@@ -476,7 +476,11 @@ impl Report {
     /// Transparent hex preview (the "raw, transparent" motto) — what would hit the wire.
     #[must_use]
     pub fn preview(&self) -> String {
-        let a: String = self.args.iter().map(|b| format!("{b:02X} ")).collect();
+        use std::fmt::Write as _;
+        let mut a = String::new();
+        for b in &self.args {
+            let _ = write!(a, "{b:02X} ");
+        }
         // data_size is the explicit size if set (legacy fixed value) else the arg count.
         let ds = self.size.unwrap_or_else(|| self.args.len().min(80) as u8);
         format!(
@@ -503,16 +507,18 @@ pub fn render_frame(effect: Effect, rows: u8, cols: u8, phase: f32, base: Rgb) -
     let mut f = vec![Rgb::BLACK; n];
     match effect {
         Effect::Off => {}
-        Effect::Static => f.iter_mut().for_each(|c| *c = base),
+        Effect::Static => {
+            f.fill(base);
+        }
         Effect::Breathing => {
             // smooth raised-cosine glow, float precision: brightness 0->1->0
             let b = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
-            f.iter_mut().for_each(|c| *c = base.scale_f(b));
+            for c in &mut f { *c = base.scale_f(b); }
         }
         Effect::Spectrum => {
             // whole device cycles hue together (continuous; hue wraps in from_hsv)
             let c = Rgb::from_hsv(phase * 360.0, 1.0, 1.0);
-            f.iter_mut().for_each(|x| *x = c);
+            f.fill(c);
         }
         Effect::Wave => {
             // a travelling rainbow: hue = column position + time, scrolling smoothly
@@ -525,7 +531,7 @@ pub fn render_frame(effect: Effect, rows: u8, cols: u8, phase: f32, base: Rgb) -
         }
         Effect::Starlight | Effect::Reactive => {
             // not deterministically emulatable here; caller should prefer native.
-            f.iter_mut().for_each(|c| *c = base);
+            f.fill(base);
         }
     }
     f
@@ -1162,7 +1168,7 @@ impl Canvas {
         }
     }
     pub fn fill(&mut self, c: Rgb) {
-        self.px.iter_mut().for_each(|p| *p = c);
+        self.px.fill(c);
     }
     pub fn set(&mut self, row: u8, col: u8, c: Rgb) {
         let i = row as usize * self.cols as usize + col as usize;
@@ -1990,12 +1996,15 @@ mod tests {
         );
         assert_eq!(f.len(), 2);
         // degenerate dims return an empty/clean frame, never panic.
-        assert!(render_vitals(
-            Vitals { battery_pct: 50, charging: false, active_stage: 0, stage_count: 2 },
-            0,
-            0,
-            0.0
-        )
-        .is_empty());
+        assert_eq!(
+            render_vitals(
+                Vitals { battery_pct: 50, charging: false, active_stage: 0, stage_count: 2 },
+                0,
+                0,
+                0.0
+            )
+            .len(),
+            0
+        );
     }
 }

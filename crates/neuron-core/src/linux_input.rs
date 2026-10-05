@@ -399,7 +399,7 @@ pub fn virtual_for_device(device: &Device) -> std::io::Result<VirtualDevice> {
     let mut builder = VirtualDevice::builder()?.name("neuron replay input");
     if let Some(original) = device.supported_keys() {
         let mut keys = AttributeSet::<KeyCode>::new();
-        for key in original.iter() { keys.insert(key); }
+        for key in original { keys.insert(key); }
         for &(_, key) in KEYS { keys.insert(key); }
         builder = builder.with_keys(&keys)?;
     }

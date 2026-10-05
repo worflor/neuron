@@ -628,7 +628,7 @@ mod linux {
         windows: Vec<crate::desktop::Window>,
     }
 
-    impl<'a> Search<'a> {
+    impl Search<'_> {
         /// The tree walk. `XQueryTree` hands back a child array the caller must free, so each level is
         /// one short window: root's children, then each of those' children (the WM's reparenting
         /// frames are where a managed client actually lives), and no deeper.

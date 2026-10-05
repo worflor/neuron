@@ -94,10 +94,10 @@ fn concurrent_extraction_race() {
     // (interpreter-binary-exists short-circuit) + atomic temp→rename mean only one real extraction can
     // happen and EVERY thread must resolve the identical, valid runtime paths — no half-state, no
     // divergence.
-    let handles: Vec<_> = (0..12)
+    let results: Vec<_> = (0..12)
         .map(|_| std::thread::spawn(ensure_runtime))
+        .map(|h| h.join().expect("thread"))
         .collect();
-    let results: Vec<_> = handles.into_iter().map(|h| h.join().expect("thread")).collect();
 
     let oks: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
     if oks.is_empty() {
@@ -215,7 +215,7 @@ fn no_stale_extraction_temp_dirs() {
     if let Ok(rd) = std::fs::read_dir(&base) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".tmp") {
+            if name.to_ascii_lowercase().ends_with(".tmp") {
                 stale.push(name);
             }
         }
@@ -235,7 +235,7 @@ fn recv_ask(rx: &Receiver<BeaconEvent>, dur: Duration) -> (u64, String) {
         match rx.recv_timeout(left) {
             Ok(BeaconEvent::Ask { pid, macro_id, .. }) => return (pid, macro_id),
             Ok(_) => {},
-            Err(_) => panic!("timed out waiting for an Ask event"),
+            Err(e) => panic!("timed out waiting for an Ask event: {e:?}"),
         }
     }
 }
@@ -318,9 +318,7 @@ fn wait_respawn(host: &MacroHost, old: u32, pid_id: &str) -> u32 {
                 return p;
             }
         }
-        if Instant::now() >= deadline {
-            panic!("sidecar did not respawn with a new pid after crash (old={old})");
-        }
+        assert!(Instant::now() < deadline, "sidecar did not respawn with a new pid after crash (old={old})");
         std::thread::sleep(Duration::from_millis(150));
     }
 }

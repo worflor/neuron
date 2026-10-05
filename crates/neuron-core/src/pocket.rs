@@ -953,7 +953,7 @@ fn stage_disk(slot: &str, p: &Pocket) -> std::io::Result<Option<PathBuf>> {
     let temp = disk_dir().join(format!("{:016x}-{}-{nonce}.tmp", fnv1a(slot), std::process::id()));
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
     use std::io::Write;
-    if let Err(error) = file.write_all(&buf).and_then(|_| file.sync_all()) {
+    if let Err(error) = file.write_all(&buf).and_then(|()| file.sync_all()) {
         let _ = std::fs::remove_file(&temp);
         return Err(error);
     }
@@ -1717,6 +1717,9 @@ mod tests {
         assert!(!disk_path(&slot).exists(), "an old writer must not recreate a deleted durable slot");
     }
 
+    // PocketView carries no PartialEq/Debug by design (it borrows live state), so `is_empty()`
+    // is the only assertion available — the lint's assert_eq! spelling cannot name this type.
+    #[allow(clippy::assert_is_empty)]
     #[test]
     fn empty_view_is_empty() {
         let v = Pocket::empty().view();

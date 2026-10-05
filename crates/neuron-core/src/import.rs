@@ -364,7 +364,7 @@ pub fn import_synapse3(zip_bytes: &[u8]) -> Result<Imported> {
     // The profile name lives in Profiles/<guid>.xml; use it for the Neuron profile name.
     let profile_member = zip
         .file_names()
-        .find(|n| n.contains("Profiles/") && n.ends_with(".xml"))
+        .find(|n| n.contains("Profiles/") && n.to_ascii_lowercase().ends_with(".xml"))
         .map(std::string::ToString::to_string);
     let profile_name = profile_member
         .and_then(|n| read_member(&mut zip, &n))
@@ -376,7 +376,7 @@ pub fn import_synapse3(zip_bytes: &[u8]) -> Result<Imported> {
     // ── features: dispatch each Features/<profile>/<guid>.xml on its stable GUID ──────────────
     let feature_members: Vec<String> = zip
         .file_names()
-        .filter(|n| n.contains("Features/") && n.ends_with(".xml"))
+        .filter(|n| n.contains("Features/") && n.to_ascii_lowercase().ends_with(".xml"))
         .map(std::string::ToString::to_string)
         .collect();
 
@@ -415,7 +415,7 @@ pub fn import_chroma_effects(zip_bytes: &[u8]) -> Result<Imported> {
     // the last static frame wins (these exports are typically one effect file).
     let members: Vec<String> = zip
         .file_names()
-        .filter(|n| n.ends_with(".xml"))
+        .filter(|n| n.to_ascii_lowercase().ends_with(".xml"))
         .map(std::string::ToString::to_string)
         .collect();
     if members.is_empty() {

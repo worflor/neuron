@@ -217,7 +217,7 @@ fn collect(reader: mpsc::Receiver<Vec<u8>>, budget: Duration) -> Vec<u8> {
             Ok(chunk) => out.extend_from_slice(&chunk),
             // EOF (the reader finished and dropped its sender) or out of time — either way
             // the caller gets whatever arrived so far.
-            Err(mpsc::RecvTimeoutError::Disconnected) | Err(mpsc::RecvTimeoutError::Timeout) => return out,
+            Err(mpsc::RecvTimeoutError::Disconnected | mpsc::RecvTimeoutError::Timeout) => return out,
         }
     }
 }

@@ -3449,7 +3449,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("neuron_clipboard_macro_authoring_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let _pin = crate::runroot::RunDirPin::to(&dir);
+        let pin = crate::runroot::RunDirPin::to(&dir);
         crate::macros::macro_host::write_macro_file("rewrite", "def macro(ctx):\n    return ctx.clipboard\n").unwrap();
         let ops = vec![
             crate::clipboard_transform::TransformOp::Trim,
@@ -3463,7 +3463,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Vec<crate::clipboard_transform::TransformOp>>(&parameter).unwrap(), ops);
         let missing = serde_json::json!([{"op":"macro","id":"missing"}]).to_string();
         assert!(validate_action("clipboard-transform", &missing).unwrap_err().contains("no macro"));
-        drop(_pin);
+        drop(pin);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

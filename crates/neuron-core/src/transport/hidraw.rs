@@ -76,8 +76,7 @@ const IOC_SIZEMASK: u32 = 0x3FFF; // 14 bits
 fn feature_ioctl(nr: u32, len: usize) -> libc::c_ulong {
     let size = (len as u32) & IOC_SIZEMASK;
     let dir = IOC_WRITE | IOC_READ;
-    ((dir << IOC_DIRSHIFT) | (size << IOC_SIZESHIFT) | (HIDIOC_MAGIC << IOC_TYPESHIFT) | (nr << IOC_NRSHIFT))
-        as libc::c_ulong
+    u64::from((dir << IOC_DIRSHIFT) | (size << IOC_SIZESHIFT) | (HIDIOC_MAGIC << IOC_TYPESHIFT) | (nr << IOC_NRSHIFT)) as libc::c_ulong
 }
 
 fn last_os_error() -> std::io::Error {
@@ -224,20 +223,20 @@ fn usb_product_string(canonical_hidraw_path: &Path) -> Option<String> {
 /// HID interface is included, mirroring the Windows backend's unfiltered `enumerate`. A node this
 /// process can't fully read (races with unplug, a permission-locked file) is silently skipped,
 /// same as Windows' `query` returning `None`.
-pub fn enumerate() -> Result<Vec<HidDeviceInfo>> {
+pub fn enumerate() -> Vec<HidDeviceInfo> {
     enumerate_in(Path::new("/sys/class/hidraw"))
 }
 
 /// [`enumerate`] against an arbitrary hidraw class root, so the walk can be driven over a synthetic
 /// sysfs tree in tests. Nothing here opens `/dev`; it is pure filesystem reads plus descriptor
 /// parsing.
-fn enumerate_in(class_root: &Path) -> Result<Vec<HidDeviceInfo>> {
+fn enumerate_in(class_root: &Path) -> Vec<HidDeviceInfo> {
     let mut out = Vec::new();
     let entries = match std::fs::read_dir(class_root) {
         Ok(d) => d,
         // No hidraw class at all (module not loaded, or a non-Linux-HID system) — an honest empty
         // bus, matching how the Windows backend reports "nothing found" rather than erroring.
-        Err(_) => return Ok(out),
+        Err(_) => return out,
     };
     for entry in entries.flatten() {
         let device_dir = entry.path().join("device");
@@ -273,7 +272,7 @@ fn enumerate_in(class_root: &Path) -> Result<Vec<HidDeviceInfo>> {
             });
         }
     }
-    Ok(out)
+    out
 }
 
 // ── poll-bounded read, shared by the Transport's read_input and InputReader ──────────────────────
@@ -298,7 +297,7 @@ fn poll_read(fd: RawFd, buf: &mut [u8], timeout_ms: i32) -> Result<Option<usize>
         if remaining_ms == 0 && Instant::now() >= deadline {
             return Ok(None); // deadline exhausted, possibly across several EINTR retries
         }
-        let ret = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
+        let ret = unsafe { libc::poll(&raw mut pfd, 1, remaining_ms) };
         if ret < 0 {
             let err = last_os_error();
             if errno_of(&err) == libc::EINTR {
@@ -756,7 +755,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let canonical = fake_hidraw_node(&base, "1-2", "hidraw0", "0003:00001532:0000005A", TWO_COLLECTION_DESC, "Razer Naga V2 Pro");
 
-        let found = enumerate_in(&base.join("class").join("hidraw")).expect("enumerate");
+        let found = enumerate_in(&base.join("class").join("hidraw"));
         assert_eq!(found.len(), 2, "one entry per top-level collection");
 
         let vendor = &found[0];
@@ -789,17 +788,17 @@ mod tests {
 
         // I2C (bus 0x0018) — a laptop touchpad, not something to talk razer_report at.
         fake_hidraw_node(&base, "1-3", "hidraw1", "0018:00001532:0000005A", TWO_COLLECTION_DESC, "I2C HID");
-        assert!(enumerate_in(&class_root).expect("enumerate").is_empty(), "non-USB/BT buses are skipped");
+        assert!(enumerate_in(&class_root).is_empty(), "non-USB/BT buses are skipped");
 
         // A class entry with no readable device dir at all.
         std::fs::create_dir_all(class_root.join("hidraw9")).expect("bare node");
         assert!(
-            enumerate_in(&class_root).expect("enumerate").is_empty(),
+            enumerate_in(&class_root).is_empty(),
             "a node whose files can't be read is skipped, not an error"
         );
 
         // A missing class root is an empty bus, not a failure.
-        assert_eq!(enumerate_in(&base.join("class").join("nope")).expect("enumerate").len(), 0);
+        assert_eq!(enumerate_in(&base.join("class").join("nope")).len(), 0);
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -865,7 +864,7 @@ mod tests {
         }
 
         assert!(!by_pid.is_empty(), "no Razer devices present — nothing to capture");
-        for (pid, cap) in by_pid.iter_mut() {
+        for (pid, cap) in &mut by_pid {
             cap.collections = cap.reparse().expect("the captured descriptor re-parses");
             let path = cap.write("linux").expect("write fixture");
             println!(

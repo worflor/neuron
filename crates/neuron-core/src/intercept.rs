@@ -165,15 +165,13 @@ impl Interceptor {
         down: bool,
         pid: crate::registry::CanonicalPid,
     ) -> Option<Inject> {
-        let (pending, already_replayed) = if !down {
-            if let Some(pos) = self.late_ups.iter().position(|p| p.scancode == scancode) {
-                (self.late_ups.remove(pos)?, true)
-            } else {
-                let pos = self.pending.iter().position(|p| p.scancode == scancode && !p.down)?;
-                (self.pending.remove(pos)?, false)
-            }
-        } else {
+        let (pending, already_replayed) = if down {
             let pos = self.pending.iter().position(|p| p.scancode == scancode && p.down)?;
+            (self.pending.remove(pos)?, false)
+        } else if let Some(pos) = self.late_ups.iter().position(|p| p.scancode == scancode) {
+            (self.late_ups.remove(pos)?, true)
+        } else {
+            let pos = self.pending.iter().position(|p| p.scancode == scancode && !p.down)?;
             (self.pending.remove(pos)?, false)
         };
         let held_key = (scancode, pid);
@@ -414,6 +412,7 @@ static PAUSED: AtomicBool = AtomicBool::new(false);
 /// replayed before the pause takes effect. Call `true` at capture start and `false` at its end.
 pub fn set_paused(on: bool) {
     let _standdown = STANDDOWN_TRANSITION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The emission guard is held (not dropped) for the whole pause.
     let (pending, _emission) = {
         let mut state = EDGE_TRANSITION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         PAUSED.store(on, Ordering::SeqCst);
@@ -483,6 +482,8 @@ fn standing_down_for(active: bool, paused: bool) -> bool {
     !active || paused
 }
 
+// The four hook wants travel together at every call site; a struct would rename, not simplify.
+#[allow(clippy::fn_params_excessive_bools)]
 fn requested_hooks_installed(
     want_kbd: bool,
     want_mouse: bool,
@@ -511,10 +512,10 @@ pub fn configure(remaps: Vec<Remap>) {
     let want_kbd = remaps.iter().any(|r| r.from & MOUSE_PHYSKEY_BASE == 0);
     // A config swap stands down the old remaps and releases their held outputs before the new
     // rules can own an edge. No key already withheld from the desktop is discarded.
-    let (pending, _emission) = {
+    let (pending, emission) = {
         let mut state = EDGE_TRANSITION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         ACTIVE.store(false, Ordering::SeqCst);
-        let pending = if !state.disarming { take_transition_edges() } else { Vec::new() };
+        let pending = if state.disarming { Vec::new() } else { take_transition_edges() };
         let emission = (!pending.is_empty()).then(|| reserve_emission(&mut state));
         if emission.is_some() {
             while state.in_flight > 1 {
@@ -526,7 +527,7 @@ pub fn configure(remaps: Vec<Remap>) {
         (pending, emission)
     };
     for edge in pending { emit(edge); }
-    drop(_emission);
+    drop(emission);
     if any {
         let kbd_installed = if want_kbd {
             sys::install()
@@ -718,10 +719,10 @@ pub fn owns(page: u16, usage: u16, pid: u16) -> bool {
 /// Disarm the shim and uninstall both hooks (the desktop returns to normal instantly).
 pub fn deactivate() {
     let _standdown = STANDDOWN_TRANSITION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (pending, _emission) = {
+    let (pending, emission) = {
         let mut state = EDGE_TRANSITION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         ACTIVE.store(false, Ordering::SeqCst);
-        let pending = if !state.disarming { take_transition_edges() } else { Vec::new() };
+        let pending = if state.disarming { Vec::new() } else { take_transition_edges() };
         let emission = (!pending.is_empty()).then(|| reserve_emission(&mut state));
         if emission.is_some() {
             while state.in_flight > 1 {
@@ -736,7 +737,7 @@ pub fn deactivate() {
         (pending, emission)
     };
     for edge in pending { emit(edge); }
-    drop(_emission);
+    drop(emission);
     sys::uninstall();
     sys::uninstall_mouse();
 }

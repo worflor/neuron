@@ -35,7 +35,7 @@
 //! and NOT driven here, rather than quietly mapped onto the wrong motor.
 
 use crate::haptics::{Rumble, Sink};
-use evdev::{AttributeSetRef, Device, FFEffect, FFEffectCode, FFEffectData, FFEffectKind};
+use evdev::{AttributeSetRef, Device, FFEffect, FFEffectCode, FFEffectData, FFEffectKind, FFReplay, FFTrigger};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -89,8 +89,8 @@ fn data(rumble: &Rumble) -> FFEffectData {
     let (strong_magnitude, weak_magnitude) = magnitudes(rumble);
     FFEffectData {
         direction: 0,
-        trigger: Default::default(),
-        replay: Default::default(),
+        trigger: FFTrigger::default(),
+        replay: FFReplay::default(),
         kind: FFEffectKind::Rumble {
             strong_magnitude,
             weak_magnitude,

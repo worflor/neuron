@@ -191,7 +191,7 @@ fn run(mut my_gen: u64, mut source: String) {
                 false
             } else {
                 my_gen = st.gen;
-                source = st.source.clone();
+                source.clone_from(&st.source);
                 true
             };
         }

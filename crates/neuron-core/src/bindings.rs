@@ -71,17 +71,17 @@ impl Binding {
             "mic-gain" => format!(
                 "mic gain {:+}%{}",
                 self.delta_pct.unwrap_or(0.0),
-                dev(&self.device)
+                dev(self.device.as_ref())
             ),
             "mic-gain-set" => format!(
                 "mic gain = {}%{}",
                 self.pct.unwrap_or(0.0),
-                dev(&self.device)
+                dev(self.device.as_ref())
             ),
             "mic-mute" => format!(
                 "mic mute [{}]{}",
                 self.mode.as_deref().unwrap_or("toggle"),
-                dev(&self.device)
+                dev(self.device.as_ref())
             ),
             "run" => format!("run `{}`", self.cmd.as_deref().unwrap_or("")),
             other => format!("?{other}"),
@@ -100,7 +100,7 @@ impl Binding {
     }
 }
 
-fn dev(d: &Option<String>) -> String {
+fn dev(d: Option<&String>) -> String {
     d.as_ref().map(|s| format!(" [{s}]")).unwrap_or_default()
 }
 

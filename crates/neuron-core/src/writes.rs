@@ -1488,6 +1488,9 @@ impl GamingMode {
     /// source, but it IS a native profile field (the Key Guard's fourth toggle), so a profile carries
     /// it and apply restores it like the other three — no more special-cased live-only bolt-on.
     #[must_use]
+    // Four related toggles read better as one struct, but the positional form mirrors the
+    // profile TOML field order at every call site — changing it ripples across crates.
+    #[allow(clippy::fn_params_excessive_bools)]
     pub fn from_profile(
         disable_alt_tab: bool,
         disable_win: bool,

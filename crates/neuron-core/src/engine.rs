@@ -294,6 +294,7 @@ impl Engine {
     }
 
     /// Add a rule to a named `HyperShift` layer (builder-style). The layer is created on first use.
+    #[must_use]
     pub fn with_layer_rule(mut self, layer: impl Into<String>, rule: Rule) -> Self {
         self.layers.entry(layer.into()).or_default().push(rule);
         self
@@ -1031,13 +1032,16 @@ mod tests {
             vec!["comms".to_string()]
         );
         // An input with no layer rule activates nothing.
-        assert!(engine
-            .layers_activated_by(&Trigger::Input {
-                page: 0xAB,
-                usage: 0xCD,
-                pid: None
-            })
-            .is_empty());
+        assert_eq!(
+            engine
+                .layers_activated_by(&Trigger::Input {
+                    page: 0xAB,
+                    usage: 0xCD,
+                    pid: None
+                })
+                .len(),
+            0
+        );
     }
 
     #[test]

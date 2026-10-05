@@ -148,7 +148,7 @@ impl Layout {
 }
 
 fn button_index(name: &str) -> Option<u16> {
-    use button::*;
+    use button::{SOUTH, EAST, WEST, NORTH, LEFT_SHOULDER, RIGHT_SHOULDER, BACK, START, LEFT_STICK, RIGHT_STICK, DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT, HOME, CAPTURE};
     Some(match name {
         "south" => SOUTH,
         "east" => EAST,

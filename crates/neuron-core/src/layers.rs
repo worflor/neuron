@@ -416,7 +416,7 @@ pub fn edit_stack(stack: &[LayerDef], edit: &crate::action::LightingLayerOp) -> 
         }
         Edit::Region { index, cells } => {
             let i = at(*index, next.len())?;
-            next[i].region = cells.clone();
+            next[i].region.clone_from(cells);
         }
     }
     let issues = check_stack(&next);

@@ -171,9 +171,7 @@ def macro(ctx):
         {
             break;
         }
-        if std::time::Instant::now() >= deadline {
-            panic!("cross-domain wait=False never reached the BOUND target");
-        }
+        assert!(std::time::Instant::now() < deadline, "cross-domain wait=False never reached the BOUND target");
         std::thread::sleep(Duration::from_millis(20));
     }
 

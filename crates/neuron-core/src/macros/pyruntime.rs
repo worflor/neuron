@@ -90,7 +90,7 @@ pub fn ensure_runtime() -> Result<Runtime, String> {
         return Ok(rt.clone());
     }
 
-    let base = runtime_base()?; // <data>/neuron/runtime
+    let base = runtime_base(); // <data>/neuron/runtime
     let py_dir = base.join(format!("py-{PY_VER}-{PY_TRIPLE}"));
     let python = py_dir.join(python_rel());
 
@@ -125,9 +125,9 @@ pub fn ensure_runtime() -> Result<Runtime, String> {
 
 /// `<data-local>/neuron/runtime`, falling back to a stable temp-dir path if the platform has no
 /// data-local dir (headless/CI). Same path each run so the extract stays idempotent.
-fn runtime_base() -> Result<PathBuf, String> {
+fn runtime_base() -> PathBuf {
     let root = dirs::data_local_dir().unwrap_or_else(|| std::env::temp_dir().join("neuron-data"));
-    Ok(root.join("neuron").join("runtime"))
+    root.join("neuron").join("runtime")
 }
 
 /// The interpreter path INSIDE the extracted `python/` tree, per OS. python-build-standalone puts
@@ -249,6 +249,8 @@ mod tests {
     /// macro could touch (interpreter + encodings + tkinter) and DROP the prune list (.pdb,
     /// ensurepip, the test suite, pip). Reads the embedded bytes directly — no materialized runtime.
     #[test]
+    // `lp` below is lowercased before matching, so the extension checks already see `.PDB`.
+    #[allow(clippy::case_sensitive_file_extension_comparisons)]
     fn slim_tarball_keeps_essentials_drops_prune_list() {
         let gz = flate2::read::GzDecoder::new(PY_TARBALL);
         let mut ar = tar::Archive::new(gz);

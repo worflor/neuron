@@ -578,7 +578,7 @@ pub fn enumerate() -> Result<Vec<HidDeviceInfo>> {
         Policy::Denied => return Ok(Vec::new()),
         Policy::Real => {}
     }
-    platform_enumerate()
+    Ok(platform_enumerate())
 }
 
 /// Open one enumerated interface for feature-report conversations.
@@ -643,7 +643,7 @@ fn platform_open_reader(path: &DevicePath) -> Result<Box<dyn InputReader>> {
 }
 
 #[cfg(target_os = "linux")]
-fn platform_enumerate() -> Result<Vec<HidDeviceInfo>> {
+fn platform_enumerate() -> Vec<HidDeviceInfo> {
     hidraw::enumerate()
 }
 

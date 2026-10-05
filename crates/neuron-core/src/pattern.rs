@@ -1240,6 +1240,8 @@ fn key_scan_due(
 /// tall/full the flame climbs. Deterministic PRNG (no `rand`). The hard-won fire physics, re-expressed.
 #[derive(Default)]
 pub struct Heat {
+    // Domain name (the heat field of the Heat effect), not a stutter.
+    #[allow(clippy::struct_field_names)]
     heat: Vec<f32>,
     dims: (u8, u8),
     rng: u32,
@@ -2277,6 +2279,8 @@ pub struct Flow {
     // LIVE speed, so editing speed rescaled every accrued flow and JOLTED the whole field. We wrap `flow_t`
     // at 1000.0 — where the primary drift terms (×0.10/0.067/0.041) all land on integer sine-cycles, a
     // seamless reseed — which also keeps `flow_t` from the f32 precision death an unbounded integral hits.
+    // Domain name (flow time), not a stutter.
+    #[allow(clippy::struct_field_names)]
     flow_t: f32,
     last_t: f32,
 }
@@ -3823,11 +3827,11 @@ mod tests {
         // it SCROLLS: the same cell reads a different u a moment later.
         let u0 = match a.field(1, 4, 0.0) {
             Field::Scalar(c) => c[0].u,
-            _ => unreachable!(),
+            Field::Color(_) => unreachable!(),
         };
         let u1 = match a.field(1, 4, 3.0) {
             Field::Scalar(c) => c[0].u,
-            _ => unreachable!(),
+            Field::Color(_) => unreachable!(),
         };
         assert_ne!(u0, u1, "axis must scroll over time");
     }
@@ -3840,11 +3844,11 @@ mod tests {
         left.configure(&Params(BTreeMap::from([("direction".into(), 1.0)])));
         let fr = match right.field(1, 4, 0.0) {
             Field::Scalar(c) => c,
-            _ => unreachable!(),
+            Field::Color(_) => unreachable!(),
         };
         let fl = match left.field(1, 4, 0.0) {
             Field::Scalar(c) => c,
-            _ => unreachable!(),
+            Field::Color(_) => unreachable!(),
         };
         // → rises left→right; ← falls left→right (mirror).
         assert!(fr[0].u < fr[3].u);
@@ -3890,7 +3894,7 @@ mod tests {
         let mut p = def.make_pattern().expect("axis builds");
         match p.field(1, 4, 0.0) {
             Field::Scalar(c) => assert!(c[0].u > c[3].u, "the ← direction param took effect"),
-            _ => unreachable!(),
+            Field::Color(_) => unreachable!(),
         }
     }
 
@@ -4148,7 +4152,7 @@ mod tests {
             }
             match f {
                 Field::Scalar(c) => heat_top(&c, 8, 10),
-                _ => unreachable!(),
+                Field::Color(_) => unreachable!(),
             }
         };
         assert!(run(2.5) > run(0.4), "a denser fire climbs higher than a sparse one");
@@ -4167,7 +4171,7 @@ mod tests {
             }
             match f {
                 Field::Scalar(c) => heat_top(&c, 8, 10),
-                _ => unreachable!(),
+                Field::Color(_) => unreachable!(),
             }
         };
         assert!(
@@ -4181,7 +4185,7 @@ mod tests {
     fn scalar(f: Field) -> Vec<Cell> {
         match f {
             Field::Scalar(c) => c,
-            _ => panic!("expected a scalar field"),
+            Field::Color(_) => panic!("expected a scalar field"),
         }
     }
 
@@ -4793,7 +4797,7 @@ mod tests {
                 assert_eq!(px.len(), 12);
                 assert!(px.iter().all(|&c| c == Rgb::BLACK), "no source → a dark board");
             }
-            _ => panic!("vitals emits a Color field"),
+            Field::Scalar(_) => panic!("vitals emits a Color field"),
         }
         // Publish a full battery → the readout now lights the board.
         crate::lighting::publish_vitals(crate::lighting::Vitals {
@@ -4806,7 +4810,7 @@ mod tests {
             Field::Color(px) => {
                 assert!(px.iter().any(|&c| c != Rgb::BLACK), "a published source lights the readout");
             }
-            _ => panic!("vitals emits a Color field"),
+            Field::Scalar(_) => panic!("vitals emits a Color field"),
         }
         // Leave the global clean for any other test.
         crate::lighting::clear_vitals();

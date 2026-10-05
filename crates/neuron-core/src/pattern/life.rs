@@ -520,10 +520,8 @@ impl LifeSim {
                 let survives = self.live[i] && (neighbors == 2 || neighbors == 3);
                 let age = if survives {
                     self.age[i].saturating_add(1 + u8::from(self.sun(i) > 0.7))
-                } else if born {
-                    1
                 } else {
-                    0
+                    u8::from(born)
                 };
                 let nutrient_bonus = (self.nutrient[i] * 5.0) as u8;
                 let dies_old =
@@ -1939,7 +1937,7 @@ mod tests {
             .map(|(r, c)| u32::from(r) * 22 + u32::from(c)).collect::<Vec<_>>();
         for speed in [0.25, 1.0, 4.0] {
             for density in [0.25, 1.0, 3.0] {
-                let mut s = LifeSim::new(6, 22, 0x4C49_4645 ^ (6 << 8) ^ 22);
+                let mut s = LifeSim::new(6, 22, 0x4C49_4645 ^ (0x06 << 8) ^ 0x16);
                 s.speed = speed;
                 s.density = density;
                 s.set_visible_region(&region, 6, 22);

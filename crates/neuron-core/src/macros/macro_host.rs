@@ -1517,11 +1517,10 @@ impl MacroHost {
         if let Ok(mut g) = self.inner.try_lock() {
             if let Some(mode) = g.modes.get(id).copied() {
                 let warm = lane_session(&g, mode)
-                    .map(|s| {
+                    .is_some_and(|s| {
                         let st = s.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         st.warm && !st.dead
-                    })
-                    .unwrap_or(false);
+                    });
                 if warm {
                     let generation = g.generations.get(id).copied().unwrap_or(0);
                     // Warm-but-gone: the session died between the warmth check and the send. Requeue
@@ -1551,10 +1550,9 @@ impl MacroHost {
                 return self.queue_registered(
                     id, ctx, mock, (armed, arm_generation), expected_generation, mode,
                 );
-            } else {
-                drop(g);
-                return self.queue_discovery(id, ctx, mock, (armed, arm_generation));
             }
+            drop(g);
+            return self.queue_discovery(id, ctx, mock, (armed, arm_generation));
         }
         match self.published_definition(id) {
             PublishedDefinition::Found(mode, generation) => {
@@ -1623,9 +1621,9 @@ impl MacroHost {
             &MACRO_FIRE_SERVICE,
             "macro-fire-service",
             |rx| crate::worker::drain(rx, "macro-fire-service", |item: QueuedFire| {
-                let QueuedFire { _slot, kind } = item;
+                let QueuedFire { _slot: slot, kind } = item;
                 macro_host().dispatch_queued_fire(kind);
-                drop(_slot);
+                drop(slot);
             }),
         ) else { return false };
         tx.send(item).is_ok()
@@ -2003,7 +2001,8 @@ impl MacroHost {
             if pending.contains(&id) {
                 continue;
             }
-            if !g.manifest.contains_key(&id) {
+            if g.manifest.contains_key(&id) {
+            } else {
                 let Ok(mode) = mode_from_source(&src) else {
                     eprintln!("[macro] '{id}' has invalid execution policy; skipped until edited");
                     continue;
@@ -2031,18 +2030,6 @@ impl MacroHost {
                 g.manifest.insert(id.clone(), src);
                 g.modes.insert(id.clone(), mode);
                 g.generations.insert(id, generation);
-            } else {
-                if !g.generations.contains_key(&id) {
-                    let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-                    g.generations.insert(id.clone(), generation);
-                }
-                if !g.modes.contains_key(&id) {
-                    if let Some(src) = g.manifest.get(&id) {
-                        if let Ok(mode) = mode_from_source(src) {
-                            g.modes.insert(id.clone(), mode);
-                        }
-                    }
-                }
             }
         }
         let mut published = self.published
@@ -2711,8 +2698,8 @@ fn try_act() -> Option<ActPermit> {
 }
 
 fn run_act(
-    _mode: MacroMode,
-    _macro_id: &str,
+    mode: MacroMode,
+    macro_id: &str,
     verb: &str,
     arg: &Value,
     mock: bool,
@@ -2755,7 +2742,7 @@ fn run_act(
         _ => {}
     }
 
-    if let Some(result) = run_state_act(_macro_id, verb, arg) {
+    if let Some(result) = run_state_act(macro_id, verb, arg) {
         return result;
     }
     if verb == "invoke" {
@@ -2763,7 +2750,7 @@ fn run_act(
             return (false, json!({"found": false}).to_string());
         };
         return run_cross_invoke(
-            _mode, target, arg, mock, accepted_authority, arm_generation,
+            mode, target, arg, mock, accepted_authority, arm_generation,
         );
     }
 
@@ -3227,8 +3214,7 @@ fn reader_loop(
         assert_eq!(held.len(), MAX_CONCURRENT_ACTS as usize);
         assert!(
             try_act().is_none(),
-            "the ceiling is a ceiling: one more act is refused while {} are running",
-            MAX_CONCURRENT_ACTS
+            "the ceiling is a ceiling: one more act is refused while {MAX_CONCURRENT_ACTS} are running",
         );
         // Several at once is fine — that is the protocol.
         drop(held);

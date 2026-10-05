@@ -727,7 +727,7 @@ enum SpectrumRepr {
 
 // --- conversions: Spectrum <-> repr ---
 
-fn stop_to_repr(s: &Stop) -> StopRepr {
+fn stop_to_repr(s: Stop) -> StopRepr {
     StopRepr::Full {
         col: s.col.to_hex(),
         at: s.at,
@@ -828,7 +828,7 @@ impl FrameTable {
 fn frame_to_table(f: &Frame) -> FrameTable {
     let (motion, speed, depth, chaos) = motion_parts(&f.palette.motion);
     FrameTable {
-        stops: f.palette.stops.iter().map(stop_to_repr).collect(),
+        stops: f.palette.stops.iter().copied().map(stop_to_repr).collect(),
         motion,
         speed,
         depth,
@@ -865,7 +865,7 @@ impl Spectrum {
             // palette tier: explicit stops (+ motion if any, + interp if non-default)
             let (motion, speed, depth, chaos) = motion_parts(&pal.motion);
             return SpectrumRepr::Table(SpectrumTable {
-                stops: pal.stops.iter().map(stop_to_repr).collect(),
+                stops: pal.stops.iter().copied().map(stop_to_repr).collect(),
                 motion,
                 speed,
                 depth,

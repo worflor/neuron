@@ -70,6 +70,9 @@ pub struct EventMap {
     pub usage_page: u16,
     pub usage: u16,
     pub feature_len: u16,
+    // The value is currently zero-sized, but the MAP shape is the TOML format (`[events.reports]`
+    // maps report names to kinds) — a set would change every curated device file.
+    #[allow(clippy::zero_sized_map_values)]
     reports: BTreeMap<String, EventKind>,
 }
 

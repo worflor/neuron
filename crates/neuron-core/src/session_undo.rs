@@ -368,7 +368,7 @@ mod tests {
         assert_eq!(profile_entry("desktop".into(), "game".into()), Some(Entry::Profile { before: "desktop".into(), applied: "game".into() }));
         assert!(verified_profile_entry("desktop".into(), "game".into(), &["mouse DPI".into()], &[]).is_none());
         assert!(verified_profile_entry("desktop".into(), "game".into(), &[], &["idle timeout".into()]).is_none());
-        assert!(verified_profile_entry("".into(), "game".into(), &[], &[]).is_none());
+        assert!(verified_profile_entry(String::new(), "game".into(), &[], &[]).is_none());
         assert_eq!(verified_profile_entry("desktop".into(), "game".into(), &[], &[]), Some(Entry::Profile { before: "desktop".into(), applied: "game".into() }));
         assert!(profile_restore_complete("desktop", "desktop", &[]));
         assert!(!profile_restore_complete("desktop", "desktop", &["DPI".into()]));

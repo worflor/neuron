@@ -85,7 +85,7 @@ fn recv_ask(rx: &Receiver<BeaconEvent>, dur: Duration) -> (u64, String) {
         match rx.recv_timeout(left) {
             Ok(BeaconEvent::Ask { pid, macro_id, .. }) => return (pid, macro_id),
             Ok(_) => {},
-            Err(_) => panic!("timed out waiting for an Ask event"),
+            Err(e) => panic!("timed out waiting for an Ask event: {e:?}"),
         }
     }
 }
@@ -383,7 +383,7 @@ fn fire_queue_stress_e2e() {
         let waited = t0.elapsed();
         assert!(r.contains("still running"), "invoke behind a busy queue must report still-running, not error: {r}");
         assert!(
-            waited >= FIRE_BUDGET - Duration::from_millis(250),
+            waited >= FIRE_BUDGET.saturating_sub(Duration::from_millis(250)),
             "invoke must wait its full budget, not return early ({waited:?} < {FIRE_BUDGET:?})"
         );
         assert!(

@@ -795,6 +795,8 @@ pub enum ScriptKind {
     File,
 }
 
+// Serde's `skip_serializing_if` takes `Fn(&bool) -> bool` — the reference is its API.
+#[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_false(b: &bool) -> bool {
     !b
 }
@@ -830,19 +832,19 @@ impl Action {
             Action::Run { cmd } => format!("open / run `{cmd}`"),
             Action::Key { key } => format!("press [{key}]"),
             Action::MicMute { mode, device } => {
-                format!("mic mute [{mode}]{}", dev(device))
+                format!("mic mute [{mode}]{}", dev(device.as_ref()))
             }
             Action::MicGain { delta_pct, device } => {
-                format!("mic gain {delta_pct:+}%{}", dev(device))
+                format!("mic gain {delta_pct:+}%{}", dev(device.as_ref()))
             }
             Action::MicGainSet { pct, device } => {
-                format!("mic gain = {pct}%{}", dev(device))
+                format!("mic gain = {pct}%{}", dev(device.as_ref()))
             }
             Action::OutputMute { mode, device } => {
-                format!("output mute [{mode}]{}", dev(device))
+                format!("output mute [{mode}]{}", dev(device.as_ref()))
             }
             Action::OutputGain { delta_pct, device } => {
-                format!("output vol {delta_pct:+}%{}", dev(device))
+                format!("output vol {delta_pct:+}%{}", dev(device.as_ref()))
             }
             Action::Sequence { steps } => format!(
                 "macro ({} step{})",
@@ -1802,7 +1804,7 @@ fn hold_key(name: &str, hold_ms: u32) -> String {
     format!("hold '{name}': unsupported on this platform")
 }
 
-fn dev(d: &Option<String>) -> String {
+fn dev(d: Option<&String>) -> String {
     d.as_ref().map(|s| format!(" [{s}]")).unwrap_or_default()
 }
 

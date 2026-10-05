@@ -146,7 +146,7 @@ pub fn start_platform_sources() {
 /// A human name for a standard-pad control.
 #[must_use]
 pub fn control_label(page: u16, usage: u16) -> Option<String> {
-    use button::*;
+    use button::{SOUTH, EAST, WEST, NORTH, LEFT_SHOULDER, RIGHT_SHOULDER, BACK, START, LEFT_STICK, RIGHT_STICK, HOME, CAPTURE};
     if page != PAD_PAGE {
         return None;
     }

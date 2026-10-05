@@ -70,6 +70,7 @@ pub struct Profile {
 
 /// serde `skip_serializing_if` helper: omit a `false` bool so a profile that doesn't set a
 /// gaming-mode toggle stays byte-compatible with the old (field-less) TOML.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde `skip_serializing_if` takes `Fn(&bool)`.
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -391,14 +392,14 @@ impl Profile {
         })?;
         if Self::file_key(&target) == from_key {
             // same file (a case-only or punctuation-only edit): rewrite the display name in place.
-            p.name = target.clone();
+            p.name.clone_from(&target);
             p.save_unlocked()?;
             return Ok(target);
         }
         // Three steps, each with a rollback, because a partial rename is worse than no rename: two
         // profile files claiming one sidecar means the next load, delete, or re-import picks up
         // whichever it happens to see first.
-        p.name = target.clone();
+        p.name.clone_from(&target);
         p.save_unlocked()?;
         // The sidecar follows — unless the source is a stray `gui.toml`, whose derived sidecar is
         // the app's own authored binds and belongs to nobody's profile. A missing one is simply
@@ -1073,7 +1074,7 @@ pub fn restore_active() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && Profile::load(s).is_ok())
         .unwrap_or_default();
-    *ACTIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = name.clone();
+    (*ACTIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).clone_from(&name);
     *ACTIVE_APPLY.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     name
 }
@@ -1582,6 +1583,8 @@ mod tests {
         assert!(!s.contains("Hz"));
     }
 
+    // The correspondence under test IS `is_empty()` vs `summary()` — no other spelling names it.
+    #[allow(clippy::assert_is_empty)]
     #[test]
     fn summary_names_a_gaming_only_profile() {
         // a profile that only captures host-side gaming suppression is NOT empty and must not
@@ -1591,10 +1594,12 @@ mod tests {
             disable_alt_tab: true,
             ..Default::default()
         };
-        assert_eq!(p.is_empty(), false);
+        assert!(!p.is_empty());
         assert_eq!(p.summary(), "gaming");
     }
 
+    // See above: the test names the correspondence, so it asserts `is_empty()` directly.
+    #[allow(clippy::assert_is_empty)]
     #[test]
     fn summary_matches_is_empty() {
         // the invariant that keeps the sheet + CLI honest: "(empty)" appears IFF is_empty(). Each
@@ -1635,7 +1640,7 @@ mod tests {
             name: "e".into(),
             ..Default::default()
         };
-        assert_eq!(empty.is_empty(), true);
+        assert!(empty.is_empty());
         assert_eq!(empty.summary(), "(empty)");
     }
 
@@ -2237,7 +2242,7 @@ mod tests {
             .iter()
             .filter_map(|e| match e {
                 ProfileEntry::Broken { name, .. } => Some(name.as_str()),
-                _ => None,
+                ProfileEntry::Ok(_) => None,
             })
             .collect();
         assert_eq!(broken, vec!["bad"], "the unreadable one is named, not dropped");

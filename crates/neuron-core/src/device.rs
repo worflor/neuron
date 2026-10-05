@@ -339,10 +339,9 @@ impl<'a> DeviceSession<'a> {
             let dev = resolve(self.reg)?;
             self.by_command.insert(key.to_string(), dev);
         }
-        Ok(self
-            .by_command
+        self.by_command
             .get(key)
-            .ok_or_else(|| anyhow::anyhow!("device cache was just populated"))?)
+            .ok_or_else(|| anyhow::anyhow!("device cache was just populated"))
     }
 
     /// Resolve and cache the first connected device exposing `cmd`.

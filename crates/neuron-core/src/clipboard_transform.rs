@@ -702,14 +702,14 @@ mod tests {
     fn multiple_example_variables_preserve_unicode_boundaries_and_names() {
         let sample = "id=42 · name=Zoë";
         let pattern = pattern_from_selections(sample, &[
-            VariableSelection { start_byte: 3, end_byte: 5, name: "id".into(), kind: "digits".into(), delimiter: "".into() },
-            VariableSelection { start_byte: 14, end_byte: 18, name: "person".into(), kind: "literal".into(), delimiter: "".into() },
+            VariableSelection { start_byte: 3, end_byte: 5, name: "id".into(), kind: "digits".into(), delimiter: String::new() },
+            VariableSelection { start_byte: 14, end_byte: 18, name: "person".into(), kind: "literal".into(), delimiter: String::new() },
         ]).unwrap();
         assert_eq!(pattern, r"id=(?P<id>\d+) · name=(?P<person>Zoë)");
         assert!(preview_regex(sample, &pattern, "${person}:${id}").unwrap().0);
         let invalid = [
-            VariableSelection { start_byte: 3, end_byte: 5, name: "same".into(), kind: "digits".into(), delimiter: "".into() },
-            VariableSelection { start_byte: 14, end_byte: 18, name: "same".into(), kind: "word".into(), delimiter: "".into() },
+            VariableSelection { start_byte: 3, end_byte: 5, name: "same".into(), kind: "digits".into(), delimiter: String::new() },
+            VariableSelection { start_byte: 14, end_byte: 18, name: "same".into(), kind: "word".into(), delimiter: String::new() },
         ];
         assert!(pattern_from_selections(sample, &invalid).is_err());
         assert!(pattern_from_selection("é", 1, 2, "x", "literal", "").is_err());

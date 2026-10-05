@@ -217,7 +217,7 @@ fn recv_ask(rx: &Receiver<BeaconEvent>, dur: Duration) -> AskInfo {
                 return (pid, macro_id, text, options, detail, timeout_ms)
             }
             Ok(_) => {},
-            Err(_) => panic!("timed out waiting for an Ask event"),
+            Err(e) => panic!("timed out waiting for an Ask event: {e:?}"),
         }
     }
 }
@@ -429,7 +429,7 @@ fn beacon_stress_e2e() {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(BeaconEvent::Retire { pid: p }) if p == pid => break,
                 Ok(_) => {},
-                Err(_) => panic!("expected a Retire for the timed-out prompt"),
+                Err(e) => panic!("expected a Retire for the timed-out prompt: {e:?}"),
             }
         }
         let r = result(&res);
@@ -534,7 +534,7 @@ fn beacon_stress_e2e() {
                     break;
                 }
                 Ok(_) => {},
-                Err(_) => panic!("expected the short prompt to retire on timeout"),
+                Err(e) => panic!("expected the short prompt to retire on timeout: {e:?}"),
             }
         }
         assert!(result(&res_short).contains("s='SHORT_TO'"), "short took its default on timeout");

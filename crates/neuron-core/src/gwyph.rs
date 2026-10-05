@@ -334,8 +334,7 @@ mod tests {
         let payload = &file[10..10 + raw_len];
 
         let mut off = 0usize;
-        let _mode = payload[off];
-        off += 1;
+        off += 1; // mode byte: positional, unused downstream
         let _w = read_u16(payload, &mut off);
         let _h = read_u16(payload, &mut off);
         let pal = read_varuint(payload, &mut off);
@@ -421,7 +420,7 @@ mod tests {
     /// against the REAL Whisper reader (`parseGwyphPayload`). Run explicitly:
     /// `cargo test -p neuron --lib gwyph::tests::emit_sample -- --ignored --nocapture`.
     #[test]
-    #[ignore]
+    #[ignore = "needs GWYPH_SAMPLE_DIR and the reference Whisper reader; run manually"]
     fn emit_sample_for_reference_reader() {
         let dir = std::env::var("GWYPH_SAMPLE_DIR").expect("set GWYPH_SAMPLE_DIR");
         // a spiral-ish circle — enough segmentation to exercise multiple blocks.

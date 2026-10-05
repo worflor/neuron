@@ -1209,7 +1209,7 @@ pub(crate) fn note_held(
             if let Some(i) = pos {
                 if g[i].1 != pid || g[i].2 != set {
                     g[i].1 = pid;
-                    g[i].2 = set.clone();
+                    g[i].2.clone_from(&set);
                     changed = true;
                 }
             } else {

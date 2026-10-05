@@ -708,7 +708,7 @@ mod tests {
         // its own copy — the clone is load-bearing, not redundant.
         #[allow(clippy::redundant_clone)]
         let b_root = dest.clone();
-        let b_legacy = legacy.clone();
+        let b_legacy = legacy;
         let second = std::thread::spawn(move || {
             migrate_legacy_entries(&b_root, &b_legacy, |src, dst| {
                 copy_tx.send(()).unwrap();
@@ -810,6 +810,9 @@ mod tests {
         std::fs::write(&b, "second source").unwrap();
 
         let gate = std::sync::Arc::new(std::sync::Barrier::new(3));
+        // The Vec is load-bearing: both workers must SPAWN before the main thread reaches the
+        // barrier below, so the spawn iterator has to be collected first, not chained into the join.
+        #[allow(clippy::needless_collect)]
         let workers: Vec<_> = [a, b]
             .into_iter()
             .map(|tmp| {

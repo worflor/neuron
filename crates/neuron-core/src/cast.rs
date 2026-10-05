@@ -465,6 +465,7 @@ cmd = "echo cast circle"
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::action::TetherMode;
     use crate::glyph::{add_noise, synth_circle, synth_line};
 
     #[test]
@@ -615,7 +616,7 @@ gestures = "nope"
         c.radial = vec![
             Action::Tether {
                 slot: String::new(),
-                mode: Default::default(),
+                mode: TetherMode::default(),
             },
             Action::Noop,
         ];

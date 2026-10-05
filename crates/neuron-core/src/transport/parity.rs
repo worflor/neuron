@@ -98,7 +98,14 @@ impl Capture {
 }
 
 pub fn encode_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for b in bytes {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
 }
 
 /// `None` on an odd length or a non-hex digit.

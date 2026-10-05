@@ -24,7 +24,14 @@ use std::time::{Duration, Instant};
 type Args = fn(u8) -> Vec<u8>;
 
 fn hexdump(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02X} ")).collect()
+    {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for b in bytes {
+            let _ = write!(out, "{b:02X} ");
+        }
+        out
+    }
 }
 
 /// Read one feature report at `report_id` (buf[0]=id, as `HidD_GetFeature` requires). `None` = refused.
@@ -72,13 +79,13 @@ fn main() -> anyhow::Result<()> {
     );
 
     if mode == "sweep" {
-        return sweep(&info.path);
+        sweep(&info.path); return Ok(());
     }
     if mode == "input" {
-        return input_watch(info);
+        input_watch(info); return Ok(());
     }
     if mode == "setter" {
-        return setter_hunt(info);
+        setter_hunt(info); return Ok(());
     }
     if mode == "discover" {
         return discover(info);
@@ -163,7 +170,7 @@ fn razer_set(path: &transport::DevicePath, class: u8, id: u8, arg: u8) -> bool {
 /// WRITE-SIDE R&D: find the command that sets the hardware mute (so the UI can drive it). Self-
 /// verifying — an input-reader thread listens for the firmware's `05 11 <state>` push, so each write
 /// is instantly confirmed by the device itself. Ordered lowest-risk first, stops on the first hit.
-fn setter_hunt(info: &transport::HidDeviceInfo) -> anyhow::Result<()> {
+fn setter_hunt(info: &transport::HidDeviceInfo) {
     let path = info.path.clone();
     // Confirmation channel: the input reader forwards every `05 11 <state>` the firmware pushes.
     let (tx, rx) = std::sync::mpsc::channel::<u8>();
@@ -209,7 +216,7 @@ fn setter_hunt(info: &transport::HidDeviceInfo) -> anyhow::Result<()> {
         println!("     write(live)={w1:?} confirm={c1:?}   write(mute)={w2:?} confirm={c2:?}");
         if c1.is_some() || c2.is_some() {
             println!("     >>> H1 WORKS: the device accepts its own 05 11 report as an OUTPUT write. <<<");
-            return Ok(());
+            return;
         }
         println!("     H1 no confirmation — escalating to the feature-command sweep.\n");
     } else {
@@ -238,13 +245,12 @@ fn setter_hunt(info: &transport::HidDeviceInfo) -> anyhow::Result<()> {
                      re-mute write={back} confirm={c:?} <<<"
                 );
                 println!("     (setter = feature command class {class:#04x}/id {id:#04x}, arg 0=live 1=muted)");
-                return Ok(());
+                return;
             }
         }
     }
     println!("\n     no feature setter produced a 05 11 confirmation. The write path may need the");
     println!("     output/interrupt surface or a different envelope — report the LED behaviour you saw.");
-    Ok(())
 }
 
 /// USER-in-the-loop setter test: fire the top setter candidates ONE at a time, announced, with a
@@ -643,14 +649,14 @@ fn discover(info: &transport::HidDeviceInfo) -> anyhow::Result<()> {
 /// Passively read the vendor collection's INPUT reports (direct `ReadFile`, bypassing Raw Input's
 /// cooked path) while the user taps the physical mute. Fully read-only. If the self-contained
 /// firmware pushes a report on state change, the tap-mute byte shows up here directly.
-fn input_watch(info: &transport::HidDeviceInfo) -> anyhow::Result<()> {
+fn input_watch(info: &transport::HidDeviceInfo) {
     let len = info.input_len.max(64) as usize;
     println!("[input watch] opening the vendor collection for reads (input_len {len})...");
     let reader = match transport::open_reader(&info.path) {
         Ok(r) => r,
         Err(e) => {
             println!("  reader unavailable (collection OS-protected / busy): {e}");
-            return Ok(());
+            return;
         }
     };
     println!("  reading INPUT reports for 20s — TAP THE MUTE BUTTON on/off several times now:\n");
@@ -682,13 +688,12 @@ fn input_watch(info: &transport::HidDeviceInfo) -> anyhow::Result<()> {
         }
     }
     println!("\ndone — {count} input report(s) captured. A byte that tracks mute/unmute is the state.");
-    Ok(())
 }
 
 /// DISCOVERY: scan the getter space for live (Success+echo) responders, then poll them while the
 /// user taps the physical mute — the getter whose args flip 1:1 with the tap is the mute state.
 /// GETTERS ONLY (ids 0x80..=0x8F), so every probe is a read.
-fn sweep(path: &transport::DevicePath) -> anyhow::Result<()> {
+fn sweep(path: &transport::DevicePath) {
     println!("[phase A] getter support scan — classes 0x00..=0x1F, ids 0x80..=0x8F (read-only):");
     let mut live: Vec<(u8, u8, [u8; BUF])> = Vec::new();
     for class in 0x00u8..=0x1F {
@@ -703,7 +708,7 @@ fn sweep(path: &transport::DevicePath) -> anyhow::Result<()> {
     }
     if live.is_empty() {
         println!("\nNo getter answered Success — the tap-mute may ride an INPUT report, not a getter.");
-        return Ok(());
+        return;
     }
     println!(
         "\n[phase B] {} live getter(s). Polling them for 25s — TAP THE MUTE BUTTON several times.",
@@ -731,5 +736,4 @@ fn sweep(path: &transport::DevicePath) -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(200));
     }
     println!("\ndone — {hits} change(s). The getter whose byte flips with each tap is the tap-mute state.");
-    Ok(())
 }

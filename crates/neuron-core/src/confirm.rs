@@ -614,7 +614,7 @@ mod tests {
         assert_eq!(fired.len(), 1, "a repeated strap-code must card only once");
         match &fired[0].shape {
             Shape::Discrete { label } => assert_eq!(label, "12-button"),
-            other => panic!("side plate is a discrete confirmation, got {other:?}"),
+            other @ Shape::Ranged { .. } => panic!("side plate is a discrete confirmation, got {other:?}"),
         }
         assert_eq!(plate.as_deref(), Some("12-button"));
     }
@@ -634,7 +634,7 @@ mod tests {
             .iter()
             .filter_map(|c| match &c.shape {
                 Shape::Discrete { label } => Some(label.as_str()),
-                _ => None,
+                Shape::Ranged { .. } => None,
             })
             .collect();
         assert_eq!(labels, vec!["6-button", "12-button"]);
@@ -676,7 +676,7 @@ mod tests {
             .iter()
             .filter_map(|c| match &c.shape {
                 Shape::Discrete { label } => Some(label.as_str()),
-                _ => None,
+                Shape::Ranged { .. } => None,
             })
             .collect();
         assert_eq!(labels, vec!["6-button", "12-button"], "the detach fires no card");
@@ -705,7 +705,7 @@ mod tests {
             .filter(|c| c.kind == Kind::Dpi)
             .filter_map(|c| match c.shape {
                 Shape::Ranged { value, .. } => Some(value),
-                _ => None,
+                Shape::Discrete { .. } => None,
             })
             .collect();
         // exactly three cards: B@400, A@800, B@800 — proving B's 800 was NOT suppressed by A's baseline,
@@ -734,7 +734,7 @@ mod tests {
             .filter(|c| c.kind == Kind::Dpi)
             .filter_map(|c| match c.shape {
                 Shape::Ranged { value, .. } => Some(value),
-                _ => None,
+                Shape::Discrete { .. } => None,
             })
             .collect();
         assert_eq!(vals, vec![400.0, 800.0, 800.0]);
