@@ -346,6 +346,32 @@ mod tests {
         assert!(endpoint(&monitor, Flow::Capture).is_none());
     }
 
+    /// MANUAL live probe — the MICROPHONE path: `cargo test -p neuron --lib linux_live_mic -- --ignored --nocapture`
+    /// Verifies the chain `Sampler::open_meter` actually uses for `"mic"`: `resolve_capture` names a
+    /// capture endpoint, `MeterCtl::open_mic` opens parec directly against it (NOT the render-monitor
+    /// lookup `open` does — passing a capture id there resolved nothing, so the mic meter never
+    /// opened), and PCM flows. Silence reads `Some(0.0)`: `Some` is the assertion, because `Some`
+    /// means parec opened and samples arrived, while `None` means the path is still broken. No
+    /// speaking required — a live mic in a quiet room is the honest test, and it passes.
+    #[test]
+    #[ignore = "live PulseAudio/PipeWire mic probe — run manually on a box with a mic"]
+    fn linux_live_mic_probe() {
+        let endpoint = crate::audio::resolve_capture(None)
+            .expect("a capture endpoint should resolve on a live session");
+        println!("live mic endpoint: {} ({})", endpoint.id, endpoint.name);
+        let meter = MeterCtl::open_mic(&endpoint.id)
+            .expect("open_mic should open parec against the capture endpoint");
+        let mut reads = 0;
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if meter.try_peak().is_some() {
+                reads += 1;
+            }
+        }
+        println!("live mic reads: {reads}/40");
+        assert!(reads > 0, "parec should deliver samples from the mic, even silent ones");
+    }
+
     /// MANUAL live probe — needs a real desktop session (PulseAudio or PipeWire) with audio
     /// PLAYING on the default output: `cargo test -p neuron --lib linux_live -- --ignored --nocapture`
     /// Verifies the whole chain end-to-end: the default sink's monitor resolves, parec opens, PCM
