@@ -32,7 +32,9 @@
 //! The transport is a leaf lock — released before the replacement is called, never held across it.
 
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 /// How long a desktop tool gets when the caller does not say. Generous enough for `gdbus` to start a

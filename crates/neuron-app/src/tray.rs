@@ -174,10 +174,26 @@ impl Tray {
 
         #[cfg(target_os = "linux")]
         if hotkeys.is_none() && tray_action_label(&hotkey_map).is_none() {
-            eprintln!(
-                "[neuron] no tray hotkeys are bound (Ctrl+Alt+H/P/N do nothing) — this session is \
-                 Wayland, so the chords need a compositor keybinding or an X session; the tray MENU works"
+            // The session is asked, not asserted: on an X11 session this is a grabbed chord or an
+            // X hiccup (retryable, transient), and telling that user "this session is Wayland" is a
+            // lie with a wrong remedy attached. Only a non-X11 session gets the Wayland sentence —
+            // stated as "not X11" rather than an enumeration, so the next Wayland desktop needs no
+            // update here.
+            let wayland = !matches!(
+                neuron::desktop::Session::detect(),
+                neuron::desktop::Session::X11
             );
+            if wayland {
+                eprintln!(
+                    "[neuron] no tray hotkeys are bound (Ctrl+Alt+H/P/N do nothing) — this session is \
+                     Wayland, so the chords need a compositor keybinding or an X session; the tray MENU works"
+                );
+            } else {
+                eprintln!(
+                    "[neuron] no tray hotkeys are bound (Ctrl+Alt+H/P/N do nothing) — the chords may be \
+                     grabbed by another app; the tray MENU works"
+                );
+            }
         }
 
         Ok(Tray {

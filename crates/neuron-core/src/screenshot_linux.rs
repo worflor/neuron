@@ -530,25 +530,6 @@ fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32), &'static str> {
     Ok((width, height))
 }
 
-/// The bridge's focused-window fact, read through the shared client — the same answer a caller gets
-/// from [`crate::bridge::call`], with the window's own id attached.
-pub fn focused_window_id() -> Option<String> {
-    let raw = crate::bridge::call("ListWindows", &[]).ok()?;
-    let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    doc.get("windows")?
-        .as_array()?
-        .iter()
-        .find(|window| {
-            window
-                .get("focused")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-        })
-        .and_then(|window| window.get("id"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

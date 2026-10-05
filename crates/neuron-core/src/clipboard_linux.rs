@@ -161,7 +161,7 @@ mod xsel {
                 }
                 None => {
                     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-                    let Ok(mut child) = cmd.spawn() else {
+                    let Ok(child) = cmd.spawn() else {
                         let _ = tx.send(None);
                         return;
                     };

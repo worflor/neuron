@@ -1331,7 +1331,7 @@ mod phoenix {
 // The anti-crash-loop rule the Windows restart manager enforces at 60 s is ours here: a fault inside
 // the first second of uptime re-execs nothing, so a spawn-crashing binary cannot machine-gun the
 // session.
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::OnceLock;
 
     /// Monotonic seconds since some fixed point, read with the syscall directly so the handler never
@@ -1373,7 +1373,6 @@ mod phoenix {
 
     static RELAUNCH: OnceLock<Relaunch> = OnceLock::new();
     static PREPARED: AtomicBool = AtomicBool::new(false);
-    static START_SECS: AtomicU64 = AtomicU64::new(0);
 
     /// Build the handler's data. Runs at startup, in the ordinary world, where allocating is fine.
     fn prepare() -> bool {
@@ -1415,7 +1414,6 @@ mod phoenix {
             log,
             started: monotonic_secs(),
         });
-        START_SECS.store(monotonic_secs(), Ordering::Relaxed);
         PREPARED.store(true, Ordering::Relaxed);
         RELAUNCH.get().is_some()
     }

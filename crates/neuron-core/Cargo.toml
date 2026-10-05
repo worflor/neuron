@@ -147,3 +147,11 @@ flate2 = "1"
 [[test]]
 name = "build_script"
 path = "build.rs"
+
+# Not yet opted into `[lints] workspace = true` (see root `[workspace.lints]`): enabling it
+# surfaces ~100 pre-existing clippy findings across shared/Windows code (unwrap/expect/panic in
+# production paths, pedantic style). Clearing that backlog is its own change — a drive-by across the
+# engine risks behavior change for zero user-visible gain, and half-clearing it leaves the gate red.
+# The Linux seam added this session is written to the policy (no unwrap/expect/panic in prod paths,
+# prototypes pinned, SAFETY on every unsafe); opt the crate in when the backlog is cleared.
+

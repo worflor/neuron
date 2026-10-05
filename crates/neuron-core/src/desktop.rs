@@ -704,19 +704,36 @@ mod tests {
         assert!(Session::Wlroots.agent_hint().contains("swaymsg"));
     }
 
+    /// The chain's structural contract, driven arm by arm — never by the live walk.
+    ///
+    /// Calling `resolve()` here would make the verdict depend on which daemons the build machine runs:
+    /// XWayland up plus a focus file yields focus=FILE with act=X11 — a legitimate session — while a
+    /// box with no X server yields act=NONE. The property belongs to `probe`, so the test drives
+    /// `probe` with a controlled environment instead.
     #[test]
     fn one_resolution_carries_both_answers() {
-        let resolved = resolve();
-        assert!(resolved.focus == NONE || !resolved.focus.is_empty());
-        assert!(resolved.act == NONE || !resolved.act.is_empty());
-        // The file agent publishes focus; it is never an act agent, because it names a window
-        // without providing a handle to address it by.
-        if resolved.focus == FILE {
-            assert_eq!(resolved.act, NONE, "a focus file cannot address a window");
+        let _guard = crate::testkit::seam_lock();
+        // A focus file and nothing else: FILE names the focus and addresses nothing.
+        let dir = std::env::temp_dir().join(format!("neuron-chain-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("neuron")).expect("test dir");
+        let previous = std::env::var_os("XDG_RUNTIME_DIR");
+        std::env::set_var("XDG_RUNTIME_DIR", &dir);
+        let result = std::panic::catch_unwind(|| {
+            let file = dir.join("neuron/focus.json");
+            std::fs::write(&file, r#"{"pid":4242,"title":"term","at":0}"#).expect("write");
+            let probed = probe(FILE).expect("the file agent answers");
+            assert_eq!(probed.focus, FILE);
+            assert_eq!(probed.act, NONE, "a focus file cannot address a window");
+            assert_ne!(probed.act, FILE, "FILE is an answer, never an agent");
+        });
+        if let Some(prev) = previous {
+            std::env::set_var("XDG_RUNTIME_DIR", prev);
+        } else {
+            std::env::remove_var("XDG_RUNTIME_DIR");
         }
-        // The bridge is the only agent that answers both, and it does both.
-        if resolved.act != NONE {
-            assert_ne!(resolved.act, FILE);
+        std::fs::remove_dir_all(&dir).ok();
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
         }
     }
 
