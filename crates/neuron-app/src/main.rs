@@ -229,6 +229,16 @@ fn main() {
         // instance runs fine and simply cannot be asked to quit by the next one. The Windows arm above
         // reports the same fact the same way.
         if !listener.is_bound() {
+            // A dead bind is not "no resident" — it is "someone else won the bind", which is the
+            // check-then-bind race: two instances starting together both pass `resident_answers()`
+            // (no socket bound yet), then exactly one wins `bind` and the loser lands here. The loser
+            // re-probes: a resident answering means hand over and exit, and only a silent endpoint
+            // means continue unbound. Without the re-probe the loser runs on as a second resident —
+            // two dispatch engines, two uinput writers, every remap landing twice.
+            if shutdown::resident_answers() {
+                eprintln!("neuron-app: an instance is already running for this session — handing over to it");
+                std::process::exit(0);
+            }
             eprintln!(
                 "neuron-app: no shutdown endpoint — another instance is already running, or this session has no \
                  runtime dir; --shutdown-existing will not reach this one"

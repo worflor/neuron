@@ -532,14 +532,16 @@ pub fn is_fullscreen(window: &Window) -> Option<bool> {
 }
 
 pub(crate) fn is_fullscreen_in(provider: &str, window: &Window) -> Option<bool> {
-    if !Caps::here().fullscreen {
+    if !Caps::for_provider(provider).fullscreen {
         return None;
     }
     // The verifier already knows every provider's read (X11's own property, the shell's
     // WindowState, the published tree flags) — a second per-provider match here would be the same
-    // knowledge in two places, drifting the first time one of them is fixed.
-    let _ = provider;
-    crate::desktop_verify::is_fullscreen(window.id)
+    // knowledge in two places, drifting the first time one of them is fixed. But the read goes
+    // through the NAMED provider's arm, not the live session's: `is_fullscreen` re-resolves
+    // `act_provider()` internally, so calling it here would make every `_in(provider, …)` test a
+    // test of the build machine's desktop twice, never of the named one.
+    crate::desktop_verify::is_fullscreen_in(provider, window.id)
 }
 
 pub fn toggle_fullscreen(window: &Window) -> Result<bool, ActError> {
@@ -548,31 +550,39 @@ pub fn toggle_fullscreen(window: &Window) -> Result<bool, ActError> {
 
 pub(crate) fn toggle_fullscreen_in(provider: &str, window: &Window) -> Result<bool, ActError> {
     let budget = Budget::start();
+    // The toggle reads FIRST, on every arm. A verb documented as a toggle that dispatches blind and
+    // verifies one direction cannot leave fullscreen: the press that takes the window OUT reports
+    // "accepted but not fullscreen", and the unconditional `Ok(true)` arms report a state they never
+    // read. `was` is the desktop's published state — the same fact the read-back polls — and `!was`
+    // is both what gets dispatched and what gets verified.
+    let was = is_fullscreen_in(provider, window).unwrap_or(false);
+    let want = !was;
     match provider {
         p if p == crate::desktop::BRIDGE => {
             bridge_apply_in(p, window, serde_json::json!(["fullscreen"]))?;
-            Ok(true)
+            match crate::desktop_verify::is_fullscreen_in(p, window.id) {
+                Some(now) if now == want => Ok(now),
+                Some(now) => Err(format!(
+                    "the GNOME Desktop Bridge accepted the request but the window fullscreen is {now}"
+                )),
+                None => Err("the GNOME Desktop Bridge accepted the request but the window state would not read back".to_string()),
+            }
         }
-        p if p == crate::desktop::X11 => crate::x11_wm::set_fullscreen_verified(window.id, true)
-            .map(|_| true)
+        p if p == crate::desktop::X11 => crate::x11_wm::set_fullscreen_verified(window.id, want)
+            .filter(|now| *now == want)
+            .map(|now| now)
             .ok_or_else(|| "no X window manager answered the request".to_string()),
         p if p == crate::desktop::SWAY || p == crate::desktop::I3 => {
             let tool = if p == crate::desktop::SWAY { "swaymsg" } else { "i3-msg" };
-            // `[con_id] fullscreen` is a TOGGLE, so the current state decides whether to dispatch at
-            // all. Dispatching unconditionally and then verifying "is it fullscreen" meant an
-            // already-fullscreen window was toggled OUT of fullscreen and reported as a failure — the
-            // one case where the verb's answer was a lie in the direction that looks like a bug. The
-            // window's own `fullscreen` field is the desktop's published state, which is the same fact
-            // the read-back polls; consulting it first is what makes the toggle a decision.
-            if window.fullscreen {
-                return Ok(true);
-            }
+            // `[con_id] fullscreen` is a TOGGLE with no direction — and this arm just decided the
+            // direction from the read above, so dispatching IS the decision. Verifying `want` (not a
+            // constant `true`) is what lets the toggle come back down.
             let criteria = format!("[con_id={}] fullscreen", window.id);
             let dispatched = || ipc_within(&budget, tool, &[criteria.clone()]);
-            match crate::desktop_verify::fullscreen_verified_until(budget.until(), window, dispatched) {
-                Some(true) => Ok(true),
-                Some(false) => Err(format!("{tool} accepted it but the window is not fullscreen")),
-                None => Err(format!("{tool} refused to fullscreen the window")),
+            match crate::desktop_verify::fullscreen_verified_until_want(budget.until(), window, want, dispatched) {
+                Some(now) if now == want => Ok(now),
+                Some(_) => Err(format!("{tool} accepted it but the window did not go {state}", state = if want { "fullscreen" } else { "windowed" })),
+                None => Err(format!("{tool} refused to change the window's fullscreen state")),
             }
         }
         p if p == crate::desktop::HYPRLAND => {
@@ -584,10 +594,10 @@ pub(crate) fn toggle_fullscreen_in(provider: &str, window: &Window) -> Result<bo
                     &["dispatch".into(), "fullscreen".into(), "0".into(), target.clone()],
                 )
             };
-            match crate::desktop_verify::fullscreen_verified_until(budget.until(), window, dispatched) {
-                Some(true) => Ok(true),
-                Some(false) => Err(format!("Hyprland accepted it but {target} is not fullscreen")),
-                None => Err(format!("Hyprland refused to fullscreen {target}")),
+            match crate::desktop_verify::fullscreen_verified_until_want(budget.until(), window, want, dispatched) {
+                Some(now) if now == want => Ok(now),
+                Some(_) => Err(format!("Hyprland accepted it but {target} did not go {state}", state = if want { "fullscreen" } else { "windowed" })),
+                None => Err(format!("Hyprland refused to change {target}'s fullscreen state")),
             }
         }
         _ => Err(no_agent()),
@@ -830,17 +840,81 @@ mod tests {
         );
         forget();
 
-        toggle_fullscreen_in(crate::desktop::HYPRLAND, &window).expect("hypr fullscreen");
-        assert_eq!(recorded(), ["hyprctl dispatch fullscreen 0 address:0x2a"]);
-        forget();
-
-        toggle_fullscreen_in(crate::desktop::SWAY, &window).expect("sway fullscreen");
-        assert_eq!(recorded(), ["swaymsg [con_id=42] fullscreen"]);
+        // Fullscreen is asserted in both directions by `a_fullscreen_toggle_reads_first_and_verifies`
+        // below (the read is flippable there); here the command lines are what matters, with the
+        // desktop agreeing to the direction the read published.
         forget();
 
         hyprland_warp(300, 300).expect("hypr cursor");
         assert_eq!(recorded(), ["hyprctl dispatch movecursor 300 300"]);
 
+        crate::desktop_verify::clear_reader();
+        release();
+    }
+
+    /// A fullscreen toggle reads FIRST and verifies the direction it chose — both ways.
+    ///
+    /// A toggle that dispatches blind and verifies one direction cannot leave fullscreen: the press
+    /// that takes the window OUT reports "accepted but not fullscreen". The read is flippable here
+    /// (an atomic behind the installed reader), so both directions run with no compositor present:
+    /// windowed → dispatch → fullscreen, then fullscreen → dispatch → windowed, each verifying the
+    /// state it asked for.
+    #[test]
+    fn a_fullscreen_toggle_reads_first_and_verifies_the_direction_it_chose() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let _guard = record(true);
+        // The simulated compositor: the read is the PRE state until a dispatch lands, then the POST
+        // state — which is what a real compositor does between the write and the read-back poll. The
+        // `flipped` atomic is the compositor applying the toggle; the test sets the pre-state.
+        let pre = Arc::new(AtomicBool::new(false));
+        let pre_state = Arc::clone(&pre);
+        crate::desktop_verify::install(std::sync::Arc::new(move |_id, fact| {
+            use crate::desktop_verify::Fact;
+            Some(match fact {
+                Fact::Fullscreen => {
+                    pre_state.load(Ordering::SeqCst)
+                        ^ !calls()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .is_empty()
+                }
+                Fact::Focused => true,
+                Fact::At(..) => true,
+                Fact::Minimized => true,
+            })
+        }));
+        let window = window();
+
+        // Windowed → fullscreen: one dispatch, verified true.
+        pre.store(false, Ordering::SeqCst);
+        toggle_fullscreen_in(crate::desktop::HYPRLAND, &window).expect("hypr fullscreen");
+        assert_eq!(recorded(), ["hyprctl dispatch fullscreen 0 address:0x2a"]);
+        // The SAME press going the other way windows it.
+        forget();
+        pre.store(true, Ordering::SeqCst);
+        assert_eq!(
+            toggle_fullscreen_in(crate::desktop::HYPRLAND, &window).expect("hypr un-fullscreen"),
+            false,
+            "toggling a fullscreen window returns its NEW state"
+        );
+        assert_eq!(recorded(), ["hyprctl dispatch fullscreen 0 address:0x2a"]);
+        forget();
+
+        // sway's toggle-only command gets the same two directions.
+        pre.store(false, Ordering::SeqCst);
+        assert_eq!(
+            toggle_fullscreen_in(crate::desktop::SWAY, &window).expect("sway fullscreen"),
+            true
+        );
+        assert_eq!(recorded(), ["swaymsg [con_id=42] fullscreen"]);
+        forget();
+        pre.store(true, Ordering::SeqCst);
+        assert_eq!(
+            toggle_fullscreen_in(crate::desktop::SWAY, &window).expect("sway un-fullscreen"),
+            false,
+            "the toggle-only command comes back down too"
+        );
         crate::desktop_verify::clear_reader();
         release();
     }

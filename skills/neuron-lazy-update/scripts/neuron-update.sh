@@ -170,6 +170,12 @@ copy_tree() {
         fi
     done < "$list"
     rm -f -- "$list" || failed=1
+    if [ "$failed" -eq 0 ]; then
+        # Sweep stale tmp names from an interrupted earlier run (crash/Ctrl-C between cp and mv).
+        # They are litter, not installs — the manifest never records them and the next copy
+        # overwrites the same path — but litter in an install tree reads as a broken install.
+        find "$to" -name '*.neuron-new' -delete 2>/dev/null || true
+    fi
     return "$failed"
 }
 

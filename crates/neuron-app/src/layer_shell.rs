@@ -302,10 +302,9 @@ mod tests {
         }
     }
 
-    /// Every symbol this module dlopens must be one the header declares, and every field of the
-    /// [`LayerShell`] table must have a matching entry — the pinned-prototype rule. Skipped honestly
-    /// when the development header is not installed, because a gate that cannot be evaluated is not a
-    /// failure of the code.
+    /// Every symbol this module dlopens must be one the header declares, WITH the arity the table
+    /// transmutes it to — the pinned-prototype rule. Skipped honestly when the development header is
+    /// not installed, because a gate that cannot be evaluated is not a failure of the code.
     #[test]
     fn every_symbol_the_ffi_names_is_one_the_header_declares() {
         let Ok(header) = std::fs::read_to_string("/usr/include/gtk-layer-shell/gtk-layer-shell.h")
@@ -329,6 +328,42 @@ mod tests {
         ] {
             let _ = field; // struct fields checked by construction below
         }
+        // (symbol, expected parameter count) — read off the header, mirrored by the `LayerShell`
+        // field types above. Name-only matching would pass while a changed upstream signature
+        // silently mis-compiles the call: the transmuted table keeps the old arity. So each
+        // declaration's parameter list is counted (commas + 1, zero for `()`), and the count must
+        // equal the field's type arity. A mismatch is undefined behaviour at the call site.
+        for (symbol, params) in [
+            ("gtk_layer_is_supported", 0),
+            ("gtk_layer_init_for_window", 1),
+            ("gtk_layer_set_layer", 2),
+            ("gtk_layer_set_anchor", 3),
+            ("gtk_layer_set_margin", 3),
+            ("gtk_layer_set_keyboard_mode", 2),
+            ("gtk_layer_is_layer_window", 1),
+        ] {
+            assert!(
+                SYMBOLS.contains(&symbol),
+                "{symbol} is pinned here but missing from SYMBOLS — the packaging check cannot verify it"
+            );
+            // The declaration line `ret name (args);` — the declarator, not a doc-comment mention
+            // (those carry no parameter list to count).
+            let at = header.find(&format!("{symbol} (")).unwrap_or_else(|| {
+                panic!("{symbol} is dlopened in this module but not declared in the header")
+            });
+            let rest = &header[at..];
+            let end = rest.find(';').expect("the declaration ends");
+            let args = rest[..end].split('(').nth(1).unwrap_or("");
+            // C  declares no parameters here (the header's own documented arity); anything else
+            // counts commas + 1.
+            let args = args.trim().strip_suffix(')').unwrap_or(args).trim();
+            let count = if args.is_empty() { 0 } else { args.matches(',').count() + 1 };
+            assert_eq!(
+                count, params,
+                "{symbol} declares {count} parameters in the header but the table transmutes {params}"
+            );
+        }
+        assert!(LIBRARY.starts_with("libgtk-layer-shell.so."), "{LIBRARY}");
         assert_eq!(SYMBOLS.len(), 7, "one entry per LayerShell field");
     }
 }

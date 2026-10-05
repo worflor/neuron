@@ -264,7 +264,7 @@ fn foreground_window_title() -> Option<String> {
     // the one place a Wayland-native window's title is visible to us. X11/EWMH titles would need
     // an X round trip per query; the Windows arm's context capture calls this per press, so the
     // file (already read for the pid) is the right cost. None when the extension is absent.
-    crate::app::linux_focus_file_pair().and_then(|(_, title)| title)
+    crate::app::linux_focus_file_pair().and_then(|(_, title, _)| title)
 }
 #[cfg(not(any(windows, target_os = "linux")))]
 fn foreground_window_title() -> Option<String> {

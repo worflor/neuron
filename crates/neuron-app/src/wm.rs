@@ -1104,6 +1104,14 @@ mod imp {
 
         fn is_fullscreen(&self, hwnd: isize) -> bool {
             use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, WS_MAXIMIZE};
+            // A minimized window keeps its WS_MAXIMIZE style bit — minimising preserves it and
+            // `IsIconic` is the distinct state (this file already treats iconic as distinct in
+            // `occluded`). Reading the bit alone reports a banished window as fullscreen: the wedge
+            // shows lit "windowed" for a minimized window, and the toggle issues SW_RESTORE —
+            // un-minimizing a window the user had put away.
+            if is_iconic(hwnd) {
+                return false;
+            }
             // SAFETY: style bits are a plain read off a resolved handle.
             unsafe { (GetWindowLongW(hwnd as _, GWL_STYLE) as u32) & WS_MAXIMIZE != 0 }
         }

@@ -609,12 +609,12 @@ pub fn focused_window() -> Option<Window> {
 /// The focus file's window: a pid and a title, and no handle — an agent that publishes focus is not
 /// necessarily one that will act on a window.
 fn focused_from_file() -> Option<Window> {
-    let (pid, title) = crate::app::linux_focus_file_pair()?;
+    let (pid, title, app) = crate::app::linux_focus_file_pair()?;
     Some(Window {
         id: 0,
         pid,
         title: title.unwrap_or_default(),
-        app_id: String::new(),
+        app_id: app.unwrap_or_default(),
         focused: true,
         minimized: false,
         fullscreen: false,

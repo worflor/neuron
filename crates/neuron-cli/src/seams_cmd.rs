@@ -227,7 +227,10 @@ fn act_seam() -> Seam {
 /// share the one source of truth.
 #[cfg(target_os = "linux")]
 fn act_gaps(provider: &str) -> String {
-    let caps = neuron::desktop_act::Caps::here();
+    // The NAMED provider's matrix, not the live session's: `Caps::here()` re-resolves the session,
+    // so a report for any other provider would print this box's capabilities under its name. Same
+    // `_in` discipline as the fullscreen read.
+    let caps = neuron::desktop_act::Caps::for_provider(provider);
     let mut verbs = Vec::new();
     // (verb word, present): the words match the `neuron action check` shorthand ids.
     for (word, present) in [

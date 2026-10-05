@@ -189,14 +189,29 @@ fn bridge_minimized(id: u64) -> Option<bool> {
 /// Is `window` reported fullscreen by the desktop?
 #[must_use]
 pub fn is_fullscreen(id: u64) -> Option<bool> {
-    let window = find(id)?;
-    match crate::desktop::act_provider() {
+    is_fullscreen_in(crate::desktop::act_provider(), id)
+}
+
+/// [`is_fullscreen`], against a NAMED provider rather than the live one.
+///
+/// The `_in` seam exists so tests exercise the named arm instead of whatever desktop the build
+/// machine runs: `is_fullscreen` re-resolving the live provider inside would make every
+/// `_in(provider, …)` test a test of the live desktop twice, never of the named one.
+pub(crate) fn is_fullscreen_in(provider: &str, id: u64) -> Option<bool> {
+    // The installed test reader first — same seam `ask` goes through, so a test controls the
+    // read without a compositor. Without this the `_` arm below would hit the live window list
+    // and no test could ever observe a fullscreen window.
+    if let Some(read) = reader() {
+        use Fact::Fullscreen;
+        return read(id, Fullscreen);
+    }
+    match provider {
         // The X11 arm's own property read is the authoritative one there.
         crate::desktop::X11 => crate::x11_wm::is_fullscreen(id),
         // The shell's own read of the window, the same shape `bridge_minimized` uses — the bridge
-        // arm publishes no window list of its own, so `find` above cannot see it.
+        // arm publishes no window list of its own, so `find` cannot see it.
         crate::desktop::BRIDGE => bridge_fullscreen(id),
-        _ => Some(window.fullscreen),
+        _ => find(id).map(|window| window.fullscreen),
     }
 }
 
@@ -275,8 +290,21 @@ pub fn fullscreen_verified_until(
     window: &Window,
     write: impl FnMut() -> bool,
 ) -> Option<bool> {
+    fullscreen_verified_until_want(deadline, window, true, write)
+}
+
+/// [`fullscreen_verified_until`], verifying the state the caller actually asked for.
+///
+/// A toggle that only ever verifies `true` cannot leave fullscreen: the press that takes the
+/// window OUT reports "accepted but not fullscreen". The want is a parameter, not a constant.
+pub fn fullscreen_verified_until_want(
+    deadline: Instant,
+    window: &Window,
+    want: bool,
+    write: impl FnMut() -> bool,
+) -> Option<bool> {
     let id = window.id;
-    verified_until(deadline, write, || ask(id, Fact::Fullscreen), true)
+    verified_until(deadline, write, || ask(id, Fact::Fullscreen), want)
 }
 
 #[cfg(test)]
