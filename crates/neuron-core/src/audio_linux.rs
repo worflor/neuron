@@ -28,7 +28,34 @@ const PACTL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1200
 /// values either fail to parse or parse as garbage, and every endpoint on the box vanishes SILENTLY —
 /// a user in Germany loses all audio control with no error anywhere. Machine-readable output wants
 /// the C locale, whatever the session's is.
+/// `pactl --format=json` needs pactl 15+. Older than that, the flag is rejected, the parse gets
+/// nothing, and every endpoint on the box vanishes with no error anywhere — the same silent shape
+/// the locale bug had. Probed once per process (a version string cannot change mid-session) and
+/// cached; `None` on any doubt, because an unparseable version must not gate audio off a box whose
+/// pactl is merely old in an unexpected format.
+fn pactl_new_enough() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        let owned = vec!["--version".to_string()];
+        let out = crate::ipc::ask_env_until(
+            "pactl",
+            &owned,
+            &[("LC_ALL", "C")],
+            std::time::Instant::now() + PACTL_TIMEOUT,
+        )
+        .unwrap_or_default();
+        // "pactl 17.0" — major only; the json flag landed in 15 and nothing since removed it.
+        out.split_whitespace()
+            .nth(1)
+            .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
+            .is_some_and(|major| major >= 15)
+    })
+}
+
 fn pactl(args: &[&str]) -> Option<String> {
+    if !pactl_new_enough() {
+        return None;
+    }
     let owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
     crate::ipc::ask_env_until("pactl", &owned, &[("LC_ALL", "C")], std::time::Instant::now() + PACTL_TIMEOUT).ok()
 }

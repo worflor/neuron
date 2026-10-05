@@ -230,7 +230,9 @@ accents, phoenix, start_minimized, the CONNECTIONS settings, ...; values are typ
 secrets such as the OBS password are never read or written here). `status` gives version, run root,
 whether the app runs, the active profile and counts. `reload` signals the app. `seams` reports the
 Linux desktop seam resolution: which provider names the focused window, which one acts on windows,
-and for each act verb whether the resolved provider can do it or says what to use instead. On Windows
+and the act provider's per-verb capabilities as `+verb`/`-verb` (`+focus +move -minimise +pin
++fullscreen +cursor +warp`), read live from the same capability matrix the verbs consult — so the
+report cannot drift from what a verb will actually attempt. On Windows
 it reports the single available act provider (Win32).
 
 ### dump, apply: the whole setup

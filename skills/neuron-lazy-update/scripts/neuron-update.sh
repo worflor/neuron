@@ -104,8 +104,10 @@ installed_version_of() {
     local dir="$1" first out
     if [ -f "$dir/SOURCE.txt" ]; then
         first="$(head -n1 "$dir/SOURCE.txt")"
+        # The packager writes "Neuron vX.Y.Z" (capital N); the old matcher wanted lowercase and the
+        # fast path was dead on every real archive, falling through to a binary probe every time.
         case "$first" in
-            neuron\ v*) printf '%s' "$first" | awk '{print $2}'; return 0 ;;
+            [Nn]euron\ v*) printf '%s' "$first" | awk '{print $2}'; return 0 ;;
         esac
     fi
     if [ -x "$dir/neuron" ]; then
@@ -155,8 +157,14 @@ copy_tree() {
     while IFS= read -r -d '' rel; do
         rel="${rel#./}"
         dest="$to/$rel"
+        # Atomic per file: copy to a sibling tmp name, then rename over the destination — so a crash
+        # or a Ctrl-C mid-copy leaves the OLD file intact rather than a half-written binary the next
+        # launch would exec. `mv` onto the same filesystem is the atomic step; the tmp name keeps it
+        # out of every manifest glob.
+        tmp="$dest.neuron-new"
         if has_symlink_parent "$to" "$rel" || ! mkdir -p -- "$(dirname "$dest")" \
-            || ! cp -Pp --remove-destination "$from/$rel" "$dest"; then
+            || ! cp -Pp -- "$from/$rel" "$tmp" || ! mv -- "$tmp" "$dest"; then
+            rm -f -- "$tmp"
             failed=1
             break
         fi
@@ -243,12 +251,22 @@ make_backup() {
 prune_emptied_dirs() {
     local root="$1" dir
     shift
-    for dir in $(printf '%s\n' "$@" | awk '{ print gsub("/", "/") " " $0 }' | sort -rn | cut -d' ' -f2-); do
-        case "$dir" in
-            "$root" | "$root/$BACKUP_ROOT" | "$root/$BACKUP_ROOT/"*) continue ;;
-        esac
-        [ -d "$dir" ] && rmdir -- "$dir" 2>/dev/null && :
-    done
+    # NUL-delimited end to end: the old pipeline joined on newlines and re-split on ALL whitespace,
+    # so an install path containing a space was pruned as two fragments — silently skipping the real
+    # directory and attempting rmdir on garbage. Depth is still deepest-first (more slashes first),
+    # computed with awk and carried alongside the name in the same NUL record.
+    printf '%s\0' "$@" \
+        | awk -v RS='\0' -v ORS='\0' '{ print gsub("/", "/") ":" $0 }' \
+        | sort -z -rn \
+        | while IFS= read -r -d '' rec; do
+            # Split at the FIRST colon: the depth prefix is digits only, the path may contain
+            # anything but NUL (including colons and spaces), so `${rec%%:*}`/`${rec#*:}` is exact.
+            dir="${rec#*:}"
+            case "$dir" in
+                "$root" | "$root/$BACKUP_ROOT" | "$root/$BACKUP_ROOT/"*) continue ;;
+            esac
+            [ -d "$dir" ] && rmdir -- "$dir" 2>/dev/null && :
+        done
     return 0
 }
 

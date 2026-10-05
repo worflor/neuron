@@ -218,19 +218,30 @@ fn act_seam() -> Seam {
     Seam::ok("act", format!("{} · {}", resolution.act, act_gaps(resolution.act)))
 }
 
-/// What this act provider cannot do, in the words the verb itself uses.
+/// What this act provider can and cannot do, per verb — read live from the capability matrix.
 ///
-/// Static, because these are the refusals `desktop_act` already returns — the seam report is where
-/// a user reads them before trying, not after.
+/// Derived from `desktop_act::Caps::here()`, which is the same struct the verbs consult, resolved
+/// against THIS session's act provider — not a static string per provider name. A static string rots
+/// the first time a capability is added (the fullscreen row was added to `Caps` while the string
+/// still said nothing about it); reading the matrix cannot drift, because the verbs and the report
+/// share the one source of truth.
 #[cfg(target_os = "linux")]
-fn act_gaps(provider: &str) -> &'static str {
-    match provider {
-        "hyprland" => "no minimise, no always-on-top (pin is the closest)",
-        "sway" | "i3" => "no minimise, no always-on-top",
-        "x11" => "no client-side window move",
-        "bridge" => "every verb, read back",
-        _ => "unknown",
+fn act_gaps(provider: &str) -> String {
+    let caps = neuron::desktop_act::Caps::here();
+    let mut verbs = Vec::new();
+    // (verb word, present): the words match the `neuron action check` shorthand ids.
+    for (word, present) in [
+        ("focus", caps.focus),
+        ("move", caps.move_to),
+        ("minimise", caps.minimize),
+        ("pin", caps.topmost),
+        ("fullscreen", caps.fullscreen),
+        ("cursor", caps.cursor),
+        ("warp", caps.cursor_warp),
+    ] {
+        verbs.push(if present { format!("+{word}") } else { format!("-{word}") });
     }
+    format!("{provider} · {}", verbs.join(" "))
 }
 
 /// WINDOWS — how much of this desktop's window list Neuron can see. On X11 that is everything; on

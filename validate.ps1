@@ -180,6 +180,14 @@ if ($Mode -in @('quick', 'full')) {
 # `cargo check` needs no linker, so this is cheap and safe on any machine that has the target's
 # standard library. When it is not installed this lane says so and passes: it is a local safety
 # net, not a requirement to install anything to work on neuron.
+#
+# Skipped in `lint` mode on purpose: lint is "parse, do not compile" (rustfmt, shell parse,
+# deny/audit), and a compile step there contradicts the mode's contract — which is exactly what
+# this lane used to do, running unconditionally. The lane is also one-directional by construction:
+# a Linux box can check the Windows target (rustup ships it), but neither box checks a Linux
+# target from Windows CI — the native compile there IS the Linux check. Said here so the asymmetry
+# reads as designed, not as an omission.
+if ($Mode -in @('quick', 'full')) {
 $crossTarget = 'x86_64-pc-windows-msvc'
 $crossInstalled = rustup target list --installed 2>$null
 if ($crossInstalled -match [regex]::Escape($crossTarget)) {
@@ -187,6 +195,7 @@ if ($crossInstalled -match [regex]::Escape($crossTarget)) {
 } else {
     Write-Host "cross-check: $crossTarget not installed (rustup target add $crossTarget to enable)" -ForegroundColor DarkGray
 }
+} # end: cross-check skipped in lint mode
 
 # Clippy: the workspace lints catch real bugs (unwrap/expect in prod code, panics, etc).
 # Keep it a gate now that the baseline is clear. The workspace lint policy permits
