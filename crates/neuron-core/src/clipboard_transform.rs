@@ -325,7 +325,7 @@ fn transform_lines(input: &str, op: &TransformOp) -> Result<String, TransformErr
             let mut seen = std::collections::HashSet::new();
             owned.retain(|line| seen.insert(*line));
         }
-        _ => unreachable!(),
+        _ => return Err(TransformError::InvalidOperation(format!("{op:?} is not a line operation"))),
     }
     let mut out = BoundedString::new();
     for (index, line) in owned.iter().enumerate() {

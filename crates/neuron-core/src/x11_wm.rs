@@ -50,6 +50,9 @@ struct XClientMessage {
 /// test below pins it, because getting it wrong is a segfault inside libX11 rather than a mistake
 /// the compiler can see.
 const XEVENT_BYTES: usize = 192;
+// Compile-time: the struct handed to XSendEvent must fill the XEvent union exactly. The test
+// below keeps the documented value and the alignment; this keeps the struct honest every build.
+const _: [u8; XEVENT_BYTES] = [0; std::mem::size_of::<XClientMessage>()];
 
 /// `ClientMessage` = 33, the event type every EWMH request uses.
 const CLIENT_MESSAGE: i32 = 33;
@@ -163,9 +166,6 @@ fn with_state(body: impl FnOnce(&crate::app::X11, *mut core::ffi::c_void) -> Opt
     out
 }
 
-/// With one display open: intern the atoms, run `body`, close. The open-per-call discipline the
-/// focus arm uses — an Xlib Display is thread-bound, and these are all single short calls.
-
 /// Raise and focus `win`: the `_NET_ACTIVE_WINDOW` request, with source indication 2 (pager) —
 /// the value every WM honours for a request that is not a click, because a plain source of 1 is
 /// treated as a timestamped user click and a request with no timestamp gets ignored.
@@ -214,8 +214,10 @@ pub fn set_fullscreen(win: u64, on: bool) -> bool {
 /// partial trailing word (never produced, but cheap to survive) is ignored rather than read past.
 fn state_holds(bytes: &[u8], atom: u64) -> bool {
     bytes
-        .chunks_exact(8)
-        .any(|word| u64::from_ne_bytes(word.try_into().expect("an exact chunk")) == atom)
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .any(|word| u64::from_ne_bytes(*word) == atom)
 }
 
 /// Is `win` currently above others? Read from the `_NET_WM_STATE` property the WM maintains — a
@@ -352,10 +354,7 @@ pub fn is_active(win: u64) -> Option<bool> {
 pub fn set_above_verified(win: u64, on: Option<bool>) -> Option<bool> {
     let want = match on {
         Some(want) => want,
-        None => match is_above(win) {
-            Some(now) => !now,
-            None => return None,
-        },
+        None => is_above(win).map(|now| !now)?,
     };
     verified(|| set_above(win, Some(want)), || is_above(win), want)
 }

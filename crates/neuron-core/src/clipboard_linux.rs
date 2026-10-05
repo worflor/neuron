@@ -69,7 +69,7 @@ mod data_control {
         // never consulted even on a session with a perfectly good XWayland, every read came back empty, every
         // write failed, and `neuron seams` printed the provider as working. The library has several more
         // error variants than the two this named, and each one means the same thing here.
-        matches!(get_mime_types(ClipboardType::Regular, Seat::Unspecified), Ok(_))
+        get_mime_types(ClipboardType::Regular, Seat::Unspecified).is_ok()
     }
 
     /// The offered MIME type list, or an empty list for an empty clipboard.
@@ -316,9 +316,7 @@ pub fn read_text() -> Option<String> {
     // exotic targets). Enumerate the offers to distinguish "no text offered" (honest None, no
     // further spawns) from "offered but unreadable", in the full `TEXT_TARGETS` priority order.
     let offered = offered();
-    let Some(target) = TEXT_TARGETS.iter().find(|t| offered.iter().any(|o| o == *t)) else {
-        return None;
-    };
+    let target = TEXT_TARGETS.iter().find(|t| offered.iter().any(|o| o == *t))?;
     read_bytes(target).and_then(|bytes| decode_text(&bytes))
 }
 
@@ -430,12 +428,10 @@ fn uri_list_from_hdrop(bytes: &[u8]) -> Option<Vec<u8>> {
     let count = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
     // total_size = u32::from_le_bytes(bytes[4..8].try_into().ok()?); // reserved for validation
     let mut wide = Vec::new();
-    for unit in bytes[8..].chunks_exact(2) {
+    for unit in bytes[8..].as_chunks::<2>().0 {
         wide.push(u16::from_le_bytes([unit[0], unit[1]]));
-        if wide.last() == Some(&0) {
-            if wide.len() > 1 && wide[wide.len() - 2] == 0 {
-                break; // the double terminator
-            }
+        if wide.last() == Some(&0) && wide.len() > 1 && wide[wide.len() - 2] == 0 {
+            break; // the double terminator
         }
     }
     let mut text = String::from("copy\n");
@@ -598,8 +594,10 @@ pub fn set_clipboard(pocket: &Pocket) -> bool {
                 // Pockets carry UTF-16; Linux offers are UTF-8.
                 let units: Vec<u16> = format
                     .bytes
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
                     .collect();
                 let text: String = String::from_utf16_lossy(&units);
                 ("text/plain;charset=utf-8".to_string(), text.into_bytes())

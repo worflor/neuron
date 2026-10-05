@@ -123,8 +123,6 @@ pub fn x11_pointer() -> Option<(i32, i32)> {
 }
 
 #[cfg(target_os = "linux")]
-
-#[cfg(target_os = "linux")]
 pub fn foreground_app() -> Option<String> {
     linux::focused_app()
 }
@@ -408,7 +406,7 @@ mod linux {
             static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *READY.get_or_init(|| {
                 // SAFETY: null-terminated literal names; the handle lives for the process.
-                let Some(lib) = [b"libX11.so.6\0".as_ptr(), b"libX11.so\0".as_ptr()]
+                let Some(lib) = [c"libX11.so.6".as_ptr(), c"libX11.so".as_ptr()]
                     .iter()
                     .find_map(|name| {
                         let handle = unsafe { libc::dlopen(name.cast(), libc::RTLD_LAZY) };
@@ -435,7 +433,7 @@ mod linux {
                         // request can reach the default handler.
                         let set_handler: unsafe extern "C" fn(usize) -> usize =
                             std::mem::transmute_copy(&set_handler);
-                        set_handler(count_error as usize);
+                        set_handler(count_error as *const () as usize);
                     }
                 }
                 true
@@ -459,7 +457,7 @@ mod linux {
             }
             // SAFETY: null-terminated literal names; the handle lives for the process (Xlib is
             // effectively resident once loaded).
-            let lib = [b"libX11.so.6\0".as_ptr(), b"libX11.so\0".as_ptr()]
+            let lib = [c"libX11.so.6".as_ptr(), c"libX11.so".as_ptr()]
                 .iter()
                 .find_map(|name| {
                     let handle = unsafe { libc::dlopen(name.cast(), libc::RTLD_LAZY) };
@@ -853,7 +851,7 @@ mod linux {
         if name.is_empty() { None } else { Some(name) }
     }
 
-    pub(crate) fn class_fields<'a>(class: &'a [u8]) -> Option<&'a [u8]> {
+    pub(crate) fn class_fields(class: &[u8]) -> Option<&[u8]> {
         let mut fields = class.split(|&b| b == 0).filter(|f| !f.is_empty());
         fields.nth(1)
     }

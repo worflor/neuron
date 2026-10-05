@@ -321,7 +321,6 @@ mod linux {
             // Per-line failure must not abort the scan — one odd line (e.g. HugePages_Total's bare
             // "0") just isn't a metric we want; MemTotal/MemAvailable are plain "N kB" rows.
             let Some(kb) = value
-                .trim()
                 .split_whitespace()
                 .next()
                 .and_then(|v| v.parse::<u64>().ok())

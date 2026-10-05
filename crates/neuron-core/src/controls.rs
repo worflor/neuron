@@ -3202,14 +3202,14 @@ mod linux {
     /// duplicating. Minting from a per-scan counter meant every pump restart re-issued ids — old
     /// `(pid, stream)` entries were never cleared (their sources were dropped with the old pump, not
     /// forgotten), so held controls re-fired as new presses and the held map grew per restart.
-    fn stream_for(path: &PathBuf) -> u64 {
+    fn stream_for(path: &std::path::Path) -> u64 {
         use std::sync::atomic::Ordering;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         static INTERNED: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, u64>>> =
             std::sync::OnceLock::new();
         let map = INTERNED.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
         let mut map = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *map.entry(path.clone()).or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed))
+        *map.entry(path.to_path_buf()).or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed))
     }
 
     fn scan(sources: &mut HashMap<PathBuf, Source>, on_event: &mut impl FnMut(&ControlEvent)) {

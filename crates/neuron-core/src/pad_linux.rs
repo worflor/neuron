@@ -63,8 +63,8 @@ impl Axis {
     #[must_use]
     pub fn fraction(&self, raw: i32) -> f32 {
         let span = (i64::from(self.max) - i64::from(self.min)).max(1) as f32;
-        ((i64::from(raw) - i64::from(self.min)).clamp(0, i64::from(self.max) - i64::from(self.min)) as f32
-            / span) as f32
+        (i64::from(raw) - i64::from(self.min)).clamp(0, i64::from(self.max) - i64::from(self.min)) as f32
+            / span
     }
 
     /// `-1..=1` with the middle of the axis's range at zero. Used for sticks, whose rest is centred.
@@ -381,243 +381,6 @@ pub fn is_pad_page(page: u16) -> bool {
     page == crate::pad::PAD_PAGE || page == PAD_FIELD_PAGE
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pad::button;
-
-    /// One key event, the way evdev 0.13 carries them.
-    fn key(code: K, down: bool) -> InputEvent {
-        InputEvent::new(evdev::EventType::KEY.0, code.0, i32::from(down))
-    }
-
-    /// One absolute-axis event, likewise.
-    fn axis(code: A, value: i32) -> InputEvent {
-        InputEvent::new(evdev::EventType::ABSOLUTE.0, code.0, value)
-    }
-
-    /// The kernel's own defaults for the axes a pad reports, as `EVIOCGABS` gives them.
-    fn xbox_axes() -> Vec<(A, Axis)> {
-        vec![
-            (A::ABS_X, Axis::spec(A::ABS_X, 0, 65535)),
-            (A::ABS_Y, Axis::spec(A::ABS_Y, 0, 65535)),
-            (A::ABS_RX, Axis::spec(A::ABS_RX, 0, 65535)),
-            (A::ABS_RY, Axis::spec(A::ABS_RY, 0, 65535)),
-            (A::ABS_Z, Axis::spec(A::ABS_Z, 0, 65535)),
-            (A::ABS_RZ, Axis::spec(A::ABS_RZ, 0, 65535)),
-        ]
-    }
-
-    fn xbox_keys() -> Vec<K> {
-        Map::BUTTONS.iter().map(|(code, _)| *code).collect()
-    }
-
-    /// An axis's own range is the contract: a 0..65535 pad resting at its midpoint and a
-    /// -32768..32767 pad resting at zero both come out centred, and neither halves a deflection.
-    #[test]
-    fn each_axis_normalises_through_its_own_range() {
-        let wide = Axis::spec(A::ABS_X, 0, 65535);
-        assert_eq!(wide.fraction(0), 0.0);
-        assert_eq!(wide.fraction(65535), 1.0);
-        assert_eq!(wide.centred(0), -1.0);
-        // No integer is the exact middle of a 0..65535 range — the midpoint is 32767.5 — so the nearest
-        // value reads as a deflection of about 1.5e-5, far below the model's `STILL` threshold. That
-        // tiny offset is the reason the axis is normalised from its own range rather than compared
-        // against a hard-coded centre.
-        assert!((wide.centred(32768) - 0.0).abs() < 1e-3, "near enough to centre to rest");
-        assert_eq!(wide.centred(65535), 1.0);
-
-        let signed = Axis::spec(A::ABS_X, -32768, 32767);
-        assert_eq!(signed.fraction(-32768), 0.0);
-        assert!((signed.centred(0) - 0.0).abs() < 1e-3, "zero is the middle of a signed range");
-        assert!(signed.centred(-32768) < -0.99 && signed.centred(32767) > 0.99);
-
-        // A degenerate range must not divide by zero, and must read as fully low rather than NaN.
-        let flat = Axis::spec(A::ABS_X, 5, 5);
-        assert!(flat.fraction(5).is_finite());
-    }
-
-    /// The kernel's codes map to the W3C bits positionally, so any vendor's pad lands on the same
-    /// controls. The names are what make this checkable: `BTN_NORTH` is the TOP button.
-    #[test]
-    fn the_kernel_button_codes_reach_the_standard_bits() {
-        let map = Map::resolve(&xbox_axes(), &xbox_keys()).expect("a pad");
-        let mut feed = Feed::new(map);
-        for (code, bit) in [
-            (K::BTN_SOUTH, button::SOUTH),
-            (K::BTN_EAST, button::EAST),
-            (K::BTN_WEST, button::WEST),
-            (K::BTN_NORTH, button::NORTH),
-            (K::BTN_TL, button::LEFT_SHOULDER),
-            (K::BTN_TR, button::RIGHT_SHOULDER),
-            (K::BTN_SELECT, button::BACK),
-            (K::BTN_START, button::START),
-            (K::BTN_THUMBL, button::LEFT_STICK),
-            (K::BTN_THUMBR, button::RIGHT_STICK),
-            (K::BTN_MODE, button::HOME),
-            (K::BTN_DPAD_UP, button::DPAD_UP),
-            (K::BTN_DPAD_DOWN, button::DPAD_DOWN),
-            (K::BTN_DPAD_LEFT, button::DPAD_LEFT),
-            (K::BTN_DPAD_RIGHT, button::DPAD_RIGHT),
-        ] {
-            assert!(feed.apply(&key(code, true)), "{code:?} press");
-            assert_ne!(feed.pad().buttons & (1 << bit), 0, "{code:?} must set bit {bit}");
-            feed.apply(&key(code, false));
-            assert_eq!(feed.pad().buttons & (1 << bit), 0, "{code:?} must clear bit {bit}");
-        }
-    }
-
-    /// A resting pad is two centred sticks and two low triggers, which is what the analog model needs
-    /// to learn that these axes ARE sticks rather than something that only sometimes moves.
-    #[test]
-    fn a_resting_pad_is_centred_with_nothing_held() {
-        let feed = Feed::new(Map::resolve(&xbox_axes(), &xbox_keys()).expect("a pad"));
-        let pad = feed.pad();
-        assert!(pad.buttons == 0, "nothing held");
-        for value in [pad.left_x, pad.left_y, pad.right_x, pad.right_y] {
-            assert!(value.abs() < 0.01, "a resting stick reads centred, got {value}");
-        }
-        assert!(pad.left_trigger < 0.01 && pad.right_trigger < 0.01, "triggers rest low");
-        let mut device = Device::default();
-        // The rest has to SETTLE before the model calls these sticks, which is the model's own rule
-        // and the reason a pad that starts moving instantly is not treated as a stick.
-        let mut now = 0u64;
-        for _ in 0..400 {
-            now += 8;
-            device.observe(&feed.pad().values(), now);
-        }
-        assert_eq!(device.sticks().len(), 2, "left and right sticks pair up from a rest");
-    }
-
-    /// A full stick deflection reaches ±1 and a trigger a full pull reaches 1, through the shared
-    /// shape — so a bind that fires on the HID path fires here too.
-    #[test]
-    fn full_deflections_reach_the_shared_shape() {
-        let mut feed = Feed::new(Map::resolve(&xbox_axes(), &xbox_keys()).expect("a pad"));
-        feed.apply(&axis(A::ABS_X, 65535));
-        feed.apply(&axis(A::ABS_Y, 0));
-        feed.apply(&axis(A::ABS_Z, 65535));
-        let pad = feed.pad();
-        assert!((pad.left_x - 1.0).abs() < 1e-6, "{}", pad.left_x);
-        assert!((pad.left_y + 1.0).abs() < 1e-6, "{}", pad.left_y);
-        assert!((pad.left_trigger - 1.0).abs() < 1e-6, "{}", pad.left_trigger);
-    }
-
-    /// Triggers on the automotive axis names — some pads and some fight sticks have no Z/RZ — still
-    /// drive the same two triggers, because a pad without them should read as "no triggers yet" and
-    /// not as "two triggers stuck at zero".
-    #[test]
-    fn triggers_on_the_automotive_axes_still_drive_the_shared_shape() {
-        let axes = vec![
-            (A::ABS_X, Axis::spec(A::ABS_X, 0, 65535)),
-            (A::ABS_Y, Axis::spec(A::ABS_Y, 0, 65535)),
-            (A::ABS_THROTTLE, Axis::spec(A::ABS_THROTTLE, 0, 255)),
-            (A::ABS_BRAKE, Axis::spec(A::ABS_BRAKE, 0, 255)),
-        ];
-        let mut feed = Feed::new(Map::resolve(&axes, &xbox_keys()).expect("a pad"));
-        assert!(feed.pad().left_trigger < 0.01, "a throttle axis rests low");
-        feed.apply(&axis(A::ABS_THROTTLE, 255));
-        assert!((feed.pad().left_trigger - 1.0).abs() < 1e-6, "{}", feed.pad().left_trigger);
-        assert!(feed.map.right.is_none(), "no right stick was reported, so none is invented");
-    }
-
-    /// A pad with no triggers at all is still a pad: two triggers resting low, not two sticks.
-    #[test]
-    fn a_pad_with_no_triggers_is_still_a_pad() {
-        let axes = vec![
-            (A::ABS_X, Axis::spec(A::ABS_X, 0, 65535)),
-            (A::ABS_Y, Axis::spec(A::ABS_Y, 0, 65535)),
-        ];
-        let map = Map::resolve(&axes, &xbox_keys()).expect("a pad with one stick");
-        assert!(map.triggers.is_none());
-        let feed = Feed::new(map);
-        assert!(feed.pad().left_trigger < 0.01 && feed.pad().right_trigger < 0.01);
-        assert!(feed.map.right.is_none());
-    }
-
-    /// A device with no absolute axes is not a pad. This is the rule that keeps a mouse, a touchpad and
-    /// neuron's own virtual input nodes out of the gamepad source — and `None` is the answer, not an
-    /// empty map that every event would then silently feed.
-    #[test]
-    fn a_device_with_no_absolute_axes_is_not_a_pad() {
-        assert!(Map::resolve(&[], &xbox_keys()).is_none(), "a keyboard is not a pad");
-        assert!(Map::resolve(&[], &[K::BTN_LEFT]).is_none());
-    }
-
-    /// Only the buttons a device reports are mapped, so a bind to a button this pad lacks does not
-    /// appear to exist.
-    #[test]
-    fn only_reported_buttons_are_mapped() {
-        let keys = vec![K::BTN_SOUTH, K::BTN_START];
-        let map = Map::resolve(&xbox_axes(), &keys).expect("a pad");
-        assert_eq!(map.buttons.len(), 2);
-        let mut feed = Feed::new(map);
-        assert!(feed.apply(&key(K::BTN_NORTH, true)) == false);
-        assert_eq!(feed.pad().buttons, 0, "an unmapped button does not press anything");
-    }
-
-    /// The pad's key has to survive a round trip through a string, because it is what the supervisor
-    /// hands a worker and what every shared slot is keyed by. Two identical pads on one desk differ
-    /// only by node, so the node has to be part of the key.
-    /// The supervisor's three cases, without a kernel: a pad appearing needs a worker, the same pad
-    /// appearing again does not (which is what stops two workers publishing the same pad's state), and a
-    /// pad whose worker has ENDED needs one again — the case that made an unreadable pad invisible for the
-    /// rest of the session.
-    #[test]
-    fn a_pad_needs_a_worker_when_it_has_none_and_again_when_its_worker_ends() {
-        let mut live: std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>> =
-            std::collections::HashMap::new();
-        let found = vec!["pad a [/dev/input/event26]".to_string()];
-
-        // Nothing live: the pad needs a worker.
-        assert_eq!(wants_worker(&found, &live), found);
-
-        // A live worker owns it: no second worker, or two would publish the same pad's state.
-        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        live.insert(found[0].clone(), alive.clone());
-        assert!(wants_worker(&found, &live).is_empty(), "a live worker means no second one");
-
-        // The worker ended — a panic, an unplug, a node that would not open: the pad is wanted again.
-        alive.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(wants_worker(&found, &live), found, "a dead worker means a retry");
-
-        // Two pads, one live: only the other one is wanted.
-        let second = "pad b [/dev/input/event30]".to_string();
-        live.insert(
-            found[0].clone(),
-            Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        );
-        assert_eq!(wants_worker(&[found[0].clone(), second.clone()], &live), vec![second]);
-    }
-
-    #[test]
-    fn a_pad_key_round_trips_and_separates_identical_pads() {
-        let one = format!("{} [{}]", "PowerA Xbox One wired controller", "/dev/input/event26");
-        let two = format!("{} [{}]", "PowerA Xbox One wired controller", "/dev/input/event30");
-        assert_eq!(Pad::node_of(&one), Some("/dev/input/event26"));
-        assert_eq!(Pad::node_of(&two), Some("/dev/input/event30"));
-        assert_ne!(one, two, "two of the same pad must not share one slot");
-        assert_eq!(Pad::node_of("a name with no node"), None);
-    }
-
-    /// The d-pad travels as a hat, exactly as the HID path does, so a diagonal direction reads the
-    /// same here as there.
-    #[test]
-    fn the_dpad_travels_as_a_hat() {
-        let mut feed = Feed::new(Map::resolve(&xbox_axes(), &xbox_keys()).expect("a pad"));
-        feed.apply(&key(K::BTN_DPAD_UP, true));
-        feed.apply(&key(K::BTN_DPAD_RIGHT, true));
-        let values = feed.pad().values();
-        let hat = values
-            .iter()
-            .find(|(field, _)| field.page == 0x01 && field.usage == 0x39)
-            .expect("a hat field")
-            .1;
-        assert_eq!(hat, 2, "up-right is hat 2, the HID convention's clockwise order");
-        // And the d-pad is not ALSO a button press, or every direction would fire a bind.
-        assert!(feed.pad().button_hits().is_empty(), "{:?}", feed.pad().button_hits());
-    }
-}
 // ── the live arm: enumerate, listen, publish ───────────────────────────────────────────────────
 
 use crate::worker;
@@ -689,7 +452,7 @@ pub fn discover() -> (Vec<Pad>, Vec<String>) {
             .map(|infos| {
                 infos
                     .map(|(code, info)| {
-                        (code, Axis::new(code, info.minimum() as i32, info.maximum() as i32))
+                        (code, Axis::new(code, info.minimum(), info.maximum()))
                     })
                     .collect()
             })
@@ -886,4 +649,242 @@ fn release(key: &str) {
         hits: Vec::new(),
         raw: Vec::new(),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pad::button;
+
+    /// One key event, the way evdev 0.13 carries them.
+    fn key(code: K, down: bool) -> InputEvent {
+        InputEvent::new(evdev::EventType::KEY.0, code.0, i32::from(down))
+    }
+
+    /// One absolute-axis event, likewise.
+    fn axis(code: A, value: i32) -> InputEvent {
+        InputEvent::new(evdev::EventType::ABSOLUTE.0, code.0, value)
+    }
+
+    /// The kernel's own defaults for the axes a pad reports, as `EVIOCGABS` gives them.
+    fn xbox_axes() -> Vec<(A, Axis)> {
+        vec![
+            (A::ABS_X, Axis::spec(A::ABS_X, 0, 65535)),
+            (A::ABS_Y, Axis::spec(A::ABS_Y, 0, 65535)),
+            (A::ABS_RX, Axis::spec(A::ABS_RX, 0, 65535)),
+            (A::ABS_RY, Axis::spec(A::ABS_RY, 0, 65535)),
+            (A::ABS_Z, Axis::spec(A::ABS_Z, 0, 65535)),
+            (A::ABS_RZ, Axis::spec(A::ABS_RZ, 0, 65535)),
+        ]
+    }
+
+    fn xbox_keys() -> Vec<K> {
+        Map::BUTTONS.iter().map(|(code, _)| *code).collect()
+    }
+
+    /// An axis's own range is the contract: a 0..65535 pad resting at its midpoint and a
+    /// -32768..32767 pad resting at zero both come out centred, and neither halves a deflection.
+    #[test]
+    fn each_axis_normalises_through_its_own_range() {
+        let wide = Axis::spec(A::ABS_X, 0, 65535);
+        assert_eq!(wide.fraction(0), 0.0);
+        assert_eq!(wide.fraction(65535), 1.0);
+        assert_eq!(wide.centred(0), -1.0);
+        // No integer is the exact middle of a 0..65535 range — the midpoint is 32767.5 — so the nearest
+        // value reads as a deflection of about 1.5e-5, far below the model's `STILL` threshold. That
+        // tiny offset is the reason the axis is normalised from its own range rather than compared
+        // against a hard-coded centre.
+        assert!((wide.centred(32768) - 0.0).abs() < 1e-3, "near enough to centre to rest");
+        assert_eq!(wide.centred(65535), 1.0);
+
+        let signed = Axis::spec(A::ABS_X, -32768, 32767);
+        assert_eq!(signed.fraction(-32768), 0.0);
+        assert!((signed.centred(0) - 0.0).abs() < 1e-3, "zero is the middle of a signed range");
+        assert!(signed.centred(-32768) < -0.99 && signed.centred(32767) > 0.99);
+
+        // A degenerate range must not divide by zero, and must read as fully low rather than NaN.
+        let flat = Axis::spec(A::ABS_X, 5, 5);
+        assert!(flat.fraction(5).is_finite());
+    }
+
+    /// The kernel's codes map to the W3C bits positionally, so any vendor's pad lands on the same
+    /// controls. The names are what make this checkable: `BTN_NORTH` is the TOP button.
+    #[test]
+    fn the_kernel_button_codes_reach_the_standard_bits() {
+        let map = Map::resolve(&xbox_axes(), &xbox_keys()).expect("a pad");
+        let mut feed = Feed::new(map);
+        for (code, bit) in [
+            (K::BTN_SOUTH, button::SOUTH),
+            (K::BTN_EAST, button::EAST),
+            (K::BTN_WEST, button::WEST),
+            (K::BTN_NORTH, button::NORTH),
+            (K::BTN_TL, button::LEFT_SHOULDER),
+            (K::BTN_TR, button::RIGHT_SHOULDER),
+            (K::BTN_SELECT, button::BACK),
+            (K::BTN_START, button::START),
+            (K::BTN_THUMBL, button::LEFT_STICK),
+            (K::BTN_THUMBR, button::RIGHT_STICK),
+            (K::BTN_MODE, button::HOME),
+            (K::BTN_DPAD_UP, button::DPAD_UP),
+            (K::BTN_DPAD_DOWN, button::DPAD_DOWN),
+            (K::BTN_DPAD_LEFT, button::DPAD_LEFT),
+            (K::BTN_DPAD_RIGHT, button::DPAD_RIGHT),
+        ] {
+            assert!(feed.apply(&key(code, true)), "{code:?} press");
+            assert_ne!(feed.pad().buttons & (1 << bit), 0, "{code:?} must set bit {bit}");
+            feed.apply(&key(code, false));
+            assert_eq!(feed.pad().buttons & (1 << bit), 0, "{code:?} must clear bit {bit}");
+        }
+    }
+
+    /// A resting pad is two centred sticks and two low triggers, which is what the analog model needs
+    /// to learn that these axes ARE sticks rather than something that only sometimes moves.
+    #[test]
+    fn a_resting_pad_is_centred_with_nothing_held() {
+        let feed = Feed::new(Map::resolve(&xbox_axes(), &xbox_keys()).expect("a pad"));
+        let pad = feed.pad();
+        assert!(pad.buttons == 0, "nothing held");
+        for value in [pad.left_x, pad.left_y, pad.right_x, pad.right_y] {
+            assert!(value.abs() < 0.01, "a resting stick reads centred, got {value}");
+        }
+        assert!(pad.left_trigger < 0.01 && pad.right_trigger < 0.01, "triggers rest low");
+        let mut device = Device::default();
+        // The rest has to SETTLE before the model calls these sticks, which is the model's own rule
+        // and the reason a pad that starts moving instantly is not treated as a stick.
+        let mut now = 0u64;
+        for _ in 0..400 {
+            now += 8;
+            device.observe(&feed.pad().values(), now);
+        }
+        assert_eq!(device.sticks().len(), 2, "left and right sticks pair up from a rest");
+    }
+
+    /// A full stick deflection reaches ±1 and a trigger a full pull reaches 1, through the shared
+    /// shape — so a bind that fires on the HID path fires here too.
+    #[test]
+    fn full_deflections_reach_the_shared_shape() {
+        let mut feed = Feed::new(Map::resolve(&xbox_axes(), &xbox_keys()).expect("a pad"));
+        feed.apply(&axis(A::ABS_X, 65535));
+        feed.apply(&axis(A::ABS_Y, 0));
+        feed.apply(&axis(A::ABS_Z, 65535));
+        let pad = feed.pad();
+        assert!((pad.left_x - 1.0).abs() < 1e-6, "{}", pad.left_x);
+        assert!((pad.left_y + 1.0).abs() < 1e-6, "{}", pad.left_y);
+        assert!((pad.left_trigger - 1.0).abs() < 1e-6, "{}", pad.left_trigger);
+    }
+
+    /// Triggers on the automotive axis names — some pads and some fight sticks have no Z/RZ — still
+    /// drive the same two triggers, because a pad without them should read as "no triggers yet" and
+    /// not as "two triggers stuck at zero".
+    #[test]
+    fn triggers_on_the_automotive_axes_still_drive_the_shared_shape() {
+        let axes = vec![
+            (A::ABS_X, Axis::spec(A::ABS_X, 0, 65535)),
+            (A::ABS_Y, Axis::spec(A::ABS_Y, 0, 65535)),
+            (A::ABS_THROTTLE, Axis::spec(A::ABS_THROTTLE, 0, 255)),
+            (A::ABS_BRAKE, Axis::spec(A::ABS_BRAKE, 0, 255)),
+        ];
+        let mut feed = Feed::new(Map::resolve(&axes, &xbox_keys()).expect("a pad"));
+        assert!(feed.pad().left_trigger < 0.01, "a throttle axis rests low");
+        feed.apply(&axis(A::ABS_THROTTLE, 255));
+        assert!((feed.pad().left_trigger - 1.0).abs() < 1e-6, "{}", feed.pad().left_trigger);
+        assert!(feed.map.right.is_none(), "no right stick was reported, so none is invented");
+    }
+
+    /// A pad with no triggers at all is still a pad: two triggers resting low, not two sticks.
+    #[test]
+    fn a_pad_with_no_triggers_is_still_a_pad() {
+        let axes = vec![
+            (A::ABS_X, Axis::spec(A::ABS_X, 0, 65535)),
+            (A::ABS_Y, Axis::spec(A::ABS_Y, 0, 65535)),
+        ];
+        let map = Map::resolve(&axes, &xbox_keys()).expect("a pad with one stick");
+        assert!(map.triggers.is_none());
+        let feed = Feed::new(map);
+        assert!(feed.pad().left_trigger < 0.01 && feed.pad().right_trigger < 0.01);
+        assert!(feed.map.right.is_none());
+    }
+
+    /// A device with no absolute axes is not a pad. This is the rule that keeps a mouse, a touchpad and
+    /// neuron's own virtual input nodes out of the gamepad source — and `None` is the answer, not an
+    /// empty map that every event would then silently feed.
+    #[test]
+    fn a_device_with_no_absolute_axes_is_not_a_pad() {
+        assert!(Map::resolve(&[], &xbox_keys()).is_none(), "a keyboard is not a pad");
+        assert!(Map::resolve(&[], &[K::BTN_LEFT]).is_none());
+    }
+
+    /// Only the buttons a device reports are mapped, so a bind to a button this pad lacks does not
+    /// appear to exist.
+    #[test]
+    fn only_reported_buttons_are_mapped() {
+        let keys = vec![K::BTN_SOUTH, K::BTN_START];
+        let map = Map::resolve(&xbox_axes(), &keys).expect("a pad");
+        assert_eq!(map.buttons.len(), 2);
+        let mut feed = Feed::new(map);
+        assert!(!feed.apply(&key(K::BTN_NORTH, true)));
+        assert_eq!(feed.pad().buttons, 0, "an unmapped button does not press anything");
+    }
+
+    /// The pad's key has to survive a round trip through a string, because it is what the supervisor
+    /// hands a worker and what every shared slot is keyed by. Two identical pads on one desk differ
+    /// only by node, so the node has to be part of the key.
+    /// The supervisor's three cases, without a kernel: a pad appearing needs a worker, the same pad
+    /// appearing again does not (which is what stops two workers publishing the same pad's state), and a
+    /// pad whose worker has ENDED needs one again — the case that made an unreadable pad invisible for the
+    /// rest of the session.
+    #[test]
+    fn a_pad_needs_a_worker_when_it_has_none_and_again_when_its_worker_ends() {
+        let mut live: std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>> =
+            std::collections::HashMap::new();
+        let found = vec!["pad a [/dev/input/event26]".to_string()];
+
+        // Nothing live: the pad needs a worker.
+        assert_eq!(wants_worker(&found, &live), found);
+
+        // A live worker owns it: no second worker, or two would publish the same pad's state.
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        live.insert(found[0].clone(), alive.clone());
+        assert!(wants_worker(&found, &live).is_empty(), "a live worker means no second one");
+
+        // The worker ended — a panic, an unplug, a node that would not open: the pad is wanted again.
+        alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(wants_worker(&found, &live), found, "a dead worker means a retry");
+
+        // Two pads, one live: only the other one is wanted.
+        let second = "pad b [/dev/input/event30]".to_string();
+        live.insert(
+            found[0].clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        assert_eq!(wants_worker(&[found[0].clone(), second.clone()], &live), vec![second]);
+    }
+
+    #[test]
+    fn a_pad_key_round_trips_and_separates_identical_pads() {
+        let one = format!("{} [{}]", "PowerA Xbox One wired controller", "/dev/input/event26");
+        let two = format!("{} [{}]", "PowerA Xbox One wired controller", "/dev/input/event30");
+        assert_eq!(Pad::node_of(&one), Some("/dev/input/event26"));
+        assert_eq!(Pad::node_of(&two), Some("/dev/input/event30"));
+        assert_ne!(one, two, "two of the same pad must not share one slot");
+        assert_eq!(Pad::node_of("a name with no node"), None);
+    }
+
+    /// The d-pad travels as a hat, exactly as the HID path does, so a diagonal direction reads the
+    /// same here as there.
+    #[test]
+    fn the_dpad_travels_as_a_hat() {
+        let mut feed = Feed::new(Map::resolve(&xbox_axes(), &xbox_keys()).expect("a pad"));
+        feed.apply(&key(K::BTN_DPAD_UP, true));
+        feed.apply(&key(K::BTN_DPAD_RIGHT, true));
+        let values = feed.pad().values();
+        let hat = values
+            .iter()
+            .find(|(field, _)| field.page == 0x01 && field.usage == 0x39)
+            .expect("a hat field")
+            .1;
+        assert_eq!(hat, 2, "up-right is hat 2, the HID convention's clockwise order");
+        // And the d-pad is not ALSO a button press, or every direction would fire a bind.
+        assert!(feed.pad().button_hits().is_empty(), "{:?}", feed.pad().button_hits());
+    }
 }

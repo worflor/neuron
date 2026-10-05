@@ -696,7 +696,7 @@ pub fn activate(slot: &str, persist: bool) -> String {
                 entry.pocket.view().summary
             )
         }
-        (true, true) => unreachable!("guarded above"),
+        (true, true) => format!("pocket{tag}: nothing to move (both sides empty)"),
     }
 }
 
@@ -1124,7 +1124,19 @@ fn fake_clip() -> &'static Mutex<Option<FakeClip>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClipboardWriteError { Changed, Busy, Disarmed, WriteFailed, RollbackFailed }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ImpWriteError { Changed, Busy, Disarmed, WriteFailed, RollbackFailed }
+// The shared vocabulary of the three platform `imp` modules below: `Busy` and `Disarmed` are
+// constructed by the Windows and fallback impls, never by the Linux one, and the shared mapping
+// matches every variant on every platform — so on Linux the two look dead to a per-target lint
+// while remaining live contract on Windows.
+enum ImpWriteError {
+    Changed,
+    #[allow(dead_code)]
+    Busy,
+    #[allow(dead_code)]
+    Disarmed,
+    WriteFailed,
+    RollbackFailed,
+}
 
 fn read_clip_snapshot() -> (ClipState, u64) {
     if let Some(fake) = fake_clip().lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
@@ -1223,6 +1235,9 @@ pub(crate) fn snapshot_for_action() -> Result<(Pocket, u64), &'static str> {
     }
 }
 
+// Windows clipboard-format policy, pinned by a test that runs everywhere: production callers live
+// in the Windows `imp` module, so off-Windows this exists for its test alone.
+#[cfg(any(windows, test))]
 fn skip_clipboard_derivative(id: u32, present: &[u32]) -> Result<bool, ()> {
     // Metafile-pict blocks contain nested GDI handles, so copying their HGLOBAL bytes cannot carry them.
     match id {

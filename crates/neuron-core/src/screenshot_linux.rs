@@ -474,33 +474,6 @@ impl Drop for Scratch {
     }
 }
 
-/// How many capture scratch files the run root is holding right now. The only honest way to ask "did the
-/// scratch file get cleaned up": the path is minted per capture, so the only stable question is about the
-/// directory it lands in.
-fn scratch_files() -> usize {
-    std::fs::read_dir(scratch_dir())
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|entry| {
-                    entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| name.starts_with("bridge-") || name.starts_with("tool-"))
-                })
-                .count()
-        })
-        .unwrap_or(0)
-}
-
-/// The folder [`scratch_path`] mints into.
-fn scratch_dir() -> PathBuf {
-    scratch_path(CaptureTarget::Screen)
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
 /// A scratch path inside the run root's screenshot folder, one per capture in flight.
 fn scratch_path(target: CaptureTarget) -> PathBuf {
     let stamp = std::time::SystemTime::now()
@@ -532,6 +505,34 @@ fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32), &'static str> {
 
 #[cfg(test)]
 mod tests {
+    /// How many capture scratch files the run root is holding right now. The only honest way
+    /// to ask "did the scratch file get cleaned up": the path is minted per capture, so the only
+    /// stable question is about the directory it lands in.
+    fn scratch_files() -> usize {
+        std::fs::read_dir(scratch_dir())
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| name.starts_with("bridge-") || name.starts_with("tool-"))
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// The folder the production scratch-path helper mints into.
+    fn scratch_dir() -> std::path::PathBuf {
+        super::scratch_path(super::CaptureTarget::Screen)
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+    }
+
+
     use super::*;
     use std::sync::{Arc, Mutex, OnceLock};
 
@@ -657,7 +658,7 @@ mod tests {
         assert!(inside.extension().is_some_and(|ext| ext == "png"));
         for rejected in [&outside, &runtime.join("neuron-portal-test.txt")] {
             assert!(
-                !portal_image_is_trustworthy(&rejected),
+                !portal_image_is_trustworthy(rejected),
                 "{} must not be read as a capture",
                 rejected.display()
             );
@@ -694,7 +695,7 @@ mod tests {
         let cropped = crop(&image, middle).expect("a rect inside the image crops");
         assert_eq!((cropped.width, cropped.height), (2, 2));
         assert_eq!(
-            cropped.bgra.chunks_exact(4).map(|px| px[0]).collect::<Vec<_>>(),
+            cropped.bgra.as_chunks::<4>().0.iter().map(|px| px[0]).collect::<Vec<_>>(),
             vec![1, 2, 5, 6],
             "columns 1-2 of both rows, in order"
         );
@@ -702,7 +703,7 @@ mod tests {
         let overhang = Rect { left: 2, top: 1, right: 99, bottom: 99 };
         let cropped = crop(&image, overhang).expect("an overhanging rect crops to what is there");
         assert_eq!((cropped.width, cropped.height), (2, 1));
-        assert_eq!(cropped.bgra.chunks_exact(4).map(|px| px[0]).collect::<Vec<_>>(), vec![6, 7]);
+        assert_eq!(cropped.bgra.as_chunks::<4>().0.iter().map(|px| px[0]).collect::<Vec<_>>(), vec![6, 7]);
         // Entirely outside is an ERROR: an empty capture that reports success is unusable.
         let elsewhere = Rect { left: 50, top: 50, right: 60, bottom: 60 };
         assert!(crop(&image, elsewhere).is_err(), "a rect with no overlap must not capture nothing");

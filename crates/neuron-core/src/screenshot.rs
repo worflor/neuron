@@ -62,7 +62,6 @@ pub struct Pixels { pub width: u32, pub height: u32, pub bgra: Vec<u8> }
 ///
 /// The rect is intersected with the image, so a drag that ran off the edge — which the selector allows, and
 /// must, since the pointer can leave the screen — captures what is actually there.
-#[must_use]
 pub fn crop(pixels: &Pixels, rect: Rect) -> Result<Pixels, String> {
     let image = Rect { left: 0, top: 0, right: pixels.width as i32, bottom: pixels.height as i32 };
     let rect = rect
@@ -151,7 +150,7 @@ fn capture_resolved(target: CaptureTarget, window_rect: Option<Rect>, path: Opti
     {
         let _ = window_rect; // no retained window handle off-Windows — see `screenshot_linux`
         #[cfg(target_os = "linux")]
-        { return crate::screenshot_linux::capture(target, path, clipboard); }
+        { crate::screenshot_linux::capture(target, path, clipboard) }
         #[cfg(not(target_os = "linux"))]
         { let _ = (target, path, clipboard); return "screenshot: capture is unsupported on this platform".into(); }
     }
@@ -320,7 +319,7 @@ pub fn encode_png(pixels: &Pixels) -> Result<Vec<u8>, String> {
         .filter(|bytes| *bytes <= MAX_CAPTURE_BYTES).ok_or_else(|| "invalid pixel dimensions".to_string())?;
     if pixels.bgra.len() != expected { return Err("pixel buffer does not match dimensions".into()); }
     let mut rgb = Vec::with_capacity((pixels.width as usize).saturating_mul(pixels.height as usize).saturating_mul(3));
-    for bgra in pixels.bgra.chunks_exact(4) { rgb.extend_from_slice(&[bgra[2], bgra[1], bgra[0]]); }
+    for bgra in pixels.bgra.as_chunks::<4>().0 { rgb.extend_from_slice(&[bgra[2], bgra[1], bgra[0]]); }
     let mut output = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut output, pixels.width, pixels.height);
@@ -332,6 +331,9 @@ pub fn encode_png(pixels: &Pixels) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
+// DIB bytes exist for the Windows clipboard arm alone; the round-trip test below pins the
+// encoder on every platform, so off-Windows this exists for its test alone.
+#[cfg(any(windows, test))]
 fn to_dib(pixels: &Pixels) -> Option<Vec<u8>> {
     let (width, height) = (i32::try_from(pixels.width).ok()?, i32::try_from(pixels.height).ok()?);
     if pixels.bgra.len() != (pixels.width as usize).checked_mul(pixels.height as usize)?.checked_mul(4)? { return None; }
@@ -347,7 +349,7 @@ fn to_dib(pixels: &Pixels) -> Option<Vec<u8>> {
     out.extend_from_slice(&0i32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    for pixel in pixels.bgra.chunks_exact(4) { out.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]); }
+    for pixel in pixels.bgra.as_chunks::<4>().0 { out.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]); }
     Some(out)
 }
 
@@ -380,7 +382,7 @@ pub fn png_to_pixels(bytes: &[u8]) -> Option<Pixels> {
     let height = info.height;
     // RGB → BGRA, which is the one layout every consumer here expects.
     let mut bgra = Vec::with_capacity(data.len() / 3 * 4);
-    for pixel in data.chunks_exact(3) {
+    for pixel in data.as_chunks::<3>().0 {
         bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
     }
     Some(Pixels { width, height, bgra })

@@ -1513,7 +1513,7 @@ fn ghost_engine(text: &str, speed: GhostSpeed, mut type_char: impl FnMut(char) -
         }
         if d > 0 {
             std::thread::sleep(Duration::from_millis(d));
-        } else if typed % 64 == 0 {
+        } else if typed.is_multiple_of(64) {
             // Instant pace still takes a 1ms breather every so often, so a huge paste can't outrun
             // the target's input queue and drop/reorder characters.
             std::thread::sleep(Duration::from_millis(1));
@@ -2255,7 +2255,8 @@ fn press_mouse(button: MouseButtonKind) -> String {
                 MouseButtonKind::Middle => 0x112,
                 MouseButtonKind::Back => 0x113,
                 MouseButtonKind::Forward => 0x114,
-                _ => unreachable!(),
+                // Exhaustive over today's buttons; a future kind reports instead of panicking.
+                _ => return format!("mouse {}: unsupported on this session", button.label()),
             };
             let down = crate::linux_input::emit_key(code, true);
             let up = crate::linux_input::emit_key(code, false);

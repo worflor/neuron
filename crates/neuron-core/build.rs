@@ -27,23 +27,23 @@ const TAG: &str = "20260610";
 /// Pinned CPython version.
 const PYVER: &str = "3.12.13";
 
-fn main() {
-    embed_layouts();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    embed_layouts()?;
     // build.rs only needs to re-run when itself or the selected target changes; the cache makes the
     // download a one-time cost. (Cargo reruns build scripts when build-dep inputs change anyway.)
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=TARGET");
     println!("cargo:rerun-if-env-changed=NEURON_PBS_OFFLINE");
 
-    let target = std::env::var("TARGET").expect("cargo always sets TARGET for build scripts");
-    let triple = match target_to_triple(&target) {
-        Some(t) => t,
-        None => panic!(
+    let target = std::env::var("TARGET").map_err(|e| format!("cargo always sets TARGET for build scripts: {e}"))?;
+    let Some(triple) = target_to_triple(&target) else {
+        let supported = supported_targets().join(", ");
+        return Err(format!(
             "neuron bundles a private CPython, but the build target `{target}` has no \
-             python-build-standalone mapping. Supported targets: {}. \
-             Add a mapping in crates/neuron-core/build.rs::target_to_triple if PBS ships this triple.",
-            supported_targets().join(", ")
-        ),
+             python-build-standalone mapping. Supported targets: {supported}. \
+             Add a mapping in crates/neuron-core/build.rs::target_to_triple if PBS ships this triple."
+        )
+        .into());
     };
 
     // `install_only_stripped`, not `install_only`: the same tree with debug symbols removed,
@@ -51,69 +51,70 @@ fn main() {
     // (`libpython3.12.so.1.0` is 218 MB unstripped, 32 MB stripped), where no path-based prune
     // list can reach it; Windows parks it in sibling `.pdb` files the prune list drops.
     let asset = format!("cpython-{PYVER}+{TAG}-{triple}-install_only_stripped.tar.gz");
-    let cache_dir = repo_vendor_cache();
+    let cache_dir = repo_vendor_cache()?;
     std::fs::create_dir_all(&cache_dir)
-        .unwrap_or_else(|e| panic!("create pbs cache dir {}: {e}", cache_dir.display()));
+        .map_err(|e| format!("create pbs cache dir {dir}: {e}", dir = cache_dir.display()))?;
     let tarball = cache_dir.join(&asset);
     // Declare the cached tarball as a build input so deleting it ACTUALLY forces a re-fetch — cargo
     // only re-runs a build script when a declared input changes, so without this the "delete to
     // re-fetch" note below was a no-op (a deleted cache surfaced as an include_bytes! file-not-found
     // needing `cargo clean`, not an automatic re-download).
-    println!("cargo:rerun-if-changed={}", tarball.display());
+    println!("cargo:rerun-if-changed={tarball}", tarball = tarball.display());
 
     if !tarball.exists() {
         // Cache miss: download the tarball + the release SHA256SUMS manifest, verify, then commit.
-        ensure_tarball(&tarball, triple, &asset);
+        ensure_tarball(&tarball, triple, &asset)?;
     }
 
     // SLIM the verified upstream tarball into a sibling `<asset>.slim.tar.gz` (stream-filter; see
     // `slim_tarball`). The crate embeds THIS one — dropping ~100 MB uncompressed of runtime-useless
     // weight (debug symbols, pip/ensurepip/venv, test suite, __pycache__) with zero feature loss.
-    let slim = cache_dir.join(format!(
-        "{}.slim.tar.gz",
-        asset.strip_suffix(".tar.gz").unwrap_or(&asset)
-    ));
+    let stem = asset.strip_suffix(".tar.gz").unwrap_or(&asset);
+    let slim = cache_dir.join(format!("{stem}.slim.tar.gz"));
     let slim_stamp = slim.with_extension("slim-inputs");
     // Deleting either cache artifact forces revalidation/re-slimming (cargo only re-runs a build
     // script when a declared input changes).
-    println!("cargo:rerun-if-changed={}", slim.display());
-    println!("cargo:rerun-if-changed={}", slim_stamp.display());
-    ensure_slim(&tarball, &slim, &manifest_build_rs());
+    println!("cargo:rerun-if-changed={slim}", slim = slim.display());
+    println!("cargo:rerun-if-changed={stamp}", stamp = slim_stamp.display());
+    ensure_slim(&tarball, &slim, &manifest_build_rs()?)?;
 
     // Hand the crate the absolute SLIM tarball path + the identity it was built for.
-    println!("cargo:rustc-env=NEURON_PY_TARBALL={}", slim.display());
+    println!("cargo:rustc-env=NEURON_PY_TARBALL={slim}", slim = slim.display());
     println!("cargo:rustc-env=NEURON_PY_VER={PYVER}");
     println!("cargo:rustc-env=NEURON_PY_TRIPLE={triple}");
+    Ok(())
 }
 
 /// Absolute path to THIS build script — the slim cache's freshness anchor (editing the prune list
 /// edits build.rs, which re-slims).
-fn manifest_build_rs() -> PathBuf {
-    PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
-        .join("build.rs")
+fn manifest_build_rs() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let manifest =
+        std::env::var("CARGO_MANIFEST_DIR").map_err(|e| format!("cargo sets CARGO_MANIFEST_DIR: {e}"))?;
+    Ok(PathBuf::from(manifest).join("build.rs"))
 }
 
 /// Ensure a SLIMMED copy of `src` exists at `slim`, rebuilding when either input's content changes.
-fn ensure_slim(src: &Path, slim: &Path, build_rs: &Path) {
+fn ensure_slim(src: &Path, slim: &Path, build_rs: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let source_hash = file_sha256(src)
-        .unwrap_or_else(|e| panic!("neuron: hash upstream tarball {}: {e}", src.display()));
+        .map_err(|e| format!("neuron: hash upstream tarball {src}: {e}", src = src.display()))?;
     let build_hash = file_sha256(build_rs)
-        .unwrap_or_else(|e| panic!("neuron: hash build script {}: {e}", build_rs.display()));
+        .map_err(|e| format!("neuron: hash build script {script}: {e}", script = build_rs.display()))?;
     let stamp = slim.with_extension("slim-inputs");
     let identity = slim_identity(&source_hash, &build_hash);
     if !needs_reslim(slim, &stamp, &identity) {
-        return;
+        return Ok(());
     }
     println!(
-        "cargo:warning=neuron: slimming CPython tarball (one-time) → {}",
-        slim.display()
+        "cargo:warning=neuron: slimming CPython tarball (one-time) → {slim}",
+        slim = slim.display()
     );
-    slim_tarball(src, slim);
+    slim_tarball(src, slim)?;
     let tmp_stamp = stamp.with_extension("slim-inputs.partial");
     std::fs::write(&tmp_stamp, identity)
-        .unwrap_or_else(|e| panic!("neuron: write slim cache identity {}: {e}", tmp_stamp.display()));
+        .map_err(|e| format!("neuron: write slim cache identity {stamp}: {e}", stamp = tmp_stamp.display()))?;
     replace_file(&tmp_stamp, &stamp)
-        .unwrap_or_else(|e| panic!("neuron: commit slim cache identity {}: {e}", stamp.display()));
+        .map_err(|e| format!("neuron: commit slim cache identity {stamp}: {e}", stamp = stamp.display()))?;
+    Ok(())
 }
 
 fn slim_identity(source_hash: &str, build_hash: &str) -> String {
@@ -129,7 +130,7 @@ fn file_sha256(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
     let mut hash = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
@@ -156,29 +157,29 @@ fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
 /// reject. Reads via `flate2::read::GzDecoder` + `tar::Archive::entries()` and writes the kept
 /// entries to a fresh `tar::Builder` over `flate2::write::GzEncoder`, copying each entry's UPSTREAM
 /// header so mode/mtime are preserved (so unix `python/bin/python3` stays executable). Written
-/// through a temp file so a killed build never leaves a half-slim that looks cached. Panics
-/// with a clear message on any IO/format failure — a broken bundle must fail the build, not ship a
-/// Python that can't run.
-fn slim_tarball(src: &Path, dest: &Path) {
+/// through a temp file so a killed build never leaves a half-slim that looks cached. Fails the
+/// build with a clear message on any IO/format failure — a broken bundle must fail the build, not
+/// ship a Python that can't run.
+fn slim_tarball(src: &Path, dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
     use std::fs::File;
     use std::io::{BufReader, BufWriter};
 
     let in_f = File::open(src)
-        .unwrap_or_else(|e| panic!("neuron: open upstream tarball {}: {e}", src.display()));
+        .map_err(|e| format!("neuron: open upstream tarball {src}: {e}", src = src.display()))?;
     let gz_in = flate2::read::GzDecoder::new(BufReader::new(in_f));
     let mut archive = tar::Archive::new(gz_in);
 
     // Temp sibling: write fully, then replace the cached copy.
     let tmp = dest.with_file_name(format!(
-        "{}.partial",
-        dest.file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "slim.tar.gz".into())
+        "{stem}.partial",
+        stem = dest
+            .file_name()
+            .map_or_else(|| "slim.tar.gz".into(), |s| s.to_string_lossy().into_owned())
     ));
     let _ = std::fs::remove_file(&tmp); // clear any stale partial from a killed build
 
     let out_f = File::create(&tmp)
-        .unwrap_or_else(|e| panic!("neuron: create slim temp {}: {e}", tmp.display()));
+        .map_err(|e| format!("neuron: create slim temp {tmp}: {e}", tmp = tmp.display()))?;
     // `best` (level 9): the slim is cached + one-time, so spend CPU once for the smallest embedded
     // blob (smaller binary + faster links forever after).
     let gz_out = flate2::write::GzEncoder::new(BufWriter::new(out_f), flate2::Compression::best());
@@ -187,13 +188,13 @@ fn slim_tarball(src: &Path, dest: &Path) {
     let (mut kept, mut skipped) = (0u32, 0u32);
     let entries = archive
         .entries()
-        .unwrap_or_else(|e| panic!("neuron: read upstream tarball entries: {e}"));
+        .map_err(|e| format!("neuron: read upstream tarball entries: {e}"))?;
     for entry in entries {
         let mut entry =
-            entry.unwrap_or_else(|e| panic!("neuron: bad entry in upstream tarball: {e}"));
+            entry.map_err(|e| format!("neuron: bad entry in upstream tarball: {e}"))?;
         let path = entry
             .path()
-            .unwrap_or_else(|e| panic!("neuron: bad entry path: {e}"))
+            .map_err(|e| format!("neuron: bad entry path: {e}"))?
             .to_string_lossy()
             .into_owned();
         if should_prune(&path) {
@@ -206,23 +207,24 @@ fn slim_tarball(src: &Path, dest: &Path) {
         let header = entry.header().clone();
         builder
             .append(&header, &mut entry)
-            .unwrap_or_else(|e| panic!("neuron: append {path} to slim tar: {e}"));
+            .map_err(|e| format!("neuron: append {path} to slim tar: {e}"))?;
         kept += 1;
     }
 
     // Finish the tar stream, then the gzip stream, then flush the file to disk before the rename.
     let gz_out = builder
         .into_inner()
-        .unwrap_or_else(|e| panic!("neuron: finish slim tar: {e}"));
+        .map_err(|e| format!("neuron: finish slim tar: {e}"))?;
     let buf = gz_out
         .finish()
-        .unwrap_or_else(|e| panic!("neuron: finish slim gzip: {e}"));
+        .map_err(|e| format!("neuron: finish slim gzip: {e}"))?;
     buf.into_inner()
-        .unwrap_or_else(|e| panic!("neuron: flush slim tarball: {e}"));
+        .map_err(|e| format!("neuron: flush slim tarball: {e}"))?;
 
     replace_file(&tmp, dest)
-        .unwrap_or_else(|e| panic!("neuron: commit slim tarball to {}: {e}", dest.display()));
+        .map_err(|e| format!("neuron: commit slim tarball to {dest}: {e}", dest = dest.display()))?;
     println!("cargo:warning=neuron: slimmed CPython tarball — kept {kept} entries, dropped {skipped}");
+    Ok(())
 }
 
 /// Decide whether a tar entry should be DROPPED from the slim interpreter. KEEP everything this
@@ -347,41 +349,42 @@ fn supported_targets() -> Vec<&'static str> {
 
 /// `<repo>/vendor/pbs-cache/` — the shared, gitignored interpreter cache. CARGO_MANIFEST_DIR is
 /// `<repo>/crates/neuron-core`, so the repo root is two levels up.
-fn repo_vendor_cache() -> PathBuf {
-    let manifest = PathBuf::from(
-        std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
-    );
-    manifest
+fn repo_vendor_cache() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let manifest =
+        std::env::var("CARGO_MANIFEST_DIR").map_err(|e| format!("cargo sets CARGO_MANIFEST_DIR: {e}"))?;
+    Ok(PathBuf::from(manifest)
         .join("..")
         .join("..")
         .join("vendor")
-        .join("pbs-cache")
+        .join("pbs-cache"))
 }
 
 /// Download `asset` (+ verify against the release SHA256SUMS manifest), writing it to
 /// `dest` through a sibling temp file so a killed build never leaves a
-/// half-tarball that looks cached. Panics with a clear message on any failure — a broken bundle
-/// must fail the build, not ship a Python that isn't there.
-fn ensure_tarball(dest: &Path, triple: &str, asset: &str) {
+/// half-tarball that looks cached. Fails the build with a clear message on any failure — a broken
+/// bundle must fail the build, not ship a Python that isn't there.
+fn ensure_tarball(dest: &Path, triple: &str, asset: &str) -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var_os("NEURON_PBS_OFFLINE").is_some() {
-        panic!(
-            "neuron: CPython tarball for `{triple}` is not in the cache ({}) and \
+        return Err(format!(
+            "neuron: CPython tarball for `{triple}` is not in the cache ({dest}) and \
              NEURON_PBS_OFFLINE is set — refusing to download. Pre-seed the cache or unset the var.",
-            dest.display()
-        );
+            dest = dest.display()
+        )
+        .into());
     }
 
     let base = format!(
         "https://github.com/astral-sh/python-build-standalone/releases/download/{TAG}"
     );
     // The literal `+` in the asset name must be percent-encoded in the URL path.
-    let asset_url = format!("{base}/{}", asset.replace('+', "%2B"));
+    let encoded = asset.replace('+', "%2B");
+    let asset_url = format!("{base}/{encoded}");
     let sums_url = format!("{base}/SHA256SUMS");
 
     println!("cargo:warning=neuron: downloading CPython {PYVER} for {triple} (one-time, ~46 MB)…");
 
-    let want = expected_sha(&sums_url, asset);
-    let bytes = http_get(&asset_url);
+    let want = expected_sha(&sums_url, asset)?;
+    let bytes = http_get(&asset_url)?;
 
     let got = {
         let mut h = Sha256::new();
@@ -389,29 +392,31 @@ fn ensure_tarball(dest: &Path, triple: &str, asset: &str) {
         hex(&h.finalize())
     };
     if got != want {
-        panic!(
+        return Err(format!(
             "neuron: SHA256 MISMATCH for {asset}\n  expected (SHA256SUMS): {want}\n  \
              downloaded:           {got}\nRefusing to bundle a tampered/corrupt interpreter."
-        );
+        )
+        .into());
     }
 
     // Atomic commit: write to a temp sibling, then rename into place.
     let tmp = dest.with_extension("gz.partial");
     std::fs::write(&tmp, &bytes)
-        .unwrap_or_else(|e| panic!("write temp tarball {}: {e}", tmp.display()));
+        .map_err(|e| format!("write temp tarball {tmp}: {e}", tmp = tmp.display()))?;
     replace_file(&tmp, dest)
-        .unwrap_or_else(|e| panic!("commit tarball to {}: {e}", dest.display()));
+        .map_err(|e| format!("commit tarball to {dest}: {e}", dest = dest.display()))?;
     println!(
-        "cargo:warning=neuron: cached + verified CPython tarball at {}",
-        dest.display()
+        "cargo:warning=neuron: cached + verified CPython tarball at {dest}",
+        dest = dest.display()
     );
+    Ok(())
 }
 
 /// Fetch the SHA256SUMS manifest and return the expected hex digest for `asset` (the line is
-/// `<hex>␠␠<filename>`). Panics if the asset isn't listed.
-fn expected_sha(sums_url: &str, asset: &str) -> String {
-    let body = http_get(sums_url);
-    let text = String::from_utf8(body).expect("SHA256SUMS is utf-8 text");
+/// `<hex>␠␠<filename>`). Errors if the asset isn't listed.
+fn expected_sha(sums_url: &str, asset: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let body = http_get(sums_url)?;
+    let text = String::from_utf8(body).map_err(|e| format!("SHA256SUMS is utf-8 text: {e}"))?;
     for line in text.lines() {
         // Format: "<64-hex>  <filename>" (two spaces). Match on the trailing filename so a
         // substring of another asset name can't collide.
@@ -420,51 +425,60 @@ fn expected_sha(sums_url: &str, asset: &str) -> String {
             continue;
         };
         if name == asset {
-            return hexsum.to_ascii_lowercase();
+            return Ok(hexsum.to_ascii_lowercase());
         }
     }
-    panic!("neuron: {asset} not found in SHA256SUMS manifest ({sums_url})");
+    Err(format!("neuron: {asset} not found in SHA256SUMS manifest ({sums_url})").into())
 }
 
 /// Blocking HTTP GET → bytes. `ureq` (rustls) follows redirects (GitHub release assets 302 to a
-/// CDN). Panics with the URL on any failure.
-fn http_get(url: &str) -> Vec<u8> {
+/// CDN). Fails the build with the URL on any failure.
+fn http_get(url: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut resp = ureq::get(url)
         .call()
-        .unwrap_or_else(|e| panic!("neuron: HTTP GET {url} failed: {e}"));
+        .map_err(|e| format!("neuron: HTTP GET {url} failed: {e}"))?;
     let mut buf = Vec::new();
     use std::io::Read;
     resp.body_mut()
         .as_reader()
         .read_to_end(&mut buf)
-        .unwrap_or_else(|e| panic!("neuron: reading {url} body failed: {e}"));
-    buf
+        .map_err(|e| format!("neuron: reading {url} body failed: {e}"))?;
+    Ok(buf)
 }
 
 /// Lowercase hex of a byte slice.
 fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
-        s.push_str(&format!("{b:02x}"));
+        let _ = write!(s, "{b:02x}");
     }
     s
 }
 
 /// Every `layouts/*.toml` becomes an embedded layout (`$OUT_DIR/layouts.rs`, a `&[&str]`), so a new
 /// device layout is a new data file and nothing else.
-fn embed_layouts() {
-    let dir = Path::new(&std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR")).join("layouts");
-    println!("cargo:rerun-if-changed={}", dir.display());
+fn embed_layouts() -> Result<(), Box<dyn std::error::Error>> {
+    use std::fmt::Write as _;
+    let manifest =
+        std::env::var("CARGO_MANIFEST_DIR").map_err(|e| format!("cargo sets CARGO_MANIFEST_DIR: {e}"))?;
+    let dir = Path::new(&manifest).join("layouts");
+    println!("cargo:rerun-if-changed={dir}", dir = dir.display());
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
         .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "toml")).collect())
         .unwrap_or_default();
     files.sort();
-    let body: String = files.iter().map(|f| format!("    include_str!({:?}),
-", f.display().to_string())).collect();
-    let out = Path::new(&std::env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("layouts.rs");
-    std::fs::write(&out, format!("&[
-{body}]
-")).unwrap_or_else(|e| panic!("write {}: {e}", out.display()));
+    let mut body = String::new();
+    for f in &files {
+        let _ = writeln!(body, "    include_str!({:?}),", f.display().to_string());
+    }
+    let out_dir = std::env::var("OUT_DIR").map_err(|e| format!("cargo sets OUT_DIR: {e}"))?;
+    let out = Path::new(&out_dir).join("layouts.rs");
+    let mut doc = String::from("&[\n");
+    doc.push_str(&body);
+    doc.push_str("]\n");
+    std::fs::write(&out, doc).map_err(|e| format!("write {out}: {e}", out = out.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]

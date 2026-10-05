@@ -154,7 +154,7 @@ struct QueueSlot;
 impl QueueSlot {
     fn claim() -> Option<Self> {
         PENDING_MACRO_FIRES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < COLD_FIRE_QUEUE).then_some(n + 1)
             })
             .ok()
@@ -296,7 +296,7 @@ impl Shared {
             if now >= deadline {
                 break;
             }
-            let (next, _) = self.cv.wait_timeout(state, deadline - now).unwrap();
+            let (next, _) = self.cv.wait_timeout(state, deadline - now).unwrap_or_else(|e| e.into_inner());
             state = next;
         }
         !state.dead && state.arm_ack_generation.is_some_and(|ack| ack >= generation)
@@ -1026,7 +1026,9 @@ impl MacroHost {
         let (rx, shared, rid, sent) = {
             let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.ensure_lane_locked(&mut g, mode)?;
-            let s = lane_session_mut(&mut g, mode).unwrap();
+            let Some(s) = lane_session_mut(&mut g, mode) else {
+                return Err("macro session ended before the fire was sent".into());
+            };
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
             let shared = Arc::clone(&s.shared);
@@ -1083,7 +1085,9 @@ impl MacroHost {
             let Some(mode) = lane_for_shared(&g, shared) else {
                 return Err("prepared macro session was replaced before commit".into());
             };
-            let s = lane_session_mut(&mut g, mode).unwrap();
+            let Some(s) = lane_session_mut(&mut g, mode) else {
+                return Err("macro session ended before the fire was sent".into());
+            };
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
             shared
@@ -1199,7 +1203,9 @@ impl MacroHost {
         let (rx, shared, rid, rid_send) = {
             let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.ensure_lane_locked(&mut g, MacroMode::Raw)?;
-            let s = lane_session_mut(&mut g, MacroMode::Raw).unwrap();
+            let Some(s) = lane_session_mut(&mut g, MacroMode::Raw) else {
+                return Err("macro session ended before the fire was sent".into());
+            };
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
             let shared = Arc::clone(&s.shared);
@@ -1245,7 +1251,8 @@ impl MacroHost {
         let (rx, shared, rid, sent) = {
             let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.ensure_lane_locked(&mut g, MacroMode::Raw).map_err(host_err)?;
-            let s = lane_session_mut(&mut g, MacroMode::Raw).unwrap();
+            let s = lane_session_mut(&mut g, MacroMode::Raw)
+                .ok_or_else(|| host_err("macro session ended before the parse was sent"))?;
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
             let shared = Arc::clone(&s.shared);
@@ -1321,7 +1328,9 @@ impl MacroHost {
                 return format!("[{e}]");
             }
             let (armed, arm_generation) = self.arm_snapshot(false);
-            let s = lane_session_mut(&mut g, mode).unwrap();
+            let Some(s) = lane_session_mut(&mut g, mode) else {
+                return "[macro session ended before the fire was sent]".to_string();
+            };
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
             let shared = Arc::clone(&s.shared);
@@ -1424,7 +1433,9 @@ impl MacroHost {
                 })
                 .unwrap_or(false);
             if warm {
-                let s = lane_session_mut(&mut g, mode).unwrap();
+                let Some(s) = lane_session_mut(&mut g, mode) else {
+                    return format!("macro '{id}' session ended before the fire was sent");
+                };
                 let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
                 let options = if validate_macro_id(id).is_ok() {
                     load_option_values(id)
@@ -1516,7 +1527,13 @@ impl MacroHost {
                     .unwrap_or(false);
                 if warm {
                     let generation = g.generations.get(id).copied().unwrap_or(0);
-                    let s = lane_session_mut(&mut g, mode).unwrap();
+                    // Warm-but-gone: the session died between the warmth check and the send. Requeue
+                    // through the cold path rather than dropping a fire the caller was promised.
+                    let Some(s) = lane_session_mut(&mut g, mode) else {
+                        let expected_generation = g.generations.get(id).copied().unwrap_or(0);
+                        drop(g);
+                        return self.queue_registered(id, ctx, mock, (armed, arm_generation), expected_generation, mode);
+                    };
                     let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
                     match self.send_fire(s, &json!({
                         "t": "fire", "rid": rid, "id": id, "generation": generation,
@@ -1733,7 +1750,11 @@ impl MacroHost {
             self.push_log_line(format!("[macro] '{id}' could not start: {e}"));
             return;
         }
-        let s = lane_session_mut(&mut g, mode).expect("ensured macro lane");
+        let Some(s) = lane_session_mut(&mut g, mode) else {
+            drop(g);
+            self.push_log_line(format!("[macro] '{id}' lane lost its session before dispatch"));
+            return;
+        };
         let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
         let mut frame = frame;
         frame["rid"] = json!(rid);
@@ -1810,7 +1831,9 @@ impl MacroHost {
                 return Err("clipboard transform [disarmed]".into());
             }
             let generation = g.generations.get(id).copied().unwrap_or(0);
-            let s = lane_session_mut(&mut g, mode).unwrap();
+            let Some(s) = lane_session_mut(&mut g, mode) else {
+                return Err("macro session ended before the fire was sent".into());
+            };
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
             let shared = Arc::clone(&s.shared);
@@ -1874,7 +1897,9 @@ impl MacroHost {
             }
             let (armed, arm_generation) = self.arm_snapshot(false);
             let generation = g.generations.get(id).copied().unwrap_or(0);
-            let s = lane_session_mut(&mut g, mode).unwrap();
+            let Some(s) = lane_session_mut(&mut g, mode) else {
+                return "macro session ended before the fire was sent".to_string();
+            };
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
             let shared = Arc::clone(&s.shared);
@@ -2121,19 +2146,22 @@ impl MacroHost {
         lane_breaker_mut(g, mode).reset();
 
         let mut sess = session;
+        let Some(writer) = sess.writer.clone() else {
+            return Err("macro lane lost its writer".into());
+        };
         {
             let mut links = self.arm_links
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *links.slot_mut(mode) = Some(ArmLink {
-                writer: Arc::downgrade(sess.writer.as_ref().expect("live writer")),
+                writer: Arc::downgrade(&writer),
                 shared: Arc::downgrade(&sess.shared),
                 process: Arc::downgrade(&sess.process),
             });
         }
         let (armed, generation) = self.arm_snapshot(false);
         if !synchronize_arm(
-            sess.writer.as_ref().expect("live writer"),
+            &writer,
             &sess.shared,
             armed,
             generation,
@@ -2334,7 +2362,7 @@ fn spawn_session(
             if now >= deadline {
                 break;
             }
-            let (g, _) = shared.cv.wait_timeout(st, deadline - now).unwrap();
+            let (g, _) = shared.cv.wait_timeout(st, deadline - now).unwrap_or_else(|e| e.into_inner());
             st = g;
         }
         if !st.warm {
@@ -2538,7 +2566,9 @@ fn run_cross_invoke(
             return (false, json!({"found": true, "error": e}).to_string());
         }
         let generation = g.generations.get(target).copied().unwrap_or(0);
-        let s = lane_session_mut(&mut g, target_mode).unwrap();
+        let Some(s) = lane_session_mut(&mut g, target_mode) else {
+            return (false, json!({"found": true, "error": "macro session ended before the fire was sent"}).to_string());
+        };
         let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
         let shared = Arc::clone(&s.shared);
         if wait {
@@ -2591,7 +2621,10 @@ fn run_cross_invoke(
                 host.retire_control_session(&shared);
                 "target sidecar pipe broken"
             }
-            FireSend::Sent => unreachable!(),
+            FireSend::Sent => {
+                debug_assert!(false, "run_cross_invoke: the sent != Sent guard above excludes this arm");
+                "target sidecar accepted the fire"
+            }
         };
         return (false, json!({"found": true, "error": error}).to_string());
     }
@@ -3577,10 +3610,10 @@ fn seed_option_defaults(id: &str, manifest: &Value) {
     // it is how a hand-edited options file gets picked up (see `option_cache`).
     invalidate_option_cache(id);
     let mut values = load_option_values(id);
-    let map = if let Some(m) = values.as_object_mut() { m } else {
+    if !values.is_object() {
         values = json!({});
-        values.as_object_mut().unwrap()
-    };
+    }
+    let Some(map) = values.as_object_mut() else { return };
     let mut changed = false;
     for o in opts {
         let Some(key) = o.get("key").and_then(Value::as_str) else {

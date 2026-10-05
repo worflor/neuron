@@ -300,7 +300,7 @@ pub(crate) fn activate_in(provider: &str, window: &Window) -> Result<(), ActErro
             match crate::desktop_verify::focus_verified_until(
                 budget.until(),
                 window,
-                || ipc_within(&budget, tool, &[criteria.clone()]),
+                || ipc_within(&budget, tool, std::slice::from_ref(&criteria)),
             ) {
                 Some(true) => Ok(()),
                 Some(false) => Err(format!("{tool} accepted the focus but {} is not focused", window.id)),
@@ -570,7 +570,6 @@ pub(crate) fn toggle_fullscreen_in(provider: &str, window: &Window) -> Result<bo
         }
         p if p == crate::desktop::X11 => crate::x11_wm::set_fullscreen_verified(window.id, want)
             .filter(|now| *now == want)
-            .map(|now| now)
             .ok_or_else(|| "no X window manager answered the request".to_string()),
         p if p == crate::desktop::SWAY || p == crate::desktop::I3 => {
             let tool = if p == crate::desktop::SWAY { "swaymsg" } else { "i3-msg" };
@@ -578,7 +577,7 @@ pub(crate) fn toggle_fullscreen_in(provider: &str, window: &Window) -> Result<bo
             // direction from the read above, so dispatching IS the decision. Verifying `want` (not a
             // constant `true`) is what lets the toggle come back down.
             let criteria = format!("[con_id={}] fullscreen", window.id);
-            let dispatched = || ipc_within(&budget, tool, &[criteria.clone()]);
+            let dispatched = || ipc_within(&budget, tool, std::slice::from_ref(&criteria));
             match crate::desktop_verify::fullscreen_verified_until_want(budget.until(), window, want, dispatched) {
                 Some(now) if now == want => Ok(now),
                 Some(_) => Err(format!("{tool} accepted it but the window did not go {state}", state = if want { "fullscreen" } else { "windowed" })),
@@ -893,9 +892,8 @@ mod tests {
         // The SAME press going the other way windows it.
         forget();
         pre.store(true, Ordering::SeqCst);
-        assert_eq!(
-            toggle_fullscreen_in(crate::desktop::HYPRLAND, &window).expect("hypr un-fullscreen"),
-            false,
+        assert!(
+            !toggle_fullscreen_in(crate::desktop::HYPRLAND, &window).expect("hypr un-fullscreen"),
             "toggling a fullscreen window returns its NEW state"
         );
         assert_eq!(recorded(), ["hyprctl dispatch fullscreen 0 address:0x2a"]);
@@ -903,16 +901,14 @@ mod tests {
 
         // sway's toggle-only command gets the same two directions.
         pre.store(false, Ordering::SeqCst);
-        assert_eq!(
-            toggle_fullscreen_in(crate::desktop::SWAY, &window).expect("sway fullscreen"),
-            true
+        assert!(
+            toggle_fullscreen_in(crate::desktop::SWAY, &window).expect("sway fullscreen")
         );
         assert_eq!(recorded(), ["swaymsg [con_id=42] fullscreen"]);
         forget();
         pre.store(true, Ordering::SeqCst);
-        assert_eq!(
-            toggle_fullscreen_in(crate::desktop::SWAY, &window).expect("sway un-fullscreen"),
-            false,
+        assert!(
+            !toggle_fullscreen_in(crate::desktop::SWAY, &window).expect("sway un-fullscreen"),
             "the toggle-only command comes back down too"
         );
         crate::desktop_verify::clear_reader();

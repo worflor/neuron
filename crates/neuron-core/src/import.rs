@@ -152,7 +152,7 @@ fn mapping_log_text(bytes: &[u8]) -> Option<String> {
     if body.len() < 2 || body.iter().skip(1).step_by(2).take(64).any(|&b| b != 0) {
         return None;
     }
-    let units: Vec<u16> = body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = body.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     let text = String::from_utf16_lossy(&units);
     (text.contains("Mapping") && text.contains("(ModulePid=0x") && text.contains("INPUT: ")).then_some(text)
 }
@@ -546,7 +546,7 @@ fn ingest_feature(feat: FeatureGuid, xml: &str, out: &mut Imported) {
             ));
         }
         FeatureGuid::LightingEffects => ingest_lighting(xml, out),
-        FeatureGuid::Mappings => unreachable!("Mappings routed to ingest_mappings"),
+        FeatureGuid::Mappings => out.note("mappings section reached the wrong ingester; skipping".to_string()),
     }
 }
 

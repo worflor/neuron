@@ -388,7 +388,7 @@ pub fn steps_for(x: i32, y: i32) -> u32 {
     if distance > MAX_PX as u32 {
         return 0;
     }
-    (distance as u32) / STEP as u32 + 1
+    distance / STEP as u32 + 1
 }
 
 pub fn emit_relative(code: RelativeAxisCode, value: i32) -> bool {

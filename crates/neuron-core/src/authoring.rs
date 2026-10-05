@@ -690,10 +690,11 @@ fn parse_lighting_edit(p: &str) -> Option<crate::action::LightingLayerOp> {
                 "toggle" => Edit::Toggle { index }, "enable" => Edit::Enable { index }, _ => Edit::Disable { index },
             })
         }
-        "push" => Some(Edit::Push { preset: Some(tail.to_string()), layer: None }).filter(|_| !tail.is_empty()),
+        "push" => (!tail.is_empty()).then(|| Edit::Push { preset: Some(tail.to_string()), layer: None }),
         "replace" => {
             let (i, preset) = tail.split_once(char::is_whitespace)?;
-            Some(Edit::Replace { index: index(i)?, preset: Some(preset.trim().to_string()), layer: None }).filter(|_| !preset.trim().is_empty())
+            let at = index(i)?;
+            (!preset.trim().is_empty()).then(|| Edit::Replace { index: at, preset: Some(preset.trim().to_string()), layer: None })
         }
         "move" => {
             let (from, to) = tail.split_once(char::is_whitespace)?;

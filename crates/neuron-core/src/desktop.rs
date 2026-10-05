@@ -978,6 +978,25 @@ mod tests {
         assert!(windows[1].minimized, "a minimised window is reported as one");
     }
 
+    /// The shell's REAL reply on an empty desktop parses to no windows, not an error.
+    ///
+    /// Verbatim wire bytes from a headless gnome-shell 50.5 (`--virtual-monitor 1280x720`) running
+    /// the fixed extension: `Ping` answered `(true, '2')` with an empty error list and `ListWindows`
+    /// answered this. The envelope (`screen` with `width/height/scale/primary_monitor`) is read and
+    /// ignored; the empty `windows` array is the honest answer on a desktop with nothing open, and
+    /// the parser must yield an empty vec rather than choking on the shape around it.
+    #[test]
+    fn an_empty_headless_desktop_reports_no_windows_and_no_error() {
+        let _guard = crate::testkit::seam_lock();
+        let raw = r#"(true, '{"screen":{"width":1280,"height":720,"scale":1,"primary_monitor":0},"windows":[]}')"#;
+        crate::bridge::install(std::sync::Arc::new(move |_| Ok(raw.into())));
+        crate::bridge::forget_presence();
+        assert!(crate::bridge::present(), "Ping answered, so the bridge is present");
+        assert!(bridge_windows().is_empty(), "no windows open means no windows, not a failure");
+        crate::bridge::clear();
+        crate::bridge::forget_presence();
+    }
+
     /// A bridge that is not there yields no windows rather than a fabricated one.
     #[test]
     fn a_bridge_that_refuses_yields_no_windows() {

@@ -130,7 +130,9 @@ fn screen(path: &Path) -> Result<Pixels, String> {
         return run_tool(&grim, &[path.display().to_string()], &path);
     }
     if is_x11_session() {
-        for (tool, args) in x11_tool_args(&path) {
+        // First tool only, by construction: the arg table is ordered by preference, and a tool that
+        // is present but failing must surface its own error rather than silently trying the next.
+        if let Some((tool, args)) = x11_tool_args(&path).into_iter().next() {
             return run_tool(&tool, &args, &path);
         }
     }

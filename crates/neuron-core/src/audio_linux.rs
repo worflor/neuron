@@ -255,8 +255,8 @@ impl CaptureCtl {
                 pending.extend_from_slice(&raw[..n]);
                 let complete = pending.len() & !3;
                 if complete == 0 { continue; }
-                let samples: Vec<f32> = pending[..complete].chunks_exact(4)
-                    .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("four bytes")))
+                let samples: Vec<f32> = pending[..complete].as_chunks::<4>().0.iter()
+                    .map(|bytes| f32::from_le_bytes(*bytes))
                     .collect();
                 pending.drain(..complete);
                 match tx.try_send(samples) {

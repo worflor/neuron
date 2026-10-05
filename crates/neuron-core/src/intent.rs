@@ -203,7 +203,9 @@ pub fn run_shared_intent_observe(
         }
         Teleport | Whiteboard | Knockback | Glance(_) | Summon(..) | Banish(_) | Pin(_)
         | Fullscreen(_) | Kill(_) | Echo | Tether(..) | Dial(_) | Control | LightingLayer(_) | Undo => {
-            unreachable!("handled before shared write gate")
+            // Dispatched before the shared write gate; reaching it here would be a router bug,
+            // which skips loudly rather than panicking on the dispatch path.
+            "intent skipped (handled before the shared write gate)".to_string()
         }
     })
 }
