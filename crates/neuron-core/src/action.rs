@@ -136,6 +136,10 @@ pub enum Action {
     Banish { pick: WindowPick },
     /// **App intent** — PIN a window always-on-top (toggle); `pick` chooses which.
     Pin { pick: WindowPick },
+    /// **App intent** — FULLSCREEN a window (toggle); `pick` chooses which. The provider verbs were
+    /// built, tested and matrixed but reachable by no action — a verified capability with no binding,
+    /// which is the same as no capability to a user.
+    Fullscreen { pick: WindowPick },
     /// **App intent** — KILL: force-TERMINATE the process owning the picked window (not a polite
     /// quit — `TerminateProcess`, for a hung app). `pick` chooses which window; gated by the arm
     /// switch (safe-mode suppresses it) since it's destructive.
@@ -732,6 +736,8 @@ pub enum Intent {
     Banish(WindowPick),
     /// Pin a window on top (APP-level, toggle): which one.
     Pin(WindowPick),
+    /// Fullscreen a window (APP-level, toggle): which one.
+    Fullscreen(WindowPick),
     /// Kill (force-terminate) the picked window's process (APP-level, destructive).
     Kill(WindowPick),
     /// Echo — replay the last fired action (APP-level; the resident remembers it).
@@ -861,6 +867,7 @@ impl Action {
             Action::Summon { window, mode } => format!("summon [{window}] {}", mode.label()),
             Action::Banish { pick } => format!("banish ({})", pick.label()),
             Action::Pin { pick } => format!("pin ({})", pick.label()),
+            Action::Fullscreen { pick } => format!("fullscreen ({})", pick.label()),
             Action::Kill { pick } => format!("kill ({})", pick.label()),
             Action::Echo => "echo (replay last)".into(),
             Action::Tether { slot, mode } => {
@@ -937,6 +944,7 @@ impl Action {
             Action::Summon { window, mode } => Some(Intent::Summon(window.clone(), *mode)),
             Action::Banish { pick } => Some(Intent::Banish(*pick)),
             Action::Pin { pick } => Some(Intent::Pin(*pick)),
+            Action::Fullscreen { pick } => Some(Intent::Fullscreen(*pick)),
             Action::Kill { pick } => Some(Intent::Kill(*pick)),
             Action::Echo => Some(Intent::Echo),
             Action::Tether { slot, mode } => Some(Intent::Tether(slot.clone(), *mode)),
@@ -1058,6 +1066,7 @@ impl Action {
             }
             Action::Banish { pick } => format!("intent: banish ({}) (app)", pick.label()),
             Action::Pin { pick } => format!("intent: pin ({}) (app)", pick.label()),
+            Action::Fullscreen { pick } => format!("intent: fullscreen ({}) (app)", pick.label()),
             Action::Kill { pick } => format!("intent: kill ({}) (app)", pick.label()),
             Action::Echo => "intent: echo (app)".into(),
             Action::Tether { slot, mode } => {

@@ -357,7 +357,11 @@ export default class NeuronDesktopExtension {
                 // frame-timestamps / frame-finish-timestamp / switcheroo-control / force-animations /
                 // automation-script, read out of shell-global.c. There is no primary_monitor on it, so
                 // this call threw on every session and the screenshot block answered with a GJS error.
-                primary_monitor: Main.layoutManager.primaryMonitor?.index ?? -1,
+                // `Main.layoutManager.primaryMonitor` is a Meta.Monitor object, which has NO `index` property
+                // (gi-docgen: Meta.Monitor exposes geometry/display-device, not an index) — so `?.index`
+                // is always undefined and the field was always -1. The index is computed the only way the
+                // shell itself orders monitors: position in `Main.layoutManager.monitors`.
+                primary_monitor: Main.layoutManager.monitors.indexOf(Main.layoutManager.primaryMonitor),
             },
             windows,
         };

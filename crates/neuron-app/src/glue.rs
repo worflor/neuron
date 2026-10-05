@@ -648,6 +648,7 @@ fn refresh_param_suggestions(st: &State) {
             .map(|s| (*s).into())
             .collect(),
         "pin" => ["focused", "hover"].iter().map(|s| (*s).into()).collect(),
+        "fullscreen" => ["focused", "hover"].iter().map(|s| (*s).into()).collect(),
         "kill" => ["focused", "hover"].iter().map(|s| (*s).into()).collect(),
         // tether takes just an optional stone name (one intuitive mode) — no fixed chips
         "ghost-paste" => ["instant", "borderline", "fast", "normal"]

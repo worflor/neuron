@@ -1625,6 +1625,13 @@ fn wedge_view(a: &neuron::action::Action) -> crate::overlay::WedgeView {
             Some((title, false)) => mk(WedgeGlyph::Pin, "pin", Some(title), Tone::Plain, None),
             None => mk(WedgeGlyph::Pin, "pin", None, Tone::Inert, None),
         },
+        // FULLSCREEN is a TOGGLE like pin — the wedge says "windowed" (lit) on a fullscreen window
+        // and "fullscreen" otherwise, so it never claims "fullscreen" while a press would un-fullscreen.
+        Action::Fullscreen { pick } => match crate::wm::fullscreen_preview(*pick) {
+            Some((title, true)) => mk(WedgeGlyph::Pin, "windowed", Some(title), Tone::Active, None),
+            Some((title, false)) => mk(WedgeGlyph::Pin, "fullscreen", Some(title), Tone::Plain, None),
+            None => mk(WedgeGlyph::Pin, "fullscreen", None, Tone::Inert, None),
+        },
         Action::Kill { .. } => mk(WedgeGlyph::Banish, "kill", None, Tone::Off, None),
         // the echo wedge PREDICTS what it will replay — "echo → press [f]", never a black box.
         Action::Echo => mk(

@@ -243,6 +243,7 @@ pub fn action_blurb(id: &str) -> &'static str {
         "curtain" => "Black out every screen instantly",
         "summon" => "Bring a window to your hand",
         "glance" => "Peek at a window without focusing",
+        "fullscreen" => "Toggle fullscreen for a window",
         "banish" => "Minimize a window out of sight",
         "pin" => "Toggle always-on-top for a window",
         "kill" => "Force-quit a window's process",
@@ -333,6 +334,13 @@ pub fn build_action(id: &str, param: &str) -> Action {
         },
         "pin" => Action::Pin {
             // pin doesn't sweep — "behind" degrades to the focused window
+            pick: match crate::action::WindowPick::parse(p) {
+                crate::action::WindowPick::Behind => crate::action::WindowPick::Focused,
+                other => other,
+            },
+        },
+        // fullscreen doesn't sweep either — same "behind" degradation as pin
+        "fullscreen" => Action::Fullscreen {
             pick: match crate::action::WindowPick::parse(p) {
                 crate::action::WindowPick::Behind => crate::action::WindowPick::Focused,
                 other => other,
@@ -1133,6 +1141,7 @@ pub fn action_to_palette(a: &Action) -> (&'static str, String) {
         ),
         Action::Banish { pick } => ("banish", pick.label().to_string()),
         Action::Pin { pick } => ("pin", pick.label().to_string()),
+        Action::Fullscreen { pick } => ("fullscreen", pick.label().to_string()),
         Action::Kill { pick } => ("kill", pick.label().to_string()),
         Action::Echo => ("echo", String::new()),
         // CURTAIN — its own top-level entry (panic privacy overlay), no longer under `system`.
@@ -1612,6 +1621,7 @@ pub fn variant_name(a: &Action) -> &'static str {
         Action::Summon { .. } => "summon",
         Action::Banish { .. } => "banish",
         Action::Pin { .. } => "pin",
+        Action::Fullscreen { .. } => "fullscreen",
         Action::Kill { .. } => "kill",
         Action::Echo => "echo",
         Action::Tether { .. } => "tether",
@@ -1686,6 +1696,7 @@ pub fn action_examples() -> Vec<(Action, &'static str)> {
         (Action::Summon { window: "terminal".into(), mode: SummonMode::Toggle }, "summon a window (focus | here | toggle)"),
         (Action::Banish { pick: WindowPick::Focused }, "minimise a window (focused | hover | behind)"),
         (Action::Pin { pick: WindowPick::Focused }, "pin a window on top (focused | hover)"),
+        (Action::Fullscreen { pick: WindowPick::Focused }, "fullscreen a window (focused | hover)"),
         (Action::Kill { pick: WindowPick::Focused }, "force-terminate a window's process (focused | hover)"),
         (Action::Echo, "repeat the last fired action"),
         (Action::Tether { slot: String::new(), mode: TetherMode::Mark }, "warpstone: mark, warp back, release (mark | wormhole)"),
@@ -3352,7 +3363,7 @@ mod tests {
             "noop", "run", "key", "mic-mute", "mic-gain", "mic-gain-set", "output-mute", "output-gain",
             "sequence", "script", "mouse-button", "media", "dpi-cycle", "dpi-set", "scroll-stage-cycle",
             "profile-switch", "profile-cycle", "turbo", "teleport", "whiteboard", "knockback", "glance",
-            "summon", "banish", "pin", "kill", "echo", "tether", "ghost-paste", "momentary-mic", "sniper",
+            "summon", "banish", "pin", "fullscreen", "kill", "echo", "tether", "ghost-paste", "momentary-mic", "sniper",
             "output-flip", "dial", "lighting-layer", "undo", "control", "pocket", "clipboard-transform", "pocket-history", "screenshot", "curtain", "lock", "sleep", "obs",
         ];
         let examples = action_examples();

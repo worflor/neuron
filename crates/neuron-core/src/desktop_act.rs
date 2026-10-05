@@ -514,6 +514,24 @@ pub(crate) fn is_minimized_in(provider: &str, window: &Window) -> Option<bool> {
 }
 
 /// Fullscreen, verified, returning the NEW state.
+/// Is this window fullscreen right now, as its desktop publishes it — the read half of the
+/// fullscreen toggle, matching `is_topmost`'s shape. `None` where the provider publishes no such
+/// state, because "unknown" is not "not fullscreen" and the preview must not claim either.
+pub fn is_fullscreen(window: &Window) -> Option<bool> {
+    is_fullscreen_in(provider(), window)
+}
+
+pub(crate) fn is_fullscreen_in(provider: &str, window: &Window) -> Option<bool> {
+    if !Caps::here().fullscreen {
+        return None;
+    }
+    // The verifier already knows every provider's read (X11's own property, the shell's
+    // WindowState, the published tree flags) — a second per-provider match here would be the same
+    // knowledge in two places, drifting the first time one of them is fixed.
+    let _ = provider;
+    crate::desktop_verify::is_fullscreen(window.id)
+}
+
 pub fn toggle_fullscreen(window: &Window) -> Result<bool, ActError> {
     toggle_fullscreen_in(provider(), window)
 }

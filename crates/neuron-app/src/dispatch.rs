@@ -1596,6 +1596,7 @@ fn run_intent_recording(
         Intent::Summon(window, mode) => return crate::wm::summon(window, *mode),
         Intent::Banish(pick) => return crate::wm::banish(*pick),
         Intent::Pin(pick) => return crate::wm::pin(*pick),
+        Intent::Fullscreen(pick) => return crate::wm::fullscreen(*pick),
         Intent::Kill(pick) => return crate::wm::kill(*pick),
         Intent::Tether(slot, mode) => {
             return match mode {

@@ -193,8 +193,19 @@ pub fn is_fullscreen(id: u64) -> Option<bool> {
     match crate::desktop::act_provider() {
         // The X11 arm's own property read is the authoritative one there.
         crate::desktop::X11 => crate::x11_wm::is_fullscreen(id),
+        // The shell's own read of the window, the same shape `bridge_minimized` uses — the bridge
+        // arm publishes no window list of its own, so `find` above cannot see it.
+        crate::desktop::BRIDGE => bridge_fullscreen(id),
         _ => Some(window.fullscreen),
     }
+}
+
+/// The shell's own read of one window's fullscreen flag.
+fn bridge_fullscreen(id: u64) -> Option<bool> {
+    let id = id.to_string();
+    let detail = crate::bridge::call("WindowState", &[&id]).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(detail.trim()).ok()?;
+    doc.get("fullscreen").and_then(serde_json::Value::as_bool)
 }
 
 /// One window from the live list, by id.

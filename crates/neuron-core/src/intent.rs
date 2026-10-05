@@ -75,11 +75,11 @@ pub fn run_shared_intent_observe(
     cause: crate::dpi_origin::Cause,
     mut on_profile_applied: impl FnMut(&crate::profile::ApplyReport),
 ) -> Option<String> {
-    use Intent::{Teleport, Whiteboard, Knockback, Glance, Summon, Banish, Pin, Kill, Tether, Dial, Control, Echo, DpiSet, DpiCycle, ScrollStageCycle, ProfileSwitch, ProfileCycle, LightingLayer, Undo};
+    use Intent::{Teleport, Whiteboard, Knockback, Glance, Summon, Banish, Pin, Fullscreen, Kill, Tether, Dial, Control, Echo, DpiSet, DpiCycle, ScrollStageCycle, ProfileSwitch, ProfileCycle, LightingLayer, Undo};
 
     match intent {
         Teleport | Whiteboard | Knockback | Glance(_) | Summon(..) | Banish(_) | Pin(_)
-        | Kill(_) | Tether(..) | Dial(_) | Control => return None,
+        | Fullscreen(_) | Kill(_) | Tether(..) | Dial(_) | Control => return None,
         LightingLayer(_) => return Some("lighting layer unavailable: this runtime has no active lighting compositor".into()),
         Undo => return Some("undo unavailable: this runtime has no session restore adapter".into()),
         Echo => return Some("echo is handled by the dispatch executor".into()),
@@ -202,7 +202,7 @@ pub fn run_shared_intent_observe(
             }
         }
         Teleport | Whiteboard | Knockback | Glance(_) | Summon(..) | Banish(_) | Pin(_)
-        | Kill(_) | Echo | Tether(..) | Dial(_) | Control | LightingLayer(_) | Undo => {
+        | Fullscreen(_) | Kill(_) | Echo | Tether(..) | Dial(_) | Control | LightingLayer(_) | Undo => {
             unreachable!("handled before shared write gate")
         }
     })

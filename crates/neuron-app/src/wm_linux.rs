@@ -305,6 +305,19 @@ impl WmOs for Linux {
         neuron::desktop_act::toggle_topmost(&window(hwnd).ok_or("that window is gone")?)
     }
 
+    fn has_fullscreen(&self) -> bool {
+        neuron::desktop_act::Caps::here().fullscreen
+    }
+
+    fn is_fullscreen(&self, hwnd: isize) -> bool {
+        window(hwnd).is_some_and(|window| neuron::desktop_act::is_fullscreen(&window) == Some(true))
+    }
+
+    /// Flip fullscreen and report the NEW state, which the desktop verified.
+    fn toggle_fullscreen(&self, hwnd: isize) -> Result<bool, String> {
+        neuron::desktop_act::toggle_fullscreen(&window(hwnd).ok_or("that window is gone")?)
+    }
+
     fn window_rect(&self, hwnd: isize) -> Option<(i32, i32, i32, i32)> {
         window(hwnd).and_then(|window| window.rect)
     }

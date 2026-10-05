@@ -133,6 +133,14 @@ trait WmOs {
     fn is_topmost(&self, hwnd: isize) -> bool;
     /// Flip `hwnd`'s always-on-top bit; returns the NEW state (true = now topmost).
     fn toggle_topmost(&self, hwnd: isize) -> Result<bool, String>;
+    /// Does this platform have a fullscreen state at all? Same shape as `has_topmost`: a tiling
+    /// compositor that refuses fullscreen gets `false` here and the verb offers nothing rather
+    /// than a refusal.
+    fn has_fullscreen(&self) -> bool;
+    /// Is `hwnd` currently fullscreen? (read-only — the bit `toggle_fullscreen` flips.)
+    fn is_fullscreen(&self, hwnd: isize) -> bool;
+    /// Flip `hwnd`'s fullscreen bit; returns the NEW state (true = now fullscreen).
+    fn toggle_fullscreen(&self, hwnd: isize) -> Result<bool, String>;
     /// `hwnd`'s screen rect as `(left, top, right, bottom)`.
     fn window_rect(&self, hwnd: isize) -> Option<(i32, i32, i32, i32)>;
     /// Warp the cursor to `(x, y)` and HOLD it there for a breath against the post-warp burst.
@@ -474,6 +482,40 @@ pub fn pin(pick: WindowPick) -> String {
         Ok(false) => format!("{t} unpinned"),
         Err(why) => format!("could not pin {t} — {why}"),
     }
+}
+
+// ── FULLSCREEN (toggle) ─────────────────────────────────────────────────────────────────────────
+
+/// Fullscreen per `pick` (focused / hover). Mirrors `pin`: the state lives on the window, the verb
+/// flips it and reports the new one.
+pub fn fullscreen(pick: WindowPick) -> String {
+    let hwnd = match pick {
+        WindowPick::Hover => os().under_cursor(),
+        _ => os().focused(),
+    };
+    let Some(hwnd) = hwnd else {
+        return "no window to fullscreen".into();
+    };
+    let t = os().title_of(hwnd);
+    match os().toggle_fullscreen(hwnd) {
+        Ok(true) => format!("\u{1f5b5} {t} fullscreen"),
+        Ok(false) => format!("{t} left fullscreen"),
+        Err(why) => format!("could not fullscreen {t} — {why}"),
+    }
+}
+
+/// Predict the fullscreen toggle for `pick` (read-only): the window a press targets + whether it is
+/// ALREADY fullscreen — same label-honesty gate as `pin_preview`. A desktop with no fullscreen
+/// state offers nothing rather than a preview whose only answer would be a refusal.
+pub fn fullscreen_preview(pick: WindowPick) -> Option<(String, bool)> {
+    if !os().has_fullscreen() {
+        return None;
+    }
+    let hwnd = match pick {
+        WindowPick::Hover => os().under_cursor(),
+        _ => os().focused(),
+    }?;
+    Some((os().title_of(hwnd), os().is_fullscreen(hwnd)))
 }
 
 /// Predict the pin toggle for `pick` (read-only): the window a press targets + whether it's
@@ -1056,6 +1098,24 @@ mod imp {
             Ok(!was)
         }
 
+        fn has_fullscreen(&self) -> bool {
+            true
+        }
+
+        fn is_fullscreen(&self, hwnd: isize) -> bool {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, WS_MAXIMIZE};
+            // SAFETY: style bits are a plain read off a resolved handle.
+            unsafe { (GetWindowLongW(hwnd as _, GWL_STYLE) as u32) & WS_MAXIMIZE != 0 }
+        }
+
+        fn toggle_fullscreen(&self, hwnd: isize) -> Result<bool, String> {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MAXIMIZE, SW_RESTORE};
+            let was = self.is_fullscreen(hwnd);
+            // SAFETY: ShowWindow on a resolved handle; SW_MAXIMIZE/SW_RESTORE are the toggle pair.
+            unsafe { ShowWindow(hwnd as _, if was { SW_RESTORE } else { SW_MAXIMIZE }) };
+            Ok(!was)
+        }
+
         fn window_rect(&self, hwnd: isize) -> Option<(i32, i32, i32, i32)> {
             window_rect(hwnd)
         }
@@ -1261,6 +1321,15 @@ mod stub {
             false
         }
         fn toggle_topmost(&self, _hwnd: isize) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn has_fullscreen(&self) -> bool {
+            false
+        }
+        fn is_fullscreen(&self, _hwnd: isize) -> bool {
+            false
+        }
+        fn toggle_fullscreen(&self, _hwnd: isize) -> Result<bool, String> {
             Ok(false)
         }
         fn window_rect(&self, _hwnd: isize) -> Option<(i32, i32, i32, i32)> {

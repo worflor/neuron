@@ -1351,14 +1351,15 @@ mod phoenix {
     /// A `*const c_char` is not `Sync`, and this is the one place where saying so is correct: the
     /// pointers are written once, before any handler exists, and only read afterwards.
     struct Relaunch {
-        /// Owns the three strings `argv` points into. It has to: a pointer to a `CString` that has
+        /// Owns the strings `argv` points into. It has to: a pointer to a `CString` that has
         /// been dropped is a pointer to freed memory, and a version of this struct that kept only the
         /// vector was caught by the test below reading its own executable path back as garbage — a crash
         /// handler that execs freed memory restarts the process into nothing.
         _exe: std::ffi::CString,
         _tray: std::ffi::CString,
         _respawned: std::ffi::CString,
-        argv: [*const libc::c_char; 4],
+        _safe: Option<std::ffi::CString>,
+        argv: [*const libc::c_char; 5],
         log: std::ffi::CString,
         started: u64,
     }
@@ -1382,23 +1383,34 @@ mod phoenix {
         let exe = std::env::current_exe().or_else(|_| {
             std::env::args().next().map(std::path::PathBuf::from).ok_or(std::io::Error::other("no argv0"))
         });
-        let (Ok(exe), Ok(tray), Ok(respawned), Ok(log)) = (
+        // `--safe` is carried into the respawn: a crash under safe mode respawning ARMED would
+        // turn a diagnostics session into a synthesizing one. The flag is read here, at prepare time,
+        // because the signal handler cannot allocate or read argv — everything it needs must already
+        // be a C string in this struct.
+        let safe = std::env::args().any(|a| a == "--safe");
+        let (Ok(exe), Ok(tray), Ok(respawned), Ok(safe_flag), Ok(log)) = (
             exe.and_then(|exe| {
                 std::ffi::CString::new(exe.to_string_lossy().as_bytes())
                     .map_err(|error| std::io::Error::other(error.to_string()))
             }),
             std::ffi::CString::new("--tray"),
             std::ffi::CString::new("--respawned"),
+            std::ffi::CString::new("--safe"),
             std::ffi::CString::new(crate::flight::crash_log_path().to_string_lossy().as_bytes().to_vec()),
         ) else {
             eprintln!("neuron-app: crash restart unavailable (no executable path or log path)");
             return false;
         };
-        let argv = [exe.as_ptr(), tray.as_ptr(), respawned.as_ptr(), std::ptr::null()];
+        let argv = if safe {
+            [exe.as_ptr(), tray.as_ptr(), respawned.as_ptr(), safe_flag.as_ptr(), std::ptr::null()]
+        } else {
+            [exe.as_ptr(), tray.as_ptr(), respawned.as_ptr(), std::ptr::null(), std::ptr::null()]
+        };
         let _ = RELAUNCH.set(Relaunch {
             _exe: exe,
             _tray: tray,
             _respawned: respawned,
+            _safe: Some(safe_flag),
             argv,
             log,
             started: monotonic_secs(),

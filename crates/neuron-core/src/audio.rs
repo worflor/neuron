@@ -1573,6 +1573,9 @@ mod stub {
         pub fn open(_id: &str) -> Option<Self> {
             None
         }
+        pub fn open_mic(_id: &str) -> Option<Self> {
+            None
+        }
         /// Error-aware read mirror of `imp` — never opens here, so it's never actually called, but
         /// the surface must match (the maintenance contract in this file's header).
         pub fn try_peak(&self) -> Option<f32> {
