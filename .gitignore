@@ -113,3 +113,6 @@ bindings.toml
 feel.toml
 gestures.json
 app.toml
+
+# test stubs must never land in the tree (a stub once wrote files named after D-Bus methods here)
+crates/neuron-core/org.neuron.Desktop.*

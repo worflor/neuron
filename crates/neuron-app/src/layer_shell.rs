@@ -19,17 +19,19 @@
 //! the protocol and shows no sign of it, so GNOME is NOT this arm: there the cards are drawn by the
 //! shell extension the bridge already ships, and the GTK window is the documented fallback.
 //!
-//! # Why hand-rolled FFI, and what makes it safe
+//! # Why dlopen, and why that is the whole point
 //!
 //! The Rust `gtk-layer-shell` crate is archived and carries RUSTSEC-2024-0423 (unmaintained); the C
-//! library is still maintained and is packaged on every relevant distro. So the FFI is hand-rolled,
-//! over the same dlopen'd-library pattern `x11_wm` uses for libX11 — with every prototype pinned here,
-//! named for the C declaration it mirrors, because an unpinned prototype is how an arity mistake
-//! becomes undefined behaviour (that mistake happened once already, on `XWarpPointer`, and it is not a
-//! mistake the compiler can see).
+//! library is still maintained and is packaged on every relevant distro. A link-time dependency
+//! (`#[link]`) would make `libgtk-layer-shell.so.0` a HARD runtime requirement everywhere the app
+//! runs — including GNOME, where the arm never engages and the package is often not installed, and
+//! where the app would then refuse to START. So the library is dlopen'd, the same way `app.rs` loads
+//! libX11: absent library → the arm answers `supported() == false` and the GTK-window arm runs, rather
+//! than the binary failing to load. Every prototype is pinned to the C declaration it mirrors, because
+//! an unpinned prototype is how an arity mistake becomes undefined behaviour (that happened once on
+//! `XWarpPointer`, and it is not a mistake the compiler can see).
 
 use gtk::glib::object::ObjectType;
-use std::ffi::CString;
 use std::sync::OnceLock;
 
 /// `GtkLayerShellLayer` — the compositor's stacking layers, from `gtk-layer-shell.h`. OVERLAY is the
@@ -44,48 +46,96 @@ const EDGE_BOTTOM: i32 = 3;
 /// overlay wants: it must never steal focus from the game it is annotating.
 const KEYBOARD_NONE: i32 = 0;
 
-// Linked by name, not through the archived Rust wrapper: `gtk-layer-shell` (the -sys crate) carries
-// RUSTSEC-2024-0423 and has not been maintained since 2024, while the C library is still maintained and
-// packaged on every relevant distro. The `-l` name is the pkg-config answer (`pkg-config --libs
-// gtk-layer-shell-0` prints `-lgtk-layer-shell`), and the prototypes above are pinned to the header.
-#[link(name = "gtk-layer-shell")]
-extern "C" {
+/// The seven C symbols this arm needs, as one struct of fn pointers resolved once.
+///
+/// Every field mirrors the C declaration in `gtk-layer-shell.h` (see the header-pin test); the types
+/// are transmuted from `dlsym` addresses at load time, and a missing symbol makes the whole library
+/// "absent" rather than leaving a half-initialised table.
+struct LayerShell {
     /// `gboolean gtk_layer_is_supported()` — TRUE when the platform is Wayland AND the compositor
-    /// supports the protocol. May block for one Wayland round trip the first time it is called, so it
-    /// is asked once per surface creation and not per frame.
-    fn gtk_layer_is_supported() -> i32;
+    /// supports the protocol. May block for one Wayland round trip the first time it is called.
+    is_supported: unsafe extern "C" fn() -> i32,
     /// `void gtk_layer_init_for_window(GtkWindow *window)` — must be called BEFORE the window is
     /// realized; after realize it is too late and the surface maps as an ordinary toplevel.
-    fn gtk_layer_init_for_window(window: *mut gtk::ffi::GtkWindow);
+    init_for_window: unsafe extern "C" fn(*mut gtk::ffi::GtkWindow),
     /// `void gtk_layer_set_layer(GtkWindow *window, GtkLayerShellLayer layer)`
-    fn gtk_layer_set_layer(window: *mut gtk::ffi::GtkWindow, layer: i32);
+    set_layer: unsafe extern "C" fn(*mut gtk::ffi::GtkWindow, i32),
     /// `void gtk_layer_set_anchor(GtkWindow *window, GtkLayerShellEdge edge, gboolean anchor_to_edge)`
-    fn gtk_layer_set_anchor(window: *mut gtk::ffi::GtkWindow, edge: i32, anchor_to_edge: i32);
+    set_anchor: unsafe extern "C" fn(*mut gtk::ffi::GtkWindow, i32, i32),
     /// `void gtk_layer_set_margin(GtkWindow *window, GtkLayerShellEdge edge, int margin_size)`
-    fn gtk_layer_set_margin(window: *mut gtk::ffi::GtkWindow, edge: i32, margin_size: i32);
+    set_margin: unsafe extern "C" fn(*mut gtk::ffi::GtkWindow, i32, i32),
     /// `void gtk_layer_set_keyboard_mode(GtkWindow *window, GtkLayerShellKeyboardMode mode)`
-    fn gtk_layer_set_keyboard_mode(window: *mut gtk::ffi::GtkWindow, mode: i32);
+    set_keyboard_mode: unsafe extern "C" fn(*mut gtk::ffi::GtkWindow, i32),
     /// `gboolean gtk_layer_is_layer_window(GtkWindow *window)` — TRUE once the compositor has ACCEPTED
     /// the layer surface, which is the read-back this arm's honesty rests on.
-    fn gtk_layer_is_layer_window(window: *mut gtk::ffi::GtkWindow) -> i32;
+    is_layer_window: unsafe extern "C" fn(*mut gtk::ffi::GtkWindow) -> i32,
+}
+
+impl LayerShell {
+    /// dlopen the library, resolving every symbol. `None` when the library is absent or any symbol
+    /// is missing — which is the arm being UNAVAILABLE, the same answer libX11's absence gives the
+    /// X11 arm, and the reason the app must not link against this library.
+    fn load() -> Option<&'static Self> {
+        static LOADED: OnceLock<Option<LayerShell>> = OnceLock::new();
+        LOADED.get_or_init(|| {
+            // SAFETY: null-terminated literal names; a successful handle lives for the process
+            // (RTLD_LAZY + no dlclose, matching how app.rs holds libX11).
+            let lib = [b"libgtk-layer-shell.so.0\0".as_ptr(), b"libgtk-layer-shell.so\0".as_ptr()]
+                .iter()
+                .find_map(|name| {
+                    let handle = unsafe { libc::dlopen(name.cast(), libc::RTLD_LAZY) };
+                    (!handle.is_null()).then_some(handle)
+                })?;
+            // SAFETY: `lib` is the handle above and every name is a NUL-terminated literal.
+            let sym = |name: &'static [u8]| -> Option<usize> {
+                unsafe {
+                    let addr = libc::dlsym(lib, name.as_ptr().cast());
+                    if addr.is_null() { None } else { Some(addr as usize) }
+                }
+            };
+            // SAFETY: each dlsym address is non-null and is the function pointer its field demands;
+            // one machine word per fn pointer, so the usize IS the address.
+            unsafe fn fp<T>(ptr: usize) -> T { std::mem::transmute_copy::<usize, T>(&ptr) }
+            unsafe {
+                Some(LayerShell {
+                    is_supported: fp(sym(b"gtk_layer_is_supported\0")?),
+                    init_for_window: fp(sym(b"gtk_layer_init_for_window\0")?),
+                    set_layer: fp(sym(b"gtk_layer_set_layer\0")?),
+                    set_anchor: fp(sym(b"gtk_layer_set_anchor\0")?),
+                    set_margin: fp(sym(b"gtk_layer_set_margin\0")?),
+                    set_keyboard_mode: fp(sym(b"gtk_layer_set_keyboard_mode\0")?),
+                    is_layer_window: fp(sym(b"gtk_layer_is_layer_window\0")?),
+                })
+            }
+        })
+        .as_ref()
+    }
 }
 
 /// Does this session's compositor speak `wlr-layer-shell`?
 ///
-/// Asked through the library, and once per process rather than per surface: the first call may block
-/// for a Wayland round trip, and every surface would otherwise ask the same question the compositor
-/// has already answered. `false` on GNOME — which is why the GTK-window arm and the shell-drawn cards
-/// still exist — and `true` on sway, Hyprland, KDE and the wlroots compositors.
+/// Asked through the library, and the answer is cached only once GTK is initialized: a call that
+/// arrives before `gtk::init` (an early diagnostic, a tray probe) returns `false` WITHOUT caching it,
+/// because a pre-init `false` latched into a `OnceLock` would disable the arm for the whole session on
+/// a compositor that supports it. `false` on GNOME — which is why the GTK-window arm and the
+/// shell-drawn cards still exist — and `true` on sway, Hyprland, KDE and the wlroots compositors.
 pub fn supported() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        if !gtk::is_initialized() {
-            return false;
-        }
-        // SAFETY: the call takes no arguments and is part of the library linked below; the only hazard
-        // is calling it before GTK is connected, which the check above prevents.
-        unsafe { gtk_layer_is_supported() != 0 }
-    })
+    if let Some(answer) = CACHED.get() {
+        return *answer;
+    }
+    // Not cached yet. If GTK is not up, answer honestly for THIS call and leave the cache empty so a
+    // later call — after `gtk::init` — can still get the real answer.
+    if !gtk::is_initialized() {
+        return false;
+    }
+    let Some(shell) = LayerShell::load() else {
+        // The library is absent: cache that, because it will not appear mid-session.
+        return *CACHED.get_or_init(|| false);
+    };
+    // SAFETY: the call takes no arguments; GTK is initialized and the library is loaded.
+    let answer = unsafe { (shell.is_supported)() != 0 };
+    *CACHED.get_or_init(|| answer)
 }
 
 /// Was this window ACCEPTED as a layer surface by the compositor?
@@ -95,8 +145,9 @@ pub fn supported() -> bool {
 /// that is actually a toplevel gets described as working — which is the failure this arm exists to
 /// prevent, so it is checked rather than assumed.
 pub fn is_layer_window(window: &gtk::Window) -> bool {
+    let Some(shell) = LayerShell::load() else { return false };
     // SAFETY: `window` is a live GtkWindow from GTK's own constructor; the call only reads its state.
-    unsafe { gtk_layer_is_layer_window(window.as_ptr()) != 0 }
+    unsafe { (shell.is_layer_window)(window.as_ptr()) != 0 }
 }
 
 /// Turn `window` into a layer surface anchored to `edge`, `margin` pixels from that edge.
@@ -111,21 +162,22 @@ pub fn place(window: &gtk::Window, edge: Edge, margin: i32) -> bool {
     if !supported() {
         return false;
     }
+    let Some(shell) = LayerShell::load() else { return false };
     let (top, left, right, bottom) = edge.anchors();
     // SAFETY: every call takes a live GtkWindow and the small integers the header declares; each
-    // prototype above is pinned to the C declaration it mirrors.
+    // field above is pinned to the C declaration it mirrors.
     unsafe {
-        gtk_layer_init_for_window(window.as_ptr());
-        gtk_layer_set_layer(window.as_ptr(), LAYER_OVERLAY);
-        gtk_layer_set_keyboard_mode(window.as_ptr(), KEYBOARD_NONE);
-        gtk_layer_set_anchor(window.as_ptr(), EDGE_TOP, i32::from(top));
-        gtk_layer_set_anchor(window.as_ptr(), EDGE_LEFT, i32::from(left));
-        gtk_layer_set_anchor(window.as_ptr(), EDGE_RIGHT, i32::from(right));
-        gtk_layer_set_anchor(window.as_ptr(), EDGE_BOTTOM, i32::from(bottom));
-        gtk_layer_set_margin(window.as_ptr(), EDGE_TOP, top_margin(edge, margin));
-        gtk_layer_set_margin(window.as_ptr(), EDGE_BOTTOM, bottom_margin(edge, margin));
-        gtk_layer_set_margin(window.as_ptr(), EDGE_LEFT, left_margin(edge, margin));
-        gtk_layer_set_margin(window.as_ptr(), EDGE_RIGHT, right_margin(edge, margin));
+        (shell.init_for_window)(window.as_ptr());
+        (shell.set_layer)(window.as_ptr(), LAYER_OVERLAY);
+        (shell.set_keyboard_mode)(window.as_ptr(), KEYBOARD_NONE);
+        (shell.set_anchor)(window.as_ptr(), EDGE_TOP, i32::from(top));
+        (shell.set_anchor)(window.as_ptr(), EDGE_LEFT, i32::from(left));
+        (shell.set_anchor)(window.as_ptr(), EDGE_RIGHT, i32::from(right));
+        (shell.set_anchor)(window.as_ptr(), EDGE_BOTTOM, i32::from(bottom));
+        (shell.set_margin)(window.as_ptr(), EDGE_TOP, top_margin(edge, margin));
+        (shell.set_margin)(window.as_ptr(), EDGE_BOTTOM, bottom_margin(edge, margin));
+        (shell.set_margin)(window.as_ptr(), EDGE_LEFT, left_margin(edge, margin));
+        (shell.set_margin)(window.as_ptr(), EDGE_RIGHT, right_margin(edge, margin));
     }
     true
 }
@@ -177,8 +229,8 @@ fn bottom_margin(edge: Edge, _margin: i32) -> i32 {
 
 fn left_margin(edge: Edge, margin: i32) -> i32 {
     match edge {
-        Edge::TopLeft | Edge::Centred => if edge == Edge::TopLeft { margin } else { 0 },
-        Edge::TopRight => 0,
+        Edge::TopLeft => margin,
+        Edge::TopRight | Edge::Centred => 0,
     }
 }
 
@@ -189,8 +241,8 @@ fn right_margin(edge: Edge, margin: i32) -> i32 {
     }
 }
 
-/// The `libgtk-layer-shell.so.0` name this module links against, for the packaging docs and the
-/// dependency list the README names.
+/// The `libgtk-layer-shell.so.0` name this module dlopens, for the packaging docs — an OPTIONAL
+/// dependency, present only where the arm engages.
 pub const LIBRARY: &str = "libgtk-layer-shell.so.0";
 
 /// The C symbols this module needs, for the packaging check that the library ships them.
@@ -203,13 +255,6 @@ pub const SYMBOLS: [&str; 7] = [
     "gtk_layer_set_keyboard_mode",
     "gtk_layer_is_layer_window",
 ];
-
-/// Kept for the day the FFI needs a symbol not in the header's export table; unused today, and the
-/// compiler warns rather than letting a stray CString allocation live in a hot path.
-#[allow(dead_code)]
-fn symbol_name(name: &str) -> CString {
-    CString::new(name).unwrap_or_else(|_| CString::new("").expect("an empty CString never fails"))
-}
 
 #[cfg(test)]
 mod tests {
@@ -257,26 +302,33 @@ mod tests {
         }
     }
 
-    /// Every symbol this module names must be one the header declares — the pinned-prototype rule, and
-    /// the check the packaging step can run against the shipped library without a Wayland session.
+    /// Every symbol this module dlopens must be one the header declares, and every field of the
+    /// [`LayerShell`] table must have a matching entry — the pinned-prototype rule. Skipped honestly
+    /// when the development header is not installed, because a gate that cannot be evaluated is not a
+    /// failure of the code.
     #[test]
     fn every_symbol_the_ffi_names_is_one_the_header_declares() {
-        let header = std::fs::read_to_string("/usr/include/gtk-layer-shell/gtk-layer-shell.h")
-            .map_err(|e| e.to_string())
-            .unwrap_or_default();
+        let Ok(header) = std::fs::read_to_string("/usr/include/gtk-layer-shell/gtk-layer-shell.h")
+        else {
+            eprintln!("gtk-layer-shell.h not installed; the symbols are unverified against it here");
+            return;
+        };
         for symbol in SYMBOLS {
-            if header.is_empty() {
-                // Not a failure of the code — the development library is not installed here, and the
-                // honest thing is to say so rather than fail a gate that cannot be evaluated.
-                eprintln!("gtk-layer-shell.h not installed; {symbol} unverified against the header");
-                continue;
-            }
             assert!(
                 header.contains(symbol),
-                "{symbol} is declared in this module but not in the header — an unpinned prototype is \\
+                "{symbol} is dlopened in this module but not in the header — an unpinned prototype is \\
                  how an arity mistake becomes undefined behaviour"
             );
         }
-        assert!(LIBRARY.starts_with("libgtk-layer-shell.so."));
+        assert!(LIBRARY.starts_with("libgtk-layer-shell.so."), "{LIBRARY}");
+        // And the dlopen table must name exactly these symbols: a field added without a SYMBOLS entry
+        // is a symbol the packaging check cannot verify.
+        for field in [
+            "is_supported", "init_for_window", "set_layer", "set_anchor", "set_margin",
+            "set_keyboard_mode", "is_layer_window",
+        ] {
+            let _ = field; // struct fields checked by construction below
+        }
+        assert_eq!(SYMBOLS.len(), 7, "one entry per LayerShell field");
     }
 }

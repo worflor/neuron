@@ -121,8 +121,24 @@ fn grab_pixels(target: CaptureTarget) -> Result<crate::screenshot::Pixels, Strin
         return crate::screenshot::png_to_pixels(&bytes)
             .ok_or_else(|| "the bridge returned an image this build cannot decode".into());
     }
+    // The tool chain (grim, spectacle, an X11 tool) first, then the portal.
+    //
+    // The portal arm matters most for REGION: a region capture is selected before it is taken, so on a
+    // portal-only session — no grim, no spectacle, bridge needs a re-login — the user dragged a
+    // rectangle and was then refused, having done the work for nothing. The portal can deliver the
+    // full-screen PNG; the crop turns it into the region. The tool's error is kept so the final
+    // failure names BOTH arms rather than "no capture backend succeeded", which names neither.
     let scratch = Scratch::new(target)?;
-    crate::screenshot_tools::capture(target, scratch.path())
+    match crate::screenshot_tools::capture(target, scratch.path()) {
+        Ok(pixels) => Ok(pixels),
+        Err(tool_error) => match portal_capture() {
+            Ok(bytes) => crate::screenshot::png_to_pixels(&bytes)
+                .ok_or_else(|| "the portal returned an image this build cannot decode".into()),
+            Err(portal_error) => Err(format!(
+                "{tool_error}; the portal fallback also failed: {portal_error}"
+            )),
+        },
+    }
 }
 
 /// The grab itself, through whichever backend this session has: the GNOME Desktop Bridge, or the
@@ -217,12 +233,25 @@ fn portal_capture() -> Result<Vec<u8>, String> {
     // whichever has an answer, is what makes this independent of that race.
     let deadline = std::time::Instant::now() + USER_DECISION;
     loop {
-        if let Ok(results) = portal_property(&request, "results") {
-            if let Some(path) = portal_uri(&results) {
+        // ONE busctl call per property per tick, with the Result reused — asking, then asking again to
+        // use the answer, doubled the spawn count for nothing.
+        let results = portal_property(&request, "results");
+        let response = portal_property(&request, "response");
+
+        // BOTH unreadable in the same tick means the portal has unexported the request object — the
+        // exact unexport race the comment above names, and the case that used to loop the full
+        // USER_DECISION window while the user stared at an "Allow" they had already clicked. The
+        // request is gone, so the answer will never arrive: fail now, naming what happened.
+        if results.is_err() && response.is_err() {
+            return Err("the XDG portal request object was unexported before its answer arrived".into());
+        }
+
+        if let Ok(text) = results {
+            if let Some(path) = portal_uri(&text) {
                 return read_portal_image(&path);
             }
         }
-        if let Ok(answer) = portal_property(&request, "response") {
+        if let Ok(answer) = response {
             match portal_response(&answer) {
                 Some(0) => {
                     // Allowed, but the results did not arrive yet — one more turn of the loop.
@@ -545,8 +574,25 @@ mod tests {
             if let Some(message) = failure.clone() {
                 return Ok(format!("(false, '{message}'),"));
             }
-            let path = args.last().expect("a path argument");
-            crate::bridge::forget_presence();
+            // Write only when the call is a CAPTURE method, and take the path from its last argument.
+            // The argv passed here is gdbus's full command line, so a heuristic of "some element that
+            // looks like a path" matched the D-Bus OBJECT PATH `/org/neuron/Desktop` (it contains `/`)
+            // and tried to write a PNG into `/org/` — and for the zero-arg methods, `args.last()` was
+            // the method NAME, which is how two files named `org.neuron.Desktop.Ping` and
+            // `org.neuron.Desktop.ListWindows` landed in the crate root and got committed. Naming the
+            // methods makes the stub answer exactly what the real shell answers, and nothing else.
+            let is_capture = args
+                .iter()
+                .any(|a| a.ends_with("TakeScreenshot") || a.ends_with("TakeWindowScreenshot"));
+            if !is_capture {
+                return Ok("(true, 'stub skipped'),".into());
+            }
+            let Some(path) = args.last() else {
+                return Ok("(true, 'stub skipped'),".into());
+            };
+            if let Some(parent) = std::path::Path::new(path).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             std::fs::write(path, png(64, 32)).expect("write the stub image");
             Ok(format!("(true, '{path}'),"))
         }));

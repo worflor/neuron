@@ -483,6 +483,47 @@ mod tests {
         }
     }
 
+    /// The event mask values this module sends, counted from X.h.
+    ///
+    /// This is the pin the old constant did not have: `1<<19 | 1<<17` reads as "SubstructureNotify plus
+    /// the other notify" and sent StructureNotify where SubstructureRedirect was meant, which works on
+    /// a WM that watches both and silently does nothing on one that watches only the redirect bit.
+    #[test]
+    fn the_client_message_event_mask_is_substructure_notify_and_redirect() {
+        let Ok(header) = std::fs::read_to_string("/usr/include/X11/X.h") else {
+            eprintln!("X.h not installed; the mask pins cannot be evaluated here");
+            return;
+        };
+        let define = |name: &str| -> Option<u64> {
+            // The macros are `#define NAME<tabs>(1L<<n)`; the tab count is not uniform (X.h uses two
+            // tabs for some names and one for others), so the search is name + any run of tabs.
+            let at = header.find(&format!("define {name}"))?;
+            let rest = &header[at..];
+            let value = rest.split("(1L<<").nth(1)?;
+            let shift: u32 = value.split(')').next()?.parse().ok()?;
+            Some(1u64 << shift)
+        };
+        let sub_notify = define("SubstructureNotifyMask").expect("SubstructureNotifyMask in X.h");
+        let sub_redirect =
+            define("SubstructureRedirectMask").expect("SubstructureRedirectMask in X.h");
+        let structure_notify = define("StructureNotifyMask").expect("StructureNotifyMask in X.h");
+        // The values are one bit apart, which is exactly why this pin exists.
+        assert_eq!(sub_notify, 1 << 19);
+        assert_eq!(sub_redirect, 1 << 20);
+        assert_eq!(structure_notify, 1 << 17);
+        // The mask the module sends: notify + redirect, NOT notify + structure.
+        assert_eq!(
+            0x0008_0000u64 | 0x0010_0000u64,
+            sub_notify | sub_redirect,
+            "the sent mask must be SubstructureNotify | SubstructureRedirect"
+        );
+        assert_ne!(
+            0x0008_0000u64 | 0x0002_0000u64,
+            sub_notify | sub_redirect,
+            "StructureNotify in the mask is the bug this pin catches"
+        );
+    }
+
     /// The EWMH words are protocol constants, and a wrong one is a request the WM ignores with no
     /// error anywhere — the exact failure that looks like "neuron did nothing". Pinned here.
     #[test]

@@ -194,7 +194,7 @@ mod linux {
         MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     }
 
-    /// The focused window's pid + title as the shell extension reports them — shared with
+    /// The focused window's pid + app id + title as the shell extension reports them — shared with
     /// `macros::context` (the title half of a context capture). `None` when no live extension.
     pub(crate) fn focus_file_pair() -> Option<(u32, Option<String>)> {
         let dir = std::env::var_os("XDG_RUNTIME_DIR")?;
@@ -208,10 +208,17 @@ mod linux {
         }
         let body = std::fs::read_to_string(&path).ok()?;
         let doc: serde_json::Value = serde_json::from_str(&body).ok()?;
-        Some((
-            doc.get("pid")?.as_u64()? as u32,
-            doc.get("title").and_then(serde_json::Value::as_str).map(str::to_string),
-        ))
+        // The extension writes `app` for the pid-less case — XWayland windows the shell cannot name a
+        // pid for carry the `.desktop` app id instead, and discarding it made every such window
+        // unidentifiable to app-aware profiles. The pid stays authoritative when present; `app` is
+        // the fallback for the pid-less shape, matching how the caller resolves a pid to an exe.
+        let pid = doc.get("pid").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32;
+        let app = doc.get("app").and_then(serde_json::Value::as_str).map(str::to_string);
+        let title = doc.get("title").and_then(serde_json::Value::as_str).map(str::to_string);
+        // (pid, label): the label is the app id when the extension gave one, else the title.
+        // A pid of 0 means "the shell could not name one" — never a real pid — and the label
+        // carries the app id the caller would otherwise have had no way to resolve.
+        Some((pid, app.or(title)))
     }
 
 // ── the X11/EWMH provider: libX11 dlopen'd, one Display per call ──────────────────────────
@@ -931,6 +938,14 @@ mod tests {
             assert!(super::linux::focus_file_pair().is_none(), "a stale focus file must read as unknown");
             std::fs::write(&file, r#"{"pid":1234,"title":"hi","at":0}"#).expect("write");
             assert_eq!(super::linux::focus_file_pair(), Some((1234, Some("hi".into()))));
+            // The pid-less shape: the extension names the app id instead, and discarding it made
+            // every XWayland window unidentifiable to app-aware profiles.
+            std::fs::write(&file, r#"{"app":"org.gnome.Nautilus","title":"Files","at":0}"#).expect("write");
+            assert_eq!(
+                super::linux::focus_file_pair(),
+                Some((0, Some("org.gnome.Nautilus".into()))),
+                "a pid-less window reports its app id, not nothing"
+            );
             std::fs::remove_file(&file).expect("remove");
             assert!(super::linux::focus_file_pair().is_none(), "a missing focus file is unknown");
         });

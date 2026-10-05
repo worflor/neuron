@@ -84,6 +84,14 @@ mod platform {
             .map(|dir| PathBuf::from(dir).join("neuron/shutdown.sock"))
     }
 
+    /// Is a RESIDENT instance answering on the session endpoint?
+    ///
+    /// The startup-side liveness question. `answers_ping` is the mechanism; this names the question.
+    pub fn resident_answers() -> bool {
+        socket_path()
+            .is_some_and(|path| path.exists() && answers_ping(&path))
+    }
+
     /// What a datagram says. The wire is a message, not a signal: the listener used to treat ANY datagram
     /// as a shutdown request while its own liveness probe SENT a datagram — so starting a second
     /// `neuron-app` made the first one quit within a tick, and the second instance silently owned no
@@ -423,7 +431,7 @@ pub(crate) fn install_terminators() {
 }
 
 #[cfg(target_os = "linux")]
-pub use platform::{signal_existing, Listener};
+pub use platform::{resident_answers, signal_existing, Listener};
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub struct Listener;

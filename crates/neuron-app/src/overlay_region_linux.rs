@@ -133,6 +133,24 @@ fn run_selector() -> Option<Rect> {
     window.set_skip_pager_hint(true);
     window.set_type_hint(gtk::gdk::WindowTypeHint::Notification);
 
+    // The layer-shell arm, decided BEFORE the monitors are read because the decision needs their count.
+    //
+    // A layer surface binds to ONE output, so it cannot span a multi-monitor virtual desktop — and
+    // spanning is what makes a region selector a selector. So the arm engages only on a SINGLE-output
+    // session, which is the common sway/Hyprland laptop case and the one where a toplevel is at its
+    // worst: the compositor tiles a 1920x1080 window into the user's layout (resizing whatever was
+    // there), puts it in alt-tab, and lets the shell close it. With the layer arm the compositor
+    // anchors the surface to the output's four edges, keeps it out of the window tree entirely, and
+    // the selection rect needs no offset because the layer surface IS the output.
+    //
+    // Multi-monitor keeps the GTK toplevel. Its placement is best-effort on Wayland (the post-map
+    // `move_` below), which is a stated limitation rather than a silent one — and it is the only way
+    // a drag across two outputs can be selected at all.
+    let mut placed_as_layer = false;
+    if display.n_monitors() == 1 {
+        placed_as_layer = crate::layer_shell::place(&window, crate::layer_shell::Edge::Centred, 0);
+    }
+
     let monitors: Vec<gtk::gdk::Rectangle> = (0..display.n_monitors())
         .filter_map(|index| display.monitor(index))
         .map(|monitor| monitor.geometry())
@@ -153,7 +171,13 @@ fn run_selector() -> Option<Rect> {
     // and wrong on any layout whose leftmost monitor has negative coordinates, where the capture region
     // would be offset from the selection. On Wayland a post-map move is a request the protocol has no
     // answer for, so this is best-effort there; on X11 it is the window manager's to honour.
-    window.move_(left, top);
+    //
+    // Skipped for a layer surface: the compositor placed it (Edge::Centred on the one output), and the
+    // selection's coordinate space is the surface's own — which the rect math reads from the monitor
+    // geometry, so no offset is needed or wanted.
+    if !placed_as_layer {
+        window.move_(left, top);
+    }
     if let Some(screen) = gtk::prelude::GtkWindowExt::screen(&window) {
         if let Some(visual) = screen.rgba_visual() {
             window.set_visual(Some(&visual));

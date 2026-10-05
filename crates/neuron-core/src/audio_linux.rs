@@ -23,9 +23,14 @@ const PACTL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1200
 /// Ask the mixer something. `None` for "no answer" — a missing `pactl`, a server that is not up, a call
 /// that ran out of time — which every caller already treats as "this session has no such endpoint" rather
 /// than as a zero.
+///
+/// `LC_ALL=C` because `pactl --format=json` is locale-dependent: in a comma-decimal locale its volume
+/// values either fail to parse or parse as garbage, and every endpoint on the box vanishes SILENTLY —
+/// a user in Germany loses all audio control with no error anywhere. Machine-readable output wants
+/// the C locale, whatever the session's is.
 fn pactl(args: &[&str]) -> Option<String> {
     let owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
-    crate::ipc::ask("pactl", &owned).ok()
+    crate::ipc::ask_env_until("pactl", &owned, &[("LC_ALL", "C")], std::time::Instant::now() + PACTL_TIMEOUT).ok()
 }
 
 fn list(flow: Flow) -> Vec<Value> {

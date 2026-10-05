@@ -213,6 +213,17 @@ fn main() {
     };
     #[cfg(not(windows))]
     let shutdown_listener = {
+        // A second instance is not a warning to print and then ignore: two residents means two dispatch
+        // engines, two tray icons, and two uinput writers, so every remap lands TWICE on the desktop —
+        // exactly the kind of "is this a bug?" report the product exists to prevent. The probe is the
+        // same ping the takeover path already trusts, so the answer is not "the file exists" but
+        // "someone is bound and answering". A confirmed resident is handed the job (focused via its own
+        // tray) and this process exits before any device is touched; an unbound endpoint is the
+        // ordinary first-instance case and startup continues.
+        if shutdown::resident_answers() {
+            eprintln!("neuron-app: an instance is already running for this session — handing over to it");
+            std::process::exit(0);
+        }
         let listener = shutdown::Listener::new();
         // Said out loud, because a silent failure here is invisible in exactly the way that hurts: this
         // instance runs fine and simply cannot be asked to quit by the next one. The Windows arm above

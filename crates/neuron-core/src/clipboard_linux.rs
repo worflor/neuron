@@ -122,10 +122,16 @@ mod xsel {
 
     /// One xclip query with a hard timeout — an X server hiccup must not hang a macro press.
     fn run(args: &[&str], stdin: Option<&[u8]>, wait: Duration) -> Option<Vec<u8>> {
+        use std::sync::atomic::{AtomicI32, Ordering};
         use std::sync::mpsc;
         let (tx, rx) = mpsc::channel();
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let feeder = stdin.map(|s| s.to_vec());
+        // The child's pid, shared so the TIMEOUT path can kill what the worker is waiting on. Without
+        // this, a wedged X server left a live xclip process AND a live worker thread behind on every
+        // timed-out call — the same leak `ipc` exists to prevent, reproduced one crate over.
+        let pid = std::sync::Arc::new(AtomicI32::new(0));
+        let worker_pid = std::sync::Arc::clone(&pid);
         let handle = crate::worker::spawn_detached("neuron-xclip", move || {
             let mut cmd = Command::new("xclip");
             cmd.args(&args);
@@ -139,6 +145,7 @@ mod xsel {
                         let _ = tx.send(None);
                         return;
                     };
+                    worker_pid.store(child.id() as i32, Ordering::Release);
                     if let Some(pipe) = child.stdin.as_mut() {
                         let _ = pipe.write_all(&bytes);
                     }
@@ -154,21 +161,34 @@ mod xsel {
                 }
                 None => {
                     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-                    let Ok(child) = cmd.spawn() else {
+                    let Ok(mut child) = cmd.spawn() else {
                         let _ = tx.send(None);
                         return;
                     };
+                    worker_pid.store(child.id() as i32, Ordering::Release);
                     let out = child.wait_with_output().ok();
                     let _ = tx.send(out.filter(|o| o.status.success()).map(|o| o.stdout));
                 }
             }
+            worker_pid.store(0, Ordering::Release);
         });
         if !handle {
             return None;
         }
         match rx.recv_timeout(wait) {
             Ok(result) => result,
-            Err(_) => None, // xclip missing / hung: honestly unavailable
+            Err(_) => {
+                // The deadline fired with no answer: kill the child so the wedged X server costs ONE
+                // lost query rather than a leaked process per call. `wait()` in the worker reaps it
+                // and the worker exits; pid 0 means it already finished on its own.
+                let running = pid.load(Ordering::Acquire);
+                if running > 0 {
+                    // SAFETY: `running` is a pid this process spawned and still owns; SIGKILL is the
+                    // one signal a wedged xclip cannot handle or ignore.
+                    unsafe { libc::kill(running, libc::SIGKILL) };
+                }
+                None
+            }
         }
     }
 
@@ -383,12 +403,14 @@ fn hdrop_from_uri_list(bytes: &[u8], target: &str) -> Option<Vec<u8>> {
 /// Rebuild the freedesktop `x-special/gnome-copied-files` body ("copy\n" + file URIs) from a
 /// synthesized `CF_HDROP`.
 fn uri_list_from_hdrop(bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.len() < 6 {
+    // CF_HDROP header is 8 bytes: [count u32][total u32], then UTF-16 strings
+    if bytes.len() < 8 {
         return None;
     }
     let count = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+    // total_size = u32::from_le_bytes(bytes[4..8].try_into().ok()?); // reserved for validation
     let mut wide = Vec::new();
-    for unit in bytes[6..].chunks_exact(2) {
+    for unit in bytes[8..].chunks_exact(2) {
         wide.push(u16::from_le_bytes([unit[0], unit[1]]));
         if wide.last() == Some(&0) {
             if wide.len() > 1 && wide[wide.len() - 2] == 0 {

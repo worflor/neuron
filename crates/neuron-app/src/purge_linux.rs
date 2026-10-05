@@ -41,7 +41,12 @@ fn scan() -> Vec<Conflict> {
         }
     }
 
-    // The daemon runs as the user (systemd user unit) or sometimes as a system service.
+    // The daemon runs as the user (systemd user unit) or sometimes as a system service — and the
+    // SCOPE decides the only stop command that can work, so the scan records it per process. The
+    // test is the process's own uid from `/proc/<pid>/status`: 0 is a system unit, anything else a
+    // user unit. The old scan never recorded a scope at all, so the stop decision pattern-matched a
+    // "system scope" string that nothing produced — the `--user` branch always ran, and against a
+    // system unit it exits 5 ("unit not found"), which the remedy then told the user to type again.
     let mut daemons = Vec::new();
     if let Ok(proc) = std::fs::read_dir("/proc") {
         for entry in proc.flatten() {
@@ -53,7 +58,19 @@ fn scan() -> Vec<Conflict> {
             if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
                 let comm = comm.trim();
                 if comm == "openrazer-daemon" || comm == "razer-daemon" {
-                    daemons.push(format!("{comm} (pid {name})"));
+                    let system = std::fs::read_to_string(entry.path().join("status"))
+                        .ok()
+                        .and_then(|status| {
+                            status
+                                .lines()
+                                .find_map(|line| line.strip_prefix("Uid:"))
+                                .and_then(|fields| fields.split_whitespace().nth(1))
+                                .and_then(|uid| uid.parse::<u32>().ok())
+                                .map(|uid| uid == 0)
+                        })
+                        .unwrap_or(false);
+                    let scope = if system { "system scope" } else { "user scope" };
+                    daemons.push(format!("{comm} (pid {name}, {scope})"));
                 }
             }
         }
@@ -62,6 +79,9 @@ fn scan() -> Vec<Conflict> {
         found.push(Conflict {
             what: "openrazer daemon",
             detail: daemons.join(", "),
+            // Scope-correct in the common case; the stop path below re-derives it per process, so a
+            // mixed-scope session (a user daemon AND a stale system one) gets the right command for
+            // each — which is what this one-liner cannot express and the report explains instead.
             remedy: Some("stop it with: systemctl --user stop openrazer-daemon"),
         });
     }

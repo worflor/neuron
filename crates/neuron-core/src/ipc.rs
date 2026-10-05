@@ -90,17 +90,47 @@ pub fn ask_until(
     args: &[String],
     deadline: std::time::Instant,
 ) -> Result<String, String> {
+    ask_env_until(program, args, &[], deadline)
+}
+
+/// [`ask_until`], with extra environment variables set on the child.
+///
+/// Exists because some tools' output is LOCALE-dependent — `pactl --format=json` in a comma-decimal
+/// locale either fails or prints numbers the JSON parser refuses, and every endpoint on the box
+/// vanishes silently as a result. Machine-readable output wants `LC_ALL=C`; the caller says so and
+/// this module carries it. The test seam ignores the env (a stub has no locale), which is fine: the
+/// property being tested is the parse, not the spawn.
+pub fn ask_env_until(
+    program: &str,
+    args: &[String],
+    env: &[(&str, &str)],
+    deadline: std::time::Instant,
+) -> Result<String, String> {
     if let Some(spawn) = installed() {
         return spawn(program, args);
     }
     let left = deadline.saturating_duration_since(std::time::Instant::now());
-    run(program, args, left)
+    run_with_env(program, args, env, left)
 }
 
 /// The real spawn: piped stdout and stderr, both drained on worker threads, killed at the deadline.
 pub fn run(program: &str, args: &[String], timeout: Duration) -> Result<String, String> {
-    let mut child = std::process::Command::new(program)
-        .args(args)
+    run_with_env(program, args, &[], timeout)
+}
+
+/// [`run`], with extra environment variables set on the child.
+pub fn run_with_env(
+    program: &str,
+    args: &[String],
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

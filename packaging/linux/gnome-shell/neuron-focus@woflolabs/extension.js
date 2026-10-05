@@ -111,6 +111,16 @@ export default class NeuronDesktopExtension {
         } catch (e) {
             // Absent file on disable is fine; anything else is not ours to act on.
         }
+        // The write path is tmp-then-rename, and a disable that lands between the two leaves the tmp
+        // file behind — which the next `enable` would happily overwrite but which, until then, is a
+        // stale half-focus next to the real one and looks exactly like a corrupted state file to
+        // anyone poking at the runtime dir. The tmp is ours by construction (same base name), so it
+        // goes with the endpoint.
+        try {
+            Gio.File.new_for_path(FOCUS_TMP).delete(null);
+        } catch (e) {
+            // Same rule: absent is fine, anything else is not ours.
+        }
     }
 
 // ── org.neuron.Desktop ───────────────────────────────────────────────

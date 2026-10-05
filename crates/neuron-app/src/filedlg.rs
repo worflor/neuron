@@ -89,6 +89,14 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Ou
 /// desktop-standard pickers; whichever is installed answers. If neither is present the honest
 /// empty string is returned and the wizard's type-the-path fallback remains usable (the UI says
 /// so). Fixed argv only — never a shell string; `--file-selection` filters per the spec.
+///
+/// # Why the fall-through is decided by WHICH zenity error, not by stdout
+///
+/// zenity answers CANCEL with a nonzero exit and empty stdout, and answers NOT INSTALLED by
+/// `spawn` failing outright. The fall-through to kdialog must happen only for the second. This used
+/// to fall through on an empty-stdout nonzero — i.e. on cancel — so a user who pressed Escape in
+/// zenity got a SECOND dialog from kdialog, and on a KDE-less box an error they had not asked for.
+/// Cancellation is an answer; only absence of the tool is a reason to try another tool.
 #[cfg(target_os = "linux")]
 fn open_dialog() -> String {
     // zenity filter syntax: --file-filter='Label | pattern1 pattern2'
@@ -100,26 +108,29 @@ fn open_dialog() -> String {
             "--file-filter=All files | *",
         ])
         .output(); // subprocess-exempt: zenity/kdialog wait for the USER to pick a file — a deadline here would cancel the dialog
-    if let Ok(out) = zenity {
-        if out.status.success() {
-            return String::from_utf8_lossy(&out.stdout).trim().to_string();
-        }
-        // Nonzero: cancelled or zenity missing. An empty stdout means "cancelled" — but if the
-        // binary is absent, spawn() itself fails and we fall through to kdialog.
-        if !out.stdout.is_empty() {
-            return String::new();
-        }
-    }
-    let kdialog = std::process::Command::new("kdialog")
-        .args([
-            "--getopenfilename",
-            ".",
-            "Synapse exports (*.synapse3 *.ChromaEffects)",
-        ])
-        .output(); // subprocess-exempt: zenity/kdialog wait for the USER to pick a file — a deadline here would cancel the dialog
-    match kdialog {
+    match zenity {
+        // The user picked a file.
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        _ => String::new(),
+        // zenity RAN and refused — that is the user cancelling (nonzero exit, empty stdout), or an
+        // error zenity itself reported. Either way it answered: do not open a second dialog on top.
+        Ok(_) => String::new(),
+        // zenity could not even be spawned: absent (or unexecutable). This is the ONLY case where
+        // trying kdialog is right.
+        Err(_) => {
+            let kdialog = std::process::Command::new("kdialog")
+                .args([
+                    "--getopenfilename",
+                    ".",
+                    "Synapse exports (*.synapse3 *.ChromaEffects)",
+                ])
+                .output(); // subprocess-exempt: zenity/kdialog wait for the USER to pick a file — a deadline here would cancel the dialog
+            match kdialog {
+                Ok(out) if out.status.success() => {
+                    String::from_utf8_lossy(&out.stdout).trim().to_string()
+                }
+                _ => String::new(),
+            }
+        }
     }
 }
 

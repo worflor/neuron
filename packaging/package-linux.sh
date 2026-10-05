@@ -87,19 +87,16 @@ Runtime needs, as Fedora 44 / GNOME 50 names them:
     (GNOME: gnome-shell-extension-appindicator)
   gdbus, busctl, gnome-extensions, python3-gi (for the GNOME Desktop Bridge)
 
-Wayland is the primary target, and the compositor gets no privileges: input is synthesized
-through uinput, device settings through hidraw. No Wayland session will let an app read
-another app's windows, so for focus-driven profiles on GNOME install the bundled bridge and
-log back in:
-
-  cp -R gnome-shell/neuron-focus@woflolabs ~/.local/share/gnome-shell/extensions/
-  gnome-extensions enable neuron-focus@woflolabs
+OPTIONAL, on the compositors that support wlr-layer-shell (sway, Hyprland, KDE, wlroots):
+  gtk-layer-shell — dlopen'd, so its absence is the overlay falling back to a plain
+  window, never a failure to start. Do not make it a hard package dependency.
 
 Elsewhere the names differ: Debian/Ubuntu ship libxkbcommon-x11 as libxkbcommon-x11-0,
 pactl and parec in pulseaudio-utils, and the X11 hotkey backend is xdotool. On an Xorg session
 the tray chord hotkeys need no extension.
 
 For non-root Razer hidraw/evdev access and uinput output, from this directory run:
+  sudo modprobe uinput
   sudo modprobe uinput
   sudo install -m 0644 70-neuron.rules /etc/udev/rules.d/70-neuron.rules
   sudo udevadm control --reload-rules && sudo udevadm trigger
