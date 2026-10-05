@@ -299,12 +299,32 @@ pub fn provider_name() -> &'static str {
 
 pub fn read_text() -> Option<String> {
     let _guard = crate::clipboard::clipboard_guard();
+    // Fast path: paste UTF8_STRING directly. A successful paste IS the proof the target is
+    // offered, so the common case (text on the clipboard — virtually every text owner serves
+    // UTF8_STRING) costs ONE subprocess instead of two: the offer enumeration below is itself a
+    // full round trip (~4 ms over XWayland), and this runs on the dispatch thread per macro press
+    // that needs context (measured 9.2 ms per capture, ~9 ms of it clipboard).
+    //
+    // Deliberately ONE target, not all six in order: each miss costs a full failed spawn (~4 ms),
+    // so trying the list would spend ~24 ms on an image-only or empty clipboard to save 4 ms on a
+    // text one. And deliberately stateless (no "last success" cache): the clipboard changes under
+    // us, and any cached answer is a staleness class. On a miss the slow path runs exactly as before.
+    if let Some(bytes) = read_bytes("UTF8_STRING") {
+        return decode_text(&bytes);
+    }
+    // Slow path: UTF8_STRING did not paste (empty clipboard, image-only, or an owner serving only
+    // exotic targets). Enumerate the offers to distinguish "no text offered" (honest None, no
+    // further spawns) from "offered but unreadable", in the full `TEXT_TARGETS` priority order.
     let offered = offered();
     let Some(target) = TEXT_TARGETS.iter().find(|t| offered.iter().any(|o| o == *t)) else {
         return None;
     };
-    let bytes = read_bytes(target)?;
-    let text = String::from_utf8_lossy(&bytes).trim_end_matches('\0').to_string();
+    read_bytes(target).and_then(|bytes| decode_text(&bytes))
+}
+
+/// The bytes-to-Option<text> tail shared by both read paths: UTF-8 lossy, NUL-trimmed, empty→None.
+fn decode_text(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes).trim_end_matches('\0').to_string();
     if text.is_empty() { None } else { Some(text) }
 }
 

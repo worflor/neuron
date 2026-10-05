@@ -687,6 +687,27 @@ mod tests {
         assert!(!seam.value.is_empty());
     }
 
+    /// The act row is derived from the named provider's matrix, not the live session's.
+    ///
+    /// `act_gaps("sway")` on a GNOME box must print sway's verbs, not GNOME's: the function takes
+    /// the provider the chain resolved and reads `Caps::for_provider`, never `Caps::here()`. Fully
+    /// hermetic — no session, no bus, no display — so it runs identically everywhere.
+    #[test]
+    fn the_act_row_reports_the_named_providers_verbs_not_the_live_sessions() {
+        let sway = act_gaps("sway");
+        assert!(sway.starts_with("sway · "), "{sway}");
+        assert!(sway.contains("+move"), "{sway}");
+        assert!(sway.contains("-minimise"), "{sway}");
+        assert!(sway.contains("+fullscreen"), "{sway}");
+        let x11 = act_gaps("x11");
+        assert!(x11.contains("+minimise"), "{x11}");
+        assert!(x11.contains("-move"), "{x11}");
+        let bridge = act_gaps("bridge");
+        // The bridge reads the pointer but cannot warp it (no compositor warp API through the
+        // shell) — its one honest gap, and the reason this asserts the shape rather than "no gaps".
+        assert!(bridge.contains("+focus +move +minimise +pin +fullscreen +cursor -warp"), "{bridge}");
+    }
+
     /// The vendor walk finds Razer on a USB device and finds nothing on an ACPI one, which is what
     /// separates "neuron's mouse is here" from "this is the laptop's own keyboard". The walk must
     /// CANONICALIZE the node: reading the raw link target gives a relative `../../input238` and the
