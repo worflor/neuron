@@ -130,6 +130,14 @@ pub const ACTION_PALETTE: &[(&str, &str, &str, &str, bool, u8)] = &[
         5,
     ),
     (
+        "fullscreen",
+        "fullscreen a window",
+        "(focused) · hover",
+        "windows",
+        false,
+        5,
+    ),
+    (
         "kill",
         "kill a window",
         "(focused) · hover",

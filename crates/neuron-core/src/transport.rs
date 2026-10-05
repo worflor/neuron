@@ -557,7 +557,6 @@ pub fn deny_hardware() -> BackendGuard {
 const DENIED: &str = "real hardware is denied in this build — install a phantom with \
                       transport::install_backend(), or opt in with transport::allow_real_hardware()";
 
-/// Enumerate every present HID interface.
 /// Is this HID collection one of Razer's? Vendor granularity, not pipe granularity: Razer's
 /// audio sidecars and non-`razer_report` collections are still the user's hardware, and a seam
 /// report should say "your Naga is here" even when the control pipe is under a def that matches it.
@@ -568,6 +567,7 @@ pub fn is_razer(info: &HidDeviceInfo) -> bool {
     crate::dialect::RazerDialect.interested(info)
 }
 
+/// Enumerate every present HID interface on the bus.
 pub fn enumerate() -> Result<Vec<HidDeviceInfo>> {
     #[cfg(any(test, feature = "mock-transport"))]
     match policy() {

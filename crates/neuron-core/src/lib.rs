@@ -56,8 +56,10 @@ pub mod clipboard;
 /// flake that presents as a product bug, and a test that silently runs against another test's stub is
 /// how a broken reply parser stays green.
 ///
-/// Not `#[cfg(test)]`: an integration test in `tests/` drives the same seams, and a lock the
-/// integration suite cannot take is a lock it will deadlock on.
+/// Test-only: every user is inside `#[cfg(test)]` in this crate, and no `tests/` integration test
+/// takes it (the earlier comment claimed one did; none does). Gated so the seam lock does not ship in
+/// release — the same rule `ipc`'s transport seam follows.
+#[cfg(test)]
 #[doc(hidden)]
 pub mod testkit {
     use std::sync::{Mutex, OnceLock};

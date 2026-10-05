@@ -589,7 +589,7 @@ pub(crate) fn toggle_fullscreen_in(provider: &str, window: &Window) -> Result<bo
 /// # Why GDK is not the source
 ///
 /// The obvious answer is `gdk_device_get_position`, and it is wrong in the worst way on Wayland:
-/// measured on GNOME 50 / GTK 4, it returns a **non-null screen with `(0, 0)`** off an event — a
+/// measured on GNOME 50 / GTK 3, it returns a **non-null screen with `(0, 0)`** off an event — a
 /// plausible-looking lie, not a failure a caller can detect. Under X11 the same call is exact. A
 /// pointer-anchored verb that acted on that answer would move a window to the display's top-left
 /// corner, and nothing would say why.

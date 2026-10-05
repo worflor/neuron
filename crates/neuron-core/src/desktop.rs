@@ -14,17 +14,18 @@
 //!
 //! # The chain
 //!
-//! Ordered by how authoritative the answer is, cheapest first:
+//! Ordered by how authoritative the answer is — see [`CHAIN`], which is the single walked table and
+//! whose order IS the documented priority (bridge → sway → i3 → hyprland → file → x11). The module
+//! doc used to say "cheapest first" with the file leading, while the table implemented bridge-first;
+//! the stale paragraph misled about the function every verb runs on, so the order is stated once, in
+//! the table, not here.
 //!
-//! 1. **A focus file** (`$XDG_RUNTIME_DIR/neuron/focus.json`, `{pid, title, at}`) — written by
-//!    whatever agent the desktop has. The bundled GNOME extension is one; a KWin script or a sway
-//!    status bar writing the same file is another, and neuron does not care which, because the
-//!    contract is the file, not the desktop.
-//! 2. **The compositor's own IPC**, for the compositors that ship a queryable tree: sway and i3
-//!    (wlroots IPC sockets) and Hyprland (`hyprctl -j activewindow`). These name the focused
-//!    window's pid and title directly.
-//! 3. **X11/EWMH** — the whole desktop on an Xorg session, and every XWayland client on any Wayland
-//!    one. libX11 is dlopen'd rather than linked, so a headless box with no X still runs.
+//! The agents: the bundled GNOME extension's focus file (`$XDG_RUNTIME_DIR/neuron/focus.json`); the
+//! compositor's own IPC for trees that publish one — sway and i3 over their sockets (i3's IPC is the
+//! original protocol; sway implements i3's, not the other way round) and Hyprland through
+//! `hyprctl -j activewindow`; and X11/EWMH — the whole desktop on an Xorg session, and every
+//! XWayland client on any Wayland one. libX11 is dlopen'd rather than linked, so a headless box with
+//! no X still runs.
 //!
 //! Every arm answers the same question — *which exe owns the focused window* — in the same string
 //! shape, so a `Trigger::AppFocus` needle does not have to know which desktop it fired under. When
@@ -117,9 +118,7 @@ impl Session {
         if desktop.contains("gnome") || desktop.contains("unity") {
             return Self::Gnome;
         }
-        if desktop.contains("wayfire") || desktop.contains("dwl") || desktop.contains("labwc")
-            || desktop.contains("wayfire")
-        {
+        if desktop.contains("wayfire") || desktop.contains("dwl") || desktop.contains("labwc") {
             return Self::Wlroots;
         }
         if wayland {
@@ -146,7 +145,12 @@ impl Session {
     #[must_use]
     pub fn honors_xdg_autostart(self) -> bool {
         match self {
-            // X11 sessions come from an X session manager, which reads the standard.
+            // An X11 session under a DESKTOP (GNOME/KDE/XFCE/...) comes from an X session manager,
+            // which reads the standard. Known gap, stated not guessed: a tiling X11 WM (i3, bspwm,
+            // dwm, …) implements no XDG autostart at all — its `exec` lines are the mechanism — and
+            // `from_facts` cannot tell i3-on-X11 from XFCE-on-X11, both reporting `x11`. So this
+            // answers the common case and the systemd-unit fallback remains the portable second try;
+            // a session-specific carve-out belongs with hardware evidence, not a guess.
             Self::X11 => true,
             // wlroots and Hyprland do not.
             Self::Wlroots | Self::Hyprland => false,
@@ -285,7 +289,8 @@ fn probe(provider: &'static str) -> Option<Resolution> {
         // The shell bridge: the only agent that can both name and act on a window, so if it is up it
         // answers both questions and nothing below is asked.
         BRIDGE => crate::bridge::present().then_some(Resolution { focus: BRIDGE, act: BRIDGE }),
-        // sway and i3 are "a wlroots-ish tree over a socket named by the environment": the socket's
+        // sway and i3 are "a tree over a socket named by the environment" — i3's IPC is the original
+        // protocol and sway implements i3's: the socket's
         // presence is the cheap check, asking the tool is the expensive one. A tree with nothing focused
         // still names windows, so the focus side falls through to whatever published the file.
         SWAY | I3 if std::env::var_os(if provider == SWAY { "SWAYSOCK" } else { "I3SOCK" }).is_some() => {

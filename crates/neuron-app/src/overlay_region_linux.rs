@@ -13,7 +13,7 @@
 //!
 //! # Why the request crosses a channel
 //!
-//! GTK 4 requires every call on the thread that initialised it, and the thread that wants a region is the
+//! GTK 3 requires every call on the thread that initialised it, and the thread that wants a region is the
 //! screenshot worker — not the one that owns the toolkit. So the worker posts a request and blocks on the
 //! reply, while the thread that already pumps GTK (`overlay_linux`'s 16 ms tick) builds the selector window
 //! and runs a nested event loop until the drag ends. The worker never touches GTK; the toolkit thread never

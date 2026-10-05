@@ -58,7 +58,7 @@ Window ids are strings because they are `uint64` XIDs and JSON cannot hold one e
 
 `PointerPosition` exists because a Wayland compositor sends no "where is the pointer" request at all,
 and the obvious client-side answer is worse than nothing: `gdk_device_get_position` returns
-`(0, 0)` **with a valid screen** off an event (measured on GNOME 50 / GTK 4), so a caller cannot even
+`(0, 0)` **with a valid screen** off an event (measured on GNOME 50 / GTK 3), so a caller cannot even
 detect that it was not told. The shell receives every pointer event, so it knows. `global.get_pointer()`
 is the shell's own accessor — the shipped window-list extension uses it the same way.
 

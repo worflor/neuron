@@ -44,9 +44,14 @@ pub const TIMEOUT: Duration = Duration::from_millis(400);
 /// missing or what it refused.
 pub type Spawn = Arc<dyn Fn(&str, &[String]) -> Result<String, String> + Send + Sync>;
 
+/// The stubbed spawn, test-only. Gated the way `bridge.rs` gates its own transport seam: a test
+/// seam that ships in release is a public API for replacing every subprocess the product spawns,
+/// which is not a thing the product offers. Nothing outside `#[cfg(test)]` installs one.
+#[cfg(test)]
 static SPAWN: OnceLock<Mutex<Option<Spawn>>> = OnceLock::new();
 
 /// Replace the spawn (test seam). Takes over the process-wide slot until [`clear`].
+#[cfg(test)]
 pub fn install(spawn: Spawn) {
     *SPAWN
         .get_or_init(|| Mutex::new(None))
@@ -55,6 +60,7 @@ pub fn install(spawn: Spawn) {
 }
 
 /// Put the real spawn back.
+#[cfg(test)]
 pub fn clear() {
     *SPAWN
         .get_or_init(|| Mutex::new(None))
@@ -62,13 +68,21 @@ pub fn clear() {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
+/// The installed stub, or `None`. In release there is no stub to consult, so the answer is
+/// unconditionally `None` — the `#[cfg(test)]` static does not exist there at all.
 fn installed() -> Option<Spawn> {
-    // Leaf lock: released before the closure runs, never held across a callback.
-    SPAWN
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    #[cfg(test)]
+    {
+        return SPAWN
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
 }
 
 /// Ask `program` a question and return its stdout, or `Err` naming why it did not answer.
