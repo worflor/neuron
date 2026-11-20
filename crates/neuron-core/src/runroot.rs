@@ -131,6 +131,21 @@ fn resolve_root() -> PathBuf {
     user_data_root().unwrap_or(dir)
 }
 
+/// Does `dir` ask to be the run root (a portable package) while failing the write probe?
+fn portable_folder_unwritable(dir: &Path) -> bool {
+    build_tree_role(dir).is_none() && dir.join(PORTABLE_MARKER).is_file() && !is_writable(dir)
+}
+
+/// Why settings live in the per-user folder though this is a portable copy: its own folder isn't
+/// writable. `None` when the run root is where the copy asked for it.
+#[must_use]
+pub fn portable_fallback_reason() -> Option<&'static str> {
+    if std::env::var_os("NEURON_RUN_DIR").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    portable_folder_unwritable(&exe_dir()?).then_some("this portable copy's folder isn't writable, so settings are kept in your user folder")
+}
+
 /// Where a build-tree binary sits, when the exe dir is inside a cargo `target/` directory.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BuildTreeRole {
@@ -561,6 +576,16 @@ mod tests {
             !portable_home_ok(&dir.join("does-not-exist")),
             "a directory we cannot create files in is never a home"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_portable_copy_that_can_be_written_or_isnt_portable_is_not_a_fallback() {
+        let dir = std::env::temp_dir().join(format!("neuron_runroot_fb_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!portable_folder_unwritable(&dir), "no marker: an ordinary install");
+        std::fs::write(dir.join(PORTABLE_MARKER), "portable\n").unwrap();
+        assert!(!portable_folder_unwritable(&dir), "marked and writable: the copy is its own home");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

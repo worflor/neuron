@@ -395,7 +395,8 @@ fn answer(ask: Ask) -> Answer {
                 .iter()
                 .map(|&blend| {
                     let mut at = arr.clone();
-                    at.looks[p] = Look { blend, enabled: true, ..at.looks[p] };
+                    // a switched-off layer stays off: no blend would put its light on the board
+                    at.looks[p] = Look { blend, ..at.looks[p] };
                     stack.frame(&at, shown_at)
                 })
                 .collect()
@@ -671,10 +672,13 @@ pub(super) fn refresh(app: &AppWindow, sh: &SharedRt) {
     }
     let Some(ask) = ask_now(app, sh) else {
         SHOWN.with(|shown| *shown.borrow_mut() = Shown::default());
+        st.set_light_sense_stale(false);
         project(app, None);
         return;
     };
     let current = SHOWN.with(|shown| shown.borrow().answer.as_ref().is_some_and(|a| a.ask == ask));
+    // the offers on show were measured on another stack: they dim until the next reading lands
+    st.set_light_sense_stale(!current);
     project(app, Some(selected_of(&sh.borrow())));
     if !current {
         post(ask);
@@ -693,6 +697,7 @@ fn deliver(reading: Answer) {
     stop(&app);
     SHOWN.with(|shown| shown.borrow_mut().answer = Some(reading));
     let st = app.global::<State>();
+    st.set_light_sense_stale(false);
     st.set_light_sense_epoch(st.get_light_sense_epoch().wrapping_add(1));
     update_value_model(st.get_light_stack_rows(), rows(&defs), |model| st.set_light_stack_rows(model));
     project(&app, Some(selected));

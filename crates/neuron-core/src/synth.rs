@@ -740,6 +740,9 @@ pub fn synthesize_explained(t: &dyn Transport, ctx: &SynthCtx) -> Result<Synthes
     } else {
         None
     };
+    if lighting.is_none() && atlas.is_some() {
+        provenance.push("#   - lighting: the atlas lists this keyboard with lighting, but no lighting read answered.".into());
+    }
 
     // Device tx: a keyboard runs at the tx its lighting answered at; other matrix-era devices at
     // the tx the pipe qualified at (0x1F on the Naga); legacy-only boards default 0xFF with the
@@ -824,6 +827,16 @@ pub fn synthesize_explained(t: &dyn Transport, ctx: &SynthCtx) -> Result<Synthes
         proven_commands,
         provenance,
     })
+}
+
+/// A learned Razer keyboard the atlas lists with lighting, whose def has no lighting block because
+/// no lighting read answered while it was learned. The row points at the device check.
+#[must_use]
+pub fn lighting_went_unanswered(def: &DeviceDef) -> bool {
+    def.origin == DefOrigin::Auto
+        && def.dialect == "razer"
+        && def.lighting.is_none()
+        && def.modes.iter().any(|m| crate::atlas::lookup(def.vendor_id, m.product_id).is_some())
 }
 
 /// Escape a string for a TOML basic-string value (`"..."`). Backslash and quote get their
@@ -2314,6 +2327,20 @@ mod tests {
         assert_eq!((l.protocol, l.led_id), (Protocol::Matrix, 0x05));
         assert!(l.brightness.is_some());
         assert_eq!(s.def.transaction_id, 0x1F, "OpenRGB's V4 X tx is tried first");
+    }
+
+    #[test]
+    fn a_keyboard_whose_lighting_never_answers_is_flagged_and_a_lit_one_is_not() {
+        let silent = MockDevice::new(&[(0x00, 0x81)]);
+        let s = synthesize(&silent, &ctx(0x0293, "Razer BlackWidow V4 X")).unwrap();
+        assert!(s.def.lighting.is_none());
+        assert!(lighting_went_unanswered(&s.def));
+        assert!(s.provenance.iter().any(|l| l.contains("no lighting read answered")), "{:?}", s.provenance);
+        let lit = MockDevice::new(&[(0x00, 0x81), (0x00, 0x84), (0x0F, 0x84)]).refusing_args(0x0F, 0x84, [0x00, 0x04]);
+        let s = synthesize(&lit, &ctx(0x0293, "Razer BlackWidow V4 X")).unwrap();
+        assert!(!lighting_went_unanswered(&s.def));
+        let unknown = synthesize(&MockDevice::new(&[(0x00, 0x81)]), &ctx(0x1234, "Razer thing")).unwrap();
+        assert!(!lighting_went_unanswered(&unknown.def), "no atlas entry, nothing to expect");
     }
 
     /// A mouse never takes the keyboard backlight probe.

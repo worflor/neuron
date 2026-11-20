@@ -228,6 +228,13 @@ def _literal_expr(node):
         return False
 
 
+# str.format / format_map resolve `{0.attr[key]}` fields in C with no audit event, reaching module
+# globals and the environment past the dunder check. f-strings stay allowed: their expressions
+# are AST-visible. Method names are the only handle, so the name is what BOUND refuses.
+_BOUND_FORMAT_ATTRS = {"format", "format_map"}
+_FORMAT_REFUSAL = "str.format/format_map traverse attributes and require RAW mode; use an f-string"
+
+
 def _policy_fail(node, msg):
     line = getattr(node, "lineno", 1) or 1
     raise ValueError("line %d: %s" % (line, msg))
@@ -264,6 +271,15 @@ def _validate_bound_module(source):
                 _policy_fail(node, "import %r requires RAW mode" % root)
         elif isinstance(node, ast.Attribute) and node.attr.startswith("_"):
             _policy_fail(node, "private/dunder attribute access requires RAW mode")
+        elif isinstance(node, ast.Attribute) and node.attr in _BOUND_FORMAT_ATTRS:
+            _policy_fail(node, _FORMAT_REFUSAL)
+        elif isinstance(node, ast.MatchClass):
+            # class patterns read attributes by name without an ast.Attribute node
+            for kw in node.kwd_attrs:
+                if kw.startswith("_"):
+                    _policy_fail(node, "private/dunder attribute access requires RAW mode")
+                if kw in _BOUND_FORMAT_ATTRS:
+                    _policy_fail(node, _FORMAT_REFUSAL)
         elif isinstance(node, ast.Name):
             if node.id.startswith("__"):
                 _policy_fail(node, "dunder names require RAW mode")
@@ -834,6 +850,9 @@ _EPHEMERAL_MAX = 4
 _ephemeral_slots = threading.BoundedSemaphore(_EPHEMERAL_MAX)
 
 
+_RETURN_CAP = 1024 * 1024  # same limit as the clipboard contract
+
+
 def _fire_callable(mid, fn, ctx, opts, mock=False, authorized=False, arm_generation=0, contract=None):
     _nh._set_ctx(ctx)
     _nh._set_mid(mid)
@@ -854,7 +873,12 @@ def _fire_callable(mid, fn, ctx, opts, mock=False, authorized=False, arm_generat
             if len(rv.encode("utf-8")) > 1024 * 1024:
                 return False, None, "clipboard transform output exceeds 1048576 bytes"
             return True, rv, tail
-        return True, (str(rv) if rv is not None else None), tail
+        val = str(rv) if rv is not None else None
+        if val is not None and len(val) > _RETURN_CAP // 4:  # cheap pre-check; 4 bytes/char worst case
+            raw = val.encode("utf-8", "replace")
+            if len(raw) > _RETURN_CAP:
+                val = raw[:_RETURN_CAP].decode("utf-8", "ignore") + "\n[truncated at 1048576 bytes]"
+        return True, val, tail
     except BaseException:
         return False, None, traceback.format_exc()
     finally:

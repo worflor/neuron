@@ -180,8 +180,10 @@ fn push_once(notes: &mut Vec<String>, n: &str) {
 }
 
 /// The device's claimed control pipe for `dialect`, opened: on `unit` when one is named.
-fn open_claimed(dialect: &str, pid: u16, unit: &str) -> Option<Box<dyn crate::transport::Transport>> {
-    let infos = crate::transport::enumerate().ok()?;
+/// `Err` carries the note: a pipe that is present but won't open is held by another app, which is
+/// not the same finding as no pipe at all.
+fn open_claimed(dialect: &str, pid: u16, unit: &str) -> Result<Box<dyn crate::transport::Transport>, &'static str> {
+    let infos = crate::transport::enumerate().map_err(|_| NOT_CONNECTED)?;
     let claimed = |i: &&crate::transport::HidDeviceInfo| {
         i.pid == pid && crate::dialect::claimed_by(i).is_some_and(|d| d.id() == dialect)
     };
@@ -191,15 +193,22 @@ fn open_claimed(dialect: &str, pid: u16, unit: &str) -> Option<Box<dyn crate::tr
         .iter()
         .filter(claimed)
         .find(|i| i.instance() == unit)
-        .or_else(|| infos.iter().find(claimed))?;
-    crate::transport::open_path(&i.path).ok()
+        .or_else(|| infos.iter().find(claimed))
+        .ok_or(NOT_CONNECTED)?;
+    crate::transport::open_path(&i.path).map_err(|_| COULDNT_OPEN)
 }
+
+const NOT_CONNECTED: &str = "not connected";
+const COULDNT_OPEN: &str = "it's connected but couldn't be opened; another app may be holding it";
 
 fn hidpp(pid: u16, unit: &str) -> DeviceCheck {
     let mut out = DeviceCheck::default();
-    let Some(t) = open_claimed("hidpp", pid, unit) else {
-        out.notes.push("not connected".into());
-        return out;
+    let t = match open_claimed("hidpp", pid, unit) {
+        Ok(t) => t,
+        Err(note) => {
+            out.notes.push(note.into());
+            return out;
+        }
     };
     match crate::hidpp::probe_report(&*t) {
         Some(p) => {
@@ -220,9 +229,12 @@ fn hidpp(pid: u16, unit: &str) -> DeviceCheck {
 
 fn via(pid: u16, unit: &str) -> DeviceCheck {
     let mut out = DeviceCheck::default();
-    let Some(t) = open_claimed("via", pid, unit) else {
-        out.notes.push("not connected".into());
-        return out;
+    let t = match open_claimed("via", pid, unit) {
+        Ok(t) => t,
+        Err(note) => {
+            out.notes.push(note.into());
+            return out;
+        }
     };
     match crate::via::protocol_version(&*t) {
         Some(v) => {
@@ -245,6 +257,13 @@ mod tests {
 
     fn cell(getter: &'static str, outcome: Outcome) -> Cell {
         Cell { getter, tx: 0x1F, outcome }
+    }
+
+    #[test]
+    fn an_absent_device_is_not_connected_and_the_open_note_names_another_app() {
+        assert_eq!(hidpp(0xFFFE, "none").notes, vec![NOT_CONNECTED.to_string()]);
+        assert_eq!(via(0xFFFE, "none").notes, vec![NOT_CONNECTED.to_string()]);
+        assert!(COULDNT_OPEN.contains("another app") && COULDNT_OPEN != NOT_CONNECTED);
     }
 
     #[test]

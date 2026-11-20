@@ -496,6 +496,13 @@ pub fn invalidate() {
     DEFS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// A `*.toml` that is a device definition. Settle records (`*.settle.toml`, calibrate.rs) share
+/// the folder but are not definitions.
+fn is_def_file(p: &std::path::Path) -> bool {
+    p.extension().is_some_and(|x| x == "toml")
+        && !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".settle.toml"))
+}
+
 fn defs_fingerprint() -> DefsFingerprint {
     let root = crate::runroot::run_root().join("devices");
     let mut entries = vec![(
@@ -508,7 +515,7 @@ fn defs_fingerprint() -> DefsFingerprint {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for entry in rd.flatten() {
             let path = entry.path();
-            if path.extension().is_some_and(|x| x == "toml") {
+            if is_def_file(&path) {
                 let meta = entry.metadata().ok();
                 entries.push((
                     path,
@@ -831,7 +838,7 @@ impl Registry {
             if let Ok(rd) = std::fs::read_dir(dir) {
                 for entry in rd.flatten() {
                     let p = entry.path();
-                    if p.extension().is_some_and(|x| x == "toml") && p.is_file() {
+                    if is_def_file(&p) && p.is_file() {
                         if let Ok(txt) = std::fs::read_to_string(&p) {
                             let mut def = match toml::from_str::<DeviceDef>(&txt) {
                                 Ok(def) => def,
@@ -1008,6 +1015,14 @@ mod tests {
             .replace("0x00A8", &format!("0x{:04X}", pid + 1))
             .replace("0x00A9", &format!("0x{:04X}", pid + 2));
         std::fs::write(auto.join(format!("razer-{pid:04x}.toml")), text).unwrap();
+    }
+
+    #[test]
+    fn settle_records_are_not_device_files() {
+        let p = std::path::Path::new;
+        assert!(is_def_file(p("devices/auto/razer-00a7.toml")));
+        assert!(!is_def_file(p("devices/auto/razer-00a7.settle.toml")));
+        assert!(!is_def_file(p("devices/auto/razer-00a7.json")));
     }
 
     #[test]

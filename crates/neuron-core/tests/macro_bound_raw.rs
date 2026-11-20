@@ -67,11 +67,36 @@ fn bound_and_raw_are_distinct_authority_domains() {
         ("def macro(ctx):\n    neuron.run('echo nope')\n", "neuron.run requires RAW mode"),
         ("def macro(ctx):\n    import os\n", "import 'os' requires RAW mode"),
         ("def macro(ctx):\n    open('nope.txt', 'w')\n", "open requires RAW mode"),
+        // str.format fields traverse attributes in C, past the dunder check
+        (
+            "def macro(ctx):\n    return '{0.__globals__}'.format(neuron.key)\n",
+            "use an f-string",
+        ),
+        (
+            "def macro(ctx):\n    f = str.format_map\n    return f('{a}', {})\n",
+            "use an f-string",
+        ),
+        (
+            "def macro(ctx):\n    match ctx:\n        case object(format=f):\n            return f\n",
+            "use an f-string",
+        ),
+        (
+            "def macro(ctx):\n    match ctx:\n        case object(__class__=c):\n            return c\n",
+            "requires RAW mode",
+        ),
     ] {
         let err = host.check(src).expect_err("BOUND authority violation must fail compiler check");
         assert!(err.contains(needle), "policy diagnostic {err:?} did not contain {needle:?}");
-        assert!(err.contains("line 2:"), "policy diagnostic should name the source line: {err}");
+        assert!(err.contains("line "), "policy diagnostic should name the source line: {err}");
     }
+    assert!(
+        host.check("def macro(ctx):\n    x = 3\n    return f'{x!r:>4} {ctx.app}' + '%s' % x\n").is_ok(),
+        "f-strings and % formatting stay allowed in BOUND"
+    );
+    assert!(
+        host.check("# neuron: raw\ndef macro(ctx):\n    return '{0.__class__}'.format(ctx)\n").is_ok(),
+        "RAW keeps str.format"
+    );
     assert!(
         host.check("# neuron: raw\ndef macro(ctx):\n    neuron.run('echo allowed-when-armed')\n").is_ok(),
         "the exact RAW directive must make the full-Python source compiler-valid"
@@ -93,6 +118,12 @@ def macro(ctx):
     let raw = invoke_done(host, "raw_surface", &ctx);
     assert!(raw.contains("raw-ok"), "RAW lost ordinary Python power: {raw}");
     assert!(tmp.join("raw_touch.txt").exists(), "RAW file write did not land");
+
+    // A fire's return is capped at the host boundary (1 MiB), not accepted at any size.
+    host.register("big_return", "def macro(ctx):\n    return 'x' * 3000000\n")
+        .expect("register oversized-return macro");
+    let big = invoke_done(host, "big_return", &ctx);
+    assert!(big.len() < 1_100_000, "oversized macro return was not capped: {} bytes", big.len());
 
     // Same-domain synchronous invocation keeps native Python return values.
     host.register(

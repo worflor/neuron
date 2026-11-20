@@ -253,6 +253,20 @@ pub fn restore_plan(kept: &Path, install_dir: &Path, work: &Path, pid: u32, rela
     }
 }
 
+/// The restore `on_launch` asked for never started. Put `current` back on probation at the limit,
+/// so the next launch plans the restore again instead of running a version known to be failing.
+pub fn restore_unstarted(run_root: &Path, current: &Version) {
+    let mut st = State::load(run_root);
+    let Some(rb) = st.rolled_back.take() else { return };
+    if Version::parse(&rb.from).as_ref() != Some(current) {
+        st.rolled_back = Some(rb);
+        return;
+    }
+    st.skip = None;
+    st.probation = Some(Probation { version: rb.from, previous: rb.to, kept: rb.kept, starts: MAX_UNPROVEN_STARTS });
+    let _ = st.save(run_root);
+}
+
 /// Record probation for `to` before a handoff, with the kept copy of `from`.
 pub fn begin_probation(st: &mut State, from: &Version, to: &Version, kept: &Path) {
     st.probation = Some(Probation { version: to.to_string(), previous: from.to_string(), kept: kept.to_string_lossy().into_owned(), starts: 0 });
@@ -327,6 +341,26 @@ mod tests {
         assert_eq!(notice.from, "0.1.8");
         assert!(!kept.exists(), "the kept copy goes once the restore is confirmed");
         assert!(take_rollback_notice(&root, &old).is_none(), "said once");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_restore_that_never_started_is_planned_again_next_launch() {
+        let root = scratch("unstarted");
+        let (install, kept) = installed(&root);
+        let mut st = State::default();
+        begin_probation(&mut st, &v("0.1.7"), &v("0.1.8"), &kept);
+        st.save(&root).unwrap();
+        let new = v("0.1.8");
+        let crash = root.join("none.log");
+        on_launch(&root, &new, &install, GONE, &crash, false);
+        on_launch(&root, &new, &install, GONE, &crash, false);
+        assert!(matches!(on_launch(&root, &new, &install, GONE, &crash, false), Verdict::RollBack(_)));
+        restore_unstarted(&root, &new);
+        let st = State::load(&root);
+        assert!(st.rolled_back.is_none() && st.skip.is_none());
+        assert!(kept.is_dir(), "the kept copy stays for the retry");
+        assert!(matches!(on_launch(&root, &new, &install, GONE, &crash, false), Verdict::RollBack(_)));
         let _ = std::fs::remove_dir_all(&root);
     }
 

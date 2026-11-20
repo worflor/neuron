@@ -23,7 +23,7 @@ import { GuideContent } from "guides.slint";
 import { Pill, Mono, CaptureOverlay, StatusLamp, IconButton, SectionTitle, LumaInk, Label, RampName } from "widgets/controls.slint";
 import { UpdatePill, UpdateDrawer } from "widgets/update.slint";
 
-import { DevicePanel } from "panels/device.slint";
+import { DevicePanel, DeviceActions } from "panels/device.slint";
 import { LightingPanel } from "panels/lighting.slint";
 import { BindingsPanel } from "panels/bindings.slint";
 import { SpellweavingPanel } from "panels/spellweaving.slint";
@@ -34,6 +34,7 @@ import { ImportWizard } from "panels/import.slint";
 // State drives every panel; Theme is exported too so Rust can swap the live accent (APPEARANCE).
 export { State }
 export { Theme }
+export { DeviceActions }
 
 // One entry in the section selector — a numbered channel. Quiet mono; the active one is lit phosphor
 // with a short underscore tick. No size-jump, no pan: it just changes state (mechanical, not kinetic).

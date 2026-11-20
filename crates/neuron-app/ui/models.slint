@@ -82,6 +82,8 @@ export struct DeviceRow {
     lighting-trust: int,
     // its live lighting stream is being refused: most rows it sends never land
     light-refused: bool,
+    // a learned keyboard that should have lighting, whose lighting never answered while it was learned
+    lights-silent: bool,
 }
 
 // One transaction id's answer on one collection in a device check: 0 silent, 1 answered,

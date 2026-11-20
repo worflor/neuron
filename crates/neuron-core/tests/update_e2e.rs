@@ -239,7 +239,7 @@ fn an_interrupted_download_resumes_from_its_partial_file() {
     let offer = f.engine.check(&mut st).unwrap().unwrap();
     f.server.behaviour.lock().unwrap().truncate_once = Some(1500);
     let first = f.engine.download(&offer, &mut |_, _| {}, &no_cancel());
-    assert!(matches!(first, Err(Error::Offline)), "{first:?}");
+    assert!(matches!(first, Err(Error::Truncated)), "{first:?}");
     let dest = f.engine.package_path(&offer).unwrap();
     assert!(!dest.exists(), "no final file until verified");
     assert_eq!(std::fs::metadata(client::partial_path(&dest)).unwrap().len(), 1500);

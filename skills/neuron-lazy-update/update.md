@@ -149,6 +149,10 @@ Rollback depends on the installation kind:
   only when their contents still match the update. It restores older payload files from backup;
   later edits to those pre-existing payload files are overwritten.
 
+A restored backup is marked consumed: running rollback again steps to the next older backup, and
+`NO_BACKUP` says so once every backup has been restored. A failed update's own recovery also removes
+the paths that update created, including a half-copied file, and consumes that backup.
+
 `RESULT: rolled-back` means the portable restore completed. Read the `installed_version` line back
 to the user. `ROLLBACK_PRESERVED` names a new path the Linux updater left in place because it changed.
 `RESULT: blocked` with `NO_BACKUP` means no supported portable backup is available.
@@ -223,6 +227,12 @@ from the build directory; ask before removing either.
 | `DOWNGRADE` | target is older than what's installed | only proceed if the user explicitly wants to go back |
 | `STOP_UNCONFIRMED` | something is using neuron's exe, and it can't be identified | user quits neuron from the tray, then rerun |
 | `APP_RUNNING` (Linux, STOP) | the resident Linux app is running during update | ask the user to quit it from the tray menu, then rerun |
+| `APP_RUNNING` matching (Linux) | only a `neuron-app` whose executable is in the install directory blocks; a same-named process whose path cannot be read also blocks | same as above |
+| `GUARD_UNAVAILABLE` (Linux, STOP) | neither `/proc` nor `pgrep` can say whether the app is running | have the user confirm the app is quit, or install `procps`; do not bypass |
+| `UPDATE_BUSY` (Linux, STOP) | another update or rollback holds this install's lock | wait for it to finish, then rerun; a lock whose owner died is taken over automatically |
+| `INTERRUPTED_UPDATE` (Linux) | an earlier update died mid-copy; its partial file was cleaned up | informational |
+| `EXTRACT_FAILED` (Linux) | the verified tarball could not be unpacked (disk full, permissions) | not a corrupt download; free space or fix permissions, then retry |
+| `WORKDIR_FAILED` (Linux) | no scratch directory could be created in `$TMPDIR` or `/tmp` | free space, then retry |
 | `CANNOT_STOP` | neuron is running elevated | same as above |
 | `NOT_WRITABLE` | can't write to the install folder | see **Admin rights** |
 | `TASK_ELSEWHERE` | autostart points at a different neuron folder | report both roles; proceed when the requested target is already clear |
@@ -250,7 +260,7 @@ from the build directory; ask before removing either.
 | `NO_RELEASE_INFO` | release metadata could not be read | check connectivity, repository access, and the reported error |
 | `ASSETS_MISSING` / `BAD_ZIP` / `BAD_ARCHIVE` | the release is incomplete | report it on the issues page |
 | `COPY_FAILED` / `VERIFY_FAILED` | install went wrong partway; recovery was attempted | show the lines and any `ROLLBACK_FAILED` or `ROLLBACK_PRESERVED` flag |
-| `NO_BACKUP` | nothing to roll back to | tell the user |
+| `NO_BACKUP` | nothing to roll back to, or every backup was already restored | tell the user |
 | `NO_UDEV_RULE` (Linux) | `/dev/hidraw*` is still root-only | install finished fine, but `neuron list` will find nothing until the user runs the two `sudo` commands from `SOURCE.txt` and replugs the device |
 | `NOT_ON_PATH` (Linux) | the install folder isn't on `PATH` | they'd have to type the full path; offer the symlink line the flag prints |
 | `MISSING_TOOL` (Linux, STOP) | `curl` or `tar` isn't installed | tell them which one; their package manager has it |

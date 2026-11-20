@@ -1,5 +1,18 @@
 # changelog
 
+## unreleased
+fixes from a deep dive into 0.1.9.
+
+### better
+- **quiet devices.** show up on the first try, with **try again**.
+- **dark keyboards.** a keyboard whose lighting never answered says so on its row. (#33, #23)
+
+### fixed
+- **updates.** dismissing stops the download, errors say what went wrong, and a version that hangs still rolls back.
+- **reports.** scrub your name and paths out of device evidence.
+- **BOUND macros.** refuse `str.format`; use an f-string.
+- **small fixes.** in device checks, Logitech readings and lighting layers.
+
 ## 0.1.9 · 2026-11-18
 plug in and go. neuron learns more devices on its own, and the lighting layers spot what's hiding what and offer a fix.
 ![the stack names Tidepool hidden under Wildlife and offers fixes, while the keyboard previews Wildlife at 50%](docs/media/release-layers-fix.webp)

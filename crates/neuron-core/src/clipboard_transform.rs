@@ -205,8 +205,19 @@ pub fn preview_regex(sample: &str, pattern: &str, replace: &str) -> Result<(bool
     validate_replacement(&regex, replace)?;
     let matched = regex.is_match(sample);
     let output = regex_replace(sample, pattern, replace)?;
-    Ok((matched, output.chars().take(512).collect()))
+    Ok((matched, truncate_preview(&output)))
 }
+
+fn truncate_preview(output: &str) -> String {
+    if output.chars().nth(PREVIEW_CHARS).is_none() {
+        return output.to_string();
+    }
+    let mut cut: String = output.chars().take(PREVIEW_CHARS).collect();
+    cut.push('…');
+    cut
+}
+
+const PREVIEW_CHARS: usize = 512;
 
 fn escape_regex_literal(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -672,6 +683,17 @@ mod tests {
             TransformOp::Macro { id: "two".into() },
         ]).is_err());
         assert!(validate_ops(&[TransformOp::Macro { id: "../bad".into() }]).is_err());
+    }
+
+    #[test]
+    fn a_cut_preview_says_so() {
+        let (_, short) = preview_regex("abc", "b", "X").unwrap();
+        assert_eq!(short, "aXc");
+        let (_, long) = preview_regex(&"a".repeat(600), "zzz", "").unwrap();
+        assert_eq!(long.chars().count(), PREVIEW_CHARS + 1);
+        assert!(long.ends_with('…'));
+        let (_, exact) = preview_regex(&"a".repeat(PREVIEW_CHARS), "zzz", "").unwrap();
+        assert!(!exact.ends_with('…'));
     }
 
     #[test]

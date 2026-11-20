@@ -369,6 +369,12 @@ fn reshape(tag: u8, payload: &[u8]) -> [u8; 80] {
     out
 }
 
+/// Both axes of a reshaped DPI reply (`out[1..5]`) are real readings.
+fn dpi_plausible(out: &[u8; 80]) -> bool {
+    let axis = |hi: u8, lo: u8| u16::from_be_bytes([hi, lo]);
+    [axis(out[1], out[2]), axis(out[3], out[4])].iter().all(|&v| v != 0 && v != 0xFFFF)
+}
+
 /// The Logitech HID++ 2.0 family. A ZST, like [`crate::dialect::RazerDialect`].
 pub struct HidppDialect;
 
@@ -568,10 +574,16 @@ impl Dialect for HidppDialect {
         match await_reply(t, index, feature_idx, fn_id) {
             Answer::Reply(got) => {
                 // 0x1000 reports level 0 for "unknown" (cpg-docs x1000), which is not an empty battery.
-                if reshape_tag == RESHAPE_BATTERY && got[4] == 0 {
+                // A level above 100 is not a percentage; clamping it would invent a reading.
+                if reshape_tag == RESHAPE_BATTERY && (got[4] == 0 || got[4] > 100) {
                     bail!("HID++ battery level unknown for feature {feature_idx:#06x}");
                 }
-                Ok(reshape(reshape_tag, &got[4..]))
+                let out = reshape(reshape_tag, &got[4..]);
+                // 0 is an echoing or empty reply and 0xFFFF the "no value" sentinel; neither is a DPI.
+                if matches!(reshape_tag, RESHAPE_DPI | RESHAPE_DPI_XY) && !dpi_plausible(&out) {
+                    bail!("HID++ DPI unknown for feature {feature_idx:#06x}");
+                }
+                Ok(out)
             }
             Answer::Error { marker, code } => bail!(
                 "HID++ error {code:#04x} ({}) for feature {feature_idx:#06x} fn {fn_id:#x}",
@@ -1273,6 +1285,24 @@ mod tests {
         let mock = MockHidpp::with_replies(vec![frame(&[0x11, 0xFF, 0x06, func_swid(0x00), 0, 0, 0])]);
         let err = HidppDialect.exec(&mock, 0, 0x06, 0x00, 0, &[RESHAPE_BATTERY]).unwrap_err();
         assert!(format!("{err}").contains("unknown"), "{err}");
+    }
+
+    #[test]
+    fn a_battery_above_100_is_unknown_not_clamped() {
+        let mock = MockHidpp::with_replies(vec![frame(&[0x11, 0xFF, 0x06, func_swid(0x00), 250, 0, 0])]);
+        let err = HidppDialect.exec(&mock, 0, 0x06, 0x00, 0, &[RESHAPE_BATTERY]).unwrap_err();
+        assert!(format!("{err}").contains("unknown"), "{err}");
+    }
+
+    #[test]
+    fn a_zero_or_sentinel_dpi_is_unknown() {
+        for payload in [[0x00, 0x00, 0x00], [0x00, 0xFF, 0xFF]] {
+            let mut body = vec![0x11, 0xFF, 0x07, func_swid(0x02)];
+            body.extend_from_slice(&payload);
+            let mock = MockHidpp::with_replies(vec![frame(&body)]);
+            let err = HidppDialect.exec(&mock, 0, 0x07, 0x02, 0, &[RESHAPE_DPI]).unwrap_err();
+            assert!(format!("{err}").contains("unknown"), "{err}");
+        }
     }
 
     #[test]

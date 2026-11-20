@@ -25,7 +25,7 @@ use crate::ui::{
     EffectRow, EffectTileMeta, GlyphChip, ImportLine, KnobRow, LightingLayerChoice, LightingPresetChoice, MacroBlock, MacroCard, MaterialCard, OrganRow,
     PingKind, PocketCard, ProfileRow, RadialSector, RhythmBindRow, RuleRow, SpectrumFrame, GradientPreset, PairChip,
     SpectrumStop, LightingStackRow,
-    State, Theme,
+    DeviceActions, State, Theme,
 };
 use neuron::macros::{document_to_source, value_to_source, MacroDocument, MacroMode, MacroNode, Value};
 use neuron::import::Imported;
@@ -2405,6 +2405,17 @@ pub fn install(app: &AppWindow) -> SharedRt {
             if let Some(app) = w.upgrade() {
                 start_device_check(&app, &id, &dialect, &pid, &name);
             }
+        });
+    });
+    bind(app, &shared, |app, sh| {
+        let w = app.as_weak();
+        let sh = sh.clone();
+        app.global::<DeviceActions>().on_retry_adoption(move |dialect, pid_hex| {
+            let Some(app) = w.upgrade() else { return };
+            let Ok(pid) = u16::from_str_radix(pid_hex.as_str(), 16) else { return };
+            sh.borrow_mut().rt.retry_adoption(dialect.as_str(), pid);
+            app.global::<State>().set_status_line("asking it again".into());
+            request_device_scan();
         });
     });
     bind(app, &shared, |app, _sh| {
@@ -7934,6 +7945,7 @@ fn audio_rows() -> Vec<DeviceRow> {
                 learned: false,
                 lighting_trust: 0,
                 light_refused: false,
+                lights_silent: false,
             });
         }
     }
@@ -8598,6 +8610,8 @@ pub fn set_light_refused(unit: &str, refused: bool) {
 
 /// The newest device check, so a slower earlier one can't overwrite it.
 static CHECK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Rows whose sweep is on the wire, with the sequence number each started under.
+static CHECK_ACTIVE: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
 /// The newest check's result and the row it belongs to, for copy and report.
 static LAST_CHECK: std::sync::Mutex<Option<(String, String, u16, neuron::devcheck::DeviceCheck)>> =
     std::sync::Mutex::new(None);
@@ -8646,16 +8660,37 @@ fn show_check(st: &State, c: &neuron::devcheck::DeviceCheck) {
 fn start_device_check(app: &AppWindow, id: &str, dialect: &str, pid_hex: &str, name: &str) {
     let st = app.global::<State>();
     let Ok(pid) = u16::from_str_radix(pid_hex, 16) else { return };
+    // Two sweeps of one device read each other's traffic as another app's, so a press while this
+    // row's sweep runs starts nothing: it only reopens the drawer if that sweep is still the newest.
+    let running = CHECK_ACTIVE.lock().ok().and_then(|a| a.iter().find(|(r, _)| r == id).map(|&(_, s)| s));
+    if let Some(running_seq) = running {
+        if running_seq == CHECK_SEQ.load(std::sync::atomic::Ordering::SeqCst) {
+            st.set_check_id(id.into());
+            st.set_check_busy(true);
+        }
+        return;
+    }
     st.set_check_id(id.into());
     st.set_check_busy(true);
     st.set_check_said("".into());
     st.set_check_lines(ModelRc::default());
     st.set_check_notes(ModelRc::default());
     let seq = CHECK_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    if let Ok(mut a) = CHECK_ACTIVE.lock() {
+        a.push((id.to_string(), seq));
+    }
     let w = app.as_weak();
     let (row, dialect, name) = (id.to_string(), dialect.to_string(), name.to_string());
     let spawned = crate::worker::spawn_detached("neuron-device-check", move || {
-        let c = neuron::devcheck::check(&dialect, pid, &row, &name);
+        // A panic must still land and release the row, or its check would stay shut for good.
+        let c = std::panic::catch_unwind(|| neuron::devcheck::check(&dialect, pid, &row, &name)).unwrap_or_else(|_| {
+            let mut c = neuron::devcheck::DeviceCheck::default();
+            c.notes.push("the check failed unexpectedly".into());
+            c
+        });
+        if let Ok(mut a) = CHECK_ACTIVE.lock() {
+            a.retain(|(r, _)| *r != row);
+        }
         let _ = slint::invoke_from_event_loop(move || {
             if CHECK_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq {
                 return;
@@ -8668,6 +8703,9 @@ fn start_device_check(app: &AppWindow, id: &str, dialect: &str, pid_hex: &str, n
         });
     });
     if !spawned {
+        if let Ok(mut a) = CHECK_ACTIVE.lock() {
+            a.retain(|(r, _)| r != id);
+        }
         st.set_check_busy(false);
         st.set_check_said("couldn't start the check".into());
     }
@@ -8826,6 +8864,7 @@ fn apply_scanned_devices(
             learned: d.learned,
             lighting_trust: d.lighting_trust,
             light_refused: light_refused(&d.instance),
+            lights_silent: d.lights_silent,
         })
         .collect();
     // 2) EMERGENT audio endpoints appended — mic + every output, generic over any hardware.

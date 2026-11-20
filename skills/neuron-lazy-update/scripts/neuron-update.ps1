@@ -190,6 +190,34 @@ function Copy-Tree($from, $to) {
     }
 }
 
+# Undoes a failed apply: drops every path this run created (a half-copied one included), then
+# restores the overwritten files from the backup and marks it consumed for rollback.
+# Returns $true when the backup was restored.
+function Restore-FailedApply($backup, $dir, $createdRel) {
+    if (-not $backup -or -not (Test-Path -LiteralPath $backup -PathType Container)) {
+        Flag 'ROLLBACK_FAILED' 'the backup directory is missing, so the previous files could not be restored'
+        return $false
+    }
+    $ErrorActionPreference = 'Continue'
+    foreach ($rel in @($createdRel)) {
+        $path = Join-Path $dir $rel
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $path -PathType Leaf) {
+                Flag 'ROLLBACK_FAILED' "could not remove $rel, created by the failed update"
+            }
+        }
+    }
+    try {
+        Copy-Tree $backup $dir
+    } catch {
+        Flag 'ROLLBACK_FAILED' "could not fully restore $backup`: $($_.Exception.Message)"
+        return $false
+    }
+    Set-Content -LiteralPath "$backup.restored" -Value 'restored' -ErrorAction SilentlyContinue
+    return $true
+}
+
 function Get-ZipEntrySha256($zipPath, $leafName) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [IO.Compression.ZipFile]::OpenRead($zipPath)
@@ -653,7 +681,9 @@ if ($Action -eq 'rollback') {
     }
     $bdir = Join-Path $InstallDir $BackupRoot
     $backups = @(Get-ChildItem -LiteralPath $bdir -Directory -Force -ErrorAction SilentlyContinue)
+    $consumed = 0
     $datedBackups = foreach ($candidate in $backups) {
+        if (Test-Path -LiteralPath ($candidate.FullName + '.restored') -PathType Leaf) { $consumed++; continue }
         if ($candidate.Name -match '^.+-(?<stamp>\d{8}-\d{6})$') {
             $stamp = $Matches['stamp']
             $created = [datetime]::MinValue
@@ -670,7 +700,11 @@ if ($Action -eq 'rollback') {
         }
     }
     $latest = @($datedBackups | Sort-Object Timestamp -Descending | Select-Object -First 1)
-    if ($latest.Count -eq 0) { Flag 'NO_BACKUP' "no usable timestamped backup found in $bdir"; Finish 'blocked' }
+    if ($latest.Count -eq 0) {
+        if ($consumed -gt 0) { Flag 'NO_BACKUP' "every backup in $bdir has already been restored; there is nothing older to roll back to" }
+        else { Flag 'NO_BACKUP' "no usable timestamped backup found in $bdir" }
+        Finish 'blocked'
+    }
     $latest = $latest[0]
     Say 'restoring' $latest.Path
     if (-not (Test-Writable $InstallDir)) { Flag 'NOT_WRITABLE' 'cannot write to the install folder'; Finish 'needs-admin' }
@@ -679,6 +713,7 @@ if ($Action -eq 'rollback') {
     if ($stop -eq 'needs-admin') { Flag 'CANNOT_STOP' 'neuron is running and could not be stopped from this shell'; Finish 'needs-admin' }
     if ($stop -eq 'unknown') { Flag 'STOP_UNCONFIRMED' 'a neuron process is still running and its location cannot be read. Ask the user to quit neuron from the tray, then rerun.'; Finish 'blocked' }
     Copy-Tree $latest.Path $InstallDir
+    Set-Content -LiteralPath ($latest.Path + '.restored') -Value 'restored'
     Say 'installed_version' (Get-InstalledVersion $InstallDir)
     if ($wasRunning -and -not $NoRelaunch) { Start-Neuron $InstallDir $taskDirs }
     Finish 'rolled-back'
@@ -893,6 +928,7 @@ if (-not (Test-Writable $InstallDir)) {
 
 $wasRunning = $false
 $backup = $null
+$createdRel = @()
 if ($installed) {
     $wasRunning = Test-Running $InstallDir
     $stop = Stop-Neuron $InstallDir $taskDirs
@@ -912,6 +948,8 @@ if ($installed) {
             $parent = Split-Path -Parent $dest
             if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
             Copy-Item -LiteralPath $old -Destination $dest -Force
+        } else {
+            $createdRel += $rel
         }
     }
     Say 'backup' $backup
@@ -923,7 +961,7 @@ try {
     Copy-Tree $payloadDir $InstallDir
 } catch {
     Flag 'COPY_FAILED' $_.Exception.Message
-    if ($backup) { Copy-Tree $backup $InstallDir; Say 'restored_from' $backup }
+    if ($backup -and (Restore-FailedApply $backup $InstallDir $createdRel)) { Say 'restored_from' $backup }
     Finish 'error'
 }
 
@@ -932,7 +970,7 @@ $after = Get-InstalledVersion $InstallDir
 Say 'installed_version' $after
 if ($newVersion -and $after -ne $newVersion) {
     Flag 'VERIFY_FAILED' "expected $newVersion after install, found $after"
-    if ($backup) { Copy-Tree $backup $InstallDir; Say 'restored_from' $backup }
+    if ($backup -and (Restore-FailedApply $backup $InstallDir $createdRel)) { Say 'restored_from' $backup }
     Finish 'error'
 }
 $ErrorActionPreference = 'Continue'

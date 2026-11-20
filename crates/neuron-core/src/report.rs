@@ -311,6 +311,12 @@ pub fn definition_summary(text: &str) -> Option<String> {
 /// stays within the same budget as a bug report's.
 #[must_use]
 pub fn device_report_url_with(name: &str, mode: &str, version: &str, evidence: &DeviceEvidence) -> String {
+    device_report_url_scrubbed(name, mode, version, evidence, &Private::current())
+}
+
+/// Probe output and device-file text can carry home paths and machine names, so both are scrubbed
+/// before they enter a link that leaves the machine.
+fn device_report_url_scrubbed(name: &str, mode: &str, version: &str, evidence: &DeviceEvidence, private: &Private) -> String {
     let mut url = device_report_url(name, mode, version);
     if let Some(on) = evidence.dynamic_lighting {
         url.push_str("&dynamic-lighting=");
@@ -321,7 +327,7 @@ pub fn device_report_url_with(name: &str, mode: &str, version: &str, evidence: &
         let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else {
             continue;
         };
-        let block = format!("```\n{text}\n```");
+        let block = format!("```\n{}\n```", scrub(text, private));
         let cost = field.len() + 2 + encoded_len(&block);
         if cost <= room {
             url.push_str(&format!("&{field}={}", encode(&block)));
@@ -536,5 +542,18 @@ mod tests {
         let small = DeviceEvidence { device_file: Some("name = \"x\"".into()), ..DeviceEvidence::default() };
         assert!(device_report_url_with("x", "wired", "0.1.9", &small).contains("device-file="));
         assert_eq!(device_report_url_with("x", "?", "0.1.9", &DeviceEvidence::default()), device_report_url("x", "?", "0.1.9"));
+    }
+
+    #[test]
+    fn a_device_report_scrubs_the_person_out_of_its_evidence() {
+        let evidence = DeviceEvidence {
+            dynamic_lighting: None,
+            device_file: Some(r"# probed from C:\Users\Ada\neuron on ADA-PC".into()),
+            probe: Some(r"opened C:\Users\Ada\AppData\x as user Ada".into()),
+        };
+        let url = device_report_url_scrubbed("x", "wired", "0.1.9", &evidence, &private());
+        assert!(url.contains("evidence=") && url.contains("device-file="), "{url}");
+        assert!(!url.to_lowercase().contains("ada"), "{url}");
+        assert!(url.contains("%3Cuser%3E") && url.contains("%3Cpc%3E"), "{url}");
     }
 }

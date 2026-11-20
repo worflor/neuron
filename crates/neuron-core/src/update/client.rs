@@ -63,9 +63,15 @@ pub enum Check {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Offline,
+    /// The TLS handshake or certificate check failed: reachable, but not who it claims to be.
+    Insecure,
+    /// The server closed the download early; the partial file is kept to resume.
+    Truncated,
     RateLimited { retry_at: Option<u64> },
     Http(u16),
     NoRelease,
+    /// The release exists but the file asked for is not on it.
+    AssetMissing,
     BadSignature,
     Malformed(String),
     HashMismatch,
@@ -82,9 +88,12 @@ impl Error {
     pub fn short(&self) -> String {
         match self {
             Error::Offline => "offline".into(),
+            Error::Insecure => "secure connection failed".into(),
+            Error::Truncated => "download cut off".into(),
             Error::RateLimited { .. } => "rate-limited".into(),
             Error::Http(code) => format!("http {code}"),
             Error::NoRelease => "no release".into(),
+            Error::AssetMissing => "release file not found".into(),
             Error::BadSignature => "bad signature".into(),
             Error::Malformed(_) => "bad manifest".into(),
             Error::HashMismatch => "hash mismatch".into(),
@@ -100,7 +109,7 @@ impl Error {
     /// Errors that say nothing is wrong with the release, only with reaching it. A local disk
     /// error is not one: retrying it only looks like a hang.
     pub fn transient(&self) -> bool {
-        matches!(self, Error::Offline | Error::RateLimited { .. } | Error::Http(500..=599))
+        matches!(self, Error::Offline | Error::Truncated | Error::RateLimited { .. } | Error::Http(500..=599))
     }
 }
 
@@ -137,6 +146,11 @@ fn net_error(e: &ureq::Error) -> Error {
         ureq::Error::StatusCode(code) => Error::Http(*code),
         ureq::Error::BodyExceedsLimit(_) => Error::SizeMismatch,
         ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::StorageFull => Error::DiskFull,
+        ureq::Error::Io(io) => match io.get_ref().and_then(|inner| inner.downcast_ref::<ureq::Error>()) {
+            Some(inner) => net_error(inner),
+            None => Error::Offline,
+        },
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) | ureq::Error::Pem(_) => Error::Insecure,
         _ => Error::Offline,
     }
 }
@@ -232,8 +246,10 @@ fn asset_url<'a>(ep: &Endpoints, release: &'a LatestRelease, name: &str) -> Resu
 
 fn fetch_small(url: &str, limit: u64) -> Result<Vec<u8>, Error> {
     let mut resp = agent(5).get(url).call().map_err(|e| net_error(&e))?;
-    if resp.status().as_u16() != 200 {
-        return Err(status_error(&resp));
+    match resp.status().as_u16() {
+        200 => {}
+        404 => return Err(Error::AssetMissing),
+        _ => return Err(status_error(&resp)),
     }
     resp.body_mut().with_config().limit(limit).read_to_vec().map_err(|e| net_error(&e))
 }
@@ -378,6 +394,7 @@ fn fetch_into(url: &str, part: &Path, have: u64, size: u64, progress: &mut dyn F
         }
         200 => (std::fs::File::create(part).map_err(|e| io_error(&e))?, 0),
         416 => return Err(Error::SizeMismatch),
+        404 => return Err(Error::AssetMissing),
         _ => return Err(status_error(&resp)),
     };
     progress(done, size);
@@ -393,7 +410,7 @@ fn fetch_into(url: &str, part: &Path, have: u64, size: u64, progress: &mut dyn F
             Ok(n) => n,
             Err(e) => {
                 let _ = file.sync_all();
-                return Err(if e.kind() == std::io::ErrorKind::Other && e.to_string().contains("limit") { Error::SizeMismatch } else { Error::Offline });
+                return Err(if e.kind() == std::io::ErrorKind::Other && e.to_string().contains("limit") { Error::SizeMismatch } else { Error::Truncated });
             }
         };
         done += n as u64;
@@ -405,7 +422,7 @@ fn fetch_into(url: &str, part: &Path, have: u64, size: u64, progress: &mut dyn F
     }
     file.sync_all().map_err(|e| io_error(&e))?;
     if done < size {
-        return Err(Error::Offline);
+        return Err(Error::Truncated);
     }
     Ok(())
 }
@@ -434,4 +451,29 @@ pub fn media(ep: &Endpoints, tag: &str, file: &MediaFile, cache: &Path) -> Resul
         let _ = crate::salvage::atomic_write(&cached, &bytes);
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tls_failures_are_not_offline() {
+        assert_eq!(net_error(&ureq::Error::Tls("bad certificate")), Error::Insecure);
+        assert!(!Error::Insecure.transient());
+        assert_eq!(net_error(&ureq::Error::HostNotFound), Error::Offline);
+        assert_eq!(net_error(&ureq::Error::ConnectionFailed), Error::Offline);
+    }
+
+    #[test]
+    fn a_tls_error_wrapped_in_io_is_still_insecure() {
+        let wrapped = ureq::Error::Io(std::io::Error::other(ureq::Error::Tls("bad certificate")));
+        assert_eq!(net_error(&wrapped), Error::Insecure);
+    }
+
+    #[test]
+    fn a_cut_off_download_retries_on_its_own() {
+        assert!(Error::Truncated.transient());
+        assert_ne!(Error::Truncated.short(), Error::Offline.short());
+    }
 }

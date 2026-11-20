@@ -197,11 +197,12 @@ component CheckLink inherits Rectangle {
     preferred-width: row.preferred-width;
     clip: true;
     property <bool> refused: root.d.light-refused;
+    property <bool> silent: root.d.lights-silent;
     property <int> trust: root.d.learned ? root.d.lighting-trust : 0;
     row := HorizontalLayout {
         spacing: 6px;
-        if root.refused || root.trust > 0 : Lamp {
-            signal: root.refused || root.trust == 3 ? Signal.consequence
+        if root.refused || root.silent || root.trust > 0 : Lamp {
+            signal: root.refused || root.silent || root.trust == 3 ? Signal.consequence
                 : root.trust == 1 ? Signal.live : Signal.provisional;
         }
         Text {
@@ -210,9 +211,41 @@ component CheckLink inherits Rectangle {
             overflow: elide;
             text: root.open ? "close check"
                 : root.refused ? "lights not landing · check"
+                : root.silent ? "lighting didn't answer · check"
                 : root.d.adopting ? "check"
+                : root.trust == 3 ? "lighting unconfirmed · check"
                 : root.d.learned ? "learned · check" : "check";
             color: ta.has-hover || root.open ? Theme.accent : Theme.accent-dim;
+            font-size: Theme.fs-small;
+            font-family: Theme.mono;
+            vertical-alignment: center;
+            animate color { duration: ta.has-hover ? Theme.hover-in : Theme.hover-out; }
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export global DeviceActions {
+    callback retry-adoption(string, string); // (dialect, pid hex): learn this device again now
+}
+
+// On a row neuron couldn't learn: asks again now instead of waiting out the retry backoff.
+component RetryLink inherits Rectangle {
+    callback clicked();
+    horizontal-stretch: 0;
+    min-width: 0;
+    preferred-width: row.preferred-width;
+    clip: true;
+    row := HorizontalLayout {
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0;
+            overflow: elide;
+            text: "· try again";
+            color: ta.has-hover ? Theme.accent : Theme.accent-dim;
             font-size: Theme.fs-small;
             font-family: Theme.mono;
             vertical-alignment: center;
@@ -485,6 +518,9 @@ component DeviceLine inherits Rectangle {
                                     State.check-device(root.d.id, root.d.dialect, root.d.pid, root.d.name);
                                 }
                             }
+                        }
+                        if root.d.codename == "unrecognized" && root.d.pid != "" && root.d.dialect != "" : RetryLink {
+                            clicked => { DeviceActions.retry-adoption(root.d.dialect, root.d.pid); }
                         }
                     }
                 }

@@ -86,6 +86,9 @@ pub fn dpi(dev: &Device) -> Result<(u16, u16)> {
     let a = dev.run("dpi")?;
     let x = (u16::from(a[1]) << 8) | u16::from(a[2]);
     let y = (u16::from(a[3]) << 8) | u16::from(a[4]);
+    if [x, y].iter().any(|&v| v == 0 || v == 0xFFFF) {
+        anyhow::bail!("the device's DPI is unknown (it reported {x} x {y})");
+    }
     Ok((x, y))
 }
 

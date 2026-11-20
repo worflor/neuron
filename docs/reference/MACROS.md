@@ -23,6 +23,11 @@ settings, audio, the store) go through the Rust host, which checks the arm gate 
 Files, processes, sockets and native libraries are not part of BOUND's surface, and the BOUND
 process refuses them at runtime too.
 
+BOUND source is also checked when it is saved or tested: private/dunder attributes, imports outside
+its allowlist, and the `format` / `format_map` methods are refused (their `{0.attr}` fields walk
+objects without any visible attribute access). Use an f-string or `%` formatting; RAW keeps
+`str.format`. What a fire returns to the host is capped at 1 MiB and truncated with a marker.
+
 A macro whose leading comment header contains this line runs **RAW**:
 
 ```python

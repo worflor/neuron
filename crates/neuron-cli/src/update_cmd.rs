@@ -201,9 +201,6 @@ fn install() -> Result<()> {
 
 fn preview(phase: &str) -> Result<()> {
     const PHASES: [&str; 8] = ["available", "downloading", "ready", "installing", "installed", "updated", "rolled-back", "error"];
-    if livesync::app_on_this_root().is_none() {
-        bail!("start neuron first: the preview shows in the app");
-    }
     let op = if phase == "off" {
         UpdateOp::EndPreview
     } else if PHASES.contains(&phase) {
@@ -211,6 +208,9 @@ fn preview(phase: &str) -> Result<()> {
     } else {
         bail!("no such phase {phase}: use one of {} or off", PHASES.join(", "));
     };
+    if livesync::app_on_this_root().is_none() {
+        bail!("start neuron first: the preview shows in the app");
+    }
     if !livesync::notify_app(&Command::Update { op }, Duration::from_millis(2500)).unwrap_or(false) {
         bail!("the running app did not pick the request up");
     }

@@ -13,6 +13,7 @@ pub mod install;
 pub mod manifest;
 pub mod notes;
 pub mod policy;
+pub mod signals;
 pub mod state;
 pub mod version;
 

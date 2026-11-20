@@ -249,7 +249,7 @@ fn read_value(t: &dyn Transport, prefix: &[u8], n: usize) -> Option<Vec<u8>> {
         let mut data = prefix.to_vec();
         data.extend(std::iter::repeat_n(filler, n));
         match ask_echo(t, CMD_CUSTOM_GET_VALUE, &data, prefix.len()) {
-            Answer::Reply(r) => answers.push(r[1 + prefix.len()..1 + prefix.len() + n].to_vec()),
+            Answer::Reply(r) => answers.push(r.get(1 + prefix.len()..1 + prefix.len() + n)?.to_vec()),
             Answer::Unhandled | Answer::Silent => return None,
         }
     }
@@ -826,7 +826,10 @@ impl Dialect for ViaDialect {
         let mut data = vec![spec_id];
         data.extend_from_slice(args.get(1..).unwrap_or(&[]));
         match ask(t, spec_class, &data) {
-            Answer::Reply(r) => Ok(reshape(tag, &r[1 + data.len()..])),
+            Answer::Reply(r) => match r.get(1 + data.len()..) {
+                Some(tail) => Ok(reshape(tag, tail)),
+                None => bail!("VIA command {spec_class:#04x}/{spec_id:#04x} asked for more than a report holds"),
+            },
             Answer::Unhandled => bail!("VIA command {spec_class:#04x}/{spec_id:#04x} unhandled by this board"),
             Answer::Silent => Err(crate::dialect::NoReply { class: spec_class, id: spec_id }.into()),
         }
@@ -902,6 +905,13 @@ mod tests {
             product: "Keychron Q1".into(),
             keyboard: true,
         }
+    }
+
+    #[test]
+    fn a_read_wider_than_a_report_is_none_not_a_panic() {
+        let board = Board::new(rgb_matrix_board);
+        assert!(read_value(&board, &[0x03, VALUE_BRIGHTNESS], DATA_LEN).is_none());
+        assert!(read_value(&board, &[0x03, VALUE_BRIGHTNESS], 1).is_some());
     }
 
     #[test]

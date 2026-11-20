@@ -192,16 +192,37 @@ fn truncate_at_usb_device_node(path: &str) -> &str {
             && s.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '.')
     }
     let parts: Vec<&str> = path.split('/').collect();
+    // A Bluetooth device hangs off its adapter's USB node, which every device on that adapter
+    // shares; its own node is the connection or the Bluetooth-bus HID device.
+    if let Some(idx) = bluetooth_node(&parts) {
+        return &path[..end_of(&parts, idx)];
+    }
     match parts.iter().rposition(|s| is_usb_device_component(s)) {
-        Some(idx) => {
-            // Byte offset of the end of the matched component: sum of every component up to and
-            // including it, plus its separating '/' — minus the one trailing separator that isn't
-            // actually in the string.
-            let end = parts[..=idx].iter().map(|s| s.len() + 1).sum::<usize>() - 1;
-            &path[..end]
-        }
+        Some(idx) => &path[..end_of(&parts, idx)],
         None => path,
     }
+}
+
+/// Byte offset of the end of component `idx`: the length of every component up to and including it,
+/// plus their separating '/', minus the trailing separator that isn't in the string.
+fn end_of(parts: &[&str], idx: usize) -> usize {
+    parts[..=idx].iter().map(|s| s.len() + 1).sum::<usize>() - 1
+}
+
+/// The component of a Linux sysfs path that is one Bluetooth device: its connection (`hci0:11`,
+/// kernel HIDP), else its Bluetooth-bus HID device (`0005:046D:B034.0007`, BlueZ over uhid).
+fn bluetooth_node(parts: &[&str]) -> Option<usize> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let is_connection = |s: &&str| {
+        s.strip_prefix("hci").and_then(|r| r.split_once(':')).is_some_and(|(a, b)| digits(a) && digits(b))
+    };
+    parts.iter().rposition(is_connection).or_else(|| parts.iter().rposition(|s| s.starts_with("0005:")))
+}
+
+/// A Windows HID-over-Bluetooth path: the classic HID service (`{00001124-…}`) or HID over GATT
+/// (`{00001812-…}`) stands where USB has `vid_…&pid_…`.
+fn is_bluetooth_hid_path(lower: &str) -> bool {
+    lower.contains("{00001124-") || lower.contains("{00001812-")
 }
 
 /// Regex-free by design (no new dependency): lowercase + segment filtering only.
@@ -209,6 +230,9 @@ fn truncate_at_usb_device_node(path: &str) -> &str {
 pub fn path_instance(path: &str) -> String {
     let truncated = truncate_at_usb_device_node(path);
     let lower = truncated.to_ascii_lowercase();
+    // Bluetooth devnodes end their instance id in a per-collection counter (`…&0&0000`,
+    // `…&0&0001`), which would give each top-level collection of one device its own unit.
+    let bluetooth = is_bluetooth_hid_path(&lower);
     // Drop the trailing "#{...}" interface-class guid, if present.
     let without_guid = match lower.rfind("#{") {
         Some(i) => &lower[..i],
@@ -216,12 +240,14 @@ pub fn path_instance(path: &str) -> String {
     };
     without_guid
         .split('#')
-        .map(|segment| {
-            segment
-                .split('&')
-                .filter(|part| !(part.starts_with("mi_") || part.starts_with("col")))
-                .collect::<Vec<_>>()
-                .join("&")
+        .enumerate()
+        .map(|(i, segment)| {
+            let mut parts: Vec<&str> =
+                segment.split('&').filter(|part| !(part.starts_with("mi_") || part.starts_with("col"))).collect();
+            if bluetooth && i == 2 && parts.len() > 1 && parts.last().is_some_and(|p| p.len() == 4 && p.bytes().all(|b| b.is_ascii_hexdigit())) {
+                parts.pop();
+            }
+            parts.join("&")
         })
         .collect::<Vec<_>>()
         .join("#")
@@ -967,6 +993,40 @@ mod tests {
             path_instance(port3),
             "two identical mice on different ports (`1-2` vs `1-3`) must stay distinct"
         );
+    }
+
+    #[test]
+    fn windows_bluetooth_collections_of_one_device_collapse() {
+        let class = "{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let hog = |col: &str, n: &str| {
+            format!(r"\\?\hid#{{00001812-0000-1000-8000-00805f9b34fb}}_dev_vid&02046d_pid&b034_rev&0f01_e7a6d6b9f4a2&{col}#a&2c4d0d6&0&{n}#{class}")
+        };
+        assert_eq!(path_instance(&hog("col01", "0000")), path_instance(&hog("col02", "0001")), "BLE collections");
+        let other = format!(r"\\?\hid#{{00001812-0000-1000-8000-00805f9b34fb}}_dev_vid&02046d_pid&b034_rev&0f01_c1d2e3f4a5b6&col01#a&9f8e7d6&0&0000#{class}");
+        assert_ne!(path_instance(&hog("col01", "0000")), path_instance(&other), "two mice stay two units");
+
+        let classic = |col: &str, n: &str| {
+            format!(r"\\?\hid#{{00001124-0000-1000-8000-00805f9b34fb}}_vid&0002046d_pid&b00d&{col}#8&1b0e1f3&0&{n}#{class}")
+        };
+        assert_eq!(path_instance(&classic("col01", "0000")), path_instance(&classic("col02", "0001")), "classic BT collections");
+        let classic_b = format!(r"\\?\hid#{{00001124-0000-1000-8000-00805f9b34fb}}_vid&0002046d_pid&b00d&col01#8&77aa55c&0&0000#{class}");
+        assert_ne!(path_instance(&classic("col01", "0000")), path_instance(&classic_b), "two classic devices stay two units");
+    }
+
+    #[test]
+    fn linux_bluetooth_devices_collapse_per_device_not_per_adapter() {
+        let adapter = "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-10/1-10:1.0/bluetooth/hci0";
+        let hidp = |conn: &str, hid: &str, node: &str, col: &str| format!("{adapter}/{conn}/{hid}/hidraw/{node}#{col}");
+        let a1 = hidp("hci0:11", "0005:046D:B023.000A", "hidraw4", "col01");
+        let a2 = hidp("hci0:11", "0005:046D:B023.000B", "hidraw5", "col01");
+        let b = hidp("hci0:12", "0005:046D:B023.000C", "hidraw6", "col01");
+        assert_eq!(path_instance(&a1), path_instance(&a2), "interfaces of one connection");
+        assert_ne!(path_instance(&a1), path_instance(&b), "two devices on one adapter");
+
+        let uhid = |col: &str| format!("/sys/devices/virtual/misc/uhid/0005:046D:B034.0007/hidraw/hidraw3#{col}");
+        assert_eq!(path_instance(&uhid("col01")), path_instance(&uhid("col02")), "BlueZ collections");
+        let other = "/sys/devices/virtual/misc/uhid/0005:046D:B034.0009/hidraw/hidraw7#col01";
+        assert_ne!(path_instance(&uhid("col01")), path_instance(other));
     }
 
     #[test]

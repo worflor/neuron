@@ -19,6 +19,8 @@
 #
 # An install overwrites only files a release ships, and backs those files up first. Rollback removes
 # only newly shipped paths recorded in its backup manifest, and preserves files changed afterward.
+# A restored backup is marked consumed, so repeated rollbacks step to the next older backup.
+# One update or rollback runs per install directory at a time (UPDATE_BUSY).
 
 set -u
 set -o pipefail
@@ -82,7 +84,8 @@ need() {
 
 sha256_of() {
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | cut -d' ' -f1
+        # sha256sum prefixes the digest with '\' when the file name needs escaping.
+        sha256sum "$1" | cut -d' ' -f1 | tr -d '\\'
     else
         shasum -a 256 "$1" | cut -d' ' -f1
     fi
@@ -143,9 +146,19 @@ has_symlink_parent() {
     return 1
 }
 
+# True when $1 is a relative payload path that stays inside the install directory.
+safe_rel() {
+    case "$1" in
+        '' | /* | . | .. | ../* | */.. | */../* | ./* | "$BACKUP_ROOT" | "$BACKUP_ROOT"/*) return 1 ;;
+    esac
+    return 0
+}
+
 # Copies every file and symlink under $1 into $2, preserving relative paths and metadata.
+# With a journal path, the file about to be copied is recorded first, so a copy that dies partway
+# (disk full, SIGKILL) leaves a partial file that recovery knows is the updater's own.
 copy_tree() {
-    local from="$1" to="$2" rel dest list failed=0
+    local from="$1" to="$2" journal="${3:-}" rel dest list failed=0
     list="$(mktemp)" || return 1
     if ! ( cd "$from" && find . \( -type f -o -type l \) -print0 > "$list" ); then
         rm -f -- "$list"
@@ -155,6 +168,7 @@ copy_tree() {
         rel="${rel#./}"
         dest="$to/$rel"
         if has_symlink_parent "$to" "$rel" || ! mkdir -p -- "$(dirname "$dest")" \
+            || { [ -n "$journal" ] && ! printf '%s' "$rel" > "$journal"; } \
             || ! cp -Pp --remove-destination "$from/$rel" "$dest"; then
             failed=1
             break
@@ -276,14 +290,122 @@ remove_created_files() {
     return 0
 }
 
+# Restores a backup, then marks it consumed so a later rollback steps to the next older one.
+# A file named in the backup's copy journal was mid-copy when the update died: it is the
+# updater's own partial, removed first (it may be what filled the disk) and never "preserved".
 restore_backup() {
-    local backup="$1" install="$2" manifest="${1}.created-files"
+    local backup="$1" install="$2" manifest="${1}.created-files" journal="${1}.inflight" inflight=''
+    if [ -f "$journal" ]; then
+        IFS= read -r inflight < "$journal" || true
+        if safe_rel "$inflight" && ! has_symlink_parent "$install" "$inflight" && [ ! -d "$install/$inflight" ]; then
+            rm -f -- "$install/$inflight"
+        fi
+    fi
     copy_tree "$backup" "$install" || return 1
-    remove_created_files "$install" "$manifest"
+    remove_created_files "$install" "$manifest" || return 1
+    rm -f -- "$journal"
+    : > "${backup}.restored" 2>/dev/null || true
+    return 0
 }
 
-cleanup() { [ -n "${work:-}" ] && [ -d "${work:-}" ] && rm -rf "$work"; }
+# A killed update leaves its copy journal behind. Before the next update backs the install up,
+# drop or restore the one partial file that copy was writing, so it is not backed up as if it
+# were a real release file (and does not keep a full disk full).
+recover_interrupted() {
+    local install="$1" journal backup rel
+    for journal in "$backup_root"/*.inflight; do
+        [ -f "$journal" ] || continue
+        backup="${journal%.inflight}"
+        rel=''
+        IFS= read -r rel < "$journal" || true
+        if [ -d "$backup" ] && [ -f "${backup}.created-files" ] && safe_rel "$rel" \
+            && ! has_symlink_parent "$install" "$rel" && [ ! -d "$install/$rel" ]; then
+            rm -f -- "$install/$rel"
+            if [ -e "$backup/$rel" ] || [ -L "$backup/$rel" ]; then
+                if ! cp -Pp --remove-destination "$backup/$rel" "$install/$rel"; then
+                    flag 'ROLLBACK_FAILED' "could not restore $rel after an interrupted update"
+                    finish 'error'
+                fi
+            fi
+            flag 'INTERRUPTED_UPDATE' "an earlier update was interrupted while copying $rel; that partial file was removed or restored from its backup"
+        fi
+        rm -f -- "$journal"
+    done
+}
+
+# Exclusive lock for one install directory: a mkdir-made directory holding the owner's pid.
+# A lock whose owner is gone is stale and taken over.
+lock_dir=''
+acquire_lock() {
+    local dir="$1/.lock" holder tries=0
+    while ! mkdir -- "$dir" 2>/dev/null; do
+        if [ ! -d "$dir" ]; then
+            flag 'NOT_WRITABLE' "cannot create the update lock in $1"
+            finish 'needs-root'
+        fi
+        holder="$(cat "$dir/pid" 2>/dev/null || true)"
+        case "$holder" in *[!0-9]*) holder='' ;; esac
+        tries=$((tries + 1))
+        if [ "$tries" -gt 3 ] \
+            || { [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; } \
+            || { [ -z "$holder" ] && [ -z "$(find "$dir" -maxdepth 0 -mmin +2 2>/dev/null)" ]; }; then
+            flag 'UPDATE_BUSY' "another update or rollback is running on $install_dir${holder:+ (pid $holder)} (STOP). Wait for it to finish, then rerun."
+            finish 'blocked'
+        fi
+        rm -rf -- "$dir"
+    done
+    printf '%s' "$$" > "$dir/pid"
+    lock_dir="$dir"
+}
+
+# Work directories of earlier runs that were killed before their trap could run. The pid file
+# written at creation says whether the owner is still alive.
+sweep_stale_work() {
+    local d pid
+    for d in "$tmp_base"/neuron-update.*; do
+        { [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; } || continue
+        if [ -f "$d/.pid" ]; then
+            pid="$(cat "$d/.pid" 2>/dev/null || true)"
+            case "$pid" in '' | *[!0-9]*) continue ;; esac
+            kill -0 "$pid" 2>/dev/null && continue
+            rm -rf -- "$d"
+        elif [ -n "$(find "$d" -maxdepth 0 -mmin +60 2>/dev/null)" ]; then
+            rm -rf -- "$d"
+        fi
+    done
+}
+
+# Is a neuron-app running from $1? 0 yes, 1 no, 2 cannot tell. Matches by executable path under
+# the install dir; a same-named process whose path cannot be read counts as running (fail safe).
+PROC_ROOT=/proc
+neuron_app_running() {
+    local dir="$1" p comm exe unreadable=0
+    if [ -d "$PROC_ROOT/self" ]; then
+        for p in "$PROC_ROOT"/[0-9]*; do
+            comm="$(cat "$p/comm" 2>/dev/null)" || continue
+            [ "$comm" = 'neuron-app' ] || continue
+            exe="$(readlink "$p/exe" 2>/dev/null || true)"
+            if [ -z "$exe" ]; then unreadable=1; continue; fi
+            exe="${exe% (deleted)}"
+            case "$exe" in "$dir"/*) return 0 ;; esac
+        done
+        [ "$unreadable" -eq 1 ] && return 0
+        return 1
+    fi
+    if command -v pgrep >/dev/null 2>&1; then
+        pgrep -x neuron-app >/dev/null 2>&1 && return 0
+        [ $? -eq 1 ] && return 1
+    fi
+    return 2
+}
+
+cleanup() {
+    [ -n "${work:-}" ] && [ -d "${work:-}" ] && rm -rf -- "$work"
+    [ -n "${lock_dir:-}" ] && rm -rf -- "$lock_dir"
+    return 0
+}
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 
 # ── resolve the install directory ─────────────────────────────────────────────────────────────
 
@@ -323,13 +445,22 @@ fi
 
 if [ "$action" = 'rollback' ]; then
     bdir="$install_dir/$BACKUP_ROOT"
+    if [ -d "$bdir" ]; then
+        if [ ! -w "$install_dir" ]; then
+            flag 'NOT_WRITABLE' "cannot write to $install_dir"
+            finish 'needs-root'
+        fi
+        acquire_lock "$bdir"
+    fi
     latest=''
     latest_stamp=''
     latest_seq=''
+    consumed=0
     for candidate in "$bdir"/*; do
         [ -d "$candidate" ] || continue
         name="${candidate##*/}"
         if [[ "$name" =~ -([0-9]{6})-([0-9]{8}-[0-9]{6})$ ]] && [ -f "${candidate}.created-files" ]; then
+            if [ -f "${candidate}.restored" ]; then consumed=$((consumed + 1)); continue; fi
             seq="${BASH_REMATCH[1]}"
             stamp="${BASH_REMATCH[2]}"
             if [[ "$stamp" > "$latest_stamp" ]] || { [ "$stamp" = "$latest_stamp" ] && [[ "$seq" > "$latest_seq" ]]; }; then
@@ -340,7 +471,11 @@ if [ "$action" = 'rollback' ]; then
         fi
     done
     if [ -z "$latest" ]; then
-        flag 'NO_BACKUP' "no complete timestamped backup with a created-files manifest in $bdir"
+        if [ "$consumed" -gt 0 ]; then
+            flag 'NO_BACKUP' "every backup in $bdir has already been restored; there is nothing older to roll back to"
+        else
+            flag 'NO_BACKUP' "no complete timestamped backup with a created-files manifest in $bdir"
+        fi
         finish 'blocked'
     fi
     say 'restoring' "$latest"
@@ -366,7 +501,13 @@ fi
 
 # ── resolve the target release ────────────────────────────────────────────────────────────────
 
-work="$(mktemp -d)"
+tmp_base="${TMPDIR:-/tmp}"
+sweep_stale_work
+work="$(mktemp -d "$tmp_base/neuron-update.XXXXXX")" || {
+    flag 'WORKDIR_FAILED' "could not create a scratch directory in $tmp_base (disk full?)"
+    finish 'error'
+}
+printf '%s' "$$" > "$work/.pid"
 
 if [ -n "$archive_path" ]; then
     if [ ! -f "$archive_path" ]; then
@@ -468,12 +609,21 @@ fi
 
 unpacked="$work/unpacked"
 mkdir -p "$unpacked"
-tar -xzf "$archive" -C "$unpacked" || { flag 'BAD_ARCHIVE' 'could not extract the tarball'; finish 'error'; }
-payload_dir="$(dirname "$(find "$unpacked" -type f -name neuron | head -n1)")"
-if [ -z "$payload_dir" ] || [ ! -f "$payload_dir/neuron" ]; then
+if ! tar_err="$(tar -xzf "$archive" -C "$unpacked" --no-same-owner 2>&1)"; then
+    case "$tar_err" in
+        *'No space'* | *'Permission denied'* | *'Cannot mkdir'* | *'Cannot open'* | *'Cannot write'* | *'Read-only'*)
+            flag 'EXTRACT_FAILED' "the checksum matched, but the tarball could not be unpacked into $work (not a corrupt download): $(printf '%s' "$tar_err" | head -n1)"
+            ;;
+        *) flag 'BAD_ARCHIVE' "could not extract the tarball: $(printf '%s' "$tar_err" | head -n1)" ;;
+    esac
+    finish 'error'
+fi
+neuron_bin="$(find "$unpacked" -type f -name neuron | head -n1)"
+if [ -z "$neuron_bin" ]; then
     flag 'BAD_ARCHIVE' 'the tarball has no neuron binary'
     finish 'error'
 fi
+payload_dir="$(dirname "$neuron_bin")"
 chmod +x "$payload_dir/neuron" 2>/dev/null || true
 if [ -f "$payload_dir/neuron-app" ]; then
     chmod +x "$payload_dir/neuron-app" 2>/dev/null || true
@@ -497,11 +647,6 @@ fi
 
 # ── install ───────────────────────────────────────────────────────────────────────────────────
 
-if command -v pgrep >/dev/null 2>&1 && pgrep -x neuron-app >/dev/null 2>&1; then
-    flag 'APP_RUNNING' 'quit the resident app from its tray menu, then rerun the update (STOP)'
-    finish 'blocked'
-fi
-
 if ! mkdir -p -- "$install_dir"; then
     flag 'NOT_WRITABLE' "cannot create $install_dir. Use a per-user directory such as $DEFAULT_DIR rather than running this with sudo."
     finish 'needs-root'
@@ -520,10 +665,26 @@ if ! mkdir -p -- "$backup_root"; then
     flag 'BACKUP_FAILED' "could not create backup directory $backup_root"
     finish 'error'
 fi
+acquire_lock "$backup_root"
+
+neuron_app_running "$install_dir"
+case $? in
+    0)
+        flag 'APP_RUNNING' 'quit the resident app from its tray menu, then rerun the update (STOP)'
+        finish 'blocked'
+        ;;
+    2)
+        flag 'GUARD_UNAVAILABLE' 'cannot tell whether neuron-app is running: this system has neither a readable /proc nor pgrep (STOP). Ask the user to confirm the app is quit, or install procps.'
+        finish 'blocked'
+        ;;
+esac
+
+recover_interrupted "$install_dir"
+
 stamp_time="$(date +%Y%m%d-%H%M%S)"
 seq=0
 while :; do
-    stamp="${current:-unknown}-$(printf '%06d' "$seq")-$stamp_time"
+    stamp="${current:-unknown}-p$$-$(printf '%06d' "$seq")-$stamp_time"
     backup="$backup_root/$stamp"
     if [ ! -e "$backup" ] && [ ! -e "${backup}.created-files" ]; then
         break
@@ -543,7 +704,9 @@ if [ "$n" -gt 3 ]; then
     flag 'OLD_BACKUPS' "$n update backups are kept in $BACKUP_ROOT. Older ones can be deleted if the user wants the space."
 fi
 
-if ! copy_tree "$payload_dir" "$install_dir"; then
+if copy_tree "$payload_dir" "$install_dir" "${backup}.inflight"; then
+    rm -f -- "${backup}.inflight"
+else
     flag 'COPY_FAILED' "could not copy the release into $install_dir"
     if restore_backup "$backup" "$install_dir"; then
         say 'restored_from' "$backup"

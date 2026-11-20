@@ -365,6 +365,9 @@ export global State {
     callback light-sense-preview(int);                  // play offer `i` on the board, changing nothing; -1 stops
     // bumped whenever a reading lands or the stack moves under a fix playing: the strip lets go of it
     in-out property <int> light-sense-epoch: 0;
+    // the offers on show were measured on a stack that has since changed; they dim and do nothing
+    // until the next reading lands
+    in-out property <bool> light-sense-stale: false;
     callback light-sense-accept(int);                   // keep offer `i`
     // the opacity rail's temperature: per opacity, how unseen (cold), clear (warm) and buried-or-
     // washed (hot) the selected layer's stack is; white-on-alpha strips the theme tints

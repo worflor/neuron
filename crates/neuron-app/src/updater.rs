@@ -35,6 +35,11 @@ const STALE: u64 = 3600;
 static PREVIEW: AtomicBool = AtomicBool::new(false);
 /// Bumped per preview, so a superseded preview thread stops.
 static PREVIEW_RUN: AtomicU64 = AtomicU64::new(0);
+/// Stops an in-flight download at its next chunk. Set by dismissing, turning updates off and
+/// quitting; cleared when a download starts.
+static CANCEL: AtomicBool = AtomicBool::new(false);
+/// How long setup may take before it is killed; it normally finishes in well under a minute.
+const SETUP_LIMIT: Duration = Duration::from_mins(10);
 
 #[derive(Default)]
 struct Requests {
@@ -470,7 +475,10 @@ pub fn install(app: &AppWindow) {
     }
     st.on_update_download(|| request(|r| r.download = true));
     st.on_update_install(|| request(|r| r.install = true));
-    st.on_update_dismiss(|| request(|r| r.dismiss = true));
+    st.on_update_dismiss(|| {
+        CANCEL.store(true, Ordering::SeqCst);
+        request(|r| r.dismiss = true);
+    });
     st.on_update_check_now(|| request(|r| r.check = true));
     st.on_update_restart(restart);
     st.on_media_play(|id| player::play(&id));
@@ -479,6 +487,9 @@ pub fn install(app: &AppWindow) {
         let w = app.as_weak();
         move |v| {
             let line = crate::prefs::set_update_auto(v);
+            if !v {
+                CANCEL.store(true, Ordering::SeqCst);
+            }
             if let Some(app) = w.upgrade() {
                 let st = app.global::<State>();
                 st.set_update_auto(v);
@@ -716,7 +727,9 @@ pub fn launch_guard() -> bool {
     match install::spawn(&handoff) {
         Ok(_) => true,
         Err(e) => {
+            crate::flight::trace("update", "restore did not start", 0);
             eprintln!("neuron: could not start the restore: {e}");
+            update::guard::restore_unstarted(&neuron::runroot::run_root(), &Version::current());
             false
         }
     }
@@ -727,9 +740,13 @@ pub fn launch_guard() -> bool {
 fn start_health_clock() {
     crate::worker::spawn_detached("neuron-update-health", || {
         std::thread::sleep(update::guard::HEALTHY_AFTER);
-        if update::guard::proved_healthy(&neuron::runroot::run_root(), &Version::current()) {
-            crate::flight::trace("update", "new version proved itself", 0);
-        }
+        // Proved on the UI thread: a wedged event loop never runs it, so a hung version stays on
+        // probation.
+        let _ = slint::invoke_from_event_loop(|| {
+            if update::guard::proved_healthy(&neuron::runroot::run_root(), &Version::current()) {
+                crate::flight::trace("update", "new version proved itself", 0);
+            }
+        });
     });
 }
 
@@ -772,12 +789,23 @@ fn watch_session_end() {
 }
 
 #[cfg(not(windows))]
-fn watch_session_end() {}
+fn watch_session_end() {
+    let hooked = update::signals::on_termination(|| {
+        clean_exit();
+        let _ = slint::invoke_from_event_loop(|| {
+            let _ = slint::quit_event_loop();
+        });
+    });
+    if let Err(e) = hooked {
+        eprintln!("neuron: termination signals not handled: {e}");
+    }
+}
 
 /// A clean quit does not count against a version on probation. Once per process: a session end
 /// and the quit that follows it are one exit.
 pub fn clean_exit() {
     static DONE: AtomicBool = AtomicBool::new(false);
+    CANCEL.store(true, Ordering::SeqCst);
     if !DONE.swap(true, Ordering::SeqCst) {
         update::guard::clean_exit(&neuron::runroot::run_root(), &Version::current());
     }
@@ -803,7 +831,6 @@ struct Worker {
     offer: Option<Offer>,
     view: View,
     launched: u64,
-    cancel: AtomicBool,
     /// An install is under way: probation is this worker's to write.
     owns_guard: bool,
 }
@@ -811,7 +838,7 @@ struct Worker {
 impl Worker {
     fn new(engine: Engine) -> Self {
         let rec = Record::load(&engine.run_root);
-        Self { engine, rec, offer: None, view: View { enabled: true, ..View::default() }, launched: now_unix(), cancel: AtomicBool::new(false), owns_guard: false }
+        Self { engine, rec, offer: None, view: View { enabled: true, ..View::default() }, launched: now_unix(), owns_guard: false }
     }
 
     /// Save the record, keeping what the launch guard wrote since this worker loaded it, unless
@@ -1025,6 +1052,7 @@ impl Worker {
         self.view.version = offer.version.to_string();
         self.view.progress = self.engine.package_progress(&offer) as f32 / size as f32;
         self.publish();
+        CANCEL.store(false, Ordering::SeqCst);
         let mut result = Err(client::Error::Offline);
         for attempt in 0..4u32 {
             if attempt > 0 {
@@ -1040,7 +1068,7 @@ impl Worker {
                     post(view);
                 }
             };
-            result = self.engine.download(&offer, &mut progress, &self.cancel);
+            result = self.engine.download(&offer, &mut progress, &CANCEL);
             if !matches!(&result, Err(e) if e.transient()) {
                 break;
             }
@@ -1051,6 +1079,13 @@ impl Worker {
                 self.view.progress = 1.0;
                 self.publish();
                 true
+            }
+            Err(client::Error::Cancelled) => {
+                self.view.phase = "available";
+                self.view.progress = 0.0;
+                self.view.queued = false;
+                self.publish();
+                false
             }
             Err(e) => {
                 crate::flight::trace("update", "download failed", 0);
@@ -1107,7 +1142,9 @@ impl Worker {
         }
         // Setup signals this process to exit when it is ready to replace files; reaching the end
         // of the wait alive means it stopped before that.
-        let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+        let Some(code) = install::wait_within(&mut child, SETUP_LIMIT) else {
+            return self.fail("installer timed out".into());
+        };
         if let Some(p) = &self.rec.pending {
             let _ = std::fs::write(&p.outcome, code.to_string());
         }

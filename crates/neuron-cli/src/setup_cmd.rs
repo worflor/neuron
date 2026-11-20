@@ -233,8 +233,12 @@ pub fn config(cmd: ConfigCmd) -> Result<()> {
                 ("auto-adopted devices", root.join("devices").join("auto")),
             ];
             let rows: Vec<Value> = files.iter().map(|(n, p)| json!({ "what": n, "path": p.display().to_string(), "exists": p.exists() })).collect();
-            out::emit(&json!({ "run_root": root.display().to_string(), "files": rows }), || {
+            let why = neuron::runroot::portable_fallback_reason();
+            out::emit(&json!({ "run_root": root.display().to_string(), "fallback": why, "files": rows }), || {
                 println!("run root: {}", root.display());
+                if let Some(why) = why {
+                    println!("note: {why}");
+                }
                 for r in &rows {
                     println!("  {:<20} {} {}", r["what"].as_str().unwrap_or(""), if r["exists"] == true { "+" } else { "-" }, r["path"].as_str().unwrap_or(""));
                 }

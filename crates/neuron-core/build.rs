@@ -113,7 +113,7 @@ fn ensure_slim(src: &Path, slim: &Path, build_rs: &Path) {
         slim.display()
     );
     slim_tarball(src, slim);
-    let tmp_stamp = stamp.with_extension("slim-inputs.partial");
+    let tmp_stamp = stamp.with_extension(format!("slim-inputs.{}.partial", std::process::id()));
     std::fs::write(&tmp_stamp, identity)
         .unwrap_or_else(|e| panic!("neuron: write slim cache identity {}: {e}", tmp_stamp.display()));
     replace_file(&tmp_stamp, &stamp)
@@ -173,13 +173,15 @@ fn slim_tarball(src: &Path, dest: &Path) {
     let mut archive = tar::Archive::new(gz_in);
 
     // Temp sibling: write fully, then replace the cached copy.
+    // The cache is shared by builds in separate target dirs, so the name carries the pid.
     let tmp = dest.with_file_name(format!(
-        "{}.partial",
+        "{}.{}.partial",
         dest.file_name()
             .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "slim.tar.gz".into())
+            .unwrap_or_else(|| "slim.tar.gz".into()),
+        std::process::id()
     ));
-    let _ = std::fs::remove_file(&tmp); // clear any stale partial from a killed build
+    let _ = std::fs::remove_file(&tmp); // clear a partial left by a killed build that had this pid
 
     let out_f = File::create(&tmp)
         .unwrap_or_else(|e| panic!("neuron: create slim temp {}: {e}", tmp.display()));
@@ -399,7 +401,7 @@ fn ensure_tarball(dest: &Path, triple: &str, asset: &str) {
     }
 
     // Atomic commit: write to a temp sibling, then rename into place.
-    let tmp = dest.with_extension("gz.partial");
+    let tmp = dest.with_extension(format!("gz.{}.partial", std::process::id()));
     std::fs::write(&tmp, &bytes)
         .unwrap_or_else(|e| panic!("write temp tarball {}: {e}", tmp.display()));
     replace_file(&tmp, dest)

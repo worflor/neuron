@@ -1703,6 +1703,32 @@ fn stack_sense_names_the_trouble_and_offers_fixes() {
     st.invoke_set_layer_duck(1, false);
     assert!(!shared.borrow().light_layers[1].duck);
     assert!(!st.get_light_stack_rows().row_data(0).unwrap().ducks);
+
+    // a switched-off layer's blend previews show the stack without it, the same under every blend
+    st.invoke_toggle_stack(1);
+    let tiles: Vec<Vec<u8>> = st.get_light_blend_previews().iter().map(|i| i.to_rgba8().expect("a preview is pixels").as_bytes().to_vec()).collect();
+    assert_eq!(tiles.len(), 5);
+    assert!(tiles.windows(2).all(|w| w[0] == w[1]), "no blend lights a layer that is off");
+    st.invoke_toggle_stack(1);
+
+    // between the stack changing and its reading landing, the offers on show were measured on another
+    // stack: they dim and do nothing, and light up again with the reading
+    glue::stacksense::defer_readings();
+    let offer = st.get_light_sense_offers().row_data(0).expect("an offer on show").offer;
+    assert!(!st.get_light_sense_stale(), "a reading that answers the stack leaves its offers live");
+    st.invoke_set_layer_opacity(60.0);
+    let edited = shared.borrow().light_layers.clone();
+    assert!(st.get_light_sense_stale(), "the stack moved on, the reading hasn't");
+    assert!(st.get_light_sense_offers().row_count() > 0, "the old offers stay on show, so they dim rather than jump away");
+    st.invoke_light_sense_accept(offer);
+    assert_eq!(shared.borrow().light_layers, edited, "a dimmed offer keeps nothing");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    slint::platform::update_timers_and_animations();
+    save(&snap(&app).expect("dimmed offers draw"), "stack-sense-stale".into());
+    glue::stacksense::land_readings();
+    slint::platform::update_timers_and_animations();
+    assert!(!st.get_light_sense_stale(), "the reading landed");
+    snap(&app).expect("offers light up again");
 }
 
 /// The stack under a random run of everything a person can do to it: rest on a fix, leave, keep
@@ -2830,6 +2856,23 @@ fn learned_device_ask_and_star_key_draw_and_fit() {
         st.set_devices(slint::ModelRc::new(slint::VecModel::from(vec![refused, stuck])));
         settle(&app, &format!("device-row-refused-{width}"));
         crate::uifit::rect_of(app.window(), "CheckLink").expect("a refused stream keeps its check on the row");
+        // a keyboard whose lighting never answered, and a silent device that can be asked again
+        let unlit = DeviceRow { lights_silent: true, ..base.clone() };
+        let silent = DeviceRow {
+            name: "Razer device".into(),
+            pid: "0293".into(),
+            dialect: "razer".into(),
+            codename: "unrecognized".into(),
+            mode: "not answering yet".into(),
+            id: "unit-8".into(),
+            adopting: true,
+            learned: false,
+            connected: false,
+            ..base.clone()
+        };
+        st.set_devices(slint::ModelRc::new(slint::VecModel::from(vec![unlit, silent])));
+        settle(&app, &format!("device-row-silent-{width}"));
+        crate::uifit::rect_of(app.window(), "RetryLink").expect("a silent device can be asked again");
         // the drawer: asking, then each collection's lamps, the notes and the actions
         st.set_check_id("unit-1".into());
         st.set_check_busy(true);

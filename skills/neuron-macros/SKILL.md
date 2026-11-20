@@ -29,6 +29,10 @@ Check helper names and return values against the installed prelude.
   authority. The input arm gate covers Neuron helpers; it does not contain
   direct RAW Python effects. BOUND cannot invoke a RAW macro.
 
+BOUND refuses private/dunder attributes, imports outside its allowlist, and the
+`.format` / `.format_map` methods (their `{0.attr}` fields traverse objects);
+write `f"..."` or `%` formatting instead.
+
 Keep a macro BOUND when Neuron's helpers are enough. For RAW integrations,
 use explicit destinations, timeouts and error handling so a missing service
 does not leave a worker waiting indefinitely. Keep tokens and private data

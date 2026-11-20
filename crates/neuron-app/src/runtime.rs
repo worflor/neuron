@@ -97,6 +97,9 @@ pub struct DeviceState {
     /// The lamp a learned device's row draws for how its lighting settled
     /// (`calibrate::LightingTrust::lamp`): 0 none.
     pub lighting_trust: i32,
+    /// A learned keyboard the atlas knows has lighting, whose lighting never answered while it was
+    /// learned: it has no lighting controls and the row points at **check**.
+    pub lights_silent: bool,
 }
 
 /// One live lighting stream's controls, owned PER-DEVICE in [`AppRuntime::anim`]: the stop flag its
@@ -253,9 +256,8 @@ pub fn scan_bg_finish() {
 }
 
 /// Adoption strikes at which a still-unrecognized, still-enumerated pid stops being merely retried
-/// and starts SURFACING as a dim "unresponsive · answered nothing" placeholder row. Three tries
-/// (~3 `SYNTH_RETRY` windows) is enough to distinguish "asleep, will wake" from "claimed but never
-/// answers" without flashing a scary row at every device that's briefly slow to first-probe.
+/// and starts SURFACING as a dim placeholder row, when its probe left no recorded reason. A
+/// recorded reason (silence included) shows from the first finished attempt.
 const UNRESPONSIVE_STRIKES: u32 = 3;
 
 impl AppRuntime {
@@ -465,11 +467,13 @@ impl AppRuntime {
         let refused = self.synth_refused.lock().map(|r| r.clone()).unwrap_or_default();
         for (&(family, pid), &(_, strikes)) in &self.synth_attempted {
             let why = refused.get(&(family, pid));
-            // A silent device may be waking, so it gets a few tries before it shows; any other
-            // reason shows at once, and a raw HID collection that isn't a keyboard isn't a device.
+            // Every recorded reason shows at once, silence included: a reason lands only when a
+            // probe has finished, so the row never sits beside its own "learning" row, and its words
+            // ("not answering yet") promise nothing. Without a reason the probe is still out or left
+            // none, which takes a few tries. A raw HID collection that isn't a keyboard isn't a device.
             let show = match why {
                 Some(neuron::synth::Refusal::NotKeyboard) => false,
-                Some(neuron::synth::Refusal::Silent) | None => strikes >= UNRESPONSIVE_STRIKES,
+                None => strikes >= UNRESPONSIVE_STRIKES,
                 Some(_) => true,
             };
             if !show {
@@ -667,6 +671,15 @@ impl AppRuntime {
                 }
             }
         });
+    }
+
+    /// Forget a failed adoption so the next scan probes the key again at once, as on a replug:
+    /// its strikes, backoff and refusal reason reset. A probe still running is left to finish.
+    pub fn retry_adoption(&mut self, dialect: &str, pid: u16) {
+        self.synth_attempted.retain(|key, _| !(key.0 == dialect && key.1 == pid));
+        if let Ok(mut refused) = self.synth_refused.lock() {
+            refused.retain(|key, _| !(key.0 == dialect && key.1 == pid));
+        }
     }
 
     /// Is a failed key due another adoption try? Silence backs off from [`SYNTH_RETRY`] up to half an
@@ -2220,6 +2233,7 @@ fn learning_row(i: &transport::HidDeviceInfo, family: &str, instance: String) ->
         adopting: true,
         learned: false,
         lighting_trust: 0,
+        lights_silent: false,
     }
 }
 
@@ -2272,6 +2286,7 @@ fn placeholder_row(
         adopting: true,
         learned: false,
         lighting_trust: 0,
+        lights_silent: false,
     }
 }
 
@@ -2421,6 +2436,7 @@ fn read_device_state(
         adopting: false,
         learned: def.origin == neuron::registry::DefOrigin::Auto,
         lighting_trust: neuron::calibrate::lighting_trust(def).map_or(0, neuron::calibrate::LightingTrust::lamp),
+        lights_silent: neuron::synth::lighting_went_unanswered(def),
     };
     // Park this device's host lighting writer for the whole getter sweep —
     // without the gate, streaming frames clobber every getter's pending reply
@@ -2586,6 +2602,22 @@ mod tests {
         assert_eq!(emitted.pixels[0], Rgb::new(0, 0, 99));
         let done = Arc::new(AtomicBool::new(true));
         assert!(await_lighting_stop(&[done]).is_ok());
+    }
+
+    #[test]
+    fn retry_adoption_forgets_strikes_and_reason_for_that_key_only() {
+        let _cwd = crate::testsupport::cwd_guard("retry_adoption_forgets");
+        let mut rt = AppRuntime::load();
+        let (mine, other) = (("razer", 0x7777u16), ("razer", 0x7778u16));
+        let now = std::time::Instant::now();
+        for key in [mine, other] {
+            rt.synth_attempted.insert(key, (now, 4));
+            rt.synth_refused.lock().unwrap().insert(key, neuron::synth::Refusal::Silent);
+        }
+        rt.retry_adoption("razer", 0x7777);
+        assert!(!rt.synth_attempted.contains_key(&mine));
+        assert!(!rt.synth_refused.lock().unwrap().contains_key(&mine));
+        assert!(rt.synth_attempted.contains_key(&other) && rt.synth_refused.lock().unwrap().contains_key(&other));
     }
 
     /// The stale-rows race (review finding, 2026-07-09): an adoption finishing while a background

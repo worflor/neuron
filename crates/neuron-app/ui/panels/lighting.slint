@@ -62,9 +62,16 @@ component FixText inherits Text {
     // how far the pointer target reaches past the words, above and below; stacked fixes reach half
     // their spacing so no two targets overlap
     in property <length> reach: 8px;
+    // measured on a stack that has moved on: dimmed, and pointing or clicking does nothing
+    in property <bool> stale: State.light-sense-stale;
+    // bumped once the strip has let go of what was pointed at; one still under the pointer takes hold again
+    in property <int> settled;
     callback hovered(bool);
     callback kept();
-    color: fta.has-hover ? Theme.accent : Theme.accent-dim;
+    color: fta.has-hover && !root.stale ? Theme.accent : Theme.accent-dim;
+    opacity: root.stale ? 0.4 : 1.0;
+    animate opacity { duration: Theme.settle; easing: ease-out; }
+    changed settled => { if (fta.has-hover && !root.stale) { root.hovered(true); } }
     font-family: Theme.mono;
     font-size: Theme.fs-small;
     vertical-alignment: center;
@@ -72,9 +79,9 @@ component FixText inherits Text {
     // ui-lint: allow(bleed) a pointer target a little larger than the words; it draws nothing
     fta := TouchArea {
         x: -4px; y: -root.reach; width: parent.width + 8px; height: parent.height + root.reach * 2;
-        mouse-cursor: MouseCursor.pointer;
-        changed has-hover => { root.hovered(self.has-hover); }
-        clicked => { root.kept(); }
+        mouse-cursor: root.stale ? MouseCursor.default : MouseCursor.pointer;
+        changed has-hover => { root.hovered(self.has-hover && !root.stale); }
+        clicked => { if (!root.stale) { root.kept(); } }
     }
 }
 
@@ -1458,9 +1465,13 @@ export component LightingPanel inherits VerticalLayout {
                     // anything that can take the strip from under a resting pointer lets go of the fix:
                     // a new reading (the strip says something new), the strip going, the page going
                     property <int> epoch: State.light-sense-epoch;
+                    // bumped after the let-go, so a fix still under the pointer reports in again once
+                    // the counts are clear (its preview restarts without the pointer having to move)
+                    property <int> settled: 0;
                     changed epoch => {
                         self.sense-shown = -1;
                         self.let-go();
+                        self.settled += 1;
                     }
                     property <bool> strip-on: State.light-sense-trouble != "";
                     changed strip-on => { if (!self.strip-on) { self.let-go(); } }
@@ -1585,6 +1596,7 @@ export component LightingPanel inherits VerticalLayout {
                                         spacing: 14px;
                                         for offer in State.light-sense-offers : FixText {
                                             text: offer.text; offer: offer.offer;
+                                            settled: stack-sec.settled;
                                             hovered(on) => { stack-sec.sense-hover(self.offer, on); }
                                             kept => { stack-sec.sense-keep(self.offer); }
                                         }
@@ -1598,6 +1610,7 @@ export component LightingPanel inherits VerticalLayout {
                                             min-width: 24px;
                                             overflow: elide;
                                             reach: 3px;
+                                            settled: stack-sec.settled;
                                             hovered(on) => { stack-sec.sense-hover(self.offer, on); }
                                             kept => { stack-sec.sense-keep(self.offer); }
                                         }

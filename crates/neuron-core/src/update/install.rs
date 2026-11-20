@@ -313,6 +313,25 @@ pub fn last_flag(log: &str) -> Option<String> {
 }
 
 /// Inno Setup exit codes in a few words.
+/// Wait for `child` to exit, at most `limit`. Its exit code (`-1` when a signal ended it), or
+/// `None` after killing it for overrunning.
+pub fn wait_within(child: &mut std::process::Child, limit: std::time::Duration) -> Option<i32> {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status.code().unwrap_or(-1)),
+            Ok(None) => {}
+            Err(_) => return Some(-1),
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 pub fn setup_exit_reason(code: i32) -> String {
     match code {
         0 => "installed".into(),
@@ -326,6 +345,24 @@ pub fn setup_exit_reason(code: i32) -> String {
 mod tests {
     use super::*;
     use crate::update::state::Pending;
+
+    fn shell(script: &str) -> std::process::Child {
+        let (program, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
+        std::process::Command::new(program).args([flag, script]).spawn().unwrap()
+    }
+
+    #[test]
+    fn a_setup_that_exits_reports_its_code() {
+        let mut child = shell("exit 3");
+        assert_eq!(wait_within(&mut child, std::time::Duration::from_secs(30)), Some(3));
+    }
+
+    #[test]
+    fn a_setup_that_overruns_is_killed() {
+        let mut child = shell(if cfg!(windows) { "ping -n 30 127.0.0.1 >nul" } else { "sleep 30" });
+        assert_eq!(wait_within(&mut child, std::time::Duration::from_millis(300)), None);
+        assert!(child.try_wait().unwrap().is_some(), "reaped");
+    }
 
     #[test]
     fn a_powershell_literal_doubles_every_kind_of_single_quote() {
