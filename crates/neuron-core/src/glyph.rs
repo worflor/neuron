@@ -1175,13 +1175,14 @@ mod raw_input {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW, TranslateMessage,
-        MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_RAWINPUT, WM_INPUT, WNDCLASSW,
+        MSG, PM_REMOVE, QS_RAWINPUT, WM_INPUT, WNDCLASSW,
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
-    // The capture owns only its Raw Input window. Thread messages belong to their senders;
-    // unlike QS_ALLINPUT, this mask cannot wake on a message drain(hwnd) must leave alone.
+    // Wake for Raw Input and only for new queue activity. The window-filtered drain
+    // can leave older messages for other windows on this thread.
     const CAPTURE_WAIT_MESSAGES: u32 = QS_RAWINPUT;
+    const CAPTURE_WAIT_FLAGS: u32 = 0;
 
     unsafe fn setup() -> Option<HWND> {
         // A REAL (never-shown) top-level window, NOT a message-only one: Windows drops WM_INPUT
@@ -1299,7 +1300,7 @@ mod raw_input {
         pts: &mut Vec<C>,
         stamps: &mut Vec<u32>,
         want_stamps: bool,
-    ) -> bool {
+    ) -> (bool, bool) {
         crate::prof::bump(&crate::prof::CAPTURE_POLL);
         let header = std::mem::size_of::<RAWINPUTHEADER>() as u32;
         let mut moved = false;
@@ -1365,7 +1366,7 @@ mod raw_input {
             TranslateMessage(&raw const msg);
             DispatchMessageW(&raw const msg);
         }
-        moved
+        (moved, message_budget == 0)
     }
 
     #[cfg(test)]
@@ -1373,7 +1374,7 @@ mod raw_input {
     fn capture_wait_ignores_unrelated_thread_messages() {
         use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
         use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, PostThreadMessageW, PM_NOREMOVE, QS_POSTMESSAGE, WM_APP};
 
         // SAFETY: the hidden window and posted message belong to this test thread.
         unsafe {
@@ -1386,10 +1387,20 @@ mod raw_input {
             let marker = WM_APP + 19;
             assert_ne!(PostThreadMessageW(GetCurrentThreadId(), marker, 0, 0), 0);
             assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0,
-                CAPTURE_WAIT_MESSAGES, MWMO_INPUTAVAILABLE), WAIT_TIMEOUT);
+                CAPTURE_WAIT_MESSAGES, CAPTURE_WAIT_FLAGS), WAIT_TIMEOUT);
             let mut acc = (0.0, 0.0);
-            assert!(!drain(hwnd, &mut acc, &mut Vec::new(), &mut Vec::new(), false));
+            assert_eq!(drain(hwnd, &mut acc, &mut Vec::new(), &mut Vec::new(), false), (false, false));
+            assert_ne!(PeekMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE), 0);
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0,
+                QS_POSTMESSAGE, CAPTURE_WAIT_FLAGS), WAIT_TIMEOUT);
             assert_ne!(PeekMessageW(&raw mut msg, std::ptr::null_mut(), marker, marker, PM_REMOVE), 0);
+            for _ in 0..257 {
+                assert_ne!(PostMessageW(hwnd, marker, 0, 0), 0);
+            }
+            assert_eq!(drain(hwnd, &mut acc, &mut Vec::new(), &mut Vec::new(), false), (false, true));
+            assert_ne!(PeekMessageW(&raw mut msg, hwnd, marker, marker, PM_NOREMOVE), 0);
+            assert_eq!(drain(hwnd, &mut acc, &mut Vec::new(), &mut Vec::new(), false), (false, false));
+            assert_eq!(PeekMessageW(&raw mut msg, hwnd, marker, marker, PM_NOREMOVE), 0);
             DestroyWindow(hwnd);
         }
     }
@@ -1441,7 +1452,7 @@ mod raw_input {
             let mut pre: Vec<C> = Vec::new();
 
             let activated: (u32, Vec<C>) = 'wait: loop {
-                drain(hwnd, &mut acc, &mut pre, &mut Vec::new(), false);
+                let (_, budget_exhausted) = drain(hwnd, &mut acc, &mut pre, &mut Vec::new(), false);
                 if pre.len() > 256 {
                     // bound the prebuffer (idle mouse noise between presses means nothing)
                     pre.drain(..pre.len() - 256);
@@ -1524,10 +1535,15 @@ mod raw_input {
                         timeout = timeout.min(remaining.max(1).min(u32::MAX as u64) as u32);
                     }
                 }
+                // The wait sees the whole thread queue but drain only owns this HWND.
+                // Wait for new input so an old message for another window cannot spin us.
+                if budget_exhausted {
+                    continue;
+                }
                 if let Some(wake) = key_wake.as_ref() {
                     let handle = wake.handle();
                     let result = MsgWaitForMultipleObjectsEx(
-                        1, &raw const handle, timeout, CAPTURE_WAIT_MESSAGES, MWMO_INPUTAVAILABLE,
+                        1, &raw const handle, timeout, CAPTURE_WAIT_MESSAGES, CAPTURE_WAIT_FLAGS,
                     );
                     if result == WAIT_FAILED {
                         std::thread::sleep(Duration::from_millis(3));
@@ -1564,7 +1580,7 @@ mod raw_input {
                     DestroyWindow(hwnd);
                     return None;
                 }
-                if drain(hwnd, &mut acc, &mut pts, &mut Vec::new(), false) {
+                if drain(hwnd, &mut acc, &mut pts, &mut Vec::new(), false).0 {
                     if pts.len() >= max_pts {
                         compact(&mut pts);
                     }
@@ -1577,7 +1593,7 @@ mod raw_input {
                 if super::control_down(ctl) {
                     break;
                 }
-                if drain(hwnd, &mut acc, &mut pts, &mut Vec::new(), false) {
+                if drain(hwnd, &mut acc, &mut pts, &mut Vec::new(), false).0 {
                     if pts.len() >= max_pts {
                         compact(&mut pts);
                     }
@@ -1699,7 +1715,7 @@ mod raw_input {
                     if super::key_down(0x1B) || super::control_down(trigger) {
                         break;
                     }
-                    if drain(hwnd, &mut acc, &mut pts, stamps_out, want_stamps) {
+                    if drain(hwnd, &mut acc, &mut pts, stamps_out, want_stamps).0 {
                         last_motion = Instant::now();
                         if pts.len() >= max_pts {
                             compact(&mut pts);
@@ -1744,7 +1760,7 @@ mod raw_input {
                         DestroyWindow(hwnd);
                         return Ok(Vec::new());
                     }
-                    if drain(hwnd, &mut acc, &mut pts, stamps_out, want_stamps) {
+                    if drain(hwnd, &mut acc, &mut pts, stamps_out, want_stamps).0 {
                         last_motion = Instant::now();
                         if pts.len() >= max_pts {
                             compact(&mut pts);
@@ -1760,7 +1776,7 @@ mod raw_input {
                     if super::control_down(trigger) {
                         break; // spam: the user is already starting the next weave
                     }
-                    if drain(hwnd, &mut acc, &mut pts, stamps_out, want_stamps) {
+                    if drain(hwnd, &mut acc, &mut pts, stamps_out, want_stamps).0 {
                         if pts.len() >= max_pts {
                             compact(&mut pts);
                         }
