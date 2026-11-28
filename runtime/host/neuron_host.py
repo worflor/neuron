@@ -271,7 +271,7 @@ def _validate_bound_module(source):
                 _policy_fail(node, "import %r requires RAW mode" % root)
         elif isinstance(node, ast.Attribute) and node.attr.startswith("_"):
             _policy_fail(node, "private/dunder attribute access requires RAW mode")
-        elif isinstance(node, ast.Attribute) and node.attr in _BOUND_FORMAT_ATTRS:
+        elif isinstance(node, ast.Attribute) and node.attr in _BOUND_FORMAT_ATTRS and isinstance(node.ctx, ast.Load):
             _policy_fail(node, _FORMAT_REFUSAL)
         elif isinstance(node, ast.MatchClass):
             # class patterns read attributes by name without an ast.Attribute node
