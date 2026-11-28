@@ -372,7 +372,8 @@ fn reshape(tag: u8, payload: &[u8]) -> [u8; 80] {
 /// Both axes of a reshaped DPI reply (`out[1..5]`) are real readings.
 fn dpi_plausible(out: &[u8; 80]) -> bool {
     let axis = |hi: u8, lo: u8| u16::from_be_bytes([hi, lo]);
-    [axis(out[1], out[2]), axis(out[3], out[4])].iter().all(|&v| v != 0 && v != 0xFFFF)
+    // the X axis alone: a device without a separate Y may leave it blank
+    !matches!(axis(out[1], out[2]), 0 | 0xFFFF)
 }
 
 /// The Logitech HID++ 2.0 family. A ZST, like [`crate::dialect::RazerDialect`].

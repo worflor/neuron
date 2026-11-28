@@ -192,11 +192,6 @@ fn truncate_at_usb_device_node(path: &str) -> &str {
             && s.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '.')
     }
     let parts: Vec<&str> = path.split('/').collect();
-    // A Bluetooth device hangs off its adapter's USB node, which every device on that adapter
-    // shares; its own node is the connection or the Bluetooth-bus HID device.
-    if let Some(idx) = bluetooth_node(&parts) {
-        return &path[..end_of(&parts, idx)];
-    }
     match parts.iter().rposition(|s| is_usb_device_component(s)) {
         Some(idx) => &path[..end_of(&parts, idx)],
         None => path,
@@ -209,14 +204,30 @@ fn end_of(parts: &[&str], idx: usize) -> usize {
     parts[..=idx].iter().map(|s| s.len() + 1).sum::<usize>() - 1
 }
 
-/// The component of a Linux sysfs path that is one Bluetooth device: its connection (`hci0:11`,
-/// kernel HIDP), else its Bluetooth-bus HID device (`0005:046D:B034.0007`, BlueZ over uhid).
-fn bluetooth_node(parts: &[&str]) -> Option<usize> {
+/// A Linux Bluetooth device's unit: the path up to its adapter (or the uhid directory, for BlueZ
+/// over uhid) plus its Bluetooth-bus HID device without the per-connection counter
+/// (`0005:046D:B034.0007` → `0005:046d:b034`). The connection handle and the counter change on
+/// every reconnect and boot, so neither can name a unit that settings are kept under; two
+/// identical models on one adapter share a unit.
+fn linux_bluetooth_unit(path: &str) -> Option<String> {
+    fn hex4(s: &str) -> bool {
+        s.len() == 4 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+    fn hid_device(s: &str) -> Option<&str> {
+        let (ids, counter) = s.split_once('.')?;
+        let mut f = ids.split(':');
+        let ok = f.next() == Some("0005") && f.next().is_some_and(hex4) && f.next().is_some_and(hex4)
+            && f.next().is_none() && hex4(counter);
+        ok.then_some(ids)
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    let idx = parts.iter().rposition(|s| hid_device(s).is_some())?;
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let is_connection = |s: &&str| {
-        s.strip_prefix("hci").and_then(|r| r.split_once(':')).is_some_and(|(a, b)| digits(a) && digits(b))
-    };
-    parts.iter().rposition(is_connection).or_else(|| parts.iter().rposition(|s| s.starts_with("0005:")))
+    let connection = idx.checked_sub(1).filter(|&i| {
+        parts[i].strip_prefix("hci").and_then(|r| r.split_once(':')).is_some_and(|(a, b)| digits(a) && digits(b))
+    });
+    let parent = connection.unwrap_or(idx).checked_sub(1)?;
+    Some(format!("{}/{}", &path[..end_of(&parts, parent)], hid_device(parts[idx])?).to_ascii_lowercase())
 }
 
 /// A Windows HID-over-Bluetooth path: the classic HID service (`{00001124-…}`) or HID over GATT
@@ -228,6 +239,9 @@ fn is_bluetooth_hid_path(lower: &str) -> bool {
 /// Regex-free by design (no new dependency): lowercase + segment filtering only.
 #[must_use]
 pub fn path_instance(path: &str) -> String {
+    if let Some(unit) = linux_bluetooth_unit(path) {
+        return unit;
+    }
     let truncated = truncate_at_usb_device_node(path);
     let lower = truncated.to_ascii_lowercase();
     // Bluetooth devnodes end their instance id in a per-collection counter (`…&0&0000`,
@@ -1019,14 +1033,20 @@ mod tests {
         let hidp = |conn: &str, hid: &str, node: &str, col: &str| format!("{adapter}/{conn}/{hid}/hidraw/{node}#{col}");
         let a1 = hidp("hci0:11", "0005:046D:B023.000A", "hidraw4", "col01");
         let a2 = hidp("hci0:11", "0005:046D:B023.000B", "hidraw5", "col01");
-        let b = hidp("hci0:12", "0005:046D:B023.000C", "hidraw6", "col01");
+        let again = hidp("hci0:14", "0005:046D:B023.0011", "hidraw4", "col01");
+        let b = hidp("hci0:12", "0005:046D:B024.000C", "hidraw6", "col01");
         assert_eq!(path_instance(&a1), path_instance(&a2), "interfaces of one connection");
+        assert_eq!(path_instance(&a1), path_instance(&again), "the same device after a reconnect");
         assert_ne!(path_instance(&a1), path_instance(&b), "two devices on one adapter");
 
         let uhid = |col: &str| format!("/sys/devices/virtual/misc/uhid/0005:046D:B034.0007/hidraw/hidraw3#{col}");
         assert_eq!(path_instance(&uhid("col01")), path_instance(&uhid("col02")), "BlueZ collections");
-        let other = "/sys/devices/virtual/misc/uhid/0005:046D:B034.0009/hidraw/hidraw7#col01";
+        let other = "/sys/devices/virtual/misc/uhid/0005:046D:B035.0009/hidraw/hidraw7#col01";
         assert_ne!(path_instance(&uhid("col01")), path_instance(other));
+
+        // a PCI domain that happens to read 0005 is not a Bluetooth device
+        let usb = |port: &str| format!("/sys/devices/pci0005:00/0005:00:14.0/usb1/{port}/{port}:1.0/0003:1532:0084.0001/hidraw/hidraw0");
+        assert_ne!(path_instance(&usb("1-2")), path_instance(&usb("1-3")), "USB devices under domain 5 stay apart");
     }
 
     #[test]
