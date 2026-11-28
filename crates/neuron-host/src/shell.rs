@@ -63,6 +63,7 @@ pub enum Cmd {
     },
     SetContent { id: LayerId, content: Content, now: Instant, reply: Sender<bool> },
     Refresh { id: LayerId, now: Instant, reply: Sender<bool> },
+    Promote { id: LayerId, now: Instant, reply: Sender<bool> },
     Release { id: LayerId },
     ReleaseOwner { owner: SourceId },
     Resolve { surface: String, now: Instant, reply: Sender<Option<Vec<Option<Rgb>>>> },
@@ -140,6 +141,11 @@ pub struct HostHandle {
 }
 
 impl HostHandle {
+    /// Refresh and raise an existing layer within its band, keeping its render state.
+    pub fn promote(&self, id: LayerId, now: Instant) -> bool {
+        self.request(|reply| Cmd::Promote { id, now, reply }).unwrap_or(false)
+    }
+
     fn request<T>(&self, build: impl FnOnce(Sender<T>) -> Cmd) -> Option<T> {
         let (rtx, rrx) = channel();
         self.tx.send(build(rtx)).ok()?;
@@ -351,6 +357,9 @@ fn apply(kernel: &mut Kernel, seed: &mut Vec<SurfaceInfo>, cmd: Cmd) {
         }
         Cmd::Refresh { id, now, reply } => {
             let _ = reply.send(kernel.refresh(id, now));
+        }
+        Cmd::Promote { id, now, reply } => {
+            let _ = reply.send(kernel.arbiter.promote(id, now));
         }
         Cmd::Release { id } => kernel.release(id),
         Cmd::ReleaseOwner { owner } => kernel.release_owner(owner),

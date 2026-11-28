@@ -886,7 +886,7 @@ struct ChromaShm {
     /// The PID [`refresh_chroma_shm`] saw active as of the last tick (`None` = no game has been
     /// seen since this face came up, or since the one that was here left). Lets it detect a fresh
     /// ACTIVATION — a game connecting, or a different game taking over from the one that was
-    /// here — and force a re-claim so the newly-active painter gets the newest (i.e. topmost
+    /// here — and raise the existing layers so the newly-active painter gets the newest (i.e. topmost
     /// within its priority band) seq, instead of forever holding the lowest seq it was born with
     /// at host bring-up. See the "seq fairness" note in `refresh_chroma_shm`.
     last_shm_game_pid: Option<u32>,
@@ -1025,7 +1025,7 @@ fn spawn_chroma_shm(
 /// Did the native game change since the last tick — a fresh connect (`None` → `Some`) or a
 /// different game taking over from the one that was here (`Some(old)` → `Some(new)`, `old != new`)?
 /// Deliberately NOT true for `Some` → `None` (a game leaving): that must keep the existing layer's
-/// fade-out running, not restart it. Pure so `refresh_chroma_shm`'s seq-fairness re-claim (see
+/// fade-out running, not restart it. Pure so `refresh_chroma_shm`'s same-band promotion (see
 /// there) is unit-testable without a live arbiter.
 fn shm_game_activated(previous: Option<u32>, current: Option<u32>) -> bool {
     matches!(current, Some(pid) if previous != Some(pid))
@@ -1038,7 +1038,8 @@ fn refresh_chroma_shm(s: &mut HostState, now: Instant) {
     let Some(shm) = s.chroma_shm.as_mut() else { return };
     // Is a native game painting RIGHT NOW? Drives both liveness (below) and the alpha a
     // re-claimed layer is born at (a swept-mid-paint layer must NOT restart its fade-in).
-    let present = shm.handle.any_client_connected();
+    let current_pid = shm.handle.first_live_client().map(|app| app.id);
+    let present = current_pid.is_some();
     if present {
         shm.last_live = Some(now);
     }
@@ -1047,9 +1048,8 @@ fn refresh_chroma_shm(s: &mut HostState, now: Instant) {
     // bring-up, so absent this check a native game holds the LOWEST seq in the SESSION band
     // forever — any REST/OpenRGB client connecting later permanently composites on top of it,
     // even while the game is the thing actually on screen. Detecting the PID transition below and
-    // forcing a fresh re-claim gives the newly (or newly-different) active game the band's newest
+    // raising the existing layers gives the newly active game the band's newest
     // seq, so "whoever most recently became active sits on top" holds the way a user expects.
-    let current_pid = present.then(|| shm.handle.registered_apps().first().map(|a| a.id)).flatten();
     let activated = shm_game_activated(shm.last_shm_game_pid, current_pid);
     shm.last_shm_game_pid = current_pid;
     // Whether to keep the leases alive this tick:
@@ -1074,39 +1074,11 @@ fn refresh_chroma_shm(s: &mut HostState, now: Instant) {
     let src = shm.src;
     let policy = Arc::clone(&shm.policy);
     let mut h = s.handle.clone();
-    if activated {
-        // Release and re-claim EVERY layer right now, via the same claim recipe the rebirth path
-        // below uses, so this activation lands with a fresh (highest) seq in the band. Forced to
-        // 0.0 here — NOT the "present ⇒ 1.0" heuristic below, which exists for a layer that was
-        // swept mid-paint by a stall — because this is a genuinely fresh activation and should
-        // crossfade in like any new connection, not pop to full brightness.
-        for l in &mut shm.layers {
-            h.release(l.id);
-            let layer = ChromaShmLayer::new(
-                Arc::clone(&handle),
-                l.key.clone(),
-                l.device_type,
-                l.leds,
-                Arc::clone(&policy),
-                0.0,
-            );
-            if let Some(id) = h.claim(
-                &l.key,
-                src,
-                band::SESSION,
-                LeaseSpec::Ttl(SHM_LEASE_TTL),
-                Content::Live(Box::new(layer)),
-                now,
-            ) {
-                l.id = id;
-            }
-        }
-        return;
-    }
     for l in &mut shm.layers {
-        // A live refresh pushes the deadline out; `false` = the layer was swept (lease lapsed
-        // during a stall or a kernel rebirth) re-claim an identical one from its recipe.
-        if !h.refresh(l.id, now) {
+        // A quick handoff must keep the old device coverage until its replacement
+        // paints or the fade clears it. Refresh and raise the existing content in place.
+        let retained = if activated { h.promote(l.id, now) } else { h.refresh(l.id, now) };
+        if !retained {
             // Born at the CURRENT on-screen alpha: 1.0 if a game is live (it was swept
             // mid-paint by a UI-stall lease lapse — DON'T dip the board to black and fade it
             // back), 0.0 otherwise (fading out, or a never-live kernel-rebirth re-claim).
@@ -1116,7 +1088,7 @@ fn refresh_chroma_shm(s: &mut HostState, now: Instant) {
                 l.device_type,
                 l.leds,
                 Arc::clone(&policy),
-                if present { 1.0 } else { 0.0 },
+                if present && !activated { 1.0 } else { 0.0 },
             );
             if let Some(id) = h.claim(
                 &l.key,
@@ -1304,18 +1276,25 @@ fn native_chroma_status(
         Some(shm) => {
             let server = &shm.handle;
             let game = server
-                .any_client_connected()
-                .then(|| server.live_summary())
-                .flatten()
-                .map(|(devices, effect)| {
-                    let game = server
-                        .registered_apps()
-                        .first()
-                        .and_then(|a| crate::purge::process_name(a.id))
+                .first_live_client()
+                .and_then(|app| {
+                    use neuron_host::adapters::chroma_shm::Effect;
+                    let since = server.client_registration_tick(app.id);
+                    let frames: Vec<_> = server.frames().into_iter()
+                        .filter(|frame| since.is_none_or(|tick| frame.tick_ms >= tick))
+                        .collect();
+                    let mut lit = frames.iter().filter(|frame| {
+                        frame.cells.iter().any(|&(r, g, b)| (r | g | b) != 0)
+                            || frame.cells.is_empty() && frame.effect != Effect::None
+                    });
+                    let first = lit.next()?;
+                    // DeviceClass::ALL starts with the keyboard, so the first lit frame
+                    // provides its effect when it is painting.
+                    let devices = 1 + lit.count();
+                    let effect = first.effect.name();
+                    let game = crate::purge::process_name(app.id)
                         .unwrap_or_else(|| "a game".to_string());
-                    let streams = server
-                        .frames()
-                        .into_iter()
+                    let streams = frames.into_iter()
                         .map(|frame| {
                             let cells = frame.cells_at(0);
                             let lit = cells.iter().filter(|&&(r, g, b)| (r | g | b) != 0).count();
@@ -1344,7 +1323,7 @@ fn native_chroma_status(
                         })
                         .collect();
                     let covered_by = covered_by_decision(&tops, shm.src, base_owner);
-                    NativeChroma { game, devices, effect: effect.to_lowercase(), streams, covered_by }
+                    Some(NativeChroma { game, devices, effect: effect.to_lowercase(), streams, covered_by })
                 });
             (true, game)
         }

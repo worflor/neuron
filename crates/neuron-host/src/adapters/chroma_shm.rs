@@ -903,7 +903,7 @@ pub fn sections() -> Vec<(&'static str, usize)> {
 #[cfg(all(windows, feature = "bridge"))]
 #[allow(unsafe_code)]
 pub mod server {
-    use super::{SECURITY_SDDL, OBJECTS, Origin, Kind, APP_REGISTRY, device_section, decode_device, fit_cells, DeviceClass, DeviceFrame, Effect, AppEntry, parse_app_registry, SessionTable, SESSION_TABLE, parse_session_table, rz_mutex_name, APP_REGISTRY_RECORD0, client_objects};
+    use super::{u32_at, u64_at, SECURITY_SDDL, OBJECTS, Origin, Kind, APP_REGISTRY, device_section, decode_device, fit_cells, DeviceClass, DeviceFrame, Effect, AppEntry, parse_app_registry, SessionTable, SESSION_TABLE, parse_session_table, rz_mutex_name, APP_REGISTRY_RECORD0, client_objects};
     use std::io;
     use windows_sys::Win32::Foundation::{
         CloseHandle, LocalFree, HANDLE, INVALID_HANDLE_VALUE,
@@ -914,6 +914,7 @@ pub mod server {
         CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
         FILE_MAP_WRITE, PAGE_READWRITE,
     };
+    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, GetExitCodeProcess, OpenEventW, OpenMutexW, OpenProcess,
         SetEvent, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -1350,7 +1351,20 @@ pub mod server {
         /// after a game exits has a dead PID, so it never keeps the layer lit.
         #[must_use]
         pub fn any_client_connected(&self) -> bool {
-            self.registered_apps().iter().any(|a| process_alive(a.id))
+            self.first_live_client().is_some()
+        }
+
+        /// First registered client whose process is still live, in registry order.
+        pub fn first_live_client(&self) -> Option<AppEntry> {
+            self.registered_apps().into_iter().find(|a| process_alive(a.id))
+        }
+
+        /// Connection tick when the native session table has a record for this client.
+        pub fn client_registration_tick(&self, pid: u32) -> Option<u64> {
+            let table = self.section_bytes(SESSION_TABLE)?;
+            // SAFETY: this system clock takes no inputs and has no side effects.
+            let uptime = unsafe { GetTickCount64() };
+            registration_tick(&table, pid, uptime)
         }
 
         /// The most recent session-table entry, if any (`D41D8537`).
@@ -2019,16 +2033,13 @@ pub mod server {
         last: Vec<Option<Rgb>>,
         /// Framerate-independent crossfade toward present/absent (shared engine).
         ramp: FadeRamp,
-        /// Cached "a game process is alive" and when last checked (a syscall, throttled
-        /// to [`PRESENCE_POLL`]). One of two independent liveness signals.
-        present: bool,
+        /// Terminal black cells for LEDs this layer has painted.
+        painted: Vec<Option<Rgb>>,
+        /// Cached live client PID and its native registration tick, when available.
+        client: Option<(u32, Option<u64>)>,
         last_present_check: Option<Instant>,
-        /// The last frame timestamp, and WHEN it last advanced. The other liveness
-        /// signal: a game actively painting bumps the timestamp every commit. Together
-        /// (`present OR fresh`) they make fade-in resilient — a live, decodable, advancing
-        /// frame lights up even if the process check is wrong, and the board only fades
-        /// out when BOTH say the game is gone.
-        last_ts: u64,
+        /// Most recently observed frame tick and last confirmed advance for this class.
+        last_ts: Option<u64>,
         last_ts_change: Option<Instant>,
         /// The clock preset effects (Wave, Breathing, …) animate on.
         born: Instant,
@@ -2064,9 +2075,10 @@ pub mod server {
                 leds,
                 last: vec![None; leds],
                 ramp: FadeRamp::new(initial_alpha),
-                present: false,
+                painted: vec![None; leds],
+                client: None,
                 last_present_check: None,
-                last_ts: 0,
+                last_ts: None,
                 last_ts_change: None,
                 born: Instant::now(),
                 policy,
@@ -2074,63 +2086,73 @@ pub mod server {
         }
     }
 
+    fn registration_tick(table: &[u8], pid: u32, uptime: u64) -> Option<u64> {
+        // Slots survive a client exit and the write head wraps. Match the PID and
+        // init record, then use the newest complete tick for that client.
+        table.get(8..)?.chunks_exact(16)
+            .filter(|slot| u32_at(slot, 0) == Some(pid) && u32_at(slot, 4) == Some(1))
+            .filter_map(|slot| u64_at(slot, 8))
+            .filter(|&tick| tick != 0 && tick <= uptime)
+            .max()
+    }
+
     impl LiveContent for ChromaShmLayer {
         fn render(&mut self, now: Instant) -> Vec<Option<Rgb>> {
-            // The newest frame for this class: pixels for Custom/Static, rendered for presets.
-            let mut has_frame = false;
-            let class = DeviceClass::from_bit(self.device_type);
-            if let Some(frame) = class.and_then(|c| self.server.device_frame(c)) {
-                if frame.effect != Effect::None {
-                    let t = u64::try_from(now.duration_since(self.born).as_millis()).unwrap_or(0);
-                    let source = self.server.hold(self.device_type).unwrap_or_else(|| frame.cells_at(t));
-                    let mut cells: Vec<Option<Rgb>> = fit_cells(frame.class, &source, self.leds)
-                        .into_iter()
-                        .map(|(r, g, b)| Some(Rgb(r, g, b)))
-                        .collect();
-                    self.policy.lens().apply_cells(&mut cells);
-                    self.last = cells;
-                    has_frame = true;
+            if self.last_present_check.is_none_or(|t| now.duration_since(t) >= PRESENCE_POLL) {
+                let client = self.server.first_live_client()
+                    .map(|app| (app.id, self.server.client_registration_tick(app.id)));
+                if client.is_some() && client != self.client {
+                    self.last_ts_change = None;
                 }
-                // A game actively painting advances the write tick.
-                if frame.tick_ms != self.last_ts {
-                    self.last_ts = frame.tick_ms;
+                self.client = client;
+                self.last_present_check = Some(now);
+            }
+
+            let frame = DeviceClass::from_bit(self.device_type)
+                .and_then(|class| self.server.device_frame(class));
+            let mut allowed = None;
+            if let Some(frame) = frame {
+                let previous = self.last_ts.replace(frame.tick_ms);
+                let since = self.client.and_then(|(_, since)| since);
+                let belongs_to_client = since.is_none_or(|since| frame.tick_ms >= since);
+                // A retained first snapshot is a baseline. A matching registration clock
+                // can also attribute a static frame that was written before our first poll.
+                if belongs_to_client && previous.is_some_and(|tick| frame.tick_ms > tick) {
                     self.last_ts_change = Some(now);
+                }
+                let live = match self.client {
+                    Some(_) => since.map_or(self.last_ts_change.is_some(), |_| belongs_to_client),
+                    None => self.last_ts_change.is_some_and(|t| now.duration_since(t) < GAME_IDLE_GRACE),
+                };
+                if live && frame.effect != Effect::None && self.policy.allows_key(&self.key) {
+                    allowed = Some(frame);
                 }
             }
 
-            // Two independent liveness signals, OR'd so fade-in is resilient: the game
-            // PROCESS is alive (throttled syscall), or its frame timestamp is still
-            // advancing. We only fade out when BOTH say it's gone. A decodable frame
-            // (`has_frame`) is the gate — no live pixels, nothing to show.
-            let due = self
-                .last_present_check
-                .is_none_or(|t| now.duration_since(t) >= PRESENCE_POLL);
-            if due {
-                self.present = self.server.any_client_connected();
-                self.last_present_check = Some(now);
-            }
-            let fresh = self
-                .last_ts_change
-                .is_some_and(|t| now.duration_since(t) < GAME_IDLE_GRACE);
-            let target = if has_frame
-                && self.policy.allows_key(&self.key)
-                && (self.present || fresh)
-            {
+            let target = if let Some(frame) = allowed {
+                let t = u64::try_from(now.duration_since(self.born).as_millis()).unwrap_or(0);
+                let source = self.server.hold(self.device_type).unwrap_or_else(|| frame.cells_at(t));
+                let mut cells = fit_cells(frame.class, &source, self.leds).into_iter()
+                    .map(|(r, g, b)| Some(Rgb(r, g, b))).collect::<Vec<_>>();
+                self.policy.lens().apply_cells(&mut cells);
+                self.last = cells;
                 1.0
             } else {
                 0.0
             };
-
-            // Ramp alpha toward the target by elapsed time (framerate-independent).
-            let value = self.ramp.advance(now, target, self.policy.fade_secs());
-
-            // Fully faded out → contribute nothing (the base shows untouched, cheaply).
-            if value <= 0.001 {
-                return vec![None; self.leds];
+            self.ramp.advance(now, target, self.policy.fade_secs());
+            if self.alpha() <= 0.001 {
+                // The newest frame may be transparent in merge mode, even though an
+                // earlier frame is still latched on a device with no base.
+                return self.painted.clone();
             }
-            // Apply the mode-aware black rule so a mostly-black Multiply ("TINT")
-            // frame doesn't black out the base — the same rule every face uses.
-            merge_cells(self.policy.blend_mode(), &self.last)
+            let cells = merge_cells(self.policy.blend_mode(), &self.last);
+            for (painted, cell) in self.painted.iter_mut().zip(&cells) {
+                if cell.is_some() {
+                    *painted = Some(Rgb(0, 0, 0));
+                }
+            }
+            cells
         }
 
         fn alpha(&self) -> f32 {
@@ -2141,6 +2163,10 @@ pub mod server {
             self.policy.blend_mode()
         }
 
+        fn clears_uncovered_cells(&self) -> bool {
+            true
+        }
+
         fn boxed_clone(&self) -> Box<dyn LiveContent> {
             Box::new(ChromaShmLayer {
                 server: Arc::clone(&self.server),
@@ -2149,8 +2175,9 @@ pub mod server {
                 leds: self.leds,
                 last: self.last.clone(),
                 ramp: self.ramp.clone(),
-                present: self.present,
+                client: self.client,
                 last_present_check: self.last_present_check,
+                painted: self.painted.clone(),
                 last_ts: self.last_ts,
                 last_ts_change: self.last_ts_change,
                 born: self.born,
@@ -2184,6 +2211,27 @@ pub mod server {
                 .as_nanos();
             let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             format!(r"Local\neuron-chroma-seed-{}-{stamp}-{n}", std::process::id())
+        }
+
+        #[test]
+        fn session_registration_tick_matches_the_newest_init_record_for_the_pid() {
+            let mut table = 3u32.to_le_bytes().to_vec();
+            table.extend([0u8; 4]);
+            let recent_tick = (1u64 << 32) + 5;
+            for (pid, code, tick) in [
+                (17u32, 1u32, 100u64),
+                (20, 1, recent_tick - 1),
+                (17, 1, recent_tick),
+                (17, 2, recent_tick + 1),
+            ] {
+                table.extend(pid.to_le_bytes());
+                table.extend(code.to_le_bytes());
+                table.extend(tick.to_le_bytes());
+            }
+            assert_eq!(registration_tick(&table, 17, recent_tick + 2), Some(recent_tick));
+            assert_eq!(registration_tick(&table, 20, recent_tick + 2), Some(recent_tick - 1));
+            assert_eq!(registration_tick(&table, 18, recent_tick + 2), None);
+            assert_eq!(registration_tick(&table, 17, 99), None);
         }
 
         #[test]
@@ -2247,9 +2295,21 @@ pub mod server {
             use crate::paint::{Lens, PaintPolicy};
             let server = Arc::new(server);
             let policy = PaintPolicy::opaque();
+            let now = std::time::Instant::now();
+            let mut dormant = ChromaShmLayer::new(Arc::clone(&server), "kb".into(), 0x01, 4, Arc::clone(&policy), 0.0);
+            assert_eq!(dormant.render(now), vec![None; 4], "a retained frame does not establish liveness");
+            assert_eq!(dormant.render(now + std::time::Duration::from_millis(100)), vec![None; 4]);
+            dormant.client = Some((2, Some(frame.tick_ms + 1)));
+            dormant.last_present_check = Some(now);
+            assert_eq!(dormant.render(now + std::time::Duration::from_millis(110)), vec![None; 4],
+                "a new client cannot inherit another client's retained frame");
+            drop(dormant);
+
             let mut layer = ChromaShmLayer::new(Arc::clone(&server), "kb".into(), 0x01, 4, Arc::clone(&policy), 1.0);
             server.set_hold(0x01, Some(vec![(10, 20, 30); 4]));
-            let now = std::time::Instant::now();
+            // This fixture exercises live painting without registering a real client.
+            layer.client = Some((1, Some(frame.tick_ms)));
+            layer.last_present_check = Some(now);
             assert_eq!(layer.render(now), vec![Some(Rgb(10, 20, 30)); 4], "a hold replaces the game's frame");
             server.set_hold(0x01, None);
             policy.set_lens(Lens { hue_shift: 180, ..Lens::default() });
@@ -2261,7 +2321,30 @@ pub mod server {
                 .map(|&(r, g, b)| Some(lens.apply(Rgb(r, g, b))))
                 .collect();
             assert_eq!(layer.render(now), want, "the game's frame, through the lens");
-            drop(layer);
+            assert!(want.iter().any(Option::is_some));
+            policy.update(BlendMode::Screen, 100, 0, None);
+            server.set_hold(0x01, Some(vec![(0, 0, 0); 4]));
+            assert_eq!(layer.render(now), vec![None; 4], "a final black frame is transparent in Screen");
+            use crate::arbiter::{band, Arbiter, Content, Lease, SourceId};
+            let mut arbiter = Arbiter::new();
+            arbiter.declare_surface("kb", 4);
+            let base = Some(Rgb(1, 2, 3));
+            arbiter.claim("kb", SourceId(1), band::BASE, Lease::Pinned,
+                Content::Cells(vec![base, None, None, None])).unwrap();
+            // Another client takes over before any disconnected resolve. Its registration
+            // is newer than this device's retained frame, but the old coverage must clear.
+            layer.client = Some((2, Some(frame.tick_ms + 1)));
+            arbiter.declare_surface("uncovered", 4);
+            let id = arbiter.claim("uncovered", SourceId(2), band::SESSION, Lease::Pinned,
+                Content::Live(layer.boxed_clone())).unwrap();
+            assert!(arbiter.promote(id, now));
+            arbiter.claim("kb", SourceId(2), band::SESSION, Lease::Pinned,
+                Content::Live(Box::new(layer))).unwrap();
+            assert_eq!(arbiter.resolve("uncovered", now).unwrap(),
+                vec![Some(Rgb(0, 0, 0)); 4]);
+            assert_eq!(arbiter.resolve("kb", now + PRESENCE_POLL).unwrap(),
+                vec![base, Some(Rgb(0, 0, 0)), Some(Rgb(0, 0, 0)), Some(Rgb(0, 0, 0))]);
+            drop(arbiter);
             let server = Arc::try_unwrap(server).unwrap_or_else(|_| panic!("the layer released the server"));
 
             drop(server);

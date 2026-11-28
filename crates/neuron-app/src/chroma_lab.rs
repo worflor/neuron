@@ -594,16 +594,15 @@ mod tap {
         let mut capture: VecDeque<(u64, Vec<Rgb>)> = VecDeque::new();
         let mut fx = Effects::default();
         let mut events = Vec::new();
+        let mut registration = None;
 
         while !stop.load(Ordering::Relaxed) {
             let now = clock();
 
             if presence_at.is_none_or(|t| now.saturating_sub(t) >= PRESENCE_EVERY_MS) {
                 presence_at = Some(now);
-                let pid = server
-                    .any_client_connected()
-                    .then(|| server.registered_apps().first().map(|a| a.id))
-                    .flatten();
+                let pid = server.first_live_client().map(|app| app.id);
+                registration = pid.and_then(|pid| server.client_registration_tick(pid));
                 if pid != game.as_ref().map(|g| g.pid) {
                     if let Some(mut old) = game.take() {
                         if let Some(look) = watches[0].scene.current_look() {
@@ -706,7 +705,9 @@ mod tap {
                     if let Some(head) = server.frame_head(w.class.bit()) {
                         if w.head != Some(head) {
                             w.head = Some(head);
-                            if let Some(frame) = server.device_frame(w.class) {
+                            if let Some(frame) = server.device_frame(w.class)
+                                .filter(|frame| registration.is_none_or(|tick| frame.tick_ms >= tick))
+                            {
                                 w.effect = frame.effect.name();
                                 if frame.effect != Effect::None {
                                     let cells = frame.cells_at(now);

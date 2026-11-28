@@ -75,6 +75,11 @@ pub trait LiveContent: Send {
     fn alpha(&self) -> f32 {
         1.0
     }
+    /// At zero opacity, clear covered LEDs that have no lower-layer colour.
+    fn clears_uncovered_cells(&self) -> bool {
+        false
+    }
+
     /// How this layer's coloured cells COMBINE with what's beneath, before [`alpha`]
     /// opacity is applied (see [`BlendMode`]). `Over` (the default) replaces; the
     /// light-combining modes let a game overlay ADD to the user's lighting rather than
@@ -707,8 +712,21 @@ impl Arbiter {
     /// layer no longer exists (already swept) — the adapter must re-claim, the
     /// exact semantic the Chroma SDK's session model expects.
     pub fn refresh(&mut self, id: LayerId, now: Instant) -> bool {
+        self.refresh_layer(id, now, false)
+    }
+
+    /// Refresh the lease and move the layer to the top of its priority band.
+    pub(crate) fn promote(&mut self, id: LayerId, now: Instant) -> bool {
+        self.refresh_layer(id, now, true)
+    }
+
+    fn refresh_layer(&mut self, id: LayerId, now: Instant, promote: bool) -> bool {
         for s in self.surfaces.values_mut() {
             if let Some(l) = s.layers.iter_mut().find(|l| l.id == id) {
+                if promote {
+                    l.seq = self.next_seq;
+                    self.next_seq += 1;
+                }
                 l.lease.refresh(now);
                 return true;
             }
@@ -841,26 +859,33 @@ impl Arbiter {
         let mut frame: Vec<Option<Rgb>> = vec![None; s.leds];
         for idx in order {
             let rendered; // keeps a Live render alive for the cell loop below
-            let (cells, alpha, mode): (&[Option<Rgb>], f32, BlendMode) =
+            let (cells, alpha, mode, clear_uncovered) =
                 match &mut s.layers[idx].content {
                     Content::Fill(c) => {
                         let c = *c;
                         frame.fill(Some(c)); // opaque: claims every cell (lower layers gone)
                         continue;
                     }
-                    Content::Cells(v) => (v, 1.0, BlendMode::Over),
+                    Content::Cells(v) => (v.as_slice(), 1.0, BlendMode::Over, false),
                     Content::Live(l) => {
                         // Render first: a fading layer advances its alpha in `render`, so
                         // read alpha/mode AFTER so the blend uses this frame's level.
                         rendered = l.render(now);
-                        (&rendered, l.alpha(), l.blend_mode())
+                        (rendered.as_slice(), l.alpha(), l.blend_mode(), l.clears_uncovered_cells())
                     }
                 };
             // `sane_alpha`, not a bare clamp: clamp passes NaN through, and a NaN here would slip
             // past the floor check below (NaN <= x is false) straight into the per-channel blend.
             let alpha = sane_alpha(alpha);
             if alpha <= MIN_VISIBLE_ALPHA {
-                continue; // below the visibility floor — contributes nothing this resolve
+                if clear_uncovered {
+                    for (cell, over) in frame.iter_mut().zip(cells) {
+                        if cell.is_none() && over.is_some() {
+                            *cell = Some(Rgb(0, 0, 0));
+                        }
+                    }
+                }
+                continue;
             }
             for (i, cell) in frame.iter_mut().enumerate() {
                 let Some(over) = cells.get(i).copied().flatten() else {
@@ -971,6 +996,20 @@ mod tests {
         // There is no window where a dead session keeps painting.
         let after = t0 + Duration::from_secs(16);
         assert_eq!(a.resolve("kbd", after).unwrap()[0], Some(Rgb(0, 255, 0)));
+    }
+
+    #[test]
+    fn promotion_raises_existing_content_within_its_band() {
+        let mut a = Arbiter::new();
+        let now = Instant::now();
+        a.declare_surface("kbd", 1);
+        let game = Rgb(10, 0, 0);
+        let other = Rgb(0, 10, 0);
+        let id = a.claim("kbd", SourceId(1), band::SESSION, Lease::Pinned, Content::Fill(game)).unwrap();
+        a.claim("kbd", SourceId(2), band::SESSION, Lease::Pinned, Content::Fill(other)).unwrap();
+        assert_eq!(a.resolve("kbd", now), Some(vec![Some(other)]));
+        assert!(a.promote(id, now));
+        assert_eq!(a.resolve("kbd", now), Some(vec![Some(game)]));
     }
 
     #[test]
