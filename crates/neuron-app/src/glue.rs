@@ -8608,8 +8608,10 @@ pub fn set_light_refused(unit: &str, refused: bool) {
     });
 }
 
-/// The newest device check, so a slower earlier one can't overwrite it.
+/// The check the drawer is showing, so a slower other one can't overwrite it.
 static CHECK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Hands out each check's sequence number.
+static CHECK_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Rows whose sweep is on the wire, with the sequence number each started under.
 static CHECK_ACTIVE: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
 /// The newest check's result and the row it belongs to, for copy and report.
@@ -8661,13 +8663,15 @@ fn start_device_check(app: &AppWindow, id: &str, dialect: &str, pid_hex: &str, n
     let st = app.global::<State>();
     let Ok(pid) = u16::from_str_radix(pid_hex, 16) else { return };
     // Two sweeps of one device read each other's traffic as another app's, so a press while this
-    // row's sweep runs starts nothing: it only reopens the drawer if that sweep is still the newest.
+    // row's sweep runs starts nothing new: the drawer goes back to waiting on that sweep.
     let running = CHECK_ACTIVE.lock().ok().and_then(|a| a.iter().find(|(r, _)| r == id).map(|&(_, s)| s));
     if let Some(running_seq) = running {
-        if running_seq == CHECK_SEQ.load(std::sync::atomic::Ordering::SeqCst) {
-            st.set_check_id(id.into());
-            st.set_check_busy(true);
-        }
+        CHECK_SEQ.store(running_seq, std::sync::atomic::Ordering::SeqCst);
+        st.set_check_id(id.into());
+        st.set_check_busy(true);
+        st.set_check_said("".into());
+        st.set_check_lines(ModelRc::default());
+        st.set_check_notes(ModelRc::default());
         return;
     }
     st.set_check_id(id.into());
@@ -8675,7 +8679,8 @@ fn start_device_check(app: &AppWindow, id: &str, dialect: &str, pid_hex: &str, n
     st.set_check_said("".into());
     st.set_check_lines(ModelRc::default());
     st.set_check_notes(ModelRc::default());
-    let seq = CHECK_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let seq = CHECK_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    CHECK_SEQ.store(seq, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut a) = CHECK_ACTIVE.lock() {
         a.push((id.to_string(), seq));
     }
