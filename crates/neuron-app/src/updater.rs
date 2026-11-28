@@ -473,8 +473,15 @@ pub fn install(app: &AppWindow) {
             st.set_update_status(d.describe().into());
         }
     }
-    st.on_update_download(|| request(|r| r.download = true));
-    st.on_update_install(|| request(|r| r.install = true));
+    // a cancel stands until the person asks for a download again
+    st.on_update_download(|| {
+        CANCEL.store(false, Ordering::SeqCst);
+        request(|r| r.download = true);
+    });
+    st.on_update_install(|| {
+        CANCEL.store(false, Ordering::SeqCst);
+        request(|r| r.install = true);
+    });
     st.on_update_dismiss(|| {
         CANCEL.store(true, Ordering::SeqCst);
         request(|r| r.dismiss = true);
@@ -792,9 +799,14 @@ fn watch_session_end() {
 fn watch_session_end() {
     let hooked = update::signals::on_termination(|| {
         clean_exit();
-        let _ = slint::invoke_from_event_loop(|| {
+        // before the event loop exists there is no orderly quit to ask for
+        if slint::invoke_from_event_loop(|| {
             let _ = slint::quit_event_loop();
-        });
+        })
+        .is_err()
+        {
+            std::process::exit(0);
+        }
     });
     if let Err(e) = hooked {
         eprintln!("neuron: termination signals not handled: {e}");
@@ -911,7 +923,7 @@ impl Worker {
             if req.check || timed || stale || ((req.download || req.install) && self.offer.is_none()) {
                 self.check(req.check);
             }
-            if req.download || req.install {
+            if (req.download || req.install) && !CANCEL.load(Ordering::SeqCst) {
                 if req.install {
                     self.view.queued = true;
                 }
@@ -1052,11 +1064,14 @@ impl Worker {
         self.view.version = offer.version.to_string();
         self.view.progress = self.engine.package_progress(&offer) as f32 / size as f32;
         self.publish();
-        CANCEL.store(false, Ordering::SeqCst);
         let mut result = Err(client::Error::Offline);
         for attempt in 0..4u32 {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_secs(2u64 << attempt));
+            }
+            if CANCEL.load(Ordering::SeqCst) {
+                result = Err(client::Error::Cancelled);
+                break;
             }
             let mut last = Instant::now();
             let view = &mut self.view;
@@ -1142,8 +1157,14 @@ impl Worker {
         }
         // Setup signals this process to exit when it is ready to replace files; reaching the end
         // of the wait alive means it stopped before that.
+        // Past the limit the installer is left to finish on its own, its pending record kept, so a
+        // version it does install still starts on probation.
         let Some(code) = install::wait_within(&mut child, SETUP_LIMIT) else {
-            return self.fail("installer timed out".into());
+            self.view.phase = "error";
+            self.view.error = "installer still running".into();
+            self.view.queued = false;
+            self.publish();
+            return;
         };
         if let Some(p) = &self.rec.pending {
             let _ = std::fs::write(&p.outcome, code.to_string());

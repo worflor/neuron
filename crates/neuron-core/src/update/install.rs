@@ -312,9 +312,9 @@ pub fn last_flag(log: &str) -> Option<String> {
     log.lines().rev().find_map(|l| l.trim().strip_prefix("FLAG: ")).and_then(|rest| rest.split_whitespace().next()).map(|code| code.to_ascii_lowercase().replace('_', " "))
 }
 
-/// Inno Setup exit codes in a few words.
 /// Wait for `child` to exit, at most `limit`. Its exit code (`-1` when a signal ended it), or
-/// `None` after killing it for overrunning.
+/// `None` when it is still running. An overrunning setup is left alone: it may be waiting on the
+/// person or partway through copying, and killing it there would leave a half-written install.
 pub fn wait_within(child: &mut std::process::Child, limit: std::time::Duration) -> Option<i32> {
     let deadline = std::time::Instant::now() + limit;
     loop {
@@ -324,14 +324,13 @@ pub fn wait_within(child: &mut std::process::Child, limit: std::time::Duration) 
             Err(_) => return Some(-1),
         }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
             return None;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
+/// Inno Setup exit codes in a few words.
 pub fn setup_exit_reason(code: i32) -> String {
     match code {
         0 => "installed".into(),
@@ -358,10 +357,12 @@ mod tests {
     }
 
     #[test]
-    fn a_setup_that_overruns_is_killed() {
+    fn a_setup_that_overruns_is_left_running() {
         let mut child = shell(if cfg!(windows) { "ping -n 30 127.0.0.1 >nul" } else { "sleep 30" });
         assert_eq!(wait_within(&mut child, std::time::Duration::from_millis(300)), None);
-        assert!(child.try_wait().unwrap().is_some(), "reaped");
+        assert!(child.try_wait().unwrap().is_none(), "still running");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

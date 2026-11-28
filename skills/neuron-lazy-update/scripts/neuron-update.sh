@@ -336,8 +336,27 @@ recover_interrupted() {
 # Exclusive lock for one install directory: a mkdir-made directory holding the owner's pid.
 # A lock whose owner is gone is stale and taken over.
 lock_dir=''
+# Alive even when owned by another user, where kill -0 fails with EPERM.
+pid_alive() {
+    kill -0 "$1" 2>/dev/null || [ -d "$PROC_ROOT/$1" ]
+}
+
+# One update or rollback per install. flock releases with its holder, so a killed run never
+# leaves it stale; without flock a mkdir lock is taken over from a dead holder by renaming it
+# aside first, so two runs can't both take it over.
 acquire_lock() {
-    local dir="$1/.lock" holder tries=0
+    local dir="$1/.lock" holder tries=0 aside
+    if command -v flock >/dev/null 2>&1; then
+        if ! { exec 9>"$1/.lock.flock"; } 2>/dev/null; then
+            flag 'NOT_WRITABLE' "cannot create the update lock in $1"
+            finish 'needs-root'
+        fi
+        if ! flock -n 9; then
+            flag 'UPDATE_BUSY' "another update or rollback is running on $install_dir (STOP). Wait for it to finish, then rerun."
+            finish 'blocked'
+        fi
+        return 0
+    fi
     while ! mkdir -- "$dir" 2>/dev/null; do
         if [ ! -d "$dir" ]; then
             flag 'NOT_WRITABLE' "cannot create the update lock in $1"
@@ -346,13 +365,18 @@ acquire_lock() {
         holder="$(cat "$dir/pid" 2>/dev/null || true)"
         case "$holder" in *[!0-9]*) holder='' ;; esac
         tries=$((tries + 1))
-        if [ "$tries" -gt 3 ] \
-            || { [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; } \
-            || { [ -z "$holder" ] && [ -z "$(find "$dir" -maxdepth 0 -mmin +2 2>/dev/null)" ]; }; then
+        if [ "$tries" -gt 3 ]             || { [ -n "$holder" ] && pid_alive "$holder"; }             || { [ -z "$holder" ] && [ -z "$(find "$dir" -maxdepth 0 -mmin +2 2>/dev/null)" ]; }; then
             flag 'UPDATE_BUSY' "another update or rollback is running on $install_dir${holder:+ (pid $holder)} (STOP). Wait for it to finish, then rerun."
             finish 'blocked'
         fi
-        rm -rf -- "$dir"
+        aside="$dir.stale.$$"
+        mv -- "$dir" "$aside" 2>/dev/null || continue
+        if [ "$(cat "$aside/pid" 2>/dev/null || true)" != "$holder" ]; then
+            # someone took it over between the look and the rename: give it back
+            mv -- "$aside" "$dir" 2>/dev/null || rm -rf -- "$aside"
+            continue
+        fi
+        rm -rf -- "$aside"
     done
     printf '%s' "$$" > "$dir/pid"
     lock_dir="$dir"
@@ -367,7 +391,7 @@ sweep_stale_work() {
         if [ -f "$d/.pid" ]; then
             pid="$(cat "$d/.pid" 2>/dev/null || true)"
             case "$pid" in '' | *[!0-9]*) continue ;; esac
-            kill -0 "$pid" 2>/dev/null && continue
+            pid_alive "$pid" && continue
             rm -rf -- "$d"
         elif [ -n "$(find "$d" -maxdepth 0 -mmin +60 2>/dev/null)" ]; then
             rm -rf -- "$d"
@@ -385,7 +409,8 @@ neuron_app_running() {
             comm="$(cat "$p/comm" 2>/dev/null)" || continue
             [ "$comm" = 'neuron-app' ] || continue
             exe="$(readlink "$p/exe" 2>/dev/null || true)"
-            if [ -z "$exe" ]; then unreadable=1; continue; fi
+            # another user's process hides its exe and can't be this install's app
+            if [ -z "$exe" ]; then [ -O "$p" ] && unreadable=1; continue; fi
             exe="${exe% (deleted)}"
             case "$exe" in "$dir"/*) return 0 ;; esac
         done
