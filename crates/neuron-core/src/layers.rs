@@ -324,8 +324,15 @@ pub fn set_param(layer: &mut LayerDef, key: &str, raw: &str) -> Result<(), Strin
     Ok(())
 }
 
-/// Edit `layer` with `mods` (everything except `preset`/`pattern`/`spec`, which pick a starting point).
+/// Apply all requested edits together. A parse error leaves the layer unchanged.
 pub fn modify_layer(layer: &mut LayerDef, mods: &LayerMods) -> Result<(), String> {
+    let mut edited = layer.clone();
+    apply_mods(&mut edited, mods)?;
+    *layer = edited;
+    Ok(())
+}
+
+fn apply_mods(layer: &mut LayerDef, mods: &LayerMods) -> Result<(), String> {
     if let Some(json) = &mods.spectrum {
         layer.spectrum = crate::authoring::parse_structured::<Spectrum>(json).or_else(|e| {
             // a bare string like "#ff0000" is also a spectrum; accept it without braces
@@ -397,12 +404,11 @@ pub fn build_layer(mods: &LayerMods) -> Result<LayerDef, String> {
     } else {
         return Err("name what to add: --preset SLUG, --pattern KEY or --spec JSON (`neuron light catalog`)".into());
     };
-    modify_layer(&mut layer, mods)?;
+    apply_mods(&mut layer, mods)?;
     Ok(layer)
 }
 
-/// Every problem with a layer: an unknown pattern, an unknown or out-of-range knob, a cell that is
-/// not a valid index, a `custom` layer with no frame.
+/// Check layer content without a target surface. Geometry is checked when the surface is known.
 #[must_use]
 pub fn check_layer(l: &LayerDef) -> Vec<Issue> {
     let mut out = Vec::new();
@@ -432,6 +438,25 @@ pub fn check_layer(l: &LayerDef) -> Vec<Issue> {
     }
     if l.pattern == "custom" && l.frame.is_empty() {
         out.push(err("a custom layer needs a frame (one [r,g,b] per LED)".into()));
+    }
+    for (index, frame) in l.spectrum.seq.iter().enumerate() {
+        if !frame.hold.is_finite() || frame.hold < 0.0 || !frame.fade.is_finite() || frame.fade < 0.0 {
+            out.push(err(format!("spectrum frame {index}: hold and fade must be finite and non-negative")));
+        }
+        let stops = &frame.palette.stops;
+        if stops.iter().any(|s| !s.at.is_finite() || !(0.0..=1.0).contains(&s.at))
+            || stops.windows(2).any(|pair| pair[0].at > pair[1].at)
+        {
+            out.push(err(format!("spectrum frame {index}: stop positions must be ordered and between 0 and 1")));
+        }
+        let shape_is_finite = match frame.palette.motion {
+            Motion::Breathe { depth, .. } => depth.is_finite(),
+            Motion::Flow { chaos, .. } => chaos.is_finite(),
+            _ => true,
+        };
+        if !frame.palette.motion.speed().is_finite() || !shape_is_finite {
+            out.push(err(format!("spectrum frame {index}: motion values must be finite")));
+        }
     }
     out
 }
@@ -652,6 +677,28 @@ mod tests {
         assert!(stack_move(&mut stack, 0, 5).is_err());
         assert_eq!(stack_remove(&mut stack, 0).unwrap(), a);
         assert!(stack_remove(&mut stack, 3).is_err());
+    }
+
+    #[test]
+    fn invalid_layer_mod_leaves_earlier_edits_unapplied() {
+        let mut layer = LayerDef::default();
+        let before = layer.clone();
+        let mods = LayerMods { color: Some("ff0000".into()), opacity: Some(1.5), ..LayerMods::default() };
+        assert!(modify_layer(&mut layer, &mods).is_err());
+        assert_eq!(layer, before);
+    }
+
+    #[test]
+    fn invalid_spectrum_is_rejected_before_a_lighting_edit_can_be_saved() {
+        let stack = [LayerDef::default()];
+        let mut spectrum = stack[0].spectrum.clone();
+        spectrum.seq[0].palette.motion = Motion::Breathe { speed: 1.0, depth: f32::NAN };
+        let mut invalid = stack[0].clone();
+        invalid.spectrum = spectrum.clone();
+        assert!(check_stack(std::slice::from_ref(&invalid))[0].message.contains("spectrum frame 0"));
+        assert!(pattern::validate_scene(&[invalid], None).is_err());
+        let edit = crate::action::LightingLayerOp::Spectrum { index: 0, spectrum };
+        assert!(edit_stack(&stack, &edit).is_err());
     }
 
     #[test]

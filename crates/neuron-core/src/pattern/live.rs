@@ -32,9 +32,6 @@ fn canonical_definitions(defs: &[LayerDef], dims: Option<(u8, u8)>) -> Result<Ve
         let kind = pattern_def(&def.pattern).ok_or_else(|| ApplyError::UnknownPattern(def.pattern.clone()))?;
         def.pattern = kind.key.into();
         if let Some(issue) = crate::layers::check_layer(def).first() { return Err(ApplyError::InvalidSpec(issue.message.clone())); }
-        if def.params.0.values().any(|v| !v.is_finite()) {
-            return Err(ApplyError::InvalidSpec("non-finite pattern parameter".into()));
-        }
         let mut defaults = super::Params::defaults_for(kind.key);
         defaults.0.extend(def.params.0.clone());
         def.params = defaults;
@@ -45,22 +42,6 @@ fn canonical_definitions(defs: &[LayerDef], dims: Option<(u8, u8)>) -> Result<Ve
             if n == 0 || def.region.iter().any(|&i| i as usize >= n)
                 || (kind.key == "custom" && def.frame.len() != n) {
                 return Err(ApplyError::InvalidSpec("layer does not fit its surface".into()));
-            }
-        }
-        for frame in &def.spectrum.seq {
-            if !frame.hold.is_finite() || frame.hold < 0.0 || !frame.fade.is_finite() || frame.fade < 0.0
-                || frame.palette.stops.iter().any(|s| !s.at.is_finite() || !(0.0..=1.0).contains(&s.at))
-                || frame.palette.stops.windows(2).any(|stops| stops[0].at > stops[1].at) {
-                return Err(ApplyError::InvalidSpec("invalid spectrum timing or stop position".into()));
-            }
-            let (speed, a, b): (f32, f32, f32) = match frame.palette.motion {
-                crate::spectrum::Motion::Hold => (0.0, 0.0, 0.0),
-                crate::spectrum::Motion::Drift { speed } | crate::spectrum::Motion::Cycle { speed } => (speed, 0.0, 0.0),
-                crate::spectrum::Motion::Breathe { speed, depth } => (speed, depth, 0.0),
-                crate::spectrum::Motion::Flow { speed, chaos } => (speed, chaos, 0.0),
-            };
-            if !speed.is_finite() || !a.is_finite() || !b.is_finite() {
-                return Err(ApplyError::InvalidSpec("non-finite spectrum motion".into()));
             }
         }
     }

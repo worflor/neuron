@@ -149,16 +149,27 @@ impl DispatchExecutor {
         trigger: &Trigger,
         intents: &mut impl IntentRunner,
     ) -> Option<DispatchOutcome> {
+        self.fire_with_capture(engine, trigger, intents, Context::capture)
+    }
+
+    fn fire_with_capture(
+        &mut self,
+        engine: &Engine,
+        trigger: &Trigger,
+        intents: &mut impl IntentRunner,
+        capture: impl FnOnce() -> Context,
+    ) -> Option<DispatchOutcome> {
         let matched = {
             let _t = crate::latency::start(&crate::latency::RESOLVE);
             engine.resolve(trigger)
         };
-        if matched.is_empty() {
-            return None;
-        }
-        let ctx = if matched.iter().any(|r| r.action.needs_context()) {
+        let first = matched.first()?;
+        // A leading Echo replays history. Later echoes replay an action already in this batch.
+        let echo_needs_context = matches!(first.action, Action::Echo)
+            && self.last_action.as_ref().is_some_and(Action::needs_context);
+        let ctx = if echo_needs_context || matched.iter().any(|r| r.action.needs_context()) {
             let _t = crate::latency::start(&crate::latency::CTX_CAPTURE);
-            Context::capture()
+            capture()
         } else {
             Context::default()
         };
@@ -338,6 +349,28 @@ mod tests {
             .fire(&engine, &Trigger::MicTap, &mut intents)
             .expect("echo fires");
         assert_eq!(echoed.action, "nothing to echo yet");
+    }
+
+    #[test]
+    fn echo_captures_fresh_context_for_a_window_screenshot() {
+        let original = Trigger::AppFocus { app: "test".into() };
+        let echo = Trigger::MicTap;
+        let engine = Engine::from_rules(vec![
+            Rule::new(original.clone(), Action::Screenshot {
+                target: crate::screenshot::CaptureTarget::Window, path: None, clipboard: false,
+            }),
+            Rule::new(echo.clone(), Action::Echo),
+        ]);
+        let mut exec = DispatchExecutor::new();
+        let mut captures = 0;
+        let mut capture = || {
+            captures += 1;
+            Context::default()
+        };
+        exec.fire_with_capture(&engine, &original, &mut NullIntents, &mut capture).unwrap();
+        let replay = exec.fire_with_capture(&engine, &echo, &mut NullIntents, &mut capture).unwrap();
+        assert!(replay.action.starts_with("echo -> screenshot"));
+        assert_eq!(captures, 2);
     }
 
     #[test]

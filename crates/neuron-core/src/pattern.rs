@@ -1232,17 +1232,12 @@ impl Pattern for Uniform {
     }
 }
 
-/// Axis: a gradient laid along one axis that SCROLLS over time — the "wave" shape. Each cell's `u` is
-/// its position along the chosen axis, shifted by `t * speed`, so a static gradient spectrum slides
-/// across the board. Intensity is full; depth comes from the spectrum. The colour is entirely the
-/// spectrum's job (rainbow by default).
+/// A gradient that scrolls along the chosen direction at full intensity.
 #[derive(Default)]
 pub struct Axis {
     direction: u8,
     speed: f32,
-    // integrated SCROLL phase (Sparkle idiom). The old `t * speed` slid the gradient by the never-reset
-    // epoch × the LIVE speed — so editing speed rescaled the whole accrued shift and TELEPORTED the wave
-    // (a jump proportional to uptime). We integrate speed·dt instead; the value wraps naturally in [0,1).
+    // Integrate speed over time so edits preserve phase. The wrap also accommodates mirrored palettes.
     shift_phase: f64,
     last_t: Duration,
 }
@@ -1283,7 +1278,8 @@ impl Pattern for Axis {
                     3 => y as f32 / rf,
                     _ => x as f32 / cf,
                 };
-                cells[y * c + x] = Cell::new(pos + shift, 1.0);
+                // A fixed palette sample moves towards higher position as phase increases.
+                cells[y * c + x] = Cell::new(pos - shift, 1.0);
             }
         }
         Field::Scalar(cells)
@@ -3429,7 +3425,7 @@ fn render_load_meter(source: u8, cpu: f32, ram: f32, breath: f32, r: usize, c: u
 /// the first capture the grid is black and the board idles dark. The hard-won Ambient, re-expressed.
 #[derive(Default)]
 pub struct Screen {
-    prev: Vec<Rgb>,
+    prev: Vec<[f32; 3]>,
     dims: (u8, u8),
     speed: f32,
     saturation: f32,
@@ -3446,7 +3442,7 @@ impl Pattern for Screen {
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
         let n = rows as usize * cols as usize;
         if self.dims != (rows, cols) {
-            self.prev = vec![Rgb::BLACK; n];
+            self.prev = vec![[0.0; 3]; n];
             self.dims = (rows, cols);
             // anchor one reference tick back so the change frame eases a single step (as the old
             // per-frame `ease` did) instead of stalling at dt=0
@@ -3478,8 +3474,7 @@ impl Pattern for Screen {
         self.last_t = t;
         let k = 1.0 - (1.0 - ease).powf(60.0 * dt);
         let boost = (self.saturation - 1.0).max(0.0);
-        self.prev = render_ambient(&grid, gc, gr, &self.prev, rows, cols, k, boost);
-        Field::Color(self.prev.clone())
+        Field::Color(render_ambient(&grid, (gc, gr), &mut self.prev, (rows, cols), k, boost))
     }
 }
 
@@ -3525,26 +3520,18 @@ impl Pattern for StaticFrame {
 
 }
 
-/// The pure Ambient renderer (no capture I/O) — maps each board cell to its matching SCREEN ZONE and
-/// eases the previous frame toward it (gentle temporal smoothing). `ease` is the per-frame lerp factor,
-/// `boost` the saturation amount. Deterministic + testable; an all-black grid → a dark board (honest).
-#[allow(clippy::too_many_arguments)]
+/// Sample the screen grid and ease towards it. Keep fractional channels in the smoothing
+/// state so rounding a displayed frame cannot stall the next step.
 fn render_ambient(
     grid: &[Rgb],
-    gcols: usize,
-    grows: usize,
-    prev: &[Rgb],
-    rows: u8,
-    cols: u8,
+    (gcols, grows): (usize, usize),
+    prev: &mut [[f32; 3]],
+    (rows, cols): (u8, u8),
     ease: f32,
     boost: f32,
 ) -> Vec<Rgb> {
     let (r, c) = (rows as usize, cols as usize);
-    let n = r * c;
-    let mut out = vec![Rgb::BLACK; n];
-    if n == 0 {
-        return out;
-    }
+    let mut out = Vec::with_capacity(r * c);
     let ease = ease.clamp(0.0, 1.0);
     for y in 0..r {
         let ny = if r > 1 { y as f32 / (r as f32 - 1.0) } else { 0.5 };
@@ -3552,8 +3539,12 @@ fn render_ambient(
             let nx = if c > 1 { x as f32 / (c as f32 - 1.0) } else { 0.5 };
             let zone = crate::screen_ambient::sample_grid(grid, gcols, grows, nx, ny);
             let target = crate::screen_ambient::boost_saturation(zone, boost);
-            let prev_cell = prev.get(y * c + x).copied().unwrap_or(Rgb::BLACK);
-            out[y * c + x] = Rgb::lerp(prev_cell, target, ease);
+            let prev_cell = &mut prev[y * c + x];
+            for (channel, target) in prev_cell.iter_mut().zip([target.r, target.g, target.b]) {
+                *channel += (f32::from(target) - *channel) * ease;
+            }
+            let [r, g, b] = prev_cell.map(|channel| channel.round() as u8);
+            out.push(Rgb::new(r, g, b));
         }
     }
     out
@@ -4915,6 +4906,19 @@ mod tests {
     }
 
     #[test]
+    fn wave_scrolls_in_the_direction_of_its_arrow() {
+        for (direction, from, to) in [(0_u8, 0, 1), (1, 4, 3), (2, 20, 15), (3, 0, 5)] {
+            let mut layer = preset_layer("wave").unwrap();
+            layer.params.set("direction", f32::from(direction));
+            let mut compositor = Compositor::from_defs(&[layer]);
+            let initial = compositor.render(5, 5, 0.0);
+            let shifted = compositor.render(5, 5, 1.0); // 0.2 palette turns, one cell on this grid
+            assert_eq!(initial[from], shifted[to], "direction {direction}");
+            assert_ne!(initial[from], shifted[from], "direction {direction} moved");
+        }
+    }
+
+    #[test]
     fn radial_domes_intensity_from_hub_to_rim() {
         let mut rad = Radial::default();
         rad.configure(&Params::defaults_for("radial"));
@@ -5591,12 +5595,21 @@ mod tests {
 
     #[test]
     fn screen_mirrors_the_grid_directly() {
-        // a 1×1 red screen, eased fully in one step → a red board; the Screen pattern emits a Color field.
-        let out = render_ambient(&[Rgb::new(255, 0, 0)], 1, 1, &[Rgb::BLACK], 1, 1, 1.0, 0.0);
-        assert_eq!(out[0], Rgb::new(255, 0, 0));
-        // an all-black grid → a dark board (honest, never faked).
-        let dark = render_ambient(&[Rgb::BLACK], 1, 1, &[Rgb::new(9, 9, 9)], 1, 1, 1.0, 0.0);
-        assert_eq!(dark[0], Rgb::BLACK);
+        let mut prev = [[0.0; 3]];
+        for color in [Rgb::new(255, 0, 0), Rgb::BLACK] {
+            assert_eq!(render_ambient(&[color], (1, 1), &mut prev, (1, 1), 1.0, 0.0), [color]);
+        }
+    }
+
+    #[test]
+    fn ambient_converges_even_when_a_single_step_rounds_away() {
+        let mut prev = [[0.0; 3]];
+        for target in [Rgb::new(255, 20, 1), Rgb::BLACK] {
+            for _ in 0..30 {
+                render_ambient(&[target], (1, 1), &mut prev, (1, 1), 0.25, 0.0);
+            }
+            assert_eq!(render_ambient(&[target], (1, 1), &mut prev, (1, 1), 0.25, 0.0), [target]);
+        }
     }
 
     // ── the COMPOSITOR — pattern × spectrum, region, blend ──────────────────────────────────────

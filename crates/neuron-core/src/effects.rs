@@ -214,23 +214,29 @@ pub fn breathe_shape(phase: f32) -> f32 {
 /// back to a pleasant aurora green (≈150°) rather than collapsing to red.
 #[must_use]
 pub fn rgb_hue(c: Rgb) -> f32 {
+    let (hue, saturation, value) = rgb_to_hsv(c);
+    if saturation * value < 0.02 { 150.0 } else { hue }
+}
+
+/// HSV coordinates with the hue of every chromatic colour preserved.
+pub(crate) fn rgb_to_hsv(c: Rgb) -> (f32, f32, f32) {
     let r = f32::from(c.r) / 255.0;
     let g = f32::from(c.g) / 255.0;
     let b = f32::from(c.b) / 255.0;
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     let d = max - min;
-    if d < 0.02 {
-        return 150.0; // no chroma → default aurora green
-    }
-    let h = if max == r {
+    let h = if d == 0.0 {
+        0.0
+    } else if max == r {
         60.0 * ((g - b) / d).rem_euclid(6.0)
     } else if max == g {
         60.0 * ((b - r) / d + 2.0)
     } else {
         60.0 * ((r - g) / d + 4.0)
     };
-    h.rem_euclid(360.0)
+    let s = if max == 0.0 { 0.0 } else { d / max };
+    (h.rem_euclid(360.0), s, max)
 }
 
 /// Rotate a colour's HUE by `deg` degrees, preserving its saturation/value. A near-grey colour (no
@@ -240,13 +246,11 @@ pub fn jitter_hue(base: Rgb, deg: f32) -> Rgb {
     if deg == 0.0 {
         return base;
     }
-    let (rf, gf, bf) = (f32::from(base.r) / 255.0, f32::from(base.g) / 255.0, f32::from(base.b) / 255.0);
-    let max = rf.max(gf).max(bf);
-    let min = rf.min(gf).min(bf);
-    if max - min < 0.02 {
+    let (h, s, v) = rgb_to_hsv(base);
+    if s * v < 0.02 {
         return base; // no chroma → nothing to rotate
     }
-    Rgb::from_hsv(rgb_hue(base) + deg, (max - min) / max, max)
+    Rgb::from_hsv(h + deg, s, v)
 }
 
 #[cfg(test)]

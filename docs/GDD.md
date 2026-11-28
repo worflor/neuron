@@ -103,7 +103,7 @@ The offers come from [Luma-T](https://huggingface.co/woflo/Luma-T), a learned co
 | `wildlife` | a seeded Conway habitat: little colonies age, contact feeds exact keys, and the palette follows spring, summer, autumn, and winter |
 | `tidepool` | shallow sunlit water: 2D wave tank with reflective boundary walls, directional wakes, held-key diffraction, colliding seafoam, and Snell's-law caustic photon focusing |
 | `aurora` | a multi-octave flow field under an animated, settable aurora palette |
-| `wave` / `cycle` | a rolling, or board-wide, hue: a two-colour gradient or the full spectrum, your call |
+| `wave` / `cycle` | a hue rolling in the chosen direction, or a board-wide hue cycle |
 | `cascade` / `comet` | rain and shooting streaks with real head→tail gradients (type the key a comet's head sits on to *break* it); comet's light painting leaves a long fading trail |
 | `starlight` / `reactive` / `ripple` | stars twinkling and fading, the key you pressed lighting up, rings spreading from each strike |
 | `audio meter` / `pulse` | your live output *or mic* peak, or live CPU and RAM, painted low→high |
@@ -114,6 +114,9 @@ The offers come from [Luma-T](https://huggingface.co/woflo/Luma-T), a learned co
 | `miclight` | lights wherever you paint it while your mic is muted, or while it's hot |
 | `modeheld` | lights while a hold layer or sniper is engaged |
 | `signal` | a light your macros drive directly: `neuron.signal(n, v)` |
+
+Palette drift with a clamp boundary stays at the endpoint once it reaches it. Wrap and mirror boundaries keep the palette moving.
+Saving preserves exact stop positions and keyframe settings, even with a single stop or frame.
 
 the catalog groups presets by what feeds them: pure light shows, ones that react to your keys, and ones reading a live feed. Wildlife runs without live input and uses the same 64-second seasonal loop for its biology and four-frame default palette. A faint habitat glow follows its sunlight and soil even when colonies empty. Its key reactions use the passive read-side keyboard edge ring when the resident pump is available; polling-only surfaces keep best-effort behavior.
 
@@ -164,7 +167,7 @@ releasing one input drops only *its* layer, so two held layers don't stomp each 
 
 **app-aware switching** is a tiny read-only query of the foreground exe (no hooks): a rule like `valorant → game profile` fires on `valorant.exe` by substring. rules are read top to bottom and the first match wins; name a fallback profile and closing the game puts you back on it, which is the half synapse gets right and most remaps forget.
 
-**the radial menu** is the simple end of spellweaving: hold, flick a direction, release, with a custom hand-motion engine tracking your hand in the air as you cast.
+**the radial menu** is the simple end of spellweaving: hold, flick a direction, release. The most recent part of the stroke carries more weight, and adding samples along a straight segment leaves its vote unchanged.
 
 ### controllers and anything else with buttons
 
@@ -199,7 +202,7 @@ because a resolved weave is just another `Trigger`, it dispatches through the sa
 - **knockback**: a rhythm familiar. you drum on the cast trigger while idle or in queue, and a spectral twin knocks your rhythm back with a small flourish for you to finish. there's no difficulty: you play, and the twin adapts to your rhythm.
 - **control**: a quick wheel of system state. which network you're on (ethernet/wifi + SSID + whether you're actually online), your current output device, and a bluetooth toggle, all from instant win32 reads.
 
-and since every one of these is just an `Action`, the palette is full of plainer ones you can hang off *any* trigger, weave or not: autofire/turbo, media keys, lock, sleep, **echo** ("do that again", replay the last action), **ghost-paste** (the clipboard typed as real keystrokes, so it lands in game chats and RDP), **clipboard transform** (ordered text operations, including one stored Python macro), a portable **pocket** clipboard that carries every format and can persist to disk, and **curtain**, a panic privacy overlay across every monitor.
+and since every one of these is just an `Action`, the palette is full of plainer ones you can hang off *any* trigger, weave or not: autofire/turbo, media keys, lock, sleep, **echo** ("do that again", replay the last action in the current context), **ghost-paste** (the clipboard typed as real keystrokes, so it lands in game chats and RDP), **clipboard transform** (ordered text operations, including one stored Python macro), a portable **pocket** clipboard that carries every format and can persist to disk, and **curtain**, a panic privacy overlay across every monitor.
 
 new input is the whole reason for building an engine instead of a settings panel.
 
