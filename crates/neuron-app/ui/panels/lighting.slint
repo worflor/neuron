@@ -72,6 +72,8 @@ component FixText inherits Text {
     opacity: root.stale ? 0.4 : 1.0;
     animate opacity { duration: Theme.settle; easing: ease-out; }
     changed settled => { if (fta.has-hover && !root.stale) { root.hovered(true); } }
+    // going stale under the pointer lets go of the preview it was showing
+    changed stale => { if (root.stale && fta.has-hover) { root.hovered(false); } }
     font-family: Theme.mono;
     font-size: Theme.fs-small;
     vertical-alignment: center;
