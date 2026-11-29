@@ -72,6 +72,7 @@ never touch the user's.
 | How it's built — runtime model, dispatch flow, safety contracts, risks | [`docs/TDD.md`](docs/TDD.md) |
 | The protocol hub's design | [`docs/reference/PROTOCOL-HOST.md`](docs/reference/PROTOCOL-HOST.md) |
 | What actually works today, honestly graded | [`docs/STATUS.md`](docs/STATUS.md) |
+| Luma-T's model, architecture and evaluation | [Luma-T model card](https://huggingface.co/woflo/Luma-T); the native implementation is in [`crates/neuron-core/src/assist/learned.rs`](crates/neuron-core/src/assist/learned.rs), and picker behaviour is in [GDD: lighting](docs/GDD.md#lighting) |
 | The wire facts and the evidence behind each | [`crates/neuron-core/protocol/ledger.toml`](crates/neuron-core/protocol/ledger.toml); the user-facing proven / gated / absent table is in the README |
 | What changed in each release | [`CHANGELOG.md`](CHANGELOG.md); the trust and threat model is [`SECURITY.md`](SECURITY.md) |
 | End-user questions: install, update, uninstall, troubleshooting | [`docs/FAQ.md`](docs/FAQ.md) |

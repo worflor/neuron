@@ -19,7 +19,7 @@ i don't run Synapse anymore. neuron handles my Naga V2 Pro and BlackWidow Chroma
 | **status** | Windows beta, daily-driven on the Naga V2 Pro and BlackWidow Chroma V2. got other Razer gear? [help test it](#help-neuron-on-your-hardware) |
 | **platforms** | Windows 10/11 download. Linux builds from source and hasn't run on Razer hardware yet. no macOS backend |
 | **under the hood** | shared trigger → action engine; verified hardware reads/writes; an [evidence ledger](crates/neuron-core/protocol/ledger.toml) for the protocol |
-| **docs** | [features (GDD)](docs/GDD.md) · [architecture (TDD)](docs/TDD.md) · [project status](docs/STATUS.md) |
+| **docs** | [features (GDD)](docs/GDD.md) · [architecture (TDD)](docs/TDD.md) · [project status](docs/STATUS.md) · [Luma-T model card](https://huggingface.co/woflo/Luma-T) |
 | **license** | mostly GPL-3.0-or-later with an exception; some research components have separate community-source terms. [details](LICENSE.md) |
 
 ---
@@ -28,7 +28,7 @@ i don't run Synapse anymore. neuron handles my Naga V2 Pro and BlackWidow Chroma
 
 i've been through Synapse 1, 2, 3... and then 4 showed up and wanted to tell me when to update my mouse software. i said nuh uh. i like my Razer hardware. i just got tired of what came with controlling it.
 
-i wanted the basic stuff to work without an account, background clutter or having to fight a settings app. then i wanted better lighting. then i wanted to cast spells with my mouse, and somehow ended up training a small neural network to help pick palette colours. you can probably see where this went :P
+i wanted the basic stuff to work without an account, background clutter or having to fight a settings app. then i wanted better lighting. then i wanted to cast spells with my mouse, and somehow ended up training [Luma-T](#luma-t-autocomplete-for-the-colour-picker), a small neural network to help pick palette colours. you can probably see where this went :P
 
 
 ## the idea: `trigger → action`
@@ -73,7 +73,7 @@ the short tour. each line links into [the feature doc](docs/GDD.md), which has t
 
 yes, the app built to escape a 2GB mouse driver now has an AI in the colour picker.
 
-**[Luma-T](docs/GDD.md#lighting)** is a 663k-parameter generative colour model built right into neuron, designed to collaborate with you while you edit and play with your lighting. it doesn't even need a GPU or an internet connection. two small models work side by side in real time: a **592k colour model** that imagines where your palette could go next, and a **70k taste model** that decides what's actually worth showing you. both fit in under 3 MB.
+**[Luma-T](https://huggingface.co/woflo/Luma-T)** is a 663k-parameter generative colour palette model i trained for neuron, built right into its picker to collaborate with you while you edit and play with your lighting. it doesn't even need a GPU or an internet connection. two small models work side by side in real time: a **592k set transformer palette core** that imagines where your palette could go next, and a **70k taste model** that decides what's actually worth showing you. both fit in under 3 MB.
 
 - **see what it's thinking.** colours that feel out of place get an amber squiggle, like a spellchecker's. behind the colour square, faint contour rings trace where stronger fits live, and hills along the hue bar point toward matching hues.
 - **preview in an instant.** auto-predict suggestions for the colour you're editing land right inside the square as dots; full-palette adjustments appear as pills underneath. hover to try them live across your palette and gear, click to keep (or from the keyboard: `Tab` to preview, `Tab` or `Enter` to keep), `Esc` to let go, or `hold` any colour to lock it down.
