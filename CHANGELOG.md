@@ -1,17 +1,34 @@
 # changelog
 
-## unreleased
-fixes from a deep dive into 0.1.9.
+## 0.2.0 · 2026-12-01
+beyond Razer. Logitech mice and keyboards and QMK boards have been learned on plug-in since 0.1.9, still early and not yet on real hardware, and this one makes them safe to plug in. the rest is a bug hunt: keys your binds send reach games, and holds, saves and binds stay put.
 
 ### better
+- **by the way: not just Razer.** Logitech (plugged in or on a receiver) and QMK keyboards with VIA get a row, a name, battery, DPI, brightness and colour, learned from the wire. they only ever get their own commands now.
+- **one neuron at a time.** opening it again brings the running one forward.
 - **quiet devices.** show up on the first try, with **try again**.
-- **dark keyboards.** a keyboard whose lighting never answered says so on its row. (#33, #23)
+- **dark keyboards.** say so on their row. (#33, #23)
+- **app rules.** Store apps get their own, and switching to neuron's window doesn't count as leaving your game.
 
 ### fixed
-- **updates.** dismissing stops the download, errors say what went wrong, and a version that hangs still rolls back.
-- **reports.** scrub your name and paths out of device evidence.
-- **BOUND macros.** refuse `str.format`; use an f-string.
-- **small fixes.** in device checks, Logitech readings and lighting layers.
+mostly input, holds and saves.
+- **QMK boards.** selecting one could send it a Razer command that VIA reads as "jump to bootloader". neuron never sends one brand another brand's bytes now, and Logitech and QMK lighting paints with connections on.
+- **keys in games.** keys from binds and macros carry real scan codes, so games see them. (#35)
+- **wireless mice.** press-to-bind takes the button you pressed, and the Basilisk V3 X HyperSpeed lights at the LED OpenRGB uses. unverified on one. (#35)
+- **push-to-talk.** puts back the right mic, in the right state, even with two binds on it. (#8)
+- **stuck holds.** layers, keys, mics and sniper let go after binding, unplugging or a macro cut short, and the tray HyperShift latch sticks.
+- **sniper and DPI.** `dpi = 0` means 400, a DPI you change mid-hold stands, and a profile applied while the mouse slept lands when it wakes.
+- **your binds.** an edit refuses a `gui.rules.toml` it can't read, so it can't save over the rest.
+- **saves.** profiles with a stray space or one bad value behave, and a damaged `gestures.json`, `feel-intent.toml`, `badges.toml`, whiteboard or macro store is backed up before neuron starts fresh.
+- **casting.** knockback survives a cast, pinned windows stay pinned, precision wheels turn dials, primes give up after 15 s, and the lit wedge is the one that fires.
+- **lighting.** a board that comes back gets repainted, Wave follows its arrow, Ambient fades to black, Fire and Comet density use the whole slider, and palettes keep their stops.
+- **Chroma.** fades back when a game exits, clears when you turn it off, and refuses bad colours.
+- **typos.** a mistyped action word is refused (`kill:hovr` used to close the app in front). on the CLI, out-of-range values are refused too, and a failed apply or install exits 1.
+- **updates.** dismiss cancels the download, errors say what went wrong, and a hang still rolls back to the last version that worked.
+- **small fixes.** report scrubbing, BOUND `str.format`, Echo, flicks, device checks and Logitech DPI.
+
+### thanks
+thanks to @bettmitkasten-cell (#35) for reporting their Basilisk V3 X HyperSpeed, which turned up the game-key, capture and lighting bugs.
 
 ## 0.1.9 · 2026-11-18
 plug in and go. neuron learns more devices on its own, and the lighting layers spot what's hiding what and offer a fix.
