@@ -164,10 +164,7 @@ fn board_path() -> std::path::PathBuf {
 
 fn board_load() -> (Pen, Vec<Pen>) {
     use std::sync::atomic::Ordering::SeqCst;
-    let doc: BoardDoc = std::fs::read_to_string(board_path())
-        .ok()
-        .and_then(|s| toml::from_str(&s).ok())
-        .unwrap_or_default();
+    let doc: BoardDoc = neuron::salvage::read_preserving(&board_path(), |s| toml::from_str(s).ok()).unwrap_or_default();
     PAL_PIN.store(doc.pinned, SeqCst);
     if doc.px != i32::MIN && doc.py != i32::MIN {
         PAL_POS.store(pack_pos(doc.px, doc.py), SeqCst);

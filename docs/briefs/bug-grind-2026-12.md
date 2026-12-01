@@ -234,6 +234,38 @@ each entry names what changed and what is still unverified on hardware.
 - The overlay's wedge highlight used a midpoint approximation of the commit's direction
   integral; it calls `radial::intent_vector` itself.
 
+### Third pass: device families (Opus audit)
+- Raw razer_report codes reached VIA and HID++ devices through `Device::exec_dynamic`. VIA reads
+  the class byte as its command id: the settings pane's lift-off read (0x0B) is VIA's bootloader
+  jump and the idle read (0x07) a custom-value SET, sent whenever a VIA board's row loaded its
+  settings; the backup sweep walked 0x00..0x0F. HID++ read it as a feature index. Raw codes now
+  only reach `razer` / `razer-audio` defs (`dialect::speaks_razer_codes`); a family's own named
+  commands are unaffected. The settings snapshot, backup and sleep timer skip the families.
+- With host connections on, the bridge took a family device's lighting and sent it razer row
+  frames, so it went dark or froze. Family devices now paint through `neuron::family`.
+- A VIA board (no firmware or DPI getter) read as disconnected; any answered read marks a row
+  reachable. HID++ silence is a typed `NoReply`. The Logitech check asks for the same battery
+  and DPI features adoption uses. The ledger's "HID++ writes are absent" entry was stale.
+- Not changed, recorded in STATUS: one row per receiver (not per slot), feature indices frozen at
+  adoption, host mode setting a Logitech mouse's onboard DPI aside, and no re-take of a family
+  device that sleeps or replugs mid-session. Each touches a family write path and needs hardware.
+- Design gaps logged: HID++ charging, device-pushed HID++ events, a rumble action on the spine.
+
+### Test instruments added
+Each one is aimed at a class of bug the sweeps found, and each was checked against the bug it
+targets (the knob sweep flags the old Fire curve; the lint finds its two allowed loaders).
+- `authoring::a_typo_is_refused_not_turned_into_the_fallback`: every palette action either
+  refuses a junk word or is named as free text or paramless. It found `kill`/`banish`/`pin`
+  (typo picked the focused window), `ghost-paste`, `momentary-mic`, `mute` and summon modes.
+- `pattern::every_range_knob_moves_the_output_across_its_travel`: renders every self-running
+  pattern across 25 points of each range knob and fails on a dead stretch.
+- `testsupport::no_file_parse_falls_back_to_a_default_unseen`: a workspace lint for a file parse
+  that turns an error into a default. It found `badges.toml`, `board.toml` and macro state, now
+  read through `salvage::read_preserving`.
+- `cli::a_rejected_command_writes_nothing` and `cli::an_unreadable_binds_file_survives_every_edit`:
+  the real binary against a scratch run root, snapshotted byte for byte around each rejection.
+- `via::razer_codes_never_reach_a_via_board`.
+
 ### Leads closed
 - Synthesis wrote a file from a sweep a wireless mouse dozed off partway through (no `dpi`, so
   no event reader, for good). The sweep is trusted only if the device still answers the

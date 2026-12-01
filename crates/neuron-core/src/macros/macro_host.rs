@@ -2447,12 +2447,13 @@ fn macro_state_lock(id: &str) -> Arc<Mutex<()>> {
         .clone()
 }
 
+/// A macro's stored values. Each store writes the whole map back, so a file that won't parse is
+/// kept beside it before it's started over.
 fn macro_state_read(id: &str) -> serde_json::Map<String, Value> {
-    std::fs::read_to_string(macro_state_path(id))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+    crate::salvage::read_preserving(&macro_state_path(id), |s| {
+        serde_json::from_str::<Value>(s).ok().and_then(|v| v.as_object().cloned())
+    })
+    .unwrap_or_default()
 }
 
 fn macro_state_write(id: &str, map: &serde_json::Map<String, Value>) -> Result<(), String> {

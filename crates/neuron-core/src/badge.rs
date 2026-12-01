@@ -132,9 +132,8 @@ fn with_book<T>(f: impl FnOnce(&mut Book) -> T) -> T {
     let book = guard.get_or_insert_with(Book::default);
     let p = path();
     if book.loaded.as_ref() != Some(&p) {
-        book.user = std::fs::read_to_string(&p)
-            .ok()
-            .and_then(|s| toml::from_str::<File>(&s).ok())
+        // `set` saves the whole map back, so a file that won't parse is kept before it's replaced.
+        book.user = crate::salvage::read_preserving(&p, |s| toml::from_str::<File>(s).ok())
             .map(|f| f.device.into_iter().filter_map(|(k, v)| Some((u16::from_str_radix(&k, 16).ok()?, v))).collect())
             .unwrap_or_default();
         book.loaded = Some(p);

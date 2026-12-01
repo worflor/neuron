@@ -625,6 +625,64 @@ mod conventions {
     //
     // All Windows synthesis, including intercept replay and teleport's foreground whisper,
     // reaches one arm-gated sink in neuron-core. An extra raw call fails this audit.
+    // ── convention regression: a file that won't parse is never silently read as empty ──────────
+    //
+    // `gui.rules.toml`, `gestures.json`, `feel-intent.toml`, `badges.toml`, `board.toml` and macro
+    // state all lost data the same way: a parse error became `unwrap_or_default()`, and the next
+    // save wrote the empty value over the user's file. Config goes through `SalvageLoad`, a strict
+    // loader, or `salvage::read_preserving`. A read-only lenient load is allowed by name below.
+    #[test]
+    fn no_file_parse_falls_back_to_a_default_unseen() {
+        const READ_ONLY: &[(&str, &str)] = &[
+            ("authoring.rs", "fn load_gui_rules"), // display only; every mutator uses try_load_gui_rules
+            ("setup.rs", "fn badges_table"),        // dump only; nothing saves from it
+        ];
+        let root = workspace_root();
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(root.join("crates")).expect("workspace crates directory") {
+            let src = entry.expect("crate entry").path().join("src");
+            if src.is_dir() {
+                collect_rs_files(&src, &mut files);
+            }
+        }
+        let mut found = Vec::new();
+        let mut allowed_seen = vec![false; READ_ONLY.len()];
+        for file in &files {
+            let Ok(content) = std::fs::read_to_string(file) else { continue };
+            let production = strip_test_region(&content);
+            for (at, _) in production.match_indices("from_str") {
+                // the parse's statement (on to the next `;`) falls back to a default, in a function
+                // that reads a file (from its `fn` to that point)
+                let fn_start = production[..at].rfind("fn ").unwrap_or(0);
+                let end = production[at..].find(';').map_or(production.len(), |i| at + i);
+                let reads_a_file = production[fn_start..end].contains("read_to_string")
+                    || production[fn_start..end].contains("fs::read(");
+                if !(reads_a_file && production[at..end].contains("unwrap_or_default()")) {
+                    continue;
+                }
+                let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let func = production[..at].rfind("fn ").map_or("", |i| {
+                    let line_end = production[i..].find('(').map_or(i, |j| i + j);
+                    &production[i..line_end]
+                });
+                if let Some(i) = READ_ONLY.iter().position(|(f, fun)| *f == name && func == *fun) {
+                    allowed_seen[i] = true;
+                    continue;
+                }
+                found.push(format!("{}: {func}", file.display()));
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "a file parse that turns an error into a default (and loses the file on the next save):\n{}",
+            found.join("\n")
+        );
+        // Each allowed loader must still be detected: proves the scan works, and drops stale entries.
+        for ((f, fun), seen) in READ_ONLY.iter().zip(allowed_seen) {
+            assert!(seen, "{f}: {fun} is no longer a lenient file parse; drop it from READ_ONLY");
+        }
+    }
+
     #[test]
     fn every_input_synth_call_is_arm_gated() {
         let root = workspace_root();

@@ -415,6 +415,23 @@ impl FrameSink for HidSink {
                 None => CoreRgb::BLACK,
             })
             .collect();
+        // The families (HID++, VIA) take whole frames through their own framing in
+        // `neuron::family`, which skips colours already shown; a razer row report means nothing
+        // to them. A refused paint drops the handle so the next frame re-takes the device.
+        if !self.light.protocol.is_razer() {
+            if self.last.as_deref() == Some(&px[..]) {
+                self.owed = false;
+                return;
+            }
+            if Lights::new(dev, self.light.clone()).paint_frame(&px).is_ok() {
+                self.last = Some(px);
+                self.owed = false;
+            } else {
+                self.dev = None;
+                self.skips = 32;
+            }
+            return;
+        }
         changed_rows_into(
             self.last.as_deref(),
             &px,

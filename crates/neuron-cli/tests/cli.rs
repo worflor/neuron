@@ -365,3 +365,79 @@ fn usage_errors_exit_2_in_plain_words_and_json() {
     let err: Value = serde_json::from_slice(&o.stderr).unwrap();
     assert!(err["error"].as_str().unwrap().contains("expected a whole number"), "{err}");
 }
+
+/// Every file under the run root, by path relative to it, with its bytes.
+fn snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(dir: &Path, root: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, root, out);
+            } else if let Ok(b) = std::fs::read(&p) {
+                out.insert(p.strip_prefix(root).unwrap().to_path_buf(), b);
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// CLI.md: "Nothing is written on a rejected command." Each command below is rejected, and the
+/// whole run root must be byte-for-byte what it was. A rejection that writes half its change first
+/// (the gain before a bad `--mute`) or pads a file (`wedge clear 5000`) fails here.
+#[test]
+fn a_rejected_command_writes_nothing() {
+    let r = Root::new("reject");
+    r.json(&["bind", "add", "--trigger", "mouse:4", "--action", "key:f5"]);
+    r.json(&["profile", "new", "game"]);
+    r.json(&["profile", "set", "game", "dpi=1600"]);
+    r.json(&["cast", "set", "--sectors", "8"]);
+    r.json(&["cast", "wedge", "set", "0", "--action", "key:1"]);
+    r.json(&["profile", "route", "add", "valorant", "game"]);
+    let before = snapshot(&r.0);
+    let rejected: &[&[&str]] = &[
+        &["bind", "add", "--trigger", "mouse:5", "--action", "mouse:rigth"],
+        &["bind", "add", "--trigger", "mouse:5", "--action", "system:slep"],
+        &["bind", "add", "--trigger", "mouse:5", "--action", "kill:hovr"],
+        &["bind", "add", "--trigger", "nonsense:5", "--action", "key:f5"],
+        &["bind", "rm", "7"],
+        &["cast", "wedge", "clear", "5000"],
+        &["cast", "wedge", "set", "9", "--action", "echo"],
+        &["cast", "set", "--sectors", "2"],
+        &["profile", "set", "game", "dpi=5"],
+        &["profile", "set", "game", "brightness=250"],
+        &["profile", "save", "fresh", "--dpi", "5"],
+        &["profile", "new", "game"],
+        &["profile", "delete", "nope", "--yes"],
+        &["profile", "route", "add", "valorant", "no-such-profile"],
+        &["feel", "timing", "--hold-ms", "0"],
+        &["config", "app", "set", "notif_volume", "loud"],
+    ];
+    for args in rejected {
+        let o = r.cmd(args);
+        assert!(!o.status.success(), "neuron {args:?} should be rejected");
+        assert!(snapshot(&r.0) == before, "neuron {args:?} was rejected but changed the run root");
+    }
+}
+
+/// A binds file this build can't read (one rule from a newer build) must survive every bind edit
+/// byte for byte: the edit is refused rather than saving the one new rule over all of them.
+#[test]
+fn an_unreadable_binds_file_survives_every_edit() {
+    let r = Root::new("unreadable");
+    r.json(&["bind", "add", "--trigger", "mouse:4", "--action", "key:f5"]);
+    let rules = r.0.join("profiles").join("gui.rules.toml");
+    let mut body = std::fs::read_to_string(&rules).unwrap();
+    body.push_str("\n[[rules]]\ntrigger = { type = \"from-a-newer-build\" }\naction = { type = \"noop\" }\n");
+    std::fs::write(&rules, &body).unwrap();
+    for args in [
+        &["bind", "add", "--trigger", "mouse:5", "--action", "key:f6"][..],
+        &["bind", "hold", "set", "--trigger", "mouse:5"],
+        &["sniper", "--trigger", "mouse:5", "--dpi", "400"],
+        &["bind", "rm", "0"],
+    ] {
+        let _ = r.cmd(args);
+        assert_eq!(std::fs::read_to_string(&rules).unwrap(), body, "neuron {args:?} rewrote a binds file it couldn't read");
+    }
+}

@@ -2965,8 +2965,8 @@ evidence = [
 key = "hidpp/mode/no-setters"
 dialect = "hidpp"
 kind = "mode"
-layout = "no HID++ setters are synthesized"
-meaning = "HID++ writes are absent: no unproven bytes."
+layout = "no HID++ setters are synthesized into a device file"
+meaning = "Adoption mints getters only. The lighting writes (0x8100 host mode, 0x8070 zone colour, 0x8081 per-key) are family code, each with its own entry and debt; no other HID++ write is sent."
 grade = "derived"
 evidence = [
   { kind = "source", src = "neuron", at = "crates/neuron-core/src/hidpp.rs", what = "neuron's policy" },

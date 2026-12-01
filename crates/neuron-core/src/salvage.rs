@@ -609,6 +609,19 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// the degraded-load `.bad` backup all go through here so the salvage path can never trip over (or
 /// preserve) a half-written file. The temp lives in the SAME directory (rename can't cross a
 /// filesystem) and carries a unique per-process sequence so concurrent writers never share a temp.
+/// Read a file a later save will overwrite, for a type with no field-by-field salvage. Absent
+/// reads as `None`; a file that won't decode has its bytes kept beside it (as [`SalvageLoad`]
+/// does) and reads as `None` too, so the caller's fresh start can't destroy what was there.
+#[must_use]
+pub fn read_preserving<T>(path: &Path, decode: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+    let bytes = std::fs::read(path).ok()?;
+    let parsed = std::str::from_utf8(&bytes).ok().and_then(decode);
+    if parsed.is_none() {
+        backup_degraded_bytes(path, &bytes);
+    }
+    parsed
+}
+
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty());

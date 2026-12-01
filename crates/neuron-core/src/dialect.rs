@@ -738,6 +738,14 @@ pub fn dialects() -> &'static [&'static dyn Dialect] {
     DIALECTS
 }
 
+/// Does this family frame commands as razer_report class/id pairs? Only these take the raw codes
+/// neuron's capability getters and setters are written in; another family reads the same bytes as
+/// its own commands (see [`crate::device::Device::exec_dynamic_tx`]).
+#[must_use]
+pub fn speaks_razer_codes(id: &str) -> bool {
+    matches!(id, "razer" | "razer-audio")
+}
+
 /// Resolve a dialect by its `DeviceDef.dialect` id. `None` for an id no family claims.
 #[must_use]
 pub fn by_id(id: &str) -> Option<&'static dyn Dialect> {

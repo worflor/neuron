@@ -2136,6 +2136,10 @@ pub fn read_perf_snapshot(pid: u16, unit: &str, dialect: &str) -> PerfSnapshot {
     let Some((def, i)) = resolve_plane(&reg, &infos, pid, unit, dialect) else {
         return snap;
     };
+    // Every read below is a razer_report getter (power, DPI table, lift-off, game mode).
+    if !neuron::dialect::speaks_razer_codes(&def.dialect) {
+        return snap;
+    }
     let Ok(d) = Device::open_path(def.clone(), i.pid, &i.path) else {
         return snap;
     };
@@ -2449,7 +2453,9 @@ fn read_device_state(
         cap_bright_set: def.supports(neuron::registry::Capability::SetBrightness),
         cap_scroll: def.supports(neuron::registry::Capability::SetScrollStage),
         cap_store: def.supports(neuron::registry::Capability::Storage),
-        cap_idle: def.supports(neuron::registry::Capability::Battery),
+        // The sleep timer is a razer_report power-class write; a battery alone doesn't make one.
+        cap_idle: def.supports(neuron::registry::Capability::Battery)
+            && neuron::dialect::speaks_razer_codes(&def.dialect),
         cap_plate: def.has_side_plates(),
         cap_game_mode: def.supports(neuron::registry::Capability::SetGameMode),
         adopting: false,
@@ -2479,6 +2485,7 @@ fn read_device_state(
         if let Ok(br) = cap::brightness_percent(&d) {
             st.brightness = format!("{br}%");
             st.brightness_n = Some(br);
+            st.connected = true; // a QMK board answers brightness and nothing above
         }
         if let Ok(b) = cap::battery_percent(&d) {
             // charge falls back to the LAST-KNOWN state on a read blip (never a phantom "unplugged"),
@@ -2490,6 +2497,7 @@ fn read_device_state(
             st.charging = charging;
             st.battery = format!("{b}%");
             st.battery_frac = Some((f32::from(b) / 100.0).clamp(0.0, 1.0));
+            st.connected = true;
             // passive scan (from_event = false): feed the edge-detector off this read we already
             // did — but only from the one designated unit per pid (the detector is pid-keyed;
             // two twins feeding it would interleave two batteries and fabricate edges).
@@ -2540,6 +2548,9 @@ fn icon_for(def: &DeviceDef) -> &'static str {
 fn snapshot_device(def: &DeviceDef, pid: u16, path: &transport::DevicePath) -> String {
     use neuron::backup::{GetterSnap, IfaceSnap, Snapshot};
     use neuron::discover;
+    if !neuron::dialect::speaks_razer_codes(&def.dialect) {
+        return format!("backup reads razer_report getters; {} speaks {}", def.name, def.dialect);
+    }
     let Ok(d) = Device::open_path(def.clone(), pid, path) else {
         return "device unreachable".into();
     };

@@ -412,12 +412,18 @@ impl GhostSpeed {
     }
     #[must_use]
     pub fn parse(s: &str) -> GhostSpeed {
-        match s.trim().to_lowercase().as_str() {
+        Self::parse_word(s).unwrap_or(GhostSpeed::Borderline)
+    }
+    /// The speed a word names (blank is the default); `None` for a word that names none.
+    #[must_use]
+    pub fn parse_word(s: &str) -> Option<GhostSpeed> {
+        Some(match s.trim().to_lowercase().as_str() {
             "instant" => GhostSpeed::Instant,
             "fast" => GhostSpeed::Fast,
             "normal" | "slow" => GhostSpeed::Normal,
-            _ => GhostSpeed::Borderline,
-        }
+            "" | "borderline" => GhostSpeed::Borderline,
+            _ => return None,
+        })
     }
 }
 
@@ -446,11 +452,17 @@ impl MomentaryMode {
     }
     #[must_use]
     pub fn parse(s: &str) -> MomentaryMode {
-        match s.trim().to_lowercase().as_str() {
+        Self::parse_word(s).unwrap_or(MomentaryMode::Flip)
+    }
+    /// The mode a word names (blank is flip); `None` for a word that names none.
+    #[must_use]
+    pub fn parse_word(s: &str) -> Option<MomentaryMode> {
+        Some(match s.trim().to_lowercase().as_str() {
             "talk" | "ptt" | "push-to-talk" => MomentaryMode::Talk,
             "mute" | "ptm" | "cough" => MomentaryMode::Mute,
-            _ => MomentaryMode::Flip,
-        }
+            "" | "flip" => MomentaryMode::Flip,
+            _ => return None,
+        })
     }
     /// Given the mic's rest mute-state, the `(while-held, on-release)` mute-states.
     #[must_use]
@@ -487,11 +499,17 @@ impl WindowPick {
     }
     #[must_use]
     pub fn parse(s: &str) -> WindowPick {
-        match s.trim().to_lowercase().as_str() {
+        Self::parse_word(s).unwrap_or(WindowPick::Focused)
+    }
+    /// The window a word picks (blank is the focused one); `None` for a word that picks none.
+    #[must_use]
+    pub fn parse_word(s: &str) -> Option<WindowPick> {
+        Some(match s.trim().to_lowercase().as_str() {
             "hover" | "under" | "cursor" => WindowPick::Hover,
             "behind" | "buried" | "hidden" => WindowPick::Behind,
-            _ => WindowPick::Focused,
-        }
+            "" | "focused" | "focus" | "front" => WindowPick::Focused,
+            _ => return None,
+        })
     }
 }
 
@@ -519,11 +537,17 @@ impl SummonMode {
     }
     #[must_use]
     pub fn parse(s: &str) -> SummonMode {
-        match s.trim().to_lowercase().as_str() {
+        Self::parse_word(s).unwrap_or(SummonMode::Focus)
+    }
+    /// The mode a word names (blank is focus); `None` for a word that names none.
+    #[must_use]
+    pub fn parse_word(s: &str) -> Option<SummonMode> {
+        Some(match s.trim().to_lowercase().as_str() {
             "here" => SummonMode::Here,
             "toggle" => SummonMode::Toggle,
-            _ => SummonMode::Focus,
-        }
+            "" | "focus" => SummonMode::Focus,
+            _ => return None,
+        })
     }
 }
 

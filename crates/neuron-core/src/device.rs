@@ -135,7 +135,7 @@ impl Device {
     /// Send a command, then busy-poll for the echoed reply until SUCCESS (or terminal error).
     /// Returns the 80-byte argument payload. Read-only commands are non-mutating.
     pub fn exec(&self, cmd: &CommandSpec) -> Result<[u8; 80]> {
-        self.exec_dynamic_tx(cmd.transaction_id.unwrap_or(self.def.transaction_id), cmd.class, cmd.id, cmd.size, &cmd.args)
+        self.on_wire(cmd.transaction_id.unwrap_or(self.def.transaction_id), cmd.class, cmd.id, cmd.size, &cmd.args)
     }
 
     /// Like `exec` but with caller-supplied class/id/size/args — needed for lighting, whose
@@ -162,6 +162,24 @@ impl Device {
         size: u8,
         args: &[u8],
     ) -> Result<[u8; 80]> {
+        // Raw class/id pairs are razer_report codes. Another family reads the same bytes as its
+        // own command space: VIA takes the class as its command id (0x0B, the lift-off getter's
+        // class, is VIA's bootloader jump; 0x07 is a custom-value SET), and HID++ takes it as a
+        // feature index. Those families run only the named commands their own definition holds.
+        self.dialect()?; // an unknown family is refused as such first
+        if !crate::dialect::speaks_razer_codes(&self.def.dialect) {
+            anyhow::bail!(
+                "{} speaks {}, not razer_report: raw command {class:#04x}/{id:#04x} refused",
+                self.def.name,
+                self.def.dialect
+            );
+        }
+        self.on_wire(transaction_id, class, id, size, args)
+    }
+
+    /// Frame and send through the device's own dialect. Named commands from the definition come
+    /// here directly; raw codes only via [`exec_dynamic_tx`](Self::exec_dynamic_tx)'s family check.
+    fn on_wire(&self, transaction_id: u8, class: u8, id: u8, size: u8, args: &[u8]) -> Result<[u8; 80]> {
         self.dialect()?
             .exec(self.transport.as_ref(), transaction_id, class, id, size, args)
     }
@@ -216,6 +234,10 @@ impl Device {
         let Ok(dialect) = self.dialect() else {
             return crate::dialect::Sent::Lost;
         };
+        // A lighting Report is razer_report framing; the families paint through `crate::family`.
+        if !crate::dialect::speaks_razer_codes(&self.def.dialect) {
+            return crate::dialect::Sent::Lost;
+        }
         dialect.exec_fast(
             self.transport.as_ref(),
             tx,
@@ -261,7 +283,7 @@ impl Device {
             .def
             .command(name)
             .with_context(|| format!("device '{}' has no command '{}'", self.def.name, name))?;
-        self.exec_dynamic_tx(cmd.transaction_id.unwrap_or(self.def.transaction_id), cmd.class, cmd.id, cmd.size, args)
+        self.on_wire(cmd.transaction_id.unwrap_or(self.def.transaction_id), cmd.class, cmd.id, cmd.size, args)
     }
 }
 

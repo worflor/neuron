@@ -590,9 +590,9 @@ impl Dialect for HidppDialect {
                 "HID++ error {code:#04x} ({}) for feature {feature_idx:#06x} fn {fn_id:#x}",
                 err_name(marker, code)
             ),
-            Answer::Silent => {
-                bail!("HID++ timed out waiting for reply to feature {feature_idx:#06x} fn {fn_id:#x}")
-            }
+            // Typed, as the other families' silence is, so "asleep" handling (kept DPI intent,
+            // synthesis retry, row notes) applies to a Logitech device too.
+            Answer::Silent => Err(crate::dialect::NoReply { class: feature_idx, id: fn_id }.into()),
         }
     }
 
@@ -652,8 +652,12 @@ pub fn probe_report(t: &dyn Transport) -> Option<HidppProbe> {
     Some(HidppProbe {
         protocol_major: major,
         protocol_minor: minor,
-        battery_feature: get_feature_index(t, index, FEATURE_BATTERY),
-        dpi_feature: get_feature_index(t, index, FEATURE_ADJUSTABLE_DPI),
+        // the same features adoption reads, newer first falling back to older, so the check and
+        // the row agree on what the device has
+        battery_feature: get_feature_index(t, index, FEATURE_UNIFIED_BATTERY)
+            .or_else(|| get_feature_index(t, index, FEATURE_BATTERY)),
+        dpi_feature: get_feature_index(t, index, FEATURE_EXTENDED_DPI)
+            .or_else(|| get_feature_index(t, index, FEATURE_ADJUSTABLE_DPI)),
     })
 }
 

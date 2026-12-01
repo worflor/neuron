@@ -945,6 +945,31 @@ mod tests {
         assert!(sent.iter().all(|w| matches!(w[1], CMD_GET_PROTOCOL_VERSION | CMD_CUSTOM_GET_VALUE)), "adoption only reads");
     }
 
+    /// The settings pane reads idle timeout (0x07/0x83) and lift-off (0x0B/0x85) from whatever row is
+    /// selected. In VIA's command space 0x07 is a custom-value SET and 0x0B the bootloader jump, so
+    /// those raw razer_report codes must never leave for a VIA board, while its own named commands
+    /// still run.
+    #[test]
+    fn razer_codes_never_reach_a_via_board() {
+        struct Shared(std::sync::Arc<Board>);
+        impl Transport for Shared {
+            fn set_feature(&self, b: &[u8]) -> Result<()> { self.0.set_feature(b) }
+            fn get_feature(&self, b: &mut [u8]) -> Result<usize> { self.0.get_feature(b) }
+            fn write_output(&self, b: &[u8]) -> Result<()> { self.0.write_output(b) }
+            fn read_input(&self, b: &mut [u8], ms: u32) -> Result<usize> { self.0.read_input(b, ms) }
+        }
+        let board = std::sync::Arc::new(Board::new(rgb_matrix_board));
+        let def = ViaDialect.probe(&*board, &ctx()).expect("adopted").def;
+        board.writes.lock().unwrap().clear();
+        let d = crate::device::Device::with_transport(def, 0x0281, Box::new(Shared(board.clone())));
+        assert!(crate::capability::idle_timeout_secs(&d).is_err());
+        assert!(crate::writes::lift_off_distance(&d).is_err());
+        assert!(crate::writes::lift_off_async(&d).is_none());
+        assert!(d.exec_dynamic(0x0B, 0x85, 0x04, &[]).is_err());
+        assert!(board.writes.lock().unwrap().is_empty(), "a razer code reached the board");
+        assert!(d.run("brightness").is_ok(), "the board's own commands still run");
+    }
+
     /// A board that keeps a brightness and stores it at its own resolution: `steps` levels across
     /// 0..=255, like a QMK backlight; `ignores` drops every set.
     struct Lit {

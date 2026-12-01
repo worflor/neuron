@@ -805,11 +805,36 @@ pub fn validate_action(id: &str, param: &str) -> Result<(), String> {
         }
         // summon needs a window to find; the mode after the · is optional.
         "summon" => {
-            let window = p.split_once('\u{00b7}').map_or(p, |(w, _)| w.trim());
+            let (window, mode) = p.split_once('\u{00b7}').map_or((p, ""), |(w, m)| (w.trim(), m));
             if window.is_empty() {
                 Err("summon needs a window (title or exe) to find".into())
+            } else if crate::action::SummonMode::parse_word(mode).is_none() {
+                Err("summon mode: focus, here or toggle".into())
             } else {
                 Ok(())
+            }
+        }
+        // A word that picks no window used to pick the focused one: `kill:hovr` closed the app
+        // in front.
+        "banish" | "pin" | "kill" => crate::action::WindowPick::parse_word(p)
+            .map(|_| ())
+            .ok_or_else(|| format!("{id}: focused, hover or behind")),
+        "ghost-paste" => crate::action::GhostSpeed::parse_word(p)
+            .map(|_| ())
+            .ok_or_else(|| "ghost-paste speed: instant, borderline, fast or normal".into()),
+        "momentary-mic" => {
+            let mode = p.split_once('\u{00b7}').map_or(p, |(m, _)| m);
+            crate::action::MomentaryMode::parse_word(mode)
+                .map(|_| ())
+                .ok_or_else(|| "momentary-mic mode: flip, talk or mute".into())
+        }
+        "mute" => {
+            let (words, _device) = split_device(p);
+            match words.split_whitespace().find(|w| {
+                !matches!(w.to_ascii_lowercase().as_str(), "mic" | "output" | "out" | "on" | "off" | "toggle")
+            }) {
+                Some(w) => Err(format!("mute: '{w}' isn't one of mic, output, on, off, toggle")),
+                None => Ok(()),
             }
         }
         // a key the engine can't resolve to a VK would bind-then-do-nothing; reject it up front.
@@ -3278,6 +3303,33 @@ mod tests {
         assert_eq!(base[0].action, Action::Key { key: "a".into() });
         assert_eq!(hyper.len(), 1);
         assert_eq!(hyper[0].action, Action::Key { key: "b".into() });
+    }
+
+    /// A builder that falls back on an unknown word turns a typo into a different action
+    /// (`kill:hovr` closed the focused app, `system:slep` locked the session). Every palette
+    /// action must refuse a junk word at the front door unless its parameter is free text or it
+    /// takes none, and those two lists are named here, so a new action has to pick a side.
+    #[test]
+    fn a_typo_is_refused_not_turned_into_the_fallback() {
+        const FREE_TEXT: &[&str] = &["pocket", "tether", "glance", "summon", "run", "output-flip", "keys"];
+        const PARAMLESS: &[&str] =
+            &["echo", "whiteboard", "knockback", "teleport", "control", "curtain", "undo", "game-mode", "noop"];
+        let ids: Vec<&str> = ACTION_PALETTE.iter().map(|t| t.0).collect();
+        for named in FREE_TEXT.iter().chain(PARAMLESS) {
+            assert!(ids.contains(named), "'{named}' is no longer a palette action; drop it from the list");
+        }
+        let accepted: Vec<&str> = ids
+            .iter()
+            .copied()
+            .filter(|id| !FREE_TEXT.contains(id) && !PARAMLESS.contains(id))
+            .filter(|id| validate_action(id, "zzqx").is_ok())
+            .collect();
+        assert!(accepted.is_empty(), "these accept a junk word and would bind their fallback: {accepted:?}");
+        for (id, word) in [("kill", "hovr"), ("banish", "behnd"), ("pin", "hover "), ("ghost-paste", "fast"),
+            ("momentary-mic", "talk · headset"), ("mute", "mic on · headset"), ("summon", "code · here")] {
+            let ok = !word.contains("hovr") && !word.contains("behnd");
+            assert_eq!(validate_action(id, word).is_ok(), ok, "{id}:{word}");
+        }
     }
 
     /// Every GUI-authorable action round-trips: build_action -> action_to_palette -> build_action

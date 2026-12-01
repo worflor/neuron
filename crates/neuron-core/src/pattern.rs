@@ -5363,6 +5363,65 @@ mod tests {
         assert!(count(3.0) > 1, "turning density up grows the parade");
     }
 
+    /// Behavioural map of every range knob: render each pattern over a few seconds at 25 points
+    /// across each knob's range, and measure how far the output moves between neighbouring
+    /// points. A stretch where it doesn't move at all is knob travel that does nothing (Fire's
+    /// density was flat over a third of its range, Comet's below 1.17). Judged on the patterns that
+    /// animate on their own (no input dependency, plus Comet, whose keys only add bursts): an
+    /// input-driven knob like Life's density or the meter's speed acts on input this sweep has none of.
+    #[test]
+    fn every_range_knob_moves_the_output_across_its_travel() {
+        const STEPS: usize = 25;
+        const MAX_DEAD_RUN: usize = 3; // neighbouring points with identical output, in a row
+        let signature = |key: &str, knob: &str, v: f32| -> Vec<f32> {
+            let mut p = make_pattern(key).unwrap();
+            let mut params = Params::defaults_for(key);
+            params.set(knob, v);
+            p.configure(&params);
+            let mut out = Vec::new();
+            for i in 0..24 {
+                match p.field(6, 22, i as f32 * 0.125) {
+                    Field::Scalar(c) => out.extend(c.iter().flat_map(|c| [c.u, c.intensity])),
+                    Field::Color(c) => out.extend(c.iter().flat_map(|c| [f32::from(c.r), f32::from(c.g), f32::from(c.b)])),
+                    Field::Emissive(c) => out.extend(c.iter().flatten().copied()),
+                }
+            }
+            out
+        };
+        let mut dead = Vec::new();
+        for def in registry().iter().filter(|d| d.input_dependencies() == InputDependencies::None || d.key == "comet") {
+            for prm in (def.params)() {
+                let ParamKind::Range { min, max, .. } = prm.kind else { continue };
+                let sigs: Vec<Vec<f32>> = (0..STEPS)
+                    .map(|i| signature(def.key, prm.key, min + (max - min) * i as f32 / (STEPS - 1) as f32))
+                    .collect();
+                if sigs.iter().all(|s| s.iter().all(|v| *v == 0.0)) {
+                    continue; // renders nothing without input
+                }
+                let moved: Vec<bool> = sigs
+                    .windows(2)
+                    .map(|w| w[0].iter().zip(&w[1]).any(|(a, b)| (a - b).abs() > 1e-6))
+                    .collect();
+                let mut run = 0;
+                let mut worst = (0, 0);
+                for (i, m) in moved.iter().enumerate() {
+                    run = if *m { 0 } else { run + 1 };
+                    if run > worst.0 {
+                        worst = (run, i + 1);
+                    }
+                }
+                if worst.0 > MAX_DEAD_RUN {
+                    let at = |i: usize| min + (max - min) * i as f32 / (STEPS - 1) as f32;
+                    dead.push(format!(
+                        "{}.{}: no change over {:.2}..{:.2} of {min}..{max}",
+                        def.key, prm.key, at(worst.1 - worst.0), at(worst.1)
+                    ));
+                }
+            }
+        }
+        assert!(dead.is_empty(), "knob travel that does nothing:\n{}", dead.join("\n"));
+    }
+
     #[test]
     fn density_moves_fire_and_comet_across_the_whole_knob() {
         let gap = |d: f32| {
