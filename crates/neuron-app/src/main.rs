@@ -225,6 +225,24 @@ fn main() {
     // there too). Copies once, never clobbers, no-ops afterwards. The elevated Synapse purge skips
     // it: an administrator process must not copy along paths a limited process can redirect.
     let elevated_purge = std::env::args().any(|a| a == "--purge-synapse");
+    // One-shot launches (the self-test harnesses, the Synapse purge and scan) do their job and exit:
+    // they neither take the instance slot nor count as a start of an updated version.
+    let one_shot = elevated_purge
+        || std::env::args().any(|a| matches!(a.as_str(), "--weave-proof" | "--notif-proof" | "--scan-synapse"));
+    // ONE DEVICE OWNER per session. A second launch raises the running copy instead of starting
+    // a rival that fights it for every device. Claimed before the update guard counts this start,
+    // so a launch that only raised the running copy is never a failed start of a new version. A
+    // crash respawn may start while its predecessor is still being torn down, so it waits longer.
+    let instance = if one_shot {
+        None
+    } else {
+        let wait = Duration::from_secs(if respawned { 30 } else { 3 });
+        let Some(instance) = shutdown::Instance::claim(wait) else {
+            eprintln!("neuron-app: already running in this session; showed the running copy instead");
+            return;
+        };
+        Some(instance)
+    };
     match if elevated_purge { Ok(None) } else { neuron::runroot::adopt_legacy_run_root() } {
         Ok(Some((from, to))) => {
             eprintln!("[neuron] carried config forward: {} -> {}", from.display(), to.display());
@@ -237,7 +255,7 @@ fn main() {
     }
     // A just-installed version that keeps failing to start hands off to restoring the previous one,
     // before anything here touches a device.
-    if !elevated_purge && updater::launch_guard() {
+    if !one_shot && updater::launch_guard() {
         return;
     }
     // Tells `neuron status` / live signalling which run root this app serves.
@@ -285,15 +303,6 @@ fn main() {
         purge::scan_and_log();
         return;
     }
-
-    // ONE DEVICE OWNER per session. A second launch raises the running copy instead of starting
-    // a rival that fights it for every device. A crash respawn may start while its predecessor is
-    // still being torn down, so it waits longer for the slot.
-    let instance_wait = Duration::from_secs(if respawned { 30 } else { 3 });
-    let Some(instance) = shutdown::Instance::claim(instance_wait) else {
-        eprintln!("neuron-app: already running in this session; showed the running copy instead");
-        return;
-    };
 
     // CRASH LOGGER: capture every Rust panic (message + location + backtrace) to a file in the
     // run dir, plus the FLIGHT RECORDER's story of what led up to it, then chain to the default
@@ -674,7 +683,7 @@ fn main() {
                     acted = true;
                     handle_tray(&poll_res, action);
                 }
-                if instance.show_requested() {
+                if instance.as_ref().is_some_and(shutdown::Instance::show_requested) {
                     acted = true;
                     flight::trace("life", "window show requested (second launch)", 0);
                     show_window(&poll_res);

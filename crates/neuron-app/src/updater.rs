@@ -522,7 +522,11 @@ pub fn command(op: neuron::livesync::UpdateOp) {
     use neuron::livesync::UpdateOp;
     match op {
         UpdateOp::Check => request(|r| r.check = true),
-        UpdateOp::Install => request(|r| r.install = true),
+        // Asking to install is asking again: it lifts a dismiss's cancel, as the pill's button does.
+        UpdateOp::Install => {
+            CANCEL.store(false, Ordering::SeqCst);
+            request(|r| r.install = true);
+        }
         UpdateOp::Preview { phase } => preview(&phase),
         UpdateOp::EndPreview => end_preview(),
     }

@@ -141,6 +141,26 @@ each entry names what changed and what is still unverified on hardware.
 - `take_wheel_ticks` divided and discarded the remainder on every poll, so a high-resolution
   wheel or touchpad (steps under 120) did nothing on the dials. The remainder now carries.
 
+### Updates and the instance claim
+- The single-instance claim ran after `updater::launch_guard` counted the start, so on a freshly
+  updated version two rejected second launches inside its probation window could roll back a
+  healthy update. The claim now comes first, and one-shot launches (proof harnesses, Synapse
+  purge and scan) neither claim the slot nor count as starts.
+- `neuron update install` after a dismiss was swallowed by the dismiss's cancel and the CLI said
+  there was nothing to install. A CLI install lifts the cancel as the pill's button does.
+- Not changed: a launch of the old version before a pending portable handoff lands still clears
+  the probation and kept copy; a second update inside a probation window leaks the earlier kept
+  copy. Both need the handoff's state model reworked.
+
+### Linux hidraw (compiled only by CI; no Linux build here)
+- A `DevicePath` held across a replug opened `/dev/hidrawN` by number, which Linux reuses, so
+  reports could go to a different device. Opening now checks the node still resolves to the
+  stored sysfs path.
+- A Bluetooth device on a kernel `hidp` link took its adapter's USB product name; it now reads
+  `HID_NAME` from its uevent.
+- `flock` waits only on contention; any other failure falls back to the process lock at once
+  instead of after 2 s.
+
 ## Leads, not fixed
 
 - #35: openrazer issue 2454 reports the V3 X drops from driver mode (03) back to normal after

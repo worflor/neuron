@@ -198,6 +198,22 @@ fn hidraw_dev_node(path: &DevicePath) -> Result<String> {
     Ok(format!("/dev/{basename}"))
 }
 
+/// [`hidraw_dev_node`], refusing a node that now belongs to another device. Linux reuses `hidrawN`
+/// numbers after an unplug, so a path held across a replug can name a node that a different device
+/// took: its reports must not go there.
+fn current_dev_node(path: &DevicePath) -> Result<String> {
+    let node = hidraw_dev_node(path)?;
+    let raw = path.as_os_str().to_string_lossy();
+    if let (Some((sysfs_path, _)), Some(name)) = (decode_path(&raw), node.strip_prefix("/dev/")) {
+        if let Ok(now) = std::fs::canonicalize(format!("/sys/class/hidraw/{name}")) {
+            if now.to_string_lossy() != sysfs_path {
+                bail!("{node} now belongs to another device (replugged); rescan");
+            }
+        }
+    }
+    Ok(node)
+}
+
 /// Walk upward from the hidraw node's canonical sysfs path looking for the nearest ancestor with a
 /// readable `product` attribute — the USB device node's (`manufacturer`/`product`/`serial` live
 /// only on a `usb_device`, never on a `usb_interface` or a `hid` bus device, so the first hit while
@@ -257,7 +273,13 @@ fn enumerate_in(class_root: &Path) -> Result<Vec<HidDeviceInfo>> {
             continue;
         };
         let canonical_str = canonical.to_string_lossy().into_owned();
-        let product = usb_product_string(&canonical).unwrap_or_default();
+        // A Bluetooth device names itself in its uevent; walking up its sysfs path would reach
+        // the adapter's USB node and take the adapter's name.
+        let product = if bus == BUS_BLUETOOTH {
+            uevent.lines().find_map(|l| l.strip_prefix("HID_NAME=")).map(|n| n.trim().to_string()).unwrap_or_default()
+        } else {
+            usb_product_string(&canonical).unwrap_or_default()
+        };
 
         for (i, caps) in hid_descriptor::parse(&desc_bytes).into_iter().enumerate() {
             out.push(HidDeviceInfo {
@@ -353,7 +375,7 @@ pub struct HidRaw {
 
 impl HidRaw {
     pub fn open(path: &DevicePath) -> Result<Self> {
-        let dev_node = hidraw_dev_node(path)?;
+        let dev_node = current_dev_node(path)?;
         let fd = open_rdwr(&dev_node)?;
         Ok(HidRaw {
             fd,
@@ -434,7 +456,7 @@ pub struct HidRawReader {
 
 impl HidRawReader {
     pub fn open(path: &DevicePath) -> Result<Self> {
-        let dev_node = hidraw_dev_node(path)?;
+        let dev_node = current_dev_node(path)?;
         let cpath = CString::new(dev_node.clone())
             .map_err(|_| anyhow::anyhow!("device node path has an embedded NUL"))?;
         let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
@@ -528,7 +550,9 @@ impl OsWireFlock {
             if ret == 0 {
                 return true;
             }
-            if Instant::now() >= deadline {
+            // Only contention is worth waiting out; any other failure won't clear by retrying.
+            let errno = errno_of(&last_os_error());
+            if (errno != libc::EWOULDBLOCK && errno != libc::EINTR) || Instant::now() >= deadline {
                 return false;
             }
             std::thread::sleep(WIRE_FLOCK_POLL_INTERVAL);
