@@ -201,6 +201,8 @@ because a resolved weave is just another `Trigger`, it dispatches through the sa
 - **glance**: cast a target and every matching window opens as a live thumbnail tile in a magnetic collage; a right-drag crops a tile, a double-click steps you through the portal.
 - **window verbs**: summon / banish (with submodes: the hovered window, or any window behind others) / kill / pin.
 - **dial**: the next hold becomes an analog slide where speed *is* sensitivity, mapped to output volume, mic volume, or vertical scroll (under the pointer or anchored to the held window point).
+
+an action or try-button that primes teleport, dial or control onto "the next hold" waits 15 seconds for it. after that the trigger casts normally again, so a forgotten prime can't hijack a hold later.
 - **knockback**: a rhythm familiar. you drum on the cast trigger while idle or in queue, and a spectral twin knocks your rhythm back with a small flourish for you to finish. there's no difficulty: you play, and the twin adapts to your rhythm.
 - **control**: a quick wheel of system state. which network you're on (ethernet/wifi + SSID + whether you're actually online), your current output device, and a bluetooth toggle, all from instant win32 reads.
 

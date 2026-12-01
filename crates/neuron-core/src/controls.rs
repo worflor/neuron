@@ -3681,8 +3681,12 @@ pub(crate) mod win {
                                     RIM_TYPEKEYBOARD => {
                                         let kb = &ri.data.keyboard;
                                         // skip Windows' synthetic shim events (key-overrun / the fake
-                                        // shift injected around the numpad) — no real key behind them.
-                                        if kb.VKey != 0xFF && kb.MakeCode != 0 {
+                                        // shift injected around the numpad) — no real key behind them —
+                                        // and neuron's own action output, which is never a trigger.
+                                        if kb.VKey != 0xFF
+                                            && kb.MakeCode != 0
+                                            && kb.ExtraInformation as usize != crate::action::ACTION_SYNTH_SIG
+                                        {
                                             let e0 = (kb.Flags & RI_KEY_E0) != 0;
                                             let up = (kb.Flags & RI_KEY_BREAK) != 0;
                                             let key = match scancode_to_usage(kb.MakeCode, e0) {

@@ -199,6 +199,7 @@ sequenceDiagram
     participant Beacon as "Beacon"
 
     Main->>Main: parse flags, install crash hooks (config resolves via run_root(), not cwd)
+    Main->>Main: claim the session's instance slot, or raise the running copy and exit
     Main->>Main: initialize COM and restart policy on Windows
     Main->>App: create hidden window eagerly
     Main->>Glue: install callbacks and resident state
@@ -678,6 +679,8 @@ The app uses a flight recorder and crash log to turn silent failures into visibl
 - **Releases.** After packaging, the release workflow's Windows job runs `neuron-release manifest` (built with the CLI) with the `NEURON_UPDATE_SIGNING_KEY` secret of the `release` environment (which only `v*` tags may enter, so pull requests, forks and branch runs never see it; a manual test build runs outside it, unsigned), verifies the result, and the publish job attaches both files. `neuron-release` refuses a key whose public half is not the compiled-in one; a tag push without the secret fails. Key generation is `neuron-release keygen`, which writes to `%USERPROFILE%\.neuron\release-signing\` and refuses to replace an existing key. The app writes each updater view to `update/live.json`; `neuron update` reads it and sends `livesync::Command::Update` (check, install, preview, end preview), which the app hands to the updater as the pill's own requests. A preview runs on its own thread with this build's notes and takes the pill's requests while it lasts, so it works in builds whose updater never starts. Opening the window asks for a check when the last one is over an hour old. The same job runs `neuron-release notes`, which takes the release title (`neuron vX.Y.Z — <tagline>`, the headline up to its first full stop or colon) and body from the version's `CHANGELOG.md` section, set inside `packaging/release-notes.md`. A tag without a section fails, so the changelog is the only source of a release's words, and the GitHub page shows what the in-app preview shows.
 
 ### 6.4 Ownership Rules
+
+One `neuron-app` owns the devices per Windows session: `shutdown::Instance` holds the named mutex `Local\WofloLabs.Neuron.Instance`. A later launch signals the owner's show event and exits, unless the owner exits within the wait (3 s, or 30 s for a crash respawn). One-shot harness and Synapse-purge launches return before the claim.
 
 Only one subsystem may own a physical trigger at a time:
 

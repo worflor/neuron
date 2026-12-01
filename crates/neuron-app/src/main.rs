@@ -286,6 +286,15 @@ fn main() {
         return;
     }
 
+    // ONE DEVICE OWNER per session. A second launch raises the running copy instead of starting
+    // a rival that fights it for every device. A crash respawn may start while its predecessor is
+    // still being torn down, so it waits longer for the slot.
+    let instance_wait = Duration::from_secs(if respawned { 30 } else { 3 });
+    let Some(instance) = shutdown::Instance::claim(instance_wait) else {
+        eprintln!("neuron-app: already running in this session; showed the running copy instead");
+        return;
+    };
+
     // CRASH LOGGER: capture every Rust panic (message + location + backtrace) to a file in the
     // run dir, plus the FLIGHT RECORDER's story of what led up to it, then chain to the default
     // hook. (Release builds unwind — see the workspace profile — so Drop guards run and
@@ -664,6 +673,11 @@ fn main() {
                 for action in poll_tray.poll() {
                     acted = true;
                     handle_tray(&poll_res, action);
+                }
+                if instance.show_requested() {
+                    acted = true;
+                    flight::trace("life", "window show requested (second launch)", 0);
+                    show_window(&poll_res);
                 }
                 let r = poll_res.borrow();
                 let live = neuron::livesync::take();

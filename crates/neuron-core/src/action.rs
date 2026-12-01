@@ -2196,24 +2196,41 @@ pub fn process_spawn_armed() -> bool {
     input_armed()
 }
 
+/// `dwExtraInfo` stamped on every keystroke an action synthesizes. The Raw Input reader skips
+/// keyboard events carrying it, so an action's output never re-enters dispatch as a trigger.
+pub const ACTION_SYNTH_SIG: usize = 0x006e_6163;
+
 #[cfg(windows)]
 mod win_key {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-        KEYEVENTF_UNICODE,
+        MapVirtualKeyW, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC_EX,
     };
 
-    /// Build one keyboard `INPUT` for `vk` with the given event flags.
+    /// Build one keyboard `INPUT` for `vk` with the given event flags. The scan code is filled
+    /// from the active layout: games that read Raw Input or DirectInput key on the make code and
+    /// drop an event whose scan code is 0.
     fn mk(vk: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+        // SAFETY: MapVirtualKeyW reads no caller memory; an unmapped key returns 0.
+        let sc = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+        // An E1 sequence (Pause) has no single make code; its low byte alone reads as Ctrl.
+        // MapVirtualKey omits E0 for the navigation cluster and arrows (it answers with their
+        // numpad twins), so those take the prefix from their VK.
+        let nav = matches!(vk, 0x21..=0x28 | 0x2D | 0x2E);
+        let (scan, extended) = match sc >> 8 {
+            0xE1 => (0, false),
+            0xE0 => (sc & 0xFF, true),
+            _ => (sc & 0xFF, nav),
+        };
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
-                    wScan: 0,
-                    dwFlags: flags,
+                    wScan: scan as u16,
+                    dwFlags: flags | if extended { KEYEVENTF_EXTENDEDKEY } else { 0 },
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: super::ACTION_SYNTH_SIG,
                 },
             },
         }
@@ -2258,7 +2275,7 @@ mod win_key {
                     wScan: unit,
                     dwFlags: KEYEVENTF_UNICODE | if up { KEYEVENTF_KEYUP } else { 0 },
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: super::ACTION_SYNTH_SIG,
                 },
             },
         };
@@ -2270,6 +2287,31 @@ mod win_key {
             seq.push(uni(u, true));
         }
         super::send_win_input(&seq);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::mk;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_EXTENDEDKEY;
+
+        fn scan_and_ext(vk: u16) -> (u16, bool) {
+            // SAFETY: reading the `ki` arm of an INPUT that `mk` built as a keyboard event.
+            let ki = unsafe { mk(vk, 0).Anonymous.ki };
+            assert_eq!(ki.dwExtraInfo, super::super::ACTION_SYNTH_SIG);
+            (ki.wScan, ki.dwFlags & KEYEVENTF_EXTENDEDKEY != 0)
+        }
+
+        #[test]
+        fn synthesized_keys_carry_the_make_code_games_read() {
+            assert_eq!(scan_and_ext(0x20), (0x39, false), "Space");
+            assert_eq!(scan_and_ext(0x1B), (0x01, false), "Esc");
+            assert_eq!(scan_and_ext(0x25), (0x4B, true), "Left arrow is E0-extended");
+            assert_eq!(scan_and_ext(0x2E), (0x53, true), "Delete is E0-extended, not numpad '.'");
+            assert_eq!(scan_and_ext(0xA3), (0x1D, true), "Right Ctrl is E0-extended");
+            assert_eq!(scan_and_ext(0x5B), (0x5B, true), "Left Win is E0-extended");
+            assert_eq!(scan_and_ext(0x6F), (0x35, true), "Numpad divide is E0-extended");
+            assert_eq!(scan_and_ext(0x13).0, 0, "Pause's E1 sequence is not faked as Ctrl");
+        }
     }
 }
 

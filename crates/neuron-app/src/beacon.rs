@@ -53,9 +53,26 @@ static EDITOR_WEAVE: AtomicBool = AtomicBool::new(false);
 /// cancels the instant a request lands, so "next iteration" is now).
 static INSTRUMENT_REQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// When the pending [`INSTRUMENT_REQ`] was made. A primed instrument (teleport, dial, glance)
+/// waits this long for its hold; after that the trigger casts normally again, so a forgotten
+/// prime can't hijack a hold minutes later.
+static INSTRUMENT_REQ_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+const PRIME_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Whether instrument `id` primes onto the next plain hold of the cast trigger.
+fn primes_a_hold(id: u32) -> bool {
+    matches!(id, 1 | 3 | 6)
+}
+
+fn stamp_request() {
+    *INSTRUMENT_REQ_AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(std::time::Instant::now());
+}
+
 /// Ask the weave service to open an instrument (1 = teleport primed on a hold, 2 = whiteboard,
 /// 3 = the dial — its target rides in [`DIAL_TARGET`]).
 pub fn request_instrument(id: u32) {
+    stamp_request();
     INSTRUMENT_REQ.store(id, Ordering::SeqCst);
 }
 
@@ -74,6 +91,7 @@ pub fn prime_dial(target: neuron::action::DialTarget) {
         },
         Ordering::SeqCst,
     );
+    stamp_request();
     INSTRUMENT_REQ.store(3, Ordering::SeqCst);
 }
 
@@ -390,6 +408,13 @@ fn live_weave(
     // its session directly; teleport narrows the slot set to ONE plain-hold slot — the exact same
     // capture/ghost/scry/commit flow below, just with the easiest possible entry.
     let request = INSTRUMENT_REQ.swap(0, Ordering::SeqCst);
+    let requested_at = *INSTRUMENT_REQ_AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A prime that sat out its whole wait (e.g. made while the editor held the trigger) is stale.
+    let prime_deadline = requested_at.filter(|_| primes_a_hold(request)).map(|at| at + PRIME_TTL);
+    if prime_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        post_status(weak, "the primed instrument timed out \u{2014} your trigger casts normally".into());
+        return;
+    }
 
     // ── KNOCKBACK coexistence ── the session owns ONLY its drum key, never the whole weave
     // service. Requests must keep flowing here even while it plays — recasting knockback IS the
@@ -593,6 +618,7 @@ fn live_weave(
         return;
     }
 
+    let prime_expired = std::cell::Cell::new(false);
     let cancel = || {
         crate::flight::pulse(crate::flight::organ::WEAVE);
         // HEARTBEAT the click-guard's deadman from the SAME pulse: if this predicate stops being
@@ -763,7 +789,10 @@ fn live_weave(
         // a "fire via the spine" rhythm just activated: end the capture AT ONCE (no drawing
         // session) so we inject Trigger::Cast right after — the rhythm IS the whole gesture.
         let c_fire = fire_taps.get().is_some();
-        let fired = verb_fired || c_prompt || c_editor || c_gen || c_instr || c_kb || c_stick || c_fire;
+        let c_expired = active.get() == u32::MAX
+            && prime_deadline.is_some_and(|d| std::time::Instant::now() >= d);
+        prime_expired.set(c_expired);
+        let fired = verb_fired || c_prompt || c_editor || c_gen || c_instr || c_kb || c_stick || c_fire || c_expired;
         if fired && std::env::var_os("NEURON_PROFILE").is_some() {
             eprintln!(
                 "[CANCEL] verb={verb_fired} prompt={c_prompt} editor={c_editor} gen={c_gen} instr={c_instr} kb={c_kb} stick={c_stick} (gen now={} loaded={gen})",
@@ -1008,6 +1037,9 @@ fn live_weave(
         }
         if active.get() == 3 {
             dial.borrow_mut().finish();
+        }
+        if prime_expired.get() {
+            post_status(weak, "the primed instrument timed out \u{2014} your trigger casts normally".into());
         }
         // cancelled (beacon/editor/reload) or ESC — never spin hot.
         neuron::knob::cancel();
@@ -1442,14 +1474,25 @@ pub(crate) mod audio_cache {
                 let mut topology = read_topology();
                 let mut topology_at = Instant::now();
                 let mut publish_topology = true;
+                let read = |c: &neuron::audio::VolumeCtl| Some((c.try_get_volume()?, c.try_get_mute()?));
                 loop {
                     if topology_at.elapsed() >= Duration::from_secs(2) {
                         topology = read_topology();
                         topology_at = Instant::now();
                         publish_topology = true;
                     }
-                    let out = topology.out_ctl.as_ref().map(|c| (c.get_volume(), c.get_mute()));
-                    let mic = topology.mic_ctl.as_ref().map(|c| (c.get_volume(), c.get_mute()));
+                    let mut out = topology.out_ctl.as_ref().map(read);
+                    let mut mic = topology.mic_ctl.as_ref().map(read);
+                    // A failed read means the endpoint went away (sleep, default-device change):
+                    // re-resolve now rather than publish a fake 0% until the next topology pass.
+                    if matches!(out, Some(None)) || matches!(mic, Some(None)) {
+                        topology = read_topology();
+                        topology_at = Instant::now();
+                        publish_topology = true;
+                        out = topology.out_ctl.as_ref().map(read);
+                        mic = topology.mic_ctl.as_ref().map(read);
+                    }
+                    let (out, mic) = (out.flatten(), mic.flatten());
                     let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if publish_topology {
                         *cache = topology.snap.clone();

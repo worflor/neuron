@@ -258,6 +258,63 @@ mod platform {
         signaled
     }
 
+    const INSTANCE_MUTEX_NAME: &str = r"Local\WofloLabs.Neuron.Instance";
+    const SHOW_EVENT_NAME: &str = r"Local\WofloLabs.Neuron.Show";
+
+    /// The session's one device owner. Held by the main thread for the process lifetime; Windows
+    /// releases it (abandoned) when the process ends, which is what a waiting successor takes.
+    pub struct Instance {
+        _mutex: Option<OwnedHandle>,
+        show: OwnedHandle,
+    }
+
+    impl Instance {
+        /// Claim the session's instance slot. When another copy holds it, ask that copy to show its
+        /// window, then wait up to `wait` for it to exit (an updater relaunch, or a copy already
+        /// shutting down). `None` means the other copy stays the owner and this one should exit.
+        pub fn claim(wait: std::time::Duration) -> Option<Self> {
+            Self::claim_named(INSTANCE_MUTEX_NAME, SHOW_EVENT_NAME, wait)
+        }
+
+        fn claim_named(mutex_name: &str, show_name: &str, wait: std::time::Duration) -> Option<Self> {
+            use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, WAIT_ABANDONED};
+            use windows_sys::Win32::System::Threading::CreateMutexW;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+            let wide = wide_name(mutex_name);
+            // SAFETY: null security attributes take the default DACL; the name is live UTF-16.
+            let mutex = unsafe { CreateMutexW(std::ptr::null(), 1, wide.as_ptr()) };
+            if mutex.is_null() {
+                // No kernel object to arbitrate with: run rather than leave the user with no app.
+                eprintln!("neuron-app: instance check unavailable: {}", std::io::Error::last_os_error());
+                let show = Listener::create_event(show_name).ok()?;
+                return Some(Self { _mutex: None, show });
+            }
+            // SAFETY: reads the error left by the CreateMutexW call immediately above.
+            let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+            let mutex = OwnedHandle(mutex);
+            if existed {
+                // This launch has the foreground right; hand it to the copy being raised.
+                // SAFETY: plain Win32 call with no pointer arguments.
+                unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+                signal_named(show_name);
+                let ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+                // SAFETY: the mutex handle is live; an abandoned mutex is owned by the waiter.
+                let got = unsafe { WaitForSingleObject(mutex.0, ms) };
+                if got != WAIT_OBJECT_0 && got != WAIT_ABANDONED {
+                    return None;
+                }
+            }
+            let show = Listener::create_event(show_name).ok()?;
+            Some(Self { _mutex: Some(mutex), show })
+        }
+
+        /// Whether a later launch asked this copy to show its window (consumes the request).
+        pub fn show_requested(&self) -> bool {
+            // SAFETY: self owns a live auto-reset event for the process lifetime.
+            unsafe { WaitForSingleObject(self.show.0, 0) == WAIT_OBJECT_0 }
+        }
+    }
+
     pub fn signal_existing() -> bool {
         let Ok(current_exe) = std::env::current_exe() else { return false; };
         let Some(current_session) = process_session_id(std::process::id()) else { return false; };
@@ -367,6 +424,36 @@ mod platform {
             assert!(event_exists(&second_presence), "the other copy keeps its own presence");
         }
 
+        #[test]
+        fn a_second_launch_raises_the_owner_and_takes_over_once_it_exits() {
+            use std::sync::mpsc::channel;
+            use std::time::Duration;
+            let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+            let mutex = format!(r"{EVENT_PREFIX}.Test.{}.{nonce}.instance", std::process::id());
+            let show = format!(r"{EVENT_PREFIX}.Test.{}.{nonce}.show", std::process::id());
+            let (claimed_tx, claimed_rx) = channel();
+            let (check_tx, check_rx) = channel::<()>();
+            let (mutex_a, show_a) = (mutex.clone(), show.clone());
+            // Mutex ownership is per thread, so the running copy lives on its own thread.
+            let owner = std::thread::spawn(move || {
+                let first = Instance::claim_named(&mutex_a, &show_a, Duration::ZERO).expect("first claim");
+                claimed_tx.send(()).unwrap();
+                check_rx.recv().unwrap();
+                first.show_requested()
+            });
+            claimed_rx.recv().unwrap();
+            assert!(
+                Instance::claim_named(&mutex, &show, Duration::from_millis(20)).is_none(),
+                "a live owner keeps the slot"
+            );
+            check_tx.send(()).unwrap();
+            assert!(owner.join().unwrap(), "the owner was asked to show its window");
+            assert!(
+                Instance::claim_named(&mutex, &show, Duration::from_secs(2)).is_some(),
+                "the slot passes on once the owner is gone"
+            );
+        }
+
         fn event_exists(name: &str) -> bool {
             let name = wide_name(name);
             // SAFETY: name is live and NUL-terminated; this only opens an isolated test event.
@@ -402,7 +489,20 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub use platform::{signal_existing, Listener};
+pub use platform::{signal_existing, Instance, Listener};
+
+#[cfg(not(windows))]
+pub struct Instance;
+
+#[cfg(not(windows))]
+impl Instance {
+    pub fn claim(_wait: std::time::Duration) -> Option<Self> {
+        Some(Self)
+    }
+    pub fn show_requested(&self) -> bool {
+        false
+    }
+}
 
 #[cfg(not(windows))]
 pub struct Listener;
