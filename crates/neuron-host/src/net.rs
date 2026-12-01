@@ -337,6 +337,11 @@ fn serve_conn(
 /// (nonblocking accept polled ≤50ms, connections bounded by a 100ms read timeout plus a 500ms
 /// write timeout).
 const CHROMA_SERVER_DROP_DEADLINE: Duration = Duration::from_secs(1);
+/// How long a Chroma connection may sit between requests before its slot is given back. Clients
+/// reconnect on a closed keep-alive socket; the 15 s session lease is unaffected.
+const CHROMA_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+/// How long half a request may wait for the rest of it.
+const CHROMA_PARTIAL_IDLE: Duration = Duration::from_secs(10);
 
 pub struct ChromaHttpServer {
     stop: Arc<AtomicBool>,
@@ -452,7 +457,8 @@ fn serve_chroma_conn(
     let _ = stream.set_nodelay(true);
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
-    // Keep-alive loop: serve requests until EOF/error/stop. Session lifecycle
+    let mut last_byte = Instant::now();
+    // Keep-alive loop: serve requests until EOF/error/stop/idle. Session lifecycle
     // is the lease, not this socket.
     'conn: loop {
         // Read until a full header block is buffered.
@@ -460,15 +466,30 @@ fn serve_chroma_conn(
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            if let Some(parsed) = parse_http_request(&buf) {
-                break parsed;
+            match parse_http_request(&buf) {
+                Ok(Some(parsed)) => break parsed,
+                Ok(None) => {}
+                Err(()) => {
+                    let resp = HttpResponse { status: 400, body: "{\"result\":400}".into() };
+                    let _ = write_http_response(&mut stream, &resp);
+                    return;
+                }
             }
             if buf.len() > (1 << 20) {
                 return; // hostile/corrupt request — drop the connection
             }
+            // A connection that stopped talking gives its client slot back: half a request
+            // after a short wait, an idle keep-alive socket after a longer one.
+            let idle = if buf.is_empty() { CHROMA_KEEPALIVE_IDLE } else { CHROMA_PARTIAL_IDLE };
+            if last_byte.elapsed() > idle {
+                return;
+            }
             match stream.read(&mut chunk) {
                 Ok(0) => return, // EOF between requests: normal
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    last_byte = Instant::now();
+                }
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
                 Err(_) => return,
             }
@@ -506,37 +527,44 @@ fn serve_chroma_conn(
     }
 }
 
-/// Parse one HTTP/1.1 request from the front of `buf`. Returns the request
-/// and how many bytes it consumed, or None if incomplete. Minimal by design:
-/// request line + headers (only Content-Length matters) + exact-length body.
-fn parse_http_request(buf: &[u8]) -> Option<(HttpRequest, usize)> {
-    let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
-    let head = std::str::from_utf8(&buf[..header_end]).ok()?;
+/// Parse one HTTP/1.1 request from the front of `buf`. Returns the request and how many bytes it
+/// consumed, `Ok(None)` while incomplete, or `Err` for a head that can never become a request
+/// (non-UTF-8, no request line, a Content-Length that isn't a number or is over the cap, or a
+/// chunked body this server doesn't frame). Minimal by design: request line + headers (only
+/// Content-Length and Host matter) + exact-length body.
+fn parse_http_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, ()> {
+    let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4) else {
+        return Ok(None);
+    };
+    let head = std::str::from_utf8(&buf[..header_end]).map_err(|_| ())?;
     let mut lines = head.split("\r\n");
-    let mut request_line = lines.next()?.split_whitespace();
-    let method = request_line.next()?.to_uppercase();
+    let mut request_line = lines.next().ok_or(())?.split_whitespace();
+    let method = request_line.next().ok_or(())?.to_uppercase();
     // Strip any query string; the Chroma routes are path-only.
-    let path = request_line.next()?.split('?').next()?.to_string();
+    let path = request_line.next().ok_or(())?.split('?').next().unwrap_or("").to_string();
     let mut content_length = 0usize;
     let mut host = None;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().ok()?;
-            } else if name.trim().eq_ignore_ascii_case("host") {
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().map_err(|_| ())?;
+            } else if name.eq_ignore_ascii_case("host") {
                 host = Some(value.trim().to_string());
+            } else if name.eq_ignore_ascii_case("transfer-encoding") && !value.trim().eq_ignore_ascii_case("identity") {
+                return Err(());
             }
         }
     }
     if content_length > (1 << 20) {
-        return None; // over the sanity cap; caller drops the connection
+        return Err(()); // over the sanity cap
     }
     let total = header_end + content_length;
     if buf.len() < total {
-        return None;
+        return Ok(None);
     }
     let body = buf[header_end..total].to_vec();
-    Some((HttpRequest { method, path, body, host }, total))
+    Ok(Some((HttpRequest { method, path, body, host }, total)))
 }
 
 /// A `Host` naming this machine's loopback, with or without a port. A request without one (an
@@ -865,6 +893,24 @@ fn sleep_interruptible(total: Duration, stop: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_head_that_can_never_complete_is_refused() {
+        let ok = b"PUT /chromasdk HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}";
+        let (req, used) = parse_http_request(ok).unwrap().unwrap();
+        assert_eq!((req.method.as_str(), req.body.as_slice(), used), ("PUT", &b"{}"[..], ok.len()));
+        assert!(parse_http_request(&ok[..ok.len() - 1]).unwrap().is_none(), "body still arriving");
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: x").unwrap().is_none(), "head still arriving");
+        for bad in [
+            &b"PUT / HTTP/1.1\r\nContent-Length: abc\r\n\r\n"[..],
+            b"PUT / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            b"PUT / HTTP/1.1\r\nX: \xff\r\n\r\n",
+            b"PUT / HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n",
+            b"\r\n\r\n",
+        ] {
+            assert!(parse_http_request(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
 
     #[test]
     fn adapter_client_slots_are_bounded_and_released() {

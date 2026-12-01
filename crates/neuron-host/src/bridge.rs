@@ -310,6 +310,8 @@ pub struct HidSink {
     heal_row: usize,
     /// Set by `refresh`; the next `write` folds the round-robin heal row in.
     heal_pending: bool,
+    /// A painted frame was skipped (paused, unreachable) and is still owed to the board.
+    owed: bool,
 }
 
 impl HidSink {
@@ -327,6 +329,7 @@ impl HidSink {
             skips: 0,
             heal_row: 0,
             heal_pending: false,
+            owed: false,
         }
     }
 }
@@ -347,7 +350,13 @@ fn max_fps_for(def: &DeviceDef) -> u32 {
 }
 
 impl FrameSink for HidSink {
+    fn owes_frame(&self) -> bool {
+        self.owed
+    }
+
     fn write(&mut self, frame: &[Option<Rgb>]) {
+        // Cleared only once the frame reaches the device (or there is nothing to paint).
+        self.owed = true;
         // SAFE-mode parity: the app's process-wide writes-paused kill switch
         // gates this sink exactly like every other device writer.
         if neuron::writes::writes_paused() {
@@ -368,6 +377,7 @@ impl FrameSink for HidSink {
         // a ~12ms row-by-row wipe on a legacy board = a visible full-board
         // FLASH. Holding `last` makes that gap invisible.
         if frame.iter().all(std::option::Option::is_none) {
+            self.owed = false;
             return;
         }
         if self.skips > 0 {
@@ -442,6 +452,7 @@ impl FrameSink for HidSink {
         let buf = self.last.get_or_insert_with(Vec::new);
         buf.clear();
         buf.extend_from_slice(&px);
+        self.owed = false;
     }
 
     /// Writer-driven un-tear (see [`FrameSink::refresh`]). Arms a SINGLE round-robin row for the

@@ -41,6 +41,12 @@ pub trait FrameSink {
     /// reads as a periodic full-board FLASH. The writer sweeps the whole board one row per tick
     /// after content stops (see `HealPolicy`). Default no-op for stateless sinks.
     fn refresh(&mut self) {}
+    /// Whether the last frame handed to `write` is still owed to the device: skipped while it
+    /// was unreachable or writes were paused. The writer keeps re-offering until it lands, or a
+    /// static scene would never reach a board that comes back. Default `false`.
+    fn owes_frame(&self) -> bool {
+        false
+    }
 }
 
 /// Self-heal cadence (writer ticks) while content is FLOWING. Dedup is an
@@ -311,6 +317,9 @@ impl Writer {
                     // and HealPolicy: fast heals while frames flow, a one-row
                     // sweep when they stop, silence on a static board.
                     let healing = heal.due();
+                    if sink.owes_frame() {
+                        core.reset();
+                    }
                     if healing {
                         core.reset();
                         sink.refresh();
@@ -472,6 +481,53 @@ mod tests {
         );
         // The BlockingSink's thread is intentionally leaked (still parked on the condvar) — that
         // IS the fix: a leaked thread at shutdown instead of a hung process.
+    }
+
+    /// Skips its first `misses` frames like an unreachable device, then delivers.
+    struct ComesBack {
+        misses: u32,
+        owed: bool,
+        delivered: Arc<Mutex<u32>>,
+    }
+
+    impl FrameSink for ComesBack {
+        fn write(&mut self, _frame: &[Option<Rgb>]) {
+            if self.misses > 0 {
+                self.misses -= 1;
+                self.owed = true;
+                return;
+            }
+            self.owed = false;
+            *self.delivered.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        }
+        fn owes_frame(&self) -> bool {
+            self.owed
+        }
+    }
+
+    #[test]
+    fn a_static_scene_reaches_a_device_that_comes_back() {
+        use crate::api::{LeaseSpec, SurfaceInfo, SurfaceKind};
+        use crate::arbiter::{band, Content};
+        use crate::shell::Host;
+
+        let host = Host::spawn().expect("spawn host");
+        let mut h = host.handle();
+        h.declare(SurfaceInfo::grid("kbd", "Board", SurfaceKind::Keyboard, 1, 1));
+        let owner = h.next_source();
+        h.claim("kbd", owner, band::BASE, LeaseSpec::Pinned, Content::Fill(Rgb(9, 9, 9)), Instant::now())
+            .unwrap();
+        let delivered = Arc::new(Mutex::new(0));
+        let seen = delivered.clone();
+        // More misses than the static-scene heal sweep re-offers.
+        let writer = Writer::spawn(host.handle(), "kbd", 30, move || ComesBack { misses: 40, owed: false, delivered: seen })
+            .expect("spawn writer");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while *delivered.lock().unwrap_or_else(PoisonError::into_inner) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(writer);
+        assert!(*delivered.lock().unwrap_or_else(PoisonError::into_inner) > 0, "the owed static frame was never resent");
     }
 
     #[test]

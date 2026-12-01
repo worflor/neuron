@@ -732,12 +732,22 @@ fn parse_grid(v: &serde_json::Value) -> Option<Vec<Vec<u32>>> {
                 return None;
             }
         }
-        arr.iter()
-            .map(|row| row.as_array()?.iter().map(|c| c.as_u64().map(|c| c as u32)).collect())
-            .collect()
+        arr.iter().map(|row| row.as_array()?.iter().map(grid_cell).collect()).collect()
     } else {
-        Some(vec![arr.iter().filter_map(|c| c.as_u64().map(|c| c as u32)).collect()])
+        // A cell that isn't a colour refuses the grid, as in the nested shape: dropping it would
+        // shift every later LED by one and still answer 200.
+        Some(vec![arr.iter().map(grid_cell).collect::<Option<Vec<u32>>>()?])
     }
+}
+
+/// One grid colour: an integer, or a float holding one (clients doing colour math emit
+/// `16711680.0`). Anything else, including a value past 32 bits, is not a colour.
+fn grid_cell(c: &serde_json::Value) -> Option<u32> {
+    if let Some(n) = c.as_u64() {
+        return u32::try_from(n).ok();
+    }
+    let f = c.as_f64()?;
+    (f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= f64::from(u32::MAX)).then_some(f as u32)
 }
 
 /// Map a source grid onto a surface. Grid targets map (row, col)→row*cols+col
@@ -785,6 +795,17 @@ mod tests {
     /// in `crate::paint`.
     fn srv() -> ChromaServer {
         ChromaServer::with_policy(PaintPolicy::opaque())
+    }
+
+    #[test]
+    fn a_flat_grid_with_a_bad_cell_is_refused_not_shifted() {
+        let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        assert_eq!(parse_grid(&v("[255, 16711680.0, 0]")), Some(vec![vec![255, 0x00FF_0000, 0]]));
+        assert_eq!(parse_grid(&v("[255, null, 0]")), None);
+        assert_eq!(parse_grid(&v("[255, -1, 0]")), None);
+        assert_eq!(parse_grid(&v("[255, 1.5, 0]")), None);
+        assert_eq!(parse_grid(&v("[4294967296]")), None, "past 32 bits is not a colour");
+        assert_eq!(parse_grid(&v("[[1, 2], [3, 4.0]]")), Some(vec![vec![1, 2], vec![3, 4]]));
     }
 
     fn req(method: &str, path: &str, body: serde_json::Value) -> HttpRequest {

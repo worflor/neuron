@@ -130,6 +130,13 @@ impl Mouse {
         Sourced::of([(self.openrgb.as_ref().map(|o| o.tx), Origin::OpenRgb)])
     }
 
+    /// The LED OpenRGB addresses the mouse's extended-matrix lighting at (0x00 whole device, or
+    /// 0x05). openrazer's mouse table carries no LED.
+    #[must_use]
+    pub fn led(&self) -> Sourced<u8> {
+        Sourced::of([(self.openrgb.as_ref().and_then(|o| o.led), Origin::OpenRgb)])
+    }
+
     /// openrazer's reply wait for this PID, in µs: 600 wired, longer behind most receivers.
     #[must_use]
     pub fn reply_wait_us(&self) -> Option<u32> {

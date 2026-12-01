@@ -624,7 +624,15 @@ pub fn apply_protocol_prefs() {
             )
             .ok();
         }
-        (false, true) => s.chroma = None, // Drop joins the accept loop
+        (false, true) => {
+            // Off reads as off at once: release the REST sessions' layers rather than leaving
+            // them to paint until their leases lapse. Drop then joins the accept loop.
+            if let Some(chroma) = s.chroma.take() {
+                for (owner, _) in chroma.sessions() {
+                    s.handle.release_owner(owner);
+                }
+            }
+        }
         _ => {}
     }
     // The native (SHM) face of the same switch: bring the server up, or release its game

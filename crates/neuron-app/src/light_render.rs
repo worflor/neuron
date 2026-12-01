@@ -19,6 +19,8 @@ const PARAM_WARM_INTERVAL: Duration = Duration::from_millis(220);
 pub const PARAM_PREVIEW_DIMS: (u8, u8) = (6, 40);
 const CACHE_LIMIT: usize = 128;
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
+/// How long a preview whose render panicked waits before a fresh session is tried.
+const FAILED_RENDER_RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SurfaceId { Hero, Preset(String), Saved(String), ParamOption(String, usize) }
@@ -279,6 +281,16 @@ impl Cached {
         Self { producer: Producer::Pending, rebase_clocks: Vec::new(), layers, dims, structure_generation, due: now, last_used: now,
             visible: false, warm: false, scratch: neuron::pattern::RenderScratch::default(), prewarmed: false,
             input_cursor: 0, input_attached: false, rgb: Arc::from([]), swatch: None, overlay: None }
+    }
+
+    /// Drop a session whose render or simulation panicked and try a fresh one after
+    /// [`FAILED_RENDER_RETRY`]: the same configuration would otherwise fail again on every pass.
+    fn restart_after_failure(&mut self, now: Instant) {
+        let mut fresh = Self::pending(self.layers.clone(), self.dims, self.structure_generation, now);
+        fresh.due = now + FAILED_RENDER_RETRY;
+        fresh.visible = self.visible;
+        fresh.warm = self.warm;
+        *self = fresh;
     }
 
     fn prepare(&mut self, now: Instant) {
@@ -619,9 +631,11 @@ fn run_lane(shared: Arc<(Mutex<Shared>, Condvar)>, seed: Option<HeroSeed>, hero_
                 last_input = now;
                 next_due = next_due.max(now);
                 if advanced.is_err() {
-                    cache.remove(&SurfaceId::Hero);
+                    if let Some(entry) = cache.get_mut(&SurfaceId::Hero) {
+                        entry.restart_after_failure(now);
+                    }
                     hub = ProcessInputHub::new();
-                    last_input = now.checked_sub(neuron::pattern::LOGICAL_TICK_DT).unwrap_or(now);
+                    last_input = now + FAILED_RENDER_RETRY;
                     eprintln!("neuron: discarded failed lighting simulation");
                     continue;
                 }
@@ -710,8 +724,8 @@ fn run_lane(shared: Arc<(Mutex<Shared>, Condvar)>, seed: Option<HeroSeed>, hero_
                     shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wake_pending = false;
                 }
         } else {
-                cache.remove(&id);
-                if hero { hub = ProcessInputHub::new(); last_input = now.checked_sub(neuron::pattern::LOGICAL_TICK_DT).unwrap_or(now); }
+                entry.restart_after_failure(now);
+                if hero { hub = ProcessInputHub::new(); last_input = now + FAILED_RENDER_RETRY; }
                 eprintln!("neuron: discarded failed lighting preview session");
         }
         if !hero_only && hero_lane.is_none() && !hero && started.elapsed() > Duration::from_millis(15) {

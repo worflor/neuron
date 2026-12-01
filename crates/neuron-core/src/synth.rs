@@ -398,16 +398,17 @@ fn cmd_tx(class: u8, id: u8, size: u8, args: &[u8], tx: u8) -> CommandSpec {
 }
 
 /// The matrix (extended, class 0x0F) lighting block for mice and other non-keyboard matrix
-/// devices: the Naga-proven values, LED 0x04 (logo region) and its effect-id table. `custom_id`
-/// MUST be 0x08 on this era (0x05 is a real native effect there — REACTIVE on the Naga — and
-/// using it as the display id painted-then-un-painted every streamed frame).
-fn matrix_lighting(rows: u8, cols: u8, brightness_proven: bool) -> LightingDef {
+/// devices: the Naga-proven values, LED 0x04 (logo region) unless the mouse atlas names another,
+/// and its effect-id table. `custom_id` MUST be 0x08 on this era (0x05 is a real native effect
+/// there — REACTIVE on the Naga — and using it as the display id painted-then-un-painted every
+/// streamed frame).
+fn matrix_lighting(rows: u8, cols: u8, led: u8, brightness_proven: bool) -> LightingDef {
     LightingDef {
         protocol: Protocol::Matrix,
         rows,
         cols,
         varstore: 0x00,
-        led_id: 0x04,
+        led_id: led,
         effects: [
             ("off", 0x00u8),
             ("static", 0x01),
@@ -420,15 +421,15 @@ fn matrix_lighting(rows: u8, cols: u8, brightness_proven: bool) -> LightingDef {
         .map(|(k, v)| (k.to_string(), v))
         .collect(),
         custom_id: 0x08,
-        effect: cmd(0x0F, 0x02, 0x0C, &[0x00, 0x04]),
-        custom_frame: Some(cmd(0x0F, 0x03, 0x40, &[0x00, 0x04])),
+        effect: cmd(0x0F, 0x02, 0x0C, &[0x00, led]),
+        custom_frame: Some(cmd(0x0F, 0x03, 0x40, &[0x00, led])),
         // The matrix dialect HAS a brightness getter (0x0F/0x84 — the same probe that gates the
         // top-level `set_brightness` command), so the block's brightness rides that SAME evidence:
         // emit it only when the getter answered. `lighting.brightness` is now a WRITE path
         // (`DeviceDef::supports(SetBrightness)` reads it), so an unanswered getter must mean NO
         // brightness write anywhere in the def — leave it `None` and `supports(SetBrightness)`
         // honestly reads false rather than promising an unproven write.
-        brightness: brightness_proven.then(|| cmd(0x0F, 0x04, 0x03, &[0x00, 0x04])),
+        brightness: brightness_proven.then(|| cmd(0x0F, 0x04, 0x03, &[0x00, led])),
         framing: crate::lighting::Framing::Compact,
         display_args: None,
         channel: None,
@@ -519,7 +520,7 @@ pub(crate) fn known_commands() -> Vec<(&'static str, u8, u8)> {
 /// across the matrix mouse, matrix keyboard and legacy shapes.
 pub(crate) fn lighting_opcodes() -> Vec<(u8, u8)> {
     let mut out = Vec::new();
-    for l in [matrix_lighting(1, 2, true), keyboard_lighting(6, 22, 0x05, true), legacy_lighting(6, 22, true, 0x3F)] {
+    for l in [matrix_lighting(1, 2, 0x04, true), keyboard_lighting(6, 22, 0x05, true), legacy_lighting(6, 22, true, 0x3F)] {
         out.push((l.effect.class, l.effect.id));
         out.extend(l.custom_frame.iter().map(|c| (c.class, c.id)));
         out.extend(l.brightness.iter().map(|c| (c.class, c.id)));
@@ -723,10 +724,38 @@ pub fn synthesize_explained(t: &dyn Transport, ctx: &SynthCtx) -> Result<Synthes
         if let (true, Some((r, c)), Some(m)) = (has_dpi, mouse_dims, mouse_atlas) {
             provenance.push(format!("#   - [lighting] {r}x{c}: mouse atlas, {}.", m.dims().grade()));
         }
-        let brightness_proven = commands.get("brightness").is_some_and(|c| {
+        let mut led = 0x04;
+        let mut brightness_proven = commands.get("brightness").is_some_and(|c| {
             c.class == 0x0F && c.id == 0x84 && c.size == 0x03 && c.args == [0x00, 0x04]
         });
-        Some(matrix_lighting(rows, cols, brightness_proven))
+        // A mouse whose logo-region read never answered is asked at the LED the mouse atlas
+        // drives it at (OpenRGB: 0x00 whole device, or 0x05). Read-only. With no answer, the
+        // atlas LED still beats a region the mouse may not have.
+        let atlas_leds = mouse_atlas.filter(|_| has_dpi).map(|m| m.led().candidates()).unwrap_or_default();
+        if !brightness_proven && !atlas_leds.is_empty() {
+            let answered = atlas_leds
+                .iter()
+                .copied()
+                .filter(|&c| c != 0x04)
+                .find(|&c| timed_exec(t, probe_tx, 0x0F, 0x84, 0x03, &[0x00, c], PROBE_POLLS).is_some());
+            led = answered.unwrap_or(atlas_leds[0]);
+            if let Some(c) = answered {
+                brightness_proven = true;
+                commands.insert("brightness".to_string(), cmd(0x0F, 0x84, 0x03, &[0x00, c]));
+                provenance.push(format!("#   - [lighting] led 0x{c:02X}: the logo-region read went unanswered; 0F/84 [00, {c:02X}] answered (mouse atlas LED)."));
+            } else {
+                provenance.push(format!("#   - [lighting] led 0x{led:02X}: mouse atlas; no brightness read answered."));
+            }
+            if led != 0x04 {
+                // The top-level setter writes region 0x04 (capability::set_brightness); this
+                // mouse's brightness goes through the lighting block instead.
+                commands.remove("set_brightness");
+                if !brightness_proven {
+                    commands.remove("brightness");
+                }
+            }
+        }
+        Some(matrix_lighting(rows, cols, led, brightness_proven))
     } else if legacy {
         let brightness_proven = commands.get("brightness").is_some_and(|c| {
             c.class == 0x03 && c.id == 0x83 && c.size == 0x03 && c.args == [0x01, 0x05]
@@ -1350,10 +1379,15 @@ fn settle_refusals(out: &mut Adoption) {
 /// 2: keyboard lighting left the Naga logo region. 3: keyboard lighting reads retried across tx
 /// cohorts, effects on the backlight LED at openrazer's sizes, atlas matrix sizes. 4: mice take
 /// their matrix size and reply wait from the mouse atlas. 5: VIA and HID++ devices learn colour
-/// lighting, and VIA reads tell an answer from an echo.
-pub const SYNTH_VERSION: u32 = 5;
+/// lighting, and VIA reads tell an answer from an echo. 6: a mouse whose logo-region read went
+/// unanswered takes the mouse atlas's LED.
+pub const SYNTH_VERSION: u32 = 6;
 /// Razer files from before this version are checked for the razer changes above.
 const RAZER_RETIRE_BELOW: u32 = 4;
+/// VIA and HID++ files from before this version are checked for the version-5 colour change.
+const FAMILY_LIGHTING_RETIRE_BELOW: u32 = 5;
+/// Razer mouse files from before this version are checked for the version-6 LED change.
+const MOUSE_LED_RETIRE_BELOW: u32 = 6;
 
 /// The emitted header line carrying [`SYNTH_VERSION`].
 const VERSION_MARK: &str = "# synth-version: ";
@@ -1384,7 +1418,10 @@ pub(crate) fn is_stale_auto_def(path: &Path, text: &str, def: &DeviceDef) -> boo
         return false;
     }
     if matches!(def.dialect.as_str(), "via" | "hidpp") {
-        return version < SYNTH_VERSION && def.lighting.is_none();
+        return version < FAMILY_LIGHTING_RETIRE_BELOW && def.lighting.is_none();
+    }
+    if def.dialect == "razer" && version < MOUSE_LED_RETIRE_BELOW && is_unanswered_logo_mouse(def) {
+        return true;
     }
     if version >= RAZER_RETIRE_BELOW || def.dialect != "razer" {
         return false;
@@ -1402,6 +1439,27 @@ pub(crate) fn is_stale_auto_def(path: &Path, text: &str, def: &DeviceDef) -> boo
     let v1 = l.led_id == 0x04 && l.effect.args == [0x00, 0x04];
     let v2 = version == 2 && l.led_id == 0x00 && l.effect.args == [0x00, 0x00];
     generated_matrix && (v1 || v2)
+}
+
+/// A generated mouse block on the logo region 0x04 whose brightness read never answered, for a
+/// mouse the atlas drives at another LED: version 6 asks that LED instead.
+fn is_unanswered_logo_mouse(def: &DeviceDef) -> bool {
+    if !def.commands.contains_key("dpi") {
+        return false;
+    }
+    let Some(l) = def.lighting.as_ref() else {
+        return false;
+    };
+    let generated = l.protocol == Protocol::Matrix
+        && l.framing == crate::lighting::Framing::Compact
+        && l.led_id == 0x04
+        && l.effect.args == [0x00, 0x04]
+        && l.display_args.is_none()
+        && l.brightness.is_none();
+    generated
+        && def.modes.iter().filter_map(|md| crate::atlas::lookup_mouse(def.vendor_id, md.product_id)).any(|m| {
+            m.led().preferred().is_some_and(|led| led != 0x04)
+        })
 }
 
 fn is_stale_mouse(def: &DeviceDef) -> bool {
@@ -2393,7 +2451,7 @@ mod tests {
         s.def.transaction_id = 0x1F;
         s.provenance.clear();
         let l = s.def.lighting.as_mut().unwrap();
-        *l = matrix_lighting(6, 22, true);
+        *l = matrix_lighting(6, 22, 0x04, true);
         s.def.commands.get_mut("brightness").unwrap().args = vec![0x00, 0x04];
         s.def.commands.insert("set_brightness".into(), cmd(0x0F, 0x04, 0x03, &[]));
         emit_toml(&s).lines().filter(|l| !l.starts_with(VERSION_MARK)).map(|l| format!("{l}\n")).collect()
@@ -2470,6 +2528,37 @@ mod tests {
         basilisk.lighting.as_mut().unwrap().cols = 5;
         assert!(!is_stale_auto_def(&path, &mouse_v1, &basilisk), "a grid edited by hand is kept");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A mouse whose logo-region read goes unanswered takes the LED the mouse atlas drives it at
+    /// (Basilisk V3 X HyperSpeed: OpenRGB's 0x00); one that answers there keeps 0x04.
+    #[test]
+    fn a_mouse_without_a_logo_region_takes_the_atlas_led() {
+        let lit = |def: &DeviceDef| {
+            let l = def.lighting.as_ref().expect("matrix lighting");
+            (l.led_id, l.effect.args[1], l.brightness.as_ref().map(|b| b.args[1]))
+        };
+        let naga = synthesize(&mock_matrix_mouse(), &ctx(0x00A8, "Razer Naga V2 Pro")).unwrap();
+        assert_eq!(lit(&naga.def), (0x04, 0x04, Some(0x04)), "the logo read answered: unchanged");
+
+        let v3x = mock_matrix_mouse().refusing_args(0x0F, 0x84, [0x00, 0x04]);
+        let found = synthesize(&v3x, &ctx(0x00B9, "Razer Basilisk V3 X HyperSpeed")).unwrap();
+        assert_eq!(lit(&found.def), (0x00, 0x00, Some(0x00)), "asked at the atlas LED, which answered");
+        assert!(!found.def.commands.contains_key("set_brightness"), "no top-level write to region 0x04");
+        assert_eq!(found.def.command("brightness").map(|c| c.args.clone()), Some(vec![0x00, 0x00]));
+
+        let mute = mock_matrix_mouse().refusing_args(0x0F, 0x84, [0x00, 0x04]).refusing_args(0x0F, 0x84, [0x00, 0x00]);
+        let mut old = synthesize(&mute, &ctx(0x00B9, "Razer Basilisk V3 X HyperSpeed")).unwrap();
+        assert_eq!(lit(&old.def), (0x00, 0x00, None), "the atlas LED, with no unproven brightness write");
+
+        // A version-5 file of the unanswered kind is rebuilt; the Naga's is not.
+        let path = std::env::temp_dir().join("neuron-led-retire-none.toml");
+        let l = old.def.lighting.as_mut().unwrap();
+        l.led_id = 0x04;
+        l.effect.args = vec![0x00, 0x04];
+        let v5 = |s: &Synthesis| emit_toml(s).replace(&format!("{VERSION_MARK}{SYNTH_VERSION}"), &format!("{VERSION_MARK}5"));
+        assert!(is_stale_auto_def(&path, &v5(&old), &old.def));
+        assert!(!is_stale_auto_def(&path, &v5(&naga), &naga.def));
     }
 
     /// Adoption moves a stale file aside once, never over an existing backup, and a restored copy
