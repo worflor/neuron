@@ -54,6 +54,28 @@ fn parse_polling(v: &str) -> Result<u32, String> {
     }
 }
 
+/// Check a whole profile's device settings against the ranges [`set_profile_field`] enforces, so a
+/// profile built another way (`profile save` flags, an imported bundle) holds no value `profile set`
+/// would refuse.
+pub fn check_profile_fields(p: &Profile) -> Result<(), String> {
+    if let Some(d) = p.dpi {
+        parse_dpi(&d.to_string())?;
+    }
+    if p.dpi_stages.len() > 5 {
+        return Err("a DPI stage list holds at most 5 stages".into());
+    }
+    for s in &p.dpi_stages {
+        parse_dpi(&s.to_string())?;
+    }
+    if let Some(h) = p.polling_hz {
+        parse_polling(&h.to_string())?;
+    }
+    if let Some(b) = p.brightness.filter(|&b| b > 100) {
+        return Err(format!("brightness '{b}' must be 0-100"));
+    }
+    Ok(())
+}
+
 /// Set one profile field from text. `unset` clears an optional setting. The value ranges match the
 /// device verbs (DPI 100-30000, polling 125/250/500/1000, brightness 0-100).
 pub fn set_profile_field(p: &mut Profile, key: &str, value: &str) -> Result<(), String> {
@@ -154,6 +176,7 @@ pub fn import_bundle(b: &ProfileBundle, replace: bool, allow_code: bool) -> Resu
     if Profile::path(name).exists() && !replace {
         return Err(format!("profile '{name}' already exists (pass --replace to overwrite it)"));
     }
+    check_profile_fields(&b.profile).map_err(|e| format!("profile import refused: {e}"))?;
     if !allow_code {
         let doc = crate::setup::Setup { profiles: Some(vec![b.clone()]), ..crate::setup::Setup::default() };
         let found = crate::setup::code_it_adds(&doc);
@@ -563,6 +586,18 @@ mod tests {
 
     fn root() -> crate::authoring::TestRoot {
         crate::authoring::test_run_root()
+    }
+
+    #[test]
+    fn a_profile_out_of_range_is_refused_however_it_was_built() {
+        let p = Profile { name: "x".into(), dpi: Some(5), ..Default::default() };
+        assert!(check_profile_fields(&p).is_err());
+        let p = Profile { name: "x".into(), polling_hz: Some(333), ..Default::default() };
+        assert!(check_profile_fields(&p).is_err());
+        let p = Profile { name: "x".into(), brightness: Some(250), ..Default::default() };
+        assert!(check_profile_fields(&p).is_err());
+        let p = Profile { name: "x".into(), dpi: Some(1600), dpi_stages: vec![800, 1600], polling_hz: Some(1000), brightness: Some(80), ..Default::default() };
+        assert!(check_profile_fields(&p).is_ok());
     }
 
     #[test]

@@ -458,27 +458,44 @@ fn parse_transform_ops(text: &str) -> Result<Vec<crate::clipboard_transform::Tra
 }
 
 fn parse_media(s: &str) -> MediaKind {
-    match s.to_lowercase().replace('_', "-").as_str() {
+    media_kind(s).unwrap_or(MediaKind::PlayPause)
+}
+
+/// The media key a word names; blank is play/pause. `None` for a word that names none.
+fn media_kind(s: &str) -> Option<MediaKind> {
+    Some(match s.trim().to_lowercase().replace('_', "-").as_str() {
         "next" | "next-track" => MediaKind::Next,
         "prev" | "previous" | "prev-track" => MediaKind::Prev,
         "stop" => MediaKind::Stop,
         "vol-up" | "volume-up" | "vol+" => MediaKind::VolumeUp,
         "vol-down" | "volume-down" | "vol-" => MediaKind::VolumeDown,
         "mute" | "vol-mute" | "volume-mute" => MediaKind::VolumeMute,
-        _ => MediaKind::PlayPause,
-    }
+        "" | "play" | "pause" | "play-pause" | "playpause" | "play/pause" => MediaKind::PlayPause,
+        _ => return None,
+    })
 }
 
 fn parse_mouse(s: &str) -> MouseButtonKind {
-    match s.to_lowercase().as_str() {
-        "right" => MouseButtonKind::Right,
-        "middle" => MouseButtonKind::Middle,
+    mouse_kind(s).unwrap_or(MouseButtonKind::Left)
+}
+
+/// The mouse button a word names; blank is the left button. `None` for a word that names none.
+fn mouse_kind(s: &str) -> Option<MouseButtonKind> {
+    Some(match s.trim().to_lowercase().as_str() {
+        "" | "left" | "left-click" => MouseButtonKind::Left,
+        "right" | "right-click" => MouseButtonKind::Right,
+        "middle" | "middle-click" => MouseButtonKind::Middle,
         "back" | "x1" => MouseButtonKind::Back,
         "forward" | "x2" => MouseButtonKind::Forward,
         "scroll-left" => MouseButtonKind::ScrollLeft,
         "scroll-right" => MouseButtonKind::ScrollRight,
-        _ => MouseButtonKind::Left,
-    }
+        _ => return None,
+    })
+}
+
+/// A direction word as `parse_dir` reads it, refusing anything else.
+fn is_dir_word(s: &str) -> bool {
+    matches!(s.trim().to_lowercase().as_str(), "" | "up" | "down" | "next" | "prev" | "+" | "-")
 }
 
 /// Split an output-action parameter into its `(value, optional device-name substring)`. The device
@@ -797,6 +814,20 @@ pub fn validate_action(id: &str, param: &str) -> Result<(), String> {
         }
         // a key the engine can't resolve to a VK would bind-then-do-nothing; reject it up front.
         "key" => check_key(p),
+        // a typo here used to bind the fallback (a left click, play/pause, lock) instead.
+        "mouse" => mouse_kind(p).map(|_| ()).ok_or_else(|| {
+            "mouse: left / right / middle / back / forward / scroll-left / scroll-right".into()
+        }),
+        "media" => media_kind(p).map(|_| ()).ok_or_else(|| {
+            "media: play-pause / next / prev / stop / vol+ / vol- / mute".into()
+        }),
+        "system" => match p.to_lowercase().as_str() {
+            "" | "lock" | "sleep" | "suspend" => Ok(()),
+            _ => Err("system: lock or sleep".into()),
+        },
+        "scroll-stage" => {
+            if is_dir_word(p) { Ok(()) } else { Err("scroll-stage: up or down".into()) }
+        }
         "clipboard-transform" => {
             let ops = parse_transform_ops(p)?;
             if ops.is_empty() { return Err("clipboard-transform needs at least one operation".into()); }
@@ -1264,7 +1295,8 @@ pub fn gui_rules_path() -> std::path::PathBuf {
     crate::profile::profiles_dir().join("gui.rules.toml")
 }
 
-/// Load the GUI-authored spine rules (the removable, editable set the Bindings panel owns).
+/// Load the GUI-authored spine rules (the removable, editable set the Bindings panel owns), for
+/// reading. A file that won't parse reads as empty; anything that saves uses [`try_load_gui_rules`].
 pub fn load_gui_rules() -> Vec<Rule> {
     match std::fs::read_to_string(gui_rules_path()) {
         Ok(s) => toml::from_str::<RuleDoc>(&s)
@@ -1314,7 +1346,7 @@ pub fn add_gui_rule(
     action: Action,
     hypershift: bool,
 ) -> Result<AddOutcome, String> {
-    let mut rules = load_gui_rules();
+    let mut rules = try_load_gui_rules()?;
     let layer = hypershift.then(|| "hypershift".to_string());
     if let Some(existing) = rules
         .iter_mut()
@@ -1335,7 +1367,7 @@ pub fn add_gui_rule(
 
 /// Remove the GUI-authored rule at `idx` (an index into [`load_gui_rules`]).
 pub fn remove_gui_rule(idx: usize) -> Result<(), String> {
-    let mut rules = load_gui_rules();
+    let mut rules = try_load_gui_rules()?;
     if idx >= rules.len() {
         return Err("index out of range".into());
     }
@@ -1347,7 +1379,7 @@ pub fn remove_gui_rule(idx: usize) -> Result<(), String> {
 /// lists base + hypershift GUI rules in SEPARATE columns, so a row index in one column is the n-th
 /// rule of that tier — not a flat index into the mixed [`load_gui_rules`] vec. This maps it back.
 pub fn remove_gui_rule_in_tier(n: usize, hypershift: bool) -> Result<(), String> {
-    let rules = load_gui_rules();
+    let rules = try_load_gui_rules()?;
     // find the flat index of the n-th rule whose layer-tier matches.
     let mut seen = 0usize;
     for (i, r) in rules.iter().enumerate() {
@@ -1371,7 +1403,7 @@ pub fn remove_gui_rule_in_tier(n: usize, hypershift: bool) -> Result<(), String>
 /// this is purely how a user ARRANGES their binds — it never changes what fires (each trigger is its
 /// own rule), it just rewrites the row sequence in `gui.rules.toml`.
 pub fn move_gui_rule_in_tier(n: usize, hypershift: bool, dir: i32) -> Result<(), String> {
-    let mut rules = load_gui_rules();
+    let mut rules = try_load_gui_rules()?;
     // flat-vec indices of this tier's rows, in display order (hold-key excluded, exactly as the
     // remover/inverse do — so swapping among them matches what the list shows).
     let tier: Vec<usize> = rules
@@ -1424,7 +1456,7 @@ pub fn edit_gui_rule_in_tier(
     trigger: Trigger,
     action: Action,
 ) -> Result<(), String> {
-    let mut rules = load_gui_rules();
+    let mut rules = try_load_gui_rules()?;
     let mut seen = 0usize;
     let mut target: Option<usize> = None;
     for (i, r) in rules.iter().enumerate() {
@@ -1450,7 +1482,7 @@ pub fn edit_gui_rule_in_tier(
 /// rule is a pure activator (it holds the layer, does nothing itself). Exactly one hold key — setting
 /// a new one replaces the old.
 pub fn set_hypershift_hold(trigger: Trigger) -> Result<(), String> {
-    let mut rules = load_gui_rules();
+    let mut rules = try_load_gui_rules()?;
     rules.retain(|r| !(r.layer.as_deref() == Some("hypershift") && r.action == Action::Noop));
     let mut rule = Rule::new(trigger, Action::Noop);
     rule.layer = Some("hypershift".to_string());
@@ -1460,7 +1492,7 @@ pub fn set_hypershift_hold(trigger: Trigger) -> Result<(), String> {
 
 /// Clear the `HyperShift` hold key (drop its Noop activator). Idempotent.
 pub fn clear_hypershift_hold() -> Result<(), String> {
-    let mut rules = load_gui_rules();
+    let mut rules = try_load_gui_rules()?;
     let before = rules.len();
     rules.retain(|r| !(r.layer.as_deref() == Some("hypershift") && r.action == Action::Noop));
     if rules.len() == before {
@@ -1487,6 +1519,9 @@ pub fn set_sector_action_on(
     action: Action,
     hyper: bool,
 ) -> Result<(), String> {
+    if i >= cast.sectors {
+        return Err(format!("wedge {i} is beyond the wheel's {} sectors", cast.sectors));
+    }
     let vec = if hyper {
         &mut cast.hyper_radial
     } else {
@@ -1549,7 +1584,7 @@ pub fn set_sniper_button(trigger: Trigger, dpi: u16) -> Result<(), String> {
 /// Update the precision DPI of the existing sniper binding in place. `Ok(false)` if nothing is bound
 /// yet (the caller then just remembers the pending dpi for the next bind).
 pub fn set_sniper_dpi(dpi: u16) -> Result<bool, String> {
-    let mut rules = load_gui_rules();
+    let mut rules = try_load_gui_rules()?;
     let mut found = false;
     for r in &mut rules {
         if let Action::Sniper { dpi: d } = &mut r.action {
@@ -1573,7 +1608,7 @@ pub fn unbind_sniper() -> Result<(), String> {
 
 /// Remove every sniper rule (used before a re-bind so exactly one ever exists).
 fn clear_sniper() -> Result<(), String> {
-    let mut rules = load_gui_rules();
+    let mut rules = try_load_gui_rules()?;
     let before = rules.len();
     rules.retain(|r| !matches!(r.action, Action::Sniper { .. }));
     if rules.len() != before {
@@ -3133,6 +3168,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_unreadable_binds_file_is_never_saved_over() {
+        let _g = cwd_guard();
+        let path = gui_rules_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let body = "[[rules]]\ntrigger = { type = \"from-a-newer-build\" }\n";
+        std::fs::write(&path, body).unwrap();
+        let trigger = Trigger::Input { page: 0x09, usage: 0x05, pid: None };
+        assert!(set_hypershift_hold(trigger.clone()).is_err());
+        assert!(set_sniper_button(trigger.clone(), 400).is_err());
+        assert!(add_gui_rule(trigger, build_action("key", "g"), false).is_err());
+        assert!(clear_hypershift_hold().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body, "the user's binds were overwritten");
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// `add_gui_rule` appends + tags HyperShift correctly — tested in a scoped temp dir guarded by a
     /// process-wide mutex so the cwd change can't race other cwd-using tests.
     #[test]
@@ -3271,6 +3322,14 @@ mod tests {
     /// The strict validation gate rejects what build_action would silently mangle.
     #[test]
     fn validate_action_rejects_junk() {
+        assert!(validate_action("mouse", "rigth").is_err(), "a typo must not bind a left click");
+        assert!(validate_action("media", "volup").is_err());
+        assert!(validate_action("system", "slep").is_err(), "a typo must not bind lock");
+        assert!(validate_action("scroll-stage", "sideways").is_err());
+        for (id, ok) in [("mouse", "right-click"), ("mouse", ""), ("media", "play/pause"), ("media", "vol+"),
+            ("system", "sleep"), ("scroll-stage", "down")] {
+            assert!(validate_action(id, ok).is_ok(), "{id}:{ok}");
+        }
         assert!(validate_action("key", "").is_err(), "empty key param");
         assert!(validate_action("dpi", "abc").is_err(), "non-numeric dpi");
         assert!(validate_action("dpi", "50").is_err(), "out-of-range dpi");

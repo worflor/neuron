@@ -32,10 +32,6 @@ static FOREGROUND_MEMO: std::sync::Mutex<Option<(isize, u32, String)>> =
 /// did; they just usually get it without a process-query syscall.
 #[cfg(windows)]
 pub fn foreground_app() -> Option<String> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowThreadProcessId,
     };
@@ -61,6 +57,40 @@ pub fn foreground_app() -> Option<String> {
                 return Some(name.clone());
             }
         }
+        let mut name = image_name(pid)?;
+        // A packaged (Store/UWP) app's top-level window belongs to its frame host; the app itself
+        // owns a child window. Resolve that, or every packaged app would read as the host.
+        let framed = name == FRAME_HOST;
+        if framed {
+            if let Some(hosted) = hosted_app_pid(hwnd, pid).and_then(image_name) {
+                name = hosted;
+            }
+        }
+        // Memoize only a SUCCESSFUL resolve. Caching a failure would mean a window we momentarily
+        // could not query stayed unknown for as long as it kept focus; a frame host whose app has
+        // not attached its window yet is retried the same way.
+        if name == FRAME_HOST {
+            return Some(name);
+        }
+        *FOREGROUND_MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((key.0, key.1, name.clone()));
+        Some(name)
+    }
+}
+
+#[cfg(windows)]
+const FRAME_HOST: &str = "applicationframehost.exe";
+
+/// Lowercased executable basename of process `pid`.
+#[cfg(windows)]
+fn image_name(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: the handle is checked before use and closed before returning; `buf` outlives the call
+    // and `len` carries its capacity in, the written length out.
+    unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
             return None;
@@ -73,13 +103,47 @@ pub fn foreground_app() -> Option<String> {
             return None;
         }
         let path = String::from_utf16_lossy(&buf[..len as usize]);
-        let name = path.rsplit(['\\', '/']).next().map(str::to_lowercase)?;
-        // Memoize only a SUCCESSFUL resolve. Caching a failure would mean a window we momentarily
-        // could not query stayed unknown for as long as it kept focus.
-        *FOREGROUND_MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((key.0, key.1, name.clone()));
-        Some(name)
+        path.rsplit(['\\', '/']).next().map(str::to_lowercase)
     }
+}
+
+/// The process owning a child window of `frame` that isn't the frame host (`host_pid`) itself.
+#[cfg(windows)]
+fn hosted_app_pid(frame: windows_sys::Win32::Foundation::HWND, host_pid: u32) -> Option<u32> {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetWindowThreadProcessId};
+    struct Search {
+        host: u32,
+        found: u32,
+    }
+    unsafe extern "system" fn visit(child: HWND, lp: LPARAM) -> i32 {
+        // SAFETY: `lp` is the `&mut Search` passed below, alive for the whole enumeration.
+        let search = unsafe { &mut *(lp as *mut Search) };
+        let mut pid = 0u32;
+        // SAFETY: `child` comes from the enumeration; `pid` is a valid out-pointer.
+        unsafe { GetWindowThreadProcessId(child, &raw mut pid) };
+        if pid != 0 && pid != search.host {
+            search.found = pid;
+            return 0;
+        }
+        1
+    }
+    let mut search = Search { host: host_pid, found: 0 };
+    // SAFETY: `visit` matches WNDENUMPROC and only dereferences `search`, which outlives the call.
+    unsafe { EnumChildWindows(frame, Some(visit), &raw mut search as LPARAM) };
+    (search.found != 0).then_some(search.found)
+}
+
+/// Is `exe` (a lowercased basename, as [`foreground_app`] returns) neuron itself? Its window and
+/// overlays taking focus is not the user leaving the app they were in.
+#[must_use]
+pub fn is_neuron(exe: &str) -> bool {
+    static OWN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let own = OWN.get_or_init(|| {
+        let path = std::env::current_exe().ok()?;
+        Some(path.file_name()?.to_string_lossy().to_lowercase())
+    });
+    exe == "neuron-app.exe" || own.as_deref() == Some(exe)
 }
 
 /// Forget the memoized foreground app, so the next [`foreground_app`] re-queries the OS.
@@ -113,6 +177,14 @@ mod tests {
 
     /// Clearing the memo must leave the function working (not stuck on `None`), since a cleared memo
     /// is the state every process starts in.
+    #[test]
+    fn neuron_is_recognised_by_its_exe() {
+        assert!(super::is_neuron("neuron-app.exe"));
+        let own = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().to_lowercase();
+        assert!(super::is_neuron(&own));
+        assert!(!super::is_neuron("valorant.exe"));
+    }
+
     #[test]
     fn clearing_the_memo_forces_a_working_re_query() {
         let first = super::foreground_app();

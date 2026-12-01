@@ -267,6 +267,18 @@ pub fn restore_unstarted(run_root: &Path, current: &Version) {
     let _ = st.save(run_root);
 }
 
+/// While `current` is on probation with its kept copy still on disk: the proven version that copy
+/// holds and where it is. An update installed now rolls back to that, not to `current`.
+#[must_use]
+pub fn probation_rollback_target(st: &State, current: &Version) -> Option<(Version, PathBuf)> {
+    let p = st.probation.as_ref()?;
+    if Version::parse(&p.version).as_ref() != Some(current) {
+        return None;
+    }
+    let kept = PathBuf::from(&p.kept);
+    Some((Version::parse(&p.previous)?, kept)).filter(|(_, k)| k.is_dir())
+}
+
 /// Record probation for `to` before a handoff, with the kept copy of `from`.
 pub fn begin_probation(st: &mut State, from: &Version, to: &Version, kept: &Path) {
     st.probation = Some(Probation { version: to.to_string(), previous: from.to_string(), kept: kept.to_string_lossy().into_owned(), starts: 0 });
@@ -382,6 +394,19 @@ mod tests {
         assert!(State::load(&root).probation.is_none());
         assert_eq!(on_launch(&root, &new, &install, GONE, &crash, false), Verdict::Continue);
         assert_eq!(std::fs::read_to_string(install.join("neuron-app.exe")).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_update_during_probation_rolls_back_to_the_proven_version() {
+        let root = scratch("chained");
+        let (_install, kept) = installed(&root);
+        let mut st = State::default();
+        begin_probation(&mut st, &v("0.1.7"), &v("0.1.8"), &kept);
+        assert_eq!(probation_rollback_target(&st, &v("0.1.8")), Some((v("0.1.7"), kept.clone())));
+        assert_eq!(probation_rollback_target(&st, &v("0.1.7")), None, "not the version on probation");
+        let _ = std::fs::remove_dir_all(&kept);
+        assert_eq!(probation_rollback_target(&st, &v("0.1.8")), None, "no kept copy left to fall back on");
         let _ = std::fs::remove_dir_all(&root);
     }
 

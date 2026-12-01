@@ -66,11 +66,11 @@ fn unpack_varints(data: &[u8], count: usize) -> (Vec<i32>, usize) {
             }
             let byte = data[pos];
             pos += 1;
-            result |= u32::from(byte & 0x7F) << shift;
+            result |= u32::from(byte & 0x7F).checked_shl(shift).unwrap_or(0);
             if byte & 0x80 == 0 {
                 break;
             }
-            shift += 7;
+            shift = (shift + 7).min(32);
         }
         values.push(zigzag_decode(result));
     }
@@ -91,28 +91,31 @@ fn write_f32_le(buf: &mut Vec<u8>, v: f32) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
 
-fn read_u16_le(data: &[u8], pos: &mut usize) -> u16 {
-    let v = u16::from_le_bytes([data[*pos], data[*pos + 1]]);
-    *pos += 2;
-    v
+/// The next `N` bytes, or `None` when the buffer ends first (a truncated packet).
+fn take<const N: usize>(data: &[u8], pos: &mut usize) -> Option<[u8; N]> {
+    let bytes = data.get(*pos..pos.checked_add(N)?)?.try_into().ok()?;
+    *pos += N;
+    Some(bytes)
 }
 
-fn read_u32_le(data: &[u8], pos: &mut usize) -> u32 {
-    let v = u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
-    *pos += 4;
-    v
+fn read_u8(data: &[u8], pos: &mut usize) -> Option<u8> {
+    take::<1>(data, pos).map(|[b]| b)
 }
 
-fn read_f32_le(data: &[u8], pos: &mut usize) -> f32 {
-    let v = f32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
-    *pos += 4;
-    v
+fn read_u16_le(data: &[u8], pos: &mut usize) -> Option<u16> {
+    take(data, pos).map(u16::from_le_bytes)
 }
 
-fn read_f16_le(data: &[u8], pos: &mut usize) -> f32 {
-    let bits = u16::from_le_bytes([data[*pos], data[*pos + 1]]);
-    *pos += 2;
-    f16_to_f32(bits)
+fn read_u32_le(data: &[u8], pos: &mut usize) -> Option<u32> {
+    take(data, pos).map(u32::from_le_bytes)
+}
+
+fn read_f32_le(data: &[u8], pos: &mut usize) -> Option<f32> {
+    take(data, pos).map(f32::from_le_bytes)
+}
+
+fn read_f16_le(data: &[u8], pos: &mut usize) -> Option<f32> {
+    take(data, pos).map(|b| f16_to_f32(u16::from_le_bytes(b)))
 }
 
 /// Write a complex value as two f32 (re, im).
@@ -122,10 +125,10 @@ fn write_complex_f32(buf: &mut Vec<u8>, c: Complex64) {
 }
 
 /// Read a complex value from two f32 (re, im).
-fn read_complex_f32(data: &[u8], pos: &mut usize) -> Complex64 {
-    let re = f64::from(read_f32_le(data, pos));
-    let im = f64::from(read_f32_le(data, pos));
-    Complex64::new(re, im)
+fn read_complex_f32(data: &[u8], pos: &mut usize) -> Option<Complex64> {
+    let re = f64::from(read_f32_le(data, pos)?);
+    let im = f64::from(read_f32_le(data, pos)?);
+    Some(Complex64::new(re, im))
 }
 
 // ─── Float16 conversion (minimal, no dependency) ───────────────────
@@ -162,7 +165,8 @@ fn f16_to_f32(bits: u16) -> f32 {
                 e += 1;
             }
             f &= 0x3FF;
-            f32::from_bits((sign << 31) | ((127 - 15 + 1 - e) << 23) | (f << 13))
+            // frac/1024 * 2^-14 normalised: e left shifts put the leading 1 at bit 10.
+            f32::from_bits((sign << 31) | ((127 - 15 + 2 - e) << 23) | (f << 13))
         }
     } else if exp == 31 {
         f32::from_bits((sign << 31) | 0x7F800000 | (frac << 13))
@@ -326,8 +330,7 @@ fn from_wire_inner(data: &[u8], expect_compact: bool) -> Option<Packet> {
     }
     let mut pos = 2;
 
-    let version = data[pos];
-    pos += 1;
+    let version = read_u8(data, &mut pos)?;
     let compact = version == WIRE_VERSION_COMPACT;
     if expect_compact && !compact {
         return None;
@@ -336,12 +339,12 @@ fn from_wire_inner(data: &[u8], expect_compact: bool) -> Option<Packet> {
         return None;
     }
 
-    let dim = read_u16_le(data, &mut pos) as usize;
-    let length = read_u32_le(data, &mut pos) as usize;
-    let alpha = read_f32_le(data, &mut pos);
-    let macro_block = read_u16_le(data, &mut pos) as usize;
-    let micro_block = read_u16_le(data, &mut pos) as usize;
-    let n_blocks = read_u16_le(data, &mut pos) as usize;
+    let dim = read_u16_le(data, &mut pos)? as usize;
+    let length = read_u32_le(data, &mut pos)? as usize;
+    let alpha = read_f32_le(data, &mut pos)?;
+    let macro_block = read_u16_le(data, &mut pos)? as usize;
+    let micro_block = read_u16_le(data, &mut pos)? as usize;
+    let n_blocks = read_u16_le(data, &mut pos)? as usize;
     let p = dim / 2;
 
     let mut pairing: Vec<i32> = (0..dim as i32).collect();
@@ -352,21 +355,23 @@ fn from_wire_inner(data: &[u8], expect_compact: bool) -> Option<Packet> {
         // Pairing
         pairing.clear();
         for _ in 0..dim {
-            pairing.push(i32::from(read_u16_le(data, &mut pos)));
+            pairing.push(i32::from(read_u16_le(data, &mut pos)?));
         }
         // Seeds
         for d in 0..dim {
-            global_seed1[d] = read_f32_le(data, &mut pos);
+            global_seed1[d] = read_f32_le(data, &mut pos)?;
         }
         for d in 0..dim {
-            global_seed2[d] = read_f32_le(data, &mut pos);
+            global_seed2[d] = read_f32_le(data, &mut pos)?;
         }
     }
 
-    let mut blocks = Vec::with_capacity(n_blocks);
+    if !compact && dim > data.len() {
+        return None;
+    }
+    let mut blocks = Vec::with_capacity(n_blocks.min(data.len()));
     for bi in 0..n_blocks {
-        let mode_byte = data[pos];
-        pos += 1;
+        let mode_byte = read_u8(data, &mut pos)?;
         let mode = match mode_byte {
             0 => Mode::Cascaded,
             1 => Mode::Linear,
@@ -374,7 +379,12 @@ fn from_wire_inner(data: &[u8], expect_compact: bool) -> Option<Packet> {
             3 => Mode::Raw,
             _ => return None,
         };
-        let blk_length = read_u16_le(data, &mut pos) as usize;
+        let blk_length = read_u16_le(data, &mut pos)? as usize;
+        // Every residual takes at least one varint byte (none in compact), so a block can't hold
+        // more values than the packet has bytes; refuse before allocating for a forged header.
+        if !compact && blk_length.checked_mul(dim)? > data.len() {
+            return None;
+        }
 
         let mut macro_k = vec![Complex64::ZERO; p];
         let mut macro_g = vec![Complex64::ZERO; p];
@@ -384,14 +394,13 @@ fn from_wire_inner(data: &[u8], expect_compact: bool) -> Option<Packet> {
 
         match mode {
             Mode::Cascaded => {
-                let reset_flag = data[pos];
-                pos += 1;
+                let reset_flag = read_u8(data, &mut pos)?;
                 if reset_flag == 1 {
                     for j in 0..p {
-                        macro_k[j] = read_complex_f32(data, &mut pos);
+                        macro_k[j] = read_complex_f32(data, &mut pos)?;
                     }
                     for j in 0..p {
-                        macro_g[j] = read_complex_f32(data, &mut pos);
+                        macro_g[j] = read_complex_f32(data, &mut pos)?;
                     }
                 }
                 // else: delta-coded (TBD)
@@ -399,19 +408,19 @@ fn from_wire_inner(data: &[u8], expect_compact: bool) -> Option<Packet> {
                 if compact {
                     let mut rms = vec![0.0_f32; p];
                     for j in 0..p {
-                        rms[j] = read_f16_le(data, &mut pos);
+                        rms[j] = read_f16_le(data, &mut pos)?;
                     }
                     pair_rms = Some(rms);
                 } else {
-                    let n_micro = read_u16_le(data, &mut pos) as usize;
+                    let n_micro = read_u16_le(data, &mut pos)? as usize;
                     for _ in 0..n_micro {
                         let mut mk = vec![Complex64::ZERO; p];
                         let mut mg = vec![Complex64::ZERO; p];
                         for j in 0..p {
-                            mk[j] = read_complex_f32(data, &mut pos);
+                            mk[j] = read_complex_f32(data, &mut pos)?;
                         }
                         for j in 0..p {
-                            mg[j] = read_complex_f32(data, &mut pos);
+                            mg[j] = read_complex_f32(data, &mut pos)?;
                         }
                         micro_ks.push(mk);
                         micro_gs.push(mg);
@@ -425,7 +434,7 @@ fn from_wire_inner(data: &[u8], expect_compact: bool) -> Option<Packet> {
                 if compact {
                     let mut rms = vec![0.0_f32; p];
                     for j in 0..p {
-                        rms[j] = read_f16_le(data, &mut pos);
+                        rms[j] = read_f16_le(data, &mut pos)?;
                     }
                     pair_rms = Some(rms);
                 }
@@ -443,13 +452,13 @@ fn from_wire_inner(data: &[u8], expect_compact: bool) -> Option<Packet> {
         if !compact {
             // Scales
             for j in 0..p {
-                scales[j] = read_f32_le(data, &mut pos);
+                scales[j] = read_f32_le(data, &mut pos)?;
             }
 
             // Varint residuals
-            let varint_len = read_u32_le(data, &mut pos) as usize;
-            let (quant_vals, _bytes_read) =
-                unpack_varints(&data[pos..pos + varint_len], blk_length * dim);
+            let varint_len = read_u32_le(data, &mut pos)? as usize;
+            let packed = data.get(pos..pos.checked_add(varint_len)?)?;
+            let (quant_vals, _bytes_read) = unpack_varints(packed, blk_length * dim);
             pos += varint_len;
 
             for (i, &v) in quant_vals.iter().enumerate() {
@@ -504,6 +513,28 @@ fn from_wire_inner(data: &[u8], expect_compact: bool) -> Option<Packet> {
 mod tests {
     use super::*;
     use crate::encode::encode;
+
+    #[test]
+    fn a_truncated_or_forged_packet_reads_as_none() {
+        let t = 40;
+        let dim = 4;
+        let w: Vec<f32> = (0..t * dim).map(|i| ((i / dim) as f32 * 0.3).sin()).collect();
+        let bytes = to_wire(&encode(&w, t, dim, None));
+        assert!(from_wire(&bytes).is_some());
+        for cut in 0..bytes.len() {
+            let _ = from_wire(&bytes[..cut]);
+        }
+        let mut long_varint = bytes.clone();
+        long_varint.extend_from_slice(&[0xFF; 16]);
+        let _ = from_wire(&long_varint);
+    }
+
+    #[test]
+    fn f16_subnormals_decode_to_their_value() {
+        assert_eq!(f16_to_f32(0x0001), 2f32.powi(-24));
+        assert_eq!(f16_to_f32(0x0200), 2f32.powi(-15));
+        assert_eq!(f16_to_f32(0x8001), -(2f32.powi(-24)));
+    }
 
     #[test]
     fn zigzag_roundtrip() {

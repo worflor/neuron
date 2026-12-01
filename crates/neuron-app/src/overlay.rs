@@ -3233,40 +3233,17 @@ mod imp {
         }
     }
 
-    /// f32 mirror of `neuron::radial::intent_vector`, normalized — the live wedge highlight
-    /// must agree with the wedge the engine will commit (same arc-recency attention weighting:
-    /// increments weighted by exp(-s/τ), s = arc distance from the stroke's end, τ = 30% of
-    /// the total arc).
+    /// `neuron::radial::intent_vector` over the live stroke, normalized: the highlight is computed
+    /// by the same function that commits the wedge, so the two can't disagree near a boundary.
     fn intent_vec(points: &[(f32, f32)]) -> (f32, f32) {
-        if points.len() < 2 {
-            return (0.0, 0.0);
-        }
-        let total: f32 = points
-            .windows(2)
-            .map(|w| {
-                let (dx, dy) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
-                (dx * dx + dy * dy).sqrt()
-            })
-            .sum();
-        if total <= 1e-6 {
-            return (0.0, 0.0);
-        }
-        let tau = (total * 0.30).max(1e-6);
-        let mut s = 0.0f32;
-        let (mut vx, mut vy) = (0.0f32, 0.0f32);
-        for w in points.windows(2).rev() {
-            let (dx, dy) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
-            let seg = (dx * dx + dy * dy).sqrt();
-            let wgt = (-(s + seg * 0.5) / tau).exp();
-            vx += dx * wgt;
-            vy += dy * wgt;
-            s += seg;
-        }
+        let path: Vec<neuron::glyph::C> =
+            points.iter().map(|&(x, y)| neuron::glyph::C::new(f64::from(x), f64::from(y))).collect();
+        let (vx, vy) = neuron::radial::intent_vector(&path);
         let m = (vx * vx + vy * vy).sqrt();
         if m <= 1e-6 {
             (0.0, 0.0)
         } else {
-            (vx / m, vy / m)
+            ((vx / m) as f32, (vy / m) as f32)
         }
     }
 

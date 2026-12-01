@@ -846,6 +846,13 @@ pub fn synthesize_explained(t: &dyn Transport, ctx: &SynthCtx) -> Result<Synthes
         buttons: Vec::new(),
         custody: None,
     };
+    // A wireless device that dozed off partway through answered only the getters before it, and a
+    // file written from that sweep would lack the rest for good (a mouse without `dpi` never gets
+    // its event reader). Trust the sweep only if the device still answers at the end of it; if not,
+    // this is "not answering yet" and the next adoption pass probes it afresh.
+    if timed_exec(t, probe_tx, 0x00, 0x81, 0x02, &[], PROBE_POLLS).is_none() {
+        return Err(Refusal::Silent);
+    }
     Ok(Synthesis {
         def,
         serial,
@@ -2007,6 +2014,35 @@ mod tests {
             (0x03, 0x80), (0x03, 0x83), (0x03, 0x88), (0x03, 0x89),
         ])
         .with_args(0x03, 0x83, &[0x01, 0x05, 0x66])
+    }
+
+    #[test]
+    fn a_mouse_that_dozes_off_mid_sweep_is_not_written_down() {
+        /// Answers like `inner` for its first `awake` requests, then never again.
+        struct Dozing {
+            inner: MockDevice,
+            sent: std::sync::atomic::AtomicUsize,
+            awake: usize,
+        }
+        impl Transport for Dozing {
+            fn set_feature(&self, buf: &[u8]) -> anyhow::Result<()> {
+                self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.inner.set_feature(buf)
+            }
+            fn get_feature(&self, buf: &mut [u8]) -> anyhow::Result<usize> {
+                if self.sent.load(std::sync::atomic::Ordering::Relaxed) > self.awake {
+                    return Ok(0);
+                }
+                self.inner.get_feature(buf)
+            }
+        }
+        let c = ctx(0x0099, "Razer Basilisk V3");
+        let awake = Dozing { inner: mock_matrix_mouse(), sent: 0.into(), awake: usize::MAX };
+        assert!(synthesize_explained(&awake, &c).is_ok());
+        let sweep = awake.sent.load(std::sync::atomic::Ordering::Relaxed);
+        // Asleep before the sweep's last request: what answered before then is not the device.
+        let dozed = Dozing { inner: mock_matrix_mouse(), sent: 0.into(), awake: sweep - 1 };
+        assert!(matches!(synthesize_explained(&dozed, &c), Err(Refusal::Silent)));
     }
 
     #[test]

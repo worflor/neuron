@@ -604,6 +604,7 @@ impl Profile {
             }) {
                 Ok((_pid, active)) => {
                     r.dpi_applied = true;
+                    // Stages count from 1, as Synapse and the CLI number them.
                     r.applied.push(format!(
                         "dpi stages [{}] active {}",
                         self.dpi_stages
@@ -611,8 +612,18 @@ impl Profile {
                             .map(std::string::ToString::to_string)
                             .collect::<Vec<_>>()
                             .join("/"),
-                        active
+                        u16::from(active) + 1
                     ));
+                    // A DPI between stages (set with a fader, then captured) lands on top of the
+                    // table, or the mouse would sit on stage 1 instead.
+                    if let Some(dpi) = self.dpi.filter(|d| !self.dpi_stages.contains(d)) {
+                        match devices.with_writable("set_dpi", |d| {
+                            cap::set_dpi(d, dpi, dpi, store, crate::dpi_origin::Cause::UserApplied)
+                        }) {
+                            Ok(()) => r.applied.push(format!("dpi {dpi}")),
+                            Err(e) => r.skipped.push(format!("dpi: {e}")),
+                        }
+                    }
                 }
                 Err(e) => r.skipped.push(format!("dpi stages: {e}")),
             }
@@ -1217,7 +1228,10 @@ impl AppRules {
         match self
             .rules
             .iter()
-            .position(|r| !r.app.trim().is_empty() && focused.contains(&r.app.to_lowercase()))
+            .position(|r| {
+                let needle = r.app.trim();
+                !needle.is_empty() && focused.contains(&needle.to_lowercase())
+            })
         {
             Some(index) => FocusVerdict::Rule {
                 index,

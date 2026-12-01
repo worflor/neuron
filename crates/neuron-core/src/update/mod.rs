@@ -212,11 +212,20 @@ impl Engine {
         if !self.package_ready(offer) {
             return Err(Error::HashMismatch);
         }
-        let kept = guard::kept_dir(&self.run_root, &self.current.to_string());
-        guard::keep_previous(self.platform, install_dir, &package, &kept).map_err(|e| match e.raw_os_error() {
-            Some(112 | 39 | 28) => Error::DiskFull,
-            _ => Error::Io(format!("previous version not kept: {e}")),
-        })?;
+        // Updating again while this version is still on probation: the proven version's kept copy
+        // stays the rollback target, rather than a copy of a version that hasn't proved itself
+        // (whose own kept copy would otherwise be left on disk for good).
+        let (previous, kept) = match guard::probation_rollback_target(st, &self.current) {
+            Some(target) => target,
+            None => {
+                let kept = guard::kept_dir(&self.run_root, &self.current.to_string());
+                guard::keep_previous(self.platform, install_dir, &package, &kept).map_err(|e| match e.raw_os_error() {
+                    Some(112 | 39 | 28) => Error::DiskFull,
+                    _ => Error::Io(format!("previous version not kept: {e}")),
+                })?;
+                (self.current.clone(), kept)
+            }
+        };
         let work = self.dir().join("handoff");
         let _ = std::fs::remove_dir_all(&work);
         let handoff = install::plan(&install::Inputs {
@@ -235,7 +244,7 @@ impl Engine {
             started: now_unix(),
             outcome: install::outcome_path(&work).to_string_lossy().into_owned(),
         });
-        guard::begin_probation(st, &self.current, &offer.version, &kept);
+        guard::begin_probation(st, &previous, &offer.version, &kept);
         Ok(handoff)
     }
 }

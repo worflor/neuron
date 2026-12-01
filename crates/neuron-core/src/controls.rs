@@ -1484,6 +1484,9 @@ pub struct Runtime {
     poll_needed: bool,
 }
 
+/// The precision DPI a sniper bind with `dpi = 0` drops to (the palette's "0 = default 400").
+pub const SNIPER_DEFAULT_DPI: u16 = 400;
+
 impl Runtime {
     /// The number of rules across base + all layers (for the daemon's startup banner).
     pub fn rule_count(&self) -> usize {
@@ -1534,13 +1537,13 @@ impl Runtime {
 
     /// If this trigger fires a [`crate::action::Action::Sniper`], its precision `dpi` — so the
     /// daemon's edge loop can snapshot+drop the DPI on DOWN and restore it on UP (a held action the
-    /// stateless dispatch can't express). `None` if no sniper binds this input, or if its `dpi` is 0
-    /// (an un-configured bind — never drop to 0 DPI). Mirrors [`momentary_mic_for`].
+    /// stateless dispatch can't express). `None` if no sniper binds this input. A `dpi` of 0 is the
+    /// palette's "default" and drops to [`SNIPER_DEFAULT_DPI`]. Mirrors [`momentary_mic_for`].
     #[must_use]
     pub fn sniper_dpi_for(&self, trigger: &Trigger) -> Option<u16> {
         for rule in self.engine.resolve(trigger) {
             if let crate::action::Action::Sniper { dpi } = &rule.action {
-                return (*dpi != 0).then_some(*dpi);
+                return Some(if *dpi == 0 { SNIPER_DEFAULT_DPI } else { *dpi });
             }
         }
         None

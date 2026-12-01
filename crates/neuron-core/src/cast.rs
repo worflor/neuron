@@ -250,7 +250,12 @@ impl CastConfig {
     /// never clobbering the file. See [`crate::salvage::SalvageLoad`].
     #[must_use]
     pub fn load() -> Self {
-        <Self as crate::salvage::SalvageLoad>::load()
+        let mut cfg = <Self as crate::salvage::SalvageLoad>::load();
+        // A hand-edited count past what the deadzone can resolve (or past a byte, which the
+        // overlay draws with) would light one wedge and fire another; 0 would divide by zero.
+        let max = crate::radial::max_sectors(cfg.deadzone).min(usize::from(u8::MAX));
+        cfg.sectors = cfg.sectors.clamp(3, max.max(3));
+        cfg
     }
 
     /// The VALIDATED activation slots — THE one place rhythm conflicts are decided. Rules:

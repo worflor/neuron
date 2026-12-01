@@ -1529,6 +1529,13 @@ pub struct Heat {
     weather_t: f32,
 }
 
+/// Cooling multiplier for `density`: 2.0 at 0.25, 1.0 at the default, 0.4 at 3.0, monotonic so
+/// the whole knob travel changes the flame (a plain `1/d` clamped to 0.4..2.0 went flat at both ends).
+fn heat_cool_scale(density: f32) -> f32 {
+    let d = density.clamp(0.25, 3.0);
+    if d <= 1.0 { d.powf(-0.5) } else { d.powf(-(2.5f32.ln() / 3f32.ln())) }
+}
+
 impl Heat {
     /// Advance the heat field one simulation step: re-seed the flickering bottom row, then propagate
     /// upward with density-scaled cooling and lateral wind advection.
@@ -1538,8 +1545,7 @@ impl Heat {
             self.heat[bottom + x] = 0.90 + xorshift(&mut self.rng) * 0.10;
         }
         // DENSITY scales how much heat survives the climb: higher → less cooling → a taller, fuller flame.
-        let dens = self.density.clamp(0.25, 3.0);
-        let cool_scale = (1.0 / dens).clamp(0.4, 2.0);
+        let cool_scale = heat_cool_scale(self.density);
         let eta = value_noise(weather_t, 0.0, 73.1) * 2.0 - 1.0;
         let w_gust = eta.signum() * eta.abs().powf(2.0);
         for y in 0..r - 1 {
@@ -2141,6 +2147,12 @@ impl Comet {
         (1.0 + (d - 1.0).max(0.0) * 3.0).round().clamp(1.0, 8.0) as usize
     }
 
+    /// Respawn gap multiplier: `1/density`, so the knob also paces the parade where the count is
+    /// still one (below ~1.17) — a sparse sky at 0.25, comets back to back near the top.
+    fn respawn_gap_scale(&self) -> f32 {
+        1.0 / self.density.clamp(0.25, 3.0)
+    }
+
     /// Roll a brand-NEW comet — everything fresh from the PRNG so no two are alike. Born ALIVE.
     fn spawn_body(&mut self, r: usize, c: usize) -> CometBody {
         let (rf, cf) = (r.max(1) as f32, c.max(1) as f32);
@@ -2249,7 +2261,8 @@ impl Comet {
                 paint_trail_segment(&mut self.trail_field, a, b, self.comets[i].bright, r, c);
             }
             if self.comet_fully_off(i, r, c) {
-                self.comets[i].respawn = RESPAWN_MIN + self.rand() * RESPAWN_SPAN;
+                let gap = (RESPAWN_MIN + self.rand() * RESPAWN_SPAN) * self.respawn_gap_scale();
+                self.comets[i].respawn = gap;
             }
         }
     }
@@ -5348,6 +5361,23 @@ mod tests {
         };
         assert_eq!(count(1.0), 1, "density 1.0 → exactly one calm streak");
         assert!(count(3.0) > 1, "turning density up grows the parade");
+    }
+
+    #[test]
+    fn density_moves_fire_and_comet_across_the_whole_knob() {
+        let gap = |d: f32| {
+            let mut s = Comet::default();
+            let mut p = Params::default();
+            p.set("density", d);
+            s.configure(&p);
+            s.respawn_gap_scale()
+        };
+        assert!(gap(0.25) > gap(0.5) && gap(0.5) > gap(1.0) && gap(1.0) > gap(1.1));
+        assert!((heat_cool_scale(1.0) - 1.0).abs() < 1e-6, "the default flame is unchanged");
+        assert!((heat_cool_scale(0.25) - 2.0).abs() < 1e-4);
+        assert!((heat_cool_scale(3.0) - 0.4).abs() < 1e-4);
+        assert!(heat_cool_scale(0.25) > heat_cool_scale(0.4));
+        assert!(heat_cool_scale(2.6) > heat_cool_scale(3.0));
     }
 
     // ── Sparkle (Starlight) ─────────────────────────────────────────────────────────────────────

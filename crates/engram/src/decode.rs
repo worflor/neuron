@@ -10,11 +10,12 @@
 use crate::encode::dequantize;
 use crate::predict::{from_complex, predict_all, to_complex};
 use crate::segment::undo_pairing;
-use crate::types::{Block, MIN_BLOCK, Mode, Packet, SEED_COUNT};
+use crate::types::{Block, Mode, Packet, SEED_COUNT};
 
-/// Decode a single block back to a trajectory segment \[length × dim\].
+/// Decode a single block back to a trajectory segment \[length × dim\]. `micro_size` is the
+/// packet's `micro_block`, the sub-block span the encoder fitted its micro oscillators over.
 #[must_use]
-pub fn decode_block(block: &Block, dim: usize) -> Vec<f32> {
+pub fn decode_block(block: &Block, dim: usize, micro_size: usize) -> Vec<f32> {
     let length = block.length;
     let p = dim / 2;
 
@@ -51,7 +52,7 @@ pub fn decode_block(block: &Block, dim: usize) -> Vec<f32> {
 
             // Cascaded: spin up micro oscillators on sub-blocks
             let n_sub = block.micro_ks.len();
-            let micro_size = (length / n_sub).max(MIN_BLOCK);
+            let micro_size = micro_size.max(1);
             let mut micro_pred = vec![0.0_f32; length * dim];
 
             for si in 0..n_sub {
@@ -111,7 +112,7 @@ pub fn decode(packet: &Packet) -> Vec<f32> {
     let mut out = vec![0.0_f32; packet.length * dim];
 
     for blk in &packet.blocks {
-        let decoded = decode_block(blk, dim);
+        let decoded = decode_block(blk, dim, packet.micro_block);
         let start = blk.start * dim;
         let end = start + blk.length * dim;
         out[start..end].copy_from_slice(&decoded[..blk.length * dim]);
@@ -143,7 +144,7 @@ mod tests {
         let seed2 = vec![0.0_f32; dim];
 
         let blk = encode_block(&data, &seed1, &seed2, 2, dim, 4);
-        let decoded = decode_block(&blk, dim);
+        let decoded = decode_block(&blk, dim, 4);
         assert_eq!(decoded, data);
     }
 
@@ -157,7 +158,7 @@ mod tests {
 
         let blk = encode_block(&data, &seed1, &seed2, length, dim, 4);
         assert_eq!(blk.mode, Mode::Static);
-        let decoded = decode_block(&blk, dim);
+        let decoded = decode_block(&blk, dim, 4);
         assert_eq!(decoded.len(), length * dim);
         for &v in &decoded {
             assert!(v.abs() < 1e-6);
@@ -224,6 +225,35 @@ mod tests {
 
         // Linear ramp should be nearly perfect (linear mode)
         assert!(max_err < 0.5, "ramp roundtrip error = {max_err}");
+    }
+
+    #[test]
+    fn cascaded_blocks_decode_on_the_encoders_sub_blocks() {
+        // length 10 over micro 4: the encoder fits spans 0..4 and 4..8. A decoder that re-derived
+        // the span from length / n_sub (5) put the micro oscillators back on 0..5 and 5..10.
+        let dim = 4;
+        let length = 10;
+        let mut cascaded = 0;
+        for k in 1..=24 {
+            let f1 = 0.15 * f64::from(k);
+            let data: Vec<f32> = (0..length * dim)
+                .map(|i| {
+                    let (row, col) = ((i / dim) as f64, (i % dim) as f64);
+                    ((f1 * row + col).sin() + 0.6 * (3.7 * f1 * row + 0.3 * col).cos()) as f32
+                })
+                .collect();
+            let seed1 = vec![0.1_f32; dim];
+            let seed2 = vec![0.05_f32; dim];
+            let blk = encode_block(&data, &seed1, &seed2, length, dim, 4);
+            if blk.mode != Mode::Cascaded {
+                continue;
+            }
+            cascaded += 1;
+            let decoded = decode_block(&blk, dim, 4);
+            let max_err = data.iter().zip(&decoded).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+            assert!(max_err < 0.1, "signal {k}: cascaded round trip error {max_err}");
+        }
+        assert!(cascaded > 0, "no probe signal encoded as cascaded");
     }
 
     #[test]

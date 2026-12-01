@@ -1545,10 +1545,26 @@ impl AppRuntime {
             &self.selected_dialect,
         );
 
-        // The UI slider values are fallbacks only — applied where the device did not answer.
-        p.dpi = p.dpi.or(Some(dpi));
-        p.polling_hz = p.polling_hz.or(Some(hz));
-        p.brightness = p.brightness.or(Some(brightness));
+        // The UI slider values are fallbacks only, applied where the device did not answer, and only
+        // for a setting the selected device has: a keyboard's profile must not carry the DPI and
+        // polling sliders left over from the mouse viewed before it.
+        use neuron::registry::Capability;
+        let selected_has = |cap: Capability| {
+            self.registry
+                .devices
+                .iter()
+                .filter(|d| self.selected_pid == 0 || d.product_ids().any(|p| p == self.selected_pid))
+                .any(|d| d.supports(cap))
+        };
+        if selected_has(Capability::SetDpi) {
+            p.dpi = p.dpi.or(Some(dpi));
+        }
+        if selected_has(Capability::SetPolling) {
+            p.polling_hz = p.polling_hz.or(Some(hz));
+        }
+        if selected_has(Capability::SetBrightness) {
+            p.brightness = p.brightness.or(Some(brightness));
+        }
 
         // capture_from_devices can't synthesize a LayerDef stack from raw effect registers, so the
         // caller hands us the LIVE compositor stack — that's what gets saved as this profile's lighting.

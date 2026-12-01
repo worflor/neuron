@@ -195,7 +195,11 @@ fn install() -> Result<()> {
         Some("error") => format!("the update stopped: {}", live.as_ref().map_or("", |l| l.error.as_str())),
         _ => "no newer release to install".to_string(),
     };
+    let stopped = live.as_ref().is_some_and(|l| l.phase == "error");
     out::done(document(live.as_ref(), &rec), text);
+    if stopped {
+        bail!("the update did not install");
+    }
     Ok(())
 }
 

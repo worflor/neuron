@@ -2164,8 +2164,23 @@ pub fn input_armed() -> bool {
 /// events accepted by Windows; zero means disarmed or no event was accepted.
 #[cfg(windows)]
 pub fn send_win_input(inputs: &[windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT]) -> u32 {
+    send_gated(inputs, false)
+}
+
+/// Send the release half of a press this process made while armed, whatever the gate says now.
+/// A disarm landing mid-hold must not strand a key or button down: the release undoes input
+/// already synthesized, and a press the gate refused is never owed one (so tests stay inert).
+#[cfg(windows)]
+fn send_owed_release(inputs: &[windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT]) -> u32 {
+    send_gated(inputs, true)
+}
+
+/// THE Win32 synthesis sink: every `SendInput` goes through here, behind the arm gate. The one
+/// exception is `owed_release`, the release of a press this sink already sent while armed.
+#[cfg(windows)]
+fn send_gated(inputs: &[windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT], owed_release: bool) -> u32 {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
-    if !input_armed() || inputs.is_empty() {
+    if !(input_armed() || owed_release) || inputs.is_empty() {
         return 0;
     }
     let Ok(count) = u32::try_from(inputs.len()) else { return 0; };
@@ -2177,6 +2192,28 @@ pub fn send_win_input(inputs: &[windows_sys::Win32::UI::Input::KeyboardAndMouse:
         crate::latency::mark_output();
     }
     sent
+}
+
+/// Virtual keys pressed down by this process and not yet released. Only these get an ungated
+/// release; mouse holds carry their own release guard.
+#[cfg(windows)]
+static OWED_RELEASES: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+fn owe_release(key: u32) {
+    let mut owed = OWED_RELEASES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A bind that only ever presses (a bare key-down) must not grow this without bound.
+    if owed.len() >= 256 {
+        owed.remove(0);
+    }
+    owed.push(key);
+}
+
+/// Was a release owed for `key`? Takes one entry (a key pressed twice is owed twice).
+#[cfg(windows)]
+fn take_owed_release(key: u32) -> bool {
+    let mut owed = OWED_RELEASES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    owed.iter().position(|&k| k == key).map(|i| owed.swap_remove(i)).is_some()
 }
 
 /// Whether process-spawning side-effects (`Action::Run`, macro `ScriptKind::Shell` / `File`, and
@@ -2243,12 +2280,18 @@ mod win_key {
 
     /// Press a key down (no release) — pairs with [`up`] for real held-key macros.
     pub unsafe fn down(vk: u16) {
-        send_one(mk(vk, 0));
+        if super::send_win_input(&[mk(vk, 0)]) > 0 {
+            super::owe_release(u32::from(vk));
+        }
     }
 
-    /// Release a key.
+    /// Release a key. A key this process pressed is released even after a disarm.
     pub unsafe fn up(vk: u16) {
-        send_one(mk(vk, KEYEVENTF_KEYUP));
+        if super::take_owed_release(u32::from(vk)) {
+            super::send_owed_release(&[mk(vk, KEYEVENTF_KEYUP)]);
+        } else {
+            send_one(mk(vk, KEYEVENTF_KEYUP));
+        }
     }
 
     /// A full keystroke: down then up.
@@ -2430,12 +2473,15 @@ mod win_mouse {
                 return;
             }
         };
-        send(&[mk(down, data)]);
-        // RAII release — fires on normal completion AND on a panic-unwind during the sleep below.
+        if super::send_win_input(&[mk(down, data)]) == 0 {
+            return;
+        }
+        // RAII release — fires on normal completion AND on a panic-unwind during the sleep below,
+        // and gets through a disarm that lands mid-hold (the press already went out).
         struct Release(MOUSE_EVENT_FLAGS, i32);
         impl Drop for Release {
             fn drop(&mut self) {
-                unsafe { send(&[mk(self.0, self.1)]) };
+                super::send_owed_release(&[mk(self.0, self.1)]);
             }
         }
         let _release = Release(up, data);

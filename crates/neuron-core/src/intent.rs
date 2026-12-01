@@ -96,7 +96,9 @@ pub fn run_shared_intent_observe(
             // can't ask the mouse for an impossible sensitivity.
             let dpi = (*dpi).clamp(100, 30_000);
             match devices.with_writable("set_dpi", |d| {
-                cap::set_dpi(d, dpi, dpi, cap::Store::Persist, cause)?;
+                // Volatile, as DpiCycle: a bind or macro loop must not wear onboard flash, and the
+                // durable intent this records is what wake reasserts heal from.
+                cap::set_dpi(d, dpi, dpi, cap::Store::Volatile, cause)?;
                 Ok((d.pid, d.dpi_unit.clone())) // preserve the selected physical unit in the confirm baseline
             }) {
                 Ok((pid, unit)) => {

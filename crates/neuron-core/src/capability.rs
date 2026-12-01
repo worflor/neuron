@@ -131,7 +131,8 @@ impl Store {
 /// the reconcile's correctness depends on every writer declaring itself, which is the type system's
 /// job now rather than a convention six call sites had to remember. The matching `dpi` getter is
 /// read from the same varstore plane after the SET; an ACK without matching bytes fails and rolls
-/// back the provisional provenance and durable intent.
+/// back the provisional provenance and durable intent. A device that never answers keeps the
+/// durable intent, so the next wake reassert applies it.
 pub fn set_dpi(dev: &Device, x: u16, y: u16, store: Store, cause: crate::dpi_origin::Cause) -> Result<()> {
     // Both provenance channels are claimed BEFORE the write, and rolled back if it is refused.
     //
@@ -186,7 +187,9 @@ pub fn set_dpi(dev: &Device, x: u16, y: u16, store: Store, cause: crate::dpi_ori
     })();
     if let Err(e) = landed {
         crate::dpi_origin::rollback(dev.pid, &dev.dpi_unit, prev_stamp);
-        if let Some(snap) = prev_intent {
+        // A device that never answered (asleep, out of range) refused nothing: the claim stays, so
+        // its wake reassert lands the value the user asked for.
+        if let Some(snap) = prev_intent.filter(|_| !crate::dialect::is_no_reply(&e)) {
             let _ = crate::feel_intent::restore(dev.pid, snap);
         }
         return Err(e);

@@ -556,11 +556,12 @@ pub fn set_dpi_stages(
         Ok(())
     })();
 
-    if landed.is_err() {
+    if let Err(e) = &landed {
         if let Some(prev) = prev_stamp {
             crate::dpi_origin::rollback(d.pid, &d.dpi_unit, prev);
         }
-        if let Some(snap) = prev_intent {
+        // As in `capability::set_dpi`: a table a sleeping device never answered stays intended.
+        if let Some(snap) = prev_intent.filter(|_| !crate::dialect::is_no_reply(e)) {
             let _ = crate::feel_intent::restore(d.pid, snap);
         }
     }
@@ -1086,7 +1087,8 @@ pub fn set_in_game_polling(d: &Device, wired_hz: u32, _dongle_hz: u32) -> Result
         0,
         &[payload[1]],
     )?;
-    record_in_game_polling(d.pid, wired_hz);
+    // The bitmask snaps between tiers (3000 → 2000 Hz): record the rate the device took.
+    record_in_game_polling(d.pid, crate::capability::polling2_code_to_hz(payload[1]));
     Ok(())
 }
 
@@ -2356,5 +2358,44 @@ mod tests {
             .expect("the honest phantom accepts the write");
         assert_eq!(classify(LANDED_PID, &d.dpi_unit, 800), Origin::Echo(Cause::Momentary));
         forget(LANDED_PID, &d.dpi_unit);
+    }
+
+    #[test]
+    fn a_profile_dpi_for_a_sleeping_mouse_waits_for_its_wake() {
+        use crate::dpi_origin::Cause;
+        const ASLEEP_PID: u16 = 0xFE05;
+        const YANKED_PID: u16 = 0xFE06;
+        // feel-intent.toml lives in the run root, which other tests repoint while they run.
+        let _root = crate::authoring::test_run_root();
+        let _ = crate::feel_intent::clear(ASLEEP_PID);
+        let _ = crate::feel_intent::clear(YANKED_PID);
+
+        // Asleep: every request goes unanswered, the dialect's resends included.
+        let asleep = Arc::new(
+            (0..16).fold(
+                MockDevice::razer(ASLEEP_PID, "phantom naga")
+                    .answering(CLASS_DEVICE_MODE, ID_DEVICE_MODE_GET, &[NORMAL_MODE]),
+                |m, _| m.faulting(Fault::Silence),
+            ),
+        );
+        crate::capability::set_dpi(&dpi_device(&asleep, ASLEEP_PID), 1600, 1600, Store::Volatile, Cause::UserApplied)
+            .expect_err("a silent device yields no trusted write");
+        assert_eq!(
+            crate::feel_intent::get(ASLEEP_PID).and_then(|i| i.dpi),
+            Some((1600, 1600)),
+            "a device that never answered keeps the intent its wake reassert heals from"
+        );
+
+        let yanked = Arc::new(
+            MockDevice::razer(YANKED_PID, "phantom naga")
+                .answering(CLASS_DEVICE_MODE, ID_DEVICE_MODE_GET, &[NORMAL_MODE])
+                .faulting(Fault::Yank),
+        );
+        crate::capability::set_dpi(&dpi_device(&yanked, YANKED_PID), 1600, 1600, Store::Volatile, Cause::UserApplied)
+            .expect_err("a yanked device yields no trusted write");
+        assert!(crate::feel_intent::get(YANKED_PID).is_none(), "a write that failed outright leaves no claim");
+
+        let _ = crate::feel_intent::clear(ASLEEP_PID);
+        let _ = crate::feel_intent::clear(YANKED_PID);
     }
 }

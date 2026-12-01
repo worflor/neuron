@@ -56,6 +56,8 @@ enum LiveCommand {
         name: String,
         persist: bool,
         reply: Sender<Result<ProfileApplyResult, String>>,
+        /// Set when the caller stopped waiting; a worker that hasn't started the apply skips it.
+        abandoned: Arc<AtomicBool>,
     },
     UndoLatest,
     RunWorkerIntent {
@@ -266,10 +268,12 @@ pub struct ProfileApplyResult {
 /// live profile-switch/profile-cycle intents instead of doing profile writes from the Slint thread.
 pub fn apply_profile(name: String, persist: bool) -> Result<ProfileApplyResult, String> {
     let (reply, rx) = channel();
+    let abandoned = Arc::new(AtomicBool::new(false));
     if !send_live(LiveCommand::ApplyProfile {
         name: name.clone(),
         persist,
         reply,
+        abandoned: abandoned.clone(),
     }) {
         return Err("live profile apply unavailable".into());
     }
@@ -277,8 +281,12 @@ pub fn apply_profile(name: String, persist: bool) -> Result<ProfileApplyResult, 
     // board (dongle latency + a possibly-asleep device) those add up well past a few seconds — an 8s
     // deadline spuriously "timed out" a save that was merely slow, and the GUI then reverted lighting to
     // the pre-apply look. 20s lets a slow apply actually land (it still returns the instant it finishes).
-    rx.recv_timeout(Duration::from_secs(20))
-        .map_err(|_| format!("profile '{name}' apply timed out"))?
+    rx.recv_timeout(Duration::from_secs(20)).map_err(|_| {
+        // The GUI restores the pre-apply look on a timeout; an apply still queued behind a slow
+        // worker must not land minutes later over it.
+        abandoned.store(true, Ordering::SeqCst);
+        format!("profile '{name}' apply timed out")
+    })?
 }
 
 /// Ask the live worker to execute `undo_latest` off the UI thread and report the outcome back.
@@ -979,7 +987,11 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
                 name,
                 persist,
                 reply,
+                abandoned,
             } => {
+                if abandoned.load(Ordering::SeqCst) {
+                    continue;
+                }
                 let result = apply_profile_live(&mut ctx.devices.borrow_mut(), &name, persist);
                 if let Ok(applied) = &result {
                     neuron::hook::set_policy(applied.policy);
@@ -1356,7 +1368,18 @@ fn momentary_release_all(held: &MomentaryMap) {
 /// confirmation + its echo-absorbing baseline, see `neuron::confirm::sniper`).
 /// A held sniper's snapshot: `(base_dpi, pid, unit, profile_gen)` — the DPI to restore, the device it
 /// belongs to, and [`PROFILE_GEN`] as of the press.
-type SniperMap = std::cell::RefCell<std::collections::HashMap<Trigger, (u16, u16, String, u64)>>;
+type SniperMap = std::cell::RefCell<std::collections::HashMap<Trigger, SniperHold>>;
+
+/// One held sniper: the DPI to restore (both axes), the precision DPI it wrote, the physical unit,
+/// and the profile generation at press.
+#[derive(Clone, Debug)]
+struct SniperHold {
+    base: (u16, u16),
+    precision: u16,
+    pid: u16,
+    unit: String,
+    gen: u64,
+}
 
 /// Bumped only when a profile's DPI write lands on live hardware. A verified newer DPI write makes
 /// a held sniper's snapshotted base stale; a rejected or DPI-free profile leaves it valid.
@@ -1430,19 +1453,25 @@ fn sniper_press(
     // late-but-always beats one that never does.
     let _gates = crate::host::io_gate_all();
     let base = devices.borrow_mut().with_writable("set_dpi", |d| {
-        let (base_x, _) = neuron::capability::dpi(d)?;
+        // A second sniper held on the same mouse would read the first one's precision DPI as the
+        // live one; it shares the first hold's base instead, so the last release restores the real one.
+        let shared = held.borrow().values().find(|h| h.pid == d.pid && h.unit == d.dpi_unit).map(|h| (h.base, h.gen));
+        let (base, gen) = match shared {
+            Some(b) => b,
+            None => (neuron::capability::dpi(d)?, PROFILE_GEN.load(Ordering::Relaxed)),
+        };
         neuron::capability::set_dpi(d, dpi, dpi, neuron::capability::Store::Volatile, neuron::dpi_origin::Cause::Momentary)?;
-        Ok((base_x, d.pid, d.dpi_unit.clone()))
+        Ok((base, gen, d.pid, d.dpi_unit.clone()))
     });
-    if let Ok((base_x, pid, unit)) = base {
+    if let Ok((base, gen, pid, unit)) = base {
         // stamp the profile generation: if a profile applies before the release, the base we just
         // snapshotted is stale and must NOT be written back over the profile's DPI.
         held.borrow_mut()
-            .insert(trigger.clone(), (base_x, pid, unit.clone(), PROFILE_GEN.load(Ordering::Relaxed)));
+            .insert(trigger.clone(), SniperHold { base, precision: dpi, pid, unit: unit.clone(), gen });
         // its OWN confirmation kind (gated separately from plain DPI, default off) — and the
         // constructor updates the pid's DPI baseline either way, so the mouse's echo of this
         // write is absorbed instead of carding as a spurious "DPI changed" mid-game.
-        neuron::confirm::sniper_unit(pid, &unit, u32::from(dpi), Some(u32::from(base_x)), true);
+        neuron::confirm::sniper_unit(pid, &unit, u32::from(dpi), Some(u32::from(base.0)), true);
         // the mode-light edge: a sniper hold is now live.
         SNIPER_HELD.store(true, Ordering::Relaxed);
         push_hold_state();
@@ -1459,20 +1488,16 @@ fn sniper_release(
     // remove OUTSIDE the if-let so the RefMut temporary is dropped before the emptiness re-read
     // below (an if-let scrutinee's temporary lives for the whole block).
     let removed = held.borrow_mut().remove(trigger);
-    if let Some((base, pid, unit, gen)) = removed {
+    if let Some(hold) = removed {
+        // Another sniper still held on this mouse: its precision DPI is the one to be at now.
+        let still = held.borrow().values().find(|h| h.pid == hold.pid && h.unit == hold.unit).map(|h| h.precision);
         // A profile applied while this was held → its DPI is the newer intent; writing our
         // snapshot back would silently undo it (see `sniper_restore_is_stale`).
-        if sniper_restore_is_stale(gen, PROFILE_GEN.load(Ordering::Relaxed)) {
-            sniper_forget_baseline(devices, pid, &unit);
+        if sniper_restore_is_stale(hold.gen, PROFILE_GEN.load(Ordering::Relaxed)) {
+            sniper_forget_baseline(devices, hold.pid, &hold.unit);
         } else {
-            // same wire discipline as the press: the restore is read-back verified
-            let _gates = crate::host::io_gate_all();
-            let ok = devices.borrow_mut().with_writable_unit("set_dpi", pid, &unit, |d| {
-                neuron::capability::set_dpi(d, base, base, neuron::capability::Store::Volatile, neuron::dpi_origin::Cause::Momentary)
-            });
-            if ok.is_ok() {
-                neuron::confirm::sniper_unit(pid, &unit, u32::from(base), None, false);
-            }
+            let to = still.map_or(hold.base, |p| (p, p));
+            sniper_restore(devices, &hold, to, still.is_none());
         }
         // the mode-light edge: only dark when NO sniper hold remains (two thumbs, one truth).
         SNIPER_HELD.store(!held.borrow().is_empty(), Ordering::Relaxed);
@@ -1492,13 +1517,19 @@ fn sniper_release_all(
         .borrow_mut()
         .drain()
         .map(|(_, held)| held)
-        .partition(|(_, _, _, gen)| !sniper_restore_is_stale(*gen, now));
-    let bases: Vec<(u16, u16, String)> = fresh.into_iter().map(|(base, pid, unit, _)| (base, pid, unit)).collect();
+        .partition(|h| !sniper_restore_is_stale(h.gen, now));
+    // Holds sharing a unit share a base: restore each unit once.
+    let mut bases: Vec<SniperHold> = Vec::new();
+    for h in fresh {
+        if !bases.iter().any(|b| b.pid == h.pid && b.unit == h.unit) {
+            bases.push(h);
+        }
+    }
     // Stale holds skip the RESTORE but still owe the baseline re-seed (see `sniper_forget_baseline`)
     // — otherwise the confirmation layer keeps the precision DPI as truth and cards a ghost when
     // the device announces the profile's value.
-    for (_, pid, unit, _) in stale {
-        sniper_forget_baseline(devices, pid, &unit);
+    for h in stale {
+        sniper_forget_baseline(devices, h.pid, &h.unit);
     }
     // the map is drained either way — the mode light must read dark from here on.
     SNIPER_HELD.store(false, Ordering::Relaxed);
@@ -1506,14 +1537,34 @@ fn sniper_release_all(
     if bases.is_empty() {
         return;
     }
-    let _gates = crate::host::io_gate_all(); // park the lighting writers for the restore batch
-    for (base, pid, unit) in bases {
-        let ok = devices.borrow_mut().with_writable_unit("set_dpi", pid, &unit, |d| {
-            neuron::capability::set_dpi(d, base, base, neuron::capability::Store::Volatile, neuron::dpi_origin::Cause::Momentary)
-        });
-        if ok.is_ok() {
-            neuron::confirm::sniper_unit(pid, &unit, u32::from(base), None, false);
+    for h in bases {
+        sniper_restore(devices, &h, h.base, true);
+    }
+}
+
+/// Write `to` back over a sniper hold's precision DPI, unless the mouse is no longer at that
+/// precision DPI: the user changed it mid-hold (a DPI button, a bound DPI action), and that newer
+/// choice stands. `last` says this is the unit's final hold (the confirmation's "back to" edge).
+fn sniper_restore(
+    devices: &std::cell::RefCell<neuron::device::DeviceSession<'_>>,
+    hold: &SniperHold,
+    to: (u16, u16),
+    last: bool,
+) {
+    // same wire discipline as the press: the restore is read-back verified
+    let _gates = crate::host::io_gate_all();
+    let ok = devices.borrow_mut().with_writable_unit("set_dpi", hold.pid, &hold.unit, |d| {
+        let (live, _) = neuron::capability::dpi(d)?;
+        if live != hold.precision {
+            return Ok(false);
         }
+        neuron::capability::set_dpi(d, to.0, to.1, neuron::capability::Store::Volatile, neuron::dpi_origin::Cause::Momentary)
+            .map(|()| true)
+    });
+    match ok {
+        Ok(true) if last => neuron::confirm::sniper_unit(hold.pid, &hold.unit, u32::from(to.0), None, false),
+        Ok(false) => sniper_forget_baseline(devices, hold.pid, &hold.unit),
+        _ => {}
     }
 }
 
@@ -2299,7 +2350,7 @@ mod tests {
             .insert(trigger.clone(), vec![0x41]);
         ctx.sniper
             .borrow_mut()
-            .insert(trigger.clone(), (800, 0, String::new(), PROFILE_GEN.load(Ordering::Relaxed)));
+            .insert(trigger.clone(), SniperHold { base: (800, 800), precision: 400, pid: 0, unit: String::new(), gen: PROFILE_GEN.load(Ordering::Relaxed) });
         ctx.turbos.borrow_mut().start(vec![neuron::executor::TurboStart {
             trigger,
             action: neuron::action::Action::Echo,
@@ -2862,7 +2913,7 @@ mod tests {
                     ctx.held_keys.borrow_mut().insert(ghost_marker.clone(), vec![0x41]);
                     ctx.sniper.borrow_mut().insert(
                         ghost_marker.clone(),
-                        (800, 0, String::new(), PROFILE_GEN.load(Ordering::Relaxed)),
+                        SniperHold { base: (800, 800), precision: 400, pid: 0, unit: String::new(), gen: PROFILE_GEN.load(Ordering::Relaxed) },
                     );
                 }
             }

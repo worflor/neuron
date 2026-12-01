@@ -230,6 +230,7 @@ pub fn run(cmd: ProfileCmd, reg: &Registry) -> Result<()> {
                 persist,
                 ..Default::default()
             };
+            neuron::manage::check_profile_fields(&p).map_err(anyhow::Error::msg)?;
             if p.is_empty() {
                 bail!("nothing to save: pass at least one setting flag (see 'neuron profile save --help'), or use `profile new` and `profile set`");
             }

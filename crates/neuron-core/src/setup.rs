@@ -357,6 +357,9 @@ pub fn validate(doc: &Setup) -> Vec<Issue> {
             if !seen.insert(Profile::file_key(&b.profile.name)) {
                 out.push(Issue::error(format!("{at}: two profiles file under the same name")));
             }
+            if let Err(e) = crate::manage::check_profile_fields(&b.profile) {
+                out.push(Issue::error(format!("{at}: {e}")));
+            }
             issue(&mut out, &format!("{at} lighting"), crate::layers::check_stack(&b.profile.lighting));
             for (j, r) in b.rules.iter().enumerate() {
                 issue(&mut out, &format!("{at} rules[{j}]"), authoring::check_rule(r, &refs));

@@ -655,11 +655,18 @@ mod conventions {
                 if line.trim_start().starts_with("//") { continue; }
                 calls.push(file.clone());
                 if file == &sink {
-                    let start = production.find("pub fn send_win_input(").expect("checked sink exists");
+                    let start = production.find("fn send_gated(").expect("checked sink exists");
                     let body = &production[start..production[start..].find("\n}").map(|n| start + n).expect("sink ends")];
+                    // The gate opens disarmed only for an owed release: the release of a press this
+                    // sink sent while armed, so a disarm mid-hold can't strand a key down.
                     assert!(
-                        body.contains("if !input_armed() || inputs.is_empty()") && body.contains("SendInput("),
+                        body.contains("if !(input_armed() || owed_release) || inputs.is_empty()") && body.contains("SendInput("),
                         "the only Win32 synthesis sink must check the arm gate before calling SendInput"
+                    );
+                    assert_eq!(
+                        production.matches("send_gated(inputs, true)").count(),
+                        1,
+                        "only send_owed_release may open the gate, and only for a release"
                     );
                 }
             }

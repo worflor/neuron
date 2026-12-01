@@ -149,8 +149,7 @@ each entry names what changed and what is still unverified on hardware.
 - `neuron update install` after a dismiss was swallowed by the dismiss's cancel and the CLI said
   there was nothing to install. A CLI install lifts the cancel as the pill's button does.
 - Not changed: a launch of the old version before a pending portable handoff lands still clears
-  the probation and kept copy; a second update inside a probation window leaks the earlier kept
-  copy. Both need the handoff's state model reworked.
+  the probation and kept copy (see "Leads closed" for the chained-update case).
 
 ### Linux hidraw (compiled only by CI; no Linux build here)
 - A `DevicePath` held across a replug opened `/dev/hidrawN` by number, which Linux reuses, so
@@ -160,6 +159,94 @@ each entry names what changed and what is still unverified on hardware.
   `HID_NAME` from its uevent.
 - `flock` waits only on contention; any other failure falls back to the process lock at once
   instead of after 2 s.
+
+### Second sweep: auto-switch
+- Focusing neuron's own window (or an overlay) read as leaving the game: with a `default` route,
+  tuning the game's profile in the GUI switched to the fallback underneath you. `AppFocusSwitch`
+  skips neuron's own exe (`app::is_neuron`).
+- A packaged (Store/UWP) app resolved to `applicationframehost.exe`, so a rule naming it never
+  fired. The foreground lookup resolves the hosted app's child window.
+- A rule saved as `" app "` never matched: the needle is trimmed before the match, as it already
+  was for the empty check.
+- The CLI daemon kept the old profile's turbos firing across a switch; it now clears them with
+  the binds, as the GUI does.
+
+### Second sweep: input synthesis
+- A disarm landing mid-hold (macro `hold`, a held mouse button) dropped the release at the arm
+  gate and stranded the key down. A release is now owed only for a press the gate accepted, and
+  goes out whatever the gate says by then; a refused press owes nothing, so tests stay inert.
+
+### Second sweep: sniper and DPI
+- `Action::Sniper { dpi: 0 }` (the palette's "0 = default 400", and any rule with no `dpi`)
+  never fired. It drops to 400.
+- Releasing sniper wrote the snapshot back over a DPI changed mid-hold (a DPI button, a bound
+  DPI action). The restore now checks the mouse is still at the precision DPI first.
+- Two sniper holds on one mouse: the second snapshotted the first's precision DPI as its base,
+  so the mouse ended at precision with both released. Holds on a unit share the first base, and
+  releasing one while another is held moves to the other's precision DPI.
+- The restore forced Y to X; it keeps both axes.
+- A profile DPI write to a mouse asleep at the time rolled back the recorded intent, so the
+  wake reassert restored the previous profile's DPI. A device that never answered keeps the
+  claim (`capability::set_dpi`, `writes::set_dpi_stages`); one that refused or vanished rolls
+  back as before.
+- A profile `dpi` that is not one of its stages was dropped (the mouse sat on stage 1). It
+  lands after the table. The apply report numbers stages from 1, as the CLI does.
+- `DpiSet` from a bind or macro wrote the onboard plane every time; it is volatile now, like
+  `DpiCycle` (the durable intent covers wake).
+- The verified in-game polling rate recorded the requested rate, not the tier the bitmask snapped
+  to (3000 Hz reads back as 2000 Hz). Still gated, unverified on hardware.
+
+### Second sweep: CLI and authoring
+- Every verb that edits `gui.rules.toml` (bind add, HyperShift hold, sniper, reorder, edit,
+  remove) read it with the lenient loader, so a file that would not parse (one rule from a newer
+  build) was saved over with just the new rule. They now refuse, as `RuleStore::load` does.
+- `cast wedge clear N` past the wheel padded `cast.toml` with N no-op wedges; any wedge write
+  past `sectors` is refused in core. A hand-edited `sectors` is clamped on load (0 divided by
+  zero in the overlay; over 255 lit one wedge and fired another).
+- `cast set --sectors 6 --deadzone 15` failed or passed depending on flag order; the pair is
+  judged on where it ends up.
+- `mouse:rigth`, `media:volup`, `system:slep`, `scroll-stage:sideways` bound the fallback (a
+  left click, play/pause, lock). They are refused with the accepted words.
+- `profile save` and profile import took DPI 5, polling 333 and brightness 250; they use the
+  `profile set` ranges (`manage::check_profile_fields`).
+- `profile apply` exited 0 when a device refused a write or nothing landed at all. It exits 1
+  then; an absent device is still only a note.
+- `brightness 150` clamped, printed MISMATCH and exited 0; over 100 is refused and a
+  read-back mismatch exits 1.
+- `update install` exited 0 when the update stopped on an error.
+- `audio mic` / `audio out` applied the gain before rejecting a bad `--mute`.
+
+### Second sweep: GUI
+- Capturing a profile from a keyboard filled DPI and polling from the slider drafts left by the
+  last mouse viewed. A slider fallback now only fills a setting the selected device has.
+
+### Second sweep: lighting knobs
+- Fire's `density` was flat below 0.5 and above 2.5; Comet's did nothing below ~1.17. Fire's
+  cooling now spans the whole knob (default unchanged); Comet's density also paces its respawn
+  gap. Radial keeps its four arrows: dropping two would mark saved layers invalid.
+
+### Second sweep: engram
+- The decoder re-derived the micro sub-block size from `length / n_sub` instead of using the
+  packet's `micro_block`, so a cascaded block whose length wasn't a multiple decoded wrong.
+- `from_wire` indexed raw bytes: a truncated buffer, a long varint or a forged block length
+  panicked or allocated gigabytes. Every read is bounds-checked and returns `None`.
+- f16 subnormals decoded at half their value.
+- The overlay's wedge highlight used a midpoint approximation of the commit's direction
+  integral; it calls `radial::intent_vector` itself.
+
+### Leads closed
+- Synthesis wrote a file from a sweep a wireless mouse dozed off partway through (no `dpi`, so
+  no event reader, for good). The sweep is trusted only if the device still answers the
+  firmware getter at its end; otherwise it is "not answering yet" and the next adoption pass
+  probes afresh. A hiccup that loses one getter mid-sweep and recovers is not caught.
+- Profile apply: a GUI apply that timed out could still land minutes later from the worker's
+  queue. The worker now skips an apply its caller gave up on before it started. Whether a
+  partial apply moves the active profile: kept as is (binds and lighting are host-side and do
+  switch), and the DPI part now waits for the mouse's wake via the kept intent.
+- Updater: a second update while the first was on probation kept a copy of the unproven version
+  and leaked the proven one's. It now keeps the proven copy as the rollback target.
+- A reload drops a layer whose key is held across it: kept. A reload re-reads the binds, and the
+  new set may not have that layer; the next press engages it.
 
 ## Leads, not fixed
 
@@ -173,18 +260,5 @@ each entry names what changed and what is still unverified on hardware.
   the control pipe's, so `open_device_for_unit` and DPI echo attribution miss on devices whose
   event and control collections differ. The app-wide identity change is the owner's call
   (KEYBOARD-LIGHTING-COMPAT.md, Open).
-- Synthesis treats a getter that times out (a wireless mouse dozing mid-sweep) as absent and
-  writes the file once. A V3 X adopted while asleep could lack `dpi` and so never get its event
-  reader. Re-probing needs a design decision on when a file is trusted.
-- Profile apply: the GUI gives up after 20 s and restores the old lighting, but the queued
-  apply still lands later with no generation check. And an apply whose every device write failed
-  (a sleeping mouse) still moves the active cursor, so auto-switch never retries it. Whether a
-  partial apply counts as applied is a product decision.
-- A reload drops a layer whose key is physically held at that moment (its Down was before the
-  swap). Possibly intended.
-- Lighting knobs with dead travel (a look decision, so left alone): Comet's `density` makes one
-  comet anywhere below ~1.17 of its 0.25..3 range; Fire's `density` is flat below 0.5 and above
-  2.5 (`cool_scale` clamped to 0.4..2.0); Radial offers four arrows for a two-way spin. There is
-  no generic dead-knob sweep in the suite; the per-pattern tests compare two points.
 - `macro_host`: a cold or dead lane's 20 s warm-wait runs under the global `inner` lock, so
   every invoke/fire blocks behind it. Python-bridge work; flagged `risky`.

@@ -1455,6 +1455,12 @@ fn profile_apply(reg: &Registry, name: &str) -> Result<()> {
             "gaming_mode": report.gaming_mode.any(),
         }));
     }
+    // A device that isn't plugged in is a note; a write the device refused, or a profile none of
+    // whose settings landed anywhere, is a failed run.
+    let refused = report.skipped.iter().any(|l| l.contains("VERIFY FAILED"));
+    if refused || (report.applied.is_empty() && !report.skipped.is_empty()) {
+        bail!("profile '{name}' did not apply: {}", report.skipped.join("; "));
+    }
     Ok(())
 }
 
@@ -3509,6 +3515,8 @@ fn run_listen(reg: &Registry, seconds: Option<u64>, rt: neuron::controls::Runtim
                 if now != spine_profile {
                     spine_profile = now;
                     *rt.borrow_mut() = neuron::controls::build_runtime();
+                    // The old profile's turbos go with its binds, as in the GUI's reload.
+                    turbos.borrow_mut().clear();
                 }
             }
             {
@@ -3722,6 +3730,8 @@ fn audio_mic(
     nudge: Option<f32>,
     mute: Option<String>,
 ) -> Result<()> {
+    // Parsed before anything is set: a rejected command writes nothing.
+    let mute = mute.as_deref().map(parse_mute).transpose()?;
     let ep = resolve_mic(device.as_deref())?;
     let ctl = audio::VolumeCtl::open(&ep.id)
         .ok_or_else(|| anyhow::anyhow!("failed to open volume control for '{}'", ep.name))?;
@@ -3736,7 +3746,7 @@ fn audio_mic(
         acted = true;
     }
     if let Some(m) = mute {
-        match parse_mute(&m)? {
+        match m {
             MuteAction::On => {
                 ctl.set_mute(true);
             }
@@ -3769,6 +3779,8 @@ fn audio_out(
     nudge: Option<f32>,
     mute: Option<String>,
 ) -> Result<()> {
+    // Parsed before anything is set: a rejected command writes nothing.
+    let mute = mute.as_deref().map(parse_mute).transpose()?;
     let ep = audio::resolve_render(device.as_deref())
         .ok_or_else(|| anyhow::anyhow!("no output endpoint found"))?;
     let ctl = audio::VolumeCtl::open(&ep.id)
@@ -3784,7 +3796,7 @@ fn audio_out(
         acted = true;
     }
     if let Some(m) = mute {
-        match parse_mute(&m)? {
+        match m {
             MuteAction::On => {
                 ctl.set_mute(true);
             }
@@ -3946,6 +3958,9 @@ fn polling_cmd(reg: &Registry, hz: Option<u32>) -> Result<()> {
 }
 
 fn brightness_cmd(reg: &Registry, pct: Option<u8>) -> Result<()> {
+    if let Some(p) = pct.filter(|&p| p > 100) {
+        bail!("brightness {p} must be 0-100");
+    }
     // brightness is DUAL-DIALECT (matrix top-level command vs legacy lighting-block spec), so resolve
     // it by CAPABILITY — the command-name path skipped legacy boards (the BlackWidow) that can only
     // write brightness through the lighting block.
@@ -3975,7 +3990,11 @@ fn brightness_cmd(reg: &Registry, pct: Option<u8>) -> Result<()> {
     out::emit(&serde_json::json!({ "percent": got, "requested": pct, "verified": verified }), || match pct {
         Some(_) => println!("brightness -> {got}%  [{}]", if verified == Some(true) { "verified" } else { "MISMATCH" }),
         None => println!("brightness: {got}%"),
-    })
+    })?;
+    if verified == Some(false) {
+        bail!("the device reports {got}%, not the {}% written", pct.unwrap_or_default());
+    }
+    Ok(())
 }
 
 /// Keyboard FIRMWARE game mode — the FN+F10 Win-key kill (`GAME_LED` state). No arg reads it; `on`/
