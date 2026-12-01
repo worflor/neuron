@@ -2275,7 +2275,7 @@ mod tests {
         let (a, b, c) = (marker_trigger("a.exe"), marker_trigger("b.exe"), marker_trigger("c.exe"));
         held.insert(a.clone(), hold("mic", true, false, 0));
         held.insert(b.clone(), hold("mic", true, false, 1));
-        held.insert(c.clone(), hold("other", false, true, 2));
+        held.insert(c, hold("other", false, true, 2));
         let first = held.remove(&a).unwrap();
         assert!(mute_after_release(&held, &first), "b still holds the mic muted");
         let last = held.remove(&b).unwrap();

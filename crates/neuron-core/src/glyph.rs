@@ -1263,9 +1263,17 @@ mod raw_input {
     /// window stack under the ghost. Global because the wheel is global; reset on take.
     static WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-    /// Take (and clear) the wheel notches captured since the last take. Positive = wheel up.
+    /// Take the whole wheel notches captured since the last take. Positive = wheel up. A partial
+    /// notch stays for the next take: a high-resolution wheel or touchpad reports in steps under
+    /// 120, and callers poll every few ms, so dropping the remainder would lose all of its scroll.
     pub fn take_wheel_ticks() -> i32 {
-        WHEEL.swap(0, std::sync::atomic::Ordering::SeqCst) / 120
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut ticks = 0;
+        let _ = WHEEL.fetch_update(SeqCst, SeqCst, |w| {
+            ticks = w / 120;
+            Some(w - ticks * 120)
+        });
+        ticks
     }
 
     /// Click EDGES accumulated by [`drain`] during a capture — the SPECTRAL VERBS: left/right

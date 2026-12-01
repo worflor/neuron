@@ -130,6 +130,17 @@ each entry names what changed and what is still unverified on hardware.
 - The tray HyperShift toggle reported "off" when the worker took over 80 ms to answer, though
   the flip still landed; it now says it is toggling and lets the SHIFT pill show the result.
 
+### Weave instruments
+- Every weave capture's `click_guard::disarm()` also cleared knockback's drum swallow, so drum
+  clicks reached the game again after any cast on another key. The two modes now arm and disarm
+  separately (`disarm` / `disarm_button`).
+- The guard's deadman, once tripped by one slow tick, left teleport's clicks unguarded for the
+  rest of the aim. Clicks now pass only while renewal is stale; the next renewal restores it.
+- `force_foreground` raised a window by toggling it TOPMOST then NOTOPMOST, silently un-pinning
+  a window the user had made always-on-top. A pinned window keeps its pin.
+- `take_wheel_ticks` divided and discarded the remainder on every poll, so a high-resolution
+  wheel or touchpad (steps under 120) did nothing on the dials. The remainder now carries.
+
 ## Leads, not fixed
 
 - #35: openrazer issue 2454 reports the V3 X drops from driver mode (03) back to normal after
@@ -151,5 +162,9 @@ each entry names what changed and what is still unverified on hardware.
   partial apply counts as applied is a product decision.
 - A reload drops a layer whose key is physically held at that moment (its Down was before the
   swap). Possibly intended.
+- Lighting knobs with dead travel (a look decision, so left alone): Comet's `density` makes one
+  comet anywhere below ~1.17 of its 0.25..3 range; Fire's `density` is flat below 0.5 and above
+  2.5 (`cool_scale` clamped to 0.4..2.0); Radial offers four arrows for a two-way spin. There is
+  no generic dead-knob sweep in the suite; the per-pattern tests compare two points.
 - `macro_host`: a cold or dead lane's 20 s warm-wait runs under the global `inner` lock, so
   every invoke/fire blocks behind it. Python-bridge work; flagged `risky`.

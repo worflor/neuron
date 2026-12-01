@@ -339,7 +339,7 @@ fn serve_conn(
 const CHROMA_SERVER_DROP_DEADLINE: Duration = Duration::from_secs(1);
 /// How long a Chroma connection may sit between requests before its slot is given back. Clients
 /// reconnect on a closed keep-alive socket; the 15 s session lease is unaffected.
-const CHROMA_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+const CHROMA_KEEPALIVE_IDLE: Duration = Duration::from_mins(1);
 /// How long half a request may wait for the rest of it.
 const CHROMA_PARTIAL_IDLE: Duration = Duration::from_secs(10);
 

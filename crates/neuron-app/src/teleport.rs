@@ -1261,11 +1261,14 @@ fn move_center(hwnd: isize, x: i32, y: i32, focus: bool) {
 pub(crate) fn force_foreground(hwnd: isize) {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
-        SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        BringWindowToTop, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
+        SetForegroundWindow, SetWindowPos, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, WS_EX_TOPMOST,
     };
     unsafe {
-        // 1) z-order first: on top even when focus is denied.
+        // 1) z-order first: on top even when focus is denied. A window the user pinned
+        // always-on-top keeps its pin; the round trip through TOPMOST only lifts the others.
+        let pinned = GetWindowLongPtrW(hwnd as _, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
         SetWindowPos(
             hwnd as _,
             HWND_TOPMOST,
@@ -1275,15 +1278,17 @@ pub(crate) fn force_foreground(hwnd: isize) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
-        SetWindowPos(
-            hwnd as _,
-            HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+        if !pinned {
+            SetWindowPos(
+                hwnd as _,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
         if SetForegroundWindow(hwnd as _) != 0 {
             return;
         }
@@ -1434,7 +1439,6 @@ pub mod click_guard {
     static RENEW: AtomicU32 = AtomicU32::new(0);
     const GUARD_CAP_MS: u32 = 1500;
 
-    static ACTIVE: AtomicBool = AtomicBool::new(false);
     static EXEMPT: AtomicI32 = AtomicI32::new(0);
     /// When true, swallow ALL L/R clicks except `EXEMPT` (teleport's spectral-verb mode).
     static BLANKET_LR: AtomicBool = AtomicBool::new(false);
@@ -1466,19 +1470,14 @@ pub mod click_guard {
     }
 
     unsafe extern "system" fn hook(code: i32, wparam: usize, lparam: isize) -> isize {
-        if code >= 0 && ACTIVE.load(Ordering::Relaxed) {
-            // DEADMAN — TELEPORT's blanket-L/R mode only: if the arming weave hasn't renewed
-            // within the cap, it stalled or died, so HEAL the guard and let the click through (the
-            // mouse is never dead > cap). KNOCKBACK's single-button swallow (`arm_button`) is NOT
-            // renewal-driven — it legitimately stays armed for a whole drum session — so the
-            // deadman must never touch it.
-            if BLANKET_LR.load(Ordering::Relaxed)
-                && now_ms().wrapping_sub(RENEW.load(Ordering::Relaxed)) > GUARD_CAP_MS
-            {
-                ACTIVE.store(false, Ordering::Relaxed);
-                BLANKET_LR.store(false, Ordering::Relaxed);
-                return unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) };
-            }
+        if code >= 0 && (BLANKET_LR.load(Ordering::Relaxed) || SWALLOW.load(Ordering::Relaxed) != 0) {
+            // DEADMAN — TELEPORT's blanket-L/R mode only: while the arming weave hasn't renewed
+            // within the cap it is stalled or dead, so its L/R clicks pass (the mouse is never dead
+            // > cap); a renewal makes the guard solid again for the rest of the aim. KNOCKBACK's
+            // single-button swallow (`arm_button`) is NOT renewal-driven — it legitimately stays
+            // armed for a whole drum session — so the deadman never touches it.
+            let blanket = BLANKET_LR.load(Ordering::Relaxed)
+                && now_ms().wrapping_sub(RENEW.load(Ordering::Relaxed)) <= GUARD_CAP_MS;
             let vk = unsafe { msg_vk(wparam as u32, lparam) };
             if vk != 0 {
                 // SWALLOW THE DOWN ONLY, ALWAYS PASS THE UP. A swallowed button-UP never reaches
@@ -1502,7 +1501,7 @@ pub mod click_guard {
                     }
                 }
                 // TELEPORT: swallow the L/R spectral-verb DOWN, except the held trigger.
-                else if BLANKET_LR.load(Ordering::Relaxed)
+                else if blanket
                     && (vk == 0x01 || vk == 0x02)
                     && vk != EXEMPT.load(Ordering::Relaxed)
                     && is_down
@@ -1526,16 +1525,14 @@ pub mod click_guard {
         });
     }
 
-    /// Arm the guard (installs the hook thread on first use). `exempt_vk` = the held trigger's
-    /// own button, which must keep flowing so its release is seen everywhere consistently. This
-    /// is TELEPORT's mode: it swallows the L/R spectral-verb clicks.
+    /// Arm TELEPORT's mode (installs the hook thread on first use): swallow the L/R
+    /// spectral-verb clicks. `exempt_vk` = the held trigger's own button, which must keep flowing
+    /// so its release is seen everywhere consistently. Knockback's drum swallow, if armed, stays.
     pub fn arm(exempt_vk: i32) {
         EXEMPT.store(exempt_vk, Ordering::Relaxed);
-        BLANKET_LR.store(true, Ordering::Relaxed);
-        SWALLOW.store(0, Ordering::Relaxed);
         renew();
         install();
-        ACTIVE.store(true, Ordering::Relaxed);
+        BLANKET_LR.store(true, Ordering::Relaxed);
     }
 
     /// Heartbeat the deadman — the live weave calls this each capture tick so the guard stays
@@ -1549,13 +1546,9 @@ pub mod click_guard {
     /// normally. The session still reads the trigger via `GetAsyncKeyState` (physical state,
     /// upstream of this hook), so drumming works while the app sees nothing.
     pub fn arm_button(swallow_vk: i32) {
-        SWALLOW.store(swallow_vk, Ordering::Relaxed);
         SWALLOW_DOWN.store(false, Ordering::Relaxed);
-        BLANKET_LR.store(false, Ordering::Relaxed);
-        EXEMPT.store(0, Ordering::Relaxed);
-        renew();
         install();
-        ACTIVE.store(true, Ordering::Relaxed);
+        SWALLOW.store(swallow_vk, Ordering::Relaxed);
     }
 
     /// Is the swallowed button physically held right now? (Only meaningful after
@@ -1565,11 +1558,16 @@ pub mod click_guard {
         SWALLOW_DOWN.load(Ordering::Relaxed)
     }
 
+    /// End TELEPORT's mode. Every weave capture calls this on its way out, so it must leave a
+    /// running knockback session's drum swallow alone.
     pub fn disarm() {
-        ACTIVE.store(false, Ordering::Relaxed);
+        BLANKET_LR.store(false, Ordering::Relaxed);
+    }
+
+    /// End KNOCKBACK's drum swallow.
+    pub fn disarm_button() {
         SWALLOW.store(0, Ordering::Relaxed);
         SWALLOW_DOWN.store(false, Ordering::Relaxed);
-        BLANKET_LR.store(false, Ordering::Relaxed);
     }
 }
 
@@ -1582,6 +1580,7 @@ pub mod click_guard {
         false
     }
     pub fn disarm() {}
+    pub fn disarm_button() {}
 }
 
 #[cfg(test)]

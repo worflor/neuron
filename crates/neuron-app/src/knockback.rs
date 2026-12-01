@@ -76,7 +76,7 @@ pub fn toggle(weak: &slint::Weak<AppWindow>) {
         crate::worker::spawn_guarded(
             "neuron-knockback",
             || {
-                crate::teleport::click_guard::disarm();
+                crate::teleport::click_guard::disarm_button();
                 crate::flight::pulse_clear(crate::flight::organ::KNOCKBACK);
                 *OWNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 ACTIVE.store(false, Ordering::SeqCst);
@@ -505,7 +505,7 @@ mod imp {
         // leaving: stop guarding the trigger, finish any pending phrase, persist the brain.
         crate::flight::trace("knockback", "session exit", u64::from(session_exchanges));
         crate::flight::pulse_clear(crate::flight::organ::KNOCKBACK);
-        crate::teleport::click_guard::disarm();
+        crate::teleport::click_guard::disarm_button();
         if let Some(m) = builder.flush() {
             fam.receive(&m);
         }
