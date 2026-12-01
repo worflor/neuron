@@ -241,15 +241,16 @@ fn push_hold_state() {
     });
 }
 
-/// Flip the software `HyperShift` latch, returning the NEW state. The SHIFT pill lights from the
-/// engine's real held-layers via the status post — one source of truth, no UI-side write.
-pub fn toggle_hypershift_latch() -> bool {
+/// Flip the software `HyperShift` latch, returning the NEW state, or `None` when the worker didn't
+/// answer within 80 ms (it may be mid device write; the flip still lands when it gets there). The
+/// SHIFT pill lights from the engine's real held-layers via the status post — one source of truth,
+/// no UI-side write.
+pub fn toggle_hypershift_latch() -> Option<bool> {
     let (tx, rx) = channel();
     if !send_live(LiveCommand::ToggleHyperShift(tx)) {
-        return false;
+        return Some(false);
     }
-    rx.recv_timeout(std::time::Duration::from_millis(80))
-        .unwrap_or(false)
+    rx.recv_timeout(std::time::Duration::from_millis(80)).ok()
 }
 
 #[derive(Clone, Debug)]
@@ -769,6 +770,9 @@ fn run_worker(
             momentary_release_all(&c.momentary); // never strand a held mic across a respawn
             key_remap_release_all(&c.held_keys); // nor a held remapped key
             sniper_release_all(&c.devices, &c.sniper); // nor a held sniper (restore the DPI)
+            // A fault mid-batch loses the edges after it, Ups included: nothing held survives.
+            c.rt.borrow_mut().release_all_layers();
+            c.turbos.borrow_mut().clear();
         }
         let resume_sleep = breaker.record_fault(Instant::now());
         if breaker.tripped() {
@@ -788,6 +792,9 @@ fn run_worker(
             if !revived {
                 break; // stop was asked for (or the channel died) while halted
             }
+            // The Reload that revived the worker is what the next tick rebuilds from; without
+            // this the listener reopens on the engine that kept faulting.
+            ctx.borrow_mut().reload_pending = true;
             crate::flight::trace("life", "dispatch breaker reset by Reload — resuming", 0);
             continue; // breaker.tripped() is now false; go straight back to reopening, no sleep
         }
@@ -847,7 +854,9 @@ fn live_edge(ctx: &mut LiveCtx, ev: &ControlEvent) {
         ctx.edges.borrow_mut().edges(ev)
     };
     for edge in edges {
-        if capturing {
+        // Releases still run: a layer, held key, mic or sniper engaged before the capture began
+        // would otherwise stay stuck, since the diff has already consumed this Up.
+        if capturing && matches!(edge, InputEdge::Down(_)) {
             continue;
         }
         // The remap SHIM owns this trigger at the input layer (it swallows the original + injects
@@ -892,6 +901,11 @@ fn live_edge(ctx: &mut LiveCtx, ev: &ControlEvent) {
                 sniper_release(&ctx.devices, &ctx.sniper, &trigger); // restore the DPI on release
             }
         }
+    }
+    // The tray latch owns the HyperShift layer independently of the key: a tap of the physical
+    // key released it above, and nothing else would put it back.
+    if ctx.hypershift_latch {
+        ctx.rt.borrow_mut().latch_layer("hypershift", true);
     }
     publish_held(&ctx.rt, &ctx.status, &ctx.weak);
 }
@@ -1236,8 +1250,27 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
 }
 
 // ── MOMENTARY MIC: the held push-to-talk / push-to-mute edge handling ─────────────────────────
-type MomentaryMap =
-    std::cell::RefCell<std::collections::HashMap<neuron::engine::Trigger, (Option<String>, bool)>>;
+/// One held momentary mic: the endpoint the press wrote (so the release restores that one, even
+/// if the default device changed meanwhile), what the hold wants, the mic's rest state from before
+/// the FIRST hold on that endpoint, and press order.
+#[derive(Clone, Debug)]
+struct MicHold {
+    id: String,
+    while_held: bool,
+    restore: bool,
+    seq: u64,
+}
+
+type MomentaryMap = std::cell::RefCell<std::collections::HashMap<neuron::engine::Trigger, MicHold>>;
+
+/// What a release leaves the endpoint at: the newest remaining hold on it, or its rest state once
+/// none is left. Two binds on one mic overlap without the second reading the first's flip as rest.
+fn mute_after_release(held: &std::collections::HashMap<neuron::engine::Trigger, MicHold>, released: &MicHold) -> bool {
+    held.values()
+        .filter(|h| h.id == released.id)
+        .max_by_key(|h| h.seq)
+        .map_or(released.restore, |h| h.while_held)
+}
 
 /// Open the mic `VolumeCtl` for a momentary action's (optional) device, WITH the resolved endpoint id.
 /// Callers need the id to ask `neuron::audio::is_default_capture_id` before arming the echo latch: a
@@ -1269,40 +1302,49 @@ fn momentary_press(
     held: &MomentaryMap,
     trigger: &neuron::engine::Trigger,
 ) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if held.borrow().contains_key(trigger) {
         return;
     }
     let Some((device, mode)) = rt.borrow().momentary_mic_for(trigger) else {
         return;
     };
-    if let Some((id, ctl)) = open_mic(device.as_deref()) {
-        let (while_held, on_release) = mode.states(ctl.get_mute());
-        // Open the self-write window only if the write CHANGES the OS state (`set_mute` returns that).
-        // A no-op write is no transition, so the dispatch poll sees no edge and a window would only
-        // shadow a genuine tap. A real transition's ~1s window opens well inside the ~400ms cache lag
-        // before the poll could sample it, so there's no race despite arming after the write.
-        let changed = ctl.set_mute(while_held);
-        note_mic_write_if_default(&id, changed);
-        held.borrow_mut()
-            .insert(trigger.clone(), (device, on_release));
-    }
+    let Some((id, ctl)) = open_mic(device.as_deref()) else { return };
+    // The rest state comes from the first hold still on this endpoint, never from a mic another
+    // hold has already flipped. With no hold and an unreadable mute state there is nothing safe
+    // to restore to, so the hold doesn't engage (a muted mic must not end up hot).
+    let rest = held.borrow().values().find(|h| h.id == id).map(|h| h.restore);
+    let Some(rest) = rest.or_else(|| ctl.try_get_mute()) else { return };
+    let (while_held, restore) = mode.states(rest);
+    // Open the self-write window only if the write CHANGES the OS state (`set_mute` returns that).
+    // A no-op write is no transition, so the dispatch poll sees no edge and a window would only
+    // shadow a genuine tap. A real transition's ~1s window opens well inside the ~400ms cache lag
+    // before the poll could sample it, so there's no race despite arming after the write.
+    let changed = ctl.set_mute(while_held);
+    note_mic_write_if_default(&id, changed);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    held.borrow_mut().insert(trigger.clone(), MicHold { id, while_held, restore, seq });
 }
 
-/// A trigger's UP edge: restore the mic to its resting state.
+/// A trigger's UP edge: restore the mic to its resting state, or to a hold still on it.
 fn momentary_release(held: &MomentaryMap, trigger: &neuron::engine::Trigger) {
-    if let Some((device, restore)) = held.borrow_mut().remove(trigger) {
-        if let Some((id, ctl)) = open_mic(device.as_deref()) {
-            let changed = ctl.set_mute(restore);
-            note_mic_write_if_default(&id, changed); // only on a real transition — see momentary_press
-        }
+    let Some(hold) = held.borrow_mut().remove(trigger) else { return };
+    let mute = mute_after_release(&held.borrow(), &hold);
+    if let Some(ctl) = neuron::audio::VolumeCtl::open(&hold.id) {
+        let changed = ctl.set_mute(mute);
+        note_mic_write_if_default(&hold.id, changed); // only on a real transition — see momentary_press
     }
 }
 
 /// Restore EVERY held mic and clear the map — the safety net for a config swap / daemon stop, so a
-/// momentary can never strand the mic flipped.
+/// momentary can never strand the mic flipped. Each endpoint gets its rest state once.
 fn momentary_release_all(held: &MomentaryMap) {
-    for (_, (device, restore)) in held.borrow_mut().drain() {
-        if let Some((id, ctl)) = open_mic(device.as_deref()) {
+    let mut rests: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    for (_, hold) in held.borrow_mut().drain() {
+        rests.entry(hold.id).or_insert(hold.restore);
+    }
+    for (id, restore) in rests {
+        if let Some(ctl) = neuron::audio::VolumeCtl::open(&id) {
             let changed = ctl.set_mute(restore);
             note_mic_write_if_default(&id, changed); // only on a real transition — see momentary_press
         }
@@ -2223,6 +2265,23 @@ mod tests {
     /// already be "due"), sends `Reload`, drives one `live_tick`, and confirms every map is empty —
     /// for turbos (whose held set has no public inspector) by proving a MANUAL tick that WOULD fire
     /// a still-held turbo instead fires nothing.
+    /// Two flip binds on one mic: releasing the first leaves the second's hold, and the last
+    /// release restores the rest state from before either press. A hold on another endpoint is
+    /// independent.
+    #[test]
+    fn overlapping_mic_holds_restore_the_true_rest_state() {
+        let hold = |id: &str, while_held, restore, seq| MicHold { id: id.into(), while_held, restore, seq };
+        let mut held = std::collections::HashMap::new();
+        let (a, b, c) = (marker_trigger("a.exe"), marker_trigger("b.exe"), marker_trigger("c.exe"));
+        held.insert(a.clone(), hold("mic", true, false, 0));
+        held.insert(b.clone(), hold("mic", true, false, 1));
+        held.insert(c.clone(), hold("other", false, true, 2));
+        let first = held.remove(&a).unwrap();
+        assert!(mute_after_release(&held, &first), "b still holds the mic muted");
+        let last = held.remove(&b).unwrap();
+        assert!(!mute_after_release(&held, &last), "rest was unmuted before either press");
+    }
+
     #[test]
     fn reload_clears_held_state() {
         let _g = crate::testsupport::cwd_guard("dispatch_reload_clears");
@@ -2233,7 +2292,7 @@ mod tests {
 
         ctx.momentary.borrow_mut().insert(
             trigger.clone(),
-            (Some("neuron-test-nonexistent-mic".to_string()), false),
+            MicHold { id: "neuron-test-nonexistent-mic".to_string(), while_held: false, restore: true, seq: 0 },
         );
         ctx.held_keys
             .borrow_mut()
@@ -2798,7 +2857,7 @@ mod tests {
                 Op::SeedGhostHold => {
                     ctx.momentary.borrow_mut().insert(
                         ghost_marker.clone(),
-                        (Some("neuron-test-nonexistent-mic".to_string()), false),
+                        MicHold { id: "neuron-test-nonexistent-mic".to_string(), while_held: false, restore: true, seq: 0 },
                     );
                     ctx.held_keys.borrow_mut().insert(ghost_marker.clone(), vec![0x41]);
                     ctx.sniper.borrow_mut().insert(

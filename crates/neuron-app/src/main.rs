@@ -1198,11 +1198,14 @@ fn handle_tray(resident: &Rc<RefCell<Resident>>, action: TrayAction) {
             // flip the REAL software latch on the live engine — the SHIFT pill lights from the
             // engine's held-layers via the status post (one source of truth; no UI-side write
             // that the next live event would clobber).
-            let on = dispatch::toggle_hypershift_latch();
+            let line = match dispatch::toggle_hypershift_latch() {
+                Some(true) => "HyperShift ON",
+                Some(false) => "HyperShift off",
+                // Still queued behind a device write; the SHIFT pill shows where it lands.
+                None => "HyperShift toggling",
+            };
             if let Some(app) = resident.borrow().window.as_ref() {
-                app.global::<State>().set_status_line(
-                    format!("HyperShift {}", if on { "ON" } else { "off" }).into(),
-                );
+                app.global::<State>().set_status_line(line.into());
             }
         }
         TrayAction::ToggleWritesPaused => {

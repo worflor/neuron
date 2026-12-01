@@ -3437,6 +3437,8 @@ pub(crate) mod win {
             let mut sensor_last: std::collections::HashMap<(String, u16, u16), i32> = std::collections::HashMap::new();
             // Each HID device handle's path, so a removal (which names only the handle) can be traced.
             let mut hid_paths: std::collections::HashMap<isize, String> = std::collections::HashMap::new();
+            // The same for keyboards and mice, whose held state lives in `down_sets`.
+            let mut kbm_paths: std::collections::HashMap<isize, String> = std::collections::HashMap::new();
             let analog_epoch = Instant::now();
             let mut down_sets: std::collections::HashMap<String, (super::Stream, Vec<(u16, u16)>)> =
                 std::collections::HashMap::new();
@@ -3538,6 +3540,17 @@ pub(crate) mod win {
                     if msg.hwnd == hwnd && msg.message == WM_INPUT_DEVICE_CHANGE && msg.wParam == GIDC_REMOVAL {
                         // A HID device left: whatever it held is released, and what was learned
                         // about it (sticks, shapes, a descriptor verdict) starts afresh on replug.
+                        // A keyboard or mouse that leaves mid-press releases what it held, or
+                        // the next press of that control would read as already down.
+                        if let Some(path) = kbm_paths.remove(&(msg.lParam as isize)) {
+                            if let Some((stream, set)) = down_sets.remove(&path) {
+                                if !set.is_empty() {
+                                    let pid = super::source_pid(&pid_from_path(&path));
+                                    super::note_held(&path, pid, stream, &[]);
+                                    on_event(&ControlEvent { pid, stream, hits: Vec::new(), raw: Vec::new() });
+                                }
+                            }
+                        }
                         if let Some(path) = hid_paths.remove(&(msg.lParam as isize)) {
                             let pid = super::source_pid(&pid_from_path(&path));
                             crate::analog::publish_sticks(&path, Vec::new());
@@ -3697,6 +3710,9 @@ pub(crate) mod win {
                                                 ),
                                             };
                                             let path = device_path(hdev);
+                                            if hdev != 0 {
+                                                kbm_paths.insert(hdev, path.clone());
+                                            }
                                             // DEVICE-SIDE REMAP SHIM: feed every raw keyboard edge
                                             // (with its source pid) to the interceptor so it can
                                             // attribute a hook-swallowed keystroke and inject the
@@ -3801,34 +3817,37 @@ pub(crate) mod win {
                                                     }
                                                 }
                                             }
-                                            let (_, set) = down_sets.entry(path.clone()).or_insert((super::Stream::Pointer, Vec::new()));
-                                            let mut changed = false;
-                                            for &(d, u, n) in &BTN {
-                                                let key = (0x09u16, n);
-                                                if flags & d != 0 && !set.contains(&key) {
-                                                    set.push(key);
-                                                    changed = true;
-                                                }
-                                                if flags & u != 0 {
-                                                    let before = set.len();
-                                                    set.retain(|&k| k != key);
-                                                    changed |= set.len() != before;
-                                                }
+                                            if hdev != 0 {
+                                                kbm_paths.insert(hdev, path.clone());
                                             }
-                                            if changed {
-                                                let pid = super::source_pid(&pid_from_path(&path));
-                                                super::note_held(
-                                                    &path,
-                                                    pid,
-                                                    super::Stream::Pointer,
-                                                    set,
-                                                );
-                                                on_event(&ControlEvent {
-                                                    pid,
-                                                    stream: super::Stream::Pointer,
-                                                    hits: set.clone(),
-                                                    raw: Vec::new(),
-                                                });
+                                            let (_, set) = down_sets.entry(path.clone()).or_insert((super::Stream::Pointer, Vec::new()));
+                                            let pid = super::source_pid(&pid_from_path(&path));
+                                            // Presses, then releases, each published on its own: a
+                                            // report that carries both edges of one click must still
+                                            // show the button down once.
+                                            for phase in [true, false] {
+                                                let mut changed = false;
+                                                for &(d, u, n) in &BTN {
+                                                    let key = (0x09u16, n);
+                                                    if phase && flags & d != 0 && !set.contains(&key) {
+                                                        set.push(key);
+                                                        changed = true;
+                                                    }
+                                                    if !phase && flags & u != 0 {
+                                                        let before = set.len();
+                                                        set.retain(|&k| k != key);
+                                                        changed |= set.len() != before;
+                                                    }
+                                                }
+                                                if changed {
+                                                    super::note_held(&path, pid, super::Stream::Pointer, set);
+                                                    on_event(&ControlEvent {
+                                                        pid,
+                                                        stream: super::Stream::Pointer,
+                                                        hits: set.clone(),
+                                                        raw: Vec::new(),
+                                                    });
+                                                }
                                             }
                                         }
                                     }
