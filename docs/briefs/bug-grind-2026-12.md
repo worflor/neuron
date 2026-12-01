@@ -39,6 +39,97 @@ each entry names what changed and what is still unverified on hardware.
 - Fix: it reads with `try_*`, re-resolves the endpoints at once on a failed read, and publishes
   "unavailable" rather than a fake 0%.
 
+### #35 capture: a dongle's streams overwrote each other's baseline
+- `capture::ControlCaptureState::seen` was keyed by pid only. A wireless dongle reports its
+  pointer, keyboard and vendor collections under one pid, so another stream's report reset the
+  baseline and a held button read as freshly pressed; the capture returned it instead of the
+  button just pressed. A held left button also hid any side button reported with it.
+- Fix: the baseline is keyed by `(pid, stream)` (`ControlEvent::bucket`, the same key the
+  dispatcher's edge diff uses), and the pointer's left button is dropped before the pick.
+
+### Releases were dropped while a capture ran
+- `dispatch::live_edge` skipped every edge during a capture, Up included. A layer, held remap
+  key, momentary mic or sniper DPI held when a capture began stayed engaged until reload.
+- Fix: only Down edges are suppressed.
+
+### Raw Input mouse/keyboard held state
+- A report carrying both edges of one click pushed and removed the button in one pass, so no
+  Down edge ever existed. Presses and releases are now published as separate snapshots.
+- A keyboard or mouse removed mid-press kept its down-set entry (only HID collections were
+  flushed on `GIDC_REMOVAL`), so its next press read as already down. Removal now releases it.
+
+### Sequence recorder state
+- A finished older recording cleared `RECORDING` for a newer one. The flag now carries the
+  capture generation and only its own take clears it.
+
+### Lighting: a static scene never reached a board that came back
+- `HidSink::write` returns early while writes are paused or the device is unreachable, but the
+  writer had already marked the frame delivered. A static scene then got only the heal sweep's
+  ~8 re-offers, fewer than the 32-frame retry decimation, and the board kept stale colours.
+- Fix: `FrameSink::owes_frame`; the writer re-offers until the sink reports the frame landed.
+
+### Lighting preview: a panicking render spun a core
+- A render that panicked every time was removed from the cache, re-selected as due at once
+  and panicked again with no pause. It now restarts as a fresh session after 1 s.
+
+### #35 lighting: mice took the Naga's logo LED unconditionally
+- Synthesized mouse lighting always addressed LED 0x04. OpenRGB drives every extended mouse at
+  0x00 or 0x05; the Basilisk V3 X HyperSpeed at 0x00.
+- Fix: a mouse whose `0F/84 [00,04]` read goes unanswered is asked at the mouse atlas's LED
+  and takes it (brightness only if that read answered). `SYNTH_VERSION` 6 rebuilds generated
+  mouse files of that shape. Unverified on a V3 X.
+
+### Profiles: padded names, aliases and broken files
+- `profile new "game "` checked `game_.toml` for a clash but saved `game.toml`, replacing the
+  existing profile; `import_bundle` had the same gap and saved under the untrimmed name. Both
+  trim before checking and save under the checked name.
+- Rename and delete matched routes and the fallback by exact string, so a route stored as
+  `GAME` for `game.toml` went dangling. They compare `Profile::file_key`, as everything else
+  does; so do the GUI's active-profile clear and `AppRules::switch_target`.
+- A profile with one bad value could not be deleted ("no profile"): deletion checks the file
+  exists instead of requiring a clean load (core and the CLI's `--yes` preview).
+
+### gestures.json and feel-intent.toml lost data
+- `gestures.json` was written with `fs::write` and a corrupt file loaded as empty, which the
+  next recorded glyph then overwrote. It now writes atomically and backs up an unparseable file
+  (`salvage::backup_degraded_bytes`) before starting empty.
+- One malformed device record made `feel-intent.toml` read as empty; the next DPI record then
+  erased every device's intent. It now salvages record by record, after a backup.
+
+### Chroma REST server
+- A connection that went quiet held one of 32 client slots forever; Chroma connections now
+  close after 60 s idle between requests or 10 s on half a request.
+- A malformed head (non-numeric Content-Length, non-UTF-8 header, chunked body) left the
+  request hanging; it now gets a 400.
+- A flat colour grid silently dropped non-integer cells, shifting every later LED. Both grid
+  shapes now accept integral floats and refuse anything else.
+- Turning Chroma off left REST sessions painting until their 15 s leases lapsed; their owners
+  are released at once, as the SHM face already did.
+- Not changed: OpenRGB connections have no idle limit, because SDK clients hold idle
+  connections for hours by design.
+
+### #8 push-to-talk: restores aimed at the wrong mic or the wrong state
+- The release re-resolved the mic from the bind's device needle, so a mic that connected or
+  re-enumerated mid-hold got the restore and the one actually flipped stayed flipped. Each hold
+  now records the endpoint id it wrote.
+- A failed `GetMute` read as "unmuted": a flip hold on a muted mic ended with it hot. A hold
+  whose rest state can't be read no longer engages.
+- Two binds on one mic overlapping: the second read the first's flip as its rest state, so the
+  mic ended muted with both keys up. Holds share the endpoint's original rest state; a release
+  leaves the newest remaining hold's state, and the last restores rest.
+- Unchanged: the 3 s self-write window can still hide a real external mute right after a quick
+  tap (a documented trade-off in `mic_state`).
+
+### Live dispatcher
+- A Reload that revived a breaker-halted dispatcher was consumed by the halt loop, so the
+  listener reopened on the engine that kept faulting. Revival now queues the rebuild.
+- A tray HyperShift latch was dropped by a tap of the physical HyperShift key and nothing put it
+  back; the latch is re-asserted after each edge batch.
+- A contained listener fault released mics, keys and sniper DPI but not layers or turbos, whose
+  Up edges the fault had lost. Respawn releases those too.
+- The tray HyperShift toggle reported "off" when the worker took over 80 ms to answer, though
+  the flip still landed; it now says it is toggling and lets the SHIFT pill show the result.
+
 ## Leads, not fixed
 
 - #35: openrazer issue 2454 reports the V3 X drops from driver mode (03) back to normal after
@@ -47,5 +138,18 @@ each entry names what changed and what is still unverified on hardware.
   an idle timeout the mouse may sit in normal mode until the next write. Reasserting would need
   a mode read on a schedule, which risks waking an AA-powered mouse; not changed without
   hardware.
+- hidwatch keys a unit by the event collection's `path_instance`, which on Windows differs from
+  the control pipe's, so `open_device_for_unit` and DPI echo attribution miss on devices whose
+  event and control collections differ. The app-wide identity change is the owner's call
+  (KEYBOARD-LIGHTING-COMPAT.md, Open).
+- Synthesis treats a getter that times out (a wireless mouse dozing mid-sweep) as absent and
+  writes the file once. A V3 X adopted while asleep could lack `dpi` and so never get its event
+  reader. Re-probing needs a design decision on when a file is trusted.
+- Profile apply: the GUI gives up after 20 s and restores the old lighting, but the queued
+  apply still lands later with no generation check. And an apply whose every device write failed
+  (a sleeping mouse) still moves the active cursor, so auto-switch never retries it. Whether a
+  partial apply counts as applied is a product decision.
+- A reload drops a layer whose key is physically held at that moment (its Down was before the
+  swap). Possibly intended.
 - `macro_host`: a cold or dead lane's 20 s warm-wait runs under the global `inner` lock, so
   every invoke/fire blocks behind it. Python-bridge work; flagged `risky`.

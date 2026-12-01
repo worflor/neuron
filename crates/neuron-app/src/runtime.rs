@@ -1575,7 +1575,10 @@ impl AppRuntime {
                 // Compare against the PROCESS-WIDE cursor too, not just our display copy: an
                 // async apply updates the cell on its worker before this copy catches up, and
                 // a delete landing in that window used to leave the cell dangling.
-                if self.active_profile == name || neuron::profile::active() == name {
+                let key = neuron::profile::Profile::file_key(name);
+                if neuron::profile::Profile::file_key(&self.active_profile) == key
+                    || neuron::profile::Profile::file_key(&neuron::profile::active()) == key
+                {
                     self.active_profile = "—".into();
                     neuron::profile::set_active("");
                     // The profile is gone, so its host-side key suppression must go with it.

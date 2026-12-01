@@ -297,7 +297,7 @@ macro_rules! salvage_fields {
 /// each of those runs would pay for a full temp create+write+fsync only to discover during
 /// publication that the identical bytes were already backed up. The pre-scan is an optimization
 /// only, not the correctness guarantee — see the `AlreadyExists` arm below for the race-safe check.
-fn backup_degraded_bytes(path: &Path, raw: &[u8]) {
+pub(crate) fn backup_degraded_bytes(path: &Path, raw: &[u8]) {
     // FAST PATH: scan the nine slots BEFORE staging any temp write. A config that stays malformed
     // on disk hits `load_from` on every run, and without this pre-scan each of those runs pays for
     // a full create+write+fsync temp file only to discover during publication that the identical

@@ -265,9 +265,15 @@ pub fn run(cmd: ProfileCmd, reg: &Registry) -> Result<()> {
             crate::profile_apply(reg, &name)
         }
         ProfileCmd::Delete { name, yes } => {
-            let b = manage::export_profile(&name).map_err(|_| anyhow::anyhow!("no profile '{name}' (neuron profile list)"))?;
+            if !Profile::path(&name).exists() {
+                bail!("no profile '{name}' (neuron profile list)");
+            }
             if !yes {
-                out::note(format!("'{name}': {} and {} bind(s)", b.profile.summary(), b.rules.len()));
+                // A broken profile (one bad value) can still be deleted; it just can't be summarized.
+                match manage::export_profile(&name) {
+                    Ok(b) => out::note(format!("'{name}': {} and {} bind(s)", b.profile.summary(), b.rules.len())),
+                    Err(e) => out::note(format!("'{name}' does not load ({e})")),
+                }
                 bail!("refusing to delete without --yes");
             }
             let rep = manage::delete_profile(&name).map_err(anyhow::Error::msg)?;

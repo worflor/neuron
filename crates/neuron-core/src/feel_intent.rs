@@ -62,11 +62,25 @@ fn pid_key(pid: u16) -> String {
     format!("{pid:04x}")
 }
 
+/// The recorded intents. Salvaged device by device: one malformed record is dropped (its bytes
+/// backed up first) instead of the whole file, which the next record would then overwrite.
 fn load_file() -> FileShape {
-    std::fs::read_to_string(path())
-        .ok()
-        .and_then(|s| toml::from_str(&s).ok())
-        .unwrap_or_default()
+    let p = path();
+    let Ok(raw) = std::fs::read_to_string(&p) else { return FileShape::default() };
+    if let Ok(f) = toml::from_str::<FileShape>(&raw) {
+        return f;
+    }
+    crate::salvage::backup_degraded_bytes(&p, raw.as_bytes());
+    let mut f = FileShape::default();
+    if let Some(devices) = toml::from_str::<toml::Table>(&raw).ok().and_then(|t| t.get("devices").and_then(|d| d.as_table()).cloned()) {
+        for (pid, intent) in devices {
+            if let Ok(i) = intent.try_into::<FeelIntent>() {
+                f.devices.insert(pid, i);
+            }
+        }
+    }
+    eprintln!("neuron: {} had unreadable entries; kept {} device record(s)", p.display(), f.devices.len());
+    f
 }
 
 fn save_file(f: &FileShape) -> anyhow::Result<()> {
@@ -167,6 +181,19 @@ mod tests {
     fn corrupt_file_reads_as_empty_not_a_crash() {
         let f: FileShape = toml::from_str("devices = 3").unwrap_or_default();
         assert!(f.devices.is_empty());
+    }
+
+    #[test]
+    fn one_bad_device_record_keeps_the_others() {
+        let _r = crate::authoring::test_run_root();
+        std::fs::write(
+            path(),
+            "[devices.00a8]\ndpi = [800, 800]\nstages = [800, 1600]\nactive = 1\n\n[devices.0099]\ndpi = \"fast\"\n",
+        )
+        .unwrap();
+        let f = load_file();
+        assert_eq!(f.devices.len(), 1);
+        assert_eq!(f.devices["00a8"].stages, vec![800, 1600]);
     }
 
     #[test]

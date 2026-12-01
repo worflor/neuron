@@ -1249,7 +1249,7 @@ impl AppRules {
     pub fn switch_target(&self, exe: &str, current: &str) -> Option<String> {
         self.resolve(exe)
             .profile()
-            .filter(|p| !p.is_empty() && *p != current)
+            .filter(|p| !p.is_empty() && Profile::file_key(p) != Profile::file_key(current))
             .map(str::to_string)
     }
 
