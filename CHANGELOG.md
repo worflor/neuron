@@ -1,7 +1,7 @@
 # changelog
 
 ## 0.2.0 · 2026-12-02
-beyond Razer. try it with a Logitech mouse or keyboard, a Keychron, or any board running QMK with VIA, and it gets a row of its own when you plug it in (early, and not yet run on real hardware). looks travel now too, as a link anyone can open. the rest is a bug hunt, so keys your binds send reach games, and holds, saves and binds stay put.
+beyond Razer. try it with a Logitech mouse or keyboard, a Keychron, or any board running QMK with VIA, and it gets a row of its own when you plug it in (early, not yet run on real hardware). looks travel now too, as a link anyone can open. the rest is a bug hunt, so keys your binds send reach games, and holds, saves and binds stay put.
 ![a keyboard in a dark room cycling through four of neuron's effects](docs/media/release-v0.2.0-teaser.webp)
 
 ### new
@@ -12,7 +12,7 @@ beyond Razer. try it with a Logitech mouse or keyboard, a Keychron, or any board
 
 ### better
 - **not just Razer.** Logitech mice and keyboards (plugged in or on a receiver) and QMK boards with VIA get a row with their name, battery, DPI, brightness and colour.
-- **Luma-T on short palettes.** its colour model was too sure of itself when a palette has only a few stops. it now widens its guesses by how many stops there are, and in simulated editing sessions that made its offers more useful when you recolour a stop. nobody has judged it in use yet. a much bigger Luma-T update is coming soon.
+- **Luma-T on short palettes.** its colour model was too sure of itself when a palette has only a few stops. it now widens its guesses by how many stops there are, so its offers land better when you recolour a stop. a much bigger Luma-T update is coming soon.
 - **one neuron at a time.** opening it again brings the running one forward.
 - **quiet devices.** a device that doesn't answer shows up straight away, with **try again**.
 - **dark keyboards.** a keyboard whose lighting never answered says so on its row. (#33, #23)
