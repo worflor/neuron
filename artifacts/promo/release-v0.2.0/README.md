@@ -1,5 +1,9 @@
 # 0.2.0 teaser: "beyond Razer."
 
+A room after closing. The version is a sign: "2.0" burns, and the "0." in front of it is a dead tube,
+so the lockup reads "neuron 2.0" until the tube tries to strike (`timeline.FLICKER`), the room's
+supply sagging each time it does. Everything uneasy here is generic: dead neon, mains hum, grain.
+
 A 4.5-second, 1920×1080, 30 fps loop for the 0.2.0 release, with a 960×540 WebP of the same cut
 for the in-app patch notes. The board cuts between four presets on the beat while the type rises
 out of its baseline: "neuron", then "0.2.0" sliding in until its 0 takes the name's last n as one
@@ -13,7 +17,7 @@ from the last look's code to the next one's: a look is a code you can pass on.
 ## What is real and what is staged
 
 - **Every LED colour is Neuron's own output.** `make_frames.py` runs `../pattern-export`, which links
-  neuron-core and renders `aurora`, `fire`, `colorwheel` and `tidepool` through `pattern::Compositor`.
+  neuron-core and renders `starlight`, `fire`, `cascade` and `tidepool` through `pattern::Compositor`.
   Each preset is rendered on its own and warmed for 3 s first; the teaser cuts between them every
   two beats (`timeline.CUTS`). The cuts are edits. Inside a cut, every frame is the engine's,
   unchanged, at the clip's own clock.
@@ -28,15 +32,20 @@ from the last look's code to the next one's: a look is a code you can pass on.
   root and runs `neuron share effect`; the ribbon shows those exact strings. Each decodes to the
   look on screen.
 - **Staging lives in the scene and the compose step:** the camera's closed drift and the small push
-  on each cut, the focus, the fixture's floor and lights, a soft glow, and a dark falloff behind
-  the type. `--led-power` sets
+  on each cut, the focus, the fixture's floor and lights, a dark falloff behind the type, and the
+  grade (`compose.grade` and `finish`): halation round bright keys, a 12% desaturation, a green-grey
+  lift in the shadows, a vignette, grain, faint scan rows, and the supply's sag (up to 24% darker
+  while the tube strikes). The grade applies to the whole frame, the LEDs included; the engine's
+  frames themselves are unchanged. `--led-power` sets
   the fixture's optical output and never changes an RGB value.
-- **The score** is a chip sting composed in Harmonia (`gen_music.py`) on the picture's 120 BPM grid.
-  Each hit has a cause on screen: a kick per preset cut, a chime as the version locks on, a rising plink
-  per brand. The tag resolves A minor to C major, which falls back as the loop comes round. It is
+- **The score** is composed in Harmonia (`gen_music.py`) on the picture's 120 BPM grid: a music-box
+  line over a pad that rubs a semitone, a low thud per preset cut, a chime as the version locks on, a
+  rising music-box note per brand, and a tag that lifts to C major and falls back as the loop comes
+  round. It is then wired into the sign's supply: a 120 Hz hum throughout (a whole number of cycles
+  per loop), and on each strike a buzz, a starter tick, and the music sagging 30% with the room. It is
   written three times and the middle pass kept, with its first 30 ms blended from what follows its
-  end, so the loop point steps 0.007 (the music's own steps run to 0.05 at the 99th percentile). It
-  was measured, never listened to: per-beat RMS runs about -22 to -17 dB; peak -1.5 dBFS.
+  end, so the loop point steps 0.019 (the music's own steps run to 0.087 at the 99th percentile). It
+  was measured, never listened to: per-beat RMS runs about -22 to -16.5 dB; peak -1.5 dBFS.
 
 ## Build
 
