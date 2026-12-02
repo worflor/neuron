@@ -10,9 +10,8 @@ for the patch notes).
 
 The type is signage in the room: every line is on screen in every frame, so the loop has nothing to
 pop. What moves is the room's light. The ribbon at the foot runs the real share code of the look on
-screen (gen_codes.py) and, on every cut, flips from the last look's code to the next one's. Colour
-is carried by the words themselves, in neuron's signal grammar: Logitech, Keychron and QMK in
-provisional amber, under "try it early with" (not yet run on a real device).
+screen (gen_codes.py) and, on every cut, flips from the last look's code to the next one's: the
+"looks travel." above it, shown rather than said.
 
 The room is after closing: the version is a sign whose "2.0" burns and whose "0." is a dead tube
 that only strikes on timeline.FLICKER, so the lockup mostly reads "neuron 2.0". The supply sags
@@ -58,7 +57,6 @@ MONO = ImageFont.truetype(f"{FONTS}/CascadiaMono.ttf", 24)
 MONO_NOTE = ImageFont.truetype(f"{FONTS}/CascadiaMono.ttf", 20)
 WORD_FACE = face(196, 700, 75)
 LINE_FACE = face(72, 350)
-BRAND_FACE = face(58, 600)
 TAG_FACE = face(50, 400)
 MARK_FACE = face(64, 700)
 
@@ -304,19 +302,7 @@ def overlay(now):
     img.alpha_composite(dot, (0, 0))
 
     lockup(img, now)
-    line(img, (X, 548), "beyond Razer.", LINE_FACE, MID)
-
-    # what "beyond" means, typeset: the brands to try it with, in provisional amber (early: learned
-    # from the wire, not yet run on real hardware), lit like painted signage under a warm bulb
-    line(img, (X + 2, 616), "try it early with", MONO_NOTE, MID)
-    bx = X
-    lit = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    for word in ("Logitech", "Keychron", "QMK"):
-        line(lit, (bx, 684), word, BRAND_FACE, WARN)
-        bx += BRAND_FACE.getlength(word) + 40
-    img.alpha_composite(scaled_alpha(glow(lit, WARN, ((4, 0.32), (14, 0.14))), sag(now) * shimmer(now, 0.02)))
-    img.alpha_composite(scaled_alpha(lit, 0.86 + 0.14 * sag(now)))
-
+    line(img, (X, 548), "looks travel.", LINE_FACE, MID)
     line(img, (X, 840), "sharing, compatibility, bug fixes.", TAG_FACE, MID)
     ribbon(img, now)
     return img

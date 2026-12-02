@@ -1,17 +1,16 @@
 # changelog
 
 ## 0.2.0 · 2026-12-02
-beyond Razer. try it with a Logitech mouse or keyboard, a Keychron, or any board running QMK with VIA, and it gets a row of its own when you plug it in (early, not yet run on real hardware). looks travel now too, as a link anyone can open. the rest is a bug hunt, so keys your binds send reach games, and holds, saves and binds stay put.
+looks travel. copy a link and a friend sees your lighting in their browser, or tries it on their own keyboard in neuron. the rest is a bug hunt, so keys your binds send reach games, a QMK board can't be tipped into its bootloader, and holds, saves and binds stay put.
 ![a keyboard in a dark room cycling through four of neuron's effects](docs/media/release-v0.2.0-teaser.webp)
 
 ### new
 - **share a look.** the ↗ on an effect copies a link, and right-click lets you send a note with it. a friend opens it and sees the look in their browser, with or without neuron. there's no account and nothing is uploaded; the look lives in the link.
   - **receiving one.** copy a link and neuron opens it the moment you switch over. it says what the look is and what it reacts to, `try` plays it on your keyboard, and `keep` saves a copy, never over one of yours.
-  - **your palettes.** keep your own and the ones friends send, then rename, reorder or delete them. a thin line round each says where it came from, green for yours and purple for ones you were sent.
+  - **your palettes.** keep your own and the ones friends send, then rename, reorder or delete them. a thin line round each says where it came from, in your accent colour for yours and purple for ones you were sent.
   - **right-click.** effects and palettes have menus for loading, layering, sharing, renaming and deleting.
 
 ### better
-- **not just Razer.** Logitech mice and keyboards (plugged in or on a receiver) and QMK boards with VIA get a row with their name, battery, DPI, brightness and colour.
 - **Luma-T on short palettes.** its colour model was too sure of itself when a palette has only a few stops. it now widens its guesses by how many stops there are, so its offers land better when you recolour a stop. a much bigger Luma-T update is coming soon.
 - **one neuron at a time.** opening it again brings the running one forward.
 - **quiet devices.** a device that doesn't answer shows up straight away, with **try again**.

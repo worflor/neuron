@@ -59,7 +59,7 @@ the short tour. each line links into [the feature doc](docs/GDD.md), which has t
 | | |
 |---|---|
 | **[device control](docs/GDD.md#talks-to-your-gear)** | DPI and stage cycles, polling, brightness, scroll stages, lift-off, battery and idle settings on supported hardware. no Synapse needed. |
-| **[lighting](docs/GDD.md#lighting)** | layer effects (fire, shallow-water ripples, typing heat, audio meters), gradients, blends and typing reactions. build palettes with [Luma-T](#luma-t-autocomplete-for-the-colour-picker), paint per-key lighting, use live system data, and fade smoothly between looks. |
+| **[lighting](docs/GDD.md#lighting)** | layer effects (fire, shallow-water ripples, typing heat, audio meters), gradients, blends and typing reactions. build palettes with [Luma-T](#luma-t-autocomplete-for-the-colour-picker), paint per-key lighting, use live system data, and fade smoothly between looks. share a look or a palette as a link a friend can open in their browser or in neuron. |
 | **[buttons & profiles](docs/GDD.md#the-spine)** | remap supported controls, use HyperShift and Naga side-plate layers, and switch profiles automatically for different apps. |
 | **[spellweaving & radial](docs/GDD.md#spellweaving)** | draw a glyph or flick a wheel to trigger the same actions as a button. teleport windows, summon tools, even draw on your screen. |
 | **[macros & beacons](docs/GDD.md#macros--beacons)** | Python macros, a visual block editor, persistent state and on-screen questions from your scripts. BOUND by default, RAW when you want full Python. |

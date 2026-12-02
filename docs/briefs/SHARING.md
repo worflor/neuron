@@ -2,20 +2,12 @@
 
 Status: first phase built 2026-12-01: S1–S6 for effects and spectra (the `share` core module,
 `neuron share`, ↗, `paste share` and `open` in Lighting, try and put back, keep, use in a layer), the
-palette library with provenance, and links (L1: a static page in `packaging/web/share/`, not hosted
-yet; `neuron://` and `.neuronshare` registration; an inbox and a clipboard watch hand shares to the
-running app). Not built: macros (M0–M2), review and MCP (R/A), QR (Q1), a credit field in the app.
-See docs/TDD.md for what shipped. The rest of this brief is the original plan.
-Earlier status: proposed, not implemented. Read-only investigation dated 2026-11-16;
-the only authorized repository change is this brief. Inspected HEAD
-`50cd138e39a68a69c521ebc536035b40f75a8a54` with pre-existing working-tree edits,
-including active lighting UI work. Recheck symbols before implementation.
-Luna contributed interaction design; Terra investigated implementation seams.
-One GPT Sol research pass contributed public-community evidence for the expanded
-scope: sharing, macro review through CLI and MCP, and full CLI coverage through MCP.
-No application or hardware verification was performed. The follow-up R&D in
-section 17 runs isolated format/QR/policy probes and the existing validation gate;
-it implements no feature in Neuron's crates.
+palette library with provenance, and links (L1: a static page in `packaging/web/share/`, served at
+woflo.dev/neuron/share/ from the site repo's `public/neuron/share/`; `neuron://` and `.neuronshare`
+registration; an inbox and a clipboard watch hand shares to the running app). Not built: macros
+(M0–M2), review and MCP (R/A), QR (Q1), a credit field in the app. See docs/TDD.md for what shipped.
+The rest of this brief is the original plan, written against HEAD `50cd138` on 2026-11-16: recheck
+symbols before building from it.
 
 ## Read this first
 

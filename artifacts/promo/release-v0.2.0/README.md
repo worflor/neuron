@@ -1,4 +1,4 @@
-# 0.2.0 teaser: "beyond Razer."
+# 0.2.0 teaser: "looks travel."
 
 A room after closing. The version is a sign: "2.0" burns, and the "0." in front of it is a dead tube,
 so the lockup reads "neuron 2.0" until the tube tries to strike (`timeline.FLICKER`), the room's
@@ -8,7 +8,7 @@ A 12-second, 1920×1080, 30 fps loop for the 0.2.0 release on an 80 BPM grid, wi
 of the same cut for the in-app patch notes. The WebP keeps every other frame (15 fps): it stores each
 frame whole, so 12 s at 30 fps would not fit the notes' 4 MiB, and every strike of the tube starts on
 a frame it keeps. The type is signage in the room: "neuron 2.0",
-"beyond Razer.", "try it early with" over three brands, and "sharing, compatibility, bug fixes." are on screen in
+"looks travel." and "sharing, compatibility, bug fixes." are on screen in
 every frame, so nothing pops in or out and every line can be read in any frame. What moves is the
 light. The board shows four presets, 3 s each, and only changes look inside a brownout
 (`timeline.BROWNOUT`): the tube catches, the room drops nearly to black for three frames, and the
@@ -26,10 +26,6 @@ left to right, to the next look's code on each cut: a look is a code you can pas
 - **No key is pressed.** Key reads are scripted all up (`capture::script_key_reads`).
 - **The keyboard is a stylised model**, the generic 6×22 fixture from the ignored `.local/showcase`
   harness, built from Neuron's core key map. It is not a scan of a real board.
-- **The brands are type.** They do not show a Logitech device, a Keychron or a QMK board. The words
-  are set in neuron's provisional amber under "try it early with" (learned from the wire, not yet
-  run on a real device; docs/STATUS.md, device adoption). Keychron stands for its QMK boards with VIA, the
-  family neuron reads them through.
 - **The ribbon's codes are real.** `gen_codes.py` makes each preset a saved effect in a scratch run
   root and runs `neuron share effect`; the ribbon shows those exact strings. Each decodes to the
   look on screen.
