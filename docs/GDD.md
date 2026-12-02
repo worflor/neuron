@@ -129,8 +129,10 @@ any chat. the link opens a page that draws the look in the browser, so a friend 
 sees it, and offers `open in neuron`, `copy link` and `get neuron` (which leaves the look on the
 clipboard for neuron to find when it starts). the look lives in the part after `#`, which a browser
 never sends, so nothing is uploaded and there's no account. a chat's link preview can't show the look
-for the same reason; the name in the message carries it. right-click copies the bare code instead, and
-`neuron share` makes either, or a `.neuronshare` file.
+for the same reason; the name in the message carries it. right-click copies the bare code instead, or
+the link with a note: the tile's name (or the palette shelf) becomes a field for a line to them, up to
+140 characters, and enter copies it, empty or not. `neuron share` makes either, with `--note` and
+`--credit`, or a `.neuronshare` file.
 
 a share reaches neuron however it travels: `neuron://` and a double-clicked file open it in the running
 app, `paste share` and `open` read one in Lighting, and a link or code you copy wakes in neuron the

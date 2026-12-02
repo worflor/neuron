@@ -4,7 +4,7 @@
 
 import { Theme, Signal } from "../theme.slint";
 import { ChromaLab } from "chromalab.slint";
-import { Card, SectionTitle, SubLabel, Label, Button, Field, Mono, Divider, PanelHead, Contact, Pill, Slider, Toggle, SplitToggle, SplitButton, IconButton, ColorPicker, SwatchRow, Palette, SelectableRow, SelectTick, GuideButton, FaderRow, Picker, DefaultChip, RampName, ContextMenu } from "../widgets/controls.slint";
+import { Card, SectionTitle, SubLabel, Label, Button, Field, Mono, Divider, PanelHead, Contact, Pill, Slider, Toggle, SplitToggle, SplitButton, IconButton, ColorPicker, SwatchRow, Palette, SelectableRow, SelectTick, GuideButton, FaderRow, Picker, RampName, ContextMenu } from "../widgets/controls.slint";
 import { SensePicker, SenseOffers, RollButton, RollDrawer } from "../widgets/colorsense.slint";
 import { ListView } from "std-widgets.slint";
 import { DeviceRender } from "../widgets/render.slint";
@@ -191,6 +191,10 @@ component EffectTileCard inherits Rectangle {
     in property <bool> renaming: false;
     callback renamed(string);
     callback rename-cancelled();
+    // a note to send with its link: the name makes way for a field, as it does for a rename
+    in property <bool> noting: false;
+    callback noted(string);
+    callback note-cancelled();
     callback layer-added(bool);
     // The pairs pill and the delete chip sit above `ta` and take the hover from it; they report theirs
     // here so the card does not drop its hover state while the pointer is on them.
@@ -259,7 +263,7 @@ component EffectTileCard inherits Rectangle {
             // removed-until-wired: the "SOON" stub-tile glyph (kind == "stub"). Restore this branch
             // when the notifications-lighting surface ships and the stub tile returns to the catalog.
         }
-        if !root.renaming : Text {
+        if !root.renaming && !root.noting : Text {
             text: root.tile.name;
             color: root.selected ? Theme.accent : (root.card-hovered && !root.dimmed ? Theme.text-mid : Theme.text-dim);
             font-family: Theme.mono; font-size: Theme.fs-small; font-weight: 700;
@@ -274,6 +278,13 @@ component EffectTileCard inherits Rectangle {
             init => { self.focus-field(); }
             accepted(t) => { root.renamed(t); }
             changed has-focus => { if (!self.has-focus) { root.rename-cancelled(); } }
+        }
+        if root.noting : Field {
+            field-width: parent.width;
+            placeholder: "a note, or just enter";
+            init => { self.focus-field(); }
+            accepted(t) => { root.noted(t); }
+            changed has-focus => { if (!self.has-focus) { root.note-cancelled(); } }
         }
         // the one plain-words line — what this look IS. Always visible (a catalog you can read,
         // not a guessing wall); two lines of quiet ink, clipped by the card's fixed height.
@@ -442,13 +453,20 @@ component EffectTileCard inherits Rectangle {
         running: root.delete-armed;
         triggered => { root.delete-armed = false; }
     }
-    // SHARE sits beside delete on a saved effect: one click copies its code.
+    // SHARE sits beside delete on a saved effect: one click copies its link, and the arrow turns to a
+    // tick for a moment once it is on the clipboard
     if root.deletable : IconButton {
         x: parent.width - 2 * self.width - 6px;
         y: 3px;
-        glyph: "\u{2197}";
+        glyph: State.share-copied == root.tile.slug ? "\u{2713}" : "\u{2197}";
+        ink: State.share-copied == root.tile.slug ? Theme.accent : Theme.text-dim;
         changed hot => { root.share-hot = self.hot; }
         clicked => { root.share-requested(); }
+    }
+    Timer {
+        interval: 1400ms;
+        running: root.deletable && State.share-copied == root.tile.slug;
+        triggered => { State.share-copied = ""; }
     }
     if root.deletable : IconButton {
         x: parent.width - self.width - 3px;
@@ -540,6 +558,7 @@ component TileShelf inherits VerticalLayout {
                 { label: "add above this layer", key: "above", enabled: true },
                 { label: "add below this layer", key: "below", enabled: true },
                 { label: "copy link", key: "share", enabled: true, divider-before: true },
+                { label: "copy link with a note\u{2026}", key: "note", enabled: true },
                 { label: "copy code", key: "code", enabled: true },
                 { label: "rename", key: "rename", enabled: true },
                 { label: "delete", key: "delete", enabled: true, confirm: true, divider-before: true },
@@ -548,6 +567,7 @@ component TileShelf inherits VerticalLayout {
                 { label: "add above this layer", key: "above", enabled: true },
                 { label: "add below this layer", key: "below", enabled: true },
                 { label: "copy link", key: "share", enabled: true, divider-before: true },
+                { label: "copy link with a note\u{2026}", key: "note", enabled: true },
                 { label: "copy code", key: "code", enabled: true },
             ];
             chosen(key) => { State.tile-action(root.menu-slug, key); }
@@ -557,6 +577,9 @@ component TileShelf inherits VerticalLayout {
             renaming: root.deletable && State.effect-renaming == t.slug;
             renamed(name) => { State.rename-user-effect(t.slug, name); }
             rename-cancelled => { if (State.effect-renaming == t.slug) { State.effect-renaming = ""; } }
+            noting: State.share-noting == t.slug;
+            noted(note) => { State.share-tile-with-note(t.slug, note); }
+            note-cancelled => { if (State.share-noting == t.slug) { State.share-noting = ""; } }
             menu-requested(mx, my) => {
                 root.menu-slug = t.slug;
                 root.menu-name = t.credit != "" ? t.name + " \u{b7} from " + t.credit : t.name;
@@ -974,15 +997,17 @@ component SpectrumEditor inherits VerticalLayout {
         // PALETTES — the built-in ramps, then yours in your order. A chip's hairline says where it came
         // from: built-in neutral, yours accent, kept from a share listen. Click puts it in this layer;
         // right-click manages it; + keeps this layer's palette. Hovering names it to the right.
-        // the chips wrap into rows the column can hold (the tile shelf's arithmetic); `+` is the last
-        // cell. The readout under them names what's hovered and where it came from.
+        // the chips wrap into rows the column can hold (the tile shelf's arithmetic); the two actions
+        // close the shelf: `+` keeps this layer's palette, and, when the effect has one, its own palette
+        // to go back to. The readout under them names what's hovered and where it came from.
         palettes := Rectangle {
             property <int> hovered: -1;
             property <int> menu-at: -1;
             property <length> cell: 26px;
             property <length> gap: 6px;
             property <int> cols: max(1, floor((self.width + self.gap) / (self.cell + self.gap)));
-            property <int> count: State.palette-chips.length + 1;
+            property <bool> has-default: State.default-chip-key != "" && !State.default-chip-solid;
+            property <int> count: State.palette-chips.length + 1 + (self.has-default ? 1 : 0);
             height: ceil(self.count / self.cols) * (self.cell + self.gap) - self.gap;
             chip-menu := ContextMenu {
                 title: palettes.menu-at >= 0 && palettes.menu-at < State.palette-chips.length
@@ -991,6 +1016,7 @@ component SpectrumEditor inherits VerticalLayout {
                     && State.palette-chips[palettes.menu-at].kind != "built-in" ? [
                     { label: "use in this layer", key: "use", enabled: State.light-stack-count > 0 },
                     { label: "copy link", key: "share", enabled: true, divider-before: true },
+                    { label: "copy link with a note\u{2026}", key: "note", enabled: true },
                     { label: "copy code", key: "code", enabled: true },
                     { label: "rename", key: "rename", enabled: true },
                     { label: "move earlier", key: "earlier", enabled: true, divider-before: true },
@@ -1000,6 +1026,7 @@ component SpectrumEditor inherits VerticalLayout {
                 ] : [
                     { label: "use in this layer", key: "use", enabled: State.light-stack-count > 0 },
                     { label: "copy link", key: "share", enabled: true, divider-before: true },
+                    { label: "copy link with a note\u{2026}", key: "note", enabled: true },
                     { label: "copy code", key: "code", enabled: true },
                     { label: "save a copy to edit", key: "copy", enabled: true },
                 ];
@@ -1049,20 +1076,33 @@ component SpectrumEditor inherits VerticalLayout {
                     clicked => { State.save-palette(); }
                 }
             }
+            // the effect's own palette, to go back to: framed in the accent hairline it always wore
+            if palettes.has-default : Rectangle {
+                x: mod(State.palette-chips.length + 1, palettes.cols) * (palettes.cell + palettes.gap);
+                y: floor((State.palette-chips.length + 1) / palettes.cols) * (palettes.cell + palettes.gap);
+                width: palettes.cell; height: palettes.cell; border-radius: Theme.radius-sm;
+                border-width: 1px;
+                border-color: dfa.has-hover ? Theme.accent : Theme.accent-line;
+                clip: true;
+                animate border-color { duration: Theme.quick; }
+                Image { source: State.default-chip-swatch; width: 100%; height: 100%; image-fit: fill; }
+                dfa := TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    changed has-hover => { palettes.default-hot = self.has-hover; }
+                    clicked => { State.apply-default-chip(); }
+                }
+            }
+            property <bool> default-hot: false;
         }
         HorizontalLayout {
             spacing: 6px;
-            if State.default-chip-key != "" && !State.default-chip-solid : DefaultChip {
-                swatch: State.default-chip-swatch;
-                clicked => { State.apply-default-chip(); }
-            }
             VerticalLayout {
                 horizontal-stretch: 1;
                 alignment: center;
                 Mono {
                     property <PaletteChip> hov: palettes.hovered >= 0 && palettes.hovered < State.palette-chips.length
                         ? State.palette-chips[palettes.hovered] : { name: "", kind: "", credit: "" };
-                    text: self.hov.name == "" ? (ata.has-hover ? "keep this layer's palette" : "")
+                    text: self.hov.name == "" ? (ata.has-hover ? "keep this layer's palette" : palettes.default-hot ? "back to this effect's own palette" : "")
                         : self.hov.kind == "imported" ? self.hov.name + (self.hov.credit != "" ? " \u{b7} from " + self.hov.credit : " \u{b7} kept")
                         : self.hov.kind == "mine" ? self.hov.name + " \u{b7} yours"
                         : self.hov.name;
@@ -1081,6 +1121,18 @@ component SpectrumEditor inherits VerticalLayout {
                 init => { self.focus-field(); }
                 accepted(t) => { State.rename-palette(State.palette-renaming, t); }
                 changed has-focus => { if (!self.has-focus) { State.palette-renaming = -1; } }
+            }
+            Rectangle {}
+        }
+        // a note to send with a palette's link, in the same place
+        if State.palette-noting >= 0 && State.palette-noting < State.palette-chips.length : HorizontalLayout {
+            spacing: 8px;
+            Field {
+                field-width: 260px;
+                placeholder: "a note with " + State.palette-chips[State.palette-noting].name + ", or just enter";
+                init => { self.focus-field(); }
+                accepted(t) => { State.share-palette-with-note(State.palette-noting, t); }
+                changed has-focus => { if (!self.has-focus) { State.palette-noting = -1; } }
             }
             Rectangle {}
         }
@@ -1466,7 +1518,6 @@ export component LightingPanel inherits VerticalLayout {
                         enabled: State.light-stack-count > 0 && State.light-effect-name != "";
                         clicked => { State.save-user-effect(State.light-effect-name); }
                     }
-                    Button { text: "import .ChromaEffects"; clicked => { State.import-light-file(); } }
                 }
                 // A RECEIVED SHARE opens here, in the catalog it would join: what it is, what it
                 // needs, where keeping puts it. Nothing is applied or saved until the user says.
@@ -1476,6 +1527,11 @@ export component LightingPanel inherits VerticalLayout {
                 // it resets every beat instantly, so a second share replays from the top.
                 if State.share-received : Rectangle {
                     property <bool> wake: State.share-received-wake;
+                    property <string> keep-label: State.share-received-kept
+                        ? (State.share-received-kind == "spectrum" ? "in your palettes" : "on your shelf")
+                        : !State.share-received-keepable ? "can't keep"
+                        : State.share-received-trying ? "keep it"
+                        : (State.share-received-kind == "spectrum" ? "keep palette" : "keep copy");
                     border-radius: Theme.radius;
                     border-width: 1px;
                     border-color: Theme.listen-line; // it came from someone else, like a kept palette
@@ -1547,30 +1603,33 @@ export component LightingPanel inherits VerticalLayout {
                                     }
                                 }
                             }
+                            // the two moves on a share, fused: look at it on the board, or keep it
                             HorizontalLayout {
-                                spacing: 10px;
+                                spacing: 8px;
+                                alignment: end;
                                 opacity: wake ? 1.0 : 0.0;
                                 animate opacity { duration: wake ? 260ms : 0ms; delay: wake ? 520ms : 0ms; }
-                                if State.share-received-kind == "effect" : Button {
-                                    text: State.share-received-trying ? "put back" : "try";
-                                    clicked => { State.try-received-share(); }
+                                if State.share-received-kind == "effect" : SplitButton {
+                                    left-text: State.share-received-trying ? "put back" : "try";
+                                    right-text: keep-label;
+                                    right-primary: true;
+                                    right-enabled: State.share-received-keepable && !State.share-received-kept;
+                                    left-clicked => { State.try-received-share(); }
+                                    right-clicked => { State.keep-received-share(); }
                                 }
-                                if State.share-received-kind == "spectrum" : Button {
-                                    text: "use in this layer";
-                                    enabled: State.light-stack-count > 0;
-                                    clicked => { State.use-received-share(); }
+                                if State.share-received-kind == "spectrum" : SplitButton {
+                                    left-text: "use in this layer";
+                                    left-enabled: State.light-stack-count > 0;
+                                    right-text: keep-label;
+                                    right-primary: true;
+                                    right-enabled: State.share-received-keepable && !State.share-received-kept;
+                                    left-clicked => { State.use-received-share(); }
+                                    right-clicked => { State.keep-received-share(); }
                                 }
-                                Button {
-                                    text: State.share-received-kept
-                                        ? (State.share-received-kind == "spectrum" ? "in your palettes" : "on your shelf")
-                                        : !State.share-received-keepable ? "can't keep"
-                                        : State.share-received-trying ? "keep it"
-                                        : (State.share-received-kind == "spectrum" ? "keep palette" : "keep copy");
-                                    primary: true;
-                                    enabled: State.share-received-keepable && !State.share-received-kept;
-                                    clicked => { State.keep-received-share(); }
+                                VerticalLayout {
+                                    alignment: center;
+                                    IconButton { glyph: "\u{00d7}"; clicked => { State.dismiss-received-share(); } }
                                 }
-                                Button { text: "dismiss"; clicked => { State.dismiss-received-share(); } }
                             }
                         }
                         VerticalLayout {
@@ -1599,9 +1658,17 @@ export component LightingPanel inherits VerticalLayout {
                     Pill { text: "data"; live: root.catalog-scope == "data"; clickable: true; clicked => { root.catalog-scope = "data"; } }
                     Pill { text: "saved (" + State.light-user-tiles.length + ")"; live: root.catalog-scope == "saved"; clickable: true; clicked => { root.catalog-scope = "saved"; } }
                     Rectangle { horizontal-stretch: 1; }
-                    // a code someone sent lands beside the shelf it will join; a file opens the same way
-                    Button { text: "paste share"; clicked => { State.paste-share(); } }
-                    Button { text: "open"; clicked => { State.open-share-file(); } }
+                    // bringing a look in, one control: paste wakes when the clipboard holds a share (where
+                    // the clipboard can't be watched it simply stays live); open takes a share file or a
+                    // Synapse/Chroma export, whichever was picked
+                    SplitButton {
+                        left-text: "paste";
+                        right-text: "open\u{2026}";
+                        left-enabled: !State.clipboard-watched || State.share-on-clipboard;
+                        left-ready: State.share-on-clipboard;
+                        left-clicked => { State.paste-share(); }
+                        right-clicked => { State.open-share-file(); }
+                    }
                 }
                 if root.catalog-scope == "all" || root.catalog-scope == "motion" : TileShelf {
                     title: "EFFECTS";

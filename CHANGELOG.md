@@ -5,7 +5,7 @@ beyond Razer. try it with a Logitech mouse or keyboard, a Keychron, or any board
 ![a keyboard in a dark room cycling through four of neuron's effects](docs/media/release-v0.2.0-teaser.webp)
 
 ### new
-- **share a look.** the ↗ on an effect copies a link. a friend opens it and sees the look in their browser, with or without neuron. there's no account and nothing is uploaded; the look lives in the link.
+- **share a look.** the ↗ on an effect copies a link, and right-click lets you send a note with it. a friend opens it and sees the look in their browser, with or without neuron. there's no account and nothing is uploaded; the look lives in the link.
   - **receiving one.** copy a link and neuron opens it the moment you switch over. it says what the look is and what it reacts to, `try` plays it on your keyboard, and `keep` saves a copy, never over one of yours.
   - **your palettes.** keep your own and the ones friends send, then rename, reorder or delete them. a thin line round each says where it came from, green for yours and purple for ones you were sent.
   - **right-click.** effects and palettes have menus for loading, layering, sharing, renaming and deleting.

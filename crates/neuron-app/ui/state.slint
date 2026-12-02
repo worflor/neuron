@@ -315,6 +315,13 @@ export global State {
     in-out property <image> share-received-ramp;     // its colour: a spectrum, or an effect's top layer
     in-out property <[SpectrumStop]> share-received-stops; // where that colour's stops sit
     in-out property <bool> share-received-wake: false; // the arrival plays when this turns true
+    in-out property <bool> share-on-clipboard: false; // the clipboard holds a share that reads
+    in-out property <bool> clipboard-watched: false;  // this platform tells us when the clipboard changes
+    in-out property <string> share-copied;           // the tile whose link just reached the clipboard
+    in-out property <string> share-noting;           // the tile whose link is waiting on a note
+    in-out property <int> palette-noting: -1;        // the palette chip whose link is waiting on a note
+    callback share-tile-with-note(string, string);   // tile slug, note ("" = none): copy its link
+    callback share-palette-with-note(int, string);   // chip index, note: copy its link
     callback try-received-share();                   // effect: put it on the board; again puts back what was
     callback use-received-share();                   // spectrum: into the selected layer
     // PALETTES — the spectrum editor's shelf: the built-in ramps, then your library in your order.

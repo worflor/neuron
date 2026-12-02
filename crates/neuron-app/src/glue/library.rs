@@ -111,8 +111,8 @@ fn use_spectrum(app: &AppWindow, sh: &SharedRt, spectrum: neuron::spectrum::Spec
 /// Copy a share for a chat: a link with the look's name in front (the page it opens shows the look
 /// to anyone, with neuron or without), or the bare code. A chat's preview of the link can't show the
 /// look (the code is in the fragment, which never reaches the page's server), so the name travels
-/// in the message.
-pub(super) fn copy_share(app: &AppWindow, share: &neuron::share::Share, as_link: bool) {
+/// in the message. True when it is on the clipboard.
+pub(super) fn copy_share(app: &AppWindow, share: &neuron::share::Share, as_link: bool) -> bool {
     let name = share.creation.name().to_string();
     let made = if as_link {
         neuron::share::to_link(share).map(|link| format!("{name}, made in neuron: {link}"))
@@ -120,17 +120,25 @@ pub(super) fn copy_share(app: &AppWindow, share: &neuron::share::Share, as_link:
         neuron::share::to_code(share)
     };
     let what = if as_link { "a link" } else { "a share code" };
+    let with = if share.note.is_some() { ", with your note" } else { "" };
     match made {
         Ok(text) if neuron::pocket::copy_text(&text) => {
             super::mark_share_seen(share);
             if text.len() > neuron::share::CODE_COMFORT_CHARS {
-                status(app, format!("copied {what} to '{name}': {} characters, long for a chat (`neuron share` can write a file)", text.len()));
+                status(app, format!("copied {what} to '{name}'{with}: {} characters, long for a chat (`neuron share` can write a file)", text.len()));
             } else {
-                status(app, format!("copied {what} to '{name}'"));
+                status(app, format!("copied {what} to '{name}'{with}"));
             }
+            true
         }
-        Ok(_) => status(app, "couldn't reach the clipboard"),
-        Err(e) => status(app, format!("couldn't share: {e}")),
+        Ok(_) => {
+            status(app, "couldn't reach the clipboard");
+            false
+        }
+        Err(e) => {
+            status(app, format!("couldn't share: {e}"));
+            false
+        }
     }
 }
 
@@ -179,6 +187,42 @@ pub(super) fn end_try(app: &AppWindow, sh: &SharedRt) -> bool {
     flush_lighting_save();
     crate::undo::record_lighting(super::LightingCommit { pid, unit, before: now, after: was });
     true
+}
+
+/// The longest note the app lets a share carry: enough for a line to a friend, and it keeps a link
+/// comfortable in a chat (the format itself allows 512).
+const NOTE_CHARS: usize = 140;
+
+/// A note as typed, trimmed and cut to [`NOTE_CHARS`]; None when there is nothing to send.
+fn note_from(text: &str) -> Option<String> {
+    let t: String = text.trim().chars().take(NOTE_CHARS).collect();
+    (!t.trim().is_empty()).then(|| t.trim_end().to_string())
+}
+
+/// A palette chip as a share.
+fn chip_share(chip: Chip, note: Option<String>) -> neuron::share::Share {
+    let (name, spectrum) = match chip {
+        Chip::BuiltIn(_, name, spectrum) => (name, spectrum),
+        Chip::Library(p) => (p.name, p.spectrum),
+    };
+    neuron::share::Share { creation: neuron::share::Creation::Spectrum { name, spectrum }, credit: None, note }
+}
+
+/// A catalog tile as a share: a saved effect as it was saved, a built-in look as a one-layer effect
+/// named for its tile.
+fn tile_share(app: &AppWindow, slug: &str, note: Option<String>) -> Result<neuron::share::Share, String> {
+    let effect = if let Some(saved) = slug.strip_prefix(USER_TILE_PREFIX) {
+        neuron::user_effects::load(saved)?
+    } else {
+        let st = app.global::<State>();
+        let name = st.get_light_tiles().iter()
+            .chain(st.get_light_input_tiles().iter())
+            .chain(st.get_light_data_tiles().iter())
+            .find(|t| t.slug == slug)
+            .map_or_else(|| slug.to_string(), |t| t.name.to_string());
+        neuron::user_effects::UserEffect { name, tags: Vec::new(), layers: vec![preset_layer(slug)], origin: None, credit: None }
+    };
+    Ok(neuron::share::Share { creation: neuron::share::Creation::Effect(effect), credit: None, note })
 }
 
 pub(super) fn install(app: &AppWindow, sh: &SharedRt) {
@@ -231,16 +275,10 @@ pub(super) fn install(app: &AppWindow, sh: &SharedRt) {
                         status(&app, format!("this layer now uses '{}'", p.name));
                     }
                 }
-                (Chip::BuiltIn(_, name, spectrum), how @ ("share" | "code")) => copy_share(&app, &neuron::share::Share {
-                    creation: neuron::share::Creation::Spectrum { name, spectrum },
-                    credit: None,
-                    note: None,
-                }, how == "share"),
-                (Chip::Library(p), how @ ("share" | "code")) => copy_share(&app, &neuron::share::Share {
-                    creation: neuron::share::Creation::Spectrum { name: p.name, spectrum: p.spectrum },
-                    credit: None,
-                    note: None,
-                }, how == "share"),
+                (chip, how @ ("share" | "code")) => {
+                    copy_share(&app, &chip_share(chip, None), how == "share");
+                }
+                (_, "note") => st.set_palette_noting(i),
                 (Chip::BuiltIn(_, name, spectrum), "copy") => match palettes::add(&format!("my {name}"), &spectrum, Origin::Mine, None) {
                     Ok(Added::Saved { name, .. }) => status(&app, format!("saved '{name}': right-click it to rename")),
                     Ok(Added::AlreadyHave { name, .. }) => status(&app, format!("already in your palettes, as '{name}'")),
@@ -270,6 +308,32 @@ pub(super) fn install(app: &AppWindow, sh: &SharedRt) {
     }
     {
         let w = app.as_weak();
+        st.on_share_tile_with_note(move |slug, text| {
+            let Some(app) = w.upgrade() else { return };
+            let st = app.global::<State>();
+            st.set_share_noting("".into());
+            match tile_share(&app, &slug, note_from(&text)) {
+                Ok(share) => {
+                    if copy_share(&app, &share, true) {
+                        st.set_share_copied(slug);
+                    }
+                }
+                Err(e) => status(&app, format!("couldn't share: {e}")),
+            }
+        });
+    }
+    {
+        let w = app.as_weak();
+        st.on_share_palette_with_note(move |i, text| {
+            let Some(app) = w.upgrade() else { return };
+            app.global::<State>().set_palette_noting(-1);
+            if let Some(chip) = shown_chip(&app, i) {
+                copy_share(&app, &chip_share(chip, note_from(&text)), true);
+            }
+        });
+    }
+    {
+        let w = app.as_weak();
         st.on_rename_palette(move |i, to| {
             let Some(app) = w.upgrade() else { return };
             app.global::<State>().set_palette_renaming(-1);
@@ -294,37 +358,15 @@ pub(super) fn install(app: &AppWindow, sh: &SharedRt) {
                 "load" => st.invoke_pick_tile(slug),
                 "above" => st.invoke_stack_tile(slug, true),
                 "below" => st.invoke_stack_tile(slug, false),
-                how @ ("share" | "code") => {
-                    if let Some(saved) = &saved {
-                        match neuron::user_effects::load(saved) {
-                            Ok(effect) => copy_share(&app, &neuron::share::Share {
-                                creation: neuron::share::Creation::Effect(effect),
-                                credit: None,
-                                note: None,
-                            }, how == "share"),
-                            Err(e) => status(&app, format!("couldn't share: {e}")),
+                how @ ("share" | "code") => match tile_share(&app, &slug, None) {
+                    Ok(share) => {
+                        if copy_share(&app, &share, how == "share") {
+                            st.set_share_copied(slug.clone());
                         }
-                    } else {
-                        // a catalog look travels as a one-layer effect named for its tile
-                        let name = st.get_light_tiles().iter()
-                            .chain(st.get_light_input_tiles().iter())
-                            .chain(st.get_light_data_tiles().iter())
-                            .find(|t| t.slug == slug)
-                            .map_or_else(|| slug.to_string(), |t| t.name.to_string());
-                        let effect = neuron::user_effects::UserEffect {
-                            name,
-                            tags: Vec::new(),
-                            layers: vec![preset_layer(&slug)],
-                            origin: None,
-                            credit: None,
-                        };
-                        copy_share(&app, &neuron::share::Share {
-                            creation: neuron::share::Creation::Effect(effect),
-                            credit: None,
-                            note: None,
-                        }, how == "share");
                     }
-                }
+                    Err(e) => status(&app, format!("couldn't share: {e}")),
+                },
+                "note" => st.set_share_noting(slug),
                 "rename" if saved.is_some() => st.set_effect_renaming(slug),
                 "delete" if saved.is_some() => st.invoke_delete_user_effect(slug),
                 _ => {}

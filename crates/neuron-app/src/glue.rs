@@ -2685,31 +2685,11 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     app.global::<State>().set_status_line("opening file picker…".into());
                     let sh = sh.clone();
                     crate::filedlg::pick_synapse_export(&app, move |app, path| {
-                        let st = app.global::<State>();
                         if path.is_empty() {
-                            st.set_status_line("no file selected".into());
+                            app.global::<State>().set_status_line("no file selected".into());
                             return;
                         }
-                        let weak = app.as_weak();
-                        let target = (sh.borrow().rt.selected_pid, sh.borrow().rt.selected_unit.clone(), sh.borrow().layers_rev);
-                        let accepted = crate::light_metadata::submit(
-                            move || neuron::import::import_export(std::path::Path::new(&path)).map_err(|e| e.to_string()),
-                            move |result| {
-                                let Some(app) = weak.upgrade() else { return; };
-                                UI_SHARED.with(|s| {
-                                    if let Some(sh) = s.borrow().as_ref() {
-                                        let current = sh.borrow();
-                                        if (current.rt.selected_pid, current.rt.selected_unit.clone(), current.layers_rev) != target {
-                                            app.global::<State>().set_status_line("import skipped: the lighting being edited changed meanwhile".into());
-                                            return;
-                                        }
-                                        drop(current);
-                                        apply_imported_lighting(&app, sh, result);
-                                    }
-                                });
-                            },
-                        );
-                        if let Err(e) = accepted { st.set_status_line(format!("import not accepted: {e}").into()); }
+                        import_lighting_file(app, &sh, path);
                     });
                 }
             });
@@ -2810,16 +2790,22 @@ pub fn install(app: &AppWindow) -> SharedRt {
         // SHARE a saved effect: a link goes on the clipboard, ready to paste into a chat.
         {
             let w = app.as_weak();
-            app.global::<State>().on_share_user_effect(move |slug| {
+            app.global::<State>().on_share_user_effect(move |tile| {
                 let Some(app) = w.upgrade() else { return };
-                let slug = slug.trim();
+                let slug = tile.trim();
                 let slug = slug.strip_prefix(USER_TILE_PREFIX).unwrap_or(slug);
                 match neuron::user_effects::load(slug) {
-                    Ok(effect) => library::copy_share(&app, &neuron::share::Share {
-                        creation: neuron::share::Creation::Effect(effect),
-                        credit: None,
-                        note: None,
-                    }, true),
+                    Ok(effect) => {
+                        let copied = library::copy_share(&app, &neuron::share::Share {
+                            creation: neuron::share::Creation::Effect(effect),
+                            credit: None,
+                            note: None,
+                        }, true);
+                        if copied {
+                            // the tile answers where it was clicked
+                            app.global::<State>().set_share_copied(tile.clone());
+                        }
+                    }
                     Err(e) => app.global::<State>().set_status_line(format!("couldn't share: {e}").into()),
                 }
             });
@@ -2841,11 +2827,19 @@ pub fn install(app: &AppWindow) -> SharedRt {
         // OPEN a share file: the same strip as a pasted code. Read off the UI thread, bounded.
         {
             let w = app.as_weak();
+            let sh = sh.clone();
             app.global::<State>().on_open_share_file(move || {
                 let Some(app) = w.upgrade() else { return };
+                let sh = sh.clone();
                 crate::filedlg::pick_share_file(&app, move |app, path| {
                     let st = app.global::<State>();
                     if path.is_empty() {
+                        return;
+                    }
+                    // a Synapse/Chroma export is a look coming in too: it goes to the import
+                    let ext = std::path::Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                    if ext == "chromaeffects" || ext == "synapse3" {
+                        import_lighting_file(app, &sh, path);
                         return;
                     }
                     let weak = app.as_weak();
@@ -10412,15 +10406,26 @@ fn saved_name(slug: &str) -> String {
 /// text with neuron's share prefix is looked at, it never leaves this process, and the same share
 /// opens once.
 pub(crate) fn watch_clipboard(app: &AppWindow) {
+    let st = app.global::<State>();
     let seq = neuron::pocket::clipboard_sequence();
-    if seq == 0 || CLIPBOARD_SEEN.with(|c| c.replace(Some(seq))) == Some(seq) {
+    if seq == 0 {
+        // no change counter here: paste stays live and reads on demand
         return;
     }
-    let Some(text) = neuron::pocket::clipboard_text() else { return };
-    if text.len() > 4 << 20 || !neuron::share::holds_share(&text) {
+    if !st.get_clipboard_watched() {
+        st.set_clipboard_watched(true);
+    }
+    if CLIPBOARD_SEEN.with(|c| c.replace(Some(seq))) == Some(seq) {
         return;
     }
-    match neuron::share::decode(&text) {
+    let text = neuron::pocket::clipboard_text().filter(|t| t.len() <= 4 << 20 && neuron::share::holds_share(t));
+    let Some(text) = text else {
+        st.set_share_on_clipboard(false);
+        return;
+    };
+    let decoded = neuron::share::decode(&text);
+    st.set_share_on_clipboard(decoded.is_ok());
+    match decoded {
         Ok(share) => {
             let id = neuron::share::content_id(&share.creation);
             if SEEN_SHARE.with(|s| s.borrow().as_deref() == Some(id.as_str())) {
@@ -10431,6 +10436,32 @@ pub(crate) fn watch_clipboard(app: &AppWindow) {
         }
         Err(e) => app.global::<State>().set_status_line(format!("the share on your clipboard: {e}").into()),
     }
+}
+
+/// Import a Synapse `.ChromaEffects` / `.synapse3` export into the lighting being edited, off the UI
+/// thread. Skipped, and said so, if that lighting changed while the file was read.
+fn import_lighting_file(app: &AppWindow, sh: &SharedRt, path: String) {
+    let st = app.global::<State>();
+    let weak = app.as_weak();
+    let target = (sh.borrow().rt.selected_pid, sh.borrow().rt.selected_unit.clone(), sh.borrow().layers_rev);
+    let accepted = crate::light_metadata::submit(
+        move || neuron::import::import_export(std::path::Path::new(&path)).map_err(|e| e.to_string()),
+        move |result| {
+            let Some(app) = weak.upgrade() else { return; };
+            UI_SHARED.with(|s| {
+                if let Some(sh) = s.borrow().as_ref() {
+                    let current = sh.borrow();
+                    if (current.rt.selected_pid, current.rt.selected_unit.clone(), current.layers_rev) != target {
+                        app.global::<State>().set_status_line("import skipped: the lighting being edited changed meanwhile".into());
+                        return;
+                    }
+                    drop(current);
+                    apply_imported_lighting(&app, sh, result);
+                }
+            });
+        },
+    );
+    if let Err(e) = accepted { st.set_status_line(format!("import not accepted: {e}").into()); }
 }
 
 /// Open a decoded share in the receiving strip. Effects can be tried and kept, a spectrum used and

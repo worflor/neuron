@@ -40,7 +40,7 @@ pub fn pick_share_file(app: &AppWindow, on_pick: impl Fn(&AppWindow, String) + '
 /// A dialog's title and WinForms filter.
 type Spec = (&'static str, &'static str);
 const SYNAPSE: Spec = ("Select a Synapse export", "Synapse exports (*.synapse3;*.ChromaEffects)|*.synapse3;*.ChromaEffects|All files (*.*)|*.*");
-const SHARE: Spec = ("Open a neuron share", "neuron shares (*.neuronshare;*.toml)|*.neuronshare;*.toml|All files (*.*)|*.*");
+const SHARE: Spec = ("Open a look", "looks (*.neuronshare;*.toml;*.ChromaEffects;*.synapse3)|*.neuronshare;*.toml;*.ChromaEffects;*.synapse3|neuron shares (*.neuronshare;*.toml)|*.neuronshare;*.toml|Synapse exports (*.ChromaEffects;*.synapse3)|*.ChromaEffects;*.synapse3|All files (*.*)|*.*");
 
 fn pick(app: &AppWindow, spec: Spec, on_pick: impl Fn(&AppWindow, String) + 'static) {
     let id = NEXT_PICK_ID.fetch_add(1, Ordering::Relaxed);

@@ -1312,6 +1312,8 @@ export component Picker inherits Rectangle {
 // chip) under the cursor. Disabled = faint + inert. A pointer cursor, motion settles.
 export component IconButton inherits Rectangle {
     in property <string> glyph;
+    // the glyph's resting ink; hover, danger and disabled still take over
+    in property <color> ink: Theme.text-dim;
     in property <bool> danger: false;
     in property <bool> enabled: true;
     // a delete chip awaiting its confirming second click: solid danger fill, near-black glyph
@@ -1328,7 +1330,7 @@ export component IconButton inherits Rectangle {
         color: !root.enabled ? Theme.text-faint
             : root.armed ? Theme.danger.darker(0.9)
             : ta.has-hover ? (root.danger ? Theme.danger : Theme.text)
-            : Theme.text-dim;
+            : root.ink;
         font-family: Theme.mono;
         font-size: Theme.fs-data;
         width: 100%; height: 100%;
@@ -2186,6 +2188,10 @@ export component SplitButton inherits Rectangle {
     in property <color> left-hover-ink: Theme.text;
     in property <bool> right-hover-tinted: false;
     in property <color> right-hover-ink: Theme.text;
+    // a half with something waiting for it (paste, when the clipboard holds a share): its label takes
+    // `left-ready-ink` over a faint wash of it, eased in as it becomes ready; hover deepens the wash
+    in property <bool> left-ready: false;
+    in property <color> left-ready-ink: Theme.listen;
     // which half is under the pointer and live: lets the thing a half acts on preview the act
     out property <bool> left-hovered: lta.has-hover && root.l-on;
     out property <bool> right-hovered: rta.has-hover && root.r-on;
@@ -2221,10 +2227,12 @@ export component SplitButton inherits Rectangle {
             min-width: ltxt.preferred-width + 26px;
             background: !root.l-on ? transparent
                 : lta.pressed ? Theme.well-hi
+                : (lta.has-hover && root.left-ready) ? root.left-ready-ink.with-alpha(0.16)
                 : (lta.has-hover && root.left-hover-tinted) ? root.left-hover-ink.with-alpha(0.1)
                 : lta.has-hover ? Theme.well
+                : root.left-ready ? root.left-ready-ink.with-alpha(0.07)
                 : transparent;
-            animate background { duration: lta.has-hover ? Theme.hover-in : Theme.hover-out; }
+            animate background { duration: lta.has-hover ? Theme.hover-in : (root.left-ready ? 260ms : Theme.hover-out); }
             HorizontalLayout {
                 padding-left: 13px; padding-right: 13px;
                 // the label travels 1px on press — a key has throw (parity with Button / the right half)
@@ -2235,11 +2243,12 @@ export component SplitButton inherits Rectangle {
                     vertical-alignment: center; horizontal-alignment: center;
                     color: !root.l-on ? Theme.text-faint
                         : root.left-danger ? Theme.danger
+                        : root.left-ready ? root.left-ready-ink
                         : (lta.has-hover && root.left-hover-tinted) ? root.left-hover-ink
                         : lta.has-hover ? Theme.text : Theme.text-mid;
                     font-size: Theme.fs-small; font-weight: 500; font-family: Theme.mono;
                     letter-spacing: Theme.track-1;
-                    animate color { duration: lta.has-hover ? Theme.hover-in : Theme.hover-out; }
+                    animate color { duration: lta.has-hover ? Theme.hover-in : (root.left-ready ? 260ms : Theme.hover-out); }
                 }
             }
             lta := TouchArea {

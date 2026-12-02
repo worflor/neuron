@@ -1475,6 +1475,24 @@ fn the_palette_shelf_and_tile_rename_draw() {
             image::save_buffer(dir.join(format!("palettes-{width}.png")), f.as_bytes(), f.width(), f.height(), image::ColorType::Rgba8).unwrap();
         }
     }
+    // a note on its way with a link, on a tile and on a chip, while paste has a share waiting
+    st.set_effect_renaming("".into());
+    st.set_palette_renaming(-1);
+    st.set_share_noting("user:a-saved-look-with-a-long-name-to-rename".into());
+    st.set_palette_noting(builtins as i32);
+    st.set_clipboard_watched(true);
+    st.set_share_on_clipboard(true);
+    st.set_share_copied("user:a-saved-look-with-a-long-name-to-rename".into());
+    for width in [900.0, 1240.0] {
+        app.window().set_size(slint::LogicalSize::new(width, 1200.0));
+        app.show().expect("show the window");
+        let f = snap(&app).expect("the note fields and a ready paste draw inside their boxes");
+        if let Some(dir) = &shots {
+            image::save_buffer(dir.join(format!("notes-{width}.png")), f.as_bytes(), f.width(), f.height(), image::ColorType::Rgba8).unwrap();
+        }
+    }
+    st.set_share_noting("".into());
+    st.set_palette_noting(-1);
     // a palette action through the same callback the menu uses: move the imported one to the front
     st.invoke_palette_action(builtins as i32 + 1, "first".into());
     assert_eq!(neuron::palettes::list()[0].name, "kept");
