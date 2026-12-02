@@ -17,7 +17,7 @@ import {
     DeviceRow, CheckLine, ChromaDeviceRow, ChromaStreamRow, RuleRow, BadgeView, ProfileRow, AppRuleRow, EffectRow, RadialSector, GlyphChip, ImportLine,
     DiagRow, ActionChoice, OrganRow, MaterialCard, KnobRow, PingKind,
     PocketCard, ClipboardVariable, ClipboardOperationRow, BeaconMacro, RhythmBindRow, MacroBlock, MacroCard, EffectTileMeta, EffectParam,
-    SpectrumStop, SpectrumFrame, GradientPreset, PairChip, AssistOffer, StopDoubt,
+    SpectrumStop, SpectrumFrame, GradientPreset, PairChip, AssistOffer, StopDoubt, PaletteChip,
     ChromaLabCell, ChromaLabSwatch, ChromaLabStrip, ChromaLabTemplate, ChromaLabMark, ChromaLabScene,
     LightingLayerChoice, LightingPresetChoice, NoteRow, NoteMedia
 } from "models.slint";
@@ -297,6 +297,37 @@ export global State {
     in-out property <string> light-user-effect: ""; // slug of the saved effect now live ("" = none); lights its tile
     callback save-user-effect(string);               // save the current stack under this name
     callback delete-user-effect(string);             // delete a saved effect by slug
+    callback share-user-effect(string);              // copy a share code for a saved effect (tile slug)
+    callback paste-share();                          // read a share code from the clipboard
+    callback open-share-file();                      // read a .neuronshare file
+    callback keep-received-share();                  // keep the received effect as a new saved effect
+    callback dismiss-received-share();
+    in-out property <bool> share-received: false;    // a received share is open for inspection
+    in-out property <string> share-received-name;
+    in-out property <string> share-received-summary; // kind, layers, patterns
+    in-out property <string> share-received-detail;  // what it needs: live inputs, placement
+    in-out property <string> share-received-words;   // the sender's credit and note, as they wrote them
+    in-out property <bool> share-received-keepable: true; // false when keeping it can't work (the plan says why)
+    in-out property <string> share-received-plan;    // where keeping puts it
+    in-out property <bool> share-received-kept: false; // already on the shelf (kept, or the same look)
+    in-out property <string> share-received-kind;    // "effect" | "spectrum"
+    in-out property <bool> share-received-trying: false; // the received effect is on the board, undoably
+    in-out property <image> share-received-ramp;     // its colour: a spectrum, or an effect's top layer
+    in-out property <[SpectrumStop]> share-received-stops; // where that colour's stops sit
+    in-out property <bool> share-received-wake: false; // the arrival plays when this turns true
+    callback try-received-share();                   // effect: put it on the board; again puts back what was
+    callback use-received-share();                   // spectrum: into the selected layer
+    // PALETTES — the spectrum editor's shelf: the built-in ramps, then your library in your order.
+    in-out property <[PaletteChip]> palette-chips;
+    in-out property <int> palette-renaming: -1;      // the chip being renamed inline
+    callback use-palette(int);                       // into the selected layer
+    callback palette-action(int, string);            // a right-click menu choice on a chip
+    callback rename-palette(int, string);
+    callback save-palette();                         // the selected layer's spectrum into the library
+    // SAVED-EFFECT and CATALOG TILES: right-click actions, and inline rename of a saved effect
+    callback tile-action(string, string);            // (tile slug, menu key)
+    in-out property <string> effect-renaming;        // tile slug of the saved effect being renamed
+    callback rename-user-effect(string, string);     // (tile slug, new name)
     in-out property <[EffectTileMeta]> light-user-tiles; // YOUR-EFFECTS shelf — saved by the user
 
     // ── Lighting UNIFIED SURFACE — the render-first, tile-driven page ─────

@@ -15,8 +15,10 @@ mod light;
 mod live;
 mod macro_cmd;
 mod out;
+mod palette_cmd;
 mod profile_cmd;
 mod setup_cmd;
+mod share_cmd;
 mod spec;
 mod update_cmd;
 
@@ -92,6 +94,20 @@ enum Cmd {
     Report {
         #[command(subcommand)]
         action: ReportCmd,
+    },
+    /// Your palette library: save, use, rename, reorder and delete palettes
+    Palette {
+        #[command(subcommand)]
+        action: palette_cmd::PaletteCmd,
+    },
+    /// Share an effect or spectrum as a code, link or file; read or keep one
+    ///
+    /// A code carries the whole creation; nothing is fetched. Reading one changes nothing, and
+    /// keeping one never replaces a saved effect: the same look is recognised, a taken name gets
+    /// the next free one.
+    Share {
+        #[command(subcommand)]
+        action: share_cmd::ShareCmd,
     },
     /// Check for, install or preview an update; the app does the work
     Update {
@@ -995,7 +1011,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Devices", &["list", "info", "battery", "adopt", "storage", "mode", "backup", "verify", "badge", "button", "compat"]),
     ("Feel", &["feel"]),
     ("Input", &["bind", "control", "action", "trigger", "cast", "gesture", "radial", "macro", "pocket", "run", "watch", "pads", "rumble", "audio", "twin"]),
-    ("Lighting", &["lighting"]),
+    ("Lighting", &["lighting", "palette", "share"]),
     ("Setup", &["profile", "config", "dump", "apply", "reload", "status", "catalog", "import", "report", "update"]),
 ];
 
@@ -1146,6 +1162,8 @@ fn run() -> Result<()> {
         Cmd::Compat { action } => compat_cmd::run(action)?,
         Cmd::Report { action } => report_cmd(action)?,
         Cmd::Update { action } => update_cmd::run(action)?,
+        Cmd::Share { action } => share_cmd::run(action)?,
+        Cmd::Palette { action } => palette_cmd::run(action)?,
         Cmd::List => list(&reg)?,
         Cmd::Discover { emit } => discover_cmd(emit),
         Cmd::Adopt { dry_run } => adopt_cmd(&reg, dry_run)?,

@@ -441,3 +441,85 @@ fn an_unreadable_binds_file_survives_every_edit() {
         assert_eq!(std::fs::read_to_string(&rules).unwrap(), body, "neuron {args:?} rewrote a binds file it couldn't read");
     }
 }
+
+/// The whole exchange, between two run roots (two people): Mira saves a look and shares its code;
+/// Jules inspects it (nothing written), keeps it, keeps it again (recognised), and a different look
+/// under the same name lands beside it, never on top.
+#[test]
+fn a_shared_effect_travels_between_two_people() {
+    let mira = Root::new("share-mira");
+    mira.json(&["profile", "new", "dusk"]);
+    mira.json(&["light", "stack", "add", "--profile", "dusk", "--preset", "fire"]);
+    mira.json(&["light", "saved", "save", "Dusk", "--profile", "dusk"]);
+    let shared = mira.json(&["share", "effect", "dusk", "--credit", "Mira", "--note", "warmer at night"]);
+    let code = shared["code"].as_str().unwrap().to_string();
+    assert!(code.starts_with("neuron-share:v1:"));
+    assert_eq!(shared["fits_a_message"], true);
+
+    let jules = Root::new("share-jules");
+    let before = snapshot(&jules.0);
+    let seen = jules.json(&["share", "inspect", &format!("here you go: {code} enjoy")]);
+    assert_eq!(seen["kind"], "effect");
+    assert_eq!(seen["name"], "Dusk");
+    assert_eq!(seen["credit"], "Mira");
+    assert_eq!(seen["keep"]["would_save_as"], "Dusk");
+    assert!(snapshot(&jules.0) == before, "inspecting a share wrote something");
+    assert_eq!(jules.json(&["share", "keep", &code, "--dry-run"])["would_save_as"], "Dusk");
+    assert!(snapshot(&jules.0) == before, "a dry run wrote something");
+
+    assert_eq!(jules.json(&["share", "keep", &code])["saved"], "dusk");
+    assert_eq!(jules.json(&["share", "keep", &code])["already_saved"], "dusk");
+
+    // the same name, a different look: it lands beside the first
+    mira.json(&["light", "stack", "add", "--profile", "dusk", "--preset", "aurora"]);
+    mira.json(&["light", "saved", "save", "Dusk", "--profile", "dusk"]);
+    let second = mira.json(&["share", "effect", "dusk"])["code"].as_str().unwrap().to_string();
+    assert_eq!(jules.json(&["share", "keep", &second])["saved"], "dusk-2");
+    let listed = jules.json(&["light", "saved", "list"]);
+    assert_eq!(listed["effects"].as_array().map(Vec::len), Some(2), "{listed}");
+
+    // a damaged code is refused, and writes nothing
+    let mid = snapshot(&jules.0);
+    let cut = &code[..code.len() - 5];
+    assert!(jules.fails(&["share", "keep", cut]).contains("couldn't read this share"));
+    assert!(snapshot(&jules.0) == mid);
+
+    // a file carries the same thing
+    let file = jules.0.join("dusk.neuronshare");
+    mira.json(&["share", "effect", "dusk", "--file", file.to_str().unwrap()]);
+    assert_eq!(jules.json(&["share", "keep", &format!("@{}", file.display())])["already_saved"], "dusk-2");
+}
+
+/// A palette's life: saved from a layer, used in another, shared to someone who keeps it as an
+/// imported palette with its credit, then renamed, moved and deleted there, never over another.
+#[test]
+fn palettes_are_kept_shared_and_managed() {
+    let mira = Root::new("pal-mira");
+    mira.json(&["profile", "new", "p"]);
+    mira.json(&["light", "stack", "add", "--profile", "p", "--preset", "fire"]);
+    mira.json(&["light", "stack", "add", "--profile", "p", "--preset", "aurora"]);
+    assert_eq!(mira.json(&["palette", "save", "Ember", "--layer", "0", "--profile", "p"])["saved"], "Ember");
+    assert_eq!(mira.json(&["palette", "save", "again", "--layer", "0", "--profile", "p"])["already_saved"], "Ember");
+    mira.json(&["palette", "use", "Ember", "--layer", "1", "--profile", "p"]);
+    let stack = mira.json(&["light", "stack", "list", "--profile", "p"]);
+    assert_eq!(stack["layers"][0]["spectrum"], stack["layers"][1]["spectrum"], "the palette went into layer 1");
+    let code = mira.json(&["share", "palette", "Ember", "--credit", "Mira"])["code"].as_str().unwrap().to_string();
+
+    let jules = Root::new("pal-jules");
+    jules.json(&["profile", "new", "q"]);
+    jules.json(&["light", "stack", "add", "--profile", "q", "--preset", "comet"]);
+    jules.json(&["palette", "save", "Ember", "--layer", "0", "--profile", "q"]);
+    assert_eq!(jules.json(&["share", "keep", &code])["saved"], "Ember 2", "a taken name gets the next free one");
+    let lib = jules.json(&["palette", "list"]);
+    assert_eq!(lib["library"][1]["origin"], "imported");
+    assert_eq!(lib["library"][1]["credit"], "Mira");
+    assert!(jules.fails(&["palette", "rename", "Ember 2", "ember"]).contains("already"));
+    jules.json(&["palette", "rename", "Ember 2", "Mira's ember"]);
+    jules.json(&["palette", "mv", "Mira's ember", "0"]);
+    assert_eq!(jules.json(&["palette", "list"])["library"][0]["name"], "Mira's ember");
+    assert!(jules.fails(&["palette", "rm", "Ember"]).contains("--yes"));
+    jules.json(&["palette", "rm", "Ember", "--yes"]);
+    assert_eq!(jules.json(&["palette", "list"])["library"].as_array().map(Vec::len), Some(1));
+    // the built-in ramps share and use by name too
+    assert!(jules.json(&["share", "palette", "sunset"])["code"].as_str().unwrap().starts_with("neuron-share:v1:"));
+}

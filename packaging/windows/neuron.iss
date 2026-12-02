@@ -27,6 +27,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 DefaultDirName={localappdata}\Programs\Neuron
 DefaultGroupName=Neuron
 PrivilegesRequired=lowest
+ChangesAssociations=yes
 OutputBaseFilename=neuron-{#PackageLabel}-windows-x86_64-setup
 Compression=lzma2
 SolidCompression=yes
@@ -45,6 +46,20 @@ Type: files; Name: "{app}\portable.flag"
 
 [Icons]
 Name: "{autoprograms}\Neuron"; Filename: "{app}\neuron-app.exe"; WorkingDir: "{app}"
+
+; neuron:// opens a share link in neuron: the link carries the whole code, and the app only shows it
+; (nothing is kept or applied until the user says). A link launch reads no other flags. Per user,
+; removed on uninstall.
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\neuron"; ValueType: string; ValueName: ""; ValueData: "URL:neuron share"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\neuron"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\neuron\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\neuron-app.exe,0"
+Root: HKCU; Subkey: "Software\Classes\neuron\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\neuron-app.exe"" ""%1"""
+; a .neuronshare file opens the same way
+Root: HKCU; Subkey: "Software\Classes\.neuronshare"; ValueType: string; ValueName: ""; ValueData: "neuron.share"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\neuron.share"; ValueType: string; ValueName: ""; ValueData: "neuron share"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\neuron.share\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\neuron-app.exe,0"
+Root: HKCU; Subkey: "Software\Classes\neuron.share\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\neuron-app.exe"" ""%1"""
 
 [Code]
 var

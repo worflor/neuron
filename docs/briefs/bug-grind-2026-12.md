@@ -24,7 +24,9 @@ each entry names what changed and what is still unverified on hardware.
 - Fix: `shutdown::Instance` claims a per-session named mutex after the one-shot harness and
   purge paths. A second launch hands over the foreground right, signals the running copy to show
   its window, waits briefly for it to exit, and otherwise exits itself. A crash respawn waits
-  up to 30 s for the slot.
+  up to 30 s for the slot. The claim comes before the update guard counts a start, so a
+  rejected second launch never counts against a fresh update; one-shot launches (proof harnesses,
+  Synapse purge and scan) don't claim the slot.
 - Unverified: launching the installed exe twice on the desktop.
 
 ### Primed instruments never expired
@@ -141,11 +143,7 @@ each entry names what changed and what is still unverified on hardware.
 - `take_wheel_ticks` divided and discarded the remainder on every poll, so a high-resolution
   wheel or touchpad (steps under 120) did nothing on the dials. The remainder now carries.
 
-### Updates and the instance claim
-- The single-instance claim ran after `updater::launch_guard` counted the start, so on a freshly
-  updated version two rejected second launches inside its probation window could roll back a
-  healthy update. The claim now comes first, and one-shot launches (proof harnesses, Synapse
-  purge and scan) neither claim the slot nor count as starts.
+### Updates
 - `neuron update install` after a dismiss was swallowed by the dismiss's cancel and the CLI said
   there was nothing to install. A CLI install lifts the cancel as the pill's button does.
 - Not changed: a launch of the old version before a pending portable handoff lands still clears

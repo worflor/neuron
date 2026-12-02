@@ -25,7 +25,7 @@ pub struct TargetArgs {
 }
 
 impl TargetArgs {
-    fn target(&self) -> Result<LightTarget> {
+    pub fn target(&self) -> Result<LightTarget> {
         match (&self.profile, &self.pid) {
             (Some(p), None) => Ok(LightTarget::Profile(p.clone())),
             (None, Some(pid)) => {
@@ -223,6 +223,13 @@ pub enum EffectCmd {
     Import {
         /// path to the effect file
         path: String,
+    },
+    /// Rename a user effect; a name another effect has is refused
+    Rename {
+        /// the effect's slug or name
+        slug: String,
+        /// its new name
+        to: String,
     },
     /// Delete a user effect
     Delete {
@@ -423,6 +430,12 @@ pub fn effect(cmd: EffectCmd) -> Result<()> {
                     format!("imported {slug} from {path}", slug = saved.slug)
                 },
             );
+            Ok(())
+        }
+        EffectCmd::Rename { slug, to } => {
+            let slug = neuron::user_effects::slug_for(&slug);
+            let new_slug = neuron::user_effects::rename(&slug, &to).map_err(anyhow::Error::msg)?;
+            live::finish(json!({ "slug": new_slug, "was": slug, "name": to.trim() }), format!("renamed {slug} to '{}' ({new_slug})", to.trim()));
             Ok(())
         }
         EffectCmd::Delete { slug, yes } => {

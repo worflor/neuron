@@ -1,7 +1,13 @@
 # changelog
 
 ## 0.2.0 · 2026-12-01
-beyond Razer. Logitech mice and keyboards and QMK boards have been learned on plug-in since 0.1.9, still early and not yet on real hardware, and this one makes them safe to plug in. the rest is a bug hunt: keys your binds send reach games, and holds, saves and binds stay put.
+beyond Razer. try it with a Logitech mouse or keyboard, a Keychron, or any board running QMK with VIA: each gets a row of its own when you plug it in (early, and not yet run on real hardware). looks travel now too, as a link anyone can open. the rest is a bug hunt: keys your binds send reach games, and holds, saves and binds stay put.
+![a keyboard cutting between four of neuron's own effects while 0.2.0, beyond Razer, and Razer in green beside Logitech and QMK in amber rise in, the share code of each look running along the foot](docs/media/release-v0.2.0-teaser.webp)
+
+### new
+- **share a look.** the ↗ on an effect copies a link for any chat. whoever opens it sees the look in their browser, neuron or not, and neuron picks a copied link up the moment you switch to it. it says what the look is and what it reacts to, `try` plays it on your keyboard, and `keep` puts a copy on your shelf, never over one of yours. no account and nothing uploaded; the look lives in the link.
+  - **your palettes.** keep your own and the ones friends send, then rename, reorder or delete them. a hairline says where each came from, green for yours and purple for kept ones.
+  - **right-click.** effects and palettes have menus for loading, layering, sharing, renaming and deleting.
 
 ### better
 - **by the way: not just Razer.** Logitech (plugged in or on a receiver) and QMK keyboards with VIA get a row, a name, battery, DPI, brightness and colour, learned from the wire. they only ever get their own commands now.
@@ -25,6 +31,7 @@ mostly input, holds and saves.
 - **Chroma.** fades back when a game exits, clears when you turn it off, and refuses bad colours.
 - **typos.** a mistyped action word is refused (`kill:hovr` used to close the app in front). on the CLI, out-of-range values are refused too, and a failed apply or install exits 1.
 - **updates.** dismiss cancels the download, errors say what went wrong, and a hang still rolls back to the last version that worked.
+- **deleting a saved effect.** the × on its tile deletes it; it used to say it failed.
 - **small fixes.** report scrubbing, BOUND `str.format`, Echo, flicks, device checks and Logitech DPI.
 
 ### thanks

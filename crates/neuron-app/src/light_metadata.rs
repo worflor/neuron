@@ -64,12 +64,23 @@ pub fn shutdown() {
 pub struct SavedEffect {
     pub name: String,
     pub blurb: String,
+    /// "mine" or "imported": the hairline its tile wears.
+    pub origin: &'static str,
+    /// Who sent an imported effect, as they wrote it.
+    pub credit: Option<String>,
     pub layers: std::sync::Arc<[neuron::pattern::LayerDef]>,
     tags: Vec<String>,
     source_ids: Vec<Option<neuron::pattern::LayerInstanceId>>,
 }
 
 pub type SavedCatalog = std::sync::Arc<[(String, SavedEffect)]>;
+
+fn origin_word(origin: Option<neuron::user_effects::Origin>) -> &'static str {
+    match origin {
+        Some(neuron::user_effects::Origin::Imported) => "imported",
+        None => "mine",
+    }
+}
 type DirectoryStamp = Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>;
 
 #[derive(Default)]
@@ -121,6 +132,7 @@ fn read_catalog(force: bool) -> Result<SavedCatalog, String> {
     let unchanged = cache.root == root && cache.snapshot.len() == loaded.len()
         && cache.snapshot.iter().zip(&loaded).all(|((old_slug, old), (slug, effect))| {
             old_slug == slug && old.name == effect.name && old.tags == effect.tags
+                && old.origin == origin_word(effect.origin) && old.credit == effect.credit
                 && old.source_ids.iter().copied().eq(effect.layers.iter().map(|layer| layer.id))
                 && crate::light_render::same_configuration(&old.layers, &effect.layers)
         });
@@ -130,6 +142,7 @@ fn read_catalog(force: bool) -> Result<SavedCatalog, String> {
             let layers = crate::light_render::identify_layers(previous, &effect.layers);
             let blurb = crate::glue::user_effect_blurb(&crate::glue::layers_blurb(&effect.layers), &effect.tags);
             (slug, SavedEffect { name: effect.name, blurb, layers, tags: effect.tags,
+                origin: origin_word(effect.origin), credit: effect.credit,
                 source_ids: effect.layers.iter().map(|layer| layer.id).collect() })
         }).collect::<Vec<_>>().into();
     }

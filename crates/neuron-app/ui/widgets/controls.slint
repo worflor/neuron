@@ -13,7 +13,7 @@
 
 import { Theme, Signal } from "../theme.slint";
 import { State } from "../state.slint";
-import { BadgeView } from "../models.slint";
+import { BadgeView, MenuEntry } from "../models.slint";
 
 // A SIGNAL LAMP — shaped by its signal so it reads without colour: live = solid dot, listening =
 // aperture (ring + pupil), provisional = half dot, consequence = square. Unlit, any signal draws the
@@ -1002,6 +1002,9 @@ export component Field inherits Rectangle {
         padding-left: 10px;
         padding-right: 10px;
         ti := TextInput {
+            // the field's width, however long the text: it scrolls inside, never pushes out
+            min-width: 1px;
+            horizontal-stretch: 1;
             enabled: root.enabled;
             text <=> root.text;
             color: Theme.text;
@@ -3376,6 +3379,97 @@ export component SheenText inherits Rectangle {
             letter-spacing: root.tracking;
             vertical-alignment: center;
             overflow: elide;
+        }
+    }
+}
+
+// THE RIGHT-CLICK MENU — the secondary actions of whatever was clicked, on neuron's own surface. Its
+// owner fills `entries`, calls `open(x, y)` at the pointer and acts on `chosen(key)`. An entry marked
+// `confirm` takes a second click: the menu stays open and the entry says what the next click does.
+export component ContextMenu {
+    in property <[MenuEntry]> entries;
+    in property <string> title;
+    callback chosen(string);
+    property <length> at-x;
+    property <length> at-y;
+    property <string> armed;
+    width: 0px;
+    height: 0px;
+    public function open(x: length, y: length) {
+        root.at-x = x;
+        root.at-y = y;
+        root.armed = "";
+        popup.show();
+    }
+    popup := PopupWindow {
+        x: root.at-x;
+        y: root.at-y;
+        width: 208px;
+        Rectangle {
+            background: Theme.bg-2;
+            border-width: Theme.hair;
+            border-color: Theme.line;
+            border-radius: Theme.radius-sm;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: #000000a0;
+            VerticalLayout {
+                padding: 4px;
+                spacing: 0px;
+                if root.title != "" : Rectangle {
+                    height: 22px;
+                    Text {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        height: parent.height;
+                        text: root.title;
+                        color: Theme.text-faint;
+                        font-family: Theme.mono;
+                        font-size: Theme.fs-small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                for e in root.entries : VerticalLayout {
+                    if e.divider-before : Rectangle {
+                        height: 9px;
+                        Rectangle { y: 4px; height: Theme.hair; background: Theme.line-soft; }
+                    }
+                    row := Rectangle {
+                        property <bool> is-armed: root.armed == e.key;
+                        height: Theme.seg-h;
+                        border-radius: Theme.radius-sm;
+                        background: !e.enabled ? transparent
+                            : row.is-armed ? Theme.danger-glow
+                            : ta.has-hover ? Theme.well-hi : transparent;
+                        animate background { duration: ta.has-hover ? Theme.hover-in : Theme.hover-out; }
+                        Text {
+                            x: 8px;
+                            width: parent.width - 16px;
+                            height: parent.height;
+                            text: row.is-armed ? e.label + " \u{2014} again to confirm" : e.label;
+                            color: !e.enabled ? Theme.text-faint
+                                : (e.confirm && (row.is-armed || ta.has-hover)) ? Theme.danger
+                                : ta.has-hover ? Theme.text : Theme.text-mid;
+                            font-size: Theme.fs-body;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        ta := TouchArea {
+                            enabled: e.enabled;
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => {
+                                if (e.confirm && root.armed != e.key) {
+                                    root.armed = e.key;
+                                } else {
+                                    root.armed = "";
+                                    root.chosen(e.key);
+                                    popup.close();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

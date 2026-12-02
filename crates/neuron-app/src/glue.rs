@@ -2700,7 +2700,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                                     if let Some(sh) = s.borrow().as_ref() {
                                         let current = sh.borrow();
                                         if (current.rt.selected_pid, current.rt.selected_unit.clone(), current.layers_rev) != target {
-                                            app.global::<State>().set_status_line("import skipped ? the edited lighting target changed".into());
+                                            app.global::<State>().set_status_line("import skipped: the lighting being edited changed meanwhile".into());
                                             return;
                                         }
                                         drop(current);
@@ -2783,7 +2783,9 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 if let Some(app) = w.upgrade() {
                     let st = app.global::<State>();
                     let weak = app.as_weak();
-                    let slug = slug.trim().to_string();
+                    // the shelf's tiles carry their slug behind USER_TILE_PREFIX
+                    let slug = slug.trim();
+                    let slug = slug.strip_prefix(USER_TILE_PREFIX).unwrap_or(slug).to_string();
                     let deleting = slug.clone();
                     let accepted = crate::light_metadata::submit(
                         move || neuron::user_effects::delete(&deleting)
@@ -2802,6 +2804,118 @@ pub fn install(app: &AppWindow) -> SharedRt {
                         },
                     );
                     if let Err(e) = accepted { st.set_status_line(format!("delete not accepted: {e}").into()); }
+                }
+            });
+        }
+        // SHARE a saved effect: a link goes on the clipboard, ready to paste into a chat.
+        {
+            let w = app.as_weak();
+            app.global::<State>().on_share_user_effect(move |slug| {
+                let Some(app) = w.upgrade() else { return };
+                let slug = slug.trim();
+                let slug = slug.strip_prefix(USER_TILE_PREFIX).unwrap_or(slug);
+                match neuron::user_effects::load(slug) {
+                    Ok(effect) => library::copy_share(&app, &neuron::share::Share {
+                        creation: neuron::share::Creation::Effect(effect),
+                        credit: None,
+                        note: None,
+                    }, true),
+                    Err(e) => app.global::<State>().set_status_line(format!("couldn't share: {e}").into()),
+                }
+            });
+        }
+        // PASTE a share: read it from the clipboard and open it in the receiving strip. Reading
+        // changes nothing; the strip says what it is, what it needs and where keeping puts it.
+        {
+            let w = app.as_weak();
+            app.global::<State>().on_paste_share(move || {
+                let Some(app) = w.upgrade() else { return };
+                let st = app.global::<State>();
+                let Some(text) = neuron::pocket::clipboard_text() else {
+                    st.set_status_line("the clipboard has no text: copy a share code first".into());
+                    return;
+                };
+                open_share_text(&app, &text);
+            });
+        }
+        // OPEN a share file: the same strip as a pasted code. Read off the UI thread, bounded.
+        {
+            let w = app.as_weak();
+            app.global::<State>().on_open_share_file(move || {
+                let Some(app) = w.upgrade() else { return };
+                crate::filedlg::pick_share_file(&app, move |app, path| {
+                    let st = app.global::<State>();
+                    if path.is_empty() {
+                        return;
+                    }
+                    let weak = app.as_weak();
+                    let accepted = crate::light_metadata::submit(
+                        move || {
+                            use std::io::Read as _;
+                            let mut text = String::new();
+                            std::fs::File::open(&path)
+                                .and_then(|f| f.take(4 << 20).read_to_string(&mut text))
+                                .map_err(|e| format!("{path}: {e}"))?;
+                            neuron::share::decode(&text).map_err(|e| e.to_string())
+                        },
+                        move |result| {
+                            let Some(app) = weak.upgrade() else { return };
+                            let st = app.global::<State>();
+                            match result {
+                                Ok(share) => show_received_share(&app, share),
+                                Err(e) => st.set_status_line(e.into()),
+                            }
+                        },
+                    );
+                    if let Err(e) = accepted { st.set_status_line(format!("open not accepted: {e}").into()); }
+                });
+            });
+        }
+        // KEEP the received effect: a new saved effect, never on top of one (see neuron::share::keep).
+        {
+            let w = app.as_weak();
+            app.global::<State>().on_keep_received_share(move || {
+                let Some(app) = w.upgrade() else { return };
+                let st = app.global::<State>();
+                let Some(share) = RECEIVED_SHARE.with(|r| r.borrow().clone()) else { return };
+                let weak = app.as_weak();
+                let accepted = crate::light_metadata::submit(
+                    move || neuron::share::keep(&share, None)
+                        .map_err(|e| e.to_string())
+                        .map(|kept| (kept, crate::light_metadata::catalog_fresh())),
+                    move |result| {
+                        let Some(app) = weak.upgrade() else { return; };
+                        let st = app.global::<State>();
+                        match result {
+                            Ok((kept, catalog)) => {
+                                install_saved_catalog(&app, catalog);
+                                library::refresh_palettes(&app);
+                                // kept while trying: the look stays on the board, it's yours now
+                                library::settle_try(&app);
+                                st.set_share_received_kept(true);
+                                let line = match kept {
+                                    neuron::share::Kept::Saved { name, .. } => format!("kept '{name}'"),
+                                    neuron::share::Kept::AlreadySaved { slug } => format!("already kept, as '{}'", saved_name(&slug)),
+                                };
+                                st.set_share_received_plan(line.clone().into());
+                                st.set_status_line(line.into());
+                            }
+                            Err(e) => st.set_status_line(e.into()),
+                        }
+                    },
+                );
+                if let Err(e) = accepted { st.set_status_line(format!("keep not accepted: {e}").into()); }
+            });
+        }
+        {
+            let w = app.as_weak();
+            let sh = sh.clone();
+            app.global::<State>().on_dismiss_received_share(move || {
+                RECEIVED_SHARE.with(|r| *r.borrow_mut() = None);
+                if let Some(app) = w.upgrade() {
+                    // a look still on trial goes back; anything changed since stays
+                    library::end_try(&app, &sh);
+                    app.global::<State>().set_share_received(false);
                 }
             });
         }
@@ -3016,6 +3130,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
             let sh = sh.clone();
             colorsense::install(app, &sh);
             stacksense::install(app, &sh);
+            library::install(app, &sh);
             app.global::<State>().on_set_stop_color(move |idx, hex| {
                 if let (Some(app), Some(c)) = (w.upgrade(), Rgb::parse(hex.as_str())) {
                     colorsense::note_edit(&app, &sh, idx.max(0) as usize);
@@ -10273,6 +10388,142 @@ fn light_tile_catalog() -> Vec<TileSpec> {
 /// without changing anything the store persists. Strip it and the value is the effect's real slug.
 const USER_TILE_PREFIX: &str = "user:";
 
+thread_local! {
+    /// The share open in the receiving strip: held in memory only, dropped on dismiss or exit.
+    static RECEIVED_SHARE: std::cell::RefCell<Option<neuron::share::Share>> = const { std::cell::RefCell::new(None) };
+    /// The content of the share last shown or copied here, so the clipboard watch never re-opens it.
+    static SEEN_SHARE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The clipboard's change counter when the watch last looked; None until it has.
+    static CLIPBOARD_SEEN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Note a share as already seen here: copied out, or shown in the strip.
+pub(crate) fn mark_share_seen(share: &neuron::share::Share) {
+    SEEN_SHARE.with(|s| *s.borrow_mut() = Some(neuron::share::content_id(&share.creation)));
+}
+
+/// A saved effect's name by its slug, for words a person reads; the slug if it can't be loaded.
+fn saved_name(slug: &str) -> String {
+    neuron::user_effects::load(slug).map_or_else(|_| slug.to_string(), |e| e.name)
+}
+
+/// A share someone copied (a link or a code) wakes in neuron as soon as its window is up: the
+/// counter is cheap to read, and the clipboard is only opened after something new was copied. Only
+/// text with neuron's share prefix is looked at, it never leaves this process, and the same share
+/// opens once.
+pub(crate) fn watch_clipboard(app: &AppWindow) {
+    let seq = neuron::pocket::clipboard_sequence();
+    if seq == 0 || CLIPBOARD_SEEN.with(|c| c.replace(Some(seq))) == Some(seq) {
+        return;
+    }
+    let Some(text) = neuron::pocket::clipboard_text() else { return };
+    if text.len() > 4 << 20 || !neuron::share::holds_share(&text) {
+        return;
+    }
+    match neuron::share::decode(&text) {
+        Ok(share) => {
+            let id = neuron::share::content_id(&share.creation);
+            if SEEN_SHARE.with(|s| s.borrow().as_deref() == Some(id.as_str())) {
+                return;
+            }
+            app.global::<State>().invoke_goto_page(1); // LIGHTING
+            show_received_share(app, share);
+        }
+        Err(e) => app.global::<State>().set_status_line(format!("the share on your clipboard: {e}").into()),
+    }
+}
+
+/// Open a decoded share in the receiving strip. Effects can be tried and kept, a spectrum used and
+/// kept. Everything here is already decoded and checked; the arrival only plays it in.
+pub(crate) fn show_received_share(app: &AppWindow, share: neuron::share::Share) {
+    let st = app.global::<State>();
+    mark_share_seen(&share);
+    // what it needs comes first; the sender's own words get a line of their own
+    let needs = neuron::share::needs(&share);
+    let mut words = Vec::new();
+    if let Some(c) = &share.credit {
+        words.push(format!("from {c}"));
+    }
+    if let Some(n) = &share.note {
+        words.push(format!("\u{201c}{}\u{201d}", n.split_whitespace().collect::<Vec<_>>().join(" ")));
+    }
+    let (kind, shelf) = match &share.creation {
+        neuron::share::Creation::Effect(_) => ("effect", "your effects"),
+        neuron::share::Creation::Spectrum { .. } => ("spectrum", "your palettes"),
+    };
+    let (plan, kept, keepable) = match neuron::share::plan(&share, None) {
+        Ok(neuron::share::Plan::AlreadySaved { slug }) => {
+            let name = if kind == "effect" { saved_name(&slug) } else { slug };
+            (format!("already in {shelf}, as '{name}'"), true, true)
+        }
+        Ok(neuron::share::Plan::Save { name, renamed: true }) => (format!("keeps it in {shelf} as '{name}' (the name is taken)"), false, true),
+        Ok(neuron::share::Plan::Save { .. }) => (format!("keep puts it in {shelf}"), false, true),
+        Err(e) => (e.to_string(), false, false),
+    };
+    st.set_share_received_kind(kind.into());
+    st.set_share_received_trying(false);
+    st.set_share_received_name(share.creation.name().into());
+    // the name is the strip's title; this line says what it is
+    let summary = match &share.creation {
+        neuron::share::Creation::Effect(e) => {
+            let n = e.layers.len();
+            let patterns: Vec<&str> = e.layers.iter().map(|l| l.pattern.as_str()).collect();
+            format!("effect \u{b7} {n} layer{}: {}", if n == 1 { "" } else { "s" }, patterns.join(", "))
+        }
+        neuron::share::Creation::Spectrum { spectrum, .. } => match spectrum.seq.len() {
+            1 => "palette".to_string(),
+            n => format!("palette \u{b7} {n} frames, played in turn"),
+        },
+    };
+    st.set_share_received_summary(summary.into());
+    st.set_share_received_detail(needs.join(" \u{b7} ").into());
+    st.set_share_received_words(words.join(" \u{b7} ").into());
+    st.set_share_received_plan(plan.into());
+    st.set_share_received_kept(kept);
+    st.set_share_received_keepable(keepable);
+    // its colour: the spectrum itself, or the effect's top layer (what you'd see first)
+    let frame = match &share.creation {
+        neuron::share::Creation::Effect(e) => e.layers.iter().rev().find(|l| l.enabled).or(e.layers.last()).and_then(|l| l.spectrum.seq.first()),
+        neuron::share::Creation::Spectrum { spectrum, .. } => spectrum.seq.first(),
+    };
+    st.set_share_received_ramp(frame.map(|f| palette_strip_image(&f.palette)).unwrap_or_default());
+    let stops: Vec<SpectrumStop> = frame.map_or_else(Vec::new, |f| {
+        f.palette.stops.iter().enumerate().map(|(i, s)| SpectrumStop {
+            idx: i as i32,
+            hex: s.col.to_hex().to_lowercase().into(),
+            col: rgb_to_color(s.col),
+            at: s.at.clamp(0.0, 1.0),
+        }).collect()
+    });
+    st.set_share_received_stops(ModelRc::new(VecModel::from(stops)));
+    // from the top: reset every beat, then wake on the next frame so the strip plays in
+    st.set_share_received_wake(false);
+    st.set_share_received(true);
+    RECEIVED_SHARE.with(|r| *r.borrow_mut() = Some(share));
+    let weak = app.as_weak();
+    slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
+        if let Some(app) = weak.upgrade() {
+            let st = app.global::<State>();
+            if st.get_share_received() {
+                st.set_share_received_wake(true);
+            }
+        }
+    });
+}
+
+/// Open text that holds a share (a pasted code, a link, a file's contents) where it belongs: the
+/// Lighting page, in front, with the receiving strip. Unreadable text says why on the status line.
+pub(crate) fn open_share_text(app: &AppWindow, text: &str) {
+    let st = app.global::<State>();
+    match neuron::share::decode(text) {
+        Ok(share) => {
+            st.invoke_goto_page(1); // LIGHTING
+            show_received_share(app, share);
+        }
+        Err(e) => st.set_status_line(e.to_string().into()),
+    }
+}
+
 /// Build the [`neuron::pattern::LayerDef`] a preset slug describes (the look the tile picker applies),
 /// falling back to a benign default for an unknown slug.
 fn preset_layer(slug: &str) -> neuron::pattern::LayerDef {
@@ -10628,6 +10879,7 @@ fn init_light_tile_metadata(app: &AppWindow, _sh: &SharedRt) {
             install(ModelRc::new(VecModel::from(rows.iter().map(|t| EffectTileMeta {
                 name: t.name.into(), slug: t.slug.into(), kind: t.group.into(), blurb: t.blurb.into(),
                 source: t.source.into(), pairs: pair_chips(t.slug), pair_widest: widest_pair(&pair_chips(t.slug)),
+                origin: "built-in".into(), credit: "".into(),
             }).collect::<Vec<_>>())));
         } else if swatches.row_count() != rows.len() {
             install_swatches(ModelRc::new(VecModel::from(vec![Image::default(); rows.len()])));
@@ -10781,6 +11033,7 @@ fn install_saved_catalog(app: &AppWindow, result: Result<crate::light_metadata::
                     name: effect.name.clone().into(), slug: format!("{USER_TILE_PREFIX}{slug}").into(),
                     kind: "effect".into(), blurb: effect.blurb.clone().into(),
                     source: "".into(), pairs: ModelRc::default(), pair_widest: "".into(),
+                    origin: effect.origin.into(), credit: effect.credit.clone().unwrap_or_default().into(),
                 }).collect::<Vec<_>>();
                 let old_meta = st.get_light_user_tiles();
                 let old_swatches = st.get_light_user_swatches();
@@ -10789,7 +11042,8 @@ fn install_saved_catalog(app: &AppWindow, result: Result<crate::light_metadata::
                 if same_order {
                     if let Some(model) = old_meta.as_any().downcast_ref::<VecModel<EffectTileMeta>>() {
                         for (index, next) in rows.into_iter().enumerate() {
-                            if model.row_data(index).is_none_or(|old| old.name != next.name || old.blurb != next.blurb) {
+                            if model.row_data(index).is_none_or(|old| old.name != next.name || old.blurb != next.blurb
+                                || old.origin != next.origin || old.credit != next.credit) {
                                 model.set_row_data(index, next);
                             }
                         }
@@ -11335,6 +11589,7 @@ pub(crate) fn widest_pair(pairs: &ModelRc<PairChip>) -> slint::SharedString {
 }
 
 pub(crate) mod colorsense;
+pub(crate) mod library;
 pub(crate) mod stacksense;
 
 fn selected_layer_pattern(sh: &SharedRt) -> String {

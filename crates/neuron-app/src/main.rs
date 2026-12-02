@@ -188,8 +188,44 @@ fn arm_live_dispatch(safe: bool, input_supported: bool) -> bool {
     input_supported && !safe
 }
 
+/// A launch through a `neuron://` link: the URL is the first argument, and it is data. Whatever else
+/// a crafted link might smuggle onto the command line is never read as a flag.
+fn link_launch() -> bool {
+    std::env::args().nth(1).is_some_and(|a| a.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("neuron:")))
+}
+
+/// A command-line flag, unless this is a link launch.
+fn flag(name: &str) -> bool {
+    !link_launch() && std::env::args().any(|a| a == name)
+}
+
+/// Hand a share on the command line to the inbox: a `neuron://` link (the code rides in it) or a
+/// `.neuronshare` file, read bounded. Nothing is decoded into the app from here.
+fn post_shares_from_args() {
+    // a link launch carries one share, in its URL; nothing after it is read
+    let args: Vec<String> = std::env::args().skip(1).take(if link_launch() { 1 } else { usize::MAX }).collect();
+    for arg in args {
+        let text = if neuron::share::holds_share(&arg) {
+            arg
+        } else if std::path::Path::new(&arg).extension().is_some_and(|x| x.eq_ignore_ascii_case(neuron::share::FILE_EXTENSION)) {
+            use std::io::Read as _;
+            let mut text = String::new();
+            if let Err(e) = std::fs::File::open(&arg).and_then(|f| f.take(4 << 20).read_to_string(&mut text)) {
+                eprintln!("neuron-app: couldn't open {arg}: {e}");
+                continue;
+            }
+            text
+        } else {
+            continue;
+        };
+        if let Err(e) = neuron::share::post_to_inbox(&text) {
+            eprintln!("neuron-app: {e}");
+        }
+    }
+}
+
 fn main() {
-    if std::env::args().any(|a| a == "--shutdown-existing") {
+    if flag("--shutdown-existing") {
         std::process::exit(i32::from(!shutdown::signal_existing()));
     }
     if std::env::var_os("NEURON_LIGHT_BENCH").is_some() {
@@ -209,8 +245,8 @@ fn main() {
     };
     #[cfg(not(windows))]
     let shutdown_listener = Some(shutdown::Listener::new());
-    let safe = std::env::args().any(|a| a == "--safe");
-    let respawned = std::env::args().any(|a| a == "--respawned");
+    let safe = flag("--safe");
+    let respawned = flag("--respawned");
     let startup_mode = initial_runtime_mode(safe);
     neuron::safety::set_mode(startup_mode);
     // Config never depends on the process CWD: every Neuron runtime path resolves through
@@ -224,15 +260,21 @@ fn main() {
     // `cargo clean` destroys them (and the `backups/` safety net with them, since it lived in
     // there too). Copies once, never clobbers, no-ops afterwards. The elevated Synapse purge skips
     // it: an administrator process must not copy along paths a limited process can redirect.
-    let elevated_purge = std::env::args().any(|a| a == "--purge-synapse");
+    let elevated_purge = flag("--purge-synapse");
     // One-shot launches (the self-test harnesses, the Synapse purge and scan) do their job and exit:
     // they neither take the instance slot nor count as a start of an updated version.
     let one_shot = elevated_purge
-        || std::env::args().any(|a| matches!(a.as_str(), "--weave-proof" | "--notif-proof" | "--scan-synapse"));
+        || ["--weave-proof", "--notif-proof", "--scan-synapse"].into_iter().any(flag);
     // ONE DEVICE OWNER per session. A second launch raises the running copy instead of starting
     // a rival that fights it for every device. Claimed before the update guard counts this start,
     // so a launch that only raised the running copy is never a failed start of a new version. A
     // crash respawn may start while its predecessor is still being torn down, so it waits longer.
+    // A share opened from outside (a `neuron://` link, a .neuronshare file) waits in the run root's
+    // inbox for whichever copy ends up showing it: this one, or the one already running, which the
+    // claim below brings forward.
+    if !one_shot {
+        post_shares_from_args();
+    }
     let instance = if one_shot {
         None
     } else {
@@ -271,7 +313,7 @@ fn main() {
     // SELF-TEST HARNESS: `neuron-app --weave-proof` renders every spellweaving material as actual ink
     // STROKES (a flowing stroke, a ring, a straight stroke) to PNGs in the run dir, then exits — so the
     // materials can be judged in their real ink form (the gallery only shows metaballs). No GUI/COM.
-    if std::env::args().any(|a| a == "--weave-proof") {
+    if flag("--weave-proof") {
         weave::write_proof_sheets();
         return;
     }
@@ -280,7 +322,7 @@ fn main() {
     // and dumps every composed frame to `<run-root>/_notif_proof/`, then exits. The entry/exit
     // animations are ~10 frames each and the surface is a click-through layered window, so this is
     // the only way to actually LOOK at them. No GUI/tray.
-    if std::env::args().any(|a| a == "--notif-proof") {
+    if flag("--notif-proof") {
         notifs::write_proof_frames();
         return;
     }
@@ -290,7 +332,7 @@ fn main() {
     // service (so they can't respawn helpers) then terminates every Synapse process, then exits. No
     // GUI/COM/tray on this path.
     #[cfg(windows)]
-    if std::env::args().any(|a| a == "--purge-synapse") {
+    if flag("--purge-synapse") {
         purge::run_purge_and_log();
         return;
     }
@@ -299,7 +341,7 @@ fn main() {
     // purge WOULD evict, write them to `neuron-synapse-scan.log`, and exit. Kills nothing — used to
     // verify detection on a live machine. No GUI/COM/tray on this path.
     #[cfg(windows)]
-    if std::env::args().any(|a| a == "--scan-synapse") {
+    if flag("--scan-synapse") {
         purge::scan_and_log();
         return;
     }
@@ -509,7 +551,7 @@ fn main() {
     // user must never be greeted by nothing but a tray icon they don't know exists.
     // Seed lighting restore before any Slint callbacks can run.
     prefs::refresh_lighting_snapshot();
-    let start_hidden = std::env::args().any(|a| a == "--tray") && prefs::start_minimized();
+    let start_hidden = flag("--tray") && prefs::start_minimized();
     // An OS-relaunch after a crash announces itself honestly (and lands in the flight record).
     if respawned {
         flight::trace("life", "respawned after a crash", 0);
@@ -661,6 +703,8 @@ fn main() {
     // …and a ~1s steady-state gate so the pump enumerates at most ~1Hz while a vitals surface is up.
     let vitals_pump_seen: RefCell<Instant> = RefCell::new(neuron::timing::ago(Duration::from_secs(2)));
     let macro_catalog_seen = std::cell::Cell::new(false);
+    // a share may be waiting from the launch that started this copy, or from a later one
+    let inbox_due = std::cell::Cell::new(true);
     timer.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(500),
@@ -687,6 +731,7 @@ fn main() {
                     acted = true;
                     flight::trace("life", "window show requested (second launch)", 0);
                     show_window(&poll_res);
+                    inbox_due.set(true);
                 }
                 let r = poll_res.borrow();
                 let live = neuron::livesync::take();
@@ -696,7 +741,16 @@ fn main() {
                 let (Some(app), Some(shared)) = (r.window.as_ref(), r.shared.as_ref()) else {
                     return;
                 };
+                if inbox_due.replace(false) {
+                    // the newest wins: the strip shows one share at a time
+                    if let Some(text) = neuron::share::take_inbox().pop() {
+                        glue::open_share_text(app, &text);
+                    }
+                }
                 let st = app.global::<State>();
+                if st.get_window_shown() {
+                    glue::watch_clipboard(app);
+                }
                 if !macro_catalog_seen.get()
                     && st.get_window_shown()
                     && st.get_page() == 2

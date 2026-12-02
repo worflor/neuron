@@ -1,6 +1,12 @@
 # Sharing and agent access: the next Neuron update
 
-Status: proposed, not implemented. Read-only investigation dated 2026-11-16;
+Status: first phase built 2026-12-01: S1–S6 for effects and spectra (the `share` core module,
+`neuron share`, ↗, `paste share` and `open` in Lighting, try and put back, keep, use in a layer), the
+palette library with provenance, and links (L1: a static page in `packaging/web/share/`, not hosted
+yet; `neuron://` and `.neuronshare` registration; an inbox and a clipboard watch hand shares to the
+running app). Not built: macros (M0–M2), review and MCP (R/A), QR (Q1), a credit field in the app.
+See docs/TDD.md for what shipped. The rest of this brief is the original plan.
+Earlier status: proposed, not implemented. Read-only investigation dated 2026-11-16;
 the only authorized repository change is this brief. Inspected HEAD
 `50cd138e39a68a69c521ebc536035b40f75a8a54` with pre-existing working-tree edits,
 including active lighting UI work. Recheck symbols before implementation.

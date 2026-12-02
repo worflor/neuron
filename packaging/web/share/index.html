@@ -1,0 +1,306 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: 2026 Woflo Labs -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>a look, shared from neuron</title>
+<meta name="description" content="Someone made this in neuron and sent it to you. See it here, keep it in neuron, or get neuron.">
+<meta property="og:title" content="a look, shared from neuron">
+<meta property="og:description" content="Someone made this in neuron and sent it to you. The look lives in the link.">
+<meta name="theme-color" content="#040506">
+<style>
+/* The share page. The creation is in the link's fragment, which a browser never sends to a server;
+   it is decoded and drawn here. Same void, inks and signal colours as the app. Serve it with
+   `frame-ancestors 'none'` (a meta CSP can't set that). */
+:root {
+  --void: #040506; --bezel: #070809; --well: #0c0d10; --line: #181b21; --line-soft: #0f1116;
+  --text: #e8ecf1; --mid: #9aa1ac; --dim: #5d646f; --faint: #353b44;
+  --live: #4af2b0; --warn: #f2b34a; --danger: #f25a6b; --listen: #a58bff;
+  --mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+  --sans: "Bahnschrift", "DIN Alternate", "Segoe UI", system-ui, sans-serif;
+  --settle: cubic-bezier(.2,.8,.2,1);
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--void); color: var(--text); }
+body { font-family: var(--sans); min-height: 100vh; display: grid; place-items: center; padding: 48px 20px; }
+main { width: min(760px, 100%); }
+.mark { font: 700 28px/1 var(--sans); letter-spacing: -0.02em; }
+.mark b { color: var(--live); }
+.eyebrow { font: 12px/1.4 var(--mono); color: var(--dim); letter-spacing: 0.08em; margin-top: 56px; overflow-wrap: anywhere; }
+.eyebrow .from { color: var(--listen); }
+h1 { font: 700 clamp(40px, 8vw, 76px)/1.02 var(--sans); letter-spacing: -0.03em; margin: 10px 0 0; overflow-wrap: anywhere; text-wrap: balance; }
+.note { font: 15px/1.55 var(--mono); color: var(--mid); margin: 14px 0 0; max-width: 62ch; overflow-wrap: anywhere; white-space: pre-line; }
+.stage { position: relative; margin-top: 34px; }
+.strip { position: relative; height: 112px; border-radius: 6px; border: 1px solid var(--line); overflow: hidden; background: var(--well); }
+.strip .fill { position: absolute; inset: 0; background-size: 200% 100%; }
+.ticks { position: relative; height: 18px; }
+.ticks i { position: absolute; top: 4px; width: 1px; height: 10px; background: var(--mid); }
+.caption { font: 12px/1.5 var(--mono); color: var(--dim); margin-top: 6px; }
+.layers { margin-top: 22px; display: grid; gap: 10px; }
+.layer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px; align-items: center; font: 13px var(--mono); color: var(--mid); }
+.layer .mini { height: 14px; border-radius: 3px; border: 1px solid var(--line-soft); }
+.layer span { white-space: nowrap; }
+.actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 40px; }
+.btn { font: 600 14px/1 var(--mono); letter-spacing: 0.02em; padding: 13px 18px; border-radius: 4px; border: 1px solid var(--line);
+  background: var(--bezel); color: var(--text); text-decoration: none; cursor: pointer; transition: border-color .18s, background .18s, color .18s; }
+.btn:hover, .btn:focus-visible { border-color: var(--faint); background: var(--well); outline: none; }
+.btn.primary { border-color: color-mix(in srgb, var(--live) 45%, transparent); color: var(--live); }
+.btn.primary:hover, .btn.primary:focus-visible { background: color-mix(in srgb, var(--live) 10%, transparent); border-color: var(--live); }
+.hint { font: 12px/1.6 var(--mono); color: var(--dim); margin-top: 16px; min-height: 1.6em; transition: color .3s; }
+.hint.lit { color: var(--mid); }
+.err { color: var(--danger); }
+[hidden] { display: none !important; }
+
+/* the arrival: receiving (a quiet pulse along the hairline), waking (the colour opens from the
+   centre and each stop lands in its place), awake (the name settles). Decoding has finished first;
+   this plays what is already here. */
+.stage .pulse { position: absolute; left: 0; right: 0; top: 55px; height: 1px; background: var(--mid); opacity: 0; }
+.receiving .pulse { animation: pulse 150ms ease-out both; }
+.waking .pulse { animation: fade 240ms 20ms ease-out both; }
+.receiving .strip, .receiving .ticks i, .receiving h1, .receiving .note, .receiving .caption, .receiving .layers, .receiving .actions, .receiving .hint { opacity: 0; }
+.waking h1, .waking .note, .waking .caption, .waking .layers, .waking .actions, .waking .hint { opacity: 0; }
+.waking .strip { animation: wake 300ms var(--settle) both; }
+.waking .ticks i { animation: land 260ms var(--settle) both; animation-delay: calc(min(var(--n), 12) * 28ms); }
+.awake h1 { animation: bloom 300ms var(--settle) both; }
+.awake .note, .awake .caption, .awake .layers, .awake .actions, .awake .hint { animation: rise 320ms ease-out 70ms both; }
+@keyframes pulse { from { transform: scaleX(0); opacity: .2 } to { transform: scaleX(1); opacity: 1 } }
+@keyframes fade { from { opacity: 1 } to { opacity: 0 } }
+@keyframes wake { from { clip-path: inset(0 50% 0 50%) } to { clip-path: inset(0 0 0 0) } }
+@keyframes land { from { transform: translateY(-14px); opacity: 0 } to { transform: none; opacity: 1 } }
+@keyframes bloom { from { letter-spacing: 0.04em; opacity: 0 } to { letter-spacing: -0.03em; opacity: 1 } }
+@keyframes rise { from { transform: translateY(8px); opacity: 0 } to { transform: none; opacity: 1 } }
+/* the look's own motion, as neuron plays it */
+.drift .fill { animation: drift var(--speed, 6s) linear infinite; }
+.cycle .fill { animation: cycle var(--speed, 8s) linear infinite; }
+.breathe .fill { animation: breathe var(--speed, 3s) ease-in-out infinite; }
+@keyframes drift { from { background-position: 0 0 } to { background-position: -200% 0 } }
+@keyframes cycle { to { filter: hue-rotate(360deg) } }
+@keyframes breathe { 50% { filter: brightness(.45) } }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; animation-delay: 0ms !important; animation-iteration-count: 1 !important; }
+}
+</style>
+</head>
+<body>
+<main id="main" class="receiving" aria-live="polite">
+  <div class="mark">n<b>.</b></div>
+  <div class="eyebrow" id="eyebrow">receiving</div>
+  <h1 id="name"></h1>
+  <p class="note" id="note" hidden></p>
+  <div class="stage" id="stage">
+    <div class="pulse"></div>
+    <div class="strip" id="strip"><div class="fill" id="fill"></div></div>
+    <div class="ticks" id="ticks"></div>
+  </div>
+  <div class="caption" id="caption" hidden></div>
+  <div class="layers" id="layers"></div>
+  <div class="actions" id="actions" hidden>
+    <a class="btn primary" id="open">open in neuron</a>
+    <button class="btn" id="copy" type="button">copy link</button>
+    <a class="btn" id="get" href="https://woflo.dev/neuron" rel="noopener">get neuron</a>
+  </div>
+  <p class="hint" id="hint"></p>
+</main>
+<script>
+"use strict";
+// The share framing as neuron::share writes it: "neuron-share:v1:" and unpadded base64url of a
+// 64-byte header and a body. The frame, both digests and the bounded inflate are checked here as
+// neuron checks them; neuron checks the creation itself again when it opens it.
+const PREFIX = "neuron-share:v1:";
+const MAX_DECODED = 1 << 20, MAX_COMPRESSED = 256 << 10, MAX_TICKS = 64, MAX_LAYERS = 128;
+const $ = (id) => document.getElementById(id);
+const fail = (why) => { throw new Error(why); };
+const mobile = matchMedia("(pointer: coarse)").matches && !matchMedia("(pointer: fine)").matches;
+
+function b64urlBytes(s) {
+  if (!/^[A-Za-z0-9_-]*$/.test(s) || s.length % 4 === 1) fail("the code is incomplete or mistyped");
+  const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  // one spelling per frame: spare bits that differ mean it isn't the code that was sent
+  let raw = "";
+  for (let i = 0; i < out.length; i += 0x8000) raw += String.fromCharCode.apply(null, out.subarray(i, i + 0x8000));
+  if (btoa(raw).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") !== s) fail("the code is incomplete or mistyped");
+  return out;
+}
+const u32 = (b, at) => (b[at] | b[at + 1] << 8 | b[at + 2] << 16 | b[at + 3] << 24) >>> 0;
+async function sha256(...parts) {
+  const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0; for (const p of parts) { all.set(p, o); o += p.length; }
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", all));
+}
+const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+async function inflate(body, expected) {
+  if (typeof DecompressionStream === "undefined") fail("this browser can't unpack it; open it in neuron");
+  const reader = new Blob([body]).stream().pipeThrough(new DecompressionStream("deflate-raw")).getReader();
+  const out = new Uint8Array(expected);
+  let n = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (n + value.length > expected) { reader.cancel(); fail("it was changed or damaged on the way"); }
+    out.set(value, n); n += value.length;
+  }
+  if (n !== expected) fail("it was changed or damaged on the way");
+  return out;
+}
+
+async function decode(token) {
+  const bytes = b64urlBytes(token);
+  if (bytes.length < 64) fail("it's cut short");
+  if (String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) !== "NSHR") fail("it isn't a neuron share");
+  const [version, repr, codec, flags] = bytes.subarray(4, 8);
+  if (version !== 1 || repr !== 1 || flags !== 0 || codec > 1) fail("it needs a newer neuron");
+  const decodedLen = u32(bytes, 8), bodyLen = u32(bytes, 12);
+  if (decodedLen > MAX_DECODED || bodyLen > MAX_DECODED || (codec === 1 && bodyLen > MAX_COMPRESSED)) fail("it's too large");
+  if (bytes.length !== 64 + bodyLen) fail("it's cut short");
+  const body = bytes.subarray(64);
+  if (!crypto.subtle) fail("this page needs a secure connection to check it");
+  if (!same((await sha256(bytes.subarray(0, 48), body)).subarray(0, 16), bytes.subarray(48, 64))) fail("it was changed or damaged on the way");
+  if (codec === 0 && bodyLen !== decodedLen) fail("it was changed or damaged on the way");
+  const decoded = codec === 0 ? body : await inflate(body, decodedLen);
+  if (!same(await sha256(decoded), bytes.subarray(16, 48))) fail("it was changed or damaged on the way");
+  let env;
+  try { env = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(decoded)); }
+  catch { fail("it was changed or damaged on the way"); }
+  if (!env || typeof env !== "object" || env.format !== 1 || (env.kind !== "effect" && env.kind !== "spectrum")) fail("it needs a newer neuron");
+  if (!env.payload || typeof env.payload !== "object") fail("it was changed or damaged on the way");
+  return env;
+}
+
+// A spectrum in any of its wire shapes, as CSS: the first frame's stops, its interpolation, its motion.
+const HEX = /^[0-9a-fA-F]{6}$/;
+const MOTION = { drift: "drift", flow: "drift", cycle: "cycle", breathe: "breathe" };
+function spectrumCss(sp) {
+  let frame = sp, frames = 1;
+  if (typeof sp === "string") frame = { stops: [sp] };
+  else if (Array.isArray(sp)) frame = { stops: sp };
+  else if (sp && Array.isArray(sp.seq) && sp.seq.length) { frame = sp.seq[0]; frames = sp.seq.length; }
+  if (!frame || typeof frame !== "object") return null;
+  const raw = Array.isArray(frame.stops) ? frame.stops : [];
+  const stops = raw.map((s, i) => typeof s === "string"
+    ? { col: s, at: raw.length > 1 ? i / (raw.length - 1) : 0 }
+    : { col: String((s && s.col) || ""), at: Math.min(1, Math.max(0, Number(s && s.at) || 0)) })
+    .filter((s) => HEX.test(s.col))
+    .sort((a, b) => a.at - b.at);
+  if (!stops.length) return null;
+  const space = frame.interp === "oklab" ? "in oklab" : frame.interp === "hsv" ? "in hsl" : "in srgb";
+  const list = stops.length === 1
+    ? [`#${stops[0].col} 0%`, `#${stops[0].col} 100%`]
+    : stops.map((s) => `#${s.col} ${(s.at * 100).toFixed(2)}%`);
+  const motion = MOTION[frame.motion] || "";
+  // a drifting palette wraps, so its far end runs back into its start
+  const css = `linear-gradient(90deg ${space}, ${list.join(", ")}${motion === "drift" ? `, #${stops[0].col} 100%` : ""})`;
+  const speed = Math.max(0.05, Math.abs(Number(frame.speed) || 1));
+  return { css, stops, motion, seconds: ({ drift: 6, cycle: 8, breathe: 3 }[motion] || 6) / speed, frames };
+}
+
+function show(env, token) {
+  const p = env.payload;
+  const credit = typeof env.credit === "string" ? env.credit.slice(0, 128) : "";
+  const kind = env.kind === "effect" ? "a lighting effect" : "a palette";
+  $("eyebrow").textContent = kind;
+  if (credit) {
+    const from = document.createElement("span"); from.className = "from"; from.textContent = credit;
+    $("eyebrow").append(" from ", from);
+  }
+  $("eyebrow").append(", made in neuron");
+  $("name").textContent = String(p.name || "untitled").slice(0, 128);
+  document.title = `${$("name").textContent} · shared from neuron`;
+  if (typeof env.note === "string" && env.note.trim()) { $("note").textContent = `“${env.note.trim().slice(0, 512)}”`; $("note").hidden = false; }
+  const layers = env.kind === "effect" ? (Array.isArray(p.layers) ? p.layers.slice(0, MAX_LAYERS) : []) : [{ spectrum: p.spectrum }];
+  const top = layers.filter((l) => l && l.enabled !== false).pop() || layers[layers.length - 1];
+  const hero = top ? spectrumCss(top.spectrum) : null;
+  if (hero) {
+    $("fill").style.backgroundImage = hero.css;
+    if (hero.motion) { $("strip").classList.add(hero.motion); $("strip").style.setProperty("--speed", `${hero.seconds}s`); }
+    hero.stops.slice(0, MAX_TICKS).forEach((s, i) => {
+      const t = document.createElement("i");
+      t.style.left = `calc(${(s.at * 100).toFixed(2)}% - 0.5px)`;
+      t.style.setProperty("--n", i);
+      $("ticks").append(t);
+    });
+  }
+  if (env.kind === "effect") {
+    $("caption").textContent = "its colour, as the top layer paints it. neuron plays the whole effect.";
+    $("caption").hidden = false;
+    [...layers].reverse().forEach((l) => {
+      if (!l || typeof l !== "object") return;
+      const row = document.createElement("div"); row.className = "layer";
+      const mini = document.createElement("div"); mini.className = "mini";
+      const css = spectrumCss(l.spectrum); if (css) mini.style.backgroundImage = css.css;
+      const label = document.createElement("span");
+      label.textContent = `${String(l.pattern || "").slice(0, 32)} · ${String(l.blend || "normal").slice(0, 16)}${l.enabled === false ? " · off" : ""}`;
+      row.append(mini, label); $("layers").append(row);
+    });
+  } else if (hero && hero.frames > 1) {
+    $("caption").textContent = `the first of ${hero.frames} frames; neuron plays them in turn.`;
+    $("caption").hidden = false;
+  }
+
+  const code = PREFIX + token;
+  const link = location.href.split("#")[0] + "#" + code;
+  const copy = async (text) => {
+    try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
+  };
+  const hint = (text, lit) => { $("hint").textContent = text; $("hint").classList.toggle("lit", !!lit); };
+  $("copy").addEventListener("click", async () => {
+    hint(await copy(`${$("name").textContent}, made in neuron: ${link}`) ? "copied" : "copy the address bar instead", true);
+  });
+  if (mobile) {
+    // neuron runs on a computer: the phone's job is to get the link there
+    $("open").hidden = true;
+    $("copy").classList.add("primary");
+    hint("neuron runs on Windows and Linux. send this link to your computer and open it there.");
+  } else {
+    $("open").href = "neuron://share#" + code;
+    // nothing takes the link when neuron isn't installed, and the page keeps its focus: say so here
+    $("open").addEventListener("click", () => {
+      let left = false;
+      const away = () => { left = true; };
+      addEventListener("blur", away, { once: true });
+      document.addEventListener("visibilitychange", away, { once: true });
+      setTimeout(() => {
+        if (!left && document.hasFocus()) {
+          hint("nothing opened? get neuron first. it picks this look up from your clipboard when it starts.", true);
+          $("get").classList.add("primary"); $("open").classList.remove("primary");
+        }
+      }, 1600);
+    });
+  }
+  // getting neuron carries the look along: the code goes on the clipboard, where neuron finds it
+  $("get").addEventListener("click", () => { copy(code); });
+  $("actions").hidden = false;
+
+  const m = $("main");
+  setTimeout(() => { m.className = "waking"; }, 150);
+  setTimeout(() => { m.className = "awake"; }, 450);
+}
+
+(async () => {
+  try {
+    let hash = location.hash.slice(1);
+    try { hash = decodeURIComponent(hash); } catch { /* a stray % is the code's problem, not the page's */ }
+    const at = hash.indexOf(PREFIX);
+    if (at < 0) fail("there's no share in this link");
+    const token = hash.slice(at + PREFIX.length).match(/^[A-Za-z0-9_-]*/)[0];
+    show(await decode(token), token);
+  } catch (e) {
+    $("main").className = "awake";
+    $("eyebrow").textContent = "couldn't read this share";
+    $("eyebrow").classList.add("err");
+    $("name").textContent = "nothing to show";
+    $("note").textContent = `${e instanceof Error && e.message ? e.message : "it couldn't be read"}. ask for the link again.`;
+    $("note").hidden = false;
+    $("stage").hidden = true;
+  }
+})();
+</script>
+</body>
+</html>

@@ -124,6 +124,35 @@ the catalog groups presets by what feeds them: pure light shows, ones that react
 
 and since a frame is just data, a data readout is just another layer. your device's live vitals (battery and charge) render as a `vitals` layer in the same stack as any effect, so you drop it wherever you want on the board, at whatever size, and stack it over a running effect with the effect showing through around it. edits stream to the board as you make them, there's no apply button. the CLI keeps the cross-device version too: **`lighting mirror`** paints one device's state onto another's LEDs, your mouse's battery gauge across the keyboard's number row. synapse silos every device and openrazer has no cross-device layer :P
 
+**share a look.** the ↗ on an effect copies a link, with the look's name in front of it, ready for
+any chat. the link opens a page that draws the look in the browser, so a friend without neuron still
+sees it, and offers `open in neuron`, `copy link` and `get neuron` (which leaves the look on the
+clipboard for neuron to find when it starts). the look lives in the part after `#`, which a browser
+never sends, so nothing is uploaded and there's no account. a chat's link preview can't show the look
+for the same reason; the name in the message carries it. right-click copies the bare code instead, and
+`neuron share` makes either, or a `.neuronshare` file.
+
+a share reaches neuron however it travels: `neuron://` and a double-clicked file open it in the running
+app, `paste share` and `open` read one in Lighting, and a link or code you copy wakes in neuron the
+moment you switch to it (only text carrying neuron's share prefix is looked at, and the same share
+opens once). it arrives in three beats once decoding has finished: a hairline pulse, the colour
+opening from the centre as its stops drop into place, then the name. the strip it lands in wears the
+purple of things from someone else, and says what it is, what it reacts to, and who sent it with their
+note. opening it changes nothing. `try` dissolves your board into it as an ordinary edit (`put back`
+restores what was there), and `keep` puts a copy on your shelf beside yours, leaving it on the board
+if you were trying it; a shared palette goes into the layer or into your palettes. the same look
+already saved is recognised, a taken name gets the next free one, and a name in any script keeps as
+written, so keeping never replaces anything. a share from a newer neuron, or one a chat mangled, is
+refused whole with the reason.
+
+**your palettes.** the row of ramps under the spectrum editor is a shelf: the built-in ones, then
+yours in your order. the `+` keeps the layer's palette; right-click a chip to use, share, rename, move
+or delete it (a built-in one saves as a copy you can edit). the hairline round a chip says where it
+came from: a thin neutral line is built in, accent is yours, purple is one you kept from a share, and
+hovering names it and who sent it. using a palette copies it into the layer, so deleting it later
+changes nothing you've saved. saved effects wear the same frame on their previews, and right-click on
+any tile loads it, layers it above or below, or copies its link or code; a saved one renames in place.
+
 **stack sense.** layering is the choice you make; how a layer lands on the rest is neuron's job. it records each layer on its own for a few seconds and re-blends what it saw, so it judges the stack the way you'd see it. a look dropped in from the catalog starts in whatever blend and opacity lets it and everything under it read best.
 
 when one layer buries another, a line above the stack rows says so ("Tidepool and Starlight hidden under Wildlife"), with up to three fixes under it ("Wildlife → screen", "Wildlife → 35%", "Wave ↑ above Wildlife"). like a linter, the line has a tier: a quiet note when two layers wash out a little to white, amber when a layer is buried but still partly shows, red when it's as good as invisible. the strip grows in when there's trouble and folds away when there isn't. rest on a fix and the board plays the stack with it, from what neuron recorded; your layers, the controls and the keyboard stay as they are, and moving off puts the board back. click to keep it, and the status bar's undo takes it back. a setting you chose by hand is never second-guessed: the next best fix takes its place.

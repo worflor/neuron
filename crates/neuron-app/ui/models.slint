@@ -289,6 +289,8 @@ export struct EffectTileMeta {
     source: string,      // the named real-world feed ("keys", "audio", "battery", …; "" = none)
     pairs: [PairChip],   // suggested gradients for this effect (pins first); empty = none
     pair-widest: string, // the longest pairing name, which sizes the tile's pairing pill
+    origin: string,      // "built-in" | "mine" | "imported": the hairline the tile wears
+    credit: string,      // who sent an imported look, as they wrote it; "" otherwise
 }
 
 // One auto-rendered PARAM control for the selected effect — the weave-knobs pattern applied to
@@ -551,4 +553,23 @@ export struct MacroCard {
     options: int,     // declared options (its NEURON_OPTIONS entries)
     mode: string,     // "BOUND" | "RAW", derived from source policy
     trigger: string,  // the binding(s) that fire it, or "(unbound)"
+}
+
+// One entry in a right-click menu. `key` is what the owner acts on; `confirm` entries take a second
+// click (the menu stays open and says so), for anything that can't be taken back.
+export struct MenuEntry {
+    label: string,
+    key: string,
+    enabled: bool,
+    confirm: bool,
+    divider-before: bool,
+}
+
+// A palette in the spectrum editor's shelf: a built-in ramp, one of yours, or one you kept from a
+// share. `kind` decides the hairline it wears: built-in neutral, yours accent, imported listen.
+export struct PaletteChip {
+    name: string,
+    kind: string,        // "built-in" | "mine" | "imported"
+    credit: string,      // who sent an imported one, as they wrote it; "" otherwise
+    swatch: image,
 }

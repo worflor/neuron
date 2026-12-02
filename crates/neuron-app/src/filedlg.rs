@@ -29,6 +29,20 @@ thread_local! {
 /// Open a native file-open dialog filtered to Synapse exports, on a worker thread. Invokes `on_pick`
 /// with the chosen path on the UI thread (empty string = cancelled / dialog unavailable).
 pub fn pick_synapse_export(app: &AppWindow, on_pick: impl Fn(&AppWindow, String) + 'static) {
+    pick(app, SYNAPSE, on_pick);
+}
+
+/// Pick a `.neuronshare` file (or a saved-effect TOML someone sent).
+pub fn pick_share_file(app: &AppWindow, on_pick: impl Fn(&AppWindow, String) + 'static) {
+    pick(app, SHARE, on_pick);
+}
+
+/// A dialog's title and WinForms filter.
+type Spec = (&'static str, &'static str);
+const SYNAPSE: Spec = ("Select a Synapse export", "Synapse exports (*.synapse3;*.ChromaEffects)|*.synapse3;*.ChromaEffects|All files (*.*)|*.*");
+const SHARE: Spec = ("Open a neuron share", "neuron shares (*.neuronshare;*.toml)|*.neuronshare;*.toml|All files (*.*)|*.*");
+
+fn pick(app: &AppWindow, spec: Spec, on_pick: impl Fn(&AppWindow, String) + 'static) {
     let id = NEXT_PICK_ID.fetch_add(1, Ordering::Relaxed);
     let weak = app.as_weak();
     PICK_HANDLERS.with(|handlers| {
@@ -42,7 +56,7 @@ pub fn pick_synapse_export(app: &AppWindow, on_pick: impl Fn(&AppWindow, String)
         );
     });
     if !crate::worker::spawn_detached("neuron-file-dialog", move || {
-        let path = open_dialog();
+        let path = open_dialog(spec);
         let _ = slint::invoke_from_event_loop(move || finish(id, path));
     }) {
         finish(id, String::new());
@@ -67,17 +81,19 @@ fn take_request<T>(pending: &mut HashMap<u64, T>, id: u64) -> Option<T> {
 /// Run the native `OpenFileDialog` (PowerShell/WinForms) and return the selected path, or "" if the
 /// user cancelled or the dialog could not be shown.
 #[cfg(windows)]
-fn open_dialog() -> String {
-    const SCRIPT: &str = r"
-Add-Type -AssemblyName System.Windows.Forms | Out-Null
+fn open_dialog((title, filter): Spec) -> String {
+    // both strings are this file's constants, never user text, so the quoting is fixed
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms | Out-Null
 $d = New-Object System.Windows.Forms.OpenFileDialog
-$d.Title = 'Select a Synapse export'
-$d.Filter = 'Synapse exports (*.synapse3;*.ChromaEffects)|*.synapse3;*.ChromaEffects|All files (*.*)|*.*'
+$d.Title = '{title}'
+$d.Filter = '{filter}'
 $d.CheckFileExists = $true
-if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }
-";
+if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Out.Write($d.FileName) }}
+"
+    );
     let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-Command", SCRIPT])
+        .args(["-NoProfile", "-STA", "-Command", &script])
         .output();
     match out {
         Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
@@ -86,7 +102,7 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Ou
 }
 
 #[cfg(not(windows))]
-fn open_dialog() -> String {
+fn open_dialog(_: Spec) -> String {
     String::new()
 }
 

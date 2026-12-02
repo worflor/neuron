@@ -1239,6 +1239,14 @@ pub(crate) fn macro_clipboard_set(text: &str) -> bool {
     crate::action::input_armed() && write_text(text, true)
 }
 
+/// The OS clipboard's change counter: it moves whenever anything is copied. Reading it doesn't open
+/// the clipboard, so a watcher can poll it cheaply and read the contents only after a change. 0 where
+/// the platform has none.
+#[must_use]
+pub fn clipboard_sequence() -> u64 {
+    imp::sequence()
+}
+
 /// Put `text` on the clipboard for a copy the person asked for in neuron's own UI. It is not
 /// synthesized input, so it skips the arm gate; the previous contents join pocket history.
 pub fn copy_text(text: &str) -> bool {
@@ -1450,6 +1458,11 @@ mod imp {
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
     };
 
+    pub fn sequence() -> u64 {
+        // SAFETY: GetClipboardSequenceNumber takes no arguments and reads a per-session counter.
+        u64::from(unsafe { GetClipboardSequenceNumber() })
+    }
+
     /// Open the clipboard, RETRYING briefly — another process (a clipboard manager, RDP, a browser)
     /// can hold it for a few ms, and a one-shot failure would make us needlessly refuse the move (or
     /// fail a restore). Caller must `CloseClipboard` on success.
@@ -1622,6 +1635,9 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::{ClipState, Pocket};
+    pub fn sequence() -> u64 {
+        0
+    }
     pub fn read_clip_snapshot() -> (ClipState, u64) {
         (ClipState::Empty, 0)
     }

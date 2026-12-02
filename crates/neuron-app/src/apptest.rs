@@ -954,6 +954,8 @@ fn lighting_page_draws_pairing_chips_hovered_and_not() {
             source: "".into(),
             pair_widest: crate::glue::widest_pair(&pairs),
             pairs,
+            origin: "built-in".into(),
+            credit: "".into(),
         }
     };
     st.set_light_tiles(ModelRc::new(VecModel::from(vec![
@@ -1366,6 +1368,116 @@ fn the_lighting_page_draws_family_boards() {
             }
         }
     }
+}
+
+/// A received share opens in the catalog it would join, with its name, what it holds, the sender's
+/// words and what it reacts to, at the window's minimum width and a wide one, with the longest text
+/// a share may carry. Opening it saves nothing.
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn a_received_share_opens_in_the_catalog() {
+    let _cwd = crate::testsupport::cwd_guard("received_share");
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _shared = glue::install(&app);
+    let st = app.global::<State>();
+    st.set_writes_paused(true);
+    st.set_window_shown(true);
+    let layers: Vec<neuron::pattern::LayerDef> = ["fire", "aurora", "typingheat"].iter()
+        .map(|p| neuron::pattern::preset_layer(p).expect("a preset"))
+        .collect();
+    let share = neuron::share::Share {
+        creation: neuron::share::Creation::Effect(neuron::user_effects::UserEffect {
+            origin: None,
+            credit: None,
+            name: "A very long name for a dusk look that keeps going past the edge".chars().take(128).collect(),
+            tags: Vec::new(),
+            layers,
+        }),
+        credit: Some("M".repeat(128)),
+        note: Some("warmer at night, and the typing heat stays low until you really get going ".repeat(6).chars().take(512).collect()),
+    };
+    let share = neuron::share::decode(&neuron::share::to_code(&share).expect("encodes")).expect("decodes");
+    st.set_selected_device(0);
+    st.set_selected_device_name("Fixture".into());
+    st.set_sel_can_light(true);
+    st.set_grid_rows(6);
+    st.set_grid_cols(22);
+    st.set_grid_kind("keyboard".into());
+    glue::show_received_share(&app, share);
+    assert!(st.get_share_received());
+    assert!(!st.get_share_received_wake(), "the arrival starts from the top");
+    st.set_share_received_wake(true);
+    assert!(slint::Model::row_count(&st.get_share_received_stops()) > 0, "the top layer's stops are placed");
+    assert!(!st.get_share_received_kept());
+    assert!(neuron::user_effects::list().unwrap().is_empty(), "opening a share saved something");
+    st.set_page(1);
+    let shots = std::env::var_os("NEURON_INSPECTOR_SHOTS").map(std::path::PathBuf::from);
+    for width in [900.0, 1240.0] {
+        app.window().set_size(slint::LogicalSize::new(width, 900.0));
+        app.show().expect("show the window");
+        let f = snap(&app).expect("the receiving strip draws inside its box");
+        if let Some(dir) = &shots {
+            std::fs::create_dir_all(dir).unwrap();
+            image::save_buffer(dir.join(format!("received-share-{width}.png")), f.as_bytes(), f.width(), f.height(), image::ColorType::Rgba8).unwrap();
+        }
+    }
+    st.invoke_dismiss_received_share();
+    assert!(!st.get_share_received());
+}
+
+/// The palette shelf with the longest names it can hold, in all three provenances, its inline
+/// rename, and a saved look renaming in place, at the window's minimum width and a wide one. A
+/// palette kept from a share wears its own hairline; the library keeps the order it was given.
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn the_palette_shelf_and_tile_rename_draw() {
+    let _cwd = crate::testsupport::cwd_guard("palette_shelf");
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let long: String = "a palette name that runs all the way out ".repeat(3).chars().take(64).collect();
+    let spectrum = |r: u8| neuron::spectrum::Spectrum::gradient(vec![
+        neuron::lighting::Rgb::new(r, 20, 90), neuron::lighting::Rgb::new(250, r, 40),
+    ]);
+    neuron::palettes::add(&long, &spectrum(10), neuron::palettes::Origin::Mine, None).unwrap();
+    neuron::palettes::add("kept", &spectrum(90), neuron::palettes::Origin::Imported, Some(&"M".repeat(128))).unwrap();
+    neuron::user_effects::save("A saved look with a long name to rename", &[], &[neuron::pattern::preset_layer("fire").unwrap()]).unwrap();
+    let shared = glue::install(&app);
+    let st = app.global::<State>();
+    st.set_writes_paused(true);
+    st.set_window_shown(true);
+    st.set_selected_device(0);
+    st.set_selected_device_name("Fixture".into());
+    st.set_sel_can_light(true);
+    st.set_grid_rows(6);
+    st.set_grid_cols(22);
+    st.set_grid_kind("keyboard".into());
+    shared.borrow_mut().light_layers = vec![neuron::pattern::preset_layer("wave").unwrap()];
+    glue::refresh_layers(&app, &shared);
+    glue::library::refresh_palettes(&app);
+    let chips: Vec<(String, String)> = slint::Model::iter(&st.get_palette_chips()).map(|c| (c.name.to_string(), c.kind.to_string())).collect();
+    let builtins = neuron::spectrum::GRADIENT_PRESETS.len();
+    assert_eq!(chips.len(), builtins + 2);
+    assert_eq!(chips[builtins], (long, "mine".into()));
+    assert_eq!(chips[builtins + 1].1, "imported");
+    st.set_page(1);
+    let shots = std::env::var_os("NEURON_INSPECTOR_SHOTS").map(std::path::PathBuf::from);
+    for (step, width) in [(0, 900.0), (1, 1240.0)] {
+        st.set_palette_renaming(builtins as i32 + step);
+        st.set_effect_renaming("user:a-saved-look-with-a-long-name-to-rename".into());
+        app.window().set_size(slint::LogicalSize::new(width, 1200.0));
+        app.show().expect("show the window");
+        let f = snap(&app).expect("the shelf, its rename and a tile's rename draw inside their boxes");
+        if let Some(dir) = &shots {
+            std::fs::create_dir_all(dir).unwrap();
+            image::save_buffer(dir.join(format!("palettes-{width}.png")), f.as_bytes(), f.width(), f.height(), image::ColorType::Rgba8).unwrap();
+        }
+    }
+    // a palette action through the same callback the menu uses: move the imported one to the front
+    st.invoke_palette_action(builtins as i32 + 1, "first".into());
+    assert_eq!(neuron::palettes::list()[0].name, "kept");
 }
 
 /// Stack sense end to end: over a full-board wave, an opaque Wildlife keeps the wave's light from the

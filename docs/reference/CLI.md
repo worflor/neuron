@@ -227,7 +227,7 @@ blend. It lives on a profile (`--profile P`, painted by `profile apply`) or as a
 | `lighting stack set INDEX ...` | edit in place (`--no-duck` stops ducking) |
 | `lighting stack rm INDEX`, `mv FROM TO`, `clear --yes`, `replace JSON` | |
 | `lighting saved save NAME [--tags A,B] --profile P` | save a validated layer stack as a reusable effect; reports replacement |
-| `lighting saved list`, `delete SLUG --yes` | list or remove saved effects |
+| `lighting saved list`, `rename SLUG NAME`, `delete SLUG --yes` | list, rename (never over another) or remove saved effects |
 | `lighting saved export SLUG [--out FILE]`, `import FILE` | share a plain TOML stack; stdout export is TOML, or one JSON document under `--json` |
 | `lighting fps --pid HEX [N]` | stream frame rate 1-30, `0` clears |
 | `lighting apply NAME` | paint a profile now (same as `profile apply`) |
@@ -238,6 +238,42 @@ The built-in `wildlife` preset (`life` pattern) runs its cellular habitat withou
 knobs are `speed` and `density`; key contacts use the resident read-side edge stream where available.
 For example: `neuron lighting stack add --preset wildlife --profile work`.
 The older `lighting run|effect|mirror|keytest|cellsweep|cells` verbs are the hardware bench and unchanged.
+
+### share
+
+A share carries one saved effect or one spectrum, whole: a code to paste into a chat, or a readable
+`.neuronshare` file (JSON). Nothing is fetched. Reading a share changes nothing; keeping one adds a
+saved effect and never replaces one.
+
+| | |
+|---|---|
+| `share effect SLUG [--credit TEXT] [--note TEXT] [--file PATH] [--link]` | a saved effect as a code (`--link`: a link that opens in a browser); `--file` also writes a `.neuronshare` |
+| `share spectrum INDEX --profile P [--name N] [--credit ..] [--note ..] [--file PATH] [--link]` | one layer's spectrum as a code or link |
+| `share palette NAME [--credit ..] [--note ..] [--file PATH] [--link]` | a palette (yours, kept or built-in) as a code or link |
+| `share inspect CODE\|LINK\|@FILE\|-` | what it holds, what it reacts to, and where keeping would put it |
+| `share keep CODE\|LINK\|@FILE\|- [--name N] [--dry-run]` | keep a share: an effect on your shelf, a spectrum in your palettes |
+
+A code is `neuron-share:v1:` and base64url; pasted with chat text around it, the code is found. A
+saved-effect TOML from `lighting saved export` reads too. A code over 1,800 characters still works,
+but the command says to send the file. Keeping the same look as one already saved does nothing and
+says where it is; a taken name gets the next free one (`Dusk 2`). A share from a newer neuron, or one
+damaged on the way, is refused whole with the reason. `credit` and `note` are the sender's words, not
+verified, and are never filled in for you.
+
+### palette
+
+Your palettes: named spectra, yours or kept from a share, in your order. Using one copies it into a
+layer, so editing or deleting a palette changes no saved look. The built-in ramps work by name too.
+
+| | |
+|---|---|
+| `palette list` | built-in ramps, then yours with where each came from |
+| `palette show NAME` | its spectrum as JSON |
+| `palette save NAME --layer N --profile P` | keep a layer's spectrum; the same one already kept is reported |
+| `palette use NAME --layer N --profile P` | put it into a layer |
+| `palette rename NAME TO`, `mv NAME POS`, `rm NAME --yes` | names are unique ignoring case; a taken one is refused |
+
+`share palette NAME` makes a code from one; `share keep` adds a received spectrum as an imported palette.
 
 ### profile
 

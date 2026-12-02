@@ -4,12 +4,12 @@
 
 import { Theme, Signal } from "../theme.slint";
 import { ChromaLab } from "chromalab.slint";
-import { Card, SectionTitle, SubLabel, Label, Button, Field, Mono, Divider, PanelHead, Contact, Pill, Slider, Toggle, SplitToggle, SplitButton, IconButton, ColorPicker, SwatchRow, Palette, SelectableRow, SelectTick, GuideButton, FaderRow, Picker, DefaultChip, RampName } from "../widgets/controls.slint";
+import { Card, SectionTitle, SubLabel, Label, Button, Field, Mono, Divider, PanelHead, Contact, Pill, Slider, Toggle, SplitToggle, SplitButton, IconButton, ColorPicker, SwatchRow, Palette, SelectableRow, SelectTick, GuideButton, FaderRow, Picker, DefaultChip, RampName, ContextMenu } from "../widgets/controls.slint";
 import { SensePicker, SenseOffers, RollButton, RollDrawer } from "../widgets/colorsense.slint";
 import { ListView } from "std-widgets.slint";
 import { DeviceRender } from "../widgets/render.slint";
 import { State } from "../state.slint";
-import { EffectTileMeta, EffectParam, LightingStackRow } from "../models.slint";
+import { EffectTileMeta, EffectParam, LightingStackRow, PaletteChip } from "../models.slint";
 
 // LIGHTING — ONE spatial surface. The render IS the page: the live device picture is the calm centre,
 // the truth, and the paint surface. Everything orbits it.
@@ -185,14 +185,21 @@ component EffectTileCard inherits Rectangle {
     property <bool> delete-armed: false;
     callback picked();
     callback delete-requested();
+    callback share-requested();
+    // a right-click anywhere on the card, at the pointer (card coordinates)
+    callback menu-requested(length, length);
+    in property <bool> renaming: false;
+    callback renamed(string);
+    callback rename-cancelled();
     callback layer-added(bool);
     // The pairs pill and the delete chip sit above `ta` and take the hover from it; they report theirs
     // here so the card does not drop its hover state while the pointer is on them.
     property <bool> pairs-hot: false;
     property <bool> delete-hot: false;
+    property <bool> share-hot: false;
     property <bool> card-hovered: ta.has-hover || add-ta.has-hover
         || (root.pairs-hot && root.tile.pairs.length > 0 && !root.dimmed)
-        || (root.delete-hot && root.deletable);
+        || ((root.delete-hot || root.share-hot) && root.deletable);
     border-radius: Theme.radius;
     // ACTIVE > hover > rest. The selected tile wears a clear accent ground + line; a hovered tile
     // lifts to the well with a faint ink edge; everything else rests on the bezel plane.
@@ -219,8 +226,12 @@ component EffectTileCard inherits Rectangle {
             border-radius: Theme.radius-sm;
             background: Theme.bg;
             border-width: Theme.hair;
-            // the active tile's preview gets a faint accent frame so the lit show reads as chosen
-            border-color: root.selected ? Theme.accent-line : Theme.line-soft;
+            // the active tile's preview gets a faint accent frame so the lit show reads as chosen; a
+            // saved look's frame says where it came from: yours in accent, kept from a share in listen
+            border-color: root.selected ? Theme.accent-line
+                : root.tile.origin == "mine" ? Theme.accent.with-alpha(0.42)
+                : root.tile.origin == "imported" ? Theme.listen.with-alpha(0.55)
+                : Theme.line-soft;
             animate border-color { duration: Theme.quick; }
             clip: true;
             Image {
@@ -248,13 +259,21 @@ component EffectTileCard inherits Rectangle {
             // removed-until-wired: the "SOON" stub-tile glyph (kind == "stub"). Restore this branch
             // when the notifications-lighting surface ships and the stub tile returns to the catalog.
         }
-        Text {
+        if !root.renaming : Text {
             text: root.tile.name;
             color: root.selected ? Theme.accent : (root.card-hovered && !root.dimmed ? Theme.text-mid : Theme.text-dim);
             font-family: Theme.mono; font-size: Theme.fs-small; font-weight: 700;
             letter-spacing: Theme.track-1;
             overflow: elide;
             animate color { duration: Theme.quick; }
+        }
+        // RENAME in place: the name becomes its own field; enter keeps it, leaving it cancels
+        if root.renaming : rename-field := Field {
+            field-width: parent.width;
+            text: root.tile.name;
+            init => { self.focus-field(); }
+            accepted(t) => { root.renamed(t); }
+            changed has-focus => { if (!self.has-focus) { root.rename-cancelled(); } }
         }
         // the one plain-words line — what this look IS. Always visible (a catalog you can read,
         // not a guessing wall); two lines of quiet ink, clipped by the card's fixed height.
@@ -270,6 +289,11 @@ component EffectTileCard inherits Rectangle {
     ta := TouchArea {
         mouse-cursor: root.dimmed ? MouseCursor.default : MouseCursor.pointer;
         clicked => { if (!root.dimmed) { root.picked(); } }
+        pointer-event(ev) => {
+            if (!root.dimmed && ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                root.menu-requested(self.mouse-x, self.mouse-y);
+            }
+        }
     }
     // add this effect as a new layer: a chip in the art's top-left corner that grows rightward into
     // "above this │ below this". The choices fade in once it has room and take a click only once
@@ -418,6 +442,14 @@ component EffectTileCard inherits Rectangle {
         running: root.delete-armed;
         triggered => { root.delete-armed = false; }
     }
+    // SHARE sits beside delete on a saved effect: one click copies its code.
+    if root.deletable : IconButton {
+        x: parent.width - 2 * self.width - 6px;
+        y: 3px;
+        glyph: "\u{2197}";
+        changed hot => { root.share-hot = self.hot; }
+        clicked => { root.share-requested(); }
+    }
     if root.deletable : IconButton {
         x: parent.width - self.width - 3px;
         y: 3px;
@@ -476,6 +508,11 @@ component TileShelf inherits VerticalLayout {
     in property <string> selected-extra: "";
     in property <bool> deletable: false;
     callback delete-requested(string);
+    callback share-requested(string);
+    // the right-click menu's target, and its entries: a saved look's are its own; a catalog look
+    // can be loaded, layered or shared
+    property <string> menu-slug;
+    property <string> menu-name;
     spacing: 8px;
     HorizontalLayout {
         spacing: 9px;
@@ -496,8 +533,35 @@ component TileShelf inherits VerticalLayout {
         property <length> th: self.cw * 0.52 + 64px;
         property <int> nrows: ceil(root.tiles.length / self.cols);
         height: self.nrows * self.th + max(0, self.nrows - 1) * self.gap;
+        tile-menu := ContextMenu {
+            title: root.menu-name;
+            entries: root.deletable ? [
+                { label: "load", key: "load", enabled: true },
+                { label: "add above this layer", key: "above", enabled: true },
+                { label: "add below this layer", key: "below", enabled: true },
+                { label: "copy link", key: "share", enabled: true, divider-before: true },
+                { label: "copy code", key: "code", enabled: true },
+                { label: "rename", key: "rename", enabled: true },
+                { label: "delete", key: "delete", enabled: true, confirm: true, divider-before: true },
+            ] : [
+                { label: "load", key: "load", enabled: true },
+                { label: "add above this layer", key: "above", enabled: true },
+                { label: "add below this layer", key: "below", enabled: true },
+                { label: "copy link", key: "share", enabled: true, divider-before: true },
+                { label: "copy code", key: "code", enabled: true },
+            ];
+            chosen(key) => { State.tile-action(root.menu-slug, key); }
+        }
         for t[i] in root.tiles : EffectTileCard {
             tile: t;
+            renaming: root.deletable && State.effect-renaming == t.slug;
+            renamed(name) => { State.rename-user-effect(t.slug, name); }
+            rename-cancelled => { if (State.effect-renaming == t.slug) { State.effect-renaming = ""; } }
+            menu-requested(mx, my) => {
+                root.menu-slug = t.slug;
+                root.menu-name = t.credit != "" ? t.name + " \u{b7} from " + t.credit : t.name;
+                tile-menu.open(self.x + mx, self.y + my);
+            }
             swatch: root.swatches[i];
             selected: t.slug == State.light-effect || t.slug == root.selected-extra;
             dimmed: t.kind == "stub";
@@ -509,6 +573,7 @@ component TileShelf inherits VerticalLayout {
             picked => { State.pick-tile(t.slug); }
             layer-added(above) => { State.stack-tile(t.slug, above); }
             delete-requested => { root.delete-requested(t.slug); }
+            share-requested => { root.share-requested(t.slug); }
         }
     }
 }
@@ -906,22 +971,116 @@ component SpectrumEditor inherits VerticalLayout {
             preview(h) => { State.set-stop-color(root.stop-idx, h); }
         }
         if State.picker-v2 : SenseOffers {}
-        // GRADIENT PRESETS — whole-ramp bases ("fire on everything"), the same 26px chips as the colour
-        // swatch row above so the two read as one palette. A click swaps the stops; motion/blend stay.
-        HorizontalLayout {
-            spacing: 6px;
-            for g[i] in State.gradient-presets : Rectangle {
-                width: 26px; height: 26px; border-radius: Theme.radius-sm;
-                border-width: Theme.hair;
-                border-color: gta.has-hover ? Theme.text-faint : Theme.line-soft;
+        // PALETTES — the built-in ramps, then yours in your order. A chip's hairline says where it came
+        // from: built-in neutral, yours accent, kept from a share listen. Click puts it in this layer;
+        // right-click manages it; + keeps this layer's palette. Hovering names it to the right.
+        // the chips wrap into rows the column can hold (the tile shelf's arithmetic); `+` is the last
+        // cell. The readout under them names what's hovered and where it came from.
+        palettes := Rectangle {
+            property <int> hovered: -1;
+            property <int> menu-at: -1;
+            property <length> cell: 26px;
+            property <length> gap: 6px;
+            property <int> cols: max(1, floor((self.width + self.gap) / (self.cell + self.gap)));
+            property <int> count: State.palette-chips.length + 1;
+            height: ceil(self.count / self.cols) * (self.cell + self.gap) - self.gap;
+            chip-menu := ContextMenu {
+                title: palettes.menu-at >= 0 && palettes.menu-at < State.palette-chips.length
+                    ? State.palette-chips[palettes.menu-at].name : "";
+                entries: palettes.menu-at >= 0 && palettes.menu-at < State.palette-chips.length
+                    && State.palette-chips[palettes.menu-at].kind != "built-in" ? [
+                    { label: "use in this layer", key: "use", enabled: State.light-stack-count > 0 },
+                    { label: "copy link", key: "share", enabled: true, divider-before: true },
+                    { label: "copy code", key: "code", enabled: true },
+                    { label: "rename", key: "rename", enabled: true },
+                    { label: "move earlier", key: "earlier", enabled: true, divider-before: true },
+                    { label: "move later", key: "later", enabled: true },
+                    { label: "move to the front", key: "first", enabled: true },
+                    { label: "delete", key: "delete", enabled: true, confirm: true, divider-before: true },
+                ] : [
+                    { label: "use in this layer", key: "use", enabled: State.light-stack-count > 0 },
+                    { label: "copy link", key: "share", enabled: true, divider-before: true },
+                    { label: "copy code", key: "code", enabled: true },
+                    { label: "save a copy to edit", key: "copy", enabled: true },
+                ];
+                chosen(key) => { State.palette-action(palettes.menu-at, key); }
+            }
+            for g[i] in State.palette-chips : pchip := Rectangle {
+                x: mod(i, palettes.cols) * (palettes.cell + palettes.gap);
+                y: floor(i / palettes.cols) * (palettes.cell + palettes.gap);
+                width: palettes.cell; height: palettes.cell; border-radius: Theme.radius-sm;
+                property <color> provenance: g.kind == "mine" ? Theme.accent
+                    : g.kind == "imported" ? Theme.listen : Theme.text-faint;
+                border-width: g.kind == "built-in" ? Theme.hair : 1.5px;
+                border-color: gta.has-hover ? pchip.provenance
+                    : g.kind == "built-in" ? Theme.line-soft : pchip.provenance.with-alpha(0.6);
                 clip: true;
                 animate border-color { duration: Theme.quick; }
                 Image { source: g.swatch; width: 100%; height: 100%; image-fit: fill; }
-                gta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { State.apply-gradient(i); } }
+                gta := TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    changed has-hover => { if (self.has-hover) { palettes.hovered = i; } else if (palettes.hovered == i) { palettes.hovered = -1; } }
+                    clicked => { State.use-palette(i); }
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                            palettes.menu-at = i;
+                            chip-menu.open(pchip.x + self.mouse-x, pchip.y + self.mouse-y);
+                        }
+                    }
+                }
             }
+            add-chip := Rectangle {
+                x: mod(State.palette-chips.length, palettes.cols) * (palettes.cell + palettes.gap);
+                y: floor(State.palette-chips.length / palettes.cols) * (palettes.cell + palettes.gap);
+                width: palettes.cell; height: palettes.cell; border-radius: Theme.radius-sm;
+                border-width: Theme.hair;
+                border-color: ata.has-hover && State.light-stack-count > 0 ? Theme.accent : Theme.line;
+                animate border-color { duration: Theme.quick; }
+                Text {
+                    text: "+";
+                    color: State.light-stack-count == 0 ? Theme.text-faint : ata.has-hover ? Theme.accent : Theme.text-dim;
+                    font-size: Theme.fs-body;
+                    horizontal-alignment: center; vertical-alignment: center;
+                    width: parent.width; height: parent.height;
+                }
+                ata := TouchArea {
+                    enabled: State.light-stack-count > 0;
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => { State.save-palette(); }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
             if State.default-chip-key != "" && !State.default-chip-solid : DefaultChip {
                 swatch: State.default-chip-swatch;
                 clicked => { State.apply-default-chip(); }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                Mono {
+                    property <PaletteChip> hov: palettes.hovered >= 0 && palettes.hovered < State.palette-chips.length
+                        ? State.palette-chips[palettes.hovered] : { name: "", kind: "", credit: "" };
+                    text: self.hov.name == "" ? (ata.has-hover ? "keep this layer's palette" : "")
+                        : self.hov.kind == "imported" ? self.hov.name + (self.hov.credit != "" ? " \u{b7} from " + self.hov.credit : " \u{b7} kept")
+                        : self.hov.kind == "mine" ? self.hov.name + " \u{b7} yours"
+                        : self.hov.name;
+                    color: self.hov.kind == "mine" ? Theme.accent : self.hov.kind == "imported" ? Theme.listen : Theme.text-dim;
+                    font-size: Theme.fs-small;
+                    overflow: elide;
+                }
+            }
+        }
+        // RENAME a palette in place, under the shelf it belongs to
+        if State.palette-renaming >= 0 && State.palette-renaming < State.palette-chips.length : HorizontalLayout {
+            spacing: 8px;
+            Field {
+                field-width: 200px;
+                text: State.palette-chips[State.palette-renaming].name;
+                init => { self.focus-field(); }
+                accepted(t) => { State.rename-palette(State.palette-renaming, t); }
+                changed has-focus => { if (!self.has-focus) { State.palette-renaming = -1; } }
             }
             Rectangle {}
         }
@@ -1309,6 +1468,129 @@ export component LightingPanel inherits VerticalLayout {
                     }
                     Button { text: "import .ChromaEffects"; clicked => { State.import-light-file(); } }
                 }
+                // A RECEIVED SHARE opens here, in the catalog it would join: what it is, what it
+                // needs, where keeping puts it. Nothing is applied or saved until the user says.
+                // It arrives in three beats, after decoding has finished: a hairline pulse
+                // (receiving), the colour opening from the centre as its stops land (waking), the
+                // name and the rest settling in (awake). `share-received-wake` starts it; clearing
+                // it resets every beat instantly, so a second share replays from the top.
+                if State.share-received : Rectangle {
+                    property <bool> wake: State.share-received-wake;
+                    border-radius: Theme.radius;
+                    border-width: 1px;
+                    border-color: Theme.listen-line; // it came from someone else, like a kept palette
+                    background: Theme.bg-2;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 6px;
+                        stage := Rectangle {
+                            height: 34px;
+                            property <length> ramp-h: 22px;
+                            // receiving: a hairline draws out from the centre, then gives way
+                            Rectangle {
+                                y: (stage.ramp-h - 1px) / 2;
+                                height: 1px;
+                                width: wake ? stage.width : 0px;
+                                x: (stage.width - self.width) / 2;
+                                background: Theme.text-mid;
+                                opacity: wake ? 0.0 : 1.0;
+                                animate width { duration: wake ? 150ms : 0ms; easing: ease-out; }
+                                animate opacity { duration: wake ? 240ms : 0ms; delay: wake ? 170ms : 0ms; }
+                            }
+                            // waking: the colour opens outward from where the pulse was
+                            Rectangle {
+                                y: 0px;
+                                height: stage.ramp-h;
+                                width: wake ? stage.width : 0px;
+                                x: (stage.width - self.width) / 2;
+                                border-radius: 3px;
+                                clip: true;
+                                animate width { duration: wake ? 300ms : 0ms; delay: wake ? 150ms : 0ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1.0); }
+                                Image {
+                                    x: -parent.x;
+                                    width: stage.width;
+                                    height: stage.ramp-h;
+                                    source: State.share-received-ramp;
+                                    image-fit: fill;
+                                }
+                            }
+                            // each stop drops into its place, one after another
+                            for s[i] in State.share-received-stops : Rectangle {
+                                x: s.at * (stage.width - 1px);
+                                y: wake ? stage.ramp-h + 3px : stage.ramp-h - 6px;
+                                width: 1px;
+                                height: 8px;
+                                background: Theme.text-mid;
+                                opacity: wake ? 1.0 : 0.0;
+                                animate y, opacity {
+                                    duration: wake ? 260ms : 0ms;
+                                    delay: wake ? 150ms + min(i, 12) * 28ms : 0ms;
+                                    easing: cubic-bezier(0.2, 0.8, 0.2, 1.0);
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                // awake: the name arrives, settling from a loose set to its own
+                                Text {
+                                    text: State.share-received-name;
+                                    color: Theme.text; font-size: Theme.fs-body; font-weight: 600;
+                                    overflow: elide;
+                                    opacity: wake ? 1.0 : 0.0;
+                                    letter-spacing: wake ? 0px : 2px;
+                                    animate opacity, letter-spacing {
+                                        duration: wake ? 300ms : 0ms; delay: wake ? 450ms : 0ms;
+                                        easing: cubic-bezier(0.2, 0.8, 0.2, 1.0);
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                opacity: wake ? 1.0 : 0.0;
+                                animate opacity { duration: wake ? 260ms : 0ms; delay: wake ? 520ms : 0ms; }
+                                if State.share-received-kind == "effect" : Button {
+                                    text: State.share-received-trying ? "put back" : "try";
+                                    clicked => { State.try-received-share(); }
+                                }
+                                if State.share-received-kind == "spectrum" : Button {
+                                    text: "use in this layer";
+                                    enabled: State.light-stack-count > 0;
+                                    clicked => { State.use-received-share(); }
+                                }
+                                Button {
+                                    text: State.share-received-kept
+                                        ? (State.share-received-kind == "spectrum" ? "in your palettes" : "on your shelf")
+                                        : !State.share-received-keepable ? "can't keep"
+                                        : State.share-received-trying ? "keep it"
+                                        : (State.share-received-kind == "spectrum" ? "keep palette" : "keep copy");
+                                    primary: true;
+                                    enabled: State.share-received-keepable && !State.share-received-kept;
+                                    clicked => { State.keep-received-share(); }
+                                }
+                                Button { text: "dismiss"; clicked => { State.dismiss-received-share(); } }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
+                            opacity: wake ? 1.0 : 0.0;
+                            animate opacity { duration: wake ? 260ms : 0ms; delay: wake ? 520ms : 0ms; }
+                            Mono { text: State.share-received-summary; color: Theme.text-mid; overflow: elide; }
+                            if State.share-received-detail != "" : Mono {
+                                text: State.share-received-detail; color: Theme.text-mid; overflow: elide;
+                            }
+                            if State.share-received-words != "" : Mono {
+                                text: State.share-received-words; color: Theme.text-dim; overflow: elide;
+                            }
+                            Mono {
+                                text: State.share-received-plan; font-size: Theme.fs-small; overflow: elide;
+                                color: State.share-received-keepable ? Theme.text-dim : Theme.warn;
+                            }
+                        }
+                    }
+                }
                 HorizontalLayout {
                     spacing: 6px;
                     Pill { text: "all"; live: root.catalog-scope == "all"; clickable: true; clicked => { root.catalog-scope = "all"; } }
@@ -1317,6 +1599,9 @@ export component LightingPanel inherits VerticalLayout {
                     Pill { text: "data"; live: root.catalog-scope == "data"; clickable: true; clicked => { root.catalog-scope = "data"; } }
                     Pill { text: "saved (" + State.light-user-tiles.length + ")"; live: root.catalog-scope == "saved"; clickable: true; clicked => { root.catalog-scope = "saved"; } }
                     Rectangle { horizontal-stretch: 1; }
+                    // a code someone sent lands beside the shelf it will join; a file opens the same way
+                    Button { text: "paste share"; clicked => { State.paste-share(); } }
+                    Button { text: "open"; clicked => { State.open-share-file(); } }
                 }
                 if root.catalog-scope == "all" || root.catalog-scope == "motion" : TileShelf {
                     title: "EFFECTS";
@@ -1351,7 +1636,7 @@ export component LightingPanel inherits VerticalLayout {
                 if root.catalog-scope == "all" || root.catalog-scope == "saved" : TileShelf {
                     title: "YOUR EFFECTS";
                     caption: State.light-user-tiles.length == 0 ? "save a look above to keep it here"
-                        : "saved by you · click to load, \u{00d7} to delete";
+                        : "saved by you · click to load, \u{2197} to share, \u{00d7} to delete";
                     tiles: State.light-user-tiles;
                     swatches: State.light-user-swatches;
                     shelf: 3;
@@ -1361,6 +1646,7 @@ export component LightingPanel inherits VerticalLayout {
                     selected-extra: State.light-user-effect == "" ? "" : "user:" + State.light-user-effect;
                     deletable: true;
                     delete-requested(slug) => { State.delete-user-effect(slug); }
+                    share-requested(slug) => { State.share-user-effect(slug); }
                 }
             }
 

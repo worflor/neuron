@@ -23,6 +23,20 @@ pub struct UserEffect {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     pub layers: Vec<LayerDef>,
+    /// Where it came from; absent for one saved here. Local only: a share never carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+    /// Who sent an imported effect, as they wrote it; never verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit: Option<String>,
+}
+
+/// Where a saved effect came from, when it wasn't made here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Origin {
+    /// Kept from someone's share.
+    Imported,
 }
 
 /// The portable bundle uses the same document as the local store.
@@ -83,6 +97,29 @@ pub fn slugify(name: &str) -> String {
         out.pop();
     }
     out
+}
+
+/// The slug an effect named `name` is stored under: its [`slugify`]d name when that makes a usable
+/// file name, else a stand-in made from the name (one with no ASCII letters or digits, like "Ночь",
+/// or one Windows reserves), so every name can be saved and the same name finds the same file.
+#[must_use]
+pub fn slug_for(name: &str) -> String {
+    let mut slug = slugify(name);
+    if slug.len() > 120 {
+        slug.truncate(120);
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+    }
+    if slug.is_empty() {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(name.trim().to_lowercase().as_bytes());
+        slug = format!("look-{}", digest[..4].iter().map(|b| format!("{b:02x}")).collect::<String>());
+    }
+    if validate_slug(&slug).is_err() {
+        slug.push_str("-look");
+    }
+    slug
 }
 
 /// Every saved effect's `(slug, name, tags)`, sorted by name.
@@ -147,24 +184,68 @@ fn validate_layers(layers: &[LayerDef]) -> Result<(), String> {
 /// The layers are validated first: a saved effect is a look you'd want back EXACTLY as it was, so a
 /// stack that wouldn't render is refused here rather than written out and failing at paint time.
 pub fn save(name: &str, tags: &[String], layers: &[LayerDef]) -> Result<Saved, String> {
-    let slug = slugify(name);
-    if slug.is_empty() {
+    if name.trim().is_empty() {
         return Err("an effect needs a name".into());
     }
+    let slug = slug_for(name);
     validate_slug(&slug)?;
     validate_layers(layers)?;
     let dir = effects_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = effect_path(&slug);
     let replaced = path.exists();
+    // Saving over an imported effect by name keeps where it came from.
+    let (origin, credit) = load(&slug).map(|e| (e.origin, e.credit)).unwrap_or((None, None));
     let effect = UserEffect {
         name: name.trim().to_string(),
         tags: tags.iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect(),
         layers: layers.to_vec(),
+        origin,
+        credit,
     };
     let body = toml::to_string_pretty(&effect).map_err(|e| e.to_string())?;
     crate::salvage::atomic_write(&path, body.as_bytes()).map_err(|e| e.to_string())?;
     Ok(Saved { slug, replaced })
+}
+
+/// Rename a saved effect. Its file moves to the new name's slug; a name another effect already has
+/// is refused, never taken over. Returns the new slug.
+pub fn rename(slug: &str, to: &str) -> Result<String, String> {
+    validate_slug(slug)?;
+    let to = to.trim();
+    if to.is_empty() {
+        return Err("an effect needs a name".into());
+    }
+    let new_slug = slug_for(to);
+    validate_slug(&new_slug)?;
+    let mut effect = load(slug)?;
+    effect.name = to.to_string();
+    let body = toml::to_string_pretty(&effect).map_err(|e| e.to_string())?;
+    if new_slug == slug {
+        return crate::salvage::atomic_write(&effect_path(slug), body.as_bytes()).map(|()| new_slug).map_err(|e| e.to_string());
+    }
+    let dest = effect_path(&new_slug);
+    let staged = effects_dir().join(format!(".{new_slug}.{}.rename-tmp", std::process::id()));
+    crate::salvage::atomic_write(&staged, body.as_bytes()).map_err(|e| e.to_string())?;
+    // claim the new name without replacing anything, then drop the old file
+    let claimed = std::fs::hard_link(&staged, &dest).or_else(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => Err(e),
+        _ => std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, body.as_bytes())),
+    });
+    let _ = std::fs::remove_file(&staged);
+    match claimed {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("there's already an effect called '{to}'"));
+        }
+        Err(e) => return Err(format!("{}: {e}", dest.display())),
+    }
+    std::fs::remove_file(effect_path(slug)).map_err(|e| format!("{}: {e}", effect_path(slug).display()))?;
+    Ok(new_slug)
 }
 
 /// Delete a user effect by slug.
@@ -229,6 +310,12 @@ mod tests {
         assert_eq!(slugify("Aurora Borealis!"), "aurora-borealis");
         assert_eq!(slugify("My_Look"), "my-look");
         assert_eq!(slugify("---"), "", "a name with nothing nameable in it has no slug");
+        assert_eq!(slug_for("Neon Tunnel"), "neon-tunnel");
+        assert!(slug_for("Ночь").starts_with("look-"));
+        assert_eq!(slug_for("Ночь"), slug_for(" ночь "), "the same name finds the same file");
+        assert_ne!(slug_for("Ночь"), slug_for("День"));
+        assert_eq!(slug_for("CON"), "con-look");
+        assert_eq!(slug_for(&"ab ".repeat(60)).len(), 119);
     }
 
     #[test]
@@ -358,16 +445,31 @@ mod tests {
     }
 
     #[test]
+    fn a_rename_moves_the_file_and_never_takes_another_name() {
+        let _g = crate::authoring::test_run_root();
+        save("Dusk", &[], &stack()).unwrap();
+        save("Sea", &[], &stack()).unwrap();
+        assert!(rename("dusk", "sea").is_err(), "a rename never takes over another effect");
+        assert_eq!(rename("dusk", "  Evening ").unwrap(), "evening");
+        assert!(load("dusk").is_err());
+        assert_eq!(load("evening").unwrap().name, "Evening");
+        assert_eq!(rename("evening", "EVENING").unwrap(), "evening", "a case-only rename keeps the file");
+        assert_eq!(load("evening").unwrap().name, "EVENING");
+    }
+
+    #[test]
     fn unsafe_names_and_invalid_loaded_stacks_are_refused() {
         let _r = crate::authoring::test_run_root();
         for slug in ["../outside", "..\\outside", "C:/outside", "", "con", "com1", "lpt9"] {
             assert!(load(slug).is_err(), "{slug}");
             assert!(delete(slug).is_err(), "{slug}");
         }
-        assert!(save("CON", &[], &stack()).is_err());
+        // a name Windows reserves still saves, beside the device name, never as it
+        assert_eq!(save("CON", &[], &stack()).unwrap().slug, "con-look");
+        assert!(!effects_dir().join("con.toml").exists());
         assert!(save("Empty", &[], &[]).is_err());
         std::fs::create_dir_all(effects_dir()).unwrap();
-        let invalid = UserEffect { name: "Invalid".into(), tags: vec![], layers: vec![layer("unknown", (1, 2, 3), Blend::Normal)] };
+        let invalid = UserEffect { name: "Invalid".into(), tags: vec![], layers: vec![layer("unknown", (1, 2, 3), Blend::Normal)], origin: None, credit: None };
         std::fs::write(effect_path("invalid"), toml::to_string(&invalid).unwrap()).unwrap();
         assert!(load("invalid").is_err());
         delete("invalid").unwrap();
