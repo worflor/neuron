@@ -2052,7 +2052,8 @@ mod tests {
         let s = synthesize(&mock_matrix_mouse(), &ctx(0x0099, "Razer Basilisk V3")).unwrap();
         let l = s.def.lighting.as_ref().unwrap();
         assert_eq!((l.rows, l.cols), (1, 11));
-        assert_eq!(s.def.stream_wait_us, 0);
+        // the atlas adds no wait; only the measured round trip can, and a busy test host can be slow
+        assert_eq!(s.def.stream_wait_us, stream_wait_for(s.roundtrip_ms.unwrap_or(0), false, None));
         assert!(s.provenance.iter().any(|p| p.contains("1x11: mouse atlas")), "{:?}", s.provenance);
         // Viper Ultimate on its receiver: openrazer waits 59.9 ms there.
         let s = synthesize(&mock_matrix_mouse(), &ctx(0x007A, "Razer Viper Ultimate")).unwrap();

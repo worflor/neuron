@@ -1,6 +1,6 @@
 # changelog
 
-## 0.2.0 · 2026-12-01
+## 0.2.0 · 2026-12-02
 beyond Razer. try it with a Logitech mouse or keyboard, a Keychron, or any board running QMK with VIA, and it gets a row of its own when you plug it in (early, and not yet run on real hardware). looks travel now too, as a link anyone can open. the rest is a bug hunt, so keys your binds send reach games, and holds, saves and binds stay put.
 ![a keyboard in a dark room cycling through four of neuron's effects](docs/media/release-v0.2.0-teaser.webp)
 

@@ -2872,6 +2872,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 let Some(app) = w.upgrade() else { return };
                 let st = app.global::<State>();
                 let Some(share) = RECEIVED_SHARE.with(|r| r.borrow().clone()) else { return };
+                let id = neuron::share::content_id(&share.creation);
+                let effect = matches!(share.creation, neuron::share::Creation::Effect(_));
                 let weak = app.as_weak();
                 let accepted = crate::light_metadata::submit(
                     move || neuron::share::keep(&share, None)
@@ -2884,14 +2886,20 @@ pub fn install(app: &AppWindow) -> SharedRt {
                             Ok((kept, catalog)) => {
                                 install_saved_catalog(&app, catalog);
                                 library::refresh_palettes(&app);
-                                // kept while trying: the look stays on the board, it's yours now
-                                library::settle_try(&app);
-                                st.set_share_received_kept(true);
                                 let line = match kept {
                                     neuron::share::Kept::Saved { name, .. } => format!("kept '{name}'"),
-                                    neuron::share::Kept::AlreadySaved { slug } => format!("already kept, as '{}'", saved_name(&slug)),
+                                    neuron::share::Kept::AlreadySaved { slug } if effect => format!("already kept, as '{}'", saved_name(&slug)),
+                                    neuron::share::Kept::AlreadySaved { slug } => format!("already kept, as '{slug}'"),
                                 };
-                                st.set_share_received_plan(line.clone().into());
+                                // the strip may have moved on to another share, or closed, meanwhile
+                                let still = st.get_share_received()
+                                    && RECEIVED_SHARE.with(|r| r.borrow().as_ref().is_some_and(|s| neuron::share::content_id(&s.creation) == id));
+                                if still {
+                                    // kept while trying: the look stays on the board, it's yours now
+                                    library::settle_try(&app);
+                                    st.set_share_received_kept(true);
+                                    st.set_share_received_plan(line.clone().into());
+                                }
                                 st.set_status_line(line.into());
                             }
                             Err(e) => st.set_status_line(e.into()),
@@ -10401,8 +10409,8 @@ fn saved_name(slug: &str) -> String {
     neuron::user_effects::load(slug).map_or_else(|_| slug.to_string(), |e| e.name)
 }
 
-/// A share someone copied (a link or a code) wakes in neuron as soon as its window is up: the
-/// counter is cheap to read, and the clipboard is only opened after something new was copied. Only
+/// A share someone copied (a link or a code) wakes in neuron while its window is up: the counter is
+/// cheap to read, and the clipboard is only opened after something new was copied. Only
 /// text with neuron's share prefix is looked at, it never leaves this process, and the same share
 /// opens once.
 pub(crate) fn watch_clipboard(app: &AppWindow) {
@@ -10415,7 +10423,8 @@ pub(crate) fn watch_clipboard(app: &AppWindow) {
     if !st.get_clipboard_watched() {
         st.set_clipboard_watched(true);
     }
-    if CLIPBOARD_SEEN.with(|c| c.replace(Some(seq))) == Some(seq) {
+    let before = CLIPBOARD_SEEN.with(|c| c.replace(Some(seq)));
+    if before == Some(seq) {
         return;
     }
     let text = neuron::pocket::clipboard_text().filter(|t| t.len() <= 4 << 20 && neuron::share::holds_share(t));
@@ -10428,6 +10437,12 @@ pub(crate) fn watch_clipboard(app: &AppWindow) {
     match decoded {
         Ok(share) => {
             let id = neuron::share::content_id(&share.creation);
+            // on the clipboard when neuron started: a look left by the share page's "get neuron"
+            // opens, but one already kept (often your own copied link) only lights paste
+            if before.is_none() && matches!(neuron::share::plan(&share, None), Ok(neuron::share::Plan::AlreadySaved { .. })) {
+                SEEN_SHARE.with(|s| *s.borrow_mut() = Some(id));
+                return;
+            }
             if SEEN_SHARE.with(|s| s.borrow().as_deref() == Some(id.as_str())) {
                 return;
             }
@@ -10469,6 +10484,16 @@ fn import_lighting_file(app: &AppWindow, sh: &SharedRt, path: String) {
 pub(crate) fn show_received_share(app: &AppWindow, share: neuron::share::Share) {
     let st = app.global::<State>();
     mark_share_seen(&share);
+    // the same share arriving twice (copied, then opened as a link) is already here
+    let id = neuron::share::content_id(&share.creation);
+    let showing = RECEIVED_SHARE.with(|r| r.borrow().as_ref().map(|s| neuron::share::content_id(&s.creation)));
+    if st.get_share_received() && showing.as_deref() == Some(id.as_str()) {
+        return;
+    }
+    // a look still on trial from the share before goes back before this one arrives
+    if let Some(sh) = UI_SHARED.with(|s| s.borrow().clone()) {
+        library::end_try(app, &sh);
+    }
     // what it needs comes first; the sender's own words get a line of their own
     let needs = neuron::share::needs(&share);
     let mut words = Vec::new();

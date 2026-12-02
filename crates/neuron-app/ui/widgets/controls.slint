@@ -3414,6 +3414,9 @@ export component ContextMenu {
         x: root.at-x;
         y: root.at-y;
         width: 208px;
+        // a click inside must not close it, or a confirm entry could never take its second click;
+        // a chosen entry closes the menu itself
+        close-policy: close-on-click-outside;
         Rectangle {
             background: Theme.bg-2;
             border-width: Theme.hair;

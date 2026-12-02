@@ -127,7 +127,7 @@ fn valid_name(name: &str) -> Result<String, String> {
     if n.chars().count() > MAX_NAME_CHARS {
         return Err(format!("a palette name is at most {MAX_NAME_CHARS} characters"));
     }
-    if n.chars().any(crate::share::hidden_char) {
+    if crate::share::holds_hidden(n, false) {
         return Err("a palette name can't hold hidden or control characters".into());
     }
     Ok(n.to_string())
@@ -146,7 +146,16 @@ fn free_name(all: &[Palette], wanted: &str, except: Option<usize>) -> String {
     if !taken(wanted) {
         return wanted.to_string();
     }
-    (2..).map(|i| format!("{wanted} {i}")).find(|n| !taken(n)).unwrap_or_else(|| wanted.to_string())
+    // the numbered variant still has to be a valid name, so a long one gives up characters for it
+    (2..10_000)
+        .map(|i| {
+            let suffix = format!(" {i}");
+            let room = MAX_NAME_CHARS.saturating_sub(suffix.chars().count());
+            let stem: String = wanted.chars().take(room).collect();
+            format!("{}{suffix}", stem.trim_end())
+        })
+        .find(|n| !taken(n))
+        .unwrap_or_else(|| wanted.to_string())
 }
 
 /// The behaviour of a spectrum, for recognising the same palette under another name.
@@ -280,6 +289,13 @@ mod tests {
         let names: Vec<String> = list().into_iter().map(|p| p.name).collect();
         assert_eq!(names, ["Shallows", "Dusk"]);
         assert!(delete("nope").is_err());
+
+        // a taken name at the length limit still gets a numbered variant that fits
+        let long = "z".repeat(MAX_NAME_CHARS);
+        add(&long, &ramp(40), Origin::Mine, None).unwrap();
+        let Added::Saved { name, .. } = add(&long, &ramp(41), Origin::Imported, None).unwrap() else { panic!("a second look keeps") };
+        assert!(name.ends_with(" 2") && name.chars().count() <= MAX_NAME_CHARS, "{name}");
+        assert!(list().iter().any(|p| p.name == name), "the variant is still in the library when read back");
     }
 
     #[test]

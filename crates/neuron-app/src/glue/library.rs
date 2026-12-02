@@ -82,15 +82,31 @@ pub(crate) fn refresh_palettes(app: &AppWindow) {
         .collect();
     let st = app.global::<State>();
     let model = st.get_palette_chips();
+    // a field open on a chip that is no longer the same palette closes rather than act on its neighbour
+    let moved = |i: i32| {
+        usize::try_from(i).ok().is_some_and(|i| model.row_data(i).map(|c| c.name) != rows.get(i).map(|r| r.name.clone()))
+    };
+    if moved(st.get_palette_renaming()) {
+        st.set_palette_renaming(-1);
+    }
+    if moved(st.get_palette_noting()) {
+        st.set_palette_noting(-1);
+    }
     match model.as_any().downcast_ref::<VecModel<PaletteChip>>() {
-        Some(m) if m.row_count() == rows.len() => {
-            for (i, r) in rows.into_iter().enumerate() {
-                if m.row_data(i).is_none_or(|old| old.name != r.name || old.kind != r.kind || old.credit != r.credit) {
-                    m.set_row_data(i, r);
+        Some(m) => {
+            // rows update in place and the tail grows or shrinks, so chips keep their hover
+            for (i, r) in rows.iter().enumerate() {
+                if i < m.row_count() {
+                    m.set_row_data(i, r.clone());
+                } else {
+                    m.push(r.clone());
                 }
             }
+            while m.row_count() > rows.len() {
+                m.remove(m.row_count() - 1);
+            }
         }
-        _ => st.set_palette_chips(ModelRc::new(VecModel::from(rows))),
+        None => st.set_palette_chips(ModelRc::new(VecModel::from(rows))),
     }
 }
 
@@ -163,10 +179,10 @@ pub(super) fn settle_try(app: &AppWindow) {
     app.global::<State>().set_share_received_trying(false);
 }
 
-/// Put back what a try replaced, if the board is still showing the try. True when something was
-/// put back.
-pub(super) fn end_try(app: &AppWindow, sh: &SharedRt) -> bool {
-    let Some((was, rev)) = TRYING.with(|t| t.borrow_mut().take()) else { return false };
+/// End a try: put back what it replaced if the board still shows it. `None` when nothing was being
+/// tried; `Some(true)` when the old look came back, `Some(false)` when the board had moved on.
+pub(super) fn end_try(app: &AppWindow, sh: &SharedRt) -> Option<bool> {
+    let (was, rev) = TRYING.with(|t| t.borrow_mut().take())?;
     app.global::<State>().set_share_received_trying(false);
     let (now, unchanged, pid, unit) = {
         let s = sh.borrow();
@@ -174,7 +190,7 @@ pub(super) fn end_try(app: &AppWindow, sh: &SharedRt) -> bool {
     };
     if !unchanged {
         status(app, "the look has changed since the try, so it stays as it is");
-        return false;
+        return Some(false);
     }
     {
         let mut s = sh.borrow_mut();
@@ -186,7 +202,7 @@ pub(super) fn end_try(app: &AppWindow, sh: &SharedRt) -> bool {
     refresh_layers(app, sh);
     flush_lighting_save();
     crate::undo::record_lighting(super::LightingCommit { pid, unit, before: now, after: was });
-    true
+    Some(true)
 }
 
 /// The longest note the app lets a share carry: enough for a line to a friend, and it keeps a link
@@ -414,9 +430,10 @@ pub(super) fn install(app: &AppWindow, sh: &SharedRt) {
         let (w, sh) = (app.as_weak(), sh.clone());
         st.on_try_received_share(move || {
             let Some(app) = w.upgrade() else { return };
-            if end_try(&app, &sh) {
-                status(&app, "put back what was there");
-                return;
+            match end_try(&app, &sh) {
+                Some(true) => return status(&app, "put back what was there"),
+                Some(false) => return,
+                None => {}
             }
             let Some(neuron::share::Share { creation: neuron::share::Creation::Effect(effect), .. }) =
                 RECEIVED_SHARE.with(|r| r.borrow().clone())

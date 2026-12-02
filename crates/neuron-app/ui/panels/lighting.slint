@@ -1038,8 +1038,10 @@ component SpectrumEditor inherits VerticalLayout {
                 width: palettes.cell; height: palettes.cell; border-radius: Theme.radius-sm;
                 property <color> provenance: g.kind == "mine" ? Theme.accent
                     : g.kind == "imported" ? Theme.listen : Theme.text-faint;
+                // the chip a field below is renaming or noting stays lit, so the field says whose it is
+                property <bool> held: i == State.palette-renaming || i == State.palette-noting;
                 border-width: g.kind == "built-in" ? Theme.hair : 1.5px;
-                border-color: gta.has-hover ? pchip.provenance
+                border-color: gta.has-hover || pchip.held ? pchip.provenance
                     : g.kind == "built-in" ? Theme.line-soft : pchip.provenance.with-alpha(0.6);
                 clip: true;
                 animate border-color { duration: Theme.quick; }
@@ -1094,47 +1096,46 @@ component SpectrumEditor inherits VerticalLayout {
             }
             property <bool> default-hot: false;
         }
-        HorizontalLayout {
-            spacing: 6px;
-            VerticalLayout {
-                horizontal-stretch: 1;
-                alignment: center;
-                Mono {
-                    property <PaletteChip> hov: palettes.hovered >= 0 && palettes.hovered < State.palette-chips.length
-                        ? State.palette-chips[palettes.hovered] : { name: "", kind: "", credit: "" };
-                    text: self.hov.name == "" ? (ata.has-hover ? "keep this layer's palette" : palettes.default-hot ? "back to this effect's own palette" : "")
-                        : self.hov.kind == "imported" ? self.hov.name + (self.hov.credit != "" ? " \u{b7} from " + self.hov.credit : " \u{b7} kept")
-                        : self.hov.kind == "mine" ? self.hov.name + " \u{b7} yours"
-                        : self.hov.name;
-                    color: self.hov.kind == "mine" ? Theme.accent : self.hov.kind == "imported" ? Theme.listen : Theme.text-dim;
-                    font-size: Theme.fs-small;
-                    overflow: elide;
-                }
+        // the shelf's one line: it names what's hovered, and becomes the field when a palette is
+        // renamed or given a note, growing to a field's height and back
+        readout := Rectangle {
+            property <bool> renaming: State.palette-renaming >= 0 && State.palette-renaming < State.palette-chips.length;
+            property <bool> noting: !self.renaming && State.palette-noting >= 0 && State.palette-noting < State.palette-chips.length;
+            property <length> line: 14px;
+            height: self.renaming || self.noting ? Theme.row-h : self.line;
+            animate height { duration: Theme.settle; }
+            clip: true;
+            Mono {
+                x: 0px; y: 0px;
+                width: parent.width; height: readout.line;
+                property <PaletteChip> hov: palettes.hovered >= 0 && palettes.hovered < State.palette-chips.length
+                    ? State.palette-chips[palettes.hovered] : { name: "", kind: "", credit: "" };
+                text: self.hov.name == "" ? (ata.has-hover ? "keep this layer's palette" : palettes.default-hot ? "back to this effect's own palette" : "")
+                    : self.hov.kind == "imported" ? self.hov.name + (self.hov.credit != "" ? " \u{b7} from " + self.hov.credit : " \u{b7} kept")
+                    : self.hov.kind == "mine" ? self.hov.name + " \u{b7} yours"
+                    : self.hov.name;
+                color: self.hov.kind == "mine" ? Theme.accent : self.hov.kind == "imported" ? Theme.listen : Theme.text-dim;
+                font-size: Theme.fs-small;
+                overflow: elide;
+                opacity: readout.renaming || readout.noting ? 0 : 1;
+                animate opacity { duration: Theme.quick; }
             }
-        }
-        // RENAME a palette in place, under the shelf it belongs to
-        if State.palette-renaming >= 0 && State.palette-renaming < State.palette-chips.length : HorizontalLayout {
-            spacing: 8px;
-            Field {
-                field-width: 200px;
+            if readout.renaming : Field {
+                x: 0px; y: 0px;
+                width: min(parent.width, 220px); height: Theme.row-h;
                 text: State.palette-chips[State.palette-renaming].name;
                 init => { self.focus-field(); }
                 accepted(t) => { State.rename-palette(State.palette-renaming, t); }
                 changed has-focus => { if (!self.has-focus) { State.palette-renaming = -1; } }
             }
-            Rectangle {}
-        }
-        // a note to send with a palette's link, in the same place
-        if State.palette-noting >= 0 && State.palette-noting < State.palette-chips.length : HorizontalLayout {
-            spacing: 8px;
-            Field {
-                field-width: 260px;
+            if readout.noting : Field {
+                x: 0px; y: 0px;
+                width: min(parent.width, 300px); height: Theme.row-h;
                 placeholder: "a note with " + State.palette-chips[State.palette-noting].name + ", or just enter";
                 init => { self.focus-field(); }
                 accepted(t) => { State.share-palette-with-note(State.palette-noting, t); }
                 changed has-focus => { if (!self.has-focus) { State.palette-noting = -1; } }
             }
-            Rectangle {}
         }
         // Gradient interpolation is independent of the layer blend in Stack.
         if State.light-stops.length > 1 : EditorChoice {
@@ -1524,150 +1525,162 @@ export component LightingPanel inherits VerticalLayout {
                 // It arrives in three beats, after decoding has finished: a hairline pulse
                 // (receiving), the colour opening from the centre as its stops land (waking), the
                 // name and the rest settling in (awake). `share-received-wake` starts it; clearing
-                // it resets every beat instantly, so a second share replays from the top.
-                if State.share-received : Rectangle {
-                    property <bool> wake: State.share-received-wake;
-                    property <string> keep-label: State.share-received-kept
-                        ? (State.share-received-kind == "spectrum" ? "in your palettes" : "on your shelf")
-                        : !State.share-received-keepable ? "can't keep"
-                        : State.share-received-trying ? "keep it"
-                        : (State.share-received-kind == "spectrum" ? "keep palette" : "keep copy");
-                    border-radius: Theme.radius;
-                    border-width: 1px;
-                    border-color: Theme.listen-line; // it came from someone else, like a kept palette
-                    background: Theme.bg-2;
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 6px;
-                        stage := Rectangle {
-                            height: 34px;
-                            property <length> ramp-h: 22px;
-                            // receiving: a hairline draws out from the centre, then gives way
-                            Rectangle {
-                                y: (stage.ramp-h - 1px) / 2;
-                                height: 1px;
-                                width: wake ? stage.width : 0px;
-                                x: (stage.width - self.width) / 2;
-                                background: Theme.text-mid;
-                                opacity: wake ? 0.0 : 1.0;
-                                animate width { duration: wake ? 150ms : 0ms; easing: ease-out; }
-                                animate opacity { duration: wake ? 240ms : 0ms; delay: wake ? 170ms : 0ms; }
-                            }
-                            // waking: the colour opens outward from where the pulse was
-                            Rectangle {
-                                y: 0px;
-                                height: stage.ramp-h;
-                                width: wake ? stage.width : 0px;
-                                x: (stage.width - self.width) / 2;
-                                border-radius: 3px;
-                                clip: true;
-                                animate width { duration: wake ? 300ms : 0ms; delay: wake ? 150ms : 0ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1.0); }
-                                Image {
-                                    x: -parent.x;
-                                    width: stage.width;
-                                    height: stage.ramp-h;
-                                    source: State.share-received-ramp;
-                                    image-fit: fill;
+                // it resets every beat instantly, so a second share replays from the top. The strip
+                // grows into the catalog and folds away when dismissed, its words staying while it closes.
+                VerticalLayout {
+                    spacing: 0px;
+                    Rectangle {
+                        height: State.share-received ? strip.height + 16px : 0px;
+                        animate height { duration: State.share-received ? 220ms : Theme.fade-out; easing: cubic-bezier(0.2, 0.8, 0.2, 1.0); }
+                        clip: true;
+                        strip := Rectangle {
+                            x: 0px; y: 0px;
+                            width: parent.width;
+                            height: strip-body.preferred-height;
+                            property <bool> wake: State.share-received-wake;
+                            property <string> keep-label: State.share-received-kept
+                                ? (State.share-received-kind == "spectrum" ? "in your palettes" : "on your shelf")
+                                : !State.share-received-keepable ? "can't keep"
+                                : State.share-received-trying ? "keep it"
+                                : (State.share-received-kind == "spectrum" ? "keep palette" : "keep copy");
+                            border-radius: Theme.radius;
+                            border-width: 1px;
+                            border-color: Theme.listen-line; // it came from someone else, like a kept palette
+                            background: Theme.bg-2;
+                            strip-body := VerticalLayout {
+                                padding: 12px;
+                                spacing: 6px;
+                                stage := Rectangle {
+                                    height: 34px;
+                                    property <length> ramp-h: 22px;
+                                    // receiving: a hairline draws out from the centre, then gives way
+                                    Rectangle {
+                                        y: (stage.ramp-h - 1px) / 2;
+                                        height: 1px;
+                                        width: wake ? stage.width : 0px;
+                                        x: (stage.width - self.width) / 2;
+                                        background: Theme.text-mid;
+                                        opacity: wake ? 0.0 : 1.0;
+                                        animate width { duration: wake ? 150ms : 0ms; easing: ease-out; }
+                                        animate opacity { duration: wake ? 240ms : 0ms; delay: wake ? 170ms : 0ms; }
+                                    }
+                                    // waking: the colour opens outward from where the pulse was
+                                    Rectangle {
+                                        y: 0px;
+                                        height: stage.ramp-h;
+                                        width: wake ? stage.width : 0px;
+                                        x: (stage.width - self.width) / 2;
+                                        border-radius: 3px;
+                                        clip: true;
+                                        animate width { duration: wake ? 300ms : 0ms; delay: wake ? 150ms : 0ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1.0); }
+                                        Image {
+                                            x: -parent.x;
+                                            width: stage.width;
+                                            height: stage.ramp-h;
+                                            source: State.share-received-ramp;
+                                            image-fit: fill;
+                                        }
+                                    }
+                                    // each stop drops into its place, one after another
+                                    for s[i] in State.share-received-stops : Rectangle {
+                                        x: s.at * (stage.width - 1px);
+                                        y: wake ? stage.ramp-h + 3px : stage.ramp-h - 6px;
+                                        width: 1px;
+                                        height: 8px;
+                                        background: Theme.text-mid;
+                                        opacity: wake ? 1.0 : 0.0;
+                                        animate y, opacity {
+                                            duration: wake ? 260ms : 0ms;
+                                            delay: wake ? 150ms + min(i, 12) * 28ms : 0ms;
+                                            easing: cubic-bezier(0.2, 0.8, 0.2, 1.0);
+                                        }
+                                    }
                                 }
-                            }
-                            // each stop drops into its place, one after another
-                            for s[i] in State.share-received-stops : Rectangle {
-                                x: s.at * (stage.width - 1px);
-                                y: wake ? stage.ramp-h + 3px : stage.ramp-h - 6px;
-                                width: 1px;
-                                height: 8px;
-                                background: Theme.text-mid;
-                                opacity: wake ? 1.0 : 0.0;
-                                animate y, opacity {
-                                    duration: wake ? 260ms : 0ms;
-                                    delay: wake ? 150ms + min(i, 12) * 28ms : 0ms;
-                                    easing: cubic-bezier(0.2, 0.8, 0.2, 1.0);
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        // awake: the name arrives, settling from a loose set to its own
+                                        Text {
+                                            text: State.share-received-name;
+                                            color: Theme.text; font-size: Theme.fs-body; font-weight: 600;
+                                            overflow: elide;
+                                            opacity: wake ? 1.0 : 0.0;
+                                            letter-spacing: wake ? 0px : 2px;
+                                            animate opacity, letter-spacing {
+                                                duration: wake ? 300ms : 0ms; delay: wake ? 450ms : 0ms;
+                                                easing: cubic-bezier(0.2, 0.8, 0.2, 1.0);
+                                            }
+                                        }
+                                    }
+                                    // the two moves on a share, fused: look at it on the board, or keep it
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: end;
+                                        opacity: wake ? 1.0 : 0.0;
+                                        animate opacity { duration: wake ? 260ms : 0ms; delay: wake ? 520ms : 0ms; }
+                                        if State.share-received-kind == "effect" : SplitButton {
+                                            left-text: State.share-received-trying ? "put back" : "try";
+                                            right-text: keep-label;
+                                            right-primary: true;
+                                            right-enabled: State.share-received-keepable && !State.share-received-kept;
+                                            left-clicked => { State.try-received-share(); }
+                                            right-clicked => { State.keep-received-share(); }
+                                        }
+                                        if State.share-received-kind == "spectrum" : SplitButton {
+                                            left-text: "use in this layer";
+                                            left-enabled: State.light-stack-count > 0;
+                                            right-text: keep-label;
+                                            right-primary: true;
+                                            right-enabled: State.share-received-keepable && !State.share-received-kept;
+                                            left-clicked => { State.use-received-share(); }
+                                            right-clicked => { State.keep-received-share(); }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            IconButton { glyph: "\u{00d7}"; clicked => { State.dismiss-received-share(); } }
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                alignment: center;
-                                // awake: the name arrives, settling from a loose set to its own
-                                Text {
-                                    text: State.share-received-name;
-                                    color: Theme.text; font-size: Theme.fs-body; font-weight: 600;
-                                    overflow: elide;
+                                VerticalLayout {
+                                    spacing: 6px;
                                     opacity: wake ? 1.0 : 0.0;
-                                    letter-spacing: wake ? 0px : 2px;
-                                    animate opacity, letter-spacing {
-                                        duration: wake ? 300ms : 0ms; delay: wake ? 450ms : 0ms;
-                                        easing: cubic-bezier(0.2, 0.8, 0.2, 1.0);
+                                    animate opacity { duration: wake ? 260ms : 0ms; delay: wake ? 520ms : 0ms; }
+                                    Mono { text: State.share-received-summary; color: Theme.text-mid; overflow: elide; }
+                                    if State.share-received-detail != "" : Mono {
+                                        text: State.share-received-detail; color: Theme.text-mid; overflow: elide;
+                                    }
+                                    if State.share-received-words != "" : Mono {
+                                        text: State.share-received-words; color: Theme.text-dim; overflow: elide;
+                                    }
+                                    Mono {
+                                        text: State.share-received-plan; font-size: Theme.fs-small; overflow: elide;
+                                        color: State.share-received-keepable ? Theme.text-dim : Theme.warn;
                                     }
                                 }
                             }
-                            // the two moves on a share, fused: look at it on the board, or keep it
-                            HorizontalLayout {
-                                spacing: 8px;
-                                alignment: end;
-                                opacity: wake ? 1.0 : 0.0;
-                                animate opacity { duration: wake ? 260ms : 0ms; delay: wake ? 520ms : 0ms; }
-                                if State.share-received-kind == "effect" : SplitButton {
-                                    left-text: State.share-received-trying ? "put back" : "try";
-                                    right-text: keep-label;
-                                    right-primary: true;
-                                    right-enabled: State.share-received-keepable && !State.share-received-kept;
-                                    left-clicked => { State.try-received-share(); }
-                                    right-clicked => { State.keep-received-share(); }
-                                }
-                                if State.share-received-kind == "spectrum" : SplitButton {
-                                    left-text: "use in this layer";
-                                    left-enabled: State.light-stack-count > 0;
-                                    right-text: keep-label;
-                                    right-primary: true;
-                                    right-enabled: State.share-received-keepable && !State.share-received-kept;
-                                    left-clicked => { State.use-received-share(); }
-                                    right-clicked => { State.keep-received-share(); }
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    IconButton { glyph: "\u{00d7}"; clicked => { State.dismiss-received-share(); } }
-                                }
-                            }
-                        }
-                        VerticalLayout {
-                            spacing: 6px;
-                            opacity: wake ? 1.0 : 0.0;
-                            animate opacity { duration: wake ? 260ms : 0ms; delay: wake ? 520ms : 0ms; }
-                            Mono { text: State.share-received-summary; color: Theme.text-mid; overflow: elide; }
-                            if State.share-received-detail != "" : Mono {
-                                text: State.share-received-detail; color: Theme.text-mid; overflow: elide;
-                            }
-                            if State.share-received-words != "" : Mono {
-                                text: State.share-received-words; color: Theme.text-dim; overflow: elide;
-                            }
-                            Mono {
-                                text: State.share-received-plan; font-size: Theme.fs-small; overflow: elide;
-                                color: State.share-received-keepable ? Theme.text-dim : Theme.warn;
-                            }
                         }
                     }
-                }
-                HorizontalLayout {
-                    spacing: 6px;
-                    Pill { text: "all"; live: root.catalog-scope == "all"; clickable: true; clicked => { root.catalog-scope = "all"; } }
-                    Pill { text: "motion"; live: root.catalog-scope == "motion"; clickable: true; clicked => { root.catalog-scope = "motion"; } }
-                    Pill { text: "keys"; live: root.catalog-scope == "keys"; clickable: true; clicked => { root.catalog-scope = "keys"; } }
-                    Pill { text: "data"; live: root.catalog-scope == "data"; clickable: true; clicked => { root.catalog-scope = "data"; } }
-                    Pill { text: "saved (" + State.light-user-tiles.length + ")"; live: root.catalog-scope == "saved"; clickable: true; clicked => { root.catalog-scope = "saved"; } }
-                    Rectangle { horizontal-stretch: 1; }
-                    // bringing a look in, one control: paste wakes when the clipboard holds a share (where
-                    // the clipboard can't be watched it simply stays live); open takes a share file or a
-                    // Synapse/Chroma export, whichever was picked
-                    SplitButton {
-                        left-text: "paste";
-                        right-text: "open\u{2026}";
-                        left-enabled: !State.clipboard-watched || State.share-on-clipboard;
-                        left-ready: State.share-on-clipboard;
-                        left-clicked => { State.paste-share(); }
-                        right-clicked => { State.open-share-file(); }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Pill { text: "all"; live: root.catalog-scope == "all"; clickable: true; clicked => { root.catalog-scope = "all"; } }
+                        Pill { text: "motion"; live: root.catalog-scope == "motion"; clickable: true; clicked => { root.catalog-scope = "motion"; } }
+                        Pill { text: "keys"; live: root.catalog-scope == "keys"; clickable: true; clicked => { root.catalog-scope = "keys"; } }
+                        Pill { text: "data"; live: root.catalog-scope == "data"; clickable: true; clicked => { root.catalog-scope = "data"; } }
+                        Pill { text: "saved (" + State.light-user-tiles.length + ")"; live: root.catalog-scope == "saved"; clickable: true; clicked => { root.catalog-scope = "saved"; } }
+                        Rectangle { horizontal-stretch: 1; }
+                        // bringing a look in, one control: paste wakes when the clipboard holds a share (where
+                        // the clipboard can't be watched it simply stays live); open takes a share file or a
+                        // Synapse/Chroma export, whichever was picked
+                        SplitButton {
+                            left-text: "paste";
+                            right-text: "open\u{2026}";
+                            left-enabled: !State.clipboard-watched || State.share-on-clipboard;
+                            left-ready: State.share-on-clipboard;
+                            left-clicked => { State.paste-share(); }
+                            right-clicked => { State.open-share-file(); }
+                        }
                     }
                 }
                 if root.catalog-scope == "all" || root.catalog-scope == "motion" : TileShelf {

@@ -205,8 +205,8 @@ fn post_shares_from_args() {
     // a link launch carries one share, in its URL; nothing after it is read
     let args: Vec<String> = std::env::args().skip(1).take(if link_launch() { 1 } else { usize::MAX }).collect();
     for arg in args {
-        let text = if neuron::share::holds_share(&arg) {
-            arg
+        let posted = if neuron::share::holds_share(&arg) {
+            neuron::share::post_to_inbox(&arg)
         } else if std::path::Path::new(&arg).extension().is_some_and(|x| x.eq_ignore_ascii_case(neuron::share::FILE_EXTENSION)) {
             use std::io::Read as _;
             let mut text = String::new();
@@ -214,11 +214,12 @@ fn post_shares_from_args() {
                 eprintln!("neuron-app: couldn't open {arg}: {e}");
                 continue;
             }
-            text
+            // opened as a share, so even one that won't read goes through, for the app to say why
+            neuron::share::post_file_to_inbox(&text)
         } else {
             continue;
         };
-        if let Err(e) = neuron::share::post_to_inbox(&text) {
+        if let Err(e) = posted {
             eprintln!("neuron-app: {e}");
         }
     }
@@ -1205,6 +1206,7 @@ fn apply_live_commands(
                 glue::refresh_rhythms(app, sh);
                 glue::refresh_badges(app, sh);
                 glue::refresh_macro_catalog(app);
+                glue::library::refresh_palettes(app);
                 let feel = neuron::feel::FeelConfig::load();
                 st.set_feel_hold_ms(feel.hold_ms as i32);
                 st.set_feel_gap_ms(feel.gap_ms as i32);

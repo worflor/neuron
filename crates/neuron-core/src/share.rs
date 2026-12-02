@@ -177,14 +177,26 @@ pub fn hidden_char(c: char) -> bool {
         || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{061c}' | '\u{feff}' | '\u{00ad}')
 }
 
+/// Whether `text` holds a [`hidden_char`] (a line break counts only when `lines` is false). A zero-width
+/// joiner between two pictographs is allowed: it is how an emoji like 👩‍💻 is built, and it shows.
+#[must_use]
+pub fn holds_hidden(text: &str, lines: bool) -> bool {
+    let pictograph = |c: Option<char>| c.is_some_and(|c| c >= '\u{2190}' && !hidden_char(c));
+    let chars: Vec<char> = text.chars().collect();
+    chars.iter().enumerate().any(|(i, &c)| match c {
+        '\n' if lines => false,
+        '\u{200d}' => !(pictograph(i.checked_sub(1).map(|j| chars[j])) && pictograph(chars.get(i + 1).copied())),
+        c => hidden_char(c),
+    })
+}
+
 /// Text a share carries, trimmed and bounded. Only a note may run over more than one line.
 fn bounded_text(field: &str, value: Option<&str>, max: usize) -> Result<Option<String>, ShareError> {
     let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else { return Ok(None) };
     if v.chars().count() > max {
         return Err(ShareError::TooLarge(format!("the {field} is over {max} characters")));
     }
-    let multiline = field == "note";
-    if v.chars().any(|c| hidden_char(c) && !(multiline && c == '\n')) {
+    if holds_hidden(v, field == "note") {
         return Err(ShareError::Invalid(format!("the {field} holds hidden or control characters")));
     }
     Ok(Some(v.to_string()))
@@ -552,6 +564,20 @@ pub fn post_to_inbox(text: &str) -> Result<(), ShareError> {
             return Err(e);
         }
     }
+    write_inbox(text)
+}
+
+/// Leave a `.neuronshare` file's contents for the running app, whether or not they read: the file
+/// was opened as a share, so one that is damaged or from a newer neuron still reaches the app, which
+/// says why it can't be shown.
+pub fn post_file_to_inbox(text: &str) -> Result<(), ShareError> {
+    if text.len() > 4 * MAX_DECODED {
+        return Err(ShareError::TooLarge(format!("{} bytes of input", text.len())));
+    }
+    write_inbox(text)
+}
+
+fn write_inbox(text: &str) -> Result<(), ShareError> {
     let dir = inbox_dir();
     std::fs::create_dir_all(&dir).map_err(|e| ShareError::Store(format!("{}: {e}", dir.display())))?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -656,19 +682,33 @@ fn same_look(effect: &UserEffect) -> Result<Option<String>, ShareError> {
     }))
 }
 
-/// A free shelf slot for `wanted`: the name and its file's slug, else "name 2" at "slug-2", and so on.
-/// The flag says the name had to change.
+/// A free shelf slot for `wanted`: the name and its file's slug, else "name 2", "name 3" and so on.
+/// Each numbered name is stored at its own [`slug_for`](crate::user_effects::slug_for), so saving or
+/// finding it by name later reaches the same file; a long name is shortened until its slug still
+/// carries the number. The flag says the name had to change.
 fn free_slot(wanted: &str) -> (String, String, bool) {
+    use crate::user_effects::{effect_path, slug_for, slugify};
     let base = wanted.trim();
-    let slug = crate::user_effects::slug_for(base);
-    let taken = |s: &str| crate::user_effects::effect_path(s).exists();
+    let slug = slug_for(base);
+    let taken = |s: &str| effect_path(s).exists();
     if !taken(&slug) {
         return (base.to_string(), slug, false);
     }
-    (2..)
-        .map(|i| (format!("{base} {i}"), format!("{slug}-{i}")))
-        .find(|(_, s)| !taken(s))
-        .map_or((base.to_string(), slug.clone(), false), |(n, s)| (n, s, true))
+    for i in 2..10_000 {
+        let suffix = format!(" {i}");
+        let mut stem = base.to_string();
+        let mut name = format!("{stem}{suffix}");
+        while slugify(&name).len() > 120 && !stem.is_empty() {
+            stem.pop();
+            stem.truncate(stem.trim_end().len());
+            name = format!("{stem}{suffix}");
+        }
+        let numbered = slug_for(&name);
+        if !taken(&numbered) {
+            return (name, numbered, true);
+        }
+    }
+    (base.to_string(), slug, false)
 }
 
 /// The name a kept spectrum gets in the palette library: the first line, cut to the library's length.
@@ -967,7 +1007,9 @@ mod tests {
         assert!(to_code(&s).is_err());
         s.note = Some("two\nlines".into());
         assert!(to_code(&s).is_ok(), "a note may wrap");
-        for sneaky in ["Mira\u{202e}gnp.exe", "Mi\u{200b}ra", "line\nbreak"] {
+        s.note = Some("for you \u{1f469}\u{200d}\u{1f4bb} and \u{1f3f3}\u{fe0f}\u{200d}\u{1f308}".into());
+        assert!(to_code(&s).is_ok(), "an emoji built with a joiner is a note's own words");
+        for sneaky in ["Mira\u{202e}gnp.exe", "Mi\u{200b}ra", "Mi\u{200d}ra", "\u{200d}\u{1f308}", "line\nbreak"] {
             s.credit = Some(sneaky.into());
             assert!(to_code(&s).is_err(), "{sneaky:?} travels as a credit");
         }
@@ -989,6 +1031,13 @@ mod tests {
             assert_eq!(kept, name, "the name is kept as written");
             assert!(crate::user_effects::list().unwrap().iter().any(|(sl, n, _)| sl == &slug && n == name), "{name} is on the shelf");
             assert_eq!(keep(&s, None).unwrap(), Kept::AlreadySaved { slug: slug.clone() }, "{name} twice is one look");
+            // the same name with another look is a numbered copy, stored where its own name finds it
+            let other = effect(name, if pattern == "axis" { "radial" } else { "axis" });
+            let Kept::Saved { slug: copy, name: copy_name } = keep(&other, None).unwrap() else { panic!("{name} keeps a copy") };
+            assert_ne!(copy, slug);
+            assert_eq!(crate::user_effects::slug_for(&copy_name), copy, "{copy_name} is found by its name");
+            assert!(crate::user_effects::list().unwrap().iter().any(|(sl, ..)| sl == &copy), "{copy_name} is on the shelf");
+            crate::user_effects::delete(&copy).unwrap();
             crate::user_effects::delete(&slug).unwrap();
         }
         let long = Share { creation: Creation::Spectrum { name: "y".repeat(128), spectrum: crate::spectrum::rainbow() }, credit: None, note: None };
