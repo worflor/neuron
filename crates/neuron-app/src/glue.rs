@@ -10410,9 +10410,9 @@ fn saved_name(slug: &str) -> String {
 }
 
 /// A share someone copied (a link or a code) wakes in neuron while its window is up: the counter is
-/// cheap to read, and the clipboard is only opened after something new was copied. Only
-/// text with neuron's share prefix is looked at, it never leaves this process, and the same share
-/// opens once.
+/// cheap to read, and the clipboard is only opened after something new was copied, for its text
+/// alone. Only text with neuron's share prefix is looked at, it never leaves this process, and the
+/// same share opens once.
 pub(crate) fn watch_clipboard(app: &AppWindow) {
     let st = app.global::<State>();
     let seq = neuron::pocket::clipboard_sequence();
@@ -10427,7 +10427,7 @@ pub(crate) fn watch_clipboard(app: &AppWindow) {
     if before == Some(seq) {
         return;
     }
-    let text = neuron::pocket::clipboard_text().filter(|t| t.len() <= 4 << 20 && neuron::share::holds_share(t));
+    let text = neuron::pocket::clipboard_text_within(4 << 20).filter(|t| neuron::share::holds_share(t));
     let Some(text) = text else {
         st.set_share_on_clipboard(false);
         return;

@@ -1213,16 +1213,27 @@ fn read_clip_state() -> ClipState {
     read_clip_snapshot().0
 }
 
-/// The clipboard's plain text (Unicode or ANSI), if any — the in-memory test clipboard if
-/// installed, else the OS. Read-only.
+/// The clipboard's plain text, if any: the in-memory test clipboard if installed, else the OS.
+/// Read-only, and only the text is read: the clipboard is opened for that one format, never
+/// snapshotted whole, and text over the pocket limit reads as none.
 pub fn clipboard_text() -> Option<String> {
-    match read_clip_state() {
+    clipboard_text_within(MAX_POCKET_BYTES)
+}
+
+/// [`clipboard_text`], for text of at most `max_bytes` (as the OS stores it); longer reads as none.
+pub fn clipboard_text_within(max_bytes: usize) -> Option<String> {
+    let faked = fake_clip().lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some();
+    if !faked {
+        return imp::read_text(max_bytes);
+    }
+    let text = match read_clip_state() {
         ClipState::Carryable(p) => p.text().or_else(|| {
             p.get(CF_TEXT)
                 .map(|b| String::from_utf8_lossy(b).trim_end_matches('\0').to_string())
         }),
         ClipState::Empty | ClipState::Busy | ClipState::Uncarryable => None,
-    }
+    };
+    text.filter(|t| t.len() <= max_bytes)
 }
 
 /// The clipboard's text for the BOUND macro broker. It and [`macro_clipboard_set`] go through
@@ -1452,7 +1463,7 @@ mod imp {
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-        GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+        GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -1476,6 +1487,40 @@ mod imp {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         false
+    }
+
+    /// The clipboard's Unicode text and nothing else (Windows supplies it for ANSI text too). None
+    /// when there is no text, the clipboard stays busy, or the text is over `max` bytes.
+    pub fn read_text(max: usize) -> Option<String> {
+        // SAFETY: IsClipboardFormatAvailable reads the format list without opening the clipboard.
+        if unsafe { IsClipboardFormatAvailable(super::CF_UNICODETEXT) } == 0 {
+            return None;
+        }
+        let _guard = crate::clipboard::clipboard_guard();
+        // SAFETY: this thread owns the process clipboard lock and keeps the clipboard open while it
+        // reads the one clipboard-owned handle, then closes it before returning.
+        unsafe {
+            if !open_clipboard_retry(ptr::null_mut()) {
+                return None;
+            }
+            let h = GetClipboardData(super::CF_UNICODETEXT); // owned by the clipboard: do not free
+            let p = if h.is_null() { ptr::null_mut() } else { GlobalLock(h) };
+            let text = if p.is_null() {
+                None
+            } else {
+                let size = GlobalSize(h);
+                // SAFETY: GlobalSize bounds the locked block, and `p` is its live, aligned address.
+                let out = (size <= max).then(|| {
+                    let units = std::slice::from_raw_parts(p as *const u16, size / 2);
+                    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+                    String::from_utf16_lossy(&units[..end])
+                });
+                GlobalUnlock(h);
+                out
+            };
+            CloseClipboard();
+            text
+        }
     }
 
     /// Read the whole clipboard WITHOUT changing it. Distinguishes truly empty from "has content we
@@ -1641,6 +1686,9 @@ mod imp {
     pub fn read_clip_snapshot() -> (ClipState, u64) {
         (ClipState::Empty, 0)
     }
+    pub fn read_text(_max: usize) -> Option<String> {
+        None
+    }
     pub fn set_clipboard_if_sequence(_p: &Pocket, _expected: u64, _rollback: &Pocket, _require_armed: bool) -> Result<(), super::ImpWriteError> {
         Err(super::ImpWriteError::Busy)
     }
@@ -1689,6 +1737,18 @@ mod tests {
         }
         assert!(validate_slot_name("notes-2").is_ok());
         assert!(validate_slot_name("").is_ok());
+    }
+
+    #[test]
+    fn clipboard_text_within_reads_text_up_to_its_limit_only() {
+        let _lock = CLIP_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        testclip::install_text("neuron-share:v1:abc");
+        assert_eq!(clipboard_text_within(64).as_deref(), Some("neuron-share:v1:abc"));
+        assert_eq!(clipboard_text_within(8), None, "text over the limit reads as none");
+        assert_eq!(clipboard_text().as_deref(), Some("neuron-share:v1:abc"));
+        testclip::install_empty();
+        assert_eq!(clipboard_text_within(64), None);
+        testclip::uninstall();
     }
 
     #[test]
