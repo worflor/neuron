@@ -10,7 +10,7 @@
 //!
 //! This is a port of Luma's core v4.1 to v4.6 (layout 5, the revision 3 runtime) from its bridge
 //! specification, for stops on a line. The network is data. Neuron ships Luma-T, Luma's core v4.6
-//! with taste head v7 ([`Learned::builtin`]); a `.lumacore` bundle in the models folder replaces
+//! with calibrated spreads and taste head v7 ([`Learned::builtin`]); a `.lumacore` bundle in the models folder replaces
 //! it ([`Learned::open`]), for trying another checkpoint. Each stop becomes one token (its
 //! colour, position, flags, the colour its neighbours imply and what it was before the edit) and
 //! each pair of stops a few numbers about how far apart they sit, which bias attention. A request
@@ -406,6 +406,10 @@ pub struct Learned {
     open_heads: usize,
     cone: f64,
     sigma: [f64; 2],
+    /// Spread calibration, `(stops, factor)` by stop count: every mixture spread of a palette with
+    /// that many stops is multiplied by the factor, interpolated between counts and held beyond
+    /// them. Empty for a bundle without one. Scores and densities read it; keep evidence does not.
+    spread: Vec<(f64, f64)>,
     merge: f64,
     /// Nats by which a move must outweigh "leave it" on a stop that shows a colour.
     favour: f64,
@@ -655,6 +659,18 @@ impl Learned {
         if sigma.iter().any(|s| *s <= 0.0) {
             return Err("bundle config: sigma".into());
         }
+        let spread = match &config["spread"] {
+            serde_json::Value::Null => Vec::new(),
+            serde_json::Value::Object(table) => {
+                let mut pairs = table.iter().map(|(stops, factor)| {
+                    let stops = stops.parse::<u32>().ok().filter(|n| *n > 0).ok_or("bundle config: spread")?;
+                    Ok((f64::from(stops), at_least(number(factor, "spread")?, f64::MIN_POSITIVE, "spread")?))
+                }).collect::<Result<Vec<_>, String>>()?;
+                pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+                pairs
+            }
+            _ => return Err("bundle config: spread".into()),
+        };
         let bias = linear("bias.0", None, PAIR)?;
         let lanes = bias.bias.len();
         let token = linear("style.token.0", None, 4)?;
@@ -674,6 +690,7 @@ impl Learned {
             open_heads: config["open_heads"].as_u64().unwrap_or(0).min(heads as u64) as usize,
             cone: at_least(optional(&config["cone"], "cone", 0.5)?, 0.0, "cone")?,
             sigma,
+            spread,
             merge,
             favour: optional(&config["favour"], "favour", 0.0)?,
             duplicate: at_least(optional(&policy["duplicate"], "policy.duplicate", merge)?, 0.0, "policy.duplicate")?,
@@ -881,6 +898,7 @@ impl Learned {
             }
         }
         let (low, high) = (self.sigma[0].ln(), self.sigma[1].ln());
+        let widen = self.spread_factor(n);
         let outs = self.head[1].apply_all(&self.head[0].apply_all(&x.iter().map(|row| norm(row, &self.norm)).collect::<Vec<_>>()).into_iter().map(gelu).collect::<Vec<_>>());
         outs.into_iter().zip(tokens).map(|(out, token)| {
             // a stop without a colour starts from what its neighbours imply
@@ -889,9 +907,23 @@ impl Learned {
             Mixture {
                 logits: out[..=k].to_vec(),
                 means: (0..=k).map(|c| if c < k { std::array::from_fn(|d| base[d] + out[k + 1 + 3 * c + d] / SCALE[d]) } else { base }).collect(),
-                sigmas: (0..=k).map(|c| std::array::from_fn(|d| (low + (high - low) / (1.0 + (-out[4 * k + 1 + 3 * c + d]).exp())).exp())).collect(),
+                sigmas: (0..=k).map(|c| std::array::from_fn(|d| (low + (high - low) / (1.0 + (-out[4 * k + 1 + 3 * c + d]).exp())).exp() * widen)).collect(),
             }
         }).collect()
+    }
+
+    /// The spread calibration's factor for a palette of `stops`: `numpy.interp` over the table.
+    fn spread_factor(&self, stops: usize) -> f64 {
+        let n = stops as f64;
+        match (self.spread.first(), self.spread.last()) {
+            (None, _) | (_, None) => 1.0,
+            (Some(first), _) if n <= first.0 => first.1,
+            (_, Some(last)) if n >= last.0 => last.1,
+            // the segment whose left end is at or below `n`, in numpy's own arithmetic
+            _ => self.spread.windows(2).find(|w| w[0].0 <= n && n < w[1].0).map_or(1.0, |w| {
+                (w[1].1 - w[0].1) / (w[1].0 - w[0].0) * (n - w[0].0) + w[0].1
+            }),
+        }
     }
 
     fn run(&self, inp: &Inputs, positions: &[f64], condition: &Condition) -> Vec<Mixture> {
@@ -1693,12 +1725,12 @@ mod tests {
 
     /// The same check for a trained bundle against the vectors Luma publishes with it. Point
     /// `NEURON_LUMA_BRIDGE` at the folder holding `<core>.lumacore` and `golden-<version>.jsonl`
-    /// (`NEURON_LUMA_CORE` names the core, `core-v4.6` by default).
+    /// (`NEURON_LUMA_CORE` names the core, `core-v4.6-cal` by default).
     #[test]
     #[ignore = "needs a Luma bridge folder in NEURON_LUMA_BRIDGE"]
     fn matches_luma_vectors() {
         let folder = std::path::PathBuf::from(std::env::var_os("NEURON_LUMA_BRIDGE").expect("NEURON_LUMA_BRIDGE"));
-        let core = std::env::var("NEURON_LUMA_CORE").unwrap_or_else(|_| "core-v4.6".into());
+        let core = std::env::var("NEURON_LUMA_CORE").unwrap_or_else(|_| "core-v4.6-cal".into());
         let model = Learned::parse(&std::fs::read(folder.join(format!("{core}.lumacore"))).unwrap()).unwrap();
         let started = std::time::Instant::now();
         let seen = check(&model, &std::fs::read_to_string(folder.join(format!("golden-{}.jsonl", core.trim_start_matches("core-")))).unwrap());
@@ -1792,13 +1824,13 @@ mod tests {
     /// The taste head against the vectors Luma publishes with it: every reading, both token groups,
     /// the scores, a person's term and the decision. `NEURON_LUMA_BRIDGE` holds the core and the head
     /// (`NEURON_LUMA_TASTE` names the head, `taste-head-v7` by default, and `NEURON_LUMA_CORE` its core,
-    /// `core-v4.6`) with their vectors.
+    /// `core-v4.6-cal`) with their vectors.
     #[test]
     #[ignore = "needs a Luma bridge folder in NEURON_LUMA_BRIDGE"]
     fn matches_luma_taste_vectors() {
         let folder = std::path::PathBuf::from(std::env::var_os("NEURON_LUMA_BRIDGE").expect("NEURON_LUMA_BRIDGE"));
         let head = std::env::var("NEURON_LUMA_TASTE").unwrap_or_else(|_| "taste-head-v7".into());
-        let core = std::env::var("NEURON_LUMA_CORE").unwrap_or_else(|_| "core-v4.6".into());
+        let core = std::env::var("NEURON_LUMA_CORE").unwrap_or_else(|_| "core-v4.6-cal".into());
         let mut model = Learned::parse(&std::fs::read(folder.join(format!("{core}.lumacore"))).unwrap()).unwrap();
         model.attach(Taste::parse(&std::fs::read(folder.join(format!("{head}.lumataste"))).unwrap()).unwrap()).unwrap();
         let taste = model.taste.take().unwrap();
@@ -1812,6 +1844,55 @@ mod tests {
         let want: Vec<f64> = journal["weights"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
         let got = person.weights();
         assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-9), "a person's weights from their journal: {got:?} vs {want:?}");
+    }
+
+    /// `bundle` with its header JSON changed by `change` and laid out again; the payload and its
+    /// hash stay as they were.
+    fn with_header(bundle: &[u8], change: &dyn Fn(&mut serde_json::Value)) -> Vec<u8> {
+        let len = u32::from_le_bytes(bundle[12..16].try_into().unwrap()) as usize;
+        let payload = &bundle[(16 + len).div_ceil(64) * 64..];
+        let mut doc: serde_json::Value = serde_json::from_slice(&bundle[16..16 + len]).unwrap();
+        change(&mut doc);
+        let header = serde_json::to_vec(&doc).unwrap();
+        let mut out = bundle[..12].to_vec();
+        out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        out.extend_from_slice(&header);
+        out.resize(out.len().div_ceil(64) * 64, 0);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// A spread table widens every spread of a palette by its stop count's factor, interpolated
+    /// between counts and held beyond them, and leaves means and weights alone; a table that is
+    /// not counts and positive numbers is refused.
+    #[test]
+    fn a_spread_table_widens_spreads_by_stop_count() {
+        let plain = Learned::parse(SMALL).unwrap();
+        let style = plain.style_vector(&[]);
+        let table = serde_json::json!({"3": 2.0, "5": 1.0, "9": 1.5});
+        let wide = Learned::parse(&with_header(SMALL, &|doc| doc["config"]["spread"] = table.clone())).unwrap();
+        for (stops, factor) in [(2, 2.0), (3, 2.0), (4, 1.5), (5, 1.0), (7, 1.25), (9, 1.5), (12, 1.5)] {
+            let rgb: Vec<[f64; 3]> = (0..stops).map(|i| [0.1 + 0.08 * i as f64, 0.5, 0.9 - 0.07 * i as f64]).collect();
+            let positions: Vec<f64> = (0..stops).map(|i| 2.0 * i as f64 / (stops - 1) as f64 - 1.0).collect();
+            let (pins, scope) = (vec![false; stops], vec![true; stops]);
+            let ask = Ask {
+                task: Task::Refine, rgb: &rgb, before: None, positions: &positions, pins: &pins, scope: &scope,
+                active: Some(1), recent: &[], radius: None, count: 3, intent: None, style: &style,
+            };
+            let inp = inputs(&ask, &scope, false);
+            let condition = Condition { intent: None, style: &style };
+            for (a, b) in plain.run(&inp, &positions, &condition).iter().zip(wide.run(&inp, &positions, &condition)) {
+                assert_eq!(a.logits, b.logits);
+                assert_eq!(a.means, b.means);
+                for (x, y) in a.sigmas.iter().flatten().zip(b.sigmas.iter().flatten()) {
+                    assert!((y / x - factor).abs() < 1e-12, "{stops} stops: {y} / {x} is not {factor}");
+                }
+            }
+        }
+        for bad in [serde_json::json!({"3": 0.0}), serde_json::json!({"three": 2.0}), serde_json::json!({"0": 2.0}),
+                    serde_json::json!({"3": "2"}), serde_json::json!([2.0])] {
+            assert!(Learned::parse(&with_header(SMALL, &|doc| doc["config"]["spread"] = bad.clone())).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1900,7 +1981,7 @@ mod tests {
     #[test]
     fn the_builtin_model_is_luma_t_with_its_taste_head() {
         let model = Learned::builtin();
-        assert_eq!(model.name(), "core-v4.6");
+        assert_eq!(model.name(), "core-v4.6-cal");
         assert_eq!(model.taste().map(Taste::name), Some("taste-head-v7"));
         assert!(model.answers_alone(), "its taste head's keep is the answer");
         assert_eq!(model.learning(), Some(Learning { decided: 0, needed: 3, known: false }));
@@ -1915,7 +1996,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let model = Learned::open(&folder);
-        assert!(model.name() == "core-v4.6" && model.notes().is_empty(), "{:?}", model.notes());
+        assert!(model.name() == "core-v4.6-cal" && model.notes().is_empty(), "{:?}", model.notes());
         let journal: serde_json::Value = serde_json::from_str(SMALL_JOURNAL).unwrap();
         let lines: Vec<&str> = journal["journal"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
         std::fs::write(folder.join(taste::JOURNAL), lines[..4].join("\n")).unwrap();
@@ -1930,12 +2011,12 @@ mod tests {
         // a bundle in the folder is used instead, with no head unless one sits beside it
         std::fs::write(folder.join(BUNDLE), SMALL).unwrap();
         let mine = Learned::open(&folder);
-        assert!(mine.name() != "core-v4.6" && mine.taste().is_none() && mine.notes().is_empty());
+        assert!(mine.name() != "core-v4.6-cal" && mine.taste().is_none() && mine.notes().is_empty());
         // one that cannot be read is passed over, and says so
         std::fs::write(folder.join(BUNDLE), &SMALL[..100]).unwrap();
         let fallback = Learned::open(&folder);
         let _ = std::fs::remove_dir_all(&folder);
-        assert_eq!(fallback.name(), "core-v4.6");
+        assert_eq!(fallback.name(), "core-v4.6-cal");
         assert!(fallback.knows_the_person(), "the journal still teaches the built-in model");
         assert!(fallback.notes().iter().any(|n| n.contains("built-in")), "{:?}", fallback.notes());
     }

@@ -12,6 +12,7 @@ beyond Razer. try it with a Logitech mouse or keyboard, a Keychron, or any board
 
 ### better
 - **not just Razer.** Logitech mice and keyboards (plugged in or on a receiver) and QMK boards with VIA get a row with their name, battery, DPI, brightness and colour.
+- **Luma-T on short palettes.** its colour model was too sure of itself when a palette has only a few stops. it now widens its guesses by how many stops there are, and in simulated editing sessions that made its offers more useful when you recolour a stop. nobody has judged it in use yet. a much bigger Luma-T update is coming soon.
 - **one neuron at a time.** opening it again brings the running one forward.
 - **quiet devices.** a device that doesn't answer shows up straight away, with **try again**.
 - **dark keyboards.** a keyboard whose lighting never answered says so on its row. (#33, #23)
