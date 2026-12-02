@@ -426,7 +426,8 @@ def main():
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(tl.FPS), "-i", os.path.join(out, "c_%04d.png")]
     if os.path.exists(music):
         cmd += ["-i", music, "-shortest", "-c:a", "aac", "-b:a", "192k"]
-    cmd += ["-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-movflags", "+faststart", mp4]
+    # grain changes every frame, so it is the bitrate: CRF 22 on the slow preset keeps it as grain
+    cmd += ["-c:v", "libx264", "-preset", "slow", "-crf", "22", "-pix_fmt", "yuv420p", "-movflags", "+faststart", mp4]
     subprocess.run(cmd, check=True)
     webp = os.path.join(tl.OUT, "neuron-0.2.0-teaser.webp")
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(tl.FPS), "-i", os.path.join(out, "c_%04d.png"),
