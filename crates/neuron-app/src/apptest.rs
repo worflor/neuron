@@ -1498,6 +1498,145 @@ fn the_palette_shelf_and_tile_rename_draw() {
     assert_eq!(neuron::palettes::list()[0].name, "kept");
 }
 
+/// Run the event loop for `ms`, so work handed to a worker reports back and animations play.
+fn pump(ms: u64) {
+    let stop = slint::Timer::default();
+    stop.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(ms), || { let _ = slint::quit_event_loop(); });
+    let _ = slint::run_event_loop();
+}
+
+/// A share from both ends, in order: a note on its way with a saved look's link, the link copied,
+/// a friend's look arriving with their words and brought into view, tried on the board, kept as a new look, and a friend's palette
+/// kept onto the shelf with its own hairline. `NEURON_INSPECTOR_SHOTS` keeps a frame of each step.
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn a_share_goes_out_and_a_friends_comes_in() {
+    let _cwd = crate::testsupport::cwd_guard("share_flow");
+    // the event loop opens the native window, which needs the STA apartment main() sets up first
+    #[cfg(windows)]
+    // SAFETY: OleInitialize takes a null reserved pointer; on a thread already in an apartment it
+    // returns an error code and changes nothing.
+    unsafe {
+        windows_sys::Win32::System::Ole::OleInitialize(std::ptr::null_mut());
+    }
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let layer = |p: &str| neuron::pattern::preset_layer(p).expect("a preset");
+    neuron::user_effects::save("after hours", &[], &[layer("starlight")]).unwrap();
+    let shared = glue::install(&app);
+    let st = app.global::<State>();
+    st.set_writes_paused(true);
+    st.set_window_shown(true);
+    st.set_selected_device(0);
+    st.set_selected_device_name("Fixture".into());
+    st.set_sel_can_light(true);
+    st.set_grid_rows(6);
+    st.set_grid_cols(22);
+    st.set_grid_kind("keyboard".into());
+    shared.borrow_mut().light_layers = vec![layer("starlight")];
+    glue::refresh_layers(&app, &shared);
+    glue::library::refresh_palettes(&app);
+    st.set_page(1);
+    app.window().set_size(slint::LogicalSize::new(1240.0, 900.0));
+    app.show().expect("show the window");
+    st.set_clipboard_watched(true);
+    let shots = std::env::var_os("NEURON_INSPECTOR_SHOTS").map(std::path::PathBuf::from);
+    let mut step = 0;
+    let mut shot = |name: &str| {
+        let f = snap(&app).expect("the step draws inside its boxes");
+        step += 1;
+        if let Some(dir) = &shots {
+            std::fs::create_dir_all(dir).unwrap();
+            image::save_buffer(dir.join(format!("share-{step:02}-{name}.png")), f.as_bytes(), f.width(), f.height(), image::ColorType::Rgba8).unwrap();
+        }
+    };
+    let mine = "user:after-hours";
+
+    // out: a note typed to go with the link, then the link on the clipboard (the test never touches
+    // the real clipboard: enter would copy, so the copied state is set as the copy would leave it)
+    st.set_share_noting(mine.into());
+    pump(200);
+    for ch in "for the late shift".chars() {
+        let text: slint::SharedString = ch.to_string().into();
+        app.window().dispatch_event(slint::platform::WindowEvent::KeyPressed { text: text.clone() });
+        app.window().dispatch_event(slint::platform::WindowEvent::KeyReleased { text });
+    }
+    pump(200);
+    shot("adding-a-note");
+    st.set_share_noting("".into());
+    st.set_share_copied(mine.into());
+    pump(200);
+    shot("link-copied");
+    st.set_share_copied("".into());
+
+    // in: a friend's look, sent with a note, read from a link the way the clipboard watch reads it
+    let theirs = neuron::share::Share {
+        creation: neuron::share::Creation::Effect(neuron::user_effects::UserEffect {
+            origin: None,
+            credit: None,
+            name: "neon diner".into(),
+            tags: Vec::new(),
+            layers: vec![layer("fire"), layer("typingheat")],
+        }),
+        credit: Some("Mira".into()),
+        note: Some("the one from the stream. try it with the lights off".into()),
+    };
+    let link = neuron::share::to_link(&theirs).expect("a link");
+    let theirs = neuron::share::decode(&link).expect("the link reads");
+    st.set_share_on_clipboard(true);
+    pump(200);
+    shot("paste-ready");
+    glue::show_received_share(&app, theirs);
+    st.set_share_received_wake(true);
+    pump(900);
+    shot("a-friends-look-arrives");
+    assert!(neuron::user_effects::list().unwrap().len() == 1, "opening it saves nothing");
+
+    st.invoke_try_received_share();
+    pump(600);
+    assert!(st.get_share_received_trying(), "try puts it on the board");
+    shot("trying-it-on-the-board");
+
+    st.invoke_keep_received_share();
+    for _ in 0..20 {
+        pump(150);
+        if st.get_share_received_kept() { break; }
+    }
+    assert!(st.get_share_received_kept(), "keep saves it");
+    assert_eq!(neuron::user_effects::list().unwrap().len(), 2, "kept as a new look beside mine");
+    shot("kept");
+    st.invoke_dismiss_received_share();
+
+    // a friend's palette: kept onto the shelf, where its hairline says who it came from
+    let palette = neuron::share::Share {
+        creation: neuron::share::Creation::Spectrum {
+            name: "last train".into(),
+            spectrum: neuron::spectrum::Spectrum::gradient(vec![
+                neuron::lighting::Rgb::new(20, 24, 90), neuron::lighting::Rgb::new(120, 40, 160),
+                neuron::lighting::Rgb::new(250, 120, 60),
+            ]),
+        },
+        credit: Some("Jun".into()),
+        note: Some("for the late shift".into()),
+    };
+    glue::show_received_share(&app, palette);
+    st.set_share_received_wake(true);
+    pump(900);
+    shot("a-friends-palette-arrives");
+    st.invoke_keep_received_share();
+    for _ in 0..20 {
+        pump(150);
+        if st.get_share_received_kept() { break; }
+    }
+    assert!(st.get_share_received_kept(), "keep saves the palette");
+    st.invoke_dismiss_received_share();
+    st.set_share_on_clipboard(false);
+    pump(600);
+    assert!(neuron::palettes::list().iter().any(|p| p.name == "last train"), "on the shelf");
+    shot("on-the-shelf");
+}
+
 /// Stack sense end to end: over a full-board wave, an opaque Wildlife keeps the wave's light from the
 /// board, so pointing at the wave's row shows it lost, and Wildlife's shows it burying the wave. The
 /// trouble and its fixes sit in a strip above the rows; resting on a fix plays it on the board and

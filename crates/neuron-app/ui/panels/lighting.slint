@@ -1310,6 +1310,8 @@ component SpectrumEditor inherits VerticalLayout {
 export component LightingPanel inherits VerticalLayout {
     in property <length> viewport-top;
     in property <length> viewport-bottom;
+    // a span (window y, height) that has just appeared and should be on screen: the page scrolls to it
+    callback reveal(length, length);
     property <string> catalog-scope: "all";
     changed catalog-scope => {
         if (root.catalog-scope != "all" && root.catalog-scope != "motion") { State.tile-demand(0, 0, 0, 0, 0); }
@@ -1538,6 +1540,8 @@ export component LightingPanel inherits VerticalLayout {
                             width: parent.width;
                             height: strip-body.preferred-height;
                             property <bool> wake: State.share-received-wake;
+                            // a share arrives wherever the page was scrolled: bring it into view
+                            changed wake => { if self.wake { root.reveal(self.absolute-position.y, self.height); } }
                             property <string> keep-label: State.share-received-kept
                                 ? (State.share-received-kind == "spectrum" ? "in your palettes" : "on your shelf")
                                 : !State.share-received-keepable ? "can't keep"

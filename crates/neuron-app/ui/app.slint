@@ -314,7 +314,17 @@ export component AppWindow inherits Window {
                         // two nested Flickables break hit-testing on the inner's scrolled content (clicking
                         // ▸ advanced / sniper / persist did nothing once scrolled). One Flickable only.
                         PanelSlot { active: State.page == 0; DevicePanel {} }
-                        PanelSlot { active: State.page == 1; lighting_page := PanelPage { lighting_panel := LightingPanel { viewport-top: lighting_page.absolute-position.y; viewport-bottom: lighting_page.absolute-position.y + lighting_page.height; } } }
+                        PanelSlot { active: State.page == 1; lighting_page := PanelPage { lighting_panel := LightingPanel {
+                            viewport-top: lighting_page.absolute-position.y;
+                            viewport-bottom: lighting_page.absolute-position.y + lighting_page.height;
+                            // scroll only when the span is out of view, and then put it near the top
+                            reveal(y, h) => {
+                                if y < self.viewport-top + 12px || y + h > self.viewport-bottom {
+                                    lighting_page.content-y = min(0px, max(lighting_page.height - lighting_page.content-height,
+                                        lighting_page.content-y + self.viewport-top + 12px - y));
+                                }
+                            }
+                        } } }
                         // INPUT — one section, two depths: DIRECT (plain binds) / WEAVE (the
                         // held-stroke engine). Same spine, same action palette, one home.
                         PanelSlot { active: State.page == 2 && State.input-view == 0; bp_page := PanelPage { bp := BindingsPanel {} } }

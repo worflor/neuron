@@ -283,6 +283,9 @@ function show(env, token) {
   setTimeout(() => { m.className = "awake"; }, 450);
 }
 
+// a second link opened in this tab changes only the hash, which does not reload the page
+window.addEventListener("hashchange", () => location.reload());
+
 (async () => {
   try {
     let hash = location.hash.slice(1);
