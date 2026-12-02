@@ -13,8 +13,9 @@ every frame, so nothing pops in or out and every line can be read in any frame. 
 light. The board shows four presets, 3 s each, and only changes look inside a brownout
 (`timeline.BROWNOUT`): the tube catches, the room drops nearly to black for three frames, and the
 light comes back on the next look. The loop's seam sits in one too, and the camera's slow drift
-closes on itself. A ribbon along the foot runs the share code of the look on screen and flips,
-left to right, to the next look's code on each cut: a look is a code you can pass on.
+closes on itself. A ribbon along the foot runs the share code of the look on screen, drifting slowly
+left; on each cut a soft light wipes across it and writes the next look's code in from its start:
+a look is a code you can pass on.
 
 ## What is real and what is staged
 

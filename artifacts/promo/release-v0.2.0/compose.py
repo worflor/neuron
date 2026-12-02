@@ -221,7 +221,6 @@ def finish(img, now):
         a[:, 2:, 0] = a[:, :-2, 0]
     return Image.fromarray(np.clip(a, 0, 255).astype(np.uint8))
 CODES = {}
-ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
 
 def cut_at(now):
@@ -233,60 +232,84 @@ def cut_at(now):
     return idx, now - tl.CUTS[idx][0]
 
 
+RIBBON_SCALE = 4             # the ribbon is drawn this many times over, then scaled down: smooth subpixel scroll
+RIBBON_SPEED = 24.0          # px a second
+RIBBON_EDGE = 48.0           # how softly each code meets the light that wipes one into the next
+RIBBON_WIPE = 1.4            # seconds the wipe takes, from the cut
+_STRIPS = {}
+
+
+def _ribbon_font():
+    return ImageFont.truetype(f"{FONTS}/CascadiaMono.ttf", 24 * RIBBON_SCALE)
+
+
+def _ribbon_unit(body):
+    """One repeat of a code's body: padded to the longest code, so every look scrolls the same."""
+    longest = max(len(c) for c in CODES.values()) - len("neuron-share:v1:")
+    return body.ljust(longest) + " " * 6
+
+
+def _ribbon_period():
+    return _ribbon_font().getlength(_ribbon_unit("")) / RIBBON_SCALE
+
+
+def _ribbon_strip(body, colour):
+    """`body` repeated, drawn as one line in a single pass so its glyphs keep their spacing."""
+    key = (body, colour)
+    if key not in _STRIPS:
+        s = RIBBON_SCALE
+        unit = _ribbon_unit(body)
+        reps = int(W / _ribbon_period()) + 3
+        strip = Image.new("RGBA", (int((reps * _ribbon_period() + 8) * s), 40 * s), (0, 0, 0, 0))
+        ImageDraw.Draw(strip).text((0, 30 * s), unit * reps, font=_ribbon_font(), fill=colour + (255,), anchor="ls")
+        _STRIPS[key] = strip
+    return _STRIPS[key]
+
+
 def ribbon(img, now):
-    """The share code of the look on screen, running left along the foot of the frame. On a cut it
-    flips, left to right, from the last look's code to this one's."""
+    """The share code of the look on screen, running left along the foot of the frame. Each look's code
+    starts from its beginning on its cut, behind a soft light that wipes left to right while the last
+    look's code drifts on ahead of it; so every cut starts the scroll afresh and the loop closes."""
     idx, since = cut_at(now)
-    code = CODES[tl.CUTS[idx][1]]
-    prev = CODES[tl.CUTS[idx - 1][1]]          # idx 0 wraps to the last cut: the loop's seam
     prefix = "neuron-share:v1:"
-    body, old = code[len(prefix):], prev[len(prefix):]
-    flip = min(1.0, since / 0.8)
-    n = len(body)
-    shown = []
-    for i in range(n):
-        edge = i / max(1, n - 1)
-        if edge < flip * 1.15 - 0.15:
-            shown.append((body[i], MID))
-        elif edge < flip * 1.15:
-            k = (i * 31 + int(now * tl.FPS) * 7) % len(ALPHABET)
-            shown.append((ALPHABET[k], TEXT))
-        else:
-            shown.append((old[i] if i < len(old) else " ", FAINT))
+    body = CODES[tl.CUTS[idx][1]][len(prefix):]
+    old = CODES[tl.CUTS[idx - 1][1]][len(prefix):]   # idx 0 wraps to the last cut: the loop's seam
     y = H - 54
-    x = X
     d = ImageDraw.Draw(img)
-    d.text((x, y), prefix, font=MONO, fill=LIVE + (230,), anchor="ls")
-    x += MONO.getlength(prefix)
-    clip_left = x
-    layer = Image.new("RGBA", (W, 40), (0, 0, 0, 0))
-    ld = ImageDraw.Draw(layer)
-    char_w = MONO.getlength("A")
-    period = char_w * (n + 6)
-    # about 30 px a second, rounded so the scroll comes back to where it began as the clip loops
-    speed = max(1, round(30.0 * tl.DURATION / period)) * period / tl.DURATION
-    scroll = now * speed
-    start = clip_left - (scroll % period) - period
-    xx = start
-    while xx < W:
-        for ch, col in shown:
-            if xx + char_w > clip_left - 2 and xx < W - X:
-                ld.text((xx, 30), ch, font=MONO, fill=col + (255,), anchor="ls")
-            xx += char_w
-        xx += char_w * 6
-    # fade the ribbon in from the prefix and out at the right margin
-    ramp = Image.new("L", (W, 1))
-    for px in range(W):
-        a = 1.0
-        if px < clip_left + 60:
-            a = max(0.0, (px - clip_left) / 60)
-        if px > W - X - 260:
-            a = min(a, max(0.0, (W - X - px) / 260))
-        ramp.putpixel((px, 0), round(255 * a))
-    alpha = layer.getchannel("A")
-    alpha = Image.composite(alpha, Image.new("L", alpha.size, 0), ramp.resize(alpha.size))
-    layer.putalpha(alpha)
-    img.alpha_composite(layer, (0, y - 30))
+    d.text((X, y), prefix, font=MONO, fill=LIVE + (230,), anchor="ls")
+    left = int(X + MONO.getlength(prefix) + 6)
+    width = W - X - left
+    held = (tl.CUTS[idx][0] - tl.CUTS[idx - 1][0]) % tl.DURATION   # how long the last look was up
+
+    def window(body, colour, seconds):
+        at = round(RIBBON_SPEED * seconds * RIBBON_SCALE)
+        strip = _ribbon_strip(body, colour)
+        return strip.crop((at, 0, at + width * RIBBON_SCALE, 40 * RIBBON_SCALE)).resize((width, 40), Image.LANCZOS)
+
+    xs = np.arange(width, dtype=np.float32)
+    t = min(1.0, since / RIBBON_WIPE)
+    eased = t * t * (3 - 2 * t)
+    front = -4 * RIBBON_EDGE + eased * (width + 8 * RIBBON_EDGE)
+    # the old code gives way just ahead of the light and the new one is written just behind it, so the
+    # two never overlap; the newest glyphs are briefly brighter
+    old_share = np.clip((xs - front - 0.5 * RIBBON_EDGE) / RIBBON_EDGE, 0.0, 1.0)
+    new_share = np.clip((front - 0.5 * RIBBON_EDGE - xs) / RIBBON_EDGE, 0.0, 1.0)
+    glow_k = np.exp(-((xs - front + 2.0 * RIBBON_EDGE) / (1.6 * RIBBON_EDGE)) ** 2) * new_share * 0.8
+    # fade in from the prefix and out at the right margin
+    fade = np.clip(xs / 60.0, 0.0, 1.0) * np.clip((width - xs) / 260.0, 0.0, 1.0)
+
+    def alpha(layer, k):
+        a = np.asarray(layer.getchannel("A"), dtype=np.float32) * (k * fade)[None, :]
+        layer.putalpha(Image.fromarray(np.clip(a, 0, 255).astype(np.uint8)))
+        return layer
+
+    strip = Image.new("RGBA", (width, 40), (0, 0, 0, 0))
+    if t < 1.0:
+        strip.alpha_composite(alpha(window(old, MID, held + since), old_share))
+    strip.alpha_composite(alpha(window(body, MID, since), new_share if t < 1.0 else np.ones_like(xs)))
+    if t < 1.0:
+        strip.alpha_composite(alpha(window(body, TEXT, since), glow_k))
+    img.alpha_composite(strip, (left, y - 30))
 
 
 def overlay(now):
