@@ -38,14 +38,16 @@ from the last look's code to the next one's: a look is a code you can pass on.
   while the tube strikes). The grade applies to the whole frame, the LEDs included; the engine's
   frames themselves are unchanged. `--led-power` sets
   the fixture's optical output and never changes an RGB value.
-- **The score** is composed in Harmonia (`gen_music.py`) on the picture's 120 BPM grid: a music-box
-  line over a pad that rubs a semitone, a low thud per preset cut, a chime as the version locks on, a
-  rising music-box note per brand, and a tag that lifts to C major and falls back as the loop comes
-  round. It is then wired into the sign's supply: a 120 Hz hum throughout (a whole number of cycles
-  per loop), and on each strike a buzz, a starter tick, and the music sagging 30% with the room. It is
-  written three times and the middle pass kept, with its first 30 ms blended from what follows its
-  end, so the loop point steps 0.019 (the music's own steps run to 0.087 at the 99th percentile). It
-  was measured, never listened to: per-beat RMS runs about -22 to -16.5 dB; peak -1.5 dBFS.
+- **The score** is composed in Harmonia (`gen_music.py`) on the picture's 120 BPM grid: one slow
+  chord per cut (Am add9, Fmaj7, Dm9, Esus4) and a Cmaj9 tag that leans back into the A minor as the
+  loop comes round, soft pads with a faint octave above, and a music box that follows the chords and
+  rests where the type speaks. Each hit has a cause on screen: a soft thud per cut, a chime as the
+  version locks on, three notes rising with the brand words. It is then wired into the sign's supply:
+  a hum on A (110 Hz, a whole number of cycles per loop) throughout, and on each strike a soft buzz,
+  a starter tick, and the music dipping 18% with the room. It is written three times and the middle
+  pass kept, with its first 30 ms blended from what follows its end, so the loop point steps 0.0006
+  (the music's own steps run to 0.054 at the 99th percentile). It was measured, never listened to:
+  per-beat RMS runs about -18.4 to -13.9 dB; peak -1.5 dBFS.
 
 ## Build
 

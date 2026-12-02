@@ -5,11 +5,12 @@ Harmonia, then wired into the room's mains.
 
     <Harmonia>\\.venv\\Scripts\\python.exe gen_music.py
 
-Every hit has a cause on screen: a low thud on each preset cut, a music-box line over a pad that
-rubs a semitone, a chime as "0.2.0" locks, three music-box notes rising with the brand words, and a
-tag that lifts to C major and falls back to the rub as the loop comes round. Under it all runs the
-sign's mains hum; each time the dead "0." tries to strike (timeline.FLICKER) the hum buzzes, the
-starter ticks, and the music browns out with the room. Writes music.wav, one seamless loop.
+A slow chord for each cut (Am add9, Fmaj7, Dm9, Esus4) and a Cmaj9 tag that leans back into the A
+minor as the loop comes round, under a music box that follows the chords and rests where the type
+speaks. Each hit has a cause on screen: a soft thud on each cut, a chime as "0.2.0" locks, three
+notes rising with the brand words. Under it all the sign's supply hums on A; each time the dead
+"0." tries to strike (timeline.FLICKER) the hum buzzes, the starter ticks, and the music dips with
+the room. Writes music.wav, one seamless loop.
 """
 import os
 import sys
@@ -55,43 +56,44 @@ class Line:
         return Phrase(PASSES * TOTAL + 4, tones).place(0, namespace=ns)
 
 
-bass, arp, pad, kick, chime, plink = (Line() for _ in range(6))
+bass, arp, pad, air, kick, chime, plink = (Line() for _ in range(7))
 
-AM_RUB = (57, 60, 64, 65)   # A minor with the F leaning on the E: a chord that won't sit still
-C = (60, 64, 67)
 TAG = b(tl.TAG)
+# One chord per cut, then the tag: (bass, pad voicing). A minor opens with the ninth in it; the tag's
+# C major seventh shares its C and E with A minor, so the loop leans back into the start.
+CHORDS = [
+    (45, (57, 60, 64, 71)),        # Am(add9)   the dark board
+    (41, (53, 57, 60, 64)),        # Fmaj7      the power comes up
+    (38, (50, 53, 57, 64)),        # Dm9        green rain
+    (40, (52, 57, 59, 62)),        # Esus4(7)   cold water
+    (36, (55, 59, 64, 74)),        # Cmaj9      the tag
+]
+spans = [b(t) for t, _ in tl.CUTS] + [TAG, TOTAL]
+for (root, voicing), at, until in zip(CHORDS, spans, spans[1:]):
+    bass.note(at, until - at, root, 0.5)
+    for p, v in zip(voicing, (0.26, 0.24, 0.24, 0.18)):
+        pad.note(at, until - at, p, v)
+    # air: the top two notes an octave up, barely there
+    for p in voicing[-2:]:
+        air.note(at, until - at, p + 12, 0.14)
 
-# the room: A minor, the rub quiet under it
-for p, v in zip(AM_RUB, (0.3, 0.3, 0.3, 0.16)):
-    pad.note(0, TAG, p, v)
-bass.note(0, TAG, 45, 0.6)
-for p in C:
-    pad.note(TAG, TOTAL - TAG, p, 0.3)
-bass.note(TAG, TOTAL - TAG, 48, 0.62)
+# a music box left running: one note a beat, following the chords, resting where the type speaks
+MELODY = [(0, 76), (1, 72), (1.5, 71), (2, 69), (3, 72), (4, 69), (4.5, 72), (5, 76), (6, 71), (6.5, 69),
+          (7, 71), (8, 76)]
+for at, p in MELODY:
+    arp.note(at, 1, p, 0.3)            # the box's own ring carries it on
 
-# a music-box line on eighth notes, the kind left running after everyone went home
-MOTIF = (81, 84, 88, 89, 88, 84, 81, 76)
-MOTIF_C = (79, 84, 88, 91, 88, 84, 79, 76)
-s = F(0)
-k = 0
-while s < TOTAL:
-    line = MOTIF_C if s >= TAG else MOTIF
-    arp.note(s, 0.45, line[k % len(line)], 0.28 if k % 2 else 0.36)
-    s += F(0.5)
-    k += 1
-
-# a low thud on every cut, like a heavy door somewhere else in the building
+# a soft thud on every cut, like a door closing somewhere else in the building
 for t, _ in tl.CUTS:
-    kick.note(b(t), 0.5, 31, 0.85)
+    kick.note(b(t), 0.6, 33, 0.55)
 
-# "neuron" rises on the cut; the chime is for the lock, when "0.2.0" takes the n
-chime.note(b(tl.LOCK), 3, 76, 0.55)
-# the three chips, rising
-for t, p in zip(tl.CHIPS, (76, 79, 84)):
-    plink.note(b(t), 1.5, p, 0.55)
-# the tag: one last downbeat; the chime rings into the loop's first cut
-kick.note(TAG, 0.4, 36, 0.8)
-chime.note(TAG, 2, 84, 0.5)
+# the chime is for the lock, when "0.2.0" takes the n: the major seventh of the F chord under it
+chime.note(b(tl.LOCK), 3, 76, 0.45)
+# the three brand words, rising through the chord under them
+for t, p in zip(tl.CHIPS, (74, 76, 81)):
+    plink.note(b(t), 1.5, p, 0.42)
+# the tag: the chime rings into the loop's first cut
+chime.note(TAG, 2.5, 83, 0.4)
 # Every rendered line is listed for the loop check in main(): each hit lands on a picture cue.
 
 
@@ -105,19 +107,22 @@ def chip(wave, **kw):
 
 INSTRUMENTS = {
     "tri": InstrumentDef("tri", "poly_synth", chip("triangle", sustain=0.8, release_s=0.2)),
-    "pad": InstrumentDef("pad", "poly_synth", chip("saw", voices=3, detune_cents=21.0, width=0.7, cutoff_hz=900.0,
-                                                   attack_s=0.3, sustain=0.9, release_s=0.9, level=0.3)),
-    "kick": InstrumentDef("kick", "poly_synth", chip("triangle", pitch_env_semitones=18.0, pitch_env_s=0.06,
-                                                     cutoff_hz=900.0, decay_s=0.3, sustain=0.0, release_s=0.05, level=0.9)),
+    "pad": InstrumentDef("pad", "poly_synth", chip("saw", voices=3, detune_cents=11.0, width=0.8, cutoff_hz=760.0,
+                                                   attack_s=0.45, sustain=0.95, release_s=1.4, level=0.3)),
+    "air": InstrumentDef("air", "poly_synth", chip("triangle", voices=2, detune_cents=6.0, width=0.9,
+                                                   attack_s=0.8, sustain=1.0, release_s=1.6, level=0.25)),
+    "kick": InstrumentDef("kick", "poly_synth", chip("triangle", pitch_env_semitones=12.0, pitch_env_s=0.08,
+                                                     cutoff_hz=500.0, decay_s=0.45, sustain=0.0, release_s=0.1, level=0.8)),
     "chime": InstrumentDef("chime", "music_box", dict(ring_s=2.0, brightness=0.6)),
-    "box": InstrumentDef("box", "music_box", dict(ring_s=1.2, brightness=0.45)),
+    "box": InstrumentDef("box", "music_box", dict(ring_s=2.2, brightness=0.4)),
 }
 
 CHANNELS = [
-    TrackChannel("bass", "tri", bass.events("bass"), volume_db=4.0),
-    TrackChannel("arp", "box", arp.events("arp"), sends={"room": 0.45}, volume_db=-15.0, pan=0.25),
-    TrackChannel("pad", "pad", pad.events("pad"), sends={"room": 0.35}, volume_db=-12.0),
-    TrackChannel("kick", "kick", kick.events("kick"), sends={"room": 0.25}, volume_db=5.0),
+    TrackChannel("bass", "tri", bass.events("bass"), volume_db=1.0),
+    TrackChannel("arp", "box", arp.events("arp"), sends={"room": 0.6}, volume_db=-13.0, pan=0.25),
+    TrackChannel("pad", "pad", pad.events("pad"), sends={"room": 0.55}, volume_db=-11.0),
+    TrackChannel("air", "air", air.events("air"), sends={"room": 0.7}, volume_db=-19.0, pan=-0.2),
+    TrackChannel("kick", "kick", kick.events("kick"), sends={"room": 0.4}, volume_db=1.0),
     TrackChannel("chime", "chime", chime.events("chime"), sends={"room": 0.35}, volume_db=-12.0),
     TrackChannel("plink", "chime", plink.events("plink"), sends={"room": 0.3}, volume_db=-13.0, pan=0.1),
 ]
@@ -131,7 +136,7 @@ def compose():
                              has_stabs=False, has_bells=False)],
         instruments=INSTRUMENTS, track_channels=CHANNELS,
         mixer=MixerDef(send_busses={
-            "room": SendBusDef("room", [FXDef("reverb", {"decay_time_s": 2.4, "damp_hz": 3800}, 1)]),
+            "room": SendBusDef("room", [FXDef("reverb", {"decay_time_s": 3.6, "damp_hz": 3200}, 1)]),
         }),
         mastering=MasteringConfig(target_lufs=-16.0, peak_ceiling_db=-1.5, tape_warmth_enabled=True,
                                   sidechain_duck_db=0.0, voice_pocket=VoicePocketConfig(enabled=False)),
@@ -164,9 +169,8 @@ def loop_seam(raw, dst, fade_s=0.03):
 
 
 def mains(path, sr_peak_db=-1.5):
-    """Wire the loop into the sign's supply, in place. A hum at the mains' second harmonic runs
-    under everything (120 Hz fits the loop a whole number of times, so it never clicks at the
-    seam). While the dead tube strikes, the hum turns to a buzz, the starter ticks as it catches,
+    """Wire the loop into the sign's supply, in place. The supply hums on A, a drone in the score's
+    own key (110 Hz fits the loop a whole number of times, so it never clicks at the seam). While the dead tube strikes, the hum turns to a buzz, the starter ticks as it catches,
     and the music sags with the room's light. Peak-normalised to `sr_peak_db`."""
     import wave
     import numpy as np
@@ -175,22 +179,22 @@ def mains(path, sr_peak_db=-1.5):
         pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).reshape(-1, ch).astype(np.float64) / 32768.0
     n = len(pcm)
     t = np.arange(n) / sr
-    hum = sum(a * np.sin(2 * np.pi * 120.0 * h * t + h) for h, a in ((1, 1.0), (2, 0.45), (3, 0.3), (4, 0.12), (6, 0.06)))
-    hum *= 10 ** (-38 / 20) / 1.4
+    hum = sum(a * np.sin(2 * np.pi * 110.0 * h * t + h) for h, a in ((1, 1.0), (2, 0.4), (3, 0.18), (4, 0.08)))
+    hum *= 10 ** (-40 / 20) / 1.3
     # how lit the tube is, per sample, with a 4 ms edge so a strike doesn't click
     level = np.array([tl.tube(i / tl.FPS) for i in range(int(np.ceil(n / sr * tl.FPS)) + 1)])
     lit = np.repeat(level, int(np.ceil(sr / tl.FPS)))[:n]
     edge = max(1, int(0.004 * sr))
     lit = np.convolve(lit, np.ones(edge) / edge, mode="same")
     rng = np.random.default_rng(20261201)
-    buzz = np.tanh(6.0 * np.sin(2 * np.pi * 120.0 * t)) * 0.5 + np.clip(rng.normal(0.0, 0.35, n), -1.0, 1.0) * (np.sin(2 * np.pi * 120.0 * t) > 0.6)
-    buzz *= 10 ** (-17 / 20)
+    buzz = np.tanh(2.5 * np.sin(2 * np.pi * 110.0 * t)) * 0.5 + np.clip(rng.normal(0.0, 0.12, n), -0.5, 0.5) * (np.sin(2 * np.pi * 110.0 * t) > 0.7)
+    buzz *= 10 ** (-24 / 20)
     tick = np.zeros(n)
     for at, _, strength in tl.FLICKER:
         i = int(at * sr)
         m = min(n - i, int(0.012 * sr))
-        tick[i:i + m] += np.clip(rng.normal(0.0, 1.0, m), -2.5, 2.5) * np.exp(-np.arange(m) / (0.0025 * sr)) * 0.08 * strength
-    room = 1.0 - 0.3 * lit
+        tick[i:i + m] += np.clip(rng.normal(0.0, 1.0, m), -2.5, 2.5) * np.exp(-np.arange(m) / (0.0025 * sr)) * 0.05 * strength
+    room = 1.0 - 0.18 * lit
     out = pcm * room[:, None] + (hum * (1.0 - lit) + buzz * lit + tick)[:, None]
     out *= 10 ** (sr_peak_db / 20) / np.max(np.abs(out))
     with wave.open(path, "wb") as w:

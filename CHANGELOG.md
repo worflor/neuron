@@ -1,38 +1,39 @@
 # changelog
 
 ## 0.2.0 · 2026-12-01
-beyond Razer. try it with a Logitech mouse or keyboard, a Keychron, or any board running QMK with VIA: each gets a row of its own when you plug it in (early, and not yet run on real hardware). looks travel now too, as a link anyone can open. the rest is a bug hunt: keys your binds send reach games, and holds, saves and binds stay put.
+beyond Razer. try it with a Logitech mouse or keyboard, a Keychron, or any board running QMK with VIA, and it gets a row of its own when you plug it in (early, and not yet run on real hardware). looks travel now too, as a link anyone can open. the rest is a bug hunt, so keys your binds send reach games, and holds, saves and binds stay put.
 ![a dark room where a keyboard wakes through four of neuron's own effects beside a sign reading neuron 2.0, its first 0 a dead tube that flickers, then beyond Razer and, in amber, Logitech, Keychron and QMK, the share code of each look running along the foot](docs/media/release-v0.2.0-teaser.webp)
 
 ### new
-- **share a look.** the ↗ on an effect copies a link for any chat. whoever opens it sees the look in their browser, neuron or not, and neuron picks a copied link up the moment you switch to it. it says what the look is and what it reacts to, `try` plays it on your keyboard, and `keep` puts a copy on your shelf, never over one of yours. no account and nothing uploaded; the look lives in the link.
-  - **your palettes.** keep your own and the ones friends send, then rename, reorder or delete them. a hairline says where each came from, green for yours and purple for kept ones.
+- **share a look.** the ↗ on an effect copies a link. a friend opens it and sees the look in their browser, with or without neuron. there's no account and nothing is uploaded; the look lives in the link.
+  - **receiving one.** copy a link and neuron opens it the moment you switch over. it says what the look is and what it reacts to, `try` plays it on your keyboard, and `keep` saves a copy, never over one of yours.
+  - **your palettes.** keep your own and the ones friends send, then rename, reorder or delete them. a thin line round each says where it came from, green for yours and purple for ones you were sent.
   - **right-click.** effects and palettes have menus for loading, layering, sharing, renaming and deleting.
 
 ### better
-- **by the way: not just Razer.** Logitech (plugged in or on a receiver) and QMK keyboards with VIA get a row, a name, battery, DPI, brightness and colour, learned from the wire. they only ever get their own commands now.
+- **not just Razer.** Logitech mice and keyboards (plugged in or on a receiver) and QMK boards with VIA get a row with their name, battery, DPI, brightness and colour.
 - **one neuron at a time.** opening it again brings the running one forward.
-- **quiet devices.** show up on the first try, with **try again**.
-- **dark keyboards.** say so on their row. (#33, #23)
-- **app rules.** Store apps get their own, and switching to neuron's window doesn't count as leaving your game.
+- **quiet devices.** a device that doesn't answer shows up straight away, with **try again**.
+- **dark keyboards.** a keyboard whose lighting never answered says so on its row. (#33, #23)
+- **app rules.** Microsoft Store apps can have their own, and switching to neuron's window doesn't count as leaving your game.
 
 ### fixed
 mostly input, holds and saves.
-- **QMK boards.** selecting one could send it a Razer command that VIA reads as "jump to bootloader". neuron never sends one brand another brand's bytes now, and Logitech and QMK lighting paints with connections on.
+- **QMK boards.** selecting one could send it a Razer command that VIA reads as "jump to bootloader". every board only hears its own brand's commands now, and Logitech and QMK lighting works with Connections turned on.
 - **keys in games.** keys from binds and macros carry real scan codes, so games see them. (#35)
-- **wireless mice.** press-to-bind takes the button you pressed, and the Basilisk V3 X HyperSpeed lights at the LED OpenRGB uses. unverified on one. (#35)
+- **wireless mice.** press-to-bind takes the button you pressed, and the Basilisk V3 X HyperSpeed lights up (not yet checked on a real one). (#35)
 - **push-to-talk.** puts back the right mic, in the right state, even with two binds on it. (#8)
-- **stuck holds.** layers, keys, mics and sniper let go after binding, unplugging or a macro cut short, and the tray HyperShift latch sticks.
+- **stuck holds.** layers, keys, mics and sniper let go after binding, unplugging or a macro cut short, and HyperShift latched from the tray stays latched when you tap the key.
 - **sniper and DPI.** `dpi = 0` means 400, a DPI you change mid-hold stands, and a profile applied while the mouse slept lands when it wakes.
-- **your binds.** an edit refuses a `gui.rules.toml` it can't read, so it can't save over the rest.
-- **saves.** profiles with a stray space or one bad value behave, and a damaged `gestures.json`, `feel-intent.toml`, `badges.toml`, whiteboard or macro store is backed up before neuron starts fresh.
+- **your binds.** if the binds file can't be read, edits stop instead of saving over it.
+- **saves.** a profile with a stray space or one bad value still loads, and a damaged gesture, feel, badge, whiteboard or macro file is backed up before neuron starts fresh.
 - **casting.** knockback survives a cast, pinned windows stay pinned, precision wheels turn dials, primes give up after 15 s, and the lit wedge is the one that fires.
 - **lighting.** a board that comes back gets repainted, Wave follows its arrow, Ambient fades to black, Fire and Comet density use the whole slider, and palettes keep their stops.
 - **Chroma.** fades back when a game exits, clears when you turn it off, and refuses bad colours.
-- **typos.** a mistyped action word is refused (`kill:hovr` used to close the app in front). on the CLI, out-of-range values are refused too, and a failed apply or install exits 1.
+- **typos.** a mistyped action word is refused (`kill:hovr` used to close the app in front). the CLI refuses out-of-range values too, and a failed `apply` or `install` reports it to scripts.
 - **updates.** dismiss cancels the download, errors say what went wrong, and a hang still rolls back to the last version that worked.
 - **deleting a saved effect.** the × on its tile deletes it; it used to say it failed.
-- **small fixes.** report scrubbing, BOUND `str.format`, Echo, flicks, device checks and Logitech DPI.
+- **small fixes.** diagnostic reports, Python macros, Echo, flicks, device checks and Logitech DPI.
 
 ### thanks
 thanks to @bettmitkasten-cell (#35) for reporting their Basilisk V3 X HyperSpeed, which turned up the game-key, capture and lighting bugs.
