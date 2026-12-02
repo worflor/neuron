@@ -2,7 +2,7 @@
 
 ## 0.2.0 · 2026-12-01
 beyond Razer. try it with a Logitech mouse or keyboard, a Keychron, or any board running QMK with VIA: each gets a row of its own when you plug it in (early, and not yet run on real hardware). looks travel now too, as a link anyone can open. the rest is a bug hunt: keys your binds send reach games, and holds, saves and binds stay put.
-![a keyboard cutting between four of neuron's own effects while 0.2.0, beyond Razer, and Razer in green beside Logitech and QMK in amber rise in, the share code of each look running along the foot](docs/media/release-v0.2.0-teaser.webp)
+![a keyboard cutting between four of neuron's own effects while neuron and 0.2.0 lock into one word, then beyond Razer and, in amber, Logitech, Keychron and QMK rise in, the share code of each look running along the foot](docs/media/release-v0.2.0-teaser.webp)
 
 ### new
 - **share a look.** the ↗ on an effect copies a link for any chat. whoever opens it sees the look in their browser, neuron or not, and neuron picks a copied link up the moment you switch to it. it says what the look is and what it reacts to, `try` plays it on your keyboard, and `keep` puts a copy on your shelf, never over one of yours. no account and nothing uploaded; the look lives in the link.
