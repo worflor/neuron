@@ -5,19 +5,19 @@
     python compose.py
 
 Reads render/teaser_####.png, codes.json and music.wav from PROMO_OUT; writes composed/, then
-neuron-0.2.0-teaser.mp4 (1920x1080, sound) and neuron-0.2.0-teaser.webp (960x540, looping, silent,
+neuron-0.2.0-teaser.mp4 (1920x1080, sound) and neuron-0.2.0-teaser.webp (960x540 at 15 fps, looping, silent,
 for the patch notes).
 
-The type is built to loop. Lines rise out of a mask on the beat and sink back into it before the
-seam, so frame 0 follows the last frame with nothing popping. Two things never leave: the `n.` and
-the ribbon at the foot, which runs the real share code of the look on screen (gen_codes.py) and,
-on every cut, flips from the last look's code to the next one's. Colour is carried by the words
-themselves, in neuron's signal grammar: Logitech, Keychron and QMK
-in provisional amber (early, not yet on a real device).
+The type is signage in the room: every line is on screen in every frame, so the loop has nothing to
+pop. What moves is the room's light. The ribbon at the foot runs the real share code of the look on
+screen (gen_codes.py) and, on every cut, flips from the last look's code to the next one's. Colour
+is carried by the words themselves, in neuron's signal grammar: Logitech, Keychron and QMK in
+provisional amber, under "try it early with" (not yet run on a real device).
 
 The room is after closing: the version is a sign whose "2.0" burns and whose "0." is a dead tube
 that only strikes on timeline.FLICKER, so the lockup mostly reads "neuron 2.0". The supply sags
-while it tries, and grade() and finish() put grain, halation and a sick fluorescent lift on the room.
+while it tries and nearly fails in each cut's brownout, and grade() and finish() put grain,
+halation and a sick fluorescent lift on the room.
 """
 import json
 import math
@@ -58,52 +58,14 @@ MONO = ImageFont.truetype(f"{FONTS}/CascadiaMono.ttf", 24)
 MONO_NOTE = ImageFont.truetype(f"{FONTS}/CascadiaMono.ttf", 20)
 WORD_FACE = face(196, 700, 75)
 LINE_FACE = face(72, 350)
-BRAND_FACE = face(64, 600)
+BRAND_FACE = face(58, 600)
 TAG_FACE = face(50, 400)
 MARK_FACE = face(64, 700)
 
 
-def ease_out(t):
-    t = min(1.0, max(0.0, t))
-    return 1 - (1 - t) ** 3
-
-
-def ease_in(t):
-    t = min(1.0, max(0.0, t))
-    return t ** 3
-
-
-def rise(now, at, leave, dur=tl.RISE):
-    """How far a line has risen out of its mask: 0 hidden below the baseline, 1 set."""
-    if now < at:
-        return 0.0
-    if now >= leave:
-        return 1.0 - ease_in((now - leave) / dur)
-    return ease_out((now - at) / dur)
-
-
-def masked_text(img, xy, text, font, fill, amount, anchor="ls"):
-    """Draw `text` whose glyphs rise out of a mask at its baseline: `amount` 0..1."""
-    if amount <= 0.0:
-        return
-    x, y = round(xy[0]), round(xy[1])
-    asc, desc = font.getmetrics()
-    # the mask's edge: the baseline, or the descender line for text that hangs below it, so nothing
-    # peeks out under a line that has no descenders
-    hang = desc if any(c in "gjpqy,;()[]{}|/@$" for c in text) else 0
-    box = (x - 4, y - asc - 4, x + int(font.getlength(text)) + 8, y + hang)
-    layer = Image.new("RGBA", (box[2] - box[0], box[3] - box[1]), (0, 0, 0, 0))
-    drop = round((1.0 - amount) * (asc + hang + 4))
-    ImageDraw.Draw(layer).text((x - box[0], y - box[1] + drop), text, font=font, fill=fill + (255,), anchor=anchor)
-    img.alpha_composite(layer, (box[0], box[1]))
-
-
-def staggered(img, xy, text, font, fill, now, at, leave, step=0.07):
-    """Per-character rise: each glyph lands a beat-fraction after the last."""
-    x, y = xy
-    for i, ch in enumerate(text):
-        masked_text(img, (x, y), ch, font, fill, rise(now, at + i * step, leave + i * step * 0.6))
-        x += font.getlength(ch)
+def line(img, xy, text, font, fill, alpha=1.0):
+    """A line of type on the baseline at `xy`."""
+    ImageDraw.Draw(img).text((round(xy[0]), round(xy[1])), text, font=font, fill=fill + (round(255 * alpha),), anchor="ls")
 
 
 def keyline(text, font, fill, width):
@@ -140,8 +102,9 @@ TUBE_EDGE = (44, 66, 57)
 
 
 def sag(now):
-    """The supply under the sign: it browns out while the dead tube tries to strike."""
-    return 1.0 - 0.24 * tl.tube(now)
+    """The supply under the sign: it browns out while the dead tube tries to strike, and nearly
+    fails in a cut's brownout."""
+    return 1.0 - 0.24 * tl.tube(now) - tl.DIP * tl.brownout(now)
 
 
 def shimmer(now, depth=0.035):
@@ -150,22 +113,12 @@ def shimmer(now, depth=0.035):
     return 1.0 - depth * (((i * 2654435761) >> 7) % 997) / 997.0
 
 
-def lockup(img, now, leave):
-    """The name, and the version as a sign that slides in until its 0 crosses the name's last n.
-    The "2.0" burns; the "0." is a dead tube that only strikes on `timeline.FLICKER`, so most of the
-    time the lockup reads "neuron 2.0". When it does strike, the shared stroke runs white into mint."""
-    rise_amt = rise(now, tl.VERSION, leave + 0.12)
-    if rise_amt <= 0.0:
-        return
+def lockup(img, now):
+    """The name, and the version as a sign whose 0 crosses the name's last n. The "2.0" burns; the
+    "0." is a dead tube that only strikes on `timeline.FLICKER`, so most of the time the lockup reads
+    "neuron 2.0". When it does strike, the shared stroke runs white into mint."""
     x, y = X - 6, 452
-    word = "neuron"
-    n_at = x + WORD_FACE.getlength("neuro")
-    n_w = WORD_FACE.getlength("n")
-    lock_x = n_at + n_w * 0.5                   # the 0 takes the n's right half; both stay legible
-    slide = ease_out((now - tl.LOCK) / 0.6) if now >= tl.LOCK else 0.0
-    if now >= leave:
-        slide = 1.0
-    vx = lock_x + (1.0 - slide) * 420
+    vx = x + WORD_FACE.getlength("neuro") + WORD_FACE.getlength("n") * 0.5   # the 0 takes the n's right half
     asc, desc = WORD_FACE.getmetrics()
     band = Image.new("RGBA", (W, asc + desc + 320), (0, 0, 0, 0))   # room for the halo on every side
     top = y - asc - 160
@@ -173,38 +126,28 @@ def lockup(img, now, leave):
     power = sag(now)
     lit = tl.tube(now)
 
+    def sign(text, at, fill, **kw):
+        layer = Image.new("RGBA", band.size, (0, 0, 0, 0))
+        ImageDraw.Draw(layer).text((round(at), by), text, font=WORD_FACE, fill=fill + (255,), anchor="ls", **kw)
+        return layer
+
     # the name: backlit letters, steady but on the same supply
-    name = Image.new("RGBA", band.size, (0, 0, 0, 0))
-    staggered_into(name, (x, by), word, WORD_FACE, TEXT, now, tl.VERSION, leave + 0.12)
+    name = sign("neuron", x, TEXT)
     name_k = power * shimmer(now, 0.02)
-    layers = [scaled_alpha(glow(name, (255, 244, 226), ((6, 0.22), (24, 0.1))), name_k)]
-    tubes = []
-    if slide > 0.0:
-        a = min(1.0, slide * 1.6) * rise_amt
-        zero_w = WORD_FACE.getlength("0.")
-        dead = Image.new("RGBA", band.size, (0, 0, 0, 0))
-        ImageDraw.Draw(dead).text((round(vx), by), "0.", font=WORD_FACE, fill=TUBE_DEAD + (255,), anchor="ls",
-                                  stroke_width=2, stroke_fill=TUBE_EDGE + (255,))
-        burning = Image.new("RGBA", band.size, (0, 0, 0, 0))
-        ImageDraw.Draw(burning).text((round(vx + zero_w), by), "2.0", font=WORD_FACE, fill=TUBE_LIT + (255,), anchor="ls")
-        two_k = a * power * shimmer(now)
-        layers.append(scaled_alpha(glow(burning, LIVE), two_k))
-        tubes.append(scaled_alpha(dead, a))
-        tubes.append(scaled_alpha(burning, a * (0.82 + 0.18 * two_k)))
-        if lit > 0.0:
-            struck = Image.new("RGBA", band.size, (0, 0, 0, 0))
-            ImageDraw.Draw(struck).text((round(vx), by), "0.", font=WORD_FACE, fill=TUBE_LIT + (255,), anchor="ls")
-            # a weak strike lights the gas unevenly: more halo than core
-            layers.append(scaled_alpha(glow(struck, LIVE), a * lit))
-            tubes.append(scaled_alpha(struck, a * lit * lit))
-    for layer in layers:
+    dead = sign("0.", vx, TUBE_DEAD, stroke_width=2, stroke_fill=TUBE_EDGE + (255,))
+    burning = sign("2.0", vx + WORD_FACE.getlength("0."), TUBE_LIT)
+    two_k = power * shimmer(now)
+    halos = [scaled_alpha(glow(name, (255, 244, 226), ((6, 0.22), (24, 0.1))), name_k),
+             scaled_alpha(glow(burning, LIVE), two_k)]
+    tubes = [scaled_alpha(burning, 0.82 + 0.18 * two_k)]
+    if lit > 0.0:
+        struck = sign("0.", vx, TUBE_LIT)
+        # a weak strike lights the gas unevenly: more halo than core
+        halos.append(scaled_alpha(glow(struck, LIVE), lit))
+        tubes.append(scaled_alpha(struck, lit * lit))
+    for layer in halos + [dead, scaled_alpha(name, 0.9 + 0.1 * name_k)] + tubes:
         band.alpha_composite(layer)
-    for layer in tubes[:1]:
-        band.alpha_composite(layer)
-    band.alpha_composite(scaled_alpha(name, 0.9 + 0.1 * name_k))
-    for layer in tubes[1:]:
-        band.alpha_composite(layer)
-    if slide > 0.0 and lit > 0.0:
+    if lit > 0.0:
         # the shared stroke, while the 0 is lit: the n's white running into the tube's mint
         zero = Image.new("L", band.size, 0)
         ImageDraw.Draw(zero).text((round(vx), by), "0", font=WORD_FACE, fill=255, anchor="ls")
@@ -219,32 +162,7 @@ def lockup(img, now, leave):
             shared.paste(ramp.resize((bbox[2] - bbox[0], bbox[3] - bbox[1])), (bbox[0], bbox[1]))
             shared.putalpha(overlap.point(lambda v: round(v * lit)))
             band.alpha_composite(shared)
-    # glyphs sit under one baseline mask; their halo is light, so it may spill below
-    letters = Image.composite(band, Image.new("RGBA", band.size, (0, 0, 0, 0)), _rows_above(band.size, by + 2))
-    spill = Image.new("RGBA", band.size, (0, 0, 0, 0))
-    for layer in layers:
-        spill.alpha_composite(layer)
-    below = Image.composite(Image.new("RGBA", band.size, (0, 0, 0, 0)), spill, _rows_above(band.size, by + 2))
-    letters.alpha_composite(scaled_alpha(below, rise_amt))
-    img.alpha_composite(letters, (0, top))
-
-
-def _rows_above(size, edge):
-    m = Image.new("L", size, 0)
-    ImageDraw.Draw(m).rectangle((0, 0, size[0], edge), fill=255)
-    return m
-
-
-def staggered_into(img, xy, text, font, fill, now, at, leave, step=0.07):
-    """Per-glyph rise into an existing layer, each glyph a beat-fraction after the last."""
-    x, y = xy
-    asc, _ = font.getmetrics()
-    for i, ch in enumerate(text):
-        a = rise(now, at + i * step, leave + i * step * 0.6)
-        if a > 0.0:
-            d = round((1.0 - a) * (asc + 4))
-            ImageDraw.Draw(img).text((round(x), y + d), ch, font=font, fill=fill + (255,), anchor="ls")
-        x += font.getlength(ch)
+    img.alpha_composite(band, (0, top))
 
 
 def shade():
@@ -338,17 +256,18 @@ def ribbon(img, now):
         else:
             shown.append((old[i] if i < len(old) else " ", FAINT))
     y = H - 54
-    speed = 48.0
     x = X
     d = ImageDraw.Draw(img)
     d.text((x, y), prefix, font=MONO, fill=LIVE + (230,), anchor="ls")
     x += MONO.getlength(prefix)
-    scroll = (now * speed)
     clip_left = x
     layer = Image.new("RGBA", (W, 40), (0, 0, 0, 0))
     ld = ImageDraw.Draw(layer)
     char_w = MONO.getlength("A")
     period = char_w * (n + 6)
+    # about 30 px a second, rounded so the scroll comes back to where it began as the clip loops
+    speed = max(1, round(30.0 * tl.DURATION / period)) * period / tl.DURATION
+    scroll = now * speed
     start = clip_left - (scroll % period) - period
     xx = start
     while xx < W:
@@ -384,27 +303,21 @@ def overlay(now):
     img.alpha_composite(scaled_alpha(glow(dot, LIVE, ((3, 0.6), (10, 0.3))), sag(now) * shimmer(now)), (0, 0))
     img.alpha_composite(dot, (0, 0))
 
-    leave = tl.EXIT
-    lockup(img, now, leave)
-    masked_text(img, (X, 548), "beyond Razer.", LINE_FACE, MID, rise(now, tl.BEYOND, leave + 0.05))
+    lockup(img, now)
+    line(img, (X, 548), "beyond Razer.", LINE_FACE, MID)
 
-    # what "beyond" means, typeset: the brands to try it with, each in its signal colour (amber: early,
-    # not yet run on real hardware), a mono note under each saying so
-    masked_text(img, (X + 2, 604), "try it with", MONO_NOTE, MID, rise(now, tl.BEYOND + 0.33, leave + 0.08))
+    # what "beyond" means, typeset: the brands to try it with, in provisional amber (early: learned
+    # from the wire, not yet run on real hardware), lit like painted signage under a warm bulb
+    line(img, (X + 2, 616), "try it early with", MONO_NOTE, MID)
     bx = X
-    for at, (word, hue, note) in zip(tl.CHIPS, (("Logitech", WARN, "early"),
-                                               ("Keychron", WARN, "early"),
-                                               ("QMK", WARN, "early"))):
-        a = rise(now, at, leave + 0.10)
-        # a marquee's warm bulbs: the word and a little light around it, on the same supply
-        lit = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        masked_text(lit, (bx, 684), word, BRAND_FACE, hue, a)
-        img.alpha_composite(scaled_alpha(glow(lit, hue, ((4, 0.4), (14, 0.2))), sag(now)))
-        img.alpha_composite(lit)
-        masked_text(img, (bx + 2, 722), note, MONO_NOTE, tuple(round(c * 0.72) for c in hue), rise(now, at + 0.15, leave + 0.10))
-        bx += BRAND_FACE.getlength(word) + 38
+    lit = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    for word in ("Logitech", "Keychron", "QMK"):
+        line(lit, (bx, 684), word, BRAND_FACE, WARN)
+        bx += BRAND_FACE.getlength(word) + 40
+    img.alpha_composite(scaled_alpha(glow(lit, WARN, ((4, 0.32), (14, 0.14))), sag(now) * shimmer(now, 0.02)))
+    img.alpha_composite(scaled_alpha(lit, 0.86 + 0.14 * sag(now)))
 
-    masked_text(img, (X, 860), "fewer bugs. go play.", TAG_FACE, TEXT, rise(now, tl.TAG, leave + 0.2))
+    line(img, (X, 840), "sharing, compatibility, bug fixes.", TAG_FACE, MID)
     ribbon(img, now)
     return img
 
@@ -430,8 +343,10 @@ def main():
     cmd += ["-c:v", "libx264", "-preset", "slow", "-crf", "22", "-pix_fmt", "yuv420p", "-movflags", "+faststart", mp4]
     subprocess.run(cmd, check=True)
     webp = os.path.join(tl.OUT, "neuron-0.2.0-teaser.webp")
+    # every other frame, at 15 fps: an animated WebP stores each frame whole, so its size goes with the count
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(tl.FPS), "-i", os.path.join(out, "c_%04d.png"),
-                    "-vf", "scale=960:540:flags=lanczos", "-c:v", "libwebp", "-lossless", "0", "-q:v", "78",
+                    "-vf", f"select=not(mod(n\\,{tl.WEBP_STEP})),setpts=N/({tl.FPS // tl.WEBP_STEP}*TB),scale=960:540:flags=lanczos",
+                    "-r", str(tl.FPS // tl.WEBP_STEP), "-c:v", "libwebp", "-lossless", "0", "-q:v", "78",
                     "-compression_level", "6", "-loop", "0", webp], check=True)
     print("wrote", mp4, "and", webp, f"({os.path.getsize(webp) / 1048576:.2f} MiB)")
 

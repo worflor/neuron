@@ -1,16 +1,16 @@
 # SPDX-FileCopyrightText: 2026 Woflo Labs
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Score the 0.2.0 teaser: 8 s for a room after closing, on the picture's 90 BPM grid, compiled by
+"""Score the 0.2.0 teaser: 12 s for a room after closing, on the picture's 80 BPM grid, compiled by
 Harmonia, then wired into the room's mains.
 
     <Harmonia>\\.venv\\Scripts\\python.exe gen_music.py
 
-A slow chord for each cut (Am add9, Fmaj7, Dm9, Esus4) and a Cmaj9 as the lines sink that leans
-back into the A minor as the loop comes round, under a music box that follows the chords and rests where the type
-speaks. Each hit has a cause on screen: a soft thud on each cut, a chime as "0.2.0" locks, three
-notes rising with the brand words. Under it all the sign's supply hums on A; each time the dead
-"0." tries to strike (timeline.FLICKER) the hum buzzes, the starter ticks, and the music dips with
-the room. Writes music.wav, one seamless loop.
+A slow chord for each look (Am add9, Fmaj7, Dm9, Esus4), the E leaning back into the A minor as the
+loop comes round, under a music box left running that follows the chords. The one hit is a soft
+thud in each cut's brownout, like a door closing somewhere else in the building. Under it all the
+sign's supply hums on A; each time the dead "0." tries to strike (timeline.FLICKER) the hum buzzes,
+the starter ticks, and the music dips with the room, deepest in a brownout. Writes music.wav, one
+seamless loop.
 """
 import os
 import sys
@@ -56,17 +56,15 @@ class Line:
         return Phrase(PASSES * TOTAL + 4, tones).place(0, namespace=ns)
 
 
-bass, arp, pad, air, kick, chime, plink = (Line() for _ in range(7))
+bass, arp, pad, air, kick = (Line() for _ in range(5))
 
-TAG = b(tl.TAG)
-# One chord per cut, and the last cut's resolves as the lines sink: (from beat, bass, pad voicing).
-# The Cmaj9 shares its C and E with A minor, so the loop leans back into the start.
+# One chord per look, four beats each: (from beat, bass, pad voicing). The Esus4 resolves into the
+# loop's A minor.
 CHORDS = [
-    (0, 45, (57, 60, 64, 71)),        # Am(add9)   the dark board
-    (3, 41, (53, 57, 60, 64)),        # Fmaj7      the power comes up, the name rises
-    (6, 38, (50, 53, 57, 64)),        # Dm9        green rain, beyond Razer
-    (9, 40, (52, 57, 59, 62)),        # Esus4(7)   cold water, the tag
-    (10.5, 36, (55, 59, 64, 74)),     # Cmaj9      everything settles
+    (0, 45, (57, 60, 64, 71)),        # Am(add9)   starlight, a few cold specks
+    (4, 41, (53, 57, 60, 64)),        # Fmaj7      fire
+    (8, 38, (50, 53, 57, 64)),        # Dm9        green rain
+    (12, 40, (52, 57, 59, 62)),       # Esus4(7)   cold water
 ]
 ends = [c[0] for c in CHORDS[1:]] + [TOTAL]
 for (at, root, voicing), until in zip(CHORDS, ends):
@@ -77,24 +75,15 @@ for (at, root, voicing), until in zip(CHORDS, ends):
     for p in voicing[-2:]:
         air.note(at, until - at, p + 12, 0.14)
 
-# a music box left running, low and unhurried, following the chords and resting while the type lands
-MELODY = [(0, 76), (1, 72), (2, 71), (3, 69), (4.5, 72), (5, 76), (6.5, 69), (8.5, 72), (9.5, 71),
-          (10, 69), (10.5, 76), (11.5, 74)]
+# a music box left running, low and unhurried, three notes to a chord and quiet into each cut
+MELODY = [(0.5, 76), (1.5, 72), (2.5, 71), (4.5, 69), (5.5, 72), (6.5, 76),
+          (8.5, 77), (9.5, 76), (10.5, 74), (12.5, 71), (13.5, 69), (14.5, 68)]
 for at, p in MELODY:
     arp.note(at, 1, p, 0.28)            # the box's own ring carries it on
 
-# a soft thud on every cut, like a door closing somewhere else in the building
+# a soft thud in every brownout, like a door closing somewhere else in the building
 for t, _ in tl.CUTS:
-    kick.note(b(t), 0.6, 33, 0.55)
-
-# the chime is for the lock, when "0.2.0" takes the n: the major seventh of the F chord under it
-chime.note(b(tl.LOCK), 3, 76, 0.45)
-# the three brand words, rising through the chord under them
-for t, p in zip(tl.CHIPS, (74, 76, 81)):
-    plink.note(b(t), 1.5, p, 0.42)
-# the tag: the chime rings into the loop's first cut
-chime.note(TAG, 2.5, 83, 0.4)
-# Every rendered line is listed for the loop check in main(): each hit lands on a picture cue.
+    kick.note(b(t), 0.6, 33, 0.5)
 
 
 def chip(wave, **kw):
@@ -113,7 +102,6 @@ INSTRUMENTS = {
                                                    attack_s=0.8, sustain=1.0, release_s=1.6, level=0.25)),
     "kick": InstrumentDef("kick", "poly_synth", chip("triangle", pitch_env_semitones=12.0, pitch_env_s=0.08,
                                                      cutoff_hz=500.0, decay_s=0.45, sustain=0.0, release_s=0.1, level=0.8)),
-    "chime": InstrumentDef("chime", "music_box", dict(ring_s=2.0, brightness=0.6)),
     "box": InstrumentDef("box", "music_box", dict(ring_s=2.2, brightness=0.4)),
 }
 
@@ -123,8 +111,6 @@ CHANNELS = [
     TrackChannel("pad", "pad", pad.events("pad"), sends={"room": 0.55}, volume_db=-11.0),
     TrackChannel("air", "air", air.events("air"), sends={"room": 0.7}, volume_db=-19.0, pan=-0.2),
     TrackChannel("kick", "kick", kick.events("kick"), sends={"room": 0.4}, volume_db=1.0),
-    TrackChannel("chime", "chime", chime.events("chime"), sends={"room": 0.35}, volume_db=-12.0),
-    TrackChannel("plink", "chime", plink.events("plink"), sends={"room": 0.3}, volume_db=-13.0, pan=0.1),
 ]
 
 
@@ -194,7 +180,10 @@ def mains(path, sr_peak_db=-1.5):
         i = int(at * sr)
         m = min(n - i, int(0.012 * sr))
         tick[i:i + m] += np.clip(rng.normal(0.0, 1.0, m), -2.5, 2.5) * np.exp(-np.arange(m) / (0.0025 * sr)) * 0.05 * strength
-    room = 1.0 - 0.18 * lit
+    # the brownout, per sample, edged like the strike
+    deep = np.array([tl.brownout(i / tl.FPS) for i in range(int(np.ceil(n / sr * tl.FPS)) + 1)])
+    deep = np.convolve(np.repeat(deep, int(np.ceil(sr / tl.FPS)))[:n], np.ones(edge) / edge, mode="same")
+    room = 1.0 - 0.18 * lit - 0.3 * deep
     out = pcm * room[:, None] + (hum * (1.0 - lit) + buzz * lit + tick)[:, None]
     out *= 10 ** (sr_peak_db / 20) / np.max(np.abs(out))
     with wave.open(path, "wb") as w:

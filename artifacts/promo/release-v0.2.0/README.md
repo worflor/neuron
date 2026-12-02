@@ -4,50 +4,50 @@ A room after closing. The version is a sign: "2.0" burns, and the "0." in front 
 so the lockup reads "neuron 2.0" until the tube tries to strike (`timeline.FLICKER`), the room's
 supply sagging each time it does. Everything uneasy here is generic: dead neon, mains hum, grain.
 
-An 8-second, 1920×1080, 30 fps loop for the 0.2.0 release, with a 960×540 WebP of the same cut
-for the in-app patch notes. The board cuts between four presets on the beat while the type rises
-out of its baseline: "neuron", then "0.2.0" sliding in until its 0 takes the name's last n as one
-shared stroke (white running into mint), so the lockup reads "neuron 2.0"; then "beyond Razer.",
-"try it with" and three brands, "fewer bugs. go play." Before the
-seam every line sinks back, and the last frame runs into the first: the camera's drift closes on
-itself, the score is a seamless loop, and two things never leave, the `n.` and a ribbon along the
-foot running the share code of the look on screen. On each cut the ribbon flips, left to right,
-from the last look's code to the next one's: a look is a code you can pass on.
+A 12-second, 1920×1080, 30 fps loop for the 0.2.0 release on an 80 BPM grid, with a 960×540 WebP
+of the same cut for the in-app patch notes. The WebP keeps every other frame (15 fps): it stores each
+frame whole, so 12 s at 30 fps would not fit the notes' 4 MiB, and every strike of the tube starts on
+a frame it keeps. The type is signage in the room: "neuron 2.0",
+"beyond Razer.", "try it early with" over three brands, and "sharing, compatibility, bug fixes." are on screen in
+every frame, so nothing pops in or out and every line can be read in any frame. What moves is the
+light. The board shows four presets, 3 s each, and only changes look inside a brownout
+(`timeline.BROWNOUT`): the tube catches, the room drops nearly to black for three frames, and the
+light comes back on the next look. The loop's seam sits in one too, and the camera's slow drift
+closes on itself. A ribbon along the foot runs the share code of the look on screen and flips,
+left to right, to the next look's code on each cut: a look is a code you can pass on.
 
 ## What is real and what is staged
 
 - **Every LED colour is Neuron's own output.** `make_frames.py` runs `../pattern-export`, which links
   neuron-core and renders `starlight`, `fire`, `cascade` and `tidepool` through `pattern::Compositor`.
   Each preset is rendered on its own and warmed for 3 s first; the teaser cuts between them every
-  three beats, 2 s each (`timeline.CUTS`). The cuts are edits. Inside a cut, every frame is the engine's,
+  four beats, 3 s each (`timeline.CUTS`). The cuts are edits. Inside a cut, every frame is the engine's,
   unchanged, at the clip's own clock.
 - **No key is pressed.** Key reads are scripted all up (`capture::script_key_reads`).
 - **The keyboard is a stylised model**, the generic 6×22 fixture from the ignored `.local/showcase`
   harness, built from Neuron's core key map. It is not a scan of a real board.
-- **The brands are type.** They do not show a Logitech device, a Keychron or a QMK board. Each word
-  is set in neuron's provisional amber with "early" under it (learned from the wire, not yet run on
-  a real device; docs/STATUS.md, device adoption). Keychron stands for its QMK boards with VIA, the
+- **The brands are type.** They do not show a Logitech device, a Keychron or a QMK board. The words
+  are set in neuron's provisional amber under "try it early with" (learned from the wire, not yet
+  run on a real device; docs/STATUS.md, device adoption). Keychron stands for its QMK boards with VIA, the
   family neuron reads them through.
 - **The ribbon's codes are real.** `gen_codes.py` makes each preset a saved effect in a scratch run
   root and runs `neuron share effect`; the ribbon shows those exact strings. Each decodes to the
   look on screen.
-- **Staging lives in the scene and the compose step:** the camera's closed drift and the small push
-  on each cut, the focus, the fixture's floor and lights, a dark falloff behind the type, and the
+- **Staging lives in the scene and the compose step:** the camera's closed drift, the focus, the fixture's floor and lights, a dark falloff behind the type, and the
   grade (`compose.grade` and `finish`): halation round bright keys, a 12% desaturation, a green-grey
   lift in the shadows, a vignette, grain, faint scan rows, and the supply's sag (up to 24% darker
   while the tube strikes). The grade applies to the whole frame, the LEDs included; the engine's
   frames themselves are unchanged. `--led-power` sets
   the fixture's optical output and never changes an RGB value.
-- **The score** is composed in Harmonia (`gen_music.py`) on the picture's 90 BPM grid: one slow
-  chord per cut (Am add9, Fmaj7, Dm9, Esus4) and a Cmaj9 as the lines sink, leaning back into the A minor as the
-  loop comes round, soft pads with a faint octave above, and a music box that follows the chords and
-  rests where the type speaks. Each hit has a cause on screen: a soft thud per cut, a chime as the
-  version locks on, three notes rising with the brand words. It is then wired into the sign's supply:
-  a hum on A (110 Hz, a whole number of cycles per loop) throughout, and on each strike a soft buzz,
-  a starter tick, and the music dipping 18% with the room. It is written three times and the middle
-  pass kept, with its first 30 ms blended from what follows its end, so the loop point steps 0.009
-  (the music's own steps run to 0.054 at the 99th percentile). It was measured, never listened to:
-  per-beat RMS runs about -16.6 to -14.3 dB; peak -1.5 dBFS.
+- **The score** is composed in Harmonia (`gen_music.py`) on the picture's 80 BPM grid: one slow
+  chord per look (Am add9, Fmaj7, Dm9, Esus4, the E leaning back into the A minor at the seam), soft
+  pads with a faint octave above, and a music box left running that follows the chords. The one hit
+  is a soft thud in each brownout. It is then wired into the sign's supply: a hum on A (110 Hz, a
+  whole number of cycles per loop) throughout, and on each strike a soft buzz, a starter tick, and
+  the music dipping with the room, deepest in a brownout. It is written three times and the middle
+  pass kept, with its first 30 ms blended from what follows its end, so the loop point steps 0.006
+  (the music's own steps run to 0.045 at the 99th percentile). It was measured, never listened to:
+  per-beat RMS runs about -16.1 to -11.8 dB; peak -1.5 dBFS.
 
 ## Build
 

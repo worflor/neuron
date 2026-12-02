@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Woflo Labs
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The 0.2.0 teaser's picture: a quick push along the keyboard fixture, lit by Neuron's own frames.
+"""The 0.2.0 teaser's picture: a slow drift past the keyboard fixture, lit by Neuron's own frames.
 
 Run through the showcase harness's bpy runner, which supplies the keyboard fixture:
 
@@ -8,8 +8,8 @@ Run through the showcase harness's bpy runner, which supplies the keyboard fixtu
         --frames <teaser-frames.json> --output D:/build-cache/promo/release-v0.2.0/render
 
 Same staging as the Tidepool cinematic (fixture floor and lights, shallow focus, a soft glow). The
-camera drifts on a closed path and kicks in a little on every cut, so the last frame flows into the
-first and the clip loops without a seam. Every LED colour is the frame file's RGB, unchanged.
+camera drifts on a closed path that never reacts to a cut, so the last frame flows into the first
+and the clip loops without a seam. Every LED colour is the frame file's RGB, unchanged.
 """
 import argparse
 import json
@@ -37,16 +37,6 @@ def arguments():
     p.add_argument("--led-power", type=float, default=3.4, help="fixture optical output; never changes the RGB")
     p.add_argument("--resume", action="store_true")
     return p.parse_args(argv)
-
-
-def kick(seconds, cuts, period):
-    """A slow lean in after each cut, swelling over about half a second and easing off; periodic
-    over the loop."""
-    total = 0.0
-    for c in cuts:
-        dt = (seconds - c) % period
-        total += (dt / 0.55) * math.exp(1.0 - dt / 0.55)
-    return total
 
 
 def main():
@@ -82,16 +72,13 @@ def main():
     base_look = centre + Vector((-width * 0.46, width * 0.02, 0.0))
     fps = data["fps"]
     period = len(data["frames"]) / fps
-    cuts = [c["t"] for c in data.get("cuts", [{"t": 0.0}])]
 
     def place(i, n):
         t = i / fps
         a = 2 * math.pi * t / period
-        drift = Vector((math.sin(a) * width * 0.10, math.cos(a) * width * 0.05, math.sin(2 * a) * width * 0.02))
-        push = kick(t, cuts, period)
+        drift = Vector((math.sin(a) * width * 0.075, math.cos(a) * width * 0.035, math.sin(2 * a) * width * 0.012))
         eye = base_eye + drift
-        look = base_look + Vector((math.sin(a) * width * 0.03, 0.0, 0.0))
-        eye = eye.lerp(look, 0.022 * push)
+        look = base_look + Vector((math.sin(a) * width * 0.02, 0.0, 0.0))
         camera.location = eye
         camera.rotation_euler = (look - eye).to_track_quat("-Z", "Y").to_euler()
         focus.location = look

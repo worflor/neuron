@@ -1,56 +1,73 @@
 # SPDX-FileCopyrightText: 2026 Woflo Labs
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""One clock for the 0.2.0 teaser: picture cuts, type cues and the score all read this.
+"""One clock for the 0.2.0 teaser: picture cuts, the sign's supply and the score all read this.
 
-8 s at 30 fps on a 90 BPM grid (a beat is 2/3 s, twelve to the loop). The board cuts between four
-presets every three beats, 2 s each; the type lands on beats and takes its time; the last beat is
-empty, so the clip settles before it loops in the patch notes.
+12 s at 30 fps on an 80 BPM grid (a beat is 3/4 s, sixteen to the loop). The board shows four
+presets, 3 s each. Every line of type is on screen in every frame; nothing rises or sinks.
 
-The mood is a room after closing: a board that wakes out of the dark, a sign whose first "0." is a
-dead tube, and a supply that sags whenever that tube tries to strike. FLICKER is that tube, and the
-picture's power dip and the score's buzz both read it.
+The mood is a room after closing: a sign whose "0." is a dead tube, and a supply that sags whenever
+that tube tries to strike. The board only changes looks inside a brownout (BROWNOUT): the tube
+catches, the room drops nearly to black for a few frames, and when the light comes back the board
+is on its next look. The loop's seam sits inside one too.
 """
 import os
 
 FPS = 30
-BPM = 90
+WEBP_STEP = 2        # the WebP keeps every other frame: 15 fps, so 12 s fits the notes' 4 MiB
+BPM = 80
 BEAT = 60.0 / BPM
-DURATION = 8.0
+DURATION = 12.0
 FRAMES = round(DURATION * FPS)
 OUT = os.environ.get("PROMO_OUT", "D:/build-cache/promo/release-v0.2.0")
-
-# (start second, preset): each preset rendered warm (see make_frames.py), cut on the beat.
-# Dark first (a few cold specks), the power comes up on the lock, then green rain, then cold water;
-# the loop drops back into the dark.
-CUTS = [(0.0, "starlight"), (2.0, "fire"), (4.0, "cascade"), (6.0, "tidepool")]
-
-# Type cues, in seconds.
-MARK = 0.25          # "n." settles in
-VERSION = 2.0        # "neuron" rises as the power comes up (beat 3)
-LOCK = 4 * BEAT      # "0.2.0" slides in and its 0 locks onto the n (beat 4, 2.67 s)
-BEYOND = 4.0         # "beyond Razer." with the green rain (beat 6)
-CHIPS = (7 * BEAT, 7.5 * BEAT, 8 * BEAT)   # "try it with" Logitech, Keychron, QMK (beats 7, 7.5, 8)
-TAG = 6.0            # the pat on the shoulder, with the cold water (beat 9)
-EXIT = 7.05          # every line sinks back into its mask, leaving the last beat dark before the seam
-RISE = 0.42          # how long a line takes to rise out of its mask, or sink back
-
-# The dead "0." tube trying to strike: (start s, length s, how bright it gets 0..1). A starter's
-# rhythm: two blinks, a hold that gives out, a long quiet, one twitch, then a last real try that
-# carries the lockup out. Frame-exact at 30 fps.
-FLICKER = [
-    (3.30, 1 / 30, 1.0), (3.47, 2 / 30, 0.65), (3.67, 7 / 30, 1.0),
-    (5.17, 1 / 30, 0.45),
-    (6.50, 2 / 30, 1.0), (6.70, 12 / 30, 0.9),
-]
-
-
-def tube(seconds):
-    """How lit the dead tube is at `seconds`: 0 dark, up to 1."""
-    for at, length, level in FLICKER:
-        if at - 1e-6 <= seconds < at + length - 1e-6:
-            return level
-    return 0.0
 
 
 def frame(seconds):
     return round(seconds * FPS)
+
+
+# (start second, preset): each preset rendered warm (see make_frames.py). The first starts at the
+# loop's seam.
+CUTS = [(0.0, "starlight"), (3.0, "fire"), (6.0, "cascade"), (9.0, "tidepool")]
+
+# The supply's deep sag around each cut: (frames before the cut, frames from it on). The cut lands in
+# the darkest frame.
+BROWNOUT = (1, 2)
+DIP = 0.55           # how far the room falls in a brownout, on top of the tube's own sag
+
+# The dead "0." tube trying to strike: (start frame, frames, how bright it gets 0..1), at 30 fps.
+# Around every cut it blinks, catches through the brownout and stutters once after; between cuts it
+# twitches on an uneven count, and once holds before it gives out. Every strike starts on an even
+# frame, so the 15 fps WebP (every other frame) keeps them all.
+_AROUND = [(-12, 1, 0.5), (-6, 2, 0.9), (-2, 4, 1.0), (6, 1, 0.45)]
+_BETWEEN = [(48, 1, 0.45), (132, 2, 0.7), (216, 9, 0.85), (228, 1, 0.4), (314, 1, 0.55)]
+
+
+def _flicker():
+    out = [(f / FPS, n / FPS, level) for f, n, level in _BETWEEN]
+    for cut, _ in CUTS:
+        for f, n, level in _AROUND:
+            out.append(((frame(cut) + f) % FRAMES / FPS, n / FPS, level))
+    return sorted(out)
+
+
+FLICKER = _flicker()
+
+
+def tube(seconds):
+    """How lit the dead tube is at `seconds`: 0 dark, up to 1. Wraps at the loop."""
+    s = seconds % DURATION
+    for at, length, level in FLICKER:
+        # a strike that starts before the seam runs on past it
+        if any(at - 1e-6 <= x < at + length - 1e-6 for x in (s, s + DURATION)):
+            return level
+    return 0.0
+
+
+def brownout(seconds):
+    """1 inside a cut's deep sag, else 0. Wraps at the loop."""
+    i = frame(seconds % DURATION)
+    for cut, _ in CUTS:
+        d = (i - frame(cut)) % FRAMES
+        if d < BROWNOUT[1] or FRAMES - d <= BROWNOUT[0]:
+            return 1.0
+    return 0.0
