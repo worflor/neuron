@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: 2026 Woflo Labs
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Score the 0.2.0 teaser: 4.5 s for a room after closing, on the picture's 120 BPM grid, compiled by
+"""Score the 0.2.0 teaser: 8 s for a room after closing, on the picture's 90 BPM grid, compiled by
 Harmonia, then wired into the room's mains.
 
     <Harmonia>\\.venv\\Scripts\\python.exe gen_music.py
 
-A slow chord for each cut (Am add9, Fmaj7, Dm9, Esus4) and a Cmaj9 tag that leans back into the A
-minor as the loop comes round, under a music box that follows the chords and rests where the type
+A slow chord for each cut (Am add9, Fmaj7, Dm9, Esus4) and a Cmaj9 as the lines sink that leans
+back into the A minor as the loop comes round, under a music box that follows the chords and rests where the type
 speaks. Each hit has a cause on screen: a soft thud on each cut, a chime as "0.2.0" locks, three
 notes rising with the brand words. Under it all the sign's supply hums on A; each time the dead
 "0." tries to strike (timeline.FLICKER) the hum buzzes, the starter ticks, and the music dips with
@@ -59,17 +59,17 @@ class Line:
 bass, arp, pad, air, kick, chime, plink = (Line() for _ in range(7))
 
 TAG = b(tl.TAG)
-# One chord per cut, then the tag: (bass, pad voicing). A minor opens with the ninth in it; the tag's
-# C major seventh shares its C and E with A minor, so the loop leans back into the start.
+# One chord per cut, and the last cut's resolves as the lines sink: (from beat, bass, pad voicing).
+# The Cmaj9 shares its C and E with A minor, so the loop leans back into the start.
 CHORDS = [
-    (45, (57, 60, 64, 71)),        # Am(add9)   the dark board
-    (41, (53, 57, 60, 64)),        # Fmaj7      the power comes up
-    (38, (50, 53, 57, 64)),        # Dm9        green rain
-    (40, (52, 57, 59, 62)),        # Esus4(7)   cold water
-    (36, (55, 59, 64, 74)),        # Cmaj9      the tag
+    (0, 45, (57, 60, 64, 71)),        # Am(add9)   the dark board
+    (3, 41, (53, 57, 60, 64)),        # Fmaj7      the power comes up, the name rises
+    (6, 38, (50, 53, 57, 64)),        # Dm9        green rain, beyond Razer
+    (9, 40, (52, 57, 59, 62)),        # Esus4(7)   cold water, the tag
+    (10.5, 36, (55, 59, 64, 74)),     # Cmaj9      everything settles
 ]
-spans = [b(t) for t, _ in tl.CUTS] + [TAG, TOTAL]
-for (root, voicing), at, until in zip(CHORDS, spans, spans[1:]):
+ends = [c[0] for c in CHORDS[1:]] + [TOTAL]
+for (at, root, voicing), until in zip(CHORDS, ends):
     bass.note(at, until - at, root, 0.5)
     for p, v in zip(voicing, (0.26, 0.24, 0.24, 0.18)):
         pad.note(at, until - at, p, v)
@@ -77,11 +77,11 @@ for (root, voicing), at, until in zip(CHORDS, spans, spans[1:]):
     for p in voicing[-2:]:
         air.note(at, until - at, p + 12, 0.14)
 
-# a music box left running: one note a beat, following the chords, resting where the type speaks
-MELODY = [(0, 76), (1, 72), (1.5, 71), (2, 69), (3, 72), (4, 69), (4.5, 72), (5, 76), (6, 71), (6.5, 69),
-          (7, 71), (8, 76)]
+# a music box left running, low and unhurried, following the chords and resting while the type lands
+MELODY = [(0, 76), (1, 72), (2, 71), (3, 69), (4.5, 72), (5, 76), (6.5, 69), (8.5, 72), (9.5, 71),
+          (10, 69), (10.5, 76), (11.5, 74)]
 for at, p in MELODY:
-    arp.note(at, 1, p, 0.3)            # the box's own ring carries it on
+    arp.note(at, 1, p, 0.28)            # the box's own ring carries it on
 
 # a soft thud on every cut, like a door closing somewhere else in the building
 for t, _ in tl.CUTS:

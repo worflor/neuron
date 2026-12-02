@@ -73,7 +73,7 @@ def ease_in(t):
     return t ** 3
 
 
-def rise(now, at, leave, dur=0.22):
+def rise(now, at, leave, dur=tl.RISE):
     """How far a line has risen out of its mask: 0 hidden below the baseline, 1 set."""
     if now < at:
         return 0.0
@@ -98,7 +98,7 @@ def masked_text(img, xy, text, font, fill, amount, anchor="ls"):
     img.alpha_composite(layer, (box[0], box[1]))
 
 
-def staggered(img, xy, text, font, fill, now, at, leave, step=0.045):
+def staggered(img, xy, text, font, fill, now, at, leave, step=0.07):
     """Per-character rise: each glyph lands a beat-fraction after the last."""
     x, y = xy
     for i, ch in enumerate(text):
@@ -162,7 +162,7 @@ def lockup(img, now, leave):
     n_at = x + WORD_FACE.getlength("neuro")
     n_w = WORD_FACE.getlength("n")
     lock_x = n_at + n_w * 0.5                   # the 0 takes the n's right half; both stay legible
-    slide = ease_out((now - tl.LOCK) / 0.26) if now >= tl.LOCK else 0.0
+    slide = ease_out((now - tl.LOCK) / 0.6) if now >= tl.LOCK else 0.0
     if now >= leave:
         slide = 1.0
     vx = lock_x + (1.0 - slide) * 420
@@ -235,7 +235,7 @@ def _rows_above(size, edge):
     return m
 
 
-def staggered_into(img, xy, text, font, fill, now, at, leave, step=0.045):
+def staggered_into(img, xy, text, font, fill, now, at, leave, step=0.07):
     """Per-glyph rise into an existing layer, each glyph a beat-fraction after the last."""
     x, y = xy
     asc, _ = font.getmetrics()
@@ -325,7 +325,7 @@ def ribbon(img, now):
     prev = CODES[tl.CUTS[idx - 1][1]]          # idx 0 wraps to the last cut: the loop's seam
     prefix = "neuron-share:v1:"
     body, old = code[len(prefix):], prev[len(prefix):]
-    flip = min(1.0, since / 0.42)
+    flip = min(1.0, since / 0.8)
     n = len(body)
     shown = []
     for i in range(n):
@@ -338,7 +338,7 @@ def ribbon(img, now):
         else:
             shown.append((old[i] if i < len(old) else " ", FAINT))
     y = H - 54
-    speed = 90.0
+    speed = 48.0
     x = X
     d = ImageDraw.Draw(img)
     d.text((x, y), prefix, font=MONO, fill=LIVE + (230,), anchor="ls")
@@ -390,7 +390,7 @@ def overlay(now):
 
     # what "beyond" means, typeset: the brands to try it with, each in its signal colour (amber: early,
     # not yet run on real hardware), a mono note under each saying so
-    masked_text(img, (X + 2, 604), "try it with", MONO_NOTE, MID, rise(now, tl.BEYOND + 0.25, leave + 0.08))
+    masked_text(img, (X + 2, 604), "try it with", MONO_NOTE, MID, rise(now, tl.BEYOND + 0.33, leave + 0.08))
     bx = X
     for at, (word, hue, note) in zip(tl.CHIPS, (("Logitech", WARN, "early"),
                                                ("Keychron", WARN, "early"),
@@ -401,10 +401,10 @@ def overlay(now):
         masked_text(lit, (bx, 684), word, BRAND_FACE, hue, a)
         img.alpha_composite(scaled_alpha(glow(lit, hue, ((4, 0.4), (14, 0.2))), sag(now)))
         img.alpha_composite(lit)
-        masked_text(img, (bx + 2, 722), note, MONO_NOTE, tuple(round(c * 0.72) for c in hue), rise(now, at + 0.08, leave + 0.10))
+        masked_text(img, (bx + 2, 722), note, MONO_NOTE, tuple(round(c * 0.72) for c in hue), rise(now, at + 0.15, leave + 0.10))
         bx += BRAND_FACE.getlength(word) + 38
 
-    masked_text(img, (X, 860), "fewer bugs. go play.", TAG_FACE, TEXT, rise(now, tl.TAG, leave + 0.15))
+    masked_text(img, (X, 860), "fewer bugs. go play.", TAG_FACE, TEXT, rise(now, tl.TAG, leave + 0.2))
     ribbon(img, now)
     return img
 

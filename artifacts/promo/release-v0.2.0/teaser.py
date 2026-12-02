@@ -40,11 +40,12 @@ def arguments():
 
 
 def kick(seconds, cuts, period):
-    """A small push on each cut that decays within half a beat; periodic over the loop."""
+    """A slow lean in after each cut, swelling over about half a second and easing off; periodic
+    over the loop."""
     total = 0.0
     for c in cuts:
         dt = (seconds - c) % period
-        total += math.exp(-dt / 0.14)
+        total += (dt / 0.55) * math.exp(1.0 - dt / 0.55)
     return total
 
 
@@ -90,7 +91,7 @@ def main():
         push = kick(t, cuts, period)
         eye = base_eye + drift
         look = base_look + Vector((math.sin(a) * width * 0.03, 0.0, 0.0))
-        eye = eye.lerp(look, 0.035 * push)
+        eye = eye.lerp(look, 0.022 * push)
         camera.location = eye
         camera.rotation_euler = (look - eye).to_track_quat("-Z", "Y").to_euler()
         focus.location = look

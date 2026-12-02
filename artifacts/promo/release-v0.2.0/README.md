@@ -4,7 +4,7 @@ A room after closing. The version is a sign: "2.0" burns, and the "0." in front 
 so the lockup reads "neuron 2.0" until the tube tries to strike (`timeline.FLICKER`), the room's
 supply sagging each time it does. Everything uneasy here is generic: dead neon, mains hum, grain.
 
-A 4.5-second, 1920×1080, 30 fps loop for the 0.2.0 release, with a 960×540 WebP of the same cut
+An 8-second, 1920×1080, 30 fps loop for the 0.2.0 release, with a 960×540 WebP of the same cut
 for the in-app patch notes. The board cuts between four presets on the beat while the type rises
 out of its baseline: "neuron", then "0.2.0" sliding in until its 0 takes the name's last n as one
 shared stroke (white running into mint), so the lockup reads "neuron 2.0"; then "beyond Razer.",
@@ -19,7 +19,7 @@ from the last look's code to the next one's: a look is a code you can pass on.
 - **Every LED colour is Neuron's own output.** `make_frames.py` runs `../pattern-export`, which links
   neuron-core and renders `starlight`, `fire`, `cascade` and `tidepool` through `pattern::Compositor`.
   Each preset is rendered on its own and warmed for 3 s first; the teaser cuts between them every
-  two beats (`timeline.CUTS`). The cuts are edits. Inside a cut, every frame is the engine's,
+  three beats, 2 s each (`timeline.CUTS`). The cuts are edits. Inside a cut, every frame is the engine's,
   unchanged, at the clip's own clock.
 - **No key is pressed.** Key reads are scripted all up (`capture::script_key_reads`).
 - **The keyboard is a stylised model**, the generic 6×22 fixture from the ignored `.local/showcase`
@@ -38,16 +38,16 @@ from the last look's code to the next one's: a look is a code you can pass on.
   while the tube strikes). The grade applies to the whole frame, the LEDs included; the engine's
   frames themselves are unchanged. `--led-power` sets
   the fixture's optical output and never changes an RGB value.
-- **The score** is composed in Harmonia (`gen_music.py`) on the picture's 120 BPM grid: one slow
-  chord per cut (Am add9, Fmaj7, Dm9, Esus4) and a Cmaj9 tag that leans back into the A minor as the
+- **The score** is composed in Harmonia (`gen_music.py`) on the picture's 90 BPM grid: one slow
+  chord per cut (Am add9, Fmaj7, Dm9, Esus4) and a Cmaj9 as the lines sink, leaning back into the A minor as the
   loop comes round, soft pads with a faint octave above, and a music box that follows the chords and
   rests where the type speaks. Each hit has a cause on screen: a soft thud per cut, a chime as the
   version locks on, three notes rising with the brand words. It is then wired into the sign's supply:
   a hum on A (110 Hz, a whole number of cycles per loop) throughout, and on each strike a soft buzz,
   a starter tick, and the music dipping 18% with the room. It is written three times and the middle
-  pass kept, with its first 30 ms blended from what follows its end, so the loop point steps 0.0006
+  pass kept, with its first 30 ms blended from what follows its end, so the loop point steps 0.009
   (the music's own steps run to 0.054 at the 99th percentile). It was measured, never listened to:
-  per-beat RMS runs about -18.4 to -13.9 dB; peak -1.5 dBFS.
+  per-beat RMS runs about -16.6 to -14.3 dB; peak -1.5 dBFS.
 
 ## Build
 
