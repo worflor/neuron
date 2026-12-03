@@ -249,7 +249,7 @@ fn shield_std_pipes() {
         let (mut read, mut write): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
         // SAFETY: both out-pointers are valid locals; null security attributes make the handles
         // non-inheritable, and 0 asks for the default buffer size.
-        if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 0) } == 0 {
+        if unsafe { CreatePipe(&raw mut read, &raw mut write, std::ptr::null(), 0) } == 0 {
             continue;
         }
         // Handles cross into the thread as integers: a HANDLE is a raw pointer and not Send.
@@ -262,14 +262,14 @@ fn shield_std_pipes() {
                 let mut n = 0u32;
                 // SAFETY: `buf` outlives the call and `n` receives the count; synchronous read on a
                 // pipe this thread alone reads.
-                if unsafe { ReadFile(read, buf.as_mut_ptr(), buf.len() as u32, &mut n, std::ptr::null_mut()) } == 0 || n == 0 {
+                if unsafe { ReadFile(read, buf.as_mut_ptr(), buf.len() as u32, &raw mut n, std::ptr::null_mut()) } == 0 || n == 0 {
                     break;
                 }
                 if forwarding {
                     let mut done = 0u32;
                     // SAFETY: writes the `n` bytes just read from `buf`; once the original end is
                     // gone the output is dropped and the pipe keeps being drained.
-                    forwarding = unsafe { WriteFile(original, buf.as_ptr(), n, &mut done, std::ptr::null_mut()) } != 0;
+                    forwarding = unsafe { WriteFile(original, buf.as_ptr(), n, &raw mut done, std::ptr::null_mut()) } != 0;
                 }
             }
         });
