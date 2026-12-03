@@ -1,5 +1,12 @@
 # changelog
 
+## unreleased
+
+### fixed
+- **a sleeping mouse at startup.** neuron checked your wireless mouse's buttons before it opened, so a mouse asleep behind its receiver held the window back several seconds. the check runs alongside now, and binds still wait for it.
+- **started by another program.** if a tool or terminal started neuron and then closed, neuron crashed on its next message, once while handing your mouse buttons back. that can't happen now.
+- **the crash log.** it never shrank, and on one machine reached 293 MB, slowing the SYSTEM page. it keeps its newest 4 MB.
+
 ## 0.2.0 · 2026-12-02
 looks travel. copy a link and a friend sees your lighting in their browser, or tries it on their own keyboard in neuron. the rest is a bug hunt, so keys your binds send reach games, a QMK board can't be tipped into its bootloader, and holds, saves and binds stay put.
 ![a keyboard in a dark room cycling through four of neuron's effects](docs/media/release-v0.2.0-teaser.webp)
