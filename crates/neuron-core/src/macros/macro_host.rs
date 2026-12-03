@@ -2377,9 +2377,23 @@ fn spawn_session(
             st = g;
         }
         if !st.warm {
+            let dead = st.dead;
             drop(st);
+            let exit = sess.process.child.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .try_wait().ok().flatten();
             sess.process.terminate();
-            return Err("python sidecar did not come ready".into());
+            let why = match (dead, exit) {
+                (_, Some(status)) => format!("exited ({status})"),
+                (true, None) => "closed its pipe".to_string(),
+                (false, None) => format!("sent nothing in {}s", WARM_TIMEOUT.as_secs()),
+            };
+            let tail: Vec<String> = {
+                let log = shared.log.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                log.iter().rev().take(3).rev().cloned().collect()
+            };
+            let tail = if tail.is_empty() { String::new() } else { format!("; last output: {}", tail.join(" | ")) };
+            return Err(format!("python sidecar did not come ready: {why}{tail}"));
         }
     }
     Ok(sess)
