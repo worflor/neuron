@@ -289,10 +289,76 @@ pub fn crash_log_path() -> std::path::PathBuf {
 }
 
 /// How many crash/stall dumps `neuron-crash.log` holds (0 if absent/unreadable) — the panel's
-/// honest "has this app ever fallen over?" count, read straight from the on-disk record.
+/// honest "has this app ever fallen over?" count, read straight from the on-disk record. The
+/// panel asks every second, so the file is read again only once it has changed.
 pub fn crash_dump_count() -> usize {
-    std::fs::read_to_string(crash_log_path())
-        .map_or(0, |s| s.matches("dump reason:").count())
+    static SEEN: std::sync::Mutex<Option<(u64, Option<std::time::SystemTime>, usize)>> = std::sync::Mutex::new(None);
+    let path = crash_log_path();
+    let Ok(meta) = std::fs::metadata(&path) else { return 0 };
+    let key = (meta.len(), meta.modified().ok());
+    let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((len, at, count)) = *seen {
+        if (len, at) == key {
+            return count;
+        }
+    }
+    let count = std::fs::File::open(&path).map_or(0, |f| count_dumps(std::io::BufReader::new(f)));
+    *seen = Some((key.0, key.1, count));
+    count
+}
+
+fn count_dumps(r: impl std::io::BufRead) -> usize {
+    r.split(b'\n').map_while(Result::ok).filter(|line| line.windows(12).any(|w| w == b"dump reason:")).count()
+}
+
+/// Past this, the crash log is cut back at startup to its newest [`CRASH_LOG_KEEP`] bytes.
+const CRASH_LOG_CAP: u64 = 8 << 20;
+const CRASH_LOG_KEEP: u64 = 4 << 20;
+
+/// Keep the crash log to its newest stories: past [`CRASH_LOG_CAP`] it is rewritten as its last
+/// [`CRASH_LOG_KEEP`] bytes, starting at a whole story. The app is alive here, so this may
+/// allocate; the crash paths only ever append.
+pub fn trim_crash_log() {
+    let _ = trim_log(&crash_log_path(), CRASH_LOG_CAP, CRASH_LOG_KEEP);
+}
+
+fn trim_log(path: &std::path::Path, cap: u64, keep: u64) -> std::io::Result<bool> {
+    use std::io::{Read as _, Seek as _};
+    let len = std::fs::metadata(path)?.len();
+    if len <= cap {
+        return Ok(false);
+    }
+    let mut f = std::fs::File::open(path)?;
+    f.seek(std::io::SeekFrom::Start(len - keep))?;
+    let mut tail = Vec::new();
+    f.take(keep).read_to_end(&mut tail)?;
+    // every story opens a line with `[`: `[flight] dump reason`, `[panic]`, `[native fault]`
+    let start = tail.windows(2).position(|w| w == b"\n[").map_or(tail.len(), |i| i + 1);
+    let mut body = format!("[trimmed] {} older bytes dropped\n", len - (tail.len() - start) as u64).into_bytes();
+    body.extend_from_slice(&tail[start..]);
+    neuron::salvage::atomic_write(path, &body)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod crash_log_tests {
+    #[test]
+    fn a_long_crash_log_keeps_its_newest_whole_stories() {
+        let dir = std::env::temp_dir().join(format!("neuron-crashlog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("neuron-crash.log");
+        let story = |n: usize| format!("[flight] dump reason: stall {n}\n  t+    1.000s [1] life       app start (0)\n── end flight ──\n");
+        let all: String = (0..200).map(story).collect();
+        std::fs::write(&path, &all).unwrap();
+        assert!(!super::trim_log(&path, all.len() as u64, 1000).unwrap(), "at the cap it is left alone");
+        assert!(super::trim_log(&path, 1000, 500).unwrap());
+        let kept = std::fs::read_to_string(&path).unwrap();
+        let body = kept.split_once('\n').unwrap().1;
+        assert!(kept.starts_with("[trimmed] ") && body.starts_with("[flight] dump reason:"), "{kept}");
+        assert!(body.len() <= 500 && all.ends_with(body), "the newest stories, whole");
+        assert_eq!(super::count_dumps(std::io::Cursor::new(kept.as_bytes())), body.matches("dump reason:").count());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Every running organ whose heart has been silent longer than `max_age_ms`:

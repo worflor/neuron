@@ -725,7 +725,7 @@ Unless noted otherwise, files resolve under the **run root**:
 | Overlay & instrument state | `board.toml`, `glance.toml`, `runtime/twin.knbk` | `whiteboard.rs`, `glance.rs`, `knockback.rs` |
 | Durable pockets & screenshots | `runtime/pockets/`, `screenshots/` | `pocket.rs`, `screenshot.rs` |
 | Device backups | `backups/*.json` | `runtime.rs`, `backup.rs` |
-| Reliability log | `neuron-crash.log` | `flight.rs`, panic/native hooks |
+| Reliability log (appended by crash paths; past 8 MiB, cut back at startup to its newest 4 MiB of whole stories) | `neuron-crash.log` | `flight.rs`, panic/native hooks |
 | Updater record, downloads & kept copy | `update/state.json`, `update/manifest/`, `update/downloads/`, `update/media/`, `update/previous/<version>/`, `update/handoff/` | `neuron::update`, `updater.rs` |
 
 Runtime state that can be recomputed should not be persisted as truth. The UI should seed from device/config truth at install and after invalidating operations.
