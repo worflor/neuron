@@ -511,6 +511,16 @@ pub fn install(app: &AppWindow) {
         Err(d) => {
             st.set_update_enabled(false);
             st.set_update_status(d.describe().into());
+            // no worker runs to post this copy's view, so `neuron update status` would otherwise
+            // read whatever an updating copy on this run root left behind
+            let live = update::state::Live {
+                status: d.describe().to_string(),
+                at_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
+                ..update::state::Live::default()
+            };
+            if let Err(e) = live.save(&neuron::runroot::run_root()) {
+                eprintln!("neuron: update status not written: {e}");
+            }
         }
     }
     // a cancel stands until the person asks for a download again

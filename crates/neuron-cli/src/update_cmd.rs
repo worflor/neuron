@@ -102,7 +102,8 @@ fn line(live: Option<&state::Live>, rec: &state::State) -> String {
             let what = if l.error.is_empty() { format!("v{}", l.version) } else { l.error.clone() };
             let _ = write!(out, "\n{}{} · {what}", if l.preview { "preview · " } else { "" }, l.phase);
         }
-        Some(l) if !l.status.is_empty() => {
+        // a copy that does not update itself shows why, and that is already on the first line
+        Some(l) if !l.status.is_empty() && disabled() != Some(l.status.as_str()) => {
             let _ = write!(out, "\n{}", l.status);
         }
         _ => {}
