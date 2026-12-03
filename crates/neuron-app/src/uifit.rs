@@ -548,25 +548,33 @@ fn short(text: &str) -> String {
     out.replace('\n', " ")
 }
 
+/// Check `window` as drawn in `frame`, walking its items once: panic with every misfit, naming the
+/// state in `when`, then note what is worth a look ([`note`]).
+pub(crate) fn check(window: &slint::Window, when: &str, frame: Option<&slint::SharedPixelBuffer<slint::Rgba8Pixel>>) {
+    let nodes = scan(window);
+    assert_fits(window, &nodes, when);
+    if let Some(frame) = frame {
+        note(window, &nodes, frame);
+    }
+}
+
 /// Panic with every misfit in `window`, naming the state in `when`: layout that does not fit,
 /// text that is cut, and touch areas that can never be reached or take presses unseen.
-pub(crate) fn assert_fits(window: &slint::Window, when: &str) {
-    let nodes = scan(window);
+fn assert_fits(window: &slint::Window, nodes: &[Node], when: &str) {
     let mut found = misfits(window);
-    found.extend(clipped_text(&nodes));
-    found.extend(dead_touch(&nodes));
-    found.extend(ghost_touch(&nodes));
+    found.extend(clipped_text(nodes));
+    found.extend(dead_touch(nodes));
+    found.extend(ghost_touch(nodes));
     assert!(found.is_empty(), "{when}: UI that cannot be right in this state (see src/uifit.rs):\n  {}", found.join("\n  "));
 }
 
 /// Note what is worth a look in `window` as drawn in `frame`: loosely padded keys, rules between
 /// pixels, and text hard to read against its ground.
-pub(crate) fn note(window: &slint::Window, frame: &slint::SharedPixelBuffer<slint::Rgba8Pixel>) {
-    let nodes = scan(window);
+fn note(window: &slint::Window, nodes: &[Node], frame: &slint::SharedPixelBuffer<slint::Rgba8Pixel>) {
     let mut found = loose(window);
-    found.extend(soft_hairlines(&nodes, window.scale_factor()));
-    found.extend(faint_text(&nodes, frame));
-    found.extend(roomy_fields(&nodes));
-    found.extend(cut_off(&nodes));
+    found.extend(soft_hairlines(nodes, window.scale_factor()));
+    found.extend(faint_text(nodes, frame));
+    found.extend(roomy_fields(nodes));
+    found.extend(cut_off(nodes));
     warn(found);
 }

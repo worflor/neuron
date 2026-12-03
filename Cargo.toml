@@ -93,9 +93,12 @@ opt-level = 3
 [profile.dev.package.neuron]
 opt-level = 3
 
-# Release-notes pictures are animated WebPs; unoptimized, one 960x540 frame takes about a second.
-[profile.dev.package.image-webp]
-opt-level = 3
+# Dependencies build once and are reused, so they build optimized: GUI tests draw every frame
+# through Slint's software renderer and text shaping, and release-notes pictures decode through
+# image-webp, all of which took seconds a frame unoptimized. Debug assertions and overflow checks
+# stay on; the workspace crates keep the settings above and below.
+[profile.dev.package."*"]
+opt-level = 2
 
 # Tests never render live overlays, and optimizing their enormous app harness turns a
 # quick correctness gate into a memory-heavy release-style compile on both platforms.

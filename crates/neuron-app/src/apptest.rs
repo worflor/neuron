@@ -23,10 +23,7 @@ use slint::ComponentHandle;
 fn snap(app: &AppWindow) -> Result<slint::SharedPixelBuffer<slint::Rgba8Pixel>, slint::PlatformError> {
     let frame = app.window().take_snapshot();
     let test = std::thread::current().name().unwrap_or("a GUI test").to_string();
-    crate::uifit::assert_fits(app.window(), &test);
-    if let Ok(frame) = &frame {
-        crate::uifit::note(app.window(), frame);
-    }
+    crate::uifit::check(app.window(), &test, frame.as_ref().ok());
     frame
 }
 
