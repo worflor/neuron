@@ -280,9 +280,11 @@ fn invoke_store_stress_e2e() {
         }
     }
     // The first 26 writes already populate every key. Require the completion signal before
-    // testing another macro, or its fire can queue behind the remaining writes and time out.
+    // testing another macro, or its fire can queue behind the remaining writes and time out. The
+    // wait is generous: the reader above makes renames back off, and a loaded gate run has taken
+    // longer than 15 s for the 500 writes.
     if !writer_done {
-        writer_done = wait_log("atomic done 26", Duration::from_secs(15))
+        writer_done = wait_log("atomic done 26", Duration::from_secs(60))
             .iter()
             .any(|l| l.contains("atomic done 26"));
     }
