@@ -52,14 +52,14 @@ Important non-code state:
 
 Startup flow:
 
-1. Set the disarmed startup stance, then resolve the run root from `NEURON_RUN_DIR`, a portable package marked by `portable.flag`, or per-user data for an installed/build-tree binary. Config paths do not depend on the process current directory. A legacy v0.1.1 installer/build-tree migration holds a cross-process lock through marker creation, every no-clobber copy, and marker removal; an incomplete migration stops startup before config is read.
+1. On Windows, when stdout or stderr is a pipe, route it through a pipe neuron drains itself, so a launcher that closes its end cannot panic a print. Set the disarmed startup stance, then resolve the run root from `NEURON_RUN_DIR`, a portable package marked by `portable.flag`, or per-user data for an installed/build-tree binary. Config paths do not depend on the process current directory. A legacy v0.1.1 installer/build-tree migration holds a cross-process lock through marker creation, every no-clobber copy, and marker removal; an incomplete migration stops startup before config is read.
 2. Handle special one-shot paths: `--weave-proof` and, on Windows, `--purge-synapse`.
-3. Install panic logging and native-fault breadcrumbs into `neuron-crash.log`.
+3. Trim `neuron-crash.log` past its cap, then install panic logging and native-fault breadcrumbs into it.
 4. On Windows, register application restart when Phoenix is enabled.
 5. On Windows, initialize COM as STA for winit/Slint/tray compatibility.
 6. Build the Slint window eagerly but hidden, install `glue`, and retain the window plus app runtime in `Resident`.
 7. Seed the tray from that real resident runtime, avoiding a second throwaway config/runtime load.
-8. Start live dispatch with `dispatch::LiveRuntime::start`. On non-Windows builds, the UI reports live dispatch as unavailable instead of pretending a device backend exists.
+8. Start live dispatch with `dispatch::LiveRuntime::start`. Its worker first verifies every button-capable device's stock baseline, with both input gates shut, and arms only if that passes, so a wireless mouse asleep behind its receiver never holds up the window. On non-Windows builds, the UI reports live dispatch as unavailable instead of pretending a device backend exists.
 9. Leave the Python Macro Host sidecars cold at startup; they warm only on a manual GUI arm, a macro invocation, or a macro editor action.
 10. Start the beacon/spellweaving service.
 11. Show the window unless launch preferences request tray startup. `--tray` only starts hidden when `app.toml` says start-minimized; autostart can be configured for tray or visible-window launch.
