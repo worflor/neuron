@@ -50,6 +50,8 @@ anyhow.workspace = true
 slint = { version = "=1.19.0", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-femtovg", "renderer-software"] }
 # webp/jpeg: release-notes images (docs/media is webp), decoded off the UI thread.
 image = { version = "0.25", default-features = false, features = ["png", "gif", "webp", "jpeg"] }
+# image's own WebP decoder, for an animation's length from its headers without decoding frames
+image-webp = "0.2"
 cpal.workspace = true
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]

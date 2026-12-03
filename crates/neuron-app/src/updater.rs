@@ -200,8 +200,8 @@ pub(crate) fn note_media(px: &[Pixels]) -> slint::ModelRc<NoteMedia> {
     ))
 }
 
-/// Decode one image, bounded in bytes and pixels. Off the UI thread. An animated WebP or GIF is
-/// read through once here, so the player is only ever handed one that decodes to the end.
+/// Decode one image, bounded in bytes and pixels. Off the UI thread. An animated WebP or GIF keeps
+/// its first frame here; the player decodes the rest while it is on show.
 fn decode(bytes: &[u8], alt: &str, id: &str) -> Option<Pixels> {
     if bytes.len() as u64 > update::manifest::MAX_MEDIA_BYTES {
         return None;
@@ -260,7 +260,7 @@ pub(crate) fn local_media(r: &notes::Release, exe_dir: &Path) -> Vec<Pixels> {
 /// encoded file as they fall due and hands each to the UI, so a long loop is never held decoded.
 /// The last picture asked for plays; asking for another, or stopping, ends the one before.
 pub(crate) mod player {
-    use super::{fit, State, UI};
+    use super::{State, UI};
     use image::AnimationDecoder;
     use slint::ComponentHandle;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -295,8 +295,26 @@ pub(crate) mod player {
         Duration::from_millis(if ms <= 10 { 100 } else { ms })
     }
 
-    /// One pass's length, when `bytes` is an animation of two or more frames that all decode.
+    /// One pass's length, when `bytes` is an animation of two or more frames. A WebP's comes from
+    /// its frame headers; a GIF has no such summary, so its frames are decoded once to time them.
     pub(super) fn pass_ms(bytes: &[u8]) -> Option<u32> {
+        if image::guess_format(bytes).ok()? == image::ImageFormat::WebP {
+            let d = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+            let (n, ms) = (d.num_frames(), d.loop_duration());
+            // a pass whose frames average 10 ms or less is one a browser would slow down; time
+            // those frame by frame below, by the same rule as `hold`
+            if d.is_animated() && n > 1 && ms > 10 * u64::from(n) {
+                return Some(u128::from(ms).min(MAX_PASS_MS) as u32);
+            }
+            if !d.is_animated() || n < 2 {
+                return None;
+            }
+        }
+        timed(bytes)
+    }
+
+    /// One pass's length, frame by frame.
+    fn timed(bytes: &[u8]) -> Option<u32> {
         let mut total = Duration::ZERO;
         let mut n = 0u32;
         for f in frames(bytes)? {
@@ -333,7 +351,9 @@ pub(crate) mod player {
                 for f in pass {
                     let Ok(f) = f else { return };
                     let wait = hold(&f);
-                    let px = fit(image::DynamicImage::ImageRgba8(f.into_buffer()));
+                    // handed over at full size: the drawer scales it as it draws, and a resize
+                    // here costs more than the decode
+                    let px = f.into_buffer();
                     let (w, h) = px.dimensions();
                     let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(px.as_raw(), w, h);
                     match due.checked_duration_since(Instant::now()) {
@@ -398,6 +418,26 @@ pub(crate) mod player {
             let mut png = Vec::new();
             image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
             assert_eq!(super::pass_ms(&png), None);
+        }
+
+        #[test]
+        fn a_webps_headers_time_it_as_its_frames_do() {
+            let media = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/media");
+            let mut seen = 0;
+            for entry in std::fs::read_dir(&media).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().and_then(|e| e.to_str()) != Some("webp") {
+                    continue;
+                }
+                let bytes = std::fs::read(&path).unwrap();
+                let Some(walked) = super::timed(&bytes) else {
+                    assert_eq!(super::pass_ms(&bytes), None, "{}", path.display());
+                    continue;
+                };
+                assert_eq!(super::pass_ms(&bytes), Some(walked), "{}", path.display());
+                seen += 1;
+            }
+            assert!(seen > 0, "no animated WebP in {}", media.display());
         }
     }
 }

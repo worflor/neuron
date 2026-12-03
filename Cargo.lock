@@ -3547,6 +3547,7 @@ dependencies = [
  "global-hotkey",
  "gtk",
  "image",
+ "image-webp",
  "neuron",
  "neuron-host",
  "proptest",

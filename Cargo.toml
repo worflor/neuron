@@ -93,6 +93,10 @@ opt-level = 3
 [profile.dev.package.neuron]
 opt-level = 3
 
+# Release-notes pictures are animated WebPs; unoptimized, one 960x540 frame takes about a second.
+[profile.dev.package.image-webp]
+opt-level = 3
+
 # Tests never render live overlays, and optimizing their enormous app harness turns a
 # quick correctness gate into a memory-heavy release-style compile on both platforms.
 [profile.test.package.neuron-app]
