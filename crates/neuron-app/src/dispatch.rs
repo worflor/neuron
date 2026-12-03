@@ -325,6 +325,10 @@ pub struct LiveRuntime {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+/// The status line while an armed launch waits on the stock-button check; the dispatch worker
+/// replaces it with ARMED when the check passes (and leaves any other line alone).
+pub const ARMING_LINE: &str = "arming once each device's buttons check out";
+
 impl LiveRuntime {
     /// Start the live device-event loop on a worker thread. `armed` arms real input synthesis
     /// (the GUI passes its safe-mode toggle here); when `false` the loop runs in observe/dry-run
@@ -340,25 +344,41 @@ impl LiveRuntime {
         *LIVE_TX
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((id, tx));
+        // Both gates stay shut until the worker has verified the stock-button baseline. That check
+        // talks to every button-capable device, and a wireless mouse asleep behind its receiver
+        // makes it slow, so it runs on the worker, before its first trigger, not on the UI thread.
+        neuron::action::arm_input(false);
         neuron::macros::macro_host().set_armed(false);
-        let restore_error = crate::buttonfw::set_stance(armed, neuron::writes::writes_paused()).err();
-        let actual_armed = neuron::action::input_armed();
-        neuron::macros::macro_host().set_armed(actual_armed);
-        if let Some(e) = restore_error.as_deref() {
-            eprintln!("[buttons] startup stock restore failed: {e}");
-        }
         if let Some(app) = weak.upgrade() {
-            let st = app.global::<State>();
-            st.set_input_armed(actual_armed);
-            if let Some(e) = restore_error {
-                st.set_status_line(format!("input disarmed; button stock restore failed: {e}").into());
-            }
+            app.global::<State>().set_input_armed(false);
         }
+        let paused = neuron::writes::writes_paused();
         // LiveRuntime owns this handle and joins it in stop(), so it routes through the
         // handle-returning primitive.
-        let handle =
-            crate::worker::spawn_named("neuron-live-dispatch", move || run_worker(weak, worker_stop, rx, id, worker_tx))
-                .ok();
+        let handle = crate::worker::spawn_named("neuron-live-dispatch", move || {
+            let began = std::time::Instant::now();
+            let restore_error = crate::buttonfw::set_stance(armed, paused).err();
+            let actual_armed = neuron::action::input_armed();
+            neuron::macros::macro_host().set_armed(actual_armed);
+            crate::flight::trace("buttons", "startup stock baseline checked (ms)", began.elapsed().as_millis() as u64);
+            if let Some(e) = restore_error.as_deref() {
+                eprintln!("[buttons] startup stock restore failed: {e}");
+            }
+            let ui = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = ui.upgrade() {
+                    let st = app.global::<State>();
+                    st.set_input_armed(actual_armed);
+                    if let Some(e) = restore_error {
+                        st.set_status_line(format!("input disarmed; button stock restore failed: {e}").into());
+                    } else if actual_armed && st.get_status_line().as_str() == ARMING_LINE {
+                        st.set_status_line("live dispatch ARMED — remaps and macros fire".into());
+                    }
+                }
+            });
+            run_worker(weak, worker_stop, rx, id, worker_tx);
+        })
+        .ok();
         if handle.is_none() {
             *LIVE_TX
                 .lock()

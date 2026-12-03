@@ -647,7 +647,7 @@ fn main() {
             } else if safe {
                 "SAFE MODE — input disarmed and device writes paused"
             } else if armed {
-                "live dispatch ARMED — remaps and macros fire"
+                dispatch::ARMING_LINE
             } else {
                 "device mode — lighting and settings live; input safe until armed"
             }
