@@ -115,11 +115,16 @@ fn chroma_http_server_churn_leaves_no_threads_or_handles() {
 /// Construct a `Writer` on `host`/`surface`, wait for at least one frame to actually land in a
 /// fresh `MockSink`, then drop it. `host` must already have `surface` declared and claimed --
 /// otherwise `resolve` never yields a frame and this would hang waiting for one that can't come.
+///
+/// The wait is a hang backstop, not a latency bound: idle, the first frame lands within one poll
+/// (~5ms), but with the CPU oversubscribed a fresh thread of any kind can wait over half a second
+/// for its first time slice (measured: a bare `thread::spawn` at p90 530ms, max 585ms, with 36
+/// spinning processes on 12 logical CPUs).
 fn spawn_use_drop_writer(host: &Host, surface: &str) {
     let sink = MockSink::new();
     let probe = sink.clone();
     let writer = Writer::spawn(host.handle(), surface, 30, move || sink).expect("spawn writer");
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_secs(5);
     while probe.last().is_none() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
     }
