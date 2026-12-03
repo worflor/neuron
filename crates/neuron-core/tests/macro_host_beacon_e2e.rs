@@ -17,6 +17,24 @@
 use neuron::macros::{macro_host, BeaconEvent, Context};
 use std::time::{Duration, Instant};
 
+/// The macro log as it fills, until `done` holds (or 15 s pass). Printed lines come off the
+/// sidecar's stderr on their own thread, so they can trail the event or reply that announced them.
+fn log_until(done: impl Fn(&[String]) -> bool) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut log = Vec::new();
+    loop {
+        log.extend(macro_host().drain_log());
+        if done(&log) || Instant::now() >= deadline {
+            return log;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn lines_with(log: &[String], needle: &str) -> usize {
+    log.iter().filter(|l| l.contains(needle)).count()
+}
+
 #[test]
 fn beacon_protocol_round_trips_without_a_gui() {
     // The interpreter + host scripts are BUNDLED in the binary and materialized on first use, so
@@ -143,9 +161,7 @@ fn beacon_protocol_round_trips_without_a_gui() {
         other => panic!("expected Notify, got {other:?}"),
     }
     assert!(
-        host.drain_log()
-            .iter()
-            .any(|l| l.contains("primed and ready")),
+        lines_with(&log_until(|l| lines_with(l, "primed and ready") > 0), "primed and ready") > 0,
         "notify must also land in the macro log"
     );
 
@@ -170,9 +186,8 @@ fn beacon_protocol_round_trips_without_a_gui() {
         "a busy macro must not stall another macro's fire ({:?})",
         t0.elapsed()
     );
-    std::thread::sleep(Duration::from_millis(900)); // let the async slow fire finish + log
     assert!(
-        host.drain_log().iter().any(|l| l.contains("slow finished")),
+        lines_with(&log_until(|l| lines_with(l, "slow finished") > 0), "slow finished") > 0,
         "the async fire's print must land in the macro log when it completes"
     );
 
@@ -187,8 +202,7 @@ fn beacon_protocol_round_trips_without_a_gui() {
         let kicked = host.fire_async("e2e_order", &c);
         assert!(kicked.contains("dispatched"), "order fire {n}: {kicked}");
     }
-    std::thread::sleep(Duration::from_millis(600));
-    let log = host.drain_log();
+    let log = log_until(|l| lines_with(l, "saw app") >= 3);
     let seq: Vec<&String> = log.iter().filter(|l| l.contains("saw app")).collect();
     assert_eq!(seq.len(), 3, "all three fires must have run: {log:?}");
     assert!(
@@ -234,8 +248,7 @@ fn beacon_protocol_round_trips_without_a_gui() {
     for (pid, text) in &open {
         host.answer(*pid, Some(usize::from(text != "question A"))); // A -> yes(0), B -> no(1)
     }
-    std::thread::sleep(Duration::from_millis(600));
-    let log = host.drain_log();
+    let log = log_until(|l| lines_with(l, "A got True") > 0 && lines_with(l, "B got False") > 0);
     assert!(
         log.iter().any(|l| l.contains("A got True")),
         "A's answer must reach A: {log:?}"
@@ -267,8 +280,7 @@ fn beacon_protocol_round_trips_without_a_gui() {
         );
         host.answer(pid, Some(1usize)); // "no"
     }
-    std::thread::sleep(Duration::from_millis(600));
-    let log = host.drain_log();
+    let log = log_until(|l| lines_with(l, "A got False") >= 3);
     let resumed = log.iter().filter(|l| l.contains("A got False")).count();
     assert_eq!(
         resumed, 3,

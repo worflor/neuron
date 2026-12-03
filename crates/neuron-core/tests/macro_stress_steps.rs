@@ -50,12 +50,25 @@ fn run(host: &MacroHost, id: &str, src: &str, ctx: &Context) -> String {
 }
 
 /// Like [`run`] but returns the macro LOG lines produced by the fire (notify lines land as
-/// `[<id>] <text>`). Drains the ring before + after so the lines belong to THIS fire only.
+/// `[<id>] <text>`). Drains the ring before + after so the lines belong to THIS fire only. The
+/// lines come off the sidecar's stderr on their own thread, so they can trail the invoke reply:
+/// they are gathered until the log has been quiet for a moment.
 fn run_logs(host: &MacroHost, id: &str, src: &str, ctx: &Context) -> Vec<String> {
+    const QUIET: Duration = Duration::from_millis(250);
     host.drain_log();
     host.register(id, src).unwrap_or_else(|e| panic!("register {id}: {e}"));
     let _ = host.invoke(id, ctx);
-    let logs = host.drain_log();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut logs = host.drain_log();
+    let mut quiet_since = std::time::Instant::now();
+    while quiet_since.elapsed() < QUIET && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        let more = host.drain_log();
+        if !more.is_empty() {
+            logs.extend(more);
+            quiet_since = std::time::Instant::now();
+        }
+    }
     host.unregister(id);
     logs
 }

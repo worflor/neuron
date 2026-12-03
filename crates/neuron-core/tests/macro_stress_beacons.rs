@@ -272,10 +272,16 @@ fn beacon_stress_e2e() {
         "auto-dismiss must be immediate, not a timeout wait ({:?})",
         t0.elapsed()
     );
-    assert!(
-        host.drain_log().iter().any(|l| l.contains("dismissed")),
-        "the no-UI dismissal must land in the macro log"
-    );
+    // the line comes off the sidecar's stderr on its own thread, so it can trail the reply
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut dismissal = false;
+    while !dismissal && Instant::now() < deadline {
+        dismissal = host.drain_log().iter().any(|l| l.contains("dismissed"));
+        if !dismissal {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    assert!(dismissal, "the no-UI dismissal must land in the macro log");
 
     // ── PHASE B: DESCRIPTION + OPTIONS RIDE THE EVENT (a `choose`) ─────────────────────────────
     // A choose's labels, the description, and the question text must arrive on the BeaconEvent
