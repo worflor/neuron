@@ -225,7 +225,70 @@ fn post_shares_from_args() {
     }
 }
 
+/// Standard output and error, when they are pipes, go through pipes of neuron's own that a thread
+/// drains into the originals. A launcher that closes its end then costs only the output: written
+/// straight to its pipe, every later `eprintln!` would panic (std panics when a print fails) and
+/// take its thread with it, the shutdown that hands devices back included. std looks the handle up
+/// on every write, so swapping it here covers every print after this call.
+#[cfg(windows)]
+fn shield_std_pipes() {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, ReadFile, WriteFile, FILE_TYPE_PIPE};
+    use windows_sys::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+    for id in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: reads this process's own standard-handle slot.
+        let original = unsafe { GetStdHandle(id) };
+        if original.is_null() || original == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        // SAFETY: `original` is a live standard handle, checked just above.
+        if unsafe { GetFileType(original) } != FILE_TYPE_PIPE {
+            continue;
+        }
+        let (mut read, mut write): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: both out-pointers are valid locals; null security attributes make the handles
+        // non-inheritable, and 0 asks for the default buffer size.
+        if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 0) } == 0 {
+            continue;
+        }
+        // Handles cross into the thread as integers: a HANDLE is a raw pointer and not Send.
+        let (read_h, original_h) = (read as usize, original as usize);
+        let drained = crate::worker::spawn_detached("neuron-stdio", move || {
+            let (read, original) = (read_h as HANDLE, original_h as HANDLE);
+            let mut buf = [0u8; 4096];
+            let mut forwarding = true;
+            loop {
+                let mut n = 0u32;
+                // SAFETY: `buf` outlives the call and `n` receives the count; synchronous read on a
+                // pipe this thread alone reads.
+                if unsafe { ReadFile(read, buf.as_mut_ptr(), buf.len() as u32, &mut n, std::ptr::null_mut()) } == 0 || n == 0 {
+                    break;
+                }
+                if forwarding {
+                    let mut done = 0u32;
+                    // SAFETY: writes the `n` bytes just read from `buf`; once the original end is
+                    // gone the output is dropped and the pipe keeps being drained.
+                    forwarding = unsafe { WriteFile(original, buf.as_ptr(), n, &mut done, std::ptr::null_mut()) } != 0;
+                }
+            }
+        });
+        // SAFETY: `write` and `read` are the live handles CreatePipe returned; on failure both are
+        // closed and the original handle stays in place.
+        unsafe {
+            if !drained || SetStdHandle(id, write) == 0 {
+                CloseHandle(write);
+                if !drained {
+                    CloseHandle(read);
+                }
+            }
+        }
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    shield_std_pipes();
     if flag("--shutdown-existing") {
         std::process::exit(i32::from(!shutdown::signal_existing()));
     }
@@ -346,6 +409,8 @@ fn main() {
         purge::scan_and_log();
         return;
     }
+
+    flight::trim_crash_log();
 
     // CRASH LOGGER: capture every Rust panic (message + location + backtrace) to a file in the
     // run dir, plus the FLIGHT RECORDER's story of what led up to it, then chain to the default

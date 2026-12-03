@@ -101,6 +101,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_RemoteDesktop",        # ProcessIdToSessionId — scope shutdown to this logon session.
     "Win32_System_Services",           # SCM: stop RzActionSvc/Razer Synapse Service/… so they can't respawn
     "Win32_Security",                  # OpenProcessToken/TokenElevation — are we elevated
+    # stdout/stderr pipes neuron drains itself, so a closed launcher pipe can't panic a print
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
 ] }
 
 [build-dependencies]
