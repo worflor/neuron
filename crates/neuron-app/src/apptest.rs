@@ -19,8 +19,16 @@ use crate::ui::{AppWindow, State};
 use slint::ComponentHandle;
 
 /// Draw a frame, then hold the laid-out tree to `uifit`'s rules: every GUI test's states are
-/// checked for layout that does not fit its space.
+/// checked for layout that does not fit its space. The frame is drawn in the typeface
+/// `gui_tests_in_fresh_processes` names in `NEURON_TEST_TYPEFACE`, since each face lays text out
+/// at its own widths and heights.
 fn snap(app: &AppWindow) -> Result<slint::SharedPixelBuffer<slint::Rgba8Pixel>, slint::PlatformError> {
+    if let Ok(face) = std::env::var("NEURON_TEST_TYPEFACE") {
+        let theme = app.global::<crate::ui::Theme>();
+        if theme.get_typeface() != face.as_str() {
+            theme.set_typeface(face.into());
+        }
+    }
     let frame = app.window().take_snapshot();
     let test = std::thread::current().name().unwrap_or("a GUI test").to_string();
     crate::uifit::check(app.window(), &test, frame.as_ref().ok());
@@ -97,15 +105,16 @@ fn gui_tests_in_fresh_processes() {
         .collect();
     assert!(names.len() >= 25, "only {} GUI tests found", names.len());
     let mut failures = Vec::new();
-    for name in names {
+    for (name, face) in names.iter().flat_map(|n| crate::prefs::TYPEFACES.map(|f| (n, f))) {
         let output = Command::new(&exe)
-            .args(["--ignored", "--exact", &name])
+            .args(["--ignored", "--exact", name])
             .env("NEURON_REQUIRE_GUI", "1")
+            .env("NEURON_TEST_TYPEFACE", face)
             .output()
             .expect("launch isolated GUI test");
         if !output.status.success() || !String::from_utf8_lossy(&output.stdout).contains("running 1 test") {
             failures.push(format!(
-                "{name}: {}\n{}",
+                "{name} ({face}): {}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr),
             ));
@@ -2981,6 +2990,87 @@ fn update_pill_drawer_and_system_notes_draw_and_fit() {
     app.window().dispatch_event(WindowEvent::PointerScrolled { position: LogicalPosition::new(600.0, 700.0), delta_x: 0.0, delta_y: -4000.0 });
     let bottom = settle(&app);
     save("system-bottom", &bottom);
+}
+
+/// A version that just landed: its notes open by themselves once the window is seen, a click away
+/// closes them until something in them is used, the typeface control restyles the app, and
+/// "show me" walks to the setting, scrolled into view and ringed, until Escape ends the walk.
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn landed_notes_greet_pin_and_show_me() {
+    use slint::platform::{Key, WindowEvent};
+    use slint::LogicalPosition;
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _shared = glue::install(&app);
+    let st = app.global::<State>();
+    let md = "## 0.3.0 · 2026-12-04\na new face.\n### new\n- **Common Sans.** neuron is set in Common Sans now. <!-- control: typeface --> <!-- show: settings.typeface -->\n- **other.** words.\n";
+    let release = neuron::update::notes::parse_section(md).expect("the notes parse");
+    st.set_update_notes(crate::updater::note_rows(&crate::updater::rows(&release)));
+    st.set_update_version("0.3.0".into());
+    st.set_update_phase("updated".into());
+    app.window().set_size(slint::LogicalSize::new(1240.0, 800.0));
+    app.show().expect("show the window");
+    let settle = |app: &AppWindow| {
+        for _ in 0..6 {
+            std::thread::sleep(std::time::Duration::from_millis(70));
+            slint::platform::update_timers_and_animations();
+        }
+        snap(app).expect("a frame is drawn")
+    };
+    let shots = std::env::var_os("NEURON_INSPECTOR_SHOTS").map(std::path::PathBuf::from);
+    let save = |name: &str, f: &slint::SharedPixelBuffer<slint::Rgba8Pixel>| {
+        if let Some(dir) = &shots {
+            std::fs::create_dir_all(dir).unwrap();
+            image::save_buffer(dir.join(format!("landed-{name}.png")), f.as_bytes(), f.width(), f.height(), image::ColorType::Rgba8).unwrap();
+        }
+    };
+    let click = |x: f32, y: f32| {
+        let position = LogicalPosition::new(x, y);
+        app.window().dispatch_event(WindowEvent::PointerMoved { position });
+        app.window().dispatch_event(WindowEvent::PointerPressed { position, button: slint::platform::PointerEventButton::Left });
+        app.window().dispatch_event(WindowEvent::PointerReleased { position, button: slint::platform::PointerEventButton::Left });
+    };
+
+    st.set_update_greet(true);
+    settle(&app);
+    assert!(!st.get_update_notes_open(), "the notes wait for the window to be seen");
+    st.set_window_shown(true);
+    let greeted = settle(&app);
+    save("greeted", &greeted);
+    assert!(st.get_update_notes_open() && !st.get_update_greet(), "the notes open by themselves, once");
+
+    click(200.0, 500.0);
+    settle(&app);
+    assert!(!st.get_update_notes_open(), "untouched, a click away closes them");
+    st.set_update_notes_open(true);
+    settle(&app);
+    let (dx, dy, dw, _) = crate::uifit::rect_of(app.window(), "upd-drawer").expect("the drawer is drawn");
+    click(dx + dw / 2.0, dy + 30.0);
+    click(200.0, 500.0);
+    settle(&app);
+    assert!(st.get_update_notes_open() && st.get_update_notes_pinned(), "touched, they stay");
+
+    st.invoke_set_typeface("classic".into());
+    assert_eq!(app.global::<crate::ui::Theme>().get_typeface(), "classic");
+    assert_eq!(crate::prefs::typeface(), "classic", "the choice is saved");
+    st.invoke_set_typeface("common".into());
+    assert_eq!(app.global::<crate::ui::Theme>().get_typeface(), "common");
+
+    st.invoke_tour_show("settings.typeface".into());
+    let walked = settle(&app);
+    save("show-me", &walked);
+    assert_eq!((st.get_page(), st.get_tour_at().as_str(), st.get_tour_steps()), (3, "settings.typeface", 1));
+    assert!(!st.get_update_notes_open(), "the drawer gives way to the walk");
+    let (_, my, _, mh) = crate::uifit::rect_of(app.window(), "TourMark").expect("the setting is marked");
+    assert!(my > 40.0 && my + mh < 800.0, "the marked setting is scrolled into view: y {my}");
+    crate::uifit::rect_of(app.window(), "tour-card").expect("the walk's card is shown");
+
+    app.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+    app.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Escape.into() });
+    settle(&app);
+    assert_eq!(st.get_tour_at(), "", "Escape ends the walk");
 }
 
 /// The what's-new drawer with this release's real notes and images, as an offer of it would show

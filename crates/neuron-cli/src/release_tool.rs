@@ -139,7 +139,8 @@ fn build_manifest(args: &[String]) -> Result<(), String> {
         schema: manifest::SCHEMA,
         version: version.to_string(),
         tag: version.tag(),
-        notes: release.map(|r| r.raw).unwrap_or_default(),
+        // an older copy reads these notes as an offer; the directives are only for the build that has the features
+        notes: release.map(|r| notes::strip_directives(&r.raw)).unwrap_or_default(),
         notes_url: format!("https://github.com/{}/releases/tag/{}", neuron::update::REPO, version.tag()),
         media,
         assets,

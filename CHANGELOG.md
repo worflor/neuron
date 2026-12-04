@@ -3,8 +3,13 @@
 ## unreleased
 
 ### new
+- **Common Sans.** neuron is set in Common Sans now, SemiBold for words and Bold where it leans. every figure is the same width, so a live number holds still while it changes. Consolas is one click away, right here or in SYSTEM. <!-- control: typeface --> <!-- show: settings.typeface -->
+- **show me.** a note about something you can try takes you to it and rings it.
 - **Dynamic Lighting devices.** neuron learns any keyboard, mouse or light strip that speaks HID LampArray, the standard behind Windows Dynamic Lighting, whoever made it. the device says where each lamp sits and which key it lights, so effects land on the right keys. while Dynamic Lighting is on in Windows, neuron leaves those devices to it. not yet run on a real one; i don't own one.
   - **dark boards.** a keyboard whose own lighting never answers or never lands, like the BlackWidow V4 X, lights through its Dynamic Lighting side instead, in the same row. (#23)
+
+### better
+- **what's new.** after an update it opens by itself, once, the first time you see the window. a click elsewhere closes it until you use something in it; then it stays until you close it.
 
 ### fixed
 - **a sleeping mouse at startup.** neuron checked your wireless mouse's buttons before it opened, so a mouse asleep behind its receiver held the window back several seconds. the check runs alongside now, and binds still wait for it.

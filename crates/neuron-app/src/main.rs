@@ -68,6 +68,7 @@ mod undo;
 mod updater;
 mod shutdown;
 mod teleport;
+mod tour;
 mod tray;
 // Slint expands this module from generated Rust outside our source lint policy.
 #[allow(warnings, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)]

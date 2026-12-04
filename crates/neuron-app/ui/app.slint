@@ -22,6 +22,7 @@ import { State } from "state.slint";
 import { GuideContent } from "guides.slint";
 import { Pill, Mono, CaptureOverlay, StatusLamp, IconButton, SectionTitle, LumaInk, Label, RampName } from "widgets/controls.slint";
 import { UpdatePill, UpdateDrawer } from "widgets/update.slint";
+import { TourCard } from "widgets/tour.slint";
 
 import { DevicePanel, DeviceActions } from "panels/device.slint";
 import { LightingPanel } from "panels/lighting.slint";
@@ -64,14 +65,14 @@ component NavEntry inherits Rectangle {
             // the channel address lifts WITH the label on hover — half-lit read as a glitch before
             color: root.active ? Theme.accent : (ta.has-hover ? Theme.text-dim : Theme.text-faint);
             font-size: Theme.fs-small;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             vertical-alignment: center;
         }
         Text {
             text: root.label;
             color: root.active ? Theme.accent : (ta.has-hover ? Theme.text-mid : Theme.text-dim);
             font-size: Theme.fs-nav;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             font-weight: root.active ? 700 : 500;
             letter-spacing: Theme.track-4;
             vertical-alignment: center;
@@ -139,7 +140,8 @@ export component AppWindow inherits Window {
     preferred-height: 800px;
     background: Theme.bg;
     default-font-size: Theme.fs-body;
-    default-font-family: Theme.mono;
+    default-font-family: Theme.face;
+    default-font-weight: Theme.body-weight;
     forward-focus: keys;
 
     // The four warranted sections — user INTENTS, not feature taxonomy: make it feel right /
@@ -166,6 +168,7 @@ export component AppWindow inherits Window {
                 if (State.profile-sheet-open) { State.profile-sheet-open = false; return accept; }
                 if (State.guide-open) { State.guide-close(); return accept; }
                 if (State.update-notes-open) { State.update-notes-open = false; return accept; }
+                if (State.tour-at != "") { State.tour-end(); return accept; }
                 if (root.arm-confirm) { root.arm-confirm = false; return accept; }
                 if (State.editing-sector >= 0) { State.editing-sector = -1; return accept; }
                 if (State.gesture-bind-target != "") { State.gesture-bind-target = ""; return accept; }
@@ -239,7 +242,7 @@ export component AppWindow inherits Window {
                                     horizontal-alignment: right;
                                     color: Theme.accent;
                                     font-size: Theme.fs-small;
-                                    font-family: Theme.mono;
+                                    font-family: Theme.face;
                                     letter-spacing: Theme.track-4;
                                     vertical-alignment: center;
                                 }
@@ -414,7 +417,7 @@ export component AppWindow inherits Window {
                             : State.status-kind == "listen" ? Theme.listen
                             : Theme.text-dim;
                         font-size: Theme.fs-mono;
-                        font-family: Theme.mono;
+                        font-family: Theme.face;
                         vertical-alignment: center;
                         animate color { duration: Theme.settle; }
                     }
@@ -612,11 +615,22 @@ export component AppWindow inherits Window {
         }
     }
 
-    // ── WHAT'S NEW — the update pill's drawer, dropping from under the pill. Click-away closes it;
-    // no scrim, the app stays live. ──
+    // ── WHAT'S NEW — the update pill's drawer, dropping from under the pill. Untouched, a click away
+    // closes it; touched inside, it stays until closed. No scrim, the app stays live. A version
+    // that just landed opens it once, the first time the window is seen. ──
+    property <bool> greet-now: State.update-greet && State.window-shown && State.update-phase == "updated";
+    changed greet-now => {
+        if (root.greet-now) {
+            State.update-greet = false;
+            State.update-notes-open = true;
+            State.update-greeted();
+        }
+    }
+    property <bool> notes-open: State.update-notes-open;
+    changed notes-open => { if (!root.notes-open) { State.update-notes-pinned = false; } }
     Rectangle {
         visible: State.update-notes-open || upd-drawer.opacity > 0.01;
-        if State.update-notes-open : TouchArea {
+        if State.update-notes-open && !State.update-notes-pinned : TouchArea {
             width: 100%;
             height: 100%;
             clicked => { State.update-notes-open = false; }
@@ -630,6 +644,19 @@ export component AppWindow inherits Window {
             opacity: State.update-notes-open ? 1.0 : 0.0;
             animate opacity, y { duration: Theme.settle; easing: ease-out; }
         }
+    }
+
+    // ── SHOW ME — the note being walked to, where the drawer was; the app stays live under it ──
+    tour-card := TourCard {
+        // the drawer, opened again, sits where the card does
+        open: State.tour-at != "" && !State.update-notes-open;
+        visible: self.open || self.opacity > 0.01;
+        width: min(340px, parent.width - Theme.pad-page * 2);
+        height: self.preferred-height;
+        x: clamp(upd-slot.absolute-position.x + upd-slot.width - self.width, Theme.pad-page, max(Theme.pad-page, parent.width - self.width - Theme.pad-page));
+        y: fascia.absolute-position.y + fascia.height + (self.open ? 0px : -8px);
+        opacity: self.open ? 1.0 : 0.0;
+        animate opacity, y { duration: Theme.settle; easing: ease-out; }
     }
 
     // ── Import wizard overlay (a FLOW launched from Settings, not a nav seat) ──
@@ -751,7 +778,7 @@ export component AppWindow inherits Window {
                                 if g.id == State.guide-active-id : Text {
                                     text: g.title;
                                     color: Theme.text;
-                                    font-family: Theme.mono;
+                                    font-family: Theme.face;
                                     font-size: Theme.fs-title;
                                     font-weight: 700;
                                     letter-spacing: Theme.track-2;
@@ -859,7 +886,7 @@ export component AppWindow inherits Window {
                                                         text: b.text;
                                                         read-only: true;
                                                         color: Theme.text;
-                                                        font-family: Theme.mono;
+                                                        font-family: Theme.face;
                                                         font-size: Theme.fs-data;
                                                         single-line: false;
                                                         wrap: no-wrap;   // preserve indentation + comment alignment
@@ -1017,7 +1044,7 @@ export component AppWindow inherits Window {
                                         y: (parent.height - self.height) / 2;
                                         color: cell.on ? Theme.accent
                                             : (tabta.has-hover ? Theme.text-mid : Theme.text-dim);
-                                        font-family: Theme.mono;
+                                        font-family: Theme.face;
                                         font-size: Theme.fs-small;
                                         font-weight: 700;
                                         letter-spacing: Theme.track-2;

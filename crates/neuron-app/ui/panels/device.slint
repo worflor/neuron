@@ -121,7 +121,7 @@ component CapHead inherits HorizontalLayout {
                 // a verify-gated hardware write wears its term in warn ink
                 color: root.gated ? Theme.warn.with-alpha(0.85) : Theme.text-dim;
                 font-size: Theme.fs-small;
-                font-family: Theme.mono;
+                font-family: Theme.face;
                 font-weight: 700;
                 letter-spacing: Theme.track-2;
                 vertical-alignment: center;
@@ -144,7 +144,7 @@ component CapHead inherits HorizontalLayout {
             text: root.readout;
             color: root.readout-ink;
             font-size: Theme.fs-small;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             vertical-alignment: center;
             overflow: elide;
         }
@@ -219,7 +219,7 @@ component CheckLink inherits Rectangle {
                 : root.d.learned ? "learned · check" : "check";
             color: ta.has-hover || root.open ? Theme.accent : Theme.accent-dim;
             font-size: Theme.fs-small;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             vertical-alignment: center;
             animate color { duration: ta.has-hover ? Theme.hover-in : Theme.hover-out; }
         }
@@ -249,7 +249,7 @@ component RetryLink inherits Rectangle {
             text: "· try again";
             color: ta.has-hover ? Theme.accent : Theme.accent-dim;
             font-size: Theme.fs-small;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             vertical-alignment: center;
             animate color { duration: ta.has-hover ? Theme.hover-in : Theme.hover-out; }
         }
@@ -335,7 +335,7 @@ component BattReadout inherits VerticalLayout {
         text: "BATT";
         color: Theme.text-faint;
         font-size: Theme.fs-small;
-        font-family: Theme.mono;
+        font-family: Theme.face;
         letter-spacing: Theme.track-3;
     }
     HorizontalLayout {
@@ -347,14 +347,14 @@ component BattReadout inherits VerticalLayout {
             animate color { duration: Theme.quick; }
             font-size: Theme.fs-data;
             font-weight: 600;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             vertical-alignment: center;
         }
         if root.d.charging : Text {
             text: "CHG";
             color: Theme.accent;
             font-size: Theme.fs-small;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             letter-spacing: Theme.track-2;
             vertical-alignment: center;
         }
@@ -562,7 +562,7 @@ component DeviceLine inherits Rectangle {
                     text: "asleep · readouts return when it moves";
                     color: Theme.text-faint;
                     font-size: Theme.fs-small;
-                    font-family: Theme.mono;
+                    font-family: Theme.face;
                     vertical-alignment: center;
                 }
             }
@@ -854,7 +854,7 @@ component SnapTapStage inherits Rectangle {
     Text {
         text: "hold A + D yourself";
         color: Theme.text-faint;
-        font-family: Theme.mono; font-size: Theme.fs-small;
+        font-family: Theme.face; font-size: Theme.fs-small;
         horizontal-alignment: center; vertical-alignment: center;
         x: 0; width: parent.width; y: root.caps-y - self.height / 2;
         opacity: (root.live && !root.interactive) ? 0.8 : 0.0;
@@ -884,7 +884,7 @@ component SnapTapStage inherits Rectangle {
             text: kc.lbl;
             // hover pre-brightens the glyph (text-mid) before it lights accent on press.
             color: parent.down ? Theme.accent : (cap-ta.has-hover ? Theme.text-mid : Theme.text-dim);
-            font-family: Theme.mono; font-size: Theme.fs-small; font-weight: 700;
+            font-family: Theme.face; font-size: Theme.fs-small; font-weight: 700;
             horizontal-alignment: center; vertical-alignment: center;
             width: parent.width; height: parent.height;
             animate color { duration: Theme.quick; }
@@ -1057,7 +1057,7 @@ component MechAdvantage inherits Card {
                 Text {
                     text: "click to reveal ▸";
                     color: rta.has-hover ? Theme.text-mid : Theme.text-dim;
-                    font-family: Theme.mono; font-size: Theme.fs-small; font-weight: 700;
+                    font-family: Theme.face; font-size: Theme.fs-small; font-weight: 700;
                     vertical-alignment: center;
                 }
             }
@@ -1086,7 +1086,7 @@ component MechAdvantage inherits Card {
                     Text {
                         text: "!";
                         color: Theme.warn;
-                        font-family: Theme.mono; font-size: Theme.fs-body;
+                        font-family: Theme.face; font-size: Theme.fs-body;
                         vertical-alignment: center;
                     }
                 }

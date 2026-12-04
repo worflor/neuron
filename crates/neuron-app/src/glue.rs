@@ -2053,6 +2053,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
             .into(),
     );
     crate::updater::install(app);
+    crate::tour::install(app);
 
     // initial population — every readout seeded from persisted/device truth.
     refresh_devices(app, &shared);
@@ -5879,6 +5880,16 @@ pub fn install(app: &AppWindow) -> SharedRt {
             }
         });
     });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_typeface(move |slug| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_typeface(slug.as_str());
+                app.global::<Theme>().set_typeface(crate::prefs::typeface().into());
+                app.global::<State>().set_status_line(msg.into());
+            }
+        });
+    });
     // The weave accent retints the spellweaving cast preview (trail + radial sigils) and persists.
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
@@ -7044,6 +7055,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let ui = crate::prefs::ui_accent();
         let weave = crate::prefs::weave_accent();
         app.global::<Theme>().set_accent(accent_color(&ui));
+        app.global::<Theme>().set_typeface(crate::prefs::typeface().into());
         sync_ui_accent_contrast(&st, &ui);
         st.set_ui_accent(ui.into());
         st.set_pad_haptics_connected(!neuron::haptics::devices().is_empty());

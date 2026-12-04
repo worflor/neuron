@@ -50,6 +50,8 @@ struct Requests {
     poke: bool,
     /// Check, unless the last check is recent (the window just opened).
     stale: bool,
+    /// The just-installed version's notes opened by themselves; they do not again.
+    greeted: bool,
 }
 
 struct Ctl {
@@ -98,33 +100,52 @@ struct View {
     status: String,
     checking: bool,
     enabled: bool,
-    notes: Option<Vec<(String, String, String)>>,
+    /// The notes of a version that just landed open by themselves when the window is next seen.
+    greet: bool,
+    notes: Option<Vec<Line>>,
     media: Option<Vec<Pixels>>,
 }
 
+/// One row of release notes: its kind ("head", "group", "item", "sub", "thanks"), its words,
+/// and an item's `show:` and `control:` directives.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Line {
+    pub kind: &'static str,
+    pub title: String,
+    pub body: String,
+    pub show: String,
+    pub control: String,
+}
+
 /// Rows for a release, in reading order.
-pub(crate) fn rows(r: &notes::Release) -> Vec<(String, String, String)> {
+pub(crate) fn rows(r: &notes::Release) -> Vec<Line> {
     let mut out = Vec::new();
     if !r.headline.is_empty() {
         // the tagline leads; the rest of the headline sits under it
         let head = r.headline.trim();
         let tag = r.tagline();
         let rest = head.strip_prefix(tag).map_or("", |s| s.trim_start_matches(['.', ':']).trim());
-        out.push(("head".into(), tag.to_string(), rest.to_string()));
+        out.push(Line { kind: "head", title: tag.to_string(), body: rest.to_string(), ..Line::default() });
     }
     for s in &r.sections {
         if !s.title.is_empty() {
-            out.push(("group".into(), s.title.clone(), s.intro.clone()));
+            out.push(Line { kind: "group", title: s.title.clone(), body: s.intro.clone(), ..Line::default() });
         }
         for i in &s.items {
-            out.push((if i.sub { "sub" } else { "item" }.into(), i.title.clone(), i.body.clone()));
+            out.push(Line {
+                kind: if i.sub { "sub" } else { "item" },
+                title: i.title.clone(),
+                body: i.body.clone(),
+                show: i.show.clone(),
+                control: i.control.clone(),
+            });
         }
     }
     if !r.thanks.is_empty() {
         // The changelog's own line usually opens with "thanks to"; the label is only for one that doesn't.
         let said = r.thanks.join(" ");
         let line = if said.trim_start().to_lowercase().starts_with("thanks") { said } else { format!("thanks: {said}") };
-        out.push(("thanks".into(), String::new(), line));
+        out.push(Line { kind: "thanks", body: line, ..Line::default() });
     }
     out
 }
@@ -155,10 +176,18 @@ fn name_ink(title: &str) -> Option<(&'static str, &str, Vec<slint::Color>)> {
     Some(("palette", name, colours))
 }
 
-pub(crate) fn note_rows(rows: &[(String, String, String)]) -> slint::ModelRc<NoteRow> {
-    let row = |(k, t, b): &(String, String, String)| {
-        let mut row = NoteRow { kind: k.as_str().into(), title: t.as_str().into(), body: b.as_str().into(), ..Default::default() };
-        if let ("item" | "sub", Some((ink, name, colours))) = (k.as_str(), name_ink(t)) {
+pub(crate) fn note_rows(rows: &[Line]) -> slint::ModelRc<NoteRow> {
+    let row = |l: &Line| {
+        let t = &l.title;
+        let mut row = NoteRow {
+            kind: l.kind.into(),
+            title: t.as_str().into(),
+            body: l.body.as_str().into(),
+            show: l.show.as_str().into(),
+            control: l.control.as_str().into(),
+            ..Default::default()
+        };
+        if let ("item" | "sub", Some((ink, name, colours))) = (l.kind, name_ink(t)) {
             row.ink = ink.into();
             row.letters = slint::ModelRc::new(slint::VecModel::from(name.chars().map(|c| slint::SharedString::from(c.to_string())).collect::<Vec<_>>()));
             row.colours = slint::ModelRc::new(slint::VecModel::from(colours));
@@ -456,6 +485,7 @@ fn apply(app: &AppWindow, v: View) {
     st.set_update_status(v.status.into());
     st.set_update_checking(v.checking);
     st.set_update_enabled(v.enabled);
+    st.set_update_greet(v.greet);
     if let Some(rows) = &v.notes {
         st.set_update_notes(note_rows(rows));
     }
@@ -537,6 +567,7 @@ pub fn install(app: &AppWindow) {
         request(|r| r.dismiss = true);
     });
     st.on_update_check_now(|| request(|r| r.check = true));
+    st.on_update_greeted(|| request(|r| r.greeted = true));
     st.on_update_restart(restart);
     st.on_media_play(|id| player::play(&id));
     st.on_media_stop(|id| player::stop(&id));
@@ -940,6 +971,7 @@ impl Worker {
         let current = self.engine.current.to_string();
         match self.rec.fresh_install.clone() {
             Some(v) if v == current => {
+                self.view.greet = self.rec.greeted.as_deref() != Some(v.as_str());
                 self.view.phase = "updated";
                 self.view.version = v;
                 if let Some(r) = notes::find(CHANGELOG, &self.engine.current) {
@@ -972,6 +1004,11 @@ impl Worker {
             if req.dismiss {
                 self.dismiss();
             }
+            if req.greeted && self.view.greet {
+                self.rec.greeted.clone_from(&self.rec.fresh_install);
+                self.view.greet = false;
+                self.save();
+            }
             let timed = crate::prefs::update_auto() && now_unix() >= due;
             let stale = req.stale && crate::prefs::update_auto() && self.rec.last_check.is_none_or(|t| now_unix().saturating_sub(t) >= STALE);
             if req.check || timed || stale || ((req.download || req.install) && self.offer.is_none()) {
@@ -992,7 +1029,7 @@ impl Worker {
         let c = ctl();
         let mut g = c.req.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            if !PREVIEW.load(Ordering::SeqCst) && (g.check || g.download || g.install || g.dismiss || g.poke || g.stale) {
+            if !PREVIEW.load(Ordering::SeqCst) && (g.check || g.download || g.install || g.dismiss || g.poke || g.stale || g.greeted) {
                 return std::mem::take(&mut *g);
             }
             let now = now_unix();
@@ -1249,18 +1286,16 @@ mod tests {
     #[test]
     fn rows_follow_the_release_in_reading_order() {
         let r = notes::parse_section("## 0.1.8 · 2026-11-20\nthe updater.\n### new\n- **luma-t.** learns.\n### thanks\n@a").unwrap();
-        let kinds: Vec<_> = rows(&r).into_iter().map(|(k, t, _)| (k, t)).collect();
-        assert_eq!(kinds, vec![
-            ("head".to_string(), "the updater".to_string()),
-            ("group".to_string(), "new".to_string()),
-            ("item".to_string(), "luma-t.".to_string()),
-            ("thanks".to_string(), String::new()),
-        ]);
-        assert_eq!(rows(&r).last().map(|row| row.2.as_str()), Some("thanks: @a"), "a bare list gets its label");
+        let kinds: Vec<_> = rows(&r).into_iter().map(|l| (l.kind, l.title)).collect();
+        assert_eq!(kinds, vec![("head", "the updater".to_string()), ("group", "new".to_string()), ("item", "luma-t.".to_string()), ("thanks", String::new())]);
+        assert_eq!(rows(&r).last().map(|row| row.body.as_str()), Some("thanks: @a"), "a bare list gets its label");
         let r = notes::parse_section("## 0.1.9 · 2026-11-18\nx.\n### thanks\nthanks to @b for c.").unwrap();
-        assert_eq!(rows(&r).last().map(|row| row.2.as_str()), Some("thanks to @b for c."), "a line that already says thanks isn't labelled twice");
+        assert_eq!(rows(&r).last().map(|row| row.body.as_str()), Some("thanks to @b for c."), "a line that already says thanks isn't labelled twice");
         let r = notes::parse_section("## 0.1.8 · 2026-11-20\nthe picker grew a brain: Luma-T. and fixes.").unwrap();
-        assert_eq!(&rows(&r)[0], &("head".to_string(), "the picker grew a brain".to_string(), "Luma-T. and fixes.".to_string()));
+        assert_eq!((rows(&r)[0].title.as_str(), rows(&r)[0].body.as_str()), ("the picker grew a brain", "Luma-T. and fixes."));
+        let r = notes::parse_section("## 0.3.0\nx.\n### new\n- **type.** a face. <!-- control: typeface --> <!-- show: settings.typeface -->").unwrap();
+        let item = rows(&r).into_iter().find(|l| l.kind == "item").unwrap();
+        assert_eq!((item.show.as_str(), item.control.as_str()), ("settings.typeface", "typeface"));
     }
 
     #[test]

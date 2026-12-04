@@ -133,13 +133,13 @@ export component SpellweavingPanel inherits VerticalLayout {
                         Text {
                             text: State.recording-activation ? "···" : State.activation-display;
                             color: State.recording-activation ? Theme.listen : Theme.accent;
-                            font-family: Theme.mono; font-size: Theme.fs-data; font-weight: 700;
+                            font-family: Theme.face; font-size: Theme.fs-data; font-weight: 700;
                             letter-spacing: 2px; vertical-alignment: center;
                         }
                     }
                     VerticalLayout { alignment: center; Mono { text: "→"; color: Theme.text-faint; } }
                     VerticalLayout { alignment: center; horizontal-stretch: 1;
-                        Text { text: "open the weave · draw a glyph or flick the radial"; color: Theme.text; font-family: Theme.mono; font-size: Theme.fs-body; vertical-alignment: center; overflow: elide; }
+                        Text { text: "open the weave · draw a glyph or flick the radial"; color: Theme.text; font-family: Theme.face; font-size: Theme.fs-body; vertical-alignment: center; overflow: elide; }
                     }
                     // the activation-preset selector — the fused SplitToggle (min-cell carries the old
                     // min-seg). It's wrapped in a hugging VerticalLayout so the bank sizes to its four
@@ -384,7 +384,7 @@ export component SpellweavingPanel inherits VerticalLayout {
                                 : root.rich-armed ? "rich → file"
                                 : State.capturing-gesture ? "recording" : "record";
                             color: (root.rich-any || State.capturing-gesture) ? Theme.listen : Theme.text-mid;
-                            font-family: Theme.mono; font-size: Theme.fs-small; font-weight: 700;
+                            font-family: Theme.face; font-size: Theme.fs-small; font-weight: 700;
                             letter-spacing: Theme.track-2;
                             vertical-alignment: center;
                         }
@@ -668,7 +668,7 @@ export component SpellweavingPanel inherits VerticalLayout {
                                     // "HyperShift radial: off" read as a status line, not a button.
                                     text: State.hyper-radial-on ? "HyperShift radial ON" : "add a HyperShift radial";
                                     color: State.hyper-radial-on ? Theme.accent : (hmain.has-hover ? Theme.text : Theme.text-mid);
-                                    font-family: Theme.mono; font-size: Theme.fs-small; font-weight: 700;
+                                    font-family: Theme.face; font-size: Theme.fs-small; font-weight: 700;
                                     letter-spacing: Theme.track-3; vertical-alignment: center;
                                 }
                             }
@@ -684,7 +684,7 @@ export component SpellweavingPanel inherits VerticalLayout {
                                 Text {
                                     text: State.radial-edit-hyper ? "HYPER" : "base";
                                     color: State.radial-edit-hyper ? Theme.accent : (hflip.has-hover ? Theme.text-mid : Theme.text-dim);
-                                    font-family: Theme.mono; font-size: Theme.fs-small;
+                                    font-family: Theme.face; font-size: Theme.fs-small;
                                     font-weight: State.radial-edit-hyper ? 700 : 500;
                                     letter-spacing: Theme.track-4; vertical-alignment: center;
                                 }
@@ -820,7 +820,7 @@ export component SpellweavingPanel inherits VerticalLayout {
                             color: node.on ? State.weave-accent-col : (nta.has-hover ? Theme.text-mid : Theme.text-dim);
                             font-size: Theme.fs-small;
                             font-weight: 700;
-                            font-family: Theme.mono;
+                            font-family: Theme.face;
                             vertical-alignment: center;
                             horizontal-alignment: center;
                             overflow: elide;
@@ -830,7 +830,7 @@ export component SpellweavingPanel inherits VerticalLayout {
                             text: i;
                             color: node.on ? State.weave-accent-col : Theme.text-faint;
                             font-size: Theme.fs-small;
-                            font-family: Theme.mono;
+                            font-family: Theme.face;
                             vertical-alignment: center;
                             horizontal-alignment: center;
                         }
@@ -854,7 +854,7 @@ export component SpellweavingPanel inherits VerticalLayout {
                     Mono { text: "ACTION"; color: Theme.text-dim; }
                     Text {
                         text: State.radial-items[State.radial-preview-sector].action;
-                        color: Theme.text-mid; font-family: Theme.mono; font-size: Theme.fs-mono;
+                        color: Theme.text-mid; font-family: Theme.face; font-size: Theme.fs-mono;
                         overflow: elide;
                     }
                     // editing this wedge: show the action palette + Set

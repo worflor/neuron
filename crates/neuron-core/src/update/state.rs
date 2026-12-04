@@ -72,6 +72,9 @@ pub struct State {
     /// A version whose bundled notes still wait to be offered after an update landed.
     #[serde(default)]
     pub fresh_install: Option<String>,
+    /// The landed version whose notes already opened by themselves, once.
+    #[serde(default)]
+    pub greeted: Option<String>,
     #[serde(default)]
     pub probation: Option<Probation>,
     #[serde(default)]

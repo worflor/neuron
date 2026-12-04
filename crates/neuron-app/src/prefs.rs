@@ -91,6 +91,10 @@ pub struct Prefs {
     /// Default is the house look, Directed Intent.
     #[serde(default = "default_material")]
     pub weave_material: String,
+    /// The interface typeface: "common" (Common Sans, the default) or "classic" (Consolas). Absent
+    /// means the default, so a choice of "classic" is only ever made by the user and stays made.
+    #[serde(default = "default_typeface")]
+    pub typeface: String,
     /// Use the second colour picker and its suggestion row in the spectrum editor. Default on.
     #[serde(default = "default_true")]
     pub picker_v2: bool,
@@ -333,6 +337,13 @@ fn default_material() -> String {
     "directed-intent".to_string()
 }
 
+/// The typefaces the interface can be set in; the first is the default.
+pub const TYPEFACES: [&str; 2] = ["common", "classic"];
+
+fn default_typeface() -> String {
+    TYPEFACES[0].to_string()
+}
+
 /// The default notification placement — the top-right corner, out of the way (Razer-familiar).
 fn default_notif_placement() -> String {
     "top-right".to_string()
@@ -395,6 +406,7 @@ impl Default for Prefs {
             ui_accent: default_accent(),
             weave_accent: default_accent(),
             weave_material: default_material(),
+            typeface: default_typeface(),
             picker_v2: true,
             picker_journal: true,
             roll_mode: default_roll_mode(),
@@ -494,6 +506,7 @@ impl Prefs {
         salvage!("ui_accent", ui_accent);
         salvage!("weave_accent", weave_accent);
         salvage!("weave_material", weave_material);
+        salvage!("typeface", typeface);
         salvage!("picker_v2", picker_v2);
         salvage!("picker_journal", picker_journal);
         salvage!("roll_mode", roll_mode);
@@ -784,6 +797,26 @@ pub fn set_weave_material(slug: &str) -> String {
     match p.save() {
         Ok(()) => format!("spellweaving material → {slug} (saved to app.toml)"),
         Err(e) => format!("weave material not saved: {e}"),
+    }
+}
+
+/// The saved interface typeface; an unknown name reads as the default.
+pub fn typeface() -> String {
+    let t = Prefs::load_cached().typeface;
+    if TYPEFACES.contains(&t.as_str()) { t } else { default_typeface() }
+}
+
+/// Persist the interface typeface, returning a user-facing status line.
+pub fn set_typeface(slug: &str) -> String {
+    if !TYPEFACES.contains(&slug) {
+        return format!("no typeface called {slug}");
+    }
+    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut p = Prefs::load();
+    p.typeface = slug.to_string();
+    match p.save() {
+        Ok(()) => format!("typeface → {}", if slug == "classic" { "Consolas" } else { "Common Sans" }),
+        Err(e) => format!("typeface not saved: {e}"),
     }
 }
 
@@ -1598,6 +1631,7 @@ mod tests {
             ui_accent: "ff0000".into(),
             weave_accent: "00ff00".into(),
             weave_material: "test-mat".into(),
+            typeface: "classic".into(),
             picker_v2: !d.picker_v2,
             picker_journal: !d.picker_journal,
             roll_mode: "fresh".into(),

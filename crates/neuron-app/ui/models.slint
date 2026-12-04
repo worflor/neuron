@@ -398,6 +398,8 @@ export struct NoteRow {
     kind: string,
     title: string,
     body: string,
+    show: string,     // an item's place in the app, for its "show me" (tour.rs)
+    control: string,  // an item's live control: "typeface"
     ink: string,
     letters: [string],
     colours: [color],

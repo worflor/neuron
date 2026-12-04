@@ -8,7 +8,7 @@
 import { Theme, Signal } from "../theme.slint";
 import { State } from "../state.slint";
 import { NoteRow, NoteMedia } from "../models.slint";
-import { LoadingRim, LumaInk, Mono } from "controls.slint";
+import { LoadingRim, LumaInk, Mono, Pill, SplitToggle, IconButton } from "controls.slint";
 
 // A release's pictures, one at a time on a stage sized for the tallest, so stepping between them
 // moves nothing below. They cross-fade and step on by themselves while `live` until one is
@@ -16,6 +16,7 @@ import { LoadingRim, LumaInk, Mono } from "controls.slint";
 export component MediaStage inherits VerticalLayout {
     in property <[NoteMedia]> media;
     in property <bool> live;
+    callback touched();
     property <int> count: root.media.length;
     property <int> at: 0;
     property <bool> picked: false;
@@ -66,7 +67,7 @@ export component MediaStage inherits VerticalLayout {
             }
             dta := TouchArea {
                 mouse-cursor: MouseCursor.pointer;
-                clicked => { root.at = i; root.picked = true; }
+                clicked => { root.at = i; root.picked = true; root.touched(); }
             }
         }
     }
@@ -79,6 +80,8 @@ export component NotesView inherits VerticalLayout {
     in property <[NoteMedia]> media;
     // on show: the pictures step on and play only then
     in property <bool> live;
+    // something in the notes was used: a picture picked, a control set
+    callback touched();
     spacing: 7px;
     for r in root.rows : VerticalLayout {
         padding-top: r.kind == "group" ? 8px : 0px;
@@ -89,7 +92,7 @@ export component NotesView inherits VerticalLayout {
                 text: r.title;
                 color: Theme.text;
                 font-size: Theme.fs-title;
-                font-family: Theme.mono;
+                font-family: Theme.face;
                 font-weight: 700;
                 wrap: word-wrap;
             }
@@ -97,11 +100,11 @@ export component NotesView inherits VerticalLayout {
                 text: r.body;
                 color: Theme.text-mid;
                 font-size: Theme.fs-small;
-                font-family: Theme.mono;
+                font-family: Theme.face;
                 wrap: word-wrap;
             }
         }
-        if r.kind == "head" && root.media.length > 0 : MediaStage { media: root.media; live: root.live; }
+        if r.kind == "head" && root.media.length > 0 : MediaStage { media: root.media; live: root.live; touched => { root.touched(); } }
         // a group's name, and the line that opens it when it has one
         if r.kind == "group" : VerticalLayout {
             spacing: 3px;
@@ -109,7 +112,7 @@ export component NotesView inherits VerticalLayout {
                 text: r.title;
                 color: Theme.accent-dim;
                 font-size: Theme.fs-small;
-                font-family: Theme.mono;
+                font-family: Theme.face;
                 font-weight: 700;
                 letter-spacing: Theme.track-2;
                 overflow: elide;
@@ -118,7 +121,7 @@ export component NotesView inherits VerticalLayout {
                 text: r.body;
                 color: Theme.text-mid;
                 font-size: Theme.fs-small;
-                font-family: Theme.mono;
+                font-family: Theme.face;
                 wrap: word-wrap;
             }
         }
@@ -130,7 +133,7 @@ export component NotesView inherits VerticalLayout {
                 text: r.kind == "sub" ? "–" : "·";
                 color: r.kind == "sub" ? Theme.text-faint : Theme.accent-dim;
                 font-size: Theme.fs-body;
-                font-family: Theme.mono;
+                font-family: Theme.face;
                 vertical-alignment: top;
             }
             VerticalLayout {
@@ -140,7 +143,7 @@ export component NotesView inherits VerticalLayout {
                     text: r.title;
                     color: Theme.text;
                     font-size: Theme.fs-small;
-                    font-family: Theme.mono;
+                    font-family: Theme.face;
                     font-weight: 700;
                     wrap: word-wrap;
                 }
@@ -158,7 +161,7 @@ export component NotesView inherits VerticalLayout {
                             text: ch;
                             color: r.colours[i];
                             font-size: Theme.fs-small;
-                            font-family: Theme.mono;
+                            font-family: Theme.face;
                             font-weight: 700;
                         }
                     }
@@ -167,7 +170,7 @@ export component NotesView inherits VerticalLayout {
                         text: r.rest;
                         color: Theme.text;
                         font-size: Theme.fs-small;
-                        font-family: Theme.mono;
+                        font-family: Theme.face;
                         font-weight: 700;
                         wrap: word-wrap;
                     }
@@ -177,8 +180,32 @@ export component NotesView inherits VerticalLayout {
                     text: r.body;
                     color: Theme.text-mid;
                     font-size: Theme.fs-small;
-                    font-family: Theme.mono;
+                    font-family: Theme.face;
                     wrap: word-wrap;
+                }
+                // the note's own control, live, and the way to where the thing lives
+                if r.control == "typeface" || r.show != "" : HorizontalLayout {
+                    padding-top: 5px;
+                    spacing: 8px;
+                    if r.control == "typeface" : SplitToggle {
+                        options: ["common sans", "consolas"];
+                        faces: ["Common Sans", "Consolas"];
+                        index: Theme.classic ? 1 : 0;
+                        picked(i) => {
+                            root.touched();
+                            State.set-typeface(i == 1 ? "classic" : "common");
+                        }
+                    }
+                    if r.show != "" : VerticalLayout {
+                        alignment: center;
+                        Pill {
+                            text: "show me";
+                            clickable: true;
+                            tint: Theme.accent;
+                            clicked => { State.tour-show(r.show); }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
                 }
             }
         }
@@ -186,7 +213,7 @@ export component NotesView inherits VerticalLayout {
             text: r.body;
             color: Theme.text-dim;
             font-size: Theme.fs-small;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             wrap: word-wrap;
         }
     }
@@ -209,7 +236,7 @@ component PillSeg inherits Rectangle {
         text: root.text;
         color: root.ink;
         font-size: Theme.fs-small;
-        font-family: Theme.mono;
+        font-family: Theme.face;
         font-weight: root.strong ? 700 : 500;
         letter-spacing: Theme.track-1;
         vertical-alignment: center;
@@ -299,7 +326,7 @@ export component UpdatePill inherits Rectangle {
                 text: "restarting";
                 color: Theme.accent-dim;
                 font-size: Theme.fs-small;
-                font-family: Theme.mono;
+                font-family: Theme.face;
                 vertical-alignment: center;
                 horizontal-alignment: center;
             }
@@ -376,7 +403,7 @@ component NextStep inherits Rectangle {
             : "got it";
         color: root.phase == "error" ? Theme.danger : root.phase == "rolled-back" ? Theme.warn : Theme.accent;
         font-size: Theme.fs-small;
-        font-family: Theme.mono;
+        font-family: Theme.face;
         font-weight: 700;
         letter-spacing: Theme.track-1;
         vertical-alignment: center;
@@ -417,7 +444,13 @@ export component UpdateDrawer inherits Rectangle {
     border-width: Theme.hair;
     border-color: Theme.line;
     clip: true;
-    TouchArea { enabled: root.live; }
+    // a press anywhere on it keeps it open until it is closed
+    TouchArea {
+        enabled: root.live;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) { State.update-notes-pinned = true; }
+        }
+    }
     VerticalLayout {
         padding: 14px;
         padding-top: 12px;
@@ -430,7 +463,7 @@ export component UpdateDrawer inherits Rectangle {
                     : "v" + State.update-version;
                 color: State.update-phase == "rolled-back" ? Theme.warn : Theme.accent;
                 font-size: Theme.fs-small;
-                font-family: Theme.mono;
+                font-family: Theme.face;
                 font-weight: 700;
                 letter-spacing: Theme.track-2;
                 vertical-alignment: center;
@@ -442,6 +475,14 @@ export component UpdateDrawer inherits Rectangle {
                 vertical-alignment: center;
             }
             Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    enabled: root.live;
+                    glyph: "\u{00d7}";
+                    clicked => { State.update-notes-open = false; }
+                }
+            }
         }
         Rectangle {
             vertical-stretch: 1;
@@ -452,12 +493,14 @@ export component UpdateDrawer inherits Rectangle {
                 height: parent.height;
                 content-width: self.width;
                 content-height: notes.preferred-height;
+                flicked => { State.update-notes-pinned = true; }
                 notes := NotesView {
                     width: parent.content-width;
                     height: self.preferred-height;
                     rows: State.update-notes;
                     media: State.update-media;
                     live: root.live;
+                    touched => { State.update-notes-pinned = true; }
                 }
             }
             // scrolled: the notes pass under the header softly

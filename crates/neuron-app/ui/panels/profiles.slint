@@ -75,7 +75,7 @@ component ProfileMenuRow inherits Rectangle {
                 nm := Text {
                     text: root.p.name;
                     color: root.p.broken ? Theme.danger : (root.p.active ? Theme.accent : Theme.text);
-                    font-family: Theme.mono; font-size: Theme.fs-data; font-weight: 700;
+                    font-family: Theme.face; font-size: Theme.fs-data; font-weight: 700;
                     vertical-alignment: center; overflow: elide;
                     animate color { duration: Theme.quick; }
                 }
@@ -92,7 +92,7 @@ component ProfileMenuRow inherits Rectangle {
                         Text {
                             text: "rename";
                             color: rnta.has-hover ? Theme.text : Theme.text-faint;
-                            font-family: Theme.mono; font-size: Theme.fs-small;
+                            font-family: Theme.face; font-size: Theme.fs-small;
                             horizontal-alignment: center; vertical-alignment: center;
                             animate color { duration: Theme.quick; }
                         }
@@ -134,7 +134,7 @@ component ProfileMenuRow inherits Rectangle {
                                 text: root.armed ? "delete?" : "\u{00d7}";
                                 // faint at rest, danger on hover / while armed — the shared faint↔danger fade.
                                 color: root.armed ? Theme.danger.darker(0.9) : dta.has-hover ? Theme.danger : Theme.text-faint;
-                                font-family: Theme.mono; font-size: Theme.fs-small; font-weight: 700;
+                                font-family: Theme.face; font-size: Theme.fs-small; font-weight: 700;
                                 horizontal-alignment: center; vertical-alignment: center;
                                 animate color { duration: Theme.quick; }
                             }
