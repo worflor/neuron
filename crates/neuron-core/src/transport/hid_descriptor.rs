@@ -279,7 +279,9 @@ pub fn feature_fields(desc: &[u8]) -> (Vec<PlacedField>, HashMap<u8, u32>) {
     let mut global_stack: Vec<Globals> = Vec::new();
     let mut usages: Vec<(u16, u16)> = Vec::new();
     let mut range_min: Option<(u16, u16)> = None;
-    let mut collections: Vec<(u16, u16)> = Vec::new();
+    // Each open collection's usage, and the top-level Application collection it sits in (as
+    // `parse` counts them; items outside one belong to no entry).
+    let mut collections: Vec<((u16, u16), Option<usize>)> = Vec::new();
     let mut tops = 0usize;
     let mut i = 0usize;
     while i < desc.len() {
@@ -325,15 +327,26 @@ pub fn feature_fields(desc: &[u8]) -> (Vec<PlacedField>, HashMap<u8, u32>) {
             0 => {
                 match b_tag {
                     TAG_COLLECTION => {
-                        if collections.is_empty() && data.first() == Some(&APPLICATION_COLLECTION) {
-                            tops += 1;
-                        }
-                        collections.push(usages.first().copied().unwrap_or((globals.usage_page, 0)));
+                        let top = match collections.last() {
+                            Some(&(_, top)) => top,
+                            None if data.first() == Some(&APPLICATION_COLLECTION) => {
+                                tops += 1;
+                                Some(tops - 1)
+                            }
+                            None => None,
+                        };
+                        collections.push((usages.first().copied().unwrap_or((globals.usage_page, 0)), top));
                     }
                     TAG_END_COLLECTION => {
                         collections.pop();
                     }
-                    TAG_FEATURE if !collections.is_empty() => {
+                    TAG_FEATURE => {
+                        let Some(&(link, Some(top))) = collections.last() else {
+                            usages.clear();
+                            range_min = None;
+                            i += 1 + data_len;
+                            continue;
+                        };
                         let at = lengths.entry(globals.report_id).or_insert(0);
                         let size = globals.report_size.min(u32::from(u16::MAX));
                         let count = globals.report_count.min(MAX_ELEMENTS);
@@ -343,9 +356,9 @@ pub fn feature_fields(desc: &[u8]) -> (Vec<PlacedField>, HashMap<u8, u32>) {
                             let usage = usages.get(slot as usize).or(usages.last());
                             if let (false, Some(&usage)) = (constant, usage) {
                                 out.push(PlacedField {
-                                    top: tops.saturating_sub(1),
+                                    top,
                                     report_id: globals.report_id,
-                                    link: *collections.last().expect("inside a collection"),
+                                    link,
                                     usage,
                                     bit,
                                     bits: size as u16,
@@ -666,6 +679,27 @@ mod tests {
         );
         assert!(fields.iter().all(|f| f.top == 0 && f.usage.0 == 0x59 && f.link.0 == 0x59));
         assert_eq!((bits.get(&4), bits.get(&6)), (Some(&48), Some(&8)));
+    }
+
+    /// Fields outside a top-level Application collection belong to no collection, as `parse`
+    /// counts them, and the next Application collection is still index 0.
+    #[test]
+    fn feature_fields_outside_an_application_collection_belong_to_none() {
+        let feature = |usage: u8| concat(vec![local1(TAG_LOCAL_USAGE, usage), global1(TAG_REPORT_SIZE, 8), global1(TAG_REPORT_COUNT, 1), main1(TAG_FEATURE, 0x02)]);
+        let desc = concat(vec![
+            global1(TAG_USAGE_PAGE, 0x59),
+            local1(TAG_LOCAL_USAGE, 0x02),
+            main1(TAG_COLLECTION, 0x02), // a top-level Logical collection
+            feature(0x03),
+            main0(TAG_END_COLLECTION),
+            local1(TAG_LOCAL_USAGE, 0x01),
+            main1(TAG_COLLECTION, 0x01),
+            feature(0x71),
+            main0(TAG_END_COLLECTION),
+        ]);
+        let (fields, _) = feature_fields(&desc);
+        assert_eq!(fields.iter().map(|f| (f.top, f.usage.1)).collect::<Vec<_>>(), vec![(0, 0x71)]);
+        assert_eq!(parse(&desc).len(), 1);
     }
 
     // The cross-check against Windows HidP_GetCaps lives in `super::parity`, which owns the
