@@ -198,7 +198,8 @@ component CheckLink inherits Rectangle {
     clip: true;
     property <bool> refused: root.d.light-refused;
     property <bool> silent: root.d.lights-silent;
-    property <int> trust: root.d.learned ? root.d.lighting-trust : 0;
+    // 4: lit through its LampArray, which a curated device can be too
+    property <int> trust: root.d.learned || root.d.lighting-trust == 4 ? root.d.lighting-trust : 0;
     row := HorizontalLayout {
         spacing: 6px;
         if root.refused || root.silent || root.trust > 0 : Lamp {
@@ -214,6 +215,7 @@ component CheckLink inherits Rectangle {
                 : root.silent ? "lighting didn't answer · check"
                 : root.d.adopting ? "check"
                 : root.trust == 3 ? "lighting unconfirmed · check"
+                : root.trust == 4 ? "lit through LampArray · check"
                 : root.d.learned ? "learned · check" : "check";
             color: ta.has-hover || root.open ? Theme.accent : Theme.accent-dim;
             font-size: Theme.fs-small;

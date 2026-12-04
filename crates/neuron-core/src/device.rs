@@ -17,6 +17,26 @@ pub struct Device {
     /// Stable physical-unit identity shared by that unit's HID collections.
     pub dpi_unit: String,
     transport: Box<dyn Transport>,
+    lamps: LampPipe,
+}
+
+/// The unit's HID LampArray collection, for a def lit through it ([`DeviceDef::lit_by_lamparray`]):
+/// found from the control pipe's unit and opened on first use.
+#[derive(Default)]
+struct LampPipe {
+    control: Option<DevicePath>,
+    open: std::cell::OnceCell<Option<Box<dyn Transport>>>,
+}
+
+/// The LampArray collection of the unit `control` belongs to, opened.
+fn open_unit_lamparray(def: &DeviceDef, pid: u16, control: &DevicePath) -> Option<Box<dyn Transport>> {
+    let infos = transport::enumerate().ok()?;
+    let unit = transport::unit_key(infos.iter().find(|i| &i.path == control)?);
+    let lamps = crate::dialect::by_id("lamparray")?;
+    let info = infos
+        .iter()
+        .find(|i| i.vid == def.vendor_id && i.pid == pid && lamps.claims(i) && transport::unit_key(i) == unit)?;
+    transport::open_path(&info.path).ok()
 }
 
 impl Device {
@@ -44,7 +64,17 @@ impl Device {
             pid,
             dpi_unit: format!("pid:{pid:04x}"),
             transport,
+            lamps: LampPipe::default(),
         }
+    }
+
+    /// TEST SEAM — the transport a LampArray-lit def paints through, in place of finding the unit's
+    /// LampArray collection.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_lighting_transport(self, lamps: Box<dyn Transport>) -> Self {
+        let _ = self.lamps.open.set(Some(lamps));
+        self
     }
 
     /// Open a specific enumerated control interface path for `(def, pid)`.
@@ -55,6 +85,7 @@ impl Device {
             pid,
             dpi_unit: crate::transport::path_instance(&path.as_os_str().to_string_lossy()),
             transport,
+            lamps: LampPipe { control: Some(path.clone()), open: std::cell::OnceCell::new() },
         })
     }
 
@@ -265,6 +296,19 @@ impl Device {
     /// The open pipe, for a family's own lighting framing ([`crate::family`]).
     pub(crate) fn transport(&self) -> &dyn crate::transport::Transport {
         self.transport.as_ref()
+    }
+
+    /// The pipe the def's lighting paints through: the control pipe, or for a def lit through its
+    /// unit's LampArray, that collection.
+    pub(crate) fn lighting_transport(&self) -> Result<&dyn crate::transport::Transport> {
+        if !self.def.lit_by_lamparray {
+            return Ok(self.transport.as_ref());
+        }
+        self.lamps
+            .open
+            .get_or_init(|| self.lamps.control.as_ref().and_then(|c| open_unit_lamparray(&self.def, self.pid, c)))
+            .as_deref()
+            .context("its LampArray isn't connected")
     }
 
     /// Run a named command from the device's registry command map.
@@ -597,6 +641,7 @@ mod tests {
             pid: 0x0221,
             dpi_unit: "test:0221".into(),
             transport: Box::new(PanicOnIo),
+            lamps: LampPipe::default(),
         };
         // ACK'd path: an Err that names the offending dialect, raised BEFORE any transport I/O.
         let err = dev
@@ -709,6 +754,7 @@ mod tests {
                         last: Arc::new(Mutex::new((0u8, 0u8, 0u8, 0u8))),
                         device_mode_sets: device_mode_sets.clone(),
                     }),
+                    lamps: LampPipe::default(),
                 })
             }
         };
@@ -771,6 +817,7 @@ mod tests {
                         last: Arc::new(Mutex::new((0u8, 0u8, 0u8, 0u8))),
                         device_mode_sets: device_mode_sets.clone(),
                     }),
+                    lamps: LampPipe::default(),
                 })
             }
         };

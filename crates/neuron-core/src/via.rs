@@ -803,6 +803,7 @@ impl Dialect for ViaDialect {
             events: None,
             buttons: Vec::new(),
             custody: None,
+            lit_by_lamparray: false,
         };
         let mut s = Synthesis::from_probe(def, answered, Heuristic(0), None, Heuristic(0), String::new(), Some(roundtrip_ms));
         if let Some((id, value)) = &found.brightness {

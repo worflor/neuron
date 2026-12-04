@@ -3101,7 +3101,7 @@ fn learned_device_ask_and_star_key_draw_and_fit() {
         }
         app.window().dispatch_event(WindowEvent::PointerExited);
         // each lamp settling can draw beside the ask
-        for trust in 1..=3 {
+        for trust in 1..=4 {
             let lamped = DeviceRow { lighting_trust: trust, ..base.clone() };
             st.set_devices(slint::ModelRc::new(slint::VecModel::from(vec![lamped])));
             settle(&app, &format!("learned-row-lamp{trust}-{width}"));

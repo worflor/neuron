@@ -597,3 +597,48 @@ fn a_learned_file_holds_no_commands_and_lamp_ids_past_a_byte() {
     def.commands.insert("brightness".into(), crate::registry::CommandSpec::default());
     assert!(crate::defcheck::check(&def).is_err());
 }
+
+/// A control pipe that answers nothing and counts what it was asked.
+#[derive(Default)]
+struct Mute(std::sync::atomic::AtomicUsize);
+
+impl Transport for Mute {
+    fn set_feature(&self, _: &[u8]) -> Result<()> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        bail!("mute")
+    }
+    fn get_feature(&self, _: &mut [u8]) -> Result<usize> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        bail!("mute")
+    }
+}
+
+impl Transport for Arc<Mute> {
+    fn set_feature(&self, b: &[u8]) -> Result<()> {
+        self.as_ref().set_feature(b)
+    }
+    fn get_feature(&self, b: &mut [u8]) -> Result<usize> {
+        self.as_ref().get_feature(b)
+    }
+}
+
+#[test]
+fn a_board_lit_through_its_lamparray_paints_there_and_never_on_its_control_pipe() {
+    let dev = board();
+    let mut def: crate::registry::DeviceDef = toml::from_str(include_str!("../devices/razer-blackwidow-chroma-v2.toml")).unwrap();
+    def.lighting = adopted(&dev).lighting;
+    def.lit_by_lamparray = true;
+    let control = Arc::new(Mute::default());
+    let mut d = crate::device::Device::with_transport(def, 0x0221, Box::new(control.clone())).with_lighting_transport(Box::new(Wire(dev.clone())));
+    d.dpi_unit = "unit-lamps-borrowed".into();
+    let lights = Lights::new(&d, d.def.lighting.clone().unwrap());
+    let mut frame = vec![Rgb::new(0, 0, 0); 6 * 22];
+    let [r, c] = cell("A");
+    frame[usize::from(r) * 22 + usize::from(c)] = Rgb::new(255, 0, 0);
+    lights.paint_frame(&frame).unwrap();
+    assert_eq!(control.0.load(std::sync::atomic::Ordering::SeqCst), 0, "the control pipe heard nothing");
+    assert_eq!(dev.st().shown.get(&0), Some(&[255, 0, 0, 1]));
+    assert!(!dev.st().autonomous);
+    let _ = d.release_custody();
+    assert!(dev.st().autonomous, "the LampArray is handed back");
+}

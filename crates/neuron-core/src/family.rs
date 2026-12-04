@@ -45,7 +45,7 @@ fn lock(slot: &Mutex<Slot>) -> MutexGuard<'_, Slot> {
 fn held<'a>(slot: &'a mut Slot, dev: &Device, def: &LightingDef) -> Result<&'a mut Link> {
     anyhow::ensure!(!slot.released, "the lighting was handed back");
     if slot.link.is_none() {
-        let t = dev.transport();
+        let t = dev.lighting_transport()?;
         slot.link = Some(match def.protocol {
             Protocol::Hidpp => Link::Hidpp(crate::hidpp::take_lighting(t, &dev.def)?),
             Protocol::Via | Protocol::Vialrgb => Link::Via(crate::via::take_lighting(t, def)?),
@@ -94,7 +94,7 @@ pub fn mean_of(px: &[Rgb]) -> Rgb {
 pub(crate) fn paint(dev: &Device, def: &LightingDef, px: &[Rgb]) -> Result<Sent> {
     let slot = slot_of(dev);
     let mut slot = lock(&slot);
-    let t = dev.transport();
+    let t = dev.lighting_transport()?;
     Ok(match held(&mut slot, dev, def)? {
         Link::Hidpp(h) => h.paint(t, &led_colours(def, px)),
         Link::Via(v) => v.paint(t, def, px),
@@ -133,7 +133,7 @@ pub(crate) fn release(dev: &Device) {
     let Some(slot) = slots().lock().unwrap_or_else(PoisonError::into_inner).remove(&dev.dpi_unit) else { return };
     let mut slot = lock(&slot);
     slot.released = true;
-    let t = dev.transport();
+    let Ok(t) = dev.lighting_transport() else { return };
     match slot.link.take() {
         Some(Link::Hidpp(h)) => h.release(t),
         Some(Link::Via(v)) => v.release(t),

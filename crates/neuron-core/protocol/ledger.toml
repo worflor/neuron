@@ -3384,10 +3384,10 @@ evidence = [
 key = "lamparray/mode/coexistence"
 dialect = "lamparray"
 kind = "mode"
-layout = "not taken while Windows Dynamic Lighting is on (HKCU\\Software\\Microsoft\\Lighting AmbientLightingEnabled); not adopted on a unit another family claims (its own protocol lights it)"
-meaning = "One controller per device: Windows, or the device's own vendor protocol, comes first."
+layout = "not taken while Windows Dynamic Lighting is on (HKCU\\Software\\Microsoft\\Lighting AmbientLightingEnabled); on a pid another family covers, its lighting moves onto that family's def only when that def has none or its writes never landed (registry::pair_lamp_arrays), else it lies unused; one row either way"
+meaning = "One controller per device: Windows first, then the device's own vendor protocol where its lighting works."
 grade = "derived"
 evidence = [
   { kind = "source", src = "neuron", at = "crates/neuron-core/src/lamparray.rs", what = "take refuses while Dynamic Lighting is on" },
-  { kind = "source", src = "neuron", at = "crates/neuron-core/src/synth.rs", what = "speaks_own_protocol" },
+  { kind = "source", src = "neuron", at = "crates/neuron-core/src/registry.rs", what = "pair_lamp_arrays" },
 ]

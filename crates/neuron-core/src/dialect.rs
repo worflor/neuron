@@ -549,6 +549,7 @@ impl Dialect for RazerAudioDialect {
             events: None,
             buttons: Vec::new(),
             custody: None,
+            lit_by_lamparray: false,
         };
         Some(Synthesis::from_probe(
             def,

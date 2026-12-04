@@ -27,8 +27,8 @@ settling for every board with a scene, not only the selected one.
 Open:
 - A LampArray device on the desk, to run the dialect for real and settle the Dynamic Lighting
   questions below. A unit with both a vendor protocol and a LampArray (the V4 X) keeps its vendor
-  protocol; whether a board whose vendor lighting stays dark should fall back to its LampArray is
-  open.
+  protocol while that lighting works, and falls back to its LampArray when it has none or settling
+  found none of its writes land (built 2026-12-03, unchecked on a V4 X).
 - A typed per-field provenance table in generated files (today: comment lines plus the settle
   record), and a `LightingFamily` seam so HID++ and LampArray lighting plug into settling.
 - `path_instance` groups each Windows collection as its own unit app-wide; compatibility code uses

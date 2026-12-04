@@ -845,6 +845,7 @@ pub fn synthesize_explained(t: &dyn Transport, ctx: &SynthCtx) -> Result<Synthes
         // Button functions are a write surface; synthesis never adopts writes it hasn't proven.
         buttons: Vec::new(),
         custody: None,
+        lit_by_lamparray: false,
     };
     // A wireless device that dozed off partway through answered only the getters before it, and a
     // file written from that sweep would lack the rest for good (a mouse without `dpi` never gets
@@ -1227,6 +1228,7 @@ fn kept_provenance(text: &str) -> Vec<String> {
 /// it is left alone (`Err`), so a person's change and comments are never overwritten. The serial
 /// and measured round-trip were probe facts, not stored fields, so the header omits them.
 pub fn rewrite_auto(dialect_id: &str, pid: u16, def: &DeviceDef, verified: &[String]) -> Result<()> {
+    anyhow::ensure!(!def.lit_by_lamparray, "its lighting is borrowed from its LampArray and never written into its file");
     let file = auto_def_path(dialect_id, pid);
     let existing = std::fs::read_to_string(&file).unwrap_or_default();
     if hand_edited(&existing) == Some(true) {
@@ -1331,8 +1333,6 @@ pub enum Refusal {
     WriteFailed(String),
     /// A raw HID collection that is not on a keyboard; VIA questions go only to keyboards.
     NotKeyboard,
-    /// A LampArray on a device neuron already speaks to through its own protocol, which lights it.
-    OwnProtocol,
 }
 
 impl Refusal {
@@ -1347,7 +1347,7 @@ impl Refusal {
         match self {
             Refusal::Silent => 0,
             Refusal::OpenFailed(_) => 1,
-            Refusal::NotKeyboard | Refusal::OwnProtocol => 2,
+            Refusal::NotKeyboard => 2,
             Refusal::WriteFailed(_) => 3,
             Refusal::Parrot => 4,
             Refusal::BrokenFile(_) => 5,
@@ -1364,7 +1364,6 @@ impl Refusal {
             Refusal::OpenFailed(_) => "couldn't be opened; another app may be holding it".into(),
             Refusal::WriteFailed(_) => "learned, but its file couldn't be saved".into(),
             Refusal::NotKeyboard => "not a keyboard".into(),
-            Refusal::OwnProtocol => "lit through its own protocol".into(),
         }
     }
 }
@@ -1648,8 +1647,6 @@ fn adopt_filtered(reg: &Registry, only: Option<&[AdoptKey]>) -> Result<Adoption>
             });
             if d.id() == "via" && !ctx.keyboard {
                 Err(Refusal::NotKeyboard)
-            } else if d.id() == "lamparray" && speaks_own_protocol(&infos, i) {
-                Err(Refusal::OwnProtocol)
             } else {
                 match transport::open_path(&i.path) {
                     Ok(t) => d.probe(&*t, &ctx).ok_or(Refusal::Silent),
@@ -1698,17 +1695,6 @@ fn adopt_filtered(reg: &Registry, only: Option<&[AdoptKey]>) -> Result<Adoption>
         let _ = crate::lightprobe::record(pid);
     }
     Ok(out)
-}
-
-/// Does `lamps`' unit also carry a collection another family claims? Its own protocol reads and
-/// lights more than LampArray can, and two families painting one device would fight.
-fn speaks_own_protocol(infos: &[HidDeviceInfo], lamps: &HidDeviceInfo) -> bool {
-    let unit = transport::unit_key(lamps);
-    infos.iter().any(|s| {
-        s.vid == lamps.vid
-            && transport::unit_key(s) == unit
-            && crate::dialect::claimed_by(s).is_some_and(|d| d.id() != "lamparray")
-    })
 }
 
 /// Synthesize one Razer unit from the collection that carries its lighting.
@@ -2811,28 +2797,5 @@ mod learned_file_names {
         assert_ne!(a, b);
         assert!(a.ends_with("via-feed-0001.toml"), "{}", a.display());
         assert_eq!(auto_def_path_for("razer", 0x1532, 0x024E), auto_def_path("razer", 0x024E));
-    }
-
-    /// A LampArray beside the same unit's Razer control pipe is that board's, lit through Razer's
-    /// protocol; a LampArray alone, or beside another unit's pipe, is learned on its own.
-    #[test]
-    fn a_lamparray_yields_to_its_own_units_vendor_protocol() {
-        let pipe = |page: u16, usage: u16, feature_len: u16, unit: &str| HidDeviceInfo {
-            vid: RAZER_VID,
-            pid: 0x0293,
-            usage_page: page,
-            usage,
-            feature_len,
-            input_len: 0,
-            output_len: 0,
-            path: crate::transport::DevicePath::from_str_for_tests(&format!(r"\?\hid#vid_1532&pid_0293&mi_02#{unit}&0&0000#{{4d1e55b2-f16f-11cf-88cb-001111000030}}")),
-            product: String::new(),
-        };
-        let lamps = || pipe(crate::lamparray::PAGE, crate::lamparray::LAMP_ARRAY, 52, "7&aaa");
-        let razer = pipe(0x0001, 0x0002, 91, "7&aaa");
-        let elsewhere = pipe(0x0001, 0x0002, 91, "7&bbb");
-        assert!(speaks_own_protocol(&[lamps(), razer], &lamps()));
-        assert!(!speaks_own_protocol(&[lamps(), elsewhere], &lamps()));
-        assert!(!speaks_own_protocol(&[lamps()], &lamps()));
     }
 }

@@ -400,6 +400,7 @@ impl Dialect for LampArrayDialect {
             events: None,
             buttons: Vec::new(),
             custody: None,
+            lit_by_lamparray: false,
         };
         let mut syn = Synthesis::from_probe(def, Vec::new(), Heuristic(0), None, Heuristic(0), String::new(), Some(roundtrip_ms));
         syn.provenance.push(format!(

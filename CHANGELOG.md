@@ -4,6 +4,7 @@
 
 ### new
 - **Dynamic Lighting devices.** neuron learns any keyboard, mouse or light strip that speaks HID LampArray, the standard behind Windows Dynamic Lighting, whoever made it. the device says where each lamp sits and which key it lights, so effects land on the right keys. while Dynamic Lighting is on in Windows, neuron leaves those devices to it. not yet run on a real one; i don't own one.
+  - **dark boards.** a keyboard whose own lighting never answers or never lands, like the BlackWidow V4 X, lights through its Dynamic Lighting side instead, in the same row. (#23)
 
 ### fixed
 - **a sleeping mouse at startup.** neuron checked your wireless mouse's buttons before it opened, so a mouse asleep behind its receiver held the window back several seconds. the check runs alongside now, and binds still wait for it.

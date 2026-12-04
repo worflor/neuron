@@ -89,6 +89,34 @@ pub enum EventKind {
     MuteState,
 }
 
+/// One device, one row. A LampArray learned on a pid another family also covers is that device's
+/// second lighting path: it hands its lighting to the other family's def when that def has none,
+/// or settling found none of its lighting writes land, and keeps none itself, so it grows no row
+/// and stays known (adoption doesn't relearn it). A LampArray on its own pid is left as it is.
+fn pair_lamp_arrays(devices: &mut [DeviceDef]) {
+    for i in 0..devices.len() {
+        if devices[i].dialect != "lamparray" || devices[i].lighting.is_none() {
+            continue;
+        }
+        let shares_pid = |a: &DeviceDef, b: &DeviceDef| a.vendor_id == b.vendor_id && a.product_ids().any(|p| b.product_ids().any(|q| q == p));
+        let owners: Vec<usize> = (0..devices.len())
+            .filter(|&j| j != i && devices[j].dialect != "lamparray" && shares_pid(&devices[i], &devices[j]))
+            .collect();
+        if owners.is_empty() {
+            continue;
+        }
+        let Some(lamps) = devices[i].lighting.take() else { continue };
+        for j in owners {
+            let dark = devices[j].lighting.is_none()
+                || crate::calibrate::lighting_trust(&devices[j]) == Some(crate::calibrate::LightingTrust::Unconfirmed);
+            if dark {
+                devices[j].lighting = Some(lamps.clone());
+                devices[j].lit_by_lamparray = true;
+            }
+        }
+    }
+}
+
 /// A complete device definition (the unit you add to support a new device).
 #[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct DeviceDef {
@@ -162,6 +190,11 @@ pub struct DeviceDef {
     /// [`DeviceDef::custody`], which supplies the default by device kind.
     #[serde(default)]
     pub custody: Option<Custody>,
+    /// The lighting block is the unit's HID LampArray, borrowed at load because this def's own
+    /// lighting is missing or never landed ([`Registry::load`]). Never a file field: the def's file
+    /// keeps its own lighting, and nothing may write the borrowed block back into it.
+    #[serde(skip)]
+    pub lit_by_lamparray: bool,
 }
 
 /// Who owns a razer device while neuron runs, i.e. which `device_mode` host writes happen in.
@@ -885,6 +918,7 @@ impl Registry {
             }
         }
 
+        pair_lamp_arrays(&mut devices);
         Ok(Registry { devices })
     }
 
@@ -1015,6 +1049,93 @@ mod tests {
             .replace("0x00A8", &format!("0x{:04X}", pid + 1))
             .replace("0x00A9", &format!("0x{:04X}", pid + 2));
         std::fs::write(auto.join(format!("razer-{pid:04x}.toml")), text).unwrap();
+    }
+
+    fn def_of(text: &str) -> DeviceDef {
+        let mut d: DeviceDef = toml::from_str(text).unwrap();
+        d.origin = DefOrigin::Auto;
+        d
+    }
+
+    /// A Razer keyboard on `pid`, with or without lighting of its own.
+    fn board(pid: u16, lit: bool) -> DeviceDef {
+        def_of(&format!(
+            "name = \"Board\"
+codename = \"b\"
+vendor_id = 5426
+transaction_id = 31
+             [[modes]]
+name = \"default\"
+product_id = {pid}
+             [control_interface]
+usage_page = 1
+usage = 2
+feature_report_len = 91
+[commands]
+{}",
+            if lit { "[lighting]
+protocol = \"matrix\"
+rows = 6
+cols = 22
+" } else { "" }
+        ))
+    }
+
+    /// The LampArray of a unit on `pid`.
+    fn lamps(pid: u16) -> DeviceDef {
+        def_of(&format!(
+            "name = \"Board\"
+codename = \"l\"
+dialect = \"lamparray\"
+vendor_id = 5426
+transaction_id = 0
+             [[modes]]
+name = \"default\"
+product_id = {pid}
+             [control_interface]
+usage_page = 89
+usage = 1
+feature_report_len = 52
+[commands]
+             [lighting]
+protocol = \"lamparray\"
+rows = 1
+cols = 2
+leds = [[0, 0, 0], [1, 0, 1]]
+"
+        ))
+    }
+
+    /// A board whose own lighting is missing, or never landed, is lit through its LampArray in its
+    /// own row; one whose lighting works keeps it; either way the LampArray grows no row. A
+    /// LampArray alone is left alone.
+    #[test]
+    fn a_dark_board_borrows_its_lamparray_and_keeps_one_row() {
+        let root = crate::authoring::test_run_root();
+        let record = crate::calibrate::Record {
+            verdict: crate::calibrate::Verdict::Unverified,
+            firmware: None,
+            file_digest: None,
+            synth_version: crate::synth::SYNTH_VERSION,
+            when: 0,
+            notes: Vec::new(),
+        };
+        let path = crate::calibrate::record_path("razer", 0x0F02);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, toml::to_string(&record).unwrap()).unwrap();
+
+        let mut devices = vec![board(0x0F01, false), lamps(0x0F01), board(0x0F02, true), lamps(0x0F02), board(0x0F03, true), lamps(0x0F03), lamps(0x0F04)];
+        pair_lamp_arrays(&mut devices);
+        let protocol = |d: &DeviceDef| d.lighting.as_ref().map(|l| l.protocol);
+        let lamp = crate::lighting::Protocol::Lamparray;
+        assert_eq!((protocol(&devices[0]), devices[0].lit_by_lamparray), (Some(lamp), true), "no lighting of its own");
+        assert_eq!((protocol(&devices[2]), devices[2].lit_by_lamparray), (Some(lamp), true), "lighting that never landed");
+        assert_eq!(crate::calibrate::lighting_trust(&devices[2]), Some(crate::calibrate::LightingTrust::LampArray));
+        assert_eq!((protocol(&devices[4]), devices[4].lit_by_lamparray), (Some(crate::lighting::Protocol::Matrix), false), "lighting that works stays");
+        assert!([1, 3, 5].iter().all(|&i| !devices[i].is_operable()), "a paired LampArray grows no row");
+        assert_eq!(protocol(&devices[6]), Some(lamp), "a LampArray alone keeps its own");
+        assert!(crate::synth::rewrite_auto("razer", 0x0F01, &devices[0], &[]).is_err(), "borrowed lighting never reaches the file");
+        drop(root);
     }
 
     #[test]
