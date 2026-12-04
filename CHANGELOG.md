@@ -2,6 +2,9 @@
 
 ## unreleased
 
+### new
+- **Dynamic Lighting devices.** neuron learns any keyboard, mouse or light strip that speaks HID LampArray, the standard behind Windows Dynamic Lighting, whoever made it. the device says where each lamp sits and which key it lights, so effects land on the right keys. while Dynamic Lighting is on in Windows, neuron leaves those devices to it. not yet run on a real one; i don't own one.
+
 ### fixed
 - **a sleeping mouse at startup.** neuron checked your wireless mouse's buttons before it opened, so a mouse asleep behind its receiver held the window back several seconds. the check runs alongside now, and binds still wait for it.
 - **started by another program.** if a tool or terminal started neuron and then closed, neuron crashed on its next message, once while handing your mouse buttons back. that can't happen now.

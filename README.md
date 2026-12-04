@@ -8,7 +8,7 @@ i don't run Synapse anymore. neuron handles my Naga V2 Pro and BlackWidow Chroma
 
 **more than a replacement.** layered reactive lighting, Python macros, app-aware binds, radial menus and gesture controls. it's the Synapse stuff i needed, plus the things i always wanted.
 
-**not just for Razer.** gamepads, the radial, spellweaving, app-aware profiles, clipboard tools and window actions run on ordinary Windows input, so they don't care what brand your mouse, keyboard or pad is. Razer hardware gets device controls and lighting on top. Logitech mice and keyboards and QMK boards with VIA are learned too. [here's what works on what](docs/STATUS.md).
+**not just for Razer.** gamepads, the radial, spellweaving, app-aware profiles, clipboard tools and window actions run on ordinary Windows input, so they don't care what brand your mouse, keyboard or pad is. Razer hardware gets device controls and lighting on top. Logitech mice and keyboards, QMK boards with VIA, and lights that work with Windows Dynamic Lighting are learned too. [here's what works on what](docs/STATUS.md).
 
 **[download for Windows](https://github.com/worflor/neuron/releases/latest)** · [FAQ & manual help](docs/FAQ.md) · [check device support](docs/STATUS.md) · [help test yours](#help-neuron-on-your-hardware)
 
@@ -242,7 +242,7 @@ on linux, [OpenRazer](https://github.com/openrazer/openrazer) is the mature opti
 | idle/sleep timer | **proven**: set/read round-trip on the Naga (enabled in shipped binaries via `idle-power-write`) |
 | thumb-grid binds in firmware (`02/0C`) | **proven** on the Naga V2 Pro: volatile, **normal mode only**, read back via `02/8C` and re-applied on connect/wake |
 | in-game hi-res polling · scroll *stage* table · snap-tap (SOCD) | **gated** behind `NEURON_*_WRITE` until a capture confirms; payloads unit-tested |
-| colour on Logitech (HID++ per-key and zones) and QMK (VIA, VialRGB) | **source-derived**: RAM-only writes the open-source projects agree on, read back where the protocol can; not yet run on a real device |
+| colour on Logitech (HID++ per-key and zones), QMK (VIA, VialRGB) and HID LampArray devices | **source-derived**: RAM-only writes the open-source projects agree on, read back where the protocol can; not yet run on a real device |
 | debounce | **no known opcode**: bails with a "needs RE" note, never a blind write |
 | saving binds into an onboard slot | **known, unused**: `02/0C` slots 1–5 persist across power cycles, but neuron keeps binds volatile |
 

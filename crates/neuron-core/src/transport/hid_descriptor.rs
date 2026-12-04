@@ -248,6 +248,124 @@ pub fn parse(desc: &[u8]) -> Vec<CollectionCaps> {
     entries
 }
 
+/// One data element of a feature report, positioned: which top-level collection (0-based, in
+/// descriptor order) it belongs to, its report id, the usage of the innermost collection around it,
+/// its own usage, and where its bits sit after the report-id byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlacedField {
+    pub top: usize,
+    pub report_id: u8,
+    pub link: (u16, u16),
+    pub usage: (u16, u16),
+    pub bit: u32,
+    pub bits: u16,
+}
+
+/// Every feature-report data element the descriptor declares, one per report-count slot, with
+/// its bit position; and each feature report's length in bits. Constant (padding) items move the
+/// position on without producing an element. A slot past the item's usage list takes its last
+/// usage (HID 1.11 §6.2.2.8). Never panics; a truncated descriptor yields what preceded the cut.
+#[must_use]
+pub fn feature_fields(desc: &[u8]) -> (Vec<PlacedField>, HashMap<u8, u32>) {
+    const TAG_USAGE_MIN: u8 = 0x1;
+    const TAG_USAGE_MAX: u8 = 0x2;
+    // Elements past these counts, in one item or overall, are not a lighting layout; they bound
+    // the work and memory a hostile descriptor can cost.
+    const MAX_ELEMENTS: u32 = 4096;
+    const MAX_FIELDS: usize = 65_536;
+    let mut out = Vec::new();
+    let mut lengths: HashMap<u8, u32> = HashMap::new();
+    let mut globals = Globals::default();
+    let mut global_stack: Vec<Globals> = Vec::new();
+    let mut usages: Vec<(u16, u16)> = Vec::new();
+    let mut range_min: Option<(u16, u16)> = None;
+    let mut collections: Vec<(u16, u16)> = Vec::new();
+    let mut tops = 0usize;
+    let mut i = 0usize;
+    while i < desc.len() {
+        let prefix = desc[i];
+        if prefix == 0xFE {
+            let Some(&size) = desc.get(i + 1) else { break };
+            i += 3 + usize::from(size);
+            continue;
+        }
+        let data_len = match prefix & 0x03 {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        };
+        let (b_type, b_tag) = ((prefix >> 2) & 0x03, (prefix >> 4) & 0x0F);
+        let Some(data) = desc.get(i + 1..i + 1 + data_len) else { break };
+        let value: u32 = data.iter().rev().fold(0, |v, &b| (v << 8) | u32::from(b));
+        let page = globals.usage_page;
+        let usage_of = |v: u32| if data_len == 4 { ((v >> 16) as u16, (v & 0xFFFF) as u16) } else { (page, v as u16) };
+        match b_type {
+            1 => match b_tag {
+                TAG_USAGE_PAGE => globals.usage_page = value as u16,
+                TAG_REPORT_SIZE => globals.report_size = value,
+                TAG_REPORT_ID => globals.report_id = value as u8,
+                TAG_REPORT_COUNT => globals.report_count = value,
+                TAG_PUSH => global_stack.push(globals),
+                TAG_POP => globals = global_stack.pop().unwrap_or(globals),
+                _ => {}
+            },
+            2 => match b_tag {
+                TAG_LOCAL_USAGE if usages.len() < MAX_ELEMENTS as usize => usages.push(usage_of(value)),
+                TAG_USAGE_MIN => range_min = Some(usage_of(value)),
+                TAG_USAGE_MAX => {
+                    if let Some((page, lo)) = range_min.take() {
+                        let hi = usage_of(value).1;
+                        let room = (MAX_ELEMENTS as usize).saturating_sub(usages.len());
+                        usages.extend((lo..=hi.max(lo)).take(room).map(|u| (page, u)));
+                    }
+                }
+                _ => {}
+            },
+            0 => {
+                match b_tag {
+                    TAG_COLLECTION => {
+                        if collections.is_empty() && data.first() == Some(&APPLICATION_COLLECTION) {
+                            tops += 1;
+                        }
+                        collections.push(usages.first().copied().unwrap_or((globals.usage_page, 0)));
+                    }
+                    TAG_END_COLLECTION => {
+                        collections.pop();
+                    }
+                    TAG_FEATURE if !collections.is_empty() => {
+                        let at = lengths.entry(globals.report_id).or_insert(0);
+                        let size = globals.report_size.min(u32::from(u16::MAX));
+                        let count = globals.report_count.min(MAX_ELEMENTS);
+                        let constant = data.first().is_some_and(|f| f & 0x01 != 0);
+                        for slot in 0..count.min(MAX_FIELDS.saturating_sub(out.len()) as u32) {
+                            let bit = at.saturating_add(slot.saturating_mul(size));
+                            let usage = usages.get(slot as usize).or(usages.last());
+                            if let (false, Some(&usage)) = (constant, usage) {
+                                out.push(PlacedField {
+                                    top: tops.saturating_sub(1),
+                                    report_id: globals.report_id,
+                                    link: *collections.last().expect("inside a collection"),
+                                    usage,
+                                    bit,
+                                    bits: size as u16,
+                                });
+                            }
+                        }
+                        *at = at.saturating_add(size.saturating_mul(count));
+                    }
+                    _ => {}
+                }
+                usages.clear();
+                range_min = None;
+            }
+            _ => {}
+        }
+        i += 1 + data_len;
+    }
+    (out, lengths)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,6 +625,49 @@ mod tests {
         );
     }
 
+    /// Feature fields land where the descriptor puts them: a usage range spreads over its slots, a
+    /// slot past the usage list repeats its last usage, constant padding moves the position on
+    /// without a field, each report id keeps its own position, and an extended usage carries its
+    /// own page.
+    #[test]
+    fn feature_fields_are_placed_by_report_slot_and_padding() {
+        let desc = concat(vec![
+            global1(TAG_USAGE_PAGE, 0x59),
+            local1(TAG_LOCAL_USAGE, 0x01),
+            main1(TAG_COLLECTION, 0x01),
+            global1(TAG_REPORT_ID, 4),
+            local1(TAG_LOCAL_USAGE, 0x50),
+            main1(TAG_COLLECTION, 0x02),
+            vec![0x19, 0x51], // Usage Minimum 0x51
+            vec![0x29, 0x52], // Usage Maximum 0x52
+            global1(TAG_REPORT_SIZE, 8),
+            global1(TAG_REPORT_COUNT, 3),
+            main1(TAG_FEATURE, 0x02),
+            global1(TAG_REPORT_COUNT, 1),
+            main1(TAG_FEATURE, 0x03), // padding byte
+            vec![0x0B, 0x21, 0x00, 0x59, 0x00], // extended usage 0x0059:0021
+            global1(TAG_REPORT_SIZE, 16),
+            main1(TAG_FEATURE, 0x02),
+            main0(TAG_END_COLLECTION),
+            global1(TAG_REPORT_ID, 6),
+            local1(TAG_LOCAL_USAGE, 0x70),
+            main1(TAG_COLLECTION, 0x02),
+            local1(TAG_LOCAL_USAGE, 0x71),
+            global1(TAG_REPORT_SIZE, 8),
+            main1(TAG_FEATURE, 0x02),
+            main0(TAG_END_COLLECTION),
+            main0(TAG_END_COLLECTION),
+        ]);
+        let (fields, bits) = feature_fields(&desc);
+        let got: Vec<(u8, u16, u16, u32, u16)> = fields.iter().map(|f| (f.report_id, f.link.1, f.usage.1, f.bit, f.bits)).collect();
+        assert_eq!(
+            got,
+            vec![(4, 0x50, 0x51, 0, 8), (4, 0x50, 0x52, 8, 8), (4, 0x50, 0x52, 16, 8), (4, 0x50, 0x21, 32, 16), (6, 0x70, 0x71, 0, 8)]
+        );
+        assert!(fields.iter().all(|f| f.top == 0 && f.usage.0 == 0x59 && f.link.0 == 0x59));
+        assert_eq!((bits.get(&4), bits.get(&6)), (Some(&48), Some(&8)));
+    }
+
     // The cross-check against Windows HidP_GetCaps lives in `super::parity`, which owns the
     // fixture format and the capture tests that write each half.
 
@@ -517,6 +678,7 @@ mod tests {
         #[test]
         fn parser_never_panics(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..1024)) {
             let _ = parse(&bytes);
+            let _ = feature_fields(&bytes);
         }
     }
 }

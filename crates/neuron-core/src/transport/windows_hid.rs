@@ -579,6 +579,20 @@ impl Drop for OsWireMutex {
 impl Transport for WinHid {
     fn padded_input_reports(&self) -> bool { true }
 
+    fn feature_layout(&self) -> Result<super::FeatureLayout> {
+        // SAFETY: `self.handle` is this transport's open HID handle for its whole life; the
+        // preparsed block is freed before returning. No device I/O happens.
+        unsafe {
+            let mut pp = 0isize;
+            if HidD_GetPreparsedData(self.handle, &raw mut pp) == 0 {
+                bail!("HidD_GetPreparsedData failed");
+            }
+            let layout = place_feature_fields(pp);
+            HidD_FreePreparsedData(pp);
+            layout
+        }
+    }
+
     fn wire_lock(&self) -> Option<Arc<WireLock>> {
         Some(self.wire.clone())
     }
@@ -659,9 +673,157 @@ impl Transport for WinHid {
     }
 }
 
+/// Where Windows' HID parser puts each feature value field. Windows hands out no descriptor bytes,
+/// so each field is written through the parser twice, all zeros then all ones, into a report
+/// initialised for its id; the bits that differ are the field. Constant padding has no caps and
+/// so never shows up, but it can't move a field the parser placed. Every transfer is sized to the
+/// collection's longest feature report, as `HidD_SetFeature` expects.
+///
+/// # Safety
+/// `pp` must be a live preparsed-data block from `HidD_GetPreparsedData`.
+unsafe fn place_feature_fields(pp: isize) -> Result<super::FeatureLayout> {
+    use windows_sys::Win32::Devices::HumanInterfaceDevice::{
+        HidP_Feature, HidP_GetValueCaps, HidP_InitializeReportForID, HidP_SetData, HidP_SetUsageValueArray,
+        HIDP_DATA, HIDP_VALUE_CAPS,
+    };
+    let mut caps: HIDP_CAPS = std::mem::zeroed();
+    if HidP_GetCaps(pp, &raw mut caps) != HIDP_OK {
+        bail!("HidP_GetCaps failed");
+    }
+    let len = usize::from(caps.FeatureReportByteLength);
+    let mut n = caps.NumberFeatureValueCaps;
+    let mut values: Vec<HIDP_VALUE_CAPS> = vec![std::mem::zeroed(); usize::from(n)];
+    if n > 0 && (HidP_GetValueCaps(HidP_Feature, values.as_mut_ptr(), &raw mut n, pp) != HIDP_OK || n as usize > values.len()) {
+        bail!("HidP_GetValueCaps failed");
+    }
+    values.truncate(usize::from(n));
+    // The report with the field written once as zeros and once as ones; `write` returns false
+    // when the parser refuses.
+    let span = |id: u8, write: &dyn Fn(&mut [u8], bool) -> bool| -> Option<(u32, u32)> {
+        let mut pair = [vec![0u8; len], vec![0u8; len]];
+        for (buf, ones) in pair.iter_mut().zip([false, true]) {
+            // Windows answers REPORT_DOES_NOT_EXIST for some reports its own caps name (a Razer
+            // 056a vendor report, 2026-12-03); a zeroed report carrying the id is all the diff needs.
+            if HidP_InitializeReportForID(HidP_Feature, id, pp, buf.as_mut_ptr(), len as u32) != HIDP_OK {
+                buf.fill(0);
+                buf[0] = id;
+            }
+            if !write(buf, ones) {
+                return None;
+            }
+        }
+        let differs = |bit: usize| (pair[0][1 + bit / 8] ^ pair[1][1 + bit / 8]) & (1 << (bit % 8)) != 0;
+        let bits = (len.saturating_sub(1)) * 8;
+        let first = (0..bits).find(|&b| differs(b))?;
+        let last = (0..bits).rev().find(|&b| differs(b))?;
+        Some((first as u32, (last - first + 1) as u32))
+    };
+    let mut layout = super::FeatureLayout::default();
+    for v in values.iter().filter(|v| v.IsAlias == 0) {
+        let id = v.ReportID;
+        let size = u32::from(v.BitSize);
+        anyhow::ensure!((1..=32).contains(&size), "a feature field of {size} bits");
+        let mask = if size == 32 { u32::MAX } else { (1u32 << size) - 1 };
+        let link = (v.LinkUsagePage, v.LinkUsage);
+        let place = |data_index: u16| {
+            span(id, &|buf, ones| {
+                let mut d = HIDP_DATA { DataIndex: data_index, Reserved: 0, Anonymous: std::mem::zeroed() };
+                d.Anonymous.RawValue = if ones { mask } else { 0 };
+                let mut count = 1u32;
+                HidP_SetData(HidP_Feature, &raw mut d, &raw mut count, pp, buf.as_ptr(), len as u32) == HIDP_OK && count == 1
+            })
+        };
+        if v.IsRange != 0 {
+            let r = v.Anonymous.Range;
+            for k in 0..=r.DataIndexMax.saturating_sub(r.DataIndexMin) {
+                let (bit, bits) = place(r.DataIndexMin + k).ok_or_else(|| anyhow::anyhow!("Windows would not place a field of report {id}"))?;
+                anyhow::ensure!(bits == size, "report {id}: a {size}-bit field spans {bits} bits");
+                let usage = r.UsageMin.saturating_add(k).min(r.UsageMax);
+                layout.fields.push(super::FeatureField { report_id: id, link, usage: (v.UsagePage, usage), bit, bits: size as u16 });
+            }
+        } else if v.ReportCount <= 1 {
+            let u = v.Anonymous.NotRange;
+            let (bit, bits) = place(u.DataIndex).ok_or_else(|| anyhow::anyhow!("Windows would not place a field of report {id}"))?;
+            anyhow::ensure!(bits == size, "report {id}: a {size}-bit field spans {bits} bits");
+            layout.fields.push(super::FeatureField { report_id: id, link, usage: (v.UsagePage, u.Usage), bit, bits: size as u16 });
+        } else {
+            let u = v.Anonymous.NotRange;
+            let count = u32::from(v.ReportCount);
+            let bytes = (size * count).div_ceil(8) as usize;
+            let (bit, bits) = span(id, &|buf, ones| {
+                let value = vec![if ones { 0xFF } else { 0 }; bytes];
+                HidP_SetUsageValueArray(HidP_Feature, v.UsagePage, v.LinkCollection, u.Usage, value.as_ptr(), bytes as u16, pp, buf.as_mut_ptr(), len as u32) == HIDP_OK
+            })
+            .ok_or_else(|| anyhow::anyhow!("Windows would not place an array of report {id}"))?;
+            anyhow::ensure!(bits == size * count, "report {id}: a {count}x{size}-bit array spans {bits} bits");
+            for k in 0..count {
+                layout.fields.push(super::FeatureField { report_id: id, link, usage: (v.UsagePage, u.Usage), bit: bit + k * size, bits: size as u16 });
+            }
+        }
+        layout.report_len.insert(id, len);
+    }
+    layout.fields.sort_by_key(|f| (f.report_id, f.bit));
+    Ok(layout)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::transport::parity::{Capture, Collection};
+
+    /// Place the feature fields of every attached collection that has feature reports through
+    /// Windows' parser, and check the placement against itself and the OS metadata: each field
+    /// inside its report, no two overlapping, and as many as the value caps declare. Read-only: it
+    /// opens collections and reads their preparsed data; nothing is sent to any device.
+    ///
+    /// `cargo test -p neuron --lib transport::windows_hid::tests::feature_layouts_of_attached_devices -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reads the report layouts of the HID devices attached to this machine"]
+    fn feature_layouts_of_attached_devices() {
+        use crate::transport::research::ReportKind;
+        let _wire = crate::transport::allow_real_hardware();
+        let mut placed = 0;
+        for d in crate::transport::enumerate().expect("enumerate").into_iter().filter(|d| d.feature_len > 1) {
+            let name = format!("{:04x}:{:04x} {:#06x}/{:#06x}", d.vid, d.pid, d.usage_page, d.usage);
+            let Ok(t) = crate::transport::open_path(&d.path) else {
+                println!("{name}: not opened");
+                continue;
+            };
+            let layout = match t.feature_layout() {
+                Ok(l) => l,
+                Err(e) => panic!("{name}: {e:#}"),
+            };
+            let meta = crate::transport::research_metadata(&d.path).expect("metadata");
+            let declared: u32 = meta
+                .fields
+                .iter()
+                .filter(|f| f.kind == ReportKind::Feature && !f.button && !f.alias)
+                .map(|f| if f.is_range { u32::from(f.data_index_max - f.data_index_min) + 1 } else { u32::from(f.report_count.max(1)) })
+                .sum();
+            assert_eq!(layout.fields.len() as u32, declared, "{name}: one field per declared value");
+            let mut ids: Vec<u8> = layout.fields.iter().map(|f| f.report_id).collect();
+            ids.dedup();
+            for id in ids {
+                let len = layout.report_len[&id];
+                assert_eq!(len, usize::from(d.feature_len), "{name}: Windows sizes every feature transfer alike");
+                let mut fields: Vec<_> = layout.fields.iter().filter(|f| f.report_id == id).collect();
+                fields.sort_by_key(|f| f.bit);
+                for w in fields.windows(2) {
+                    assert!(w[0].bit + u32::from(w[0].bits) <= w[1].bit, "{name}: report {id} fields overlap: {w:?}");
+                }
+                let end = fields.last().map_or(0, |f| f.bit + u32::from(f.bits));
+                assert!(end as usize <= (len - 1) * 8, "{name}: report {id} runs past its {len} bytes");
+                let shapes: Vec<String> = meta
+                    .fields
+                    .iter()
+                    .filter(|f| f.kind == ReportKind::Feature && !f.button && f.report_id == id)
+                    .map(|f| format!("{}x{}{}", f.report_count, f.bit_size.unwrap_or(0), if f.is_range { "r" } else { "" }))
+                    .collect();
+                println!("{name}: report {id}, {} fields, {end} of {} bits, caps {}", fields.len(), (len - 1) * 8, shapes.join(" "));
+            }
+            placed += 1;
+        }
+        assert!(placed > 0, "no collection with feature reports was placed");
+    }
 
     /// Capture the Windows half of a HID parity fixture for every Razer device attached to this
     /// machine: the report lengths `HidP_GetCaps` derives from each device's own descriptor.

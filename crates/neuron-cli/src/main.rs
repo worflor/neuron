@@ -2064,6 +2064,7 @@ fn lighting_show(reg: &Registry) -> Result<()> {
                 lighting::Protocol::Via => "QMK VIA, one colour",
                 lighting::Protocol::Vialrgb => "VialRGB, per LED",
                 lighting::Protocol::Hidpp => "HID++ 2.0",
+                lighting::Protocol::Lamparray => "HID LampArray, per lamp",
             },
             l.rows,
             l.cols,
@@ -2327,7 +2328,7 @@ fn lighting_effect(
                         "     ACK-confirmed (no read-back: this board exposes no reliable lighting getter)."
                     );
                 }
-                lighting::Protocol::Via | lighting::Protocol::Vialrgb | lighting::Protocol::Hidpp => {}
+                lighting::Protocol::Via | lighting::Protocol::Vialrgb | lighting::Protocol::Hidpp | lighting::Protocol::Lamparray => {}
             }
         }
         println!();

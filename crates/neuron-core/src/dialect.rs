@@ -717,7 +717,10 @@ static RAZER_AUDIO: RazerAudioDialect = RazerAudioDialect;
 /// order between them is immaterial for claiming). No `lazy_static/once_cell`: a `static` slice over
 /// the `static` items is a plain const initializer (the `&Dialect → &dyn Dialect` unsizing happens in
 /// const context).
-static DIALECTS: &[&dyn Dialect] = &[&RAZER, &RAZER_AUDIO, &HIDPP, &VIA];
+static DIALECTS: &[&dyn Dialect] = &[&RAZER, &RAZER_AUDIO, &HIDPP, &VIA, &LAMPARRAY];
+
+/// HID LampArray: the Lighting and Illumination page, disjoint from every other family's shape.
+static LAMPARRAY: crate::lamparray::LampArrayDialect = crate::lamparray::LampArrayDialect;
 
 /// QMK VIA raw HID: its own usage page, disjoint from every Razer and HID++ shape.
 static VIA: crate::via::ViaDialect = crate::via::ViaDialect;

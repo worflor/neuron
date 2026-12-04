@@ -371,6 +371,9 @@ pub struct HidRaw {
     /// documented gap versus Windows' natural per-collection isolation, not a regression this
     /// backend can close without a kernel-side interface split.
     wire: Arc<WireLock>,
+    /// The collection this handle speaks to; its report layout comes from the interface's
+    /// descriptor in sysfs.
+    path: DevicePath,
 }
 
 impl HidRaw {
@@ -380,6 +383,7 @@ impl HidRaw {
         Ok(HidRaw {
             fd,
             wire: wire_lock_for(path),
+            path: path.clone(),
         })
     }
 }
@@ -395,6 +399,14 @@ impl Drop for HidRaw {
 impl Transport for HidRaw {
     fn wire_lock(&self) -> Option<Arc<WireLock>> {
         Some(self.wire.clone())
+    }
+
+    fn feature_layout(&self) -> Result<super::FeatureLayout> {
+        let raw = self.path.as_os_str().to_string_lossy();
+        let (sysfs_path, col) = decode_path(&raw).ok_or_else(|| anyhow::anyhow!("not a hidraw DevicePath: {raw:?}"))?;
+        let desc = std::fs::read(std::path::Path::new(sysfs_path).join("device").join("report_descriptor"))?;
+        anyhow::ensure!(desc.len() <= 65_536, "descriptor exceeds 64 KiB");
+        Ok(super::FeatureLayout::from_descriptor(&desc, (col as usize).saturating_sub(1)))
     }
 
     fn set_feature(&self, buf: &[u8]) -> Result<()> {

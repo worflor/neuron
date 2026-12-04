@@ -56,6 +56,7 @@ pub fn check(dialect: &str, pid: u16, unit: &str, name: &str) -> DeviceCheck {
         "razer" => razer(pid),
         "hidpp" => hidpp(pid, unit),
         "via" => via(pid, unit),
+        "lamparray" => lamparray(pid, unit),
         _ => DeviceCheck::default(),
     };
     if out.lines.is_empty() && out.notes.is_empty() {
@@ -250,6 +251,35 @@ fn via(pid: u16, unit: &str) -> DeviceCheck {
     out
 }
 
+fn lamparray(pid: u16, unit: &str) -> DeviceCheck {
+    let mut out = DeviceCheck::default();
+    let t = match open_claimed("lamparray", pid, unit) {
+        Ok(t) => t,
+        Err(note) => {
+            out.notes.push(note.into());
+            return out;
+        }
+    };
+    if crate::dynlight::state().is_some_and(|d| d.enabled) {
+        out.notes.push(crate::lamparray::DYNAMIC_LIGHTING_HOLDS.into());
+    }
+    match crate::lamparray::survey(&*t) {
+        Ok(s) => {
+            let lit = s.lamps.iter().filter(|l| l.programmable).count();
+            out.notes.push(format!(
+                "LampArray {} · {} lamps, {lit} programmable · {} a report{}",
+                crate::lamparray::kind_name(s.array.kind),
+                s.array.lamps,
+                s.multi_slots.max(1),
+                if s.has_control { "" } else { " · no effect of its own" },
+            ));
+            out.text = format!("{s:#?}\n");
+        }
+        Err(e) => out.notes.push(format!("its lamps couldn't be read: {e:#}")),
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +293,7 @@ mod tests {
     fn an_absent_device_is_not_connected_and_the_open_note_names_another_app() {
         assert_eq!(hidpp(0xFFFE, "none").notes, vec![NOT_CONNECTED.to_string()]);
         assert_eq!(via(0xFFFE, "none").notes, vec![NOT_CONNECTED.to_string()]);
+        assert_eq!(lamparray(0xFFFE, "none").notes, vec![NOT_CONNECTED.to_string()]);
         assert!(COULDNT_OPEN.contains("another app") && COULDNT_OPEN != NOT_CONNECTED);
     }
 

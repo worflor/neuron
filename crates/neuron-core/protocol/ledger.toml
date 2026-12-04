@@ -22,7 +22,7 @@
 # Fact fields:
 #   key       "<dialect>/<class>/<id>" (hex, lowercase) for get/set, optionally "#variant";
 #             "<dialect>/<topic>/<name>" otherwise (e.g. "razer/push/05-3a", "razer/frame/crc")
-#   dialect   "razer" | "razer-audio" | "hidpp" | "via"
+#   dialect   "razer" | "razer-audio" | "hidpp" | "via" | "lamparray"
 #   kind      get | set | push | frame | tx | mode | enum
 #   class, id opcode bytes (get/set only)
 #   layout    byte layout, e.g. "[varstore] -> [varstore, stage]"
@@ -277,6 +277,18 @@ url = "https://github.com/microsoft/Windows-driver-samples"
 license = "MS-PL"
 sha = "2dc3fd3a0cc84a2933f2194e7ec0871584979071"
 note = "Windows HID ReadFile reports use the collection's maximum input length; protocol lengths and OS envelopes are distinct."
+
+[sources.arduino-hid-for-windows-deb7e5e2]
+url = "https://github.com/microsoft/ArduinoHidForWindows"
+license = "MIT"
+sha = "deb7e5e20d96bab5571ee2629d634375002f5513"
+note = "Microsoft's reference HID LampArray device: its report descriptor and how it answers each report."
+
+[sources.linux-tuxedo-nb04-01c93aa0]
+url = "https://gbmc.googlesource.com/linux"
+license = "GPL-2.0-only"
+sha = "01c93aa01c75e7a43f7f53229bcbecffac75eb84"
+note = "TUXEDO NB04 keyboard backlight driver (drivers/platform/x86/tuxedo/nb04/wmi_ab.c): a virtual HID LampArray written against HID Usage Tables 1.5, independent of Microsoft's sample."
 
 # ------------------------------------------------------------------------------------------------
 # razer_report framing, transport, timing
@@ -3273,4 +3285,109 @@ evidence = [
   { kind = "source", src = "libratbag-8235b5bb", at = "src/hidpp20.c#L1022-L1040", what = "1 writes RAM and flash" },
   { kind = "source", src = "solaar", at = "lib/logitech_receiver/hidpp20.py#L1364-L1369", what = "the effect byte is the zone's effect index" },
   { kind = "source", src = "solaar", at = "lib/logitech_receiver/settings_templates.py#L3204-L3214", what = "software control as one byte" },
+]
+
+# ------------------------------------------------------------------------------------------------
+# HID LampArray (usage page 0x59), any vendor
+# ------------------------------------------------------------------------------------------------
+#
+# Keys use class 0x59 (the page) and the id of the report's logical collection.
+
+[[fact]]
+key = "lamparray/frame/reports"
+dialect = "lamparray"
+kind = "frame"
+layout = "application collection 0x59/0x01; one logical collection per report: 0x02 attributes, 0x20 lamp request, 0x22 lamp response, 0x50 multi update, 0x60 range update, 0x70 control; every report a feature report with its own id; ids and field positions come from the device's descriptor (Windows: placed through HidP_SetData on the preparsed data; Linux: the sysfs descriptor), and each transfer is the report's own length on Linux, the collection's longest on Windows"
+meaning = "How a LampArray is framed; nothing is assumed about report ids or field order."
+grade = "agreed"
+evidence = [
+  { kind = "source", src = "arduino-hid-for-windows-deb7e5e2", at = "src/LampArrayReportDescriptor.h", what = "report ids 1-6, all feature reports; LampUpdateLatency sits before LampPurposes in the response, against usage order" },
+  { kind = "source", src = "linux-tuxedo-nb04-01c93aa0", at = "drivers/platform/x86/tuxedo/nb04/wmi_ab.c#L33-L190", what = "the same six logical collections; LampCount and LampUpdateFlags share one multi-update item" },
+  { kind = "source", src = "linux-tuxedo-nb04-01c93aa0", at = "drivers/platform/x86/tuxedo/nb04/wmi_ab.c#L765-L810", what = "GET answers only attributes and the lamp response; SET takes request, updates and control; every transfer must be the report's exact length" },
+  { kind = "source", src = "neuron", at = "crates/neuron-core/src/lamparray.rs", what = "neuron reads the layout, never a fixed struct" },
+]
+
+[[fact]]
+key = "lamparray/enum/attributes"
+dialect = "lamparray"
+kind = "enum"
+layout = "0x02 -> LampCount, bounding box width/height/depth (micrometres), LampArrayKind (1 keyboard, 2 mouse, ... 10 art), MinUpdateIntervalInMicroseconds"
+meaning = "What the array is; read at adoption and again at each take."
+grade = "agreed"
+evidence = [
+  { kind = "source", src = "arduino-hid-for-windows-deb7e5e2", at = "src/Microsoft_HidLampArray.cpp#L113-L128", what = "attributes report contents" },
+  { kind = "source", src = "linux-tuxedo-nb04-01c93aa0", at = "drivers/platform/x86/tuxedo/nb04/wmi_ab.c#L475-L508", what = "attributes report contents" },
+]
+
+[[fact]]
+key = "lamparray/59/20#lamp-request"
+dialect = "lamparray"
+kind = "set"
+class = 0x59
+id = 0x20
+layout = "0x20 [LampId] then a 0x22 read -> LampId, position x/y/z (micrometres), update latency, purposes, red/green/blue/intensity level counts, IsProgrammable, InputBinding; an id past LampCount answers lamp 0 and the cursor moves on after each read, so neuron asks every lamp by id and refuses an answer naming another"
+meaning = "Lamp interrogation: selects which lamp the next response describes and changes nothing the device shows."
+grade = "agreed"
+ungated_debt = "A selector, not a setting: it moves the device's description cursor only. No LampArray device has been on neuron's wire."
+evidence = [
+  { kind = "source", src = "arduino-hid-for-windows-deb7e5e2", at = "src/Microsoft_HidLampArray.cpp#L130-L177", what = "the response describes the requested lamp, then the cursor advances" },
+  { kind = "source", src = "linux-tuxedo-nb04-01c93aa0", at = "drivers/platform/x86/tuxedo/nb04/wmi_ab.c#L510-L574", what = "an out-of-range request selects lamp 0; the cursor wraps after each response" },
+]
+
+[[fact]]
+key = "lamparray/59/50#multi-update"
+dialect = "lamparray"
+kind = "set"
+class = 0x59
+id = 0x50
+layout = "0x50 [LampCount, LampUpdateFlags, LampId x slots, red/green/blue/intensity x slots]; slots from the descriptor; each channel 0..=that lamp's level count (colour scaled to it, intensity at its count), unused slots zero; LampUpdateComplete (bit 0) only on the last report of a frame; only lamps whose colour changed are sent"
+meaning = "Per-lamp colour."
+grade = "agreed"
+ungated_debt = "Volatile: lamp state is lost on power-off or a host change, and the device's own effect returns when neuron lets go. A device ignores a whole report with an unknown or repeated lamp id or a channel above its level count, so neuron scales to each lamp's levels. There is no colour getter; a write counts when its transfer completes. No LampArray device has been on neuron's wire."
+evidence = [
+  { kind = "source", src = "arduino-hid-for-windows-deb7e5e2", at = "src/Microsoft_HidLampArray.cpp#L179-L201", what = "updates are cached and shown when the complete flag arrives" },
+  { kind = "source", src = "linux-tuxedo-nb04-01c93aa0", at = "drivers/platform/x86/tuxedo/nb04/wmi_ab.c#L598-L680", what = "a report with an out-of-range or repeated lamp id is skipped whole; the complete flag applies it" },
+]
+
+[[fact]]
+key = "lamparray/59/60#range-update"
+dialect = "lamparray"
+kind = "set"
+class = 0x59
+id = 0x60
+layout = "0x60 [LampUpdateFlags, LampIdStart, LampIdEnd, red, green, blue, intensity]; sent with the complete flag when every painted lamp shows one colour, covers exactly the range, and shares its level counts"
+meaning = "One colour over a range of lamps."
+grade = "agreed"
+ungated_debt = "Volatile, as lamparray/59/50#multi-update. No LampArray device has been on neuron's wire."
+evidence = [
+  { kind = "source", src = "arduino-hid-for-windows-deb7e5e2", at = "src/Microsoft_HidLampArray.cpp#L203-L227", what = "range update fills start..=end" },
+  { kind = "source", src = "linux-tuxedo-nb04-01c93aa0", at = "drivers/platform/x86/tuxedo/nb04/wmi_ab.c#L683-L740", what = "range update fills start..=end" },
+]
+
+[[fact]]
+key = "lamparray/59/70#autonomous-mode"
+dialect = "lamparray"
+kind = "set"
+class = 0x59
+id = 0x70
+layout = "0x70 [AutonomousMode]: 0 at take (read back where the report reads, and refused if it stays on; the first update waits MinUpdateInterval), 1 at release; optional: a device without it has no effect of its own"
+meaning = "Turns the device's own lighting effect off while neuron paints, and back on when it lets go."
+grade = "agreed"
+ungated_debt = "Not persistent: a device starts in its own mode on power-up. Released at teardown. No LampArray device has been on neuron's wire."
+evidence = [
+  { kind = "source", src = "arduino-hid-for-windows-deb7e5e2", at = "src/Microsoft_HidLampArray.cpp#L44-L45", what = "a device starts in autonomous mode" },
+  { kind = "source", src = "arduino-hid-for-windows-deb7e5e2", at = "src/Microsoft_HidLampArray.cpp#L229", what = "the control report sets autonomous mode" },
+  { kind = "source", src = "linux-tuxedo-nb04-01c93aa0", at = "drivers/platform/x86/tuxedo/nb04/wmi_ab.c#L745-L760", what = "the control report is optional; this device has no effect of its own and takes it as a no-op, with no GET" },
+]
+
+[[fact]]
+key = "lamparray/mode/coexistence"
+dialect = "lamparray"
+kind = "mode"
+layout = "not taken while Windows Dynamic Lighting is on (HKCU\\Software\\Microsoft\\Lighting AmbientLightingEnabled); not adopted on a unit another family claims (its own protocol lights it)"
+meaning = "One controller per device: Windows, or the device's own vendor protocol, comes first."
+grade = "derived"
+evidence = [
+  { kind = "source", src = "neuron", at = "crates/neuron-core/src/lamparray.rs", what = "take refuses while Dynamic Lighting is on" },
+  { kind = "source", src = "neuron", at = "crates/neuron-core/src/synth.rs", what = "speaks_own_protocol" },
 ]

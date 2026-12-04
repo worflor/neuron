@@ -458,6 +458,55 @@ pub trait Transport {
     fn wire_lock(&self) -> Option<Arc<WireLock>> {
         None
     }
+
+    /// Where each feature-report field of this collection sits, from its report descriptor. For
+    /// families whose devices declare their own report layout (HID LampArray). Default: an honest
+    /// error for a transport that can't see a descriptor.
+    fn feature_layout(&self) -> Result<FeatureLayout> {
+        anyhow::bail!("transport does not expose its report layout")
+    }
+}
+
+/// One feature-report data element: its report id, the usage of the collection around it, its own
+/// usage, and where its bits sit after the report-id byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeatureField {
+    pub report_id: u8,
+    pub link: (u16, u16),
+    pub usage: (u16, u16),
+    pub bit: u32,
+    pub bits: u16,
+}
+
+/// A collection's feature reports as its descriptor lays them out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FeatureLayout {
+    pub fields: Vec<FeatureField>,
+    /// Bytes to send or read for each report id, the id byte included. Windows wants every
+    /// feature transfer sized to the collection's longest report; Linux sends the report's own.
+    pub report_len: std::collections::BTreeMap<u8, usize>,
+}
+
+impl FeatureLayout {
+    /// The layout of top-level collection `top` (0-based) in a raw report descriptor, each report
+    /// sized to its own length.
+    #[must_use]
+    pub fn from_descriptor(desc: &[u8], top: usize) -> Self {
+        let (placed, bits) = hid_descriptor::feature_fields(desc);
+        let fields: Vec<FeatureField> = placed
+            .into_iter()
+            .filter(|p| p.top == top)
+            .map(|p| FeatureField { report_id: p.report_id, link: p.link, usage: p.usage, bit: p.bit, bits: p.bits })
+            .collect();
+        let report_len = fields
+            .iter()
+            .map(|f| f.report_id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|id| (id, 1 + bits.get(&id).copied().unwrap_or(0).div_ceil(8) as usize))
+            .collect();
+        FeatureLayout { fields, report_len }
+    }
 }
 
 /// A read channel for device-INITIATED input reports — the unsolicited reports a device pushes on

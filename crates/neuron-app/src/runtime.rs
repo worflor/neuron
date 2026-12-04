@@ -470,9 +470,10 @@ impl AppRuntime {
             // Every recorded reason shows at once, silence included: a reason lands only when a
             // probe has finished, so the row never sits beside its own "learning" row, and its words
             // ("not answering yet") promise nothing. Without a reason the probe is still out or left
-            // none, which takes a few tries. A raw HID collection that isn't a keyboard isn't a device.
+            // none, which takes a few tries. A raw HID collection that isn't a keyboard isn't a device,
+            // and a LampArray lit through its device's own protocol already has that device's row.
             let show = match why {
-                Some(neuron::synth::Refusal::NotKeyboard) => false,
+                Some(neuron::synth::Refusal::NotKeyboard | neuron::synth::Refusal::OwnProtocol) => false,
                 None => strikes >= UNRESPONSIVE_STRIKES,
                 Some(_) => true,
             };

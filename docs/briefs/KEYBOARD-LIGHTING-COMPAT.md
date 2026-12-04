@@ -2,8 +2,10 @@
 
 Status: §1 and the Razer half of §3 step 1 are built (2026-11-16); the durable parts are in
 `docs/TDD.md` §5.8, the ledger (`razer/tx/keyboard-cohorts`, `razer/enum/synth-lighting-blocks`)
-and `protocol/razer-keyboards.toml`. Not yet checked on a V3 or V4 X. §2 (other vendors,
-LampArray) is research only. Grades below are source agreement only.
+and `protocol/razer-keyboards.toml`. Not yet checked on a V3 or V4 X. The LampArray dialect of
+§2 and §3 step 2 is built (2026-12-03, `lamparray.rs`, TDD §5.8, ledger `lamparray/*`) and has
+run only against a modelled device; the other vendors in §2 are research only. Grades below are
+source agreement only.
 
 Built: tx-cohort retry of the backlight read, LED and matrix size from the atlas (LED probed where
 the sources disagree), openrazer's fixed framing for keyboards, every control collection probed
@@ -23,8 +25,10 @@ at firmware 1.5), openrazer's per-PID reply wait as the write pacing of a keyboa
 settling for every board with a scene, not only the selected one.
 
 Open:
-- The LampArray write tier and a native-vs-compatibility indicator (no LampArray device on the
-  desk; the V4 X has one).
+- A LampArray device on the desk, to run the dialect for real and settle the Dynamic Lighting
+  questions below. A unit with both a vendor protocol and a LampArray (the V4 X) keeps its vendor
+  protocol; whether a board whose vendor lighting stays dark should fall back to its LampArray is
+  open.
 - A typed per-field provenance table in generated files (today: comment lines plus the settle
   record), and a `LightingFamily` seam so HID++ and LampArray lighting plug into settling.
 - `path_instance` groups each Windows collection as its own unit app-wide; compatibility code uses

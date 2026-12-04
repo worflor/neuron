@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
-//! Colour lighting on the non-Razer families (VIA, Vial, HID++). [`crate::lighting::Lights`] routes a
+//! Colour lighting on the non-Razer families (VIA, Vial, HID++, LampArray). [`crate::lighting::Lights`] routes a
 //! family device here; each family frames its own writes. A unit's hold on its lighting outlives a
 //! single stream, so what neuron took (and what it must put back) is kept per unit until
 //! [`release`], which [`crate::device::Device::release_custody`] calls.
@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 enum Link {
     Hidpp(crate::hidpp::ColourLink),
     Via(crate::via::ColourLink),
+    Lamp(Box<crate::lamparray::ColourLink>),
 }
 
 /// One unit's hold. Taking, painting and releasing all happen under its lock, so two painters
@@ -48,6 +49,7 @@ fn held<'a>(slot: &'a mut Slot, dev: &Device, def: &LightingDef) -> Result<&'a m
         slot.link = Some(match def.protocol {
             Protocol::Hidpp => Link::Hidpp(crate::hidpp::take_lighting(t, &dev.def)?),
             Protocol::Via | Protocol::Vialrgb => Link::Via(crate::via::take_lighting(t, def)?),
+            Protocol::Lamparray => Link::Lamp(Box::new(crate::lamparray::take_lighting(t, def)?)),
             Protocol::Legacy | Protocol::Matrix => anyhow::bail!("a Razer lighting block has no family link"),
         });
     }
@@ -96,6 +98,7 @@ pub(crate) fn paint(dev: &Device, def: &LightingDef, px: &[Rgb]) -> Result<Sent>
     Ok(match held(&mut slot, dev, def)? {
         Link::Hidpp(h) => h.paint(t, &led_colours(def, px)),
         Link::Via(v) => v.paint(t, def, px),
+        Link::Lamp(l) => l.paint(t, def, px),
     })
 }
 
@@ -111,7 +114,7 @@ pub(crate) fn set_level(dev: &Device, level: u8) -> Option<Result<()>> {
     let mut slot = lock(&slot);
     match slot.link.as_mut()? {
         Link::Via(v) => v.set_level(dev.transport(), level),
-        Link::Hidpp(_) => None,
+        Link::Hidpp(_) | Link::Lamp(_) => None,
     }
 }
 
@@ -121,7 +124,7 @@ pub(crate) fn level(dev: &Device) -> Option<u8> {
     let slot = lock(&slot);
     match slot.link.as_ref()? {
         Link::Via(v) => v.level(),
-        Link::Hidpp(_) => None,
+        Link::Hidpp(_) | Link::Lamp(_) => None,
     }
 }
 
@@ -134,6 +137,7 @@ pub(crate) fn release(dev: &Device) {
     match slot.link.take() {
         Some(Link::Hidpp(h)) => h.release(t),
         Some(Link::Via(v)) => v.release(t),
+        Some(Link::Lamp(l)) => l.release(t),
         None => {}
     }
 }

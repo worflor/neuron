@@ -82,6 +82,9 @@ pub fn check(def: &DeviceDef) -> Result<(), String> {
     if def.dialect == "via" {
         return check_via(def);
     }
+    if def.dialect == "lamparray" {
+        return check_lamparray(def);
+    }
     let vendor = match def.dialect.as_str() {
         "razer" | "razer-audio" => crate::dialect::RAZER_VID,
         "hidpp" => crate::hidpp::HIDPP_VID,
@@ -143,6 +146,19 @@ fn check_via(def: &DeviceDef) -> Result<(), String> {
     Ok(())
 }
 
+/// A LampArray device carries any vendor's id and is lit through its lamps alone: no commands, no
+/// binds, and only LampArray lighting.
+fn check_lamparray(def: &DeviceDef) -> Result<(), String> {
+    if let Some(name) = def.commands.keys().next() {
+        return Err(format!("command `{name}`: a LampArray definition carries no commands"));
+    }
+    check_family_lighting(def, &[crate::lighting::Protocol::Lamparray])?;
+    if let Some((table, usage, action)) = binds_of(def).next() {
+        return Err(format!("{table} binds {usage} to `{action}`, which a LampArray definition cannot carry"));
+    }
+    Ok(())
+}
+
 /// A VIA, Vial or HID++ lighting block: its own family's protocol, no Razer command specs (the
 /// family frames every write), a VIA channel QMK defines, and every LED on the frame.
 fn check_family_lighting(def: &DeviceDef, allowed: &[crate::lighting::Protocol]) -> Result<(), String> {
@@ -159,9 +175,11 @@ fn check_family_lighting(def: &DeviceDef, allowed: &[crate::lighting::Protocol])
     if l.protocol == crate::lighting::Protocol::Via && !l.channel.is_some_and(crate::via::is_lighting_channel) {
         return Err(format!("{:?} is not a QMK lighting channel", l.channel));
     }
+    // A LampArray addresses lamps by a 16-bit id, the others by a byte.
+    let max_id = if l.protocol == crate::lighting::Protocol::Lamparray { crate::lamparray::MAX_LAMPS - 1 } else { 0xFF };
     for &[id, row, col] in &l.leds {
         let off_frame = row != crate::hidpp::NO_CELL && (row >= u16::from(l.rows) || col >= u16::from(l.cols));
-        if id > 0xFF || off_frame {
+        if id > max_id || off_frame {
             return Err(format!("LED [{id}, {row}, {col}] is outside the {}x{} frame", l.rows, l.cols));
         }
     }
