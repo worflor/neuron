@@ -51,14 +51,23 @@ pub fn app_running() -> Option<bool> {
     if !path.exists() {
         return Some(false);
     }
-    let socket = UnixDatagram::unbound().ok()?;
-    socket.set_read_timeout(Some(Duration::from_millis(300))).ok()?;
-    socket.send_to(b"ping", &path).ok()?;
-    let mut buf = [0u8; 16];
-    match socket.recv(&mut buf) {
-        Ok(n) if &buf[..n] == b"pong" => Some(true),
-        _ => Some(false),
+    // Bound first (like the app's own probe): an unbound socket has no address for the
+    // pong to come back to, so the reply would time out even from a live resident.
+    let probe_path = std::env::temp_dir().join(format!("neuron-probe-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&probe_path);
+    let Ok(socket) = UnixDatagram::bind(&probe_path) else {
+        return None;
+    };
+    if socket.connect(&path).is_err() {
+        let _ = std::fs::remove_file(&probe_path);
+        return Some(false);
     }
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(300)));
+    let sent = socket.send(b"ping").is_ok();
+    let mut buf = [0u8; 16];
+    let answer = sent && matches!(socket.recv(&mut buf), Ok(n) if &buf[..n] == b"pong");
+    let _ = std::fs::remove_file(&probe_path);
+    Some(answer)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
