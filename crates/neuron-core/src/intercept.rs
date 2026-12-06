@@ -688,6 +688,33 @@ pub fn deactivate() {
     sys::uninstall_mouse();
 }
 
+/// Whether this physical Linux device has a claim that requires exclusive replay. A listener
+/// creates its uinput mirror before taking the grab, and releases the grab on any replay fault.
+#[cfg(target_os = "linux")]
+pub fn linux_wants_grab(pid: crate::registry::CanonicalPid) -> bool {
+    if standing_down() || !crate::action::input_armed() {
+        return false;
+    }
+    CORE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|core| core.by_scancode.values().flat_map(|v| v.iter()).any(|claim| claim.pid == pid))
+}
+
+/// Resolve one key from an already-grabbed, device-identified evdev stream. The original event
+/// passes through whenever the shim is paused or disarmed; only an active device claim can eat it.
+#[cfg(target_os = "linux")]
+pub fn linux_resolve(physkey: u16, down: bool, pid: crate::registry::CanonicalPid) -> Option<Inject> {
+    if standing_down() || !crate::action::input_armed() {
+        return Some(Inject { scancode: physkey, down });
+    }
+    let core = CORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match core.as_ref() {
+        Some(core) => core.resolve_direct(physkey, down, pid),
+        None => Some(Inject { scancode: physkey, down }),
+    }
+}
+
 /// The HOOK's per-edge decision: should this keystroke be swallowed? Called from the LL hook proc
 /// with the physkey (`scancode | 0x100 if extended`). A taken key is delivered or replaced here.
 /// Gated on the input-arm kill-switch — in safe mode we swallow nothing (pure pass-through).

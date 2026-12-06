@@ -2223,7 +2223,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                         // endpoint touches neither.
                         let is_default_mic = st.get_selected_device_kind() == "mic"
                             && neuron::audio::resolve_capture(None).is_some_and(|e| e.id == id);
-                        let muted = ctl.toggle_mute(); // a toggle always changes state
+                        let muted = ctl.toggle_mute().state().unwrap_or(false); // the state in effect after the toggle
                         if is_default_mic {
                             // Open the self-write window (a toggle IS a real transition) so the
                             // detector doesn't fire MicTap for our own write; the ~1s window opens

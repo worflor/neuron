@@ -1352,7 +1352,7 @@ fn momentary_press(
     // A no-op write is no transition, so the dispatch poll sees no edge and a window would only
     // shadow a genuine tap. A real transition's ~1s window opens well inside the ~400ms cache lag
     // before the poll could sample it, so there's no race despite arming after the write.
-    let changed = ctl.set_mute(while_held);
+    let changed = ctl.set_mute(while_held).transitioned();
     note_mic_write_if_default(&id, changed);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     held.borrow_mut().insert(trigger.clone(), MicHold { id, while_held, restore, seq });
@@ -1363,7 +1363,7 @@ fn momentary_release(held: &MomentaryMap, trigger: &neuron::engine::Trigger) {
     let Some(hold) = held.borrow_mut().remove(trigger) else { return };
     let mute = mute_after_release(&held.borrow(), &hold);
     if let Some(ctl) = neuron::audio::VolumeCtl::open(&hold.id) {
-        let changed = ctl.set_mute(mute);
+        let changed = ctl.set_mute(mute).transitioned();
         note_mic_write_if_default(&hold.id, changed); // only on a real transition — see momentary_press
     }
 }
@@ -1377,7 +1377,7 @@ fn momentary_release_all(held: &MomentaryMap) {
     }
     for (id, restore) in rests {
         if let Some(ctl) = neuron::audio::VolumeCtl::open(&id) {
-            let changed = ctl.set_mute(restore);
+            let changed = ctl.set_mute(restore).transitioned();
             note_mic_write_if_default(&id, changed); // only on a real transition — see momentary_press
         }
     }

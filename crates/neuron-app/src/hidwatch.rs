@@ -796,7 +796,7 @@ fn bridge_mic_mute(product: &str, muted: bool) {
                 // matched hardware — the common launch-seed case) opens no window, so it can't shadow
                 // a real tap. ONLY the DEFAULT endpoint arms the process-global window: this bridge is
                 // DEVICE-PRECISE, and a secondary mic's transition must not shadow the default's.
-                let changed = ctl.set_mute(muted);
+                let changed = ctl.set_mute(muted).transitioned();
                 if changed && neuron::audio::is_default_capture_id(&ep.id) {
                     neuron::mic_state::note_self_mute_write();
                 }

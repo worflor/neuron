@@ -65,7 +65,9 @@ pub fn capture(target: CaptureTarget, path: Option<&str>, clipboard: bool) -> St
 fn capture_resolved(target: CaptureTarget, window_rect: Option<Rect>, path: Option<&str>, clipboard: bool) -> String {
     if !crate::action::input_armed() { return "screenshot [disarmed]".into(); }
     if !clipboard && path.is_none() { return "screenshot: choose the clipboard or a PNG path".into(); }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    { let _ = window_rect; return crate::screenshot_linux::capture(target, path, clipboard); }
+    #[cfg(not(any(windows, target_os = "linux")))]
     { let _ = (target, path, clipboard); return "screenshot: capture is unsupported on this platform".into(); }
     #[cfg(windows)]
     {
@@ -132,6 +134,153 @@ fn capture_failure_with_file(reason: &str, saved_path: Option<&std::path::Path>,
     format!("{}{}", capture_failure(reason, saved_path), file_error.map_or(String::new(), |error| format!("; PNG output failed: {error}")))
 }
 
+/// Commit a finished capture: save the PNG where asked (never overwriting), put the image on the
+/// clipboard if asked, and report what happened. `image` is the clipboard payload in whatever form
+/// THIS platform's clipboard speaks — a DIB on Windows, the PNG's own bytes under
+/// the Linux `image/png` pocket id — so the clipboard commit stays one piece of policy rather than
+/// two copies of it.
+pub(crate) fn commit_capture(
+    png: Option<Vec<u8>>,
+    png_error: Option<String>,
+    width: u32,
+    height: u32,
+    path: Option<&str>,
+    clipboard: bool,
+    image: Option<(u32, Vec<u8>)>,
+) -> String {
+    // An encoder that failed is a FILE failure, not a capture failure: the image is still on screen
+    // and may still go to the clipboard.
+    let mut file_error = png_error;
+    let saved_path = if let Some(requested_path) = path {
+        if !crate::action::input_armed() { return "screenshot [disarmed]".into(); }
+        let saved = png.map(|png| {
+            if requested_path.is_empty() {
+                save_default(&png)
+            } else {
+                let path = PathBuf::from(requested_path);
+                save_exclusive(&path, &png).map(|()| path)
+            }
+        });
+        // `None` here means the encoder already failed and `file_error` says so.
+        match saved {
+            Some(Ok(path)) => Some(path),
+            Some(Err(error)) => { file_error = Some(error); None }
+            None => None,
+        }
+    } else { None };
+    if !clipboard && file_error.is_some() {
+        return format!("screenshot: {}", file_error.unwrap_or_default());
+    }
+    if clipboard {
+        let Some((clip_id, bytes)) = image else {
+            return capture_failure_with_file("clipboard format is unavailable on this platform", saved_path.as_deref(), file_error.as_deref());
+        };
+        let (original, sequence) = match crate::pocket::snapshot_for_action() {
+            Ok(snapshot) => snapshot,
+            Err("busy") => return capture_failure_with_file("clipboard is busy", saved_path.as_deref(), file_error.as_deref()),
+            Err("unsupported") => return capture_failure_with_file("clipboard format cannot be preserved", saved_path.as_deref(), file_error.as_deref()),
+            Err(_) => return capture_failure_with_file("clipboard is unavailable", saved_path.as_deref(), file_error.as_deref()),
+        };
+        if !crate::action::input_armed() { return capture_failure_with_file("disarmed before clipboard commit", saved_path.as_deref(), file_error.as_deref()); }
+        let replacement = crate::pocket::Pocket { formats: vec![crate::pocket::ClipFormat { id: clip_id, bytes }] };
+        if let Err(error) = crate::pocket::replace_at_sequence(&replacement, &original, sequence) {
+            let failure = match error {
+                "changed" => "clipboard changed; capture not copied",
+                "disarmed" => "clipboard write disarmed",
+                "write-failed" => "clipboard write failed; original restored",
+                "rollback-failed" => "clipboard write and rollback failed; contents may be incomplete",
+                _ => "clipboard is busy; capture not copied",
+            };
+            return capture_failure_with_file(failure, saved_path.as_deref(), file_error.as_deref());
+        }
+    }
+    let where_to = if let Some(path) = saved_path { format!(" saved to {}", path.display()) } else { String::new() };
+    format!("screenshot {width}×{height}{}{}{}", if clipboard { " copied" } else { "" }, where_to,
+        file_error.map_or(String::new(), |error| format!("; PNG output failed: {error}")))
+}
+
+/// Crop `pixels` to `rect`, intersected with the image. A rect entirely outside the image is an
+/// error rather than an empty image, because an empty capture that reports success is the one
+/// result nobody can use.
+pub fn crop(pixels: &Pixels, rect: Rect) -> Result<Pixels, String> {
+    let image = Rect { left: 0, top: 0, right: pixels.width as i32, bottom: pixels.height as i32 };
+    let rect = rect
+        .intersection(image)
+        .map_err(|_| "the selected region is entirely outside the captured image".to_string())?;
+    let (width, height) = rect
+        .dimensions()
+        .map_err(|error| format!("the selected region is {error}"))?;
+    let mut bgra = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for row in rect.top as u32..(rect.top as u32 + height) {
+        let start = (row * pixels.width + rect.left as u32) as usize * 4;
+        let end = start + (width as usize) * 4;
+        let Some(slice) = pixels.bgra.get(start..end.min(pixels.bgra.len())) else {
+            return Err("the selected region runs past the captured image".into());
+        };
+        bgra.extend_from_slice(slice);
+    }
+    Ok(Pixels { width, height, bgra })
+}
+
+/// Whether `name` is on PATH. One lookup, no shell — the seam report and the compositor probes both
+/// need this, and neither may run a shell to find out.
+#[must_use]
+pub fn which(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable(candidate))
+}
+
+fn is_executable(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// Decode PNG bytes into [`Pixels`], or `None` when the bytes are not an image this can use.
+/// The decode itself is the verification: anything that is not a real 8-bit RGB PNG fails.
+#[must_use]
+pub fn png_to_pixels(bytes: &[u8]) -> Option<Pixels> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().ok()?;
+    let mut data = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut data).ok()?;
+    if info.color_type != png::ColorType::Rgb || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    let width = info.width;
+    let height = info.height;
+    let mut bgra = Vec::with_capacity(data.len() / 3 * 4);
+    for pixel in data.as_chunks::<3>().0 {
+        bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+    }
+    Some(Pixels { width, height, bgra })
+}
+
+/// The first screenshot path that would actually work on this session, named for the interface and
+/// for a seam report.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn linux_capture_path() -> &'static str {
+    match crate::screenshot_tools::first() {
+        Some(path) => path.name,
+        None => "none",
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub fn linux_capture_path() -> &'static str {
+    "platform-specific"
+}
+
 /// Queue a capture on the bounded worker pool. Only one selection/capture may be outstanding.
 pub fn request(target: CaptureTarget, path: Option<String>, clipboard: bool) -> String {
     request_inner(target, path, clipboard, None)
@@ -191,7 +340,7 @@ fn resolve_window_target(
     }
 }
 
-fn encode_png(pixels: &Pixels) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_png(pixels: &Pixels) -> Result<Vec<u8>, String> {
     let expected = usize::try_from(pixels.width).ok().and_then(|w| usize::try_from(pixels.height).ok().and_then(|h| w.checked_mul(h))).and_then(|n| n.checked_mul(4))
         .filter(|bytes| *bytes <= MAX_CAPTURE_BYTES).ok_or_else(|| "invalid pixel dimensions".to_string())?;
     if pixels.bgra.len() != expected { return Err("pixel buffer does not match dimensions".into()); }
@@ -274,7 +423,7 @@ where F: Fn() -> Option<Rect> + Send + Sync + 'static {
     *REGION_SELECTOR.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::sync::Arc::new(selector));
 }
 
-fn select_region() -> Option<Rect> {
+pub(crate) fn select_region() -> Option<Rect> {
     let selector = REGION_SELECTOR.get()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()?;
     selector()
 }

@@ -112,6 +112,11 @@ flate2 = "1"
 # would pull in its own abstraction over the same syscalls.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+evdev = "0.13.2"
+# In-process Wayland clipboard (ext/wlr-data-control) for compositors that speak it (wlroots,
+# KDE); GNOME is served by the xclip-over-XWayland fallback instead. Pure-Rust wire client — no
+# system Wayland libraries, so a headless daemon host carries none of this weight at runtime.
+wl-clipboard-rs = "0.9"
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.59"

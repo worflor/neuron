@@ -879,9 +879,17 @@ impl Listener {
     pub fn requested(&self) -> bool {
         false
     }
+    pub fn is_bound(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn signal_existing() -> bool {
+    false
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn resident_answers() -> bool {
     false
 }

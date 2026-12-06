@@ -590,15 +590,11 @@ fn listen(pad: Pad) {
         eprintln!("[pads] {} is not readable yet; looking again", pad.key);
         return;
     };
-    // The pad's identity, resolved once from the node the kernel already gave us. This is what lets a
-    // device-scoped cast be aimed with this pad's stick: without it the stick has no device to name, and a
-    // radial triggered by THIS pad could not find ITS stick on any platform.
-    let pad_pid = crate::registry::CanonicalPid::of(node.input_id().product());
     let mut feed = Feed::new(pad.map);
     let mut analog = crate::analog::Devices::default();
     let mut last: Vec<(u16, u16)> = Vec::new();
     // Seat the sticks before the first event so the analog model can learn these axes are sticks.
-    crate::analog::publish_sticks(&pad.key, analog.device(&pad.key, Some(pad_pid)).sticks());
+    crate::analog::publish_sticks(&pad.key, analog.device(&pad.key).sticks());
     loop {
         let events = match node.fetch_events() {
             Ok(events) => events,
@@ -615,7 +611,7 @@ fn listen(pad: Pad) {
             continue;
         }
         let pad_state = feed.pad();
-        let device = analog.device(&pad.key, Some(pad_pid));
+        let device = analog.device(&pad.key);
         let mut hits = pad_state.button_hits();
         hits.extend(device.observe(&pad_state.values(), now_ms()));
         crate::analog::publish_sticks(&pad.key, device.sticks());

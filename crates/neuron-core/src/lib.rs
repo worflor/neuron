@@ -50,13 +50,31 @@ pub mod capability;
 pub mod capture;
 pub mod cast;
 pub mod clipboard;
+#[cfg(target_os = "linux")]
+pub(crate) mod clipboard_linux;
 pub mod clipboard_transform;
+#[cfg(target_os = "linux")]
+pub mod bridge;
 pub mod confirm;
 pub mod compat;
 pub mod controls;
 pub mod curtain;
 pub mod defcheck;
 pub mod device;
+#[cfg(target_os = "linux")]
+pub mod desktop;
+#[cfg(target_os = "linux")]
+pub mod desktop_act;
+#[cfg(target_os = "linux")]
+pub mod desktop_verify;
+#[cfg(target_os = "linux")]
+pub mod screenshot_tools;
+#[cfg(target_os = "linux")]
+pub mod pad_linux;
+#[cfg(target_os = "linux")]
+pub mod pad_rumble_linux;
+#[cfg(target_os = "linux")]
+pub mod x11_wm;
 pub mod dialect;
 pub mod dpi_origin;
 pub mod devcheck;
@@ -83,8 +101,28 @@ pub mod honesty;
 pub mod hook;
 pub mod import;
 pub mod intent;
+/// One bounded subprocess helper for every Linux seam that shells out.
+pub mod ipc;
+
+/// The suite's lock for process-global seams. Tests that install one take this lock so two
+/// guards over one global cannot flake a run. Test-only, like `ipc`'s transport seam.
+#[cfg(test)]
+#[doc(hidden)]
+pub mod testkit {
+    use std::sync::{Mutex, OnceLock};
+
+    /// Take it before installing a process-global seam, and hold it for the whole test.
+    pub fn seam_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
 pub mod knob;
 pub mod intercept;
+#[cfg(target_os = "linux")]
+pub mod linux_input;
 pub mod latency;
 pub mod livesync;
 pub mod layers;
@@ -113,6 +151,8 @@ pub mod safety;
 pub mod session_undo;
 pub mod scene;
 pub mod screenshot;
+#[cfg(target_os = "linux")]
+mod screenshot_linux;
 pub mod screen_ambient;
 pub mod sensors;
 pub mod setup;

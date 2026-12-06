@@ -27,7 +27,7 @@ pub fn undo_audio(entry: &Entry) -> Result<(), String> {
     neuron::session_undo::restore_transaction(entry, read, |state| {
         if !neuron::safety::input_armed() { return Err("undo is disarmed".into()); }
         let neuron::session_undo::State::Audio(value) = state else { return Err("undo entry is not audio".into()); };
-        let ok = match value { AudioValue::Volume(value) => ctl.set_volume(*value), AudioValue::Mute(value) => ctl.set_mute(*value) };
+        let ok = match value { AudioValue::Volume(value) => ctl.set_volume(*value), AudioValue::Mute(value) => ctl.set_mute(*value).is_ok() };
         if ok { Ok(()) } else { Err(format!("audio endpoint '{id}' restore failed")) }
     }).map_err(|e| format!("audio endpoint '{id}': {e}"))
 }

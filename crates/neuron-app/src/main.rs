@@ -308,7 +308,46 @@ fn main() {
         }
     };
     #[cfg(not(windows))]
-    let shutdown_listener = Some(shutdown::Listener::new());
+    let shutdown_listener = {
+        // A second instance is not a warning to print and then ignore: two residents means two dispatch
+        // engines, two tray icons, and two uinput writers, so every remap lands TWICE on the desktop —
+        // exactly the kind of "is this a bug?" report the product exists to prevent. The probe is the
+        // same ping the takeover path already trusts, so the answer is not "the file exists" but
+        // "someone is bound and answering". A confirmed resident is handed the job (focused via its own
+        // tray) and this process exits before any device is touched; an unbound endpoint is the
+        // ordinary first-instance case and startup continues.
+        if shutdown::resident_answers() {
+            eprintln!("neuron-app: an instance is already running for this session — handing over to it");
+            std::process::exit(0);
+        }
+        let listener = shutdown::Listener::new();
+        // Said out loud, because a silent failure here is invisible in exactly the way that hurts: this
+        // instance runs fine and simply cannot be asked to quit by the next one. The Windows arm above
+        // reports the same fact the same way.
+        if !listener.is_bound() {
+            // A dead bind is not "no resident" — it is "someone else won the bind", which is the
+            // check-then-bind race: two instances starting together both pass `resident_answers()`
+            // (no socket bound yet), then exactly one wins `bind` and the loser lands here. The loser
+            // re-probes: a resident answering means hand over and exit, and only a silent endpoint
+            // means continue unbound. Without the re-probe the loser runs on as a second resident —
+            // two dispatch engines, two uinput writers, every remap landing twice.
+            if shutdown::resident_answers() {
+                eprintln!("neuron-app: an instance is already running for this session — handing over to it");
+                std::process::exit(0);
+            }
+            eprintln!(
+                "neuron-app: no shutdown endpoint — another instance is already running, or this session has no \
+                 runtime dir; --shutdown-existing will not reach this one"
+            );
+        }
+        Some(listener)
+    };
+    // SIGTERM/SIGINT must reach the teardown contract, not skip it. Session end, `systemctl --user
+    // stop` and the autostart unit's own stop all send SIGTERM, whose default action kills the process
+    // on the spot — devices left in driver mode, a keyboard left remapped to private F13–F24 keys.
+    // The handler only sets a flag; the UI tick quits the loop and the normal teardown runs.
+    #[cfg(target_os = "linux")]
+    crate::shutdown::install_terminators();
     let safe = flag("--safe");
     let respawned = flag("--respawned");
     let startup_mode = initial_runtime_mode(safe);

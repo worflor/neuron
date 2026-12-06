@@ -82,6 +82,13 @@ impl MuteWrite {
         !matches!(self, Self::NoAnswer)
     }
 
+    /// Did the OS mute actually transition? The self-write-window callers arm on this: a no-op
+    /// (`Already`) opens no window, so it cannot shadow a genuine hardware tap.
+    #[must_use]
+    pub fn transitioned(self) -> bool {
+        matches!(self, Self::Changed(_))
+    }
+
     /// The sentence a status line prints. Names what happened rather than what was asked for.
     #[must_use]
     pub fn report(self, endpoint: &str) -> String {
@@ -1551,11 +1558,11 @@ mod stub {
         pub fn try_get_mute(&self) -> Option<bool> {
             None
         }
-        pub fn set_mute(&self, _mute: bool) -> bool {
-            false
+        pub fn set_mute(&self, _mute: bool) -> super::MuteWrite {
+            super::MuteWrite::NoAnswer
         }
-        pub fn toggle_mute(&self) -> bool {
-            false
+        pub fn toggle_mute(&self) -> super::MuteWrite {
+            super::MuteWrite::NoAnswer
         }
     }
 

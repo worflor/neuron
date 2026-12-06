@@ -352,7 +352,7 @@ fn run() {
                 if last_hits.remove(&pad.path).is_some_and(|h| !h.is_empty()) {
                     crate::controls::inject_event(crate::controls::ControlEvent {
                         pid: Some(crate::registry::CanonicalPid::of(pad.pid)),
-                        stream: crate::controls::Stream::Pad,
+                        stream: crate::controls::Stream::Pad(crate::controls::pad_stream(&pad.path)),
                         hits: Vec::new(),
                         raw: Vec::new(),
                     });
@@ -413,7 +413,7 @@ fn run() {
                     last_hits.insert(pad.path.clone(), hits.clone());
                     crate::controls::inject_event(crate::controls::ControlEvent {
                         pid: Some(crate::registry::CanonicalPid::of(pad.pid)),
-                        stream: crate::controls::Stream::Pad,
+                        stream: crate::controls::Stream::Pad(crate::controls::pad_stream(&pad.path)),
                         hits,
                         raw: Vec::new(),
                     });

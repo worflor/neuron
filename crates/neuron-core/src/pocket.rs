@@ -1153,7 +1153,7 @@ fn load_all() -> HashMap<String, Slot> {
 
 // ---- clipboard state, read non-destructively / written atomically -----------------------------
 
-enum ClipState {
+pub(crate) enum ClipState {
     Empty,
     Busy,
     /// Clipboard has content, but none of it is in a form we can snapshot (handle-only formats).

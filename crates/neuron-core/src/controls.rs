@@ -37,8 +37,15 @@ pub enum Stream {
     Pointer,
     /// One HID collection's reports, by [`collection_id`] of its path.
     Collection(u32),
-    /// A pad delivered by a platform pad API.
-    Pad,
+    /// A pad delivered by a platform pad API, by the hash of its per-pad unique string (`pad.path` on
+    /// Windows, display name + node on Linux — see [`pad_stream`]). One id per pad, because held state
+    /// is keyed on `(pid, stream)`: a shared bucket let two pads cross-release each other's holds (pad
+    /// A holding SOUTH and pad B pressing EAST published one release for A's button and one press for
+    /// B's), and one pad's release cleared every pad's held state.
+    Pad(u64),
+    /// One Linux evdev event node. A device's keyboard and mouse nodes report independent
+    /// snapshots even when they share a product id; diffing them together loses held buttons.
+    Evdev(u64),
     /// Firmware-assigned private keys, delivered by the keyboard hook ([`crate::buttons`]).
     Private,
     /// Keys the keyboard or mouse hook took and delivered as their device ([`crate::intercept`]).
@@ -49,6 +56,15 @@ pub enum Stream {
 #[must_use]
 pub fn collection_id(path: &str) -> u32 {
     path.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ u32::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0193))
+}
+
+/// A stable id for one pad's [`Stream::Pad`] bucket (hash of its unique key).
+#[must_use]
+pub fn pad_stream(key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// One decoded control report from a Razer device.
@@ -330,6 +346,23 @@ pub fn control_label(page: u16, usage: u16) -> String {
 /// handled separately; an empty page just decodes to nothing, so a comprehensive list is free.)
 pub const PROBE_PAGES: [u16; 5] = [0x01, 0x07, 0x09, 0x0B, 0x0C];
 
+/// Whether this host can receive physical controls and synthesize action output. Linux needs
+/// access to both evdev and uinput; the GUI uses this to keep its arm control honest.
+pub fn live_input_available() -> bool {
+    #[cfg(windows)]
+    { true }
+    #[cfg(target_os = "linux")]
+    {
+        std::path::Path::new("/dev/input").is_dir()
+            && crate::linux_input::output_ready()
+            && evdev::enumerate().any(|(_, device)|
+                !device.name().is_some_and(|name| name.starts_with("neuron ")))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    { false }
+}
+
+
 #[cfg(windows)]
 pub fn watch(seconds: u64) {
     let mut count = 0u32;
@@ -427,15 +460,78 @@ pub fn pads(seconds: u64, rumble: bool) {
     );
 }
 
-#[cfg(not(windows))]
-pub fn pads(_seconds: u64, _rumble: bool) {
-    println!("pad reporting is Windows-only for now");
+
+/// Live pad report off the evdev source: every pad's sticks as they change, for `seconds`.
+///
+/// The same shared state the Windows arm prints — [`crate::analog::sticks`] and
+/// [`crate::sensors::snapshot`] — so the two platforms report identically and the only difference is
+/// where the readings come from.
+#[cfg(target_os = "linux")]
+pub fn pads(seconds: u64, _rumble: bool) {
+    crate::pad_linux::start();
+    let (found, skipped) = crate::pad_linux::discover();
+    if found.is_empty() {
+        println!("no gamepad this session can read.");
+    } else {
+        for pad in &found {
+            println!("  {}", pad.key);
+        }
+    }
+    for reason in &skipped {
+        println!("  skipped {reason}");
+    }
+    if found.is_empty() {
+        // The permission answer is the useful one: a pad the user cannot read is invisible above, and
+        // the rule that fixes it is one line of packaging.
+        println!(
+            "  a pad needs read access to its node: packaging/linux/70-neuron.rules grants it to \
+             nodes udev marks ID_INPUT_JOYSTICK"
+        );
+        return;
+    }
+    let mut last = std::collections::HashMap::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    println!("\nwatching for {seconds}s — move a stick or press a button:");
+    while std::time::Instant::now() < deadline {
+        for (path, stick) in crate::analog::sticks() {
+            let key = format!("{path} stick {:04x}/{:04x}", stick.axes.0, stick.axes.1);
+            let line = format!("({:+.2}, {:+.2})", stick.x, stick.y);
+            if last.get(&key) != Some(&line) {
+                println!("  {key}: {line}");
+                last.insert(key, line);
+            }
+        }
+        for entry in crate::sensors::snapshot() {
+            println!("  {} {}: {}", entry.device, entry.key, crate::sensors::describe(&entry.reading));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    println!("done.");
 }
 
-#[cfg(not(windows))]
-pub fn watch(_seconds: u64) {
-    println!("control watching is Windows-only for now");
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn pads(_seconds: u64, _rumble: bool) {
+    println!("pad reporting needs a gamepad API this platform has not got yet");
 }
+
+
+
+#[cfg(target_os = "linux")]
+pub fn watch(seconds: u64) {
+    static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    linux::listen(Some(seconds), &NEVER, true, false, |ev| {
+        if ev.is_press() {
+            println!("[PID {}] {:?}", ev.pid_hex(), ev.hits);
+        }
+    }, || std::time::Duration::from_millis(50));
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn watch(_seconds: u64) {
+    println!("control watching is unsupported on this platform");
+}
+
+
 
 /// Listen for control events, dispatching each to `on_event`, until `seconds` elapse (or
 /// forever if `None`) or ESC is pressed. `on_tick` runs once per loop iteration (~5 ms) — the
@@ -463,9 +559,22 @@ pub fn listen(
     });
 }
 
-#[cfg(not(windows))]
-pub fn listen(_seconds: Option<u64>, _on_event: impl FnMut(&ControlEvent), _on_tick: impl FnMut()) {
+#[cfg(target_os = "linux")]
+pub fn listen(seconds: Option<u64>, on_event: impl FnMut(&ControlEvent), mut on_tick: impl FnMut()) {
+    static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // Grabs, because this is the daemon: it is the input owner when it runs. Which means it must not be
+    // run alongside another grabbing pump in the same session — `neuron watch` (below) is the non-grabbing
+    // one for that, and the tray subscribes rather than pumping.
+    linux::listen(seconds, &NEVER, true, true, on_event, move || {
+        on_tick();
+        std::time::Duration::from_millis(5)
+    });
 }
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn listen(_seconds: Option<u64>, _on_event: impl FnMut(&ControlEvent), _on_tick: impl FnMut()) {}
+
+
 
 /// Stop-signalled variant of [`listen`] — the primitive a GUI worker thread drives. Identical to
 /// [`listen`] (registers Raw Input on a hidden top-level window, decodes each report and calls
@@ -555,7 +664,27 @@ pub fn listen_until(
 /// `#[cfg]` pair (Win32 body + inert body) is the right tool here — unlike the multi-primitive
 /// window-manager seam, which needed a trait to abstract 22 separate Win32 calls. Both arms keep
 /// byte-identical signatures so the caller is platform-agnostic.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn listen_until(
+    seconds: Option<u64>,
+    stop: &std::sync::atomic::AtomicBool,
+    esc_stops: bool,
+    on_event: impl FnMut(&ControlEvent),
+    on_tick: impl FnMut() -> std::time::Duration,
+) {
+    // One listener owns the grabs. This entry point always grants it, because every caller of it wants the
+    // FULL pump — the resident dispatcher, the CLI daemon — and there is exactly one of those per process.
+    //
+    // It used to derive that from `!esc_stops`, so a caller that wanted "resident, but do not touch my
+    // keyboard" got a second grabbing listener: two EVIOCGRABs, two replay paths, every keystroke twice.
+    // A subscriber that must not grab is [`observe_controls`], and it is passive by construction.
+    linux::listen(seconds, stop, esc_stops, true, on_event, on_tick);
+}
+
+// ─────────────────────────── the live spine: configs -> one Engine ───────────────────────────
+//
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn listen_until(
     seconds: Option<u64>,
     stop: &std::sync::atomic::AtomicBool,
@@ -1044,6 +1173,22 @@ fn publish_control_observation(
         .retain(|(_, tx)| tx.send(ev.clone()).is_ok());
 }
 
+/// Does this stream carry KEY contacts, as opposed to buttons and axes?
+///
+/// Three streams do, and the test used to name two of them: `Keyboard` and `RawInput` — the two Windows
+/// ones. Linux input arrives as `Stream::Evdev(_)`, which the test excluded, so a keyboard read through
+/// evdev published no key edges at all. The shipped `wildlife` pattern (a screen-edge trail driven by key
+/// contacts) therefore never received an event on Linux, and its fallback — which engages when no
+/// registry is live — never engaged either, because the pump registers a registry. A dead animation with
+/// no visible cause.
+///
+/// The payload is already filtered to the key page inside the reader, so admitting the evdev stream here
+/// cannot inject axes.
+#[must_use]
+fn stream_carries_keys(stream: Stream) -> bool {
+    matches!(stream, Stream::Keyboard | Stream::RawInput | Stream::Evdev(_))
+}
+
 /// Record one input source's full current down-set (the same snapshot shape [`HoldEdges`] diffs).
 /// An empty set removes the entry, so the list stays bounded by "devices with something held".
 pub(crate) fn note_held(
@@ -1055,7 +1200,7 @@ pub(crate) fn note_held(
     let mut set = hits.to_vec();
     normalize_hits(&mut set);
     let mut g = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if stream == Stream::Keyboard || stream == Stream::RawInput {
+    if stream_carries_keys(stream) {
         let prior = g.iter().find(|(s, _, _)| s == source).map(|(_, prior_pid, prior_hits)| (*prior_pid, prior_hits.clone()));
         for (edge_pid, page, usage, down) in held_key_edges(prior, pid, &set) {
             crate::capture::observe_key_edge(edge_pid, page, usage, down);
@@ -2893,7 +3038,20 @@ fn create_wake_event() -> isize {
     h as isize
 }
 
-#[cfg(not(windows))]
+/// `EFD_NONBLOCK` because the write side can be called from a producer that must never block — the
+/// counter saturates instead, and the reader drains it. `EFD_CLOEXEC` so a spawned tool inherits none of
+/// it.
+#[cfg(target_os = "linux")]
+fn create_wake_event() -> isize {
+    // SAFETY: `eventfd` with a valid initial value of 0; the flags are the documented set. Returns a
+    // non-negative fd or -1, both fine to stash as a bit pattern (-1 is "no wake", which the poll plan skips).
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    fd as isize
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+
+#[cfg(not(any(windows, target_os = "linux")))]
 #[allow(dead_code)]
 fn create_wake_event() -> isize {
     0
@@ -2913,7 +3071,19 @@ fn close_wake_event(handle: isize) {
     }
 }
 
-#[cfg(not(windows))]
+
+#[cfg(target_os = "linux")]
+fn close_wake_event(handle: isize) {
+    if handle >= 0 {
+        // SAFETY: `handle` is an fd this module created, closed exactly once, under the INJECT lock, after
+        // the owning pump has unregistered its sink and stopped polling it.
+        unsafe { libc::close(handle as libc::c_int) };
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+
+#[cfg(not(any(windows, target_os = "linux")))]
 #[allow(dead_code)]
 fn close_wake_event(_handle: isize) {}
 
@@ -2935,7 +3105,27 @@ fn signal_listeners(sinks: &[(u64, std::sync::mpsc::Sender<Injected>, isize)]) {
     }
 }
 
-#[cfg(not(windows))]
+/// Bump every Linux listener's eventfd, which is what makes `poll` return.
+///
+/// One `write` of eight bytes per sink, and a saturated counter is harmless: the reader only needs to know
+/// that SOMETHING arrived, and it drains the queue itself.
+#[cfg(target_os = "linux")]
+fn signal_listeners(sinks: &[(u64, std::sync::mpsc::Sender<Injected>, isize)]) {
+    let one: u64 = 1;
+    for (_, _, wake) in sinks {
+        if *wake >= 0 {
+            // SAFETY: `wake` is a live eventfd owned by the registry (closed only by `inject_unregister`
+            // under the INJECT lock the caller holds), opened EFD_NONBLOCK so this write cannot block.
+            unsafe {
+                libc::write(*wake as libc::c_int, (&raw const one).cast(), 8);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn signal_listeners(_sinks: &[(u64, std::sync::mpsc::Sender<Injected>, isize)]) {}
 
 /// Wake EVERY registered listen loop by signaling its wake event. Called by every producer of
@@ -3084,6 +3274,802 @@ pub fn pid_from_path(path: &str) -> String {
         .map(|s| s.chars().take(4).collect::<String>())
         .unwrap_or_default()
 }
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::{ControlEvent, Stream};
+    use crate::registry::CanonicalPid;
+    use evdev::{Device, EventType, InputEvent, SynchronizationCode};
+    use std::collections::{HashMap, HashSet};
+    use std::os::fd::AsRawFd;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct Source {
+        path: PathBuf,
+        stream: Stream,
+        device: Device,
+        pid: CanonicalPid,
+        hits: Vec<(u16, u16)>,
+        replay: Option<evdev::uinput::VirtualDevice>,
+        packet: Vec<InputEvent>,
+        retry_after: Instant,
+        /// Alt held on THIS keyboard — the gaming-mode chord state (the Win32 twin tracks the
+        /// same bit inside its hook proc; here it lives with the device whose events carry it).
+        alt_down: bool,
+        /// Keys whose PRESS the gaming-mode filter swallowed and whose replay therefore never
+        /// saw a down: their RELEASE must be eaten too, or the desktop gets a stray key-up for a
+        /// key it never saw pressed.
+        swallowed: HashSet<u16>,
+        /// What the mirror is holding: the PHYSICAL evdev keycode -> the TARGET keycode the replay
+        /// actually pushed for it. The release packet and the repeats are built from this, and from
+        /// nothing else — the physical `hits` set above is HID (page, usage) pairs of what the USER is
+        /// holding, which is a different fact: for a remapped key the mirror holds a code `hits` never
+        /// contained, so releasing from `hits` would let go of the wrong key entirely (a held A
+        /// released as a 6, because A's HID page is 0x07). This is the mapping every uinput tool keeps
+        /// for release-on-teardown, and it is the one the mirror's own packet must round-trip through.
+        held_targets: HashMap<u16, u16>,
+    }
+
+    impl Drop for Source {
+        fn drop(&mut self) {
+            crate::linux_input::forget_physical_device(&self.path);
+            if self.replay.is_some() {
+                crate::linux_input::note_grab(self.pid, false);
+                let _ = self.device.ungrab();
+            }
+        }
+    }
+
+    fn forget_source(path: &Path, source: &Source, on_event: &mut impl FnMut(&ControlEvent)) {
+        let ev = ControlEvent {
+            pid: Some(source.pid), stream: source.stream,
+            hits: Vec::new(), raw: Vec::new(),
+        };
+        super::note_held(&path.to_string_lossy(), ev.pid, ev.stream, &[]);
+        on_event(&ev);
+    }
+
+    /// The stream id for an evdev node path, stable across pump lifetimes.
+    ///
+    /// Pure registry (path → id, minted once): a reopened listener scanning the same nodes gets the
+    /// SAME ids, so process-global held state keyed on `(pid, stream)` reconciles instead of
+    /// duplicating. Minting from a per-scan counter meant every pump restart re-issued ids — old
+    /// `(pid, stream)` entries were never cleared (their sources were dropped with the old pump, not
+    /// forgotten), so held controls re-fired as new presses and the held map grew per restart.
+    fn stream_for(path: &std::path::Path) -> u64 {
+        use std::sync::atomic::Ordering;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        static INTERNED: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, u64>>> =
+            std::sync::OnceLock::new();
+        let map = INTERNED.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let mut map = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *map.entry(path.to_path_buf()).or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn scan(sources: &mut HashMap<PathBuf, Source>, on_event: &mut impl FnMut(&ControlEvent)) {
+        let devices: Vec<(PathBuf, Device)> = evdev::enumerate().collect();
+        let seen: HashSet<&PathBuf> = devices.iter().map(|(path, _)| path).collect();
+        let gone: Vec<PathBuf> = sources.keys().filter(|path| !seen.contains(*path)).cloned().collect();
+        for path in gone {
+            if let Some(source) = sources.remove(&path) { forget_source(&path, &source, on_event); }
+        }
+        for (path, device) in devices {
+            if sources.contains_key(&path)
+                || device.name().is_some_and(|name| name.starts_with("neuron "))
+            {
+                continue;
+            }
+            if device.set_nonblocking(true).is_err() {
+                continue;
+            }
+            let pid = CanonicalPid::of(device.input_id().product());
+            let stream = Stream::Evdev(stream_for(&path));
+            sources.insert(path.clone(), Source {
+                path,
+                stream,
+                device, pid, hits: Vec::new(), replay: None,
+                packet: Vec::new(), retry_after: Instant::now(),
+                alt_down: false, swallowed: HashSet::new(), held_targets: HashMap::new(),
+            });
+        }
+    }
+
+    /// What the grab boundary should do on this pass.
+    ///
+    /// Extracted because the boundary is where input is lost, and it is invisible from the outside: a
+    /// stuck modifier and a working remap produce the same logs.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Grab {
+        /// Nothing to do — already in the state asked for, or a retry is still pending.
+        Hold,
+        /// Wanted, but the device has keys down: come back. See the note at the call site.
+        Defer,
+        /// No longer wanted: let go of the device and take the mirror's key state down with it.
+        LetGo,
+        /// Wanted and the device is quiet: take the grab.
+        Take,
+    }
+
+    /// The grab decision, given what this source looks like right now.
+    ///
+    /// The ordering matters and is the protocol: a device that no longer wants the grab ALWAYS lets go,
+    /// whatever else is true (a held key must not keep a grab alive — the keys would strand on the
+    /// mirror), and a device that wants the grab but has keys down DEFERS rather than taking it.
+    fn next_grab(wanted: bool, grabbed: bool, retry_pending: bool, held_keys: usize) -> Grab {
+        if !wanted {
+            return if grabbed { Grab::LetGo } else { Grab::Hold };
+        }
+        if grabbed || retry_pending {
+            return Grab::Hold;
+        }
+        // The grab trap: a grab taken mid-key strands that key for the session.
+        if held_keys > 0 {
+            return Grab::Defer;
+        }
+        Grab::Take
+    }
+
+    fn reconcile_grab(source: &mut Source, allow_grab: bool) {
+        // CanonicalPid is product-only; a same-numbered third-party device must never inherit
+        // a Razer remap claim and become exclusively grabbed by accident.
+        let wanted = allow_grab && crate::linux_input::output_ready() && (
+            // a device-scoped remap claim (Razer only), or
+            (source.device.input_id().vendor() == 0x1532
+                && crate::intercept::linux_wants_grab(source.pid))
+            // an active gaming-mode policy: its chords are suppressed on EVERY keyboard, the way
+            // the Windows LL hook sees the whole desktop.
+            //
+            // Gated on the shared arm switch (`takes_private_keys`), which the Windows twin is: the
+            // LL hook's identical suppression is checked per edge (see `hook_edge`), so a policy that
+            // survives a disarm grabs nothing there. This branch consulted only the policy cell, so in
+            // Device mode with any game profile every keyboard was EVIOCGRABbed and its Win/Alt/F4
+            // chords died while input was DISARMED — and app-focus auto-switch installs a gaming
+            // policy on every profile switch, so that is a mainstream state, not an exotic one.
+            || (crate::intercept::takes_private_keys() && crate::hook::policy().any() && looks_like_keyboard(&source.device))
+        );
+        let decision = next_grab(
+            wanted,
+            source.replay.is_some(),
+            Instant::now() < source.retry_after,
+            source.hits.len(),
+        );
+        match decision {
+            Grab::Hold => return,
+            Grab::Defer => {
+                source.retry_after = Instant::now() + Duration::from_millis(40);
+                return;
+            }
+            Grab::LetGo => {
+                let _ = source.device.ungrab();
+                release_mirror(source);
+                crate::linux_input::note_grab(source.pid, false);
+                return;
+            }
+            Grab::Take => {}
+        }
+        if !source.hits.is_empty() {
+            source.retry_after = Instant::now() + Duration::from_millis(40);
+            return;
+        }
+        // The replay device must exist before EVIOCGRAB. On any failure the physical device
+        // remains with the compositor and desktop; no key is swallowed speculatively.
+        let Ok(replay) = crate::linux_input::virtual_for_device(&source.device) else {
+            source.retry_after = Instant::now() + Duration::from_secs(2);
+            return;
+        };
+        if source.device.grab().is_ok() {
+            source.replay = Some(replay);
+            crate::linux_input::note_grab(source.pid, true);
+        } else {
+            source.retry_after = Instant::now() + Duration::from_secs(2);
+        }
+    }
+
+    fn process(
+        path: &Path,
+        source: &mut Source,
+        event: InputEvent,
+        esc_stops: bool,
+        on_event: &mut impl FnMut(&ControlEvent),
+    ) -> bool {
+        if event.event_type() == EventType::SYNCHRONIZATION {
+            if event.code() == SynchronizationCode::SYN_DROPPED.0 {
+                desync(source, on_event);
+                return false;
+            }
+            if event.code() == SynchronizationCode::SYN_REPORT.0 && !source.packet.is_empty() {
+                flush_replay(source);
+            }
+            return false;
+        }
+        if event.event_type() != EventType::KEY {
+            if event.event_type() == EventType::RELATIVE {
+                crate::linux_input::note_relative(event.code(), event.value());
+                // Mid-glyph-capture, a GRABBED device's motion feeds the weave but must not move
+                // the desktop cursor — the Linux ClipCursor. Un-grabbed devices pass through (the
+                // capture never claimed them), so only the drawing hand freezes.
+                if source.replay.is_some() && crate::linux_input::motion_capture_active()
+                    && matches!(event.code(), c if c == evdev::RelativeAxisCode::REL_X.0
+                        || c == evdev::RelativeAxisCode::REL_Y.0)
+                {
+                    return false;
+                }
+            }
+            if source.replay.is_some() {
+                source.packet.push(event);
+            }
+            return false;
+        }
+        let code = event.code();
+        let value = event.value();
+        if value != 0 && value != 1 {
+            // Anything but a clean down/up is an AUTO-REPEAT (evdev value 2). A repeat of a key this
+            // source swallowed must die like the press did: the down and the up were both eaten, so the
+            // desktop never learned the key was down, and a repeat arriving now reappears out of
+            // nowhere — gaming mode's Win/Alt suppression quietly stopped working the moment autorepeat
+            // kicked in, which is about a quarter second into holding the key.
+            if value == 2 && source.swallowed.contains(&code) {
+                return false;
+            }
+            if source.replay.is_some() {
+                // The repeat is replayed against what the mirror HOLDS, not as the source sent it. The
+                // mirror is a uinput keyboard and declares no EV_REP, so libinput generates no repeats of
+                // its own — the source's repeats are the only ones the desktop gets. Forwarding the
+                // PHYSICAL code would repeat a key the desktop never saw down (the mirror holds the
+                // remapped target), which is the same wrong-key shape the release packet had.
+                let repeat = source.held_targets.get(&code).map(|target| {
+                    InputEvent::new(EventType::KEY.0, *target, event.value())
+                });
+                source.packet.push(repeat.unwrap_or(event));
+            }
+            return false;
+        }
+        // Gaming-mode chords die FIRST on a grabbed keyboard: no replay, no dispatch — the
+        // equivalent of the Windows LL hook eating the key before anything else sees it. The
+        // press being swallowed owns its release too (the desktop never saw the down).
+        if source.replay.is_some() {
+            if value == 1 {
+                if gaming_suppresses(source, code, true) {
+                    source.swallowed.insert(code);
+                    return false;
+                }
+            } else if source.swallowed.remove(&code) {
+                gaming_suppresses(source, code, false); // keep Alt tracking honest
+                return false;
+            }
+        }
+        let hit = crate::linux_input::hit_for_keycode(code);
+        if value == 1 {
+            if !source.hits.contains(&hit) { source.hits.push(hit); }
+        } else {
+            source.hits.retain(|h| *h != hit);
+        }
+        crate::linux_input::note_physical_key(path, code, value == 1);
+        crate::linux_input::note_mouse_button(code, value == 1);
+        if source.replay.is_some() {
+            let physkey = if hit.0 == 0x09 { crate::intercept::mouse_physkey(hit.1) } else { code };
+            if let Some(output) = crate::intercept::linux_resolve(physkey, value == 1, source.pid) {
+                let out_code = if output.scancode & crate::intercept::MOUSE_PHYSKEY_BASE != 0 {
+                    0x10F + (output.scancode & !crate::intercept::MOUSE_PHYSKEY_BASE)
+                } else { output.scancode };
+                // Record what the mirror was told, at the only place it is told. `held_targets` is what
+                // the release packet and the repeats are built from; recording the PHYSICAL hit here
+                // instead is what made a held A release as a 6.
+                if output.down {
+                    source.held_targets.insert(code, out_code);
+                } else {
+                    source.held_targets.remove(&code);
+                }
+                source.packet.push(InputEvent::new(EventType::KEY.0, out_code, i32::from(output.down)));
+            }
+            // A bound action can spend tens of milliseconds on HID or audio I/O. Physical
+            // pass-through must reach the desktop before the dispatcher runs that action.
+            flush_replay(source);
+        }
+        let ev = ControlEvent {
+            pid: Some(source.pid), stream: source.stream,
+            hits: source.hits.clone(),
+            raw: [code.to_le_bytes().as_slice(), value.to_le_bytes().as_slice()].concat(),
+        };
+        super::note_held(&path.to_string_lossy(), ev.pid, ev.stream, &ev.hits);
+        crate::latency::with_edge(Instant::now(), || on_event(&ev));
+        esc_stops && code == evdev::KeyCode::KEY_ESC.0 && value == 1
+    }
+
+    /// A keyboard, not a mouse/remote/media keypad: carries letter keys. EVIOGRAB on the wrong
+    /// node (a power button, a lid switch) would break the machine's semantics for no gain.
+    fn looks_like_keyboard(device: &Device) -> bool {
+        device.supported_keys().is_some_and(|keys| keys.iter().any(|c| c == evdev::KeyCode::KEY_A))
+    }
+
+    /// evdev keycode -> the Windows VK the gaming-mode policy speaks. Only the keys the policy
+    /// cares about (Alt/Win/Tab/F4/Esc) are mapped; everything else is None (never suppressed).
+    fn gaming_vk(code: u16) -> Option<u32> {
+        use evdev::KeyCode as K;
+        Some(match code {
+            c if c == K::KEY_TAB.0 => 0x09,
+            c if c == K::KEY_F4.0 => 0x73,
+            c if c == K::KEY_ESC.0 => 0x1B,
+            c if c == K::KEY_LEFTMETA.0 => 0x5B,
+            c if c == K::KEY_RIGHTMETA.0 => 0x5C,
+            c if c == K::KEY_LEFTALT.0 => 0xA4,
+            c if c == K::KEY_RIGHTALT.0 => 0xA5,
+            _ => return None,
+        })
+    }
+
+    /// The gaming-mode filter on one KEY event of a GRABBED keyboard: update Alt tracking, then
+    /// ask the shared policy. A swallowed chord dies here — no replay to the desktop, no dispatch
+    /// to the engine — which is exactly what a Windows LL hook's `return 1` achieves.
+    fn gaming_suppresses(source: &mut Source, code: u16, down: bool) -> bool {
+        let Some(vk) = gaming_vk(code) else { return false };
+        // The per-edge gate, which is what the Windows twin does (`hook_edge` checks the same two
+        // things before it swallows a key). The grab gate above already refuses a grab while disarmed,
+        // but a disarm that lands WHILE a grab is live would otherwise keep suppressing keys until the
+        // next pass re-evaluates the grab — a window where the user's Win/Alt/F4 die with the product
+        // nominally paused.
+        // `takes_private_keys` is the shared gate — the same `!standing_down() && input_armed()` the
+        // Windows twin checks per edge.
+        if !crate::intercept::takes_private_keys() {
+            return false;
+        }
+        let policy = crate::hook::policy();
+        if !policy.any() {
+            return false;
+        }
+        if matches!(vk, 0xA4 | 0xA5 | 0x12) {
+            source.alt_down = down;
+        }
+        let ev = crate::hook::KeyEvent { vk, down };
+        let mods = crate::hook::Mods { alt: source.alt_down };
+        crate::hook::decide(&policy, ev, mods)
+    }
+
+    fn flush_replay(source: &mut Source) {
+        if source.packet.is_empty() { return; }
+        if source.replay.as_mut().is_some_and(|dev| dev.emit(&source.packet).is_err()) {
+            let _ = source.device.ungrab();
+            release_mirror(source);
+            crate::linux_input::note_grab(source.pid, false);
+            source.retry_after = Instant::now() + Duration::from_secs(2);
+        }
+        source.packet.clear();
+    }
+
+    /// The source has lost sync with the kernel: `SYN_DROPPED` means a run of events went missing and the
+    /// releases inside it will never arrive.
+    ///
+    /// The rule is one line and it is the whole fix: **unknown is not held.** Everything this pump believes
+    /// about the device's keys came from a stream that has just admitted it lost part of itself, so every
+    /// key it thinks is down is released — in our state, in the engine's, and on the mirror the compositor
+    /// is looking at.
+    ///
+    /// Without this the consequences are silent and permanent, not a dropped event:
+    /// - a modifier stays down, so every later chord is modified;
+    /// - a Turbo bound to the stuck trigger keeps synthesizing input at its clamped rate for the rest of
+    ///   the session, because the release that would stop it is the one that was dropped;
+    /// - the device stays registered as held, so `observe_controls` reports a control the user is not
+    ///   touching.
+    ///
+    /// The grab is kept. A desynchronised device is still the device the user is typing on, and dropping
+    /// the grab mid-word would swallow the keystrokes that are about to arrive.
+    fn desync(source: &mut Source, on_event: &mut impl FnMut(&ControlEvent)) {
+        release_mirror_keys(source);
+        source.hits.clear();
+        source.swallowed.clear();
+        source.held_targets.clear();
+        source.packet.clear();
+        source.alt_down = false;
+        let ev = ControlEvent {
+            pid: Some(source.pid),
+            stream: source.stream,
+            hits: Vec::new(),
+            raw: Vec::new(),
+        };
+        // The same call `forget_source` makes, and for the same reason: the engine must be told the held
+        // set is empty, or its own edge tracking keeps waiting for releases that will never come.
+        super::note_held(&source.path.to_string_lossy(), ev.pid, ev.stream, &[]);
+        on_event(&ev);
+    }
+
+    /// Take the mirror's key state down to nothing, then remove it.
+    ///
+    /// Destroying a uinput device and relying on the compositor to notice is a bet: whether libinput
+    /// releases the keys of a device that vanishes is the compositor's business, not ours, and a
+    /// compositor that does not leaves the user's Shift down after we let go. The explicit releases cost
+    /// one packet and make the boundary ours: whatever the compositor does next, it was told.
+    ///
+    /// Nothing is released for a key we never pressed — `hits` is the same set the replay was built
+    /// from, so this cannot release a key the desktop never saw down. The scan code is left at 0,
+    /// which is what the kernel itself sends for a release with no scan context.
+    fn release_mirror(source: &mut Source) {
+        release_mirror_keys(source);
+        source.replay = None;
+    }
+
+    /// Release everything the mirror believes is down, and keep the mirror.
+    ///
+    /// Used where the grab must survive what we just told the compositor: the mirror's key state and the
+    /// engine's held state have to agree, and agreeing by dropping the device out of the middle is not
+    /// available.
+    fn release_mirror_keys(source: &mut Source) {
+        let Some(replay) = source.replay.as_mut() else { return };
+        let packet = mirror_releases(&source.held_targets);
+        if !packet.is_empty() {
+            let _ = replay.emit(&packet);
+        }
+    }
+
+    /// The release packet that matches exactly what the mirror is holding.
+    ///
+    /// `held` is the physical -> target map the replay built, so the codes here are EVDEV KEYCODES — the
+    /// same numbers the mirror was told to press, which is the whole contract: releasing from the
+    /// physical hit set instead would let go of the wrong key (a held A is `(0x07, 0x04)` in HID terms,
+    /// and 0x07 is KEY_6 in evdev's table — the desktop would see a 6 go up and the A stay down).
+    ///
+    /// Pure, because the two ways this can be wrong are both invisible afterwards: a key released twice,
+    /// or a key released that was never pressed. One release per distinct target code, value 0, no scan
+    /// code — which is what the kernel itself sends for a release with no scan context.
+    fn mirror_releases(held: &HashMap<u16, u16>) -> Vec<InputEvent> {
+        let mut seen = HashSet::new();
+        held.values()
+            .filter(|target| seen.insert(**target))
+            .map(|target| InputEvent::new(EventType::KEY.0, *target, 0))
+            .collect()
+    }
+
+/// The poll set and timeout for one wait: every open node, plus the wake fd, and the caller's cadence as
+    /// the ceiling.
+    ///
+    /// Pure, because "is the wake fd in the set" and "is the hint honoured" are the two properties the
+    /// latency fix rests on, and neither is visible from a test any other way. The floor is 1 ms because
+    /// `poll` takes an `int` and a zero timeout turns a cadence into a busy loop.
+    fn plan_poll(
+        device_fds: impl Iterator<Item = std::os::fd::RawFd>,
+        wake: std::os::fd::RawFd,
+        cadence: std::time::Duration,
+    ) -> (Vec<libc::pollfd>, i32) {
+        let mut fds: Vec<libc::pollfd> = device_fds
+            .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
+            .collect();
+        // The wake fd goes LAST so the drain check can look at `fds.last()` without searching, and only
+        // when there is one: a pump without a wake (an embedded test, a platform with no eventfd) must not
+        // hand `poll` a negative fd, which some kernels treat as a real descriptor.
+        if wake >= 0 {
+            fds.push(libc::pollfd { fd: wake, events: libc::POLLIN, revents: 0 });
+        }
+        let timeout = cadence.as_millis().clamp(1, i32::MAX as u128) as i32;
+        (fds, timeout)
+    }
+
+    pub fn listen(
+        seconds: Option<u64>, stop: &AtomicBool, esc_stops: bool, allow_grab: bool,
+        mut on_event: impl FnMut(&ControlEvent), mut on_tick: impl FnMut() -> Duration,
+    ) {
+        // The wake fd is the pump's interrupt, and binding it to `_` here is what made the whole wake
+        // channel dead code: `plan_poll` put it in the set and was called only from tests, so a green suite
+        // was covering a path the pump never took. Every non-evdev producer — a macro key, a gamepad button,
+        // `send_live`, a reload — was paced by the cadence instead.
+        let (inject_id, injected, wake) = super::inject_register();
+        let started = Instant::now();
+        let mut last_scan = crate::timing::ago(Duration::from_secs(3));
+        let mut sources = HashMap::<PathBuf, Source>::new();
+        while !stop.load(Ordering::Relaxed) && seconds.is_none_or(|s| started.elapsed().as_secs() < s) {
+            if last_scan.elapsed() >= Duration::from_secs(2) {
+                scan(&mut sources, &mut on_event);
+                last_scan = Instant::now();
+            }
+            for source in sources.values_mut() { reconcile_grab(source, allow_grab); }
+            for event in injected.try_iter() {
+                crate::latency::with_edge(event.at, || on_event(&event.ev));
+            }
+            let mut end_on_escape = false;
+            let mut dead = Vec::new();
+            for (path, source) in &mut sources {
+                let fetched = source.device.fetch_events().map(std::iter::Iterator::collect::<Vec<_>>);
+                let events = match fetched {
+                    Ok(events) => events,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(_) => {
+                        dead.push(path.clone());
+                        continue;
+                    }
+                };
+                for event in events {
+                    end_on_escape |= process(path, source, event, esc_stops, &mut on_event);
+                }
+            }
+            for path in dead {
+                if let Some(source) = sources.remove(&path) { forget_source(&path, &source, &mut on_event); }
+            }
+            if end_on_escape { break; }
+            // The cadence is the caller's hint, honoured as given — no clamp. It was clamped to 50 ms,
+            // which made a 1 s idle cadence unreachable and had the pump waking twenty times a second for
+            // the life of the session to expire state nothing had changed. With the wake fd in the set,
+            // work that must be prompt has a way to SAY so instead of being bought with a short timeout.
+            let cadence = on_tick();
+            let (mut fds, timeout) = plan_poll(
+                sources.values().map(|source| source.device.as_raw_fd()),
+                wake as std::os::fd::RawFd,
+                cadence,
+            );
+            // SAFETY: poll only borrows the contiguous pollfd array for the duration of this call.
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+            if ready < 0 {
+                // A signal is not a failure and must not skip the rest of the pass; anything else would
+                // spin this loop at full speed, since the timeout was the only thing pacing it.
+                let interrupted = std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR);
+                if !interrupted {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                continue;
+            }
+            // Drain the wake, or it stays readable and every poll after this returns at once. The injected
+            // queue below is what it was announcing.
+            if ready > 0 && fds.last().is_some_and(|last| last.revents & libc::POLLIN != 0) {
+                let mut token: u64 = 0;
+                // SAFETY: `wake` is this pump's own eventfd (guarded by `wake >= 0` in `plan_poll`), open
+                // O_NONBLOCK, and `token` is a live u64.
+                unsafe { libc::read(wake as libc::c_int, (&raw mut token).cast(), 8) };
+            }
+        }
+        super::inject_unregister(inject_id);
+    }
+
+/// The Linux wake channel, end to end through the kernel: mint an eventfd, signal it the way a producer
+/// does, and see `poll` return.
+///
+/// This is the test that was missing when the whole channel was Windows-only, and it is the one piece of
+/// this that CAN be proven on a machine with no input hardware: `create_wake_event`, `signal_listeners` and
+/// the drain in the pump are three lines of real syscalls, and here they run against the real kernel. What
+/// it cannot prove is a latency delta end to end — the one path this box can measure (a synthetic pad into
+/// `neuron pads`) never traverses the pump's wait.
+#[cfg(all(test, target_os = "linux"))]
+mod linux_wake_tests {
+    use crate::controls::{Injected, close_wake_event, create_wake_event, signal_listeners};
+    use crate::controls::linux::plan_poll;
+    use std::time::{Duration, Instant};
+
+    /// The wake handle is an `isize` bit pattern everywhere it is stashed (0 or a Windows HANDLE included);
+    /// `poll` wants the fd itself.
+    fn fd(wake: isize) -> std::os::fd::RawFd {
+        wake as std::os::fd::RawFd
+    }
+
+    #[test]
+    fn a_signalled_wake_returns_poll_immediately() {
+        let wake = create_wake_event();
+        assert!(wake >= 0, "a Linux pump must be able to mint a wake fd, got {wake}");
+        let sinks: Vec<(u64, std::sync::mpsc::Sender<Injected>, isize)> =
+            vec![(1, std::sync::mpsc::channel().0, wake)];
+
+        // Nothing signalled: poll waits out its (short) timeout and returns zero, the ordinary idle pass.
+        let (mut fds, timeout) = plan_poll(std::iter::empty(), fd(wake), Duration::from_millis(5));
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        assert_eq!(ready, 0, "an unsignalled wake does not wake the pump");
+
+        // Signalled the way a producer signals it.
+        signal_listeners(&sinks);
+        let started = Instant::now();
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 1000) };
+        let took = started.elapsed();
+        assert_eq!(ready, 1, "a signalled wake ends the wait");
+        assert!(took < Duration::from_millis(200), "and it ends it at once, not at the timeout ({took:?})");
+
+        // And the pump drains it, so the next wait is an ordinary idle wait again. A wake left readable
+        // would make every poll after it return instantly — a busy loop wearing a wake channel's clothes.
+        let mut token: u64 = 0;
+        // SAFETY: `wake` is the eventfd just minted, and `token` is a live u64.
+        assert_eq!(unsafe { libc::read(fd(wake), (&raw mut token).cast(), 8) }, 8);
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        assert_eq!(ready, 0, "a drained wake is quiet again");
+
+        close_wake_event(wake);
+    }
+
+    /// The counter saturates rather than blocking a producer: `EFD_NONBLOCK` means a producer that signals
+    /// faster than the pump drains gets a short write and carries on, which is what a wake channel must do.
+    #[test]
+    fn signalling_never_blocks_the_producer() {
+        let wake = create_wake_event();
+        assert!(wake >= 0);
+        let sinks: Vec<(u64, std::sync::mpsc::Sender<Injected>, isize)> =
+            vec![(1, std::sync::mpsc::channel().0, wake)];
+        let started = Instant::now();
+        for _ in 0..10_000 {
+            signal_listeners(&sinks);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "ten thousand signals took {:?}; a producer must never wait on the pump",
+            started.elapsed()
+        );
+        close_wake_event(wake);
+    }
+}
+
+#[cfg(test)]
+mod pad_stream_tests {
+    use crate::controls::pad_stream;
+
+    /// Two pads get two streams, and identical pads still do.
+    ///
+    /// This is the cross-release fix. Held state is keyed on `(pid, stream)`, and a shared `Stream::Pad`
+    /// bucket meant pad A holding SOUTH and pad B pressing EAST published one release for A's button and
+    /// one press for B's — one player's button releasing the other's held action — and one pad's release
+    /// cleared every pad's held state. The pad key is display name + node, which two identical pads
+    /// cannot collide on, so its hash is the discriminator; the product id is not, because identical pads
+    /// share one.
+    #[test]
+    fn two_pads_get_two_streams_and_identical_pads_still_do() {
+        let a = pad_stream("/dev/input/event12");
+        let b = pad_stream("/dev/input/event13");
+        assert_ne!(a, b, "different nodes, different streams");
+
+        // Two identical pads: same name, different node behind it. The key carries both halves.
+        let same_name_1 = pad_stream("Controller (uinput) /dev/input/event12");
+        let same_name_2 = pad_stream("Controller (uinput) /dev/input/event13");
+        assert_ne!(
+            same_name_1, same_name_2,
+            "identical pads on different nodes must not share a held-state bucket"
+        );
+
+        // The same pad always gets the same id, which is what makes a release match its own hold.
+        assert_eq!(pad_stream("/dev/input/event12"), a, "stable within a session");
+        // And a Windows pad's device path works the same way.
+        assert_ne!(pad_stream(r"\\?\HID#VID_1038&PID_1402"), pad_stream(r"\\?\HID#VID_1038&PID_1403"));
+    }
+}
+
+#[cfg(test)]
+mod stream_intern_tests {
+    use super::stream_for;
+    use std::path::PathBuf;
+
+    /// A reopened listener scanning the same nodes gets the SAME stream ids.
+    ///
+    /// Held state is keyed on `(pid, stream)` process-wide while sources live per pump run: minting
+    /// ids from a per-scan counter meant every pump restart re-issued them, so old held entries were
+    /// never cleared and held controls re-fired as new presses while the map grew per restart.
+    #[test]
+    fn stream_ids_are_stable_per_node_path_across_scans() {
+        let a = PathBuf::from("/dev/input/event3");
+        let b = PathBuf::from("/dev/input/event7");
+        assert_eq!(stream_for(&a), stream_for(&a), "same node, same stream, every scan");
+        assert_ne!(stream_for(&a), stream_for(&b), "different nodes, different streams");
+        // And stability is not first-come luck: re-resolving after others keeps every answer.
+        let a_again = stream_for(&a);
+        let _ = stream_for(&PathBuf::from("/dev/input/event11"));
+        assert_eq!(stream_for(&a), a_again);
+    }
+}
+
+#[cfg(test)]
+mod replay_boundary_tests {
+    use super::mirror_releases;
+    use evdev::{EventType, KeyCode};
+    use std::collections::HashMap;
+
+    /// The release packet carries EVDEV keycodes — the same numbers the mirror was told to press.
+    ///
+    /// This is the shape-rot-proof. The map the replay builds is physical -> target; the physical hit set
+    /// is HID `(page, usage)` pairs. The two look identical to a `(u16, u16)` destructure, and the first
+    /// time this was written the release packet was built from the HID pairs: a held A "released" evdev
+    /// 0x07 — which is KEY_6 — and the A stayed down on the compositor. The test round-trips a real key
+    /// through [`hit_for_keycode`] so both shapes cannot both compile against this contract.
+    #[test]
+    fn the_mirror_release_packet_carries_evdev_keycodes_not_hid_pages() {
+        // The HID facts first, so the test fails loudly if the mapping table moves under it: a letter's
+        // usage page is 0x07, and that page is what a (page, usage)-shaped destructure would emit.
+        let a = crate::linux_input::hit_for_keycode(KeyCode::KEY_A.0);
+        assert_eq!(a.0, 0x07, "A's HID usage page — the value the wrong shape would emit");
+        assert_eq!(a.1, 0x04, "A's HID usage");
+
+        let held: HashMap<u16, u16> = [(KeyCode::KEY_A.0, KeyCode::KEY_A.0)].into_iter().collect();
+        let released = mirror_releases(&held);
+        assert_eq!(released.len(), 1);
+        assert_eq!(
+            released[0].code(),
+            KeyCode::KEY_A.0,
+            "the SAME evdev code the mirror was told to press — not the HID page, not the usage"
+        );
+        assert_eq!(released[0].value(), 0, "a release is 0; a 1 here would press it again");
+        assert_eq!(released[0].event_type(), EventType::KEY);
+
+        // A remapped key: the mirror holds the TARGET, and the release must name the target — that is
+        // the case desync exists for, since it is the one path that keeps the grab and the mirror, so
+        // this packet is the only release the desktop ever gets for that key.
+        let remapped: HashMap<u16, u16> = [(KeyCode::KEY_A.0, KeyCode::KEY_F13.0)].into_iter().collect();
+        let out = mirror_releases(&remapped);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].code(), KeyCode::KEY_F13.0, "the target the desktop is holding");
+
+        // A duplicate target (what a desynchronised map cannot produce, but a hand-edited one can) is
+        // released once.
+        let dupes: HashMap<u16, u16> = [(30u16, 42u16), (31u16, 42u16)].into_iter().collect();
+        assert_eq!(mirror_releases(&dupes).len(), 1, "each distinct target once");
+        assert!(mirror_releases(&HashMap::new()).is_empty(), "nothing held, nothing released");
+    }
+}
+
+#[cfg(test)]
+mod grab_boundary_tests {
+    use super::next_grab;
+    use super::Grab;
+
+    /// The grab boundary, not the grab, is where input is lost.
+    ///
+    /// A grab taken while a key is down strands that key for the session: libinput still holds the press
+    /// it already saw on the PHYSICAL device, the pump keeps the release for itself, so the compositor
+    /// believes the key is down until logout. No replay fixes it — the mirror is a different device, and
+    /// the compositor's record of the physical one is what is stuck. So the pump does not take the grab
+    /// until the device is quiet, and lets go immediately when a grab is no longer wanted (a held key
+    /// must not keep a grab alive, or those keys strand on the mirror instead).
+    #[test]
+    fn a_grab_defers_while_a_key_is_down_and_always_lets_go() {
+        // The normal case: wanted, quiet, not yet grabbed → take it.
+        assert_eq!(next_grab(true, false, false, 0), Grab::Take);
+        // Wanted with a key down → defer. This is the whole fix.
+        assert_eq!(next_grab(true, false, false, 1), Grab::Defer);
+        assert_eq!(next_grab(true, false, false, 7), Grab::Defer);
+        // Already grabbed → nothing to do, held keys or not: the mirror carries them and their releases
+        // will be replayed.
+        assert_eq!(next_grab(true, true, false, 0), Grab::Hold);
+        assert_eq!(next_grab(true, true, false, 3), Grab::Hold);
+        // A pending retry is respected, so a device that failed to grab is not hammered.
+        assert_eq!(next_grab(true, false, true, 0), Grab::Hold);
+
+        // Not wanted → let go, even with keys held. The mirror's state comes down with the grab, and a
+        // held key must not be the reason a grab outlives its reason.
+        assert_eq!(next_grab(false, true, false, 0), Grab::LetGo);
+        assert_eq!(next_grab(false, true, true, 4), Grab::LetGo);
+        // Not wanted and not grabbed → nothing.
+        assert_eq!(next_grab(false, false, false, 0), Grab::Hold);
+        assert_eq!(next_grab(false, false, false, 2), Grab::Hold);
+    }
+}
+
+#[cfg(test)]
+mod plan_poll_tests {
+    use super::plan_poll;
+    use std::time::Duration;
+
+    /// The wake fd is in the set. This is the whole fix: without it, a macro key or a gamepad button waits
+    /// out the timeout — up to 50 ms — because nothing else can interrupt the wait.
+    #[test]
+    fn the_wake_fd_is_polled() {
+        let (fds, _) = plan_poll([7, 9].into_iter(), 42, Duration::from_millis(50));
+        let watched: Vec<i32> = fds.iter().map(|entry| entry.fd).collect();
+        assert_eq!(watched, vec![7, 9, 42], "every node, then the wake");
+        assert!(fds.iter().all(|entry| entry.events & libc::POLLIN != 0), "all for reading");
+    }
+
+    /// A pump with no wake fd must not hand `poll` a negative descriptor.
+    #[test]
+    fn no_wake_fd_means_no_entry() {
+        let (fds, _) = plan_poll([7].into_iter(), -1, Duration::from_millis(50));
+        assert_eq!(fds.len(), 1);
+        assert_eq!(fds[0].fd, 7);
+    }
+
+    /// The caller's cadence is the timeout, not a 50 ms ceiling. The clamp used to make a 1 s idle cadence
+    /// unreachable, so the pump woke twenty times a second forever to expire state nothing had changed.
+    #[test]
+    fn the_cadence_hint_is_the_timeout() {
+        let (_, idle) = plan_poll(std::iter::empty(), -1, Duration::from_secs(1));
+        assert_eq!(idle, 1000, "a one-second idle cadence is honoured, not clamped to 50");
+        let (_, quick) = plan_poll(std::iter::empty(), -1, Duration::from_millis(5));
+        assert_eq!(quick, 5);
+        // A zero cadence would be a busy loop, so there is a floor of one millisecond.
+        let (_, floor) = plan_poll(std::iter::empty(), -1, Duration::ZERO);
+        assert_eq!(floor, 1, "never zero: `poll(0)` is a spin");
+    }
+}
+
+}
+
 
 #[cfg(windows)]
 pub(crate) mod win {

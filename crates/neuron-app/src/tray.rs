@@ -609,11 +609,6 @@ mod tests {
         assert!(matches!(update_line("updated", "0.1.8", 0), Some((_, Some(TrayAction::UpdateNotes)))));
         assert!(update_line("", "0.1.8", 0).is_none());
     }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::{chord_action, TrayAction};
 
     /// The exact triples a real keyboard produces, through the pump's HID mapping.
     ///
@@ -648,3 +643,4 @@ mod tests {
         assert!(chord_action(&[]).is_none());
     }
 }
+

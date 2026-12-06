@@ -2843,15 +2843,9 @@ fn run_act(
             return (true, format!("{} vol -> {}%", ep.name, (v * 100.0).round() as i32));
         }
         let s = match arg.as_str().unwrap_or("toggle") {
-            "on" => {
-                ctl.set_mute(true);
-                true
-            }
-            "off" => {
-                ctl.set_mute(false);
-                false
-            }
-            _ => ctl.toggle_mute(),
+            "on" => ctl.set_mute(true).state().unwrap_or(false),
+            "off" => ctl.set_mute(false).state().unwrap_or(false),
+            _ => ctl.toggle_mute().state().unwrap_or(false),
         };
         return (true, format!("{} mute -> {}", ep.name, if s { "ON" } else { "off" }));
     }
