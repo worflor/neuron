@@ -211,6 +211,7 @@ fn catalog(page: &str) -> Result<()> {
 /// beside it; with no app running it pumps `listen_until` itself. Either way the capture is
 /// bounded by `seconds` and ESC cancels.
 #[cfg(any(windows, target_os = "linux"))]
+#[allow(clippy::unnecessary_wraps)] // one signature with the platform stub below, which fails with Err
 pub fn capture(seconds: u64, only: Option<CanonicalPid>) -> Result<Option<ControlRef>> {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, Ordering};

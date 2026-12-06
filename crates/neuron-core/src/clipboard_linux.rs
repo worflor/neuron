@@ -315,7 +315,7 @@ fn serve_all(types: Vec<(String, Vec<u8>)>) -> bool {
     // Collapse duplicate offers (same MIME twice — e.g. two text formats a pocket carried
     // before snapshot dedup existed): they are one offer, not two formats.
     let mut seen = std::collections::HashSet::new();
-    let mut types: Vec<(String, Vec<u8>)> = types
+    let types: Vec<(String, Vec<u8>)> = types
         .into_iter()
         .filter(|(mime, _)| seen.insert(mime.clone()))
         .collect();

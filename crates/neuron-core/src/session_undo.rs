@@ -282,8 +282,7 @@ pub fn clear() {
 
 pub fn len() -> usize { journal().lock().unwrap_or_else(std::sync::PoisonError::into_inner).len() }
 
-#[must_use]
-/// How close a re-read must be to the value just written to call it the same. Windows_gain
+/// How close a re-read must be to the value just written to call it the same. Windows gain
 /// is float-exact (0.5%); Linux pactl writes whole percents, so the read-back of a landed
 /// write can sit up to half a percent away — demanding 0.5% there would report landed
 /// writes as mismatches.
@@ -292,6 +291,7 @@ const VOLUME_TOLERANCE: f32 = 0.01;
 #[cfg(not(target_os = "linux"))]
 const VOLUME_TOLERANCE: f32 = 0.005;
 
+#[must_use]
 pub fn same_value(a: &AudioValue, b: &AudioValue) -> bool {
     match (a, b) {
         (AudioValue::Volume(a), AudioValue::Volume(b)) => a.is_finite() && b.is_finite() && (a - b).abs() <= VOLUME_TOLERANCE,
