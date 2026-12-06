@@ -3425,6 +3425,15 @@ fn fire_trigger(
     trigger: &neuron::engine::Trigger,
     worker_callback: neuron::executor::WorkerIntent,
 ) -> Option<DispatchOutcome> {
+    // An event this process injected is not an intent — feeding it back into the engine would make
+    // one bind fire itself. Windows knows its own injections by the extra-info tag; on Linux the
+    // provenance is the intercept claim (a grabbed device's key the shim owns).
+    #[cfg(target_os = "linux")]
+    if let neuron::engine::Trigger::Input { page, usage, pid: Some(pid) } = trigger {
+        if neuron::intercept::owns(*page, *usage, pid.get()) {
+            return None;
+        }
+    }
     let mut intents = CliIntentRunner { devices, worker_callback };
     let outcome = exec.fire(&rt.engine, trigger, &mut intents)?;
     rt.note_fired(trigger);
@@ -3450,6 +3459,9 @@ fn run_listen(reg: &Registry, seconds: Option<u64>, rt: neuron::controls::Runtim
     }
     neuron::session_undo::clear();
     let _undo_reset = SessionUndoReset;
+
+    #[cfg(target_os = "linux")]
+    neuron::intercept::configure_from_engine_with(&rt.engine, Some(rt.cast_trigger));
 
     let mic = audio::resolve_capture(None);
     let ctl = mic.as_ref().and_then(|e| audio::VolumeCtl::open(&e.id));
@@ -3546,6 +3558,11 @@ fn run_listen(reg: &Registry, seconds: Option<u64>, rt: neuron::controls::Runtim
                 if now != spine_profile {
                     spine_profile = now;
                     *rt.borrow_mut() = neuron::controls::build_runtime();
+                    #[cfg(target_os = "linux")]
+                    {
+                        let runtime = rt.borrow();
+                        neuron::intercept::configure_from_engine_with(&runtime.engine, Some(runtime.cast_trigger));
+                    }
                     // The old profile's turbos go with its binds, as in the GUI's reload.
                     turbos.borrow_mut().clear();
                 }
@@ -3634,6 +3651,9 @@ fn run_listen(reg: &Registry, seconds: Option<u64>, rt: neuron::controls::Runtim
             }
         },
     );
+    // measurement harness read-out: this session's pump counters (see `neuron prof pump`).
+    #[cfg(target_os = "linux")]
+    neuron::intercept::deactivate();
     // measurement harness read-out: this session's pump counters (see `neuron prof pump`).
     prof_pump_cmd();
 }

@@ -436,7 +436,7 @@ pub fn macro_key_down(i: usize) -> bool {
 
 /// Snapshot which of all 256 virtual-keys are currently down — the *baseline* a capture starts
 /// from, so a key already held when capture begins is ignored (we only detect a fresh press).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn baseline() -> [bool; 256] {
     let mut b = [false; 256];
     for (vk, slot) in b.iter_mut().enumerate() {
@@ -450,18 +450,18 @@ fn baseline() -> [bool; 256] {
 /// the capture, e.g. the user closed the bind dialog). Keys already held when capture starts are
 /// ignored (baseline-then-detect). The GUI's press-to-bind owns an `Arc<AtomicBool>` and clones it
 /// into the capture worker. Blocking; run on a worker thread in a GUI.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn capture_keypress_until(stop: &std::sync::atomic::AtomicBool) -> Option<i32> {
     capture_filtered_until(stop, |_| true)
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn capture_keypress_until(_stop: &std::sync::atomic::AtomicBool) -> Option<i32> {
     None
 }
 
 /// Core capture loop: snapshot the baseline, then poll until a key passing `accept` transitions
 /// down (returns its VK), ESC is pressed, or `stop` is set (both return `None`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn capture_filtered_until(
     stop: &std::sync::atomic::AtomicBool,
     accept: impl Fn(i32) -> bool,
