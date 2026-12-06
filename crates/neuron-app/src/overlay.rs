@@ -113,7 +113,9 @@ pub enum Tone {
 pub fn select_screenshot_region() -> Option<neuron::screenshot::Rect> {
     #[cfg(windows)]
     { region_selector::select() }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    { crate::overlay_region_linux::select_region() }
+    #[cfg(not(any(windows, target_os = "linux")))]
     { None }
 }
 
@@ -603,7 +605,14 @@ pub struct TwinBeat {
 #[cfg(windows)]
 pub use imp::SpellOverlay;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+#[path = "overlay_linux.rs"]
+pub(crate) mod linux;
+
+#[cfg(target_os = "linux")]
+pub use linux::SpellOverlay;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub use stub::SpellOverlay;
 
 // ── the notification PROOF TAP's public face (see `imp::proof`) ────────────────────────────────
@@ -615,7 +624,16 @@ pub use stub::SpellOverlay;
 pub fn proof_arm(dir: &str, crop: (i32, i32, i32, i32), scale: u32) {
     #[cfg(windows)]
     imp::proof::arm(dir, crop, scale);
-    #[cfg(not(windows))]
+    // The Linux arm renders each command through the same `draw` the window uses and writes the frames
+    // as PNGs, so the harness produces something to look at here too. It used to write nothing at all on
+    // every platform but Windows, which is how a Linux overlay that never became visible went unnoticed:
+    // the harness ran clean and had nothing to show.
+    #[cfg(target_os = "linux")]
+    {
+        let _ = crop; // the Linux arm renders a whole surface, so there is nothing to crop to
+        linux::proof_arm(dir, scale);
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = (dir, crop, scale);
 }
 
@@ -623,6 +641,8 @@ pub fn proof_arm(dir: &str, crop: (i32, i32, i32, i32), scale: u32) {
 pub fn proof_disarm() {
     #[cfg(windows)]
     imp::proof::disarm();
+    #[cfg(target_os = "linux")]
+    linux::proof_disarm();
 }
 
 /// Frames written since the last `proof_arm`.
@@ -631,13 +651,17 @@ pub fn proof_frames() -> u32 {
     {
         imp::proof::frames()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::proof_frames()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         0
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 mod stub {
     use super::{DigestView, GlyphHint, NotifySlot, WeaveMode};
     /// No-op overlay until the per-OS body lands (see module docs).

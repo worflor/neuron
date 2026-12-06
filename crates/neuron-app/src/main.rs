@@ -25,6 +25,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
+#[cfg(target_os = "linux")]
+mod bridge_enable;
+#[cfg(target_os = "linux")]
+mod layer_shell;
+#[cfg(target_os = "linux")]
+mod overlay_region_linux;
 mod beacon;
 mod bugreport;
 mod binding_list;
@@ -58,6 +64,8 @@ mod prof_log;
 mod ui_prof;
 #[cfg(windows)]
 mod purge;
+#[cfg(target_os = "linux")]
+mod purge_linux;
 mod raster;
 mod reconcile;
 mod runtime;
@@ -388,6 +396,13 @@ fn main() {
         };
         Some(instance)
     };
+    // Keep the bundled GNOME Desktop Bridge enabled if it is installed. Cheap, silent, and only ever
+    // touches neuron's own extension — see the module for why that is safe to do without asking.
+    #[cfg(target_os = "linux")]
+    if !std::env::args().any(|a| a == "--no-desktop-bridge") {
+        bridge_enable::ensure_enabled();
+    }
+
     match if elevated_purge { Ok(None) } else { neuron::runroot::adopt_legacy_run_root() } {
         Ok(Some((from, to))) => {
             eprintln!("[neuron] carried config forward: {} -> {}", from.display(), to.display());

@@ -2223,25 +2223,26 @@ pub fn install(app: &AppWindow) -> SharedRt {
                         // endpoint touches neither.
                         let is_default_mic = st.get_selected_device_kind() == "mic"
                             && neuron::audio::resolve_capture(None).is_some_and(|e| e.id == id);
-                        let muted = ctl.toggle_mute().state().unwrap_or(false); // the state in effect after the toggle
-                        if is_default_mic {
-                            // Open the self-write window (a toggle IS a real transition) so the
-                            // detector doesn't fire MicTap for our own write; the ~1s window opens
-                            // well inside the ~400ms cache lag, so no race. Then push the pill so the
+                        // The mixer answers what it is in afterwards, and it may answer "nothing":
+                        // no `pactl`, no server, a deadline. Reporting the aimed-at state anyway
+                        // would flip the panel/pill for a write that never happened.
+                        let written = ctl.toggle_mute();
+                        let Some(muted) = written.state() else {
+                            st.set_status_line(written.report("endpoint").into());
+                            patch_selected_audio_detail(&st);
+                            return;
+                        };
+                        if is_default_mic && written.transitioned() {
+                            // Open the self-write window only on a real transition, so the detector
+                            // does not fire MicTap for our own write; the ~1s window opens well
+                            // inside the ~400ms cache lag, so no race. Then push the pill so the
                             // UI reflects it instantly rather than waiting for the poll.
                             neuron::mic_state::note_self_mute_write();
                             publish_mic_state(muted);
                         }
                         st.set_device_muted(muted);
                         patch_selected_audio_detail(&st);
-                        st.set_status_line(
-                            if muted {
-                                "endpoint muted".to_string()
-                            } else {
-                                "endpoint unmuted".to_string()
-                            }
-                            .into(),
-                        );
+                        st.set_status_line(written.report("endpoint").into());
                     }
                 }
             }
@@ -2472,7 +2473,16 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     st.set_purge_status(msg.clone().into());
                     st.set_status_line(msg.into());
                 }
-                #[cfg(not(windows))]
+                #[cfg(target_os = "linux")]
+                {
+                    // Synapse does not exist on Linux; the purge contract transfers to the Linux
+                    // owners that CAN conflict (openrazer). Runs the scan + scoped stop and shows
+                    // the exact report.
+                    let msg = crate::purge_linux::run_purge_and_log();
+                    st.set_purge_status(msg.into());
+                    st.set_status_line("checked for Linux-side Razer owners".into());
+                }
+                #[cfg(not(any(windows, target_os = "linux")))]
                 {
                     st.set_purge_status("Synapse purge is Windows-only".into());
                 }
@@ -5791,8 +5801,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_toggle_input_armed(move || {
             if let Some(app) = w.upgrade() {
                 let st = app.global::<State>();
-                if !cfg!(windows) {
-                    st.set_status_line("live input needs a Linux backend".into());
+                if !neuron::controls::live_input_available() {
+                    st.set_status_line("live input unavailable: check /dev/input and /dev/uinput access".into());
                     return;
                 }
                 let armed = !neuron::action::input_armed();
