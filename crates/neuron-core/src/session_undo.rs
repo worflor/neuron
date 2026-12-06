@@ -158,12 +158,7 @@ pub fn apply_audio_action(
 /// Apply a native audio Action through trusted endpoint reads and the process arm gate, then
 /// record its verified result for session Undo. This is the shared fallback used by direct and
 /// sequenced Actions, so audio mutations never bypass the receipt path.
-///
-/// Portable to every platform that fills `crate::audio`: the body speaks only that surface, and on
-/// Linux it lands on the PulseAudio-compatible mixer (Core Audio on Windows). The read-back in
-/// `apply_audio_action` is what makes it safe to widen — a mixer that accepts a write and reports a
-/// different value fails the action instead of claiming it.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 pub fn apply_native_audio_action(action: &Action) -> String {
     use crate::audio::{self, VolumeCtl};
     let result = apply_audio_action(
@@ -183,7 +178,7 @@ pub fn apply_native_audio_action(action: &Action) -> String {
         |id, _, value| {
             let ctl = VolumeCtl::open(id).ok_or_else(|| "endpoint unavailable".to_owned())?;
             if !crate::safety::input_armed() { return Err("audio action is disarmed".into()); }
-            let ok = match value { AudioValue::Volume(value) => ctl.set_volume(*value), AudioValue::Mute(value) => ctl.set_mute(*value).is_ok() };
+            let ok = match value { AudioValue::Volume(value) => ctl.set_volume(*value), AudioValue::Mute(value) => ctl.set_mute(*value) };
             if ok { Ok(()) } else { Err("endpoint write failed".into()) }
         },
     );
@@ -206,13 +201,13 @@ pub fn apply_native_audio_action(action: &Action) -> String {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(windows))]
 pub fn apply_native_audio_action(action: &Action) -> String {
     match action {
-        Action::MicGain { .. } | Action::MicGainSet { .. } => "mic audio controls: unsupported on this platform".into(),
-        Action::MicMute { .. } => "mic mute: unsupported on this platform".into(),
-        Action::OutputGain { .. } => "output audio controls: unsupported on this platform".into(),
-        Action::OutputMute { .. } => "output mute: unsupported on this platform".into(),
+        Action::MicGain { .. } | Action::MicGainSet { .. } => "mic audio controls: windows-only".into(),
+        Action::MicMute { .. } => "mic mute: windows-only".into(),
+        Action::OutputGain { .. } => "output audio controls: windows-only".into(),
+        Action::OutputMute { .. } => "output mute: windows-only".into(),
         _ => "action is not an audio mutation".into(),
     }
 }
@@ -368,7 +363,7 @@ mod tests {
         assert_eq!(profile_entry("desktop".into(), "game".into()), Some(Entry::Profile { before: "desktop".into(), applied: "game".into() }));
         assert!(verified_profile_entry("desktop".into(), "game".into(), &["mouse DPI".into()], &[]).is_none());
         assert!(verified_profile_entry("desktop".into(), "game".into(), &[], &["idle timeout".into()]).is_none());
-        assert!(verified_profile_entry(String::new(), "game".into(), &[], &[]).is_none());
+        assert!(verified_profile_entry("".into(), "game".into(), &[], &[]).is_none());
         assert_eq!(verified_profile_entry("desktop".into(), "game".into(), &[], &[]), Some(Entry::Profile { before: "desktop".into(), applied: "game".into() }));
         assert!(profile_restore_complete("desktop", "desktop", &[]));
         assert!(!profile_restore_complete("desktop", "desktop", &["DPI".into()]));

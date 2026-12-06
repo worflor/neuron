@@ -47,6 +47,7 @@ impl Default for Life {
 }
 
 impl Pattern for Life {
+    preserve_legacy_config!();
     fn configure(&mut self, params: &Params) {
         self.speed = params.f32("speed", 1.0).clamp(0.25, 4.0);
         self.density = params.f32("density", 1.0).clamp(0.25, 3.0);
@@ -74,7 +75,7 @@ impl Pattern for Life {
         while self.pending_events.len() > 512 {
             self.pending_events.pop_front();
         }
-        let render_now = f64::from(t);
+        let render_now = t as f64;
         let observation_now = crate::capture::key_observation_now();
         if self.render_offset.is_none() {
             self.render_offset = Some(((observation_now - render_now) / 4096.0).round() * 4096.0);
@@ -88,7 +89,7 @@ impl Pattern for Life {
         self.last_render_t = Some(render_now);
         let sim_now = render_now + self.render_offset.unwrap_or(0.0);
         if self.sim.rows != rows as usize || self.sim.cols != cols as usize {
-            let seed = 0x4C49_4645 ^ (u32::from(rows) << 8) ^ u32::from(cols);
+            let seed = 0x4C49_4645 ^ ((rows as u32) << 8) ^ cols as u32;
             self.sim = LifeSim::new(rows as usize, cols as usize, seed);
             let region = if self.visible_dims == Some((rows, cols)) {
                 &self.visible_region[..]
@@ -162,7 +163,7 @@ impl Pattern for Life {
             }
             self.fallback_baseline = false;
         }
-        Field::Scalar(self.sim.render_cells(f64::from(t)))
+        Field::Scalar(self.sim.render_cells(t as f64))
     }
 }
 
@@ -520,8 +521,10 @@ impl LifeSim {
                 let survives = self.live[i] && (neighbors == 2 || neighbors == 3);
                 let age = if survives {
                     self.age[i].saturating_add(1 + u8::from(self.sun(i) > 0.7))
+                } else if born {
+                    1
                 } else {
-                    u8::from(born)
+                    0
                 };
                 let nutrient_bonus = (self.nutrient[i] * 5.0) as u8;
                 let dies_old =
@@ -669,7 +672,7 @@ impl LifeSim {
         if !self.live[i] {
             return;
         }
-        let maturity = (f32::from(self.age[i]) / 30.0).clamp(0.0, 1.0);
+        let maturity = (self.age[i] as f32 / 30.0).clamp(0.0, 1.0);
         self.live[i] = false;
         self.age[i] = 0;
         self.death_envelope[i] = 1.0;
@@ -952,7 +955,7 @@ impl LifeSim {
             }
             if !origins.is_empty() {
                 self.pending_star = Some(PendingStar {
-                    due: self.sim_t + 2.0 + f64::from(self.rand_weather()) * 2.0,
+                    due: self.sim_t + 2.0 + self.rand_weather() as f64 * 2.0,
                     origins,
                 });
             }
@@ -1026,7 +1029,7 @@ impl LifeSim {
         // Extinction bypasses sparse immigration's probability and cooldown, after a quiet pause.
         if eligible && (recovering || (sparse && self.sim_t >= self.recovery_at)) {
             self.recovery_at = self.sim_t
-                + (6.0 + f64::from(self.rand_immigration()) * 6.0) / f64::from(self.speed);
+                + (6.0 + self.rand_immigration() as f64 * 6.0) / f64::from(self.speed);
             if self.seed_local_motif(recovering) || recovering {
                 self.empty_for = 0.0;
             }
@@ -1045,7 +1048,7 @@ impl LifeSim {
                     mortality_left: 0,
                     footprint_left: self.visible.iter().filter(|v| **v).count(),
                 });
-                self.star_due = self.sim_t + 120.0 + f64::from(self.rand_weather()) * 180.0;
+                self.star_due = self.sim_t + 120.0 + self.rand_weather() as f64 * 180.0;
             }
         }
         if let Some(wake) = self.pending_star.take() {
@@ -1138,13 +1141,14 @@ impl LifeSim {
         // Choose the species before its site so small footprints do not crowd out larger motifs.
         let motif_choice =
             (self.rand_immigration() * viable.iter().filter(|x| **x).count() as f32) as usize;
-        let Some(motif_index) = viable.iter().enumerate().filter(|(_, v)| **v)
-            .nth(motif_choice).map(|(i, _)| i) else { return false };
+        let motif_index = viable.iter().enumerate().filter(|(_, v)| **v)
+            .nth(motif_choice).map(|(i, _)| i).expect("at least one viable motif");
         let mut sites = candidates.iter().filter(|candidate| {
             candidate.2 == motif_index && (!prefer_fertile || candidate.3 >= 0.18)
         });
         let site_choice = (self.rand_immigration() * sites.clone().count() as f32) as usize;
-        let Some(&(r, c, motif_index, _)) = sites.nth(site_choice) else { return false };
+        let &(r, c, motif_index, _) = sites.nth(site_choice)
+            .expect("viable motif has an admitted site");
         self.seed_cells((r, c), LOCAL_MOTIFS[motif_index].cells, 1)
     }
 
@@ -1176,7 +1180,7 @@ impl LifeSim {
         {
             self.seed_local_motif(false);
             self.recovery_at = self.sim_t
-                + (6.0 + f64::from(self.rand_immigration()) * 6.0) / f64::from(self.speed);
+                + (6.0 + self.rand_immigration() as f64 * 6.0) / f64::from(self.speed);
             if self.sim_t - self.renewal_at > 60.0 {
                 self.start_renewal(visible_live);
             }
@@ -1228,7 +1232,7 @@ impl LifeSim {
             let (mut u, mut intensity) = if contact > 0.045 {
                 (0.94, (0.68 + contact * 0.32).min(1.0))
             } else if alive {
-                let maturity = (f32::from(self.age[i]) / 30.0).clamp(0.0, 1.0);
+                let maturity = (self.age[i] as f32 / 30.0).clamp(0.0, 1.0);
                 let emergence = 0.80 + 0.20 * (1.0 - self.birth_envelope[i]);
                 (
                     0.48 + 0.38 * maturity,
@@ -1302,7 +1306,7 @@ impl LifeSim {
                     && nc < self.cols as isize
                     && self.live[nr as usize * self.cols + nc as usize]
                 {
-                    n += 1;
+                    n += 1
                 }
             }
         }
@@ -1389,7 +1393,7 @@ fn rollout_clear(
                             && cc < width as isize
                             && live[rr as usize * width + cc as usize]
                         {
-                            n += 1;
+                            n += 1
                         }
                     }
                 }
@@ -1476,7 +1480,7 @@ fn conway_step(board: &[bool], rows: usize, cols: usize) -> Vec<bool> {
                         && cc < cols as isize
                         && board[rr as usize * cols + cc as usize]
                     {
-                        n += 1;
+                        n += 1
                     }
                 }
             }
@@ -1603,7 +1607,7 @@ mod tests {
         clear(&mut singleton);
         put(&mut singleton, &[(4, 8)]);
         step(&mut singleton);
-        assert_eq!(live_coords(&singleton).len(), 0);
+        assert!(live_coords(&singleton).is_empty());
     }
 
     #[test]
@@ -1666,7 +1670,7 @@ mod tests {
             }
             let mut next = 0;
             for frame in 1..=fps * 16 {
-                let now = f64::from(frame) / f64::from(fps);
+                let now = frame as f64 / fps as f64;
                 while next < events.len() && events[next].0 <= now {
                     let (at, r, c, kind) = events[next];
                     s.advance_to(at);
@@ -1696,8 +1700,8 @@ mod tests {
             assert_eq!(a.weather_rng, other.weather_rng);
             assert_eq!(a.immigration_rng, other.immigration_rng);
         }
-        let first = a;
-        let mut same = first.clone();
+        let first = a.clone();
+        let mut same = a.clone();
         same.advance_to(same.last_t.unwrap_or(0.0));
         assert_eq!(same.live, first.live);
         assert_eq!(same.age, first.age);
@@ -1707,7 +1711,7 @@ mod tests {
             let mut s = board(6, 22);
             s.advance_to(0.0);
             for frame in 1..=fps * 192 {
-                s.advance_to(f64::from(frame) / f64::from(fps));
+                s.advance_to(frame as f64 / f64::from(fps));
             }
             s
         };
@@ -1745,7 +1749,7 @@ mod tests {
         clear(&mut tiny);
         tiny.last_t = Some(0.0);
         for tick in 1..=3600 {
-            tiny.advance_to(f64::from(tick) / 60.0);
+            tiny.advance_to(tick as f64 / 60.0);
         }
         assert!(tiny.live.iter().all(|x| !*x));
     }
@@ -1842,12 +1846,12 @@ mod tests {
             s.density = 0.25;
             s.recovery_at = 1000.0;
             for tick in 1..=74 {
-                s.sim_t = 60.0 + f64::from(tick) * DT;
+                s.sim_t = 60.0 + tick as f64 * DT;
                 s.governor(DT);
                 assert!(s.live.iter().all(|live| !*live));
             }
             for tick in 75..=77 {
-                s.sim_t = 60.0 + f64::from(tick) * DT;
+                s.sim_t = 60.0 + tick as f64 * DT;
                 s.governor(DT);
             }
             assert!(s.live.iter().any(|live| *live), "winter recovery failed for seed {seed}");
@@ -1856,7 +1860,7 @@ mod tests {
         let mut typed = board(6, 22);
         clear(&mut typed);
         for tick in 1..=120 {
-            typed.sim_t = f64::from(tick) * DT;
+            typed.sim_t = tick as f64 * DT;
             typed.last_key_at = Some(typed.sim_t);
             typed.governor(DT);
         }
@@ -1916,7 +1920,7 @@ mod tests {
             s.speed = speed;
             s.advance_to(0.0);
             for tick in 1..=600 {
-                s.advance_to(f64::from(tick) * DT);
+                s.advance_to(tick as f64 * DT);
             }
             assert!((s.biological_t - 10.0 * f64::from(speed)).abs() < 1e-8);
             assert!((s.sim_t - 10.0).abs() < 1e-8);
@@ -1937,14 +1941,14 @@ mod tests {
             .map(|(r, c)| u32::from(r) * 22 + u32::from(c)).collect::<Vec<_>>();
         for speed in [0.25, 1.0, 4.0] {
             for density in [0.25, 1.0, 3.0] {
-                let mut s = LifeSim::new(6, 22, 0x4C49_4645 ^ (0x06 << 8) ^ 0x16);
+                let mut s = LifeSim::new(6, 22, 0x4C49_4645 ^ (6 << 8) ^ 22);
                 s.speed = speed;
                 s.density = density;
                 s.set_visible_region(&region, 6, 22);
                 s.advance_to(0.0);
                 let mut empty_for = 0.0;
                 for frame in 1..=14_400 {
-                    s.advance_to(f64::from(frame) * DT);
+                    s.advance_to(frame as f64 * DT);
                     if s.live.iter().zip(&s.visible).any(|(live, visible)| *live && *visible) {
                         empty_for = 0.0;
                     } else {
@@ -1973,7 +1977,7 @@ mod tests {
         assert!((26.0..=32.0).contains(&s.recovery_at));
         let deadline = s.recovery_at;
         for tick in 1..=300 {
-            s.sim_t = 20.0 + f64::from(tick) / 60.0;
+            s.sim_t = 20.0 + tick as f64 / 60.0;
             s.governor(1.0 / 60.0);
         }
         assert_eq!(s.recovery_at, deadline);
@@ -2163,7 +2167,7 @@ mod tests {
         });
         let mut completed_at = None;
         for frame in 1..=120 {
-            s.advance_to(f64::from(frame) / 60.0);
+            s.advance_to(frame as f64 / 60.0);
             if s.pending_star.is_some() {
                 completed_at = Some(s.sim_t);
                 break;
@@ -2180,7 +2184,7 @@ mod tests {
             let c = origin % s.cols;
             assert!((0..2).all(|dr| (0..2).all(|dc| s.visible[(r + dr) * s.cols + c + dc])));
         }
-        assert_ne!(wake.origins.len(), 0);
+        assert!(!wake.origins.is_empty());
         let due = wake.due;
         while s.last_t.unwrap_or(0.0) < due + 0.1 {
             let next = (s.last_t.unwrap_or(0.0) + 0.5).min(due + 0.1);
@@ -2215,10 +2219,13 @@ mod tests {
             layers: vec![super::super::Layer {
                 pattern: Box::new(life),
                 spectrum: super::super::life_spectrum(),
+                palette_addressing: super::super::PaletteAddressing::Field,
                 region: Vec::new(),
-                blend: crate::effects::Blend::Normal,
+                blend: crate::effects::Blend::Normal, opacity: 1.0,
                 enabled: true,
+                duck: false,
             }],
+            ..Default::default()
         };
         let first = compositor.render(1, 6, 0.0);
         let repeated = compositor.render(1, 6, 0.0);
@@ -2239,7 +2246,7 @@ mod tests {
             s.advance_to(0.0);
             let mut event = 0usize;
             for frame in 1..=36_000 {
-                let now = f64::from(frame) / 60.0;
+                let now = frame as f64 / 60.0;
                 if (100.0..104.0).contains(&now) && event < 72 {
                     let at = 100.01 + event as f64 / 18.0;
                     if at <= now {
@@ -2333,7 +2340,7 @@ mod tests {
         for ghost in [0.0, 0.06] {
             s.ghost.fill(ghost);
             for quarter in 0..=256 {
-                let t = f64::from(quarter) / 4.0;
+                let t = quarter as f64 / 4.0;
                 s.sim_t = t;
                 s.biological_t = t;
                 let before = s.clone();
@@ -2370,12 +2377,15 @@ mod tests {
         let comp_layer = super::super::Layer {
             pattern: Box::new(Fixture(cells)),
             spectrum: super::super::life_spectrum(),
+            palette_addressing: super::super::PaletteAddressing::Field,
             region: vec![1, 2, 3],
-            blend: crate::effects::Blend::Normal,
+            blend: crate::effects::Blend::Normal, opacity: 1.0,
             enabled: true,
+            duck: false,
         };
         let mut compositor = super::super::Compositor {
             layers: vec![comp_layer],
+            ..Default::default()
         };
         let px = compositor.render(1, 4, 0.0);
         let low = px.iter().map(|c| c.scale_f(0.16)).collect::<Vec<_>>();
@@ -2396,10 +2406,13 @@ mod tests {
             layers: vec![super::super::Layer {
                 pattern: Box::new(life),
                 spectrum: super::super::life_spectrum(),
+                palette_addressing: super::super::PaletteAddressing::Field,
                 region: Vec::new(),
-                blend: crate::effects::Blend::Normal,
+                blend: crate::effects::Blend::Normal, opacity: 1.0,
                 enabled: true,
+                duck: false,
             }],
+            ..Default::default()
         };
         let frame = wildlife.render(1, 5, 0.0);
         let low = frame.iter().map(|c| c.scale_f(0.16)).collect::<Vec<_>>();

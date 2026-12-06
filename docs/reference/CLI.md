@@ -11,15 +11,80 @@ The device verbs live under `neuron feel`; the older top-level spellings (`dpi`,
 `scroll`, `lod`, `brightness`, `game-mode`, `sniper`, `idle`) and `import-export` still work but are hidden from
 help, as are the debug harnesses (`prof`, `probe`, `discover`) and `bind legacy|init`.
 
+## Compatibility Lab
+
+`neuron compat` collects hardware evidence independently of normal device adoption.
+It never initializes live dispatch. Only `lighting` sends protocol commands, and only
+getters. `collect` reads the registry without migrating app configuration; offline
+verbs need neither registry nor hardware access.
+
+```text
+neuron compat collect --out LOCAL_DIRECTORY --json
+neuron compat inspect LOCAL_DIRECTORY --local-names --json
+neuron compat inspect LOCAL_DIRECTORY --device DEVICE_ID --json
+neuron compat capture LOCAL_DIRECTORY --interface ID --seconds 10 --consent-input --json
+neuron compat export LOCAL_DIRECTORY --device DEVICE_ID --out SHAREABLE_DIRECTORY --json
+neuron compat verify SHAREABLE_DIRECTORY --json
+neuron compat pack SHAREABLE_DIRECTORY --out ATTACHMENT.zip --json
+neuron compat replay APPROVED_INPUT_BUNDLE --json
+neuron compat lighting [--pid 024e] [--wait-ms 120] --json
+```
+
+`lighting` asks every Razer control collection (each 91-byte feature collection of a
+unit) the lighting reads at transaction ids 0x1F, 0x3F, 0x9F and 0xFF: firmware, device
+mode, matrix brightness at LEDs 0x05, 0x04 and 0x00 and with VARSTORE, matrix state, and
+the legacy brightness, state and game-mode reads. Each cell is an answer, a refusal, a
+reply Neuron's validator would reject (wrong tx or CRC), another program's traffic, or
+nothing. The report shows what the keyboard atlas expects for the PID and whether the unit
+also exposes a HID LampArray. It names no serial, path or product string. Quit other
+lighting software for a clean table.
+
+Device and interface IDs are positive and scoped to a single dossier. `--local-names`
+shows local product strings for selection; it is not shareable evidence. `--device`
+limits inspection or export to a group with its auxiliary interfaces and trials,
+leaving the complete local dossier unchanged. Collection includes
+unknown and auxiliary HID interfaces rather than using the adoption ledger's
+filter. Windows reads input/output/feature fields and PnP Container IDs; grouping
+falls back to the existing path heuristic with explicit provenance. Linux retains
+raw sysfs descriptors locally; normalized fields and public passive capture remain
+unavailable there. Interfaces the OS enumeration backend cannot read may be absent.
+
+The local directory contains `local.json`: paths, device-provided strings, topology
+keys and optional recordings. Keep it private. Export builds a new directory from
+typed fields, excluding unique identifiers, paths, device strings, raw descriptors,
+config and logs. Numeric descriptors, grouping relationships, findings, analysis,
+draft issues and SHA-256 artifact hashes are retained. Both destinations must be
+new; no existing dossier or bundle is overwritten.
+
+Capture requires explicit consent and a complete vendor-input descriptor without
+keyboard fields. Standard keyboard/mouse collections are refused. The recipe is
+bounded to 30 seconds, 2,048 reports and 256 KiB of payload; reports stay local. Raw vendor data can
+still contain private information. After separately reviewing and approving it,
+`export --include-input` includes recordings for offline replay;
+`--include-descriptors` separately includes reviewed local Linux descriptor bytes.
+Default exports
+contain only aggregate bit-variation analysis, which does not establish a control
+mapping. Integrity checks are not hardware attestation or proof of anonymity.
+
+`pack` packages only verified artifacts into a new ZIP attachment; `verify` accepts
+that ZIP or a directory and bounds archive size and expansion to 64 MiB. Keep edited
+issue text outside the bundle so its manifest hashes remain valid.
+
+No command uploads evidence or files GitHub issues. For a manual walkthrough,
+see [Compatibility Lab](COMPATIBILITY-LAB.md#try-it-yourself); the
+[neuron-compat skill](../../skills/neuron-compat/SKILL.md) can guide the same steps.
+In the app, a device row's **check** runs `lighting` (or the HID++ or VIA reads) for
+that one device. This collector does not claim that a registry capability worked.
+
 ## Conventions
 
 | | |
 |---|---|
 | Output | `--json` on any verb prints one JSON document on stdout. Reads emit their data; writes emit the resulting state (re-read from disk) plus a `live` field. |
 | Errors | one plain line `error: ...`, or with `--json` `{"error": "..."}`, on stderr. Exit code 1 for a failure (bad value, missing thing, failed run), 2 for a usage error (unknown command, missing or malformed argument). Nothing is written on a rejected command. |
-| Reads | reads never write. `list` reports a device no definition covers as ``new device NAME: run `neuron adopt` to learn it``; only `adopt` writes `devices/auto/`. With several devices, `info` describes the first and says `(1 of 3 devices; --pid to pick)`. |
+| Reads | reads never write. `list` reports a device no definition covers as ``new device NAME (pid PID): run `neuron adopt` to learn it``; only `adopt` writes `devices/auto/`. With several devices, `info` describes the first and says `(1 of 3 devices; --pid to pick)`. |
 | Chatter | engine start-up lines (`[macro host] ...`) are hidden; `--verbose` or `NEURON_DEBUG=1` shows them. |
-| Run root | every config file lives under one directory (`neuron config path`). `NEURON_RUN_DIR` points a session at a scratch directory; tests and dry rehearsals should use it. `neuron status` says whether an app runs and whether it uses this root (`yes, on another run root`). |
+| Run root | every config file lives under one directory (`neuron config path`). `NEURON_RUN_DIR` points a session at a scratch directory; tests and dry rehearsals should use it. `neuron status` says whether an app runs and whether it uses this root (`yes, on another run root`). A portable copy whose folder isn't writable uses the per-user root instead; `config path` says so in a note (`fallback` in `--json`). |
 | Live reload | a config write signals the running app, which re-reads within about a second (`live`: `reloaded`, `no-app`, `other-root`, `skipped`, `failed`). The signal only goes to an app that uses the same run root: an app publishes its root in `app.pid`, and when `NEURON_RUN_DIR` is set and no such file matches, nothing is sent (`other-root`). `--no-live` skips the signal; `neuron reload` sends it once. Preferences (`config app`) take effect when the app next starts. |
 | Indexes | lists (`bind`, `light stack`, `profile route`) count from **0** and are printed by `list`. Edits address an index; `bind rm` also takes `--trigger`. Hardware stages count from **1**, as Synapse numbers them: `dpi-stages --active`, `scroll STAGE`. |
 | Specs | `@file` reads a spec from a file, `-` from stdin. |
@@ -158,11 +223,11 @@ blend. It lives on a profile (`--profile P`, painted by `profile apply`) or as a
 |---|---|
 | `lighting catalog` | presets, patterns, knob schemas (range, enum options, toggles) |
 | `lighting stack list --profile P` | layers, bottom first, with problems |
-| `lighting stack add (--preset S \| --pattern K \| --spec JSON) [--color RRGGBB] [--gradient A,B,..] [--motion drift:0.5] [--blend add] [--param k=v]... [--region 0,1,2 \| --rect r0,c0,r1,c1 --board 6x22] [--disable] [--at N]` | add a layer |
-| `lighting stack set INDEX ...` | edit in place |
+| `lighting stack add (--preset S \| --pattern K \| --spec JSON) [--color RRGGBB] [--gradient A,B,..] [--motion drift:0.5] [--blend add] [--opacity 60] [--duck] [--param k=v]... [--region 0,1,2 \| --rect r0,c0,r1,c1 --board 6x22] [--disable] [--at N]` | add a layer |
+| `lighting stack set INDEX ...` | edit in place (`--no-duck` stops ducking) |
 | `lighting stack rm INDEX`, `mv FROM TO`, `clear --yes`, `replace JSON` | |
 | `lighting saved save NAME [--tags A,B] --profile P` | save a validated layer stack as a reusable effect; reports replacement |
-| `lighting saved list`, `delete SLUG --yes` | list or remove saved effects |
+| `lighting saved list`, `rename SLUG NAME`, `delete SLUG --yes` | list, rename (never over another) or remove saved effects |
 | `lighting saved export SLUG [--out FILE]`, `import FILE` | share a plain TOML stack; stdout export is TOML, or one JSON document under `--json` |
 | `lighting fps --pid HEX [N]` | stream frame rate 1-30, `0` clears |
 | `lighting apply NAME` | paint a profile now (same as `profile apply`) |
@@ -174,6 +239,42 @@ knobs are `speed` and `density`; key contacts use the resident read-side edge st
 For example: `neuron lighting stack add --preset wildlife --profile work`.
 The older `lighting run|effect|mirror|keytest|cellsweep|cells` verbs are the hardware bench and unchanged.
 
+### share
+
+A share carries one saved effect or one spectrum, whole: a code to paste into a chat, or a readable
+`.neuronshare` file (JSON). Nothing is fetched. Reading a share changes nothing; keeping one adds a
+saved effect and never replaces one.
+
+| | |
+|---|---|
+| `share effect SLUG [--credit TEXT] [--note TEXT] [--file PATH] [--link]` | a saved effect as a code (`--link`: a link that opens in a browser); `--file` also writes a `.neuronshare` |
+| `share spectrum INDEX --profile P [--name N] [--credit ..] [--note ..] [--file PATH] [--link]` | one layer's spectrum as a code or link |
+| `share palette NAME [--credit ..] [--note ..] [--file PATH] [--link]` | a palette (yours, kept or built-in) as a code or link |
+| `share inspect CODE\|LINK\|@FILE\|-` | what it holds, what it reacts to, and where keeping would put it |
+| `share keep CODE\|LINK\|@FILE\|- [--name N] [--dry-run]` | keep a share: an effect on your shelf, a spectrum in your palettes |
+
+A code is `neuron-share:v1:` and base64url; pasted with chat text around it, the code is found. A
+saved-effect TOML from `lighting saved export` reads too. A code over 1,800 characters still works,
+but the command says to send the file. Keeping the same look as one already saved does nothing and
+says where it is; a taken name gets the next free one (`Dusk 2`). A share from a newer neuron, or one
+damaged on the way, is refused whole with the reason. `credit` and `note` are the sender's words, not
+verified, and are never filled in for you.
+
+### palette
+
+Your palettes: named spectra, yours or kept from a share, in your order. Using one copies it into a
+layer, so editing or deleting a palette changes no saved look. The built-in ramps work by name too.
+
+| | |
+|---|---|
+| `palette list` | built-in ramps, then yours with where each came from |
+| `palette show NAME` | its spectrum as JSON |
+| `palette save NAME --layer N --profile P` | keep a layer's spectrum; the same one already kept is reported |
+| `palette use NAME --layer N --profile P` | put it into a layer |
+| `palette rename NAME TO`, `mv NAME POS`, `rm NAME --yes` | names are unique ignoring case; a taken one is refused |
+
+`share palette NAME` makes a code from one; `share keep` adds a received spectrum as an imported palette.
+
 ### profile
 
 A profile is settings, a lighting stack and its own binds.
@@ -183,7 +284,7 @@ dpi-stages, polling, brightness, idle-secs, in-game-polling, disable-alt-tab, di
 disable-alt-esc, persist; `unset` clears an optional one); `profile save NAME --dpi ...`; `profile apply
 NAME [--live]` (`--live` has the running app apply it through its own device session); `profile rename
 FROM TO` (binds and routes follow); `profile delete NAME --yes`; `profile capture NAME` (reads the
-hardware); `profile export NAME [--out F]`; `profile import FILE [--replace]`.
+hardware); `profile export NAME [--out F]`; `profile import FILE [--replace] [--allow-code]`.
 
 `profile route list|add APP PROFILE|rm INDEX|mv FROM TO|default PROFILE|--clear`: which focused app
 switches to which profile. First match wins; `default` is where a non-matching app returns.
@@ -223,17 +324,34 @@ also set an explicit PNG `path` and `clipboard` destination. The native screensh
 Windows-only. Headless CLI/daemon screen and window captures report their completion to stderr;
 region selection requires the resident app overlay and is refused immediately by the CLI/daemon.
 
-### config, status, reload, seams
+### config, status, reload
 
 `config path`; `config app list|get KEY|set KEY VALUE|unset KEY` for the GUI's `app.toml` (notifications,
 accents, phoenix, start_minimized, the CONNECTIONS settings, ...; values are type- and range-checked;
 secrets such as the OBS password are never read or written here). `status` gives version, run root,
-whether the app runs, the active profile and counts. `reload` signals the app. `seams` reports the
-Linux desktop seam resolution: which provider names the focused window, which one acts on windows,
-and the act provider's per-verb capabilities as `+verb`/`-verb` (`+focus +move -minimise +pin
-+fullscreen +cursor +warp`), read live from the same capability matrix the verbs consult — so the
-report cannot drift from what a verb will actually attempt. On Windows
-it reports the single available act provider (Win32).
+whether the app runs, the active profile and counts. `reload` signals the app.
+
+### update
+
+The running app owns its updater; these drive it through livesync and read what it shows from
+`update/live.json`. `update status` prints this version, whether this copy updates itself (and
+why not), the newest release, when it was last checked, and the app's update phase and download
+progress (`--json`: `version`, `updates_itself`, `why_not`, `app_running`, `latest_release`,
+`last_check`, `phase`, `offered`, `progress`, `error`, `preview`, `status`). `update check` asks
+for a newer release now, through the app when it runs and from the CLI when it does not.
+`update install` has the app download, verify, install and restart; it needs the app running.
+`update preview <phase>` shows the update UI in `available`, `downloading`, `ready`, `installed`,
+`installing`, `updated`, `rolled-back` or `error` with this build's own notes, fetching and
+installing nothing; the pill's buttons then walk the states. `update preview off` ends it. It
+works in any build.
+
+### report
+
+`report bug [--what TEXT]` writes `reports/bug-<date>-<time>/` under the run root (`report.md` from the
+bug template, with version, OS build and connected devices, plus the tail of `neuron-crash.log`) and a
+zip beside it. The home folder, user name and PC name are scrubbed. It prints the folder, the zip, a
+pre-filled new-issue URL and a prompt for a coding agent (`--json` gives `dir`, `zip`, `issue_url`,
+`agent_prompt`). Nothing is sent anywhere.
 
 ### dump, apply: the whole setup
 
@@ -242,12 +360,18 @@ it reports the single available act provider (Win32).
 and binds), `badges`, `macros` (sources) with their option values, `app` (preferences, secrets removed),
 and with `--vault` the glyph shapes.
 
-`neuron apply FILE [--dry-run] [--prune] [--strict] [--check-macros]` makes the machine match the
-document. A section in the document is authoritative for that part; a section left out is untouched.
-Everything is validated first and nothing is written if anything is wrong. Applying is idempotent: a
-section already equal to disk is reported `unchanged` and not rewritten. `--prune` also deletes profiles,
-macros, badges and preference keys the document omits; `--strict` makes unresolved macro/profile names
-errors. The reply lists each section with `unchanged`, `updated` or `would-update`.
+`neuron apply FILE [--dry-run] [--prune] [--strict] [--check-macros] [--allow-code]` makes the
+machine match the document. A section in the document is authoritative for that part; a section left
+out is untouched. Everything is validated first and nothing is written if anything is wrong. Applying
+is idempotent: a section already equal to disk is reported `unchanged` and not rewritten. `--prune`
+also deletes profiles, macros, badges and preference keys the document omits; `--strict` makes
+unresolved macro/profile names errors. The reply lists each section with `unchanged`, `updated` or
+`would-update`.
+
+A document that adds RAW macros, binds that run a command, shell script or program, screenshots
+saved to a path, or profiles that write onboard memory is refused, with each item listed, unless
+`--allow-code` is given. Items already installed don't count, so re-applying your own dump needs no
+flag; restoring it onto a fresh machine does. `profile import` follows the same rule.
 
 ## JSON shapes
 
@@ -285,6 +409,7 @@ dump / apply              a setup document / {sections:[{section, status, detail
 | Settings: accents, notifications, connections, phoenix, launch to tray | `config app ...` |
 | Import wizard | `import` (survey, lists Synapse 3 mapping logs), `import FILE [--apply]` (a Synapse export, or a Synapse 3 `*Mapping*.log`) |
 | Onboard storage, backup, verify | `storage`, `backup`, `verify` |
+| A device row's check (Razer) | `compat lighting --pid PID`; the HID++ and VIA checks and the prefilled device report are app-only |
 | Pockets, audio endpoints | `pocket`, `audio` |
 | Everything authored, at once | `dump`, `apply` |
 
@@ -295,7 +420,7 @@ Not reachable from the CLI, and why:
 | Scroll stage table, in-game polling split, Snap Tap | the writes are behind `hyperscroll-write`, `ingame-poll-write`, `snap-tap-write` until confirmed on hardware; the CLI does not enable them. Profile fields for them can still be authored |
 | Live lighting preview, brush painting, stroke previews | interactive by nature (`cast run`, `radial pick`, `lighting run` are the terminal equivalents) |
 | Teleport/whiteboard "try now", overlay instruments | drawn by the resident app; bind them (`--action teleport`) |
-| Chroma lab names, hides, scenes | held only in the app's lab state; binds to lab effects work (`--trigger game-light:APP/EFFECT`) |
+| Chroma lab names, hides, scenes | persisted by the app in `chroma/<exe>.toml` and edited from the live Chroma lab; binds to lab effects still work from the CLI (`--trigger game-light:APP/EFFECT`) |
 | Weave material knobs, input arm stance, pause writes | per-session app state, not persisted |
 | OBS password | a secret; set it in the app |
 | Start with Windows | a registry value owned by the app |

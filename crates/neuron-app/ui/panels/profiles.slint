@@ -3,7 +3,7 @@
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
 import { Theme } from "../theme.slint";
-import { SectionTitle, Button, Field, Picker, Pill, Mono, Divider, PanelHead, SelectTick, IconButton } from "../widgets/controls.slint";
+import { SectionTitle, Button, Field, Picker, Pill, Mono, Divider, PanelHead, SelectTick, IconButton, ConfirmButton } from "../widgets/controls.slint";
 import { State } from "../state.slint";
 import { ProfileRow, AppRuleRow } from "../models.slint";
 
@@ -126,14 +126,14 @@ component ProfileMenuRow inherits Rectangle {
                             width: root.armed ? 58px : 22px;
                             height: 22px;
                             border-radius: Theme.radius-sm;
-                            background: root.armed ? Theme.danger.with-alpha(0.15) : (dta.has-hover ? Theme.well : transparent);
+                            background: root.armed ? Theme.danger : (dta.has-hover ? Theme.well : transparent);
                             border-width: Theme.hair;
                             border-color: root.armed ? Theme.danger : transparent;
                             animate width, background, border-color { duration: Theme.quick; }
                             Text {
                                 text: root.armed ? "delete?" : "\u{00d7}";
                                 // faint at rest, danger on hover / while armed — the shared faint↔danger fade.
-                                color: (root.armed || dta.has-hover) ? Theme.danger : Theme.text-faint;
+                                color: root.armed ? Theme.danger.darker(0.9) : dta.has-hover ? Theme.danger : Theme.text-faint;
                                 font-family: Theme.mono; font-size: Theme.fs-small; font-weight: 700;
                                 horizontal-alignment: center; vertical-alignment: center;
                                 animate color { duration: Theme.quick; }
@@ -187,7 +187,13 @@ export component ProfilesMenu inherits VerticalLayout {
     // yet the button still reads "capture" (the check saw only the empty field). So re-answer it on
     // init, whenever effective-name changes (typing OR a fresh suggestion), and after every save (the
     // profiles list just changed under us). One source of truth: always check effective-name.
-    init => { State.profile-name-edited(root.effective-name); }
+    init => {
+        State.profile-name-edited(root.effective-name);
+        if (State.profile-sheet-open && State.app-rule-prefill != "") {
+            root.rule-app = State.app-rule-prefill;
+            State.app-rule-prefill = "";
+        }
+    }
     changed effective-name => { State.profile-name-edited(root.effective-name); }
     property <string> rule-app;
     property <int> rule-profile-idx: 0;
@@ -201,6 +207,10 @@ export component ProfilesMenu inherits VerticalLayout {
     property <bool> sheet-open: State.profile-sheet-open;
     changed sheet-open => {
         if (!self.sheet-open) { root.renaming = ""; root.armed-delete = ""; }
+        if (self.sheet-open && State.app-rule-prefill != "") {
+            root.rule-app = State.app-rule-prefill;
+            State.app-rule-prefill = "";
+        }
     }
     Timer {
         interval: Theme.confirm-window;
@@ -304,17 +314,26 @@ export component ProfilesMenu inherits VerticalLayout {
                 // (the `changed effective-name` handler above answers the overwrite check — typing
                 // updates new-profile-name → effective-name → that handler, so no per-edit call here)
                 accepted(t) => {
-                    if (root.effective-name != "") {
+                    if (root.effective-name != "" && !State.profile-name-exists) {
                         State.save-current-profile(root.effective-name);
                         root.new-profile-name = "";
                         State.profile-name-edited(root.effective-name); // re-check vs the now-updated list
                     }
                 }
             }
-            Button {
-                text: State.profile-name-exists ? "overwrite" : "capture";
-                primary: !State.profile-name-exists;
-                danger: State.profile-name-exists;
+            if State.profile-name-exists : ConfirmButton {
+                text: "overwrite";
+                confirm-text: "overwrite?";
+                enabled: root.effective-name != "";
+                confirmed => {
+                    State.save-current-profile(root.effective-name);
+                    root.new-profile-name = "";
+                    State.profile-name-edited(root.effective-name); // re-check vs the now-updated list
+                }
+            }
+            if !State.profile-name-exists : Button {
+                text: "capture";
+                primary: true;
                 enabled: root.effective-name != "";
                 clicked => {
                     State.save-current-profile(root.effective-name);
@@ -335,10 +354,6 @@ export component ProfilesMenu inherits VerticalLayout {
             Rectangle {}
             // the live signal this routing switches on
             if State.focused-app != "" && State.focused-app != "—" : Stat { label: "now"; value: State.focused-app; }
-            // ...and, when nothing answers it, the reason and the fix, in the same slot. On a
-            // Wayland session no app can read another app's focus, so an empty readout with no
-            // explanation reads as a bug in neuron rather than a property of the desktop.
-            if State.focus-hint != "" : Mono { text: State.focus-hint; color: Theme.text-faint; }
         }
         // nothing to route to yet — reveal the whole apparatus only once a profile exists (no dead fields).
         // Only in the fully-empty state — with orphaned rules still listed below, "save a profile

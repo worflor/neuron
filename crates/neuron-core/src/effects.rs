@@ -64,6 +64,7 @@ pub enum Blend {
     Normal, // opaque over (within the region)
     Add,    // additive — stacked glows brighten
     Screen, // lighten — softer than add, never clips ugly
+    Multiply,
     /// Sprite/cutout: an unlit (pure-black) cell falls THROUGH to the layer beneath; a lit cell
     /// REPLACES it at true colour. The readout blend: a data layer (vitals gauge, on-air light)
     /// must vanish where it has nothing to say AND read its exact colour where it does — Normal
@@ -79,6 +80,7 @@ impl Blend {
         match s.to_lowercase().as_str() {
             "add" => Blend::Add,
             "screen" => Blend::Screen,
+            "multiply" => Blend::Multiply,
             "cut" | "cutout" => Blend::Cut,
             _ => Blend::Normal,
         }
@@ -88,6 +90,7 @@ impl Blend {
         match self {
             Blend::Add => "add",
             Blend::Screen => "screen",
+            Blend::Multiply => "multiply",
             Blend::Cut => "cut",
             Blend::Normal => "normal",
         }
@@ -108,6 +111,10 @@ pub fn blend_px(under: Rgb, over: Rgb, mode: Blend) -> Rgb {
             let s = |a: u8, b: u8| (255 - ((255 - u16::from(a)) * (255 - u16::from(b)) / 255)) as u8;
             Rgb::new(s(under.r, over.r), s(under.g, over.g), s(under.b, over.b))
         }
+        Blend::Multiply => {
+            let m = |a: u8, b: u8| ((u16::from(a) * u16::from(b) + 127) / 255) as u8;
+            Rgb::new(m(under.r, over.r), m(under.g, over.g), m(under.b, over.b))
+        }
         // Cutout: black = "nothing to say" (fall through); anything lit replaces at true colour.
         Blend::Cut => {
             if over == Rgb::BLACK {
@@ -117,6 +124,58 @@ pub fn blend_px(under: Rgb, over: Rgb, mode: Blend) -> Rgb {
             }
         }
     }
+}
+
+/// Apply layer coverage to its blend result, preserving the established opaque endpoints.
+#[must_use]
+pub fn blend_px_opacity(under: Rgb, over: Rgb, mode: Blend, opacity: f32) -> Rgb {
+    if opacity <= 0.0 { return under; }
+    let blended = blend_px(under, over, mode);
+    if opacity >= 1.0 { return blended; }
+    Rgb::lerp(under, blended, opacity)
+}
+
+/// How far a ducking layer dims what's beneath its brightest light.
+pub const DUCK_DEPTH: f32 = 0.8;
+
+/// A ducking layer's cell this bright (brightest channel, 0..1) ducks fully, like a sidechain's
+/// threshold: a dim layer needs the room as much as a bright one.
+const DUCK_KNEE: f32 = 0.3;
+
+/// Per cell, how hard a ducking layer pushes down what's beneath it, 0..1: full once the cell is lit
+/// past [`DUCK_KNEE`] (brightest channel, so a saturated blue ducks as hard as a white), and half of
+/// its brightest neighbour's, so a lit key gets a little room around it. `covers` is the layer's
+/// region; cells outside it get 0. `px` is row-major on a `rows`×`cols` board.
+pub fn duck_weights(px: &[Rgb], covers: impl Fn(usize) -> bool, rows: usize, cols: usize, out: &mut Vec<f32>) {
+    let n = rows * cols;
+    let own = |i: usize| px.get(i).map_or(0.0, |c| (f32::from(c.r.max(c.g).max(c.b)) / 255.0 / DUCK_KNEE).min(1.0));
+    out.clear();
+    out.resize(n, 0.0);
+    for i in (0..n).filter(|&i| covers(i)) {
+        let (r, c) = (i / cols.max(1), i % cols.max(1));
+        let mut near = 0.0_f32;
+        for (dr, dc) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            let (nr, nc) = (r as isize + dr, c as isize + dc);
+            if nr >= 0 && nc >= 0 && (nr as usize) < rows && (nc as usize) < cols {
+                let j = nr as usize * cols + nc as usize;
+                if covers(j) {
+                    near = near.max(own(j));
+                }
+            }
+        }
+        out[i] = own(i).max(0.5 * near);
+    }
+}
+
+/// `under` dimmed by a ducking layer of `weight` (from [`duck_weights`]) at `opacity`.
+#[must_use]
+pub fn duck_px(under: Rgb, weight: f32, opacity: f32) -> Rgb {
+    let keep = 1.0 - DUCK_DEPTH * (weight * opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    if keep >= 1.0 {
+        return under;
+    }
+    let s = |v: u8| (f32::from(v) * keep).round() as u8;
+    Rgb::new(s(under.r), s(under.g), s(under.b))
 }
 
 // ── breathe shape — the shared "living light" envelope ─────────────────────────────────────
@@ -137,7 +196,9 @@ pub fn breathe_shape(phase: f32) -> f32 {
     const REST: f32 = 1.0 - INHALE - CREST;
     let theta = if t < INHALE {
         let u = t / INHALE;
-        let e = u * u * (3.0 - 2.0 * u); // smooth in, so the crest lands full, not peaked
+        // Match the returning exhale's velocity at the cycle join, and settle at the crest.
+        let m = 3.0 * INHALE / REST;
+        let e = u * (m + u * (3.0 - 2.0 * m + u * (m - 2.0)));
         std::f32::consts::FRAC_PI_2 * e
     } else if t < INHALE + CREST {
         std::f32::consts::FRAC_PI_2 // the dwell
@@ -154,23 +215,29 @@ pub fn breathe_shape(phase: f32) -> f32 {
 #[must_use]
 #[allow(clippy::float_cmp)] // max is one of r/g/b by construction — exact routing, not approximation
 pub fn rgb_hue(c: Rgb) -> f32 {
+    let (hue, saturation, value) = rgb_to_hsv(c);
+    if saturation * value < 0.02 { 150.0 } else { hue }
+}
+
+/// HSV coordinates with the hue of every chromatic colour preserved.
+pub(crate) fn rgb_to_hsv(c: Rgb) -> (f32, f32, f32) {
     let r = f32::from(c.r) / 255.0;
     let g = f32::from(c.g) / 255.0;
     let b = f32::from(c.b) / 255.0;
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     let d = max - min;
-    if d < 0.02 {
-        return 150.0; // no chroma → default aurora green
-    }
-    let h = if max == r {
+    let h = if d == 0.0 {
+        0.0
+    } else if max == r {
         60.0 * ((g - b) / d).rem_euclid(6.0)
     } else if max == g {
         60.0 * ((b - r) / d + 2.0)
     } else {
         60.0 * ((r - g) / d + 4.0)
     };
-    h.rem_euclid(360.0)
+    let s = if max == 0.0 { 0.0 } else { d / max };
+    (h.rem_euclid(360.0), s, max)
 }
 
 /// Rotate a colour's HUE by `deg` degrees, preserving its saturation/value. A near-grey colour (no
@@ -180,13 +247,11 @@ pub fn jitter_hue(base: Rgb, deg: f32) -> Rgb {
     if deg == 0.0 {
         return base;
     }
-    let (rf, gf, bf) = (f32::from(base.r) / 255.0, f32::from(base.g) / 255.0, f32::from(base.b) / 255.0);
-    let max = rf.max(gf).max(bf);
-    let min = rf.min(gf).min(bf);
-    if max - min < 0.02 {
+    let (h, s, v) = rgb_to_hsv(base);
+    if s * v < 0.02 {
         return base; // no chroma → nothing to rotate
     }
-    Rgb::from_hsv(rgb_hue(base) + deg, (max - min) / max, max)
+    Rgb::from_hsv(h + deg, s, v)
 }
 
 #[cfg(test)]
@@ -210,10 +275,25 @@ mod tests {
 
     #[test]
     fn blend_tag_round_trips() {
-        for m in [Blend::Normal, Blend::Add, Blend::Screen] {
+        for m in [Blend::Normal, Blend::Add, Blend::Screen, Blend::Multiply, Blend::Cut] {
             assert_eq!(Blend::from_str(m.as_str()), m);
         }
         assert_eq!(Blend::from_str("nonsense"), Blend::Normal);
+    }
+
+    #[test]
+    fn layer_opacity_reveals_the_underlying_light_for_every_mode() {
+        let under = Rgb::new(40, 120, 200);
+        let over = Rgb::new(200, 80, 20);
+        for mode in [Blend::Normal, Blend::Add, Blend::Screen, Blend::Multiply, Blend::Cut] {
+            let blended = blend_px(under, over, mode);
+            assert_eq!(blend_px_opacity(under, over, mode, 0.0), under);
+            assert_eq!(blend_px_opacity(under, over, mode, 1.0), blended);
+            assert_eq!(blend_px_opacity(under, over, mode, 0.5), Rgb::lerp(under, blended, 0.5));
+        }
+        assert_eq!(blend_px(under, Rgb::new(255, 255, 255), Blend::Multiply), under);
+        assert_eq!(blend_px_opacity(under, Rgb::BLACK, Blend::Cut, 0.5), under);
+        assert_eq!(blend_px_opacity(under, Rgb::BLACK, Blend::Normal, 0.5), Rgb::lerp(under, Rgb::BLACK, 0.5));
     }
 
     #[test]
@@ -237,6 +317,11 @@ mod tests {
 
     #[test]
     fn breathe_shape_is_an_asymmetric_1_2_breath() {
+        let epsilon = 0.001;
+        let tau = std::f32::consts::TAU;
+        let left = (breathe_shape(tau) - breathe_shape(tau - epsilon)) / epsilon;
+        let right = (breathe_shape(epsilon) - breathe_shape(0.0)) / epsilon;
+        assert!((left - right).abs() < 0.01, "cycle velocity: {left} vs {right}");
         let n = 240;
         let vals: Vec<f32> = (0..=n)
             .map(|k| breathe_shape(std::f32::consts::TAU * k as f32 / n as f32))

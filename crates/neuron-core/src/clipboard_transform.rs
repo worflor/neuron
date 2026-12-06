@@ -146,7 +146,6 @@ pub fn pattern_from_example(prefix: &str, segment: &str, suffix: &str, name: &st
 
 /// Generate one regex with several ordered, named ranges and escaped fixed text between them.
 pub fn pattern_from_selections(sample: &str, variables: &[VariableSelection]) -> Result<String, TransformError> {
-    use std::fmt::Write as _;
     if variables.is_empty() { return Err(TransformError::InvalidOperation("mark at least one sample variable".into())); }
     let mut names = std::collections::HashSet::new();
     let mut pattern = String::new();
@@ -163,7 +162,7 @@ pub fn pattern_from_selections(sample: &str, variables: &[VariableSelection]) ->
         if !names.insert(variable.name.as_str()) { return Err(TransformError::InvalidOperation("capture names must be unique".into())); }
         pattern.push_str(&escape_regex_literal(&sample[cursor..start]));
         let fragment = variable_fragment(&sample[start..end], &variable.name, &variable.kind, &variable.delimiter)?;
-        let _ = write!(pattern,"(?P<{}>{fragment})", variable.name);
+        pattern.push_str(&format!("(?P<{}>{fragment})", variable.name));
         cursor = end;
     }
     pattern.push_str(&escape_regex_literal(&sample[cursor..]));
@@ -206,8 +205,19 @@ pub fn preview_regex(sample: &str, pattern: &str, replace: &str) -> Result<(bool
     validate_replacement(&regex, replace)?;
     let matched = regex.is_match(sample);
     let output = regex_replace(sample, pattern, replace)?;
-    Ok((matched, output.chars().take(512).collect()))
+    Ok((matched, truncate_preview(&output)))
 }
+
+fn truncate_preview(output: &str) -> String {
+    if output.chars().nth(PREVIEW_CHARS).is_none() {
+        return output.to_string();
+    }
+    let mut cut: String = output.chars().take(PREVIEW_CHARS).collect();
+    cut.push('…');
+    cut
+}
+
+const PREVIEW_CHARS: usize = 512;
 
 fn escape_regex_literal(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -326,7 +336,7 @@ fn transform_lines(input: &str, op: &TransformOp) -> Result<String, TransformErr
             let mut seen = std::collections::HashSet::new();
             owned.retain(|line| seen.insert(*line));
         }
-        _ => return Err(TransformError::InvalidOperation(format!("{op:?} is not a line operation"))),
+        _ => unreachable!(),
     }
     let mut out = BoundedString::new();
     for (index, line) in owned.iter().enumerate() {
@@ -531,11 +541,7 @@ fn url_encode(input: &str) -> Result<String, TransformError> {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
             out.push_char(byte as char)?;
         } else {
-            // Percent-encode without an intermediate `format!`: the two hex digits, bounded.
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            out.push_char('%')?;
-            out.push_char(HEX[(byte >> 4) as usize] as char)?;
-            out.push_char(HEX[(byte & 0xF) as usize] as char)?;
+            out.push_str(&format!("%{byte:02X}"))?;
         }
     }
     Ok(out.finish())
@@ -680,6 +686,17 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_preview_says_so() {
+        let (_, short) = preview_regex("abc", "b", "X").unwrap();
+        assert_eq!(short, "aXc");
+        let (_, long) = preview_regex(&"a".repeat(600), "zzz", "").unwrap();
+        assert_eq!(long.chars().count(), PREVIEW_CHARS + 1);
+        assert!(long.ends_with('…'));
+        let (_, exact) = preview_regex(&"a".repeat(PREVIEW_CHARS), "zzz", "").unwrap();
+        assert!(!exact.ends_with('…'));
+    }
+
+    #[test]
     fn macro_errors_and_oversize_results_fail_closed() {
         let op = [TransformOp::Macro { id: "rewrite".into() }];
         assert_eq!(apply_with("x", &op, |_, _| Err(TransformError::Macro("failed".into()))), Err(TransformError::Macro("failed".into())));
@@ -702,14 +719,14 @@ mod tests {
     fn multiple_example_variables_preserve_unicode_boundaries_and_names() {
         let sample = "id=42 · name=Zoë";
         let pattern = pattern_from_selections(sample, &[
-            VariableSelection { start_byte: 3, end_byte: 5, name: "id".into(), kind: "digits".into(), delimiter: String::new() },
-            VariableSelection { start_byte: 14, end_byte: 18, name: "person".into(), kind: "literal".into(), delimiter: String::new() },
+            VariableSelection { start_byte: 3, end_byte: 5, name: "id".into(), kind: "digits".into(), delimiter: "".into() },
+            VariableSelection { start_byte: 14, end_byte: 18, name: "person".into(), kind: "literal".into(), delimiter: "".into() },
         ]).unwrap();
         assert_eq!(pattern, r"id=(?P<id>\d+) · name=(?P<person>Zoë)");
         assert!(preview_regex(sample, &pattern, "${person}:${id}").unwrap().0);
         let invalid = [
-            VariableSelection { start_byte: 3, end_byte: 5, name: "same".into(), kind: "digits".into(), delimiter: String::new() },
-            VariableSelection { start_byte: 14, end_byte: 18, name: "same".into(), kind: "word".into(), delimiter: String::new() },
+            VariableSelection { start_byte: 3, end_byte: 5, name: "same".into(), kind: "digits".into(), delimiter: "".into() },
+            VariableSelection { start_byte: 14, end_byte: 18, name: "same".into(), kind: "word".into(), delimiter: "".into() },
         ];
         assert!(pattern_from_selections(sample, &invalid).is_err());
         assert!(pattern_from_selection("é", 1, 2, "x", "literal", "").is_err());

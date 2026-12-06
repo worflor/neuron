@@ -111,21 +111,6 @@ pub fn play(device: &str, steps: Vec<(Rumble, u64)>) -> bool {
     true
 }
 
-/// Announce that the device topology changed, so any cached join a haptic backend holds is dropped.
-///
-/// Portable on purpose: the hotplug watcher sees topology changes on every platform, while the
-/// motor-join cache behind this call only exists where a sink drives motors (today: Windows). A
-/// caller must not have to know which — it just says "the topology moved".
-pub fn topology_changed() {
-    // Windows drops its cached motor joins here.
-    #[cfg(windows)]
-    crate::hid_haptics::hid_topology_changed();
-    // Linux's uploaded force-feedback effects hold an effect slot and an open node; a pad that went
-    // away must stop rumbling rather than keep holding both until something else closes them.
-    #[cfg(target_os = "linux")]
-    crate::pad_rumble_linux::forget_all();
-}
-
 /// Stop every motor neuron can reach (app exit: a GameInput pad keeps whatever it was last told).
 pub fn stop_all() {
     for d in devices() {

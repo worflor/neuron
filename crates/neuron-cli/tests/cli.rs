@@ -277,21 +277,22 @@ fn dump_then_apply_reproduces_the_whole_setup_and_is_idempotent() {
     let file = write(&a.0, "setup.toml", &doc);
 
     let b = Root::new("dump_b");
-    let dry = b.json(&["apply", &file, "--dry-run"]);
+    assert!(b.fails(&["apply", &file, "--dry-run"]).contains("--allow-code"), "a macro the document adds needs consent");
+    let dry = b.json(&["apply", &file, "--dry-run", "--allow-code"]);
     assert_eq!(dry["applied"], false);
     assert!(b.json(&["profile", "list"])["profiles"].as_array().unwrap().is_empty(), "a dry run writes nothing");
 
-    let done = b.json(&["apply", &file]);
+    let done = b.json(&["apply", &file, "--allow-code"]);
     assert_eq!(done["applied"], true);
     assert_eq!(b.text(&["dump"]), doc, "the applied setup dumps back byte for byte");
-    let again = b.json(&["apply", &file]);
+    let again = b.json(&["apply", &file, "--allow-code"]);
     assert!(again["sections"].as_array().unwrap().iter().all(|s| s["status"] == "unchanged"), "a second apply changes nothing: {again}");
 
     // the JSON form of the same document applies too
     let json_doc = a.json(&["dump"]);
     let jfile = write(&a.0, "setup.json", &serde_json::to_string(&json_doc).unwrap());
     let c = Root::new("dump_c");
-    c.json(&["apply", &jfile]);
+    c.json(&["apply", &jfile, "--allow-code"]);
     assert_eq!(c.text(&["dump"]), doc);
 
     // a broken document is refused whole
@@ -363,4 +364,162 @@ fn usage_errors_exit_2_in_plain_words_and_json() {
     assert_eq!(o.status.code(), Some(2));
     let err: Value = serde_json::from_slice(&o.stderr).unwrap();
     assert!(err["error"].as_str().unwrap().contains("expected a whole number"), "{err}");
+}
+
+/// Every file under the run root, by path relative to it, with its bytes.
+fn snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(dir: &Path, root: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, root, out);
+            } else if let Ok(b) = std::fs::read(&p) {
+                out.insert(p.strip_prefix(root).unwrap().to_path_buf(), b);
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// CLI.md: "Nothing is written on a rejected command." Each command below is rejected, and the
+/// whole run root must be byte-for-byte what it was. A rejection that writes half its change first
+/// (the gain before a bad `--mute`) or pads a file (`wedge clear 5000`) fails here.
+#[test]
+fn a_rejected_command_writes_nothing() {
+    let r = Root::new("reject");
+    r.json(&["bind", "add", "--trigger", "mouse:4", "--action", "key:f5"]);
+    r.json(&["profile", "new", "game"]);
+    r.json(&["profile", "set", "game", "dpi=1600"]);
+    r.json(&["cast", "set", "--sectors", "8"]);
+    r.json(&["cast", "wedge", "set", "0", "--action", "key:1"]);
+    r.json(&["profile", "route", "add", "valorant", "game"]);
+    let before = snapshot(&r.0);
+    let rejected: &[&[&str]] = &[
+        &["bind", "add", "--trigger", "mouse:5", "--action", "mouse:rigth"],
+        &["bind", "add", "--trigger", "mouse:5", "--action", "system:slep"],
+        &["bind", "add", "--trigger", "mouse:5", "--action", "kill:hovr"],
+        &["bind", "add", "--trigger", "nonsense:5", "--action", "key:f5"],
+        &["bind", "rm", "7"],
+        &["cast", "wedge", "clear", "5000"],
+        &["cast", "wedge", "set", "9", "--action", "echo"],
+        &["cast", "set", "--sectors", "2"],
+        &["profile", "set", "game", "dpi=5"],
+        &["profile", "set", "game", "brightness=250"],
+        &["profile", "save", "fresh", "--dpi", "5"],
+        &["profile", "new", "game"],
+        &["profile", "delete", "nope", "--yes"],
+        &["profile", "route", "add", "valorant", "no-such-profile"],
+        &["feel", "timing", "--hold-ms", "0"],
+        &["config", "app", "set", "notif_volume", "loud"],
+    ];
+    for args in rejected {
+        let o = r.cmd(args);
+        assert!(!o.status.success(), "neuron {args:?} should be rejected");
+        assert!(snapshot(&r.0) == before, "neuron {args:?} was rejected but changed the run root");
+    }
+}
+
+/// A binds file this build can't read (one rule from a newer build) must survive every bind edit
+/// byte for byte: the edit is refused rather than saving the one new rule over all of them.
+#[test]
+fn an_unreadable_binds_file_survives_every_edit() {
+    let r = Root::new("unreadable");
+    r.json(&["bind", "add", "--trigger", "mouse:4", "--action", "key:f5"]);
+    let rules = r.0.join("profiles").join("gui.rules.toml");
+    let mut body = std::fs::read_to_string(&rules).unwrap();
+    body.push_str("\n[[rules]]\ntrigger = { type = \"from-a-newer-build\" }\naction = { type = \"noop\" }\n");
+    std::fs::write(&rules, &body).unwrap();
+    for args in [
+        &["bind", "add", "--trigger", "mouse:5", "--action", "key:f6"][..],
+        &["bind", "hold", "set", "--trigger", "mouse:5"],
+        &["sniper", "--trigger", "mouse:5", "--dpi", "400"],
+        &["bind", "rm", "0"],
+    ] {
+        let _ = r.cmd(args);
+        assert_eq!(std::fs::read_to_string(&rules).unwrap(), body, "neuron {args:?} rewrote a binds file it couldn't read");
+    }
+}
+
+/// The whole exchange, between two run roots (two people): Mira saves a look and shares its code;
+/// Jules inspects it (nothing written), keeps it, keeps it again (recognised), and a different look
+/// under the same name lands beside it, never on top.
+#[test]
+fn a_shared_effect_travels_between_two_people() {
+    let mira = Root::new("share-mira");
+    mira.json(&["profile", "new", "dusk"]);
+    mira.json(&["light", "stack", "add", "--profile", "dusk", "--preset", "fire"]);
+    mira.json(&["light", "saved", "save", "Dusk", "--profile", "dusk"]);
+    let shared = mira.json(&["share", "effect", "dusk", "--credit", "Mira", "--note", "warmer at night"]);
+    let code = shared["code"].as_str().unwrap().to_string();
+    assert!(code.starts_with("neuron-share:v1:"));
+    assert_eq!(shared["fits_a_message"], true);
+
+    let jules = Root::new("share-jules");
+    let before = snapshot(&jules.0);
+    let seen = jules.json(&["share", "inspect", &format!("here you go: {code} enjoy")]);
+    assert_eq!(seen["kind"], "effect");
+    assert_eq!(seen["name"], "Dusk");
+    assert_eq!(seen["credit"], "Mira");
+    assert_eq!(seen["keep"]["would_save_as"], "Dusk");
+    assert!(snapshot(&jules.0) == before, "inspecting a share wrote something");
+    assert_eq!(jules.json(&["share", "keep", &code, "--dry-run"])["would_save_as"], "Dusk");
+    assert!(snapshot(&jules.0) == before, "a dry run wrote something");
+
+    assert_eq!(jules.json(&["share", "keep", &code])["saved"], "dusk");
+    assert_eq!(jules.json(&["share", "keep", &code])["already_saved"], "dusk");
+
+    // the same name, a different look: it lands beside the first
+    mira.json(&["light", "stack", "add", "--profile", "dusk", "--preset", "aurora"]);
+    mira.json(&["light", "saved", "save", "Dusk", "--profile", "dusk"]);
+    let second = mira.json(&["share", "effect", "dusk"])["code"].as_str().unwrap().to_string();
+    assert_eq!(jules.json(&["share", "keep", &second])["saved"], "dusk-2");
+    let listed = jules.json(&["light", "saved", "list"]);
+    assert_eq!(listed["effects"].as_array().map(Vec::len), Some(2), "{listed}");
+
+    // a damaged code is refused, and writes nothing
+    let mid = snapshot(&jules.0);
+    let cut = &code[..code.len() - 5];
+    assert!(jules.fails(&["share", "keep", cut]).contains("couldn't read this share"));
+    assert!(snapshot(&jules.0) == mid);
+
+    // a file carries the same thing
+    let file = jules.0.join("dusk.neuronshare");
+    mira.json(&["share", "effect", "dusk", "--file", file.to_str().unwrap()]);
+    assert_eq!(jules.json(&["share", "keep", &format!("@{}", file.display())])["already_saved"], "dusk-2");
+}
+
+/// A palette's life: saved from a layer, used in another, shared to someone who keeps it as an
+/// imported palette with its credit, then renamed, moved and deleted there, never over another.
+#[test]
+fn palettes_are_kept_shared_and_managed() {
+    let mira = Root::new("pal-mira");
+    mira.json(&["profile", "new", "p"]);
+    mira.json(&["light", "stack", "add", "--profile", "p", "--preset", "fire"]);
+    mira.json(&["light", "stack", "add", "--profile", "p", "--preset", "aurora"]);
+    assert_eq!(mira.json(&["palette", "save", "Ember", "--layer", "0", "--profile", "p"])["saved"], "Ember");
+    assert_eq!(mira.json(&["palette", "save", "again", "--layer", "0", "--profile", "p"])["already_saved"], "Ember");
+    mira.json(&["palette", "use", "Ember", "--layer", "1", "--profile", "p"]);
+    let stack = mira.json(&["light", "stack", "list", "--profile", "p"]);
+    assert_eq!(stack["layers"][0]["spectrum"], stack["layers"][1]["spectrum"], "the palette went into layer 1");
+    let code = mira.json(&["share", "palette", "Ember", "--credit", "Mira"])["code"].as_str().unwrap().to_string();
+
+    let jules = Root::new("pal-jules");
+    jules.json(&["profile", "new", "q"]);
+    jules.json(&["light", "stack", "add", "--profile", "q", "--preset", "comet"]);
+    jules.json(&["palette", "save", "Ember", "--layer", "0", "--profile", "q"]);
+    assert_eq!(jules.json(&["share", "keep", &code])["saved"], "Ember 2", "a taken name gets the next free one");
+    let lib = jules.json(&["palette", "list"]);
+    assert_eq!(lib["library"][1]["origin"], "imported");
+    assert_eq!(lib["library"][1]["credit"], "Mira");
+    assert!(jules.fails(&["palette", "rename", "Ember 2", "ember"]).contains("already"));
+    jules.json(&["palette", "rename", "Ember 2", "Mira's ember"]);
+    jules.json(&["palette", "mv", "Mira's ember", "0"]);
+    assert_eq!(jules.json(&["palette", "list"])["library"][0]["name"], "Mira's ember");
+    assert!(jules.fails(&["palette", "rm", "Ember"]).contains("--yes"));
+    jules.json(&["palette", "rm", "Ember", "--yes"]);
+    assert_eq!(jules.json(&["palette", "list"])["library"].as_array().map(Vec::len), Some(1));
+    // the built-in ramps share and use by name too
+    assert!(jules.json(&["share", "palette", "sunset"])["code"].as_str().unwrap().starts_with("neuron-share:v1:"));
 }

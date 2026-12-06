@@ -36,7 +36,7 @@
 
 use crate::lighting::Rgb;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::f32::consts::TAU;
+use std::time::Duration;
 
 // ───────────────────────────────────────── enums ─────────────────────────────────────────
 
@@ -125,9 +125,74 @@ impl Loop {
     }
 }
 
+/// How a [`Palette`] behaves when sampled outside the [0, 1] stop range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BoundaryMode {
+    /// Clamp to the nearest endpoint (0.0 or 1.0). Default for open gradients.
+    #[default]
+    Clamp,
+    /// Reflect back and forth smoothly across boundaries.
+    PingPong,
+    /// A periodic reflection with zero velocity at either endpoint.
+    SmoothMirror,
+    /// Wrap periodically in [0, 1) (modulo 1.0).
+    Wrap,
+}
+
+impl BoundaryMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BoundaryMode::Clamp => "clamp",
+            BoundaryMode::PingPong => "pingpong",
+            BoundaryMode::SmoothMirror => "smoothmirror",
+            BoundaryMode::Wrap => "wrap",
+        }
+    }
+
+    #[must_use]
+    #[allow(clippy::should_implement_trait)] // Unknown names preserve the default boundary mode.
+    pub fn from_str(s: &str) -> BoundaryMode {
+        match s.to_ascii_lowercase().as_str() {
+            "pingpong" | "ping-pong" => BoundaryMode::PingPong,
+            "smoothmirror" | "smooth-mirror" => BoundaryMode::SmoothMirror,
+            "wrap" => BoundaryMode::Wrap,
+            _ => BoundaryMode::Clamp,
+        }
+    }
+
+    /// Map a coordinate `u` according to this boundary mode into 0.0..=1.0.
+    #[must_use]
+    pub fn map(self, u: f32) -> f32 {
+        match self {
+            BoundaryMode::Clamp => u.clamp(0.0, 1.0),
+            BoundaryMode::Wrap => u.rem_euclid(1.0),
+            BoundaryMode::SmoothMirror => (1.0 - (u.rem_euclid(1.0) * std::f32::consts::TAU).cos()) * 0.5,
+            BoundaryMode::PingPong => {
+                let u2 = u.rem_euclid(2.0);
+                if u2 > 1.0 {
+                    2.0 - u2
+                } else {
+                    u2
+                }
+            }
+        }
+    }
+}
+
+/// Coordinate topology and an optional explicit palette boundary policy.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PaletteSampling {
+    pub cyclic: bool,
+    pub boundary: Option<BoundaryMode>,
+}
+
 /// How a [`Palette`] interpolates COLOUR between its stops. The default is raw RGB (predictable,
-/// preserves every existing preset's look); [`Interp::Hsv`] is the opt-in perceptual path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+/// preserves every existing preset's look); [`Interp::Hsv`] is the opt-in perceptual path; [`Interp::Oklab`]
+/// provides perceptually uniform lightness and uniform chroma.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Interp {
     /// Linear RGB lerp between stops — predictable and cheap, but a red→blue blend sags through a
     /// muddy, desaturated purple at the midpoint. The default so no preset's look changes.
@@ -135,7 +200,11 @@ pub enum Interp {
     Rgb,
     /// HSV interpolation taking the SHORTEST hue path between stops (so red→blue rounds through vivid
     /// magenta, never grey) with saturation/value lerped linearly — vivid like the built-in rainbow.
+    /// Uses CSS Color 4 Powerless Hue Model so achromatic stops borrow their chromatic neighbor's hue.
     Hsv,
+    /// Perceptually uniform Oklab interpolation with gamut mapping. Preserves perceived lightness and
+    /// hue across subtle gradients without midpoint lightness dips or oversaturation.
+    Oklab,
 }
 
 impl Interp {
@@ -144,6 +213,7 @@ impl Interp {
         match self {
             Interp::Rgb => "rgb",
             Interp::Hsv => "hsv",
+            Interp::Oklab => "oklab",
         }
     }
 
@@ -153,6 +223,7 @@ impl Interp {
     pub fn from_str(s: &str) -> Interp {
         match s.to_ascii_lowercase().as_str() {
             "hsv" => Interp::Hsv,
+            "oklab" => Interp::Oklab,
             _ => Interp::Rgb,
         }
     }
@@ -309,7 +380,7 @@ impl Palette {
                     let (a, b) = (w[0], w[1]);
                     if u >= a.at && u <= b.at {
                         let span = b.at - a.at;
-                        let f = if span > 1e-6 { (u - a.at) / span } else { 0.0 };
+                        let f = if span > 0.0 { (u - a.at) / span } else { 0.0 };
                         return blend_stops(a.col, b.col, f, self.interp);
                     }
                 }
@@ -318,30 +389,61 @@ impl Palette {
         }
     }
 
+    /// Sample the palette stops at coordinate `u`, mapping it through [`BoundaryMode`].
+    #[must_use]
+    pub fn sample_with_boundary(&self, u: f32, mode: BoundaryMode) -> Rgb {
+        self.sample(mode.map(u))
+    }
+
+    /// Sample the palette at `(t, u)` with high-precision [`Duration`] timing, applying its [`Motion`].
+    #[must_use]
+    pub fn at_time(&self, t: Duration, u: f32) -> Rgb {
+        self.at_time_sampled(t, u, false, None)
+    }
+
+    /// Apply motion before resolving the coordinate's topology and optional boundary override.
+    #[must_use]
+    pub fn at_time_sampled(&self, t: Duration, u: f32, cyclic: bool, boundary: Option<BoundaryMode>) -> Rgb {
+        let t_sec = t.as_secs_f64();
+        let moving = matches!(self.motion, Motion::Drift { .. } | Motion::Flow { .. });
+        let closed = self.stops.first().zip(self.stops.last()).is_some_and(|(a, b)| a.col == b.col);
+        let mode = boundary.unwrap_or(if cyclic || moving {
+            if closed { BoundaryMode::Wrap } else { BoundaryMode::PingPong }
+        } else { BoundaryMode::Clamp });
+        let sample = |coordinate| self.sample(mode.map(if cyclic && boundary.is_none() && mode == BoundaryMode::PingPong {
+            coordinate * 2.0
+        } else { coordinate }));
+        match self.motion {
+            Motion::Hold => sample(u),
+            Motion::Drift { speed } => {
+                let offset = t_sec * f64::from(speed);
+                if mode == BoundaryMode::Clamp {
+                    return self.sample((f64::from(u) + offset).clamp(0.0, 1.0) as f32);
+                }
+                sample(u + offset.rem_euclid(2.0) as f32)
+            }
+            Motion::Cycle { speed } => {
+                let col = sample(u);
+                let deg = (t_sec * (speed as f64) * 360.0).rem_euclid(360.0) as f32;
+                crate::effects::jitter_hue(col, deg)
+            }
+            Motion::Breathe { speed, depth } => {
+                let col = sample(u);
+                let d = depth.clamp(0.0, 1.0);
+                let tau = std::f64::consts::TAU;
+                let phase = (t_sec * tau * (speed as f64) + tau / 3.0).rem_euclid(tau) as f32;
+                let f = 1.0 - d * 0.5 * (1.0 - crate::effects::breathe_shape(phase));
+                col.scale_f(f)
+            }
+            Motion::Flow { speed, chaos } => sample(flow_u_time(u, t, speed, chaos)),
+        }
+    }
+
     /// Sample the palette at `(t, u)`, applying its [`Motion`]. This is the per-frame colour program:
     /// Drift/Flow shift the lookup `u`; Cycle rotates the sampled hue; Breathe modulates brightness.
     #[must_use]
     pub fn at(&self, t: f32, u: f32) -> Rgb {
-        match self.motion {
-            Motion::Hold => self.sample(u),
-            Motion::Drift { speed } => self.sample((u + t * speed).rem_euclid(1.0)),
-            Motion::Cycle { speed } => {
-                let col = self.sample(u);
-                // reuse the comet hue-rotate (no-ops on a near-grey colour, which has no hue to turn)
-                crate::effects::jitter_hue(col, (t * speed * 360.0).rem_euclid(360.0))
-            }
-            Motion::Breathe { speed, depth } => {
-                let col = self.sample(u);
-                let d = depth.clamp(0.0, 1.0);
-                // asymmetric breathe (quick inhale, crest hold, long relax) dip in [1-d, 1]: full
-                // bright at the crest, dimmed by `depth` at the trough. Phase is shifted a third of a
-                // cycle so the crest (not the zero-crossing) sits at t=0, as the old cos did — but the
-                // shape's positive-shifted mean means this reads a touch brighter overall than cosine.
-                let f = 1.0 - d * 0.5 * (1.0 - crate::effects::breathe_shape(t * TAU * speed + TAU / 3.0));
-                col.scale_f(f)
-            }
-            Motion::Flow { speed, chaos } => self.sample(flow_u(u, t, speed, chaos)),
-        }
+        self.at_time(Duration::from_secs_f32(t.max(0.0)), u)
     }
 
     // ── editing (the gradient-strip editor) — keep the stops sorted ascending by `at` ──────────
@@ -375,6 +477,9 @@ impl Palette {
     /// can keep the moved stop selected).
     pub fn move_stop(&mut self, idx: usize, at: f32) -> usize {
         if idx >= self.stops.len() {
+            return idx;
+        }
+        if !at.is_finite() {
             return idx;
         }
         let mut s = self.stops.remove(idx);
@@ -422,6 +527,28 @@ impl Frame {
 pub struct Spectrum {
     pub seq: Vec<Frame>,
     pub play: Loop,
+}
+
+/// Borrowed timeline selection; sampling preserves the spectrum's exact interpolation order.
+pub struct PreparedSpectrumContext<'a> {
+    current: Option<&'a Palette>,
+    previous: Option<&'a Palette>,
+    t: Duration,
+    mix: f32,
+}
+
+impl PreparedSpectrumContext<'_> {
+    #[must_use]
+    pub fn at(&self, u: f32) -> Rgb {
+        self.at_with_sampling(u, false, None)
+    }
+
+    #[must_use]
+    pub fn at_with_sampling(&self, u: f32, cyclic: bool, boundary: Option<BoundaryMode>) -> Rgb {
+        let Some(current) = self.current else { return Rgb::BLACK; };
+        let this = current.at_time_sampled(self.t, u, cyclic, boundary);
+        self.previous.map_or(this, |previous| Rgb::lerp(previous.at_time_sampled(self.t, u, cyclic, boundary), this, self.mix))
+    }
 }
 
 impl Default for Spectrum {
@@ -494,33 +621,36 @@ impl Spectrum {
     }
 
     /// Sample the colour at animation time `t` (seconds) for the spectrum coordinate `u` (0..1).
-    ///
-    /// Resolution: total duration `Σ(hold+fade)` -> a forward position under `play` (Once clamps, Loop
-    /// wraps, `PingPong` reflects) -> the active frame + the eased crossfade with the previous frame
-    /// during its `fade` window -> each frame's palette is sampled WITH its motion at `t` -> the two are
-    /// blended by the eased fade factor. Fully N-generic; O(stops) per call.
+    /// Sample the spectrum program at `(t, u)` with high-precision [`Duration`] timing.
     #[must_use]
-    pub fn at(&self, t: f32, u: f32) -> Rgb {
+    pub fn at_time(&self, t: Duration, u: f32) -> Rgb {
+        self.prepare(t).at(u)
+    }
+
+    /// Resolve the timeline once for all cells in a presentation frame.
+    #[must_use]
+    pub fn prepare(&self, t: Duration) -> PreparedSpectrumContext<'_> {
         let n = self.seq.len();
         if n == 0 {
-            return Rgb::BLACK;
+            return PreparedSpectrumContext { current: None, previous: None, t, mix: 1.0 };
         }
         if n == 1 {
-            return self.seq[0].palette.at(t, u);
+            return PreparedSpectrumContext { current: Some(&self.seq[0].palette), previous: None, t, mix: 1.0 };
         }
         // total cycle duration (each frame occupies hold + fade seconds)
-        let dur = |f: &Frame| f.hold.max(0.0) + f.fade.max(0.0);
-        let total: f32 = self.seq.iter().map(dur).sum();
+        let dur = |f: &Frame| f64::from(f.hold.max(0.0)) + f64::from(f.fade.max(0.0));
+        let total: f64 = self.seq.iter().map(dur).sum();
         if total <= 1e-6 {
             // degenerate timing (all-zero durations) — nothing to advance through; show the first frame.
-            return self.seq[0].palette.at(t, u);
+            return PreparedSpectrumContext { current: Some(&self.seq[0].palette), previous: None, t, mix: 1.0 };
         }
+        let t_sec = t.as_secs_f64();
         // map t -> a forward position p in [0, total]
         let p = match self.play {
-            Loop::Once => t.clamp(0.0, total),
-            Loop::Loop => t.rem_euclid(total),
+            Loop::Once => t_sec.clamp(0.0, total),
+            Loop::Loop => t_sec.rem_euclid(total),
             Loop::PingPong => {
-                let q = t.rem_euclid(2.0 * total);
+                let q = t_sec.rem_euclid(2.0 * total);
                 if q <= total {
                     q
                 } else {
@@ -543,8 +673,8 @@ impl Spectrum {
             acc += d;
         }
         let frame = &self.seq[i];
-        let this = frame.palette.at(t, u);
-        let fade = frame.fade.max(0.0);
+        let mut prepared = PreparedSpectrumContext { current: Some(&frame.palette), previous: None, t, mix: 1.0 };
+        let fade = frame.fade.max(0.0) as f64;
         if fade > 1e-6 && local < fade {
             // the previous frame to crossfade in FROM. Loop wraps (frame 0's prev is the last frame) so
             // the loop seam is seamless; Once/PingPong have no wrap at frame 0 (it simply appears).
@@ -553,12 +683,20 @@ impl Spectrum {
                 Loop::Once | Loop::PingPong => i.checked_sub(1),
             };
             if let Some(pi) = prev_idx {
-                let prev = self.seq[pi].palette.at(t, u);
-                let f = frame.ease.apply(local / fade);
-                return Rgb::lerp(prev, this, f);
+                prepared.previous = Some(&self.seq[pi].palette);
+                prepared.mix = frame.ease.apply((local / fade) as f32);
             }
         }
-        this
+        prepared
+    }
+
+    /// Sample the spectrum program at `(t, u)`. If `seq` has 1 frame, its palette is sampled with its
+    /// motion at `t`; if >1 frame, resolves the timeline: which frame is active under `play`, whether it's
+    /// during its `fade` window -> each frame's palette is sampled WITH its motion at `t` -> the two are
+    /// blended by the eased fade factor. Fully N-generic; O(stops) per call.
+    #[must_use]
+    pub fn at(&self, t: f32, u: f32) -> Rgb {
+        self.at_time(Duration::from_secs_f32(t.max(0.0)), u)
     }
 }
 
@@ -576,6 +714,117 @@ pub fn rainbow() -> Spectrum {
     ])
 }
 
+/// Named gradient presets for the spectrum editor's base-colour row: `(name, colours)` laid evenly
+/// across 0..1. `fire`, `aurora` and `thermal` mirror the stock Heat/Flow ramps so "fire on everything"
+/// is the same fire the patterns ship; `meadow` is Wildlife's meadow palette; `bubble` is a soap film,
+/// the colours of thin-film interference (n = 1.33, thickness 100-330 nm, normal incidence, CIE 1931
+/// observer, saturation x0.8).
+/// A named, immutable RGB stop list used by the gradient catalog.
+pub type GradientPreset = (&'static str, &'static [(u8, u8, u8)]);
+pub const GRADIENT_PRESETS: &[GradientPreset] = &[
+    ("rainbow", &[(255, 0, 0), (255, 255, 0), (0, 255, 0), (0, 255, 255), (0, 0, 255), (255, 0, 255), (255, 0, 0)]),
+    ("fire", &[(180, 0, 0), (255, 90, 0), (255, 210, 40), (255, 255, 220)]),
+    ("aurora", &[(0, 200, 120), (0, 180, 200), (40, 80, 255), (150, 60, 220)]),
+    ("thermal", &[(72, 6, 2), (190, 22, 0), (255, 96, 0), (255, 200, 46), (255, 255, 255)]),
+    ("sunset", &[(52, 22, 104), (150, 34, 120), (232, 66, 98), (255, 138, 62), (255, 214, 140)]),
+    ("meadow", &[(12, 45, 34), (67, 190, 116), (206, 229, 128)]),
+    ("tidepool", &[(6, 24, 50), (8, 74, 122), (18, 168, 204), (120, 244, 226), (240, 253, 255)]),
+    ("bubble", &[(253, 249, 236), (244, 214, 143), (191, 109, 45), (77, 40, 178), (29, 173, 227), (192, 239, 191), (237, 220, 33)]),
+];
+
+/// The index of the gradient preset called `name`.
+#[must_use]
+pub fn gradient_index(name: &str) -> Option<usize> {
+    GRADIENT_PRESETS.iter().position(|g| g.0 == name)
+}
+
+/// The preset at `idx` as a palette (RGB blend, no motion), or `None` out of range.
+#[must_use]
+pub fn gradient_preset(idx: usize) -> Option<Palette> {
+    GRADIENT_PRESETS
+        .get(idx)
+        .map(|(_, cols)| Palette::gradient(cols.iter().map(|&(r, g, b)| Rgb::new(r, g, b)).collect()))
+}
+
+/// Named solids for [`palette_name`]: the nearest (by RGB distance) names a single colour.
+const COLOUR_NAMES: &[(&str, (u8, u8, u8))] = &[
+    ("black", (0, 0, 0)), ("white", (255, 255, 255)), ("grey", (128, 128, 128)),
+    ("red", (230, 30, 40)), ("crimson", (190, 0, 30)), ("orange", (255, 140, 0)),
+    ("amber", (255, 191, 0)), ("yellow", (255, 230, 0)), ("lime", (150, 230, 30)),
+    ("green", (40, 200, 70)), ("mint", (74, 242, 176)), ("teal", (0, 160, 160)),
+    ("cyan", (0, 220, 240)), ("sky", (100, 190, 255)), ("blue", (20, 90, 255)),
+    ("indigo", (70, 40, 200)), ("violet", (170, 80, 240)), ("magenta", (240, 40, 220)),
+    ("pink", (255, 90, 150)), ("brown", (120, 70, 30)),
+];
+
+/// A short palette label, including stock effect ramps and close edits of named gradients.
+/// Motion does not change the colour name; modified gradients retain an explicit edited suffix.
+#[must_use]
+pub fn palette_name(p: &Palette) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
+    let distance = |a: Rgb, b: (u8, u8, u8)| {
+        (i32::from(a.r) - i32::from(b.0)).abs().max((i32::from(a.g) - i32::from(b.1)).abs()).max((i32::from(a.b) - i32::from(b.2)).abs())
+    };
+    if let Some(only) = p.stops.first().filter(|first| p.stops.iter().all(|s| s.col == first.col)) {
+        let d = |n: &(u8, u8, u8)| {
+            let (dr, dg, db) = (i32::from(only.col.r) - i32::from(n.0), i32::from(only.col.g) - i32::from(n.1), i32::from(only.col.b) - i32::from(n.2));
+            dr * dr + dg * dg + db * db
+        };
+        return Cow::Borrowed(COLOUR_NAMES.iter().min_by_key(|(_, c)| d(c)).map_or("custom", |(n, _)| n));
+    }
+    // Effect ramps are established palettes too, including heat's dark foot and nonuniform stops.
+    static STOCK_RAMPS: std::sync::OnceLock<Vec<(&'static str, Palette)>> = std::sync::OnceLock::new();
+    let stock_ramps = STOCK_RAMPS.get_or_init(|| {
+        [("fire", "fire"), ("typingheat", "thermal"), ("cascade", "cascade"),
+            ("comet", "comet"), ("audiometer", "meter"), ("pulse", "pulse"),
+            ("tidepool", "tidepool")].into_iter().filter_map(|(slug, name)| {
+            let def = crate::pattern::preset_by_slug(slug)?;
+            (def.spectrum)().seq.into_iter().next().map(|frame| (name, frame.palette))
+        }).collect()
+    });
+    for (name, palette) in stock_ramps {
+        if p.stops == palette.stops && p.interp == palette.interp {
+            return Cow::Borrowed(name);
+        }
+    }
+    let mut closest: Option<(&str, i32)> = None;
+    for (name, cols) in GRADIENT_PRESETS {
+        let n = cols.len();
+        if p.stops.len() == n
+            && p.stops.iter().enumerate().all(|(i, s)| distance(s.col, cols[i]) <= 2 && (s.at - even_pos(i, n)).abs() < 0.01)
+            && p.interp == Interp::Rgb
+        {
+            return Cow::Borrowed(name);
+        }
+        let stops = if p.stops.len() == n + 1 && p.stops[0].col.r.max(p.stops[0].col.g).max(p.stops[0].col.b) <= 24 {
+            &p.stops[1..]
+        } else {
+            p.stops.as_slice()
+        };
+        if stops.len() == n {
+            let (largest, score) = stops.iter().zip(*cols).fold((0, 0), |(largest, score), (s, &c)| {
+                let d = distance(s.col, c);
+                (largest.max(d), score + d)
+            });
+            if largest <= 48 && closest.is_none_or(|(_, best)| score < best) {
+                closest = Some((name, score));
+            }
+        }
+    }
+    for (name, reference) in stock_ramps {
+        if p.stops.len() == reference.stops.len() {
+            let (largest, score) = p.stops.iter().zip(&reference.stops).fold((0, 0), |(largest, score), (s, r)| {
+                let d = distance(s.col, (r.col.r, r.col.g, r.col.b));
+                (largest.max(d), score + d)
+            });
+            if largest <= 48 && closest.is_none_or(|(_, best)| score < best) {
+                closest = Some((name, score));
+            }
+        }
+    }
+    closest.map_or(Cow::Borrowed("custom"), |(name, _)| Cow::Owned(format!("{name} · edited")))
+}
+
 // ─────────────────────────────────────── helpers ─────────────────────────────────────────
 
 /// Blend two stop colours by factor `f` (0..1) in the chosen [`Interp`] space — the one place the
@@ -584,25 +833,28 @@ fn blend_stops(a: Rgb, b: Rgb, f: f32, interp: Interp) -> Rgb {
     match interp {
         Interp::Rgb => Rgb::lerp(a, b, f),
         Interp::Hsv => hsv_lerp_short(a, b, f),
+        Interp::Oklab => oklab_lerp(a, b, f),
     }
 }
 
-/// Decompose an [`Rgb`] into (hue°, saturation 0..1, value 0..1). Hue reuses [`rgb_hue`](crate::effects::rgb_hue)
-/// (which falls back to a stable aurora-green for an achromatic colour, so the short-path stays defined).
-fn rgb_to_hsv(c: Rgb) -> (f32, f32, f32) {
-    let (r, g, b) = (f32::from(c.r) / 255.0, f32::from(c.g) / 255.0, f32::from(c.b) / 255.0);
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let s = if max <= 0.0 { 0.0 } else { (max - min) / max };
-    (crate::effects::rgb_hue(c), s, max)
-}
-
-/// Interpolate two colours in HSV, taking the SHORTEST way round the hue wheel (so red↔blue rounds
-/// through magenta, not through the muddy grey an RGB lerp produces). Saturation/value lerp linearly.
+/// Interpolate two colours in HSV, taking the SHORTEST way round the hue wheel.
+/// An achromatic stop inherits the hue of its chromatic neighbour.
 fn hsv_lerp_short(a: Rgb, b: Rgb, f: f32) -> Rgb {
+    use crate::effects::rgb_to_hsv;
     let f = f.clamp(0.0, 1.0);
-    let (ha, sa, va) = rgb_to_hsv(a);
-    let (hb, sb, vb) = rgb_to_hsv(b);
+    let (mut ha, sa, va) = rgb_to_hsv(a);
+    let (mut hb, sb, vb) = rgb_to_hsv(b);
+
+    const ACHROMATIC_THRESH: f32 = 1e-4;
+    let a_achromatic = sa < ACHROMATIC_THRESH;
+    let b_achromatic = sb < ACHROMATIC_THRESH;
+
+    if a_achromatic && !b_achromatic {
+        ha = hb;
+    } else if b_achromatic && !a_achromatic {
+        hb = ha;
+    }
+
     // shortest signed hue delta in (-180, 180], so we cross the nearer arc of the wheel.
     let mut dh = hb - ha;
     if dh > 180.0 {
@@ -616,6 +868,88 @@ fn hsv_lerp_short(a: Rgb, b: Rgb, f: f32) -> Rgb {
     Rgb::from_hsv(h, s, v)
 }
 
+/// Convert an [`Rgb`] to OKLab (L, a, b) colour space coordinates.
+#[must_use]
+pub fn rgb_to_oklab(c: Rgb) -> (f32, f32, f32) {
+    let [r, g, b] = c.to_linear();
+    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    (
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    )
+}
+
+/// Whether an OKLab colour is one sRGB can show without changing it.
+#[must_use]
+pub fn oklab_in_gamut(l: f32, a: f32, b: f32) -> bool {
+    let l_ = (l + 0.396_337_78 * a + 0.215_803_76 * b).powi(3);
+    let m_ = (l - 0.105_561_346 * a - 0.063_854_17 * b).powi(3);
+    let s_ = (l - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);
+    let linear = [
+        4.076_741_7 * l_ - 3.307_711_6 * m_ + 0.230_969_93 * s_,
+        -1.268_438 * l_ + 2.609_757_4 * m_ - 0.341_319_4 * s_,
+        -0.004_196_086_3 * l_ - 0.703_418_6 * m_ + 1.707_614_7 * s_,
+    ];
+    // half an 8-bit step of slack, so a colour that came from sRGB counts as inside
+    linear.iter().all(|v| (-0.002..=1.002).contains(v))
+}
+
+/// Convert OKLab (L, a, b) to sRGB with hue-preserving chroma reduction for out-of-gamut colours.
+#[must_use]
+#[allow(clippy::manual_range_contains)] // Explicit comparisons preserve the existing NaN behavior.
+pub fn oklab_to_rgb(l: f32, a: f32, b: f32) -> Rgb {
+    let l_clamped = l.clamp(0.0, 1.0);
+    let l_ = (l_clamped + 0.396_337_78 * a + 0.215_803_76 * b).powi(3);
+    let m_ = (l_clamped - 0.105_561_346 * a - 0.063_854_17 * b).powi(3);
+    let s_ = (l_clamped - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);
+
+    let mut r_lin = 4.076_741_7 * l_ - 3.307_711_6 * m_ + 0.230_969_93 * s_;
+    let mut g_lin = -1.268_438 * l_ + 2.609_757_4 * m_ - 0.341_319_4 * s_;
+    let mut b_lin = -0.004_196_086_3 * l_ - 0.703_418_6 * m_ + 1.707_614_7 * s_;
+
+    // Conversion roundoff at the gamut boundary is far smaller than one sRGB code value.
+    const GAMUT_ROUNDOFF: f32 = 5e-6;
+    if [r_lin, g_lin, b_lin].into_iter().any(|v| v < -GAMUT_ROUNDOFF || v > 1.0 + GAMUT_ROUNDOFF) {
+        let mut lo = 0.0f32;
+        let mut hi = 1.0f32;
+        for _ in 0..5 {
+            let mid = (lo + hi) * 0.5;
+            let a_test = a * mid;
+            let b_test = b * mid;
+            let tl_ = (l_clamped + 0.396_337_78 * a_test + 0.215_803_76 * b_test).powi(3);
+            let tm_ = (l_clamped - 0.105_561_346 * a_test - 0.063_854_17 * b_test).powi(3);
+            let ts_ = (l_clamped - 0.089_484_18 * a_test - 1.291_485_5 * b_test).powi(3);
+            let tr = 4.076_741_7 * tl_ - 3.307_711_6 * tm_ + 0.230_969_93 * ts_;
+            let tg = -1.268_438 * tl_ + 2.609_757_4 * tm_ - 0.341_319_4 * ts_;
+            let tb = -0.004_196_086_3 * tl_ - 0.703_418_6 * tm_ + 1.707_614_7 * ts_;
+            if (0.0..=1.0).contains(&tr) && (0.0..=1.0).contains(&tg) && (0.0..=1.0).contains(&tb) {
+                lo = mid;
+                r_lin = tr;
+                g_lin = tg;
+                b_lin = tb;
+            } else {
+                hi = mid;
+            }
+        }
+    }
+
+    Rgb::from_linear([r_lin, g_lin, b_lin])
+}
+
+/// Interpolate two colours in OKLab colour space (perceptually linear lightness and uniform chroma).
+fn oklab_lerp(a: Rgb, b: Rgb, f: f32) -> Rgb {
+    let f = f.clamp(0.0, 1.0);
+    let (la, aa, ba) = rgb_to_oklab(a);
+    let (lb, ab, bb) = rgb_to_oklab(b);
+    let l = la + (lb - la) * f;
+    let a_val = aa + (ab - aa) * f;
+    let b_val = ba + (bb - ba) * f;
+    oklab_to_rgb(l, a_val, b_val)
+}
+
 /// The even 0..1 position of stop `i` of `n` (stop 0 at 0.0, stop n-1 at 1.0; a lone stop at 0.0).
 fn even_pos(i: usize, n: usize) -> f32 {
     if n <= 1 {
@@ -626,18 +960,26 @@ fn even_pos(i: usize, n: usize) -> f32 {
 }
 
 /// Organic multi-octave `u`-drift for [`Motion::Flow`]: one base octave (always on) plus two finer
-/// octaves scaled by `chaos`, wrapped into 0..1. Bounded so it stays a gentle wander, not a jump.
-fn flow_u(u: f32, t: f32, speed: f32, chaos: f32) -> f32 {
+/// octaves scaled by `chaos`. Boundary resolution runs after this continuous displacement.
+fn flow_u_time(u: f32, t: Duration, speed: f32, chaos: f32) -> f32 {
     let c = chaos.clamp(0.0, 1.0);
-    let o1 = (t * speed * TAU * 0.50 + u * TAU).sin();
-    let o2 = (t * speed * TAU * 1.13 + u * TAU * 2.0).sin();
-    let o3 = (t * speed * TAU * 0.27 + u * TAU * 3.0).sin();
+    let t_sec = t.as_secs_f64();
+    let tau = std::f64::consts::TAU;
+    let s = speed as f64;
+    let uf = u as f64;
+    let o1 = ((t_sec * s * tau * 0.50 + uf * tau).rem_euclid(tau)).sin() as f32;
+    let o2 = ((t_sec * s * tau * 1.13 + uf * tau * 2.0).rem_euclid(tau)).sin() as f32;
+    let o3 = ((t_sec * s * tau * 0.27 + uf * tau * 3.0).rem_euclid(tau)).sin() as f32;
     let drift = (o1 * 0.5 + o2 * 0.3 * c + o3 * 0.2 * c) * 0.5; // ~±0.5
-    (u + drift).rem_euclid(1.0)
+    u + drift
 }
 
-/// True when the stops are (within epsilon) evenly spaced 0..1 — i.e. representable by the bare hex
-/// ARRAY tier (positions implied), so the serde layer can drop explicit positions.
+#[allow(dead_code)]
+fn flow_u(u: f32, t: f32, speed: f32, chaos: f32) -> f32 {
+    flow_u_time(u, Duration::from_secs_f32(t.max(0.0)), speed, chaos)
+}
+
+/// Whether the bare hex array would reproduce every stop position exactly.
 fn stops_are_even(stops: &[Stop]) -> bool {
     let n = stops.len();
     if n < 2 {
@@ -646,7 +988,7 @@ fn stops_are_even(stops: &[Stop]) -> bool {
     stops
         .iter()
         .enumerate()
-        .all(|(i, s)| (s.at - even_pos(i, n)).abs() < 1e-4)
+        .all(|(i, s)| s.at == even_pos(i, n))
 }
 
 // ─────────────────────────────────── tiered serde ───────────────────────────────────────
@@ -678,7 +1020,7 @@ struct SpectrumTable {
     depth: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chaos: Option<f32>,
-    /// the gradient interpolation space — emitted only when non-default (`"hsv"`); `None`/absent = RGB.
+    /// Absent for RGB interpolation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     interp: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -700,7 +1042,7 @@ struct FrameTable {
     depth: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chaos: Option<f32>,
-    /// the gradient interpolation space — emitted only when non-default (`"hsv"`); `None`/absent = RGB.
+    /// Absent for RGB interpolation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     interp: Option<String>,
     #[serde(default = "one")]
@@ -734,13 +1076,8 @@ fn stop_to_repr(s: Stop) -> StopRepr {
     }
 }
 
-/// The wire tag for a palette's [`Interp`] — `None` for the RGB default (so it serialises nothing),
-/// `Some("hsv")` only when set. Keeps a default-RGB palette from ever growing an `interp` field.
 fn interp_tag(i: Interp) -> Option<String> {
-    match i {
-        Interp::Rgb => None,
-        Interp::Hsv => Some(i.as_str().to_string()),
-    }
+    (i != Interp::Rgb).then(|| i.as_str().to_owned())
 }
 
 /// (motion-tag, speed, depth, chaos) for the wire — `Hold` emits nothing.
@@ -755,7 +1092,8 @@ fn motion_parts(m: &Motion) -> (Option<String>, Option<f32>, Option<f32>, Option
 }
 
 /// Parse wire stops into sorted [`Stop`]s. All-hex (no positions) -> evenly distributed; any explicit
-/// position -> use it (a missing one defaults to 0.0). Clamped to 0..1 and sorted ascending.
+/// position -> use it (a missing one defaults to 0.0). Clamped to 0..1 and sorted ascending; a
+/// position that is not a number is refused.
 fn parse_stops(reprs: Vec<StopRepr>) -> Result<Vec<Stop>, String> {
     let mut tmp: Vec<(Option<f32>, Rgb)> = Vec::with_capacity(reprs.len());
     for r in reprs {
@@ -766,6 +1104,9 @@ fn parse_stops(reprs: Vec<StopRepr>) -> Result<Vec<Stop>, String> {
             }
             StopRepr::Full { col, at } => {
                 let c = Rgb::parse(&col).ok_or_else(|| format!("invalid stop hex '{col}'"))?;
+                if !at.is_finite() {
+                    return Err(format!("stop '{col}' has a position that is not a number"));
+                }
                 tmp.push((Some(at), c));
             }
         }
@@ -846,17 +1187,17 @@ fn frame_to_table(f: &Frame) -> FrameTable {
 
 impl Spectrum {
     fn to_repr(&self) -> SpectrumRepr {
-        if self.seq.len() == 1 {
-            let f = &self.seq[0];
+        let compact_frame = self.seq.first().filter(|f| {
+            self.seq.len() == 1 && self.play == Loop::Loop
+                && f.hold == 1.0 && f.fade == 0.0 && f.ease == Ease::Linear
+        });
+        if let Some(f) = compact_frame {
             let pal = &f.palette;
-            if pal.motion == Motion::Hold {
-                // a lone stop is a solid (interp is moot — there's nothing to blend between).
-                if pal.stops.len() == 1 {
+            if pal.motion == Motion::Hold && pal.interp == Interp::Rgb {
+                if pal.stops.len() == 1 && pal.stops[0].at == 0.0 {
                     return SpectrumRepr::Solid(pal.stops[0].col.to_hex());
                 }
-                // the bare-array gradient tier carries no interp field, so it's only valid for the RGB
-                // default; an HSV gradient falls through to the table tier (which serialises `interp`).
-                if pal.interp == Interp::Rgb && stops_are_even(&pal.stops) {
+                if stops_are_even(&pal.stops) {
                     return SpectrumRepr::Gradient(
                         pal.stops.iter().map(|s| s.col.to_hex()).collect(),
                     );
@@ -934,6 +1275,49 @@ impl<'de> Deserialize<'de> for Spectrum {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn moving_open_palette_reflects_without_an_endpoint_snap() {
+        let mut palette = super::Palette::gradient(vec![super::Rgb::new(255, 0, 0), super::Rgb::new(0, 0, 255)]);
+        palette.motion = super::Motion::Drift { speed: 1.0 };
+        let before = palette.at_time(std::time::Duration::from_micros(999_999), 0.0);
+        let after = palette.at_time(std::time::Duration::from_micros(1_000_001), 0.0);
+        assert_eq!(before, after);
+        assert_eq!(after, super::Rgb::new(0, 0, 255));
+        assert_eq!(palette.at_time_sampled(std::time::Duration::from_secs(1), 0.0, false,
+            Some(super::BoundaryMode::Wrap)), super::Rgb::new(255, 0, 0));
+    }
+
+    #[test]
+    fn cyclic_open_palette_has_a_seam_and_measurements_stay_clamped() {
+        let palette = super::Palette::gradient(vec![super::Rgb::new(255, 0, 0), super::Rgb::new(0, 0, 255)]);
+        assert_eq!(palette.at_time_sampled(std::time::Duration::ZERO, 0.0, true, None),
+            palette.at_time_sampled(std::time::Duration::ZERO, 1.0, true, None));
+        assert_eq!(palette.at_time_sampled(std::time::Duration::ZERO, 1.0, true,
+            Some(super::BoundaryMode::PingPong)), super::Rgb::new(0, 0, 255));
+        assert_eq!(palette.at_time(std::time::Duration::ZERO, 1.5), super::Rgb::new(0, 0, 255));
+        assert_eq!(palette.at_time(std::time::Duration::ZERO, -0.5), super::Rgb::new(255, 0, 0));
+    }
+
+    #[test]
+    fn smooth_mirror_is_periodic_and_has_flat_turnarounds() {
+        let mode = super::BoundaryMode::SmoothMirror;
+        assert_eq!(mode.map(0.0), 0.0);
+        assert_eq!(mode.map(0.5), 1.0);
+        assert_eq!(mode.map(1.0), 0.0);
+        assert!((mode.map(0.001) / 0.001).abs() < 0.02);
+        assert_eq!(super::BoundaryMode::from_str(mode.as_str()), mode);
+    }
+
+    #[test]
+    fn hue_motion_keeps_its_phase_across_4096_seconds() {
+        let mut palette = super::Palette::solid(super::Rgb::new(255, 0, 0));
+        palette.motion = super::Motion::Cycle { speed: 0.15 };
+        let before = palette.at_time(std::time::Duration::from_millis(4_095_999), 0.0);
+        let after = palette.at_time(std::time::Duration::from_millis(4_096_001), 0.0);
+        assert!(approx(before, after, 1));
+        assert_ne!(after, palette.at_time(std::time::Duration::from_millis(1), 0.0));
+    }
+
     use super::*;
 
     /// A holder so a Spectrum (which can serialise to a bare string/array) can sit at a TOML field.
@@ -965,6 +1349,24 @@ mod tests {
             "the Breathe motion (a breathing layer's only animation) must survive the recolour"
         );
         assert!(!red.is_solid(), "a recoloured breathing spectrum must NOT collapse to a static solid");
+    }
+
+    /// A hand-edited `at = nan` is refused where the palette is read, not carried into the picker.
+    #[test]
+    fn a_stop_position_that_is_not_a_number_is_refused() {
+        #[derive(Deserialize)]
+        struct Holder {
+            #[allow(dead_code)]
+            spectrum: Spectrum,
+        }
+        let read = |at: &str| toml::from_str::<Holder>(&format!("spectrum = {{ stops = [{{ col = \"ff0000\", at = 0.0 }}, {{ col = \"0000ff\", at = {at} }}] }}"));
+        assert!(read("1.0").is_ok());
+        for bad in ["nan", "inf", "-inf"] {
+            assert!(read(bad).is_err(), "at = {bad}");
+        }
+        let mut palette = Palette::new(vec![Stop::new(Rgb::new(255, 0, 0), 0.0), Stop::new(Rgb::new(0, 0, 255), 1.0)], Motion::Hold);
+        palette.move_stop(1, f32::NAN);
+        assert_eq!(palette.stops[1].at, 1.0, "a move to nowhere leaves the stop where it was");
     }
 
     // REPRO: a stacked layer with a TABLE-tier spectrum (motion / sequence) inside a TOML
@@ -1141,6 +1543,37 @@ mod tests {
     }
 
     #[test]
+    fn clamped_drift_stays_at_the_endpoint_in_either_direction() {
+        let black = Rgb::BLACK;
+        let white = Rgb::new(255, 255, 255);
+        let mut p = Palette::gradient(vec![black, white]);
+        for (speed, end) in [(1.0, white), (-1.0, black)] {
+            p.motion = Motion::Drift { speed };
+            for elapsed in [Duration::from_millis(1900), Duration::from_secs(2), Duration::from_secs(60)] {
+                assert_eq!(p.at_time_sampled(elapsed, 0.5, false, Some(BoundaryMode::Clamp)), end);
+            }
+        }
+    }
+
+    #[test]
+    fn hsv_interpolation_preserves_dark_chromatic_hues() {
+        let dark_red = Rgb::new(4, 0, 0);
+        let mut p = Palette::gradient(vec![dark_red, dark_red, Rgb::new(255, 0, 0)]);
+        p.interp = Interp::Hsv;
+        assert_eq!(p.sample(0.25), dark_red);
+        assert_eq!(p.sample(0.5), dark_red);
+        assert_eq!(p.sample(0.75), Rgb::new(130, 0, 0));
+    }
+
+    #[test]
+    fn oklab_conversion_keeps_colours_on_the_srgb_boundary() {
+        for color in [Rgb::new(255, 0, 0), Rgb::new(0, 255, 0), Rgb::new(0, 0, 255)] {
+            let (l, a, b) = rgb_to_oklab(color);
+            assert_eq!(oklab_to_rgb(l, a, b), color);
+        }
+    }
+
+    #[test]
     fn cycle_motion_rotates_hue_over_time() {
         let s = Spectrum::from_palette(Palette::new(
             vec![Stop::new(Rgb::new(255, 0, 0), 0.0)],
@@ -1310,6 +1743,53 @@ mod tests {
     }
 
     #[test]
+    fn compact_spectrum_encoding_preserves_authored_values() {
+        let near_even = Spectrum::from_palette(Palette::new(
+            vec![Stop::new(Rgb::BLACK, 0.000_05), Stop::new(Rgb::new(255, 255, 255), 1.0)],
+            Motion::Hold,
+        ));
+        let mut timed = Spectrum::solid(Rgb::new(255, 0, 0));
+        timed.seq[0].fade = 0.25;
+        timed.seq[0].ease = Ease::Smooth;
+        let mut once = Spectrum::solid(Rgb::BLACK);
+        once.play = Loop::Once;
+        let mut single_stop = Spectrum::solid(Rgb::BLACK);
+        single_stop.seq[0].palette.stops[0].at = 0.75;
+        single_stop.seq[0].palette.interp = Interp::Oklab;
+        for spectrum in [near_even, timed, once, single_stop] {
+            assert_eq!(json_round_trip(&spectrum), spectrum);
+            assert_eq!(toml_round_trip(&spectrum), spectrum);
+        }
+    }
+
+    #[test]
+    fn interpolation_resolves_narrow_distinct_stops() {
+        let red = Rgb::new(255, 0, 0);
+        let blue = Rgb::new(0, 0, 255);
+        let start = 0.5_f32;
+        let midpoint = f32::from_bits(start.to_bits() + 1);
+        let end = f32::from_bits(start.to_bits() + 2);
+        let palette = Palette::new(
+            vec![Stop::new(red, start), Stop::new(blue, end), Stop::new(Rgb::BLACK, 1.0)],
+            Motion::Hold,
+        );
+        assert_eq!(palette.sample(midpoint), Rgb::new(128, 0, 128));
+        assert_eq!(palette.sample(end), blue);
+    }
+
+    #[test]
+    fn timeline_preserves_fade_when_adding_it_to_a_long_hold() {
+        let red = Rgb::new(255, 0, 0);
+        let hold = 1 << 24;
+        let mut first = Frame::solid(red);
+        first.hold = hold as f32;
+        first.fade = 1.0;
+        let spectrum = Spectrum::sequence(vec![first, Frame::solid(Rgb::BLACK)], Loop::Once);
+        assert_eq!(spectrum.at_time(Duration::from_secs(hold), 0.0), red);
+        assert_eq!(spectrum.at_time(Duration::from_secs(hold + 1), 0.0), Rgb::BLACK);
+    }
+
+    #[test]
     fn motion_tier_round_trips() {
         // a 2-stop palette with Flow motion -> the palette table tier (stops + motion fields).
         let s = Spectrum::from_palette(Palette::new(
@@ -1460,5 +1940,153 @@ mod tests {
         // an absent/unknown interp tag defaults to RGB.
         let d: Spectrum = serde_json::from_str(r#"{"stops":["FF0000","0000FF"]}"#).unwrap();
         assert_eq!(d.seq[0].palette.interp, Interp::Rgb);
+    }
+
+    #[test]
+    fn gradient_presets_are_real_ramps() {
+        for (i, preset) in GRADIENT_PRESETS.iter().enumerate() {
+            let p = gradient_preset(i).expect("in range");
+            assert!(p.stops.len() >= 3, "{} is a ramp", preset.0);
+            assert_eq!(p.stops[0].at, 0.0);
+            assert_eq!(p.stops.last().unwrap().at, 1.0);
+        }
+        assert!(gradient_preset(GRADIENT_PRESETS.len()).is_none());
+    }
+
+    #[test]
+    fn palettes_name_themselves() {
+        assert_eq!(palette_name(&gradient_preset(1).unwrap()), "fire");
+        assert_eq!(palette_name(&Palette::solid(Rgb::new(0x4A, 0xF2, 0xB0))), "mint");
+        assert_eq!(palette_name(&Palette::gradient(vec![Rgb::new(1, 2, 3), Rgb::new(9, 9, 9)])), "custom");
+    }
+
+    #[test]
+    fn palette_names_recognize_stock_ramps_and_repeated_solid_stops() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Saved { spectrum: Spectrum }
+        for (slug, name) in [("fire", "fire"), ("typingheat", "thermal"), ("cascade", "cascade"),
+            ("comet", "comet"), ("audiometer", "meter"), ("pulse", "pulse")] {
+            let layer = crate::pattern::preset_layer(slug).unwrap();
+            assert_eq!(palette_name(&layer.spectrum.seq[0].palette), name);
+        }
+        for (i, (name, _)) in GRADIENT_PRESETS.iter().enumerate() {
+            let palette = gradient_preset(i).unwrap();
+            let saved = Saved { spectrum: Spectrum::from_palette(palette) };
+            let restored: Saved = toml::from_str(&toml::to_string(&saved).unwrap()).unwrap();
+            assert_eq!(palette_name(&restored.spectrum.seq[0].palette), *name);
+        }
+        assert_eq!(palette_name(&Palette::gradient(vec![Rgb::new(74, 242, 176); 3])), "mint");
+    }
+
+    #[test]
+    fn palette_names_distinguish_close_edits_from_unrelated_gradients() {
+        let mut palette = gradient_preset(2).unwrap();
+        palette.stops[1].at = 0.618;
+        palette.stops[2].at = 0.775;
+        palette.stops[3] = Stop::new(Rgb::new(191, 90, 242), 0.919);
+        palette.stops.insert(0, Stop::new(Rgb::new(0, 16, 9), 0.0));
+        assert_eq!(palette_name(&palette), "aurora · edited");
+        palette.stops[2].col = Rgb::new(255, 120, 0);
+        assert_eq!(palette_name(&palette), "custom");
+        let mut fire = gradient_preset(1).unwrap();
+        fire.stops[1].at = 0.2;
+        assert_eq!(palette_name(&fire), "fire · edited");
+        let mut cascade = crate::pattern::preset_layer("cascade").unwrap().spectrum.seq.remove(0).palette;
+        cascade.stops[0].at = 0.2;
+        assert_eq!(palette_name(&cascade), "cascade · edited");
+        let mut aurora = gradient_preset(2).unwrap();
+        aurora.interp = Interp::Hsv;
+        assert_eq!(palette_name(&aurora), "aurora · edited");
+        aurora.motion = Motion::Cycle { speed: 0.15 };
+        aurora.interp = Interp::Rgb;
+        assert_eq!(palette_name(&aurora), "aurora");
+        assert_eq!(palette_name(&Palette::gradient(Vec::new())), "custom");
+    }
+}
+
+#[cfg(test)]
+mod prepared_tests {
+    use super::*;
+    fn reference_at_time(spectrum: &Spectrum, t: Duration, u: f32) -> Rgb {
+        let n = spectrum.seq.len();
+        if n == 0 {
+            return Rgb::BLACK;
+        }
+        if n == 1 {
+            return spectrum.seq[0].palette.at_time(t, u);
+        }
+        // total cycle duration (each frame occupies hold + fade seconds)
+        let dur = |f: &Frame| f64::from(f.hold.max(0.0)) + f64::from(f.fade.max(0.0));
+        let total: f64 = spectrum.seq.iter().map(dur).sum();
+        if total <= 1e-6 {
+            // degenerate timing (all-zero durations) — nothing to advance through; show the first frame.
+            return spectrum.seq[0].palette.at_time(t, u);
+        }
+        let t_sec = t.as_secs_f64();
+        // map t -> a forward position p in [0, total]
+        let p = match spectrum.play {
+            Loop::Once => t_sec.clamp(0.0, total),
+            Loop::Loop => t_sec.rem_euclid(total),
+            Loop::PingPong => {
+                let q = t_sec.rem_euclid(2.0 * total);
+                if q <= total {
+                    q
+                } else {
+                    2.0 * total - q
+                }
+            }
+        };
+        // find the active frame i and the local time within it. p == total (Once at the end) falls
+        // through the loop to the last frame, fully held (local = its duration), so no crossfade.
+        let mut acc = 0.0;
+        let mut i = n - 1;
+        let mut local = dur(&spectrum.seq[n - 1]);
+        for (idx, f) in spectrum.seq.iter().enumerate() {
+            let d = dur(f);
+            if p < acc + d {
+                i = idx;
+                local = p - acc;
+                break;
+            }
+            acc += d;
+        }
+        let frame = &spectrum.seq[i];
+        let this = frame.palette.at_time(t, u);
+        let fade = frame.fade.max(0.0) as f64;
+        if fade > 1e-6 && local < fade {
+            // the previous frame to crossfade in FROM. Loop wraps (frame 0's prev is the last frame) so
+            // the loop seam is seamless; Once/PingPong have no wrap at frame 0 (it simply appears).
+            let prev_idx = match spectrum.play {
+                Loop::Loop => Some((i + n - 1) % n),
+                Loop::Once | Loop::PingPong => i.checked_sub(1),
+            };
+            if let Some(pi) = prev_idx {
+                let prev = spectrum.seq[pi].palette.at_time(t, u);
+                let f = frame.ease.apply((local / fade) as f32);
+                return Rgb::lerp(prev, this, f);
+            }
+        }
+        this
+    }
+
+    #[test]
+    fn prepared_timeline_is_byte_identical_to_reference() {
+        let mut spectra: Vec<_> = crate::pattern::presets().iter().map(|p| crate::pattern::preset_layer(p.slug).unwrap().spectrum).collect();
+        for play in [Loop::Once, Loop::Loop, Loop::PingPong] {
+            let mut frames = vec![Frame::solid(Rgb::new(10, 80, 230)), Frame::new(Palette::gradient(vec![Rgb::new(255, 0, 0), Rgb::new(0, 255, 20)]))];
+            frames[0].hold = 0.4; frames[0].fade = 0.25;
+            frames[1].hold = 0.7; frames[1].fade = 0.35;
+            spectra.push(Spectrum::sequence(frames, play));
+        }
+        for spectrum in spectra {
+            for sec in [0.0, 0.001, 0.249, 0.25, 0.65, 1.0, 1.7, 60.125, 3600.123456] {
+                let t = Duration::from_secs_f64(sec);
+                let prepared = spectrum.prepare(t);
+                for i in 0..257 {
+                    let u = i as f32 / 256.0;
+                    assert_eq!(prepared.at(u), reference_at_time(&spectrum, t, u), "{sec} {u}");
+                }
+            }
+        }
     }
 }

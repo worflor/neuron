@@ -21,11 +21,11 @@ use crate::mic;
 use crate::migrate;
 use crate::runtime::AppRuntime;
 use crate::ui::{
-    AppRuleRow, AppWindow, BadgeView, BeaconMacro, ChromaDeviceRow, ChromaStreamRow, ClipboardOperationRow, ClipboardVariable, DeviceRow, DiagRow, EffectParam,
-    EffectRow, EffectTile, GlyphChip, ImportLine, KnobRow, LightingLayerChoice, LightingPresetChoice, MacroBlock, MacroCard, MaterialCard, OrganRow,
-    PingKind, PocketCard, ProfileRow, RadialSector, RhythmBindRow, RuleRow, SpectrumFrame,
-    SpectrumStop,
-    State, Theme,
+    AppRuleRow, AppWindow, BadgeView, BeaconMacro, ChromaDeviceRow, ChromaStreamRow, CheckCell, CheckLine, ClipboardOperationRow, ClipboardVariable, DeviceRow, DiagRow, EffectParam,
+    EffectRow, EffectTileMeta, GlyphChip, ImportLine, KnobRow, LightingLayerChoice, LightingPresetChoice, MacroBlock, MacroCard, MaterialCard, OrganRow,
+    PingKind, PocketCard, ProfileRow, RadialSector, RhythmBindRow, RuleRow, SpectrumFrame, GradientPreset, PairChip,
+    SpectrumStop, LightingStackRow,
+    DeviceActions, State, Theme,
 };
 use neuron::macros::{document_to_source, value_to_source, MacroDocument, MacroMode, MacroNode, Value};
 use neuron::import::Imported;
@@ -78,6 +78,127 @@ fn update_grid_model(state: &State, px: Vec<slint::Color>) {
     state.set_grid_px(ModelRc::new(VecModel::from(px)));
 }
 
+/// Preserve rendered row identity while changing values; replace only a structural shape change.
+fn update_value_model<T: Clone + PartialEq + 'static>(existing: ModelRc<T>, rows: Vec<T>, install: impl FnOnce(ModelRc<T>)) {
+    if let Some(model) = existing.as_any().downcast_ref::<VecModel<T>>() {
+        if model.row_count() == rows.len() {
+            for (index, row) in rows.into_iter().enumerate() {
+                if model.row_data(index).as_ref() != Some(&row) { model.set_row_data(index, row); }
+            }
+            return;
+        }
+    }
+    install(ModelRc::new(VecModel::from(rows)));
+}
+
+thread_local! {
+    static PARAM_TARGET: RefCell<Option<(crate::light_render::Target, neuron::pattern::LayerInstanceId)>> = const { RefCell::new(None) };
+}
+
+fn update_param_model(st: &State, mut rows: Vec<EffectParam>, target: Option<(crate::light_render::Target, neuron::pattern::LayerInstanceId)>) {
+    let existing = st.get_light_params();
+    let same_target = PARAM_TARGET.with(|previous| {
+        let same = *previous.borrow() == target;
+        *previous.borrow_mut() = target;
+        same
+    });
+    let same_schema = same_target && existing.row_count() == rows.len() && rows.iter().enumerate().all(|(i, row)| {
+        existing.row_data(i).is_some_and(|old| old.key == row.key && old.kind == row.kind)
+    });
+    if !same_schema {
+        // An `only_when` param appearing or vanishing changes the row count; the rows that stay keep
+        // their option previews so the picker thumbnails do not flash blank.
+        let mut kept: Vec<String> = Vec::new();
+        if same_target {
+            for row in &mut rows {
+                let old = (0..existing.row_count()).filter_map(|i| existing.row_data(i)).find(|old| {
+                    old.key == row.key && old.kind == row.kind
+                        && old.options.row_count() == row.options.row_count()
+                        && (0..old.options.row_count()).all(|j| old.options.row_data(j) == row.options.row_data(j))
+                });
+                if let Some(old) = old {
+                    row.options = old.options;
+                    row.previews = old.previews;
+                    kept.push(row.key.to_string());
+                }
+            }
+        }
+        forget_param_previews(&kept);
+        st.set_light_params(ModelRc::new(VecModel::from(rows)));
+        return;
+    }
+    let mut fresh = false;
+    for (i, row) in rows.iter_mut().enumerate() {
+        match existing.row_data(i) {
+            Some(old) if old.options.row_count() == row.options.row_count()
+                && (0..old.options.row_count()).all(|j| old.options.row_data(j) == row.options.row_data(j)) => {
+                row.options = old.options;
+                row.previews = old.previews;
+            }
+            _ => fresh = true,
+        }
+    }
+    if fresh {
+        forget_param_previews(&[]);
+    }
+    update_value_model(existing, rows, |model| st.set_light_params(model));
+}
+
+/// Blank preview images are about to replace the option previews on screen: forget which frames
+/// they last showed, so the next frame of each option is drawn even when it matches the last one.
+/// Options of the params in `keep` still hold their images and are left alone.
+fn forget_param_previews(keep: &[String]) {
+    LIGHT_PREVIEW.with(|p| {
+        if let Ok(mut p) = p.try_borrow_mut() {
+            p.last_rgb.retain(|id, _| match id {
+                crate::light_render::SurfaceId::ParamOption(key, _) => keep.contains(key),
+                _ => true,
+            });
+        }
+    });
+}
+
+/// The colour stops of the ColorPicker prism's horizontal gradient, evenly spaced; the twin of the
+/// `@linear-gradient` stops on the prism in `ui/widgets/controls.slint`. Keep the two in step.
+const PRISM_STOPS: [[u8; 3]; 8] = [
+    [0xff, 0x3b, 0x5c], [0xff, 0x8f, 0x1f], [0xff, 0xd6, 0x0a], [0x34, 0xd6, 0x5a],
+    [0x20, 0xc9, 0xd6], [0x2f, 0x7b, 0xff], [0x8a, 0x5c, 0xff], [0xff, 0x3b, 0x5c],
+];
+
+/// The hex (bare RRGGBB) of the prism pixel at `hue` across and `bright` up (both 0..1): the gradient
+/// at x, darkened by the prism's brightness wash (clear down to 42% of the height, then to 60% black
+/// at the bottom; the `#00000099` stop in `controls.slint`).
+fn prism_hex(hue: f32, bright: f32) -> String {
+    let x = hue.clamp(0.0, 1.0) * (PRISM_STOPS.len() - 1) as f32;
+    let i = (x.floor() as usize).min(PRISM_STOPS.len() - 2);
+    let f = x - i as f32;
+    let down = 1.0 - bright.clamp(0.0, 1.0);
+    let dark = 0.6 * ((down - 0.42) / 0.58).clamp(0.0, 1.0);
+    let channel = |c: usize| {
+        let base = f32::from(PRISM_STOPS[i][c]) * (1.0 - f) + f32::from(PRISM_STOPS[i + 1][c]) * f;
+        (base * (1.0 - dark)).round().clamp(0.0, 255.0) as u8
+    };
+    format!("{:02x}{:02x}{:02x}", channel(0), channel(1), channel(2))
+}
+
+#[cfg(test)]
+mod prism_tests {
+    use super::{prism_hex, PRISM_STOPS};
+
+    #[test]
+    fn prism_picks_the_colour_it_draws() {
+        for (i, stop) in PRISM_STOPS.iter().enumerate() {
+            let hex = prism_hex(i as f32 / (PRISM_STOPS.len() - 1) as f32, 1.0);
+            assert_eq!(hex, format!("{:02x}{:02x}{:02x}", stop[0], stop[1], stop[2]), "stop {i}");
+        }
+        // halfway between two stops, and the top 42% of the pad is not darkened
+        assert_eq!(prism_hex(0.5 / 7.0, 1.0), "ff653e");
+        assert_eq!(prism_hex(0.0, 0.58), "ff3b5c");
+        // the bottom edge is the stop at 40% brightness
+        assert_eq!(prism_hex(0.0, 0.0), "661825");
+    }
+}
+
 /// The app's weak handle, installed ONCE at startup — the reach-back a non-UI subsystem
 /// (`hidwatch`'s hardware-mute bridge, off a reader thread) needs to post onto the UI thread without
 /// being threaded through as a parameter down through `hidwatch`/`decode`/`bridge_mic_mute`.
@@ -108,15 +229,6 @@ pub fn ui_installed() -> bool {
     UI.get().is_some()
 }
 
-/// The device registry — delegates to the ONE shared, RELOADABLE app-layer cache
-/// ([`crate::hidwatch::registry`]) rather than a second private `OnceLock` that would freeze a startup
-/// snapshot while hidwatch's/runtime's reloaded (the reload-mismatch a review caught). Used by
-/// [`endpoint_has_hardware_mute`] on device SELECT (not a hot path); one shared source keeps the
-/// def-based capability check consistent with hidwatch arming after an adoption reload.
-fn registry() -> Option<&'static neuron::registry::Registry> {
-    crate::hidwatch::registry()
-}
-
 /// Is this audio endpoint's mute HARDWARE-owned — driven by a device that pushes a firmware tap-mute
 /// event neuron bridges to the OS mute, rather than a plain software-only OS toggle? Two independent
 /// ways an endpoint can qualify, either sufficing:
@@ -135,7 +247,7 @@ fn registry() -> Option<&'static neuron::registry::Registry> {
 /// string policy: a mic with neither (BlackShark-class) is host-invisible for mute, so it must not
 /// claim to be hardware-owned. Thin shim over the pure [`hardware_mute_gate`], where tests live.
 fn endpoint_has_hardware_mute(endpoint_name: &str) -> bool {
-    hardware_mute_gate(endpoint_name, &crate::hidwatch::hardware_mute_products(), registry())
+    hardware_mute_gate(endpoint_name, &crate::hidwatch::hardware_mute_products(), Some(&neuron::registry::shared()))
 }
 
 /// The PURE core of [`endpoint_has_hardware_mute`]: same two-leg decision, with the emergent surface
@@ -172,14 +284,14 @@ fn endpoint_mute_writable(endpoint_name: &str) -> bool {
 
 /// Bridge a device-pushed hardware mute event (see `hidwatch::bridge_mic_mute`) onto the UI thread —
 /// SOURCE-AWARE: `product` is the USB product string of the mic that pushed the tap. The device panel
-/// (and the `mic-muted` pill) update ONLY when the SELECTED endpoint IS that same device, matched by
+/// updates ONLY when the SELECTED endpoint IS that same device, matched by
 /// the SAME shared identity predicate (`neuron::audio::endpoint_matches_product`) `bridge_mic_mute`
 /// resolves the OS endpoint with — one predicate on both sides, so the OS write and the UI mirror can
 /// never disagree about which device an event belongs to (the predicate also refuses an empty
 /// product, so a nameless event can never claim the selected row). Without the match, a tap on mic A
 /// would flip mic B's panel + row detail when B is the selected hardware mic — a wrong-device UI
 /// readout. This push IS how the panel learns of an out-of-band tap (there is no poll any more — see
-/// the deleted `refresh_selected_audio_mute`). The global default-mic `mic-muted` state stays owned
+/// the deleted `refresh_selected_audio_mute`). The global default-mic mute baseline stays owned
 /// by the dispatch loop's Core-Audio mic-tap (device-correct for the default mic), so it isn't
 /// force-set here from an arbitrary source.
 pub fn notify_hardware_mute(product: &str, muted: bool) {
@@ -226,20 +338,18 @@ pub(crate) fn mic_tap_baseline() -> Option<bool> {
     *MIC_TAP_BASELINE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// THE single authoritative writer of `State.mic-muted` — every mic-state source (the launch
+/// THE single authoritative recorder of the default mic's mute — every mic-state source (the launch
 /// `mic_mute` reconcile unit, `hidwatch`'s hardware-mute bridge via [`notify_hardware_mute`], the
-/// dispatch mic-tap poll, and a manual "refresh mic") funnels through here; nothing else may call
-/// `set_mic_muted`. No selection gate, no delta gate — it always publishes the CURRENT truth, which
-/// is what fixes the launch-seeding bug (`mic::refresh`'s old too-early read raced hidwatch's
-/// hardware bridge and nothing unconditional ever corrected it before this).
+/// dispatch mic-tap poll, and a manual "refresh mic") funnels through here. No selection gate, no
+/// delta gate — it always records the CURRENT truth.
 ///
-/// Also seeds [`MIC_TAP_BASELINE`] so THIS publish can never later read, on dispatch's own next
+/// Seeds [`MIC_TAP_BASELINE`] so THIS publish can never later read, on dispatch's own next
 /// sample, as a phantom edge it must react to.
 pub fn publish_mic_state(muted: bool) {
-    // Idempotent: if the pill already shows this exact value there is nothing to do — skip the UI
-    // post AND the flight trace, so the dispatch poll (which calls this every ~50ms) can't spam the
-    // flight ring or the event loop with no-op republishes. Only a genuine change (or the first
-    // seed, when the baseline is still None) falls through.
+    // Idempotent: if the baseline already holds this exact value there is nothing to do — skip the
+    // flight trace, so the dispatch poll (which calls this every ~50ms) can't spam the flight ring
+    // with no-op republishes. Only a genuine change (or the first seed, when the baseline is still
+    // None) falls through.
     {
         let mut base = MIC_TAP_BASELINE
             .lock()
@@ -250,13 +360,6 @@ pub fn publish_mic_state(muted: bool) {
         *base = Some(muted);
     }
     crate::flight::trace("reconcile", "mic published", u64::from(muted));
-    let Some(weak) = UI.get() else { return };
-    let weak = weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(app) = weak.upgrade() {
-            app.global::<State>().set_mic_muted(muted);
-        }
-    });
 }
 
 /// Register every reconcile unit this app owns + start the worker. Called once from `main`, after
@@ -352,84 +455,6 @@ fn publish_scroll_stage(truth: crate::reconcile::Truth<String>) {
     });
 }
 
-/// Whether the lighting-page render profiler is on (env `NEURON_PROF`). Cached once — env reads lock
-/// an internal mutex, and the tile tick is hot. INERT in prod (the env var is unset), so the per-tick
-/// `Instant` calls below are skipped entirely; this is pure diagnostics, gone the moment the var is.
-fn tile_prof_on() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("NEURON_PROF").is_some())
-}
-
-/// Rolling 1 Hz accumulator for the tile-render tick — only ever touched when `NEURON_PROF` is set.
-/// Per-tile gen + preview-convert microseconds, the model-upload cost, and the whole-tick total,
-/// summed across a second then printed to stderr as per-tick AVERAGES (so the log is one line/sec,
-/// not a flood). This is how Part B reports the REAL page cost the data indicts.
-struct TileProfAcc {
-    ticks: u32,
-    tick_total_us: f64,
-    upload_us: f64,
-    gen: std::collections::HashMap<&'static str, f64>,
-    prev: std::collections::HashMap<&'static str, f64>,
-    last_print: std::time::Instant,
-}
-impl TileProfAcc {
-    fn new() -> Self {
-        TileProfAcc {
-            ticks: 0,
-            tick_total_us: 0.0,
-            upload_us: 0.0,
-            gen: std::collections::HashMap::new(),
-            prev: std::collections::HashMap::new(),
-            last_print: std::time::Instant::now(),
-        }
-    }
-    fn flush(&mut self) {
-        let secs = self.last_print.elapsed().as_secs_f64().max(1e-6);
-        let n = f64::from(self.ticks.max(1));
-        let gen_total: f64 = self.gen.values().sum::<f64>() / n;
-        eprintln!(
-            "PROF: tick_total={:.3}ms tiles={} rate≈{:.1}Hz gen_total={:.3}ms preview_total={:.3}ms upload={:.3}ms",
-            self.tick_total_us / n / 1000.0,
-            self.gen.len(),
-            f64::from(self.ticks) / secs,
-            gen_total / 1000.0,
-            self.prev.values().sum::<f64>() / n / 1000.0,
-            self.upload_us / n / 1000.0,
-        );
-        let mut rows: Vec<(&'static str, f64, f64)> = self
-            .gen
-            .iter()
-            .map(|(&k, &g)| (k, g / n, self.prev.get(k).copied().unwrap_or(0.0) / n))
-            .collect();
-        rows.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (slug, g, p) in rows {
-            eprintln!("PROF:   tile={slug:<12} gen_us={g:>8.1} preview_us={p:>6.1}");
-        }
-        *self = TileProfAcc::new();
-    }
-}
-
-/// Fold one tile-tick's measurements into the rolling accumulator, flushing once per second. Called
-/// only under `NEURON_PROF`.
-fn tile_prof_accumulate(tick_us: f64, upload_us: f64, rows: &[(&'static str, f64, f64)]) {
-    thread_local! {
-        static ACC: RefCell<TileProfAcc> = RefCell::new(TileProfAcc::new());
-    }
-    ACC.with(|a| {
-        let mut a = a.borrow_mut();
-        a.ticks += 1;
-        a.tick_total_us += tick_us;
-        a.upload_us += upload_us;
-        for &(slug, gen_us, prev_us) in rows {
-            *a.gen.entry(slug).or_insert(0.0) += gen_us;
-            *a.prev.entry(slug).or_insert(0.0) += prev_us;
-        }
-        if a.last_print.elapsed() >= std::time::Duration::from_secs(1) {
-            a.flush();
-        }
-    });
-}
 const DPI_MIN: u16 = 100;
 const DPI_MAX: u16 = 30_000;
 const DPI_STAGE_CAPACITY: usize = 5;
@@ -445,6 +470,10 @@ pub struct Shared {
     /// this. `layers_rev` bumps on any change so the live preview rebuilds its cached `Compositor`
     /// (stateful patterns like fire keep their state across ticks otherwise).
     pub light_layers: Vec<neuron::pattern::LayerDef>,
+    light_scene_set: bool,
+    light_transition: neuron::pattern::TransitionHint,
+    projected_scene: Vec<neuron::pattern::LayerDef>,
+    lighting_id_highwater: u64,
     pub selected_layer: usize,
     /// Which FRAME of the selected layer's spectrum the editor is shaping (the timeline scrubber). 0
     /// for the common single-frame (non-sequenced) case; clamped to the active spectrum's length.
@@ -475,17 +504,6 @@ fn current_action(st: &State) -> (String, String) {
         .get_action_choices()
         .row_data(idx).map_or_else(|| "noop".into(), |c| c.id.to_string());
     (id, st.get_action_param().to_string())
-}
-
-/// The ARM stance (0 OBSERVE · 1 DEVICE · 2 INPUT · 3 LIVE) from the two live gates: writes-paused +
-/// input-armed. The segmented selector and the two header pills both reflect this one truth.
-pub(crate) fn arm_stance(paused: bool, armed: bool) -> i32 {
-    match (paused, armed) {
-        (true, false) => 0,
-        (false, false) => 1,
-        (true, true) => 2,
-        (false, true) => 3,
-    }
 }
 
 /// Derive the LAUNCH mode (0 Manual · 1 Boot-to-tray · 2 Boot-with-window) from the two real truths:
@@ -648,7 +666,6 @@ fn refresh_param_suggestions(st: &State) {
             .map(|s| (*s).into())
             .collect(),
         "pin" => ["focused", "hover"].iter().map(|s| (*s).into()).collect(),
-        "fullscreen" => ["focused", "hover"].iter().map(|s| (*s).into()).collect(),
         "kill" => ["focused", "hover"].iter().map(|s| (*s).into()).collect(),
         // tether takes just an optional stone name (one intuitive mode) — no fixed chips
         "ghost-paste" => ["instant", "borderline", "fast", "normal"]
@@ -698,6 +715,26 @@ fn rgb_to_color(c: Rgb) -> slint::Color {
 fn accent_color(hex: &str) -> slint::Color {
     let clean = crate::prefs::normalize_hex(hex);
     rgb_to_color(Rgb::parse(&clean).unwrap_or(Rgb::new(0x4A, 0xF2, 0xB0)))
+}
+
+fn rel_lum(r: u8, g: u8, b: u8) -> f64 {
+    let lin = |c: u8| {
+        let s = f64::from(c) / 255.0;
+        if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+}
+
+fn sync_ui_accent_contrast(st: &State, hex: &str) {
+    let clean = crate::prefs::normalize_hex(hex);
+    let c = Rgb::parse(&clean).unwrap_or(Rgb::new(0x4A, 0xF2, 0xB0));
+    let l1 = rel_lum(c.r, c.g, c.b);
+    let l2 = rel_lum(4, 5, 6); // Theme.bg = #040506
+    let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+    let ratio = ((hi + 0.05) / (lo + 0.05)) as f32;
+    let rounded = (ratio * 10.0).round() / 10.0;
+    st.set_ui_accent_contrast(rounded);
+    st.set_ui_accent_contrast_low(rounded < 4.5);
 }
 
 /// Drive the live Directed-Intent material from the saved weave accent. Colour isn't pigment in that
@@ -886,6 +923,7 @@ fn ping_copy(k: neuron::confirm::Kind) -> (&'static str, &'static str, &'static 
         Kind::Layer => ("layer", "layer", "HyperShift"),
         Kind::Macro => ("beacon", "beacon", "macro notify"),
         Kind::Game => ("game", "game", "scene alerts"),
+        Kind::Update => ("update", "update", "new release"),
     }
 }
 
@@ -911,6 +949,7 @@ fn ping_slot(k: neuron::confirm::Kind) -> (u8, u8) {
         Kind::Layer => (2, 1),
         Kind::Macro => (2, 2),
         Kind::Game => (2, 3),
+        Kind::Update => (2, 4),
     }
 }
 
@@ -1443,6 +1482,60 @@ fn refresh_clipboard_operations(state: &State, ops: &[neuron::clipboard_transfor
     }).collect::<Vec<_>>();
     state.set_clipboard_operations(slint::ModelRc::new(slint::VecModel::from(rows.iter().map(|row| row.label.clone()).collect::<Vec<_>>())));
     state.set_clipboard_operation_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    refresh_clipboard_pipeline_preview(state, ops);
+}
+
+fn refresh_clipboard_pipeline_preview(state: &State, ops: &[neuron::clipboard_transform::TransformOp]) {
+    if current_action(state).0 != "clipboard-transform" || ops.is_empty() {
+        state.set_clipboard_pipeline_preview("".into());
+        state.set_clipboard_pipeline_status("".into());
+        return;
+    }
+    let sample = state.get_clipboard_sample();
+    let mut macro_note = false;
+    match neuron::clipboard_transform::apply_with(sample.as_str(), ops, |id, cur| {
+        macro_note = true;
+        Ok(format!("[macro:{id} · {} chars]", cur.chars().count()))
+    }) {
+        Ok(out) => {
+            let capped = if out.chars().count() > 240 {
+                let s: String = out.chars().take(240).collect();
+                format!("{s}\u{2026}")
+            } else {
+                out
+            };
+            state.set_clipboard_pipeline_preview(capped.into());
+            state.set_clipboard_pipeline_status(
+                if macro_note {
+                    format!("{} steps · macro simulated", ops.len())
+                } else {
+                    format!("{} step{} live", ops.len(), if ops.len() == 1 { "" } else { "s" })
+                }
+                .into(),
+            );
+        }
+        Err(err) => {
+            state.set_clipboard_pipeline_preview("".into());
+            state.set_clipboard_pipeline_status(err.to_string().into());
+        }
+    }
+}
+
+pub fn refresh_undo_state(app: &AppWindow) {
+    let st = app.global::<State>();
+    let label = match neuron::session_undo::peek().map(|r| r.entry) {
+        Some(neuron::session_undo::Entry::Profile { .. }) => "profile",
+        Some(neuron::session_undo::Entry::Lighting { .. }) => "lighting",
+        Some(neuron::session_undo::Entry::Audio { .. }) => "audio",
+        None => "",
+    };
+    let avail = !label.is_empty();
+    if st.get_undo_available() != avail {
+        st.set_undo_available(avail);
+    }
+    if st.get_undo_label() != label {
+        st.set_undo_label(label.into());
+    }
 }
 
 fn clipboard_selections(state: &State) -> Vec<neuron::clipboard_transform::VariableSelection> {
@@ -1459,6 +1552,8 @@ fn clipboard_selections(state: &State) -> Vec<neuron::clipboard_transform::Varia
 }
 
 fn preview_clipboard_example(state: &State, sample: &str, raw_pattern: &str, replacement: &str, raw_mode: bool) {
+    let ops = parse_transform_ops(&state.get_action_param()).unwrap_or_default();
+    refresh_clipboard_pipeline_preview(state, &ops);
     let pattern = if raw_mode {
         raw_pattern.to_string()
     } else {
@@ -1488,6 +1583,7 @@ fn preview_clipboard_example(state: &State, sample: &str, raw_pattern: &str, rep
 /// Install every callback + initial data. Returns the shared runtime so main/tray can reach it.
 pub fn install(app: &AppWindow) -> SharedRt {
     crate::binding_list::install(app);
+    app.set_mark(slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(&crate::mark::rgba(64), 64, 64)));
     let shared: SharedRt = Rc::new(RefCell::new(Shared {
         rt: AppRuntime::load(),
         pending_import: None,
@@ -1496,6 +1592,10 @@ pub fn install(app: &AppWindow) -> SharedRt {
         // the keyboard was mint when another app (Synapse) actually owned its lighting. Empty = the
         // honest "Neuron isn't driving this device yet" until the user builds a composite.
         light_layers: Vec::new(),
+        light_scene_set: false,
+        light_transition: neuron::pattern::TransitionHint::Edit,
+        projected_scene: Vec::new(),
+        lighting_id_highwater: 0,
         selected_layer: 0,
         active_frame: 0,
         layers_rev: 0,
@@ -1780,6 +1880,37 @@ pub fn install(app: &AppWindow) -> SharedRt {
             preview_clipboard_example(&app.global::<State>(), &sample, &raw_pattern, &replacement, raw_mode);
         }
     });
+    st.on_paste_clipboard_sample({
+        let w = app.as_weak();
+        move || {
+            let Some(app) = w.upgrade() else { return; };
+            let state = app.global::<State>();
+            match neuron::pocket::clipboard_text() {
+                Some(text) => {
+                    let capped: String = if text.chars().count() > 4000 {
+                        text.chars().take(4000).collect()
+                    } else {
+                        text
+                    };
+                    state.set_clipboard_sample(capped.into());
+                    let sample = state.get_clipboard_sample();
+                    let raw_pattern = state.get_clipboard_pattern_input();
+                    let replacement = state.get_clipboard_replacement_input();
+                    let raw_mode = state.get_clipboard_raw_mode();
+                    preview_clipboard_example(
+                        &state,
+                        sample.as_str(),
+                        raw_pattern.as_str(),
+                        replacement.as_str(),
+                        raw_mode,
+                    );
+                }
+                None => {
+                    state.set_status_line("clipboard has no plain text to sample".into());
+                }
+            }
+        }
+    });
     st.on_forget_pocket({
         let w = app.as_weak();
         move |name| {
@@ -1787,11 +1918,127 @@ pub fn install(app: &AppWindow) -> SharedRt {
             match neuron::pocket::delete(&name) {
                 Ok(true) => {
                     refresh_pockets(&app);
-                    app.global::<State>().set_status_line(format!("forgot pocket {}", if name.is_empty() { "(default)" } else { name.as_str() }).into());
+                    let st = app.global::<State>();
+                    if st.get_pocket_inspect_open() && st.get_pocket_inspect_name() == name {
+                        st.set_pocket_inspect_open(false);
+                    }
+                    st.set_status_line(format!("forgot pocket {}", if name.is_empty() { "(default)" } else { name.as_str() }).into());
                 }
                 Ok(false) => app.global::<State>().set_status_line("pocket already gone".into()),
                 Err(error) => app.global::<State>().set_status_line(format!("pocket not forgotten: {error}").into()),
             }
+        }
+    });
+    st.on_inspect_pocket({
+        let w = app.as_weak();
+        move |name| {
+            let Some(app) = w.upgrade() else { return; };
+            let state = app.global::<State>();
+            if state.get_pocket_inspect_open() && state.get_pocket_inspect_name() == name {
+                state.set_pocket_inspect_open(false);
+                return;
+            }
+            show_pocket(&state, &name);
+            state.set_pocket_inspect_open(true);
+        }
+    });
+    st.on_copy_pocket_text({
+        let w = app.as_weak();
+        move |name| {
+            let Some(app) = w.upgrade() else { return; };
+            let state = app.global::<State>();
+            match neuron::pocket::slot_text(&name) {
+                Some(text) if neuron::pocket::copy_text(&text) => {
+                    state.set_status_line(
+                        format!(
+                            "copied text from pocket {}",
+                            if name.is_empty() { "(default)" } else { name.as_str() }
+                        )
+                        .into(),
+                    );
+                }
+                Some(_) => state.set_status_line("could not write to clipboard".into()),
+                None => state.set_status_line("pocket has no text to copy".into()),
+            }
+        }
+    });
+    st.on_bind_macro({
+        let w = app.as_weak();
+        move |name| {
+            let Some(app) = w.upgrade() else { return; };
+            let state = app.global::<State>();
+            state.set_editing_rule(-1);
+            state.set_bind_hypershift(false);
+            state.set_input_layer_request(0);
+            if let Some(idx) = state
+                .get_action_choices()
+                .iter()
+                .position(|c| !c.header && c.id == "macro")
+            {
+                state.set_action_choice(idx as i32);
+            }
+            state.set_action_param(name.clone());
+            refresh_action_editor(&state);
+            state.set_macro_bind_request(name);
+        }
+    });
+    st.on_undo_last({
+        let w = app.as_weak();
+        move || {
+            let Some(app) = w.upgrade() else { return; };
+            let st = app.global::<State>();
+            let Some(record) = neuron::session_undo::peek() else {
+                refresh_undo_state(&app);
+                st.set_status_line("nothing reversible to undo".into());
+                return;
+            };
+            if !neuron::safety::input_armed() {
+                st.set_status_line("undo is disarmed".into());
+                return;
+            }
+            if crate::dispatch::request_undo() {
+                st.set_status_line("undoing\u{2026}".into());
+                return;
+            }
+            let res = match &record.entry {
+                crate::undo::Entry::Audio { .. } => crate::undo::undo_audio(&record.entry),
+                crate::undo::Entry::Lighting { pid, unit, before, applied } => {
+                    restore_selected_lighting(*pid, unit, applied, before.clone())
+                }
+                crate::undo::Entry::Profile { .. } => Err("profile undo requires live dispatch".into()),
+            };
+            match res {
+                Ok(()) => {
+                    neuron::session_undo::complete(record.id);
+                    st.set_status_line("undid last reversible change".into());
+                }
+                Err(e) => st.set_status_line(format!("undo refused: {e}").into()),
+            }
+            refresh_undo_state(&app);
+        }
+    });
+    st.on_jump_to_fired_rule({
+        let w = app.as_weak();
+        move || {
+            let Some(app) = w.upgrade() else { return; };
+            let st = app.global::<State>();
+            let trig = st.get_live_last_trigger().to_string();
+            let needle = if trig == "\u{2014}" || trig.is_empty() { String::new() } else { trig };
+            let needle_lc = needle.to_lowercase();
+            let matches_row = |r: &RuleRow| {
+                !needle_lc.is_empty()
+                    && (r.trigger.to_lowercase().contains(&needle_lc)
+                        || r.control.to_lowercase().contains(&needle_lc))
+            };
+            let hyper = st.get_hypershift_rules().iter().any(|r| matches_row(&r));
+            let base = st.get_rules().iter().any(|r| matches_row(&r));
+            let target_hyper = hyper && !base;
+            st.set_input_layer_request(i32::from(target_hyper));
+            // a rule left open in its editor would make the filter stand down
+            st.set_editing_rule(-1);
+            st.invoke_filter_rules(needle.into(), target_hyper);
+            st.set_input_view(0);
+            st.set_page(2);
         }
     });
 
@@ -1805,6 +2052,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
             .to_string()
             .into(),
     );
+    crate::updater::install(app);
 
     // initial population — every readout seeded from persisted/device truth.
     refresh_devices(app, &shared);
@@ -1900,8 +2148,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
     // startup's auto-selected device gets the same async live-readout sweep a click gets
     // (no lighting resume — restore_lighting owns the first stream).
     seed_perf_async(app, &shared, false);
-    mic::refresh(app);
-    mic::refresh_output(app);
+    mic::refresh();
     st.set_brush_color(rgb_to_color(brush(app)));
     // the cast hold-trigger label comes from cast.toml — never a hardcoded button name.
     sync_cast_trigger(&st, shared.borrow().rt.cast.trigger);
@@ -1976,29 +2223,25 @@ pub fn install(app: &AppWindow) -> SharedRt {
                         // endpoint touches neither.
                         let is_default_mic = st.get_selected_device_kind() == "mic"
                             && neuron::audio::resolve_capture(None).is_some_and(|e| e.id == id);
-                        // The mixer answers what it is in afterwards, and it may answer "nothing":
-                        // no `pactl`, no server, a deadline. The old line here was
-                        // `let muted = ctl.toggle_mute(); // a toggle always changes state` — which is
-                        // true on Core Audio and not here, so with no mixer the panel said "endpoint
-                        // muted", the lighting flipped, and the next genuine external tap was suppressed
-                        // by a window armed for a write that never happened.
-                        let written = ctl.toggle_mute();
-                        let Some(muted) = written.state() else {
-                            st.set_status_line(written.report("endpoint").into());
-                            patch_selected_audio_detail(&st);
-                            return;
-                        };
-                        if is_default_mic && written.is_ok() {
-                            // Open the self-write window only on a real transition, so the detector does
-                            // not fire MicTap for our own write; the ~1s window opens well inside the
-                            // ~400ms cache lag, so no race. Then push the pill so the UI reflects it
-                            // instantly rather than waiting for the poll.
+                        let muted = ctl.toggle_mute(); // a toggle always changes state
+                        if is_default_mic {
+                            // Open the self-write window (a toggle IS a real transition) so the
+                            // detector doesn't fire MicTap for our own write; the ~1s window opens
+                            // well inside the ~400ms cache lag, so no race. Then push the pill so the
+                            // UI reflects it instantly rather than waiting for the poll.
                             neuron::mic_state::note_self_mute_write();
                             publish_mic_state(muted);
                         }
                         st.set_device_muted(muted);
                         patch_selected_audio_detail(&st);
-                        st.set_status_line(written.report("endpoint").into());
+                        st.set_status_line(
+                            if muted {
+                                "endpoint muted".to_string()
+                            } else {
+                                "endpoint unmuted".to_string()
+                            }
+                            .into(),
+                        );
                     }
                 }
             }
@@ -2135,6 +2378,71 @@ pub fn install(app: &AppWindow) -> SharedRt {
             }
         });
     });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_open_repo(move || {
+            open_external("https://github.com/worflor/neuron");
+            if let Some(app) = w.upgrade() {
+                app.global::<State>().set_status_line("opened neuron on GitHub".into());
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_report_device(move |name, mode| {
+            // What Neuron learned about the device, kept beside its generated file.
+            let evidence = neuron::report::DeviceEvidence::for_name(&name);
+            open_external(&neuron::report::device_report_url_with(&name, &mode, env!("CARGO_PKG_VERSION"), &evidence));
+            if let Some(app) = w.upgrade() {
+                app.global::<State>().set_status_line(format!("opened a device report for {name}").into());
+            }
+        });
+    });
+
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_check_device(move |id, dialect, pid, name| {
+            if let Some(app) = w.upgrade() {
+                start_device_check(&app, &id, &dialect, &pid, &name);
+            }
+        });
+    });
+    bind(app, &shared, |app, sh| {
+        let w = app.as_weak();
+        let sh = sh.clone();
+        app.global::<DeviceActions>().on_retry_adoption(move |dialect, pid_hex| {
+            let Some(app) = w.upgrade() else { return };
+            let Ok(pid) = u16::from_str_radix(pid_hex.as_str(), 16) else { return };
+            sh.borrow_mut().rt.retry_adoption(dialect.as_str(), pid);
+            app.global::<State>().set_status_line("asking it again".into());
+            request_device_scan();
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_check_copy(move || {
+            let Some(app) = w.upgrade() else { return };
+            let text = open_check(&app.global::<State>()).map(|(_, _, c)| c.text);
+            let said = match text {
+                Some(t) if !cfg!(test) && neuron::pocket::copy_text(&t) => "copied",
+                Some(_) => "the clipboard was busy",
+                None => "nothing to copy yet",
+            };
+            app.global::<State>().set_check_said(said.into());
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_check_report(move |name, mode| {
+            let Some(app) = w.upgrade() else { return };
+            let evidence = open_check(&app.global::<State>()).map_or_else(
+                || neuron::report::DeviceEvidence::for_name(&name),
+                |(dialect, pid, c)| c.evidence(&dialect, pid),
+            );
+            open_external(&neuron::report::device_report_url_with(&name, &mode, env!("CARGO_PKG_VERSION"), &evidence));
+            app.global::<State>().set_check_said("opened a report with this check".into());
+        });
+    });
 
     // PURGE SYNAPSE — stop Razer's respawning services then terminate every Synapse process. Razer
     // services run as SYSTEM, so an unelevated app relaunches itself via UAC; either way we report
@@ -2164,16 +2472,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     st.set_purge_status(msg.clone().into());
                     st.set_status_line(msg.into());
                 }
-                #[cfg(target_os = "linux")]
-                {
-                    // Synapse does not exist on Linux; the purge contract transfers to the Linux
-                    // owners that CAN conflict (openrazer). Runs the scan + scoped stop and shows
-                    // the exact report.
-                    let msg = crate::purge_linux::run_purge_and_log();
-                    st.set_purge_status(msg.into());
-                    st.set_status_line("checked for Linux-side Razer owners".into());
-                }
-                #[cfg(not(any(windows, target_os = "linux")))]
+                #[cfg(not(windows))]
                 {
                     st.set_purge_status("Synapse purge is Windows-only".into());
                 }
@@ -2197,7 +2496,6 @@ pub fn install(app: &AppWindow) -> SharedRt {
                         let applied = st.get_applied_effect();
                         if sel >= 0
                             && sel == applied
-                            && !st.get_animating()
                             && !st.get_writes_paused()
                         {
                             let uses = st
@@ -2249,7 +2547,6 @@ pub fn install(app: &AppWindow) -> SharedRt {
                         None => ("no effect".into(), false),
                     }
                 };
-                st.set_animating(false);
                 // the accent marks what the device is ACTUALLY running — only on success.
                 if ok {
                     st.set_applied_effect(idx);
@@ -2269,7 +2566,6 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 };
                 sh.borrow_mut().rt.stop_animation(pid, &unit);
                 let st = app.global::<State>();
-                st.set_animating(false);
                 st.set_applied_effect(-1);
                 st.set_status_line("animation stopped".into());
             }
@@ -2278,110 +2574,16 @@ pub fn install(app: &AppWindow) -> SharedRt {
     bind(app, &shared, |app, sh| {
         let w = app.as_weak();
         let sh = sh.clone();
-        // THE LIVE COMPOSITE MIRROR: composite the whole layer stack onto the render at ~20Hz with
-        // the SAME math the device path runs (`Compositor::frame`). A reconstruction, not a
-        // read-back — badged "~ live". The Compositor is cached and rebuilt when the stack changes
-        // (`layers_rev`) OR the grid DIMS change, so stateful effects (fire's heat map) keep state
-        // across ticks — and switching to a same-stack different-dims device rebuilds the generators
-        // (a stale-dim generator emits the wrong frame length and the layer goes dark via the
-        // `Compositor::frame` length-skip). The cache key is `(rev, rows, cols)`.
-        let cache: Rc<RefCell<Option<(u64, i32, i32, neuron::pattern::Compositor)>>> =
-            Rc::new(RefCell::new(None));
-        // FOREIGN-OWNER strip cadence: the preview ticks ~20Hz while the page is open — poll the
-        // arbiter's claims every ~24th tick (~1s) so "a game is painting this board" appears and
-        // clears without a dedicated timer. A kernel round-trip is microseconds; 1Hz is plenty.
-        // EVENT-DRIVEN TOP-UP: also poll immediately whenever the host bus has fired a
-        // `host.*` signal (a session opened/closed, a client connected, a layer released) since
-        // this poller last looked — `take_host_events_dirty` keeps ITS OWN last-seen stamp, so it
-        // can't race the SYSTEM page's independent read of the same counter. This is what makes a
-        // foreign paint appear/clear on the frame it actually happened, not up to a second later.
-        let foreign_tick: Rc<RefCell<u32>> = Rc::new(RefCell::new(0));
-        let host_events_seen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
         app.global::<State>().on_preview_tick(move || {
             if let Some(app) = w.upgrade() {
                 let st = app.global::<State>();
-                {
-                    let mut t = foreign_tick.borrow_mut();
-                    *t += 1;
-                    let host_dirty = crate::host::take_host_events_dirty(&host_events_seen);
-                    if host_dirty || *t % 24 == 1 {
-                        let (pid, unit) = {
-                            let s = sh.borrow();
-                            (s.rt.selected_pid, s.rt.selected_unit.clone())
-                        };
-                        // The arbiter's ownership truth: yours / a named client
-                        // painting on top / a named client connected-but-losing
-                        // (the "my lighting wins" policy). Three honest states,
-                        // one of which no last-writer-wins tool can even see.
-                        use crate::host::BoardOwner::{Yours, Painting, Suppressed};
-                        let (painting, suppressed, app) = match crate::host::board_owner(pid, &unit)
-                        {
-                            Yours => (false, false, String::new()),
-                            Painting(name) => (true, false, name),
-                            Suppressed(name) => (false, true, name),
-                        };
-                        st.set_light_foreign(painting);
-                        st.set_light_suppressed(suppressed);
-                        st.set_light_foreign_app(app.into());
-                    }
-                }
                 let (rows, cols) = (st.get_grid_rows(), st.get_grid_cols());
                 // the BRUSH owns the grid (the per-LED editor) — don't fight it.
                 if st.get_light_brush_on() || rows <= 0 || cols <= 0 {
-                    cache.replace(None);
                     return;
                 }
-                // Read the CHEAP signals first — the stack revision, whether the stack is empty, and the
-                // fps (the shared atomic the device stream seeds from, NOT a separate Slint property read,
-                // so preview + board are paced by the same value). The full `light_layers` clone is
-                // DEFERRED to the rebuild branch below: at ~20Hz it's wasteful to deep-clone every layer's
-                // spectrum/params each frame when the compositor is cached and only rebuilds on a change.
-                let (rev, is_empty, fps) = {
-                    let s = sh.borrow();
-                    (
-                        s.layers_rev,
-                        s.light_layers.is_empty(),
-                        s.rt.light_fps.load(std::sync::atomic::Ordering::Relaxed),
-                    )
-                };
-                // The vitals readout is no longer a special surface — it's just a `vitals` LAYER in the
-                // stack, so it renders through the SAME compositor path below (reading the live provider
-                // the heartbeat feeds), exactly like every effect.
-                let n = (rows * cols) as usize;
-                if is_empty {
-                    // an empty stack = a dark device; mirror that honestly
-                    update_grid_model(&st, vec![GRID_OFF; n]);
-                    cache.replace(None);
-                    return;
-                }
-                // QUANTIZED SHARED-CLOCK time: the ONE `quantized_t` helper off the process-global
-                // `render_epoch` the device's animate() loop ALSO uses — same epoch + same formula, so
-                // the preview advances in the SAME discrete frames the keyboard does (chunky at 6fps,
-                // smooth at 30), and a restack can't jump the phase. Tuning fps (the shared atomic above)
-                // re-paces the preview and the board together.
-                let t = neuron::pattern::quantized_t(neuron::pattern::render_elapsed(), fps);
-                let mut c = cache.borrow_mut();
-                // rebuild the generators when the stack revision OR the grid dims change (a dims change
-                // needs fresh generators or they emit stale-length frames and the layer goes dark) —
-                // but DRIVE them from the shared quantized clock above, not a reset-on-rebuild anchor.
-                let stale = c
-                    .as_ref()
-                    .is_none_or(|(r, cr, cc, _)| *r != rev || *cr != rows || *cc != cols);
-                if stale {
-                    // ONLY on a real rebuild (the stack revision or the grid dims changed) do we clone the
-                    // stack into fresh generators — the clone deferred from the cheap read above.
-                    let defs = sh.borrow().light_layers.clone();
-                    *c = Some((rev, rows, cols, neuron::pattern::Compositor::from_defs(&defs)));
-                }
-                let Some((_, _, _, comp)) = c.as_mut() else {
-                    return;
-                };
-                let frame = comp.render(rows as u8, cols as u8, t);
-                let px: Vec<slint::Color> = frame
-                    .iter()
-                    .map(|p| grid_display(p.r, p.g, p.b))
-                    .collect();
-                update_grid_model(&st, px);
+                refresh_live_base(&app, &sh);
+                request_light_render(&app, &sh);
             }
         });
     });
@@ -2483,61 +2685,11 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     app.global::<State>().set_status_line("opening file picker…".into());
                     let sh = sh.clone();
                     crate::filedlg::pick_synapse_export(&app, move |app, path| {
-                        let st = app.global::<State>();
                         if path.is_empty() {
-                            st.set_status_line("no file selected".into());
+                            app.global::<State>().set_status_line("no file selected".into());
                             return;
                         }
-                        match neuron::import::import_export(std::path::Path::new(&path)) {
-                            Ok(imp) => {
-                                // Lighting now flows as ONE representation: the profile's compositor stack
-                                // (`Vec<LayerDef>`). Import pours that stack straight into the live
-                                // compositor. If the stack carries a `custom` hand-painted/imported frame
-                                // layer, ALSO drop its cells on the paint canvas so the user can edit it.
-                                let layers: Vec<neuron::pattern::LayerDef> =
-                                    imp.profile.lighting.clone();
-                                if layers.is_empty() {
-                                    let note = imp.notes.first().cloned().unwrap_or_default();
-                                    st.set_status_line(
-                                        format!("no lighting in that export{}", if note.is_empty() { String::new() } else { format!(" — {note}") }).into(),
-                                    );
-                                } else {
-                                    let n = layers.len();
-                                    // the raw cells of a `custom` layer, if one rode in (edit on the canvas).
-                                    let custom_cells: Option<Vec<[u8; 3]>> = layers
-                                        .iter()
-                                        .find(|l| l.pattern == "custom")
-                                        .map(|l| l.frame.clone());
-                                    {
-                                        let mut s = sh.borrow_mut();
-                                        s.light_layers = layers;
-                                        s.selected_layer = s.light_layers.len().saturating_sub(1);
-                                        s.active_frame = 0;
-                                        s.layers_rev += 1;
-                                    }
-                                    if let Some(cells) = custom_cells {
-                                        // paint the custom frame onto the canvas + enter paint mode.
-                                        let (rows, cols) = (st.get_grid_rows(), st.get_grid_cols());
-                                        let count = (rows.max(0) * cols.max(0)) as usize;
-                                        let mut px: Vec<slint::Color> = cells
-                                            .iter()
-                                            .take(count)
-                                            .map(|c| grid_display(c[0], c[1], c[2]))
-                                            .collect();
-                                        while px.len() < count {
-                                            px.push(GRID_OFF);
-                                        }
-                                        st.set_grid_px(ModelRc::new(VecModel::from(px)));
-                                        st.set_light_paint_mode(true);
-                                    } else {
-                                        st.set_light_paint_mode(false);
-                                    }
-                                    refresh_layers(app, &sh);
-                                    st.set_status_line(format!("imported {n} layer(s)").into());
-                                }
-                            }
-                            Err(e) => st.set_status_line(format!("import failed: {e}").into()),
-                        }
+                        import_lighting_file(app, &sh, path);
                     });
                 }
             });
@@ -2570,43 +2722,202 @@ pub fn install(app: &AppWindow) -> SharedRt {
                         );
                         return;
                     }
-                    match neuron::user_effects::save(&name, &[], &stack) {
-                        Ok(saved) => {
-                            refresh_user_effect_tiles(&app, &sh);
-                            // Re-slugify what actually landed (the name is normalised into a slug), so
-                            // the tile the shelf just grew is the one that reads as selected.
-                            st.set_light_user_effect(saved.slug.clone().into());
-                            st.set_light_effect_name(neuron::user_effects::load(&saved.slug).map_or_else(|_| name.clone(), |e| e.name).into());
-                            st.set_status_line(
-                                if saved.replaced {
-                                    format!("replaced '{name}' ({} layers)", stack.len()).into()
-                                } else {
-                                    format!("saved '{name}' as {} ({} layers)", saved.slug, stack.len()).into()
-                                },
-                            );
-                        }
-                        Err(e) => st.set_status_line(format!("save failed: {e}").into()),
-                    }
+                    let weak = app.as_weak();
+                    let layers = stack.len();
+                    let saved_name = name.clone();
+                    let target = (sh.borrow().rt.selected_pid, sh.borrow().rt.selected_unit.clone(), sh.borrow().layers_rev);
+                    let accepted = crate::light_metadata::submit(
+                        move || neuron::user_effects::save(&saved_name, &[], &stack)
+                            .map(|saved| (saved, crate::light_metadata::catalog_fresh())),
+                        move |result| {
+                            let Some(app) = weak.upgrade() else { return; };
+                            let st = app.global::<State>();
+                            match result {
+                                Ok((saved, catalog)) => {
+                                    install_saved_catalog(&app, catalog);
+                                    UI_SHARED.with(|s| {
+                                        if let Some(sh) = s.borrow().as_ref() {
+                                            let current = sh.borrow();
+                                            if (current.rt.selected_pid, current.rt.selected_unit.clone(), current.layers_rev) == target {
+                                                st.set_light_user_effect(saved.slug.clone().into());
+                                                st.set_light_effect_name(name.clone().into());
+                                            }
+                                        }
+                                    });
+                                    st.set_status_line(if saved.replaced {
+                                        format!("replaced '{name}' ({layers} layers)").into()
+                                    } else { format!("saved '{name}' as {} ({layers} layers)", saved.slug).into() });
+                                }
+                                Err(e) => st.set_status_line(format!("save failed: {e}").into()),
+                            }
+                        },
+                    );
+                    if let Err(e) = accepted { st.set_status_line(format!("save not accepted: {e}").into()); }
                 }
             });
         }
         // DELETE a saved effect by slug. Refuses nothing here: the ✕ is a deliberate act on one tile.
         {
             let w = app.as_weak();
-            let sh = sh.clone();
             app.global::<State>().on_delete_user_effect(move |slug| {
                 if let Some(app) = w.upgrade() {
                     let st = app.global::<State>();
-                    match neuron::user_effects::delete(slug.trim()) {
-                        Ok(()) => {
-                            if st.get_light_user_effect() == slug {
-                                st.set_light_user_effect("".into());
+                    let weak = app.as_weak();
+                    // the shelf's tiles carry their slug behind USER_TILE_PREFIX
+                    let slug = slug.trim();
+                    let slug = slug.strip_prefix(USER_TILE_PREFIX).unwrap_or(slug).to_string();
+                    let deleting = slug.clone();
+                    let accepted = crate::light_metadata::submit(
+                        move || neuron::user_effects::delete(&deleting)
+                            .map(|()| crate::light_metadata::catalog_fresh()),
+                        move |result| {
+                            let Some(app) = weak.upgrade() else { return; };
+                            let st = app.global::<State>();
+                            match result {
+                                Ok(catalog) => {
+                                    install_saved_catalog(&app, catalog);
+                                    if st.get_light_user_effect().as_str() == slug { st.set_light_user_effect("".into()); }
+                                    st.set_status_line(format!("deleted {slug}").into());
+                                }
+                                Err(e) => st.set_status_line(format!("delete failed: {e}").into()),
                             }
-                            refresh_user_effect_tiles(&app, &sh);
-                            st.set_status_line(format!("deleted {slug}").into());
+                        },
+                    );
+                    if let Err(e) = accepted { st.set_status_line(format!("delete not accepted: {e}").into()); }
+                }
+            });
+        }
+        // SHARE a saved effect: a link goes on the clipboard, ready to paste into a chat.
+        {
+            let w = app.as_weak();
+            app.global::<State>().on_share_user_effect(move |tile| {
+                let Some(app) = w.upgrade() else { return };
+                let slug = tile.trim();
+                let slug = slug.strip_prefix(USER_TILE_PREFIX).unwrap_or(slug);
+                match neuron::user_effects::load(slug) {
+                    Ok(effect) => {
+                        let copied = library::copy_share(&app, &neuron::share::Share {
+                            creation: neuron::share::Creation::Effect(effect),
+                            credit: None,
+                            note: None,
+                        }, true);
+                        if copied {
+                            // the tile answers where it was clicked
+                            app.global::<State>().set_share_copied(tile.clone());
                         }
-                        Err(e) => st.set_status_line(format!("delete failed: {e}").into()),
                     }
+                    Err(e) => app.global::<State>().set_status_line(format!("couldn't share: {e}").into()),
+                }
+            });
+        }
+        // PASTE a share: read it from the clipboard and open it in the receiving strip. Reading
+        // changes nothing; the strip says what it is, what it needs and where keeping puts it.
+        {
+            let w = app.as_weak();
+            app.global::<State>().on_paste_share(move || {
+                let Some(app) = w.upgrade() else { return };
+                let st = app.global::<State>();
+                let Some(text) = neuron::pocket::clipboard_text() else {
+                    st.set_status_line("the clipboard has no text: copy a share code first".into());
+                    return;
+                };
+                open_share_text(&app, &text);
+            });
+        }
+        // OPEN a share file: the same strip as a pasted code. Read off the UI thread, bounded.
+        {
+            let w = app.as_weak();
+            let sh = sh.clone();
+            app.global::<State>().on_open_share_file(move || {
+                let Some(app) = w.upgrade() else { return };
+                let sh = sh.clone();
+                crate::filedlg::pick_share_file(&app, move |app, path| {
+                    let st = app.global::<State>();
+                    if path.is_empty() {
+                        return;
+                    }
+                    // a Synapse/Chroma export is a look coming in too: it goes to the import
+                    let ext = std::path::Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                    if ext == "chromaeffects" || ext == "synapse3" {
+                        import_lighting_file(app, &sh, path);
+                        return;
+                    }
+                    let weak = app.as_weak();
+                    let accepted = crate::light_metadata::submit(
+                        move || {
+                            use std::io::Read as _;
+                            let mut text = String::new();
+                            std::fs::File::open(&path)
+                                .and_then(|f| f.take(4 << 20).read_to_string(&mut text))
+                                .map_err(|e| format!("{path}: {e}"))?;
+                            neuron::share::decode(&text).map_err(|e| e.to_string())
+                        },
+                        move |result| {
+                            let Some(app) = weak.upgrade() else { return };
+                            let st = app.global::<State>();
+                            match result {
+                                Ok(share) => show_received_share(&app, share),
+                                Err(e) => st.set_status_line(e.into()),
+                            }
+                        },
+                    );
+                    if let Err(e) = accepted { st.set_status_line(format!("open not accepted: {e}").into()); }
+                });
+            });
+        }
+        // KEEP the received effect: a new saved effect, never on top of one (see neuron::share::keep).
+        {
+            let w = app.as_weak();
+            app.global::<State>().on_keep_received_share(move || {
+                let Some(app) = w.upgrade() else { return };
+                let st = app.global::<State>();
+                let Some(share) = RECEIVED_SHARE.with(|r| r.borrow().clone()) else { return };
+                let id = neuron::share::content_id(&share.creation);
+                let effect = matches!(share.creation, neuron::share::Creation::Effect(_));
+                let weak = app.as_weak();
+                let accepted = crate::light_metadata::submit(
+                    move || neuron::share::keep(&share, None)
+                        .map_err(|e| e.to_string())
+                        .map(|kept| (kept, crate::light_metadata::catalog_fresh())),
+                    move |result| {
+                        let Some(app) = weak.upgrade() else { return; };
+                        let st = app.global::<State>();
+                        match result {
+                            Ok((kept, catalog)) => {
+                                install_saved_catalog(&app, catalog);
+                                library::refresh_palettes(&app);
+                                let line = match kept {
+                                    neuron::share::Kept::Saved { name, .. } => format!("kept '{name}'"),
+                                    neuron::share::Kept::AlreadySaved { slug } if effect => format!("already kept, as '{}'", saved_name(&slug)),
+                                    neuron::share::Kept::AlreadySaved { slug } => format!("already kept, as '{slug}'"),
+                                };
+                                // the strip may have moved on to another share, or closed, meanwhile
+                                let still = st.get_share_received()
+                                    && RECEIVED_SHARE.with(|r| r.borrow().as_ref().is_some_and(|s| neuron::share::content_id(&s.creation) == id));
+                                if still {
+                                    // kept while trying: the look stays on the board, it's yours now
+                                    library::settle_try(&app);
+                                    st.set_share_received_kept(true);
+                                    st.set_share_received_plan(line.clone().into());
+                                }
+                                st.set_status_line(line.into());
+                            }
+                            Err(e) => st.set_status_line(e.into()),
+                        }
+                    },
+                );
+                if let Err(e) = accepted { st.set_status_line(format!("keep not accepted: {e}").into()); }
+            });
+        }
+        {
+            let w = app.as_weak();
+            let sh = sh.clone();
+            app.global::<State>().on_dismiss_received_share(move || {
+                RECEIVED_SHARE.with(|r| *r.borrow_mut() = None);
+                if let Some(app) = w.upgrade() {
+                    // a look still on trial goes back; anything changed since stays
+                    library::end_try(&app, &sh);
+                    app.global::<State>().set_share_received(false);
                 }
             });
         }
@@ -2622,17 +2933,24 @@ pub fn install(app: &AppWindow) -> SharedRt {
             let sh = sh.clone();
             app.global::<State>().on_pick_tile(move |slug| {
                 if let Some(app) = w.upgrade() {
+                    sh.borrow_mut().light_transition = neuron::pattern::TransitionHint::Switch;
                     let slug = slug.to_string();
                     // A SAVED EFFECT is a whole look, not a re-skin: picking one replaces the ENTIRE
                     // stack with the layers it was saved with (that's what "the effect I made" means),
                     // and names the loaded effect so its tile lights. A built-in preset keeps the
                     // re-skin path below unchanged.
                     if let Some(effect_slug) = slug.strip_prefix(USER_TILE_PREFIX) {
-                        match neuron::user_effects::load(effect_slug) {
+                        match LIGHT_PREVIEW.with(|p| p.borrow().saved.iter().find(|(slug, _)| slug == effect_slug)
+                            .map(|(_, effect)| effect.clone()).ok_or_else(|| "saved effect is no longer in the catalog".to_string())) {
                             Ok(effect) => {
                                 {
                                     let mut s = sh.borrow_mut();
-                                    s.light_layers = effect.layers;
+                                    if !neuron::pattern::same_scene_contents(&s.light_layers, &effect.layers) {
+                                        match neuron::layers::instantiate(&s.light_layers, &effect.layers) {
+                                            Ok(layers) => s.light_layers = layers,
+                                            Err(error) => { app.global::<State>().set_status_line(error.into()); return; }
+                                        }
+                                    }
                                     s.selected_layer = s.light_layers.len().saturating_sub(1);
                                     s.active_frame = 0;
                                     s.layers_rev += 1;
@@ -2656,7 +2974,13 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     // into the stack. Vitals is just another preset now — no data-mode fork.
                     let readout = {
                         let mut s = sh.borrow_mut();
-                        let layer = preset_layer(&slug);
+                        let layer = PAIR_PICK
+                            .take()
+                            .and_then(|i| {
+                                let p = neuron::pairing::pairings_for(&slug).into_iter().nth(i)?;
+                                neuron::pairing::pairing_layer(&slug, &p)
+                            })
+                            .unwrap_or_else(|| preset_layer(&slug));
                         if s.light_layers.is_empty() {
                             // single-effect default — no layer ceremony.
                             s.light_layers.push(layer);
@@ -2677,6 +3001,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
                                 s.light_layers[sel].blend
                             };
                             s.light_layers[sel] = neuron::pattern::LayerDef {
+                                id: s.light_layers[sel].id,
+                                opacity: s.light_layers[sel].opacity,
                                 region,
                                 blend,
                                 enabled,
@@ -2702,6 +3028,17 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     flush_lighting_save();
                     app.global::<State>()
                         .set_status_line(format!("lighting → {slug}").into());
+                }
+            });
+        }
+        // pick-pair(slug, gradient): the tile pick, with the gradient swapped in — same path, same stack.
+        {
+            let w = app.as_weak();
+            app.global::<State>().on_pick_pair(move |slug, pair| {
+                if let Some(app) = w.upgrade() {
+                    PAIR_PICK.set(Some(pair.max(0) as usize));
+                    app.global::<State>().invoke_pick_tile(slug);
+                    PAIR_PICK.set(None);
                 }
             });
         }
@@ -2771,6 +3108,21 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 }
             });
         }
+        {
+            let w = app.as_weak();
+            let sh = sh.clone();
+            app.global::<State>().on_boost_param_preview(move |key, active| {
+                let changed = LIGHT_PREVIEW.with(|p| {
+                    let mut p = p.borrow_mut();
+                    if active { p.boosted_params.insert(key.to_string()) } else { p.boosted_params.remove(key.as_str()) }
+                });
+                if changed {
+                    if let Some(app) = w.upgrade() {
+                        request_light_render(&app, &sh);
+                    }
+                }
+            });
+        }
         // ── SPECTRUM editor: the active layer's COLOUR program (gradient stops + motion + sequence) ──
         // Every callback mutates the active layer's spectrum (its ACTIVE frame's palette), then
         // `refresh_layers` re-projects it back into the State surface (so the strip/motion/timeline
@@ -2778,8 +3130,12 @@ pub fn install(app: &AppWindow) -> SharedRt {
         {
             let w = app.as_weak();
             let sh = sh.clone();
+            colorsense::install(app, &sh);
+            stacksense::install(app, &sh);
+            library::install(app, &sh);
             app.global::<State>().on_set_stop_color(move |idx, hex| {
                 if let (Some(app), Some(c)) = (w.upgrade(), Rgb::parse(hex.as_str())) {
+                    colorsense::note_edit(&app, &sh, idx.max(0) as usize);
                     edit_active_palette(&app, &sh, |pal| pal.set_stop_color(idx.max(0) as usize, c));
                 }
             });
@@ -2843,6 +3199,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     // documented "add a stop, select it" contract: the prism now edits the NEW stop,
                     // not whatever was selected before the insert sorted into the gradient.
                     app.global::<State>().set_light_sel_stop(inserted as i32);
+                    colorsense::note_added(&app, &sh, inserted);
                 }
             });
         }
@@ -2930,8 +3287,21 @@ pub fn install(app: &AppWindow) -> SharedRt {
             let w = app.as_weak();
             let sh = sh.clone();
             app.global::<State>().on_set_motion_speed(move |v| {
+                if !v.is_finite() { return; }
                 if let Some(app) = w.upgrade() {
-                    app.global::<State>().set_light_motion_speed(v);
+                    app.global::<State>().set_light_motion_speed(v.abs());
+                    rebuild_motion(&app, &sh);
+                }
+            });
+        }
+        {
+            let w = app.as_weak();
+            let sh = sh.clone();
+            app.global::<State>().on_reverse_motion(move || {
+                if let Some(app) = w.upgrade() {
+                    let st = app.global::<State>();
+                    if !matches!(st.get_light_motion().as_str(), "drift" | "cycle" | "breathe" | "flow") { return; }
+                    st.set_light_motion_reversed(!st.get_light_motion_reversed());
                     rebuild_motion(&app, &sh);
                 }
             });
@@ -2957,6 +3327,40 @@ pub fn install(app: &AppWindow) -> SharedRt {
             });
         }
         // the INTERPOLATION toggle — set the active palette's gradient colour space (rgb | hsv).
+        {
+            let presets: Vec<GradientPreset> = (0..neuron::spectrum::GRADIENT_PRESETS.len())
+                .filter_map(|i| {
+                    neuron::spectrum::gradient_preset(i).map(|p| GradientPreset {
+                        name: neuron::spectrum::GRADIENT_PRESETS[i].0.into(),
+                        swatch: palette_strip_image(&p),
+                    })
+                })
+                .collect();
+            app.global::<State>().set_gradient_presets(ModelRc::new(VecModel::from(presets)));
+            let w = app.as_weak();
+            let sh = sh.clone();
+            let (w_d, sh_d) = (w.clone(), sh.clone());
+            app.global::<State>().on_apply_default_chip(move || {
+                if let Some(app) = w_d.upgrade() {
+                    let slug = selected_layer_pattern(&sh_d);
+                    if let Some(p) = default_palette_for(&slug) {
+                        edit_active_palette(&app, &sh_d, |pal| pal.stops = p.stops);
+                        app.global::<State>().set_light_sel_stop(0);
+                    }
+                }
+            });
+            app.global::<State>().on_apply_gradient(move |idx| {
+                if let (Some(app), Some(p)) = (w.upgrade(), neuron::spectrum::gradient_preset(idx.max(0) as usize)) {
+                    let pattern = {
+                        let s = sh.borrow();
+                        s.light_layers.get(s.selected_layer).map(|l| l.pattern.clone()).unwrap_or_default()
+                    };
+                    let p = neuron::pairing::palette_for_pattern(&pattern, p);
+                    edit_active_palette(&app, &sh, |pal| pal.stops = p.stops);
+                    app.global::<State>().set_light_sel_stop(0);
+                }
+            });
+        }
         {
             let w = app.as_weak();
             let sh = sh.clone();
@@ -3102,8 +3506,49 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 }
             });
         }
-        // + stack: layer the active effect AGAIN on top (a new layer, screen-blended so it reads as
-        // added light), and select it so the knobs follow the new top.
+        {
+            let w = app.as_weak();
+            let sh = sh.clone();
+            app.global::<State>().on_stack_tile(move |slug, above| {
+                let Some(app) = w.upgrade() else { return; };
+                let slug = slug.as_str();
+                let incoming = if let Some(saved) = slug.strip_prefix(USER_TILE_PREFIX) {
+                    LIGHT_PREVIEW.with(|p| p.borrow().saved.iter().find(|(name, _)| name == saved)
+                        .map(|(_, effect)| effect.layers.to_vec()))
+                } else { neuron::pattern::preset_layer(slug).map(|layer| vec![layer]) };
+                let Some(mut incoming) = incoming.filter(|layers| !layers.is_empty()) else { return; };
+                for layer in &mut incoming { layer.id = None; }
+                // the look's own default blend (a readout's cutout) is where placement starts from; a
+                // saved effect keeps the presentation it was saved with
+                let preferred = incoming[0].blend;
+                let placed = incoming.len() == 1 && !slug.starts_with(USER_TILE_PREFIX);
+                let (position, defs) = {
+                    let mut s = sh.borrow_mut();
+                    let position = if s.light_layers.is_empty() { 0 } else {
+                        s.selected_layer.min(s.light_layers.len() - 1) + usize::from(above)
+                    };
+                    s.selected_layer = position + incoming.len() - 1;
+                    s.light_layers.splice(position..position, incoming);
+                    s.active_frame = 0;
+                    s.layers_rev = s.layers_rev.wrapping_add(1);
+                    (position, s.light_layers.clone())
+                };
+                // layering is the person's call; how the new layer lands on the rest is neuron's
+                if placed && defs.len() >= 2 {
+                    let look = stacksense::place(&app, &defs, position, preferred);
+                    if let Some(layer) = sh.borrow_mut().light_layers.get_mut(position) {
+                        layer.blend = look.blend;
+                        layer.opacity = look.opacity;
+                        layer.duck = look.duck;
+                    }
+                }
+                app.global::<State>().set_light_user_effect("".into());
+                app.global::<State>().set_light_sel_stop(0);
+                refresh_layers(&app, &sh);
+                flush_lighting_save();
+            });
+        }
+        // A duplicate keeps authored presentation settings but receives an independent identity.
         {
             let w = app.as_weak();
             let sh = sh.clone();
@@ -3115,7 +3560,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                         if !s.light_layers.is_empty() {
                             let sel = s.selected_layer.min(s.light_layers.len() - 1);
                             let mut d = s.light_layers[sel].clone();
-                            d.blend = neuron::effects::Blend::Screen;
+                            d.id = None;
                             s.light_layers.push(d);
                             s.selected_layer = s.light_layers.len() - 1;
                             s.layers_rev += 1;
@@ -3212,16 +3657,85 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 }
             });
         }
+        {
+            let w = app.as_weak(); let sh = sh.clone();
+            app.global::<State>().on_set_layer_blend(move |index| {
+                let modes = [neuron::effects::Blend::Normal, neuron::effects::Blend::Screen,
+                    neuron::effects::Blend::Add, neuron::effects::Blend::Multiply, neuron::effects::Blend::Cut];
+                if let (Some(app), Some(&mode)) = (w.upgrade(), modes.get(index as usize)) {
+                    {
+                        let mut s = sh.borrow_mut(); let sel = s.selected_layer;
+                        if let Some(layer) = s.light_layers.get_mut(sel) {
+                            if layer.blend == mode { return; }
+                            layer.blend = mode; s.layers_rev += 1;
+                            stacksense::hand_set(&s, s.light_layers[sel].id, stacksense::Setting::Blend);
+                        }
+                    }
+                    refresh_layers(&app, &sh);
+                }
+            });
+        }
+        {
+            let w = app.as_weak(); let sh = sh.clone();
+            app.global::<State>().on_set_layer_opacity(move |percent| {
+                if !percent.is_finite() { return; }
+                if let Some(app) = w.upgrade() {
+                    {
+                        let mut s = sh.borrow_mut(); let sel = s.selected_layer;
+                        if let Some(layer) = s.light_layers.get_mut(sel) {
+                            let opacity = percent.clamp(0.0, 100.0) / 100.0;
+                            if layer.opacity.to_bits() == opacity.to_bits() { return; }
+                            layer.opacity = opacity; s.layers_rev += 1;
+                            stacksense::hand_set(&s, s.light_layers[sel].id, stacksense::Setting::Opacity);
+                        }
+                    }
+                    refresh_layers(&app, &sh);
+                }
+            });
+        }
+        {
+            let w = app.as_weak(); let sh = sh.clone();
+            app.global::<State>().on_set_layer_duck(move |index, on| {
+                if let Some(app) = w.upgrade() {
+                    {
+                        let mut s = sh.borrow_mut();
+                        let Some(layer) = usize::try_from(index).ok().and_then(|i| s.light_layers.get_mut(i)) else { return; };
+                        if layer.duck == on { return; }
+                        layer.duck = on;
+                        let id = layer.id;
+                        s.layers_rev += 1;
+                        stacksense::hand_set(&s, id, stacksense::Setting::Duck);
+                    }
+                    refresh_layers(&app, &sh);
+                }
+            });
+        }
+        {
+            let w = app.as_weak(); let sh = sh.clone();
+            app.global::<State>().on_toggle_stack(move |index| {
+                if let Some(app) = w.upgrade() {
+                    {
+                        let mut s = sh.borrow_mut();
+                        if let Some(layer) = s.light_layers.get_mut(index as usize) {
+                            layer.enabled = !layer.enabled; s.layers_rev += 1;
+                        } else { return; }
+                    }
+                    refresh_layers(&app, &sh);
+                }
+            });
+        }
         // toggle the PAINT brush — picking it up snapshots the current frame so painting starts from
         // what's lit (not a blank board); putting it down returns to the effect preview.
         {
             let w = app.as_weak();
-            let _sh = sh.clone();
+            let sh = sh.clone();
             app.global::<State>().on_toggle_brush(move || {
                 if let Some(app) = w.upgrade() {
                     let st = app.global::<State>();
                     let on = !st.get_light_brush_on();
                     st.set_light_brush_on(on);
+                    LIGHT_PREVIEW.with(|preview| { preview.borrow_mut().last_rgb.remove(&crate::light_render::SurfaceId::Hero); });
+                    request_light_render(&app, &sh);
                     // the brush and the PLACE gesture are exclusive render modes — picking up one drops
                     // the other so the render never has two live pointer gestures fighting.
                     if on {
@@ -3242,7 +3756,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
         // render defines the selected layer's region; off = normal. Entering place drops the brush.
         {
             let w = app.as_weak();
-            let _sh = sh.clone();
+            let sh = sh.clone();
             app.global::<State>().on_toggle_place(move || {
                 if let Some(app) = w.upgrade() {
                     let st = app.global::<State>();
@@ -3250,6 +3764,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     st.set_light_place_on(on);
                     if on {
                         st.set_light_brush_on(false);
+                        LIGHT_PREVIEW.with(|preview| { preview.borrow_mut().last_rgb.remove(&crate::light_render::SurfaceId::Hero); });
+                        request_light_render(&app, &sh);
                     }
                     st.set_status_line(
                         if on {
@@ -3275,7 +3791,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 if let Some(app) = w.upgrade() {
                     let committed = {
                         let mut s = sh.borrow_mut();
-                        let (rows, cols) = s.rt.grid_dims();
+                        let (rows, cols) = ui_grid_dims(&app.global::<State>());
                         let sel = s.selected_layer;
                         if rows == 0 || cols == 0 || sel >= s.light_layers.len() {
                             None
@@ -3363,17 +3879,40 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 }
             });
         }
+        {
+            let w = app.as_weak();
+            let sh = sh.clone();
+            app.global::<State>().on_tile_demand(move |shelf, start, end, warm_start, warm_end| {
+                let changed = LIGHT_PREVIEW.with(|p| {
+                    let mut p = p.borrow_mut();
+                    if let Some(range) = p.desired.demand.get_mut(shelf.max(0) as usize) {
+                        let next = crate::light_render::DemandRange {
+                            start: start.max(0) as usize, end: end.max(0) as usize,
+                            warm_start: warm_start.max(0) as usize, warm_end: warm_end.max(0) as usize,
+                        };
+                        if *range != next {
+                            *range = next;
+                            p.desired.layout_generation = p.desired.layout_generation.wrapping_add(1);
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if changed {
+                    if let Some(app) = w.upgrade() { request_light_render(&app, &sh); }
+                }
+            });
+        }
         // re-render the live tile grid each tick (the MATERIAL-card animation, applied to lighting)
         {
             let w = app.as_weak();
             let sh = sh.clone();
             app.global::<State>().on_tile_preview_tick(move || {
                 if let Some(app) = w.upgrade() {
-                    let t = neuron::pattern::render_elapsed();
-                    render_light_tiles(&app, &sh, t);
-                    // the YOUR-EFFECTS shelf animates on the same tick and the same clock as the built-in
-                    // shelves, so a saved look is seen MOVING in the catalog exactly as it will on the board.
-                    render_user_effect_tiles(&app, &sh, false);
+                    refresh_light_owner(&app, &sh);
+                    refresh_live_base(&app, &sh);
+                    request_light_render(&app, &sh);
+                    poll_saved_effects(&app, &sh, false);
                 }
             });
         }
@@ -4145,7 +4684,6 @@ pub fn install(app: &AppWindow) -> SharedRt {
                                                 s.active_frame = 0;
                                                 s.layers_rev += 1;
                                             }
-                                            st.set_light_paint_mode(false);
                                             // suppress the edit-debounce: this path streams EXPLICITLY just
                                             // below, so a redundant 250ms re-stream on top of it is wasteful.
                                             {
@@ -5176,22 +5714,21 @@ pub fn install(app: &AppWindow) -> SharedRt {
             }
         });
     });
-
-    // ── Audio ────────────────────────────────────────────────────────────
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
-        app.global::<State>().on_refresh_mic(move || {
+        app.global::<State>().on_copy_diagnostics(move || {
             if let Some(app) = w.upgrade() {
-                mic::refresh(&app);
-            }
-        });
-    });
-    // OUTPUT (render) audio — headphone / sound-card volume re-read.
-    bind(app, &shared, |app, _sh| {
-        let w = app.as_weak();
-        app.global::<State>().on_refresh_out(move || {
-            if let Some(app) = w.upgrade() {
-                mic::refresh_output(&app);
+                let st = app.global::<State>();
+                use std::fmt::Write as _;
+                let mut out = format!("Neuron Diagnostics: {}\n", st.get_diag_summary());
+                for row in st.get_diagnostics().iter() {
+                    let _ = writeln!(out, "- [{}] {}: {}", row.state, row.name, row.detail);
+                }
+                if neuron::pocket::copy_text(out.trim_end()) {
+                    st.set_status_line("diagnostics summary copied".into());
+                } else {
+                    st.set_status_line("could not copy diagnostics summary".into());
+                }
             }
         });
     });
@@ -5221,9 +5758,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 neuron::macros::macro_host().set_armed(armed);
                 st.set_writes_paused(paused);
                 st.set_input_armed(armed);
-                st.set_arm_stance(arm_stance(paused, armed));
                 if stopped_anim {
-                    st.set_animating(false);
                     st.set_applied_effect(-1);
                     st.set_compositing(false); // streams stopped — the board is no longer live
                 }
@@ -5256,8 +5791,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_toggle_input_armed(move || {
             if let Some(app) = w.upgrade() {
                 let st = app.global::<State>();
-                if !neuron::controls::live_input_available() {
-                    st.set_status_line("live input unavailable: check /dev/input and /dev/uinput access".into());
+                if !cfg!(windows) {
+                    st.set_status_line("live input needs a Linux backend".into());
                     return;
                 }
                 let armed = !neuron::action::input_armed();
@@ -5270,77 +5805,12 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     });
                 }
                 st.set_input_armed(armed);
-                st.set_arm_stance(arm_stance(neuron::writes::writes_paused(), armed));
                 let status = if armed {
                     "INPUT ARMED — remaps + macros now fire real keystrokes".to_string()
                 } else if let Some(e) = restore_error {
                     format!("input disarmed; button stock restore failed: {e}")
                 } else {
                     "safe-mode — input disarmed (simulate only)".to_string()
-                };
-                st.set_status_line(status.into());
-            }
-        });
-    });
-    // ARM STANCE — the segmented selector: one move sets BOTH gates (writes + input) to the chosen
-    // posture. The header pills + the two flags stay the truth; this just drives them together.
-    bind(app, &shared, |app, sh| {
-        let w = app.as_weak();
-        let sh = sh.clone();
-        app.global::<State>().on_set_arm_stance(move |m| {
-            if let Some(app) = w.upgrade() {
-                let st = app.global::<State>();
-                let m = if neuron::controls::live_input_available() { m } else { match m { 2 => 0, 3 => 1, _ => m } };
-                let mode = match m {
-                    1 => neuron::safety::RuntimeMode::Device,
-                    2 => neuron::safety::RuntimeMode::Input,
-                    3 => neuron::safety::RuntimeMode::Live,
-                    _ => neuron::safety::RuntimeMode::Observe,
-                };
-                let safety = mode.state();
-                let paused = safety.writes_paused;
-                let armed = safety.input_armed;
-                let was_paused = neuron::writes::writes_paused(); // the gate BEFORE this stance move
-                let stopped_anim = {
-                    let mut s = sh.borrow_mut();
-                    let stop = paused && s.rt.any_animating();
-                    if stop {
-                        s.rt.stop_all_animation();
-                    }
-                    stop
-                };
-                let restore_error = crate::buttonfw::set_stance(armed, paused).err();
-                let armed = neuron::action::input_armed();
-                neuron::macros::macro_host().set_armed(armed);
-                if armed {
-                    crate::worker::spawn_detached("neuron-macro-warm", || {
-                        let _ = neuron::macros::macro_host().ensure_warm();
-                    });
-                }
-                if stopped_anim {
-                    st.set_animating(false);
-                    st.set_applied_effect(-1);
-                    st.set_compositing(false); // streams stopped — the board is no longer live
-                }
-                st.set_writes_paused(paused);
-                st.set_input_armed(armed);
-                st.set_arm_stance(arm_stance(paused, armed));
-                // AUTO-APPLY: crossing paused → armed RESUMES every configured board's stack once (parity
-                // with the writes-pause toggle; the manual apply button is gone). A global stop cleared
-                // them all, so restore them all, not just the selected one. No-op on empty stacks.
-                if was_paused && !paused {
-                    reapply_all_boards(&app, &sh);
-                }
-                let status = if let Some(e) = restore_error {
-                    format!("button stock restore failed: {e}")
-                } else {
-                    match m {
-                        1 => "arm → DEVICE (device writes on, input safe)",
-                        2 => "arm → INPUT (remaps + macros fire, writes paused)",
-                        3 => "arm → LIVE (device writes + input synthesis)",
-                        _ => "arm → OBSERVE (read-only: nothing fires)",
-                    }
-                    .to_string()
                 };
                 st.set_status_line(status.into());
             }
@@ -5376,30 +5846,20 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let w = app.as_weak();
         // the try-buttons: open an instrument for real, right now — the playground IS the app.
         app.global::<State>().on_try_teleport(move || {
-            // The playground says the same thing the trigger path says, because it IS the same path — and
-            // on a platform with no live cast capture it says the honest refusal instead of "primed".
-            let line: SharedString = if crate::beacon::instruments_live() {
-                crate::beacon::request_instrument(1);
-                "teleport primed \u{2014} hold your trigger and drag the ghost \u{00b7} rest on a window to peek \u{00b7} esc backs out".into()
-            } else {
-                crate::beacon::instrument_refusal("teleport").into()
-            };
+            crate::beacon::request_instrument(1);
             if let Some(app) = w.upgrade() {
-                app.global::<State>().set_status_line(line);
+                app.global::<State>()
+                    .set_status_line("teleport primed \u{2014} hold your trigger and drag the ghost \u{00b7} rest on a window to peek \u{00b7} esc backs out".into());
             }
         });
     });
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
         app.global::<State>().on_try_whiteboard(move || {
-            let line: SharedString = if crate::beacon::instruments_live() {
-                crate::beacon::request_instrument(2);
-                "whiteboard opening \u{2014} hold your trigger to ink \u{00b7} esc closes (ink stays)".into()
-            } else {
-                crate::beacon::instrument_refusal("whiteboard").into()
-            };
+            crate::beacon::request_instrument(2);
             if let Some(app) = w.upgrade() {
-                app.global::<State>().set_status_line(line);
+                app.global::<State>()
+                    .set_status_line("whiteboard opening \u{2014} hold your trigger to ink \u{00b7} esc closes (ink stays)".into());
             }
         });
     });
@@ -5413,6 +5873,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 let saved = crate::prefs::ui_accent();
                 app.global::<Theme>().set_accent(accent_color(&saved));
                 let st = app.global::<State>();
+                sync_ui_accent_contrast(&st, &saved);
                 st.set_ui_accent(saved.into());
                 st.set_status_line(msg.into());
             }
@@ -5461,24 +5922,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_preview_hue(move |hue, bright| {
             if let Some(app) = w.upgrade() {
                 let st = app.global::<State>();
-                // HSV → RGB at a fixed, phosphor-ish saturation; brightness rides a usable band (never
-                // pure black) so the strip always yields a real accent.
-                let h = hue.clamp(0.0, 1.0) * 6.0;
-                let s = 0.82_f32;
-                let v = 0.32 + 0.63 * bright.clamp(0.0, 1.0);
-                let i = h.floor();
-                let f = h - i;
-                let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
-                let (r, g, b) = match (i as i32).rem_euclid(6) {
-                    0 => (v, t, p),
-                    1 => (q, v, p),
-                    2 => (p, v, t),
-                    3 => (p, q, v),
-                    4 => (t, p, v),
-                    _ => (v, p, q),
-                };
-                let c8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
-                let hex = format!("{:02x}{:02x}{:02x}", c8(r), c8(g), c8(b));
+                let hex = prism_hex(hue, bright);
                 st.set_hex_preview_col(accent_color(&hex));
                 st.set_hex_preview_ok(true);
                 st.set_hex_preview_bad(false);
@@ -5563,23 +6007,32 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let sh = sh.clone();
         app.global::<State>().on_set_host_enabled(move |v| {
             if let Some(app) = w.upgrade() {
-                // Persist INTENT (`v`), never the outcome: the pref records what the user
-                // chose; the toggle shows live truth (`refresh_host_status` reads `active()`).
-                // Bring-up can fail TRANSIENTLY — the election lost to another neuron instance
-                // (a restart overlap, a stray host_serve), a registry hiccup — and persisting
-                // `active()` here silently flipped the opt-in back off, so the next launch
-                // never retried. That contradicted the boot path, which deliberately preserves
-                // the pref on a failed bring-up for exactly this reason (see `host::start`).
-                let msg = crate::host::set_enabled(v);
+                if HOST_SWITCH_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) { return; }
+                let tokens = {
+                    let mut s = sh.borrow_mut();
+                    s.rt.stop_all_animation();
+                    s.rt.lighting_stop_tokens()
+                };
                 crate::prefs::set_host_enabled(v);
-                refresh_host_status(&app);
-                // MIGRATE EVERY board, not just the selected one: bring-up started a host writer for
-                // every bridged device, so any board still on its own local stream would be double-
-                // written until re-applied. Re-establishing all boards through `start_layers` stops
-                // each local stream as it (re)claims via the host — and on teardown, resumes them all
-                // locally. Selected-only would leave the rest racing (on) or dark (off).
-                reapply_all_boards(&app, &sh);
-                app.global::<State>().set_status_line(msg.into());
+                let back = app.as_weak();
+                crate::worker::spawn_notify("neuron-host-switch", move || {
+                    crate::runtime::await_lighting_stop(&tokens).map(|()| crate::host::set_enabled(v))
+                }, move |result| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        HOST_SWITCH_PENDING.store(false, std::sync::atomic::Ordering::Release);
+                        if let Some(app) = back.upgrade() {
+                            with_shared(|sh| {
+                                refresh_host_status(&app);
+                                let msg = match result {
+                                    Some(Ok(msg)) => { reapply_all_boards(&app, sh); msg },
+                                    Some(Err(error)) => error,
+                                    None => "lighting ownership switch failed".into(),
+                                };
+                                app.global::<State>().set_status_line(msg.into());
+                            });
+                        }
+                    });
+                });
             }
         });
     });
@@ -5886,6 +6339,14 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 open_crash_log();
                 app.global::<State>()
                     .set_status_line("opened neuron-crash.log".into());
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_report_bug(move |what, for_agent| {
+            if let Some(app) = w.upgrade() {
+                crate::bugreport::start(&app, what.to_string(), for_agent);
             }
         });
     });
@@ -6577,17 +7038,16 @@ pub fn install(app: &AppWindow) -> SharedRt {
     st.set_launch_mode(launch_mode_now());
     st.set_writes_paused(neuron::writes::writes_paused());
     st.set_input_armed(neuron::action::input_armed());
-    st.set_arm_stance(arm_stance(
-        neuron::writes::writes_paused(),
-        neuron::action::input_armed(),
-    ));
     // APPEARANCE — paint the saved accents into the live theme + the customiser controls at startup,
     // so a relaunch comes up in the user's colours (the UI accent recolours the whole instrument).
     {
         let ui = crate::prefs::ui_accent();
         let weave = crate::prefs::weave_accent();
         app.global::<Theme>().set_accent(accent_color(&ui));
+        sync_ui_accent_contrast(&st, &ui);
         st.set_ui_accent(ui.into());
+        st.set_pad_haptics_connected(!neuron::haptics::devices().is_empty());
+        refresh_undo_state(app);
         apply_weave_accent(&weave); // fold the saved weave colour into the live cast material at boot
         st.set_weave_accent_col(accent_color(&weave));
         st.set_weave_accent(weave.into());
@@ -6669,8 +7129,6 @@ fn init_perf_controls(app: &AppWindow) {
         None => st.set_sniper_button("—".into()),
     }
     sync_stage_nums(&st);
-    // debounce still has no derivable opcode -> unsupported.
-    st.set_debounce_supported(false);
     // The LIVE readouts (idle timeout, DPI stage table, LOD) land asynchronously — see
     // `seed_perf_async`, which the select path drives so the click renders immediately.
 }
@@ -6794,31 +7252,34 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
     );
 }
 
-/// FIRST-LIGHT TX SELF-HEAL hook (DIALECT-RND wave 2b). Decides on the UI thread (cheaply), then
-/// does the device work on a worker thread. Gate: the selected def is AUTO (only synthesized config
-/// may be rewritten in place — a curated/builtin board's board-verified bytes are never touched),
-/// has a lighting block, and this physical unit hasn't been first-light-checked yet this run (the
-/// heal is a probe cost, not a per-apply cost — `healed_units` is the once-per-unit-per-run guard).
+/// FIRST-LIGHT TX SELF-HEAL hook (DIALECT-RND wave 2b) for the selected board. Decides on the UI
+/// thread (cheaply), then does the device work on a worker thread. Gate: the def is AUTO (only
+/// synthesized config may be rewritten in place — a curated/builtin board's board-verified bytes are
+/// never touched), has a lighting block, and this physical unit hasn't been first-light-checked yet
+/// this run (the heal is a probe cost, not a per-apply cost — `healed_units` is the
+/// once-per-unit-per-run guard). [`reapply_all_boards`] runs the same hook for every other board.
 ///
-/// On a HEAL (a cohort tx verified that differs from the def's current one): rewrite the auto file
-/// via `synth::heal_auto_tx` and set the SAME `synth_dirty` flag the adoption worker sets — the next
-/// `scan_devices` reloads the registry, bumps `registry_gen`, and the seeded-key machinery re-seeds
-/// every downstream panel automatically. That reload chain is the payoff of the wave-2 design: the
-/// heal writes ONE file and the whole app picks it up with no bespoke plumbing. A verified-as-is tx
-/// does nothing (no rewrite, no status noise); only an actual heal posts a status line.
-fn maybe_first_light_heal(app: &AppWindow, sh: &SharedRt, pid: u16, unit: &str) {
+/// The worker runs `calibrate::settle`: brightness calibration (collection, tx, LED) then the
+/// first-light heal (effect tx). When either moves the def it rewrites the auto file and sets the
+/// SAME `synth_dirty` flag the adoption worker sets — the next `scan_devices` reloads the registry,
+/// bumps `registry_gen`, and the seeded-key machinery re-seeds every downstream panel. A def that
+/// verifies as-is does nothing (no rewrite, no status noise).
+fn maybe_first_light_heal(_app: &AppWindow, sh: &SharedRt, pid: u16, unit: &str) {
+    maybe_settle(sh, pid, unit, true);
+}
+
+/// The settle hook for one unit; `selected` resolves the def through the selection.
+fn maybe_settle(sh: &SharedRt, pid: u16, unit: &str, selected: bool) {
     // Honour the writes-paused kill-switch: the heal issues ACK'd probe WRITES (not just reads), so
     // it must freeze with every other write path when the user has paused writes. (The streaming
     // apply this rides is already gated the same way in `apply_current_lighting`.)
-    if neuron::writes::writes_paused() {
+    if neuron::writes::writes_paused() || sh.borrow().rt.healed_units.contains(unit) {
         return;
     }
-    // The def behind the current selection — enumerates once (device-switch/restore only, never per
-    // frame). Bail unless it's an AUTO def carrying lighting (the only thing worth/allowed to heal).
-    let def = match sh.borrow().rt.selected_def() {
-        Some(d) => d,
-        None => return,
-    };
+    // Enumerates once per unit (device-switch/restore only, never per frame). Bail unless it's an
+    // AUTO def carrying lighting (the only thing worth/allowed to heal).
+    let def = if selected { sh.borrow().rt.selected_def() } else { sh.borrow().rt.def_at(pid, unit) };
+    let Some(def) = def else { return };
     if def.origin != neuron::registry::DefOrigin::Auto || def.lighting.is_none() {
         return;
     }
@@ -6827,61 +7288,20 @@ fn maybe_first_light_heal(app: &AppWindow, sh: &SharedRt, pid: u16, unit: &str) 
         return;
     }
     let dirty = sh.borrow().rt.synth_dirty_handle();
-    let current_tx = def.transaction_id;
-    let dialect = def.dialect;
     let unit = unit.to_string();
-    let w = app.as_weak();
     // `healed_units` above is a permanent once-per-unit-per-run marker, not a busy latch — nothing
     // clears it on any path, so a spawn refusal just means this unit's heal is skipped for the
     // run (identical in effect to the def already being verified-as-is). Nothing else to report.
     crate::worker::spawn_detached("neuron-glue-txheal", move || {
-        // Own registry + own device handle (the UI's AppRuntime is !Send), mirroring
-        // `read_perf_snapshot`'s worker: reload the registry, enumerate, open THIS unit's control
-        // interface with the two-pass unit-precise-then-pid-only rule. `io_gate` parks the HOST
-        // lighting writer for our ACK'd probe writes. The anim stream may still write concurrently
-        // on its own handle — the SAME accepted pre-existing second-handle race every getter worker
-        // rides; the heal's read-backs tolerate an interleaved frame exactly as the vitals reads do.
-        let Ok(reg) = neuron::registry::Registry::load() else {
-            return;
-        };
-        let Ok(infos) = neuron::transport::enumerate() else {
-            return;
-        };
+        // `io_gate` parks the host lighting writer for the ACK'd calibration and heal writes. The
+        // anim stream may still write on its own handle; the read-backs re-send through it.
         let _gate = crate::host::io_gate(pid);
-        for relaxed in [false, true] {
-            for i in &infos {
-                // find_for_pipe: the def that DRIVES this control pipe (family-aware), so a
-                // two-family unit heals each pipe under the family that can frame it.
-                let Some(def) = reg.find_for_pipe(i) else {
-                    continue;
-                };
-                if (pid != 0 && i.pid != pid)
-                    || !(relaxed || unit.is_empty() || i.instance() == unit)
-                {
-                    continue;
-                }
-                let Ok(d) = neuron::device::Device::open_path(def.clone(), i.pid, &i.path) else {
-                    continue;
-                };
-                // Walk the tx cohort with read-backs; None = nothing verified (asleep / no getter),
-                // leave the def alone. Some(tx) == current = verified as-is (no rewrite). Some(tx)
-                // != current = a real heal: rewrite the auto file and flag the reload.
-                if let Some(tx) = neuron::writes::first_light_heal(&d, def) {
-                    if tx != current_tx && neuron::synth::heal_auto_tx(&dialect, pid, def, tx).is_ok()
-                    {
-                        dirty.store(true, std::sync::atomic::Ordering::SeqCst);
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(app) = w.upgrade() {
-                                app.global::<State>().set_status_line(
-                                    format!("lighting tx healed -> 0x{tx:02X} · def updated").into(),
-                                );
-                            }
-                        });
-                    }
-                }
-                return; // this unit is handled (verified or healed) — done for the run
-            }
-        }
+        let Ok(Some(_)) = neuron::calibrate::settle(&def, pid, &unit) else {
+            return;
+        };
+        // A reload re-applies the user's lighting over the heal's test frame and redraws the row's
+        // lamp from the new settle record.
+        dirty.store(true, std::sync::atomic::Ordering::SeqCst);
     });
 }
 
@@ -7156,10 +7576,16 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>()
-            .on_apply_ingame_polling(move |wired, dongle| {
+            .on_apply_ingame_polling(move |hz| {
+                let mut pid = 0;
                 perf(&w, &sh, |rt| {
-                    rt.apply_ingame_polling(wired as u32, dongle as u32)
+                    pid = rt.selected_pid;
+                    rt.apply_ingame_polling(hz as u32)
                 });
+                if let Some(app) = w.upgrade() {
+                    let known = neuron::writes::verified_in_game_polling(pid).unwrap_or(0);
+                    app.global::<State>().set_ingame_wired_hz(known as f32);
+                }
             });
     });
     // SNAP TAP (MECHANICAL ADVANTAGES) — perf-gated like the device writes. The UI passes the
@@ -7537,7 +7963,6 @@ pub fn note_live_profile(app: &AppWindow, name: &str) {
             s.active_frame = 0;
             s.layers_rev += 1;
         }
-        st.set_light_paint_mode(false);
         {
             let _suppress = SuppressApply::new();
             refresh_layers(app, sh);
@@ -7634,6 +8059,10 @@ fn audio_rows() -> Vec<DeviceRow> {
                 cap_game_mode: false, // audio endpoints have no firmware game mode
                 plate: "".into(), // audio endpoints have no plate
                 adopting: false,  // audio endpoints are never HID-adopted
+                learned: false,
+                lighting_trust: 0,
+                light_refused: false,
+                lights_silent: false,
             });
         }
     }
@@ -7789,6 +8218,9 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
     // HyperPolling Wireless Dongle + Viper-8K-class. The Naga's stock dongle (0x00A8) is legacy-capped
     // at 1000Hz, so its card shows an honest "use REPORT RATE" note instead of fake 2000–8000Hz chips.
     st.set_sel_can_hyperpoll(pid_supports_hyperpoll(pid));
+    // The 0x00/0xC0 getter is graded below `capture` in the ledger, so the readout shows only a rate
+    // this device confirmed after a write; 0 reads as unknown in the UI.
+    st.set_ingame_wired_hz(neuron::writes::verified_in_game_polling(pid).unwrap_or(0) as f32);
     let kind = row.kind.to_string();
     if kind == "mic" || kind == "output" {
         // load the SELECTED endpoint's live volume + mute (not the system default).
@@ -8255,6 +8687,152 @@ pub fn apply_observation(app: &AppWindow, pid: u16, obs: Observed) {
 /// keep showing the pre-write value until something else happens to rescan.
 static RESCAN_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A HID device arrived or left: rescan from the UI thread, which also adopts what is new. A
+/// scan already in flight takes the request on when it lands.
+pub fn request_device_scan() {
+    let Some(w) = UI.get().cloned() else { return };
+    let _ = slint::invoke_from_event_loop(move || spawn_background_scan(&w));
+}
+
+/// The units (row ids) whose live lighting stream is being refused, so a rebuilt row keeps its lamp.
+static LIGHT_REFUSED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn light_refused(unit: &str) -> bool {
+    LIGHT_REFUSED.lock().is_ok_and(|s| s.contains(unit))
+}
+
+/// A unit's lighting stream started or stopped being refused: patch its row in place.
+pub fn set_light_refused(unit: &str, refused: bool) {
+    let changed =
+        LIGHT_REFUSED.lock().is_ok_and(|mut s| if refused { s.insert(unit.to_string()) } else { s.remove(unit) });
+    if !changed {
+        return;
+    }
+    let Some(w) = UI.get().cloned() else { return };
+    let unit = unit.to_string();
+    let _ = slint::invoke_from_event_loop(move || {
+        let Some(app) = w.upgrade() else { return };
+        let rows = app.global::<State>().get_devices();
+        for i in 0..rows.row_count() {
+            if let Some(mut r) = rows.row_data(i) {
+                if r.id == unit.as_str() && !r.dialect.is_empty() && r.light_refused != refused {
+                    r.light_refused = refused;
+                    rows.set_row_data(i, r);
+                }
+            }
+        }
+    });
+}
+
+/// The check the drawer is showing, so a slower other one can't overwrite it.
+static CHECK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Hands out each check's sequence number.
+static CHECK_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Rows whose sweep is on the wire, with the sequence number each started under.
+static CHECK_ACTIVE: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+/// The newest check's result and the row it belongs to, for copy and report.
+static LAST_CHECK: std::sync::Mutex<Option<(String, String, u16, neuron::devcheck::DeviceCheck)>> =
+    std::sync::Mutex::new(None);
+
+/// The open drawer's check, once it has landed.
+fn open_check(st: &State) -> Option<(String, u16, neuron::devcheck::DeviceCheck)> {
+    let id = st.get_check_id();
+    LAST_CHECK.lock().ok().and_then(|l| {
+        l.as_ref()
+            .filter(|(row, ..)| id.as_str() == row)
+            .map(|(_, dialect, pid, c)| (dialect.clone(), *pid, c.clone()))
+    })
+}
+
+fn show_check(st: &State, c: &neuron::devcheck::DeviceCheck) {
+    use neuron::devcheck::TxState;
+    let lines: Vec<CheckLine> = c
+        .lines
+        .iter()
+        .map(|l| CheckLine {
+            label: l.label.as_str().into(),
+            in_use: l.in_use,
+            cells: ModelRc::new(VecModel::from(
+                l.cells
+                    .iter()
+                    .map(|&(tx, state)| CheckCell {
+                        tx: format!("{tx:02X}").into(),
+                        state: match state {
+                            TxState::Silent => 0,
+                            TxState::Answered => 1,
+                            TxState::Refused => 2,
+                            TxState::Unclear => 3,
+                        },
+                    })
+                    .collect::<Vec<_>>(),
+            )),
+        })
+        .collect();
+    st.set_check_lines(ModelRc::new(VecModel::from(lines)));
+    let notes: Vec<slint::SharedString> = c.notes.iter().map(|n| n.as_str().into()).collect();
+    st.set_check_notes(ModelRc::new(VecModel::from(notes)));
+    st.set_check_busy(false);
+}
+
+/// Put the read-only device check to one row's device, off the UI thread.
+fn start_device_check(app: &AppWindow, id: &str, dialect: &str, pid_hex: &str, name: &str) {
+    let st = app.global::<State>();
+    let Ok(pid) = u16::from_str_radix(pid_hex, 16) else { return };
+    // Two sweeps of one device read each other's traffic as another app's, so a press while this
+    // row's sweep runs starts nothing new: the drawer goes back to waiting on that sweep.
+    let running = CHECK_ACTIVE.lock().ok().and_then(|a| a.iter().find(|(r, _)| r == id).map(|&(_, s)| s));
+    if let Some(running_seq) = running {
+        CHECK_SEQ.store(running_seq, std::sync::atomic::Ordering::SeqCst);
+        st.set_check_id(id.into());
+        st.set_check_busy(true);
+        st.set_check_said("".into());
+        st.set_check_lines(ModelRc::default());
+        st.set_check_notes(ModelRc::default());
+        return;
+    }
+    st.set_check_id(id.into());
+    st.set_check_busy(true);
+    st.set_check_said("".into());
+    st.set_check_lines(ModelRc::default());
+    st.set_check_notes(ModelRc::default());
+    let seq = CHECK_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    CHECK_SEQ.store(seq, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut a) = CHECK_ACTIVE.lock() {
+        a.push((id.to_string(), seq));
+    }
+    let w = app.as_weak();
+    let (row, dialect, name) = (id.to_string(), dialect.to_string(), name.to_string());
+    let spawned = crate::worker::spawn_detached("neuron-device-check", move || {
+        // A panic must still land and release the row, or its check would stay shut for good.
+        let c = std::panic::catch_unwind(|| neuron::devcheck::check(&dialect, pid, &row, &name)).unwrap_or_else(|_| {
+            let mut c = neuron::devcheck::DeviceCheck::default();
+            c.notes.push("the check failed unexpectedly".into());
+            c
+        });
+        if let Ok(mut a) = CHECK_ACTIVE.lock() {
+            a.retain(|(r, _)| *r != row);
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            if CHECK_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq {
+                return;
+            }
+            let Some(app) = w.upgrade() else { return };
+            show_check(&app.global::<State>(), &c);
+            if let Ok(mut last) = LAST_CHECK.lock() {
+                *last = Some((row, dialect, pid, c));
+            }
+        });
+    });
+    if !spawned {
+        if let Ok(mut a) = CHECK_ACTIVE.lock() {
+            a.retain(|(r, _)| r != id);
+        }
+        st.set_check_busy(false);
+        st.set_check_said("couldn't start the check".into());
+    }
+}
+
 fn spawn_background_scan(w: &slint::Weak<AppWindow>) {
     if !crate::runtime::scan_bg_try_start() {
         // Don't drop it — record it, so the in-flight scan re-kicks when it lands.
@@ -8282,6 +8860,10 @@ fn spawn_background_scan(w: &slint::Weak<AppWindow>) {
         let scanned = std::panic::catch_unwind(crate::runtime::scan_hardware);
         let Ok(Some((infos, devs))) = scanned else {
             drop(slot); // no result will ever apply — free the slot for the next tick
+            // A device that arrived during this scan still gets its scan.
+            if RESCAN_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                request_device_scan();
+            }
             return;
         };
         // Hop back to the UI thread to touch Slint state / AppRuntime — neither is
@@ -8401,6 +8983,10 @@ fn apply_scanned_devices(
                 "".into()
             },
             adopting: d.adopting,
+            learned: d.learned,
+            lighting_trust: d.lighting_trust,
+            light_refused: light_refused(&d.instance),
+            lights_silent: d.lights_silent,
         })
         .collect();
     // 2) EMERGENT audio endpoints appended — mic + every output, generic over any hardware.
@@ -8435,7 +9021,7 @@ fn apply_scanned_devices(
                 .collect();
             let noun = if ledger.len() == 1 { "pipe" } else { "pipes" };
             format!(
-                "{} more razer {noun} neuron sees but doesn't speak yet: {}",
+                "{} more {noun} neuron sees but doesn't speak yet: {}",
                 ledger.len(),
                 names.join(" · ")
             )
@@ -8741,9 +9327,43 @@ fn sigil_commands(path: &[(f32, f32)]) -> String {
 
 /// Rebuild the POCKETS strip from neuron-core: each portable clipboard with its emergent
 /// content-sigil (drawn from the payload's bytes) + the legible summary + kind/durable flags.
+/// Fill the pocket inspector with what pocket `name` holds now.
+fn show_pocket(state: &State, name: &str) {
+    let info = neuron::pocket::inspect_slot(name);
+    let kind = match info.kind {
+        neuron::pocket::PocketKind::Text => "text",
+        neuron::pocket::PocketKind::Files => "files",
+        neuron::pocket::PocketKind::Image => "image",
+        neuron::pocket::PocketKind::Other => "other",
+        neuron::pocket::PocketKind::Empty => "empty",
+    };
+    let formats = format!(
+        "{} format{} \u{00b7} {}",
+        info.format_count,
+        if info.format_count == 1 { "" } else { "s" },
+        if info.durable { "durable" } else { "ephemeral" }
+    );
+    state.set_pocket_inspect_name(name.into());
+    state.set_pocket_inspect_kind(kind.into());
+    state.set_pocket_inspect_summary(info.summary.into());
+    state.set_pocket_inspect_formats(formats.into());
+    state.set_pocket_inspect_body(info.body.into());
+}
+
 pub fn refresh_pockets(app: &AppWindow) {
     use neuron::pocket::PocketKind;
-    let cards: Vec<PocketCard> = neuron::pocket::views()
+    let views = neuron::pocket::views();
+    // an open inspector follows its pocket: new contents show, a pocket that went away closes it
+    let state = app.global::<State>();
+    if state.get_pocket_inspect_open() {
+        let name = state.get_pocket_inspect_name();
+        if views.iter().any(|(slot, ..)| slot.as_str() == name.as_str()) {
+            show_pocket(&state, &name);
+        } else {
+            state.set_pocket_inspect_open(false);
+        }
+    }
+    let cards: Vec<PocketCard> = views
         .into_iter()
         .map(|(slot, durable, v)| {
             let filled = !v.is_empty();
@@ -9143,6 +9763,7 @@ pub fn refresh_effects(app: &AppWindow, sh: &SharedRt) {
 /// Until this flips true at the end of [`restore_lighting`], [`save_lighting`] is a no-op — so the
 /// install sequence (which runs the layer projection before restore) can never clobber a saved state
 /// with the empty startup stack.
+static HOST_SWITCH_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LIGHTING_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
@@ -9159,17 +9780,15 @@ thread_local! {
     /// rapid gesture (dragging the speed slider) coalesces into ONE app.toml write ~400ms after the
     /// last edit, instead of one write per emitted value.
     static LIGHT_SAVE_TIMER: slint::Timer = slint::Timer::default();
-    /// The latest pending lighting snapshot the debounce is waiting to write: `(pid, fps, layers)`.
+    /// Latest pending snapshot per device; switching devices cannot discard another board's edit.
     /// Held ALONGSIDE the timer so the write can be FLUSHED early — on a structural edit or app exit —
     /// instead of being lost if the app quits before the 400ms settles (the "stacked layers collapse to
     /// base on relaunch" bug: a stack/re-theme made within the debounce window never reached disk).
     static LIGHT_PENDING: std::cell::RefCell<
-        Option<(u16, u32, Vec<neuron::pattern::LayerDef>)>,
-    > = const { std::cell::RefCell::new(None) };
-    /// Debounce timer for the AUTO-APPLY device re-stream (UI-thread), mirroring `LIGHT_SAVE_TIMER`.
-    /// Restarted on each lighting edit so a burst (a knob drag) coalesces into ONE re-stream ~250ms after
-    /// the last change instead of thrashing the board once per emitted value. See `schedule_lighting_apply`.
-    static LIGHT_APPLY_TIMER: slint::Timer = slint::Timer::default();
+        HashMap<u16, (u64, u32, std::sync::Arc<[neuron::pattern::LayerDef]>, bool)>,
+    > = std::cell::RefCell::new(HashMap::new());
+    static LIGHT_DESIRED: RefCell<HashMap<u16, (u64, u32, std::sync::Arc<[neuron::pattern::LayerDef]>, bool)>> = RefCell::new(HashMap::new());
+    static LIGHT_SAVE_REVISION: Cell<u64> = const { Cell::new(0) };
     /// When set, `refresh_layers` PROJECTS + persists but does NOT schedule an auto-apply. Held by the pure
     /// STATE-LOAD / explicit-stream paths (device switch, profile apply) whose callers stream immediately
     /// themselves — so the debounced re-stream can't fire a redundant second write on top of their direct
@@ -9201,18 +9820,23 @@ fn save_lighting(sh: &SharedRt) {
     if !LIGHTING_READY.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
-    let (pid, fps, layers) = {
+    let (pid, fps, layers, scene_set) = {
         let s = sh.borrow();
         (
             s.rt.selected_pid,
             s.rt.light_fps.load(std::sync::atomic::Ordering::Relaxed),
             s.light_layers.clone(),
+            s.light_scene_set,
         )
     };
     if pid == 0 {
         return; // nothing selected → no per-device key to write under
     }
-    LIGHT_PENDING.with(|p| *p.borrow_mut() = Some((pid, fps, layers)));
+    if let Err(error) = neuron::pattern::validate_scene(&layers, None) {
+        if let Some(app) = UI.get().and_then(slint::Weak::upgrade) { app.global::<State>().set_status_line(format!("lighting save rejected: {error}").into()); }
+        return;
+    }
+    remember_lighting_scene(pid, fps, layers, scene_set);
     LIGHT_SAVE_TIMER.with(|t| {
         t.start(
             slint::TimerMode::SingleShot,
@@ -9222,21 +9846,60 @@ fn save_lighting(sh: &SharedRt) {
     });
 }
 
-/// Write any pending lighting snapshot to disk IMMEDIATELY and cancel the debounce. Idempotent and
-/// cheap when nothing's pending. Called three ways: by the debounce timer when it settles; by every
-/// STRUCTURAL edit (stack / remove / tile pick) so a layer change persists the instant it's made,
-/// regardless of how the app later exits; and once after the event loop returns (`main`) so a tray-quit
-/// can't drop a still-debounced knob edit. Must run on the UI thread (the snapshot is thread-local).
+#[cfg(test)]
+fn remember_lighting(pid: u16, fps: u32, layers: Vec<neuron::pattern::LayerDef>) -> u64 {
+    remember_lighting_scene(pid, fps, layers, true)
+}
+
+fn remember_lighting_scene(pid: u16, fps: u32, layers: Vec<neuron::pattern::LayerDef>, scene_set: bool) -> u64 {
+    let revision = LIGHT_SAVE_REVISION.with(|r| { let next = r.get().wrapping_add(1); r.set(next); next });
+    let layers: std::sync::Arc<[neuron::pattern::LayerDef]> = layers.into();
+    LIGHT_DESIRED.with(|p| { p.borrow_mut().insert(pid, (revision, fps, layers.clone(), scene_set)); });
+    LIGHT_PENDING.with(|p| { p.borrow_mut().insert(pid, (revision, fps, layers, scene_set)); });
+    revision
+}
+
+fn acknowledge_lighting_save(pid: u16, revision: u64) {
+    LIGHT_DESIRED.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.get(&pid).is_some_and(|(current, _, _, _)| *current == revision) { p.remove(&pid); }
+    });
+}
+
+fn desired_lighting_snapshot(pid: u16) -> Option<crate::prefs::DeviceLight> {
+    let committed = crate::prefs::device_light_snapshot(pid);
+    LIGHT_DESIRED.with(|p| match p.borrow().get(&pid) {
+        Some((_, fps, layers, scene_set)) => Some(crate::prefs::DeviceLight { fps: *fps, scene_set: *scene_set, layers: layers.to_vec(), ..committed.unwrap_or_default() }),
+        None => committed,
+    })
+}
+
+#[cfg(test)]
+pub fn reset_lighting_cache() { LIGHT_DESIRED.with(|p| p.borrow_mut().clear()); }
+
+/// Cancel the UI debounce and enqueue each pending device snapshot for durable serial persistence.
+/// Shutdown joins the metadata service after this UI-thread snapshot has been flushed.
 pub fn flush_lighting_save() {
     LIGHT_SAVE_TIMER.with(slint::Timer::stop);
-    let pending = LIGHT_PENDING.with(|p| p.borrow_mut().take());
-    if let Some((pid, fps, layers)) = pending {
-        if let Err(e) = crate::prefs::set_device_light(
-            pid,
-            crate::prefs::DeviceLight { fps, layers, ..Default::default() },
-        ) {
-            eprintln!("neuron: lighting save failed ({e})");
-        }
+    let pending = LIGHT_PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    for (pid, (revision, fps, layers, scene_set)) in pending {
+        if let Err(e) = crate::light_metadata::submit(
+            move || {
+                let result = crate::prefs::set_device_light(pid, crate::prefs::DeviceLight { fps, scene_set, layers: layers.to_vec(), ..Default::default() });
+                if let Err(e) = &result { eprintln!("neuron: lighting save failed ({e})"); }
+                result
+            },
+            move |result| {
+                if result.is_ok() {
+                    acknowledge_lighting_save(pid, revision);
+                }
+                if let Err(e) = result {
+                    if let Some(app) = UI.get().and_then(slint::Weak::upgrade) {
+                        app.global::<State>().set_status_line(format!("lighting save failed: {e}").into());
+                    }
+                }
+            },
+        ) { eprintln!("neuron: lighting save not accepted ({e})"); }
     }
 }
 
@@ -9313,9 +9976,10 @@ pub fn edit_selected_lighting(
             if before == after {
                 return Err("lighting edit made no change".into());
             }
-            let mut saved = crate::prefs::device_light(pid).unwrap_or_default().migrated();
+            let mut saved = crate::prefs::device_light_snapshot(pid).unwrap_or_default().migrated();
             saved.fps = fps;
             saved.layers.clone_from(&after);
+            saved.scene_set = true;
             crate::prefs::set_device_light(pid, saved)?;
             {
                 let mut s = shared.borrow_mut();
@@ -9357,9 +10021,10 @@ pub fn restore_selected_lighting(
             if selected != pid || selected_unit != unit || current != expected {
                 return Err("selected lighting target changed since the edit".into());
             }
-            let mut saved = crate::prefs::device_light(pid).unwrap_or_default().migrated();
+            let mut saved = crate::prefs::device_light_snapshot(pid).unwrap_or_default().migrated();
             saved.fps = fps;
             saved.layers.clone_from(&replacement);
+            saved.scene_set = true;
             crate::prefs::set_device_light(pid, saved)?;
             {
                 let mut s = shared.borrow_mut();
@@ -9380,7 +10045,7 @@ pub fn restore_selected_lighting(
 fn load_lighting_into_state(app: &AppWindow, sh: &SharedRt) -> bool {
     let pid = sh.borrow().rt.selected_pid;
     // `.migrated()` folds a legacy `data = "mouse-battery"` record into a vitals LAYER (one-way compat).
-    let saved = crate::prefs::device_light(pid).unwrap_or_default().migrated();
+    let saved = desired_lighting_snapshot(pid).unwrap_or_default().migrated();
     // fps: honour the user's saved pick; fall back to whatever the per-device default already seeded
     // (init_grid) only when nothing's saved (saved.fps == 0).
     if saved.fps >= 1 {
@@ -9395,10 +10060,16 @@ fn load_lighting_into_state(app: &AppWindow, sh: &SharedRt) -> bool {
         .light_fps
         .load(std::sync::atomic::Ordering::Relaxed);
     app.global::<State>().set_light_fps(fps_now as f32);
-    let has_surface = !saved.layers.is_empty();
+    let has_surface = saved.has_managed_scene();
     {
         let mut s = sh.borrow_mut();
         s.light_layers = saved.layers;
+        let previous = s.rt.base_scene(s.rt.selected_pid, &s.rt.selected_unit).map(|handle| handle.accepted_definitions());
+        if let Some(previous) = previous { let _ = neuron::layers::normalize_against(&mut s.light_layers, &previous); }
+        else { let _ = neuron::layers::normalize_ids(&mut s.light_layers); }
+        let Shared { projected_scene, light_layers, .. } = &mut *s;
+        projected_scene.clone_from(light_layers);
+        s.light_scene_set = has_surface;
         s.selected_layer = s.light_layers.len().saturating_sub(1);
         s.layers_rev += 1;
     }
@@ -9422,18 +10093,17 @@ fn apply_current_lighting(app: &AppWindow, sh: &SharedRt) -> String {
     if st.get_writes_paused() {
         return "writes paused — composite not applied".into();
     }
-    if sh.borrow().light_layers.is_empty() {
-        return "nothing to apply".into();
-    }
-    let (pid, unit, defs) = {
-        let s = sh.borrow();
+    if !sh.borrow().light_scene_set && sh.borrow().light_layers.is_empty() { return "nothing to apply".into(); }
+    let (pid, unit, defs, hint) = {
+        let mut s = sh.borrow_mut();
         (
             s.rt.selected_pid,
             s.rt.selected_unit.clone(),
             s.light_layers.clone(),
+            std::mem::take(&mut s.light_transition),
         )
     };
-    let msg = stream_board(app, sh, pid, unit.clone(), defs);
+    let msg = stream_board(app, sh, pid, unit.clone(), defs, hint);
     let animating = sh.borrow().rt.animating(pid, &unit);
     st.set_compositing(animating);
     msg
@@ -9453,11 +10123,15 @@ fn stream_board(
     pid: u16,
     unit: String,
     defs: Vec<neuron::pattern::LayerDef>,
+    hint: neuron::pattern::TransitionHint,
 ) -> String {
+    if HOST_SWITCH_PENDING.load(std::sync::atomic::Ordering::Acquire) {
+        return "lighting ownership handoff pending".into();
+    }
     let back = app.as_weak();
     let mut s = sh.borrow_mut();
     let unit_arg = unit.clone();
-    s.rt.start_layers(defs, pid, &unit_arg, move |reason, token| {
+    s.rt.start_layers(defs, pid, &unit_arg, hint, move |reason, token| {
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(app) = back.upgrade() {
                 with_shared(|sh| {
@@ -9527,10 +10201,8 @@ fn reapply_all_boards(app: &AppWindow, sh: &SharedRt) -> String {
         if unit == selected_unit {
             continue;
         }
-        let saved = crate::prefs::device_light(pid).unwrap_or_default().migrated();
-        if saved.layers.is_empty() {
-            continue;
-        }
+        let saved = crate::prefs::device_light_snapshot(pid).unwrap_or_default().migrated();
+        if !saved.has_managed_scene() { continue; }
         // start_layers seeds the new stream's pace from the shared `light_fps` atomic (as a COPY
         // — see start_layers), so pose THIS board's saved pace across the start, then restore the
         // selected board's live pace below. Without this every migrated board would inherit
@@ -9541,7 +10213,8 @@ fn reapply_all_boards(app: &AppWindow, sh: &SharedRt) -> String {
                 .light_fps
                 .store(saved.fps.clamp(1, 30), std::sync::atomic::Ordering::Relaxed);
         }
-        let _ = stream_board(app, sh, pid, unit, saved.layers);
+        let _ = stream_board(app, sh, pid, unit.clone(), saved.layers, neuron::pattern::TransitionHint::Switch);
+        maybe_settle(sh, pid, &unit, false);
     }
     sh.borrow()
         .rt
@@ -9550,48 +10223,22 @@ fn reapply_all_boards(app: &AppWindow, sh: &SharedRt) -> String {
     msg
 }
 
-/// AUTO-APPLY — the one debounced chokepoint that keeps the board tracking the UI. Every lighting edit
-/// funnels through [`refresh_layers`], which calls this; it (re)starts a single-shot ~250ms timer so a
-/// burst of edits (a knob drag) COALESCES into ONE device re-stream after the quiet settles, instead of
-/// restarting the stream on every emitted value. The fire re-streams the CURRENT stack via the shared
-/// [`apply_current_lighting`] engine (the same one restore + device-switch use), and each re-stream
-/// SUPERSEDES the last — the superseded stream's end callback is swallowed by `anim_is_current`, so a
-/// rapid re-apply never spams "composite ended". Silent by design: it sets the `compositing` indicator
-/// but no status line (the edit handler already narrated the change).
-///
-/// No-op unless lighting has been restored ([`LIGHTING_READY`] — so startup restore, not this, owns the
-/// first apply), writes are armed (`!writes_paused` — the one deliberate "stop"), and the load/profile
-/// paths haven't [`SuppressApply`]-suppressed it. fps is deliberately NOT routed here: it re-paces the
-/// running stream in place (`set_anim_fps`), no restart. The gate is re-checked at fire time (writes may
-/// have paused during the quiet window).
+#[cfg(test)]
+pub(crate) fn restore_during_handoff_for_test(app: &AppWindow, sh: &SharedRt) -> String {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) { HOST_SWITCH_PENDING.store(self.0, std::sync::atomic::Ordering::Release); }
+    }
+    let _reset = Reset(HOST_SWITCH_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel));
+    load_lighting_into_state(app, sh);
+    reapply_all_boards(app, sh)
+}
+
+/// Publish immediately to the selected physical owner; persistence keeps its independent debounce.
 fn schedule_lighting_apply(app: &AppWindow, sh: &SharedRt) {
-    if !LIGHTING_READY.load(std::sync::atomic::Ordering::Acquire) {
-        return;
-    }
-    if SUPPRESS_LIGHT_APPLY.with(std::cell::Cell::get) {
-        return;
-    }
-    if app.global::<State>().get_writes_paused() {
-        return;
-    }
-    let back = app.as_weak();
-    let sh = sh.clone();
-    LIGHT_APPLY_TIMER.with(|t| {
-        t.start(
-            slint::TimerMode::SingleShot,
-            std::time::Duration::from_millis(250),
-            move || {
-                if let Some(app) = back.upgrade() {
-                    // re-check the kill-switch: writes may have paused during the debounce window, and
-                    // `apply_current_lighting` also refuses when paused — but bail early to skip the work.
-                    if app.global::<State>().get_writes_paused() {
-                        return;
-                    }
-                    let _ = apply_current_lighting(&app, &sh); // discard the status — auto-apply is silent
-                }
-            },
-        );
-    });
+    if !LIGHTING_READY.load(std::sync::atomic::Ordering::Acquire)
+        || HOST_SWITCH_PENDING.load(std::sync::atomic::Ordering::Acquire) || SUPPRESS_LIGHT_APPLY.with(std::cell::Cell::get) || app.global::<State>().get_writes_paused() { return; }
+    let _ = apply_current_lighting(app, sh);
 }
 
 /// Restore + RE-APPLY every configured board's persisted lighting ONCE at startup: load the
@@ -9603,8 +10250,8 @@ fn schedule_lighting_apply(app: &AppWindow, sh: &SharedRt) {
 /// the writes-paused gate (the state is still restored; it just isn't streamed until writes
 /// resume — un-pausing re-applies the stack; there is no manual apply now).
 pub fn restore_lighting(app: &AppWindow, sh: &SharedRt) {
-    let has_surface = load_lighting_into_state(app, sh);
-    if has_surface {
+    load_lighting_into_state(app, sh);
+    {
         let msg = reapply_all_boards(app, sh);
         let (sel, sel_unit) = {
             let s = sh.borrow();
@@ -9629,7 +10276,9 @@ fn commit_custom_layer(sh: &SharedRt, frame: &[Rgb]) {
     let cells: Vec<[u8; 3]> = frame.iter().map(|c| [c.r, c.g, c.b]).collect();
     {
         let mut s = sh.borrow_mut();
+        let id = if s.light_layers.len() == 1 && s.light_layers[0].pattern == "custom" { s.light_layers[0].id } else { None };
         s.light_layers = vec![neuron::pattern::LayerDef {
+            id,
             pattern: "custom".into(),
             frame: cells,
             ..Default::default()
@@ -9647,6 +10296,25 @@ fn commit_custom_layer(sh: &SharedRt, frame: &[Rgb]) {
 /// what makes lighting AUTO-STREAM: no manual apply. Both side effects are debounced + gated (see
 /// `save_lighting` / `schedule_lighting_apply`), so a knob drag collapses to one disk write + one restream.
 pub fn refresh_layers(app: &AppWindow, sh: &SharedRt) {
+    let edited = {
+        let mut s = sh.borrow_mut();
+        let mut next = s.lighting_id_highwater.max(s.light_layers.iter().filter_map(|d| d.id).map(|id| id.0).max().unwrap_or(0));
+        let missing = s.light_layers.iter().filter(|d| d.id.is_none()).count() as u64;
+        if next.checked_add(missing).is_none() { app.global::<State>().set_status_line("layer identity space exhausted".into()); return; }
+        for layer in s.light_layers.iter_mut().filter(|d| d.id.is_none()) {
+            next += 1; layer.id = Some(neuron::pattern::LayerInstanceId(next));
+        }
+        if let Err(error) = neuron::layers::normalize_ids(&mut s.light_layers) {
+            app.global::<State>().set_status_line(format!("invalid lighting scene: {error}").into());
+            return;
+        }
+        s.lighting_id_highwater = next;
+        let changed = s.projected_scene != s.light_layers;
+        if changed && !SUPPRESS_LIGHT_APPLY.with(std::cell::Cell::get) { s.light_scene_set = true; }
+        let Shared { projected_scene, light_layers, .. } = &mut *s;
+        projected_scene.clone_from(light_layers);
+        changed
+    };
     let (layers, sel) = {
         let s = sh.borrow();
         (s.light_layers.clone(), s.selected_layer)
@@ -9654,17 +10322,21 @@ pub fn refresh_layers(app: &AppWindow, sh: &SharedRt) {
     let n = layers.len();
     let st = app.global::<State>();
     st.set_selected_layer(if n == 0 { -1 } else { sel.min(n - 1) as i32 });
-    st.set_lighting_layer_choices(ModelRc::new(VecModel::from(layers.iter().enumerate().map(|(index, _layer)| {
+    refresh_default_chip(app, sh);
+    colorsense::refresh(app, sh);
+    update_value_model(st.get_lighting_layer_choices(), layers.iter().enumerate().map(|(index, _layer)| {
         LightingLayerChoice { index_text: index.to_string().into() }
-    }).collect::<Vec<_>>())));
-    st.set_lighting_layer_labels(ModelRc::new(VecModel::from(layers.iter().enumerate().map(|(index, layer)| {
+    }).collect(), |model| st.set_lighting_layer_choices(model));
+    update_value_model(st.get_lighting_layer_labels(), layers.iter().enumerate().map(|(index, layer)| {
         let name = neuron::pattern::preset_by_slug(&layer.pattern).map_or(layer.pattern.as_str(), |preset| preset.label);
-        format!("{index} · {name}").into()
-    }).collect::<Vec<_>>())));
-    st.set_lighting_preset_choices(ModelRc::new(VecModel::from(neuron::pattern::presets().into_iter().map(|preset| {
-        LightingPresetChoice { slug: preset.slug.into() }
-    }).collect::<Vec<_>>())));
-    st.set_lighting_preset_labels(ModelRc::new(VecModel::from(neuron::pattern::presets().into_iter().map(|preset| preset.label.into()).collect::<Vec<_>>())));
+        format!("{index} \u{00b7} {name}").into()
+    }).collect(), |model| st.set_lighting_layer_labels(model));
+    if st.get_lighting_preset_choices().row_count() == 0 {
+        st.set_lighting_preset_choices(ModelRc::new(VecModel::from(neuron::pattern::presets().into_iter().map(|preset| {
+            LightingPresetChoice { slug: preset.slug.into() }
+        }).collect::<Vec<_>>())));
+        st.set_lighting_preset_labels(ModelRc::new(VecModel::from(neuron::pattern::presets().into_iter().map(|preset| preset.label.into()).collect::<Vec<_>>())));
+    }
     // the unified page + the spectrum editor are projections of the SAME stack — keep them in lockstep.
     refresh_light_unified(app, sh);
     // It's a no-op until restore has run (LIGHTING_READY) and is never reached from the animate loop —
@@ -9672,7 +10344,8 @@ pub fn refresh_layers(app: &AppWindow, sh: &SharedRt) {
     save_lighting(sh);
     // …and push the edit to the physical board — debounced, gated on LIGHTING_READY + !writes_paused, and
     // skipped when a load/profile path suppressed it (those stream explicitly). fps doesn't route here.
-    schedule_lighting_apply(app, sh);
+    if edited { schedule_lighting_apply(app, sh); } else { sh.borrow_mut().light_transition = neuron::pattern::TransitionHint::Edit; }
+    request_light_render(app, sh);
 }
 
 // ── THE UNIFIED LIGHTING SURFACE — tiles + auto-rendered knobs over the layer stack ───────────
@@ -9717,57 +10390,200 @@ fn light_tile_catalog() -> Vec<TileSpec> {
 /// without changing anything the store persists. Strip it and the value is the effect's real slug.
 const USER_TILE_PREFIX: &str = "user:";
 
+thread_local! {
+    /// The share open in the receiving strip: held in memory only, dropped on dismiss or exit.
+    static RECEIVED_SHARE: std::cell::RefCell<Option<neuron::share::Share>> = const { std::cell::RefCell::new(None) };
+    /// The content of the share last shown or copied here, so the clipboard watch never re-opens it.
+    static SEEN_SHARE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The clipboard's change counter when the watch last looked; None until it has.
+    static CLIPBOARD_SEEN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Note a share as already seen here: copied out, or shown in the strip.
+pub(crate) fn mark_share_seen(share: &neuron::share::Share) {
+    SEEN_SHARE.with(|s| *s.borrow_mut() = Some(neuron::share::content_id(&share.creation)));
+}
+
+/// A saved effect's name by its slug, for words a person reads; the slug if it can't be loaded.
+fn saved_name(slug: &str) -> String {
+    neuron::user_effects::load(slug).map_or_else(|_| slug.to_string(), |e| e.name)
+}
+
+/// A share someone copied (a link or a code) wakes in neuron while its window is up: the counter is
+/// cheap to read, and the clipboard is only opened after something new was copied, for its text
+/// alone. Only text with neuron's share prefix is looked at, it never leaves this process, and the
+/// same share opens once.
+pub(crate) fn watch_clipboard(app: &AppWindow) {
+    let st = app.global::<State>();
+    let seq = neuron::pocket::clipboard_sequence();
+    if seq == 0 {
+        // no change counter here: paste stays live and reads on demand
+        return;
+    }
+    if !st.get_clipboard_watched() {
+        st.set_clipboard_watched(true);
+    }
+    let before = CLIPBOARD_SEEN.with(|c| c.replace(Some(seq)));
+    if before == Some(seq) {
+        return;
+    }
+    let text = neuron::pocket::clipboard_text_within(4 << 20).filter(|t| neuron::share::holds_share(t));
+    let Some(text) = text else {
+        st.set_share_on_clipboard(false);
+        return;
+    };
+    let decoded = neuron::share::decode(&text);
+    st.set_share_on_clipboard(decoded.is_ok());
+    match decoded {
+        Ok(share) => {
+            let id = neuron::share::content_id(&share.creation);
+            // on the clipboard when neuron started: a look left by the share page's "get neuron"
+            // opens, but one already kept (often your own copied link) only lights paste
+            if before.is_none() && matches!(neuron::share::plan(&share, None), Ok(neuron::share::Plan::AlreadySaved { .. })) {
+                SEEN_SHARE.with(|s| *s.borrow_mut() = Some(id));
+                return;
+            }
+            if SEEN_SHARE.with(|s| s.borrow().as_deref() == Some(id.as_str())) {
+                return;
+            }
+            app.global::<State>().invoke_goto_page(1); // LIGHTING
+            show_received_share(app, share);
+        }
+        Err(e) => app.global::<State>().set_status_line(format!("the share on your clipboard: {e}").into()),
+    }
+}
+
+/// Import a Synapse `.ChromaEffects` / `.synapse3` export into the lighting being edited, off the UI
+/// thread. Skipped, and said so, if that lighting changed while the file was read.
+fn import_lighting_file(app: &AppWindow, sh: &SharedRt, path: String) {
+    let st = app.global::<State>();
+    let weak = app.as_weak();
+    let target = (sh.borrow().rt.selected_pid, sh.borrow().rt.selected_unit.clone(), sh.borrow().layers_rev);
+    let accepted = crate::light_metadata::submit(
+        move || neuron::import::import_export(std::path::Path::new(&path)).map_err(|e| e.to_string()),
+        move |result| {
+            let Some(app) = weak.upgrade() else { return; };
+            UI_SHARED.with(|s| {
+                if let Some(sh) = s.borrow().as_ref() {
+                    let current = sh.borrow();
+                    if (current.rt.selected_pid, current.rt.selected_unit.clone(), current.layers_rev) != target {
+                        app.global::<State>().set_status_line("import skipped: the lighting being edited changed meanwhile".into());
+                        return;
+                    }
+                    drop(current);
+                    apply_imported_lighting(&app, sh, result);
+                }
+            });
+        },
+    );
+    if let Err(e) = accepted { st.set_status_line(format!("import not accepted: {e}").into()); }
+}
+
+/// Open a decoded share in the receiving strip. Effects can be tried and kept, a spectrum used and
+/// kept. Everything here is already decoded and checked; the arrival only plays it in.
+pub(crate) fn show_received_share(app: &AppWindow, share: neuron::share::Share) {
+    let st = app.global::<State>();
+    mark_share_seen(&share);
+    // the same share arriving twice (copied, then opened as a link) is already here
+    let id = neuron::share::content_id(&share.creation);
+    let showing = RECEIVED_SHARE.with(|r| r.borrow().as_ref().map(|s| neuron::share::content_id(&s.creation)));
+    if st.get_share_received() && showing.as_deref() == Some(id.as_str()) {
+        return;
+    }
+    // a look still on trial from the share before goes back before this one arrives
+    if let Some(sh) = UI_SHARED.with(|s| s.borrow().clone()) {
+        library::end_try(app, &sh);
+    }
+    // what it needs comes first; the sender's own words get a line of their own
+    let needs = neuron::share::needs(&share);
+    let mut words = Vec::new();
+    if let Some(c) = &share.credit {
+        words.push(format!("from {c}"));
+    }
+    if let Some(n) = &share.note {
+        words.push(format!("\u{201c}{}\u{201d}", n.split_whitespace().collect::<Vec<_>>().join(" ")));
+    }
+    let (kind, shelf) = match &share.creation {
+        neuron::share::Creation::Effect(_) => ("effect", "your effects"),
+        neuron::share::Creation::Spectrum { .. } => ("spectrum", "your palettes"),
+    };
+    let (plan, kept, keepable) = match neuron::share::plan(&share, None) {
+        Ok(neuron::share::Plan::AlreadySaved { slug }) => {
+            let name = if kind == "effect" { saved_name(&slug) } else { slug };
+            (format!("already in {shelf}, as '{name}'"), true, true)
+        }
+        Ok(neuron::share::Plan::Save { name, renamed: true }) => (format!("keeps it in {shelf} as '{name}' (the name is taken)"), false, true),
+        Ok(neuron::share::Plan::Save { .. }) => (format!("keep puts it in {shelf}"), false, true),
+        Err(e) => (e.to_string(), false, false),
+    };
+    st.set_share_received_kind(kind.into());
+    st.set_share_received_trying(false);
+    st.set_share_received_name(share.creation.name().into());
+    // the name is the strip's title; this line says what it is
+    let summary = match &share.creation {
+        neuron::share::Creation::Effect(e) => {
+            let n = e.layers.len();
+            let patterns: Vec<&str> = e.layers.iter().map(|l| l.pattern.as_str()).collect();
+            format!("effect \u{b7} {n} layer{}: {}", if n == 1 { "" } else { "s" }, patterns.join(", "))
+        }
+        neuron::share::Creation::Spectrum { spectrum, .. } => match spectrum.seq.len() {
+            1 => "palette".to_string(),
+            n => format!("palette \u{b7} {n} frames, played in turn"),
+        },
+    };
+    st.set_share_received_summary(summary.into());
+    st.set_share_received_detail(needs.join(" \u{b7} ").into());
+    st.set_share_received_words(words.join(" \u{b7} ").into());
+    st.set_share_received_plan(plan.into());
+    st.set_share_received_kept(kept);
+    st.set_share_received_keepable(keepable);
+    // its colour: the spectrum itself, or the effect's top layer (what you'd see first)
+    let frame = match &share.creation {
+        neuron::share::Creation::Effect(e) => e.layers.iter().rev().find(|l| l.enabled).or(e.layers.last()).and_then(|l| l.spectrum.seq.first()),
+        neuron::share::Creation::Spectrum { spectrum, .. } => spectrum.seq.first(),
+    };
+    st.set_share_received_ramp(frame.map(|f| palette_strip_image(&f.palette)).unwrap_or_default());
+    let stops: Vec<SpectrumStop> = frame.map_or_else(Vec::new, |f| {
+        f.palette.stops.iter().enumerate().map(|(i, s)| SpectrumStop {
+            idx: i as i32,
+            hex: s.col.to_hex().to_lowercase().into(),
+            col: rgb_to_color(s.col),
+            at: s.at.clamp(0.0, 1.0),
+        }).collect()
+    });
+    st.set_share_received_stops(ModelRc::new(VecModel::from(stops)));
+    // from the top: reset every beat, then wake on the next frame so the strip plays in
+    st.set_share_received_wake(false);
+    st.set_share_received(true);
+    RECEIVED_SHARE.with(|r| *r.borrow_mut() = Some(share));
+    let weak = app.as_weak();
+    slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
+        if let Some(app) = weak.upgrade() {
+            let st = app.global::<State>();
+            if st.get_share_received() {
+                st.set_share_received_wake(true);
+            }
+        }
+    });
+}
+
+/// Open text that holds a share (a pasted code, a link, a file's contents) where it belongs: the
+/// Lighting page, in front, with the receiving strip. Unreadable text says why on the status line.
+pub(crate) fn open_share_text(app: &AppWindow, text: &str) {
+    let st = app.global::<State>();
+    match neuron::share::decode(text) {
+        Ok(share) => {
+            st.invoke_goto_page(1); // LIGHTING
+            show_received_share(app, share);
+        }
+        Err(e) => st.set_status_line(e.to_string().into()),
+    }
+}
+
 /// Build the [`neuron::pattern::LayerDef`] a preset slug describes (the look the tile picker applies),
 /// falling back to a benign default for an unknown slug.
 fn preset_layer(slug: &str) -> neuron::pattern::LayerDef {
     neuron::pattern::preset_layer(slug).unwrap_or_default()
-}
-
-/// Render a `rows*cols` device frame into a small preview Image at the tile's pixel size — the
-/// MATERIAL-card pattern: each cell becomes a block, lit on the void. Cheap (tiles are ~110px) and
-/// the swatch literally IS the effect running, so the grid reads as a wall of live previews.
-fn frame_to_preview(frame: &[Rgb], rows: usize, cols: usize) -> Image {
-    // a small canvas — block-fill per cell with a 1px gutter so the lattice reads. Kept LEAN: the
-    // tile shows this upscaled (image-fit fills the card), so 6px cells look identical to the old
-    // 9px ones at half the pixel-fill + GPU texture-upload cost — and this runs per-tile per-tick.
-    let (cell, gap, pad) = (6usize, 1usize, 3usize);
-    let w = pad * 2 + cols * cell + cols.saturating_sub(1) * gap;
-    let h = pad * 2 + rows * cell + rows.saturating_sub(1) * gap;
-    let (w, h) = (w.max(1), h.max(1));
-    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w as u32, h as u32);
-    {
-        let px = buf.make_mut_slice();
-        // ground = the void
-        for p in px.iter_mut() {
-            *p = Rgba8Pixel {
-                r: 4,
-                g: 5,
-                b: 6,
-                a: 255,
-            };
-        }
-        for r in 0..rows {
-            for c in 0..cols {
-                let col = frame.get(r * cols + c).copied().unwrap_or(Rgb::BLACK);
-                let x0 = pad + c * (cell + gap);
-                let y0 = pad + r * (cell + gap);
-                for yy in y0..y0 + cell {
-                    for xx in x0..x0 + cell {
-                        if xx < w && yy < h {
-                            let i = yy * w + xx;
-                            px[i] = Rgba8Pixel {
-                                r: col.r,
-                                g: col.g,
-                                b: col.b,
-                                a: 255,
-                            };
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Image::from_rgba8(buf)
 }
 
 /// A representative AMBIENT frame for the tile thumbnail when ambient ISN'T the selected effect — a
@@ -9776,7 +10592,7 @@ fn frame_to_preview(frame: &[Rgb], rows: usize, cols: usize) -> Image {
 /// is then driven ONLY by the selected ambient effect's big preview + the device stream — never by a
 /// postage-stamp thumbnail. Mirrors the `preview_vitals` pattern: the tile shows what the surface
 /// LOOKS like without paying its live cost.
-fn preview_ambient_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
+pub(crate) fn preview_ambient_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
     let (r, c) = (rows as usize, cols as usize);
     let mut f = vec![Rgb::BLACK; r * c];
     // a slow hue drift sells "mirrors whatever is on screen" without paying the capture cost.
@@ -9797,7 +10613,7 @@ fn preview_ambient_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
 /// The LIVE typing-reactivity plays only on the SELECTED effect's big preview + the device stream (both
 /// read keys live). It samples the SAME thermal spectrum the device renders, across a synthetic heat
 /// field (a warm bed brightest mid-board, with two hot flares).
-fn preview_thermal_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
+pub(crate) fn preview_thermal_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
     let sp = neuron::pattern::default_spectrum("thermal").unwrap_or_default();
     let (r, c) = (rows as usize, cols as usize);
     let mut f = vec![Rgb::BLACK; r * c];
@@ -9833,7 +10649,7 @@ fn preview_thermal_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
 /// honest live render is a permanently black square in the catalog (it read as a broken tile, not
 /// a quiet one). Same convention as [`preview_thermal_frame`]: the still shows what the effect IS;
 /// the real input-reactivity plays on the selected big preview + the device stream.
-fn preview_reactive_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
+pub(crate) fn preview_reactive_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
     let sp = preset_layer("reactive").spectrum;
     let (r, c) = (rows as usize, cols as usize);
     let mut f = vec![Rgb::BLACK; r * c];
@@ -9868,7 +10684,7 @@ fn preview_reactive_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
 
 /// A representative RIPPLE frame for the tile thumbnail — one ring caught mid-expansion. Same
 /// input-driven-effect problem and same still-frame convention as [`preview_reactive_frame`].
-fn preview_ripple_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
+pub(crate) fn preview_ripple_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
     let sp = preset_layer("ripple").spectrum;
     let (r, c) = (rows as usize, cols as usize);
     let mut f = vec![Rgb::BLACK; r * c];
@@ -9895,7 +10711,7 @@ fn preview_ripple_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
 /// A synthetic VITALS story for the data tile's PREVIEW — the gauge drains, then charges back up, on
 /// a slow loop. Demonstrates battery→gauge without polling hardware every tick; the live applied
 /// stream reads the real device's heartbeat feed.
-fn preview_vitals(t: f32) -> neuron::lighting::Vitals {
+pub(crate) fn preview_vitals(t: f32) -> neuron::lighting::Vitals {
     let p = (t / 14.0).fract();
     // first half: draining 90→20 (not charging); second half: charging 20→90.
     let (pct, charging) = if p < 0.5 {
@@ -9916,7 +10732,7 @@ fn preview_vitals(t: f32) -> neuron::lighting::Vitals {
 /// meter does to the device. Synthetic on purpose: the live analyser reads silence as black, and a
 /// black catalog tile reads as broken, not quiet (the honest live render plays on the selected
 /// preview + the device).
-fn preview_meter_demo_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
+pub(crate) fn preview_meter_demo_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
     let sp = preset_layer("audiometer").spectrum;
     let (r, c) = (rows as usize, cols as usize);
     // loudness pumps at roughly a beat; tone wanders slowly across the spectrum.
@@ -9930,7 +10746,7 @@ fn preview_meter_demo_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
 /// that switches on, holds, and drops to a faint standby, looping. Each slug paints a DIFFERENT
 /// patch shape so the three stop being identical solid walls: On Air a centred banner, Mic Light a
 /// bottom-left cluster (where a mute key lives), Mode Held a left-edge column (a held modifier).
-fn preview_indicator_frame(slug: &str, rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
+pub(crate) fn preview_indicator_frame(slug: &str, rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
     let sp = preset_layer(slug).spectrum;
     let (r, c) = (rows as usize, cols as usize);
     let mut f = vec![Rgb::BLACK; r * c];
@@ -9974,7 +10790,7 @@ fn preview_indicator_frame(slug: &str, rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
 
 /// A demo SIGNAL frame — the level sweeps 0→1 and the board reads it along the urgency ramp
 /// (green → amber → red) while the lit fraction grows with it: a macro-driven gauge, demonstrated.
-fn preview_signal_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
+pub(crate) fn preview_signal_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
     let sp = preset_layer("signal").spectrum;
     let (r, c) = (rows as usize, cols as usize);
     let mut f = vec![Rgb::BLACK; r * c];
@@ -9989,297 +10805,470 @@ fn preview_signal_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
     f
 }
 
-/// Render the whole tile grid — each tile a live (effects) or representative (data) preview at time
-/// `t`. Effects run the SAME `Compositor` the device does (one preset layer); the data tile runs
-/// `render_vitals`; the audiometer tile reads the shared `audio_spectrum` analyser, pointed at the
-/// SAME source as the device/main-preview so the thumbnail matches the board instead of faking it.
-fn render_light_tiles(app: &AppWindow, sh: &SharedRt, t: f32) {
-    let (rows, cols) = sh.borrow().rt.grid_dims();
-    if rows == 0 || cols == 0 {
-        let state = app.global::<State>();
-        state.set_light_tiles(ModelRc::new(VecModel::from(Vec::<EffectTile>::new())));
-        state.set_light_input_tiles(ModelRc::new(VecModel::from(Vec::<EffectTile>::new())));
-        state.set_light_data_tiles(ModelRc::new(VecModel::from(Vec::<EffectTile>::new())));
-        return;
-    }
-    let (ru, cu) = (rows as usize, cols as usize);
-    // The audiometer thumbnail must request the SAME source as the device + big preview, else the two
-    // callers fight over the single global provider (and its focus should show the register the user
-    // actually configured). Resolve both from the configured meter layer in the stack, else the
-    // preset defaults (speakers, auto).
-    let (audio_source, audio_focus): (f32, f32) = sh
-        .borrow()
-        .light_layers
-        .iter()
-        .find(|d| d.pattern == "meter")
-        .map_or((0.0, 0.0), |d| (d.params.f32("source", 0.0), d.params.f32("focus", 0.0)));
-    // cache one COMPOSITOR per effect across ticks so stateful patterns (heat/sparkle/streak — and
-    // the audio meter's per-instance level ballistics) animate; keyed by slug. Rebuilt only when
-    // the grid dims change.
-    thread_local! {
-        static COMPS: RefCell<(u8, u8, std::collections::HashMap<&'static str, neuron::pattern::Compositor>)> =
-            RefCell::new((0, 0, std::collections::HashMap::new()));
-        // the audiometer tile's last-seen (source, focus) — a knob flip drops its cached compositor
-        // so the tile re-points at once instead of animating the stale config.
-        static METER_KNOBS: std::cell::Cell<(f32, f32)> =
-            const { std::cell::Cell::new((f32::NAN, f32::NAN)) };
-    }
-    METER_KNOBS.with(|k| {
-        if k.get() != (audio_source, audio_focus) {
-            k.set((audio_source, audio_focus));
-            COMPS.with(|c| {
-                c.borrow_mut().2.remove("audiometer");
-            });
-        }
-    });
-    let phase = (t * 0.18).rem_euclid(1.0); // for render_vitals' charging crest
-    // which effect is live on the hero render — the only tile that may pay LIVE-input costs. A
-    // thumbnail that isn't the selected effect renders a representative still instead of driving the
-    // heavy provider (the screen capture) — that's the always-on capture this page used to leave
-    // running the whole time the LIGHTING page was open.
-    let selected = app.global::<State>().get_light_effect().to_string();
-    let prof = tile_prof_on();
-    // INERT in prod: when `NEURON_PROF` is unset, `prof` is false and every `Instant::now()` below is
-    // skipped via `bool::then`, so the render path pays nothing for the instrumentation.
-    let tick_start = prof.then(std::time::Instant::now);
-    let mut prof_rows: Vec<(&'static str, f64, f64)> = Vec::new();
-    // SUPPRESS the per-key `GetAsyncKeyState` scan for the whole thumbnail pass: the ignite/ring/
-    // streak/thermal patterns poll all 256 VKs per frame for live reactivity that's invisible at
-    // thumbnail size (and the selected effect's big preview + the device stream still scan live).
-    // Dropped at the end of the tile loop. ~765 syscalls/tick removed.
-    let _no_keys = neuron::capture::suppress_key_reads();
-    // the last frame each tile showed — an unchanged frame skips BOTH the pixel-fill conversion and
-    // the model write (no texture re-upload), which zeroes the steady-state cost of every tile that
-    // isn't actually animating right now (Static, the idle half of an indicator's blink, stubs).
-    thread_local! {
-        static LAST_FRAMES: RefCell<std::collections::HashMap<&'static str, Vec<Rgb>>> =
-            RefCell::new(std::collections::HashMap::new());
-    }
-    struct TileRow {
-        spec: TileSpec,
-        frame: Vec<Rgb>,
-        changed: bool,
-    }
-    let entries: Vec<TileRow> = light_tile_catalog()
-        .into_iter()
-        .map(|spec| {
-            let slug = spec.slug;
-            let g0 = prof.then(std::time::Instant::now);
-            let frame: Vec<Rgb> = match slug {
-                // the VITALS readout tile renders through the SAME proportional renderer the APPLIED layer
-                // uses (`pattern::render_vitals_bounds` over the full board) — NOT the key-anchored
-                // `lighting::render_vitals` — so the swatch matches the composited surface at any grid size
-                // (a zone/mouse grid included) instead of reading ~all-black off a real keyboard's keys.
-                // Fed a SYNTHETIC drain→charge story so the gauge demonstrably tracks a battery without
-                // polling hardware per thumbnail; the live big-preview + device stream read the heartbeat feed.
-                "vitals" => neuron::pattern::render_vitals_bounds(
-                    preview_vitals(t),
-                    rows,
-                    cols,
-                    neuron::pattern::Bounds::board(rows, cols),
-                    phase,
-                ),
-                // the GATED indicator tiles (on air / mic light / mode held): a looping DEMO of the
-                // gate itself — a painted patch switches on, holds, drops to standby. The real
-                // patterns render dark unless their truth is actually on (honest on the device, but
-                // an unreadable black square in a catalog); the applied layer shows the real gate.
-                "onair" | "miclight" | "modeheld" => preview_indicator_frame(slug, rows, cols, t),
-                // SIGNAL: the macro-driven level sweeps the urgency ramp, demonstrated.
-                "signal" => preview_signal_frame(rows, cols, t),
-                // the audiometer thumbnail: run the REAL meter (the shared, fast, idle-auto-stopping
-                // `audio_spectrum` provider) ONLY while audiometer is the selected effect — the hero
-                // preview + device already pay for a live analyser then, and the two stay in step.
-                // Unselected, the tile plays a synthetic loudness/tone demo instead: the live render
-                // reads silence as BLACK, and a black catalog tile reads broken, not quiet.
-                "audiometer" if selected == "audiometer" => COMPS.with(|c| {
-                    let mut c = c.borrow_mut();
-                    if c.0 != rows || c.1 != cols {
-                        *c = (rows, cols, std::collections::HashMap::new());
-                    }
-                    let comp = c.2.entry(slug).or_insert_with(|| {
-                        let mut layer = preset_layer("audiometer");
-                        layer.params.set("source", audio_source);
-                        layer.params.set("focus", audio_focus);
-                        neuron::pattern::Compositor::from_defs(&[layer])
-                    });
-                    comp.render(rows, cols, t)
-                }),
-                "audiometer" => preview_meter_demo_frame(rows, cols, t),
-                // TYPING HEAT / REACTIVE / RIPPLE: input-driven, and the thumbnail pass suppresses
-                // live key reads — so each plays a looping phantom-input DEMO of its press→light
-                // story instead of the old frozen still (or worse, permanent black). The real input
-                // reactivity plays on the selected big preview + the device stream.
-                "typingheat" => preview_thermal_frame(rows, cols, t),
-                "reactive" => preview_reactive_frame(rows, cols, t),
-                "ripple" => preview_ripple_frame(rows, cols, t),
-                // AMBIENT thumbnail: render LIVE (driving the whole-desktop capture) ONLY when ambient
-                // is the selected effect — then the big preview + device stream already run the capture.
-                // Otherwise a drifting representative still touches no provider (no ~41ms/grab StretchBlt).
-                "ambient" if selected != "ambient" => preview_ambient_frame(rows, cols, t),
-                _ => COMPS.with(|c| {
-                    let mut c = c.borrow_mut();
-                    if c.0 != rows || c.1 != cols {
-                        *c = (rows, cols, std::collections::HashMap::new());
-                    }
-                    let comp = c
-                        .2
-                        .entry(slug)
-                        .or_insert_with(|| neuron::pattern::Compositor::from_defs(&[preset_layer(slug)]));
-                    comp.render(rows, cols, t)
-                }),
-            };
-            if let Some(g0) = g0 {
-                prof_rows.push((slug, g0.elapsed().as_nanos() as f64 / 1000.0, 0.0));
-            }
-            let changed = LAST_FRAMES.with(|l| {
-                let mut l = l.borrow_mut();
-                if l.get(slug) == Some(&frame) {
-                    false
-                } else {
-                    l.insert(slug, frame.clone());
-                    true
+fn apply_imported_lighting(app: &AppWindow, sh: &SharedRt, result: Result<neuron::import::Imported, String>) {
+    let st = app.global::<State>();
+    match result {
+        Ok(imp) => {
+            // Lighting now flows as ONE representation: the profile's compositor stack
+            // (`Vec<LayerDef>`). Import pours that stack straight into the live
+            // compositor. If the stack carries a `custom` hand-painted/imported frame
+            // layer, ALSO drop its cells on the paint canvas so the user can edit it.
+            let layers: Vec<neuron::pattern::LayerDef> =
+                imp.profile.lighting.clone();
+            if layers.is_empty() {
+                let note = imp.notes.first().cloned().unwrap_or_default();
+                st.set_status_line(
+                    format!("no lighting in that export{}", if note.is_empty() { String::new() } else { format!(" — {note}") }).into(),
+                );
+            } else {
+                let n = layers.len();
+                // the raw cells of a `custom` layer, if one rode in (edit on the canvas).
+                let custom_cells: Option<Vec<[u8; 3]>> = layers
+                    .iter()
+                    .find(|l| l.pattern == "custom")
+                    .map(|l| l.frame.clone());
+                {
+                    let mut s = sh.borrow_mut();
+                    s.light_layers = neuron::layers::instantiate(&s.light_layers, &layers).unwrap_or(layers);
+                    s.selected_layer = s.light_layers.len().saturating_sub(1);
+                    s.active_frame = 0;
+                    s.layers_rev += 1;
                 }
-            });
-            TileRow { spec, frame, changed }
-        })
-        .collect();
-    let u0 = prof.then(std::time::Instant::now);
-    let make_tile = |row: &TileRow| EffectTile {
-        name: row.spec.name.into(),
-        slug: row.spec.slug.into(),
-        kind: row.spec.group.into(),
-        blurb: row.spec.blurb.into(),
-        source: row.spec.source.into(),
-        swatch: frame_to_preview(&row.frame, ru, cu),
-    };
-    // THREE shelf models (effects / input-driven / data-fed), each updated the same way. UPDATE rows
-    // IN PLACE, never replace a model: swapping the ModelRc destroys + recreates every `for`-item in
-    // the grid — each tile card and its TouchArea — so `has-hover` reset to false on every 120ms tick
-    // and a hovered card kept dropping its hover/lift until the mouse moved again (the "card
-    // unfocuses after a cycle" bug). A row write updates the LIVE item (only its swatch binding
-    // re-evaluates), an UNCHANGED row isn't written at all, and a model is rebuilt only when its
-    // tile count changes.
-    let state = app.global::<State>();
-    for (group, existing, install) in [
-        ("effect", state.get_light_tiles(), Box::new(|m| state.set_light_tiles(m)) as Box<dyn Fn(ModelRc<EffectTile>)>),
-        ("input", state.get_light_input_tiles(), Box::new(|m| state.set_light_input_tiles(m))),
-        ("data", state.get_light_data_tiles(), Box::new(|m| state.set_light_data_tiles(m))),
-    ] {
-        let shelf: Vec<&TileRow> = entries.iter().filter(|e| e.spec.group == group).collect();
-        match existing.as_any().downcast_ref::<VecModel<EffectTile>>() {
-            Some(vm) if vm.row_count() == shelf.len() => {
-                for (i, row) in shelf.iter().enumerate() {
-                    if row.changed {
-                        vm.set_row_data(i, make_tile(row));
+                if let Some(cells) = custom_cells {
+                    // paint the custom frame onto the canvas.
+                    let (rows, cols) = (st.get_grid_rows(), st.get_grid_cols());
+                    let count = (rows.max(0) * cols.max(0)) as usize;
+                    let mut px: Vec<slint::Color> = cells
+                        .iter()
+                        .take(count)
+                        .map(|c| grid_display(c[0], c[1], c[2]))
+                        .collect();
+                    while px.len() < count {
+                        px.push(GRID_OFF);
                     }
+                    st.set_grid_px(ModelRc::new(VecModel::from(px)));
                 }
+                refresh_layers(app, sh);
+                st.set_status_line(format!("imported {n} layer(s)").into());
             }
-            _ => install(ModelRc::new(VecModel::from(
-                shelf.iter().map(|r| make_tile(r)).collect::<Vec<_>>(),
-            ))),
         }
-    }
-    if let (Some(u0), Some(tick_start)) = (u0, tick_start) {
-        let upload_us = u0.elapsed().as_nanos() as f64 / 1000.0;
-        let tick_us = tick_start.elapsed().as_nanos() as f64 / 1000.0;
-        tile_prof_accumulate(tick_us, upload_us, &prof_rows);
+        Err(e) => st.set_status_line(format!("import failed: {e}").into()),
     }
 }
 
-/// Rebuild the YOUR-EFFECTS shelf — one live tile per saved effect, each rendering its OWN saved stack
-/// through the same [`neuron::pattern::Compositor`] the device does, so the thumbnail is the look
-/// itself rather than a stand-in.
-///
-/// Deliberately its OWN pass, not a fourth arm of [`render_light_tiles`]: the built-in catalog is keyed
-/// by `&'static str` preset slugs and its per-slug match arms are exhaustive over those, whereas a
-/// saved effect's slug is derived from the user's own name and its frame comes from a whole stack.
-/// Keeping it separate leaves that hot path untouched.
-///
-/// The per-effect [`neuron::pattern::Compositor`]s are cached across calls by slug, so stateful patterns
-/// (fire, sparkle) animate instead of restarting each tick, and the cache is dropped wholesale when the
-/// grid's shape changes. Rows are written IN PLACE (never a model swap) for the same reason the preset
-/// shelves do it: replacing the model rebuilds every card and drops its hover state.
 fn refresh_user_effect_tiles(app: &AppWindow, sh: &SharedRt) {
-    render_user_effect_tiles(app, sh, true);
+    poll_saved_effects(app, sh, true);
 }
 
-fn render_user_effect_tiles(app: &AppWindow, sh: &SharedRt, reload: bool) {
-    let state = app.global::<State>();
-    let (rows, cols) = sh.borrow().rt.grid_dims();
-    if rows == 0 || cols == 0 {
-        state.set_light_user_tiles(ModelRc::new(VecModel::from(Vec::<EffectTile>::new())));
-        return;
+#[derive(Default)]
+struct LightPreview {
+    desired: crate::light_render::DesiredSurfaceState,
+    saved: crate::light_metadata::SavedCatalog,
+    last_rgb: HashMap<crate::light_render::SurfaceId, std::sync::Arc<[Rgb]>>,
+    live_seen: Option<(neuron::pattern::SurfaceIdentity, u64, u64)>,
+    rejected_seen: Option<(u64, u64)>,
+    saved_images: HashMap<crate::light_render::SurfaceId, (usize, std::time::Instant)>,
+    boosted_params: std::collections::HashSet<String>,
+    last_catalog_check: Option<std::time::Instant>,
+    catalog_pending: bool,
+}
+
+thread_local! {
+    static LIGHT_PREVIEW: RefCell<LightPreview> = RefCell::new(LightPreview::default());
+}
+
+fn synthetic_param_layer_id(key: &str, option: usize) -> neuron::pattern::LayerInstanceId {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
     }
-    struct CachedEffect {
-        slug: String,
-        effect: neuron::user_effects::UserEffect,
-        comp: neuron::pattern::Compositor,
+    hash ^= option as u64;
+    hash = hash.wrapping_mul(0x1000_0000_01b3);
+    neuron::pattern::LayerInstanceId((1u64 << 63) | hash)
+}
+
+fn build_param_previews(
+    active: Option<&neuron::pattern::LayerDef>,
+    boosted: &std::collections::HashSet<String>,
+) -> Vec<crate::light_render::ParamPreview> {
+    use neuron::effects::{Blend, ParamKind};
+    let Some(layer) = active else { return Vec::new(); };
+    let mut out = Vec::new();
+    for p in neuron::pattern::pattern_params(&layer.pattern) {
+        if let Some((gate_key, allowed)) = p.only_when {
+            if !allowed.contains(&layer.params.u8(gate_key, 0)) { continue; }
+        }
+        let ParamKind::Enum { options, default } = p.kind else { continue; };
+        let selected_idx = usize::from(layer.params.u8(p.key, default));
+        let is_boosted = boosted.contains(p.key);
+        for (opt_idx, _) in options.iter().enumerate() {
+            let mut preview_layer = layer.clone();
+            preview_layer.id = Some(synthetic_param_layer_id(p.key, opt_idx));
+            preview_layer.params.set(p.key, opt_idx as f32);
+            preview_layer.region.clear();
+            preview_layer.enabled = true;
+            preview_layer.opacity = 1.0;
+            preview_layer.blend = Blend::Normal;
+            out.push(crate::light_render::ParamPreview {
+                id: crate::light_render::SurfaceId::ParamOption(p.key.to_string(), opt_idx),
+                layers: vec![preview_layer].into(),
+                dims: crate::light_render::PARAM_PREVIEW_DIMS,
+                active: opt_idx == selected_idx,
+                boosted: is_boosted,
+            });
+        }
     }
-    struct Shelf {
-        dims: (u8, u8),
-        checked: Option<std::time::Instant>,
-        entries: Vec<CachedEffect>,
+    out
+}
+
+fn init_light_tile_metadata(app: &AppWindow, _sh: &SharedRt) {
+    let st = app.global::<State>();
+    for (group, existing, swatches, install, install_swatches) in [
+        ("effect", st.get_light_tiles(), st.get_light_swatches(), Box::new(|m| st.set_light_tiles(m)) as Box<dyn Fn(ModelRc<EffectTileMeta>)>, Box::new(|m| st.set_light_swatches(m)) as Box<dyn Fn(ModelRc<Image>)>),
+        ("input", st.get_light_input_tiles(), st.get_light_input_swatches(), Box::new(|m| st.set_light_input_tiles(m)), Box::new(|m| st.set_light_input_swatches(m))),
+        ("data", st.get_light_data_tiles(), st.get_light_data_swatches(), Box::new(|m| st.set_light_data_tiles(m)), Box::new(|m| st.set_light_data_swatches(m))),
+    ] {
+        let rows: Vec<_> = light_tile_catalog().into_iter().filter(|t| t.group == group).collect();
+        if existing.row_count() != rows.len() {
+            install_swatches(ModelRc::new(VecModel::from(vec![Image::default(); rows.len()])));
+            install(ModelRc::new(VecModel::from(rows.iter().map(|t| EffectTileMeta {
+                name: t.name.into(), slug: t.slug.into(), kind: t.group.into(), blurb: t.blurb.into(),
+                source: t.source.into(), pairs: pair_chips(t.slug), pair_widest: widest_pair(&pair_chips(t.slug)),
+                origin: "built-in".into(), credit: "".into(),
+            }).collect::<Vec<_>>())));
+        } else if swatches.row_count() != rows.len() {
+            install_swatches(ModelRc::new(VecModel::from(vec![Image::default(); rows.len()])));
+        }
     }
+    LIGHT_PREVIEW.with(|p| rebuild_preview_tiles(&mut p.borrow_mut()));
+}
+
+fn rebuild_preview_tiles(p: &mut LightPreview) {
+    use crate::light_render::{SurfaceId, Tile};
+    let mut counts = [0; 4];
+    let mut tiles: Vec<Tile> = light_tile_catalog().into_iter().map(|t| {
+        let shelf = match t.group { "input" => 1, "data" => 2, _ => 0 };
+        let row = counts[shelf];
+        counts[shelf] += 1;
+        Tile { id: SurfaceId::Preset(t.slug.into()), shelf, row, layers: vec![preset_layer(t.slug)].into() }
+    }).collect();
+    tiles.extend(p.saved.iter().enumerate().map(|(row, (slug, effect))| Tile {
+        id: SurfaceId::Saved(slug.clone()), shelf: 3, row, layers: effect.layers.clone(),
+    }));
+    for tile in tiles.iter_mut().filter(|tile| matches!(tile.id, SurfaceId::Preset(_))) {
+        let previous = p.desired.tiles.iter().find(|old| old.id == tile.id).map_or(&[][..], |old| old.layers.as_ref());
+        tile.layers = crate::light_render::identify_layers(previous, &tile.layers);
+    }
+    p.desired.tiles = tiles.into();
+}
+
+fn ui_grid_dims(st: &State) -> (u8, u8) {
+    (st.get_grid_rows().clamp(0, i32::from(u8::MAX)) as u8,
+        st.get_grid_cols().clamp(0, i32::from(u8::MAX)) as u8)
+}
+
+fn request_light_render(app: &AppWindow, sh: &SharedRt) {
+    let _timing = crate::ui_prof::Scope::new("light_request");
+    let st = app.global::<State>();
+    let dims = ui_grid_dims(&st);
+    let mut shared = sh.borrow_mut();
+    LIGHT_PREVIEW.with(|p| {
+        let mut p = p.borrow_mut();
+        let target_changed = p.desired.target.pid != shared.rt.selected_pid
+            || p.desired.target.unit != shared.rt.selected_unit || p.desired.dims != dims;
+        if target_changed {
+            p.desired.target = crate::light_render::Target {
+                pid: shared.rt.selected_pid, unit: shared.rt.selected_unit.clone(),
+                epoch: p.desired.target.epoch.wrapping_add(1),
+            };
+            p.desired.dims = dims;
+            p.last_rgb.clear();
+        }
+        if target_changed || p.desired.content_rev != shared.layers_rev || p.desired.layers.len() != shared.light_layers.len() {
+            let old = &p.desired.layers;
+            let next = &shared.light_layers;
+            let identified = crate::light_render::identify_layers(old, next);
+            if !old.iter().map(|d| d.id).eq(identified.iter().map(|d| d.id))
+                || !old.iter().map(|d| &d.pattern).eq(identified.iter().map(|d| &d.pattern)) {
+                p.desired.structure_generation = p.desired.structure_generation.wrapping_add(1);
+            }
+            for (layer, identity) in shared.light_layers.iter_mut().zip(identified.iter()) { layer.id = identity.id; }
+            p.desired.layers = identified;
+            p.desired.content_rev = shared.layers_rev;
+        }
+        let active_layer = (!shared.light_layers.is_empty())
+            .then(|| &shared.light_layers[shared.selected_layer.min(shared.light_layers.len() - 1)]);
+        let param_previews = build_param_previews(active_layer, &p.boosted_params);
+        p.boosted_params.retain(|key| param_previews.iter().any(|pv| matches!(&pv.id, crate::light_render::SurfaceId::ParamOption(k, _) if k == key)));
+        if p.desired.param_previews.as_ref() != param_previews.as_slice() {
+            p.last_rgb.retain(|id, _| !matches!(id, crate::light_render::SurfaceId::ParamOption(_, _)));
+            p.desired.param_previews = param_previews.into();
+        }
+        p.desired.selected = if !st.get_light_user_effect().is_empty() {
+            Some(crate::light_render::SurfaceId::Saved(st.get_light_user_effect().to_string()))
+        } else if !st.get_light_effect().is_empty() {
+            Some(crate::light_render::SurfaceId::Preset(st.get_light_effect().to_string()))
+        } else { None };
+        p.desired.active = st.get_window_shown() && st.get_page() == 1;
+        p.desired.hero = st.get_light_hero_visible() && !st.get_light_brush_on()
+            && !shared.rt.animating(shared.rt.selected_pid, &shared.rt.selected_unit);
+        p.desired.fps = shared.rt.light_fps.load(std::sync::atomic::Ordering::Relaxed);
+        crate::light_render::request(p.desired.clone());
+    });
+}
+
+fn refresh_live_base(app: &AppWindow, sh: &SharedRt) {
+    let st = app.global::<State>();
+    if !st.get_window_shown() || st.get_page() != 1 || !st.get_light_hero_visible() || st.get_light_brush_on() { return; }
+    let s = sh.borrow();
+    let Some(handle) = s.rt.base_scene(s.rt.selected_pid, &s.rt.selected_unit) else { return; };
+    if let Some((revision, error)) = handle.rejected() {
+        LIGHT_PREVIEW.with(|preview| {
+            let mut p = preview.borrow_mut();
+            if p.rejected_seen != Some((handle.generation(), revision)) {
+                st.set_status_line(format!("lighting scene rejected: {error}").into());
+                p.rejected_seen = Some((handle.generation(), revision));
+            }
+        });
+    }
+    let Some(frame) = handle.latest() else { return; };
+    if frame.target.pid != s.rt.selected_pid || frame.target.unit != s.rt.selected_unit || frame.target.dimensions != ui_grid_dims(&st) { return; }
+    LIGHT_PREVIEW.with(|preview| {
+        let mut p = preview.borrow_mut();
+        let identity = (frame.target.clone(), frame.owner_generation, frame.frame_id);
+        if p.last_rgb.contains_key(&crate::light_render::SurfaceId::Hero)
+            && p.live_seen.as_ref().is_some_and(|old| old.0 == identity.0 && old.1 == identity.1 && old.2 >= identity.2) { return; }
+        let id = crate::light_render::SurfaceId::Hero;
+        // a stack-sense fix playing on the board holds it until it stops
+        if stacksense::previewing() { return; }
+        if p.last_rgb.get(&id).is_none_or(|old| **old != *frame.pixels) {
+            update_grid_model(&st, frame.pixels.iter().map(|c| grid_display(c.r, c.g, c.b)).collect());
+            p.last_rgb.insert(id, frame.pixels.clone());
+        }
+        p.live_seen = Some(identity);
+    });
+}
+
+/// Ownership maintenance also runs when paint or scrolling suspends the hero.
+fn refresh_light_owner(app: &AppWindow, sh: &SharedRt) {
+    let _timing = crate::ui_prof::Scope::new("light_owner");
     thread_local! {
-        static SHELF: RefCell<Shelf> = const { RefCell::new(Shelf {
-            dims: (0, 0), checked: None, entries: Vec::new(),
-        }) };
+        static LAST: RefCell<Option<std::time::Instant>> = const { RefCell::new(None) };
+        static SEEN: Cell<u64> = const { Cell::new(0) };
     }
-    // ONE clock for the whole pass, so every user tile is a frame of the same instant (a shelf whose
-    // tiles drift out of step with each other reads as several unrelated clocks).
-    let t = neuron::pattern::render_elapsed();
-    let mut built: Vec<EffectTile> = Vec::new();
-    SHELF.with(|c| {
-        let mut c = c.borrow_mut();
-        let resized = c.dims != (rows, cols);
-        // External CLI edits are picked up without putting filesystem reads on every animation tick.
-        if reload || resized || c.checked.is_none_or(|t| t.elapsed().as_secs() >= 2) {
-            if let Ok(saved) = neuron::user_effects::list() {
-                let mut old = std::mem::take(&mut c.entries);
-                c.entries = saved.into_iter().filter_map(|(slug, _, _)| {
-                    let effect = neuron::user_effects::load(&slug).ok()?;
-                    if !resized {
-                        if let Some(i) = old.iter().position(|e| e.slug == slug && e.effect == effect) {
-                            return Some(old.remove(i));
+    let dirty = SEEN.with(crate::host::take_host_events_dirty);
+    let due = LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if !dirty && last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1)) { return false; }
+        *last = Some(std::time::Instant::now());
+        true
+    });
+    if !due { return; }
+    let (pid, unit) = { let s = sh.borrow(); (s.rt.selected_pid, s.rt.selected_unit.clone()) };
+    use crate::host::BoardOwner::{Yours, Painting, Suppressed};
+    let (painting, suppressed, name) = match crate::host::board_owner(pid, &unit) {
+        Yours => (false, false, String::new()),
+        Painting(name) => (true, false, name),
+        Suppressed(name) => (false, true, name),
+    };
+    let st = app.global::<State>();
+    st.set_light_foreign(painting);
+    st.set_light_suppressed(suppressed);
+    st.set_light_foreign_app(name.into());
+}
+
+fn install_saved_catalog(app: &AppWindow, result: Result<crate::light_metadata::SavedCatalog, String>) {
+    LIGHT_PREVIEW.with(|p| {
+        let mut p = p.borrow_mut();
+        p.catalog_pending = false;
+        match result {
+            Ok(saved) if !std::sync::Arc::ptr_eq(&p.saved, &saved) => {
+                let st = app.global::<State>();
+                let rows = saved.iter().map(|(slug, effect)| EffectTileMeta {
+                    name: effect.name.clone().into(), slug: format!("{USER_TILE_PREFIX}{slug}").into(),
+                    kind: "effect".into(), blurb: effect.blurb.clone().into(),
+                    source: "".into(), pairs: ModelRc::default(), pair_widest: "".into(),
+                    origin: effect.origin.into(), credit: effect.credit.clone().unwrap_or_default().into(),
+                }).collect::<Vec<_>>();
+                let old_meta = st.get_light_user_tiles();
+                let old_swatches = st.get_light_user_swatches();
+                let same_order = p.saved.iter().map(|(slug, _)| slug)
+                    .eq(saved.iter().map(|(slug, _)| slug));
+                if same_order {
+                    if let Some(model) = old_meta.as_any().downcast_ref::<VecModel<EffectTileMeta>>() {
+                        for (index, next) in rows.into_iter().enumerate() {
+                            if model.row_data(index).is_none_or(|old| old.name != next.name || old.blurb != next.blurb
+                                || old.origin != next.origin || old.credit != next.credit) {
+                                model.set_row_data(index, next);
+                            }
                         }
                     }
-                    let comp = neuron::pattern::Compositor::from_defs(&effect.layers);
-                    Some(CachedEffect { slug, effect, comp })
-                }).collect();
+                } else {
+                    let images = saved.iter().map(|(slug, _)| {
+                        p.saved.iter().position(|(old, _)| old == slug)
+                            .and_then(|index| old_swatches.row_data(index)).unwrap_or_default()
+                    }).collect::<Vec<_>>();
+                    st.set_light_user_swatches(ModelRc::new(VecModel::from(images)));
+                    st.set_light_user_tiles(ModelRc::new(VecModel::from(rows)));
+                }
+                p.last_rgb.retain(|id, _| match id {
+                    crate::light_render::SurfaceId::Saved(slug) => saved.iter().any(|(current, _)| current == slug),
+                    _ => true,
+                });
+                p.saved_images.retain(|id, _| match id {
+                    crate::light_render::SurfaceId::Saved(slug) => saved.iter().any(|(current, _)| current == slug),
+                    _ => false,
+                });
+                p.saved = saved;
+                p.desired.layout_generation = p.desired.layout_generation.wrapping_add(1);
+                rebuild_preview_tiles(&mut p);
             }
-            c.dims = (rows, cols);
-            c.checked = Some(std::time::Instant::now());
-        }
-        let _quiet = neuron::capture::suppress_key_reads();
-        for cached in &mut c.entries {
-            let slug = &cached.slug;
-            let effect = &cached.effect;
-            let frame = cached.comp.render(rows, cols, t);
-            built.push(EffectTile {
-                name: effect.name.clone().into(),
-                slug: format!("{USER_TILE_PREFIX}{slug}").into(),
-                kind: "effect".into(),
-                blurb: user_effect_blurb(&layers_blurb(&effect.layers), &effect.tags).into(),
-                source: String::new().into(),
-                swatch: frame_to_preview(&frame, usize::from(rows), usize::from(cols)),
-            });
+            Err(e) => eprintln!("neuron: saved lighting catalog unavailable ({e})"),
+            _ => {}
         }
     });
-    let existing = state.get_light_user_tiles();
-    match existing.as_any().downcast_ref::<VecModel<EffectTile>>() {
-        Some(vm) if vm.row_count() == built.len() => {
-            for (i, row) in built.into_iter().enumerate() {
-                vm.set_row_data(i, row);
+    UI_SHARED.with(|s| { if let Some(sh) = s.borrow().as_ref() { request_light_render(app, sh); } });
+}
+
+fn poll_saved_effects(app: &AppWindow, _sh: &SharedRt, force: bool) {
+    let due = LIGHT_PREVIEW.with(|p| {
+        let mut p = p.borrow_mut();
+        if !force && (p.catalog_pending || p.last_catalog_check.is_some_and(|t| t.elapsed().as_secs() < 2)) { return false; }
+        p.catalog_pending = true;
+        p.last_catalog_check = Some(std::time::Instant::now());
+        true
+    });
+    if !due { return; }
+    let weak = app.as_weak();
+    let accepted = crate::light_metadata::submit(
+        crate::light_metadata::catalog,
+        move |result| {
+            let Some(app) = weak.upgrade() else { return; };
+            install_saved_catalog(&app, result);
+        },
+    );
+    if let Err(e) = accepted {
+        LIGHT_PREVIEW.with(|p| p.borrow_mut().catalog_pending = false);
+        eprintln!("neuron: saved lighting catalog request failed ({e})");
+    }
+}
+
+/// Complete frames are diffed against acknowledged UI state, never unpresented worker history.
+pub(crate) fn publish_light_frames() {
+    let started = std::time::Instant::now();
+    let frames = crate::light_render::take_completed();
+    let Some(app) = UI.get().and_then(slint::Weak::upgrade) else { return; };
+    let acknowledged = apply_light_frames(&app, frames);
+    crate::light_render::record_publication(started.elapsed(), acknowledged);
+}
+
+fn apply_light_frames(app: &AppWindow, frames: Vec<crate::light_render::CompletedFrame>) -> Option<std::time::Instant> {
+    let _timing = crate::ui_prof::Scope::new("light_publish");
+    let st = app.global::<State>();
+    let live_owner = UI_SHARED.with(|s| s.borrow().as_ref().is_some_and(|sh| {
+        let s = sh.borrow(); s.rt.animating(s.rt.selected_pid, &s.rt.selected_unit)
+    }));
+    let mut acknowledged: Option<std::time::Instant> = None;
+    LIGHT_PREVIEW.with(|p| {
+        let mut p = p.borrow_mut();
+        for frame in frames {
+            if !p.desired.active || frame.target != p.desired.target { continue; }
+            if let crate::light_render::SurfaceId::ParamOption(ref key, opt_idx) = frame.id {
+                if frame.dims != crate::light_render::PARAM_PREVIEW_DIMS
+                    || frame.content_rev != p.desired.content_rev
+                    || !p.desired.param_previews.iter().any(|pv| pv.id == frame.id) {
+                    continue;
+                }
+                acknowledged = Some(acknowledged.map_or(frame.requested, |old| old.max(frame.requested)));
+                if p.last_rgb.get(&frame.id).is_some_and(|rgb| **rgb == *frame.rgb) { continue; }
+                let params = st.get_light_params();
+                let mut shown = false;
+                if let (Some(row), Some(buffer)) = (
+                    (0..params.row_count()).find_map(|i| params.row_data(i).filter(|r| r.key.as_str() == key.as_str())),
+                    frame.overlay,
+                ) {
+                    if let Some(model) = row.previews.as_any().downcast_ref::<VecModel<Image>>() {
+                        if opt_idx < model.row_count() {
+                            model.set_row_data(opt_idx, Image::from_rgba8_premultiplied(buffer));
+                            shown = true;
+                        }
+                    }
+                }
+                // only a frame that reached the screen counts as shown; any other is drawn next time
+                if shown {
+                    p.last_rgb.insert(frame.id, frame.rgb);
+                }
+                continue;
+            }
+            if frame.dims != p.desired.dims { continue; }
+            let hero = frame.id == crate::light_render::SurfaceId::Hero;
+            if hero {
+                if live_owner || !p.desired.hero || st.get_light_brush_on() || frame.content_rev != p.desired.content_rev
+                    || stacksense::previewing() { continue; }
+            } else {
+                let Some(tile) = p.desired.tiles.iter().find(|t| t.id == frame.id) else { continue; };
+                // The tile is re-resolved by id above and demand is checked now, so a frame rendered under an
+                // older layout generation (every scroll bumps it) still lands on the right row.
+                if frame.content_rev != p.desired.content_rev || !p.desired.demand[tile.shelf].warm(tile.row) && !p.desired.demand[tile.shelf].visible(tile.row) { continue; }
+            }
+            acknowledged = Some(acknowledged.map_or(frame.requested, |old| old.max(frame.requested)));
+            if p.last_rgb.get(&frame.id).is_some_and(|rgb| **rgb == *frame.rgb) { continue; }
+            if hero {
+                update_grid_model(&st, frame.rgb.iter().map(|c| grid_display(c.r, c.g, c.b)).collect());
+            } else {
+                let Some(tile) = p.desired.tiles.iter().find(|t| t.id == frame.id) else { continue; };
+                let model = match tile.shelf {
+                    0 => st.get_light_swatches(), 1 => st.get_light_input_swatches(),
+                    2 => st.get_light_data_swatches(), _ => st.get_light_user_swatches(),
+                };
+                let row = tile.row;
+                if let (Some(model), Some(buffer)) = (model.as_any().downcast_ref::<VecModel<Image>>(), frame.swatch) {
+                    if row < model.row_count() {
+                        if matches!(frame.id, crate::light_render::SurfaceId::Saved(_)) {
+                            p.saved_images.insert(frame.id.clone(), (buffer.as_slice().len() * 3, std::time::Instant::now()));
+                        }
+                        model.set_row_data(row, Image::from_rgb8(buffer));
+                    }
+                }
+            }
+            p.last_rgb.insert(frame.id, frame.rgb);
+        }
+        evict_saved_images(&st, &mut p);
+    });
+    acknowledged
+}
+
+#[cfg(test)]
+pub(crate) fn apply_preview_test_frames(app: &AppWindow, desired: &crate::light_render::DesiredSurfaceState, frames: Vec<crate::light_render::CompletedFrame>) {
+    LIGHT_PREVIEW.with(|preview| preview.borrow_mut().desired = desired.clone());
+    let _ = apply_light_frames(app, frames);
+}
+
+/// Release dormant image references once the saved-thumbnail cache exceeds its budget.
+fn evict_saved_images(st: &State, preview: &mut LightPreview) {
+    while preview.saved_images.len() > 128 || preview.saved_images.values().map(|(bytes, _)| bytes).sum::<usize>() > 8 * 1024 * 1024 {
+        let oldest = preview.saved_images.iter().filter(|(id, _)| {
+            preview.desired.tiles.iter().find(|tile| tile.id == **id).is_none_or(|tile|
+                !preview.desired.demand[tile.shelf].visible(tile.row) && !preview.desired.demand[tile.shelf].warm(tile.row))
+        }).min_by_key(|(_, (_, used))| used).map(|(id, _)| id.clone());
+        let Some(id) = oldest else { break; };
+        preview.saved_images.remove(&id);
+        preview.last_rgb.remove(&id);
+        crate::light_render::invalidate_thumbnail(id.clone());
+        if let Some(tile) = preview.desired.tiles.iter().find(|tile| tile.id == id) {
+            let images = st.get_light_user_swatches();
+            if let Some(model) = images.as_any().downcast_ref::<VecModel<Image>>() {
+                if tile.row < model.row_count() { model.set_row_data(tile.row, Image::default()); }
             }
         }
-        _ => state.set_light_user_tiles(ModelRc::new(VecModel::from(built))),
     }
 }
 
 /// What a saved effect's tile says it is, in plain words: how many layers it stacks, naming the presets
 /// behind them so a multi-layer look reads as recognisable ("heat + comet"). Derived on read from the
 /// saved layers, never a second stored description that could drift from the stack it describes.
-fn layers_blurb(layers: &[neuron::pattern::LayerDef]) -> String {
+pub(crate) fn layers_blurb(layers: &[neuron::pattern::LayerDef]) -> String {
     if layers.is_empty() {
         return "no layers".into();
     }
@@ -10296,7 +11285,7 @@ fn layers_blurb(layers: &[neuron::pattern::LayerDef]) -> String {
 
 /// A saved effect's blurb: the stack it holds, then its tags when it has any. An untagged effect reads
 /// as the bare stack description — no empty "·" tail for a fact the author never stated.
-fn user_effect_blurb(stack: &str, tags: &[String]) -> String {
+pub(crate) fn user_effect_blurb(stack: &str, tags: &[String]) -> String {
     let tags: Vec<&str> = tags.iter().map(String::as_str).filter(|t| !t.is_empty()).collect();
     if tags.is_empty() {
         stack.to_string()
@@ -10311,7 +11300,7 @@ fn user_effect_blurb(stack: &str, tags: &[String]) -> String {
 fn params_for(def: &neuron::pattern::LayerDef) -> Vec<EffectParam> {
     use neuron::effects::ParamKind;
     let mut out = Vec::new();
-    let no_opts = || ModelRc::new(VecModel::from(Vec::<SharedString>::new()));
+    let no_opts = ModelRc::default;
     for p in neuron::pattern::pattern_params(&def.pattern) {
         // conditional visibility (schema-driven): a knob gated on another knob's current value
         // (e.g. the meter's audio `focus` while a CPU source is picked) is simply not rendered —
@@ -10331,6 +11320,7 @@ fn params_for(def: &neuron::pattern::LayerDef) -> Vec<EffectParam> {
                 fmin: min,
                 fmax: max,
                 options: no_opts(),
+                previews: ModelRc::default(),
                 ival: 0,
                 hex: "".into(),
                 col: slint::Color::default(),
@@ -10338,6 +11328,7 @@ fn params_for(def: &neuron::pattern::LayerDef) -> Vec<EffectParam> {
             }),
             ParamKind::Enum { options, default } => {
                 let opts: Vec<SharedString> = options.iter().map(|o| (*o).into()).collect();
+                let count = opts.len();
                 out.push(EffectParam {
                     key: p.key.into(),
                     label: p.label.into(),
@@ -10346,6 +11337,7 @@ fn params_for(def: &neuron::pattern::LayerDef) -> Vec<EffectParam> {
                     fmin: 0.0,
                     fmax: 0.0,
                     options: ModelRc::new(VecModel::from(opts)),
+                    previews: ModelRc::new(VecModel::from(vec![Image::default(); count])),
                     ival: i32::from(def.params.u8(p.key, default)),
                     hex: "".into(),
                     col: slint::Color::default(),
@@ -10360,6 +11352,7 @@ fn params_for(def: &neuron::pattern::LayerDef) -> Vec<EffectParam> {
                 fmin: 0.0,
                 fmax: 0.0,
                 options: no_opts(),
+                previews: ModelRc::default(),
                 ival: 0,
                 hex: "".into(),
                 col: slint::Color::default(),
@@ -10404,6 +11397,18 @@ fn layer_label(def: &neuron::pattern::LayerDef) -> String {
         .unwrap_or_else(|| def.pattern.clone())
 }
 
+/// The EFFECT header's painted name, one string per character (Slint cannot split a string, so the
+/// glue does) — capped because a per-character row cannot `overflow: elide` the way a single Text can.
+fn effect_name_chars(label: &str) -> Vec<SharedString> {
+    const MAX_CHARS: usize = 24;
+    let capped = if label.chars().count() > MAX_CHARS {
+        label.chars().take(MAX_CHARS).chain(std::iter::once('…')).collect::<String>()
+    } else {
+        label.to_string()
+    };
+    capped.chars().map(|c| SharedString::from(c.to_string())).collect()
+}
+
 /// Project the SELECTED layer's PLACEMENT into the State surface: the honest badge (`light-place-label`
 /// + `light-layer-placed`) and the render's persistent outline corners (`light-place-r0..c1`, inclusive
 /// grid cells; -1 = full board). An empty region reads as the whole board (no outline); a sub-region's
@@ -10432,11 +11437,14 @@ fn project_placement(app: &AppWindow, region: &[u32], rows: u8, cols: u8) {
 /// auto-rendered PATTERN param model, the stack size, and the SPECTRUM editor surface. A full-colour
 /// pattern (Screen / custom / the vitals readout) reports no spectrum (honest: nothing to edit).
 fn refresh_light_unified(app: &AppWindow, sh: &SharedRt) {
-    let (defs, sel, active_frame, (grows, gcols)) = {
-        let s = sh.borrow();
-        (s.light_layers.clone(), s.selected_layer, s.active_frame, s.rt.grid_dims())
-    };
+    let _timing = crate::ui_prof::Scope::new("light_editor");
     let st = app.global::<State>();
+    let (grows, gcols) = ui_grid_dims(&st);
+    let (defs, sel, active_frame) = {
+        let s = sh.borrow();
+        (s.light_layers.clone(), s.selected_layer, s.active_frame)
+    };
+    request_light_render(app, sh);
     let empty_params = || ModelRc::new(VecModel::from(Vec::<EffectParam>::new()));
     if defs.is_empty() {
         st.set_light_effect("".into());
@@ -10444,6 +11452,8 @@ fn refresh_light_unified(app: &AppWindow, sh: &SharedRt) {
         st.set_light_has_spectrum(false);
         st.set_light_is_readout(false); // no selection → not a readout (the RATE control always applies now)
         st.set_light_stack_count(0);
+        st.set_light_stack_rows(ModelRc::new(VecModel::from(Vec::<LightingStackRow>::new())));
+        stacksense::refresh(app, sh);
         st.set_light_stack_labels(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
         project_placement(app, &[], 0, 0); // no layer → full-board readout, no outline
         clear_spectrum_surface(app);
@@ -10451,17 +11461,27 @@ fn refresh_light_unified(app: &AppWindow, sh: &SharedRt) {
     }
     let sel = sel.min(defs.len() - 1);
     let active = &defs[sel];
+    st.set_light_layer_blend(match active.blend {
+        neuron::effects::Blend::Normal => 0, neuron::effects::Blend::Screen => 1,
+        neuron::effects::Blend::Add => 2, neuron::effects::Blend::Multiply => 3, neuron::effects::Blend::Cut => 4,
+    });
+    st.set_light_layer_opacity(active.opacity * 100.0);
+    update_value_model(st.get_light_stack_rows(), stacksense::rows(&defs), |model| st.set_light_stack_rows(model));
     st.set_light_effect(tile_slug_for_layer(active).into());
     // the selected layer's honesty flag: a READOUT (vitals) is a live device gauge, not a tunable light
     // show — the inspector swaps the tunable-effect knobs for a short "what this is" note. Registry-driven
     // (no pattern-key string-matching); an empty stack has no selection, so it's false in the branch above.
     st.set_light_is_readout(neuron::pattern::pattern_is_readout(&active.pattern));
-    st.set_light_params(ModelRc::new(VecModel::from(params_for(active))));
+    let param_target = LIGHT_PREVIEW.with(|preview| {
+        let preview = preview.borrow();
+        preview.desired.layers.get(sel).and_then(|layer| layer.id).map(|id| (preview.desired.target.clone(), id))
+    });
+    update_param_model(&st, params_for(active), param_target);
     st.set_light_stack_count(defs.len() as i32);
     // STACK selector labels — each layer's display name (bottom→top) so the strip reads as its effects /
     // readouts and the user can SEE + pick which layer to place (the vitals readout included).
     let labels: Vec<SharedString> = defs.iter().map(|d| layer_label(d).into()).collect();
-    st.set_light_stack_labels(ModelRc::new(VecModel::from(labels)));
+    update_value_model(st.get_light_stack_labels(), labels, |model| st.set_light_stack_labels(model));
     // the SELECTED layer's placement — the honest badge (`light-place-label`) + the render's persistent
     // outline corners. An empty region reads as the whole board; a sub-rect drives the outline.
     project_placement(app, &active.region, grows, gcols);
@@ -10471,20 +11491,35 @@ fn refresh_light_unified(app: &AppWindow, sh: &SharedRt) {
     let has_spectrum = neuron::pattern::pattern_has_spectrum(&active.pattern);
     st.set_light_has_spectrum(has_spectrum);
     if has_spectrum {
+        // the EFFECT header wears the applied palette too: the layer's name per character, painted
+        // from the same ramp as the spectrum line's palette name (one instrument, two callers).
+        update_value_model(st.get_light_effect_chars(), effect_name_chars(&layer_label(active)), |model| st.set_light_effect_chars(model));
         project_spectrum(app, &active.spectrum, active_frame);
     } else {
         clear_spectrum_surface(app);
     }
+    // last, so a reading that lands at once (tests read inline) projects over the rows above
+    stacksense::refresh(app, sh);
 }
 
 /// Clear the spectrum-editor surface (no stops / no sequence) — used for data + full-colour Screen layers.
 fn clear_spectrum_surface(app: &AppWindow) {
+    SPECTRUM_PROJECTION.with(|cache| *cache.borrow_mut() = None);
     let st = app.global::<State>();
     st.set_light_stops(ModelRc::new(VecModel::from(Vec::<SpectrumStop>::new())));
     st.set_light_seq(ModelRc::new(VecModel::from(Vec::<SpectrumFrame>::new())));
     st.set_light_active_frame(0);
     st.set_light_motion("hold".into());
     st.set_light_interp("rgb".into());
+    st.set_light_name_chars(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+    // the ramp and header chars too: a stale gradient would paint the next header in the PREVIOUS
+    // effect's colours once this layer's name falls back to plain ink
+    st.set_light_name_ramp(ModelRc::new(VecModel::from(Vec::<slint::Color>::new())));
+    st.set_light_effect_chars(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+}
+
+thread_local! {
+    static SPECTRUM_PROJECTION: RefCell<Option<(neuron::spectrum::Spectrum, usize, ModelRc<SpectrumFrame>)>> = const { RefCell::new(None) };
 }
 
 /// Project a spectrum into the State spectrum-editor surface: the ACTIVE frame's palette stops +
@@ -10492,6 +11527,9 @@ fn clear_spectrum_surface(app: &AppWindow) {
 fn project_spectrum(app: &AppWindow, sp: &neuron::spectrum::Spectrum, active_frame: usize) {
     use neuron::spectrum::Motion;
     let st = app.global::<State>();
+    if SPECTRUM_PROJECTION.with(|cache| cache.borrow().as_ref().is_some_and(|(old, frame, model)|
+        old == sp && *frame == active_frame && *model == st.get_light_seq())) { return; }
+    let previous = SPECTRUM_PROJECTION.with(|cache| cache.borrow().clone());
     // A Spectrum always carries ≥1 frame (every constructor guarantees it), but guard the index for
     // REAL instead of leaning on a `.max(1)` that quietly wouldn't protect `seq[fr]` if that invariant
     // ever broke: clamp, then `get` — an empty seq clears the surface rather than panicking.
@@ -10513,7 +11551,7 @@ fn project_spectrum(app: &AppWindow, sp: &neuron::spectrum::Spectrum, active_fra
             at: s.at,
         })
         .collect();
-    st.set_light_stops(ModelRc::new(VecModel::from(stops)));
+    update_value_model(st.get_light_stops(), stops, |model| st.set_light_stops(model));
     // motion row
     let (kind, speed, depth, chaos) = match palette.motion {
         Motion::Hold => ("hold", 1.0, 0.5, 0.5),
@@ -10523,11 +11561,34 @@ fn project_spectrum(app: &AppWindow, sp: &neuron::spectrum::Spectrum, active_fra
         Motion::Flow { speed, chaos } => ("flow", speed, 0.5, chaos),
     };
     st.set_light_motion(kind.into());
-    st.set_light_motion_speed(speed);
+    st.set_light_motion_speed(speed.abs());
+    st.set_light_motion_reversed(speed.is_sign_negative());
     st.set_light_motion_depth(depth);
     st.set_light_motion_chaos(chaos);
     // gradient interpolation space (rgb default | hsv perceptual)
     st.set_light_interp(palette.interp.as_str().into());
+    // the palette's name, drawn in the palette: one string per char + the palette sampled forward then
+    // back (a seamless loop for the hover flow)
+    update_value_model(st.get_light_name_chars(),
+        neuron::spectrum::palette_name(palette).chars().map(|c| SharedString::from(c.to_string())).collect::<Vec<_>>(),
+        |model| st.set_light_name_chars(model));
+    const RAMP: usize = 24;
+    // a letter is lifted to at least this OKLab lightness, its hue kept: a navy stop drawn as is
+    // would be all but invisible on the dark ground (about 5:1 against it from here)
+    const READABLE: f32 = 0.62;
+    let ramp: Vec<slint::Color> = (0..RAMP)
+        .chain((0..RAMP).rev())
+        .map(|j| {
+            let mut lch = neuron::assist::Lch::of(palette.sample(j as f32 / (RAMP - 1) as f32));
+            if lch.l < READABLE {
+                lch.l = READABLE;
+                lch.c = lch.c.min(neuron::assist::Lch::max_chroma(READABLE, lch.h));
+            }
+            let c = lch.rgb();
+            slint::Color::from_rgb_u8(c.r, c.g, c.b)
+        })
+        .collect();
+    update_value_model(st.get_light_name_ramp(), ramp, |model| st.set_light_name_ramp(model));
     // timeline — one chip per frame (a live strip of its palette)
     let seq: Vec<SpectrumFrame> = sp
         .seq
@@ -10538,12 +11599,86 @@ fn project_spectrum(app: &AppWindow, sp: &neuron::spectrum::Spectrum, active_fra
             hold: f.hold,
             fade: f.fade,
             ease: f.ease.as_str().into(),
-            swatch: palette_strip_image(&f.palette),
+            swatch: previous.as_ref().filter(|(old, _, model)| *model == st.get_light_seq()
+                && old.seq.get(i).is_some_and(|old_frame| old_frame.palette == f.palette))
+                .and_then(|(_, _, model)| model.row_data(i)).map_or_else(|| palette_strip_image(&f.palette), |row| row.swatch),
         })
         .collect();
-    st.set_light_seq(ModelRc::new(VecModel::from(seq)));
+    update_value_model(st.get_light_seq(), seq, |model| st.set_light_seq(model));
     st.set_light_active_frame(fr as i32);
     st.set_light_loop(sp.play.as_str().into());
+    SPECTRUM_PROJECTION.with(|cache| *cache.borrow_mut() = Some((sp.clone(), active_frame, st.get_light_seq())));
+}
+
+thread_local! {
+    /// The pairing (index into `pairings_for(slug)`) a `pick-pair` is applying, read once by the
+    /// `pick-tile` it triggers.
+    static PAIR_PICK: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Per-effect suggestion chips, built once so a tile's row rewrite reuses the same model.
+    static PAIR_CHIPS: std::cell::RefCell<std::collections::HashMap<&'static str, ModelRc<PairChip>>> = RefCell::default();
+}
+
+/// The suggested-gradient chips for an effect slug (empty model when it has none).
+fn pair_chips(slug: &'static str) -> ModelRc<PairChip> {
+    PAIR_CHIPS.with(|c| {
+        c.borrow_mut()
+            .entry(slug)
+            .or_insert_with(|| {
+                let chips: Vec<PairChip> = neuron::pairing::pairings_for(slug)
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| {
+                        let pal = neuron::spectrum::gradient_preset(p.gradient)?;
+                        Some(PairChip { name: p.label().into(), swatch: palette_strip_image(&pal), pair: i as i32 })
+                    })
+                    .collect();
+                ModelRc::new(VecModel::from(chips))
+            })
+            .clone()
+    })
+}
+
+/// The longest name among a tile's pairing chips: the pill is sized for it so no name is cut short.
+pub(crate) fn widest_pair(pairs: &ModelRc<PairChip>) -> slint::SharedString {
+    use slint::Model;
+    pairs.iter().map(|p| p.name).max_by_key(|name| name.chars().count()).unwrap_or_default()
+}
+
+pub(crate) mod colorsense;
+pub(crate) mod library;
+pub(crate) mod stacksense;
+
+fn selected_layer_pattern(sh: &SharedRt) -> String {
+    let s = sh.borrow();
+    s.light_layers.get(s.selected_layer).map(|l| l.pattern.clone()).unwrap_or_default()
+}
+
+/// The effect's shipped look: its preset's palette, else its pattern's default.
+fn default_palette_for(slug: &str) -> Option<neuron::spectrum::Palette> {
+    let spectrum = neuron::pattern::preset_by_slug(slug)
+        .map(|p| (p.spectrum)())
+        .or_else(|| neuron::pattern::default_spectrum(slug))?;
+    spectrum.seq.into_iter().next().map(|f| f.palette)
+}
+
+/// Reserve the selected effect's default look as the LAST chip of its row (a solid ends the colour
+/// row, a gradient the gradient row); the generic chips never move. Only rebuilds when the selected
+/// effect changes, so hover state on the chips survives edits.
+fn refresh_default_chip(app: &AppWindow, sh: &SharedRt) {
+    let st = app.global::<State>();
+    let slug = selected_layer_pattern(sh);
+    if st.get_default_chip_key() == slug.as_str() { return; }
+    let Some(pal) = default_palette_for(&slug) else {
+        st.set_default_chip_key("".into());
+        return;
+    };
+    let solid = pal.stops.windows(2).all(|w| w[0].col == w[1].col);
+    if let Some(first) = pal.stops.first() {
+        st.set_default_chip_col(slint::Color::from_rgb_u8(first.col.r, first.col.g, first.col.b));
+    }
+    st.set_default_chip_swatch(palette_strip_image(&pal));
+    st.set_default_chip_solid(solid);
+    st.set_default_chip_key(slug.as_str().into());
 }
 
 /// Render a small horizontal strip of a palette (the timeline frame chip) — samples the gradient across
@@ -10598,7 +11733,7 @@ fn edit_active_palette(app: &AppWindow, sh: &SharedRt, f: impl FnOnce(&mut neuro
 fn rebuild_motion(app: &AppWindow, sh: &SharedRt) {
     let st = app.global::<State>();
     let kind = st.get_light_motion().to_string();
-    let speed = st.get_light_motion_speed();
+    let speed = if st.get_light_motion_reversed() { -st.get_light_motion_speed() } else { st.get_light_motion_speed() };
     let depth = st.get_light_motion_depth();
     let chaos = st.get_light_motion_chaos();
     edit_active_palette(app, sh, |pal| {
@@ -10630,7 +11765,7 @@ pub fn init_grid(app: &AppWindow, sh: &SharedRt) {
     st.set_light_fps_legacy(legacy);
     // seed the tile grid so the live previews appear the moment a lit device is selected (the page's
     // ~90ms timer keeps them animating after that).
-    render_light_tiles(app, sh, neuron::pattern::render_elapsed());
+    init_light_tile_metadata(app, sh);
     refresh_user_effect_tiles(app, sh);
     refresh_light_unified(app, sh);
 }
@@ -11244,6 +12379,14 @@ fn open_in_file_manager(path: &std::path::Path) {
     let _ = std::process::Command::new("open").arg(path).spawn();
     #[cfg(all(not(windows), not(target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
+/// Open a web link in the default browser. Best effort, like [`open_in_file_manager`].
+pub(crate) fn open_external(url: &str) {
+    if !url.starts_with("https://") {
+        return;
+    }
+    open_in_file_manager(std::path::Path::new(url));
 }
 
 fn open_config_dir() {
@@ -11944,7 +13087,7 @@ mod macro_canvas_tests {
         let MacroNode::Ask { no, .. } = &t2[1] else {
             panic!("ask");
         };
-        assert_eq!(no.len(), 0);
+        assert!(no.is_empty());
     }
 
     #[test]
@@ -12380,5 +13523,27 @@ mod reconcile_units_tests {
             "state.slint's scroll-stages-note default must match SCROLL_STAGE_UNKNOWN_NOTE \
              ({SCROLL_STAGE_UNKNOWN_NOTE:?}), got: {note_line}"
         );
+    }
+}
+
+#[cfg(test)]
+mod lighting_persistence_tests {
+    use super::*;
+
+    #[test]
+    fn device_switches_and_stale_save_acknowledgments_keep_the_latest_editor_state() {
+        let _cwd = crate::testsupport::cwd_guard("lighting_desired");
+        let first = remember_lighting(0x0226, 20, vec![preset_layer("static")]);
+        remember_lighting(0x0090, 30, vec![preset_layer("wave")]);
+        assert_eq!(desired_lighting_snapshot(0x0226).unwrap().fps, 20);
+        let latest = remember_lighting(0x0226, 60, vec![preset_layer("comet")]);
+        acknowledge_lighting_save(0x0226, first);
+        assert_eq!(desired_lighting_snapshot(0x0226).unwrap().fps, 60);
+        flush_lighting_save();
+        assert_eq!(desired_lighting_snapshot(0x0226).unwrap().layers[0].pattern, "comet");
+        crate::light_metadata::shutdown();
+        acknowledge_lighting_save(0x0226, latest);
+        assert_eq!(desired_lighting_snapshot(0x0226).unwrap().fps, 60);
+        assert_eq!(crate::prefs::device_light_snapshot(0x0090).unwrap().fps, 30);
     }
 }

@@ -8,6 +8,13 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Elevated: autoload cmdlets (ScheduledTasks, ...) only from administrator-writable module folders,
+# never from the user's Documents, which a limited process can plant.
+$env:PSModulePath = @(
+    (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules'),
+    (Join-Path $PSHOME 'Modules'),
+    (Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules')
+) -join ';'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -124,6 +131,7 @@ function Remove-RecognizedRemovalDirectory($path) {
 $ownerToken = $OwnerSid -replace '[^A-Za-z0-9-]', '_'
 $removingPrefix = "NeuronChromaBroker.removing-$ownerToken-"
 $installingPrefix = "NeuronChromaBroker.installing-$ownerToken-"
+$recoveryPrefix = 'NeuronChromaBroker.recovery-'
 $transactionMutex = New-BrokerTransactionMutex
 $transactionHeld = $false
 try {
@@ -133,6 +141,11 @@ try {
     $transactionHeld = $true
 }
 if (-not $transactionHeld) { throw 'timed out waiting for another Chroma broker transaction' }
+$recoveryState = @(Get-ChildItem -LiteralPath $programFiles64 -Force -ErrorAction Stop |
+    Where-Object { $_.Name.StartsWith($recoveryPrefix, [StringComparison]::OrdinalIgnoreCase) })
+if ($recoveryState.Count -gt 0) {
+    throw "an interrupted broker replacement needs inspection; preserving $($recoveryState[0].FullName)"
+}
 foreach ($stale in @(Get-ChildItem -LiteralPath $programFiles64 -Directory -Force -ErrorAction Stop |
     Where-Object { $_.Name.StartsWith($removingPrefix) -or $_.Name.StartsWith($installingPrefix) })) {
     Remove-RecognizedRemovalDirectory $stale.FullName
@@ -171,6 +184,26 @@ if ($task) {
         throw 'broker did not stop; task remains disabled'
     }
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
+}
+# The task leaves Running before its process releases the image, which would fail the rename below.
+$brokerExe = [IO.Path]::GetFullPath((Join-Path $dir 'neuron-chroma-broker.exe'))
+for ($attempt = 0; ; $attempt++) {
+    $holding = $false
+    foreach ($process in [Diagnostics.Process]::GetProcessesByName('neuron-chroma-broker')) {
+        try {
+            if ([string]::Equals([IO.Path]::GetFullPath($process.MainModule.FileName), $brokerExe,
+                    [StringComparison]::OrdinalIgnoreCase)) { $holding = $true }
+        } catch {
+            $exited = $false
+            try { $process.Refresh(); $exited = $process.HasExited } catch { $exited = $false }
+            if (-not $exited) { $holding = $true }
+        } finally {
+            $process.Dispose()
+        }
+    }
+    if (-not $holding) { break }
+    if ($attempt -ge 30) { throw 'a broker process is still running from the installation path' }
+    Start-Sleep -Milliseconds 200
 }
 if (Test-Path -LiteralPath $dir) {
     $item = Get-Item -LiteralPath $dir -Force -ErrorAction Stop

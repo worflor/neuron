@@ -4,10 +4,12 @@
 
 import { Theme, Signal } from "../theme.slint";
 import { ChromaLab } from "chromalab.slint";
-import { Card, SectionTitle, SubLabel, Label, Button, Field, Mono, Divider, PanelHead, Contact, Pill, Slider, Toggle, SplitToggle, SplitButton, IconButton, ColorPicker, SwatchRow, Palette, SelectableRow, GuideButton, FaderRow } from "../widgets/controls.slint";
+import { Card, SectionTitle, SubLabel, Label, Button, Field, Mono, Divider, PanelHead, Contact, Pill, Slider, Toggle, SplitToggle, SplitButton, IconButton, ColorPicker, SwatchRow, Palette, SelectableRow, SelectTick, GuideButton, FaderRow, Picker, RampName, ContextMenu } from "../widgets/controls.slint";
+import { SensePicker, SenseOffers, RollButton, RollDrawer } from "../widgets/colorsense.slint";
+import { ListView } from "std-widgets.slint";
 import { DeviceRender } from "../widgets/render.slint";
 import { State } from "../state.slint";
-import { EffectTile, EffectParam } from "../models.slint";
+import { EffectTileMeta, EffectParam, LightingStackRow, PaletteChip } from "../models.slint";
 
 // LIGHTING — ONE spatial surface. The render IS the page: the live device picture is the calm centre,
 // the truth, and the paint surface. Everything orbits it.
@@ -18,7 +20,7 @@ import { EffectTile, EffectParam } from "../models.slint";
 // pattern — the effect's schema is DATA, the UI renders a control per row, zero per-effect UI code).
 //
 // Depth is spatial, not a menu. A single effect is the default (no layer ceremony). STACKING another
-// effect is an optional, visible act — a light composite strip, never an add/select/restack list.
+// effect is an optional, visible act; its ordered layers stay beside the live subject.
 // PER-KEY PAINT is a brush you pick up ON the render (a gesture), never a top-level mode. There is no
 // EFFECTS/PAINT toggle and no "advanced" drawer — knobs appear by relevance, not behind a reveal.
 //
@@ -29,11 +31,152 @@ import { EffectTile, EffectParam } from "../models.slint";
 // With nothing picked the inspector takes no width at all and the gallery owns the whole row — so the
 // page is a composed gallery, never a sparse one with a stranded empty third.
 
+component LayerVisibility inherits Rectangle {
+    in property <bool> shown;
+    callback clicked();
+    width: 22px; height: 22px;
+    border-radius: Theme.radius-sm;
+    background: eye-ta.has-hover ? Theme.well : transparent;
+    animate background { duration: eye-ta.has-hover ? Theme.hover-in : Theme.hover-out; }
+    property <color> ink: eye-ta.has-hover ? Theme.text : root.shown ? Theme.text-dim : Theme.text-faint;
+    Path {
+        x: 3px; y: 5px; width: 16px; height: 12px;
+        viewbox-width: 16; viewbox-height: 12;
+        fill: transparent; stroke: root.ink; stroke-width: 1.2px;
+        commands: "M1 6 C4 0 12 0 15 6 C12 12 4 12 1 6 Z";
+    }
+    Rectangle { x: 9px; y: 9px; width: 4px; height: 4px; border-radius: 2px; background: root.ink; }
+    if !root.shown : Path {
+        x: 3px; y: 3px; width: 16px; height: 16px;
+        viewbox-width: 16; viewbox-height: 16;
+        stroke: root.ink; stroke-width: 1.2px;
+        commands: "M1 1 L15 15";
+    }
+    eye-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); } }
+}
+
+// A fix in the STACK's suggestion strip. Resting on it reports up to the STACK's beat (which plays it
+// on the board); a click keeps it.
+component FixText inherits Text {
+    in property <int> offer;
+    // how far the pointer target reaches past the words, above and below; stacked fixes reach half
+    // their spacing so no two targets overlap
+    in property <length> reach: 8px;
+    // measured on a stack that has moved on: dimmed, and pointing or clicking does nothing
+    in property <bool> stale: State.light-sense-stale;
+    // bumped once the strip has let go of what was pointed at; one still under the pointer takes hold again
+    in property <int> settled;
+    callback hovered(bool);
+    callback kept();
+    color: fta.has-hover && !root.stale ? Theme.accent : Theme.accent-dim;
+    opacity: root.stale ? 0.4 : 1.0;
+    animate opacity { duration: Theme.settle; easing: ease-out; }
+    changed settled => { if (fta.has-hover && !root.stale) { root.hovered(true); } }
+    // going stale under the pointer lets go of the preview it was showing
+    changed stale => { if (root.stale && fta.has-hover) { root.hovered(false); } }
+    font-family: Theme.mono;
+    font-size: Theme.fs-small;
+    vertical-alignment: center;
+    animate color { duration: fta.has-hover ? Theme.hover-in : Theme.hover-out; }
+    // ui-lint: allow(bleed) a pointer target a little larger than the words; it draws nothing
+    fta := TouchArea {
+        x: -4px; y: -root.reach; width: parent.width + 8px; height: parent.height + root.reach * 2;
+        mouse-cursor: root.stale ? MouseCursor.default : MouseCursor.pointer;
+        changed has-hover => { root.hovered(self.has-hover && !root.stale); }
+        clicked => { if (!root.stale) { root.kept(); } }
+    }
+}
+
+// One layer of the STACK: its name, and its presentation under it. Pointing at the row (once the
+// pointer rests) reports up (`focused`) so the board shows the layer on its own terms; `keyed` is the
+// board pointing back, at a key this layer shows on. A ducking layer's "ducks" is its own setting:
+// pointing at it shows its next value, a click takes it.
+component StackRow inherits Rectangle {
+    in property <LightingStackRow> layer;
+    in property <bool> selected;
+    in property <bool> keyed;
+    callback focused(bool);
+    callback picked();
+    callback toggled();
+    callback removed();
+    callback unducked();
+    property <bool> on-token: false;
+    property <bool> pointed: ta.has-hover || root.on-token;
+    property <bool> lifted: root.pointed || root.keyed;
+    // the board follows a row only once the pointer rests on it, so passing over rows on the way to
+    // another never flickers the board; it lets go at once
+    property <bool> showing: false;
+    changed pointed => {
+        if (!self.pointed && self.showing) {
+            self.showing = false;
+            self.focused(false);
+        }
+    }
+    Timer {
+        interval: 120ms;
+        running: root.pointed && !root.showing;
+        triggered => {
+            root.showing = true;
+            root.focused(true);
+        }
+    }
+    height: 44px;
+    border-radius: Theme.radius-sm;
+    background: root.selected ? Theme.accent.with-alpha(0.1) : (root.lifted ? Theme.well-hi : Theme.bg-2);
+    border-width: Theme.hair;
+    border-color: root.selected ? Theme.accent.with-alpha(0.27) : (root.lifted ? Theme.text-faint : Theme.line);
+    animate background, border-color { duration: root.lifted ? Theme.hover-in : Theme.hover-out; }
+    SelectTick { active: root.selected; y: 6px; height: parent.height - 12px; }
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.picked(); }
+    }
+    HorizontalLayout {
+        padding-left: 11px; padding-right: 9px; spacing: 10px;
+        VerticalLayout {
+            alignment: center; horizontal-stretch: 1; spacing: 2px; min-width: 0px;
+            Text {
+                text: root.layer.name;
+                color: root.selected ? Theme.accent : (root.lifted ? Theme.text : Theme.text-mid);
+                font-family: Theme.mono; font-size: Theme.fs-body; font-weight: 600;
+                vertical-alignment: center; overflow: elide;
+                animate color { duration: Theme.quick; }
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 5px;
+                Mono { text: root.layer.blend + " · " + root.layer.amount + (root.layer.place != "" ? " · " + root.layer.place : ""); color: Theme.text-faint; overflow: elide; }
+                if root.layer.ducks : Mono {
+                    text: dta.has-hover ? "· ducks → off" : "· ducks";
+                    color: dta.has-hover ? Theme.accent : Theme.text-faint;
+                    animate color { duration: dta.has-hover ? Theme.hover-in : Theme.hover-out; }
+                    // ui-lint: allow(bleed) a pointer target a little larger than the word; it draws nothing
+                    dta := TouchArea {
+                        x: -4px; y: -8px; width: parent.width + 8px; height: parent.height + 16px;
+                        mouse-cursor: MouseCursor.pointer;
+                        changed has-hover => { root.on-token = self.has-hover; }
+                        clicked => { root.unducked(); }
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            LayerVisibility { shown: root.layer.enabled; clicked => { root.toggled(); } }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton { glyph: "\u{00d7}"; danger: true; clicked => { root.removed(); } }
+        }
+    }
+}
+
 // One TILE in the grid — a live (or representative) preview swatch + its name, the MATERIAL-card
 // pattern. `data` tiles (mouse battery) and the `stub` (notifications, future) read as first-class
 // siblings of the effects; picking any of them is the SAME gesture.
 component EffectTileCard inherits Rectangle {
-    in property <EffectTile> tile;
+    in property <EffectTileMeta> tile;
+    in property <image> swatch;
     in property <bool> selected;
     in property <bool> dimmed;       // a stub (future) — shown, but visibly not-yet-wired
     // Saved effects require a second click to delete. The trailing TouchArea owns the corner
@@ -42,23 +185,43 @@ component EffectTileCard inherits Rectangle {
     property <bool> delete-armed: false;
     callback picked();
     callback delete-requested();
+    callback share-requested();
+    // a right-click anywhere on the card, at the pointer (card coordinates)
+    callback menu-requested(length, length);
+    in property <bool> renaming: false;
+    callback renamed(string);
+    callback rename-cancelled();
+    // a note to send with its link: the name makes way for a field, as it does for a rename
+    in property <bool> noting: false;
+    callback noted(string);
+    callback note-cancelled();
+    callback layer-added(bool);
+    // The pairs pill and the delete chip sit above `ta` and take the hover from it; they report theirs
+    // here so the card does not drop its hover state while the pointer is on them.
+    property <bool> pairs-hot: false;
+    property <bool> delete-hot: false;
+    property <bool> share-hot: false;
+    property <bool> card-hovered: ta.has-hover || add-ta.has-hover
+        || (root.pairs-hot && root.tile.pairs.length > 0 && !root.dimmed)
+        || ((root.delete-hot || root.share-hot) && root.deletable);
     border-radius: Theme.radius;
     // ACTIVE > hover > rest. The selected tile wears a clear accent ground + line; a hovered tile
     // lifts to the well with a faint ink edge; everything else rests on the bezel plane.
     background: root.selected ? Theme.accent-glow
-        : (ta.has-hover && !root.dimmed ? Theme.well-hi : Theme.bg-2);
+        : (root.card-hovered && !root.dimmed ? Theme.well-hi : Theme.bg-2);
     border-width: Theme.hair;
     border-color: root.selected ? Theme.accent-line
-        : (ta.has-hover && !root.dimmed ? Theme.text-faint : Theme.line);
+        : (root.card-hovered && !root.dimmed ? Theme.text-faint : Theme.line);
     animate background, border-color { duration: Theme.quick; }
     clip: true;
     opacity: root.dimmed ? 0.55 : 1.0;
     // a hovered tile rises a hair — a tactile pickup cue, settled not bouncy
-    property <length> lift: (ta.has-hover && !root.dimmed && !root.selected) ? 1px : 0px;
+    property <length> lift: (root.card-hovered && !root.dimmed && !root.selected) ? 1px : 0px;
     VerticalLayout {
         padding: 6px;
         spacing: 5px;
         alignment: start;
+        // ui-lint: allow(bleed) a one-pixel lift inside the card's own border
         y: -root.lift;
         animate y { duration: Theme.quick; }
         // the live preview — the tile IS the effect, running (or a looping demo for a fed look).
@@ -67,12 +230,16 @@ component EffectTileCard inherits Rectangle {
             border-radius: Theme.radius-sm;
             background: Theme.bg;
             border-width: Theme.hair;
-            // the active tile's preview gets a faint accent frame so the lit show reads as chosen
-            border-color: root.selected ? Theme.accent-line : Theme.line-soft;
+            // the active tile's preview gets a faint accent frame so the lit show reads as chosen; a
+            // saved look's frame says where it came from: yours in accent, kept from a share in listen
+            border-color: root.selected ? Theme.accent-line
+                : root.tile.origin == "mine" ? Theme.accent.with-alpha(0.42)
+                : root.tile.origin == "imported" ? Theme.listen.with-alpha(0.55)
+                : Theme.line-soft;
             animate border-color { duration: Theme.quick; }
             clip: true;
             Image {
-                source: root.tile.swatch;
+                source: root.swatch;
                 width: parent.width; height: parent.height;
                 image-fit: fill;
             }
@@ -96,19 +263,34 @@ component EffectTileCard inherits Rectangle {
             // removed-until-wired: the "SOON" stub-tile glyph (kind == "stub"). Restore this branch
             // when the notifications-lighting surface ships and the stub tile returns to the catalog.
         }
-        Text {
+        if !root.renaming && !root.noting : Text {
             text: root.tile.name;
-            color: root.selected ? Theme.accent : (ta.has-hover && !root.dimmed ? Theme.text-mid : Theme.text-dim);
+            color: root.selected ? Theme.accent : (root.card-hovered && !root.dimmed ? Theme.text-mid : Theme.text-dim);
             font-family: Theme.mono; font-size: Theme.fs-small; font-weight: 700;
             letter-spacing: Theme.track-1;
             overflow: elide;
             animate color { duration: Theme.quick; }
         }
+        // RENAME in place: the name becomes its own field; enter keeps it, leaving it cancels
+        if root.renaming : rename-field := Field {
+            field-width: parent.width;
+            text: root.tile.name;
+            init => { self.focus-field(); }
+            accepted(t) => { root.renamed(t); }
+            changed has-focus => { if (!self.has-focus) { root.rename-cancelled(); } }
+        }
+        if root.noting : Field {
+            field-width: parent.width;
+            placeholder: "a note, or just enter";
+            init => { self.focus-field(); }
+            accepted(t) => { root.noted(t); }
+            changed has-focus => { if (!self.has-focus) { root.note-cancelled(); } }
+        }
         // the one plain-words line — what this look IS. Always visible (a catalog you can read,
         // not a guessing wall); two lines of quiet ink, clipped by the card's fixed height.
         Text {
             text: root.tile.blurb;
-            color: ta.has-hover && !root.dimmed ? Theme.text-dim : Theme.text-faint;
+            color: root.card-hovered && !root.dimmed ? Theme.text-dim : Theme.text-faint;
             font-family: Theme.mono; font-size: Theme.fs-small;
             wrap: word-wrap;
             overflow: elide;
@@ -118,17 +300,181 @@ component EffectTileCard inherits Rectangle {
     ta := TouchArea {
         mouse-cursor: root.dimmed ? MouseCursor.default : MouseCursor.pointer;
         clicked => { if (!root.dimmed) { root.picked(); } }
+        pointer-event(ev) => {
+            if (!root.dimmed && ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                root.menu-requested(self.mouse-x, self.mouse-y);
+            }
+        }
+    }
+    // add this effect as a new layer: a chip in the art's top-left corner that grows rightward into
+    // "above this │ below this". The choices fade in once it has room and take a click only once
+    // it has finished growing, so the icon's spot never fires a choice.
+    layer-add := Rectangle {
+        property <bool> open: add-ta.has-hover;
+        property <length> icon-w: 20px;
+        property <length> choice-w: (root.width - 20px - self.icon-w) / 2;
+        property <bool> settled: self.open && self.width >= root.width - 20.5px;
+        property <length> at: add-ta.mouse-x - self.icon-w;
+        x: 10px;
+        y: 10px;
+        width: self.open ? root.width - 20px : self.icon-w;
+        height: 20px;
+        visible: root.card-hovered && !root.dimmed;
+        background: Theme.bg.with-alpha(0.88);
+        border-radius: 3px;
+        border-width: Theme.hair;
+        border-color: self.open ? Theme.text-faint : Theme.line;
+        clip: true;
+        animate width { duration: 200ms; easing: ease-out; }
+        Path {
+            x: 3px; y: 2px; width: 14px; height: 16px;
+            viewbox-width: 16; viewbox-height: 16;
+            fill: transparent;
+            stroke: layer-add.open ? Theme.text : Theme.text-mid;
+            stroke-width: 1.2px;
+            commands: "M1 6 L6 3 L11 6 L6 9 Z M1 10 L6 13 L11 10 M12 1 V5 M10 3 H14";
+        }
+        Rectangle {
+            x: layer-add.icon-w; width: layer-add.choice-w; height: 100%;
+            opacity: layer-add.open ? 1 : 0;
+            animate opacity { duration: Theme.quick; }
+            background: layer-add.settled && layer-add.at >= 0px && layer-add.at < layer-add.choice-w ? Theme.well-hi : transparent;
+            Mono { width: 100%; height: 100%; horizontal-alignment: center; text: "above this"; font-size: Theme.fs-small; color: Theme.text-mid; }
+        }
+        Rectangle {
+            x: layer-add.icon-w + layer-add.choice-w; width: layer-add.choice-w; height: 100%;
+            opacity: layer-add.open ? 1 : 0;
+            animate opacity { duration: Theme.quick; }
+            background: layer-add.settled && layer-add.at >= layer-add.choice-w && layer-add.at < layer-add.choice-w * 2 ? Theme.well-hi : transparent;
+            Mono { width: 100%; height: 100%; horizontal-alignment: center; text: "below this"; font-size: Theme.fs-small; color: Theme.text-mid; }
+        }
+        add-ta := TouchArea {
+            mouse-cursor: layer-add.settled && layer-add.at >= 0px && layer-add.at < layer-add.choice-w * 2
+                ? MouseCursor.pointer : MouseCursor.default;
+            clicked => {
+                if (layer-add.settled && layer-add.at >= 0px && layer-add.at < layer-add.choice-w * 2) {
+                    root.layer-added(layer-add.at < layer-add.choice-w);
+                }
+            }
+        }
+    }
+    // SUGGESTED GRADIENTS — a capsule on the art that opens in place into the rest of its pairings.
+    // The pill's left and bottom edges are pinned and every capsule is laid out from that corner, so
+    // opening only uncovers: the first row never moves under the pointer, further rows and the name
+    // sit where they will be and the growing pill reveals them. Everything is arithmetic over ONE
+    // touch area (outside any `for`, so the tick's row rewrites can't kill it): the hovered capsule
+    // is derived from the pointer position.
+    if root.tile.pairs.length > 0 && !root.dimmed : pairs := Rectangle {
+        property <length> cw: 18px;
+        property <length> gap: 3px;
+        property <length> pad: 4px;
+        property <length> rowh: 13px;
+        property <length> labh: 13px;
+        property <int> n: root.tile.pairs.length;
+        // the widest the pill may grow: the art's width minus a margin each side
+        property <length> avail: root.width - 12px - 20px;
+        // one row + the name inline when it all fits, else a grid of capsules under a name line.
+        // Sized by this tile's longest name, NOT the hovered one, so the width can't depend on `hov`;
+        // a name wider than the art elides.
+        property <length> label-w: min(measure.preferred-width, self.avail - self.pad * 2);
+        property <length> inline-w: self.pad * 2 + self.n * (self.cw + self.gap) + measure.preferred-width;
+        property <bool> stacked: self.inline-w > self.avail;
+        property <int> cols: self.stacked ? max(1, Math.floor((self.avail - self.pad * 2 + self.gap) / (self.cw + self.gap))) : self.n;
+        property <int> rows: Math.ceil(self.n / self.cols);
+        property <length> open-w: self.stacked ? max(self.pad * 2 + min(self.n, self.cols) * (self.cw + self.gap) - self.gap, self.pad * 2 + self.label-w) : self.inline-w;
+        property <length> open-h: 18px + (self.stacked ? self.labh + (self.rows - 1) * self.rowh : 0px);
+        property <bool> open: pta.has-hover;
+        // closed: a slice of up to three capsules in one row (+ a plus when there are more); the grid
+        // geometry above only applies while open, or a stacked pill would push them out of view
+        property <int> shown: min(self.n, 3);
+        property <length> plus-w: self.n > 3 ? 11px : 0px;
+        property <length> closed-w: self.pad * 2 + self.shown * (self.cw + self.gap) - self.gap + self.plus-w;
+        // rows count up from the pinned bottom edge: row 0 is the one the closed pill shows
+        property <int> hov-row: max(0, min(self.rows - 1, Math.floor((self.height - pta.mouse-y - 2.5px) / self.rowh)));
+        property <int> hov: self.open ? max(0, min(self.n - 1, self.hov-row * self.cols
+            + max(0, min(self.cols - 1, Math.floor((pta.mouse-x - self.pad) / (self.cw + self.gap)))))) : 0;
+        x: 10px;
+        // bottom edge pinned: the pill grows upward over the art, the first capsule never moves
+        y: 6px + (root.width - 12px) * 0.52 - 5px - self.height;
+        height: self.open ? self.open-h : 18px;
+        width: self.open ? self.open-w : self.closed-w;
+        animate width, height { duration: 200ms; easing: ease-out; }
+        border-radius: 3px;
+        background: Theme.bg.with-alpha(0.88);
+        border-width: Theme.hair;
+        border-color: pta.has-hover ? Theme.text-faint : Theme.line;
+        animate border-color { duration: Theme.quick; }
+        clip: true;
+        for p[i] in root.tile.pairs : Rectangle {
+            x: pairs.pad + mod(i, pairs.cols) * (pairs.cw + pairs.gap);
+            y: pairs.height - 18px - floor(i / pairs.cols) * pairs.rowh + (18px - self.height) / 2;
+            width: pairs.cw;
+            height: (pta.has-hover && i == pairs.hov) ? 11px : 8px;
+            opacity: (pairs.open || i < pairs.shown) ? 1.0 : 0.0;
+            animate height { duration: Theme.quick; }
+            // the capsules past the closed slice come up in order behind the growing edge; closing
+            // drops them together
+            animate opacity {
+                duration: pairs.open ? 160ms : Theme.quick;
+                delay: pairs.open && i >= pairs.shown ? 30ms + (i - pairs.shown) * 14ms : 0ms;
+            }
+            border-radius: 2px;
+            clip: true;
+            Image { source: p.swatch; width: 100%; height: 100%; image-fit: fill; }
+        }
+        Mono {
+            x: pairs.pad + pairs.shown * (pairs.cw + pairs.gap) - 1px;
+            y: pairs.height - 18px + (18px - self.height) / 2;
+            width: 9px;
+            text: "+";
+            color: Theme.text-dim; font-size: Theme.fs-small;
+            opacity: (!pairs.open && pairs.n > 3) ? 1.0 : 0.0;
+            animate opacity { duration: Theme.quick; }
+        }
+        measure := Mono { text: "with " + root.tile.pair-widest; font-size: Theme.fs-small; visible: false; }
+        lbl := Mono {
+            x: pairs.stacked ? pairs.pad : pairs.pad + pairs.n * (pairs.cw + pairs.gap);
+            y: pairs.stacked ? pairs.height - pairs.open-h + 2px : pairs.height - 18px + (18px - self.height) / 2;
+            width: pairs.label-w;
+            overflow: elide;
+            text: "with " + root.tile.pairs[pairs.hov].name;
+            color: Theme.text-dim; font-size: Theme.fs-small;
+            opacity: pta.has-hover ? 1.0 : 0.0;
+            animate opacity { duration: pairs.open ? 160ms : Theme.quick; delay: pairs.open ? 60ms : 0ms; }
+        }
+        pta := TouchArea {
+            mouse-cursor: MouseCursor.pointer;
+            changed has-hover => { root.pairs-hot = self.has-hover; }
+            clicked => { State.pick-pair(root.tile.slug, root.tile.pairs[pairs.hov].pair); }
+        }
     }
     Timer {
         interval: 3s;
         running: root.delete-armed;
         triggered => { root.delete-armed = false; }
     }
+    // SHARE sits beside delete on a saved effect: one click copies its link, and the arrow turns to a
+    // tick for a moment once it is on the clipboard
+    if root.deletable : IconButton {
+        x: parent.width - 2 * self.width - 6px;
+        y: 3px;
+        glyph: State.share-copied == root.tile.slug ? "\u{2713}" : "\u{2197}";
+        ink: State.share-copied == root.tile.slug ? Theme.accent : Theme.text-dim;
+        changed hot => { root.share-hot = self.hot; }
+        clicked => { root.share-requested(); }
+    }
+    Timer {
+        interval: 1400ms;
+        running: root.deletable && State.share-copied == root.tile.slug;
+        triggered => { State.share-copied = ""; }
+    }
     if root.deletable : IconButton {
         x: parent.width - self.width - 3px;
         y: 3px;
-        glyph: root.delete-armed ? "?" : "\u{00d7}";
-        danger: root.delete-armed;
+        glyph: "\u{00d7}";
+        danger: true;
+        armed: root.delete-armed;
+        changed hot => { root.delete-hot = self.hot; }
         clicked => {
             if (root.delete-armed) { root.delete-requested(); }
             else { root.delete-armed = true; }
@@ -142,13 +488,49 @@ component EffectTileCard inherits Rectangle {
 component TileShelf inherits VerticalLayout {
     in property <string> title;
     in property <string> caption;
-    in property <[EffectTile]> tiles;
+    in property <[EffectTileMeta]> tiles;
+    in property <[image]> swatches;
+    in property <int> shelf;
+    in property <length> viewport-top;
+    in property <length> viewport-bottom;
+    in property <bool> active: true;
+    changed active => {
+        if (root.active) { root.sample-demand(); }
+        else { State.tile-demand(root.shelf, 0, 0, 0, 0); }
+    }
+    property <length> previous-top: 0px;
+    property <bool> forward: true;
+    Timer {
+        interval: 16ms;
+        running: root.active && State.window-shown && State.page == 1;
+        triggered => { root.sample-demand(); }
+    }
+    callback sample-demand();
+    sample-demand => {
+        let top = shelfgrid.absolute-position.y;
+        let pitch = shelfgrid.th + shelfgrid.gap;
+        if (top != root.previous-top) { root.forward = top < root.previous-top; }
+        let forward = root.forward;
+        let ahead = clamp(pitch + 6 * abs(top - root.previous-top), pitch, 3 * pitch);
+        root.previous-top = top;
+        let start = min(root.tiles.length, max(0, (floor((root.viewport-top - top - shelfgrid.th) / pitch) + 1)) * shelfgrid.cols);
+        let end = max(start, min(root.tiles.length, max(0, ceil((root.viewport-bottom - top) / pitch)) * shelfgrid.cols));
+        let warm-start = min(root.tiles.length, max(0, (floor((root.viewport-top - (forward ? 0.5 * shelfgrid.th : ahead) - top - shelfgrid.th) / pitch) + 1)) * shelfgrid.cols);
+        let warm-end = max(warm-start, min(root.tiles.length, max(0, ceil((root.viewport-bottom + (forward ? ahead : 0.5 * shelfgrid.th) - top) / pitch)) * shelfgrid.cols));
+        State.tile-demand(root.shelf, start, end, warm-start, warm-end);
+    }
+
     // A second selection id this shelf also honours. The built-in shelves leave it empty and light off
     // `State.light-effect` alone; the YOUR-EFFECTS shelf passes the loaded saved-effect slug, because a
     // loaded user effect reports `light-effect` as its TOP LAYER's preset — which is a different tile.
     in property <string> selected-extra: "";
     in property <bool> deletable: false;
     callback delete-requested(string);
+    callback share-requested(string);
+    // the right-click menu's target, and its entries: a saved look's are its own; a catalog look
+    // can be loaded, layered or shared
+    property <string> menu-slug;
+    property <string> menu-name;
     spacing: 8px;
     HorizontalLayout {
         spacing: 9px;
@@ -169,8 +551,41 @@ component TileShelf inherits VerticalLayout {
         property <length> th: self.cw * 0.52 + 64px;
         property <int> nrows: ceil(root.tiles.length / self.cols);
         height: self.nrows * self.th + max(0, self.nrows - 1) * self.gap;
+        tile-menu := ContextMenu {
+            title: root.menu-name;
+            entries: root.deletable ? [
+                { label: "load", key: "load", enabled: true },
+                { label: "add above this layer", key: "above", enabled: true },
+                { label: "add below this layer", key: "below", enabled: true },
+                { label: "copy link", key: "share", enabled: true, divider-before: true },
+                { label: "copy link with a note\u{2026}", key: "note", enabled: true },
+                { label: "copy code", key: "code", enabled: true },
+                { label: "rename", key: "rename", enabled: true },
+                { label: "delete", key: "delete", enabled: true, confirm: true, divider-before: true },
+            ] : [
+                { label: "load", key: "load", enabled: true },
+                { label: "add above this layer", key: "above", enabled: true },
+                { label: "add below this layer", key: "below", enabled: true },
+                { label: "copy link", key: "share", enabled: true, divider-before: true },
+                { label: "copy link with a note\u{2026}", key: "note", enabled: true },
+                { label: "copy code", key: "code", enabled: true },
+            ];
+            chosen(key) => { State.tile-action(root.menu-slug, key); }
+        }
         for t[i] in root.tiles : EffectTileCard {
             tile: t;
+            renaming: root.deletable && State.effect-renaming == t.slug;
+            renamed(name) => { State.rename-user-effect(t.slug, name); }
+            rename-cancelled => { if (State.effect-renaming == t.slug) { State.effect-renaming = ""; } }
+            noting: State.share-noting == t.slug;
+            noted(note) => { State.share-tile-with-note(t.slug, note); }
+            note-cancelled => { if (State.share-noting == t.slug) { State.share-noting = ""; } }
+            menu-requested(mx, my) => {
+                root.menu-slug = t.slug;
+                root.menu-name = t.credit != "" ? t.name + " \u{b7} from " + t.credit : t.name;
+                tile-menu.open(self.x + mx, self.y + my);
+            }
+            swatch: root.swatches[i];
             selected: t.slug == State.light-effect || t.slug == root.selected-extra;
             dimmed: t.kind == "stub";
             deletable: root.deletable;
@@ -179,7 +594,9 @@ component TileShelf inherits VerticalLayout {
             width: shelfgrid.cw;
             height: shelfgrid.th;
             picked => { State.pick-tile(t.slug); }
+            layer-added(above) => { State.stack-tile(t.slug, above); }
             delete-requested => { root.delete-requested(t.slug); }
+            share-requested => { root.share-requested(t.slug); }
         }
     }
 }
@@ -230,15 +647,38 @@ component VisitorLane inherits VerticalLayout {
 // speed/depth/chaos, frame hold/fade) AND the auto-rendered TUNE param ranges (via ParamControl).
 // `label-w` sizes the label cell (wider for the longer TUNE param names); the change is live.
 component SpecSlider inherits FaderRow {
-    label-w: 66px;
-    readout-w: 48px;
+    label-w: 78px;
+    readout-w: 52px;
     step: 0.02;
     decimals: 2;
     spacing: 9px;
 }
 
+component EditorChoice inherits HorizontalLayout {
+    in property <string> label;
+    in property <[string]> options;
+    in property <[image]> previews: [];
+    in property <int> index;
+    callback changed(int);
+    callback preview-active-changed(bool);
+    spacing: 9px;
+    VerticalLayout {
+        width: 78px; alignment: center;
+        Mono { text: root.label; color: Theme.text-dim; }
+    }
+    Picker {
+        horizontal-stretch: 1;
+        options: root.options;
+        previews: root.previews;
+        index: root.index;
+        changed(index) => { root.changed(index); }
+        preview-active-changed(active) => { root.preview-active-changed(active); }
+    }
+    @children
+}
+
 // One auto-rendered PARAM control. The effect's schema declares the row's `kind`; this renders the
-// matching control (range→slider, enum→segment, color→swatch+field, toggle→switch). Adding a knob to
+// matching control (range→slider, enum→picker, color→swatch+field, toggle→switch). Adding a knob to
 // an effect is DATA in effects::schema — never new UI here.
 component ParamControl inherits VerticalLayout {
     in property <EffectParam> p;
@@ -254,18 +694,13 @@ component ParamControl inherits VerticalLayout {
         value: root.p.fval;
         changed(v) => { State.set-param-range(root.p.key, v); }
     }
-    // ENUM → a pick-one fused rail (direction, breath flavour)
-    if root.p.kind == "enum" : VerticalLayout {
-        spacing: 6px;
-        Mono { text: root.p.label; color: Theme.text-dim; }
-        HorizontalLayout {
-            SplitToggle {
-                options: root.p.options;
-                index: root.p.ival;
-                min-cell: 52px;
-                picked(i) => { State.set-param-enum(root.p.key, i); }
-            }
-            Rectangle { horizontal-stretch: 1; }
+    if root.p.kind == "enum" : EditorChoice {
+        label: root.p.label; options: root.p.options; previews: root.p.previews; index: root.p.ival;
+        changed(i) => { State.set-param-enum(root.p.key, i); }
+        preview-active-changed(active) => { State.boost-param-preview(root.p.key, active); }
+        if root.p.key == "direction" && root.p.options.length == 4 : Button {
+            text: "reverse";
+            clicked => { State.set-param-enum(root.p.key, root.p.ival == 0 ? 1 : root.p.ival == 1 ? 0 : root.p.ival == 2 ? 3 : 2); }
         }
     }
     // TOGGLE → a switch
@@ -290,6 +725,7 @@ component SpectrumEditor inherits VerticalLayout {
     // glue can select a stop after an insert: click/drag in the strip write it; `add-stop`'s glue points
     // it at the just-inserted stop. Clamped to the live count here so a delete never strands the picker.
     property <int> stop-idx: min(max(0, State.light-sel-stop), max(0, State.light-stops.length - 1));
+    changed stop-idx => { State.picker-sync(); }
     // the active frame (the scrubber position) the strip + motion + per-frame controls all edit. INVARIANT:
     // `frame-idx` is a valid index ONLY when the sequence has a frame — an empty seq yields 0, and EVERY
     // reader/writer that indexes `light-seq[frame-idx]` (the strip Image, `ease-idx`, and the per-frame
@@ -309,7 +745,7 @@ component SpectrumEditor inherits VerticalLayout {
     property <int> loop-idx:
         State.light-loop == "once" ? 0 :
         State.light-loop == "pingpong" ? 2 : 1;
-    property <int> interp-idx: State.light-interp == "hsv" ? 1 : 0;
+    property <int> interp-idx: State.light-interp == "hsv" ? 1 : State.light-interp == "oklab" ? 2 : 0;
     // gated on a non-empty sequence so the index is never dereferenced on an empty model (stated
     // invariant, not Slint's silent default-struct fallback). Empty → linear (0), the harmless default.
     property <int> ease-idx: State.light-seq.length > 0
@@ -318,6 +754,10 @@ component SpectrumEditor inherits VerticalLayout {
         : 0;
     // the timeline is collapsed for a single palette; it expands on demand or when a sequence exists.
     property <bool> tl-open: false;
+    // the roll button's drawer: what a roll starts from and how far it strays
+    property <bool> roll-open: false;
+    // the pointer is on hold: the strip shows what holding (or letting go) would do
+    property <bool> hold-hover: false;
 
     // ── GRADIENT STRIP — the active palette's stops ──────────────────────
     VerticalLayout {
@@ -327,9 +767,26 @@ component SpectrumEditor inherits VerticalLayout {
             SectionTitle { text: "SPECTRUM"; }
             // the book button — opens the SPECTRUM + MOTION guide (what a stop is, the motion kinds)
             VerticalLayout { alignment: center; GuideButton { guide-id: "spectrum"; } }
+            // the palette's name, painted in the palette itself (RampName owns the drift-on-hover)
+            if State.light-name-chars.length > 0 : RampName {
+                chars: State.light-name-chars;
+                ramp: State.light-name-ramp;
+                prefix: "– ";
+            }
             Rectangle {}
             // no stop-count here: "stop N of M" under the strip already carries the total —
             // the same number twice in 75px, in two grammars, read as unconsidered.
+            // which colour picker (and, with the second, its suggestions) this editor uses
+            VerticalLayout {
+                alignment: center;
+                // a fixed size: the name beside it changes length, the toggle does not
+                SplitToggle {
+                    width: 84px;
+                    options: ["v1", "v2"];
+                    index: State.picker-v2 ? 1 : 0;
+                    picked(i) => { root.hold-hover = false; State.set-picker-v2(i == 1); }
+                }
+            }
         }
         // the strip: the Rust-rendered gradient of the ACTIVE frame's palette, with stop handles
         // overlaid. ONE touch surface owns every gesture — press grabs the nearest handle (or adds
@@ -341,7 +798,10 @@ component SpectrumEditor inherits VerticalLayout {
             height: 34px;
             border-radius: Theme.radius-sm;
             border-width: Theme.hair;
-            border-color: Theme.line;
+            // a suggestion on show is a draft: the strip's edge says so until it is kept or let go
+            property <bool> draft: State.picker-v2 && State.assist-showing;
+            border-color: self.draft ? Theme.accent : Theme.line;
+            animate border-color { duration: Theme.quick; }
             background: Theme.well;
             clip: true;
             // the live gradient fill — the ACTIVE frame's palette swatch. Gated on a non-empty sequence
@@ -351,11 +811,29 @@ component SpectrumEditor inherits VerticalLayout {
                 width: 100%; height: 100%;
                 image-fit: fill;
             }
+            // and the palette as it was runs along its foot, so the change reads as a before and after;
+            // keeping the draft folds it away
+            Rectangle {
+                x: 0px;
+                y: parent.height - self.height;
+                width: parent.width;
+                height: strip.draft ? 8px : 0px;
+                animate height { duration: Theme.quick; easing: ease-out; }
+                clip: true;
+                background: Theme.accent;
+                Image {
+                    source: State.assist-before;
+                    x: 0px; y: 1px;
+                    width: parent.width; height: 7px;
+                    image-fit: fill;
+                }
+            }
             strip-ta := TouchArea {
                 mouse-cursor: MouseCursor.ew-resize;
                 pointer-event(ev) => {
                     if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
                         State.strip-press(clamp(self.mouse-x / strip.width, 0.0, 1.0));
+                        State.picker-focus += 1;
                     }
                 }
                 moved => {
@@ -366,12 +844,21 @@ component SpectrumEditor inherits VerticalLayout {
             }
             for s[i] in State.light-stops : handle := Rectangle {
                 property <bool> on: i == root.stop-idx;
+                // pointing at − marks the stop it would remove
+                property <bool> doomed: handle.on && stop-deck.left-hovered;
+                // pointing at hold: the selected stop stays put, the rest stay free to change
+                property <bool> holding: State.picker-v2 && root.hold-hover;
+                property <bool> pinned: State.light-pins.length > i && State.light-pins[i];
                 width: 16px;
                 height: parent.height;
-                x: clamp(s.at * strip.width - self.width / 2, 0px, strip.width - self.width);
-                background: handle.on ? Theme.accent-glow : transparent;
+                // on a whole pixel, so the stem under the chip draws sharp
+                x: clamp(Math.round((s.at * strip.width - self.width / 2) / 1px) * 1px, 0px, strip.width - self.width);
+                background: handle.doomed ? Theme.danger-glow : handle.on ? Theme.accent-glow : transparent;
                 border-width: handle.on ? Theme.hair : 0px;
-                border-color: Theme.accent-line;
+                border-color: handle.doomed ? Theme.danger-line : Theme.accent-line;
+                animate background, border-color { duration: Theme.quick; }
+                opacity: handle.doomed ? 0.55 : handle.holding && !handle.on && !handle.pinned ? 0.4 : 1;
+                animate opacity { duration: Theme.quick; }
                 border-radius: 2px;
                 // the colour chip — a grounded, ringed marker (bigger than the old 9px speck) so it reads
                 // as a handle you grab, not a dot floating on the gradient. The selected one is larger with
@@ -381,7 +868,37 @@ component SpectrumEditor inherits VerticalLayout {
                     y: 4px; x: (parent.width - self.width) / 2;
                     background: s.col;
                     border-width: handle.on ? Theme.hair-2 : Theme.hair;
-                    border-color: handle.on ? Theme.text : Theme.text-faint;
+                    border-color: handle.doomed ? Theme.danger : handle.on ? Theme.text : Theme.text-faint;
+                    animate border-color { duration: Theme.quick; }
+                }
+                // A stop the colour model would change reads top to bottom as a sentence: its chip, a
+                // wavy underline, and a pip of the colour the model would rather see. Selecting the
+                // stop brings that colour into the picker as a dot.
+                if State.picker-v2 && !handle.on && State.light-doubts.length > i && State.light-doubts[i].on : Rectangle {
+                    width: 12px; height: 13px;
+                    y: 17px; x: (parent.width - self.width) / 2;
+                    Image {
+                        source: State.doubt-wave;
+                        colorize: Theme.warn;
+                        width: 12px; height: 4px;
+                        y: 0px;
+                    }
+                    Rectangle {
+                        width: 7px; height: 7px; border-radius: 3.5px;
+                        x: 2.5px; y: 6px;
+                        background: State.light-doubts[i].col;
+                        border-width: 1px;
+                        border-color: Theme.warn;
+                    }
+                }
+                // a held stop wears a bar across its foot: suggestions leave it where it is
+                // (pointing at hold shows it coming on the selected stop, or going)
+                if State.picker-v2 && (handle.pinned || (handle.holding && handle.on)) : Rectangle {
+                    width: 10px; height: 2px;
+                    y: parent.height - 4px; x: (parent.width - self.width) / 2;
+                    background: handle.holding && handle.on ? Theme.accent : Theme.text;
+                    opacity: handle.holding && handle.on && handle.pinned ? 0.3 : 1;
+                    animate opacity, background { duration: Theme.quick; }
                 }
                 // the stem — ONLY the SELECTED stop drops a cursor line down the strip, marking the column
                 // it controls. Unselected stops are just their chip, so the gradient stays clean instead of
@@ -390,7 +907,35 @@ component SpectrumEditor inherits VerticalLayout {
                     width: 2px;
                     height: parent.height - 19px;
                     y: 19px; x: (parent.width - self.width) / 2;
-                    background: Theme.accent;
+                    background: handle.doomed ? Theme.danger : Theme.accent;
+                }
+            }
+            // pointing at + shows where the new stop lands: midway to the selected stop's right-hand
+            // neighbour, or its left one at the end (the add glue's rule)
+            if stop-deck.right-hovered && State.light-stops.length > 0 : Rectangle {
+                property <int> k: root.stop-idx;
+                property <int> n: State.light-stops.length;
+                property <float> here: State.light-stops[self.k].at;
+                property <float> lands: self.k + 1 < self.n ? (self.here + State.light-stops[self.k + 1].at) / 2
+                    : self.k > 0 ? (self.here + State.light-stops[self.k - 1].at) / 2
+                    : self.here <= 0.5 ? (self.here + 1) / 2 : self.here / 2;
+                width: 16px;
+                height: parent.height;
+                x: clamp(Math.round((self.lands * strip.width - self.width / 2) / 1px) * 1px, 0px, strip.width - self.width);
+                y: 0px;
+                // a ring with no colour of its own yet, and its stem
+                Rectangle {
+                    width: 11px; height: 11px; border-radius: 5.5px;
+                    x: (parent.width - self.width) / 2; y: 4px;
+                    border-width: Theme.hair-2;
+                    border-color: Theme.accent;
+                    background: Theme.accent.with-alpha(0.15);
+                }
+                Rectangle {
+                    width: 2px;
+                    height: parent.height - 19px;
+                    x: (parent.width - self.width) / 2; y: 19px;
+                    background: Theme.accent.with-alpha(0.6);
                 }
             }
         }
@@ -399,41 +944,205 @@ component SpectrumEditor inherits VerticalLayout {
         // half goes visibly DEAD at the last stop (left-enabled) — never a live-looking key that no-ops.
         HorizontalLayout {
             spacing: 7px;
-            SplitButton {
-                left-text: "− remove";
+            stop-deck := SplitButton {
+                // − and +: the hover ink says which removes and which adds, and the strip shows it
+                left-text: "−";
                 left-enabled: State.light-stops.length > 1;
-                right-text: "+ add";
+                right-text: "+";
+                left-hover-tinted: true;
+                left-hover-ink: Theme.danger;
+                right-hover-tinted: true;
+                right-hover-ink: Theme.accent;
                 left-clicked => { State.remove-stop(root.stop-idx); }
-                right-clicked => { State.add-stop(0.5); }
+                right-clicked => { State.add-stop(0.5); State.picker-focus += 1; }
+            }
+            if State.picker-v2 : Button {
+                height: Theme.row-h-sm;
+                text: State.light-sel-pinned ? "held" : "hold";
+                primary: State.light-sel-pinned;
+                changed hovered => { root.hold-hover = self.hovered; }
+                clicked => { State.toggle-pin(); }
             }
             Rectangle { horizontal-stretch: 1; }
-            Mono { text: "stop " + (root.stop-idx + 1) + " of " + State.light-stops.length; color: Theme.text-faint; }
+            if !State.picker-v2 : Mono { text: "stop " + (root.stop-idx + 1) + " of " + State.light-stops.length; color: Theme.text-faint; }
+            // the second picker rolls palettes where the first shows the stop count: the strip's
+            // chips already count the stops
+            if State.picker-v2 : RollButton { open <=> root.roll-open; }
         }
+        if State.picker-v2 : RollDrawer { open: root.roll-open; }
         // the selected stop's colour — the SHARED prism picker (the SAME component the SYSTEM accents
         // use). `pick` commits the hex; `preview` recolours the stop live so the strip + the board
         // update in real time as the prism is dragged. Both route through set-stop-color(idx, hex).
-        if State.light-stops.length > 0 : ColorPicker {
+        if State.light-stops.length > 0 && !State.picker-v2 : ColorPicker {
             current: State.light-stops[root.stop-idx].col;
             value: State.light-stops[root.stop-idx].hex;
             swatches: Palette.accent;
+            lead: State.default-chip-key != "" && State.default-chip-solid;
+            lead-col: State.default-chip-col;
+            lead-pick => { State.apply-default-chip(); }
             pick(h) => { State.set-stop-color(root.stop-idx, h); }
             preview(h) => { State.set-stop-color(root.stop-idx, h); }
         }
-        // BLEND — how colour interpolates between stops. Only meaningful with 2+ stops (a gradient to
-        // blend): RGB is predictable, HSV takes the shortest hue path so the blend stays vivid (no muddy
-        // midpoint). Defaults to RGB, so no existing preset's look changes unless the user opts in.
-        if State.light-stops.length > 1 : VerticalLayout {
-            spacing: 6px;
-            Mono { text: "blend"; color: Theme.text-dim; }
-            HorizontalLayout {
-                SplitToggle {
-                    options: ["RGB", "HSV"];
-                    index: root.interp-idx;
-                    min-cell: 52px;
-                    picked(i) => { State.set-interp(i == 1 ? "hsv" : "rgb"); }
-                }
-                Rectangle { horizontal-stretch: 1; }
+        if State.light-stops.length > 0 && State.picker-v2 : SensePicker {
+            current: State.light-stops[root.stop-idx].col;
+            value: State.light-stops[root.stop-idx].hex;
+            swatches: Palette.accent;
+            lead: State.default-chip-key != "" && State.default-chip-solid;
+            lead-col: State.default-chip-col;
+            lead-pick => { State.apply-default-chip(); }
+            pick(h) => { State.set-stop-color(root.stop-idx, h); }
+            preview(h) => { State.set-stop-color(root.stop-idx, h); }
+        }
+        if State.picker-v2 : SenseOffers {}
+        // PALETTES — the built-in ramps, then yours in your order. A chip's hairline says where it came
+        // from: built-in neutral, yours accent, kept from a share listen. Click puts it in this layer;
+        // right-click manages it; + keeps this layer's palette. Hovering names it to the right.
+        // the chips wrap into rows the column can hold (the tile shelf's arithmetic); the two actions
+        // close the shelf: `+` keeps this layer's palette, and, when the effect has one, its own palette
+        // to go back to. The readout under them names what's hovered and where it came from.
+        palettes := Rectangle {
+            property <int> hovered: -1;
+            property <int> menu-at: -1;
+            property <length> cell: 26px;
+            property <length> gap: 6px;
+            property <int> cols: max(1, floor((self.width + self.gap) / (self.cell + self.gap)));
+            property <bool> has-default: State.default-chip-key != "" && !State.default-chip-solid;
+            property <int> count: State.palette-chips.length + 1 + (self.has-default ? 1 : 0);
+            height: ceil(self.count / self.cols) * (self.cell + self.gap) - self.gap;
+            chip-menu := ContextMenu {
+                title: palettes.menu-at >= 0 && palettes.menu-at < State.palette-chips.length
+                    ? State.palette-chips[palettes.menu-at].name : "";
+                entries: palettes.menu-at >= 0 && palettes.menu-at < State.palette-chips.length
+                    && State.palette-chips[palettes.menu-at].kind != "built-in" ? [
+                    { label: "use in this layer", key: "use", enabled: State.light-stack-count > 0 },
+                    { label: "copy link", key: "share", enabled: true, divider-before: true },
+                    { label: "copy link with a note\u{2026}", key: "note", enabled: true },
+                    { label: "copy code", key: "code", enabled: true },
+                    { label: "rename", key: "rename", enabled: true },
+                    { label: "move earlier", key: "earlier", enabled: true, divider-before: true },
+                    { label: "move later", key: "later", enabled: true },
+                    { label: "move to the front", key: "first", enabled: true },
+                    { label: "delete", key: "delete", enabled: true, confirm: true, divider-before: true },
+                ] : [
+                    { label: "use in this layer", key: "use", enabled: State.light-stack-count > 0 },
+                    { label: "copy link", key: "share", enabled: true, divider-before: true },
+                    { label: "copy link with a note\u{2026}", key: "note", enabled: true },
+                    { label: "copy code", key: "code", enabled: true },
+                    { label: "save a copy to edit", key: "copy", enabled: true },
+                ];
+                chosen(key) => { State.palette-action(palettes.menu-at, key); }
             }
+            for g[i] in State.palette-chips : pchip := Rectangle {
+                x: mod(i, palettes.cols) * (palettes.cell + palettes.gap);
+                y: floor(i / palettes.cols) * (palettes.cell + palettes.gap);
+                width: palettes.cell; height: palettes.cell; border-radius: Theme.radius-sm;
+                property <color> provenance: g.kind == "mine" ? Theme.accent
+                    : g.kind == "imported" ? Theme.listen : Theme.text-faint;
+                // the chip a field below is renaming or noting stays lit, so the field says whose it is
+                property <bool> held: i == State.palette-renaming || i == State.palette-noting;
+                border-width: g.kind == "built-in" ? Theme.hair : 1.5px;
+                border-color: gta.has-hover || pchip.held ? pchip.provenance
+                    : g.kind == "built-in" ? Theme.line-soft : pchip.provenance.with-alpha(0.6);
+                clip: true;
+                animate border-color { duration: Theme.quick; }
+                Image { source: g.swatch; width: 100%; height: 100%; image-fit: fill; }
+                gta := TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    changed has-hover => { if (self.has-hover) { palettes.hovered = i; } else if (palettes.hovered == i) { palettes.hovered = -1; } }
+                    clicked => { State.use-palette(i); }
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                            palettes.menu-at = i;
+                            chip-menu.open(pchip.x + self.mouse-x, pchip.y + self.mouse-y);
+                        }
+                    }
+                }
+            }
+            add-chip := Rectangle {
+                x: mod(State.palette-chips.length, palettes.cols) * (palettes.cell + palettes.gap);
+                y: floor(State.palette-chips.length / palettes.cols) * (palettes.cell + palettes.gap);
+                width: palettes.cell; height: palettes.cell; border-radius: Theme.radius-sm;
+                border-width: Theme.hair;
+                border-color: ata.has-hover && State.light-stack-count > 0 ? Theme.accent : Theme.line;
+                animate border-color { duration: Theme.quick; }
+                Text {
+                    text: "+";
+                    color: State.light-stack-count == 0 ? Theme.text-faint : ata.has-hover ? Theme.accent : Theme.text-dim;
+                    font-size: Theme.fs-body;
+                    horizontal-alignment: center; vertical-alignment: center;
+                    width: parent.width; height: parent.height;
+                }
+                ata := TouchArea {
+                    enabled: State.light-stack-count > 0;
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => { State.save-palette(); }
+                }
+            }
+            // the effect's own palette, to go back to: framed in the accent hairline it always wore
+            if palettes.has-default : Rectangle {
+                x: mod(State.palette-chips.length + 1, palettes.cols) * (palettes.cell + palettes.gap);
+                y: floor((State.palette-chips.length + 1) / palettes.cols) * (palettes.cell + palettes.gap);
+                width: palettes.cell; height: palettes.cell; border-radius: Theme.radius-sm;
+                border-width: 1px;
+                border-color: dfa.has-hover ? Theme.accent : Theme.accent-line;
+                clip: true;
+                animate border-color { duration: Theme.quick; }
+                Image { source: State.default-chip-swatch; width: 100%; height: 100%; image-fit: fill; }
+                dfa := TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    changed has-hover => { palettes.default-hot = self.has-hover; }
+                    clicked => { State.apply-default-chip(); }
+                }
+            }
+            property <bool> default-hot: false;
+        }
+        // the shelf's one line: it names what's hovered, and becomes the field when a palette is
+        // renamed or given a note, growing to a field's height and back
+        readout := Rectangle {
+            property <bool> renaming: State.palette-renaming >= 0 && State.palette-renaming < State.palette-chips.length;
+            property <bool> noting: !self.renaming && State.palette-noting >= 0 && State.palette-noting < State.palette-chips.length;
+            property <length> line: 14px;
+            height: self.renaming || self.noting ? Theme.row-h : self.line;
+            animate height { duration: Theme.settle; }
+            clip: true;
+            Mono {
+                x: 0px; y: 0px;
+                width: parent.width; height: readout.line;
+                property <PaletteChip> hov: palettes.hovered >= 0 && palettes.hovered < State.palette-chips.length
+                    ? State.palette-chips[palettes.hovered] : { name: "", kind: "", credit: "" };
+                text: self.hov.name == "" ? (ata.has-hover ? "keep this layer's palette" : palettes.default-hot ? "back to this effect's own palette" : "")
+                    : self.hov.kind == "imported" ? self.hov.name + (self.hov.credit != "" ? " \u{b7} from " + self.hov.credit : " \u{b7} kept")
+                    : self.hov.kind == "mine" ? self.hov.name + " \u{b7} yours"
+                    : self.hov.name;
+                color: self.hov.kind == "mine" ? Theme.accent : self.hov.kind == "imported" ? Theme.listen : Theme.text-dim;
+                font-size: Theme.fs-small;
+                overflow: elide;
+                opacity: readout.renaming || readout.noting ? 0 : 1;
+                animate opacity { duration: Theme.quick; }
+            }
+            if readout.renaming : Field {
+                x: 0px; y: 0px;
+                width: min(parent.width, 220px); height: Theme.row-h;
+                text: State.palette-chips[State.palette-renaming].name;
+                init => { self.focus-field(); }
+                accepted(t) => { State.rename-palette(State.palette-renaming, t); }
+                changed has-focus => { if (!self.has-focus) { State.palette-renaming = -1; } }
+            }
+            if readout.noting : Field {
+                x: 0px; y: 0px;
+                width: min(parent.width, 300px); height: Theme.row-h;
+                placeholder: "a note with " + State.palette-chips[State.palette-noting].name + ", or just enter";
+                init => { self.focus-field(); }
+                accepted(t) => { State.share-palette-with-note(State.palette-noting, t); }
+                changed has-focus => { if (!self.has-focus) { State.palette-noting = -1; } }
+            }
+        }
+        // Gradient interpolation is independent of the layer blend in Stack.
+        if State.light-stops.length > 1 : EditorChoice {
+            label: "colour mix";
+            options: ["Direct", "Via hue", "Balanced"];
+            index: root.interp-idx;
+            changed(i) => { State.set-interp(i == 1 ? "hsv" : i == 2 ? "oklab" : "rgb"); }
         }
     }
 
@@ -442,17 +1151,21 @@ component SpectrumEditor inherits VerticalLayout {
     // ── MOTION ROW — the palette's intra-frame animation ─────────────────
     VerticalLayout {
         spacing: 9px;
-        SectionTitle { text: "MOTION"; }
+        SectionTitle { text: "COLOUR MOTION"; }
         HorizontalLayout {
-            SplitToggle {
-                options: ["HOLD", "DRIFT", "CYCLE", "BREATHE", "FLOW"];
+            spacing: 8px;
+            Picker {
+                horizontal-stretch: 1;
+                options: ["Still", "Slide colours", "Hue cycle", "Breathe", "Organic flow"];
                 index: root.motion-idx;
-                min-cell: 52px;
-                picked(i) => {
+                changed(i) => {
                     State.set-motion(i == 1 ? "drift" : i == 2 ? "cycle" : i == 3 ? "breathe" : i == 4 ? "flow" : "hold");
                 }
             }
-            Rectangle { horizontal-stretch: 1; }
+            if State.light-motion != "hold" : Button {
+                text: "reverse"; primary: State.light-motion-reversed;
+                clicked => { State.reverse-motion(); }
+            }
         }
         // speed paces every motion but Hold (which has nothing to move) — hidden honestly for Hold.
         if State.light-motion != "hold" : SpecSlider {
@@ -468,7 +1181,7 @@ component SpectrumEditor inherits VerticalLayout {
         }
         // chaos only shapes the flow octaves
         if State.light-motion == "flow" : SpecSlider {
-            label: "chaos"; minimum: 0; maximum: 1; step: 0.02; has-home: true; home: 0.5;
+            label: "detail"; minimum: 0; maximum: 1; step: 0.02; has-home: true; home: 0.5;
             value: State.light-motion-chaos;
             changed(v) => { State.set-motion-chaos(v); }
         }
@@ -480,17 +1193,14 @@ component SpectrumEditor inherits VerticalLayout {
     VerticalLayout {
         spacing: 9px;
         HorizontalLayout {
+            spacing: 8px;
             SectionTitle { text: "TIMELINE"; }
             Rectangle {}
             Mono {
-                text: State.light-seq.length <= 1 ? "single frame" : State.light-seq.length + " frames";
+                text: State.light-seq.length + (State.light-seq.length == 1 ? " frame" : " frames");
                 color: Theme.text-faint;
             }
-        }
-        // collapsed (a single palette): the one affordance that turns it into a sequence.
-        if State.light-seq.length <= 1 && !root.tl-open : HorizontalLayout {
-            Button { text: "+ sequence this palette"; clicked => { State.add-frame(); root.tl-open = true; } }
-            Rectangle {}
+            Button { text: "+ frame"; clicked => { State.add-frame(); root.tl-open = true; } }
         }
         // DISCLOSURE only — `tl-open` (manual open) or an existing sequence (auto-open) decides whether the
         // expanded track shows. It does NOT guard indexing: every `light-seq[frame-idx]` reader inside is
@@ -544,16 +1254,6 @@ component SpectrumEditor inherits VerticalLayout {
                     cta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { State.select-frame(i); } }
                 }
             }
-            // add a keyframe (a clone of the active) / delete the active one — the coupled pair fused
-            // into one full-width deck: DELETE (left), constructive + keyframe (right).
-            // The delete half goes visibly DEAD at the last frame (left-enabled), never a silent no-op.
-            SplitButton {
-                left-text: "delete frame";
-                left-enabled: State.light-seq.length > 1;
-                right-text: "+ keyframe";
-                left-clicked => { State.remove-frame(root.frame-idx); }
-                right-clicked => { State.add-frame(); }
-            }
             // the active frame's timing — dwell (hold) → crossfade-in (fade) → the fade ease — with the
             // reorder arrows on its header so a frame moves earlier/later in the sequence. INDEX GUARD:
             // gated on `light-seq.length > 0` (the SAME guard the strip Image + ease-idx use) — these
@@ -562,7 +1262,8 @@ component SpectrumEditor inherits VerticalLayout {
             if State.light-seq.length > 0 : VerticalLayout {
                 spacing: 9px;
                 HorizontalLayout {
-                    Mono { text: "frame " + (root.frame-idx + 1); color: Theme.text-dim; }
+                    spacing: 8px;
+                    Mono { text: "frame " + (root.frame-idx + 1) + " of " + State.light-seq.length; color: Theme.text-dim; }
                     Rectangle { horizontal-stretch: 1; }
                     // reorder ◂ ▸ fused into one deck (hugs right). The whole rail dies for a single
                     // frame; each arrow goes visibly dead at its end of the sequence (per-half enables),
@@ -575,50 +1276,67 @@ component SpectrumEditor inherits VerticalLayout {
                         left-clicked => { State.move-frame(root.frame-idx, -1); }
                         right-clicked => { State.move-frame(root.frame-idx, 1); }
                     }
+                    IconButton {
+                        glyph: "×"; danger: true; enabled: State.light-seq.length > 1;
+                        clicked => { State.remove-frame(root.frame-idx); }
+                    }
                 }
                 SpecSlider {
-                    label: "hold"; minimum: 0; maximum: 10; step: 0.1; decimals: 1; unit: "s";
+                    label: "stay"; minimum: 0; maximum: 30; step: 0.1; decimals: 1; unit: "s";
                     value: State.light-seq[root.frame-idx].hold;
                     changed(v) => { State.set-frame-hold(root.frame-idx, v); }
                 }
                 SpecSlider {
-                    label: "crossfade"; minimum: 0; maximum: 5; step: 0.1; decimals: 1; unit: "s";
+                    label: "fade in"; minimum: 0; maximum: 10; step: 0.1; decimals: 1; unit: "s";
                     value: State.light-seq[root.frame-idx].fade;
                     changed(v) => { State.set-frame-fade(root.frame-idx, v); }
                 }
-                VerticalLayout {
-                    spacing: 6px;
-                    Mono { text: "fade ease"; color: Theme.text-dim; }
-                    HorizontalLayout {
-                        SplitToggle {
-                            options: ["LINEAR", "SMOOTH", "SNAP"];
-                            index: root.ease-idx;
-                            min-cell: 52px;
-                            picked(i) => { State.set-frame-ease(root.frame-idx, i == 1 ? "smooth" : i == 2 ? "snap" : "linear"); }
-                        }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
+                if State.light-seq[root.frame-idx].fade > 0 : EditorChoice {
+                    label: "curve"; options: ["Linear", "Smooth", "Instant"];
+                    index: root.ease-idx;
+                    changed(i) => { State.set-frame-ease(root.frame-idx, i == 1 ? "smooth" : i == 2 ? "snap" : "linear"); }
                 }
             }
             // playback mode — how the scrubber runs the sequence at render time.
-            VerticalLayout {
-                spacing: 6px;
-                Mono { text: "playback"; color: Theme.text-dim; }
-                HorizontalLayout {
-                    SplitToggle {
-                        options: ["ONCE", "LOOP", "PINGPONG"];
-                        index: root.loop-idx;
-                        min-cell: 52px;
-                        picked(i) => { State.set-loop(i == 0 ? "once" : i == 2 ? "pingpong" : "loop"); }
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                }
+            EditorChoice {
+                label: "playback"; options: ["Once", "Repeat", "Back & forth"];
+                index: root.loop-idx;
+                changed(i) => { State.set-loop(i == 0 ? "once" : i == 2 ? "pingpong" : "loop"); }
             }
         }
     }
 }
 
 export component LightingPanel inherits VerticalLayout {
+    in property <length> viewport-top;
+    in property <length> viewport-bottom;
+    // a span (window y, height) that has just appeared and should be on screen: the page scrolls to it
+    callback reveal(length, length);
+    property <string> catalog-scope: "all";
+    changed catalog-scope => {
+        if (root.catalog-scope != "all" && root.catalog-scope != "motion") { State.tile-demand(0, 0, 0, 0, 0); }
+        if (root.catalog-scope != "all" && root.catalog-scope != "keys") { State.tile-demand(1, 0, 0, 0, 0); }
+        if (root.catalog-scope != "all" && root.catalog-scope != "data") { State.tile-demand(2, 0, 0, 0, 0); }
+        if (root.catalog-scope != "all" && root.catalog-scope != "saved") { State.tile-demand(3, 0, 0, 0, 0); }
+    }
+    property <bool> render-hero: false;
+    changed render-hero => { State.light-hero-visible = root.render-hero; State.preview-tick(); }
+    property <bool> render-active: State.window-shown && State.page == 1;
+    changed render-active => { State.tile-preview-tick(); }
+    callback sample-demand();
+    sample-demand => {
+        root.render-hero = root.has-surface && !State.light-brush-on
+            && hero_render.absolute-position.y < root.viewport-bottom
+            && hero_render.absolute-position.y + hero_render.height > root.viewport-top;
+    }
+    // Geometry is sampled after layout: evaluating absolute positions during construction recurses.
+    Timer {
+        interval: 16ms;
+        running: root.render-active;
+        triggered => { root.sample-demand(); }
+    }
+
+
     spacing: 0;
 
     property <bool> has-target: State.selected-device >= 0 && State.selected-device-name != "—";
@@ -659,7 +1377,7 @@ export component LightingPanel inherits VerticalLayout {
         // so without `window-shown && page == 1` this hero render ran every frame even while you were on
         // another tab or the window was hidden in the tray. Render nothing you can't see.
         running: State.window-shown && State.page == 1
-            && !State.light-brush-on && root.has-surface && State.light-effect != "";
+            && root.render-hero;
         triggered => { State.preview-tick(); }
     }
     // the GRID swatches animate a touch slower still (each tile is a Rust-side render — cheap but not
@@ -702,7 +1420,7 @@ export component LightingPanel inherits VerticalLayout {
                     drop-shadow-color: State.light-foreign ? Theme.accent.with-alpha(0.22) : transparent;
                     drop-shadow-blur: State.light-foreign ? 10px : 0px;
                     animate drop-shadow-color, drop-shadow-blur { duration: Theme.settle; }
-                    DeviceRender {
+                    hero_render := DeviceRender {
                         width: 100%; height: 100%;
                         rows: root.has-surface ? State.grid-rows : 0;
                         cols: root.has-surface ? State.grid-cols : 0;
@@ -723,6 +1441,22 @@ export component LightingPanel inherits VerticalLayout {
                         place-r1: State.light-place-r1;
                         place-c1: State.light-place-c1;
                         place-region(r0, c0, r1, c1) => { State.set-layer-region(r0, c0, r1, c1); }
+                        // a stack row pointed at shows its layer on the board; the focus lingers on the
+                        // last one while it settles out, so leaving never snaps the board
+                        property <int> focus-want: State.light-focus-layer;
+                        property <int> focus-on: -1;
+                        changed focus-want => { if (self.focus-want >= 0) { self.focus-on = self.focus-want; } }
+                        // the stack changed under the focus: what lingers could be another layer's marks
+                        property <int> sense-epoch: State.light-sense-epoch;
+                        changed sense-epoch => { self.focus-on = self.focus-want; }
+                        focusing: State.light-focus-layer >= 0 && !State.light-brush-on && !State.light-place-on;
+                        layer-focus: self.focus-on >= 0 && self.focus-on < State.light-stack-count
+                            ? State.light-stack-rows[State.light-stack-count - 1 - self.focus-on].focus : [];
+                        layer-wide: self.focus-on >= 0 && self.focus-on < State.light-stack-count
+                            && State.light-stack-rows[State.light-stack-count - 1 - self.focus-on].wide;
+                        layer-tier: self.focus-on >= 0 && self.focus-on < State.light-stack-count
+                            ? State.light-stack-rows[State.light-stack-count - 1 - self.focus-on].tier : 1;
+                        changed pointed-cell => { State.light-pointed-cell = self.pointed-cell; }
                         if !root.has-surface : VerticalLayout {
                             width: 100%; height: 100%;
                             padding: 36px; padding-top: 58px; alignment: center; spacing: 12px;
@@ -787,31 +1521,216 @@ export component LightingPanel inherits VerticalLayout {
                         enabled: State.light-stack-count > 0 && State.light-effect-name != "";
                         clicked => { State.save-user-effect(State.light-effect-name); }
                     }
-                    Button { text: "import .ChromaEffects"; clicked => { State.import-light-file(); } }
                 }
-                TileShelf {
+                // A RECEIVED SHARE opens here, in the catalog it would join: what it is, what it
+                // needs, where keeping puts it. Nothing is applied or saved until the user says.
+                // It arrives in three beats, after decoding has finished: a hairline pulse
+                // (receiving), the colour opening from the centre as its stops land (waking), the
+                // name and the rest settling in (awake). `share-received-wake` starts it; clearing
+                // it resets every beat instantly, so a second share replays from the top. The strip
+                // grows into the catalog and folds away when dismissed, its words staying while it closes.
+                VerticalLayout {
+                    spacing: 0px;
+                    Rectangle {
+                        height: State.share-received ? strip.height + 16px : 0px;
+                        animate height { duration: State.share-received ? 220ms : Theme.fade-out; easing: cubic-bezier(0.2, 0.8, 0.2, 1.0); }
+                        clip: true;
+                        strip := Rectangle {
+                            x: 0px; y: 0px;
+                            width: parent.width;
+                            height: strip-body.preferred-height;
+                            property <bool> wake: State.share-received-wake;
+                            // a share arrives wherever the page was scrolled: bring it into view
+                            changed wake => { if self.wake { root.reveal(self.absolute-position.y, self.height); } }
+                            property <string> keep-label: State.share-received-kept
+                                ? (State.share-received-kind == "spectrum" ? "in your palettes" : "on your shelf")
+                                : !State.share-received-keepable ? "can't keep"
+                                : State.share-received-trying ? "keep it"
+                                : (State.share-received-kind == "spectrum" ? "keep palette" : "keep copy");
+                            border-radius: Theme.radius;
+                            border-width: 1px;
+                            border-color: Theme.listen-line; // it came from someone else, like a kept palette
+                            background: Theme.bg-2;
+                            strip-body := VerticalLayout {
+                                padding: 12px;
+                                spacing: 6px;
+                                stage := Rectangle {
+                                    height: 34px;
+                                    property <length> ramp-h: 22px;
+                                    // receiving: a hairline draws out from the centre, then gives way
+                                    Rectangle {
+                                        y: (stage.ramp-h - 1px) / 2;
+                                        height: 1px;
+                                        width: wake ? stage.width : 0px;
+                                        x: (stage.width - self.width) / 2;
+                                        background: Theme.text-mid;
+                                        opacity: wake ? 0.0 : 1.0;
+                                        animate width { duration: wake ? 150ms : 0ms; easing: ease-out; }
+                                        animate opacity { duration: wake ? 240ms : 0ms; delay: wake ? 170ms : 0ms; }
+                                    }
+                                    // waking: the colour opens outward from where the pulse was
+                                    Rectangle {
+                                        y: 0px;
+                                        height: stage.ramp-h;
+                                        width: wake ? stage.width : 0px;
+                                        x: (stage.width - self.width) / 2;
+                                        border-radius: 3px;
+                                        clip: true;
+                                        animate width { duration: wake ? 300ms : 0ms; delay: wake ? 150ms : 0ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1.0); }
+                                        Image {
+                                            x: -parent.x;
+                                            width: stage.width;
+                                            height: stage.ramp-h;
+                                            source: State.share-received-ramp;
+                                            image-fit: fill;
+                                        }
+                                    }
+                                    // each stop drops into its place, one after another
+                                    for s[i] in State.share-received-stops : Rectangle {
+                                        x: s.at * (stage.width - 1px);
+                                        y: wake ? stage.ramp-h + 3px : stage.ramp-h - 6px;
+                                        width: 1px;
+                                        height: 8px;
+                                        background: Theme.text-mid;
+                                        opacity: wake ? 1.0 : 0.0;
+                                        animate y, opacity {
+                                            duration: wake ? 260ms : 0ms;
+                                            delay: wake ? 150ms + min(i, 12) * 28ms : 0ms;
+                                            easing: cubic-bezier(0.2, 0.8, 0.2, 1.0);
+                                        }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        // awake: the name arrives, settling from a loose set to its own
+                                        Text {
+                                            text: State.share-received-name;
+                                            color: Theme.text; font-size: Theme.fs-body; font-weight: 600;
+                                            overflow: elide;
+                                            opacity: wake ? 1.0 : 0.0;
+                                            letter-spacing: wake ? 0px : 2px;
+                                            animate opacity, letter-spacing {
+                                                duration: wake ? 300ms : 0ms; delay: wake ? 450ms : 0ms;
+                                                easing: cubic-bezier(0.2, 0.8, 0.2, 1.0);
+                                            }
+                                        }
+                                    }
+                                    // the two moves on a share, fused: look at it on the board, or keep it
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: end;
+                                        opacity: wake ? 1.0 : 0.0;
+                                        animate opacity { duration: wake ? 260ms : 0ms; delay: wake ? 520ms : 0ms; }
+                                        if State.share-received-kind == "effect" : SplitButton {
+                                            left-text: State.share-received-trying ? "put back" : "try";
+                                            right-text: keep-label;
+                                            right-primary: true;
+                                            right-enabled: State.share-received-keepable && !State.share-received-kept;
+                                            left-clicked => { State.try-received-share(); }
+                                            right-clicked => { State.keep-received-share(); }
+                                        }
+                                        if State.share-received-kind == "spectrum" : SplitButton {
+                                            left-text: "use in this layer";
+                                            left-enabled: State.light-stack-count > 0;
+                                            right-text: keep-label;
+                                            right-primary: true;
+                                            right-enabled: State.share-received-keepable && !State.share-received-kept;
+                                            left-clicked => { State.use-received-share(); }
+                                            right-clicked => { State.keep-received-share(); }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            IconButton { glyph: "\u{00d7}"; clicked => { State.dismiss-received-share(); } }
+                                        }
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    opacity: wake ? 1.0 : 0.0;
+                                    animate opacity { duration: wake ? 260ms : 0ms; delay: wake ? 520ms : 0ms; }
+                                    Mono { text: State.share-received-summary; color: Theme.text-mid; overflow: elide; }
+                                    if State.share-received-detail != "" : Mono {
+                                        text: State.share-received-detail; color: Theme.text-mid; overflow: elide;
+                                    }
+                                    if State.share-received-words != "" : Mono {
+                                        text: State.share-received-words; color: Theme.text-dim; overflow: elide;
+                                    }
+                                    Mono {
+                                        text: State.share-received-plan; font-size: Theme.fs-small; overflow: elide;
+                                        color: State.share-received-keepable ? Theme.text-dim : Theme.warn;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Pill { text: "all"; live: root.catalog-scope == "all"; clickable: true; clicked => { root.catalog-scope = "all"; } }
+                        Pill { text: "motion"; live: root.catalog-scope == "motion"; clickable: true; clicked => { root.catalog-scope = "motion"; } }
+                        Pill { text: "keys"; live: root.catalog-scope == "keys"; clickable: true; clicked => { root.catalog-scope = "keys"; } }
+                        Pill { text: "data"; live: root.catalog-scope == "data"; clickable: true; clicked => { root.catalog-scope = "data"; } }
+                        Pill { text: "saved (" + State.light-user-tiles.length + ")"; live: root.catalog-scope == "saved"; clickable: true; clicked => { root.catalog-scope = "saved"; } }
+                        Rectangle { horizontal-stretch: 1; }
+                        // bringing a look in, one control: paste wakes when the clipboard holds a share (where
+                        // the clipboard can't be watched it simply stays live); open takes a share file or a
+                        // Synapse/Chroma export, whichever was picked
+                        SplitButton {
+                            left-text: "paste";
+                            right-text: "open\u{2026}";
+                            left-enabled: !State.clipboard-watched || State.share-on-clipboard;
+                            left-ready: State.share-on-clipboard;
+                            left-clicked => { State.paste-share(); }
+                            right-clicked => { State.open-share-file(); }
+                        }
+                    }
+                }
+                if root.catalog-scope == "all" || root.catalog-scope == "motion" : TileShelf {
                     title: "EFFECTS";
                     caption: "pure light shows, running on a clock";
                     tiles: State.light-tiles;
+                    swatches: State.light-swatches;
+                    shelf: 0;
+                    active: root.catalog-scope == "all" || root.catalog-scope == "motion";
+                    viewport-top: root.viewport-top;
+                    viewport-bottom: root.viewport-bottom;
                 }
-                TileShelf {
+                if root.catalog-scope == "all" || root.catalog-scope == "keys" : TileShelf {
                     title: "REACTS TO KEYS";
                     caption: "driven by your live typing · tiles loop a demo";
                     tiles: State.light-input-tiles;
+                    swatches: State.light-input-swatches;
+                    shelf: 1;
+                    active: root.catalog-scope == "all" || root.catalog-scope == "keys";
+                    viewport-top: root.viewport-top;
+                    viewport-bottom: root.viewport-bottom;
                 }
-                TileShelf {
+                if root.catalog-scope == "all" || root.catalog-scope == "data" : TileShelf {
                     title: "LIVE DATA";
                     caption: "each one reads a real feed, named on the chip · tiles loop a demo";
                     tiles: State.light-data-tiles;
+                    swatches: State.light-data-swatches;
+                    shelf: 2;
+                    active: root.catalog-scope == "all" || root.catalog-scope == "data";
+                    viewport-top: root.viewport-top;
+                    viewport-bottom: root.viewport-bottom;
                 }
-                TileShelf {
+                if root.catalog-scope == "all" || root.catalog-scope == "saved" : TileShelf {
                     title: "YOUR EFFECTS";
                     caption: State.light-user-tiles.length == 0 ? "save a look above to keep it here"
-                        : "saved by you · click to load, \u{00d7} to delete";
+                        : "saved by you · click to load, \u{2197} to share, \u{00d7} to delete";
                     tiles: State.light-user-tiles;
-                    selected-extra: State.light-user-effect;
+                    swatches: State.light-user-swatches;
+                    shelf: 3;
+                    active: root.catalog-scope == "all" || root.catalog-scope == "saved";
+                    viewport-top: root.viewport-top;
+                    viewport-bottom: root.viewport-bottom;
+                    selected-extra: State.light-user-effect == "" ? "" : "user:" + State.light-user-effect;
                     deletable: true;
                     delete-requested(slug) => { State.delete-user-effect(slug); }
+                    share-requested(slug) => { State.share-user-effect(slug); }
                 }
             }
 
@@ -860,7 +1779,19 @@ export component LightingPanel inherits VerticalLayout {
                 // (mouse battery) declares none, so this whole block simply doesn't appear — honest.
                 if State.light-params.length > 0 : VerticalLayout {
                     spacing: 9px;
-                    SectionTitle { text: "TUNE"; }
+                    Divider {}
+                    HorizontalLayout {
+                        SectionTitle { text: "EFFECT"; }
+                        Rectangle {}
+                        // the effect's name wears the applied palette — the same instrument as the
+                        // spectrum line's painted name, so the two can't drift
+                        RampName {
+                            text: State.selected-layer >= 0 && State.selected-layer < State.light-stack-labels.length
+                                ? State.light-stack-labels[State.selected-layer] : "";
+                            chars: State.light-effect-chars;
+                            ramp: State.light-name-ramp;
+                        }
+                    }
                     for cp in State.light-params : VerticalLayout {
                         // skip colour (rendered above); render every other declared param
                         if cp.kind != "color" : ParamControl { p: cp; }
@@ -881,63 +1812,227 @@ export component LightingPanel inherits VerticalLayout {
 
                 Divider {}
 
-                // ── STACK — the optional spatial composite (light, not a list) ──
-                VerticalLayout {
+                // Topmost rows appear first; model indices retain the authored composition order.
+                // Stack sense lives inside the controls it would change (see state.slint): every
+                // suggestion reports to the one clock here. Resting on one shows it on the board after
+                // a beat (crossing it on the way to something else shows nothing), moving between
+                // them is immediate, leaving puts the stack back, and a click keeps it.
+                stack-sec := VerticalLayout {
+                    property <int> sense-want: -1;
+                    property <int> sense-shown: -1;
+                    // fixes under the pointer: the strip's own exit doesn't count while one holds it
+                    property <int> fix-hot: 0;
+                    function sense-hover(offer: int, on: bool) {
+                        self.fix-hot = max(0, self.fix-hot + (on ? 1 : -1));
+                        if (on) {
+                            self.sense-want = offer;
+                        } else if (self.sense-want == offer) {
+                            self.sense-want = -1;
+                        }
+                    }
+                    function let-go() {
+                        self.fix-hot = 0;
+                        self.sense-want = -1;
+                    }
+                    // anything that can take the strip from under a resting pointer lets go of the fix:
+                    // a new reading (the strip says something new), the strip going, the page going
+                    property <int> epoch: State.light-sense-epoch;
+                    // bumped after the let-go, so a fix still under the pointer reports in again once
+                    // the counts are clear (its preview restarts without the pointer having to move)
+                    property <int> settled: 0;
+                    changed epoch => {
+                        self.sense-shown = -1;
+                        self.let-go();
+                        self.settled += 1;
+                    }
+                    property <bool> strip-on: State.light-sense-trouble != "";
+                    changed strip-on => { if (!self.strip-on) { self.let-go(); } }
+                    property <bool> on-show: State.page == 1 && State.window-shown;
+                    changed on-show => {
+                        if (!self.on-show) {
+                            self.let-go();
+                            State.light-focus-layer = -1;
+                            State.light-pointed-cell = -1;
+                        }
+                    }
+                    function sense-keep(offer: int) {
+                        // the strip is read again once the fix is kept, so nothing may still be wanted
+                        self.sense-shown = -1;
+                        self.sense-want = -1;
+                        State.light-sense-accept(offer);
+                    }
+                    changed sense-want => {
+                        if (self.sense-want < 0) {
+                            if (self.sense-shown >= 0) {
+                                self.sense-shown = -1;
+                                State.light-sense-preview(-1);
+                            }
+                        } else if (self.sense-shown >= 0) {
+                            self.sense-shown = self.sense-want;
+                            State.light-sense-preview(self.sense-want);
+                        }
+                    }
+                    Timer {
+                        interval: 110ms;
+                        running: stack-sec.sense-want >= 0 && stack-sec.sense-shown < 0;
+                        triggered => {
+                            stack-sec.sense-shown = stack-sec.sense-want;
+                            State.light-sense-preview(stack-sec.sense-want);
+                        }
+                    }
                     spacing: 8px;
                     HorizontalLayout {
                         SectionTitle { text: "STACK"; }
                         Rectangle {}
                         Mono {
-                            text: State.light-stack-count <= 1 ? "single" : State.light-stack-count + " layers";
+                            text: State.light-stack-count + (State.light-stack-count == 1 ? " layer" : " layers");
                             color: Theme.text-faint;
                         }
                     }
-                    // the composite strip — one cell per stacked effect, bottom→top left→right. The
-                    // active cell is lit; tapping a cell makes it the active effect (knobs follow); ✕ drops
-                    // it. Shown at >=1 layer (not just >1) so it doubles as the layer SELECTOR the PLACE
-                    // gesture needs — the user picks which layer (an effect OR the vitals readout) to place.
-                    if State.light-stack-count >= 1 : HorizontalLayout {
-                        spacing: 6px;
-                        // each stacked effect is a pick-one SelectableRow — the shared atom now owns the
-                        // frame / hover / accent-select / tick; the layer's display name is the label
-                        // ("Vitals", "Heat"), falling back to L{n} until the labels model catches up. The
-                        // ✕ rides the row's trailing slot (declared after the row's own pick TouchArea, so
-                        // its touch wins the corner — the "can't remove" bug can't return).
-                        for li in State.light-stack-count : SelectableRow {
-                            min-width: 60px; horizontal-stretch: 1;
-                            label: li < State.light-stack-labels.length ? State.light-stack-labels[li] : "L" + (li + 1);
-                            selected: li == State.selected-layer;
-                            clicked => { State.select-stack(li); }
-                            VerticalLayout {
-                                alignment: center;
-                                IconButton {
-                                    glyph: "\u{00d7}";
-                                    danger: true;
-                                    clicked => { State.remove-stack(li); }
+                    if State.light-stack-count > 0 : HorizontalLayout {
+                        spacing: 9px;
+                        VerticalLayout { width: 78px; alignment: center; Mono { text: "blend"; color: Theme.text-dim; } }
+                        Picker {
+                            horizontal-stretch: 1;
+                            options: ["Normal", "Screen", "Add", "Multiply", "Cutout"];
+                            // each blend shows the stack as it would look under it
+                            previews: State.light-blend-previews;
+                            face-preview: false;
+                            index: State.light-layer-blend;
+                            suggest: State.light-sense-blend;
+                            changed(index) => { State.set-layer-blend(index); }
+                        }
+                    }
+                    if State.light-stack-count > 0 : VerticalLayout {
+                        FaderRow {
+                            label: "opacity"; label-w: 78px; readout-w: 52px; spacing: 9px;
+                            value: State.light-layer-opacity; unit: "%";
+                            zoned: State.light-opacity-zoned;
+                            zone-cold: State.light-opacity-cold;
+                            zone-warm: State.light-opacity-warm;
+                            zone-hot: State.light-opacity-hot;
+                            changed(value) => { State.set-layer-opacity(value); }
+                        }
+                        // the stack's trouble and what would fix it, apart from the layers themselves. It
+                        // grows in and collapses out (the rows below move, never jump), and leaving it
+                        // always stops a preview, whatever happened under the pointer
+                        Rectangle {
+                            property <bool> on: State.light-sense-trouble != "";
+                            height: self.on ? sense-col.preferred-height + 8px : 0px;
+                            animate height { duration: Theme.settle; easing: ease-out; }
+                            clip: true;
+                            sense-ta := TouchArea {
+                                enabled: parent.on;
+                                changed has-hover => { if (!self.has-hover && stack-sec.fix-hot == 0) { stack-sec.sense-want = -1; } }
+                            }
+                            sense-col := VerticalLayout {
+                                y: 8px;
+                                height: self.preferred-height;
+                                spacing: 3px;
+                                // the line wears its tier, like a linter: a note stays quiet, a warning is
+                                // amber, an error red; every layer it happens to by name when that fits,
+                                // else one and a count
+                                Rectangle {
+                                    property <bool> fits: trouble-full.preferred-width <= self.width;
+                                    property <color> ink: State.light-sense-tier >= 2 ? Theme.danger : State.light-sense-tier == 1 ? Theme.warn : Theme.text-dim;
+                                    animate ink { duration: Theme.settle; }
+                                    height: trouble-full.preferred-height;
+                                    min-width: 0px;
+                                    clip: true;
+                                    trouble-full := Mono {
+                                        visible: parent.fits;
+                                        x: 0px; width: self.preferred-width;
+                                        text: State.light-sense-trouble;
+                                        color: parent.ink;
+                                    }
+                                    Mono {
+                                        visible: !parent.fits;
+                                        width: parent.width;
+                                        text: State.light-sense-trouble-short;
+                                        color: parent.ink;
+                                        overflow: elide;
+                                    }
+                                }
+                                // the fixes share a line when they all fit whole, else take a line each, so
+                                // every one stays legible. Switched by `visible`, never by a model that
+                                // depends on a measured width (that re-enters the renderer's text measuring)
+                                Rectangle {
+                                    property <bool> fits: fix-row.preferred-width <= self.width;
+                                    height: self.fits ? fix-row.preferred-height : fix-col.preferred-height;
+                                    min-width: 0px;
+                                    clip: true;
+                                    fix-row := HorizontalLayout {
+                                        visible: parent.fits;
+                                        x: 0px; width: self.preferred-width;
+                                        alignment: start;
+                                        spacing: 14px;
+                                        for offer in State.light-sense-offers : FixText {
+                                            text: offer.text; offer: offer.offer;
+                                            settled: stack-sec.settled;
+                                            hovered(on) => { stack-sec.sense-hover(self.offer, on); }
+                                            kept => { stack-sec.sense-keep(self.offer); }
+                                        }
+                                    }
+                                    fix-col := VerticalLayout {
+                                        visible: !parent.fits;
+                                        height: self.preferred-height;
+                                        spacing: 6px;
+                                        for offer in State.light-sense-offers : FixText {
+                                            text: offer.text; offer: offer.offer;
+                                            min-width: 24px;
+                                            overflow: elide;
+                                            reach: 3px;
+                                            settled: stack-sec.settled;
+                                            hovered(on) => { stack-sec.sense-hover(self.offer, on); }
+                                            kept => { stack-sec.sense-keep(self.offer); }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                    // reorder the SELECTED layer up/down the stack — the ◂|▸ deck TIMELINE also wears, per-
-                    // half gated at the ends. Shown only when there's a stack to reorder (>1 layer).
-                    if State.light-stack-count > 1 : HorizontalLayout {
-                        VerticalLayout { alignment: center; Mono { text: "reorder layer"; color: Theme.text-faint; } }
-                        Rectangle { horizontal-stretch: 1; }
-                        SplitButton {
-                            left-text: "\u{25c2}"; right-text: "\u{25b8}";
-                            enabled: State.light-stack-count > 1;
-                            left-enabled: State.selected-layer > 0;
-                            right-enabled: State.selected-layer < State.light-stack-count - 1;
-                            left-clicked => { State.move-stack(State.selected-layer, -1); }
-                            right-clicked => { State.move-stack(State.selected-layer, 1); }
+                    if State.light-stack-count > 0 : layer-list := ListView {
+                        property <int> active-row: State.light-stack-count - 1 - State.selected-layer;
+                        changed active-row => {
+                            if (self.active-row * 44px + self.content-y < 0px) {
+                                self.content-y = -self.active-row * 44px;
+                            } else if ((self.active-row + 1) * 44px + self.content-y > self.height) {
+                                self.content-y = self.height - (self.active-row + 1) * 44px;
+                            }
+                        }
+                        height: min(State.light-stack-count, 6) * 44px;
+                        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                        for row in State.light-stack-rows : StackRow {
+                            layer: row;
+                            selected: row.index == State.selected-layer;
+                            keyed: State.light-pointed-cell >= 0 && State.light-pointed-cell < State.light-cell-owner.length
+                                && State.light-cell-owner[State.light-pointed-cell] == row.index;
+                            focused(on) => {
+                                if (on) { State.light-focus-layer = row.index; }
+                                else if (State.light-focus-layer == row.index) { State.light-focus-layer = -1; }
+                            }
+                            picked => { State.select-stack(row.index); }
+                            toggled => { State.toggle-stack(row.index); }
+                            removed => { State.remove-stack(row.index); }
+                            unducked => { State.set-layer-duck(row.index, false); }
                         }
                     }
-                    Button {
-                        text: "+ stack this effect";
-                        // an empty stack has nothing to stack ONTO — picking a tile seeds the first layer
-                        // instead, so this stays disabled until at least one layer exists.
-                        enabled: State.light-stack-count >= 1;
-                        clicked => { State.stack-current(); }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Button {
+                            horizontal-stretch: 1; text: "+ duplicate";
+                            enabled: State.light-stack-count > 0;
+                            clicked => { State.stack-current(); }
+                        }
+                        // the slack goes here, not into the deck: a Button never grows past its label
+                        Rectangle { horizontal-stretch: 1; }
+                        SplitButton {
+                            left-text: "\u{2191}"; right-text: "\u{2193}";
+                            left-enabled: State.selected-layer >= 0 && State.selected-layer < State.light-stack-count - 1;
+                            right-enabled: State.selected-layer > 0;
+                            left-clicked => { State.move-stack(State.selected-layer, 1); }
+                            right-clicked => { State.move-stack(State.selected-layer, -1); }
+                        }
                     }
                 }
 

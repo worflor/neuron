@@ -130,14 +130,6 @@ pub const ACTION_PALETTE: &[(&str, &str, &str, &str, bool, u8)] = &[
         5,
     ),
     (
-        "fullscreen",
-        "fullscreen a window",
-        "(focused) · hover",
-        "windows",
-        false,
-        5,
-    ),
-    (
         "kill",
         "kill a window",
         "(focused) · hover",
@@ -216,6 +208,7 @@ pub const ACTION_PALETTE: &[(&str, &str, &str, &str, bool, u8)] = &[
         false,
         4,
     ),
+    ("game-mode", "game mode", "", "device", false, 4),
     (
         "profile",
         "profile",
@@ -251,7 +244,6 @@ pub fn action_blurb(id: &str) -> &'static str {
         "curtain" => "Black out every screen instantly",
         "summon" => "Bring a window to your hand",
         "glance" => "Peek at a window without focusing",
-        "fullscreen" => "Toggle fullscreen for a window",
         "banish" => "Minimize a window out of sight",
         "pin" => "Toggle always-on-top for a window",
         "kill" => "Force-quit a window's process",
@@ -266,6 +258,7 @@ pub fn action_blurb(id: &str) -> &'static str {
         "output-flip" => "Switch the default audio output",
         "dpi" => "Set or cycle mouse DPI",
         "scroll-stage" => "Cycle the wheel's scroll stage",
+        "game-mode" => "Toggle the keyboard's game mode",
         "profile" => "Switch or cycle profiles",
         "noop" => "Do nothing (unbind)",
         _ => "",
@@ -311,6 +304,7 @@ pub fn build_action(id: &str, param: &str) -> Action {
             Err(_) => Action::DpiCycle { dir: parse_dir(p) },
         },
         "scroll-stage" => Action::ScrollStageCycle { dir: parse_dir(p) },
+        "game-mode" => Action::GameMode,
         // CONSOLIDATED profile: a NAME switches to it; "up"/"down"/blank CYCLES (blank = next).
         "profile" => {
             let l = p.to_lowercase();
@@ -342,13 +336,6 @@ pub fn build_action(id: &str, param: &str) -> Action {
         },
         "pin" => Action::Pin {
             // pin doesn't sweep — "behind" degrades to the focused window
-            pick: match crate::action::WindowPick::parse(p) {
-                crate::action::WindowPick::Behind => crate::action::WindowPick::Focused,
-                other => other,
-            },
-        },
-        // fullscreen doesn't sweep either — same "behind" degradation as pin
-        "fullscreen" => Action::Fullscreen {
             pick: match crate::action::WindowPick::parse(p) {
                 crate::action::WindowPick::Behind => crate::action::WindowPick::Focused,
                 other => other,
@@ -471,27 +458,44 @@ fn parse_transform_ops(text: &str) -> Result<Vec<crate::clipboard_transform::Tra
 }
 
 fn parse_media(s: &str) -> MediaKind {
-    match s.to_lowercase().replace('_', "-").as_str() {
+    media_kind(s).unwrap_or(MediaKind::PlayPause)
+}
+
+/// The media key a word names; blank is play/pause. `None` for a word that names none.
+fn media_kind(s: &str) -> Option<MediaKind> {
+    Some(match s.trim().to_lowercase().replace('_', "-").as_str() {
         "next" | "next-track" => MediaKind::Next,
         "prev" | "previous" | "prev-track" => MediaKind::Prev,
         "stop" => MediaKind::Stop,
         "vol-up" | "volume-up" | "vol+" => MediaKind::VolumeUp,
         "vol-down" | "volume-down" | "vol-" => MediaKind::VolumeDown,
         "mute" | "vol-mute" | "volume-mute" => MediaKind::VolumeMute,
-        _ => MediaKind::PlayPause,
-    }
+        "" | "play" | "pause" | "play-pause" | "playpause" | "play/pause" => MediaKind::PlayPause,
+        _ => return None,
+    })
 }
 
 fn parse_mouse(s: &str) -> MouseButtonKind {
-    match s.to_lowercase().as_str() {
-        "right" => MouseButtonKind::Right,
-        "middle" => MouseButtonKind::Middle,
+    mouse_kind(s).unwrap_or(MouseButtonKind::Left)
+}
+
+/// The mouse button a word names; blank is the left button. `None` for a word that names none.
+fn mouse_kind(s: &str) -> Option<MouseButtonKind> {
+    Some(match s.trim().to_lowercase().as_str() {
+        "" | "left" | "left-click" => MouseButtonKind::Left,
+        "right" | "right-click" => MouseButtonKind::Right,
+        "middle" | "middle-click" => MouseButtonKind::Middle,
         "back" | "x1" => MouseButtonKind::Back,
         "forward" | "x2" => MouseButtonKind::Forward,
         "scroll-left" => MouseButtonKind::ScrollLeft,
         "scroll-right" => MouseButtonKind::ScrollRight,
-        _ => MouseButtonKind::Left,
-    }
+        _ => return None,
+    })
+}
+
+/// A direction word as `parse_dir` reads it, refusing anything else.
+fn is_dir_word(s: &str) -> bool {
+    matches!(s.trim().to_lowercase().as_str(), "" | "up" | "down" | "next" | "prev" | "+" | "-")
 }
 
 /// Split an output-action parameter into its `(value, optional device-name substring)`. The device
@@ -690,11 +694,10 @@ fn parse_lighting_edit(p: &str) -> Option<crate::action::LightingLayerOp> {
                 "toggle" => Edit::Toggle { index }, "enable" => Edit::Enable { index }, _ => Edit::Disable { index },
             })
         }
-        "push" => (!tail.is_empty()).then(|| Edit::Push { preset: Some(tail.to_string()), layer: None }),
+        "push" => Some(Edit::Push { preset: Some(tail.to_string()), layer: None }).filter(|_| !tail.is_empty()),
         "replace" => {
             let (i, preset) = tail.split_once(char::is_whitespace)?;
-            let at = index(i)?;
-            (!preset.trim().is_empty()).then(|| Edit::Replace { index: at, preset: Some(preset.trim().to_string()), layer: None })
+            Some(Edit::Replace { index: index(i)?, preset: Some(preset.trim().to_string()), layer: None }).filter(|_| !preset.trim().is_empty())
         }
         "move" => {
             let (from, to) = tail.split_once(char::is_whitespace)?;
@@ -802,15 +805,54 @@ pub fn validate_action(id: &str, param: &str) -> Result<(), String> {
         }
         // summon needs a window to find; the mode after the · is optional.
         "summon" => {
-            let window = p.split_once('\u{00b7}').map_or(p, |(w, _)| w.trim());
+            let (window, mode) = p.split_once('\u{00b7}').map_or((p, ""), |(w, m)| (w.trim(), m));
             if window.is_empty() {
                 Err("summon needs a window (title or exe) to find".into())
+            } else if crate::action::SummonMode::parse_word(mode).is_none() {
+                Err("summon mode: focus, here or toggle".into())
             } else {
                 Ok(())
             }
         }
+        // A word that picks no window used to pick the focused one: `kill:hovr` closed the app
+        // in front.
+        "banish" | "pin" | "kill" => crate::action::WindowPick::parse_word(p)
+            .map(|_| ())
+            .ok_or_else(|| format!("{id}: focused, hover or behind")),
+        "ghost-paste" => crate::action::GhostSpeed::parse_word(p)
+            .map(|_| ())
+            .ok_or_else(|| "ghost-paste speed: instant, borderline, fast or normal".into()),
+        "momentary-mic" => {
+            let mode = p.split_once('\u{00b7}').map_or(p, |(m, _)| m);
+            crate::action::MomentaryMode::parse_word(mode)
+                .map(|_| ())
+                .ok_or_else(|| "momentary-mic mode: flip, talk or mute".into())
+        }
+        "mute" => {
+            let (words, _device) = split_device(p);
+            match words.split_whitespace().find(|w| {
+                !matches!(w.to_ascii_lowercase().as_str(), "mic" | "output" | "out" | "on" | "off" | "toggle")
+            }) {
+                Some(w) => Err(format!("mute: '{w}' isn't one of mic, output, on, off, toggle")),
+                None => Ok(()),
+            }
+        }
         // a key the engine can't resolve to a VK would bind-then-do-nothing; reject it up front.
         "key" => check_key(p),
+        // a typo here used to bind the fallback (a left click, play/pause, lock) instead.
+        "mouse" => mouse_kind(p).map(|_| ()).ok_or_else(|| {
+            "mouse: left / right / middle / back / forward / scroll-left / scroll-right".into()
+        }),
+        "media" => media_kind(p).map(|_| ()).ok_or_else(|| {
+            "media: play-pause / next / prev / stop / vol+ / vol- / mute".into()
+        }),
+        "system" => match p.to_lowercase().as_str() {
+            "" | "lock" | "sleep" | "suspend" => Ok(()),
+            _ => Err("system: lock or sleep".into()),
+        },
+        "scroll-stage" => {
+            if is_dir_word(p) { Ok(()) } else { Err("scroll-stage: up or down".into()) }
+        }
         "clipboard-transform" => {
             let ops = parse_transform_ops(p)?;
             if ops.is_empty() { return Err("clipboard-transform needs at least one operation".into()); }
@@ -919,8 +961,6 @@ pub fn validate_action(id: &str, param: &str) -> Result<(), String> {
         "lighting-layer" => parse_lighting_edit(p)
             .map(|_| ())
             .ok_or_else(|| "lighting-layer needs a valid JSON or TOML operation object".into()),
-        // No argument to validate, like every other unlisted action below — parallel by design.
-        #[allow(clippy::match_same_arms)]
         "undo" => Ok(()),
         // profile: up/down/blank cycles (always ok); a name must be an existing profile.
         "profile" => {
@@ -1136,6 +1176,7 @@ pub fn action_to_palette(a: &Action) -> (&'static str, String) {
             _ => ("noop", String::new()),
         },
         Action::ScrollStageCycle { dir } => ("scroll-stage", dir.label().to_string()),
+        Action::GameMode => ("game-mode", String::new()),
         Action::ProfileCycle { dir } => ("profile", dir.label().to_string()),
         Action::Teleport => ("teleport", String::new()),
         Action::Whiteboard => ("whiteboard", String::new()),
@@ -1152,7 +1193,6 @@ pub fn action_to_palette(a: &Action) -> (&'static str, String) {
         ),
         Action::Banish { pick } => ("banish", pick.label().to_string()),
         Action::Pin { pick } => ("pin", pick.label().to_string()),
-        Action::Fullscreen { pick } => ("fullscreen", pick.label().to_string()),
         Action::Kill { pick } => ("kill", pick.label().to_string()),
         Action::Echo => ("echo", String::new()),
         // CURTAIN — its own top-level entry (panic privacy overlay), no longer under `system`.
@@ -1280,7 +1320,8 @@ pub fn gui_rules_path() -> std::path::PathBuf {
     crate::profile::profiles_dir().join("gui.rules.toml")
 }
 
-/// Load the GUI-authored spine rules (the removable, editable set the Bindings panel owns).
+/// Load the GUI-authored spine rules (the removable, editable set the Bindings panel owns), for
+/// reading. A file that won't parse reads as empty; anything that saves uses [`try_load_gui_rules`].
 pub fn load_gui_rules() -> Vec<Rule> {
     match std::fs::read_to_string(gui_rules_path()) {
         Ok(s) => toml::from_str::<RuleDoc>(&s)
@@ -1330,7 +1371,7 @@ pub fn add_gui_rule(
     action: Action,
     hypershift: bool,
 ) -> Result<AddOutcome, String> {
-    let mut rules = load_gui_rules();
+    let mut rules = try_load_gui_rules()?;
     let layer = hypershift.then(|| "hypershift".to_string());
     if let Some(existing) = rules
         .iter_mut()
@@ -1351,7 +1392,7 @@ pub fn add_gui_rule(
 
 /// Remove the GUI-authored rule at `idx` (an index into [`load_gui_rules`]).
 pub fn remove_gui_rule(idx: usize) -> Result<(), String> {
-    let mut rules = load_gui_rules();
+    let mut rules = try_load_gui_rules()?;
     if idx >= rules.len() {
         return Err("index out of range".into());
     }
@@ -1363,7 +1404,7 @@ pub fn remove_gui_rule(idx: usize) -> Result<(), String> {
 /// lists base + hypershift GUI rules in SEPARATE columns, so a row index in one column is the n-th
 /// rule of that tier — not a flat index into the mixed [`load_gui_rules`] vec. This maps it back.
 pub fn remove_gui_rule_in_tier(n: usize, hypershift: bool) -> Result<(), String> {
-    let rules = load_gui_rules();
+    let rules = try_load_gui_rules()?;
     // find the flat index of the n-th rule whose layer-tier matches.
     let mut seen = 0usize;
     for (i, r) in rules.iter().enumerate() {
@@ -1387,7 +1428,7 @@ pub fn remove_gui_rule_in_tier(n: usize, hypershift: bool) -> Result<(), String>
 /// this is purely how a user ARRANGES their binds — it never changes what fires (each trigger is its
 /// own rule), it just rewrites the row sequence in `gui.rules.toml`.
 pub fn move_gui_rule_in_tier(n: usize, hypershift: bool, dir: i32) -> Result<(), String> {
-    let mut rules = load_gui_rules();
+    let mut rules = try_load_gui_rules()?;
     // flat-vec indices of this tier's rows, in display order (hold-key excluded, exactly as the
     // remover/inverse do — so swapping among them matches what the list shows).
     let tier: Vec<usize> = rules
@@ -1440,7 +1481,7 @@ pub fn edit_gui_rule_in_tier(
     trigger: Trigger,
     action: Action,
 ) -> Result<(), String> {
-    let mut rules = load_gui_rules();
+    let mut rules = try_load_gui_rules()?;
     let mut seen = 0usize;
     let mut target: Option<usize> = None;
     for (i, r) in rules.iter().enumerate() {
@@ -1466,7 +1507,7 @@ pub fn edit_gui_rule_in_tier(
 /// rule is a pure activator (it holds the layer, does nothing itself). Exactly one hold key — setting
 /// a new one replaces the old.
 pub fn set_hypershift_hold(trigger: Trigger) -> Result<(), String> {
-    let mut rules = load_gui_rules();
+    let mut rules = try_load_gui_rules()?;
     rules.retain(|r| !(r.layer.as_deref() == Some("hypershift") && r.action == Action::Noop));
     let mut rule = Rule::new(trigger, Action::Noop);
     rule.layer = Some("hypershift".to_string());
@@ -1476,7 +1517,7 @@ pub fn set_hypershift_hold(trigger: Trigger) -> Result<(), String> {
 
 /// Clear the `HyperShift` hold key (drop its Noop activator). Idempotent.
 pub fn clear_hypershift_hold() -> Result<(), String> {
-    let mut rules = load_gui_rules();
+    let mut rules = try_load_gui_rules()?;
     let before = rules.len();
     rules.retain(|r| !(r.layer.as_deref() == Some("hypershift") && r.action == Action::Noop));
     if rules.len() == before {
@@ -1503,6 +1544,9 @@ pub fn set_sector_action_on(
     action: Action,
     hyper: bool,
 ) -> Result<(), String> {
+    if i >= cast.sectors {
+        return Err(format!("wedge {i} is beyond the wheel's {} sectors", cast.sectors));
+    }
     let vec = if hyper {
         &mut cast.hyper_radial
     } else {
@@ -1565,7 +1609,7 @@ pub fn set_sniper_button(trigger: Trigger, dpi: u16) -> Result<(), String> {
 /// Update the precision DPI of the existing sniper binding in place. `Ok(false)` if nothing is bound
 /// yet (the caller then just remembers the pending dpi for the next bind).
 pub fn set_sniper_dpi(dpi: u16) -> Result<bool, String> {
-    let mut rules = load_gui_rules();
+    let mut rules = try_load_gui_rules()?;
     let mut found = false;
     for r in &mut rules {
         if let Action::Sniper { dpi: d } = &mut r.action {
@@ -1589,7 +1633,7 @@ pub fn unbind_sniper() -> Result<(), String> {
 
 /// Remove every sniper rule (used before a re-bind so exactly one ever exists).
 fn clear_sniper() -> Result<(), String> {
-    let mut rules = load_gui_rules();
+    let mut rules = try_load_gui_rules()?;
     let before = rules.len();
     rules.retain(|r| !matches!(r.action, Action::Sniper { .. }));
     if rules.len() != before {
@@ -1622,6 +1666,7 @@ pub fn variant_name(a: &Action) -> &'static str {
         Action::DpiCycle { .. } => "dpi-cycle",
         Action::DpiSet { .. } => "dpi-set",
         Action::ScrollStageCycle { .. } => "scroll-stage-cycle",
+        Action::GameMode => "game-mode",
         Action::ProfileSwitch { .. } => "profile-switch",
         Action::ProfileCycle { .. } => "profile-cycle",
         Action::Turbo { .. } => "turbo",
@@ -1632,7 +1677,6 @@ pub fn variant_name(a: &Action) -> &'static str {
         Action::Summon { .. } => "summon",
         Action::Banish { .. } => "banish",
         Action::Pin { .. } => "pin",
-        Action::Fullscreen { .. } => "fullscreen",
         Action::Kill { .. } => "kill",
         Action::Echo => "echo",
         Action::Tether { .. } => "tether",
@@ -1707,7 +1751,6 @@ pub fn action_examples() -> Vec<(Action, &'static str)> {
         (Action::Summon { window: "terminal".into(), mode: SummonMode::Toggle }, "summon a window (focus | here | toggle)"),
         (Action::Banish { pick: WindowPick::Focused }, "minimise a window (focused | hover | behind)"),
         (Action::Pin { pick: WindowPick::Focused }, "pin a window on top (focused | hover)"),
-        (Action::Fullscreen { pick: WindowPick::Focused }, "fullscreen a window (focused | hover)"),
         (Action::Kill { pick: WindowPick::Focused }, "force-terminate a window's process (focused | hover)"),
         (Action::Echo, "repeat the last fired action"),
         (Action::Tether { slot: String::new(), mode: TetherMode::Mark }, "warpstone: mark, warp back, release (mark | wormhole)"),
@@ -2478,7 +2521,7 @@ pub(crate) struct TestRoot {
     // Restore the process-wide override before releasing its lock.
     _pin: crate::runroot::RunDirPin,
     _lock: std::sync::MutexGuard<'static, ()>,
-    dir: std::path::PathBuf,
+    pub(crate) dir: std::path::PathBuf,
 }
 
 #[cfg(test)]
@@ -3150,12 +3193,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_unreadable_binds_file_is_never_saved_over() {
+        let _g = cwd_guard();
+        let path = gui_rules_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let body = "[[rules]]\ntrigger = { type = \"from-a-newer-build\" }\n";
+        std::fs::write(&path, body).unwrap();
+        let trigger = Trigger::Input { page: 0x09, usage: 0x05, pid: None };
+        assert!(set_hypershift_hold(trigger.clone()).is_err());
+        assert!(set_sniper_button(trigger.clone(), 400).is_err());
+        assert!(add_gui_rule(trigger, build_action("key", "g"), false).is_err());
+        assert!(clear_hypershift_hold().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body, "the user's binds were overwritten");
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// `add_gui_rule` appends + tags HyperShift correctly — tested in a scoped temp dir guarded by a
     /// process-wide mutex so the cwd change can't race other cwd-using tests.
     #[test]
     fn add_gui_rule_appends_and_tags_layer() {
         let _g = cwd_guard();
-        assert_eq!(load_gui_rules(), []);
+        assert!(load_gui_rules().is_empty());
         let n = add_gui_rule(
             Trigger::Input {
                 page: 0x0C,
@@ -3246,6 +3305,33 @@ mod tests {
         assert_eq!(hyper[0].action, Action::Key { key: "b".into() });
     }
 
+    /// A builder that falls back on an unknown word turns a typo into a different action
+    /// (`kill:hovr` closed the focused app, `system:slep` locked the session). Every palette
+    /// action must refuse a junk word at the front door unless its parameter is free text or it
+    /// takes none, and those two lists are named here, so a new action has to pick a side.
+    #[test]
+    fn a_typo_is_refused_not_turned_into_the_fallback() {
+        const FREE_TEXT: &[&str] = &["pocket", "tether", "glance", "summon", "run", "output-flip", "keys"];
+        const PARAMLESS: &[&str] =
+            &["echo", "whiteboard", "knockback", "teleport", "control", "curtain", "undo", "game-mode", "noop"];
+        let ids: Vec<&str> = ACTION_PALETTE.iter().map(|t| t.0).collect();
+        for named in FREE_TEXT.iter().chain(PARAMLESS) {
+            assert!(ids.contains(named), "'{named}' is no longer a palette action; drop it from the list");
+        }
+        let accepted: Vec<&str> = ids
+            .iter()
+            .copied()
+            .filter(|id| !FREE_TEXT.contains(id) && !PARAMLESS.contains(id))
+            .filter(|id| validate_action(id, "zzqx").is_ok())
+            .collect();
+        assert!(accepted.is_empty(), "these accept a junk word and would bind their fallback: {accepted:?}");
+        for (id, word) in [("kill", "hovr"), ("banish", "behnd"), ("pin", "hover "), ("ghost-paste", "fast"),
+            ("momentary-mic", "talk · headset"), ("mute", "mic on · headset"), ("summon", "code · here")] {
+            let ok = !word.contains("hovr") && !word.contains("behnd");
+            assert_eq!(validate_action(id, word).is_ok(), ok, "{id}:{word}");
+        }
+    }
+
     /// Every GUI-authorable action round-trips: build_action -> action_to_palette -> build_action
     /// is identity, so the edit-shows-current preset can never misrepresent what's on disk.
     #[test]
@@ -3288,6 +3374,14 @@ mod tests {
     /// The strict validation gate rejects what build_action would silently mangle.
     #[test]
     fn validate_action_rejects_junk() {
+        assert!(validate_action("mouse", "rigth").is_err(), "a typo must not bind a left click");
+        assert!(validate_action("media", "volup").is_err());
+        assert!(validate_action("system", "slep").is_err(), "a typo must not bind lock");
+        assert!(validate_action("scroll-stage", "sideways").is_err());
+        for (id, ok) in [("mouse", "right-click"), ("mouse", ""), ("media", "play/pause"), ("media", "vol+"),
+            ("system", "sleep"), ("scroll-stage", "down")] {
+            assert!(validate_action(id, ok).is_ok(), "{id}:{ok}");
+        }
         assert!(validate_action("key", "").is_err(), "empty key param");
         assert!(validate_action("dpi", "abc").is_err(), "non-numeric dpi");
         assert!(validate_action("dpi", "50").is_err(), "out-of-range dpi");
@@ -3374,7 +3468,7 @@ mod tests {
             "noop", "run", "key", "mic-mute", "mic-gain", "mic-gain-set", "output-mute", "output-gain",
             "sequence", "script", "mouse-button", "media", "dpi-cycle", "dpi-set", "scroll-stage-cycle",
             "profile-switch", "profile-cycle", "turbo", "teleport", "whiteboard", "knockback", "glance",
-            "summon", "banish", "pin", "fullscreen", "kill", "echo", "tether", "ghost-paste", "momentary-mic", "sniper",
+            "summon", "banish", "pin", "kill", "echo", "tether", "ghost-paste", "momentary-mic", "sniper",
             "output-flip", "dial", "lighting-layer", "undo", "control", "pocket", "clipboard-transform", "pocket-history", "screenshot", "curtain", "lock", "sleep", "obs",
         ];
         let examples = action_examples();
@@ -3449,7 +3543,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("neuron_clipboard_macro_authoring_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let pin = crate::runroot::RunDirPin::to(&dir);
+        let _pin = crate::runroot::RunDirPin::to(&dir);
         crate::macros::macro_host::write_macro_file("rewrite", "def macro(ctx):\n    return ctx.clipboard\n").unwrap();
         let ops = vec![
             crate::clipboard_transform::TransformOp::Trim,
@@ -3463,7 +3557,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Vec<crate::clipboard_transform::TransformOp>>(&parameter).unwrap(), ops);
         let missing = serde_json::json!([{"op":"macro","id":"missing"}]).to_string();
         assert!(validate_action("clipboard-transform", &missing).unwrap_err().contains("no macro"));
-        drop(pin);
+        drop(_pin);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3509,7 +3603,7 @@ mod tests {
     #[test]
     fn check_action_finds_what_the_gui_validators_find() {
         let refs = Refs { macros: Some(["m1".to_string()].into()), profiles: Some(["game".to_string()].into()) };
-        assert_eq!(check_action(&Action::Key { key: "ctrl+s".into() }, &refs), []);
+        assert!(check_action(&Action::Key { key: "ctrl+s".into() }, &refs).is_empty());
         assert!(has_errors(&check_action(&Action::Key { key: "nonsense".into() }, &refs)));
         assert!(has_errors(&check_action(&Action::DpiSet { dpi: 5 }, &refs)));
         assert!(has_errors(&check_action(&Action::Sequence { steps: vec![] }, &refs)));
@@ -3522,9 +3616,9 @@ mod tests {
             script: crate::action::ScriptRef { id: id.into(), kind: crate::action::ScriptKind::Python },
         };
         assert!(has_errors(&check_action(&script("gone"), &refs)));
-        assert_eq!(check_action(&script("m1"), &refs), []);
+        assert!(check_action(&script("m1"), &refs).is_empty());
         assert!(has_errors(&check_action(&Action::ProfileSwitch { name: "nope".into() }, &refs)));
-        assert_eq!(check_action(&Action::ProfileSwitch { name: "game".into() }, &refs), []);
+        assert!(check_action(&Action::ProfileSwitch { name: "game".into() }, &refs).is_empty());
         let nested = Action::Sequence { steps: vec![step(Action::Key { key: "bogus".into() }, 0, 0)] };
         let issues = check_action(&nested, &refs);
         assert!(issues[0].message.starts_with("step 1:"), "{issues:?}");
@@ -3549,7 +3643,7 @@ mod tests {
         assert!(anonymous.iter().any(|i| i.severity == Severity::Warning && i.message.contains("@pid")), "{anonymous:?}");
         assert!(!has_errors(&anonymous), "a warning never blocks a write");
         let scoped = crate::registry::CanonicalPid::of(0x0221);
-        assert_eq!(check_rule(&Rule::new(macro_key(Some(scoped)), Action::Echo), &refs), []);
+        assert!(check_rule(&Rule::new(macro_key(Some(scoped)), Action::Echo), &refs).is_empty());
     }
 
     #[test]
@@ -3633,7 +3727,7 @@ mod tests {
         assert!(rename_gesture("missing", "x").is_err());
         assert_eq!(CastConfig::load().gestures.get("alpha"), Some(&Action::Echo), "the binding followed");
         delete_gesture("alpha").unwrap();
-        assert_eq!(CastConfig::load().gestures.len(), 0);
+        assert!(CastConfig::load().gestures.is_empty());
         assert_eq!(crate::gesture::Vault::load().templates.len(), 1);
         assert!(delete_gesture("alpha").is_err());
         assert_eq!(clear_gestures().unwrap(), 1);

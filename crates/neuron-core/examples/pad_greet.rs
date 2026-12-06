@@ -30,7 +30,7 @@ fn main() -> anyhow::Result<()> {
                 let mut out = step.out.clone();
                 out.resize(usize::from(i.output_len), 0);
                 let w = t.write_output(&out);
-                println!("  -> {:02x?} {}", step.out, if w.is_ok() { "" } else { "(write failed)" });
+                println!("  -> {:02x?} {}", &step.out, if w.is_ok() { "" } else { "(write failed)" });
                 let until = std::time::Instant::now() + std::time::Duration::from_millis(400);
                 while std::time::Instant::now() < until {
                     if let Ok(n) = t.read_input(&mut buf, 50) {

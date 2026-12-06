@@ -47,8 +47,11 @@ anyhow.workspace = true
 # graphics support. NEURON_RENDERER=software selects the latter explicitly. Slint's
 # selector can fall back during backend construction, but graphics initialization can
 # fail later when the window opens, so selection is not a driver compatibility test.
-slint = { version = "1.16", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-femtovg", "renderer-software"] }
-image = { version = "0.25", default-features = false, features = ["png", "gif"] }
+slint = { version = "=1.19.0", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-femtovg", "renderer-software"] }
+# webp/jpeg: release-notes images (docs/media is webp), decoded off the UI thread.
+image = { version = "0.25", default-features = false, features = ["png", "gif", "webp", "jpeg"] }
+# image's own WebP decoder, for an animation's length from its headers without decoding frames
+image-webp = "0.2"
 cpal.workspace = true
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
@@ -78,6 +81,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Registry",          # SHELLEXECUTEINFOW dependency in windows-sys.
     "Win32_System_Ole",
     "Win32_Foundation",
+    "Win32_Globalization",           # Compare full UTF-16 process paths without lossy decoding.
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
     "Win32_UI_WindowsAndMessaging",
@@ -96,19 +100,32 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Recovery",           # RegisterApplicationRestart — OS respawns us after a crash
     "Win32_System_Diagnostics_Debug",  # SetUnhandledExceptionFilter — native faults leave a trace
     "Win32_System_Kernel",             # EXCEPTION_POINTERS/CONTEXT for the SEH filter
+    "Win32_System_WindowsProgramming", # QueryUnbiasedInterruptTime — heartbeat ages exclude sleep
+    "Wdk_System_SystemInformation",    # NtQuerySystemInformation — a stall dump reads the silent thread's state
     # synapse purge: stop respawning services, then terminate every process
     "Win32_System_Diagnostics_ToolHelp", # CreateToolhelp32Snapshot — enumerate live processes by name
+    "Win32_System_RemoteDesktop",        # ProcessIdToSessionId — scope shutdown to this logon session.
     "Win32_System_Services",           # SCM: stop RzActionSvc/Razer Synapse Service/… so they can't respawn
     "Win32_Security",                  # OpenProcessToken/TokenElevation — are we elevated
+    # stdout/stderr pipes neuron drains itself, so a closed launcher pipe can't panic a print
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
 ] }
 
 [build-dependencies]
-slint-build = "1.16"
+slint-build = "=1.19.0"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1" # Embed neuron's mark as the executable's icon.
 
 [features]
 default = []
+# A Steam build: Steam updates the app, so the self-updater stays off.
+steam = []
 # Opt-in experimental WGPU UI renderer; layered overlays and materials remain CPU paths.
-wgpu-renderer = ["slint/renderer-femtovg-wgpu", "slint/unstable-wgpu-28"]
+wgpu-renderer = ["slint/renderer-femtovg-wgpu", "slint/unstable-wgpu-29"]
 
 [dev-dependencies]
 proptest = "1"

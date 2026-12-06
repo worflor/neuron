@@ -40,7 +40,7 @@ impl Rect {
     pub fn dimensions(self) -> Result<(u32, u32), &'static str> {
         let width = i64::from(self.right) - i64::from(self.left);
         let height = i64::from(self.bottom) - i64::from(self.top);
-        if width <= 0 || height <= 0 || width > i64::from(u32::MAX) || height > i64::from(u32::MAX) {
+        if width <= 0 || height <= 0 || width > u32::MAX as i64 || height > u32::MAX as i64 {
             return Err("capture rectangle is empty or invalid");
         }
         let (width, height) = (width as u32, height as u32);
@@ -53,83 +53,6 @@ impl Rect {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pixels { pub width: u32, pub height: u32, pub bgra: Vec<u8> }
 
-/// Crop `pixels` to `rect`, in the pixels' own coordinates.
-///
-/// Pure, and the only geometry a Linux region capture needs: the grab on every desktop here is a full
-/// screen (no compositor will hand out a sub-rectangle of one), and the rect the user dragged is the only
-/// thing that says which part of it they meant. A rect outside the image is an ERROR rather than an empty
-/// image, because an empty capture that reports success is the one result nobody can use.
-///
-/// The rect is intersected with the image, so a drag that ran off the edge — which the selector allows, and
-/// must, since the pointer can leave the screen — captures what is actually there.
-pub fn crop(pixels: &Pixels, rect: Rect) -> Result<Pixels, String> {
-    let image = Rect { left: 0, top: 0, right: pixels.width as i32, bottom: pixels.height as i32 };
-    let rect = rect
-        .intersection(image)
-        .map_err(|_| "the selected region is entirely outside the captured image".to_string())?;
-    let (width, height) = rect
-        .dimensions()
-        .map_err(|error| format!("the selected region is {error}"))?;
-    let mut bgra = Vec::with_capacity((width as usize) * (height as usize) * 4);
-    for row in rect.top as u32..(rect.top as u32 + height) {
-        let start = (row * pixels.width + rect.left as u32) as usize * 4;
-        let end = start + (width as usize) * 4;
-        let Some(slice) = pixels.bgra.get(start..end.min(pixels.bgra.len())) else {
-            return Err("the selected region runs past the captured image".into());
-        };
-        bgra.extend_from_slice(slice);
-    }
-    Ok(Pixels { width, height, bgra })
-}
-
-/// The first screenshot path that would actually work on this session, named for the interface and
-/// for a seam report.
-///
-/// The order is by fidelity and then by quietness: the GNOME Desktop Bridge is exact and silent;
-/// a compositor's own screenshot tool is exact on that compositor; an X11 session can be read
-/// directly; and the portal is last because it asks the user. `"none"` is the honest answer when
-/// this build has no path for the session it is running in — which is what a caller must show
-/// rather than letting a click report a capture that never happened.
-#[cfg(target_os = "linux")]
-#[must_use]
-pub fn linux_capture_path() -> &'static str {
-    // The SAME table the capture dispatches on, so a name cannot appear here without an arm behind
-    // it. The old version named grim and spectre on any machine that merely had them on PATH, while
-    // the only implemented backend was the bridge — so the report said "ready" and a click failed.
-    match crate::screenshot_tools::first() {
-        Some(path) => path.name,
-        None => "none",
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-#[must_use]
-pub fn linux_capture_path() -> &'static str {
-    "platform-specific"
-}
-
-/// Whether `name` is on PATH. One lookup, no shell — the seam report and the compositor probes both
-/// need this, and neither may run a shell to find out.
-#[must_use]
-pub fn which(name: &str) -> Option<std::path::PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|candidate| is_executable(candidate))
-}
-
-fn is_executable(path: &std::path::Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
-    }
-}
-
 /// Run one screenshot action. `path` is created exclusively so an existing file is never replaced.
 pub fn capture(target: CaptureTarget, path: Option<&str>, clipboard: bool) -> String {
     #[cfg(windows)]
@@ -139,21 +62,11 @@ pub fn capture(target: CaptureTarget, path: Option<&str>, clipboard: bool) -> St
     capture_resolved(target, window_rect, path, clipboard)
 }
 
-/// Run one capture on the platform backend and hand the finished image to [`commit_capture`], which
-/// owns everything that is NOT the grab: the exclusive save, the clipboard commit, and the result
-/// line. Split that way because the two backends end in different bytes — a GDI blit on Windows, a
-/// GNOME shell extension's PNG on Linux — while the guarantees around them stay identical.
 fn capture_resolved(target: CaptureTarget, window_rect: Option<Rect>, path: Option<&str>, clipboard: bool) -> String {
     if !crate::action::input_armed() { return "screenshot [disarmed]".into(); }
     if !clipboard && path.is_none() { return "screenshot: choose the clipboard or a PNG path".into(); }
     #[cfg(not(windows))]
-    {
-        let _ = window_rect; // no retained window handle off-Windows — see `screenshot_linux`
-        #[cfg(target_os = "linux")]
-        { crate::screenshot_linux::capture(target, path, clipboard) }
-        #[cfg(not(target_os = "linux"))]
-        { let _ = (target, path, clipboard); return "screenshot: capture is unsupported on this platform".into(); }
-    }
+    { let _ = (target, path, clipboard); return "screenshot: capture is unsupported on this platform".into(); }
     #[cfg(windows)]
     {
         let rect = match target {
@@ -165,86 +78,50 @@ fn capture_resolved(target: CaptureTarget, window_rect: Option<Rect>, path: Opti
         if !crate::action::input_armed() { return "screenshot [disarmed]".into(); }
         let (width, height) = match rect.dimensions() { Ok(dims) => dims, Err(error) => return format!("screenshot: {error}") };
         let pixels = match windows::capture_rect(rect, width, height) { Some(pixels) => pixels, None => return "screenshot: screen capture failed".into() };
-        // Encoded only when a file was asked for: a clipboard-only capture never needed a PNG, so
-        // an encoder failure must not take the clipboard copy down with it.
-        let (png, png_error) = if path.is_some() {
+        let mut file_error = None;
+        let saved_path = if let Some(requested_path) = path {
+            if !crate::action::input_armed() { return "screenshot [disarmed]".into(); }
             match encode_png(&pixels) {
-                Ok(png) => (Some(png), None),
-                Err(error) => (None, Some(format!("PNG encoding failed: {error}"))),
+                Ok(png) => {
+                    let result = if requested_path.is_empty() {
+                        save_default(&png)
+                    } else {
+                        let path = PathBuf::from(requested_path);
+                        save_exclusive(&path, &png).map(|()| path)
+                    };
+                    match result { Ok(path) => Some(path), Err(error) => { file_error = Some(error); None } }
+                }
+                Err(error) => { file_error = Some(format!("PNG encoding failed: {error}")); None }
             }
-        } else {
-            (None, None)
-        };
-        // CF_DIB (8): the format every Windows clipboard reader understands for a bitmap.
-        let image = to_dib(&pixels).map(|dib| (8u32, dib));
-        commit_capture(png, png_error, width, height, path, clipboard, image)
-    }
-}
-
-
-/// Commit a finished capture: save the PNG where asked (never overwriting), put the image on the
-/// clipboard if asked, and report what happened. `image` is the clipboard payload in whatever form
-/// THIS platform's clipboard speaks — a DIB on Windows, the PNG's own bytes under
-/// the Linux `image/png` pocket id — so the clipboard commit stays one piece of policy rather than
-/// two copies of it.
-pub(crate) fn commit_capture(
-    png: Option<Vec<u8>>,
-    png_error: Option<String>,
-    width: u32,
-    height: u32,
-    path: Option<&str>,
-    clipboard: bool,
-    image: Option<(u32, Vec<u8>)>,
-) -> String {
-    // An encoder that failed is a FILE failure, not a capture failure: the image is still on screen
-    // and may still go to the clipboard.
-    let mut file_error = png_error;
-    let saved_path = if let Some(requested_path) = path {
-        if !crate::action::input_armed() { return "screenshot [disarmed]".into(); }
-        let saved = png.map(|png| {
-            if requested_path.is_empty() {
-                save_default(&png)
-            } else {
-                let path = PathBuf::from(requested_path);
-                save_exclusive(&path, &png).map(|()| path)
-            }
-        });
-        // `None` here means the encoder already failed and `file_error` says so.
-        match saved {
-            Some(Ok(path)) => Some(path),
-            Some(Err(error)) => { file_error = Some(error); None }
-            None => None,
+        } else { None };
+        if !clipboard && file_error.is_some() {
+            return format!("screenshot: {}", file_error.unwrap_or_default());
         }
-    } else { None };
-    if !clipboard && file_error.is_some() {
-        return format!("screenshot: {}", file_error.unwrap_or_default());
-    }
-    if clipboard {
-        let Some((clip_id, bytes)) = image else {
-            return capture_failure_with_file("clipboard format is unavailable on this platform", saved_path.as_deref(), file_error.as_deref());
-        };
-        let (original, sequence) = match crate::pocket::snapshot_for_action() {
-            Ok(snapshot) => snapshot,
-            Err("busy") => return capture_failure_with_file("clipboard is busy", saved_path.as_deref(), file_error.as_deref()),
-            Err("unsupported") => return capture_failure_with_file("clipboard format cannot be preserved", saved_path.as_deref(), file_error.as_deref()),
-            Err(_) => return capture_failure_with_file("clipboard is unavailable", saved_path.as_deref(), file_error.as_deref()),
-        };
-        if !crate::action::input_armed() { return capture_failure_with_file("disarmed before clipboard commit", saved_path.as_deref(), file_error.as_deref()); }
-        let replacement = crate::pocket::Pocket { formats: vec![crate::pocket::ClipFormat { id: clip_id, bytes }] };
-        if let Err(error) = crate::pocket::replace_at_sequence(&replacement, &original, sequence) {
-            let failure = match error {
-                "changed" => "clipboard changed; capture not copied",
-                "disarmed" => "clipboard write disarmed",
-                "write-failed" => "clipboard write failed; original restored",
-                "rollback-failed" => "clipboard write and rollback failed; contents may be incomplete",
-                _ => "clipboard is busy; capture not copied",
+        if clipboard {
+            let (original, sequence) = match crate::pocket::snapshot_for_action() {
+                Ok(snapshot) => snapshot,
+                Err("busy") => return capture_failure_with_file("clipboard is busy", saved_path.as_deref(), file_error.as_deref()),
+                Err("unsupported") => return capture_failure_with_file("clipboard format cannot be preserved", saved_path.as_deref(), file_error.as_deref()),
+                Err(_) => return capture_failure_with_file("clipboard is unavailable", saved_path.as_deref(), file_error.as_deref()),
             };
-            return capture_failure_with_file(failure, saved_path.as_deref(), file_error.as_deref());
+            if !crate::action::input_armed() { return capture_failure_with_file("disarmed before clipboard commit", saved_path.as_deref(), file_error.as_deref()); }
+            let dib = match to_dib(&pixels) { Some(dib) => dib, None => return capture_failure_with_file("DIB conversion failed", saved_path.as_deref(), file_error.as_deref()) };
+            let replacement = crate::pocket::Pocket { formats: vec![crate::pocket::ClipFormat { id: 8, bytes: dib }] };
+            if let Err(error) = crate::pocket::replace_at_sequence(&replacement, &original, sequence) {
+                let failure = match error {
+                    "changed" => "clipboard changed; capture not copied",
+                    "disarmed" => "clipboard write disarmed",
+                    "write-failed" => "clipboard write failed; original restored",
+                    "rollback-failed" => "clipboard write and rollback failed; contents may be incomplete",
+                    _ => "clipboard is busy; capture not copied",
+                };
+                return capture_failure_with_file(failure, saved_path.as_deref(), file_error.as_deref());
+            }
         }
+        let where_to = if let Some(path) = saved_path { format!(" saved to {}", path.display()) } else { String::new() };
+        format!("screenshot {}×{}{}{}{}", width, height, if clipboard { " copied" } else { "" }, where_to,
+            file_error.map_or(String::new(), |error| format!("; PNG output failed: {error}")))
     }
-    let where_to = if let Some(path) = saved_path { format!(" saved to {}", path.display()) } else { String::new() };
-    format!("screenshot {width}×{height}{}{}{}", if clipboard { " copied" } else { "" }, where_to,
-        file_error.map_or(String::new(), |error| format!("; PNG output failed: {error}")))
 }
 
 fn capture_failure(reason: &str, saved_path: Option<&std::path::Path>) -> String {
@@ -314,12 +191,12 @@ fn resolve_window_target(
     }
 }
 
-pub fn encode_png(pixels: &Pixels) -> Result<Vec<u8>, String> {
+fn encode_png(pixels: &Pixels) -> Result<Vec<u8>, String> {
     let expected = usize::try_from(pixels.width).ok().and_then(|w| usize::try_from(pixels.height).ok().and_then(|h| w.checked_mul(h))).and_then(|n| n.checked_mul(4))
         .filter(|bytes| *bytes <= MAX_CAPTURE_BYTES).ok_or_else(|| "invalid pixel dimensions".to_string())?;
     if pixels.bgra.len() != expected { return Err("pixel buffer does not match dimensions".into()); }
     let mut rgb = Vec::with_capacity((pixels.width as usize).saturating_mul(pixels.height as usize).saturating_mul(3));
-    for bgra in pixels.bgra.as_chunks::<4>().0 { rgb.extend_from_slice(&[bgra[2], bgra[1], bgra[0]]); }
+    for bgra in pixels.bgra.chunks_exact(4) { rgb.extend_from_slice(&[bgra[2], bgra[1], bgra[0]]); }
     let mut output = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut output, pixels.width, pixels.height);
@@ -331,9 +208,6 @@ pub fn encode_png(pixels: &Pixels) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
-// DIB bytes exist for the Windows clipboard arm alone; the round-trip test below pins the
-// encoder on every platform, so off-Windows this exists for its test alone.
-#[cfg(any(windows, test))]
 fn to_dib(pixels: &Pixels) -> Option<Vec<u8>> {
     let (width, height) = (i32::try_from(pixels.width).ok()?, i32::try_from(pixels.height).ok()?);
     if pixels.bgra.len() != (pixels.width as usize).checked_mul(pixels.height as usize)?.checked_mul(4)? { return None; }
@@ -349,7 +223,7 @@ fn to_dib(pixels: &Pixels) -> Option<Vec<u8>> {
     out.extend_from_slice(&0i32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    for pixel in pixels.bgra.as_chunks::<4>().0 { out.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]); }
+    for pixel in pixels.bgra.chunks_exact(4) { out.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]); }
     Some(out)
 }
 
@@ -360,32 +234,6 @@ fn default_path() -> PathBuf {
 
 fn chrono_free_timestamp() -> String {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().to_string()
-}
-
-/// Decode PNG bytes into [`Pixels`], or `None` when the bytes are not an image this can use.
-///
-/// Shared with the compositor-tool capture arms: the bridge path brings back decoded pixels, and the
-/// tool paths bring back PNG files, and the two have to meet at the same shape — with the same
-/// verification, which is that the decode itself fails on anything that is not a real image.
-#[must_use]
-pub fn png_to_pixels(bytes: &[u8]) -> Option<Pixels> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    let mut reader = decoder.read_info().ok()?;
-    let mut data = vec![0; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut data).ok()?;
-    if info.color_type != png::ColorType::Rgb || info.bit_depth != png::BitDepth::Eight {
-        // Only 8-bit RGB is what the rest of the pipeline writes DIBs and clipboard images from; a
-        // tool that wrote RGBA or 16-bit is not silently misread as if it were RGB.
-        return None;
-    }
-    let width = info.width;
-    let height = info.height;
-    // RGB → BGRA, which is the one layout every consumer here expects.
-    let mut bgra = Vec::with_capacity(data.len() / 3 * 4);
-    for pixel in data.as_chunks::<3>().0 {
-        bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
-    }
-    Some(Pixels { width, height, bgra })
 }
 
 fn save_exclusive(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
@@ -407,7 +255,7 @@ fn save_default(bytes: &[u8]) -> Result<PathBuf, String> {
         let path = base.with_file_name(name);
         match save_exclusive(&path, bytes) {
             Ok(()) => return Ok(path),
-            Err(error) if error.starts_with("file already exists:") => {},
+            Err(error) if error.starts_with("file already exists:") => continue,
             Err(error) => return Err(error),
         }
     }
@@ -426,7 +274,7 @@ where F: Fn() -> Option<Rect> + Send + Sync + 'static {
     *REGION_SELECTOR.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::sync::Arc::new(selector));
 }
 
-pub fn select_region() -> Option<Rect> {
+fn select_region() -> Option<Rect> {
     let selector = REGION_SELECTOR.get()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()?;
     selector()
 }

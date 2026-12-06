@@ -4,13 +4,16 @@
 // See ../../../LICENSE.md.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::float_cmp, clippy::drop_non_drop, clippy::field_reassign_with_default))]
+// Windows `Instant` counts from boot, so `Instant - Duration` panics early in a session; use
+// `timing::ago`. This crate does not inherit the workspace lint table, so the guard lives here.
+#![cfg_attr(not(test), warn(clippy::unchecked_time_subtraction))]
 
 //! Neuron — open, lightweight control for Razer devices. The anti-Synapse.
 //!
 //! Design principle: **semantics in code, wiring in data**. Capability *types* live in
 //! Rust (typed, testable); every device-specific detail (VID/PIDs, transaction-id,
 //! command class/id, control interface) lives in `devices/*.toml`. New device = plug it
-//! in: [`synth`] probes its getter space and writes `devices/auto/<pid>.toml` for it
+//! in: [`synth`] probes its getter space and writes `devices/auto/<dialect>-<pid>.toml` for it
 //! automatically — the TOML is per-device *config* (editable, curatable), not a
 //! prerequisite for discovery.
 //!
@@ -32,7 +35,9 @@ pub mod action;
 pub mod analog;
 pub mod app;
 pub mod app_focus;
+pub mod assist;
 pub mod badge;
+pub mod atlas;
 pub mod audio;
 pub mod audio_level;
 pub mod audio_spectrum;
@@ -40,63 +45,23 @@ pub mod authoring;
 pub mod backup;
 pub mod bindings;
 pub mod buttons;
+pub mod calibrate;
 pub mod capability;
 pub mod capture;
-#[cfg(target_os = "linux")]
-pub mod bridge;
 pub mod cast;
 pub mod clipboard;
-
-/// The suite's lock for process-global seams.
-///
-/// Several seams in this crate are process-global by nature — the IPC spawn policy
-/// ([`ipc`]), the GNOME Desktop Bridge transport ([`bridge`]), the desktop-act command recorder
-/// ([`desktop_act`]) — because that is the only shape a real desktop has. Tests that install one of
-/// them take THIS lock, and the lock is the reason there is one: two guards over one global is a
-/// flake that presents as a product bug, and a test that silently runs against another test's stub is
-/// how a broken reply parser stays green.
-///
-/// Test-only: every user is inside `#[cfg(test)]` in this crate, and no `tests/` integration test
-/// takes it (the earlier comment claimed one did; none does). Gated so the seam lock does not ship in
-/// release — the same rule `ipc`'s transport seam follows.
-#[cfg(test)]
-#[doc(hidden)]
-pub mod testkit {
-    use std::sync::{Mutex, OnceLock};
-
-    /// Take it before installing a process-global seam, and hold it for the whole test.
-    pub fn seam_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-/// One bounded subprocess helper for every Linux seam that shells out (see [`ipc`]).
-pub mod ipc;
 pub mod clipboard_transform;
-#[cfg(target_os = "linux")]
-pub(crate) mod clipboard_linux;
 pub mod confirm;
+pub mod compat;
 pub mod controls;
 pub mod curtain;
+pub mod defcheck;
 pub mod device;
-#[cfg(target_os = "linux")]
-pub mod desktop;
-#[cfg(target_os = "linux")]
-pub mod desktop_act;
-#[cfg(target_os = "linux")]
-pub mod screenshot_tools;
-#[cfg(target_os = "linux")]
-pub mod desktop_verify;
-#[cfg(target_os = "linux")]
-pub mod pad_linux;
-#[cfg(target_os = "linux")]
-pub mod pad_rumble_linux;
-#[cfg(target_os = "linux")]
-pub mod x11_wm;
 pub mod dialect;
 pub mod dpi_origin;
+pub mod devcheck;
+pub mod dynlight;
+pub mod family;
 pub mod discover;
 pub mod effects;
 pub mod engine;
@@ -113,25 +78,26 @@ pub mod glyph;
 pub mod haptics;
 pub mod gwyph;
 pub mod hidpp;
+pub mod via;
 pub mod honesty;
 pub mod hook;
 pub mod import;
 pub mod intent;
 pub mod knob;
 pub mod intercept;
-#[cfg(target_os = "linux")]
-pub mod linux_input;
 pub mod latency;
 pub mod livesync;
 pub mod layers;
 pub mod layout;
 pub mod lighting;
+pub mod lightprobe;
 pub mod logos;
 pub mod macros;
 pub mod manage;
 pub mod mic_state;
 pub mod obs_hook;
 pub mod pad;
+pub mod pairing;
 pub mod pattern;
 pub mod pocket;
 pub mod prof;
@@ -139,6 +105,7 @@ pub mod profile;
 pub mod protocol;
 pub mod radial;
 pub mod registry;
+pub mod report;
 pub mod rhythm;
 pub mod runroot;
 pub mod salvage;
@@ -146,14 +113,13 @@ pub mod safety;
 pub mod session_undo;
 pub mod scene;
 pub mod screenshot;
-#[cfg(target_os = "linux")]
-mod screenshot_linux;
 pub mod screen_ambient;
 pub mod sensors;
 pub mod setup;
 pub mod shapes;
 pub mod spectrum;
 pub mod spellweaving;
+pub mod stacksense;
 pub mod synapse;
 pub mod synth;
 pub mod sys_stats;
@@ -161,6 +127,9 @@ pub mod timing;
 pub mod tone;
 pub mod transport;
 pub mod twin;
+pub mod update;
+pub mod palettes;
+pub mod share;
 pub mod user_effects;
 pub mod vitals;
 pub mod worker;

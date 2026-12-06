@@ -120,8 +120,8 @@ impl Layout {
                 "left_y" => pad.left_y = v,
                 "right_x" => pad.right_x = v,
                 "right_y" => pad.right_y = v,
-                "left_trigger" => pad.left_trigger = f32::midpoint(v, 1.0),
-                "right_trigger" => pad.right_trigger = f32::midpoint(v, 1.0),
+                "left_trigger" => pad.left_trigger = (v + 1.0) / 2.0,
+                "right_trigger" => pad.right_trigger = (v + 1.0) / 2.0,
                 _ => return None,
             }
         }
@@ -148,7 +148,7 @@ impl Layout {
 }
 
 fn button_index(name: &str) -> Option<u16> {
-    use button::{SOUTH, EAST, WEST, NORTH, LEFT_SHOULDER, RIGHT_SHOULDER, BACK, START, LEFT_STICK, RIGHT_STICK, DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT, HOME, CAPTURE};
+    use button::*;
     Some(match name {
         "south" => SOUTH,
         "east" => EAST,
@@ -271,7 +271,7 @@ pub fn wake_silent_pads() {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .and_then(|m| m.get(&(i.vid, i.pid)).map(std::time::Instant::elapsed))
+            .and_then(|m| m.get(&(i.vid, i.pid)).map(|t| t.elapsed()))
             .is_none_or(|e| e > std::time::Duration::from_secs(2));
         if !silent {
             continue;
@@ -299,7 +299,7 @@ mod tests {
 
     #[test]
     fn every_shipped_layout_parses_and_validates() {
-        assert_ne!(EMBEDDED.len(), 0);
+        assert!(!EMBEDDED.is_empty());
         for src in EMBEDDED {
             let l: Layout = toml::from_str(src).unwrap();
             l.validate().unwrap();

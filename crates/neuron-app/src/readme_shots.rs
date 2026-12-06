@@ -8,6 +8,10 @@
 //! read), `SLINT_BACKEND=winit-software` and `SLINT_SCALE_FACTOR=2` for the window scenes:
 //! `NEURON_SHOT_SCENE=<device|lighting|input|weave|system|profiles> NEURON_SHOT_OUT=<png>
 //! cargo test -p neuron-app --bin neuron-app -- --ignored --exact readme_shots::shot`.
+//! `NEURON_SHOT_GRADIENT=1` renders a three-stop Uniform palette in the lighting scene.
+//! The `layers` scene is the lighting page with Wildlife buried over Tidepool; `NEURON_SHOT_LAYERS`
+//! picks the moment: `before` (the trouble and its fixes), `preview` (the first fix playing on the
+//! board) or `after` (that fix kept).
 //! `overlay_radial`, `overlay_glyph` and `notif_cards` dump the real overlay renderer's frames into the
 //! directory named by `NEURON_SHOT_OUT`. Seeded state is demo data; devices are phantoms. The
 //! `docs/media` images are these renders composed over a wallpaper crop with Pillow (not committed).
@@ -33,7 +37,11 @@ fn mock_bus() {
     naga.info.usage_page = 0x0001;
     naga.info.usage = 0x0002;
     bus.with(naga);
-    let mut kb = MockDevice::razer(0x0221, "Razer BlackWidow Chroma V2").answering(0x00, 0x81, &[2, 0]);
+    // the board neuron holds in driver mode, as the real one answers (ledger razer/00/84, razer/00/04)
+    let mut kb = MockDevice::razer(0x0221, "Razer BlackWidow Chroma V2")
+        .answering(0x00, 0x81, &[2, 0])
+        .answering(0x00, 0x84, &[0x03, 0x00])
+        .answering(0x00, 0x04, &[0x03, 0x00]);
     kb.info.usage_page = 0x0001;
     kb.info.usage = 0x0002;
     bus.with(kb);
@@ -72,12 +80,16 @@ fn shot() {
 
     mock_bus();
     let app = AppWindow::new().unwrap();
+    // as main does: the lighting worker publishes its frames through this handle
+    crate::glue::install_ui(app.as_weak());
     app.window().set_size(slint::LogicalSize::new(w, h));
     app.show().unwrap();
     let weak = app.as_weak();
     slint::Timer::single_shot(Duration::from_millis(300), move || {
         let app = weak.upgrade().unwrap();
-        std::mem::forget(crate::glue::install(&app));
+        let shared = crate::glue::install(&app);
+        SHARED.with(|s| *s.borrow_mut() = Some(shared.clone()));
+        std::mem::forget(shared);
         app.global::<State>().invoke_refresh_devices();
         let weak2 = app.as_weak();
         let scene2 = scene.clone();
@@ -118,9 +130,45 @@ fn shot() {
     app.run().unwrap();
 }
 
+thread_local! {
+    static SHARED: std::cell::RefCell<Option<crate::glue::SharedRt>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Wildlife at full strength over Tidepool, as a look added by hand might sit: stack sense finds
+/// Tidepool buried and offers fixes.
+fn seed_layers(app: &AppWindow, moment: &str) {
+    let st = app.global::<State>();
+    let Some(shared) = SHARED.with(|s| s.borrow().clone()) else { return };
+    {
+        let mut state = shared.borrow_mut();
+        let mut wildlife = neuron::pattern::preset_layer("wildlife").unwrap();
+        wildlife.blend = neuron::effects::Blend::Normal;
+        wildlife.opacity = 1.0;
+        state.light_layers = vec![neuron::pattern::preset_layer("tidepool").unwrap(), wildlife];
+        state.selected_layer = 1;
+    }
+    crate::glue::refresh_layers(app, &shared);
+    let offer = st.get_light_sense_offers().row_data(0).map(|o| o.offer);
+    match (moment, offer) {
+        ("preview", Some(o)) => st.invoke_light_sense_preview(o),
+        ("after", Some(o)) => {
+            st.invoke_light_sense_preview(o);
+            st.invoke_light_sense_accept(o);
+        }
+        _ => {}
+    }
+}
+
 fn save_snapshot(app: &AppWindow, path: &str) {
+    if env("NEURON_SHOT_SCENE").as_deref() == Some("lighting") && env("NEURON_SHOT_GRADIENT").is_some() {
+        let st = app.global::<State>();
+        assert_eq!(st.get_light_stops().row_count(), 3, "gradient must survive device restoration and persistence");
+        let pixels = st.get_grid_px();
+        let first = pixels.row_data(0).unwrap();
+        assert!((1..pixels.row_count()).any(|i| pixels.row_data(i).unwrap() != first), "preview must contain a gradient");
+    }
     let shot = app.window().take_snapshot().unwrap();
-    let rgb: Vec<u8> = shot.as_bytes().as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let rgb: Vec<u8> = shot.as_bytes().chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
     image::save_buffer(path, &rgb, shot.width(), shot.height(), image::ColorType::Rgb8).unwrap();
 }
 
@@ -136,23 +184,27 @@ fn select_and_open(app: &AppWindow, scene: &str) {
     let st = app.global::<State>();
     let (page, view) = match scene {
         "device" | "profiles" => (0, 0),
-        "lighting" => (1, 0),
+        "lighting" | "layers" => (1, 0),
         "input" | "macro" | "controllers" => (2, 0),
         "weave" => (2, 1),
         "system" => (3, 0),
         _ => (scene.parse().unwrap_or(0), 0),
     };
-    let dev = if scene == "lighting" { "BlackWidow" } else { "Naga" };
+    let lit = matches!(scene, "lighting" | "layers");
+    let dev = if lit { "BlackWidow" } else { "Naga" };
     st.invoke_select_device(device_index(app, dev));
     st.set_page(page);
     st.set_input_view(view);
-    if scene == "lighting" {
+    if lit {
         st.set_window_shown(true);
-        st.invoke_pick_tile("aurora".into());
+        let gradient = env("NEURON_SHOT_GRADIENT").is_some();
+        st.invoke_pick_tile(if gradient { "static" } else { "aurora" }.into());
         let weak = app.as_weak();
         let ticker = slint::Timer::default();
         ticker.start(slint::TimerMode::Repeated, Duration::from_millis(80), move || {
             if let Some(app) = weak.upgrade() {
+                // the panel reports which previews are on screen; only those are rendered
+                app.invoke_sample_light_demand();
                 app.global::<State>().invoke_preview_tick();
             }
         });
@@ -162,8 +214,96 @@ fn select_and_open(app: &AppWindow, scene: &str) {
 
 /// Demo state layered over whatever the real glue produced. Applied last so a background scan or
 /// seed cannot overwrite it before the snapshot.
+/// The second picker at one of its moments, with the Luma-T Neuron ships, on Tidepool's palette:
+/// `suggest` (an edit, its suggestions, the first on show as a draft), `roll` (the drawer open, a
+/// roll on show), `ask` (asked about a palette at rest: reaches) or `guide` (the Spectrum guide's
+/// Suggestions section).
+fn seed_picker(app: &AppWindow, moment: &str) {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    let st = app.global::<State>();
+    crate::glue::colorsense::use_builtin_model();
+    st.invoke_set_picker_v2(true);
+    st.invoke_pick_tile("tidepool".into());
+    st.set_light_sel_stop(1);
+    st.invoke_picker_sync();
+    let click = |x: f32, y: f32| {
+        let at = slint::LogicalPosition::new(x, y);
+        app.window().dispatch_event(WindowEvent::PointerPressed { position: at, button: PointerEventButton::Left });
+        app.window().dispatch_event(WindowEvent::PointerReleased { position: at, button: PointerEventButton::Left });
+    };
+    match moment {
+        "suggest" => {
+            // Luma-T keeps quiet about many edits (that is its judgement, not a fault), so try a
+            // few real moves on the selected stop and keep the first it answers
+            let hex = st.get_light_stops().row_data(1).map(|s| s.hex.to_string()).unwrap_or_default();
+            let rgb = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0x3c6eb4);
+            let from = neuron::assist::Lch::of(neuron::lighting::Rgb::new((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8));
+            let moves: [(f32, f32, f32); 8] = [(0.07, 0.02, 1.0), (0.12, -0.04, 1.0), (-0.08, 0.05, 1.0), (0.05, 0.12, 1.1),
+                (0.15, 0.0, 0.7), (-0.12, -0.08, 1.2), (0.2, 0.25, 1.0), (0.1, 0.5, 1.0)];
+            for (dl, dh, dc) in moves {
+                st.invoke_set_stop_color(1, hex.clone().into());
+                let mut lch = from;
+                lch.l = (lch.l + dl).clamp(0.05, 0.95);
+                lch.h = (lch.h + dh).rem_euclid(1.0);
+                lch.c = (lch.c * dc).min(neuron::assist::Lch::max_chroma(lch.l, lch.h));
+                let moved = lch.rgb();
+                st.invoke_set_stop_color(1, format!("{:02x}{:02x}{:02x}", moved.r, moved.g, moved.b).into());
+                if st.get_assist_prime() >= 0 {
+                    break;
+                }
+            }
+            st.set_picker_focus(st.get_picker_focus() + 1);
+            let first = st.get_assist_prime();
+            if first >= 0 {
+                st.invoke_assist_preview(first);
+                st.set_assist_keyed(first);
+            }
+        }
+        "roll" => {
+            st.invoke_roll_choose(1, 1);
+            if let Some((x, y, w, h)) = crate::uifit::rect_of(app.window(), "RollButton") {
+                click(x + w - 8.0, y + h / 2.0);
+            }
+            st.invoke_roll();
+        }
+        "ask" => {
+            st.invoke_assist_ask();
+            st.invoke_assist_ask();
+        }
+        "guide" => {
+            st.invoke_guide_toggle("spectrum".into(), 40.0, 90.0);
+            st.invoke_guide_make_sticky();
+            let at = slint::LogicalPosition::new(240.0, 380.0);
+            app.window().dispatch_event(WindowEvent::PointerScrolled { position: at, delta_x: 0.0, delta_y: -4000.0 });
+        }
+        _ => {}
+    }
+}
+
 fn finish_seed(app: &AppWindow, scene: &str) {
     let st = app.global::<State>();
+    if scene == "layers" {
+        seed_layers(app, &env("NEURON_SHOT_LAYERS").unwrap_or_else(|| "before".into()));
+    }
+    if scene == "lighting" {
+        if let Some(moment) = env("NEURON_SHOT_PICKER") {
+            seed_picker(app, &moment);
+        }
+    }
+    if scene == "lighting" && env("NEURON_SHOT_GRADIENT").is_some() {
+        // Device selection restores saved lighting asynchronously; edit only after its readouts settle.
+        assert_ne!(st.get_idle_readout().as_str(), "…");
+        st.invoke_pick_tile("static".into());
+        st.invoke_add_stop(0.5);
+        st.invoke_add_stop(0.5);
+        let count = st.get_light_stops().row_count();
+        assert_eq!(count, 3);
+        st.invoke_set_stop_color(0, "FF3D56".into());
+        st.invoke_set_stop_color((count - 1) as i32, "45E0B5".into());
+        st.invoke_set_stop_color(1, "668CFF".into());
+        st.invoke_move_stop((count - 1) as i32, 1.0);
+        st.invoke_move_stop(1, 0.5);
+    }
     // readouts a phantom bus cannot answer: plausible and consistent with the device defs
     let rows = st.get_devices();
     let mut keep = Vec::new();
@@ -198,7 +338,7 @@ fn finish_seed(app: &AppWindow, scene: &str) {
     let sel = st.get_selected_device();
     st.set_devices(model(keep));
     st.set_selected_device(sel.clamp(0, 1));
-    if scene != "lighting" {
+    if !matches!(scene, "lighting" | "layers") {
         st.set_dpi(1600.0);
         st.set_polling_hz(1000.0);
         st.set_brightness(75.0);

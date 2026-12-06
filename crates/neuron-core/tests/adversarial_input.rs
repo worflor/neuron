@@ -2,13 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
-
 //! Hostile input for everything that reads devices it has never seen: report descriptors with any
 //! ranges, reports of any bytes, layout files with any numbers, sticks that report NaN, clocks that
 //! jump, badge files with anything in them. Nothing here may panic, and every value that reaches a
 //! motor, a bind or the screen must stay in its range.
-
 
 use neuron::analog::{Device, Field, AXIS_NEG_PAGE, AXIS_POS_PAGE, HAT_PAGE};
 use neuron::controls::{control_label, ControlEvent, ControlRef, HoldEdges, InputEdge, Stream};
@@ -147,7 +144,7 @@ proptest! {
     /// is never empty.
     #[test]
     fn every_control_has_a_name(page in any::<u16>(), usage in any::<u16>(), pid in any::<u16>()) {
-        prop_assert_eq!(control_label(page, usage), "");
+        prop_assert!(!control_label(page, usage).is_empty());
         let c = ControlRef { page, usage, pid: Some(CanonicalPid::of(pid)) };
         prop_assert!(!c.name().is_empty() && c.label().len() > c.name().len());
     }

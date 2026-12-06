@@ -19,6 +19,8 @@
 #
 # An install overwrites only files a release ships, and backs those files up first. Rollback removes
 # only newly shipped paths recorded in its backup manifest, and preserves files changed afterward.
+# A restored backup is marked consumed, so repeated rollbacks step to the next older backup.
+# One update or rollback runs per install directory at a time (UPDATE_BUSY).
 
 set -u
 set -o pipefail
@@ -26,7 +28,6 @@ set -o pipefail
 REPO='worflor/neuron'
 BACKUP_ROOT='.neuron-update-backup'
 UDEV_RULE='/etc/udev/rules.d/70-neuron.rules'
-BRIDGE_EXTENSION='neuron-focus@woflolabs'
 DEFAULT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/neuron"
 
 action='check'
@@ -83,7 +84,8 @@ need() {
 
 sha256_of() {
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | cut -d' ' -f1
+        # sha256sum prefixes the digest with '\' when the file name needs escaping.
+        sha256sum "$1" | cut -d' ' -f1 | tr -d '\\'
     else
         shasum -a 256 "$1" | cut -d' ' -f1
     fi
@@ -104,10 +106,8 @@ installed_version_of() {
     local dir="$1" first out
     if [ -f "$dir/SOURCE.txt" ]; then
         first="$(head -n1 "$dir/SOURCE.txt")"
-        # The packager writes "Neuron vX.Y.Z" (capital N); the old matcher wanted lowercase and the
-        # fast path was dead on every real archive, falling through to a binary probe every time.
         case "$first" in
-            [Nn]euron\ v*) printf '%s' "$first" | awk '{print $2}'; return 0 ;;
+            neuron\ v*) printf '%s' "$first" | awk '{print $2}'; return 0 ;;
         esac
     fi
     if [ -x "$dir/neuron" ]; then
@@ -146,9 +146,19 @@ has_symlink_parent() {
     return 1
 }
 
+# True when $1 is a relative payload path that stays inside the install directory.
+safe_rel() {
+    case "$1" in
+        '' | /* | . | .. | ../* | */.. | */../* | ./* | "$BACKUP_ROOT" | "$BACKUP_ROOT"/*) return 1 ;;
+    esac
+    return 0
+}
+
 # Copies every file and symlink under $1 into $2, preserving relative paths and metadata.
+# With a journal path, the file about to be copied is recorded first, so a copy that dies partway
+# (disk full, SIGKILL) leaves a partial file that recovery knows is the updater's own.
 copy_tree() {
-    local from="$1" to="$2" rel dest list failed=0
+    local from="$1" to="$2" journal="${3:-}" rel dest list failed=0
     list="$(mktemp)" || return 1
     if ! ( cd "$from" && find . \( -type f -o -type l \) -print0 > "$list" ); then
         rm -f -- "$list"
@@ -157,25 +167,14 @@ copy_tree() {
     while IFS= read -r -d '' rel; do
         rel="${rel#./}"
         dest="$to/$rel"
-        # Atomic per file: copy to a sibling tmp name, then rename over the destination — so a crash
-        # or a Ctrl-C mid-copy leaves the OLD file intact rather than a half-written binary the next
-        # launch would exec. `mv` onto the same filesystem is the atomic step; the tmp name keeps it
-        # out of every manifest glob.
-        tmp="$dest.neuron-new"
         if has_symlink_parent "$to" "$rel" || ! mkdir -p -- "$(dirname "$dest")" \
-            || ! cp -Pp -- "$from/$rel" "$tmp" || ! mv -- "$tmp" "$dest"; then
-            rm -f -- "$tmp"
+            || { [ -n "$journal" ] && ! printf '%s' "$rel" > "$journal"; } \
+            || ! cp -Pp --remove-destination "$from/$rel" "$dest"; then
             failed=1
             break
         fi
     done < "$list"
     rm -f -- "$list" || failed=1
-    if [ "$failed" -eq 0 ]; then
-        # Sweep stale tmp names from an interrupted earlier run (crash/Ctrl-C between cp and mv).
-        # They are litter, not installs — the manifest never records them and the next copy
-        # overwrites the same path — but litter in an install tree reads as a broken install.
-        find "$to" -name '*.neuron-new' -delete 2>/dev/null || true
-    fi
     return "$failed"
 }
 
@@ -250,37 +249,9 @@ make_backup() {
     return 0
 }
 
-# Prune the directories an install emptied. An install that leaves `skills/neuron-cli/` behind
-# looks like a broken install to anything that probes for files, and the next install then writes
-# into a directory nobody remembers creating. Deepest first, and only with `rmdir`, so a directory
-# that still holds ANYTHING — the user's own files, the backup tree — is left exactly as it was.
-prune_emptied_dirs() {
-    local root="$1" dir
-    shift
-    # NUL-delimited end to end: the old pipeline joined on newlines and re-split on ALL whitespace,
-    # so an install path containing a space was pruned as two fragments — silently skipping the real
-    # directory and attempting rmdir on garbage. Depth is still deepest-first (more slashes first),
-    # computed with awk and carried alongside the name in the same NUL record.
-    printf '%s\0' "$@" \
-        | awk -v RS='\0' -v ORS='\0' '{ print gsub("/", "/") ":" $0 }' \
-        | sort -z -rn \
-        | while IFS= read -r -d '' rec; do
-            # Split at the FIRST colon: the depth prefix is digits only, the path may contain
-            # anything but NUL (including colons and spaces), so `${rec%%:*}`/`${rec#*:}` is exact.
-            dir="${rec#*:}"
-            case "$dir" in
-                "$root" | "$root/$BACKUP_ROOT" | "$root/$BACKUP_ROOT/"*) continue ;;
-            esac
-            [ -d "$dir" ] && rmdir -- "$dir" 2>/dev/null && :
-        done
-    return 0
-}
-
 remove_created_files() {
     local root="$1" manifest="$2" rel digest actual path parent component rest
-    local -a chain
     PRESERVED_CREATED=0
-    PRUNED_DIRS=()
     [ -f "$manifest" ] || return 1
     while IFS= read -r -d '' rel; do
         IFS= read -r -d '' digest || return 1
@@ -292,7 +263,6 @@ remove_created_files() {
         path="$root/$rel"
         parent="$root"
         rest="$(dirname -- "$rel")"
-        chain=()
         if [ "$rest" != '.' ]; then
             while [ -n "$rest" ]; do
                 component="${rest%%/*}"
@@ -302,7 +272,6 @@ remove_created_files() {
                     PRESERVED_CREATED=1
                     continue 2
                 fi
-                chain+=("$parent")
             done
         fi
         if [ -e "$path" ] || [ -L "$path" ]; then
@@ -314,27 +283,154 @@ remove_created_files() {
         fi
         if [ -L "$path" ] || [ -f "$path" ]; then
             rm -f -- "$path" || return 1
-            # EVERY directory on the way down, so an install that shipped skills/a/b/c leaves none
-            # of a, b or c behind once the files are gone.
-            [ "${#chain[@]}" -gt 0 ] && PRUNED_DIRS+=("${chain[@]}")
         elif [ -e "$path" ]; then
             PRESERVED_CREATED=1
         fi
     done < "$manifest"
-    if [ "${#PRUNED_DIRS[@]}" -gt 0 ]; then
-        prune_emptied_dirs "$root" "${PRUNED_DIRS[@]}"
-    fi
     return 0
 }
 
+# Restores a backup, then marks it consumed so a later rollback steps to the next older one.
+# A file named in the backup's copy journal was mid-copy when the update died: it is the
+# updater's own partial, removed first (it may be what filled the disk) and never "preserved".
 restore_backup() {
-    local backup="$1" install="$2" manifest="${1}.created-files"
+    local backup="$1" install="$2" manifest="${1}.created-files" journal="${1}.inflight" inflight=''
+    if [ -f "$journal" ]; then
+        IFS= read -r inflight < "$journal" || true
+        if safe_rel "$inflight" && ! has_symlink_parent "$install" "$inflight" && [ ! -d "$install/$inflight" ]; then
+            rm -f -- "$install/$inflight"
+        fi
+    fi
     copy_tree "$backup" "$install" || return 1
-    remove_created_files "$install" "$manifest"
+    remove_created_files "$install" "$manifest" || return 1
+    rm -f -- "$journal"
+    : > "${backup}.restored" 2>/dev/null || true
+    return 0
 }
 
-cleanup() { [ -n "${work:-}" ] && [ -d "${work:-}" ] && rm -rf "$work"; }
+# A killed update leaves its copy journal behind. Before the next update backs the install up,
+# drop or restore the one partial file that copy was writing, so it is not backed up as if it
+# were a real release file (and does not keep a full disk full).
+recover_interrupted() {
+    local install="$1" journal backup rel
+    for journal in "$backup_root"/*.inflight; do
+        [ -f "$journal" ] || continue
+        backup="${journal%.inflight}"
+        rel=''
+        IFS= read -r rel < "$journal" || true
+        if [ -d "$backup" ] && [ -f "${backup}.created-files" ] && safe_rel "$rel" \
+            && ! has_symlink_parent "$install" "$rel" && [ ! -d "$install/$rel" ]; then
+            rm -f -- "$install/$rel"
+            if [ -e "$backup/$rel" ] || [ -L "$backup/$rel" ]; then
+                if ! cp -Pp --remove-destination "$backup/$rel" "$install/$rel"; then
+                    flag 'ROLLBACK_FAILED' "could not restore $rel after an interrupted update"
+                    finish 'error'
+                fi
+            fi
+            flag 'INTERRUPTED_UPDATE' "an earlier update was interrupted while copying $rel; that partial file was removed or restored from its backup"
+        fi
+        rm -f -- "$journal"
+    done
+}
+
+# Exclusive lock for one install directory: a mkdir-made directory holding the owner's pid.
+# A lock whose owner is gone is stale and taken over.
+lock_dir=''
+# Alive even when owned by another user, where kill -0 fails with EPERM.
+pid_alive() {
+    kill -0 "$1" 2>/dev/null || [ -d "$PROC_ROOT/$1" ]
+}
+
+# One update or rollback per install. flock releases with its holder, so a killed run never
+# leaves it stale; without flock a mkdir lock is taken over from a dead holder by renaming it
+# aside first, so two runs can't both take it over.
+acquire_lock() {
+    local dir="$1/.lock" holder tries=0 aside
+    if command -v flock >/dev/null 2>&1; then
+        if ! { exec 9>"$1/.lock.flock"; } 2>/dev/null; then
+            flag 'NOT_WRITABLE' "cannot create the update lock in $1"
+            finish 'needs-root'
+        fi
+        if ! flock -n 9; then
+            flag 'UPDATE_BUSY' "another update or rollback is running on $install_dir (STOP). Wait for it to finish, then rerun."
+            finish 'blocked'
+        fi
+        return 0
+    fi
+    while ! mkdir -- "$dir" 2>/dev/null; do
+        if [ ! -d "$dir" ]; then
+            flag 'NOT_WRITABLE' "cannot create the update lock in $1"
+            finish 'needs-root'
+        fi
+        holder="$(cat "$dir/pid" 2>/dev/null || true)"
+        case "$holder" in *[!0-9]*) holder='' ;; esac
+        tries=$((tries + 1))
+        if [ "$tries" -gt 3 ]             || { [ -n "$holder" ] && pid_alive "$holder"; }             || { [ -z "$holder" ] && [ -z "$(find "$dir" -maxdepth 0 -mmin +2 2>/dev/null)" ]; }; then
+            flag 'UPDATE_BUSY' "another update or rollback is running on $install_dir${holder:+ (pid $holder)} (STOP). Wait for it to finish, then rerun."
+            finish 'blocked'
+        fi
+        aside="$dir.stale.$$"
+        mv -- "$dir" "$aside" 2>/dev/null || continue
+        if [ "$(cat "$aside/pid" 2>/dev/null || true)" != "$holder" ]; then
+            # someone took it over between the look and the rename: give it back
+            mv -- "$aside" "$dir" 2>/dev/null || rm -rf -- "$aside"
+            continue
+        fi
+        rm -rf -- "$aside"
+    done
+    printf '%s' "$$" > "$dir/pid"
+    lock_dir="$dir"
+}
+
+# Work directories of earlier runs that were killed before their trap could run. The pid file
+# written at creation says whether the owner is still alive.
+sweep_stale_work() {
+    local d pid
+    for d in "$tmp_base"/neuron-update.*; do
+        { [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; } || continue
+        if [ -f "$d/.pid" ]; then
+            pid="$(cat "$d/.pid" 2>/dev/null || true)"
+            case "$pid" in '' | *[!0-9]*) continue ;; esac
+            pid_alive "$pid" && continue
+            rm -rf -- "$d"
+        elif [ -n "$(find "$d" -maxdepth 0 -mmin +60 2>/dev/null)" ]; then
+            rm -rf -- "$d"
+        fi
+    done
+}
+
+# Is a neuron-app running from $1? 0 yes, 1 no, 2 cannot tell. Matches by executable path under
+# the install dir; a same-named process whose path cannot be read counts as running (fail safe).
+PROC_ROOT=/proc
+neuron_app_running() {
+    local dir="$1" p comm exe unreadable=0
+    if [ -d "$PROC_ROOT/self" ]; then
+        for p in "$PROC_ROOT"/[0-9]*; do
+            comm="$(cat "$p/comm" 2>/dev/null)" || continue
+            [ "$comm" = 'neuron-app' ] || continue
+            exe="$(readlink "$p/exe" 2>/dev/null || true)"
+            # another user's process hides its exe and can't be this install's app
+            if [ -z "$exe" ]; then [ -O "$p" ] && unreadable=1; continue; fi
+            exe="${exe% (deleted)}"
+            case "$exe" in "$dir"/*) return 0 ;; esac
+        done
+        [ "$unreadable" -eq 1 ] && return 0
+        return 1
+    fi
+    if command -v pgrep >/dev/null 2>&1; then
+        pgrep -x neuron-app >/dev/null 2>&1 && return 0
+        [ $? -eq 1 ] && return 1
+    fi
+    return 2
+}
+
+cleanup() {
+    [ -n "${work:-}" ] && [ -d "${work:-}" ] && rm -rf -- "$work"
+    [ -n "${lock_dir:-}" ] && rm -rf -- "$lock_dir"
+    return 0
+}
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 
 # ── resolve the install directory ─────────────────────────────────────────────────────────────
 
@@ -353,18 +449,7 @@ say 'installed' "$([ $installed -eq 1 ] && echo true || echo false)"
 # Missing rule is the usual cause of "no devices found". Flagged, never fixed here: installing a
 # system-wide rule is a one-time sudo and the user's decision.
 if [ ! -f "$UDEV_RULE" ]; then
-    flag 'NO_UDEV_RULE' "no $UDEV_RULE, so Razer hidraw/evdev access and uinput replay may be unavailable. The archive ships 70-neuron.rules; install it for the active desktop user, then reload udev rules and replug the device."
-fi
-
-# The GNOME bridge: without it, app-aware profiles cannot see a native Wayland window's focus, and
-# nothing on the session can read the window list or capture the screen. Same rule as the udev rule —
-# report the exact command, change the user's desktop session unasked. Extensions load at shell start
-# only, so the log-out is part of the remedy, not an optional extra.
-bridge_dir="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$BRIDGE_EXTENSION"
-if [ ! -d "$bridge_dir" ] && [ -d "$install_dir/gnome-shell/$BRIDGE_EXTENSION" ]; then
-    flag 'NO_DESKTOP_BRIDGE' "the GNOME Desktop Bridge is not installed, so focus-driven profiles see XWayland windows only on GNOME. Copy $install_dir/gnome-shell/$BRIDGE_EXTENSION to ~/.local/share/gnome-shell/extensions/ and run: gnome-extensions enable $BRIDGE_EXTENSION — then log out and back in (extensions load at shell start)."
-elif [ -d "$bridge_dir" ]; then
-    say 'desktop_bridge' 'installed'
+    flag 'NO_UDEV_RULE' "no $UDEV_RULE, so /dev/hidraw* stays root-only and 'neuron list' will likely find nothing. The archive ships 70-neuron.rules; installing it is one sudo, and the two commands are in SOURCE.txt. Do not run them for the user."
 fi
 
 current=''
@@ -385,13 +470,22 @@ fi
 
 if [ "$action" = 'rollback' ]; then
     bdir="$install_dir/$BACKUP_ROOT"
+    if [ -d "$bdir" ]; then
+        if [ ! -w "$install_dir" ]; then
+            flag 'NOT_WRITABLE' "cannot write to $install_dir"
+            finish 'needs-root'
+        fi
+        acquire_lock "$bdir"
+    fi
     latest=''
     latest_stamp=''
     latest_seq=''
+    consumed=0
     for candidate in "$bdir"/*; do
         [ -d "$candidate" ] || continue
         name="${candidate##*/}"
         if [[ "$name" =~ -([0-9]{6})-([0-9]{8}-[0-9]{6})$ ]] && [ -f "${candidate}.created-files" ]; then
+            if [ -f "${candidate}.restored" ]; then consumed=$((consumed + 1)); continue; fi
             seq="${BASH_REMATCH[1]}"
             stamp="${BASH_REMATCH[2]}"
             if [[ "$stamp" > "$latest_stamp" ]] || { [ "$stamp" = "$latest_stamp" ] && [[ "$seq" > "$latest_seq" ]]; }; then
@@ -402,7 +496,11 @@ if [ "$action" = 'rollback' ]; then
         fi
     done
     if [ -z "$latest" ]; then
-        flag 'NO_BACKUP' "no complete timestamped backup with a created-files manifest in $bdir"
+        if [ "$consumed" -gt 0 ]; then
+            flag 'NO_BACKUP' "every backup in $bdir has already been restored; there is nothing older to roll back to"
+        else
+            flag 'NO_BACKUP' "no complete timestamped backup with a created-files manifest in $bdir"
+        fi
         finish 'blocked'
     fi
     say 'restoring' "$latest"
@@ -428,7 +526,13 @@ fi
 
 # ── resolve the target release ────────────────────────────────────────────────────────────────
 
-work="$(mktemp -d)"
+tmp_base="${TMPDIR:-/tmp}"
+sweep_stale_work
+work="$(mktemp -d "$tmp_base/neuron-update.XXXXXX")" || {
+    flag 'WORKDIR_FAILED' "could not create a scratch directory in $tmp_base (disk full?)"
+    finish 'error'
+}
+printf '%s' "$$" > "$work/.pid"
 
 if [ -n "$archive_path" ]; then
     if [ ! -f "$archive_path" ]; then
@@ -530,12 +634,21 @@ fi
 
 unpacked="$work/unpacked"
 mkdir -p "$unpacked"
-tar -xzf "$archive" -C "$unpacked" || { flag 'BAD_ARCHIVE' 'could not extract the tarball'; finish 'error'; }
-payload_dir="$(dirname "$(find "$unpacked" -type f -name neuron | head -n1)")"
-if [ -z "$payload_dir" ] || [ ! -f "$payload_dir/neuron" ]; then
+if ! tar_err="$(tar -xzf "$archive" -C "$unpacked" --no-same-owner 2>&1)"; then
+    case "$tar_err" in
+        *'No space'* | *'Permission denied'* | *'Cannot mkdir'* | *'Cannot open'* | *'Cannot write'* | *'Read-only'*)
+            flag 'EXTRACT_FAILED' "the checksum matched, but the tarball could not be unpacked into $work (not a corrupt download): $(printf '%s' "$tar_err" | head -n1)"
+            ;;
+        *) flag 'BAD_ARCHIVE' "could not extract the tarball: $(printf '%s' "$tar_err" | head -n1)" ;;
+    esac
+    finish 'error'
+fi
+neuron_bin="$(find "$unpacked" -type f -name neuron | head -n1)"
+if [ -z "$neuron_bin" ]; then
     flag 'BAD_ARCHIVE' 'the tarball has no neuron binary'
     finish 'error'
 fi
+payload_dir="$(dirname "$neuron_bin")"
 chmod +x "$payload_dir/neuron" 2>/dev/null || true
 if [ -f "$payload_dir/neuron-app" ]; then
     chmod +x "$payload_dir/neuron-app" 2>/dev/null || true
@@ -559,11 +672,6 @@ fi
 
 # ── install ───────────────────────────────────────────────────────────────────────────────────
 
-if command -v pgrep >/dev/null 2>&1 && pgrep -x neuron-app >/dev/null 2>&1; then
-    flag 'APP_RUNNING' 'quit the resident app from its tray menu, then rerun the update (STOP)'
-    finish 'blocked'
-fi
-
 if ! mkdir -p -- "$install_dir"; then
     flag 'NOT_WRITABLE' "cannot create $install_dir. Use a per-user directory such as $DEFAULT_DIR rather than running this with sudo."
     finish 'needs-root'
@@ -582,10 +690,26 @@ if ! mkdir -p -- "$backup_root"; then
     flag 'BACKUP_FAILED' "could not create backup directory $backup_root"
     finish 'error'
 fi
+acquire_lock "$backup_root"
+
+neuron_app_running "$install_dir"
+case $? in
+    0)
+        flag 'APP_RUNNING' 'quit the resident app from its tray menu, then rerun the update (STOP)'
+        finish 'blocked'
+        ;;
+    2)
+        flag 'GUARD_UNAVAILABLE' 'cannot tell whether neuron-app is running: this system has neither a readable /proc nor pgrep (STOP). Ask the user to confirm the app is quit, or install procps.'
+        finish 'blocked'
+        ;;
+esac
+
+recover_interrupted "$install_dir"
+
 stamp_time="$(date +%Y%m%d-%H%M%S)"
 seq=0
 while :; do
-    stamp="${current:-unknown}-$(printf '%06d' "$seq")-$stamp_time"
+    stamp="${current:-unknown}-p$$-$(printf '%06d' "$seq")-$stamp_time"
     backup="$backup_root/$stamp"
     if [ ! -e "$backup" ] && [ ! -e "${backup}.created-files" ]; then
         break
@@ -605,7 +729,9 @@ if [ "$n" -gt 3 ]; then
     flag 'OLD_BACKUPS' "$n update backups are kept in $BACKUP_ROOT. Older ones can be deleted if the user wants the space."
 fi
 
-if ! copy_tree "$payload_dir" "$install_dir"; then
+if copy_tree "$payload_dir" "$install_dir" "${backup}.inflight"; then
+    rm -f -- "${backup}.inflight"
+else
     flag 'COPY_FAILED' "could not copy the release into $install_dir"
     if restore_backup "$backup" "$install_dir"; then
         say 'restored_from' "$backup"

@@ -111,6 +111,51 @@ impl HidDeviceInfo {
     pub fn instance(&self) -> String {
         path_instance(&self.path.0.to_string_lossy())
     }
+
+    /// The USB interface this collection belongs to, when its path names one — see
+    /// [`path_interface`].
+    #[must_use]
+    pub fn interface(&self) -> Option<u8> {
+        path_interface(&self.path.0.to_string_lossy())
+    }
+}
+
+/// The physical unit a collection belongs to, for grouping one device's collections: Windows'
+/// PnP Container ID or Linux's USB ancestor (both from [`research_metadata`]), else
+/// [`HidDeviceInfo::instance`]. On Windows `instance` differs per interface and per collection
+/// (`7&3a7ac2e1&0&0001` vs `8&3a869233&0&0000` on one BlackWidow Chroma V2, 2026-11-16), so it
+/// cannot group them.
+#[must_use]
+pub fn unit_key(info: &HidDeviceInfo) -> String {
+    use research::Grouping;
+    match research_metadata(&info.path) {
+        Ok(m) if matches!(m.grouping, Grouping::WindowsContainer | Grouping::LinuxUsbAncestor) => {
+            m.group_key.map_or_else(|| info.instance(), |k| format!("unit:{k}"))
+        }
+        _ => info.instance(),
+    }
+}
+
+/// The USB interface number in a HID collection path: Windows `mi_XX` (hex), or the Linux sysfs
+/// interface node `<bus-port>:<config>.<interface>`. `None` when the path names no interface (a
+/// single-interface device, or a shape this does not recognise).
+#[must_use]
+pub fn path_interface(path: &str) -> Option<u8> {
+    let lower = path.to_ascii_lowercase();
+    let windows = lower
+        .split(['#', '&', '\\'])
+        .find_map(|seg| seg.strip_prefix("mi_").and_then(|h| h.get(..2)).and_then(|h| u8::from_str_radix(h, 16).ok()));
+    if windows.is_some() {
+        return windows;
+    }
+    lower.split('/').rev().find_map(|comp| {
+        let (port, cfg) = comp.split_once(':')?;
+        let usb_port = port.contains('-') && port.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '.');
+        if !usb_port {
+            return None;
+        }
+        cfg.split_once('.')?.1.parse().ok()
+    })
 }
 
 /// Reduce a raw HID device-interface path to the identity of the PHYSICAL device it belongs to —
@@ -148,22 +193,60 @@ fn truncate_at_usb_device_node(path: &str) -> &str {
     }
     let parts: Vec<&str> = path.split('/').collect();
     match parts.iter().rposition(|s| is_usb_device_component(s)) {
-        Some(idx) => {
-            // Byte offset of the end of the matched component: sum of every component up to and
-            // including it, plus its separating '/' — minus the one trailing separator that isn't
-            // actually in the string.
-            let end = parts[..=idx].iter().map(|s| s.len() + 1).sum::<usize>() - 1;
-            &path[..end]
-        }
+        Some(idx) => &path[..end_of(&parts, idx)],
         None => path,
     }
+}
+
+/// Byte offset of the end of component `idx`: the length of every component up to and including it,
+/// plus their separating '/', minus the trailing separator that isn't in the string.
+fn end_of(parts: &[&str], idx: usize) -> usize {
+    parts[..=idx].iter().map(|s| s.len() + 1).sum::<usize>() - 1
+}
+
+/// A Linux Bluetooth device's unit: the path up to its adapter (or the uhid directory, for BlueZ
+/// over uhid) plus its Bluetooth-bus HID device without the per-connection counter
+/// (`0005:046D:B034.0007` → `0005:046d:b034`). The connection handle and the counter change on
+/// every reconnect and boot, so neither can name a unit that settings are kept under; two
+/// identical models on one adapter share a unit.
+fn linux_bluetooth_unit(path: &str) -> Option<String> {
+    fn hex4(s: &str) -> bool {
+        s.len() == 4 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+    fn hid_device(s: &str) -> Option<&str> {
+        let (ids, counter) = s.split_once('.')?;
+        let mut f = ids.split(':');
+        let ok = f.next() == Some("0005") && f.next().is_some_and(hex4) && f.next().is_some_and(hex4)
+            && f.next().is_none() && hex4(counter);
+        ok.then_some(ids)
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    let idx = parts.iter().rposition(|s| hid_device(s).is_some())?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let connection = idx.checked_sub(1).filter(|&i| {
+        parts[i].strip_prefix("hci").and_then(|r| r.split_once(':')).is_some_and(|(a, b)| digits(a) && digits(b))
+    });
+    let parent = connection.unwrap_or(idx).checked_sub(1)?;
+    Some(format!("{}/{}", &path[..end_of(&parts, parent)], hid_device(parts[idx])?).to_ascii_lowercase())
+}
+
+/// A Windows HID-over-Bluetooth path: the classic HID service (`{00001124-…}`) or HID over GATT
+/// (`{00001812-…}`) stands where USB has `vid_…&pid_…`.
+fn is_bluetooth_hid_path(lower: &str) -> bool {
+    lower.contains("{00001124-") || lower.contains("{00001812-")
 }
 
 /// Regex-free by design (no new dependency): lowercase + segment filtering only.
 #[must_use]
 pub fn path_instance(path: &str) -> String {
+    if let Some(unit) = linux_bluetooth_unit(path) {
+        return unit;
+    }
     let truncated = truncate_at_usb_device_node(path);
     let lower = truncated.to_ascii_lowercase();
+    // Bluetooth devnodes end their instance id in a per-collection counter (`…&0&0000`,
+    // `…&0&0001`), which would give each top-level collection of one device its own unit.
+    let bluetooth = is_bluetooth_hid_path(&lower);
     // Drop the trailing "#{...}" interface-class guid, if present.
     let without_guid = match lower.rfind("#{") {
         Some(i) => &lower[..i],
@@ -171,12 +254,14 @@ pub fn path_instance(path: &str) -> String {
     };
     without_guid
         .split('#')
-        .map(|segment| {
-            segment
-                .split('&')
-                .filter(|part| !(part.starts_with("mi_") || part.starts_with("col")))
-                .collect::<Vec<_>>()
-                .join("&")
+        .enumerate()
+        .map(|(i, segment)| {
+            let mut parts: Vec<&str> =
+                segment.split('&').filter(|part| !(part.starts_with("mi_") || part.starts_with("col"))).collect();
+            if bluetooth && i == 2 && parts.len() > 1 && parts.last().is_some_and(|p| p.len() == 4 && p.bytes().all(|b| b.is_ascii_hexdigit())) {
+                parts.pop();
+            }
+            parts.join("&")
         })
         .collect::<Vec<_>>()
         .join("#")
@@ -358,6 +443,10 @@ pub trait Transport {
         anyhow::bail!("transport does not carry input reports")
     }
 
+    /// Whether input reads use the collection's fixed maximum length, including OS padding.
+    /// Dialects may remove that envelope only after identifying a complete logical report.
+    fn padded_input_reports(&self) -> bool { false }
+
     /// The per-pipe WIRE LOCK shared by every transport opened on the same `DevicePath`, or None for
     /// a transport with no shared identity (test fakes). A `razer_report` conversation is a
     /// SetFeature→GetFeature(s) pair on one firmware control pipe; two handles interleaving pairs
@@ -456,6 +545,9 @@ pub trait Backend: Send + Sync {
     fn enumerate(&self) -> Result<Vec<HidDeviceInfo>>;
     fn open_path(&self, path: &DevicePath) -> Result<Box<dyn Transport>>;
     fn open_reader(&self, path: &DevicePath) -> Result<Box<dyn InputReader>>;
+    fn research_metadata(&self, _path: &DevicePath) -> Result<research::Metadata> {
+        Ok(research::Metadata::unavailable())
+    }
 }
 
 /// Where this process's devices come from.
@@ -605,6 +697,20 @@ pub fn open_reader(path: &DevicePath) -> Result<Box<dyn InputReader>> {
     platform_open_reader(path)
 }
 
+/// Read OS descriptor and topology metadata without opening a command or input channel.
+/// Uses the same deny-by-default hardware policy as enumeration and transport opens.
+pub fn research_metadata(path: &DevicePath) -> Result<research::Metadata> {
+    #[cfg(any(test, feature = "mock-transport"))]
+    match policy() {
+        Policy::Fake(b) => return b.research_metadata(path),
+        Policy::Denied => anyhow::bail!("{DENIED}"),
+        Policy::Real => {}
+    }
+    research::platform_metadata(path)
+}
+
+pub mod research;
+
 #[cfg(windows)]
 mod windows_hid;
 
@@ -626,6 +732,9 @@ mod parity;
 
 #[cfg(any(test, feature = "mock-transport"))]
 pub mod mock;
+
+#[cfg(any(test, feature = "mock-transport"))]
+pub mod firmware;
 
 #[cfg(windows)]
 fn platform_enumerate() -> Result<Vec<HidDeviceInfo>> {
@@ -842,6 +951,19 @@ mod tests {
         );
     }
 
+    // ── path_interface ─────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn the_usb_interface_is_read_from_both_path_shapes() {
+        let win = r"\\?\hid#vid_1532&pid_024e&mi_03&col02#8&2f5ca30f&0&0001#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        assert_eq!(path_interface(win), Some(3));
+        assert_eq!(path_interface(&win.to_uppercase()), Some(3), "Windows paths vary in case");
+        let linux = "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2.4:1.2/0003:1532:024E.0003/hidraw/hidraw2#col01";
+        assert_eq!(path_interface(linux), Some(2), "the interface node behind a hub");
+        assert_eq!(path_interface(r"\\?\hid#vid_1532&pid_00a8#8&1&0&0000#{guid}"), None, "single interface");
+        assert_eq!(path_interface("compat-adoption-direct"), None, "an unrecognised shape names nothing");
+    }
+
     // ── path_instance ──────────────────────────────────────────────────────────────────────────
 
     #[test]
@@ -895,6 +1017,46 @@ mod tests {
             path_instance(port3),
             "two identical mice on different ports (`1-2` vs `1-3`) must stay distinct"
         );
+    }
+
+    #[test]
+    fn windows_bluetooth_collections_of_one_device_collapse() {
+        let class = "{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let hog = |col: &str, n: &str| {
+            format!(r"\\?\hid#{{00001812-0000-1000-8000-00805f9b34fb}}_dev_vid&02046d_pid&b034_rev&0f01_e7a6d6b9f4a2&{col}#a&2c4d0d6&0&{n}#{class}")
+        };
+        assert_eq!(path_instance(&hog("col01", "0000")), path_instance(&hog("col02", "0001")), "BLE collections");
+        let other = format!(r"\\?\hid#{{00001812-0000-1000-8000-00805f9b34fb}}_dev_vid&02046d_pid&b034_rev&0f01_c1d2e3f4a5b6&col01#a&9f8e7d6&0&0000#{class}");
+        assert_ne!(path_instance(&hog("col01", "0000")), path_instance(&other), "two mice stay two units");
+
+        let classic = |col: &str, n: &str| {
+            format!(r"\\?\hid#{{00001124-0000-1000-8000-00805f9b34fb}}_vid&0002046d_pid&b00d&{col}#8&1b0e1f3&0&{n}#{class}")
+        };
+        assert_eq!(path_instance(&classic("col01", "0000")), path_instance(&classic("col02", "0001")), "classic BT collections");
+        let classic_b = format!(r"\\?\hid#{{00001124-0000-1000-8000-00805f9b34fb}}_vid&0002046d_pid&b00d&col01#8&77aa55c&0&0000#{class}");
+        assert_ne!(path_instance(&classic("col01", "0000")), path_instance(&classic_b), "two classic devices stay two units");
+    }
+
+    #[test]
+    fn linux_bluetooth_devices_collapse_per_device_not_per_adapter() {
+        let adapter = "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-10/1-10:1.0/bluetooth/hci0";
+        let hidp = |conn: &str, hid: &str, node: &str, col: &str| format!("{adapter}/{conn}/{hid}/hidraw/{node}#{col}");
+        let a1 = hidp("hci0:11", "0005:046D:B023.000A", "hidraw4", "col01");
+        let a2 = hidp("hci0:11", "0005:046D:B023.000B", "hidraw5", "col01");
+        let again = hidp("hci0:14", "0005:046D:B023.0011", "hidraw4", "col01");
+        let b = hidp("hci0:12", "0005:046D:B024.000C", "hidraw6", "col01");
+        assert_eq!(path_instance(&a1), path_instance(&a2), "interfaces of one connection");
+        assert_eq!(path_instance(&a1), path_instance(&again), "the same device after a reconnect");
+        assert_ne!(path_instance(&a1), path_instance(&b), "two devices on one adapter");
+
+        let uhid = |col: &str| format!("/sys/devices/virtual/misc/uhid/0005:046D:B034.0007/hidraw/hidraw3#{col}");
+        assert_eq!(path_instance(&uhid("col01")), path_instance(&uhid("col02")), "BlueZ collections");
+        let other = "/sys/devices/virtual/misc/uhid/0005:046D:B035.0009/hidraw/hidraw7#col01";
+        assert_ne!(path_instance(&uhid("col01")), path_instance(other));
+
+        // a PCI domain that happens to read 0005 is not a Bluetooth device
+        let usb = |port: &str| format!("/sys/devices/pci0005:00/0005:00:14.0/usb1/{port}/{port}:1.0/0003:1532:0084.0001/hidraw/hidraw0");
+        assert_ne!(path_instance(&usb("1-2")), path_instance(&usb("1-3")), "USB devices under domain 5 stay apart");
     }
 
     #[test]

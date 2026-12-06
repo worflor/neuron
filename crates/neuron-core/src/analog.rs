@@ -79,7 +79,7 @@ impl Field {
     }
 
     fn mid(&self) -> f32 {
-        f32::midpoint(self.logical_min as f32, self.logical_max as f32)
+        (self.logical_min as f32 + self.logical_max as f32) / 2.0
     }
 }
 
@@ -249,13 +249,6 @@ pub struct Stick {
     pub axes: (u16, u16),
     pub x: f32,
     pub y: f32,
-    /// Which device this stick belongs to, as the typed identity the input pump already resolved.
-    ///
-    /// It travels WITH the stick rather than being re-derived from the key, because the old derivation
-    /// parsed the key for a Windows HID path shape (`HID#VID_…`, `pid&…`, `gameinput#`) and a Linux pad's
-    /// key is `"Xbox 360 pad [/dev/input/event5]"` — so the parse returned nothing, `owns_pid` was false for
-    /// every stick on this platform, and a device-scoped cast could never be aimed with a stick.
-    pub pid: Option<crate::registry::CanonicalPid>,
 }
 
 /// Stable owner of one stick axis pair during a held radial cast.
@@ -272,8 +265,6 @@ const STICK_PAIRS: [(u16, u16); 3] = [(0x30, 0x31), (0x33, 0x34), (0x32, 0x35)];
 #[derive(Debug, Default)]
 pub struct Device {
     fields: Vec<FieldState>,
-    /// The device's typed identity, as the publisher resolved it. `None` when nobody declared one.
-    pid: Option<crate::registry::CanonicalPid>,
 }
 
 impl Device {
@@ -281,12 +272,13 @@ impl Device {
     /// at `now` milliseconds. Returns the digital controls currently down.
     pub fn observe(&mut self, values: &[(Field, i32)], now: u64) -> Vec<(u16, u16)> {
         for &(field, v) in values.iter().filter(|(f, _)| f.is_control()) {
-            if let Some(s) = self.fields.iter_mut().find(|s| s.field == field) {
-                s.observe(v, now);
-            } else {
-                let mut s = FieldState::new(field, v, now);
-                s.observe(v, now);
-                self.fields.push(s);
+            match self.fields.iter_mut().find(|s| s.field == field) {
+                Some(s) => s.observe(v, now),
+                None => {
+                    let mut s = FieldState::new(field, v, now);
+                    s.observe(v, now);
+                    self.fields.push(s);
+                }
             }
         }
         self.down()
@@ -337,13 +329,7 @@ impl Device {
             .flat_map(|page| STICK_PAIRS.iter().map(move |&pair| (page, pair)))
             .filter_map(|(page, (ux, uy))| {
                 let (x, y) = (centred(page, ux)?, centred(page, uy)?);
-                Some(Stick {
-                    axes: (x.field.control_usage(), y.field.control_usage()),
-                    x: x.deflection,
-                    y: y.deflection,
-                    // The device's identity, carried in by `publish_with`.
-                    pid: self.pid,
-                })
+                Some(Stick { axes: (x.field.control_usage(), y.field.control_usage()), x: x.deflection, y: y.deflection })
             })
             .collect()
     }
@@ -354,13 +340,8 @@ impl Device {
 pub struct Devices(HashMap<String, Device>);
 
 impl Devices {
-    /// The state for one device. `pid` is that device's identity as its publisher resolved it — it is kept
-    /// so the sticks it produces can say which device they belong to, which is what makes a device-scoped
-    /// cast aimable on a platform whose device keys carry no pid.
-    pub fn device(&mut self, path: &str, pid: Option<crate::registry::CanonicalPid>) -> &mut Device {
-        let device = self.0.entry(path.to_string()).or_default();
-        device.pid = pid;
-        device
+    pub fn device(&mut self, path: &str) -> &mut Device {
+        self.0.entry(path.to_string()).or_default()
     }
 
     /// Drop a device that left, so a replug learns afresh.
@@ -406,24 +387,20 @@ pub fn stick_on_source(pid: Option<crate::registry::CanonicalPid>, source: &Stic
 }
 
 fn stick_on_source_from(items: Vec<(String, Stick)>, pid: Option<crate::registry::CanonicalPid>, source: &StickSource) -> Option<(f64, f64)> {
-    items.into_iter().find(|(path, stick)| path == &source.path && stick.axes == source.axes && owns_pid(stick, pid))
+    items.into_iter().find(|(path, stick)| path == &source.path && stick.axes == source.axes && owns_pid(path, pid))
         .and_then(|(_, stick)| (stick.x.is_finite() && stick.y.is_finite()).then_some((f64::from(stick.x), f64::from(stick.y))))
 }
 
-/// Does this stick belong to the device the caller scoped to?
-///
-/// "No scoping" on either side means yes, and a stick whose device never declared an identity also matches
-/// anything — refusing to guess would break the unscoped radial, which is the common case.
-fn owns_pid(stick: &Stick, expected: Option<crate::registry::CanonicalPid>) -> bool {
-    match (stick.pid, expected) {
-        (_, None) | (None, _) => true,
-        (Some(mine), Some(theirs)) => mine == theirs,
-    }
+fn owns_pid(path: &str, pid: Option<crate::registry::CanonicalPid>) -> bool {
+    pid.is_none_or(|expected| {
+        u16::from_str_radix(&crate::controls::pid_from_path(path), 16)
+            .ok().map(crate::registry::CanonicalPid::of) == Some(expected)
+    })
 }
 
 fn strongest(items: Vec<(String, Stick)>, pid: Option<crate::registry::CanonicalPid>) -> Option<(StickSource, f64, f64)> {
     items.into_iter()
-        .filter(|(_, s)| owns_pid(s, pid) && s.x.is_finite() && s.y.is_finite())
+        .filter(|(path, s)| owns_pid(path, pid) && s.x.is_finite() && s.y.is_finite())
         .map(|(path, stick)| (StickSource { path, axes: stick.axes }, f64::from(stick.x), f64::from(stick.y)))
         .max_by(|a, b| a.1.hypot(a.2).total_cmp(&b.1.hypot(b.2))
             .then_with(|| b.0.path.cmp(&a.0.path))
@@ -493,72 +470,24 @@ mod tests {
     #[test]
     fn stick_selection_filters_nonfinite_and_never_falls_back_from_a_pad_pid() {
         let pid = crate::registry::CanonicalPid::of(0x1234);
-        let stick = |x, y| Stick { axes: (0x0130, 0x0131), x, y, pid: Some(pid) };
-        let other = |x, y| Stick {
-            axes: (0x0130, 0x0131),
-            x,
-            y,
-            pid: Some(crate::registry::CanonicalPid::of(0x9876)),
-        };
+        let stick = |x, y| Stick { axes: (0x0130, 0x0131), x, y };
         let samples = vec![
             ("HID#VID_045E&PID_1234#nan".into(), stick(f32::NAN, 1.0)),
             ("HID#VID_045E&PID_1234#own".into(), stick(0.3, 0.4)),
-            ("HID#VID_045E&PID_9876#other".into(), other(0.0, 0.9)),
+            ("HID#VID_045E&PID_9876#other".into(), stick(0.0, 0.9)),
         ];
         let picked = strongest(samples.clone(), Some(pid)).unwrap();
         assert_eq!(picked.0.path, "HID#VID_045E&PID_1234#own");
         assert_eq!(strongest(samples, None).unwrap().0.path, "HID#VID_045E&PID_9876#other");
-        assert_eq!(strongest(vec![("HID#VID_045E&PID_9876#other".into(), other(0.0, 1.0))], Some(pid)), None);
-    }
-
-    /// A LINUX pad's stick belongs to the pad that published it, keyed by a name and a node path with no pid
-    /// in it at all. The identity travels with the stick now; before, it was re-derived from that key by
-    /// parsing for a Windows HID path shape, so on this platform every stick looked like it belonged to no
-    /// device and a device-scoped cast could never be aimed.
-    #[test]
-    fn a_linux_pad_stick_is_scoped_by_the_identity_it_was_published_with() {
-        let mine = crate::registry::CanonicalPid::of(0x028E);
-        let theirs = crate::registry::CanonicalPid::of(0x1234);
-        let stick = |pid, x| Stick { axes: (0x0130, 0x0131), x, y: 0.0, pid: Some(pid) };
-        let samples = vec![
-            // Two pads on one desk, distinguished only by their node.
-            ("Xbox 360 pad [/dev/input/event5]".into(), stick(mine, 0.9)),
-            ("Some other pad [/dev/input/event6]".into(), stick(theirs, 0.4)),
-        ];
-        // Scoped to this pad: this pad's stick, from the one whose identity matches.
-        let picked = strongest(samples.clone(), Some(mine)).unwrap();
-        assert_eq!(picked.0.path, "Xbox 360 pad [/dev/input/event5]");
-        assert_eq!(strongest(samples.clone(), Some(theirs)).unwrap().0.path, "Some other pad [/dev/input/event6]");
-        // Scoped to a device that is not here: nothing, rather than the nearest stick.
-        assert!(strongest(samples.clone(), Some(crate::registry::CanonicalPid::of(0xBEEF))).is_none());
-        // Unscoped: the strongest, whichever pad it is.
-        assert_eq!(strongest(samples, None).unwrap().0.path, "Xbox 360 pad [/dev/input/event5]");
-    }
-
-    /// A stick whose publisher declared no device identity still matches an unscoped query — which is what
-    /// keeps the common case (no scoping at all) working on a device that never declared one.
-    #[test]
-    fn a_stick_with_no_declared_device_matches_an_unscoped_query() {
-        let anonymous = Stick { axes: (0x0130, 0x0131), x: 0.5, y: 0.0, pid: None };
-        let samples = vec![("Some device".into(), anonymous)];
-        assert_eq!(strongest(samples.clone(), None).unwrap().0.path, "Some device");
-        // And it matches a scoped query too: refusing to guess would break a radial on a device that has no
-        // identity to compare, which is worse than matching too widely.
-        assert_eq!(
-            strongest(samples, Some(crate::registry::CanonicalPid::of(0x1234)))
-                .unwrap()
-                .0
-                .path,
-            "Some device"
-        );
+        assert_eq!(strongest(vec![("HID#VID_045E&PID_9876#other".into(), stick(0.0, 1.0))], Some(pid)), None);
     }
 
     #[test]
     fn cast_source_latches_the_chosen_axis_pair_and_does_not_drift_to_another_stick() {
         let pid = crate::registry::CanonicalPid::of(0x1234);
         let path = "HID#VID_045E&PID_1234#pad".to_string();
-        let left = Stick { axes: (0x0130, 0x0131), x: 0.0, y: 0.0, pid: Some(pid) };
-        let right = Stick { axes: (0x0133, 0x0134), x: 0.8, y: 0.0, pid: Some(pid) };
+        let left = Stick { axes: (0x0130, 0x0131), x: 0.0, y: 0.0 };
+        let right = Stick { axes: (0x0133, 0x0134), x: 0.8, y: 0.0 };
         let source = strongest(vec![(path.clone(), left), (path.clone(), right)], Some(pid)).unwrap().0;
         assert_eq!(source.axes, (0x0133, 0x0134));
         let next = vec![
@@ -627,7 +556,7 @@ mod tests {
         let mut d = Device::default();
         run(&mut d, &[(Z, 0)], 0, 1_000);
         assert_eq!(d.observe(&[(Z, 360)], 1_008), vec![(AXIS_POS_PAGE, 0x0132)], "a third of the travel");
-        assert_eq!(d.observe(&[(Z, 150)], 1_016), []);
+        assert!(d.observe(&[(Z, 150)], 1_016).is_empty());
     }
 
     #[test]
@@ -635,7 +564,7 @@ mod tests {
         let slider = Field { page: 0x01, usage: 0x36, logical_min: 0, logical_max: 1000 };
         let mut d = Device::default();
         assert!(run(&mut d, &[(slider, 800)], 0, 3_000).is_empty(), "never seen at rest");
-        assert_eq!(d.sticks(), []);
+        assert!(d.sticks().is_empty());
         assert!(d.shapes().contains(&(0x0136, Shape::Unknown)));
         run(&mut d, &[(slider, 0)], 3_008, 4_000);
         assert!(d.shapes().contains(&(0x0136, Shape::RestsLow)));
@@ -674,8 +603,8 @@ mod tests {
     #[test]
     fn non_control_fields_are_ignored() {
         let mut d = Device::default();
-        assert_eq!(d.observe(&[(BATTERY, 200)], 0), []);
-        assert_eq!(d.shapes(), []);
+        assert!(d.observe(&[(BATTERY, 200)], 0).is_empty());
+        assert!(d.shapes().is_empty());
     }
 
     #[test]

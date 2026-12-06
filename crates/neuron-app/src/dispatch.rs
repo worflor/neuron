@@ -56,7 +56,10 @@ enum LiveCommand {
         name: String,
         persist: bool,
         reply: Sender<Result<ProfileApplyResult, String>>,
+        /// Set when the caller stopped waiting; a worker that hasn't started the apply skips it.
+        abandoned: Arc<AtomicBool>,
     },
+    UndoLatest,
     RunWorkerIntent {
         runtime_id: u64,
         intent: neuron::action::Intent,
@@ -240,15 +243,16 @@ fn push_hold_state() {
     });
 }
 
-/// Flip the software `HyperShift` latch, returning the NEW state. The SHIFT pill lights from the
-/// engine's real held-layers via the status post — one source of truth, no UI-side write.
-pub fn toggle_hypershift_latch() -> bool {
+/// Flip the software `HyperShift` latch, returning the NEW state, or `None` when the worker didn't
+/// answer within 80 ms (it may be mid device write; the flip still lands when it gets there). The
+/// SHIFT pill lights from the engine's real held-layers via the status post — one source of truth,
+/// no UI-side write.
+pub fn toggle_hypershift_latch() -> Option<bool> {
     let (tx, rx) = channel();
     if !send_live(LiveCommand::ToggleHyperShift(tx)) {
-        return false;
+        return Some(false);
     }
-    rx.recv_timeout(std::time::Duration::from_millis(80))
-        .unwrap_or(false)
+    rx.recv_timeout(std::time::Duration::from_millis(80)).ok()
 }
 
 #[derive(Clone, Debug)]
@@ -264,10 +268,12 @@ pub struct ProfileApplyResult {
 /// live profile-switch/profile-cycle intents instead of doing profile writes from the Slint thread.
 pub fn apply_profile(name: String, persist: bool) -> Result<ProfileApplyResult, String> {
     let (reply, rx) = channel();
+    let abandoned = Arc::new(AtomicBool::new(false));
     if !send_live(LiveCommand::ApplyProfile {
         name: name.clone(),
         persist,
         reply,
+        abandoned: abandoned.clone(),
     }) {
         return Err("live profile apply unavailable".into());
     }
@@ -275,8 +281,17 @@ pub fn apply_profile(name: String, persist: bool) -> Result<ProfileApplyResult, 
     // board (dongle latency + a possibly-asleep device) those add up well past a few seconds — an 8s
     // deadline spuriously "timed out" a save that was merely slow, and the GUI then reverted lighting to
     // the pre-apply look. 20s lets a slow apply actually land (it still returns the instant it finishes).
-    rx.recv_timeout(Duration::from_secs(20))
-        .map_err(|_| format!("profile '{name}' apply timed out"))?
+    rx.recv_timeout(Duration::from_secs(20)).map_err(|_| {
+        // The GUI restores the pre-apply look on a timeout; an apply still queued behind a slow
+        // worker must not land minutes later over it.
+        abandoned.store(true, Ordering::SeqCst);
+        format!("profile '{name}' apply timed out")
+    })?
+}
+
+/// Ask the live worker to execute `undo_latest` off the UI thread and report the outcome back.
+pub fn request_undo() -> bool {
+    send_live(LiveCommand::UndoLatest)
 }
 
 /// Whether a `HyperShift` layer is held right now (the radial swaps to its `HyperShift` set on this).
@@ -310,6 +325,10 @@ pub struct LiveRuntime {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+/// The status line while an armed launch waits on the stock-button check; the dispatch worker
+/// replaces it with ARMED when the check passes (and leaves any other line alone).
+pub const ARMING_LINE: &str = "arming once each device's buttons check out";
+
 impl LiveRuntime {
     /// Start the live device-event loop on a worker thread. `armed` arms real input synthesis
     /// (the GUI passes its safe-mode toggle here); when `false` the loop runs in observe/dry-run
@@ -325,26 +344,41 @@ impl LiveRuntime {
         *LIVE_TX
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((id, tx));
+        // Both gates stay shut until the worker has verified the stock-button baseline. That check
+        // talks to every button-capable device, and a wireless mouse asleep behind its receiver
+        // makes it slow, so it runs on the worker, before its first trigger, not on the UI thread.
+        neuron::action::arm_input(false);
         neuron::macros::macro_host().set_armed(false);
-        let restore_error = crate::buttonfw::set_stance(armed, neuron::writes::writes_paused()).err();
-        let actual_armed = neuron::action::input_armed();
-        neuron::macros::macro_host().set_armed(actual_armed);
-        if let Some(e) = restore_error.as_deref() {
-            eprintln!("[buttons] startup stock restore failed: {e}");
-        }
         if let Some(app) = weak.upgrade() {
-            let st = app.global::<State>();
-            st.set_input_armed(actual_armed);
-            st.set_arm_stance(crate::glue::arm_stance(neuron::writes::writes_paused(), actual_armed));
-            if let Some(e) = restore_error {
-                st.set_status_line(format!("input disarmed; button stock restore failed: {e}").into());
-            }
+            app.global::<State>().set_input_armed(false);
         }
+        let paused = neuron::writes::writes_paused();
         // LiveRuntime owns this handle and joins it in stop(), so it routes through the
         // handle-returning primitive.
-        let handle =
-            crate::worker::spawn_named("neuron-live-dispatch", move || run_worker(weak, worker_stop, rx, id, worker_tx))
-                .ok();
+        let handle = crate::worker::spawn_named("neuron-live-dispatch", move || {
+            let began = std::time::Instant::now();
+            let restore_error = crate::buttonfw::set_stance(armed, paused).err();
+            let actual_armed = neuron::action::input_armed();
+            neuron::macros::macro_host().set_armed(actual_armed);
+            crate::flight::trace("buttons", "startup stock baseline checked (ms)", began.elapsed().as_millis() as u64);
+            if let Some(e) = restore_error.as_deref() {
+                eprintln!("[buttons] startup stock restore failed: {e}");
+            }
+            let ui = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = ui.upgrade() {
+                    let st = app.global::<State>();
+                    st.set_input_armed(actual_armed);
+                    if let Some(e) = restore_error {
+                        st.set_status_line(format!("input disarmed; button stock restore failed: {e}").into());
+                    } else if actual_armed && st.get_status_line().as_str() == ARMING_LINE {
+                        st.set_status_line("live dispatch ARMED — remaps and macros fire".into());
+                    }
+                }
+            });
+            run_worker(weak, worker_stop, rx, id, worker_tx);
+        })
+        .ok();
         if handle.is_none() {
             *LIVE_TX
                 .lock()
@@ -357,13 +391,14 @@ impl LiveRuntime {
         }
     }
 
-    /// Is the worker thread still alive?
-    pub fn running(&self) -> bool {
-        self.handle.as_ref().is_some_and(|h| !h.is_finished())
-    }
-
     /// Signal the worker to stop and join it. Disarms input and is idempotent.
     pub fn stop(&mut self) {
+        self.stop_within(None);
+    }
+
+    /// [`stop`](Self::stop), but give up on the join after `deadline` and leave the thread to
+    /// process exit. For quit only, so a worker wedged in a device call cannot hang it.
+    pub fn stop_within(&mut self, deadline: Option<Duration>) {
         {
             let mut live = LIVE_TX
                 .lock()
@@ -378,7 +413,14 @@ impl LiveRuntime {
         // this join fast instead of stalling out the rest of a stale interval.
         neuron::controls::wake_pump();
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            match deadline {
+                Some(d) => {
+                    let _ = neuron_host::worker::join_bounded(h, d, "live dispatch");
+                }
+                None => {
+                    let _ = h.join();
+                }
+            }
         }
         // A normal worker exit restores stock in `run_worker`. Cover only spawn failure or a
         // teardown that unwound before that footer; repeated `stop`/Drop calls stay idempotent.
@@ -645,9 +687,7 @@ fn run_worker(
     let rt = controls::build_runtime();
     crate::chroma_lab::set_rules_listen(rt.binds_game_light());
     let exec = DispatchExecutor::new();
-    let reg = neuron::registry::Registry::load().unwrap_or(neuron::registry::Registry {
-        devices: Vec::new(),
-    });
+    let reg = neuron::registry::shared();
     let devices = neuron::device::DeviceSession::new(&reg);
     let pending_intents = Arc::new(AtomicUsize::new(0));
 
@@ -758,6 +798,9 @@ fn run_worker(
             momentary_release_all(&c.momentary); // never strand a held mic across a respawn
             key_remap_release_all(&c.held_keys); // nor a held remapped key
             sniper_release_all(&c.devices, &c.sniper); // nor a held sniper (restore the DPI)
+            // A fault mid-batch loses the edges after it, Ups included: nothing held survives.
+            c.rt.borrow_mut().release_all_layers();
+            c.turbos.borrow_mut().clear();
         }
         let resume_sleep = breaker.record_fault(Instant::now());
         if breaker.tripped() {
@@ -777,6 +820,9 @@ fn run_worker(
             if !revived {
                 break; // stop was asked for (or the channel died) while halted
             }
+            // The Reload that revived the worker is what the next tick rebuilds from; without
+            // this the listener reopens on the engine that kept faulting.
+            ctx.borrow_mut().reload_pending = true;
             crate::flight::trace("life", "dispatch breaker reset by Reload — resuming", 0);
             continue; // breaker.tripped() is now false; go straight back to reopening, no sleep
         }
@@ -836,7 +882,9 @@ fn live_edge(ctx: &mut LiveCtx, ev: &ControlEvent) {
         ctx.edges.borrow_mut().edges(ev)
     };
     for edge in edges {
-        if capturing {
+        // Releases still run: a layer, held key, mic or sniper engaged before the capture began
+        // would otherwise stay stuck, since the diff has already consumed this Up.
+        if capturing && matches!(edge, InputEdge::Down(_)) {
             continue;
         }
         // The remap SHIM owns this trigger at the input layer (it swallows the original + injects
@@ -881,6 +929,11 @@ fn live_edge(ctx: &mut LiveCtx, ev: &ControlEvent) {
                 sniper_release(&ctx.devices, &ctx.sniper, &trigger); // restore the DPI on release
             }
         }
+    }
+    // The tray latch owns the HyperShift layer independently of the key: a tap of the physical
+    // key released it above, and nothing else would put it back.
+    if ctx.hypershift_latch {
+        ctx.rt.borrow_mut().latch_layer("hypershift", true);
     }
     publish_held(&ctx.rt, &ctx.status, &ctx.weak);
 }
@@ -927,8 +980,6 @@ fn live_cadence(ctx: &LiveCtx) -> Duration {
 /// the next tick.
 fn live_tick(ctx: &mut LiveCtx) -> Duration {
     ctx.tick = ctx.tick.wrapping_add(1);
-    // Remap shim fail-open: replay any keystroke swallowed but never attributed by Raw-Input.
-    neuron::intercept::expire_tick();
     for cmd in ctx.live_rx.try_iter() {
         match cmd {
             LiveCommand::Reload => ctx.reload_pending = true,
@@ -956,7 +1007,11 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
                 name,
                 persist,
                 reply,
+                abandoned,
             } => {
+                if abandoned.load(Ordering::SeqCst) {
+                    continue;
+                }
                 let result = apply_profile_live(&mut ctx.devices.borrow_mut(), &name, persist);
                 if let Ok(applied) = &result {
                     neuron::hook::set_policy(applied.policy);
@@ -973,6 +1028,27 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
                     post_status(&ctx.weak, &ctx.status);
                 }
                 let _ = reply.send(result);
+            }
+            LiveCommand::UndoLatest => {
+                let msg = undo_latest(&mut ctx.devices.borrow_mut());
+                let active_profile = neuron::profile::active();
+                {
+                    let mut s = ctx
+                        .status
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    s.last_action.clone_from(&msg);
+                    s.active_profile.clone_from(&active_profile);
+                }
+                let weak = ctx.weak.clone();
+                let status = ctx.status.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak.upgrade() {
+                        app.global::<State>().set_status_line(msg.into());
+                        crate::glue::refresh_undo_state(&app);
+                    }
+                });
+                post_status(&ctx.weak, &status);
             }
             LiveCommand::RunWorkerIntent { runtime_id, intent, ticket, reply, .. } => {
                 if runtime_id != ctx.runtime_id || ctx.stop.load(Ordering::SeqCst) {
@@ -1206,8 +1282,27 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
 }
 
 // ── MOMENTARY MIC: the held push-to-talk / push-to-mute edge handling ─────────────────────────
-type MomentaryMap =
-    std::cell::RefCell<std::collections::HashMap<neuron::engine::Trigger, (Option<String>, bool)>>;
+/// One held momentary mic: the endpoint the press wrote (so the release restores that one, even
+/// if the default device changed meanwhile), what the hold wants, the mic's rest state from before
+/// the FIRST hold on that endpoint, and press order.
+#[derive(Clone, Debug)]
+struct MicHold {
+    id: String,
+    while_held: bool,
+    restore: bool,
+    seq: u64,
+}
+
+type MomentaryMap = std::cell::RefCell<std::collections::HashMap<neuron::engine::Trigger, MicHold>>;
+
+/// What a release leaves the endpoint at: the newest remaining hold on it, or its rest state once
+/// none is left. Two binds on one mic overlap without the second reading the first's flip as rest.
+fn mute_after_release(held: &std::collections::HashMap<neuron::engine::Trigger, MicHold>, released: &MicHold) -> bool {
+    held.values()
+        .filter(|h| h.id == released.id)
+        .max_by_key(|h| h.seq)
+        .map_or(released.restore, |h| h.while_held)
+}
 
 /// Open the mic `VolumeCtl` for a momentary action's (optional) device, WITH the resolved endpoint id.
 /// Callers need the id to ask `neuron::audio::is_default_capture_id` before arming the echo latch: a
@@ -1239,42 +1334,50 @@ fn momentary_press(
     held: &MomentaryMap,
     trigger: &neuron::engine::Trigger,
 ) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if held.borrow().contains_key(trigger) {
         return;
     }
     let Some((device, mode)) = rt.borrow().momentary_mic_for(trigger) else {
         return;
     };
-    if let Some((id, ctl)) = open_mic(device.as_deref()) {
-        let (while_held, on_release) = mode.states(ctl.get_mute());
-        // Open the self-write window only on a real TRANSITION. A write that found the state already
-        // right is not one, and neither is a write the mixer did not answer — so the window is armed on
-        // `MuteWrite::Changed` and nothing else. (The old bool could not say these apart.) A real
-        // transition's ~1s window opens well inside the ~400ms cache lag before the poll could sample it,
-        // so there's no race despite arming after the write.
-        let changed = matches!(ctl.set_mute(while_held), neuron::audio::MuteWrite::Changed(_));
-        note_mic_write_if_default(&id, changed);
-        held.borrow_mut()
-            .insert(trigger.clone(), (device, on_release));
-    }
+    let Some((id, ctl)) = open_mic(device.as_deref()) else { return };
+    // The rest state comes from the first hold still on this endpoint, never from a mic another
+    // hold has already flipped. With no hold and an unreadable mute state there is nothing safe
+    // to restore to, so the hold doesn't engage (a muted mic must not end up hot).
+    let rest = held.borrow().values().find(|h| h.id == id).map(|h| h.restore);
+    let Some(rest) = rest.or_else(|| ctl.try_get_mute()) else { return };
+    let (while_held, restore) = mode.states(rest);
+    // Open the self-write window only if the write CHANGES the OS state (`set_mute` returns that).
+    // A no-op write is no transition, so the dispatch poll sees no edge and a window would only
+    // shadow a genuine tap. A real transition's ~1s window opens well inside the ~400ms cache lag
+    // before the poll could sample it, so there's no race despite arming after the write.
+    let changed = ctl.set_mute(while_held);
+    note_mic_write_if_default(&id, changed);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    held.borrow_mut().insert(trigger.clone(), MicHold { id, while_held, restore, seq });
 }
 
-/// A trigger's UP edge: restore the mic to its resting state.
+/// A trigger's UP edge: restore the mic to its resting state, or to a hold still on it.
 fn momentary_release(held: &MomentaryMap, trigger: &neuron::engine::Trigger) {
-    if let Some((device, restore)) = held.borrow_mut().remove(trigger) {
-        if let Some((id, ctl)) = open_mic(device.as_deref()) {
-            let changed = matches!(ctl.set_mute(restore), neuron::audio::MuteWrite::Changed(_));
-            note_mic_write_if_default(&id, changed); // only on a real transition — see momentary_press
-        }
+    let Some(hold) = held.borrow_mut().remove(trigger) else { return };
+    let mute = mute_after_release(&held.borrow(), &hold);
+    if let Some(ctl) = neuron::audio::VolumeCtl::open(&hold.id) {
+        let changed = ctl.set_mute(mute);
+        note_mic_write_if_default(&hold.id, changed); // only on a real transition — see momentary_press
     }
 }
 
 /// Restore EVERY held mic and clear the map — the safety net for a config swap / daemon stop, so a
-/// momentary can never strand the mic flipped.
+/// momentary can never strand the mic flipped. Each endpoint gets its rest state once.
 fn momentary_release_all(held: &MomentaryMap) {
-    for (_, (device, restore)) in held.borrow_mut().drain() {
-        if let Some((id, ctl)) = open_mic(device.as_deref()) {
-            let changed = matches!(ctl.set_mute(restore), neuron::audio::MuteWrite::Changed(_));
+    let mut rests: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    for (_, hold) in held.borrow_mut().drain() {
+        rests.entry(hold.id).or_insert(hold.restore);
+    }
+    for (id, restore) in rests {
+        if let Some(ctl) = neuron::audio::VolumeCtl::open(&id) {
+            let changed = ctl.set_mute(restore);
             note_mic_write_if_default(&id, changed); // only on a real transition — see momentary_press
         }
     }
@@ -1285,7 +1388,18 @@ fn momentary_release_all(held: &MomentaryMap) {
 /// confirmation + its echo-absorbing baseline, see `neuron::confirm::sniper`).
 /// A held sniper's snapshot: `(base_dpi, pid, unit, profile_gen)` — the DPI to restore, the device it
 /// belongs to, and [`PROFILE_GEN`] as of the press.
-type SniperMap = std::cell::RefCell<std::collections::HashMap<Trigger, (u16, u16, String, u64)>>;
+type SniperMap = std::cell::RefCell<std::collections::HashMap<Trigger, SniperHold>>;
+
+/// One held sniper: the DPI to restore (both axes), the precision DPI it wrote, the physical unit,
+/// and the profile generation at press.
+#[derive(Clone, Debug)]
+struct SniperHold {
+    base: (u16, u16),
+    precision: u16,
+    pid: u16,
+    unit: String,
+    gen: u64,
+}
 
 /// Bumped only when a profile's DPI write lands on live hardware. A verified newer DPI write makes
 /// a held sniper's snapshotted base stale; a rejected or DPI-free profile leaves it valid.
@@ -1359,19 +1473,25 @@ fn sniper_press(
     // late-but-always beats one that never does.
     let _gates = crate::host::io_gate_all();
     let base = devices.borrow_mut().with_writable("set_dpi", |d| {
-        let (base_x, _) = neuron::capability::dpi(d)?;
+        // A second sniper held on the same mouse would read the first one's precision DPI as the
+        // live one; it shares the first hold's base instead, so the last release restores the real one.
+        let shared = held.borrow().values().find(|h| h.pid == d.pid && h.unit == d.dpi_unit).map(|h| (h.base, h.gen));
+        let (base, gen) = match shared {
+            Some(b) => b,
+            None => (neuron::capability::dpi(d)?, PROFILE_GEN.load(Ordering::Relaxed)),
+        };
         neuron::capability::set_dpi(d, dpi, dpi, neuron::capability::Store::Volatile, neuron::dpi_origin::Cause::Momentary)?;
-        Ok((base_x, d.pid, d.dpi_unit.clone()))
+        Ok((base, gen, d.pid, d.dpi_unit.clone()))
     });
-    if let Ok((base_x, pid, unit)) = base {
+    if let Ok((base, gen, pid, unit)) = base {
         // stamp the profile generation: if a profile applies before the release, the base we just
         // snapshotted is stale and must NOT be written back over the profile's DPI.
         held.borrow_mut()
-            .insert(trigger.clone(), (base_x, pid, unit.clone(), PROFILE_GEN.load(Ordering::Relaxed)));
+            .insert(trigger.clone(), SniperHold { base, precision: dpi, pid, unit: unit.clone(), gen });
         // its OWN confirmation kind (gated separately from plain DPI, default off) — and the
         // constructor updates the pid's DPI baseline either way, so the mouse's echo of this
         // write is absorbed instead of carding as a spurious "DPI changed" mid-game.
-        neuron::confirm::sniper_unit(pid, &unit, u32::from(dpi), Some(u32::from(base_x)), true);
+        neuron::confirm::sniper_unit(pid, &unit, u32::from(dpi), Some(u32::from(base.0)), true);
         // the mode-light edge: a sniper hold is now live.
         SNIPER_HELD.store(true, Ordering::Relaxed);
         push_hold_state();
@@ -1388,20 +1508,16 @@ fn sniper_release(
     // remove OUTSIDE the if-let so the RefMut temporary is dropped before the emptiness re-read
     // below (an if-let scrutinee's temporary lives for the whole block).
     let removed = held.borrow_mut().remove(trigger);
-    if let Some((base, pid, unit, gen)) = removed {
+    if let Some(hold) = removed {
+        // Another sniper still held on this mouse: its precision DPI is the one to be at now.
+        let still = held.borrow().values().find(|h| h.pid == hold.pid && h.unit == hold.unit).map(|h| h.precision);
         // A profile applied while this was held → its DPI is the newer intent; writing our
         // snapshot back would silently undo it (see `sniper_restore_is_stale`).
-        if sniper_restore_is_stale(gen, PROFILE_GEN.load(Ordering::Relaxed)) {
-            sniper_forget_baseline(devices, pid, &unit);
+        if sniper_restore_is_stale(hold.gen, PROFILE_GEN.load(Ordering::Relaxed)) {
+            sniper_forget_baseline(devices, hold.pid, &hold.unit);
         } else {
-            // same wire discipline as the press: the restore is read-back verified
-            let _gates = crate::host::io_gate_all();
-            let ok = devices.borrow_mut().with_writable_unit("set_dpi", pid, &unit, |d| {
-                neuron::capability::set_dpi(d, base, base, neuron::capability::Store::Volatile, neuron::dpi_origin::Cause::Momentary)
-            });
-            if ok.is_ok() {
-                neuron::confirm::sniper_unit(pid, &unit, u32::from(base), None, false);
-            }
+            let to = still.map_or(hold.base, |p| (p, p));
+            sniper_restore(devices, &hold, to, still.is_none());
         }
         // the mode-light edge: only dark when NO sniper hold remains (two thumbs, one truth).
         SNIPER_HELD.store(!held.borrow().is_empty(), Ordering::Relaxed);
@@ -1421,13 +1537,19 @@ fn sniper_release_all(
         .borrow_mut()
         .drain()
         .map(|(_, held)| held)
-        .partition(|(_, _, _, gen)| !sniper_restore_is_stale(*gen, now));
-    let bases: Vec<(u16, u16, String)> = fresh.into_iter().map(|(base, pid, unit, _)| (base, pid, unit)).collect();
+        .partition(|h| !sniper_restore_is_stale(h.gen, now));
+    // Holds sharing a unit share a base: restore each unit once.
+    let mut bases: Vec<SniperHold> = Vec::new();
+    for h in fresh {
+        if !bases.iter().any(|b| b.pid == h.pid && b.unit == h.unit) {
+            bases.push(h);
+        }
+    }
     // Stale holds skip the RESTORE but still owe the baseline re-seed (see `sniper_forget_baseline`)
     // — otherwise the confirmation layer keeps the precision DPI as truth and cards a ghost when
     // the device announces the profile's value.
-    for (_, pid, unit, _) in stale {
-        sniper_forget_baseline(devices, pid, &unit);
+    for h in stale {
+        sniper_forget_baseline(devices, h.pid, &h.unit);
     }
     // the map is drained either way — the mode light must read dark from here on.
     SNIPER_HELD.store(false, Ordering::Relaxed);
@@ -1435,14 +1557,34 @@ fn sniper_release_all(
     if bases.is_empty() {
         return;
     }
-    let _gates = crate::host::io_gate_all(); // park the lighting writers for the restore batch
-    for (base, pid, unit) in bases {
-        let ok = devices.borrow_mut().with_writable_unit("set_dpi", pid, &unit, |d| {
-            neuron::capability::set_dpi(d, base, base, neuron::capability::Store::Volatile, neuron::dpi_origin::Cause::Momentary)
-        });
-        if ok.is_ok() {
-            neuron::confirm::sniper_unit(pid, &unit, u32::from(base), None, false);
+    for h in bases {
+        sniper_restore(devices, &h, h.base, true);
+    }
+}
+
+/// Write `to` back over a sniper hold's precision DPI, unless the mouse is no longer at that
+/// precision DPI: the user changed it mid-hold (a DPI button, a bound DPI action), and that newer
+/// choice stands. `last` says this is the unit's final hold (the confirmation's "back to" edge).
+fn sniper_restore(
+    devices: &std::cell::RefCell<neuron::device::DeviceSession<'_>>,
+    hold: &SniperHold,
+    to: (u16, u16),
+    last: bool,
+) {
+    // same wire discipline as the press: the restore is read-back verified
+    let _gates = crate::host::io_gate_all();
+    let ok = devices.borrow_mut().with_writable_unit("set_dpi", hold.pid, &hold.unit, |d| {
+        let (live, _) = neuron::capability::dpi(d)?;
+        if live != hold.precision {
+            return Ok(false);
         }
+        neuron::capability::set_dpi(d, to.0, to.1, neuron::capability::Store::Volatile, neuron::dpi_origin::Cause::Momentary)
+            .map(|()| true)
+    });
+    match ok {
+        Ok(true) if last => neuron::confirm::sniper_unit(hold.pid, &hold.unit, u32::from(to.0), None, false),
+        Ok(false) => sniper_forget_baseline(devices, hold.pid, &hold.unit),
+        _ => {}
     }
 }
 
@@ -1568,23 +1710,14 @@ fn run_intent_recording(
     // button, app rule — the n-style promise.
     match intent {
         Intent::Teleport => {
-            if !crate::beacon::instruments_live() {
-                return crate::beacon::instrument_refusal("teleport");
-            }
             crate::beacon::request_instrument(1);
             return "teleport primed \u{2014} hold the trigger and drag the ghost".into();
         }
         Intent::Whiteboard => {
-            if !crate::beacon::instruments_live() {
-                return crate::beacon::instrument_refusal("whiteboard");
-            }
             crate::beacon::request_instrument(2);
             return "whiteboard opening".into();
         }
         Intent::Knockback => {
-            if !crate::beacon::instruments_live() {
-                return crate::beacon::instrument_refusal("knockback");
-            }
             crate::beacon::request_instrument(5);
             return "knockback \u{2014} the familiar wakes; drum on the trigger".into();
         }
@@ -1596,7 +1729,6 @@ fn run_intent_recording(
         Intent::Summon(window, mode) => return crate::wm::summon(window, *mode),
         Intent::Banish(pick) => return crate::wm::banish(*pick),
         Intent::Pin(pick) => return crate::wm::pin(*pick),
-        Intent::Fullscreen(pick) => return crate::wm::fullscreen(*pick),
         Intent::Kill(pick) => return crate::wm::kill(*pick),
         Intent::Tether(slot, mode) => {
             return match mode {
@@ -1607,9 +1739,6 @@ fn run_intent_recording(
         Intent::Echo => return "echo is handled by the dispatch executor".into(),
         // DIAL: prime the analog knob — the next hold slides it (app weave service).
         Intent::Dial(target) => {
-            if !crate::beacon::instruments_live() {
-                return crate::beacon::instrument_refusal("dial");
-            }
             crate::beacon::prime_dial(*target);
             return "dial primed \u{2014} hold the trigger and slide (up = more)".into();
         }
@@ -1624,9 +1753,6 @@ fn run_intent_recording(
         Intent::Undo => return undo_latest(devices),
         // CONTROL CENTER: prime the system-state glance — the next hold opens it.
         Intent::Control => {
-            if !crate::beacon::instruments_live() {
-                return crate::beacon::instrument_refusal("control center");
-            }
             crate::beacon::request_instrument(6);
             return "control center primed \u{2014} hold the trigger to glance".into();
         }
@@ -1842,13 +1968,9 @@ fn post_status(weak: &slint::Weak<AppWindow>, status: &Arc<Mutex<LiveStatus>>) {
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(app) = weak.upgrade() {
             let st = app.global::<State>();
-            st.set_runtime_active(true);
             st.set_hypershift_on(!snap.held_layers.is_empty());
             if !snap.focused_app.is_empty() {
                 st.set_focused_app(snap.focused_app.clone().into());
-                // A provider answered, so whatever was explaining the empty readout no longer
-                // applies — the hint and the value are mutually exclusive by construction.
-                st.set_focus_hint("".into());
                 crate::glue::note_focused_app(&app, &snap.focused_app);
             }
             if !snap.last_trigger.is_empty() {
@@ -1986,8 +2108,8 @@ mod tests {
     fn live_status_default_is_inert() {
         let s = LiveStatus::default();
         assert_eq!(s.fired, 0);
-        assert_eq!(s.last_trigger.len(), 0);
-        assert_eq!(s.held_layers.len(), 0);
+        assert!(s.last_trigger.is_empty());
+        assert!(s.held_layers.is_empty());
     }
 
     /// Setting + reading the gaming policy round-trips through the process-global cell. This never
@@ -2214,6 +2336,23 @@ mod tests {
     /// already be "due"), sends `Reload`, drives one `live_tick`, and confirms every map is empty —
     /// for turbos (whose held set has no public inspector) by proving a MANUAL tick that WOULD fire
     /// a still-held turbo instead fires nothing.
+    /// Two flip binds on one mic: releasing the first leaves the second's hold, and the last
+    /// release restores the rest state from before either press. A hold on another endpoint is
+    /// independent.
+    #[test]
+    fn overlapping_mic_holds_restore_the_true_rest_state() {
+        let hold = |id: &str, while_held, restore, seq| MicHold { id: id.into(), while_held, restore, seq };
+        let mut held = std::collections::HashMap::new();
+        let (a, b, c) = (marker_trigger("a.exe"), marker_trigger("b.exe"), marker_trigger("c.exe"));
+        held.insert(a.clone(), hold("mic", true, false, 0));
+        held.insert(b.clone(), hold("mic", true, false, 1));
+        held.insert(c, hold("other", false, true, 2));
+        let first = held.remove(&a).unwrap();
+        assert!(mute_after_release(&held, &first), "b still holds the mic muted");
+        let last = held.remove(&b).unwrap();
+        assert!(!mute_after_release(&held, &last), "rest was unmuted before either press");
+    }
+
     #[test]
     fn reload_clears_held_state() {
         let _g = crate::testsupport::cwd_guard("dispatch_reload_clears");
@@ -2224,14 +2363,14 @@ mod tests {
 
         ctx.momentary.borrow_mut().insert(
             trigger.clone(),
-            (Some("neuron-test-nonexistent-mic".to_string()), false),
+            MicHold { id: "neuron-test-nonexistent-mic".to_string(), while_held: false, restore: true, seq: 0 },
         );
         ctx.held_keys
             .borrow_mut()
             .insert(trigger.clone(), vec![0x41]);
         ctx.sniper
             .borrow_mut()
-            .insert(trigger.clone(), (800, 0, String::new(), PROFILE_GEN.load(Ordering::Relaxed)));
+            .insert(trigger.clone(), SniperHold { base: (800, 800), precision: 400, pid: 0, unit: String::new(), gen: PROFILE_GEN.load(Ordering::Relaxed) });
         ctx.turbos.borrow_mut().start(vec![neuron::executor::TurboStart {
             trigger,
             action: neuron::action::Action::Echo,
@@ -2789,12 +2928,12 @@ mod tests {
                 Op::SeedGhostHold => {
                     ctx.momentary.borrow_mut().insert(
                         ghost_marker.clone(),
-                        (Some("neuron-test-nonexistent-mic".to_string()), false),
+                        MicHold { id: "neuron-test-nonexistent-mic".to_string(), while_held: false, restore: true, seq: 0 },
                     );
                     ctx.held_keys.borrow_mut().insert(ghost_marker.clone(), vec![0x41]);
                     ctx.sniper.borrow_mut().insert(
                         ghost_marker.clone(),
-                        (800, 0, String::new(), PROFILE_GEN.load(Ordering::Relaxed)),
+                        SniperHold { base: (800, 800), precision: 400, pid: 0, unit: String::new(), gen: PROFILE_GEN.load(Ordering::Relaxed) },
                     );
                 }
             }

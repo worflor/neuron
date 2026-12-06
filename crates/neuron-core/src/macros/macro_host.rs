@@ -129,6 +129,9 @@ pub type DocumentParseResult = Result<MacroDocument, ParseError>;
 /// Hard ceiling on a single blocking macro invocation (test-run / CLI). The input path uses
 /// [`fire_async`] and never waits at all.
 pub const FIRE_BUDGET: Duration = Duration::from_millis(2500);
+/// Ceiling on an editor/CLI check or parse. A timeout retires the whole session (and with it every
+/// warm macro on that lane), so a slow parse on a busy machine gets more room than a fire does.
+const EDIT_BUDGET: Duration = Duration::from_secs(10);
 const TRANSFORM_TEXT_BUDGET: Duration = Duration::from_secs(300);
 /// How long to wait for the sidecar to come warm (boot + register every macro) before giving up.
 const WARM_TIMEOUT: Duration = Duration::from_secs(20);
@@ -154,7 +157,7 @@ struct QueueSlot;
 impl QueueSlot {
     fn claim() -> Option<Self> {
         PENDING_MACRO_FIRES
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < COLD_FIRE_QUEUE).then_some(n + 1)
             })
             .ok()
@@ -296,7 +299,7 @@ impl Shared {
             if now >= deadline {
                 break;
             }
-            let (next, _) = self.cv.wait_timeout(state, deadline - now).unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (next, _) = self.cv.wait_timeout(state, deadline - now).unwrap();
             state = next;
         }
         !state.dead && state.arm_ack_generation.is_some_and(|ack| ack >= generation)
@@ -307,7 +310,12 @@ impl Shared {
 // the transport able to carry that whole semantic budget so its smaller per-macro limits, rather
 // than an unrelated pipe race, decide which fires survive a storm.
 const PIPE_QUEUE: usize = 1024;
-const ARM_ACK_TIMEOUT: Duration = Duration::from_millis(500);
+/// A live sidecar told to disarm gets this long to acknowledge before it is killed: RAW code can act
+/// without the helpers, so an unacknowledged disarm is not trusted.
+const DISARM_ACK_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long a fresh sidecar may take to confirm it is armed. It has already reported ready, but a
+/// loaded machine can still take a while to schedule it; until it confirms it acts disarmed.
+const SPAWN_ARM_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FireSend {
@@ -559,6 +567,28 @@ fn send_frame(w: &mut impl Write, v: &Value) -> bool {
     };
     let len = (body.len() as u32).to_le_bytes();
     w.write_all(&len).is_ok() && w.write_all(&body).is_ok() && w.flush().is_ok()
+}
+
+/// Carry an arm transition to one live sidecar. Disarming waits for the acknowledgement and kills a
+/// sidecar that does not give it; arming only queues the state, which the writer delivers before any
+/// later fire, so a slow interpreter delays its macros instead of losing its process. Arming never
+/// blocks this thread, so a disarm queued behind it is not held up.
+fn sync_arm_link(
+    writer: &PipeWriter,
+    shared: &Shared,
+    on: bool,
+    generation: u64,
+    retire: impl FnOnce(),
+) -> bool {
+    if !on {
+        return synchronize_arm(writer, shared, on, generation, DISARM_ACK_TIMEOUT, retire);
+    }
+    if writer.send_arm(on, generation) {
+        return true;
+    }
+    retire();
+    shared.mark_dead();
+    false
 }
 
 fn synchronize_arm(
@@ -874,10 +904,7 @@ impl MacroHost {
             let (Some(writer), Some(shared), Some(process)) = (
                 link.writer.upgrade(), link.shared.upgrade(), link.process.upgrade(),
             ) else { continue };
-            if synchronize_arm(&writer, &shared, on, generation, ARM_ACK_TIMEOUT, || {
-                process.terminate();
-            }) {
-            }
+            sync_arm_link(&writer, &shared, on, generation, || process.terminate());
         }
     }
 
@@ -1025,9 +1052,7 @@ impl MacroHost {
         let (rx, shared, rid, sent) = {
             let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.ensure_lane_locked(&mut g, mode)?;
-            let Some(s) = lane_session_mut(&mut g, mode) else {
-                return Err("macro session ended before the fire was sent".into());
-            };
+            let s = lane_session_mut(&mut g, mode).unwrap();
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
             let shared = Arc::clone(&s.shared);
@@ -1084,9 +1109,7 @@ impl MacroHost {
             let Some(mode) = lane_for_shared(&g, shared) else {
                 return Err("prepared macro session was replaced before commit".into());
             };
-            let Some(s) = lane_session_mut(&mut g, mode) else {
-                return Err("macro session ended before the fire was sent".into());
-            };
+            let s = lane_session_mut(&mut g, mode).unwrap();
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
             shared
@@ -1202,9 +1225,7 @@ impl MacroHost {
         let (rx, shared, rid, rid_send) = {
             let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.ensure_lane_locked(&mut g, MacroMode::Raw)?;
-            let Some(s) = lane_session_mut(&mut g, MacroMode::Raw) else {
-                return Err("macro session ended before the fire was sent".into());
-            };
+            let s = lane_session_mut(&mut g, MacroMode::Raw).unwrap();
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
             let shared = Arc::clone(&s.shared);
@@ -1219,7 +1240,7 @@ impl MacroHost {
             self.retire_control_session(&shared);
             return Err("sidecar pipe broken".into());
         }
-        match rx.recv_timeout(FIRE_BUDGET) {
+        match rx.recv_timeout(EDIT_BUDGET) {
             Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => Ok(v
                 .get("defs")
                 .and_then(Value::as_array)
@@ -1250,8 +1271,7 @@ impl MacroHost {
         let (rx, shared, rid, sent) = {
             let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.ensure_lane_locked(&mut g, MacroMode::Raw).map_err(host_err)?;
-            let s = lane_session_mut(&mut g, MacroMode::Raw)
-                .ok_or_else(|| host_err("macro session ended before the parse was sent"))?;
+            let s = lane_session_mut(&mut g, MacroMode::Raw).unwrap();
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
             let shared = Arc::clone(&s.shared);
@@ -1264,7 +1284,7 @@ impl MacroHost {
             self.retire_control_session(&shared);
             return Err(host_err("sidecar pipe broken"));
         }
-        match rx.recv_timeout(FIRE_BUDGET) {
+        match rx.recv_timeout(EDIT_BUDGET) {
             Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
                 let nodes = v.get("nodes").cloned().unwrap_or(Value::Null);
                 let body = serde_json::from_value::<Vec<MacroNode>>(nodes)
@@ -1327,9 +1347,7 @@ impl MacroHost {
                 return format!("[{e}]");
             }
             let (armed, arm_generation) = self.arm_snapshot(false);
-            let Some(s) = lane_session_mut(&mut g, mode) else {
-                return "[macro session ended before the fire was sent]".to_string();
-            };
+            let s = lane_session_mut(&mut g, mode).unwrap();
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
             let shared = Arc::clone(&s.shared);
@@ -1368,7 +1386,8 @@ impl MacroHost {
             Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => v
                 .get("value")
                 .and_then(Value::as_str)
-                .map_or_else(|| format!("macro '{id}' ran"), |s| format!("macro '{id}': {s}")),
+                .map(|s| format!("macro '{id}': {s}"))
+                .unwrap_or_else(|| format!("macro '{id}' ran")),
             Ok(v) => format!(
                 "macro '{id}' error: {}",
                 v.get("error")
@@ -1425,14 +1444,13 @@ impl MacroHost {
         }
         if let Ok(mut g) = self.inner.try_lock() {
             let warm = lane_session(&g, mode)
-                .is_some_and(|s| {
+                .map(|s| {
                     let st = s.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     st.warm && !st.dead
-                });
+                })
+                .unwrap_or(false);
             if warm {
-                let Some(s) = lane_session_mut(&mut g, mode) else {
-                    return format!("macro '{id}' session ended before the fire was sent");
-                };
+                let s = lane_session_mut(&mut g, mode).unwrap();
                 let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
                 let options = if validate_macro_id(id).is_ok() {
                     load_option_values(id)
@@ -1517,19 +1535,14 @@ impl MacroHost {
         if let Ok(mut g) = self.inner.try_lock() {
             if let Some(mode) = g.modes.get(id).copied() {
                 let warm = lane_session(&g, mode)
-                    .is_some_and(|s| {
+                    .map(|s| {
                         let st = s.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         st.warm && !st.dead
-                    });
+                    })
+                    .unwrap_or(false);
                 if warm {
                     let generation = g.generations.get(id).copied().unwrap_or(0);
-                    // Warm-but-gone: the session died between the warmth check and the send. Requeue
-                    // through the cold path rather than dropping a fire the caller was promised.
-                    let Some(s) = lane_session_mut(&mut g, mode) else {
-                        let expected_generation = g.generations.get(id).copied().unwrap_or(0);
-                        drop(g);
-                        return self.queue_registered(id, ctx, mock, (armed, arm_generation), expected_generation, mode);
-                    };
+                    let s = lane_session_mut(&mut g, mode).unwrap();
                     let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
                     match self.send_fire(s, &json!({
                         "t": "fire", "rid": rid, "id": id, "generation": generation,
@@ -1550,9 +1563,10 @@ impl MacroHost {
                 return self.queue_registered(
                     id, ctx, mock, (armed, arm_generation), expected_generation, mode,
                 );
+            } else {
+                drop(g);
+                return self.queue_discovery(id, ctx, mock, (armed, arm_generation));
             }
-            drop(g);
-            return self.queue_discovery(id, ctx, mock, (armed, arm_generation));
         }
         match self.published_definition(id) {
             PublishedDefinition::Found(mode, generation) => {
@@ -1621,9 +1635,9 @@ impl MacroHost {
             &MACRO_FIRE_SERVICE,
             "macro-fire-service",
             |rx| crate::worker::drain(rx, "macro-fire-service", |item: QueuedFire| {
-                let QueuedFire { _slot: slot, kind } = item;
+                let QueuedFire { _slot, kind } = item;
                 macro_host().dispatch_queued_fire(kind);
-                drop(slot);
+                drop(_slot);
             }),
         ) else { return false };
         tx.send(item).is_ok()
@@ -1745,11 +1759,7 @@ impl MacroHost {
             self.push_log_line(format!("[macro] '{id}' could not start: {e}"));
             return;
         }
-        let Some(s) = lane_session_mut(&mut g, mode) else {
-            drop(g);
-            self.push_log_line(format!("[macro] '{id}' lane lost its session before dispatch"));
-            return;
-        };
+        let s = lane_session_mut(&mut g, mode).expect("ensured macro lane");
         let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
         let mut frame = frame;
         frame["rid"] = json!(rid);
@@ -1826,9 +1836,7 @@ impl MacroHost {
                 return Err("clipboard transform [disarmed]".into());
             }
             let generation = g.generations.get(id).copied().unwrap_or(0);
-            let Some(s) = lane_session_mut(&mut g, mode) else {
-                return Err("macro session ended before the fire was sent".into());
-            };
+            let s = lane_session_mut(&mut g, mode).unwrap();
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
             let shared = Arc::clone(&s.shared);
@@ -1892,9 +1900,7 @@ impl MacroHost {
             }
             let (armed, arm_generation) = self.arm_snapshot(false);
             let generation = g.generations.get(id).copied().unwrap_or(0);
-            let Some(s) = lane_session_mut(&mut g, mode) else {
-                return "macro session ended before the fire was sent".to_string();
-            };
+            let s = lane_session_mut(&mut g, mode).unwrap();
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
             let shared = Arc::clone(&s.shared);
@@ -2001,20 +2007,20 @@ impl MacroHost {
             if pending.contains(&id) {
                 continue;
             }
-            if g.manifest.contains_key(&id) {
-            } else {
+            if !g.manifest.contains_key(&id) {
                 let Ok(mode) = mode_from_source(&src) else {
                     eprintln!("[macro] '{id}' has invalid execution policy; skipped until edited");
                     continue;
                 };
                 let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
                 let lane_is_live = lane_session(g, mode)
-                    .is_some_and(|s| {
+                    .map(|s| {
                         let state = s.shared.state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         state.warm && !state.dead
-                    });
+                    })
+                    .unwrap_or(false);
                 if lane_is_live {
                     match self.register_live_definition(g, &id, &src, generation, mode) {
                         Ok(options) => {
@@ -2030,6 +2036,18 @@ impl MacroHost {
                 g.manifest.insert(id.clone(), src);
                 g.modes.insert(id.clone(), mode);
                 g.generations.insert(id, generation);
+            } else {
+                if !g.generations.contains_key(&id) {
+                    let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+                    g.generations.insert(id.clone(), generation);
+                }
+                if !g.modes.contains_key(&id) {
+                    if let Some(src) = g.manifest.get(&id) {
+                        if let Ok(mode) = mode_from_source(src) {
+                            g.modes.insert(id.clone(), mode);
+                        }
+                    }
+                }
             }
         }
         let mut published = self.published
@@ -2103,7 +2121,8 @@ impl MacroHost {
     fn ensure_lane_locked(&self, g: &mut Inner, mode: MacroMode) -> Result<(), String> {
         self.sync_manifest(g);
         let dead = lane_session(g, mode)
-            .is_none_or(|s| s.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).dead);
+            .map(|s| s.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).dead)
+            .unwrap_or(true);
         if !dead {
             return Ok(());
         }
@@ -2128,28 +2147,32 @@ impl MacroHost {
         lane_breaker_mut(g, mode).reset();
 
         let mut sess = session;
-        let Some(writer) = sess.writer.clone() else {
-            return Err("macro lane lost its writer".into());
-        };
         {
             let mut links = self.arm_links
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *links.slot_mut(mode) = Some(ArmLink {
-                writer: Arc::downgrade(&writer),
+                writer: Arc::downgrade(sess.writer.as_ref().expect("live writer")),
                 shared: Arc::downgrade(&sess.shared),
                 process: Arc::downgrade(&sess.process),
             });
         }
         let (armed, generation) = self.arm_snapshot(false);
-        if !synchronize_arm(
-            &writer,
-            &sess.shared,
-            armed,
-            generation,
-            ARM_ACK_TIMEOUT,
-            || sess.process.terminate(),
-        ) {
+        // A fresh sidecar starts disarmed, so a disarmed state needs only to be queued; an armed
+        // one is confirmed before the sidecar takes fires.
+        let synced = if armed {
+            synchronize_arm(
+                sess.writer.as_ref().expect("live writer"),
+                &sess.shared,
+                armed,
+                generation,
+                SPAWN_ARM_ACK_TIMEOUT,
+                || sess.process.terminate(),
+            )
+        } else {
+            sess.writer.as_ref().expect("live writer").send_arm(armed, generation)
+        };
+        if !synced {
             return Err(format!("{} macro sidecar arm sync failed", mode.label()));
         }
         let registrations: Vec<_> = g.manifest
@@ -2217,6 +2240,12 @@ fn spawn_session(
     let rt = resolve_runtime()?;
 
     let mut cmd = Command::new(&rt.python);
+    // BOUND ignores PYTHON* variables and the user site directory: a `.pth` file or PYTHONPATH
+    // entry would otherwise run before neuron_host.py seals the process. RAW keeps them, since a
+    // RAW macro may rely on packages the user installed.
+    if mode == MacroMode::Bound {
+        cmd.args(["-E", "-s"]);
+    }
     cmd.arg(&rt.host_script)
         .env("NEURON_MACRO_MODE", match mode {
             MacroMode::Raw => "raw",
@@ -2271,7 +2300,7 @@ fn spawn_session(
             MacroMode::Bound => "macro-host-writer-bound",
         };
         crate::worker::spawn_named(name, move || {
-            pipe_writer_loop(stdin, writer_state, frames, wake_rx);
+            pipe_writer_loop(stdin, writer_state, frames, wake_rx)
         }).ok()
     };
     if writer_thread.is_none() {
@@ -2291,7 +2320,7 @@ fn spawn_session(
             MacroMode::Bound => "macro-host-reader-bound",
         };
         crate::worker::spawn_named(name, move || {
-            reader_loop(stdout, shared, beacon, writer_weak, mode);
+            reader_loop(stdout, shared, beacon, writer_weak, mode)
         })
         .ok()
     };
@@ -2344,13 +2373,27 @@ fn spawn_session(
             if now >= deadline {
                 break;
             }
-            let (g, _) = shared.cv.wait_timeout(st, deadline - now).unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (g, _) = shared.cv.wait_timeout(st, deadline - now).unwrap();
             st = g;
         }
         if !st.warm {
+            let dead = st.dead;
             drop(st);
+            let exit = sess.process.child.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .try_wait().ok().flatten();
             sess.process.terminate();
-            return Err("python sidecar did not come ready".into());
+            let why = match (dead, exit) {
+                (_, Some(status)) => format!("exited ({status})"),
+                (true, None) => "closed its pipe".to_string(),
+                (false, None) => format!("sent nothing in {}s", WARM_TIMEOUT.as_secs()),
+            };
+            let tail: Vec<String> = {
+                let log = shared.log.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                log.iter().rev().take(3).rev().cloned().collect()
+            };
+            let tail = if tail.is_empty() { String::new() } else { format!("; last output: {}", tail.join(" | ")) };
+            return Err(format!("python sidecar did not come ready: {why}{tail}"));
         }
     }
     Ok(sess)
@@ -2370,12 +2413,10 @@ fn beacon_deliver(beacon: &BeaconSlot, ev: BeaconEvent) -> bool {
     }
 }
 
-/// The device registry, loaded ONCE for macro device-verbs (`neuron.dpi/profile/…`) and cached, so a
-/// macro spamming acts never re-reads the registry TOMLs.
-fn act_registry() -> Option<&'static crate::registry::Registry> {
-    static R: std::sync::OnceLock<Option<crate::registry::Registry>> = std::sync::OnceLock::new();
-    R.get_or_init(|| crate::registry::Registry::load().ok())
-        .as_ref()
+/// The registry for macro device verbs (`neuron.dpi/profile/…`): the shared snapshot, so a device
+/// adopted after the first macro ran is reachable without a restart.
+fn act_registry() -> Option<std::sync::Arc<crate::registry::Registry>> {
+    Some(crate::registry::shared())
 }
 
 /// Open the first connected device that satisfies `cap` (for a macro's read-back / brightness verb).
@@ -2420,12 +2461,13 @@ fn macro_state_lock(id: &str) -> Arc<Mutex<()>> {
         .clone()
 }
 
+/// A macro's stored values. Each store writes the whole map back, so a file that won't parse is
+/// kept beside it before it's started over.
 fn macro_state_read(id: &str) -> serde_json::Map<String, Value> {
-    std::fs::read_to_string(macro_state_path(id))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+    crate::salvage::read_preserving(&macro_state_path(id), |s| {
+        serde_json::from_str::<Value>(s).ok().and_then(|v| v.as_object().cloned())
+    })
+    .unwrap_or_default()
 }
 
 fn macro_state_write(id: &str, map: &serde_json::Map<String, Value>) -> Result<(), String> {
@@ -2448,7 +2490,7 @@ fn macro_state_write(id: &str, map: &serde_json::Map<String, Value>) -> Result<(
             }
         }
     }
-    Err(last.map_or_else(|| "state write failed".into(), |e| e.to_string()))
+    Err(last.map(|e| e.to_string()).unwrap_or_else(|| "state write failed".into()))
 }
 
 fn run_state_act(id: &str, verb: &str, arg: &Value) -> Option<(bool, String)> {
@@ -2548,9 +2590,7 @@ fn run_cross_invoke(
             return (false, json!({"found": true, "error": e}).to_string());
         }
         let generation = g.generations.get(target).copied().unwrap_or(0);
-        let Some(s) = lane_session_mut(&mut g, target_mode) else {
-            return (false, json!({"found": true, "error": "macro session ended before the fire was sent"}).to_string());
-        };
+        let s = lane_session_mut(&mut g, target_mode).unwrap();
         let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
         let shared = Arc::clone(&s.shared);
         if wait {
@@ -2603,10 +2643,7 @@ fn run_cross_invoke(
                 host.retire_control_session(&shared);
                 "target sidecar pipe broken"
             }
-            FireSend::Sent => {
-                debug_assert!(false, "run_cross_invoke: the sent != Sent guard above excludes this arm");
-                "target sidecar accepted the fire"
-            }
+            FireSend::Sent => unreachable!(),
         };
         return (false, json!({"found": true, "error": error}).to_string());
     }
@@ -2647,59 +2684,9 @@ fn run_cross_invoke(
     }
 }
 
-/// How many macro acts may run at once.
-///
-/// Bounded, because every act synthesizes input: the number running is the number of things writing to
-/// the user's keyboard and mouse, and the Python host gives up on an act after its timeout while a macro
-/// loops — so an uncapped version starts a NEW worker thread per iteration, which is unbounded threads and
-/// unbounded synthesized input out of a config file.
-///
-/// Not one, though: concurrent acts are part of the protocol (`crates/neuron-core/tests/macro_stress_act.rs`
-/// exercises many workers issuing acts at once, and rid correlation is what keeps their replies apart), so
-/// serialising them would break a tested contract. Eight is comfortably above what any real macro needs
-/// and comfortably below what a loop can reach.
-const MAX_CONCURRENT_ACTS: u32 = 8;
-
-/// The right to run one act. Holds a `&'static` counter rather than a lock guard, because the permit has
-/// to travel INTO the worker thread (a `MutexGuard` is not `Send`) and because it must be released on every
-/// exit including a panic in the verb — which `Drop` gives us for free.
-struct ActPermit {
-    live: &'static std::sync::atomic::AtomicU32,
-}
-
-impl Drop for ActPermit {
-    fn drop(&mut self) {
-        self.live.fetch_sub(1, std::sync::atomic::Ordering::Release);
-    }
-}
-
-/// Take an act slot if the ceiling allows, without waiting.
-///
-/// A refused act is told so in the same frame shape a completed one uses, because the macro is blocked on
-/// exactly that shape — a refusal that sends nothing is a hung macro, which is the thing this exists to
-/// avoid.
-fn try_act() -> Option<ActPermit> {
-    use std::sync::atomic::Ordering;
-    static LIVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    // A compare-exchange loop rather than a fetch_add-then-check, so the ceiling cannot be overshot by
-    // two threads arriving at once.
-    loop {
-        let live = LIVE.load(Ordering::Acquire);
-        if live >= MAX_CONCURRENT_ACTS {
-            return None;
-        }
-        if LIVE
-            .compare_exchange(live, live + 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return Some(ActPermit { live: &LIVE });
-        }
-    }
-}
-
 fn run_act(
-    mode: MacroMode,
-    macro_id: &str,
+    _mode: MacroMode,
+    _macro_id: &str,
     verb: &str,
     arg: &Value,
     mock: bool,
@@ -2708,6 +2695,12 @@ fn run_act(
 ) -> (bool, String) {
     use crate::action::{Direction, Intent};
     use crate::capability as cap;
+
+    // `_mode` is the sidecar lane the frame arrived on, not a field the frame carries, so a BOUND
+    // process that forges an act frame still cannot reach a RAW-only verb.
+    if _mode == MacroMode::Bound && verb == "obs_request" {
+        return (false, "[requires RAW]".into());
+    }
 
     // ── SENSE: read-back verbs (never gated — reading state has no side effect) ──────────────────
     match verb {
@@ -2742,7 +2735,7 @@ fn run_act(
         _ => {}
     }
 
-    if let Some(result) = run_state_act(macro_id, verb, arg) {
+    if let Some(result) = run_state_act(_macro_id, verb, arg) {
         return result;
     }
     if verb == "invoke" {
@@ -2750,7 +2743,7 @@ fn run_act(
             return (false, json!({"found": false}).to_string());
         };
         return run_cross_invoke(
-            mode, target, arg, mock, accepted_authority, arm_generation,
+            _mode, target, arg, mock, accepted_authority, arm_generation,
         );
     }
 
@@ -2759,9 +2752,11 @@ fn run_act(
     // focus windows or drive an external integration while SAFE mode is active.
     let read_only = matches!(
         verb,
-        "active_profile" | "scroll_stage" | "battery" | "current_dpi" | "clipboard_get" | "obs_get" | "signal"
+        "active_profile" | "scroll_stage" | "battery" | "current_dpi" | "clipboard_get" | "obs_get"
     );
-    if !read_only && (
+    // A signal needs no arm, but a dry run must not change live lighting.
+    let ungated = read_only || (verb == "signal" && !mock);
+    if !ungated && (
         mock
         || !macro_host().fire_authorized(accepted_authority, arm_generation)
         || !crate::action::input_armed()
@@ -2785,14 +2780,14 @@ fn run_act(
             text.map(|text| crate::action::macro_type_ghost(text, speed))
         }
         "click" => arg.as_str().map(crate::action::macro_click),
-        "scroll" => arg.as_i64().map(|n| crate::action::macro_scroll(n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)),
+        "scroll" => arg.as_i64().map(|n| crate::action::macro_scroll(n.clamp(i32::MIN as i64, i32::MAX as i64) as i32)),
         "mouse_move" => {
             let dx = arg.get("dx").and_then(Value::as_i64);
             let dy = arg.get("dy").and_then(Value::as_i64);
             match (dx, dy) {
                 (Some(dx), Some(dy)) => Some(crate::action::macro_mouse_move(
-                    dx.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-                    dy.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                    dx.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                    dy.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
                 )),
                 _ => None,
             }
@@ -2802,8 +2797,8 @@ fn run_act(
             let y = arg.get("y").and_then(Value::as_i64);
             match (x, y) {
                 (Some(x), Some(y)) => Some(crate::action::macro_mouse_to(
-                    x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-                    y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                    x.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                    y.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
                 )),
                 _ => None,
             }
@@ -2847,17 +2842,18 @@ fn run_act(
             let v = ctl.nudge(arg.as_f64().unwrap_or(0.0) as f32 / 100.0);
             return (true, format!("{} vol -> {}%", ep.name, (v * 100.0).round() as i32));
         }
-        // The answer is what the mixer is in afterwards, not what was asked of it: with no `pactl` or no
-        // server the old code reported "mute -> off" for a toggle whose write never happened.
-        let written = match arg.as_str().unwrap_or("toggle") {
-            "on" => ctl.set_mute(true),
-            "off" => ctl.set_mute(false),
+        let s = match arg.as_str().unwrap_or("toggle") {
+            "on" => {
+                ctl.set_mute(true);
+                true
+            }
+            "off" => {
+                ctl.set_mute(false);
+                false
+            }
             _ => ctl.toggle_mute(),
         };
-        return match written.state() {
-            Some(state) => (true, format!("{} mute -> {}", ep.name, if state { "ON" } else { "off" })),
-            None => (false, format!("{}: the mixer did not answer", ep.name)),
-        };
+        return (true, format!("{} mute -> {}", ep.name, if s { "ON" } else { "off" }));
     }
 
     // ── BRIGHTNESS: lighting brightness write ────────────────────────────────────────────────────
@@ -2934,7 +2930,7 @@ fn run_act(
     let Some(reg) = act_registry() else {
         return (false, "device registry failed to load".into());
     };
-    let mut devices = crate::device::DeviceSession::new(reg);
+    let mut devices = crate::device::DeviceSession::new(&reg);
     let mut cursor = crate::intent::ProcessProfileCursor;
     match crate::intent::run_shared_intent(
         &mut devices,
@@ -3144,43 +3140,17 @@ fn reader_loop(
                 // RUNS the verb and returns its outcome; `done` sends the frame exactly once,
                 // whether the verb completed, panicked, or the thread was refused (synthesizing a
                 // failure result in the latter cases) — so the macro can never hang waiting.
-                // One act at a time per macro host. The Python side bounds each act with a timeout, so a
-                // macro that calls in a loop would otherwise start a FRESH worker thread every iteration
-                // — unbounded threads and unbounded synthesized input from a config file, which is exactly
-                // what the arm gate exists to bound. The counter is what makes that loop impossible.
-                let Some(permit) = try_act() else {
-                    // Refuse rather than queue: a queue is unbounded memory by another name, and a macro
-                    // that outruns its own timeout deserves to be told so. The frame shape is the same one
-                    // the worker's completion sends, because the macro blocks on exactly that shape.
-                    if let Some(writer) = writer.upgrade() {
-                        let _ = writer.send(&json!({
-                            "t": "act_result",
-                            "rid": rid,
-                            "ok": false,
-                            "msg": "too many macro acts are already running — this macro is calling faster than its acts finish",
-                        }));
-                    }
-                    return;
-                };
-                // The permit must outlive the worker, and `spawn_notify`'s completion closure runs on every
-                // exit path, so the permit is released there rather than left to a panic to strand.
                 crate::worker::spawn_notify(
                     "macro-host-act",
-                    move || {
-                        // The permit is dropped here, inside the worker, so every exit releases it —
-                        // including a panic in the verb, and including a thread that never runs because the
-                        // spawn was refused (the closure, and therefore the permit, is dropped with it).
-                        let _permit = permit;
-                        run_act(
+                    move || run_act(
                         mode,
                         &macro_id,
                         &verb,
                         &arg,
                         mock,
-                            accepted_authority,
-                            arm_generation,
-                        )
-                    },
+                        accepted_authority,
+                        arm_generation,
+                    ),
                     move |outcome| {
                         let (ok, msg) = outcome.unwrap_or_else(|| {
                             (false, "act worker could not run (thread refused or panicked)".into())
@@ -3200,38 +3170,6 @@ fn reader_loop(
     beacon_deliver(&beacon, BeaconEvent::RetireDomain { mode });
     shared.mark_dead();
 }
-
-    /// The act ceiling holds, concurrent acts are still allowed, and a slot comes back — including after
-    /// a panic in the verb.
-    ///
-    /// The refusal is the safety property: a macro that calls faster than its acts finish must be told so
-    /// rather than allowed to start an unbounded number of synthesizing threads. Serialising instead would
-    /// have broken a tested contract — `macro_stress_act` runs many workers issuing acts at once, and rid
-    /// correlation is what keeps their replies apart.
-    #[test]
-    fn acts_are_capped_but_concurrent_and_a_slot_always_comes_back() {
-        let held: Vec<ActPermit> = (0..MAX_CONCURRENT_ACTS).map(|_| try_act().expect("within the ceiling")).collect();
-        assert_eq!(held.len(), MAX_CONCURRENT_ACTS as usize);
-        assert!(
-            try_act().is_none(),
-            "the ceiling is a ceiling: one more act is refused while {MAX_CONCURRENT_ACTS} are running",
-        );
-        // Several at once is fine — that is the protocol.
-        drop(held);
-        let concurrent: Vec<ActPermit> = (0..4).map(|_| try_act().expect("concurrency is allowed")).collect();
-        assert_eq!(concurrent.len(), 4);
-        drop(concurrent);
-
-        // A panic releases its slot, because the permit's Drop does it. Through the project's thread
-        // primitive even here: a raw spawn is the one place the convention gate would be argued with.
-        let panicking = crate::worker::spawn_named("test-act-panic", || {
-            let _permit = try_act().expect("the worker got a slot");
-            panic!("the verb exploded");
-        })
-        .expect("a thread");
-        assert!(panicking.join().is_err(), "the worker did panic, as arranged");
-        assert!(try_act().is_some(), "a panicking act must not strand a slot");
-    }
 
 /// Build a [`ParseError::Host`] from any displayable message (the non-syntax failure path).
 fn host_err(msg: impl std::fmt::Display) -> ParseError {
@@ -3591,10 +3529,10 @@ fn seed_option_defaults(id: &str, manifest: &Value) {
     // it is how a hand-edited options file gets picked up (see `option_cache`).
     invalidate_option_cache(id);
     let mut values = load_option_values(id);
-    if !values.is_object() {
+    let map = if let Some(m) = values.as_object_mut() { m } else {
         values = json!({});
-    }
-    let Some(map) = values.as_object_mut() else { return };
+        values.as_object_mut().unwrap()
+    };
     let mut changed = false;
     for o in opts {
         let Some(key) = o.get("key").and_then(Value::as_str) else {
@@ -3616,14 +3554,18 @@ fn seed_option_defaults(id: &str, manifest: &Value) {
 /// Scan macros/scripts/*.py into (id, source) pairs (id = file stem).
 #[must_use]
 pub fn scan_macro_dir() -> Vec<(String, String)> {
+    scan_macro_dir_at(&macros_dir())
+}
+
+fn scan_macro_dir_at(dir: &std::path::Path) -> Vec<(String, String)> {
     // A failed migration (a file another process holds open mid-rename) is retried on the next
     // scan; meanwhile an unstamped legacy macro loads under the stricter BOUND default, so the
     // list never empties on a transient filesystem error.
-    if let Err(e) = ensure_macro_policy_migration() {
+    if let Err(e) = migrate_legacy_macro_dir(dir) {
         eprintln!("[macro] legacy authority migration failed (will retry): {e}");
     }
     let mut out = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(macros_dir()) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().and_then(|x| x.to_str()) == Some("py") {
@@ -3782,9 +3724,6 @@ mod tests {
 
     #[test]
     fn directory_scan_ignores_noncanonical_python_stems() {
-        let _env = crate::runroot::ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tmp = std::env::temp_dir().join(format!(
             "neuron_macro_scan_identity_{}",
             std::process::id()
@@ -3792,12 +3731,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         {
-            let _pin = crate::runroot::RunDirPin::to(&tmp);
-            let dir = macros_dir();
+            let dir = tmp.join("scripts");
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("good_id.py"), "def macro(ctx):\n    pass\n").unwrap();
             std::fs::write(dir.join("bad name.py"), "def macro(ctx):\n    pass\n").unwrap();
-            let found = scan_macro_dir();
+            let found = scan_macro_dir_at(&dir);
             assert!(found.iter().any(|(id, _)| id == "good_id"));
             assert!(
                 found.iter().all(|(id, _)| id != "bad name"),
@@ -3821,6 +3759,15 @@ mod tests {
         );
         assert!(!ok, "forged effect frame bypassed the host authority check");
         assert_eq!(msg, "[disarmed]");
+    }
+
+    #[test]
+    fn rust_refuses_raw_only_verbs_on_the_bound_lane() {
+        let (ok, msg) = run_act(
+            MacroMode::Bound, "forged_bound", "obs_request", &json!("GetVersion"), false, true, 0,
+        );
+        assert!(!ok, "a BOUND frame reached a RAW-only verb");
+        assert_eq!(msg, "[requires RAW]");
     }
 
     #[test]
@@ -3884,11 +3831,20 @@ mod tests {
             let state = Arc::clone(&state);
             let gate = Arc::clone(&gate);
             crate::worker::spawn_named("test-blocked-macro-writer", move || {
-                pipe_writer_loop(BlockingWrite { entered: entered_tx, gate }, state, frames, wake_rx);
+                pipe_writer_loop(BlockingWrite { entered: entered_tx, gate }, state, frames, wake_rx)
             }).unwrap()
         };
         assert!(writer.send(&json!({"t": "register", "source": "x"}))); // occupy write_all
         entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        // Arming against a sidecar that cannot acknowledge yet queues the state and keeps it.
+        let killed = Arc::new(AtomicBool::new(false));
+        let killed_by_arm = Arc::clone(&killed);
+        let started = Instant::now();
+        assert!(sync_arm_link(&writer, &shared, true, 2, move || killed_by_arm.store(true, Ordering::SeqCst)));
+        assert!(started.elapsed() < Duration::from_millis(100), "arming must not wait for an acknowledgement");
+        assert!(!killed.load(Ordering::SeqCst), "a slow arming acknowledgement must not kill the sidecar");
+        assert!(!shared.state.lock().unwrap().dead);
 
         let retired = Arc::new(AtomicBool::new(false));
         let retired_for_timeout = Arc::clone(&retired);
@@ -3897,7 +3853,7 @@ mod tests {
             &writer,
             &shared,
             false,
-            2,
+            3,
             Duration::from_millis(20),
             move || retired_for_timeout.store(true, Ordering::SeqCst),
         ));
@@ -3975,7 +3931,7 @@ mod tests {
         let thread = {
             let bytes = Arc::clone(&bytes);
             crate::worker::spawn_named("test-arm-before-fire-writer", move || {
-                pipe_writer_loop(CaptureWrite(bytes), state, frames, wake_rx);
+                pipe_writer_loop(CaptureWrite(bytes), state, frames, wake_rx)
             }).unwrap()
         };
 

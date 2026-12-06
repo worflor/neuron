@@ -40,6 +40,7 @@ everything in neuron is **one primitive**. *something happened* (a `Trigger`) so
 | `MicTap` | the mic's mute is toggled at the device |
 | `Hold` | a hypershift layer is held |
 | `Cast` | the spellweave activation rhythm fires |
+| `GameLight` | a connected Chroma game plays a recurring lighting effect, as the Chroma lab grouped it; it may only drive feedback actions, never input, clicks, macros or commands |
 
 **the actions**, *do this:*
 
@@ -69,7 +70,7 @@ a bind on the naga's thumb grid runs **in the mouse itself** whenever the mouse 
 
 some of it the device just *volunteers*. press the onboard DPI button, toggle the scroll stage, or snap a magnetic side-plate onto a Naga and the mouse pushes its own HID report saying so; neuron hears it on a separate read channel and turns it into a live readout, the same instant-OSD path synapse listens on without polling.
 
-polling covers both the legacy divisor path (1000/500/250/125 Hz) and the hi-res "HyperPolling" path up to 8000 Hz where the device exposes it. DPI stages write the whole table at once (`0x04/0x06`, openrazer-confirmed, verified live on a Naga V2 Pro) with a chosen active stage. sniper / on-the-fly DPI (a hold-to-drop-to-precision binding razer never put on MY mouse) is here too.
+polling covers both the legacy divisor path (1000/500/250/125 Hz) and the hi-res "HyperPolling" path up to 8000 Hz where the device exposes it. The HyperPolling card shows a rate only once the device has echoed it back after a write; until then the readout is a dash. A picked rate stays a pick until apply lands it, and apply stays off until a rate is picked. DPI stages write the whole table at once (`0x04/0x06`, openrazer-confirmed, verified live on a Naga V2 Pro) with a chosen active stage. sniper / on-the-fly DPI (a hold-to-drop-to-precision binding razer never put on MY mouse) is here too.
 
 ### lighting
 
@@ -79,7 +80,9 @@ razer's lighting hardware speaks two dialects, and neuron confirmed both live: t
 - **per-key custom frames** painted at the device's *true* LED count, one report per matrix row, never downsampled. you can paint directly on the device in the GUI.
 - **an open effects engine** that computes frames host-side for anything the firmware lacks.
 
-that last one is the fun part, and it just got rebuilt from the ground up. a custom effect is two halves that compose, a **pattern** and a **spectrum**:
+When a native Chroma game exits, its lighting fades back to the profile. LEDs without a profile colour fade to black.
+
+that last one is the fun part. a custom effect is two halves that compose, a **pattern** and a **spectrum**:
 
 ```rust
 trait Pattern { fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field; }
@@ -89,14 +92,21 @@ the **pattern** is the shape and motion (a heat sim, a scroll, a keypress ripple
 
 a preset is just a pattern plus a spectrum, pure data, no code (adding your own pattern or preset is covered in [contributing](../CONTRIBUTING.md)). and a spectrum is only as complicated as you make it: one stop is a solid colour, two is a gradient, add motion (drift / cycle / breathe / flow) and it animates, add keyframes and it sequences over time. it serialises down to the tightest shape that still describes it (a bare hex for a solid, an array for a gradient, a table only when you ask for more). the built-in presets:
 
+Eight named gradients (rainbow, fire, aurora, thermal, sunset, meadow, tidepool, bubble) sit under the colour picker as one-click bases, and the editor header names the palette in its own colours. Effect tiles that colour through the spectrum carry a small chip that opens in place into suggested pairings: hand-picked ones first, then the best gradients by a lightness and hue score, never the effect's own colours. A pairing can also set a mode, like Cascade's matrix or Comet's light painting.
+
+The spectrum header switches between two colour pickers. The first is the hue strip that opens under the hex field. The second addresses a colour as lightness, vividness and hue in OKLCh: a plane sets lightness and vividness at the current hue, a rail sets hue at the current lightness and vividness, each drawn with the colours a click would give, and the rail ticks the other stops' hues. Changing hue keeps how light the colour looks, and a grey keeps the hue it was reached from. With the second picker come suggestions, shown where the thing they change is. While you recolour a stop, a colour suggested for that stop is a dot of that colour on the plane, at its own lightness and vividness, with a tick at its hue on the rail: it sits where you would have picked it by hand. A suggestion for the whole palette is a capsule in a row under the picker: carry the change through the neighbouring stops, even out a ramp whose lightness doubles back, or mix through hue where a direct blend goes grey. Resting on a dot or a capsule shows it on the strip and the board, leaving puts the palette back, and only a click keeps it; the row then offers the way back as a capsule marked undo. A dot on show says in a few words why it is offered. A drag across the plane never lands on a dot, and a palette nobody is editing gets no offers. A stop just added is the exception: it is offered colours before anyone has picked one. `hold` beside the add and remove keys holds the selected stop against every offer, marked by a bar at the foot of its handle; holds last for the session. The prism picks the colour it draws. Clicking the plane or grabbing a stop on the strip hands the picker the keyboard: arrows step lightness and vividness, Shift with left or right steps hue, Tab puts the first choice on show (a second Tab keeps it; holding Tab numbers the offers so a number key shows or keeps that one), Enter keeps the keyed offer on show, R rolls a palette, Ctrl+Z takes the way back, and Escape puts the palette back (then drops keyboard focus). The page keys 1 to 4 keep switching pages while the picker has focus.
+
+The offers come from [Luma-T](https://huggingface.co/woflo/Luma-T), a learned colour palette model that ships with neuron and runs natively (Luma core v4.6 with spreads calibrated by stop count, and taste head v7; `models/colour-model.lumacore` and an optional matching `models/colour-taste.lumataste` in the run root replace it). When a taste head is attached the model answers alone: its silence is a judgement, so the fixed colour rules stay quiet too (they only run when a core model without a taste head is loaded). The rules answer at once; the model is asked on its own thread once a drag has settled, and its answer joins the row if the palette is still the one it was asked about. It answers four questions, each weighed against leaving the palette alone: a colour for a new stop, another colour for the stop being recoloured (a short move is put to it as "roughly this way, about this far", a long one as the colour now tried), how the other stops could follow that change, and which other stops look out of place. It reads the other palettes in the lighting stack as the owner's taste. It also shows its view before offering anything. A stop it would move even with "leave it" favoured wears a small amber squiggle under its chip on the strip, whether or not an edit is in progress, with a pip beneath it in the colour the model would rather see; that colour is a dot in the picker once the stop is selected. Behind the plane it draws its terrain for the selected stop like a relief map: rings around the colours it would put at that place in the palette, and on the rail a skyline that stands tallest at the hues where that ground lies. The terrain reads the other stops and not the selected stop's own colour, so it holds still while the stop is dragged. Its proposals stay within a fixed distance of the colours they replace. Every offer, whatever makes it, is checked so it cannot change the stop count, positions or a held stop, and at most three of each kind are shown. `ask` (or Tab when nothing is offered) lists the options the model would otherwise keep to itself, drawn faint, a few more each time. `roll` generates a palette: around this one, fresh (three to eight stops, mostly three or four), like the owner's other palettes, or by chance; the model fills the stops around the held colours or a random anchor, so rolls tend to hang together. Every roll keeps the held colours: around this one they stay exactly, and the other modes put each, in order, at the new stop nearest where it sat. Keeping a roll, or going back, keeps the hold on those colours. A roll goes on show at the head of the row and is kept like any offer. Picks and the offers shown for them are appended to `models/picker-sessions.jsonl` in the run root, in Luma's session-log format (colours, positions and timings only); the model refits the person's taste from it after every offer taken or passed over (a slate counts as passed over only after it was on screen for 0.8 s). `picker_journal = false` in the preferences turns it off; nothing sends that file anywhere. The second picker is the default; `v1` in the spectrum header switches back.
+
 | preset | pattern × spectrum |
 |---|---|
 | `fire` | a real upward heat sim, run through a *recolourable* ember→white gradient; paint it blue and it's cold fire |
 | `typing heat` | every keypress deposits radial heat that cools the way heat actually does (radiatively, lingering) over an incandescent ramp |
 | `wildlife` | a seeded Conway habitat: little colonies age, contact feeds exact keys, and the palette follows spring, summer, autumn, and winter |
+| `tidepool` | shallow sunlit water: 2D wave tank with reflective boundary walls, directional wakes, held-key diffraction, colliding seafoam, and Snell's-law caustic photon focusing |
 | `aurora` | a multi-octave flow field under an animated, settable aurora palette |
-| `wave` / `cycle` | a rolling, or board-wide, hue: a two-colour gradient or the full spectrum, your call |
-| `cascade` / `comet` | rain and shooting streaks with real head→tail gradients (type the key a comet's head sits on to *break* it) |
+| `wave` / `cycle` | a hue rolling in the chosen direction, or a board-wide hue cycle |
+| `cascade` / `comet` | rain and shooting streaks with real head→tail gradients (type the key a comet's head sits on to *break* it); comet's light painting leaves a long fading trail |
 | `starlight` / `reactive` / `ripple` | stars twinkling and fading, the key you pressed lighting up, rings spreading from each strike |
 | `audio meter` / `pulse` | your live output *or mic* peak, or live CPU and RAM, painted low→high |
 | `ambient` | the whole board as an ambilight, mirroring your screen |
@@ -107,9 +117,53 @@ a preset is just a pattern plus a spectrum, pure data, no code (adding your own 
 | `modeheld` | lights while a hold layer or sniper is engaged |
 | `signal` | a light your macros drive directly: `neuron.signal(n, v)` |
 
-the catalog groups presets by what feeds them: pure light shows, ones that react to your keys, and ones reading a live feed. Wildlife runs without live input and uses the same 64-second seasonal loop for its biology and four-frame default palette. A faint habitat glow follows its sunlight and soil even when colonies empty. Its key reactions use the passive read-side keyboard edge ring when the resident pump is available; polling-only surfaces keep best-effort behavior. The visual tuning still needs a real keyboard run.
+Palette drift with a clamp boundary stays at the endpoint once it reaches it. Wrap and mirror boundaries keep the palette moving.
+Saving preserves exact stop positions and keyframe settings, even with a single stop or frame.
+
+the catalog groups presets by what feeds them: pure light shows, ones that react to your keys, and ones reading a live feed. Wildlife runs without live input and uses the same 64-second seasonal loop for its biology and four-frame default palette. A faint habitat glow follows its sunlight and soil even when colonies empty. Its key reactions use the passive read-side keyboard edge ring when the resident pump is available; polling-only surfaces keep best-effort behavior.
 
 and since a frame is just data, a data readout is just another layer. your device's live vitals (battery and charge) render as a `vitals` layer in the same stack as any effect, so you drop it wherever you want on the board, at whatever size, and stack it over a running effect with the effect showing through around it. edits stream to the board as you make them, there's no apply button. the CLI keeps the cross-device version too: **`lighting mirror`** paints one device's state onto another's LEDs, your mouse's battery gauge across the keyboard's number row. synapse silos every device and openrazer has no cross-device layer :P
+
+**share a look.** the ↗ on an effect copies a link, with the look's name in front of it, ready for
+any chat. the link opens a page that draws the look in the browser, so a friend without neuron still
+sees it, and offers `open in neuron`, `copy link` and `get neuron` (which leaves the look on the
+clipboard for neuron to find when it starts). the look lives in the part after `#`, which a browser
+never sends, so nothing is uploaded and there's no account. a chat's link preview can't show the look
+for the same reason; the name in the message carries it. right-click copies the bare code instead, or
+the link with a note: the tile's name (or the line naming a palette under its shelf) becomes a field for a line to them, up to
+140 characters, and enter copies it, empty or not. `neuron share` makes either, with `--note` and
+`--credit`, or a `.neuronshare` file.
+
+a share reaches neuron however it travels: `neuron://` and a double-clicked file open it in the running
+app, `paste share` and `open` read one in Lighting, and a link or code you copy wakes in neuron the
+moment you switch to it (only text carrying neuron's share prefix is looked at, and the same share
+opens once). it arrives in three beats once decoding has finished: a hairline pulse, the colour
+opening from the centre as its stops drop into place, then the name. the strip it lands in wears the
+purple of things from someone else, and says what it is, what it reacts to, and who sent it with their
+note. opening it changes nothing. `try` dissolves your board into it as an ordinary edit (`put back`
+restores what was there), and `keep` puts a copy on your shelf beside yours, leaving it on the board
+if you were trying it; a shared palette goes into the layer or into your palettes. the same look
+already saved is recognised, a taken name gets the next free one, and a name in any script keeps as
+written, so keeping never replaces anything. a share from a newer neuron, or one a chat mangled, is
+refused whole with the reason.
+
+**your palettes.** the row of ramps under the spectrum editor is a shelf: the built-in ones, then
+yours in your order. the `+` keeps the layer's palette; right-click a chip to use, share, rename, move
+or delete it (a built-in one saves as a copy you can edit). the hairline round a chip says where it
+came from: a thin neutral line is built in, accent is yours, purple is one you kept from a share, and
+hovering names it and who sent it. using a palette copies it into the layer, so deleting it later
+changes nothing you've saved. saved effects wear the same frame on their previews, and right-click on
+any tile loads it, layers it above or below, or copies its link or code; a saved one renames in place.
+
+**stack sense.** layering is the choice you make; how a layer lands on the rest is neuron's job. it records each layer on its own for a few seconds and re-blends what it saw, so it judges the stack the way you'd see it. a look dropped in from the catalog starts in whatever blend and opacity lets it and everything under it read best.
+
+when one layer buries another, a line above the stack rows says so ("Tidepool and Starlight hidden under Wildlife"), with up to three fixes under it ("Wildlife → screen", "Wildlife → 35%", "Wave ↑ above Wildlife"). like a linter, the line has a tier: a quiet note when two layers wash out a little to white, amber when a layer is buried but still partly shows, red when it's as good as invisible. the strip grows in when there's trouble and folds away when there isn't. rest on a fix and the board plays the stack with it, from what neuron recorded; your layers, the controls and the keyboard stay as they are, and moving off puts the board back. click to keep it, and the status bar's undo takes it back. a setting you chose by hand is never second-guessed: the next best fix takes its place.
+
+the board answers the same question. point at a stack row and the keys that layer doesn't reach dim, a key where it's lit but lost wears a faint ring, and the keys where it fights another layer wear a ring in the strip's colour. point at a key and the row of the layer showing there lights up. the opacity rail is shaded for the selected layer (grey where it goes unseen, the accent where it reads, amber where it buries what's beneath), and each blend in the picker previews the stack under it, the one the fixes favour wearing the accent.
+
+a layer can also duck what's beneath it, like a sidechain: under each key it lights, and a little around it, the layers below dim, down to a fifth, so key presses or an indicator read on top of a busy effect without painting a mask. there's no switch for it. stack sense offers "→ ducks" for a layer that's getting lost, a new layer starts ducking when that's what lets it read, and a ducking layer's row says "ducks", which you click to turn off.
+
+layers lit by audio, the screen or a live readout are left out of the judging: the recording can't play what you'll actually see.
 
 the inline `lighting-layer` action edits the selected UI stack through the same validator, persistence and existing streamer: toggle, enable/disable, push, pop, replace, move, change spectrum or pattern knobs, and set/clear a region mask. indexes are bottom-up (0 at the bottom); moving uses the destination index after removal. It clones and validates the full replacement before commit, preserves unrelated layer data, and a repeated push deliberately creates another layer. A headless daemon has no compositor stream, so it reports this action unavailable.
 
@@ -117,7 +171,7 @@ the inline `lighting-layer` action edits the selected UI stack through the same 
 
 turn the volume up or down and mute any mic or output (headphones, speakers, a USB dongle, whatever) and switch your default output from one device to another, all from a binding. you pick the device by name, so it works on anything without hard-coding.
 
-`mic-gain` remains a relative percentage-point nudge; `mic-gain-set` sets an absolute 0–100 percent value. Dial targets include output volume, mic volume, scroll under the pointer, and scroll anchored to the window and screen point captured at each hold. Scroll carries fractional wheel units, never emits during priming, never moves the cursor, and drops safely if the window identity or input desktop changes. Anchored delivery uses a bounded window message because `SendInput` alone cannot direct a wheel event to a stored point. Windows UI/runtime behavior still needs live verification.
+`mic-gain` remains a relative percentage-point nudge; `mic-gain-set` sets an absolute 0–100 percent value. Dial targets include output volume, mic volume, scroll under the pointer, and scroll anchored to the window and screen point captured at each hold. Scroll carries fractional wheel units, never emits during priming, never moves the cursor, and drops safely if the window identity or input desktop changes. Anchored delivery uses a bounded window message because `SendInput` alone cannot direct a wheel event to a stored point.
 
 Session Undo holds at most 20 successful reversible changes. It captures exact audio endpoint ids and profile or selected-lighting state, checks the current value against the recorded applied value before restoring, and retains stale or failed entries. A profile Undo reapplies the previous named profile and is recorded only when the apply report has no skipped or gated fields; it is not a byte-for-byte snapshot of hardware. Automatic app-focus profile switches and the first profile activation from an empty cursor are not journaled. Keystrokes, launches, arbitrary scripts and other actions without a reliable inverse are not recorded. The journal survives profile switches and clears when the resident session ends.
 
@@ -142,11 +196,11 @@ the trigger side, up close: everything you can make *fire* an action, from a pla
 
 releasing one input drops only *its* layer, so two held layers don't stomp each other. this is the fix razer never shipped.
 
-**side-plate layers.** the naga's magnetic side plates swap the buttons under your thumb — twelve, six, two — so which binds even *exist* depends on which plate is on. neuron reads the plate off the report the mouse pushes when you seat it (there's no getter to poll; the report is the detection) and makes it a **latched layer**: binds tagged `plate:12-button` are live exactly while that plate is seated, swapping to the six displaces them instead of stacking, and pulling the plate off clears them. it's the same layer machinery as hypershift with one difference that matters — a held layer is an *act*, a seated plate is a *state*, so a hypershift bind still wins over a plate bind for the same button, and losing window focus drops your held layers but never your plate. binding twelve buttons and then swapping plates used to leave six binds quietly pointing at buttons that weren't there any more.
+**side-plate layers.** the naga's magnetic side plates swap the buttons under your thumb — twelve, six, two — so which binds even *exist* depends on which plate is on. neuron reads the plate off the report the mouse pushes when you seat it (there's no getter to poll; the report is the detection) and makes it a **latched layer**: binds tagged `plate:12-button` are live exactly while that plate is seated, swapping to the six displaces them instead of stacking, and pulling the plate off clears them. it's the same layer machinery as hypershift with one difference that matters — a held layer is an *act*, a seated plate is a *state*, so a hypershift bind still wins over a plate bind for the same button, and losing window focus drops your held layers but never your plate.
 
 **app-aware switching** is a tiny read-only query of the foreground exe (no hooks): a rule like `valorant → game profile` fires on `valorant.exe` by substring. rules are read top to bottom and the first match wins; name a fallback profile and closing the game puts you back on it, which is the half synapse gets right and most remaps forget.
 
-**the radial menu** is the simple end of spellweaving: hold, flick a direction, release, with a custom hand-motion engine tracking your hand in the air as you cast.
+**the radial menu** is the simple end of spellweaving: hold, flick a direction, release. The most recent part of the stroke carries more weight, and adding samples along a straight segment leaves its vote unchanged.
 
 ### controllers and anything else with buttons
 
@@ -168,7 +222,7 @@ while you weave, the real cursor is pinned (clipped to a 1px box, hidden) so dra
 
 glyphs are recognised by **eigenmotion**. a stroke is the complex sequence `z[n] = x + iy`; each segment is fit by a damped complex oscillator, `z[n] = K·z[n-1] − G·z[n-2]`, and **the eigenvalues of that recurrence are the stroke's identity**: its natural frequency and decay, not its pixels. magnitude is damping (an open arc vs a sustained loop), and the *signed* rotation is handedness, so clockwise ≠ counter-clockwise falls out for free. the fit is on velocity and arc-length-resampled, so it's invariant to where you drew it, how big, and how fast. do wizard shit.
 
-the recognition core is its own crate, `engram`, a general trajectory codec. the same oscillator math also does lossy compression (a real cascaded encoder, plus a streaming mode) and will embed any byte stream, not just pen strokes. it's reused beyond gestures: it's the engine behind the rhythm familiar below, and the reason the twin knocks back *your* rhythm instead of a canned loop.
+the recognition core is its own crate, [`engram`](https://github.com/worflor/engram), a general trajectory codec. the same oscillator math also does lossy compression (a real cascaded encoder, plus a streaming mode) and will embed any byte stream, not just pen strokes. it's reused beyond gestures: it's the engine behind the rhythm familiar below, and the reason the twin knocks back *your* rhythm instead of a canned loop.
 
 because a resolved weave is just another `Trigger`, it dispatches through the same engine as a hardware button, which is what lets it drive a whole family of **new-input instruments** off the same capture:
 
@@ -177,11 +231,13 @@ because a resolved weave is just another `Trigger`, it dispatches through the sa
 - **whiteboard**, a virtual-screen, click-through annotation canvas: custom brushes, command-strokes (loop = lasso, `~` = tidy, slash = delete), lasso-select-and-edit (recolour, rebrush, resize), undo/redo, and a laser presentation mode.
 - **glance**: cast a target and every matching window opens as a live thumbnail tile in a magnetic collage; a right-drag crops a tile, a double-click steps you through the portal.
 - **window verbs**: summon / banish (with submodes: the hovered window, or any window behind others) / kill / pin.
-- **dial**: the next hold becomes an analog slide where speed *is* sensitivity, mapped to output or mic volume.
+- **dial**: the next hold becomes an analog slide where speed *is* sensitivity, mapped to output volume, mic volume, or vertical scroll (under the pointer or anchored to the held window point).
+
+an action or try-button that primes teleport, dial or control onto "the next hold" waits 15 seconds for it. after that the trigger casts normally again, so a forgotten prime can't hijack a hold later.
 - **knockback**: a rhythm familiar. you drum on the cast trigger while idle or in queue, and a spectral twin knocks your rhythm back with a small flourish for you to finish. there's no difficulty: you play, and the twin adapts to your rhythm.
 - **control**: a quick wheel of system state. which network you're on (ethernet/wifi + SSID + whether you're actually online), your current output device, and a bluetooth toggle, all from instant win32 reads.
 
-and since every one of these is just an `Action`, the palette is full of plainer ones you can hang off *any* trigger, weave or not: autofire/turbo, media keys, lock, sleep, **echo** ("do that again", replay the last action), **ghost-paste** (the clipboard typed as real keystrokes, so it lands in game chats and RDP), **clipboard transform** (ordered text operations, including one stored Python macro), a portable **pocket** clipboard that carries every format and can persist to disk, and **curtain**, a panic privacy overlay across every monitor.
+and since every one of these is just an `Action`, the palette is full of plainer ones you can hang off *any* trigger, weave or not: autofire/turbo, media keys, lock, sleep, **echo** ("do that again", replay the last action in the current context), **ghost-paste** (the clipboard typed as real keystrokes, so it lands in game chats and RDP), **clipboard transform** (ordered text operations, including one stored Python macro), a portable **pocket** clipboard that carries every format and can persist to disk, and **curtain**, a panic privacy overlay across every monitor.
 
 new input is the whole reason for building an engine instead of a settings panel.
 
@@ -189,9 +245,9 @@ new input is the whole reason for building an engine instead of a settings panel
 
 a macro is just an `Action` that happens to be a sequence of steps, or a whole python script.
 
-python is the fun tier. write a file with `def macro(ctx):` and neuron starts bundled CPython on the first macro, a manual arm, or when the Workshop needs it, then keeps the *Macro Host* warm for subsequent macros. normal tray startup does not load RAW Python. plain key→key remaps still never touch Python at all.
+python is the fun tier. write a file with `def macro(ctx):` and neuron starts bundled CPython on the first macro, a manual arm, or when the Workshop needs it, then keeps the *Macro Host* warm for subsequent macros. normal tray startup does not load Python. plain key→key remaps still never touch Python at all.
 
-new macros start **BOUND**. they get ordinary Python computation plus the public `neuron` capability surface, while machine effects and persistent macro state cross the Rust host boundary. BOUND deliberately withholds ambient filesystem/process/network/native-FFI access from the supported language surface, and Rust independently re-checks the arm/mock gate before effectful broker requests land. this is policy containment for ordinary and agent-authored macros, not a claim that CPython safely contains hostile code.
+new macros start **BOUND**. they get ordinary Python computation plus the public `neuron` capability surface, while machine effects and persistent macro state cross the Rust host boundary. BOUND deliberately withholds ambient filesystem/process/network/native-FFI access from the supported language surface, and Rust independently re-checks the arm/mock gate before effectful broker requests land. this is policy containment for ordinary and agent-authored macros, not a claim that CPython safely contains hostile code. the BOUND process also walls itself off at runtime.
 
 need the whole language with the whole machine? add exactly one source line:
 
@@ -209,36 +265,35 @@ a macro can drive neuron itself, too. through the broker it can set DPI, flip a 
 
 don't want to write python? the GUI has a **block builder**: drag typed nodes (type, click, open, ask, notify, plus `if` / `repeat` / `for-each`) and it edits the same Python source document. module-level imports, options, helpers, comments around the entry, and the BOUND/RAW directive survive structural edits; statements the visual model does not understand remain raw Python nodes.
 
-> this replaced an earlier engine that compiled your *Rust* to a dll at trigger time and hot-loaded it. genuinely sub-microsecond, genuinely a pain: whole toolchain, compile-at-press lag. the Macro Host keeps the speed without the jank.
-
 **beacons: a macro can stop and ask you something.** `neuron.ask("deploy it?")` pauses just that one macro and floats a quiet line at the top of your monitor: no focus steal, no dialog box. hold your cast trigger and an answer wheel appears under the cursor: flick west for yes, east for no, up or down to pass (the macro takes its default). bailing costs nothing. answering doesn't synthesise any input, so `ask` and `notify` work even in SAFE mode. a macro can talk to you while every keystroke is disarmed. and on the CLI the same question just shows up in your terminal (`[beacon] asks: deploy it?  [y/n]`), so it works headless too.
+
+every helper, with an example of each, is in [the macro API reference](reference/MACROS.md).
 
 ## won't surprise you
 
-this is a tool whose whole job is injecting input and writing to your hardware, so the safety has to be real. three mechanisms, always on.
+neuron can send input, change hardware settings and run Python. these are the rules it follows.
 
 ### the arm gate
 
-every synthesised keystroke, click, and process-spawn (and every macro helper) goes through one process-wide switch that **starts disarmed.** tests, the verify pass, anything that isn't the actual running app fires nothing. only the daemon or the GUI ever flips it on, and a normal launch of either does, so binds work from logon; `--safe` never does. (there's a test whose only job is making sure the test suite can never arm input.)
+the input gate starts disarmed. a normal GUI or daemon launch arms it once live dispatch starts, so your binds work after sign-in. `--safe` leaves input disarmed and pauses device writes. the GUI can pause writes separately, too. disarming is immediate; manually re-arming asks first. tests can't arm real input.
 
-the running app hands the same switch to the Macro Host, so helpers obey it too. `neuron run --safe` is fully read-only: input disarmed, writes paused; `neuron-app --safe` boots the app the same way; and the GUI keeps a separate switch that just pauses device writes. re-arming by hand takes a deliberate confirm; disarming is instant. reads are always safe.
-
-a thing that remaps your buttons and runs python on a keypress is, by definition, an input hook, which is exactly why you get the full source. read it, build it yourself, throw the binary at virustotal. and a small unsigned binary will sometimes trip defender's smartscreen; that's the tax on indie exes.
+Neuron-managed actions and BOUND macro helpers check this gate. RAW Python is unrestricted and can bypass it, so treat RAW macros like any other program you'd run. [the full security model](../SECURITY.md) spells out the difference.
 
 ### writes that verify themselves
 
-reads are free and always safe. writes are where people get burned, so every one runs the same gauntlet:
+receiving a command isn't the same as knowing the hardware kept the setting. neuron separates the two:
 
-1. **backup first.** before any "safe" write, neuron can snapshot the device's entire getter space (every class × id) to `backups/*.json`, the known-good reference you diff a fresh read against (`neuron verify`) when you want to prove nothing drifted.
-2. **driver mode.** host control only renders in device-mode `0x03`: razer gates it, synapse flips it, so does `neuron mode driver`. it's idempotent and reverts when you reopen synapse or power-cycle.
-3. **volatile first.** writes default to `NOSTORE`: they take effect now but aren't flashed to onboard memory unless you ask (`--persist`). the one exception is the scroll-wheel stage, which `neuron scroll` stores onboard by default because that's what synapse sends; `--volatile` opts out. nothing permanent happens until a clean round-trip proves the opcode.
-4. **read-back verify.** after the write, neuron re-reads the matching getter and confirms the bytes it sent actually landed. a mismatch is a hard error (`VERIFY FAILED, write NOT trusted`), never a silent success.
+1. **backup if you want a baseline.** `neuron backup` and `neuron verify` let you compare device state before and after changing it.
+2. **use the right device mode.** some hardware needs driver-mode custody; other functions, including firmware-backed Naga binds, work in normal mode. Neuron keeps those distinct instead of forcing every device into one state.
+3. **prefer volatile changes.** settings use `NOSTORE` when the command supports it. `--persist` is deliberate; scroll stage selection stores onboard by default (`--volatile` opts out).
+4. **verify settings with getters.** DPI, polling and other supported settings read back the result. a mismatch fails loudly instead of becoming a fake success.
+5. **check streaming replies.** live lighting frames validate the device's protocol response. that's not the same as reading back every LED, and it isn't described as such.
 
-and when there's no opcode it actually trusts, it just refuses. no guessing at your hardware. the full ledger of what's proven, gated, and missing is down in [the honesty ledger](../README.md#honesty-proven-gated-absent).
+lower-confidence write commands stay gated unless the ledger records an explicit exception and why. [the device-write ledger](../README.md#honesty-proven-gated-absent) says which ones.
 
 ### confirmations
 
-neuron never changes anything silently. every committed change (dpi, scroll stage, polling, brightness, a profile or layer flip, a macro's `notify`, a swapped side-plate, a dying battery) pops a small **card** on screen, but only *after* the change actually lands. they stack, collapse to just-the-latest, or batch into a digest (your call), and you drag a little mock-monitor to say where they show up or mute the kinds you don't care about. they can make noise, too: a soft chime per kind, and a sharper one as the battery crosses 20 / 10 / 5 / 2%. it's the OSD synapse pops at you, minus the part where you can't turn it off.
+committed changes can show a small on-screen card: DPI, polling, profile, lighting, battery and more. move them, group them or turn them off. optional sounds and battery thresholds are yours to configure. it's the useful part of Synapse's OSD without being stuck with it.
 
 ## life after synapse
 
@@ -270,26 +325,52 @@ it works out which services are razer's by asking windows who installed them (no
 ### discover new devices
 
 ```
-neuron discover
+neuron adopt
 ```
 
 point it at a `razer_report` candidate and it probes the command space (finding the right pipe by vendor id and a 91-byte feature report, wherever it lives) then sorts each reply by its *shape*: an enum, a level, an x/y pair, a table, a string. line two devices up and the pattern falls out: a command they both answer is shared protocol, one only a single device answers is that device's own trick. this gives unfamiliar devices a starting definition; each device family still needs its own checks before we call its controls verified.
 
-an unfamiliar device can be probed, synthesized, and written to the run root's `devices/auto/razer-<pid>.toml` as a starting def. `neuron adopt` (or `discover --emit`) forces the pass by hand; `adopt --dry-run` prints the TOML instead of writing it.
+an unfamiliar device is probed, synthesized, and written to the run root's `devices/auto/razer-<pid>.toml` as a starting def. `neuron adopt` runs the pass by hand; `adopt --dry-run` prints the TOML instead of writing it. (`neuron discover` is the older, hidden debug form of the same probe.) Logitech HID++ devices, plugged in or behind a receiver, and QMK keyboards with VIA enabled are adopted the same way; [the status page](STATUS.md#feature-status) says what each one reads. they get lighting too, as deep as their protocol goes: a Logitech keyboard per key, a Logitech mouse or headset per zone, a Vial board per LED, and any other QMK board one colour at a time. every effect and layer plays on them the same way it does on a Razer board, on a frame shaped like the device: its keys on the keyboard grid, its zones in a row, a Vial board's matrix. nothing is saved to the device, and when neuron lets go it hands the lighting back. a board taking one colour is drawn as one slab, and while neuron colours it the brightness slider dims what neuron paints.
+
+keyboards get extra care, because razer's boards differ in ways a quick probe misses. some only answer their lighting at one transaction id, some keep their lighting on a different usb interface from the one that answers first, and the matrix size is something no getter reveals. so neuron asks each of a keyboard's control collections, at each transaction id, until its lighting answers, and fills in what it can't ask from a keyboard atlas: what openrazer, openrgb and signalrgb each send that exact board, where two projects that copied each other count as one voice. the generated file says which values came from where. a board can answer a question and still ignore a write, so the first time a learned keyboard is used neuron nudges its brightness one step at each of those places, reads it back, puts it back, and keeps the place where the write landed, then shows a test frame at each transaction id until the board reports it. a lamp beside "learned" shows what that found: solid when the lighting checked out, a square when no write landed, a ring when a fix waits on a file you edited.
 
 the file is the memo, not the input — it records what the device answered, and is ordinary editable config from then on. curated defs in `crates/neuron-core/devices/` shadow an auto one, and exist for the few things no getter reveals: a wire-captured command, a side-plate map, a transaction-id era the heuristic guessed wrong.
+
+a device running on an auto def says so on its row: **learned · check**. every row has the check (a curated device shows it on hover or when selected). it asks that device the read-only questions `neuron compat lighting` asks and opens a drawer under the row: a lamp per transaction id on each control collection (lit answered, square refused, half unclear, dark silent), a line for what the lamps can't show, and **copy**, **report** and **again**. report opens the device report with the device, system, version and this check filled in, so the person only adds what worked. reports like that are how an auto def gets curated.
+
+devices arrive without a scan: neuron rescans when windows says a HID device came or went. one it couldn't learn gets a row saying why (not answering yet, answers everything the same, its learned file doesn't load, another app holds it). a board refusing most of its live lighting says **lights not landing · check** on its row until that stops.
 
 ## the app
 
 there's a GUI. dark, monospace, no decoration. the green accent means something is live.
 
-it lives in the tray. the window is built once at startup and just hidden when you close it, so the live `trigger → action` loop always has something to talk to, and it's still one process, no separate daemon. the tray menu handles most of the day-to-day (profile and effect quick-picks, hypershift, brightness and dpi nudges, pause-writes), with a few global hotkeys for the rest (ctrl+alt+h hypershift, ctrl+alt+p pause-writes, ctrl+alt+n open). if it crashes it relaunches itself and writes a plain, readable crash log so you can see what actually happened.
+it lives in the tray. the window is built once at startup and just hidden when you close it, so the live `trigger → action` loop always has something to talk to, and it's still one process, no separate daemon. the tray menu handles most of the day-to-day, and reads as neuron's state: its first line says whether neuron is live, paused or in safe mode, and each row names what it's set to now (profile, lighting, brightness, dpi), with the exact values one hover away. the rows keep the same order whatever's plugged in, so you learn where things are; a row with nothing to act on stays put, greyed, saying why. the global hotkeys sit beside the rows they trigger (ctrl+alt+n open, ctrl+alt+h hypershift, ctrl+alt+p pause device writes), so the menu teaches them. report a bug, settings and quit close it out. the tray, the window and the executable all wear the same mark: a lowercase `n.`, the stroke as the trigger and the full stop as the action it lands on. if it crashes it relaunches itself and writes a plain, readable crash log so you can see what actually happened. **report a bug** on the system page bundles that log, a flight-recorder snapshot, your version, os build and connected devices into a folder and a zip, with your home folder, user name and pc name scrubbed out. then it opens a pre-filled issue for you to drag the zip into, or, under **for your agent**, copies a prompt that points a coding agent at the folder and neuron's investigation skill. nothing gets sent by itself.
 
 four sections, because that's what a user actually needs:
 
-- **device**: dpi (with the stage table on the slider), polling, brightness, sniper, battery, and a clearly-marked *gated* shelf for the writes that aren't hardware-confirmed yet.
-- **lighting**: a render of *your* board, generated from what the registry actually knows (rows × cols + device kind). you paint per-key directly on it, and effects run on it with the same frame math the hardware gets. the catalog below it is split by what actually feeds each look: pure light shows, the ones that react to your typing, and the ones reading a live feed (audio, screen, battery, stream state). every tile plays its own looping preview, says in plain words what it does, and the fed ones carry a chip naming the feed they read. knobs are generated from the effect's own registry entry, and a stack strip handles layering. a mouse with a few LEDs falls back to zones, and says so.
-- **input**: direct binds and spellweaving, sharing one action palette. longer direct lists have search and eight-row pages; edits expand on the same row, with base and hypershift kept apart. a lamp lights on each rule when its trigger fires, so you can check a bind just by pressing it.
-- **system**: the gates, migration and the synapse purge, appearance (accents + cast materials), a reliability bench (uptime, worker heartbeats, auto-restart, the crash log), the beacon registry, the mechanical-advantage toggles, notification settings, and the diagnostics bench: nine real probes (enumerate HID, load the registry, round-trip a device, build a lighting frame, resolve the effect engine, assemble the spine, check the macro runtime, load the gesture vault, resolve a mic endpoint), each reported pass, fail, or skip. read-only and always safe to run.
+- **device**: dpi (with the stage table on the slider), polling, brightness, sniper, battery, and a clearly-marked *gated* shelf for the writes that aren't hardware-confirmed yet. the device list scrolls by the wheel once the rows outgrow the page, and a row keeps its values whole at the narrowest width. every row has a [check](#discover-new-devices).
+- **lighting**: a render of *your* board, generated from what the registry actually knows (rows × cols + device kind). you paint per-key directly on it, and effects run on it with the same frame math the hardware gets. the catalog below it is split by what actually feeds each look: pure light shows, the ones that react to your typing, and the ones reading a live feed (audio, screen, battery, stream state). every tile plays its own looping preview, says in plain words what it does, and the fed ones carry a chip naming the feed they read. knobs are generated from the effect's own registry entry; an option knob draws a small live preview of each choice. a stack strip handles layering, and a tile can drop its effect in as a new layer above or below the one you're on; [stack sense](#lighting) keeps the layers readable. a mouse with a few LEDs falls back to zones, and says so.
+- **input**: direct binds and spellweaving, sharing one action palette. longer direct lists have search and eight-row pages; edits expand on the same row, with base and hypershift kept apart. a lamp lights on each rule when its trigger fires, so you can check a bind just by pressing it. a macro's card binds it in one click when nothing fires it yet, or narrows the list to the rules that do. pockets sit in a row you can open: click one to see what it holds, as it changes, and copy its text out. a clipboard transform previews each step on a sample pasted from your clipboard.
+- **system**: one page of titled groups, each a column of rows with the words on the left and the control on the right, and an index across the top that jumps to any of them: startup & safety (the two gates, launch, restart after a crash), updates, appearance (the interface accent, the weave colour and its live materials), notifications, connections, beacons, files & synapse (the config folder, import and the purge), and health: worker heartbeats as a row of lamps, the crash record, report a bug, and the diagnostics bench, nine real probes (enumerate HID, load the registry, round-trip a device, build a lighting frame, resolve the effect engine, assemble the spine, check the macro runtime, load the gesture vault, resolve a mic endpoint) shown as one line each, pass, fail or skip, with what a failing one said. read-only and always safe to run.
+
+status reads from the colour of its text. pills, warning chips and the status bar carry the state in the ink and draw no dot; a lamp appears only where something is live or listening: a rule's fire lamp, a connection, a worker heartbeat, a macro's beacon. the four signals are live (solid dot), listening (aperture), provisional (half dot) and consequence (square), each shaped so it reads without colour. the `neuron` wordmark drifts through the accent colours while the pointer is over it.
+
+book buttons open a guide: a tooltip that a drag on its title bar turns into a window. each tab opens at the top, a drag across a code cell selects it, the wheel scrolls the guide from anywhere over it, and a code line wider than the cell scrolls sideways under a fade. the tab dock floats over a fade so the last lines scroll clear of it.
+
+the footer is a row of things you can click: an undo for the last profile, lighting or audio change, what fired last (click it for the rule that did it), and the app in front (click it to start an app rule for it).
 
 profiles open as a sheet from the header wherever you are, saving and restoring the other sections as one bundle (read back from the live device, not from the sliders). a profile is one object: its settings, its lighting stack, and its binds, which are live only while it's the active profile. rename it and its binds and auto-switch rules follow; delete it and they go with it. the profile you're on survives a restart.
+
+the SYSTEM page ends in neuron's nameplate and one small **star on GitHub** key, beside "a star helps people find neuron". the app doesn't ask for stars anywhere else.
+
+### updates
+
+neuron updates itself, quietly. a few seconds after launch, then every 12 hours or so, it asks GitHub for the latest release (a conditional request, so asking when nothing changed costs next to nothing). when a newer one exists a small pill shows up in the header: `v0.1.8 │ download │ & install`. no popup, no "are you sure". click the version and the release's notes drop open under it, so you can read what changed before you take it: its tagline, its pictures one at a time (an animated one plays), every line of the notes (an entry's parts indented under it, Luma-T in its ink and an effect's name in its own palette), and the next step at the foot, the same one the pill offers. `download` fetches it in the background with a thin progress line along the pill; `& install` does the whole thing in one click: download, shut neuron down the normal way (devices handed back to their firmware), install, and start the new version. if anything fails, the old version keeps running and the pill says what went wrong in a couple of words. `not now` hides that version for a few days; a newer one shows up anyway. one confirmation card, once per version, and that's it. the tray carries it too: a line under the status that says `Install v0.1.8 and restart`, or how far the download has got. opening the window checks again if the last check is over an hour old.
+
+the same updater answers the terminal. `neuron update status` says what you're on, what's out and what the updater is doing; `check` looks now; `install` has the app download, verify, install and restart. that's the path an agent takes too, through the same signature checks. and `neuron update preview <state>` puts the pill in any state it can be in, with this build's own notes, so you can see the whole flow (download, install, the updated card, a rollback) without a release.
+
+trust is a signature, not a website. every release carries a small manifest signed with a key only the release pipeline has, and neuron checks it before it believes anything: the version, the notes, and the size and SHA-256 of each file it downloads. no matching signature, no install. it never installs something older than what you have.
+
+and it won't brick you. before installing, neuron keeps a copy of its own program files (never your config). the new version has to run for a minute with its window, tray and dispatch up before it counts as healthy. if it crashes or gets killed twice before that, the next start puts the previous version back, keeps the crash log, says "0.1.8 didn't start, so you're back on 0.1.7" with a way to report it, and skips that version until a newer one exists.
+
+it stays off where it doesn't belong: source builds (use git), Steam copies (Steam updates those), and anywhere `NEURON_NO_UPDATE` is set. SYSTEM has the switch for automatic checks, a `check now`, and the running version's own notes, which open in place.

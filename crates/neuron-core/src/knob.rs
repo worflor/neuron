@@ -189,7 +189,7 @@ impl Knob {
             return Rumble::OFF;
         }
         let u = to_boundary / RIDGE;
-        let ridge = if u < 1.0 { f64::midpoint(1.0, (PI * u).cos()) } else { 0.0 };
+        let ridge = if u < 1.0 { 0.5 * (1.0 + (PI * u).cos()) } else { 0.0 };
         let a = (ridge * smoothstep(ENGAGE, 0.9, m) * (0.3 + 0.7 * speed)) as f32;
         let (l, r) = equal_power(pan);
         Rumble { low: 0.0, high: 0.4 * a, left_trigger: 0.3 * a * l, right_trigger: 0.3 * a * r }
@@ -480,7 +480,7 @@ mod tests {
         let mut k = Knob::default();
         let mut cues = Vec::new();
         assert_eq!(k.feel(0.1, -0.1, 0.0, 8, |_| false, &mut cues), Rumble::OFF);
-        assert_eq!(cues, []);
+        assert!(cues.is_empty());
     }
 
     #[test]

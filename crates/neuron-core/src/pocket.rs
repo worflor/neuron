@@ -188,8 +188,8 @@ impl Pocket {
         // Kind sets the oscillator count → a recognizable structural family; bytes set the rest.
         let banks = (match kind {
             PocketKind::Text => 4,
+            PocketKind::Files => 5,
             PocketKind::Image => 6,
-            // Files and anything future take the default 5.
             _ => 5,
         } + usize::from(self.formats.len() > 2))
         .max(2);
@@ -456,7 +456,7 @@ pub fn restore_history(index: usize) -> String {
         ClipState::Busy => return "clipboard history: clipboard is busy; nothing changed".into(),
         ClipState::Uncarryable => return "clipboard history: current clipboard format cannot be preserved".into(),
     };
-    match set_clipboard_if_sequence(&snapshot, sequence, &original) {
+    match set_clipboard_if_sequence(&snapshot, sequence, &original, !FAKE_MOVE_AUTHORIZED.load(Ordering::SeqCst)) {
         Ok(()) => {},
         Err(ClipboardWriteError::Changed) => return "clipboard history: clipboard changed; nothing restored".into(),
         Err(ClipboardWriteError::Busy) => return "clipboard history: clipboard is busy; nothing changed".into(),
@@ -575,7 +575,7 @@ fn transform_snapshot_compute_commit_from_snapshot(
         return "clipboard transform [disarmed]".into();
     }
     let replacement = text_pocket(&output);
-    match set_clipboard_if_sequence(&replacement, sequence, &original) {
+    match set_clipboard_if_sequence(&replacement, sequence, &original, !FAKE_MOVE_AUTHORIZED.load(Ordering::SeqCst)) {
         Ok(()) => {
             remember_history(&original);
             format!("clipboard transformed ({} chars)", output.chars().count())
@@ -650,7 +650,7 @@ pub fn activate(slot: &str, persist: bool) -> String {
     }
     if !changed && !becoming_durable { return format!("pocket{tag}: clipboard and pocket already match"); }
     if changed {
-        match set_clipboard_if_sequence(&entry.pocket, sequence, &new_pocket) {
+        match set_clipboard_if_sequence(&entry.pocket, sequence, &new_pocket, !FAKE_MOVE_AUTHORIZED.load(Ordering::SeqCst)) {
             Ok(()) => {},
             Err(ClipboardWriteError::Changed) => return format!("pocket{tag}: clipboard changed; nothing moved"),
             Err(ClipboardWriteError::Busy) => return format!("pocket{tag}: clipboard is held by another app \u{2014} nothing moved"),
@@ -696,7 +696,7 @@ pub fn activate(slot: &str, persist: bool) -> String {
                 entry.pocket.view().summary
             )
         }
-        (true, true) => format!("pocket{tag}: nothing to move (both sides empty)"),
+        (true, true) => unreachable!("guarded above"),
     }
 }
 
@@ -739,6 +739,75 @@ pub fn sigil_svg_of(slot: &str, size: f32) -> String {
         .get(slot)
         .map(|s| s.pocket.sigil_svg(size))
         .unwrap_or_default()
+}
+
+/// Detailed read-only snapshot of a pocket slot for UI inspection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PocketInspection {
+    pub durable: bool,
+    pub kind: PocketKind,
+    pub summary: String,
+    pub format_count: usize,
+    pub body: String,
+}
+
+/// Inspect one named pocket's full contents (capped for display) without modifying the clipboard.
+pub fn inspect_slot(slot: &str) -> PocketInspection {
+    let g = slots().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(entry) = g.get(slot) else {
+        return PocketInspection::default();
+    };
+    let view = entry.pocket.view();
+    let body = match view.kind {
+        PocketKind::Text => {
+            let full = entry
+                .pocket
+                .text()
+                .or_else(|| {
+                    entry.pocket.get(CF_TEXT).map(|b| {
+                        String::from_utf8_lossy(b).trim_end_matches('\0').to_string()
+                    })
+                })
+                .unwrap_or_default();
+            if full.chars().count() > 2000 {
+                let cut: String = full.chars().take(2000).collect();
+                format!("{cut}\u{2026}")
+            } else {
+                full
+            }
+        }
+        PocketKind::Files => entry
+            .pocket
+            .get(CF_HDROP)
+            .map(parse_hdrop)
+            .unwrap_or(view.files.clone())
+            .join("\n"),
+        PocketKind::Image => view.summary.clone(),
+        PocketKind::Other => {
+            let ids: Vec<String> = entry.pocket.formats.iter().map(|f| format!("0x{:X} ({} B)", f.id, f.bytes.len())).collect();
+            ids.join(" · ")
+        }
+        PocketKind::Empty => String::new(),
+    };
+    PocketInspection {
+        durable: entry.durable,
+        kind: view.kind,
+        summary: view.summary,
+        format_count: view.format_count,
+        body,
+    }
+}
+
+/// Read the full un-truncated text payload stored in `slot`, if any.
+pub fn slot_text(slot: &str) -> Option<String> {
+    let g = slots().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = g.get(slot)?;
+    entry.pocket.text().or_else(|| {
+        entry
+            .pocket
+            .get(CF_TEXT)
+            .map(|b| String::from_utf8_lossy(b).trim_end_matches('\0').to_string())
+    })
 }
 
 // ---- preview helpers (platform-neutral, unit-tested) -----------------------------------------
@@ -953,7 +1022,7 @@ fn stage_disk(slot: &str, p: &Pocket) -> std::io::Result<Option<PathBuf>> {
     let temp = disk_dir().join(format!("{:016x}-{}-{nonce}.tmp", fnv1a(slot), std::process::id()));
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
     use std::io::Write;
-    if let Err(error) = file.write_all(&buf).and_then(|()| file.sync_all()) {
+    if let Err(error) = file.write_all(&buf).and_then(|_| file.sync_all()) {
         let _ = std::fs::remove_file(&temp);
         return Err(error);
     }
@@ -1084,7 +1153,7 @@ fn load_all() -> HashMap<String, Slot> {
 
 // ---- clipboard state, read non-destructively / written atomically -----------------------------
 
-pub(crate) enum ClipState {
+enum ClipState {
     Empty,
     Busy,
     /// Clipboard has content, but none of it is in a form we can snapshot (handle-only formats).
@@ -1124,19 +1193,7 @@ fn fake_clip() -> &'static Mutex<Option<FakeClip>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClipboardWriteError { Changed, Busy, Disarmed, WriteFailed, RollbackFailed }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-// The shared vocabulary of the three platform `imp` modules below: `Busy` and `Disarmed` are
-// constructed by the Windows and fallback impls, never by the Linux one, and the shared mapping
-// matches every variant on every platform — so on Linux the two look dead to a per-target lint
-// while remaining live contract on Windows.
-enum ImpWriteError {
-    Changed,
-    #[allow(dead_code)]
-    Busy,
-    #[allow(dead_code)]
-    Disarmed,
-    WriteFailed,
-    RollbackFailed,
-}
+enum ImpWriteError { Changed, Busy, Disarmed, WriteFailed, RollbackFailed }
 
 fn read_clip_snapshot() -> (ClipState, u64) {
     if let Some(fake) = fake_clip().lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
@@ -1156,9 +1213,32 @@ fn read_clip_state() -> ClipState {
     read_clip_snapshot().0
 }
 
-/// Write the clipboard — the in-memory test clipboard if installed, else the OS.
-/// Text-only capability used by the BOUND macro broker. It goes through the same full clipboard
-/// serializer/test seam as pockets, so it inherits the process-wide clipboard lock and retry rules.
+/// The clipboard's plain text, if any: the in-memory test clipboard if installed, else the OS.
+/// Read-only, and only the text is read: the clipboard is opened for that one format, never
+/// snapshotted whole, and text over the pocket limit reads as none.
+pub fn clipboard_text() -> Option<String> {
+    clipboard_text_within(MAX_POCKET_BYTES)
+}
+
+/// [`clipboard_text`], for text of at most `max_bytes` (as the OS stores it); longer reads as none.
+pub fn clipboard_text_within(max_bytes: usize) -> Option<String> {
+    let faked = fake_clip().lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some();
+    if !faked {
+        return imp::read_text(max_bytes);
+    }
+    let text = match read_clip_state() {
+        ClipState::Carryable(p) => p.text().or_else(|| {
+            p.get(CF_TEXT)
+                .map(|b| String::from_utf8_lossy(b).trim_end_matches('\0').to_string())
+        }),
+        ClipState::Empty | ClipState::Busy | ClipState::Uncarryable => None,
+    };
+    text.filter(|t| t.len() <= max_bytes)
+}
+
+/// The clipboard's text for the BOUND macro broker. It and [`macro_clipboard_set`] go through
+/// the same serializer and test seam as pockets, so they inherit the process-wide clipboard lock
+/// and retry rules.
 pub(crate) fn macro_clipboard_get() -> Option<String> {
     match read_clip_state() {
         ClipState::Carryable(p) => p.get(CF_UNICODETEXT).map(utf16_to_string),
@@ -1167,9 +1247,26 @@ pub(crate) fn macro_clipboard_get() -> Option<String> {
 }
 
 pub(crate) fn macro_clipboard_set(text: &str) -> bool {
-    if !crate::action::input_armed() {
-        return false;
-    }
+    crate::action::input_armed() && write_text(text, true)
+}
+
+/// The OS clipboard's change counter: it moves whenever anything is copied. Reading it doesn't open
+/// the clipboard, so a watcher can poll it cheaply and read the contents only after a change. 0 where
+/// the platform has none.
+#[must_use]
+pub fn clipboard_sequence() -> u64 {
+    imp::sequence()
+}
+
+/// Put `text` on the clipboard for a copy the person asked for in neuron's own UI. It is not
+/// synthesized input, so it skips the arm gate; the previous contents join pocket history.
+pub fn copy_text(text: &str) -> bool {
+    write_text(text, false)
+}
+
+/// Replace the clipboard with `text`. With `require_armed`, the arm gate is checked again inside
+/// the clipboard transaction and a disarm mid-write rolls the old contents back.
+fn write_text(text: &str, require_armed: bool) -> bool {
     let mut bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
     bytes.extend_from_slice(&[0, 0]);
     let (state, sequence) = read_clip_snapshot();
@@ -1185,13 +1282,13 @@ pub(crate) fn macro_clipboard_set(text: &str) -> bool {
         }],
     };
     if replacement == previous { return true; }
-    if set_clipboard_if_sequence(&replacement, sequence, &previous).is_ok() {
+    if set_clipboard_if_sequence(&replacement, sequence, &previous, require_armed).is_ok() {
         remember_history(&previous);
         true
     } else { false }
 }
 
-fn set_clipboard_if_sequence(p: &Pocket, expected: u64, rollback: &Pocket) -> Result<(), ClipboardWriteError> {
+fn set_clipboard_if_sequence(p: &Pocket, expected: u64, rollback: &Pocket, require_armed: bool) -> Result<(), ClipboardWriteError> {
     let mut g = fake_clip().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(fake) = g.as_ref() {
         if FAKE_SEQUENCE.load(Ordering::SeqCst) != expected { return Err(ClipboardWriteError::Changed); }
@@ -1201,8 +1298,8 @@ fn set_clipboard_if_sequence(p: &Pocket, expected: u64, rollback: &Pocket) -> Re
         return Ok(());
     }
     drop(g);
-    if !crate::action::input_armed() { return Err(ClipboardWriteError::Disarmed); }
-    imp::set_clipboard_if_sequence(p, expected, rollback).map_err(|error| match error {
+    if require_armed && !crate::action::input_armed() { return Err(ClipboardWriteError::Disarmed); }
+    imp::set_clipboard_if_sequence(p, expected, rollback, require_armed).map_err(|error| match error {
         ImpWriteError::Changed => ClipboardWriteError::Changed,
         ImpWriteError::Busy => ClipboardWriteError::Busy,
         ImpWriteError::Disarmed => ClipboardWriteError::Disarmed,
@@ -1214,9 +1311,10 @@ fn set_clipboard_if_sequence(p: &Pocket, expected: u64, rollback: &Pocket) -> Re
 /// Replace the clipboard only if its system sequence still equals the captured version.
 pub(crate) fn replace_at_sequence(replacement: &Pocket, original: &Pocket, sequence: u64) -> Result<(), &'static str> {
     if pocket_size(replacement) > MAX_POCKET_BYTES || pocket_size(original) > MAX_POCKET_BYTES { return Err("payload exceeds 128 MiB"); }
-    if !crate::action::input_armed() && !FAKE_MOVE_AUTHORIZED.load(Ordering::SeqCst) { return Err("disarmed"); }
+    let require_armed = !FAKE_MOVE_AUTHORIZED.load(Ordering::SeqCst);
+    if require_armed && !crate::action::input_armed() { return Err("disarmed"); }
     let changed = replacement != original;
-    match set_clipboard_if_sequence(replacement, sequence, original) {
+    match set_clipboard_if_sequence(replacement, sequence, original, require_armed) {
         Ok(()) => { if changed { remember_history(original); } Ok(()) }
         Err(ClipboardWriteError::Changed) => Err("changed"),
         Err(ClipboardWriteError::Busy) => Err("busy"),
@@ -1235,9 +1333,6 @@ pub(crate) fn snapshot_for_action() -> Result<(Pocket, u64), &'static str> {
     }
 }
 
-// Windows clipboard-format policy, pinned by a test that runs everywhere: production callers live
-// in the Windows `imp` module, so off-Windows this exists for its test alone.
-#[cfg(any(windows, test))]
 fn skip_clipboard_derivative(id: u32, present: &[u32]) -> Result<bool, ()> {
     // Metafile-pict blocks contain nested GDI handles, so copying their HGLOBAL bytes cannot carry them.
     match id {
@@ -1368,11 +1463,16 @@ mod imp {
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-        GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+        GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
     };
+
+    pub fn sequence() -> u64 {
+        // SAFETY: GetClipboardSequenceNumber takes no arguments and reads a per-session counter.
+        u64::from(unsafe { GetClipboardSequenceNumber() })
+    }
 
     /// Open the clipboard, RETRYING briefly — another process (a clipboard manager, RDP, a browser)
     /// can hold it for a few ms, and a one-shot failure would make us needlessly refuse the move (or
@@ -1387,6 +1487,40 @@ mod imp {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         false
+    }
+
+    /// The clipboard's Unicode text and nothing else (Windows supplies it for ANSI text too). None
+    /// when there is no text, the clipboard stays busy, or the text is over `max` bytes.
+    pub fn read_text(max: usize) -> Option<String> {
+        // SAFETY: IsClipboardFormatAvailable reads the format list without opening the clipboard.
+        if unsafe { IsClipboardFormatAvailable(super::CF_UNICODETEXT) } == 0 {
+            return None;
+        }
+        let _guard = crate::clipboard::clipboard_guard();
+        // SAFETY: this thread owns the process clipboard lock and keeps the clipboard open while it
+        // reads the one clipboard-owned handle, then closes it before returning.
+        unsafe {
+            if !open_clipboard_retry(ptr::null_mut()) {
+                return None;
+            }
+            let h = GetClipboardData(super::CF_UNICODETEXT); // owned by the clipboard: do not free
+            let p = if h.is_null() { ptr::null_mut() } else { GlobalLock(h) };
+            let text = if p.is_null() {
+                None
+            } else {
+                let size = GlobalSize(h);
+                // SAFETY: GlobalSize bounds the locked block, and `p` is its live, aligned address.
+                let out = (size <= max).then(|| {
+                    let units = std::slice::from_raw_parts(p as *const u16, size / 2);
+                    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+                    String::from_utf16_lossy(&units[..end])
+                });
+                GlobalUnlock(h);
+                out
+            };
+            CloseClipboard();
+            text
+        }
     }
 
     /// Read the whole clipboard WITHOUT changing it. Distinguishes truly empty from "has content we
@@ -1462,7 +1596,7 @@ mod imp {
     }
 
     /// Compare the clipboard sequence inside the open transaction immediately before replacing it.
-    pub fn set_clipboard_if_sequence(p: &Pocket, expected: u64, rollback: &Pocket) -> Result<(), ImpWriteError> {
+    pub fn set_clipboard_if_sequence(p: &Pocket, expected: u64, rollback: &Pocket, require_armed: bool) -> Result<(), ImpWriteError> {
         let _guard = crate::clipboard::clipboard_guard();
         let Some(mut output) = prepare(p) else { return Err(ImpWriteError::WriteFailed); };
         let Some(mut backup) = prepare(rollback) else { return Err(ImpWriteError::WriteFailed); };
@@ -1475,7 +1609,7 @@ mod imp {
                 CloseClipboard();
                 return Err(ImpWriteError::Changed);
             }
-            if !crate::action::input_armed() {
+            if require_armed && !crate::action::input_armed() {
                 CloseClipboard();
                 return Err(ImpWriteError::Disarmed);
             }
@@ -1483,7 +1617,7 @@ mod imp {
                 CloseClipboard();
                 return Err(ImpWriteError::WriteFailed);
             }
-            if !crate::action::input_armed() {
+            if require_armed && !crate::action::input_armed() {
                 let rolled_back = EmptyClipboard() != 0 && install(&mut backup);
                 CloseClipboard();
                 return if rolled_back { Err(ImpWriteError::Disarmed) } else { Err(ImpWriteError::RollbackFailed) };
@@ -1543,71 +1677,19 @@ mod imp {
     }
 }
 
-#[cfg(target_os = "linux")]
-mod imp {
-    use super::{ClipState, ImpWriteError, Pocket};
-
-    /// The change token for what the clipboard holds now.
-    ///
-    /// Windows has `GetClipboardSequenceNumber` for this: a counter the OS bumps on every write, so
-    /// a read-then-write pair can prove nothing changed in between. A Linux selection has no such
-    /// counter — `wl-copy`/`xclip` expose no revision at all — so the honest substitute is a
-    /// fingerprint of the CONTENT: two snapshots of identical content share a token, and any real
-    /// change to any carried format moves it. The property the compare-and-set needs ("the board
-    /// still holds what I read") is preserved; the property it cannot offer ("something wrote, even
-    /// to identical bytes") never mattered, because a write of identical bytes changes nothing the
-    /// user can see.
-    fn token(state: &ClipState) -> u64 {
-        let ClipState::Carryable(pocket) = state else { return 0 };
-        let mut hash = 0x811C_9DC5u64;
-        let mut feed = |bytes: &[u8]| {
-            for byte in bytes {
-                hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0193);
-            }
-        };
-        for format in &pocket.formats {
-            feed(&format.id.to_le_bytes());
-            feed(&format.bytes);
-        }
-        hash
-    }
-
-    pub fn read_clip_snapshot() -> (ClipState, u64) {
-        let state = crate::clipboard_linux::read_clip_state();
-        let token = token(&state);
-        (state, token)
-    }
-
-    pub fn set_clipboard_if_sequence(
-        pocket: &Pocket,
-        expected: u64,
-        rollback: &Pocket,
-    ) -> Result<(), ImpWriteError> {
-        // No contention signal exists here: an X11 selection is owned by the process that holds it,
-        // and a data-control offer is served asynchronously. A write that fails is a write that
-        // failed, and the rollback is the honest response.
-        let current = crate::clipboard_linux::read_clip_state();
-        if token(&current) != expected {
-            return Err(ImpWriteError::Changed);
-        }
-        if crate::clipboard_linux::set_clipboard(pocket) {
-            return Ok(());
-        }
-        if crate::clipboard_linux::set_clipboard(rollback) {
-            Err(ImpWriteError::WriteFailed)
-        } else {
-            Err(ImpWriteError::RollbackFailed)
-        }
-    }
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(windows))]
 mod imp {
     use super::{ClipState, Pocket};
+    pub fn sequence() -> u64 {
+        0
+    }
     pub fn read_clip_snapshot() -> (ClipState, u64) {
         (ClipState::Empty, 0)
     }
-    pub fn set_clipboard_if_sequence(_p: &Pocket, _expected: u64, _rollback: &Pocket) -> Result<(), super::ImpWriteError> {
+    pub fn read_text(_max: usize) -> Option<String> {
+        None
+    }
+    pub fn set_clipboard_if_sequence(_p: &Pocket, _expected: u64, _rollback: &Pocket, _require_armed: bool) -> Result<(), super::ImpWriteError> {
         Err(super::ImpWriteError::Busy)
     }
 }
@@ -1655,6 +1737,18 @@ mod tests {
         }
         assert!(validate_slot_name("notes-2").is_ok());
         assert!(validate_slot_name("").is_ok());
+    }
+
+    #[test]
+    fn clipboard_text_within_reads_text_up_to_its_limit_only() {
+        let _lock = CLIP_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        testclip::install_text("neuron-share:v1:abc");
+        assert_eq!(clipboard_text_within(64).as_deref(), Some("neuron-share:v1:abc"));
+        assert_eq!(clipboard_text_within(8), None, "text over the limit reads as none");
+        assert_eq!(clipboard_text().as_deref(), Some("neuron-share:v1:abc"));
+        testclip::install_empty();
+        assert_eq!(clipboard_text_within(64), None);
+        testclip::uninstall();
     }
 
     #[test]
@@ -1717,9 +1811,6 @@ mod tests {
         assert!(!disk_path(&slot).exists(), "an old writer must not recreate a deleted durable slot");
     }
 
-    // PocketView carries no PartialEq/Debug by design (it borrows live state), so `is_empty()`
-    // is the only assertion available — the lint's assert_eq! spelling cannot name this type.
-    #[allow(clippy::assert_is_empty)]
     #[test]
     fn empty_view_is_empty() {
         let v = Pocket::empty().view();
@@ -1870,7 +1961,7 @@ mod tests {
         assert_eq!(a1.len(), 128);
         assert_eq!(a1, a2, "same content must draw the same sigil");
         assert_ne!(a1, b, "different content must draw a different sigil");
-        assert_eq!(Pocket::empty().sigil_path(128), []);
+        assert!(Pocket::empty().sigil_path(128).is_empty());
         // stays within the normalized box
         assert!(a1
             .iter()
@@ -1919,5 +2010,34 @@ mod tests {
 
         assert!(reader_a.join().is_ok(), "pocket clipboard reader thread panicked");
         assert!(reader_b.join().is_ok(), "context clipboard reader thread panicked");
+    }
+
+    #[test]
+    fn a_macro_clipboard_write_is_refused_while_disarmed() {
+        let _lock = CLIP_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::action::arm_input(false);
+        testclip::install_text("keep me");
+        assert!(!macro_clipboard_set("from a macro"));
+        assert_eq!(clipboard_text().as_deref(), Some("keep me"));
+        testclip::uninstall();
+    }
+
+    #[test]
+    fn copy_text_and_clipboard_text_and_inspect_slot_work_while_disarmed() {
+        let _lock = CLIP_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::action::arm_input(false);
+        testclip::install_text("before copy");
+        assert_eq!(clipboard_text().as_deref(), Some("before copy"));
+        assert!(copy_text("copied from ui"));
+        assert_eq!(clipboard_text().as_deref(), Some("copied from ui"));
+        testclip::uninstall();
+
+        let slot = format!("inspect-{}-{}", std::process::id(), next_slot_revision());
+        testclip::seed_slot(&slot, text_pocket("hello pocket"), false);
+        let info = inspect_slot(&slot);
+        assert_eq!(info.kind, PocketKind::Text);
+        assert_eq!(info.body, "hello pocket");
+        assert_eq!(slot_text(&slot).as_deref(), Some("hello pocket"));
+        let _ = delete(&slot);
     }
 }

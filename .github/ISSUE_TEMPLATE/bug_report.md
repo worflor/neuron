@@ -6,13 +6,15 @@ labels: bug, needs-triage
 assignees: ''
 ---
 
-Rather talk it through? An AI agent can help investigate and draft this from your description. Writing it yourself is just as welcome.
+describe what happened in your own words; a short report is fine. **report a bug** on neuron's SYSTEM page fills most of this in for you. if a device isn't picked up, stays dark or ignores a setting, press **check** on its row on the DEVICE page, then **report**. that opens the device report instead.
 
-**device + PID**
-which device, and its product id. the DEVICE page shows both, or run `neuron list`.
+**device + connection** (if relevant)
+model, and whether it's wired, dongle or Bluetooth.
 
 **OS version**
-windows build (`winver`), or your distro if you're running one of the seams.
+Windows build (`winver`), or your Linux distro if you built from source.
+
+**neuron version**
 
 **what happened**
 
@@ -23,9 +25,8 @@ windows build (`winver`), or your distro if you're running one of the seams.
 **how to reproduce it**
 the shortest path you know of.
 
-**diagnostics** (if it's device- or lighting-shaped)
-the SYSTEM page has a diagnostics bench — nine read-only probes. run it and paste the output.
-it's always safe: it never writes to your hardware.
+**diagnostics** (optional)
+the zip **report a bug** makes, or what SYSTEM's read-only diagnostics bench says. no need to attach your whole setup.
 
 **anything else**
-crash log (`neuron-crash.log`), relevant config snippets, a screenshot — whatever you've got.
+crash log (`neuron-crash.log`), relevant config snippets or a screenshot. please leave out serial numbers, paths and private data.

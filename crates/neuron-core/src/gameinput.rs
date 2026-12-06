@@ -352,7 +352,7 @@ fn run() {
                 if last_hits.remove(&pad.path).is_some_and(|h| !h.is_empty()) {
                     crate::controls::inject_event(crate::controls::ControlEvent {
                         pid: Some(crate::registry::CanonicalPid::of(pad.pid)),
-                        stream: crate::controls::Stream::Pad(crate::controls::pad_stream(&pad.path)),
+                        stream: crate::controls::Stream::Pad,
                         hits: Vec::new(),
                         raw: Vec::new(),
                     });
@@ -398,7 +398,7 @@ fn run() {
                         motion.release();
                     }
                 }
-                let dev = analog.device(&pad.path, Some(crate::registry::CanonicalPid::of(pad.pid)));
+                let dev = analog.device(&pad.path);
                 let mut hits = standard.button_hits();
                 hits.extend(dev.observe(&standard.values(), epoch.elapsed().as_millis() as u64));
                 crate::analog::publish_sticks(&pad.path, dev.sticks());
@@ -413,7 +413,7 @@ fn run() {
                     last_hits.insert(pad.path.clone(), hits.clone());
                     crate::controls::inject_event(crate::controls::ControlEvent {
                         pid: Some(crate::registry::CanonicalPid::of(pad.pid)),
-                        stream: crate::controls::Stream::Pad(crate::controls::pad_stream(&pad.path)),
+                        stream: crate::controls::Stream::Pad,
                         hits,
                         raw: Vec::new(),
                     });

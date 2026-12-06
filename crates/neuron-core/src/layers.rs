@@ -13,6 +13,62 @@ use crate::lighting::Rgb;
 use crate::pattern::{self, LayerDef};
 use crate::spectrum::{Motion, Palette, Spectrum};
 
+/// Assign missing document identities once, rejecting duplicate explicit identities.
+pub fn normalize_ids(stack: &mut [LayerDef]) -> Result<(), String> {
+    let mut used = std::collections::HashSet::new();
+    for layer in stack.iter() {
+        if let Some(id) = layer.id {
+            if !used.insert(id) { return Err(format!("duplicate layer id: {}", id.0)); }
+        }
+    }
+    let mut next = used.iter().map(|id| id.0).max().unwrap_or(0);
+    next.checked_add(stack.iter().filter(|l| l.id.is_none()).count() as u64).ok_or("layer identity space exhausted")?;
+    for layer in stack {
+        if layer.id.is_none() {
+            next = next.checked_add(1).ok_or("layer identity space exhausted")?;
+            layer.id = Some(pattern::LayerInstanceId(next));
+        }
+    }
+    Ok(())
+}
+
+/// Continue an explicitly bound document without guessing between identical ID-less layers.
+pub fn normalize_against(stack: &mut [LayerDef], previous: &[LayerDef]) -> Result<(), String> {
+    let mut reserved: std::collections::HashSet<_> = stack.iter().filter_map(|d| d.id).collect();
+    let mut counts = std::collections::HashMap::new();
+    for layer in stack.iter() {
+        if let Some(kind) = pattern::pattern_def(&layer.pattern) { *counts.entry(kind.key).or_insert(0usize) += 1; }
+    }
+    let mut next = previous.iter().filter_map(|d| d.id).chain(reserved.iter().copied()).map(|id| id.0).max().unwrap_or(0);
+    for layer in stack.iter_mut().filter(|d| d.id.is_none()) {
+        let key = pattern::pattern_def(&layer.pattern).map(|p| p.key);
+        let mut candidates = previous.iter().filter(|d| d.id.is_some_and(|id| !reserved.contains(&id)) && pattern::pattern_def(&d.pattern).map(|p| p.key) == key);
+        let first = candidates.next().and_then(|d| d.id);
+        if candidates.next().is_none() && key.is_some_and(|k| counts.get(k) == Some(&1)) && stack_pattern_count(previous, key) == 1 {
+            layer.id = first;
+        }
+        if layer.id.is_none() {
+            next = next.checked_add(1).ok_or("layer identity space exhausted")?;
+            layer.id = Some(pattern::LayerInstanceId(next));
+        }
+        if let Some(id) = layer.id { reserved.insert(id); }
+    }
+    normalize_ids(stack)
+}
+
+fn stack_pattern_count(stack: &[LayerDef], key: Option<&str>) -> usize {
+    stack.iter().filter(|d| pattern::pattern_def(&d.pattern).map(|p| p.key) == key).count()
+}
+
+/// Instantiate reusable content without adopting any identities embedded in its template.
+pub fn instantiate(stack: &[LayerDef], template: &[LayerDef]) -> Result<Vec<LayerDef>, String> {
+    let mut combined = stack.to_vec();
+    let start = combined.len();
+    combined.extend(template.iter().cloned().map(|mut layer| { layer.id = None; layer }));
+    normalize_ids(&mut combined)?;
+    Ok(combined.split_off(start))
+}
+
 /// Where a layer stack lives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LightTarget {
@@ -51,15 +107,18 @@ impl LightTarget {
 
     /// Save the stack, preserving every other setting in the same file.
     pub fn save(&self, stack: &[LayerDef]) -> Result<(), String> {
+        let mut authored = stack.to_vec();
+        normalize_ids(&mut authored)?;
+        pattern::validate_scene(&authored, None).map_err(|error| error.to_string())?;
         match self {
             LightTarget::Profile(name) => {
                 let mut p = crate::profile::Profile::load(name).map_err(|e| e.to_string())?;
-                p.lighting = stack.to_vec();
+                p.lighting = authored;
                 p.save()
             }
             LightTarget::Device(pid) => {
                 let mut t = crate::manage::app_table()?;
-                let layers = toml::Value::try_from(stack.to_vec()).map_err(|e| e.to_string())?;
+                let layers = toml::Value::try_from(authored).map_err(|e| e.to_string())?;
                 let lighting = t
                     .entry("lighting")
                     .or_insert_with(|| toml::Value::Table(toml::Table::new()))
@@ -71,6 +130,7 @@ impl LightTarget {
                     .as_table_mut()
                     .ok_or("app.toml lighting entry is not a table")?;
                 dev.insert("layers".into(), layers);
+                dev.insert("scene_set".into(), toml::Value::Boolean(true));
                 crate::manage::save_app_table(&t)
             }
         }
@@ -156,7 +216,7 @@ pub fn catalog_json() -> serde_json::Value {
         "presets": presets,
         "patterns": patterns,
         "user_effects": user_effects,
-        "blends": ["normal", "add", "screen", "cut"],
+        "blends": ["normal", "add", "screen", "multiply", "cut"],
         "motions": ["hold", "drift", "cycle", "breathe", "flow"],
     })
 }
@@ -183,6 +243,10 @@ pub struct LayerMods {
     /// a whole spectrum as JSON/TOML
     pub spectrum: Option<String>,
     pub blend: Option<String>,
+    /// coverage of the blended result, 0..1
+    pub opacity: Option<f32>,
+    /// dim what's beneath the layer's lit cells
+    pub duck: Option<bool>,
     /// explicit LED cells (row-major index), empty = leave alone
     pub region: Option<Vec<u32>>,
     /// a rectangle `(r0, c0, r1, c1)` on a `(rows, cols)` board
@@ -201,8 +265,9 @@ fn parse_blend(s: &str) -> Result<Blend, String> {
         "normal" => Ok(Blend::Normal),
         "add" => Ok(Blend::Add),
         "screen" => Ok(Blend::Screen),
+        "multiply" => Ok(Blend::Multiply),
         "cut" => Ok(Blend::Cut),
-        other => Err(format!("blend '{other}' must be normal, add, screen or cut")),
+        other => Err(format!("blend '{other}' must be normal, add, screen, multiply or cut")),
     }
 }
 
@@ -259,8 +324,15 @@ pub fn set_param(layer: &mut LayerDef, key: &str, raw: &str) -> Result<(), Strin
     Ok(())
 }
 
-/// Edit `layer` with `mods` (everything except `preset`/`pattern`/`spec`, which pick a starting point).
+/// Apply all requested edits together. A parse error leaves the layer unchanged.
 pub fn modify_layer(layer: &mut LayerDef, mods: &LayerMods) -> Result<(), String> {
+    let mut edited = layer.clone();
+    apply_mods(&mut edited, mods)?;
+    *layer = edited;
+    Ok(())
+}
+
+fn apply_mods(layer: &mut LayerDef, mods: &LayerMods) -> Result<(), String> {
     if let Some(json) = &mods.spectrum {
         layer.spectrum = crate::authoring::parse_structured::<Spectrum>(json).or_else(|e| {
             // a bare string like "#ff0000" is also a spectrum; accept it without braces
@@ -287,6 +359,15 @@ pub fn modify_layer(layer: &mut LayerDef, mods: &LayerMods) -> Result<(), String
     }
     if let Some(b) = &mods.blend {
         layer.blend = parse_blend(b)?;
+    }
+    if let Some(o) = mods.opacity {
+        if !o.is_finite() || !(0.0..=1.0).contains(&o) {
+            return Err(format!("opacity is 0..1, not {o}"));
+        }
+        layer.opacity = o;
+    }
+    if let Some(d) = mods.duck {
+        layer.duck = d;
     }
     if let Some(cells) = &mods.region {
         layer.region.clone_from(cells);
@@ -323,16 +404,18 @@ pub fn build_layer(mods: &LayerMods) -> Result<LayerDef, String> {
     } else {
         return Err("name what to add: --preset SLUG, --pattern KEY or --spec JSON (`neuron light catalog`)".into());
     };
-    modify_layer(&mut layer, mods)?;
+    apply_mods(&mut layer, mods)?;
     Ok(layer)
 }
 
-/// Every problem with a layer: an unknown pattern, an unknown or out-of-range knob, a cell that is
-/// not a valid index, a `custom` layer with no frame.
+/// Check layer content without a target surface. Geometry is checked when the surface is known.
 #[must_use]
 pub fn check_layer(l: &LayerDef) -> Vec<Issue> {
     let mut out = Vec::new();
     let err = Issue::error;
+    if !l.opacity.is_finite() || !(0.0..=1.0).contains(&l.opacity) {
+        out.push(err("layer opacity must be between 0 and 1".into()));
+    }
     let Some(def) = pattern::pattern_def(&l.pattern) else {
         out.push(err(format!("unknown pattern '{}' (patterns: {})", l.pattern, pattern::pattern_keys().join(", "))));
         return out;
@@ -342,16 +425,38 @@ pub fn check_layer(l: &LayerDef) -> Vec<Issue> {
         match schema.iter().find(|p| p.key == k) {
             None => out.push(err(format!("pattern '{}' has no knob '{k}'", l.pattern))),
             Some(p) => {
-                if let ParamKind::Range { min, max, .. } = p.kind {
-                    if !(min..=max).contains(v) {
-                        out.push(err(format!("knob '{k}' is {v}, outside {min}..{max}")));
-                    }
-                }
+                let valid = v.is_finite() && match p.kind {
+                    ParamKind::Range { min, max, .. } => (min..=max).contains(v),
+                    ParamKind::Enum { options, .. } => *v >= 0.0 && v.fract() == 0.0 && (*v as usize) < options.len(),
+                    ParamKind::Toggle { .. } => *v == 0.0 || *v == 1.0,
+                    ParamKind::Color => true,
+                };
+                if !valid { out.push(err(format!("knob '{k}' has invalid value {v}"))); }
+
             }
         }
     }
     if l.pattern == "custom" && l.frame.is_empty() {
         out.push(err("a custom layer needs a frame (one [r,g,b] per LED)".into()));
+    }
+    for (index, frame) in l.spectrum.seq.iter().enumerate() {
+        if !frame.hold.is_finite() || frame.hold < 0.0 || !frame.fade.is_finite() || frame.fade < 0.0 {
+            out.push(err(format!("spectrum frame {index}: hold and fade must be finite and non-negative")));
+        }
+        let stops = &frame.palette.stops;
+        if stops.iter().any(|s| !s.at.is_finite() || !(0.0..=1.0).contains(&s.at))
+            || stops.windows(2).any(|pair| pair[0].at > pair[1].at)
+        {
+            out.push(err(format!("spectrum frame {index}: stop positions must be ordered and between 0 and 1")));
+        }
+        let shape_is_finite = match frame.palette.motion {
+            Motion::Breathe { depth, .. } => depth.is_finite(),
+            Motion::Flow { chaos, .. } => chaos.is_finite(),
+            _ => true,
+        };
+        if !frame.palette.motion.speed().is_finite() || !shape_is_finite {
+            out.push(err(format!("spectrum frame {index}: motion values must be finite")));
+        }
     }
     out
 }
@@ -376,6 +481,7 @@ pub fn check_stack(stack: &[LayerDef]) -> Vec<Issue> {
 pub fn edit_stack(stack: &[LayerDef], edit: &crate::action::LightingLayerOp) -> Result<Vec<LayerDef>, String> {
     use crate::action::LightingLayerOp as Edit;
     let mut next = stack.to_vec();
+    normalize_ids(&mut next)?;
     let at = |i: usize, n: usize| {
         if i < n { Ok(i) } else { Err(format!("no layer {i} ({n} layers)")) }
     };
@@ -389,14 +495,18 @@ pub fn edit_stack(stack: &[LayerDef], edit: &crate::action::LightingLayerOp) -> 
             next[i].enabled = matches!(edit, Edit::Enable { .. });
         }
         Edit::Push { preset, layer } => {
-            next.push(layer_source(preset.as_deref(), layer.as_ref())?);
+            let template = layer_source(preset.as_deref(), layer.as_ref())?;
+            let incoming = instantiate(&next, &[template])?;
+            next.extend(incoming);
         }
         Edit::Pop => {
             next.pop().ok_or("cannot pop an empty lighting stack")?;
         }
         Edit::Replace { index, preset, layer } => {
             let i = at(*index, next.len())?;
+            let id = next[i].id;
             next[i] = layer_source(preset.as_deref(), layer.as_ref())?;
+            next[i].id = id;
         }
         Edit::Move { from, to } => {
             stack_move(&mut next, *from, *to)?;
@@ -416,9 +526,10 @@ pub fn edit_stack(stack: &[LayerDef], edit: &crate::action::LightingLayerOp) -> 
         }
         Edit::Region { index, cells } => {
             let i = at(*index, next.len())?;
-            next[i].region.clone_from(cells);
+            next[i].region = cells.clone();
         }
     }
+    normalize_ids(&mut next)?;
     let issues = check_stack(&next);
     if let Some(issue) = issues.iter().find(|issue| issue.severity == crate::authoring::Severity::Error) {
         return Err(issue.message.clone());
@@ -443,7 +554,9 @@ pub fn stack_add(stack: &mut Vec<LayerDef>, layer: LayerDef, at: Option<usize>) 
     if i > stack.len() {
         return Err(format!("index {i} is past the top of the {}-layer stack", stack.len()));
     }
-    stack.insert(i, layer);
+    let mut incoming = instantiate(stack, &[layer])?;
+    normalize_ids(stack)?;
+    stack.insert(i, incoming.remove(0));
     Ok(i)
 }
 
@@ -471,12 +584,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn identity_normalization_and_template_instantiation_are_stable_and_unique() {
+        let mut scene = vec![LayerDef::default(), LayerDef::default()];
+        normalize_ids(&mut scene).unwrap();
+        let stable = scene.clone(); normalize_ids(&mut scene).unwrap(); assert_eq!(scene, stable);
+        let first = instantiate(&scene, &scene).unwrap();
+        scene.extend(first);
+        let second = instantiate(&scene, &stable).unwrap(); scene.extend(second);
+        assert_eq!(scene.iter().filter_map(|d| d.id).collect::<std::collections::HashSet<_>>().len(), scene.len());
+        let mut duplicate = vec![scene[0].clone(), scene[0].clone()];
+        assert!(normalize_ids(&mut duplicate).is_err());
+        let replace = edit_stack(&stable, &crate::action::LightingLayerOp::Replace { index: 0, preset: Some("comet".into()), layer: None }).unwrap();
+        assert_eq!(replace[0].id, stable[0].id);
+        let pushed = edit_stack(&replace, &crate::action::LightingLayerOp::Push { preset: Some("comet".into()), layer: None }).unwrap();
+        assert_ne!(pushed[2].id, pushed[0].id);
+    }
+
+    #[test]
     fn preset_and_pattern_build_valid_layers_with_edits() {
         let mut m = LayerMods { preset: Some("fire".into()), blend: Some("add".into()), ..LayerMods::default() };
         let fire = build_layer(&m).unwrap();
         assert_eq!(fire.pattern, "heat");
         assert_eq!(fire.blend, Blend::Add);
-        assert_eq!(check_layer(&fire), []);
+        assert!(check_layer(&fire).is_empty());
 
         m = LayerMods { pattern: Some("uniform".into()), color: Some("ff0000".into()), ..LayerMods::default() };
         let red = build_layer(&m).unwrap();
@@ -518,28 +648,57 @@ mod tests {
                 motion: Some("drift:0.4".into()),
                 rect: Some(((0, 0, 1, 2), (6, 22))),
                 enabled: Some(false),
+                opacity: Some(0.4),
+                duck: Some(true),
                 ..LayerMods::default()
             },
         )
         .unwrap();
+        assert!((l.opacity - 0.4).abs() < 1e-6 && l.duck);
+        assert!(modify_layer(&mut l, &LayerMods { opacity: Some(1.5), ..LayerMods::default() }).is_err());
         assert_eq!(l.spectrum.seq[0].palette.stops.len(), 2);
         assert_eq!(l.spectrum.seq[0].palette.motion, Motion::Drift { speed: 0.4 });
         assert_eq!(l.region, vec![0, 1, 2, 22, 23, 24]);
         assert!(!l.enabled);
-        assert!(parse_blend("multiply").is_err());
+        assert_eq!(parse_blend("multiply").unwrap(), Blend::Multiply);
+        assert!(parse_blend("unknown").is_err());
         assert!(parse_motion("spin").is_err());
 
         let mut stack = Vec::new();
-        let a = build_layer(&LayerMods { preset: Some("static".into()), ..LayerMods::default() }).unwrap();
-        let b = build_layer(&LayerMods { preset: Some("fire".into()), ..LayerMods::default() }).unwrap();
+        let mut a = build_layer(&LayerMods { preset: Some("static".into()), ..LayerMods::default() }).unwrap();
+        let mut b = build_layer(&LayerMods { preset: Some("fire".into()), ..LayerMods::default() }).unwrap();
         stack_add(&mut stack, a.clone(), None).unwrap();
         stack_add(&mut stack, b.clone(), Some(0)).unwrap();
+        a.id = stack[1].id; b.id = stack[0].id;
+        assert_ne!(a.id, b.id);
         assert_eq!(stack[0], b);
         stack_move(&mut stack, 0, 1).unwrap();
         assert_eq!(stack[1], b);
         assert!(stack_move(&mut stack, 0, 5).is_err());
         assert_eq!(stack_remove(&mut stack, 0).unwrap(), a);
         assert!(stack_remove(&mut stack, 3).is_err());
+    }
+
+    #[test]
+    fn invalid_layer_mod_leaves_earlier_edits_unapplied() {
+        let mut layer = LayerDef::default();
+        let before = layer.clone();
+        let mods = LayerMods { color: Some("ff0000".into()), opacity: Some(1.5), ..LayerMods::default() };
+        assert!(modify_layer(&mut layer, &mods).is_err());
+        assert_eq!(layer, before);
+    }
+
+    #[test]
+    fn invalid_spectrum_is_rejected_before_a_lighting_edit_can_be_saved() {
+        let stack = [LayerDef::default()];
+        let mut spectrum = stack[0].spectrum.clone();
+        spectrum.seq[0].palette.motion = Motion::Breathe { speed: 1.0, depth: f32::NAN };
+        let mut invalid = stack[0].clone();
+        invalid.spectrum = spectrum.clone();
+        assert!(check_stack(std::slice::from_ref(&invalid))[0].message.contains("spectrum frame 0"));
+        assert!(pattern::validate_scene(&[invalid], None).is_err());
+        let edit = crate::action::LightingLayerOp::Spectrum { index: 0, spectrum };
+        assert!(edit_stack(&stack, &edit).is_err());
     }
 
     #[test]
@@ -552,7 +711,7 @@ mod tests {
         let moved = edit_stack(&pushed, &Edit::Move { from: 2, to: 0 }).unwrap();
         assert_eq!(moved[0], pushed[2], "destination is the final index after removal");
         let cleared = edit_stack(&moved, &Edit::Region { index: 0, cells: Vec::new() }).unwrap();
-        assert_eq!(cleared[0].region.len(), 0);
+        assert!(cleared[0].region.is_empty());
         assert!(edit_stack(&base, &Edit::Push { preset: Some("missing".into()), layer: None }).is_err());
         assert!(edit_stack(&base, &Edit::Pop).is_ok());
         assert!(edit_stack(&[], &Edit::Pop).is_err());
@@ -574,7 +733,8 @@ mod tests {
     #[test]
     fn catalog_carries_saved_effects_and_survives_a_bad_one() {
         let _r = crate::authoring::test_run_root();
-        let layer = build_layer(&LayerMods { preset: Some("aurora".into()), ..LayerMods::default() }).unwrap();
+        let mut layer = build_layer(&LayerMods { preset: Some("aurora".into()), ..LayerMods::default() }).unwrap();
+        normalize_ids(std::slice::from_mut(&mut layer)).unwrap();
         crate::user_effects::save("Shelf Test", &["cool".into()], std::slice::from_ref(&layer)).unwrap();
         let c = catalog_json();
         let found = c["user_effects"].as_array().unwrap();
@@ -589,23 +749,28 @@ mod tests {
             after["presets"].as_array().unwrap().len() == pattern::presets().len(),
             "a corrupt saved effect must not take the preset catalog down with it"
         );
-        assert_eq!(after["user_effects"].as_array().unwrap().len(), 0);
+        assert!(after["user_effects"].as_array().unwrap().is_empty());
     }
 
     #[test]
     fn stacks_persist_on_a_profile_and_a_device() {
         let _r = crate::authoring::test_run_root();
         crate::manage::create_profile("lit").unwrap();
-        let layer = build_layer(&LayerMods { preset: Some("aurora".into()), ..LayerMods::default() }).unwrap();
+        let mut layer = build_layer(&LayerMods { preset: Some("aurora".into()), ..LayerMods::default() }).unwrap();
+        normalize_ids(std::slice::from_mut(&mut layer)).unwrap();
         let profile = LightTarget::Profile("lit".into());
         profile.save(std::slice::from_ref(&layer)).unwrap();
         assert_eq!(profile.load().unwrap(), vec![layer.clone()]);
 
         let dev = LightTarget::Device(0x0221);
-        assert_eq!(dev.load().unwrap(), []);
+        assert!(dev.load().unwrap().is_empty());
         crate::manage::set_app_pref("phoenix", "false").unwrap();
         dev.save(std::slice::from_ref(&layer)).unwrap();
         assert_eq!(dev.load().unwrap(), vec![layer]);
+        dev.save(&[]).unwrap();
+        assert_eq!(crate::manage::app_table().unwrap()["lighting"]["0221"]["scene_set"].as_bool(), Some(true));
+        assert!(dev.load().unwrap().is_empty());
+        dev.save(&[pattern::preset_layer("aurora").unwrap()]).unwrap();
         assert_eq!(crate::manage::app_table().unwrap()["phoenix"].as_bool(), Some(false), "sibling prefs survive");
         assert_eq!(device_fps(0x0221).unwrap(), 0);
         set_device_fps(0x0221, 24).unwrap();

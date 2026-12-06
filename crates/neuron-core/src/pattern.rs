@@ -8,6 +8,7 @@
 //! and per tick emits a [`Field`]: for each cell a sample coordinate `u` (0..1, what to look up in the
 //! layer's [`Spectrum`](crate::spectrum::Spectrum)) and an `intensity` (0..1, brightness/mask). A
 //! pattern knows NOTHING about colour. It is stateful (`Box<dyn Pattern>`, one instance per layer).
+//! Registry metadata may replace `u` with a normalized placement coordinate for selected scalar shapes.
 //!
 //! The render pipeline for a layer is: `field = pattern.field(rows, cols, t)`, then per cell
 //! `cell = spectrum.at(t, u).scale_f(intensity)` ([`Field::render`]) — then (phase 3) the region mask
@@ -18,7 +19,8 @@
 //!
 //! ## The registry — the single source of truth
 //! Every pattern is defined ONCE in [`REGISTRY`] as a [`PatternDef`] carrying ALL its metadata
-//! (`key`, `label`, the `make` factory, the typed param schema, a `default_spectrum`, tile meta). The
+//! (`key`, `label`, the `make` factory, the typed param schema, a `default_spectrum`, palette addressing,
+//! tile meta). The
 //! factory ([`make_pattern`]), the inspector param schema ([`pattern_params`]) and the tile catalog
 //! ([`registry`]) ALL derive from this one table. **Adding a pattern = one [`PatternDef`] entry + the
 //! [`Pattern`] impl — nothing else.** A registry-completeness test guarantees every entry is whole and
@@ -32,17 +34,42 @@ use crate::lighting::Rgb;
 use crate::spectrum::{self, Ease, Loop, Motion, Palette, Spectrum, Stop, Frame};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::TAU;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+macro_rules! preserve_legacy_config {
+    () => {
+        fn reconfigure_policy(&self, _delta: &crate::pattern::PatternReconfigure) -> crate::pattern::ReconfigurePolicy { crate::pattern::ReconfigurePolicy::Preserve }
+        fn apply_reconfigure(&mut self, delta: &crate::pattern::PatternReconfigure) {
+            self.configure(delta.params);
+            self.set_frame(delta.frame);
+        }
+    };
+}
+
+mod caustic;
+mod input;
 mod life;
+mod session;
+mod provider;
+mod transition;
+mod live;
+
+pub use caustic::Caustic;
+pub use input::*;
+pub use session::*;
+pub use provider::*;
+pub use transition::*;
+pub use live::*;
+use caustic::{caustic_params, caustic_spectrum};
+use input::render_input;
 use life::Life;
 
 // ─────────────────────────────────────── Field & Pattern ─────────────────────────────────
 
-/// One cell's sample from a [`Pattern`]: a spectrum lookup coordinate `u` (0..1) and a brightness
-/// `intensity` (0..1). Colour is resolved later from the layer's spectrum.
+/// One cell's sample from a [`Pattern`]: a spectrum lookup coordinate `u` (bounded or unwrapped
+/// cyclic) and brightness `intensity` (0..1). Colour and boundaries resolve through the spectrum.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Cell {
     pub u: f32,
@@ -61,9 +88,11 @@ impl Cell {
 /// `Scalar` is the normal case (per-cell `u`+`intensity`, coloured by the layer's spectrum). `Color`
 /// is the Screen/Ambient exception — a full-colour pattern that emits `Rgb` directly, bypassing the
 /// spectrum.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Field {
     Scalar(Vec<Cell>),
     Color(Vec<Rgb>),
+    Emissive(Vec<[f32; 3]>),
 }
 
 impl Field {
@@ -72,6 +101,7 @@ impl Field {
         match self {
             Field::Scalar(v) => v.len(),
             Field::Color(v) => v.len(),
+            Field::Emissive(v) => v.len(),
         }
     }
 
@@ -81,8 +111,8 @@ impl Field {
     }
 
     /// Resolve this field to concrete colours via `spectrum` at time `t`. A `Scalar` cell becomes
-    /// `spectrum.at(t, u).scale_f(intensity)`; a `Color` cell passes through unchanged (the spectrum is
-    /// ignored). This is the per-layer core of the render pipeline (region mask + blend come on top).
+    /// `spectrum.at(t, u).scale_f(intensity)`; a `Color` cell passes through unchanged; an `Emissive`
+    /// linear-light cell converts back to sRGB.
     #[must_use]
     pub fn render(&self, spectrum: &Spectrum, t: f32) -> Vec<Rgb> {
         match self {
@@ -91,6 +121,10 @@ impl Field {
                 .map(|c| spectrum.at(t, c.u).scale_f(c.intensity))
                 .collect(),
             Field::Color(px) => px.clone(),
+            Field::Emissive(lights) => lights
+                .iter()
+                .map(|&lin| Rgb::from_linear(lin))
+                .collect(),
         }
     }
 }
@@ -210,6 +244,16 @@ pub fn region_from_rect(r0: i32, c0: i32, r1: i32, c1: i32, rows: u8, cols: u8) 
 /// per-board anim threads today, the protocol host's writer/kernel threads too) — patterns are plain
 /// data plus atomic reads, so this states a fact rather than adding a burden.
 pub trait Pattern: Send {
+    #[cfg(test)]
+    fn state_witness(&self) -> String { String::new() }
+
+    /// High-precision entry point; legacy patterns retain their existing field implementation.
+    fn field_at_time(&mut self, rows: u8, cols: u8, t: Duration) -> Field {
+        self.field(rows, cols, t.as_secs_f32())
+    }
+
+    /// Anchor the compatibility clock after a session handoff without advancing simulation.
+    fn rebase_legacy_clock(&mut self, _t: Duration) {}
     /// Apply the layer's param values. Called once when the layer is built and again when a knob
     /// changes. The default ignores params (for patterns that declare none).
     fn configure(&mut self, _params: &Params) {}
@@ -227,8 +271,48 @@ pub trait Pattern: Send {
     /// Receive the exact row-major layer mask when a pattern's dynamics use its true footprint.
     fn set_visible_region(&mut self, _region: &[u32], _rows: u8, _cols: u8) {}
 
+    /// Check if pattern can be reconfigured in place without reconstruction.
+    fn reconfigure_policy(&self, _delta: &PatternReconfigure) -> ReconfigurePolicy {
+        ReconfigurePolicy::Rebuild
+    }
+
+    /// Mutate pattern in place under an accepted plan.
+    fn apply_reconfigure(&mut self, _delta: &PatternReconfigure) {}
+
+    /// Discontinuity notification.
+    fn on_discontinuity(&mut self) {}
+
+    /// Advance stateful simulation at logical tick cadence.
+    fn advance(&mut self, _ctx: &FrameContext, _geom: &LayerGeometry) {}
+
+    /// Pure, read-only field emission from current state.
+    fn emit(&self, _ctx: &EmitContext, _geom: &LayerGeometry) -> Field {
+        Field::Scalar(Vec::new())
+    }
+
     /// Emit this tick's field for a `rows`×`cols` matrix at elapsed time `t` (seconds).
-    fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field;
+    fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
+        let geom = LayerGeometry {
+            bounds: Bounds::board(rows, cols),
+            region: Vec::new(),
+            board_dims: (rows, cols),
+        };
+        static DUMMY_INPUT: OnceLock<MatrixInputSnapshot> = OnceLock::new();
+        let input = DUMMY_INPUT.get_or_init(MatrixInputSnapshot::empty);
+        let ctx = FrameContext {
+            session_epoch: 0,
+            tick: 0,
+            elapsed: std::time::Duration::from_secs_f32(t.max(0.0)),
+            dt: LOGICAL_TICK_DT,
+            discontinuity: false,
+            input,
+        };
+        self.advance(&ctx, &geom);
+        let emit_ctx = EmitContext {
+            elapsed: std::time::Duration::from_secs_f32(t.max(0.0)),
+        };
+        self.emit(&emit_ctx, &geom)
+    }
 }
 
 // ──────────────────────────────────────────── Params ─────────────────────────────────────
@@ -291,6 +375,19 @@ impl Params {
 
 // ─────────────────────────────────────────── LayerDef ────────────────────────────────────
 
+/// Colour Attachment Policy for a layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentPolicy {
+    /// Colour belongs to a stationary surface or positional field.
+    #[default]
+    Placed,
+    /// An event retains a stable palette identity across its lifetime.
+    Carried,
+    /// A physical or logical state determines colour progression.
+    StateDriven,
+}
+
 /// A serialisable layer: a pattern (by key) + its params + the colour [`Spectrum`] + region mask +
 /// blend. The new shape of a lighting layer — the GUI sends it and a profile persists it; the live
 /// pattern (with its stateful generator) is built from this on demand (phase 2/3).
@@ -302,6 +399,8 @@ impl Params {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LayerDef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<LayerInstanceId>,
     pub pattern: String,
     #[serde(skip_serializing_if = "Params::is_empty")]
     pub params: Params,
@@ -309,28 +408,48 @@ pub struct LayerDef {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub region: Vec<u32>,
     pub blend: Blend,
+    /// Coverage of the blended result, from transparent (0) to opaque (1).
+    #[serde(default = "full_opacity", skip_serializing_if = "is_full_opacity")]
+    pub opacity: f32,
     pub enabled: bool,
+    /// Dim what's beneath this layer's lit cells (and a little around them) so its light reads on
+    /// top of a busy stack, like a ducking sidechain; see [`crate::effects::duck_weights`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub duck: bool,
     /// Raw per-LED cells for a `custom` (hand-painted / imported) static-frame layer — one `[R, G, B]`
     /// per LED, row-major. Empty (and omitted from TOML) for every procedural pattern; the `custom`
     /// pattern reads it via [`Pattern::set_frame`]. This is how an imported/painted frame becomes a
     /// first-class layer in the stack rather than a per-profile sidecar.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frame: Vec<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<AttachmentPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<crate::spectrum::BoundaryMode>,
 }
 
 impl Default for LayerDef {
     fn default() -> Self {
         LayerDef {
+            id: None,
             pattern: "uniform".into(),
             params: Params::default(),
             spectrum: Spectrum::solid(Rgb::new(0x4A, 0xF2, 0xB0)),
             region: Vec::new(),
             blend: Blend::Normal,
+            opacity: 1.0,
             enabled: true,
+            duck: false,
             frame: Vec::new(),
+            attachment: None,
+            boundary: None,
         }
     }
 }
+
+fn full_opacity() -> f32 { 1.0 }
+#[allow(clippy::trivially_copy_pass_by_ref)] // Serde skip predicates receive references.
+fn is_full_opacity(value: &f32) -> bool { *value == 1.0 }
 
 impl LayerDef {
     /// Build the live, configured [`Pattern`] for this layer (or `None` if the pattern key is unknown).
@@ -345,6 +464,13 @@ impl LayerDef {
 
 // ───────────────────────────────────────── the registry ──────────────────────────────────
 
+pub(crate) fn palette_sampling(def: &LayerDef) -> crate::spectrum::PaletteSampling {
+    crate::spectrum::PaletteSampling {
+        cyclic: matches!(def.pattern.as_str(), "axis" | "radial"),
+        boundary: def.boundary,
+    }
+}
+
 /// Tile / catalog metadata for a pattern — the behavioural flags the preset grid derives from.
 /// User-facing COPY does not live here: each [`Preset`] carries its own `blurb`/`source`, because
 /// copy is per-LOOK (Audio Meter and Pulse share the `meter` pattern but read different worlds) —
@@ -354,6 +480,15 @@ pub struct TileMeta {
     /// Does the pattern need LIVE input (keys / audio / screen / telemetry) to show anything? Headless
     /// previews and the no-dead-knob sweeps skip these (they render dark without a live source).
     pub live_input: bool,
+}
+
+/// The default scalar coordinate a pattern's palette consumes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteAddressing {
+    /// Preserve the coordinate emitted by the pattern, including semantic bands and signal values.
+    Field,
+    /// Replace the coordinate with its normalized position in the layer's placement bounds.
+    Placement,
 }
 
 /// The single definition of one pattern: its stable `key`, display `label`, the `make` factory, the
@@ -375,10 +510,36 @@ pub struct PatternDef {
     /// and ignore the spectrum (`screen`, `custom`, `vitals`). The app reads this to hide the spectrum
     /// editor for full-colour layers instead of branching on the pattern key by hand.
     pub has_spectrum: bool,
+    /// Default palette coordinate source, consumed by the compositor.
+    pub palette_addressing: PaletteAddressing,
     /// Is this a device-telemetry READOUT (data rendered as a gauge) rather than a decorative effect?
     /// `true` only for `vitals`. Lets the app surface / group it distinctly without string-matching keys.
     pub readout: bool,
 }
+
+impl PatternDef {
+    /// Only implementations with verified pure emission enter a lighting session.
+    #[must_use]
+    pub fn session_capable(&self) -> bool {
+        matches!(self.key, "uniform" | "axis" | "radial" | "comet" | "flow" | "custom")
+    }
+
+    /// Provider dependencies are explicit; an unclassified future pattern fails closed.
+    #[must_use]
+    pub fn input_dependencies(&self) -> InputDependencies {
+        match self.key {
+            "uniform" | "axis" | "radial" | "heat" | "rain" | "sparkle" | "flow" | "custom" => InputDependencies::None,
+            "comet" | "ignite" | "ring" | "thermal" | "life" | "caustic" => InputDependencies::Keys,
+            "meter" | "miclight" => InputDependencies::Audio,
+            "screen" => InputDependencies::Desktop,
+            "vitals" | "onair" | "modeheld" | "gamelight" | "signal" => InputDependencies::Shared,
+            _ => InputDependencies::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputDependencies { None, Keys, Audio, Desktop, Shared, Unknown }
 
 /// The registry — the SINGLE source of truth for every pattern. The factory ([`make_pattern`]), the
 /// inspector schema ([`pattern_params`]), the default spectra and the tile catalog ALL derive from
@@ -402,6 +563,7 @@ static REGISTRY: &[PatternDef] = &[
             live_input: false,
         },
         has_spectrum: true,
+        palette_addressing: PaletteAddressing::Placement,
         readout: false,
     },
     PatternDef {
@@ -414,6 +576,7 @@ static REGISTRY: &[PatternDef] = &[
             live_input: false,
         },
         has_spectrum: true,
+        palette_addressing: PaletteAddressing::Field,
         readout: false,
     },
     PatternDef {
@@ -426,6 +589,7 @@ static REGISTRY: &[PatternDef] = &[
             live_input: false,
         },
         has_spectrum: true,
+        palette_addressing: PaletteAddressing::Field,
         readout: false,
     },
     PatternDef {
@@ -438,6 +602,7 @@ static REGISTRY: &[PatternDef] = &[
             live_input: false,
         },
         has_spectrum: true,
+        palette_addressing: PaletteAddressing::Field,
         readout: false,
     },
     PatternDef {
@@ -450,18 +615,20 @@ static REGISTRY: &[PatternDef] = &[
             live_input: false,
         },
         has_spectrum: true,
+        palette_addressing: PaletteAddressing::Field,
         readout: false,
     },
     PatternDef {
         key: "comet",
         label: "Comet",
         make: || Box::new(Comet::default()),
-        params: || vec![speed_param(), density_param()],
+        params: || vec![speed_param(), density_param(), trails_param()],
         default_spectrum: streak_spectrum,
         tile: TileMeta {
             live_input: true,
         },
         has_spectrum: true,
+        palette_addressing: PaletteAddressing::Field,
         readout: false,
     },
     PatternDef {
@@ -474,6 +641,7 @@ static REGISTRY: &[PatternDef] = &[
             live_input: false,
         },
         has_spectrum: true,
+        palette_addressing: PaletteAddressing::Placement,
         readout: false,
     },
     PatternDef {
@@ -486,6 +654,7 @@ static REGISTRY: &[PatternDef] = &[
             live_input: true,
         },
         has_spectrum: true,
+        palette_addressing: PaletteAddressing::Placement,
         readout: false,
     },
     PatternDef {
@@ -498,6 +667,7 @@ static REGISTRY: &[PatternDef] = &[
             live_input: true,
         },
         has_spectrum: true,
+        palette_addressing: PaletteAddressing::Placement,
         readout: false,
     },
     PatternDef {
@@ -510,6 +680,7 @@ static REGISTRY: &[PatternDef] = &[
             live_input: false,
         },
         has_spectrum: true,
+        palette_addressing: PaletteAddressing::Field,
         readout: false,
     },
     PatternDef {
@@ -522,6 +693,7 @@ static REGISTRY: &[PatternDef] = &[
             live_input: true,
         },
         has_spectrum: true,
+        palette_addressing: PaletteAddressing::Field,
         readout: false,
     },
     PatternDef {
@@ -534,6 +706,7 @@ static REGISTRY: &[PatternDef] = &[
             live_input: true,
         },
         has_spectrum: true,
+        palette_addressing: PaletteAddressing::Field,
         readout: false,
     },
     PatternDef {
@@ -546,6 +719,7 @@ static REGISTRY: &[PatternDef] = &[
             live_input: true,
         },
         has_spectrum: false,
+        palette_addressing: PaletteAddressing::Field,
         readout: false,
     },
     PatternDef {
@@ -558,6 +732,7 @@ static REGISTRY: &[PatternDef] = &[
             live_input: false,
         },
         has_spectrum: false,
+        palette_addressing: PaletteAddressing::Field,
         readout: false,
     },
     PatternDef {
@@ -572,6 +747,7 @@ static REGISTRY: &[PatternDef] = &[
             live_input: true,
         },
         has_spectrum: false,
+        palette_addressing: PaletteAddressing::Field,
         readout: true,
     },
     PatternDef {
@@ -586,6 +762,7 @@ static REGISTRY: &[PatternDef] = &[
         // A SCALAR readout — unlike vitals it colours THROUGH the spectrum, so the user paints the
         // on-air look with the full engine (any colour, gradient, breathe/cycle motion).
         has_spectrum: true,
+        palette_addressing: PaletteAddressing::Placement,
         readout: true,
     },
     PatternDef {
@@ -598,6 +775,7 @@ static REGISTRY: &[PatternDef] = &[
             live_input: true,
         },
         has_spectrum: true,
+        palette_addressing: PaletteAddressing::Placement,
         readout: true,
     },
     PatternDef {
@@ -610,6 +788,7 @@ static REGISTRY: &[PatternDef] = &[
             live_input: true,
         },
         has_spectrum: true,
+        palette_addressing: PaletteAddressing::Placement,
         readout: true,
     },
     PatternDef {
@@ -623,6 +802,7 @@ static REGISTRY: &[PatternDef] = &[
             live_input: true,
         },
         has_spectrum: false,
+        palette_addressing: PaletteAddressing::Field,
         readout: true,
     },
     PatternDef {
@@ -635,6 +815,7 @@ static REGISTRY: &[PatternDef] = &[
             live_input: true,
         },
         has_spectrum: true,
+        palette_addressing: PaletteAddressing::Field,
         readout: true,
     },
     PatternDef {
@@ -645,6 +826,18 @@ static REGISTRY: &[PatternDef] = &[
         default_spectrum: life_spectrum,
         tile: TileMeta { live_input: false },
         has_spectrum: true,
+        palette_addressing: PaletteAddressing::Field,
+        readout: false,
+    },
+    PatternDef {
+        key: "caustic",
+        label: "Caustic",
+        make: || Box::new(Caustic::default()),
+        params: caustic_params,
+        default_spectrum: caustic_spectrum,
+        tile: TileMeta { live_input: true },
+        has_spectrum: true,
+        palette_addressing: PaletteAddressing::Field,
         readout: false,
     },
 ];
@@ -711,11 +904,8 @@ pub fn pattern_is_readout(key: &str) -> bool {
 
 // ─────────────────────────────────── the render clock (one epoch, one formula) ─────────────
 
-/// The process-global RENDER CLOCK epoch — one shared `Instant` every animated surface quantises
-/// against, so the GUI preview and the device stream advance in the SAME discrete frames (the preview
-/// provably mirrors the board). Both read the elapsed via [`render_elapsed`] (the wrapped, precision-safe
-/// f32) and quantise it with [`quantized_t`]; a device stream keeps its own start only for the run-duration
-/// bound + pacing, never for the phase. Shared and unchanging, so a stream restart can't jump the phase.
+/// Shared monotonic animation epoch. Duration-aware renderers retain precision without resetting
+/// phase; legacy callers use the unwrapped f32 compatibility clock.
 pub fn render_epoch() -> Instant {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     *EPOCH.get_or_init(Instant::now)
@@ -730,23 +920,27 @@ pub fn quantized_t(elapsed_secs: f32, fps: u32) -> f32 {
     (elapsed_secs * fps).floor() / fps
 }
 
-/// The render clock's elapsed seconds, WRAPPED at 4096s so the f32 keeps frame-level precision at any
-/// uptime — the ONE choke point every surface reads instead of `render_epoch().elapsed().as_secs_f32()`.
-/// The wrap MUST happen in the integer/duration domain: `elapsed().as_secs_f32() % 4096.0` is already
-/// broken, because after ~a day the f32 has shed sub-frame bits BEFORE the modulo (patterns stutter, then
-/// freeze). We fold in MILLIS (u128, exact) and only then scale to seconds, so the result carries full
-/// ms precision forever. Sibling of weave.rs `seconds()`. The noise/absolute-`t` fields are periodic, so
-/// the one reseed per ~68min is imperceptible; speed-scaled motion now rides dt accumulators (Axis/Radial/
-/// Flow/Meter) and never sees the reseed at all.
+/// Monotonic presentation time shared by previews and live content.
 #[must_use]
-pub fn render_elapsed() -> f32 {
-    (render_epoch().elapsed().as_millis() % 4_096_000) as f32 * 1e-3
+pub fn render_elapsed_time() -> Duration { render_epoch().elapsed() }
+
+/// Quantize in the integer time domain without resetting the animation epoch.
+#[must_use]
+pub fn quantized_time(elapsed: Duration, fps: u32) -> Duration {
+    let fps = u128::from(fps.max(1));
+    let frames = elapsed.as_nanos() * fps / 1_000_000_000;
+    let nanos = frames * 1_000_000_000 / fps;
+    Duration::new((nanos / 1_000_000_000) as u64, (nanos % 1_000_000_000) as u32)
 }
+
+/// Compatibility clock for legacy f32 callers; duration-aware producers retain sub-frame precision.
+#[must_use]
+pub fn render_elapsed() -> f32 { render_elapsed_time().as_secs_f32() }
 
 // shared param-schema constructors (reused across pattern defs so the ranges read consistently)
 
 /// A `speed` rate knob (the design default is 1.0).
-fn speed_param() -> Param {
+pub(super) fn speed_param() -> Param {
     Param {
         key: "speed",
         label: "speed",
@@ -849,6 +1043,16 @@ fn glow_param() -> Param {
     Param {
         key: "glow",
         label: "neighbour glow",
+        only_when: None,
+        kind: ParamKind::Toggle { default: false },
+    }
+}
+
+/// The persistent light-painting trail toggle (Comet).
+fn trails_param() -> Param {
+    Param {
+        key: "trails",
+        label: "light painting",
         only_when: None,
         kind: ParamKind::Toggle { default: false },
     }
@@ -1006,59 +1210,92 @@ fn style_param() -> Param {
 pub struct Uniform;
 
 impl Pattern for Uniform {
+    fn reconfigure_policy(&self, _delta: &PatternReconfigure) -> ReconfigurePolicy {
+        ReconfigurePolicy::Preserve
+    }
+
+    fn apply_reconfigure(&mut self, delta: &PatternReconfigure) {
+        self.configure(delta.params);
+        self.set_frame(delta.frame);
+    }
+
+    fn advance(&mut self, _ctx: &FrameContext, _geom: &LayerGeometry) {}
+
+    fn emit(&self, _ctx: &EmitContext, geom: &LayerGeometry) -> Field {
+        let n = geom.board_dims.0 as usize * geom.board_dims.1 as usize;
+        Field::Scalar(vec![Cell::new(0.0, 1.0); n])
+    }
+
     fn field(&mut self, rows: u8, cols: u8, _t: f32) -> Field {
         let n = rows as usize * cols as usize;
         Field::Scalar(vec![Cell::new(0.0, 1.0); n])
     }
 }
 
-/// Axis: a gradient laid along one axis that SCROLLS over time — the "wave" shape. Each cell's `u` is
-/// its position along the chosen axis, shifted by `t * speed`, so a static gradient spectrum slides
-/// across the board. Intensity is full; depth comes from the spectrum. The colour is entirely the
-/// spectrum's job (rainbow by default).
+/// A gradient that scrolls along the chosen direction at full intensity.
 #[derive(Default)]
 pub struct Axis {
     direction: u8,
     speed: f32,
-    // integrated SCROLL phase (Sparkle idiom). The old `t * speed` slid the gradient by the never-reset
-    // epoch × the LIVE speed — so editing speed rescaled the whole accrued shift and TELEPORTED the wave
-    // (a jump proportional to uptime). We integrate speed·dt instead; the value wraps naturally in [0,1).
-    shift_phase: f32,
-    last_t: f32,
+    // Integrate speed over time so edits preserve phase. The wrap also accommodates mirrored palettes.
+    shift_phase: f64,
+    last_t: Duration,
 }
 
 impl Pattern for Axis {
+    fn rebase_legacy_clock(&mut self, t: Duration) { self.last_t = t; }
+    fn reconfigure_policy(&self, _delta: &PatternReconfigure) -> ReconfigurePolicy {
+        ReconfigurePolicy::Preserve
+    }
+
+    fn apply_reconfigure(&mut self, delta: &PatternReconfigure) {
+        self.configure(delta.params);
+        self.set_frame(delta.frame);
+    }
+
     fn configure(&mut self, p: &Params) {
         self.direction = p.u8("direction", 0);
         self.speed = p.f32("speed", 1.0);
     }
 
-    fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
-        let (r, c) = (rows as usize, cols as usize);
+    fn advance(&mut self, ctx: &FrameContext, _geom: &LayerGeometry) {
+        const SCROLL_RATE: f64 = 0.2;
+        let dt = ctx.dt.as_secs_f64();
+        self.shift_phase = (self.shift_phase + dt * f64::from(self.speed) * SCROLL_RATE).rem_euclid(2.0);
+    }
+
+    fn emit(&self, _ctx: &EmitContext, geom: &LayerGeometry) -> Field {
+        let (r, c) = (geom.board_dims.0 as usize, geom.board_dims.1 as usize);
         let mut cells = vec![Cell::default(); r * c];
-        // SCROLL_RATE: spectrum-spans per second at speed 1.0 (a calm travelling gradient).
-        const SCROLL_RATE: f32 = 0.2;
-        // integrate the shift so a live speed edit can't rescale the accrued phase (a `t * speed` jump).
-        let dt = (t - self.last_t).max(0.0);
-        self.last_t = t;
-        self.shift_phase = (self.shift_phase + dt * self.speed * SCROLL_RATE).rem_euclid(1.0);
-        let shift = self.shift_phase;
-        // Half-open [0,1) positions (x/c, not x/(c-1)) so the gradient TILES seamlessly under the
-        // scroll wrap — no endpoint collides at exactly 1.0 (which `rem_euclid` would fold to 0.0).
+        let shift = self.shift_phase as f32;
         let cf = c.max(1) as f32;
         let rf = r.max(1) as f32;
         for y in 0..r {
             for x in 0..c {
                 let pos = match self.direction {
-                    1 => (c - 1 - x) as f32 / cf,  // ← (decreasing left→right)
-                    2 => (r - 1 - y) as f32 / rf,  // ↑ (decreasing top→bottom)
-                    3 => y as f32 / rf,            // ↓
-                    _ => x as f32 / cf,            // → (increasing left→right)
+                    1 => (c - 1 - x) as f32 / cf,
+                    2 => (r - 1 - y) as f32 / rf,
+                    3 => y as f32 / rf,
+                    _ => x as f32 / cf,
                 };
-                cells[y * c + x] = Cell::new((pos + shift).rem_euclid(1.0), 1.0);
+                // A fixed palette sample moves towards higher position as phase increases.
+                cells[y * c + x] = Cell::new(pos - shift, 1.0);
             }
         }
         Field::Scalar(cells)
+    }
+
+    fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
+        self.field_at_time(rows, cols, Duration::from_secs_f32(t.max(0.0)))
+    }
+
+    fn field_at_time(&mut self, rows: u8, cols: u8, t: Duration) -> Field {
+        let dt = t.saturating_sub(self.last_t).as_secs_f64();
+        self.last_t = self.last_t.max(t);
+        self.shift_phase = (self.shift_phase + dt * f64::from(self.speed) * 0.2).rem_euclid(2.0);
+        self.emit(&EmitContext { elapsed: t }, &LayerGeometry {
+            bounds: Bounds::board(rows, cols), region: Vec::new(), board_dims: (rows, cols),
+        })
     }
 }
 
@@ -1073,45 +1310,65 @@ pub struct Radial {
     // integrated SPIN phase (Sparkle idiom). `t * speed` spun by the never-reset epoch × the LIVE speed,
     // so a speed edit rescaled the accrued angle and JUMPED the wheel (proportional to uptime). Integrate
     // speed·dir·dt; wraps naturally in [0,1). A live direction flip just reverses the increment (no jump).
-    spin_phase: f32,
-    last_t: f32,
+    spin_phase: f64,
+    last_t: Duration,
 }
 
 impl Pattern for Radial {
+    fn rebase_legacy_clock(&mut self, t: Duration) { self.last_t = t; }
+    fn reconfigure_policy(&self, _delta: &PatternReconfigure) -> ReconfigurePolicy {
+        ReconfigurePolicy::Preserve
+    }
+
+    fn apply_reconfigure(&mut self, delta: &PatternReconfigure) {
+        self.configure(delta.params);
+        self.set_frame(delta.frame);
+    }
+
     fn configure(&mut self, p: &Params) {
         self.direction = p.u8("direction", 0);
         self.speed = p.f32("speed", 1.0);
     }
 
-    fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
-        let (r, c) = (rows as usize, cols as usize);
+    fn advance(&mut self, ctx: &FrameContext, _geom: &LayerGeometry) {
+        const SPIN_RATE: f64 = 0.15;
+        let dir = if matches!(self.direction, 1 | 2) { -1.0 } else { 1.0 };
+        let dt = ctx.dt.as_secs_f64();
+        self.spin_phase = (self.spin_phase + dt * f64::from(self.speed) * SPIN_RATE * dir).rem_euclid(2.0);
+    }
+
+    fn emit(&self, _ctx: &EmitContext, geom: &LayerGeometry) -> Field {
+        let (r, c) = (geom.board_dims.0 as usize, geom.board_dims.1 as usize);
         let mut cells = vec![Cell::default(); r * c];
         let cx = (c as f32 - 1.0) / 2.0;
         let cy = (r as f32 - 1.0) / 2.0;
         let max_rad = (cx * cx + cy * cy).sqrt().max(1.0);
-        // SPIN_RATE: turns per second at speed 1.0. DIRECTION sets the spin SIGN — →/↓ (0/3) turn one
-        // way, ←/↑ (1/2) the other (a radial wheel has no L/R/U/D axis, so direction reads as cw vs ccw).
-        const SPIN_RATE: f32 = 0.15;
-        let dir = if matches!(self.direction, 1 | 2) { -1.0 } else { 1.0 };
-        // integrate the spin so a live speed edit can't rescale the accrued angle (a `t * speed` jump).
-        let dt = (t - self.last_t).max(0.0);
-        self.last_t = t;
-        self.spin_phase = (self.spin_phase + dt * self.speed * SPIN_RATE * dir).rem_euclid(1.0);
-        let spin = self.spin_phase;
+        let spin = self.spin_phase as f32;
         for y in 0..r {
             for x in 0..c {
                 let dx = x as f32 - cx;
                 let dy = y as f32 - cy;
-                // angle 0..1 around the centre, advanced by the spin
-                let ang = dy.atan2(dx) / (2.0 * PI) + 0.5; // 0..1
-                let u = (ang + spin).rem_euclid(1.0);
-                // soft dome: 1.0 at the hub easing to 0.7 at the rim — rounded depth, never dark.
+                let ang = dy.atan2(dx) / (2.0 * std::f32::consts::PI) + 0.5;
+                let u = (ang + spin).rem_euclid(2.0);
                 let rad = (dx * dx + dy * dy).sqrt() / max_rad;
                 let intensity = 1.0 - 0.30 * rad;
                 cells[y * c + x] = Cell::new(u, intensity.clamp(0.0, 1.0));
             }
         }
         Field::Scalar(cells)
+    }
+
+    fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
+        self.field_at_time(rows, cols, Duration::from_secs_f32(t.max(0.0)))
+    }
+
+    fn field_at_time(&mut self, rows: u8, cols: u8, t: Duration) -> Field {
+        let dt = t.saturating_sub(self.last_t).as_secs_f64();
+        self.last_t = self.last_t.max(t);
+        self.spin_phase = (self.spin_phase + dt * f64::from(self.speed) * 0.15 * if matches!(self.direction, 1 | 2) { -1.0 } else { 1.0 }).rem_euclid(2.0);
+        self.emit(&EmitContext { elapsed: t }, &LayerGeometry {
+            bounds: Bounds::board(rows, cols), region: Vec::new(), board_dims: (rows, cols),
+        })
     }
 }
 
@@ -1120,7 +1377,7 @@ impl Pattern for Radial {
 /// A lean deterministic xorshift32 step → 0.0..1.0 (no `rand` dependency — the project stays lean).
 /// The stateful patterns (Heat/Streak/Sparkle) carry their seed as a `u32` (so they `#[derive(Default)]`
 /// freely); the zero-guard means an unseeded `0` still produces a stable stream on first use.
-fn xorshift(state: &mut u32) -> f32 {
+pub(super) fn xorshift(state: &mut u32) -> f32 {
     let mut x = if *state == 0 { 0x9E37_79B9 } else { *state };
     x ^= x << 13;
     x ^= x >> 17;
@@ -1149,6 +1406,7 @@ pub const KEY_SCAN_SLOTS: usize = 256 + 6;
 /// `key_down`). Their down-state lives in `prev` slots `256..256+6` ([`KEY_SCAN_SLOTS`]) and uses the
 /// SAME down-edge logic, so a pressed macro key lights its cell ([`crate::lighting::razer_key_cell`] of
 /// [`crate::lighting::MACRO_KEY_NAMES`]) — fixing the macro column going dark on the live-input effects.
+#[allow(dead_code)]
 fn scan_key_presses(
     prev: &mut [bool],
     r: usize,
@@ -1167,6 +1425,26 @@ fn scan_key_contacts(
     count_unmapped: bool,
     mut on_press: impl FnMut(usize, usize),
 ) -> u32 {
+    if let Some(input) = input::render_input() {
+        prev.fill(false);
+        for held in &input.held {
+            let slot = match held.control {
+                ControlId::Key(KeyId(vk)) => usize::from(vk),
+                ControlId::VendorMacro { index, .. } => 256 + usize::from(index),
+            };
+            if let Some(previous) = prev.get_mut(slot) { *previous = true; }
+            let (row, col) = (usize::from(held.row), usize::from(held.col));
+            if row < r && col < c {
+                if let Some(cell) = held_cells.get_mut(row * c + col) { *cell = true; }
+            }
+        }
+        let mut mapped = 0;
+        for press in &input.pressed {
+            let (row, col) = (usize::from(press.row), usize::from(press.col));
+            if row < r && col < c { on_press(row, col); mapped += 1; }
+        }
+        return if count_unmapped { input.total_press_edges } else { mapped };
+    }
     let mut presses = 0u32;
     for (vk, was_down) in prev.iter_mut().take(256).enumerate().skip(1) {
         let cell = crate::lighting::vk_to_key_cell(vk as i32);
@@ -1224,6 +1502,7 @@ fn key_scan_due(
     generation: u64,
     since_scan: f32,
 ) -> bool {
+    if input::render_input().is_some() { return true; }
     // A transient capture can redirect Raw Input away from the resident listener; the fallback
     // eventually reconciles the actual OS key state. Standalone renderers have no edge source and
     // retain frame-rate polling so a complete tap between reconciliation scans cannot disappear.
@@ -1240,8 +1519,6 @@ fn key_scan_due(
 /// tall/full the flame climbs. Deterministic PRNG (no `rand`). The hard-won fire physics, re-expressed.
 #[derive(Default)]
 pub struct Heat {
-    // Domain name (the heat field of the Heat effect), not a stutter.
-    #[allow(clippy::struct_field_names)]
     heat: Vec<f32>,
     dims: (u8, u8),
     rng: u32,
@@ -1250,6 +1527,13 @@ pub struct Heat {
     last_t: f32,
     step_acc: f32,
     weather_t: f32,
+}
+
+/// Cooling multiplier for `density`: 2.0 at 0.25, 1.0 at the default, 0.4 at 3.0, monotonic so
+/// the whole knob travel changes the flame (a plain `1/d` clamped to 0.4..2.0 went flat at both ends).
+fn heat_cool_scale(density: f32) -> f32 {
+    let d = density.clamp(0.25, 3.0);
+    if d <= 1.0 { d.powf(-0.5) } else { d.powf(-(2.5f32.ln() / 3f32.ln())) }
 }
 
 impl Heat {
@@ -1261,8 +1545,7 @@ impl Heat {
             self.heat[bottom + x] = 0.90 + xorshift(&mut self.rng) * 0.10;
         }
         // DENSITY scales how much heat survives the climb: higher → less cooling → a taller, fuller flame.
-        let dens = self.density.clamp(0.25, 3.0);
-        let cool_scale = (1.0 / dens).clamp(0.4, 2.0);
+        let cool_scale = heat_cool_scale(self.density);
         let eta = value_noise(weather_t, 0.0, 73.1) * 2.0 - 1.0;
         let w_gust = eta.signum() * eta.abs().powf(2.0);
         for y in 0..r - 1 {
@@ -1285,6 +1568,7 @@ impl Heat {
 }
 
 impl Pattern for Heat {
+    preserve_legacy_config!();
     fn configure(&mut self, p: &Params) {
         self.speed = p.f32("speed", 1.0);
         self.density = p.f32("density", 1.0);
@@ -1293,7 +1577,8 @@ impl Pattern for Heat {
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
         let (r, c) = (rows as usize, cols as usize);
         let n = r * c;
-        if self.dims != (rows, cols) {
+        let new_grid = self.dims != (rows, cols);
+        if new_grid {
             self.heat = vec![0.0; n];
             self.rng = 0x9E37_79B9;
             self.dims = (rows, cols);
@@ -1303,30 +1588,41 @@ impl Pattern for Heat {
         if n == 0 {
             return Field::Scalar(Vec::new());
         }
-        // SPEED drives the sim from elapsed time: ~18 steps/sec at speed 1.0, accumulating the fraction.
-        // An advancing clock runs exactly what wall-time bought — zero steps on most frames when the
-        // rate sits below the render fps (the old ≥1-per-frame floor tied the flicker to the frame rate
-        // and deadened the knob's low end). A static `t` / time reset (dt ≤ 0) still steps once (never
-        // freezes); the burst is capped so a long stall can't run thousands of steps in one frame.
+        if new_grid { self.step(r, c, self.weather_t); }
+        // Only elapsed simulation time buys steps; attachment seeds once.
         const BASE_STEPS_PER_SEC: f32 = 18.0;
         let dt = (t - self.last_t).max(0.0);
         self.last_t = t;
         let spd = self.speed.clamp(0.1, 6.0);
         self.weather_t += dt * 0.05 * spd.sqrt();
         self.step_acc += dt * BASE_STEPS_PER_SEC * spd;
-        let mut steps = if dt > 0.0 { self.step_acc.floor() as u32 } else { 1 };
+        let mut steps = self.step_acc.floor() as u32;
         self.step_acc -= self.step_acc.floor();
         steps = steps.min(8);
         for _ in 0..steps {
             self.step(r, c, self.weather_t);
         }
-        // emit (u = heat, intensity = per-column flicker). The flicker DEPTH ramps with heat (steady
-        // embers, dancing tips), so the white-hot licks flare and gutter while the base stays a calm bed.
+        // emit (u = heat, intensity = per-column flicker × extinction envelope). The extinction
+        // envelope smoothstep(0.02, 0.25, h) guarantees zero emission at zero heat.
         let cells = self
             .heat
             .iter()
             .enumerate()
-            .map(|(i, &h)| Cell::new(h.clamp(0.0, 1.0), fire_flicker(i % c, t, spd, h)))
+            .map(|(i, &h)| {
+                let heat_val = h.clamp(0.0, 1.0);
+                if heat_val < 0.02 {
+                    Cell::new(0.0, 0.0)
+                } else {
+                    let env = if heat_val < 0.25 {
+                        let f = (heat_val - 0.02) / (0.25 - 0.02);
+                        f * f * (3.0 - 2.0 * f)
+                    } else {
+                        1.0
+                    };
+                    let flicker = fire_flicker(i % c, t, spd, heat_val);
+                    Cell::new(heat_val, (flicker * env).clamp(0.0, 1.0))
+                }
+            })
             .collect();
         Field::Scalar(cells)
     }
@@ -1386,25 +1682,37 @@ fn fire_flicker(x: usize, t: f32, speed: f32, heat: f32) -> f32 {
 /// (a ≥1-per-frame floor would tie the sim to the frame rate and make slow speeds a lie). A
 /// static/reset clock (dt == 0 — the first frame after init, or a frozen `t`) still steps once so
 /// the sim never freezes. Capped at 8 so a long stall can't run thousands of steps in one frame.
-#[derive(Default)]
-struct StepClock {
-    last_t: f32,
-    acc: f32,
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StepClock {
+    pub last_t: f32,
+    pub acc: f32,
 }
 
 impl StepClock {
-    fn reset(&mut self, t: f32) {
+    pub fn reset(&mut self) {
+        self.acc = 0.0;
+        self.last_t = 0.0;
+    }
+
+    pub fn reset_t(&mut self, t: f32) {
         self.last_t = t;
         self.acc = 0.0;
     }
 
-    fn accrue(&mut self, t: f32, base_per_sec: f32, speed: f32) -> u32 {
+    pub fn accrue(&mut self, dt: f32, base_per_sec: f32, speed: f32) -> u32 {
+        if dt <= 0.0 {
+            return 0;
+        }
+        self.acc += dt * base_per_sec * speed.clamp(0.1, 6.0);
+        let steps = self.acc.floor() as u32;
+        self.acc -= self.acc.floor();
+        steps
+    }
+
+    pub fn accrue_t(&mut self, t: f32, base_per_sec: f32, speed: f32) -> u32 {
         let dt = (t - self.last_t).max(0.0);
         self.last_t = t;
-        self.acc += dt * base_per_sec * speed.clamp(0.1, 6.0);
-        let steps = if dt > 0.0 { self.acc.floor() as u32 } else { 1 };
-        self.acc -= self.acc.floor();
-        steps.min(8)
+        self.accrue(dt, base_per_sec, speed)
     }
 }
 
@@ -1520,7 +1828,12 @@ impl Rain {
             if self.active[x] {
                 let h = self.head[x];
                 if h >= 0.0 && (h as usize) < r {
-                    self.level[h as usize * c + x] = 1.0;
+                    let y0 = h.floor() as usize;
+                    let frac = (h - y0 as f32).clamp(0.0, 1.0);
+                    self.level[y0 * c + x] = self.level[y0 * c + x].max(1.0 - frac * 0.3);
+                    if y0 + 1 < r {
+                        self.level[(y0 + 1) * c + x] = self.level[(y0 + 1) * c + x].max(frac * 0.95);
+                    }
                 }
                 let mul = if matrix { self.col_speed[x] } else { 1.0 };
                 let nh = h + advance * mul;
@@ -1544,6 +1857,10 @@ impl Rain {
 }
 
 impl Pattern for Rain {
+    fn reconfigure_policy(&self, delta: &PatternReconfigure) -> ReconfigurePolicy {
+        if self.mode == delta.params.u8("mode", 0) { ReconfigurePolicy::Preserve } else { ReconfigurePolicy::Rebuild }
+    }
+    fn apply_reconfigure(&mut self, delta: &PatternReconfigure) { self.configure(delta.params); }
     fn configure(&mut self, p: &Params) {
         self.mode = p.u8("mode", 0);
         self.speed = p.f32("speed", 1.0);
@@ -1556,7 +1873,7 @@ impl Pattern for Rain {
         if self.dims != (rows, cols) {
             self.rng = 0x2545_F491;
             self.dims = (rows, cols);
-            self.clock.reset(t);
+            self.clock.reset_t(t);
             self.level = vec![0.0; n];
             self.head = vec![0.0; c];
             self.active = vec![false; c];
@@ -1564,6 +1881,7 @@ impl Pattern for Rain {
             self.col_speed = vec![1.0; c];
             if n > 0 {
                 self.init(r, c);
+                self.step(r, c);
             }
         }
         if n == 0 {
@@ -1571,28 +1889,23 @@ impl Pattern for Rain {
         }
 
         // The base rate ANCHORS speed 1.0 at lively rain — 8 steps/sec × 0.22 rows/step ≈ 1.8
-        // rows/sec, a drop crossing a keyboard in ~3.4s. (The previous anchor of 5/sec ≈ 1.1
-        // rows/sec read as molasses at the design default; before THAT, 20/sec was a downpour
-        // nobody ran, shipped pre-slowed to 0.25 on the knob — the knob now spans drizzle→storm
-        // around a default that's actually right.)
-        let steps = self.clock.accrue(t, 8.0, self.speed);
+        // rows/sec, a drop crossing a keyboard in ~3.4s.
+        let steps = self.clock.accrue_t(t, 8.0, self.speed);
         for _ in 0..steps {
             self.step(r, c);
         }
-        // emit (u, intensity): the tail (v < HEAD_THRESH) sits at u≈0 (the spectrum's tail colour)
-        // with intensity = v; the head ramps u → 1 (the spectrum's white head) at full intensity.
-        const HEAD_THRESH: f32 = 0.9;
+        // emit (u, intensity): tail progression u = v^1.4 moves smoothly across the authored palette;
+        // expired cells emit zero light.
         let cells = self
             .level
             .iter()
             .map(|&v| {
-                if v <= 0.0 {
+                if v <= 0.002 {
                     Cell::new(0.0, 0.0)
-                } else if v >= HEAD_THRESH {
-                    let f = ((v - HEAD_THRESH) / (1.0 - HEAD_THRESH)).clamp(0.0, 1.0);
-                    Cell::new(f, 1.0)
                 } else {
-                    Cell::new(0.0, v)
+                    let u = v.powf(1.4).clamp(0.0, 1.0);
+                    let intensity = v.clamp(0.0, 1.0);
+                    Cell::new(u, intensity)
                 }
             })
             .collect();
@@ -1606,19 +1919,223 @@ impl Pattern for Rain {
 /// white-hot burst) and respawns it different. `speed` is the travel rate, `density` the parade
 /// size (1 calm streak by default, up to ~7). Emits `(u, intensity)` with `u` rising toward the
 /// head, so the head reads as the spectrum's hot/white end. Paced by [`StepClock`].
-#[derive(Default)]
 pub struct Comet {
     speed: f32,
     density: f32,
+    trails: bool,
     dims: (u8, u8),
     rng: u32,
     clock: StepClock,
     comets: Vec<CometBody>,
     burst: Vec<f32>,
-    prev: Vec<bool>,
+    trail_field: Vec<Cell>,
+    last_field_t: Option<f32>,
+    field_input: ProcessInputHub,
+    field_input_generation: u64,
+}
+
+impl Default for Comet {
+    fn default() -> Self {
+        Comet {
+            speed: 1.0,
+            density: 1.0,
+            trails: false,
+            dims: (0, 0),
+            rng: 0x2545_F491,
+            clock: StepClock::default(),
+            comets: Vec::new(),
+            burst: Vec::new(),
+            trail_field: Vec::new(),
+            last_field_t: None,
+            field_input: ProcessInputHub::new(),
+            field_input_generation: 0,
+        }
+    }
+}
+
+const GL_X: [f32; 5] = [
+    0.046_910_077,
+    0.230_765_34,
+    0.5,
+    0.769_234_66,
+    0.953_089_95,
+];
+
+const GL_W: [f32; 5] = [
+    0.118_463_44,
+    0.239_314_33,
+    0.284_444_45,
+    0.239_314_33,
+    0.118_463_44,
+];
+
+const RIBBON_RADIUS: f32 = 0.90;
+const TRAIL_EXPOSURE: f32 = 0.60;
+const TRAIL_BASE_U: f32 = 0.10;
+const OVERLAP_HEAT: f32 = 0.55;
+const TRAIL_TAU_S: f32 = 30.0;
+const TRAIL_FLOOR: f32 = 0.008;
+
+/// Persistent multi-emitter sediment cohort for Comet light painting.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SedimentCohort {
+    pub anchor_u: f32,
+    pub excitation: f32,
+    pub intensity: f32,
+}
+
+/// Comet sediment cell with inline storage for up to 3 cohorts plus pooled overflow.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SedimentCell {
+    pub inline: [Option<SedimentCohort>; 3],
+    pub overflow: Vec<SedimentCohort>,
+}
+
+impl SedimentCell {
+    pub fn push(&mut self, cohort: SedimentCohort) {
+        for slot in &mut self.inline {
+            if slot.is_none() {
+                *slot = Some(cohort);
+                return;
+            }
+        }
+        self.overflow.push(cohort);
+    }
+
+    pub fn decay(&mut self, dt: f32) {
+        if dt <= 0.0 {
+            return;
+        }
+        let decay_emission = (-dt / TRAIL_TAU_S).exp();
+        let decay_color = (-dt / 15.0).exp();
+        for slot in &mut self.inline {
+            if let Some(c) = slot {
+                c.intensity *= decay_emission;
+                c.excitation *= decay_color;
+                if c.intensity < TRAIL_FLOOR {
+                    *slot = None;
+                }
+            }
+        }
+        self.overflow.retain_mut(|c| {
+            c.intensity *= decay_emission;
+            c.excitation *= decay_color;
+            c.intensity >= TRAIL_FLOOR
+        });
+    }
+}
+
+pub fn decay_trail_field(trail: &mut [Cell], dt: f32) {
+    if dt <= 0.0 {
+        return;
+    }
+    let decay = (-dt / TRAIL_TAU_S).exp();
+    for cell in trail {
+        if cell.intensity > 0.0 {
+            cell.intensity *= decay;
+            if cell.intensity < TRAIL_FLOOR {
+                *cell = Cell::default();
+            }
+        }
+    }
+}
+
+pub fn paint_trail_segment(
+    trail_field: &mut [Cell],
+    a: (f32, f32),
+    b: (f32, f32),
+    strength: f32,
+    r: usize,
+    c: usize,
+) {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let ds = (dx * dx + dy * dy).sqrt();
+    if ds <= 1e-5 {
+        return;
+    }
+
+    let min_x = (a.0.min(b.0) - RIBBON_RADIUS).floor().max(0.0) as usize;
+    let max_x = (a.0.max(b.0) + RIBBON_RADIUS).ceil().min(c as f32 - 1.0).max(0.0) as usize;
+    let min_y = (a.1.min(b.1) - RIBBON_RADIUS).floor().max(0.0) as usize;
+    let max_y = (a.1.max(b.1) + RIBBON_RADIUS).ceil().min(r as f32 - 1.0).max(0.0) as usize;
+
+    for row in min_y..=max_y {
+        for col in min_x..=max_x {
+            let px = col as f32;
+            let py = row as f32;
+            let mut cov = 0.0f32;
+            for k in 0..5 {
+                let qx = a.0 + GL_X[k] * dx;
+                let qy = a.1 + GL_X[k] * dy;
+                let dist = ((px - qx).powi(2) + (py - qy).powi(2)).sqrt();
+                if dist < RIBBON_RADIUS {
+                    cov += GL_W[k] * (1.0 - dist / RIBBON_RADIUS).powf(1.40);
+                }
+            }
+            let exposure = TRAIL_EXPOSURE * strength * ds * cov;
+            if exposure > 1e-6 {
+                let idx = row * c + col;
+                let old_cell = trail_field[idx];
+                let old_i = old_cell.intensity;
+                let old_u = old_cell.u;
+
+                let alpha = -(-exposure).exp_m1();
+                let gain = (1.0 - old_i) * alpha;
+                let new_i = old_i + gain;
+
+                if gain > 0.0 && new_i > 0.0 {
+                    let deposit_heat = TRAIL_BASE_U + OVERLAP_HEAT * (old_i + new_i);
+                    let new_u = (old_i * old_u + gain * deposit_heat) / new_i;
+                    trail_field[idx] = Cell::new(new_u, new_i);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+pub fn compose_comet_cell(live: Cell, sediment: Cell, burst_v: f32) -> Cell {
+    let mut out = live;
+
+    if sediment.intensity > 0.0 {
+        let s_sed = sediment.intensity.clamp(0.0, 1.0);
+        let s_live = out.intensity.clamp(0.0, 1.0);
+        out.intensity = s_sed + s_live - s_sed * s_live;
+
+        if live.intensity <= 1e-4 {
+            out.u = sediment.u;
+        }
+    }
+
+    if burst_v > 0.0 {
+        let bi = burst_v.min(1.0);
+        if bi >= out.intensity {
+            out.intensity = bi;
+            out.u = bi;
+        }
+    }
+
+    out
 }
 
 impl Comet {
+    #[must_use]
+    pub fn trails_enabled(&self) -> bool {
+        self.trails
+    }
+
+    #[must_use]
+    pub fn trail_field(&self) -> &[Cell] {
+        &self.trail_field
+    }
+
+    pub fn set_trail_cell(&mut self, idx: usize, cell: Cell) {
+        if idx < self.trail_field.len() {
+            self.trail_field[idx] = cell;
+        }
+    }
+
     fn rand(&mut self) -> f32 {
         xorshift(&mut self.rng)
     }
@@ -1630,16 +2147,18 @@ impl Comet {
         (1.0 + (d - 1.0).max(0.0) * 3.0).round().clamp(1.0, 8.0) as usize
     }
 
-    /// Roll a brand-NEW comet — everything fresh from the PRNG so no two are alike: a cardinal-biased,
-    /// axis-COUPLED direction (clean H/V common, a gentle lean frequent, a true ~45° rake rare) with the
-    /// entry edge coupled to it, plus its own pace, trail length and head brightness. Born ALIVE.
+    /// Respawn gap multiplier: `1/density`, so the knob also paces the parade where the count is
+    /// still one (below ~1.17) — a sparse sky at 0.25, comets back to back near the top.
+    fn respawn_gap_scale(&self) -> f32 {
+        1.0 / self.density.clamp(0.25, 3.0)
+    }
+
+    /// Roll a brand-NEW comet — everything fresh from the PRNG so no two are alike. Born ALIVE.
     fn spawn_body(&mut self, r: usize, c: usize) -> CometBody {
         let (rf, cf) = (r.max(1) as f32, c.max(1) as f32);
-        // PRIMARY AXIS — the board's long axis gently favoured, clamped so both axes stay populated.
         let p_horizontal = (cf / (cf + rf)).clamp(0.4, 0.6);
         let horizontal = self.rand() < p_horizontal;
         let positive = self.rand() < 0.5;
-        // PERPENDICULAR DRIFT cubed to pile mass near zero (most near-cardinal; the thin tail reaches 45°).
         let drift_sign = if self.rand() < 0.5 { -1.0 } else { 1.0 };
         let u = self.rand();
         let drift = drift_sign * u * u * u;
@@ -1662,9 +2181,7 @@ impl Comet {
         CometBody { x, y, vx, vy, speed_mul, trail, bright, respawn: 0.0 }
     }
 
-    /// Paint a bright radial BURST into the break-flash field at `(x, y)` — the comet-break shatter. The
-    /// core is pushed ABOVE 1.0 so the render drives it to the spectrum's hot/white end (the brightest
-    /// moment); it falls off to a glow at the rim. Out-of-board cells are clipped (no wrap).
+    /// Paint a bright radial BURST into the break-flash field at `(x, y)` — the comet-break shatter.
     fn paint_burst(&mut self, x: f32, y: f32, r: usize, c: usize) {
         const BURST_RADIUS: f32 = 2.2;
         let bx = x.round() as isize;
@@ -1689,9 +2206,7 @@ impl Comet {
         }
     }
 
-    /// A press at cell `(pr, pc)`: BREAK every live comet whose head sits within the hit radius — a burst
-    /// at the impact + a fresh respawn (so a broken comet comes back DIFFERENT). Dead comets are skipped.
-    /// Returns whether anything broke. Pure of I/O (the live key read happens in `field`), so it's testable.
+    /// A press at cell `(pr, pc)`: BREAK every live comet whose head sits within the hit radius.
     fn break_at(&mut self, pr: f32, pc: f32, r: usize, c: usize) -> bool {
         const HIT_RADIUS: f32 = 1.5;
         let mut broke = false;
@@ -1717,9 +2232,7 @@ impl Comet {
         b.x < -m || b.x > (c as f32 - 1.0) + m || b.y < -m || b.y > (r as f32 - 1.0) + m
     }
 
-    /// Advance the comet parade one step: fade the break-flash field; then each comet either counts down
-    /// its respawn gap (and re-rolls when it elapses) or — if alive — moves along its velocity (no wrap)
-    /// and dies once it has fully left the board. Step count IS the travel rate — how `speed` is honoured.
+    /// Advance the comet parade one step: fade the break-flash field; advance live meteors.
     fn comet_step(&mut self, r: usize, c: usize) {
         const BURST_DECAY: f32 = 0.80;
         const ADVANCE: f32 = 0.45;
@@ -1740,39 +2253,84 @@ impl Comet {
                 continue;
             }
             let dist = ADVANCE * self.comets[i].speed_mul;
-            self.comets[i].x += self.comets[i].vx * dist;
-            self.comets[i].y += self.comets[i].vy * dist;
+            let a = (self.comets[i].x, self.comets[i].y);
+            let b = (a.0 + self.comets[i].vx * dist, a.1 + self.comets[i].vy * dist);
+            self.comets[i].x = b.0;
+            self.comets[i].y = b.1;
+            if self.trails && !self.trail_field.is_empty() {
+                paint_trail_segment(&mut self.trail_field, a, b, self.comets[i].bright, r, c);
+            }
             if self.comet_fully_off(i, r, c) {
-                self.comets[i].respawn = RESPAWN_MIN + self.rand() * RESPAWN_SPAN;
+                let gap = (RESPAWN_MIN + self.rand() * RESPAWN_SPAN) * self.respawn_gap_scale();
+                self.comets[i].respawn = gap;
             }
         }
     }
-
 }
 
 impl Pattern for Comet {
+    #[cfg(test)]
+    fn state_witness(&self) -> String {
+        format!("{:?}|{:?}|{:?}|{:?}|{:?}", self.rng, self.comets, self.burst, self.trail_field, self.last_field_t)
+    }
+
+    fn rebase_legacy_clock(&mut self, t: Duration) {
+        self.last_field_t = Some(t.as_secs_f32());
+        self.field_input = ProcessInputHub::new();
+        self.field_input_generation = 0;
+    }
     fn configure(&mut self, p: &Params) {
         self.speed = p.f32("speed", 1.0);
         self.density = p.f32("density", 1.0);
+        let new_trails = p.0.get("trails").copied().unwrap_or(0.0) >= 0.5;
+        if self.trails && !new_trails {
+            self.trail_field.clear();
+        }
+        self.trails = new_trails;
     }
 
-    fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
-        let (r, c) = (rows as usize, cols as usize);
+    fn reconfigure_policy(&self, _delta: &PatternReconfigure) -> ReconfigurePolicy {
+        ReconfigurePolicy::Preserve
+    }
+
+    fn apply_reconfigure(&mut self, delta: &PatternReconfigure) {
+        self.configure(delta.params);
+    }
+
+    fn on_discontinuity(&mut self) {
+        decay_trail_field(&mut self.trail_field, 2.0);
+        self.burst.fill(0.0);
+        self.clock.acc = 0.0;
+    }
+
+    fn advance(&mut self, ctx: &FrameContext, geom: &LayerGeometry) {
+        let (r, c) = (geom.board_dims.0 as usize, geom.board_dims.1 as usize);
         let n = r * c;
-        if self.dims != (rows, cols) {
-            self.rng = 0x2545_F491;
-            self.dims = (rows, cols);
-            self.clock.reset(t);
-            self.burst = vec![0.0; n];
-            self.comets.clear();
-            self.prev = vec![false; KEY_SCAN_SLOTS];
-        }
         if n == 0 {
-            return Field::Scalar(Vec::new());
+            return;
         }
 
-        // Reconcile the parade to the density count, scattering fresh comets along their path
-        // so the board is alive immediately (a comet pushed past the far edge simply dies + re-enters).
+        if self.dims != geom.board_dims {
+            self.rng = 0x2545_F491;
+            self.dims = geom.board_dims;
+            self.clock.acc = 0.0;
+            self.burst = vec![0.0; n];
+            self.comets.clear();
+            if self.trails {
+                self.trail_field = vec![Cell::default(); n];
+            } else {
+                self.trail_field.clear();
+            }
+        }
+
+        if self.trails {
+            if self.trail_field.len() != n {
+                self.trail_field.resize(n, Cell::default());
+            }
+        } else if !self.trail_field.is_empty() {
+            self.trail_field.clear();
+        }
+
         let want = self.comet_count();
         let span = ((r as f32).powi(2) + (c as f32).powi(2)).sqrt();
         while self.comets.len() < want {
@@ -1785,40 +2343,106 @@ impl Pattern for Comet {
         if self.comets.len() > want {
             self.comets.truncate(want);
         }
-        let steps = self.clock.accrue(t, 24.0, self.speed);
+
+        if self.trails && !self.trail_field.is_empty() {
+            decay_trail_field(&mut self.trail_field, ctx.dt.as_secs_f32());
+        }
+
+        let dt_sec = ctx.dt.as_secs_f32();
+        let steps = self.clock.accrue(dt_sec, 24.0, self.speed);
         for _ in 0..steps {
             self.comet_step(r, c);
         }
-        // BREAK on fresh key-downs that hit a live head (the same safe down-edge scan reactive uses).
-        let mut hits: Vec<(usize, usize)> = Vec::new();
-        scan_key_presses(&mut self.prev, r, c, false, |ry, cx| hits.push((ry, cx)));
-        for (ry, cx) in hits {
-            self.break_at(ry as f32, cx as f32, r, c);
+
+        for press in &ctx.input.pressed {
+            self.break_at(press.row as f32, press.col as f32, r, c);
         }
-        // RENDER: each live comet draws its own gradient streak (tail → white-hot head) into the
-        // per-cell field, kept by MAX intensity so overlapping streaks read "lighten"; the break
-        // burst overlays on top (its core drives toward the spectrum's hot/white end).
+    }
+
+    fn emit(&self, _ctx: &EmitContext, geom: &LayerGeometry) -> Field {
+        let (r, c) = (geom.board_dims.0 as usize, geom.board_dims.1 as usize);
+        let n = r * c;
+        if n == 0 {
+            return Field::Scalar(Vec::new());
+        }
+
         let mut inten = vec![0.0f32; n];
         let mut ucoord = vec![0.0f32; n];
-        let comets = std::mem::take(&mut self.comets);
-        for b in &comets {
+
+        for b in &self.comets {
             if b.respawn <= 0.0 {
                 draw_comet(&mut inten, &mut ucoord, b, r, c);
             }
         }
-        self.comets = comets;
-        for i in 0..n {
-            let v = self.burst[i];
-            if v > 0.0 {
-                let bi = v.min(1.0);
-                if bi > inten[i] {
-                    inten[i] = bi;
-                    ucoord[i] = v.min(1.0); // a hot burst reads as the spectrum's white/hot end
+
+        if !self.trails {
+            for i in 0..n {
+                let v = self.burst[i];
+                if v > 0.0 {
+                    let bi = v.min(1.0);
+                    if bi > inten[i] {
+                        inten[i] = bi;
+                        ucoord[i] = v.min(1.0);
+                    }
                 }
             }
+            let cells = (0..n).map(|i| Cell::new(ucoord[i], inten[i])).collect();
+            Field::Scalar(cells)
+        } else {
+            let mut cells = Vec::with_capacity(n);
+            for i in 0..n {
+                let live = Cell::new(ucoord[i], inten[i]);
+                let sediment = self.trail_field.get(i).copied().unwrap_or_default();
+                let burst_v = self.burst.get(i).copied().unwrap_or(0.0);
+                cells.push(compose_comet_cell(live, sediment, burst_v));
+            }
+            Field::Scalar(cells)
         }
-        let cells = (0..n).map(|i| Cell::new(ucoord[i], inten[i])).collect();
-        Field::Scalar(cells)
+    }
+
+    fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
+        let geom = LayerGeometry {
+            bounds: Bounds::board(rows, cols),
+            region: Vec::new(),
+            board_dims: (rows, cols),
+        };
+        if self.last_field_t.is_some_and(|last| t < last || t - last > 2.0) {
+            self.on_discontinuity();
+            self.field_input = ProcessInputHub::new();
+            self.field_input_generation = 0;
+        }
+        let input = if let Some(input) = input::render_input() {
+            (*input).clone()
+        } else {
+            self.field_input.poll_system_keys(Duration::from_secs_f32(t.max(0.0)));
+            let _ = self.field_input.publish_tick();
+            let (input, generation) = self.field_input.snapshot_for_matrix(
+                self.field_input_generation, default_control_to_matrix,
+            );
+            self.field_input_generation = generation;
+            input
+        };
+
+        let dt = match self.last_field_t {
+            Some(last) if t > last => (t - last).min(0.25),
+            Some(_) => 0.0,
+            None => 1.0 / 60.0,
+        };
+        self.last_field_t = Some(t);
+
+        let ctx = FrameContext {
+            session_epoch: 0,
+            tick: 0,
+            elapsed: Duration::from_secs_f32(t.max(0.0)),
+            dt: Duration::from_secs_f32(dt),
+            discontinuity: false,
+            input: &input,
+        };
+        self.advance(&ctx, &geom);
+        let emit_ctx = EmitContext {
+            elapsed: Duration::from_secs_f32(t.max(0.0)),
+        };
+        self.emit(&emit_ctx, &geom)
     }
 }
 
@@ -1881,6 +2505,7 @@ struct StarCell {
     peak: f32,
     shimmer_freq: f32,
     shimmer_phase: f32,
+    stellar_u: f32,
 }
 
 #[derive(Default)]
@@ -1896,6 +2521,7 @@ pub struct Sparkle {
 }
 
 impl Pattern for Sparkle {
+    preserve_legacy_config!();
     fn configure(&mut self, p: &Params) {
         self.speed = p.f32("speed", 1.0);
         self.density = p.f32("density", 1.0);
@@ -1940,6 +2566,7 @@ impl Pattern for Sparkle {
                 let peak = 0.75 + 0.25 * xorshift(&mut self.rng);
                 let shimmer_freq = 4.0 + 5.0 * xorshift(&mut self.rng);
                 let shimmer_phase = xorshift(&mut self.rng) * TAU;
+                let stellar_u = xorshift(&mut self.rng);
                 self.stars[idx] = StarCell {
                     active: true,
                     age_s: 0.0,
@@ -1947,6 +2574,7 @@ impl Pattern for Sparkle {
                     peak,
                     shimmer_freq,
                     shimmer_phase,
+                    stellar_u,
                 };
             }
         }
@@ -1969,12 +2597,14 @@ impl Pattern for Sparkle {
                 let u = sigma / SIGMA_PEAK;
                 u * u * (3.0 - 2.0 * u)
             } else {
-                let v = (sigma - SIGMA_PEAK) / (1.0 - SIGMA_PEAK);
-                (1.0 - v).powf(1.8)
+                let v = ((sigma - SIGMA_PEAK) / (1.0 - SIGMA_PEAK)).clamp(0.0, 1.0);
+                (std::f32::consts::FRAC_PI_2 * v).cos().powf(1.5)
             };
             let shimmer = 1.0 - 0.08 * (star.age_s * star.shimmer_freq + star.shimmer_phase).sin();
             let intensity = (star.peak * env * shimmer).clamp(0.0, 1.0);
-            cells.push(Cell::new(0.0, intensity));
+            let flare_excursion = 0.05 * (star.age_s * star.shimmer_freq * 0.5).sin();
+            let u = (star.stellar_u + flare_excursion).clamp(0.0, 1.0);
+            cells.push(Cell::new(u, intensity));
         }
         Field::Scalar(cells)
     }
@@ -2003,6 +2633,7 @@ pub struct Ignite {
 }
 
 impl Pattern for Ignite {
+    preserve_legacy_config!();
     fn configure(&mut self, p: &Params) {
         self.fade = p.f32("fade", 1.0);
         self.glow = p.bool("glow", false);
@@ -2079,7 +2710,19 @@ impl Pattern for Ignite {
                 self.level[i] = (self.level[i] - decay_step).max(0.0);
             }
         }
-        let cells = self.level.iter().map(|&l| Cell::new(0.0, l)).collect();
+        let cells = self
+            .level
+            .iter()
+            .zip(self.contact_age.iter())
+            .map(|(&l, &age)| {
+                if l <= 0.002 {
+                    Cell::new(0.0, 0.0)
+                } else {
+                    let u = (-age / 0.120).exp();
+                    Cell::new(u.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+                }
+            })
+            .collect();
         Field::Scalar(cells)
     }
 }
@@ -2119,9 +2762,13 @@ pub struct Ring {
 }
 
 impl Ring {
+    const MAX_WAVES: usize = 64;
+    const BASE_SPEED: f32 = 7.0;
+    const BASE_LIFETIME: f32 = 2.2;
+    const RING_WIDTH: f32 = 1.15;
+
     fn spawn(&mut self, or: f32, oc: f32, t: f32) {
-        const MAX_WAVES: usize = 8;
-        if self.waves.len() >= MAX_WAVES {
+        if self.waves.len() >= Self::MAX_WAVES {
             if let Some(idx) = self
                 .waves
                 .iter()
@@ -2137,6 +2784,7 @@ impl Ring {
 }
 
 impl Pattern for Ring {
+    preserve_legacy_config!();
     fn configure(&mut self, p: &Params) {
         self.speed = p.f32("speed", 1.0);
         self.fade = p.f32("fade", 1.0);
@@ -2147,7 +2795,7 @@ impl Pattern for Ring {
         let n = r * c;
         if self.dims != (rows, cols) {
             self.waves.clear();
-            self.waves.reserve_exact(8);
+            self.waves.reserve_exact(Self::MAX_WAVES);
             self.spawns = Vec::with_capacity(n);
             self.contact_level = vec![0.0; n];
             self.contact_age = vec![0.0; n];
@@ -2164,6 +2812,10 @@ impl Pattern for Ring {
         }
         let dt = (t - self.last_t).max(0.0);
         self.last_t = t;
+
+        let speed = self.speed.clamp(0.1, 6.0);
+        let life = Self::BASE_LIFETIME / self.fade.clamp(0.25, 4.0);
+        self.waves.retain(|w| t >= w.t0 && (t - w.t0) <= life);
 
         let generation = crate::capture::key_transition_generation();
         if key_scan_due(
@@ -2213,19 +2865,10 @@ impl Pattern for Ring {
             }
         }
 
-        // expansion + fade tunables. `speed` is the ring's outward velocity (cells/sec); `fade` the
-        // lifetime (higher → shorter rings). RING_WIDTH is the Gaussian band half-width (thickness).
-        const BASE_SPEED: f32 = 7.0;
-        const BASE_LIFETIME: f32 = 2.2;
-        const RING_WIDTH: f32 = 1.15;
-        let speed = self.speed.clamp(0.1, 6.0);
-        let life = BASE_LIFETIME / self.fade.clamp(0.25, 4.0);
-        self.waves.retain(|w| t >= w.t0 && (t - w.t0) <= life);
-
         let mut cells = vec![Cell::new(0.0, 0.0); n];
         if self.waves.is_empty() {
-            for (i, cell) in cells.iter_mut().enumerate() {
-                *cell = Cell::new(0.0, self.contact_level[i]);
+            for (cell, contact) in cells.iter_mut().zip(&self.contact_level) {
+                *cell = Cell::new(0.0, *contact);
             }
             return Field::Scalar(cells);
         }
@@ -2236,17 +2879,22 @@ impl Pattern for Ring {
                 let contact = self.contact_level[idx];
                 let mut base = 0.0f32;
                 let mut sum = 0.0f32;
+                let mut best_u = 0.0f32;
                 for w in &self.waves {
                     let age = t - w.t0;
-                    let radius = age * BASE_SPEED * speed;
+                    let radius = age * Self::BASE_SPEED * speed;
                     let dr = y as f32 - w.or;
                     let dc = x as f32 - w.oc;
                     let d = (dr * dr + dc * dc).sqrt();
-                    let band_arg = (d - radius) / RING_WIDTH;
+                    let band_arg = (d - radius) / Self::RING_WIDTH;
                     let band = (-(band_arg * band_arg)).exp();
-                    let envelope = (1.0 - age / life).clamp(0.0, 1.0);
+                    let atten = 1.0 / (radius + 1.0).sqrt();
+                    let envelope = (1.0 - age / life).clamp(0.0, 1.0) * atten;
                     let val = (band * envelope).clamp(0.0, 1.0);
-                    base = base.max(val);
+                    if val > base {
+                        base = val;
+                        best_u = (band_arg.clamp(-1.0, 1.0) + 1.0) * 0.5;
+                    }
                     sum += val;
                 }
                 let excess = (sum - base).max(0.0);
@@ -2256,7 +2904,8 @@ impl Pattern for Ring {
                     base
                 };
                 let intensity = wave_intensity.max(contact);
-                cells[idx] = Cell::new(0.0, intensity.clamp(0.0, 1.0));
+                let u = if contact > wave_intensity { 0.0 } else { best_u };
+                cells[idx] = Cell::new(u, intensity.clamp(0.0, 1.0));
             }
         }
         Field::Scalar(cells)
@@ -2274,37 +2923,63 @@ impl Pattern for Ring {
 #[derive(Default)]
 pub struct Flow {
     speed: f32,
-    // ONE integrated flow phase (Sparkle idiom). Every drift term is linear in ∫speed·dt, so a single
-    // accumulator feeds all three: the old `t * 0.10 * speed` etc. multiplied the never-reset epoch by the
-    // LIVE speed, so editing speed rescaled every accrued flow and JOLTED the whole field. We wrap `flow_t`
-    // at 1000.0 — where the primary drift terms (×0.10/0.067/0.041) all land on integer sine-cycles, a
-    // seamless reseed — which also keeps `flow_t` from the f32 precision death an unbounded integral hits.
-    // Domain name (flow time), not a stutter.
-    #[allow(clippy::struct_field_names)]
-    flow_t: f32,
-    last_t: f32,
+    // Each oscillator wraps at its own period, including the separate luminance frequencies.
+    phases: [f64; 5],
+    last_t: Duration,
 }
 
 impl Pattern for Flow {
+    fn rebase_legacy_clock(&mut self, t: Duration) { self.last_t = t; }
+    fn reconfigure_policy(&self, _delta: &PatternReconfigure) -> ReconfigurePolicy {
+        ReconfigurePolicy::Preserve
+    }
+
+    fn apply_reconfigure(&mut self, delta: &PatternReconfigure) {
+        self.configure(delta.params);
+        self.set_frame(delta.frame);
+    }
+
     fn configure(&mut self, p: &Params) {
         self.speed = p.f32("speed", 1.0);
     }
 
+    fn advance(&mut self, ctx: &FrameContext, _geom: &LayerGeometry) {
+        self.advance_phases(ctx.dt.as_secs_f64());
+    }
+
+    fn emit(&self, _ctx: &EmitContext, geom: &LayerGeometry) -> Field {
+        self.emit_field(geom.board_dims.0, geom.board_dims.1)
+    }
+
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
+        self.field_at_time(rows, cols, Duration::from_secs_f32(t.max(0.0)))
+    }
+
+    fn field_at_time(&mut self, rows: u8, cols: u8, t: Duration) -> Field {
+        self.advance_phases(t.saturating_sub(self.last_t).as_secs_f64());
+        self.last_t = self.last_t.max(t);
+        self.emit_field(rows, cols)
+    }
+}
+
+impl Flow {
+    fn advance_phases(&mut self, dt: f64) {
+        let amount = dt * f64::from(self.speed.clamp(0.1, 6.0));
+        for (phase, frequency) in self.phases.iter_mut().zip([0.10, 0.067, 0.041, 0.0536, 0.0533]) {
+            *phase = (*phase + amount * frequency).rem_euclid(1.0);
+        }
+    }
+
+    fn emit_field(&self, rows: u8, cols: u8) -> Field {
         let (r, c) = (rows as usize, cols as usize);
         let n = r * c;
         let mut cells = vec![Cell::new(0.0, 0.0); n];
         if n == 0 {
             return Field::Scalar(cells);
         }
-        let spd = self.speed.clamp(0.1, 6.0);
-        // integrate one base phase so a live speed edit can't rescale the accrued flows (a `t * spd` jolt).
-        let dt = (t - self.last_t).max(0.0);
-        self.last_t = t;
-        self.flow_t = (self.flow_t + dt * spd).rem_euclid(1000.0);
-        let t1 = self.flow_t * 0.10;
-        let t2 = self.flow_t * 0.067;
-        let t3 = self.flow_t * 0.041;
+        let t1 = self.phases[0] as f32;
+        let t2 = self.phases[1] as f32;
+        let t3 = self.phases[2] as f32;
         for y in 0..r {
             let ny = if r > 1 { y as f32 / (r as f32 - 1.0) } else { 0.5 };
             for x in 0..c {
@@ -2316,9 +2991,9 @@ impl Pattern for Flow {
                 let drift = h1 * 0.5 + h2 * 0.3 + h3 * 0.2; // -1..1
                 let u = (0.5 + 0.5 * drift).clamp(0.0, 1.0);
                 // intensity: a SEPARATE, slower luminance undulation so bands stand out in depth.
-                let b1 = (nx * 1.1 - t2 * TAU * 0.8).sin();
-                let b2 = (ny * 1.7 + t3 * TAU * 1.3).sin();
-                let lum = 0.5 + f32::midpoint(b1 * 0.6, b2 * 0.4);
+                let b1 = (nx * 1.1 - self.phases[3] as f32 * TAU).sin();
+                let b2 = (ny * 1.7 + self.phases[4] as f32 * TAU).sin();
+                let lum = 0.5 + 0.5 * (b1 * 0.6 + b2 * 0.4);
                 let v = (0.30 + 0.70 * lum).clamp(0.0, 1.0);
                 cells[y * c + x] = Cell::new(u, v);
             }
@@ -2353,6 +3028,7 @@ pub struct Thermal {
 }
 
 impl Pattern for Thermal {
+    preserve_legacy_config!();
     fn configure(&mut self, p: &Params) {
         self.sensitivity = p.f32("sensitivity", 1.0);
         self.fade = p.f32("fade", 1.0);
@@ -2417,8 +3093,8 @@ impl Pattern for Thermal {
                 self.heat[i] += diff * approach;
             }
         }
-        // emit (u = temperature clamped to the ramp, intensity = breath × heat-haze shimmer). A fresh
-        // flare (temp > 1) clamps u to the spectrum's hot/white end.
+        // emit (u = temperature clamped to the ramp, intensity = G(T) × breath × heat-haze shimmer). A fresh
+        // flare (temp > 1) clamps u to the spectrum's hot/white end; cold (temp ≈ 0) emits 0 light.
         let breath = 0.94 + 0.06 * crate::effects::breathe_shape(t * TAU / 6.0);
         let cells = self.heat.iter_mut()
             .enumerate()
@@ -2426,11 +3102,12 @@ impl Pattern for Thermal {
                 let temp = (*heat).max(0.0);
                 if temp < 0.002 {
                     *heat = 0.0;
-                    return Cell::new(0.0, 1.0);
+                    return Cell::new(0.0, 0.0);
                 }
                 let (x, y) = (i % c, i / c);
                 let shimmer = heat_shimmer(x, y, t, temp);
-                Cell::new(temp.min(1.0), (breath * shimmer).clamp(0.0, 1.0))
+                let emission = (temp / (temp + 0.08)).clamp(0.0, 1.0);
+                Cell::new(temp.min(1.0), (breath * shimmer * emission).clamp(0.0, 1.0))
             })
             .collect();
         Field::Scalar(cells)
@@ -2463,26 +3140,38 @@ fn deposit_heat(heat: &mut [f32], ry: usize, cx: usize, r: usize, c: usize, peak
     }
 }
 
-/// Cool the whole heat field one frame — a temperature-DEPENDENT, dt-scaled radiative+convective leak
-/// (`dT/dt = -(RAD·T³ + LIN·T)·fade`, integrated by freezing the per-cell rate and stepping
-/// exponentially: stable, never negative). A hot cell sheds heat FAST (the radiative T³ term), a cool one
-/// SLOWLY (the Newtonian baseline) — so a white-hot key flashes down through the ramp in ~½–1s while the
-/// embers LINGER for several seconds. `fade` scales the whole rate. fps-independent (dt 0 ⇒ frozen).
+/// Cool the whole heat field one frame via the analytical closed-form solution to the Bernoulli ODE:
+/// `dT/dt = -(a·T³ + b·T)` where `a = RAD·fade` and `b = LIN·fade`.
+/// Exact closed-form update: `T(t+dt) = (T·exp(-b·dt)) / sqrt(1 + (a/b)·T²·(1 - exp(-2·b·dt)))`.
+/// Integrated stably via `exp_m1`, with no step-size dependence and zero numerical blowup.
 fn cool_field(field: &mut [f32], fade: f32, dt: f32) {
     const RAD: f32 = 3.0;
     const LIN: f32 = 0.22;
     let f = fade.clamp(0.1, 4.0);
     let dt = dt.max(0.0);
-    if dt == 0.0 {
+    if dt <= 0.0 {
         return;
     }
+    let a = RAD * f;
+    let b = LIN * f;
+    let exp_neg_b_dt = (-b * dt).exp();
+    let term = if b > 1e-6 {
+        -(-2.0 * b * dt).exp_m1() / b
+    } else {
+        2.0 * dt
+    };
+
     for h in field.iter_mut() {
         let t = *h;
         if t <= 0.0 {
             continue;
         }
-        let rate = (RAD * t * t + LIN) * f;
-        *h = t * (-rate * dt).exp();
+        let denom = (1.0 + a * t * t * term).max(0.0).sqrt();
+        *h = if denom > 1e-6 {
+            t * exp_neg_b_dt / denom
+        } else {
+            0.0
+        };
     }
 }
 
@@ -2557,7 +3246,7 @@ fn heat_shimmer(x: usize, y: usize, t: f32, temp: f32) -> f32 {
     let (xf, yf) = (x as f32, y as f32);
     let a = (t * 6.5 + xf * 1.7 + yf * 0.9).sin();
     let b = (t * 9.3 + xf * 0.6 - yf * 1.3 + 2.0).sin();
-    let mix = 0.5 + f32::midpoint(0.6 * a, 0.4 * b);
+    let mix = 0.5 + 0.5 * (0.6 * a + 0.4 * b);
     let depth = 0.03 + 0.15 * temp.clamp(0.0, 1.0);
     (1.0 - depth + depth * mix).clamp(0.0, 1.0)
 }
@@ -2606,6 +3295,10 @@ pub struct Meter {
 }
 
 impl Pattern for Meter {
+    fn reconfigure_policy(&self, delta: &PatternReconfigure) -> ReconfigurePolicy {
+        if self.source == delta.params.u8("source", 0) { ReconfigurePolicy::Preserve } else { ReconfigurePolicy::Rebuild }
+    }
+    fn apply_reconfigure(&mut self, delta: &PatternReconfigure) { self.configure(delta.params); }
     fn configure(&mut self, p: &Params) {
         self.source = p.u8("source", 0);
         self.speed = p.f32("speed", 1.0);
@@ -2621,15 +3314,31 @@ impl Pattern for Meter {
         let spd = self.speed.clamp(0.1, 6.0);
         match self.source {
             0 | 1 => {
-                let src = if self.source == 1 { "mic" } else { "speakers" };
-                crate::audio_spectrum::ensure(src);
-                let region = (self.focus as usize).min(crate::audio_spectrum::REGIONS - 1);
-                let (level, tone) = crate::audio_spectrum::signal().map_or_else(|| {
+                let (level, tone) = if let Some(rt) = representative_time() {
+                    let (mut beat, mut tone) = match self.focus {
+                        1 => ((rt * 2.2 * std::f32::consts::PI * 0.55).sin().abs().powf(2.2), 0.14 + 0.10 * (rt * 0.7).sin()), // bass
+                        2 => ((rt * 3.4 + 0.7).sin().abs().powf(1.3), 0.48 + 0.16 * (rt * 1.1).sin()),                        // mids
+                        3 => (0.28 + 0.72 * (rt * 7.8).sin().abs().powf(1.6), 0.82 + 0.12 * (rt * 1.6).sin()),               // highs
+                        _ => (0.18 + 0.82 * (rt * std::f32::consts::PI * 1.1).sin().abs().powf(1.4), 0.5 + 0.45 * (rt * 0.55).sin()),
+                    };
+                    if self.source == 1 {
+                        // mic: conversational cadence gating whichever register `focus` targets
+                        let gate = 0.25 + 0.75 * (rt * 2.3).sin().max(0.0);
+                        beat = (beat * gate).clamp(0.0, 1.0);
+                        tone = (tone * 0.8 + 0.1).clamp(0.0, 1.0);
+                    }
+                    (beat, tone)
+                } else {
+                    let src = if self.source == 1 { "mic" } else { "speakers" };
+                    crate::audio_spectrum::ensure(src);
+                    let region = (self.focus as usize).min(crate::audio_spectrum::REGIONS - 1);
+                    crate::audio_spectrum::signal().map_or_else(|| {
                         // no PCM stream (off-platform / exotic endpoint) — the honest OS peak
                         // instead, with the colour parked mid-gradient (no tone data to hear).
                         crate::audio_level::ensure(src);
                         (crate::audio_level::level(), 0.5)
-                    }, |s| (s.levels[region], s.tone));
+                    }, |s| (s.levels[region], s.tone))
+                };
                 // dt from the shared render clock (0.25 cap absorbs pauses; covers a 6fps board's 167ms)
                 let dt = (t - self.last_t).clamp(0.0, 0.25);
                 self.last_t = t;
@@ -2637,9 +3346,15 @@ impl Pattern for Meter {
                 Field::Scalar(paint_audio_tint(tone, self.bar, n))
             }
             _ => {
-                crate::sys_stats::ensure();
-                let cpu = crate::sys_stats::cpu();
-                let ram = crate::sys_stats::ram();
+                let (cpu, ram) = if let Some(rt) = representative_time() {
+                    (
+                        0.28 + 0.62 * (0.5 + 0.5 * (rt * 0.95).sin()),
+                        0.38 + 0.42 * (0.5 + 0.5 * (rt * 0.48 + 1.4).sin()),
+                    )
+                } else {
+                    crate::sys_stats::ensure();
+                    (crate::sys_stats::cpu(), crate::sys_stats::ram())
+                };
                 // breathe: the rate rises with CPU, so we INTEGRATE rate·dt into a wrapped phase (never
                 // `t * rate`, which would slew the whole accrued phase on every load change). dt from the
                 // shared render clock (0.25 cap absorbs pauses / a 6fps board's 167ms frame).
@@ -2723,7 +3438,7 @@ fn render_load_meter(source: u8, cpu: f32, ram: f32, breath: f32, r: usize, c: u
 /// the first capture the grid is black and the board idles dark. The hard-won Ambient, re-expressed.
 #[derive(Default)]
 pub struct Screen {
-    prev: Vec<Rgb>,
+    prev: Vec<[f32; 3]>,
     dims: (u8, u8),
     speed: f32,
     saturation: f32,
@@ -2731,6 +3446,7 @@ pub struct Screen {
 }
 
 impl Pattern for Screen {
+    preserve_legacy_config!();
     fn configure(&mut self, p: &Params) {
         self.speed = p.f32("speed", 1.0);
         self.saturation = p.f32("saturation", 1.0);
@@ -2739,7 +3455,7 @@ impl Pattern for Screen {
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
         let n = rows as usize * cols as usize;
         if self.dims != (rows, cols) {
-            self.prev = vec![Rgb::BLACK; n];
+            self.prev = vec![[0.0; 3]; n];
             self.dims = (rows, cols);
             // anchor one reference tick back so the change frame eases a single step (as the old
             // per-frame `ease` did) instead of stalling at dt=0
@@ -2748,8 +3464,22 @@ impl Pattern for Screen {
         if n == 0 {
             return Field::Color(Vec::new());
         }
-        crate::screen_ambient::ensure();
-        let (gc, gr, grid) = crate::screen_ambient::grid();
+        let (gc, gr, grid) = if let Some(rt) = representative_time() {
+            let (gc, gr) = (8usize, 4usize);
+            let drift = (rt * 24.0).rem_euclid(360.0);
+            let mut demo = Vec::with_capacity(gc * gr);
+            for y in 0..gr {
+                let v = 0.55 + 0.35 * (1.0 - y as f32 / gr.max(1) as f32);
+                for x in 0..gc {
+                    let hue = (x as f32 / (gc - 1) as f32 * 300.0 + drift).rem_euclid(360.0);
+                    demo.push(Rgb::from_hsv(hue, 0.82, v.clamp(0.0, 1.0)));
+                }
+            }
+            (gc, gr, demo)
+        } else {
+            crate::screen_ambient::ensure();
+            crate::screen_ambient::grid()
+        };
         let ease = (0.25 * self.speed).clamp(0.04, 1.0);
         // frame-rate-independent ease: `ease` is the fraction closed per 60Hz frame — fold the real
         // elapsed dt in so a slow renderer still catches the screen at the same chase speed.
@@ -2757,8 +3487,7 @@ impl Pattern for Screen {
         self.last_t = t;
         let k = 1.0 - (1.0 - ease).powf(60.0 * dt);
         let boost = (self.saturation - 1.0).max(0.0);
-        self.prev = render_ambient(&grid, gc, gr, &self.prev, rows, cols, k, boost);
-        Field::Color(self.prev.clone())
+        Field::Color(render_ambient(&grid, (gc, gr), &mut self.prev, (rows, cols), k, boost))
     }
 }
 
@@ -2774,38 +3503,48 @@ struct StaticFrame {
 }
 
 impl Pattern for StaticFrame {
+    fn reconfigure_policy(&self, _delta: &PatternReconfigure) -> ReconfigurePolicy {
+        ReconfigurePolicy::Preserve
+    }
+
+    fn apply_reconfigure(&mut self, delta: &PatternReconfigure) {
+        self.configure(delta.params);
+        self.set_frame(delta.frame);
+    }
+
     fn set_frame(&mut self, cells: &[[u8; 3]]) {
         self.cells = cells.iter().map(|c| Rgb::new(c[0], c[1], c[2])).collect();
     }
 
-    fn field(&mut self, rows: u8, cols: u8, _t: f32) -> Field {
+    fn emit(&self, _ctx: &EmitContext, geom: &LayerGeometry) -> Field {
+        let (rows, cols) = geom.board_dims;
         let n = rows as usize * cols as usize;
-        let mut px = self.cells.clone();
+        let mut px = Vec::with_capacity(n);
+        px.extend(self.cells.iter().take(n).copied());
         px.resize(n, Rgb::new(0, 0, 0));
         Field::Color(px)
     }
+
+    fn field(&mut self, rows: u8, cols: u8, _t: f32) -> Field {
+        self.emit(&EmitContext { elapsed: Duration::ZERO }, &LayerGeometry {
+            bounds: Bounds::board(rows, cols), region: vec![], board_dims: (rows, cols),
+        })
+    }
+
 }
 
-/// The pure Ambient renderer (no capture I/O) — maps each board cell to its matching SCREEN ZONE and
-/// eases the previous frame toward it (gentle temporal smoothing). `ease` is the per-frame lerp factor,
-/// `boost` the saturation amount. Deterministic + testable; an all-black grid → a dark board (honest).
-#[allow(clippy::too_many_arguments)]
+/// Sample the screen grid and ease towards it. Keep fractional channels in the smoothing
+/// state so rounding a displayed frame cannot stall the next step.
 fn render_ambient(
     grid: &[Rgb],
-    gcols: usize,
-    grows: usize,
-    prev: &[Rgb],
-    rows: u8,
-    cols: u8,
+    (gcols, grows): (usize, usize),
+    prev: &mut [[f32; 3]],
+    (rows, cols): (u8, u8),
     ease: f32,
     boost: f32,
 ) -> Vec<Rgb> {
     let (r, c) = (rows as usize, cols as usize);
-    let n = r * c;
-    let mut out = vec![Rgb::BLACK; n];
-    if n == 0 {
-        return out;
-    }
+    let mut out = Vec::with_capacity(r * c);
     let ease = ease.clamp(0.0, 1.0);
     for y in 0..r {
         let ny = if r > 1 { y as f32 / (r as f32 - 1.0) } else { 0.5 };
@@ -2813,8 +3552,12 @@ fn render_ambient(
             let nx = if c > 1 { x as f32 / (c as f32 - 1.0) } else { 0.5 };
             let zone = crate::screen_ambient::sample_grid(grid, gcols, grows, nx, ny);
             let target = crate::screen_ambient::boost_saturation(zone, boost);
-            let prev_cell = prev.get(y * c + x).copied().unwrap_or(Rgb::BLACK);
-            out[y * c + x] = Rgb::lerp(prev_cell, target, ease);
+            let prev_cell = &mut prev[y * c + x];
+            for (channel, target) in prev_cell.iter_mut().zip([target.r, target.g, target.b]) {
+                *channel += (f32::from(target) - *channel) * ease;
+            }
+            let [r, g, b] = prev_cell.map(|channel| channel.round() as u8);
+            out.push(Rgb::new(r, g, b));
         }
     }
     out
@@ -2845,6 +3588,7 @@ struct Vitals {
 }
 
 impl Pattern for Vitals {
+    preserve_legacy_config!();
     fn set_bounds(&mut self, b: Bounds) {
         self.bounds = Some(b);
     }
@@ -2855,9 +3599,20 @@ impl Pattern for Vitals {
         // the audio meter, which idles at its spectrum's LOW colour — that's a Scalar field; vitals is a
         // Color field of black.) When this layer is OVERLAID its preset defaults to `Blend::Cut`, for
         // which black falls THROUGH to the effect beneath (and lit cells replace at true colour).
-        let v = match crate::lighting::latest_vitals() {
-            Some(v) => v,
-            None => return Field::Color(vec![Rgb::BLACK; n]),
+        let v = if let Some(rt) = representative_time() {
+            let p = (rt / 14.0).fract();
+            let (pct, charging) = if p < 0.5 { (90.0 - 140.0 * p, false) } else { (20.0 + 140.0 * (p - 0.5), true) };
+            crate::lighting::Vitals {
+                battery_pct: pct.round().clamp(0.0, 100.0) as u8,
+                charging,
+                active_stage: 1,
+                stage_count: 3,
+            }
+        } else {
+            match may_read_provider().then(crate::lighting::latest_vitals).flatten() {
+                Some(v) => v,
+                None => return Field::Color(vec![Rgb::BLACK; n]),
+            }
         };
         let bounds = self.bounds.unwrap_or_else(|| Bounds::board(rows, cols));
         // CREST_RATE: charging-crest sweeps per second — a calm travelling highlight along the lit run.
@@ -2937,6 +3692,7 @@ struct OnAir {
 }
 
 impl Pattern for OnAir {
+    preserve_legacy_config!();
     fn configure(&mut self, params: &Params) {
         self.signal = params.u8("signal", 0);
         self.standby = params.bool("standby", false);
@@ -2947,7 +3703,15 @@ impl Pattern for OnAir {
     }
 
     fn field(&mut self, rows: u8, cols: u8, _t: f32) -> Field {
-        let b = crate::lighting::latest_broadcast();
+        let b = if let Some(rt) = representative_time() {
+            Some(crate::lighting::Broadcast {
+                connected: true,
+                streaming: (rt / 3.4).fract() < 0.55,
+                recording: ((rt + 1.5) / 4.2).fract() < 0.50,
+            })
+        } else {
+            may_read_provider().then(crate::lighting::latest_broadcast).flatten()
+        };
         let connected = b.is_some_and(|b| b.connected);
         let live = b.is_some_and(|b| {
             b.connected
@@ -2971,7 +3735,7 @@ impl Pattern for OnAir {
 }
 
 /// The shared body of the boolean readout layers (on-air / mic light / mode held): a scalar
-/// field at one `intensity` whose `u` spans the PLACEMENT horizontally — so a gradient spectrum
+/// field at one `intensity` whose `u` spans the placement — so a gradient spectrum
 /// paints across the painted region (a solid spectrum ignores `u`; Motion spectra breathe/cycle
 /// on top). The spectrum does ALL the colour work; these patterns only gate. Zero intensity is
 /// the all-dark field their Cut-blended presets treat as transparent.
@@ -2981,15 +3745,10 @@ fn placement_field(bounds: Option<Bounds>, rows: u8, cols: u8, intensity: f32) -
         return Field::Scalar(vec![Cell::new(0.0, 0.0); n]);
     }
     let bounds = bounds.unwrap_or_else(|| Bounds::board(rows, cols));
-    let span = f32::from(bounds.cols.max(1)) - 1.0;
     let mut cells = Vec::with_capacity(n);
-    for _r in 0..rows {
+    for r in 0..rows {
         for c in 0..cols {
-            let u = if span > 0.0 {
-                (f32::from(c.saturating_sub(bounds.col0)) / span).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
+            let u = placement_coordinate(bounds, usize::from(r), usize::from(c));
             cells.push(Cell::new(u, intensity));
         }
     }
@@ -3009,6 +3768,7 @@ struct MicLight {
 }
 
 impl Pattern for MicLight {
+    preserve_legacy_config!();
     fn configure(&mut self, params: &Params) {
         self.show_hot = params.u8("show", 0) == 1;
     }
@@ -3018,8 +3778,13 @@ impl Pattern for MicLight {
     }
 
     fn field(&mut self, rows: u8, cols: u8, _t: f32) -> Field {
-        crate::mic_state::ensure();
-        let lit = match crate::mic_state::muted() {
+        let muted = if let Some(rt) = representative_time() {
+            Some((rt / 2.8).fract() < 0.5)
+        } else {
+            crate::mic_state::ensure();
+            crate::mic_state::muted()
+        };
+        let lit = match muted {
             Some(muted) => {
                 if self.show_hot {
                     !muted
@@ -3046,6 +3811,7 @@ struct ModeHeld {
 }
 
 impl Pattern for ModeHeld {
+    preserve_legacy_config!();
     fn configure(&mut self, params: &Params) {
         self.signal = params.u8("signal", 0);
     }
@@ -3055,7 +3821,15 @@ impl Pattern for ModeHeld {
     }
 
     fn field(&mut self, rows: u8, cols: u8, _t: f32) -> Field {
-        let lit = crate::lighting::latest_hold().is_some_and(|h| match self.signal {
+        let hold = if let Some(rt) = representative_time() {
+            Some(crate::lighting::HoldState {
+                layer: (rt / 2.8).fract() < 0.50,
+                sniper: ((rt + 1.3) / 3.6).fract() < 0.45,
+            })
+        } else {
+            may_read_provider().then(crate::lighting::latest_hold).flatten()
+        };
+        let lit = hold.is_some_and(|h| match self.signal {
             1 => h.sniper,
             2 => h.layer || h.sniper,
             _ => h.layer,
@@ -3100,6 +3874,7 @@ fn game_light_color(f: Option<crate::lighting::GameFeed>, show: u8, level: u8) -
 }
 
 impl Pattern for GameLightLayer {
+    preserve_legacy_config!();
     fn configure(&mut self, params: &Params) {
         self.show = params.u8("show", 0);
         self.level = params.u8("level", 1);
@@ -3110,7 +3885,15 @@ impl Pattern for GameLightLayer {
     }
 
     fn field(&mut self, rows: u8, cols: u8, _t: f32) -> Field {
-        let c = game_light_color(crate::lighting::latest_game_feed(), self.show, self.level);
+        let feed = if let Some(rt) = representative_time() {
+            let ambient = Rgb::from_hsv((rt * 18.0).rem_euclid(360.0), 0.72, 0.34);
+            let burst = (rt * 1.4).sin().max(0.0).powf(2.0);
+            let effect = (burst > 0.02).then_some((Rgb::from_hsv(((rt * 18.0) + 150.0).rem_euclid(360.0), 0.9, 0.9), burst));
+            Some(crate::lighting::GameFeed { ambient: Some(ambient), effect })
+        } else {
+            may_read_provider().then(crate::lighting::latest_game_feed).flatten()
+        };
+        let c = game_light_color(feed, self.show, self.level);
         let (br, bc) = (rows as usize, cols as usize);
         let b = self.bounds.unwrap_or_else(|| Bounds::board(rows, cols));
         let mut f = vec![Rgb::BLACK; br * bc];
@@ -3144,6 +3927,7 @@ struct SignalLight {
 }
 
 impl Pattern for SignalLight {
+    preserve_legacy_config!();
     fn configure(&mut self, params: &Params) {
         self.channel = params.u8("channel", 0) as usize;
         self.glow = params.u8("style", 0) == 1;
@@ -3154,7 +3938,13 @@ impl Pattern for SignalLight {
     }
 
     fn field(&mut self, rows: u8, cols: u8, _t: f32) -> Field {
-        let v = crate::lighting::signal(self.channel);
+        let v = if let Some(rt) = representative_time() {
+            0.08 + 0.92 * ((rt / 4.5) + self.channel as f32 * 0.23).fract()
+        } else if may_read_provider() {
+            crate::lighting::signal(self.channel)
+        } else {
+            0.0
+        };
         if v <= 0.0 {
             return placement_field(self.bounds, rows, cols, 0.0);
         }
@@ -3311,6 +4101,7 @@ impl Preset {
             blend: if pattern_is_readout(self.pattern) { Blend::Cut } else { Blend::Normal },
             enabled: true,
             frame: Vec::new(),
+            ..Default::default()
         }
     }
 }
@@ -3366,6 +4157,8 @@ pub fn presets() -> Vec<Preset> {
             blurb: "a light your macros drive: neuron.signal(n, v)", source: "macros" },
         Preset { slug: "wildlife", label: "Wildlife", pattern: "life", params: pp_none, spectrum: life_spectrum,
             blurb: "a seasonal cellular habitat shaped by your typing", source: "keys" },
+        Preset { slug: "tidepool", label: "Tidepool", pattern: "caustic", params: pp_none, spectrum: caustic_spectrum,
+            blurb: "shallow sunlit water refracting over seafoam and keystroke ripples", source: "keys" },
     ]
 }
 
@@ -3451,7 +4244,8 @@ fn sp_pulse() -> Spectrum {
 
 // ─────────────────────────── THE COMPOSITOR — a stack of Pattern × Spectrum layers ─────────────
 //
-// Each layer renders its pattern's field, resolves it through the layer's spectrum (× intensity), then
+// Each layer renders its pattern's field, applies registry-declared addressing to scalar fields, resolves
+// it through the layer's spectrum (× intensity), then
 // masks to its region and blends over the layers beneath — the full render pipeline. [`Compositor::render`]
 // produces one `rows*cols` frame at time `t`; the device animate / stream / preview paths (lighting.rs)
 // drive it directly. Colour lives entirely in each layer's spectrum (there is no base colour).
@@ -3460,10 +4254,15 @@ fn sp_pulse() -> Spectrum {
 pub struct Layer {
     pub pattern: Box<dyn Pattern>,
     pub spectrum: Spectrum,
+    /// Registry-declared source for this layer's scalar palette coordinate.
+    pub palette_addressing: PaletteAddressing,
     /// Sorted, de-duplicated row-major cell indices the layer paints; empty = the whole board.
     pub region: Vec<u32>,
     pub blend: Blend,
+    pub opacity: f32,
     pub enabled: bool,
+    /// Dims what's beneath its lit cells before blending; see [`LayerDef::duck`].
+    pub duck: bool,
 }
 
 impl Layer {
@@ -3473,11 +4272,37 @@ impl Layer {
 }
 
 /// The layer stack. `layers[0]` is the bottom; later layers composite on top.
+#[derive(Default)]
 pub struct Compositor {
     pub layers: Vec<Layer>,
+    definitions: Vec<LayerDef>,
 }
 
+/// RGB work buffers retained by a render producer across frames.
+#[derive(Default)]
+pub struct RenderScratch {
+    pub output: Vec<Rgb>,
+    layer: Vec<Rgb>,
+    duck: Vec<f32>,
+}
+
+impl RenderScratch {
+    /// Bytes retained by the reusable RGB buffers, excluding pattern-owned simulation fields.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        (self.output.capacity() + self.layer.capacity()) * std::mem::size_of::<Rgb>()
+            + self.duck.capacity() * std::mem::size_of::<f32>()
+    }
+}
+
+
 impl Compositor {
+    /// Anchor a transferred pattern's clock only while its identity and type still match.
+    pub fn rebase_pattern_clock(&mut self, id: LayerInstanceId, key: &str, t: Duration) {
+        if let Some(index) = self.definitions.iter().position(|def| def.id == Some(id) && def.pattern == key) {
+            if let Some(layer) = self.layers.get_mut(index) { layer.pattern.rebase_legacy_clock(t); }
+        }
+    }
     /// Build the live stack from serialisable [`LayerDef`]s — resolves + configures each pattern (an
     /// unknown key falls back to a benign `uniform`) and sorts each region mask for the binary-search test.
     #[must_use]
@@ -3492,21 +4317,81 @@ impl Compositor {
                 Layer {
                     pattern,
                     spectrum: d.spectrum.clone(),
+                    palette_addressing: pattern_def(&d.pattern)
+                        .or_else(|| pattern_def("uniform"))
+                        .map_or(PaletteAddressing::Field, |def| def.palette_addressing),
                     region,
                     blend: d.blend,
+                    opacity: d.opacity,
                     enabled: d.enabled,
+                    duck: d.duck,
                 }
             })
             .collect();
-        Compositor { layers }
+        Compositor { layers, definitions: defs.to_vec() }
+    }
+
+    /// Reconcile checked definitions without changing the running scene on rejection.
+    pub fn update_defs(&mut self, defs: &[LayerDef]) {
+        if let Ok(plan) = self.plan_update(defs, None) { self.commit_update(plan); }
     }
 
     /// Render one composited frame (`rows*cols`, row-major) at elapsed time `t`. Per layer: the pattern's
     /// field → resolved through the spectrum (× intensity) → region mask → blend over the layers below.
+    #[must_use]
+    pub fn render_at_time(&mut self, rows: u8, cols: u8, t: std::time::Duration) -> Vec<Rgb> {
+        let mut scratch = RenderScratch::default();
+        self.render_into(rows, cols, t, &mut scratch);
+        scratch.output
+    }
+
+    /// Render with reusable compositor and per-layer RGB buffers; pattern state stays owned here.
+    pub fn render_into(&mut self, rows: u8, cols: u8, t: Duration, scratch: &mut RenderScratch) {
+        let n = rows as usize * cols as usize;
+        let out = &mut scratch.output;
+        out.resize(n, Rgb::BLACK);
+        out.fill(Rgb::BLACK);
+        for (index, layer) in self.layers.iter_mut().enumerate() {
+            if !layer.enabled {
+                continue;
+            }
+            let bbox = Bounds::from_region(&layer.region, rows, cols);
+            layer.pattern.set_bounds(bbox);
+            layer.pattern.set_visible_region(&layer.region, rows, cols);
+            let field = layer.pattern.field_at_time(rows, cols, t);
+            if field.len() != n {
+                continue;
+            }
+            render_palette_sampled_into(
+                &field,
+                &layer.spectrum,
+                t,
+                layer.palette_addressing,
+                (bbox, cols),
+                self.definitions.get(index).map_or_else(Default::default, palette_sampling),
+                &mut scratch.layer,
+            );
+            let px = &scratch.layer;
+            if layer.duck {
+                crate::effects::duck_weights(px, |i| layer.covers(i), rows as usize, cols as usize, &mut scratch.duck);
+            }
+            for i in 0..n {
+                if layer.covers(i) {
+                    let under = if layer.duck { crate::effects::duck_px(out[i], scratch.duck[i], layer.opacity) } else { out[i] };
+                    out[i] = crate::effects::blend_px_opacity(under, px[i], layer.blend, layer.opacity);
+                }
+            }
+        }
+    }
+
     pub fn render(&mut self, rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
+        self.render_at_time(rows, cols, std::time::Duration::from_secs_f32(t.max(0.0)))
+    }
+
+    pub fn render_legacy(&mut self, rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
         let n = rows as usize * cols as usize;
         let mut out = vec![Rgb::BLACK; n];
-        for layer in &mut self.layers {
+        for (index, layer) in self.layers.iter_mut().enumerate() {
             if !layer.enabled {
                 continue;
             }
@@ -3516,19 +4401,58 @@ impl Compositor {
             let bbox = Bounds::from_region(&layer.region, rows, cols);
             layer.pattern.set_bounds(bbox);
             layer.pattern.set_visible_region(&layer.region, rows, cols);
-            let field = layer.pattern.field(rows, cols, t);
+            let time = Duration::from_secs_f32(t.max(0.0));
+            let field = layer.pattern.field_at_time(rows, cols, time);
             if field.len() != n {
                 continue; // a misbehaving pattern can't corrupt the stack
             }
-            let px = field.render(&layer.spectrum, t);
+            let mut px = Vec::new();
+            render_palette_sampled_into(&field, &layer.spectrum, time, layer.palette_addressing,
+                (bbox, cols), self.definitions.get(index).map_or_else(Default::default, palette_sampling), &mut px);
+            let mut duck = Vec::new();
+            if layer.duck {
+                crate::effects::duck_weights(&px, |i| layer.covers(i), rows as usize, cols as usize, &mut duck);
+            }
             for i in 0..n {
                 if layer.covers(i) {
-                    out[i] = crate::effects::blend_px(out[i], px[i], layer.blend);
+                    let under = if layer.duck { crate::effects::duck_px(out[i], duck[i], layer.opacity) } else { out[i] };
+                    out[i] = crate::effects::blend_px_opacity(under, px[i], layer.blend, layer.opacity);
                 }
             }
         }
         out
     }
+}
+
+#[cfg(test)]
+fn render_palette_addressing(
+    field: &Field,
+    spectrum: &Spectrum,
+    t: f32,
+    addressing: PaletteAddressing,
+    bounds: Bounds,
+    cols: u8,
+) -> Vec<Rgb> {
+    render_palette_addressing_time(
+        field,
+        spectrum,
+        std::time::Duration::from_secs_f32(t.max(0.0)),
+        addressing,
+        bounds,
+        cols,
+    )
+}
+
+pub(crate) fn placement_coordinate(bounds: Bounds, row: usize, col: usize) -> f32 {
+    // A one-column placement still has a usable axis when it contains multiple rows.
+    let down = bounds.cols == 1 && bounds.rows > 1;
+    let extent = if down { bounds.rows } else { bounds.cols };
+    let position = if down {
+        row.saturating_sub(bounds.row0 as usize)
+    } else {
+        col.saturating_sub(bounds.col0 as usize)
+    } as f32;
+    if extent > 1 { (position / (extent - 1) as f32).clamp(0.0, 1.0) } else { 0.0 }
 }
 
 // ─────────────────────────────────────────── tests ───────────────────────────────────────────
@@ -3596,9 +4520,137 @@ mod tests {
     }
 
     #[test]
+    fn placement_addressing_is_registry_driven_and_keeps_field_semantics() {
+        for key in ["uniform", "sparkle", "ignite", "ring", "onair", "miclight", "modeheld"] {
+            let addressing = pattern_def(key).unwrap().palette_addressing;
+            assert_eq!(addressing, PaletteAddressing::Placement);
+            let fixture = Field::Scalar(vec![Cell::new(0.0, 1.0); 3]);
+            assert_eq!(render_palette_addressing(&fixture, &Spectrum::gradient(vec![
+                Rgb::new(255, 0, 0), Rgb::new(0, 0, 255),
+            ]), 0.0, addressing, Bounds::board(1, 3), 3), vec![
+                Rgb::new(255, 0, 0), Rgb::new(128, 0, 128), Rgb::new(0, 0, 255),
+            ]);
+        }
+        for key in ["axis", "radial", "heat", "rain", "comet", "flow", "thermal", "meter", "life", "signal", "caustic"] {
+            assert_eq!(pattern_def(key).unwrap().palette_addressing, PaletteAddressing::Field);
+        }
+
+        let spectrum = Spectrum::gradient(vec![
+            Rgb::new(255, 0, 0), Rgb::new(0, 255, 0), Rgb::new(0, 0, 255),
+        ]);
+        let constant_u = Field::Scalar(vec![Cell::new(0.0, 1.0); 3]);
+        let default = pattern_def("uniform").unwrap().palette_addressing;
+        let mut horizontal = Compositor::from_defs(&[LayerDef {
+            pattern: "uniform".into(),
+            spectrum: spectrum.clone(),
+            ..LayerDef::default()
+        }]);
+        assert_eq!(horizontal.layers[0].palette_addressing, default);
+        assert_eq!(horizontal.render(1, 3, 0.0), vec![
+            Rgb::new(255, 0, 0), Rgb::new(0, 255, 0), Rgb::new(0, 0, 255),
+        ]);
+        let expected_native = constant_u.render(&spectrum, 0.0);
+        assert_eq!(render_palette_addressing(&constant_u, &spectrum, 0.0,
+            PaletteAddressing::Field, Bounds::board(1, 3), 3), expected_native);
+
+        // A placement's bbox supplies coordinates; the exact region still masks holes.
+        let mut sparse = Compositor::from_defs(&[LayerDef {
+            pattern: "uniform".into(),
+            spectrum: spectrum.clone(),
+            region: vec![1, 3],
+            ..LayerDef::default()
+        }]);
+        assert_eq!(sparse.render(1, 5, 0.0), vec![
+            Rgb::BLACK, Rgb::new(255, 0, 0), Rgb::BLACK, Rgb::new(0, 0, 255), Rgb::BLACK,
+        ]);
+
+        // A one-column placement uses its vertical coordinate; a single cell has only its first sample.
+        let mut vertical = Compositor::from_defs(&[LayerDef {
+            pattern: "uniform".into(),
+            spectrum: spectrum.clone(),
+            region: vec![0, 1, 2],
+            ..LayerDef::default()
+        }]);
+        assert_eq!(vertical.render(3, 1, 0.0), vec![
+            Rgb::new(255, 0, 0), Rgb::new(0, 255, 0), Rgb::new(0, 0, 255),
+        ]);
+        let mut single = Compositor::from_defs(&[LayerDef {
+            pattern: "uniform".into(),
+            spectrum: spectrum.clone(),
+            region: vec![0],
+            ..LayerDef::default()
+        }]);
+        assert_eq!(single.render(1, 1, 0.0), vec![Rgb::new(255, 0, 0)]);
+        let mut built_in_solid = Compositor::from_defs(&[preset_layer("static").unwrap()]);
+        assert_eq!(built_in_solid.render(1, 3, 0.0), vec![ACCENT; 3]);
+        assert!(horizontal.render(0, 3, 0.0).is_empty());
+
+        // Geometry changes the sample coordinate only; pattern intensity and full-colour sources stay intact.
+        let dimmed = Field::Scalar(vec![Cell::new(0.0, 0.0), Cell::new(0.0, 0.5), Cell::new(0.0, 1.0)]);
+        let mapped = render_palette_addressing(&dimmed, &spectrum, 0.0,
+            PaletteAddressing::Placement, Bounds::board(1, 3), 3);
+        assert_eq!(mapped, vec![Rgb::BLACK, Rgb::new(0, 128, 0), Rgb::new(0, 0, 255)]);
+        let solid = Spectrum::solid(Rgb::new(27, 51, 83));
+        assert_eq!(render_palette_addressing(&constant_u, &solid, 0.0,
+            PaletteAddressing::Placement, Bounds::board(1, 3), 3), vec![Rgb::new(27, 51, 83); 3]);
+        let colors = Field::Color(vec![Rgb::new(12, 34, 56); 3]);
+        assert_eq!(render_palette_addressing(&colors, &spectrum, 0.0,
+            PaletteAddressing::Placement, Bounds::board(1, 3), 3), colors.render(&spectrum, 0.0));
+        let life_field = Field::Scalar(vec![Cell::new(0.0, 0.4); 3]);
+        assert_eq!(render_palette_addressing(&life_field, &spectrum, 0.0,
+            pattern_def("life").unwrap().palette_addressing, Bounds::board(1, 3), 3),
+            life_field.render(&spectrum, 0.0));
+    }
+
+    #[test]
+    fn animated_shapes_use_all_stops_without_changing_their_intensity() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ring = Ring::default();
+        ring.configure(&Params::defaults_for("ring"));
+        let _ = ring.field(6, 22, 0.0);
+        ring.spawn(3.0, 10.0, 0.0);
+        let mut sparkle = Sparkle::default();
+        sparkle.configure(&Params::defaults_for("sparkle"));
+        for (key, pattern) in [
+            ("ring", Box::new(ring) as Box<dyn Pattern>),
+            ("sparkle", Box::new(sparkle) as Box<dyn Pattern>),
+        ] {
+            let white = Spectrum::solid(Rgb::new(255, 255, 255));
+            let gradient = Spectrum::gradient(vec![Rgb::new(255, 0, 0), Rgb::new(0, 0, 255)]);
+            let mut comp = Compositor { layers: vec![Layer {
+                pattern,
+                spectrum: white.clone(),
+                palette_addressing: pattern_def(key).unwrap().palette_addressing,
+                region: Vec::new(),
+                blend: Blend::Normal,
+                opacity: 1.0,
+                enabled: true,
+                duck: false,
+            }],
+            ..Default::default()
+        };
+            let mut reached_other_stops = false;
+            for tick in 0..60 {
+                let t = tick as f32 / 30.0;
+                comp.layers[0].spectrum = white.clone();
+                let intensity = comp.render(6, 22, t);
+                comp.layers[0].spectrum = gradient.clone();
+                let coloured = comp.render(6, 22, t);
+                for (i, (solid, colour)) in intensity.iter().zip(&coloured).enumerate() {
+                    assert_eq!(colour.g, 0);
+                    assert!((i16::from(colour.r) + i16::from(colour.b) - i16::from(solid.r)).abs() <= 1,
+                        "{key}: palette must preserve pattern intensity at cell {i}");
+                    reached_other_stops |= colour.b > 0;
+                }
+            }
+            assert!(reached_other_stops, "{key}: later stops must colour live cells");
+        }
+    }
+
+    #[test]
     fn unknown_pattern_key_is_graceful() {
         assert!(make_pattern("nope").is_none());
-        assert_eq!(pattern_params("nope").len(), 0);
+        assert!(pattern_params("nope").is_empty());
         assert!(default_spectrum("nope").is_none());
         assert!(pattern_def("nope").is_none());
     }
@@ -3638,6 +4690,17 @@ mod tests {
         // live → the layer's OWN spectrum at full brightness (preset default: tally red)
         publish_broadcast(Broadcast { connected: true, streaming: true, recording: false });
         assert!(comp.render(2, 4, 0.2).iter().all(|p| *p == Rgb::new(255, 0, 0)));
+        let mut vertical = Compositor::from_defs(&[LayerDef {
+            pattern: "onair".into(),
+            spectrum: Spectrum::gradient(vec![
+                Rgb::new(255, 0, 0), Rgb::new(0, 255, 0), Rgb::new(0, 0, 255),
+            ]),
+            region: vec![0, 1, 2],
+            ..LayerDef::default()
+        }]);
+        assert_eq!(vertical.render(3, 1, 0.2), vec![
+            Rgb::new(255, 0, 0), Rgb::new(0, 255, 0), Rgb::new(0, 0, 255),
+        ]);
         // the teardown publish (disconnected) kills it — a torn-down OBS can NEVER leave a
         // stale "live" on the board, even though `streaming` was last announced true.
         publish_broadcast(Broadcast { connected: false, streaming: true, recording: false });
@@ -3827,11 +4890,11 @@ mod tests {
         // it SCROLLS: the same cell reads a different u a moment later.
         let u0 = match a.field(1, 4, 0.0) {
             Field::Scalar(c) => c[0].u,
-            Field::Color(_) => unreachable!(),
+            _ => unreachable!(),
         };
         let u1 = match a.field(1, 4, 3.0) {
             Field::Scalar(c) => c[0].u,
-            Field::Color(_) => unreachable!(),
+            _ => unreachable!(),
         };
         assert_ne!(u0, u1, "axis must scroll over time");
     }
@@ -3844,15 +4907,28 @@ mod tests {
         left.configure(&Params(BTreeMap::from([("direction".into(), 1.0)])));
         let fr = match right.field(1, 4, 0.0) {
             Field::Scalar(c) => c,
-            Field::Color(_) => unreachable!(),
+            _ => unreachable!(),
         };
         let fl = match left.field(1, 4, 0.0) {
             Field::Scalar(c) => c,
-            Field::Color(_) => unreachable!(),
+            _ => unreachable!(),
         };
         // → rises left→right; ← falls left→right (mirror).
         assert!(fr[0].u < fr[3].u);
         assert!(fl[0].u > fl[3].u);
+    }
+
+    #[test]
+    fn wave_scrolls_in_the_direction_of_its_arrow() {
+        for (direction, from, to) in [(0_u8, 0, 1), (1, 4, 3), (2, 20, 15), (3, 0, 5)] {
+            let mut layer = preset_layer("wave").unwrap();
+            layer.params.set("direction", f32::from(direction));
+            let mut compositor = Compositor::from_defs(&[layer]);
+            let initial = compositor.render(5, 5, 0.0);
+            let shifted = compositor.render(5, 5, 1.0); // 0.2 palette turns, one cell on this grid
+            assert_eq!(initial[from], shifted[to], "direction {direction}");
+            assert_ne!(initial[from], shifted[from], "direction {direction} moved");
+        }
     }
 
     #[test]
@@ -3894,7 +4970,7 @@ mod tests {
         let mut p = def.make_pattern().expect("axis builds");
         match p.field(1, 4, 0.0) {
             Field::Scalar(c) => assert!(c[0].u > c[3].u, "the ← direction param took effect"),
-            Field::Color(_) => unreachable!(),
+            _ => unreachable!(),
         }
     }
 
@@ -3913,8 +4989,10 @@ mod tests {
             blend: Blend::Add,
             enabled: false,
             frame: Vec::new(),
+            ..Default::default()
         };
         let j = serde_json::to_string(&def).unwrap();
+        assert!(!j.contains("palette_addressing"), "palette addressing is registry metadata, not layer state");
         let back: LayerDef = serde_json::from_str(&j).unwrap();
         assert_eq!(def, back);
     }
@@ -3941,6 +5019,7 @@ mod tests {
         let t = toml::to_string(&stack).unwrap();
         // the solid layer's spectrum is a flat hex string, and params don't appear at all.
         assert!(t.contains("spectrum = \"4AF2B0\""), "solid spectrum is flat hex:\n{t}");
+        assert!(!t.contains("palette_addressing ="), "palette addressing is not serialized:\n{t}");
         assert!(!t.contains("[layers.params]"), "empty params omitted:\n{t}");
         let back: Stack = toml::from_str(&t).unwrap();
         assert_eq!(back.layers.len(), 2);
@@ -3957,7 +5036,7 @@ mod tests {
         assert_eq!(d.spectrum, def.spectrum);
         assert_eq!(d.blend, def.blend);
         assert_eq!(d.enabled, def.enabled);
-        assert_eq!(d.params.0.len(), 0);
+        assert!(d.params.is_empty());
     }
 
     // ── the full registry — all thirteen shapes present ─────────────────────────────────────────
@@ -3972,12 +5051,14 @@ mod tests {
             assert!(keys.contains(&k), "registry is missing the '{k}' pattern");
         }
         // the thirteen procedural shapes + the `custom` static-frame layer + the DATA readouts
-        // (`vitals`, `onair`, `miclight`, `modeheld`, `gamelight`, `signal`).
+        // (`vitals`, `onair`, `miclight`, `modeheld`, `gamelight`, `signal`) + `life` + `caustic`.
         assert!(keys.contains(&"custom"), "registry is missing the 'custom' layer type");
+        assert!(keys.contains(&"life"), "registry is missing the 'life' pattern");
+        assert!(keys.contains(&"caustic"), "registry is missing the 'caustic' pattern");
         for k in ["vitals", "onair", "miclight", "modeheld", "gamelight", "signal"] {
             assert!(keys.contains(&k), "registry is missing the '{k}' readout");
         }
-        assert_eq!(keys.len(), 21, "the registered patterns including custom frame and readouts");
+        assert_eq!(keys.len(), 22, "the registered patterns including custom frame and readouts");
     }
 
     // ── presets are pure, valid data (the tile grid) ────────────────────────────────────────────
@@ -4047,6 +5128,7 @@ mod tests {
             ("gamelight", "data"),
             ("signal", "data"),
             ("wildlife", "input"),
+            ("tidepool", "input"),
         ];
         let ps = presets();
         assert_eq!(
@@ -4147,12 +5229,12 @@ mod tests {
             p.set("density", dens);
             h.configure(&p);
             let mut f = Field::Scalar(Vec::new());
-            for _ in 0..40 {
-                f = h.field(8, 10, 0.0);
+            for i in 0..40 {
+                f = h.field(8, 10, i as f32 * 0.05);
             }
             match f {
                 Field::Scalar(c) => heat_top(&c, 8, 10),
-                Field::Color(_) => unreachable!(),
+                _ => unreachable!(),
             }
         };
         assert!(run(2.5) > run(0.4), "a denser fire climbs higher than a sparse one");
@@ -4171,7 +5253,7 @@ mod tests {
             }
             match f {
                 Field::Scalar(c) => heat_top(&c, 8, 10),
-                Field::Color(_) => unreachable!(),
+                _ => unreachable!(),
             }
         };
         assert!(
@@ -4185,7 +5267,7 @@ mod tests {
     fn scalar(f: Field) -> Vec<Cell> {
         match f {
             Field::Scalar(c) => c,
-            Field::Color(_) => panic!("expected a scalar field"),
+            _ => panic!("expected a scalar field"),
         }
     }
 
@@ -4281,6 +5363,82 @@ mod tests {
         assert!(count(3.0) > 1, "turning density up grows the parade");
     }
 
+    /// Behavioural map of every range knob: render each pattern over a few seconds at 25 points
+    /// across each knob's range, and measure how far the output moves between neighbouring
+    /// points. A stretch where it doesn't move at all is knob travel that does nothing (Fire's
+    /// density was flat over a third of its range, Comet's below 1.17). Judged on the patterns that
+    /// animate on their own (no input dependency, plus Comet, whose keys only add bursts): an
+    /// input-driven knob like Life's density or the meter's speed acts on input this sweep has none of.
+    #[test]
+    fn every_range_knob_moves_the_output_across_its_travel() {
+        const STEPS: usize = 25;
+        const MAX_DEAD_RUN: usize = 3; // neighbouring points with identical output, in a row
+        let signature = |key: &str, knob: &str, v: f32| -> Vec<f32> {
+            let mut p = make_pattern(key).unwrap();
+            let mut params = Params::defaults_for(key);
+            params.set(knob, v);
+            p.configure(&params);
+            let mut out = Vec::new();
+            for i in 0..24 {
+                match p.field(6, 22, i as f32 * 0.125) {
+                    Field::Scalar(c) => out.extend(c.iter().flat_map(|c| [c.u, c.intensity])),
+                    Field::Color(c) => out.extend(c.iter().flat_map(|c| [f32::from(c.r), f32::from(c.g), f32::from(c.b)])),
+                    Field::Emissive(c) => out.extend(c.iter().flatten().copied()),
+                }
+            }
+            out
+        };
+        let mut dead = Vec::new();
+        for def in registry().iter().filter(|d| d.input_dependencies() == InputDependencies::None || d.key == "comet") {
+            for prm in (def.params)() {
+                let ParamKind::Range { min, max, .. } = prm.kind else { continue };
+                let sigs: Vec<Vec<f32>> = (0..STEPS)
+                    .map(|i| signature(def.key, prm.key, min + (max - min) * i as f32 / (STEPS - 1) as f32))
+                    .collect();
+                if sigs.iter().all(|s| s.iter().all(|v| *v == 0.0)) {
+                    continue; // renders nothing without input
+                }
+                let moved: Vec<bool> = sigs
+                    .windows(2)
+                    .map(|w| w[0].iter().zip(&w[1]).any(|(a, b)| (a - b).abs() > 1e-6))
+                    .collect();
+                let mut run = 0;
+                let mut worst = (0, 0);
+                for (i, m) in moved.iter().enumerate() {
+                    run = if *m { 0 } else { run + 1 };
+                    if run > worst.0 {
+                        worst = (run, i + 1);
+                    }
+                }
+                if worst.0 > MAX_DEAD_RUN {
+                    let at = |i: usize| min + (max - min) * i as f32 / (STEPS - 1) as f32;
+                    dead.push(format!(
+                        "{}.{}: no change over {:.2}..{:.2} of {min}..{max}",
+                        def.key, prm.key, at(worst.1 - worst.0), at(worst.1)
+                    ));
+                }
+            }
+        }
+        assert!(dead.is_empty(), "knob travel that does nothing:\n{}", dead.join("\n"));
+    }
+
+    #[test]
+    fn density_moves_fire_and_comet_across_the_whole_knob() {
+        let gap = |d: f32| {
+            let mut s = Comet::default();
+            let mut p = Params::default();
+            p.set("density", d);
+            s.configure(&p);
+            s.respawn_gap_scale()
+        };
+        assert!(gap(0.25) > gap(0.5) && gap(0.5) > gap(1.0) && gap(1.0) > gap(1.1));
+        assert!((heat_cool_scale(1.0) - 1.0).abs() < 1e-6, "the default flame is unchanged");
+        assert!((heat_cool_scale(0.25) - 2.0).abs() < 1e-4);
+        assert!((heat_cool_scale(3.0) - 0.4).abs() < 1e-4);
+        assert!(heat_cool_scale(0.25) > heat_cool_scale(0.4));
+        assert!(heat_cool_scale(2.6) > heat_cool_scale(3.0));
+    }
+
     // ── Sparkle (Starlight) ─────────────────────────────────────────────────────────────────────
 
     #[test]
@@ -4294,7 +5452,7 @@ mod tests {
             if c.iter().any(|x| x.intensity > 0.0) {
                 any = true;
             }
-            assert!(c.iter().all(|x| x.u == 0.0), "sparkle samples one solid colour (u=0)");
+            assert!(c.iter().all(|x| (0.0..=1.0).contains(&x.u)), "sparkle coordinates stay bounded in [0, 1]");
         }
         assert!(any, "stars must ignite over time");
     }
@@ -4526,12 +5684,21 @@ mod tests {
 
     #[test]
     fn screen_mirrors_the_grid_directly() {
-        // a 1×1 red screen, eased fully in one step → a red board; the Screen pattern emits a Color field.
-        let out = render_ambient(&[Rgb::new(255, 0, 0)], 1, 1, &[Rgb::BLACK], 1, 1, 1.0, 0.0);
-        assert_eq!(out[0], Rgb::new(255, 0, 0));
-        // an all-black grid → a dark board (honest, never faked).
-        let dark = render_ambient(&[Rgb::BLACK], 1, 1, &[Rgb::new(9, 9, 9)], 1, 1, 1.0, 0.0);
-        assert_eq!(dark[0], Rgb::BLACK);
+        let mut prev = [[0.0; 3]];
+        for color in [Rgb::new(255, 0, 0), Rgb::BLACK] {
+            assert_eq!(render_ambient(&[color], (1, 1), &mut prev, (1, 1), 1.0, 0.0), [color]);
+        }
+    }
+
+    #[test]
+    fn ambient_converges_even_when_a_single_step_rounds_away() {
+        let mut prev = [[0.0; 3]];
+        for target in [Rgb::new(255, 20, 1), Rgb::BLACK] {
+            for _ in 0..30 {
+                render_ambient(&[target], (1, 1), &mut prev, (1, 1), 0.25, 0.0);
+            }
+            assert_eq!(render_ambient(&[target], (1, 1), &mut prev, (1, 1), 0.25, 0.0), [target]);
+        }
     }
 
     // ── the COMPOSITOR — pattern × spectrum, region, blend ──────────────────────────────────────
@@ -4660,10 +5827,14 @@ mod tests {
             layers: vec![Layer {
                 pattern: Box::new(Probe(seen.clone())),
                 spectrum: Spectrum::solid(Rgb::new(1, 2, 3)),
+                palette_addressing: PaletteAddressing::Field,
                 region: vec![5, 6, 9, 10],
                 blend: Blend::Normal,
+                opacity: 1.0,
                 enabled: true,
+                duck: false,
             }],
+            ..Default::default()
         };
         let _ = comp.render(4, 4, 0.0);
         assert_eq!(*seen.lock().unwrap(), Some(Bounds { row0: 1, col0: 1, rows: 2, cols: 2 }));
@@ -4674,16 +5845,71 @@ mod tests {
             layers: vec![Layer {
                 pattern: Box::new(Probe(seen2.clone())),
                 spectrum: Spectrum::solid(Rgb::new(1, 2, 3)),
+                palette_addressing: PaletteAddressing::Field,
                 region: Vec::new(),
                 blend: Blend::Normal,
+                opacity: 1.0,
                 enabled: true,
+                duck: false,
             }],
+            ..Default::default()
         };
         let _ = comp2.render(4, 4, 0.0);
         assert_eq!(*seen2.lock().unwrap(), Some(Bounds::board(4, 4)));
     }
 
     // ── capability flags (registry-driven; no app-side key string-matching) ───────────────────────
+
+    #[test]
+    fn layer_opacity_round_trips_and_matches_session_and_legacy_composition() {
+        let _no_keys = crate::capture::suppress_key_reads();
+        let mut defs = vec![LayerDef { id: Some(LayerInstanceId(1)), spectrum: Spectrum::solid(Rgb::new(0, 0, 240)), ..Default::default() },
+            LayerDef { id: Some(LayerInstanceId(2)), spectrum: Spectrum::solid(Rgb::new(240, 0, 0)), region: vec![0], opacity: 0.5, ..Default::default() }];
+        let expected = vec![Rgb::new(120, 0, 120), Rgb::new(0, 0, 240)];
+        let mut comp = Compositor::from_defs(&defs);
+        assert_eq!(comp.render_at_time(1, 2, Duration::ZERO), expected);
+        assert_eq!(comp.render_legacy(1, 2, 0.0), expected);
+        let encoded = toml::to_string(&defs[1]).unwrap();
+        assert_eq!(toml::from_str::<LayerDef>(&encoded).unwrap(), defs[1]);
+        assert_eq!(toml::from_str::<LayerDef>("pattern = 'uniform'").unwrap().opacity, 1.0);
+        assert!(!toml::to_string(&LayerDef::default()).unwrap().contains("opacity"));
+        let specs = defs.iter().map(|def| SceneLayerSpec { id: def.id.unwrap(), def: def.clone() }).collect::<Vec<_>>();
+        let mut session = LightingSession::from_specs((1, 2), &specs).unwrap();
+        let hub = ProcessInputHub::new();
+        session.advance_tick(&hub, std::time::Instant::now());
+        assert_eq!(session.resolve_presentation(Duration::ZERO).pixels.as_ref(), expected.as_slice());
+        let identity = &*comp.layers[1].pattern as *const dyn Pattern as *const ();
+        defs[1].opacity = 0.0;
+        comp.commit_update(comp.plan_update(&defs, Some((1, 2))).unwrap());
+        assert_eq!(&*comp.layers[1].pattern as *const dyn Pattern as *const (), identity);
+        assert_eq!(comp.render_at_time(1, 2, Duration::ZERO), vec![Rgb::new(0, 0, 240); 2]);
+        for invalid in [f32::NAN, -0.1, 1.1] {
+            defs[1].opacity = invalid;
+            assert!(comp.plan_update(&defs, Some((1, 2))).is_err());
+        }
+    }
+
+    #[test]
+    fn a_ducking_layer_dims_beneath_itself_the_same_on_every_render_path() {
+        let _no_keys = crate::capture::suppress_key_reads();
+        let defs = vec![LayerDef { id: Some(LayerInstanceId(1)), spectrum: Spectrum::solid(Rgb::new(0, 0, 200)), ..Default::default() },
+            LayerDef { id: Some(LayerInstanceId(2)), pattern: "custom".into(), frame: vec![[200, 0, 0], [0, 0, 0], [0, 0, 0]],
+                blend: Blend::Add, duck: true, ..Default::default() }];
+        let mut comp = Compositor::from_defs(&defs);
+        let frame = comp.render_at_time(1, 3, Duration::ZERO);
+        assert_eq!(frame[0], Rgb::new(200, 0, 40), "the key it lights: what's beneath keeps a fifth");
+        assert_eq!(frame[1], Rgb::new(0, 0, 120), "its neighbour is ducked half as hard");
+        assert_eq!(frame[2], Rgb::new(0, 0, 200), "further off, untouched");
+        assert_eq!(comp.render_legacy(1, 3, 0.0), frame);
+        let specs = defs.iter().map(|def| SceneLayerSpec { id: def.id.unwrap(), def: def.clone() }).collect::<Vec<_>>();
+        let mut session = LightingSession::from_specs((1, 3), &specs).unwrap();
+        session.advance_tick(&ProcessInputHub::new(), std::time::Instant::now());
+        assert_eq!(session.resolve_presentation(Duration::ZERO).pixels.as_ref(), frame.as_slice());
+        let encoded = toml::to_string(&defs[1]).unwrap();
+        assert!(encoded.contains("duck = true"));
+        assert_eq!(toml::from_str::<LayerDef>(&encoded).unwrap(), defs[1]);
+        assert!(!toml::to_string(&LayerDef::default()).unwrap().contains("duck"));
+    }
 
     #[test]
     fn capability_flags_are_registry_driven() {
@@ -4797,7 +6023,7 @@ mod tests {
                 assert_eq!(px.len(), 12);
                 assert!(px.iter().all(|&c| c == Rgb::BLACK), "no source → a dark board");
             }
-            Field::Scalar(_) => panic!("vitals emits a Color field"),
+            _ => panic!("vitals emits a Color field"),
         }
         // Publish a full battery → the readout now lights the board.
         crate::lighting::publish_vitals(crate::lighting::Vitals {
@@ -4810,7 +6036,7 @@ mod tests {
             Field::Color(px) => {
                 assert!(px.iter().any(|&c| c != Rgb::BLACK), "a published source lights the readout");
             }
-            Field::Scalar(_) => panic!("vitals emits a Color field"),
+            _ => panic!("vitals emits a Color field"),
         }
         // Leave the global clean for any other test.
         crate::lighting::clear_vitals();
@@ -4935,7 +6161,7 @@ mod tests {
         // a partially-overhanging rect clamps to a sub-rect (rows 2..=3, cols 4..=5), not the full board.
         assert_eq!(region_from_rect(2, 4, 99, 99, 4, 6), vec![2 * 6 + 4, 2 * 6 + 5, 3 * 6 + 4, 3 * 6 + 5]);
         // a degenerate board → empty, no panic.
-        assert_eq!(region_from_rect(0, 0, 0, 0, 0, 0).len(), 0);
+        assert!(region_from_rect(0, 0, 0, 0, 0, 0).is_empty());
     }
 
     // ── Lighting Physics Upgrades (Touch Physics, Starlight, Fire, Ripple) ────────────────────────
@@ -4951,8 +6177,7 @@ mod tests {
         let _ = ignite.field(6, 22, 0.0);
 
         // M1 is at (row 1, col 0)
-        let (row, col) = (1, 0);
-        let cell = row * 22 + col;
+        let cell = 22;
 
         // (1) Fresh strike guarantee: press M1
         crate::capture::set_macro_held(1 << 0);
@@ -5081,6 +6306,7 @@ mod tests {
 
     #[test]
     fn ring_ripple_single_wave_numerical_identity_and_overlap_gain() {
+        let _quiet = crate::capture::suppress_key_reads();
         // (1) Solitary wave is 100% numerically identical to baseline Ring
         let val = 0.72f32;
         let base = val;
@@ -5117,28 +6343,295 @@ mod tests {
     #[test]
     fn ring_ripple_contact_hold_and_release() {
         let _g = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::capture::set_macro_held(0);
+        let _quiet = crate::capture::suppress_key_reads();
+        let render = |ring: &mut Ring, t: f32, held: bool, pressed: bool| {
+            let control = ControlId::VendorMacro { vendor: 0x1532, index: 0 };
+            let inputs = RenderInputs {
+                sampled: std::sync::Arc::new(MatrixInputSnapshot {
+                    held: if held { vec![MatrixHeld { control, row: 1, col: 0 }] } else { Vec::new() },
+                    pressed: if pressed { vec![MatrixPress { control, row: 1, col: 0, at: Duration::from_secs_f32(t) }] } else { Vec::new() },
+                    total_press_edges: u32::from(pressed),
+                    ..MatrixInputSnapshot::empty()
+                }),
+                policy: ProviderPolicy::InjectedDeterministic,
+            };
+            let _scope = inputs.enter();
+            scalar(ring.field(6, 22, t))
+        };
         let mut ring = Ring::default();
         ring.configure(&Params::defaults_for("ring"));
-        let _ = ring.field(6, 22, 0.0);
+        let _ = render(&mut ring, 0.0, false, false);
 
-        let (row, col) = (1, 0);
-        let cell = row * 22 + col;
-        crate::capture::set_macro_held(1 << 0);
-        let f = scalar(ring.field(6, 22, 0.10));
+        let cell = 22;
+        let f = render(&mut ring, 0.10, true, true);
         assert_eq!(f[cell].intensity, 1.0, "fresh strike emits peak 1.0");
         assert_eq!(ring.waves.len(), 1, "wave spawned on strike");
 
         // advance time past wave lifetime (BASE_LIFETIME = 2.2s) while still holding key
-        let f_held = scalar(ring.field(6, 22, 3.0));
+        let f_held = render(&mut ring, 3.0, true, false);
         assert!(ring.waves.is_empty(), "wave has dissipated past lifetime");
         assert!((f_held[cell].intensity - 0.55).abs() < 0.01, "held key maintains contact glow at 0.55");
 
-        crate::capture::set_macro_held(0);
-        let f_released = scalar(ring.field(6, 22, 3.15));
+        let f_released = render(&mut ring, 3.15, false, false);
         assert!(f_released[cell].intensity < 0.55, "releasing key triggers decay");
-        let f_dead = scalar(ring.field(6, 22, 4.0));
+        let f_dead = render(&mut ring, 4.0, false, false);
         assert_eq!(f_dead[cell].intensity, 0.0, "released key decays fully to zero");
-        crate::capture::set_macro_held(0);
+    }
+
+    #[test]
+    fn ring_ripple_typing_flurry_retains_active_waves_without_premature_cap() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _quiet = crate::capture::suppress_key_reads();
+        let mut ring = Ring::default();
+        ring.configure(&Params::defaults_for("ring"));
+        let _ = ring.field(6, 22, 0.0);
+
+        // Spawn 32 ripples in rapid succession (e.g. within 1 second of active typing)
+        for i in 0..32 {
+            let t = (i as f32) * 0.03;
+            ring.spawn(3.0, (i % 22) as f32, t);
+        }
+
+        // At t = 1.0s, all 32 waves are well within their 2.2s lifetime and should all be active
+        let _ = ring.field(6, 22, 1.0);
+        assert_eq!(ring.waves.len(), 32, "all 32 flurry waves remain active without premature truncation");
+
+        // Advance to t = 4.0s (past the 2.2s lifetime of all 32 waves)
+        let _ = ring.field(6, 22, 4.0);
+        assert!(ring.waves.is_empty(), "all waves gracefully dissipated once past lifetime");
+    }
+}
+
+#[cfg(test)]
+mod render_facade_contract_tests {
+    use super::*;
+
+    #[test]
+    fn injected_legacy_contacts_preserve_short_press_multiplicity_without_polling() {
+        let mut hub = ProcessInputHub::new();
+        let key = ControlId::Key(KeyId(65));
+        for (down, millis) in [(true, 1), (false, 2), (true, 3), (false, 4)] {
+            hub.enqueue_event(key, down, Duration::from_millis(millis));
+        }
+        hub.publish_tick();
+        let (sampled, cursor) = hub.snapshot_for_matrix(0, default_control_to_matrix);
+        let inputs = RenderInputs { sampled: std::sync::Arc::new(sampled), policy: ProviderPolicy::InjectedDeterministic };
+        let _scope = inputs.enter();
+        let _quiet = crate::capture::suppress_key_reads();
+        let mut prev = vec![false; KEY_SCAN_SLOTS];
+        let mut observed = Vec::new();
+        assert_eq!(scan_key_presses(&mut prev, 6, 22, false, |r, c| observed.push((r, c))), 2);
+        assert_eq!(observed.len(), 2);
+        assert_eq!(cursor, 1);
+        assert!(hub.snapshot_for_matrix(cursor, default_control_to_matrix).0.pressed.is_empty());
+    }
+
+    #[test]
+    fn every_registry_pattern_declares_provider_dependencies() {
+        for pattern in registry() {
+            assert_ne!(pattern.input_dependencies(), InputDependencies::Unknown, "{}", pattern.key);
+        }
+    }
+
+    #[test]
+    fn flow_and_custom_session_emission_match_the_reference_fields() {
+        for key in ["flow", "custom"] {
+            let mut legacy = make_pattern(key).unwrap();
+            let mut session = make_pattern(key).unwrap();
+            let params = Params::defaults_for(key);
+            legacy.configure(&params);
+            session.configure(&params);
+            let geom = LayerGeometry { bounds: Bounds::board(6, 22), region: vec![], board_dims: (6, 22) };
+            let input = MatrixInputSnapshot::empty();
+            let mut last = Duration::ZERO;
+            for tick in 0..240 {
+                let t = Duration::from_secs_f64(tick as f64 / 60.0);
+                let expected = legacy.field_at_time(6, 22, t);
+                session.advance(&FrameContext { session_epoch: 0, tick, elapsed: t,
+                    dt: t - last, discontinuity: false, input: &input }, &geom);
+                last = t;
+                let context = EmitContext { elapsed: t };
+                assert_eq!(session.emit(&context, &geom), expected, "{key} at {tick}");
+            }
+        }
+    }
+
+    #[test]
+    fn qualified_patterns_emit_complete_pure_fields_for_every_shape() {
+        for def in registry().iter().filter(|p| p.session_capable()) {
+            for dims in [(1, 1), (1, 4), (6, 22), (12, 30)] {
+                let mut pattern = (def.make)();
+                let geom = LayerGeometry { bounds: Bounds::board(dims.0, dims.1), region: vec![], board_dims: dims };
+                let input = MatrixInputSnapshot::empty();
+                pattern.advance(&FrameContext { session_epoch: 1, tick: 1, elapsed: LOGICAL_TICK_DT, dt: LOGICAL_TICK_DT, discontinuity: false, input: &input }, &geom);
+                let context = EmitContext { elapsed: LOGICAL_TICK_DT };
+                let first = pattern.emit(&context, &geom);
+                assert_eq!(first.len(), dims.0 as usize * dims.1 as usize, "{}", def.key);
+                assert_eq!(first, pattern.emit(&context, &geom), "{} mutates on emission", def.key);
+            }
+        }
+        assert!(!pattern_def("heat").unwrap().session_capable());
+    }
+
+    #[test]
+    fn legacy_comet_retains_held_state_between_presentations() {
+        let keys = crate::capture::script_key_reads();
+        let mut comet = Comet::default();
+        keys.set(0x41, true);
+        comet.field(6, 22, 1.0);
+        for i in 1..10 { comet.field(6, 22, 1.0 + i as f32 / 30.0); }
+        let (input, _) = comet.field_input.snapshot_for_matrix(0, default_control_to_matrix);
+        assert!(input.pressed.is_empty(), "attachment baselines an already held key");
+        keys.set(0x41, false); comet.field(6, 22, 1.4);
+        keys.set(0x41, true); comet.field(6, 22, 1.5);
+        comet.field(6, 22, 1.6);
+        let (input, _) = comet.field_input.snapshot_for_matrix(0, default_control_to_matrix);
+        assert_eq!(input.pressed.len(), 1, "one new press, no held-key retriggers");
+    }
+
+    #[test]
+    fn reconfiguration_refreshes_fields_without_advancing_time_or_restarting_phase() {
+        let _quiet = crate::capture::suppress_key_reads();
+        let _policy = ProviderPolicy::InjectedDeterministic.enter();
+        let mut def = preset_layer("wave").unwrap();
+        let id = LayerInstanceId(42);
+        let mut session = LightingSession::from_specs((6, 22), &[SceneLayerSpec { id, def: def.clone() }]).unwrap();
+        let mut reference = def.make_pattern().unwrap();
+        let geom = LayerGeometry { bounds: Bounds::board(6, 22), region: vec![], board_dims: (6, 22) };
+        let hub = ProcessInputHub::new();
+        let now = std::time::Instant::now();
+        let input = MatrixInputSnapshot::empty();
+        for tick in 0..60 {
+            let snapshot = session.advance_tick(&hub, now + LOGICAL_TICK_DT * tick);
+            reference.advance(&FrameContext { session_epoch: 0, tick: u64::from(tick), elapsed: snapshot.elapsed,
+                dt: snapshot.dt, discontinuity: false, input: &input }, &geom);
+        }
+        let tick = session.tick();
+        let elapsed = session.elapsed();
+        def.params.0.insert("direction".into(), 2.0);
+        let delta = PatternReconfigure { params: &def.params, frame: &def.frame, next_geometry: &geom, geometry_changed: false };
+        reference.apply_reconfigure(&delta);
+        let plan = session.plan_reconcile(&[SceneLayerSpec { id, def }]).unwrap();
+        assert!(matches!(plan.steps[0], ReconcileStep::Preserve { .. }));
+        session.commit_reconcile(plan);
+        assert_eq!(session.tick(), tick);
+        assert_eq!(session.elapsed(), elapsed);
+        assert_eq!(*session.latest_sim_snapshot().unwrap().layer_fields[0].1,
+            reference.emit(&EmitContext { elapsed }, &geom));
+    }
+
+    #[test]
+    fn imported_custom_frames_allocate_for_the_device_not_unused_source_cells() {
+        let mut frame = StaticFrame::default();
+        frame.set_frame(&vec![[9, 10, 11]; 10000]);
+        let geom = LayerGeometry { bounds: Bounds::board(6, 22), region: vec![], board_dims: (6, 22) };
+        let Field::Color(pixels) = frame.emit(&EmitContext { elapsed: Duration::ZERO }, &geom) else { panic!() };
+        assert_eq!(pixels, vec![Rgb::new(9, 10, 11); 132]);
+        assert_eq!(pixels.capacity(), 132);
+    }
+
+    #[test]
+    fn scratch_render_keeps_reference_rgb_and_buffer_capacity() {
+        let _quiet = crate::capture::suppress_key_reads();
+        let _providers = ProviderPolicy::InjectedDeterministic.enter();
+        for preset in presets() {
+            let layers = [preset_layer(preset.slug).unwrap()];
+            let mut reference = Compositor::from_defs(&layers);
+            let mut reused = Compositor::from_defs(&layers);
+            let mut scratch = RenderScratch::default();
+            for frame in 0..120 {
+                let t = Duration::from_secs_f32(frame as f32 / 60.0);
+                let expected = reference.render_legacy(6, 22, t.as_secs_f32());
+                reused.render_into(6, 22, t, &mut scratch);
+                assert_eq!(scratch.output, expected, "{} at {}", preset.slug, frame);
+                assert_eq!(scratch.output.capacity(), 132);
+            }
+        }
+    }
+
+    #[test]
+    fn reconciliation_preserves_identity_and_replaces_changed_pattern() {
+        let mut axis = preset_layer("wave").unwrap();
+        axis.id = Some(LayerInstanceId(71));
+        let mut uniform = LayerDef { id: Some(LayerInstanceId(72)), ..Default::default() };
+        let mut comp = Compositor::from_defs(&[axis.clone(), uniform.clone()]);
+        let first = &*comp.layers[0].pattern as *const dyn Pattern as *const ();
+        let second = &*comp.layers[1].pattern as *const dyn Pattern as *const ();
+        comp.update_defs(&[uniform.clone(), axis.clone()]);
+        assert_eq!(&*comp.layers[1].pattern as *const dyn Pattern as *const (), first);
+        assert_eq!(&*comp.layers[0].pattern as *const dyn Pattern as *const (), second);
+        uniform.pattern = "radial".into();
+        comp.update_defs(&[uniform.clone(), axis]);
+        let actual = comp.layers[0].pattern.field_at_time(6, 22, Duration::ZERO);
+        let mut radial = make_pattern("radial").unwrap();
+        assert_eq!(actual, radial.field_at_time(6, 22, Duration::ZERO));
+        assert_eq!(&*comp.layers[1].pattern as *const dyn Pattern as *const (), first);
+    }
+
+    #[test]
+    fn heat_duplicate_timestamp_does_not_advance_random_state() {
+        let mut heat = Heat::default();
+        let seeded = heat.field(6, 22, 0.0);
+        assert_eq!(heat.field(6, 22, 0.0), seeded);
+        let advanced = heat.field(6, 22, 0.1);
+        assert_eq!(heat.field(6, 22, 0.1), advanced);
+        assert_ne!(advanced, seeded);
+    }
+
+    #[test]
+    fn duration_quantization_does_not_reset_at_old_clock_boundary() {
+        let before = quantized_time(Duration::from_millis(4_095_990), 30);
+        let after = quantized_time(Duration::from_millis(4_096_040), 30);
+        assert!(after > before);
+        assert!(after - before < Duration::from_millis(100));
+        assert!(after.as_secs() >= 4096);
+    }
+
+    #[test]
+    fn aurora_luminance_is_continuous_across_the_old_phase_reset() {
+        let mut flow = Flow { speed: 1.0, ..Default::default() };
+        flow.advance_phases(999.999);
+        let Field::Scalar(before) = flow.emit_field(6, 22) else { unreachable!() };
+        flow.advance_phases(0.002);
+        let Field::Scalar(after) = flow.emit_field(6, 22) else { unreachable!() };
+        for (a, b) in before.iter().zip(after) {
+            assert!((a.u - b.u).abs() < 0.005);
+            assert!((a.intensity - b.intensity).abs() < 0.005);
+        }
+    }
+
+    #[test]
+    fn retuning_presentation_quantization_cannot_double_advance_phase() {
+        for key in ["axis", "radial", "flow"] {
+            let mut pattern = make_pattern(key).unwrap();
+            pattern.configure(&Params::defaults_for(key));
+            let t = Duration::from_secs(1);
+            let before = pattern.field_at_time(6, 22, t);
+            assert_eq!(pattern.field_at_time(6, 22, Duration::from_millis(990)), before, "{key}");
+            assert_eq!(pattern.field_at_time(6, 22, t), before, "{key} advanced twice");
+        }
+    }
+
+    #[test]
+    fn session_handoff_preserves_rgb_for_every_qualified_pattern() {
+        let _quiet = crate::capture::suppress_key_reads();
+        let _policy = ProviderPolicy::InjectedDeterministic.enter();
+        for registered in registry().iter().filter(|def| def.session_capable()) {
+            let def = LayerDef { pattern: registered.key.into(), params: Params::defaults_for(registered.key),
+                ..Default::default() };
+            let id = LayerInstanceId(501);
+            let specs = [SceneLayerSpec { id, def }];
+            let mut session = LightingSession::from_specs((6, 22), &specs).unwrap();
+            let hub = ProcessInputHub::new();
+            let now = Instant::now();
+            for tick in 0..240 { session.advance_tick(&hub, now + LOGICAL_TICK_DT * tick); }
+            let elapsed = Duration::from_secs(4);
+            let before = session.resolve_presentation(elapsed).pixels.clone();
+            let (mut compositor, cursor) = session.into_compositor(&specs);
+            assert_eq!(cursor, hub.current_generation());
+            compositor.rebase_pattern_clock(id, registered.key, elapsed);
+            assert_eq!(compositor.render_at_time(6, 22, elapsed).as_slice(), before.as_ref(), "{}", registered.key);
+            assert_eq!(compositor.render_at_time(6, 22, elapsed).as_slice(), before.as_ref(), "{} repeated time", registered.key);
+        }
     }
 }

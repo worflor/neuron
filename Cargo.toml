@@ -23,7 +23,7 @@ members = [
 
 # Shared metadata so every crate stays in lockstep.
 [workspace.package]
-version = "0.1.3"
+version = "0.2.0"
 edition = "2021"
 license-file = "LICENSE.md"
 authors = ["Woflo Labs"]
@@ -93,10 +93,18 @@ opt-level = 3
 [profile.dev.package.neuron]
 opt-level = 3
 
+# Dependencies build once and are reused, so they build optimized: GUI tests draw every frame
+# through Slint's software renderer and text shaping, and release-notes pictures decode through
+# image-webp, all of which took seconds a frame unoptimized. Debug assertions and overflow checks
+# stay on; the workspace crates keep the settings above and below.
+[profile.dev.package."*"]
+opt-level = 2
+
 # Tests never render live overlays, and optimizing their enormous app harness turns a
 # quick correctness gate into a memory-heavy release-style compile on both platforms.
 [profile.test.package.neuron-app]
 opt-level = 0
+debug = "line-tables-only"
 
 [profile.test.package.neuron]
 opt-level = 0

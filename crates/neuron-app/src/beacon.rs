@@ -53,32 +53,27 @@ static EDITOR_WEAVE: AtomicBool = AtomicBool::new(false);
 /// cancels the instant a request lands, so "next iteration" is now).
 static INSTRUMENT_REQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// When the pending [`INSTRUMENT_REQ`] was made. A primed instrument (teleport, dial, glance)
+/// waits this long for its hold; after that the trigger casts normally again, so a forgotten
+/// prime can't hijack a hold minutes later.
+static INSTRUMENT_REQ_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+const PRIME_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Whether instrument `id` primes onto the next plain hold of the cast trigger.
+fn primes_a_hold(id: u32) -> bool {
+    matches!(id, 1 | 3 | 6)
+}
+
+fn stamp_request() {
+    *INSTRUMENT_REQ_AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(std::time::Instant::now());
+}
+
 /// Ask the weave service to open an instrument (1 = teleport primed on a hold, 2 = whiteboard,
 /// 3 = the dial — its target rides in [`DIAL_TARGET`]).
 pub fn request_instrument(id: u32) {
+    stamp_request();
     INSTRUMENT_REQ.store(id, Ordering::SeqCst);
-}
-
-/// Does this platform run the live weave — the cast capture that turns a primed instrument into
-/// something on screen?
-///
-/// One answer, asked by the callers that are about to claim an instrument is on its way. The weave
-/// service is a Win32 raw-input capture today: off Windows its loop waits for prompts and does nothing
-/// else, so a request written into [`INSTRUMENT_REQ`] was read by nobody and the status line still said
-/// "primed". Five verbs reported success for an instrument that could not appear.
-#[must_use]
-pub fn instruments_live() -> bool {
-    cfg!(windows)
-}
-
-/// What to say instead, where they are not. Phrased as the sibling refusal (`glance::toggle`): what is
-/// missing, and what the platform does instead.
-#[must_use]
-pub fn instrument_refusal(what: &str) -> String {
-    format!(
-        "{what}: the live cast capture is Windows-only — the trigger still binds, and the {what} will work \
-         as soon as neuron drives this compositor directly; nothing on screen was opened"
-    )
 }
 
 /// The primed dial's target code, read when instrument 3 lands.
@@ -96,6 +91,7 @@ pub fn prime_dial(target: neuron::action::DialTarget) {
         },
         Ordering::SeqCst,
     );
+    stamp_request();
     INSTRUMENT_REQ.store(3, Ordering::SeqCst);
 }
 
@@ -412,6 +408,13 @@ fn live_weave(
     // its session directly; teleport narrows the slot set to ONE plain-hold slot — the exact same
     // capture/ghost/scry/commit flow below, just with the easiest possible entry.
     let request = INSTRUMENT_REQ.swap(0, Ordering::SeqCst);
+    let requested_at = *INSTRUMENT_REQ_AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A prime that sat out its whole wait (e.g. made while the editor held the trigger) is stale.
+    let prime_deadline = requested_at.filter(|_| primes_a_hold(request)).map(|at| at + PRIME_TTL);
+    if prime_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        post_status(weak, "the primed instrument timed out \u{2014} your trigger casts normally".into());
+        return;
+    }
 
     // ── KNOCKBACK coexistence ── the session owns ONLY its drum key, never the whole weave
     // service. Requests must keep flowing here even while it plays — recasting knockback IS the
@@ -615,6 +618,7 @@ fn live_weave(
         return;
     }
 
+    let prime_expired = std::cell::Cell::new(false);
     let cancel = || {
         crate::flight::pulse(crate::flight::organ::WEAVE);
         // HEARTBEAT the click-guard's deadman from the SAME pulse: if this predicate stops being
@@ -785,7 +789,10 @@ fn live_weave(
         // a "fire via the spine" rhythm just activated: end the capture AT ONCE (no drawing
         // session) so we inject Trigger::Cast right after — the rhythm IS the whole gesture.
         let c_fire = fire_taps.get().is_some();
-        let fired = verb_fired || c_prompt || c_editor || c_gen || c_instr || c_kb || c_stick || c_fire;
+        let c_expired = active.get() == u32::MAX
+            && prime_deadline.is_some_and(|d| std::time::Instant::now() >= d);
+        prime_expired.set(c_expired);
+        let fired = verb_fired || c_prompt || c_editor || c_gen || c_instr || c_kb || c_stick || c_fire || c_expired;
         if fired && std::env::var_os("NEURON_PROFILE").is_some() {
             eprintln!(
                 "[CANCEL] verb={verb_fired} prompt={c_prompt} editor={c_editor} gen={c_gen} instr={c_instr} kb={c_kb} stick={c_stick} (gen now={} loaded={gen})",
@@ -1030,6 +1037,9 @@ fn live_weave(
         }
         if active.get() == 3 {
             dial.borrow_mut().finish();
+        }
+        if prime_expired.get() {
+            post_status(weak, "the primed instrument timed out \u{2014} your trigger casts normally".into());
         }
         // cancelled (beacon/editor/reload) or ESC — never spin hot.
         neuron::knob::cancel();
@@ -1464,14 +1474,25 @@ pub(crate) mod audio_cache {
                 let mut topology = read_topology();
                 let mut topology_at = Instant::now();
                 let mut publish_topology = true;
+                let read = |c: &neuron::audio::VolumeCtl| Some((c.try_get_volume()?, c.try_get_mute()?));
                 loop {
                     if topology_at.elapsed() >= Duration::from_secs(2) {
                         topology = read_topology();
                         topology_at = Instant::now();
                         publish_topology = true;
                     }
-                    let out = topology.out_ctl.as_ref().map(|c| (c.get_volume(), c.get_mute()));
-                    let mic = topology.mic_ctl.as_ref().map(|c| (c.get_volume(), c.get_mute()));
+                    let mut out = topology.out_ctl.as_ref().map(read);
+                    let mut mic = topology.mic_ctl.as_ref().map(read);
+                    // A failed read means the endpoint went away (sleep, default-device change):
+                    // re-resolve now rather than publish a fake 0% until the next topology pass.
+                    if matches!(out, Some(None)) || matches!(mic, Some(None)) {
+                        topology = read_topology();
+                        topology_at = Instant::now();
+                        publish_topology = true;
+                        out = topology.out_ctl.as_ref().map(read);
+                        mic = topology.mic_ctl.as_ref().map(read);
+                    }
+                    let (out, mic) = (out.flatten(), mic.flatten());
                     let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if publish_topology {
                         *cache = topology.snap.clone();
@@ -1625,13 +1646,6 @@ fn wedge_view(a: &neuron::action::Action) -> crate::overlay::WedgeView {
             Some((title, false)) => mk(WedgeGlyph::Pin, "pin", Some(title), Tone::Plain, None),
             None => mk(WedgeGlyph::Pin, "pin", None, Tone::Inert, None),
         },
-        // FULLSCREEN is a TOGGLE like pin — the wedge says "windowed" (lit) on a fullscreen window
-        // and "fullscreen" otherwise, so it never claims "fullscreen" while a press would un-fullscreen.
-        Action::Fullscreen { pick } => match crate::wm::fullscreen_preview(*pick) {
-            Some((title, true)) => mk(WedgeGlyph::Pin, "windowed", Some(title), Tone::Active, None),
-            Some((title, false)) => mk(WedgeGlyph::Pin, "fullscreen", Some(title), Tone::Plain, None),
-            None => mk(WedgeGlyph::Pin, "fullscreen", None, Tone::Inert, None),
-        },
         Action::Kill { .. } => mk(WedgeGlyph::Banish, "kill", None, Tone::Off, None),
         // the echo wedge PREDICTS what it will replay — "echo → press [f]", never a black box.
         Action::Echo => mk(
@@ -1734,6 +1748,7 @@ fn wedge_view(a: &neuron::action::Action) -> crate::overlay::WedgeView {
         Action::ScrollStageCycle { .. } => {
             mk(WedgeGlyph::Scroll, "scroll", None, Tone::Plain, None)
         }
+        Action::GameMode => mk(WedgeGlyph::Key, "game mode", None, Tone::Plain, None),
         Action::Sequence { .. } => mk(WedgeGlyph::Key, "sequence", None, Tone::Plain, None),
         Action::Turbo { .. } => mk(WedgeGlyph::Key, "turbo", None, Tone::Plain, None),
         Action::Key { .. } | Action::MouseButton { .. } => {
@@ -2144,14 +2159,9 @@ fn present(
 
 /// Mirror the presented prompt (or its absence) into the UI: the header pill + the readout.
 fn mirror_active(weak: &slint::Weak<AppWindow>, shared: &Shared, p: Option<&Prompt>) {
-    let (active, text, hint, who) = match p {
-        Some(p) => (
-            true,
-            format!("{} \u{00b7} {}", p.macro_id, p.text),
-            "hold the cast trigger\n\u{2192} yes \u{00b7} \u{2190} no \u{00b7} \u{2195} pass".to_string(),
-            p.macro_id.clone(),
-        ),
-        None => (false, String::new(), String::new(), String::new()),
+    let (active, who) = match p {
+        Some(p) => (true, p.macro_id.clone()),
+        None => (false, String::new()),
     };
     let queued = {
         let (q, _) = &**shared;
@@ -2163,8 +2173,6 @@ fn mirror_active(weak: &slint::Weak<AppWindow>, shared: &Shared, p: Option<&Prom
         if let Some(app) = w.upgrade() {
             let st = app.global::<State>();
             st.set_beacon_active(active);
-            st.set_beacon_text(text.into());
-            st.set_beacon_hint(hint.into());
             st.set_beacon_macro(who.into());
             st.set_beacon_count(queued as i32);
             if active {
@@ -2198,8 +2206,6 @@ fn mirror_count(weak: &slint::Weak<AppWindow>, shared: &Shared) {
             st.set_beacon_count(queued as i32);
             if queued == 0 {
                 st.set_beacon_active(false);
-                st.set_beacon_text("".into());
-                st.set_beacon_hint("".into());
                 st.set_beacon_macro("".into());
             }
         }

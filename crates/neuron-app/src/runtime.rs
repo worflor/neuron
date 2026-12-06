@@ -28,7 +28,7 @@ use neuron::transport;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// A snapshot of one enumerated device's live state, ready to map into a `DeviceRow`.
 pub struct DeviceState {
@@ -91,6 +91,15 @@ pub struct DeviceState {
     /// hardware whose functional face already sits in the device list, so they moved out of the row
     /// model entirely and became one dim FOOTNOTE line: see `AppRuntime::unclaimed`.)
     pub adopting: bool,
+    /// Its definition was synthesized here (`devices/auto/`), not curated: neuron learned it on
+    /// its own and nobody has confirmed what works on it.
+    pub learned: bool,
+    /// The lamp a learned device's row draws for how its lighting settled
+    /// (`calibrate::LightingTrust::lamp`): 0 none.
+    pub lighting_trust: i32,
+    /// A learned keyboard the atlas knows has lighting, whose lighting never answered while it was
+    /// learned: it has no lighting controls and the row points at **check**.
+    pub lights_silent: bool,
 }
 
 /// One live lighting stream's controls, owned PER-DEVICE in [`AppRuntime::anim`]: the stop flag its
@@ -98,8 +107,27 @@ pub struct DeviceState {
 /// is just a `vitals` LAYER in the stack, not a bespoke paint-on-demand surface), so the fps slider
 /// always applies to whatever board is streaming.
 pub struct AnimStream {
+    target_pid: u16,
     pub stop: Arc<AtomicBool>,
     pub fps: Arc<AtomicU32>,
+    pub scene: Arc<Mutex<LocalSceneControl>>,
+    pub finished: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+pub struct LocalSceneControl {
+    handle: Option<neuron::pattern::LiveSceneHandle>,
+    pending: Option<(Vec<neuron::pattern::LayerDef>, neuron::pattern::TransitionHint)>,
+}
+
+/// Wait for device-owning workers to leave their device scopes before a new owner starts.
+pub fn await_lighting_stop(tokens: &[Arc<AtomicBool>]) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokens.iter().any(|done| !done.load(Ordering::Acquire)) {
+        if std::time::Instant::now() >= deadline { return Err("lighting owner did not acknowledge stop".into()); }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(())
 }
 
 /// Re-probe cadence for a pid that stayed unknown (e.g. a mouse deep-asleep at first probe — it
@@ -108,10 +136,12 @@ pub struct AnimStream {
 /// watch-timer gate) uses to decide a retry is coming due — so a silent unknown device keeps the
 /// timer alive just long enough to rescan once per window and adopt within ~a minute of waking.
 const SYNTH_RETRY: std::time::Duration = std::time::Duration::from_mins(1);
+/// The longest wait between adoption tries for a device that stays silent.
+const SYNTH_RETRY_MAX: std::time::Duration = std::time::Duration::from_mins(30);
 
 /// The resident runtime state. UI-thread owned (held in an `Rc<RefCell<_>>` by the glue).
 pub struct AppRuntime {
-    pub registry: Registry,
+    pub registry: std::sync::Arc<Registry>,
     pub bindings: Bindings,
     pub cast: CastConfig,
     pub vault: Vault,
@@ -140,6 +170,7 @@ pub struct AppRuntime {
     /// another's — including its identical twin on the same pid — and switching which board you're
     /// editing leaves the others streaming.
     pub anim: HashMap<String, AnimStream>,
+    retiring_lighting: HashMap<String, Vec<Arc<AtomicBool>>>,
     /// The fps the GUI slider shows for the SELECTED board (seeded on selection: legacy → 6, matrix →
     /// 30). On apply it SEEDS that board's stream fps; moving the slider re-paces the selected board's
     /// live stream. Each running stream owns its own fps copy (in `anim`), so re-pacing or selecting a
@@ -160,6 +191,9 @@ pub struct AppRuntime {
     /// that leaves enumeration is forgotten immediately (unplug → replug = the natural instant
     /// retry), which also resets its strikes.
     synth_attempted: HashMap<AdoptKey, (std::time::Instant, u32)>,
+    /// Why each attempted key's last adoption failed, written by the adoption worker. Drives the
+    /// placeholder row's words and whether, and when, the key is tried again.
+    synth_refused: Arc<std::sync::Mutex<HashMap<AdoptKey, neuron::synth::Refusal>>>,
     /// [`AdoptKey`]s whose adoption probe is RUNNING right now (inserted before the thread spawns,
     /// cleared by the thread when it finishes). Drives the transient "learning device…" row so
     /// a new device is visible the instant it's plugged in, not after the multi-second probe.
@@ -170,14 +204,16 @@ pub struct AppRuntime {
     /// Distinct from `synth_inflight`, which only drives the transient "learning…" row for a key's
     /// FIRST attempt: this set spans every attempt (first and retry) and gates spawning, not UI.
     synth_running: Arc<std::sync::Mutex<std::collections::HashSet<AdoptKey>>>,
-    /// Set by a finished adoption thread; the next scan tick reloads the registry so the newly
-    /// synthesized device appears without a restart.
+    /// Set by a finished adoption thread so the device page rescans; the registry itself reloads
+    /// on its own when the definition files change (see `neuron::registry::shared`).
     synth_dirty: Arc<AtomicBool>,
     /// Monotonic count of registry swaps — the def-identity half of the panel-seeding key
     /// (`seeded_key`). A reload means ANY def behind an unchanged unit id may have changed (the
     /// learning→real adoption flip, a user-edited devices/auto file), so a same-unit selection
     /// after a bump must re-seed. Bumped at every site that reassigns `self.registry`.
     pub registry_gen: u64,
+    /// The shared registry generation `registry` was taken at.
+    registry_seen: u64,
     /// The (unit, dialect, `registry_gen`) the inspector panel was last seeded for — the select
     /// path's reseed decision. The seed identity is the control PLANE (unit + family), not the bare
     /// unit: a selection reseeds iff this differs from the newly selected plane's key, which catches
@@ -220,16 +256,13 @@ pub fn scan_bg_finish() {
 }
 
 /// Adoption strikes at which a still-unrecognized, still-enumerated pid stops being merely retried
-/// and starts SURFACING as a dim "unresponsive · answered nothing" placeholder row. Three tries
-/// (~3 `SYNTH_RETRY` windows) is enough to distinguish "asleep, will wake" from "claimed but never
-/// answers" without flashing a scary row at every device that's briefly slow to first-probe.
+/// and starts SURFACING as a dim placeholder row, when its probe left no recorded reason. A
+/// recorded reason (silence included) shows from the first finished attempt.
 const UNRESPONSIVE_STRIKES: u32 = 3;
 
 impl AppRuntime {
     pub fn load() -> Self {
-        let registry = Registry::load().unwrap_or(Registry {
-            devices: Vec::new(),
-        });
+        let (registry, registry_seen) = neuron::registry::shared_with_generation();
         let mut profiles = Vec::new();
         let mut broken_profiles = Vec::new();
         for e in neuron::profile::load_all() {
@@ -287,13 +320,16 @@ impl AppRuntime {
             selected_unit: String::new(),
             selected_dialect: String::new(),
             anim: HashMap::new(),
+            retiring_lighting: HashMap::new(),
             light_fps: Arc::new(AtomicU32::new(30)),
             gaming_mode,
             synth_attempted: HashMap::new(),
+            synth_refused: Arc::new(std::sync::Mutex::new(HashMap::new())),
             synth_inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             synth_running: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             synth_dirty: Arc::new(AtomicBool::new(false)),
             registry_gen: 0,
+            registry_seen,
             seeded_key: None,
             healed_units: std::collections::HashSet::new(),
             unclaimed: Vec::new(),
@@ -301,9 +337,8 @@ impl AppRuntime {
     }
 
     /// A clone of the shared `synth_dirty` flag — the SAME `Arc<AtomicBool>` the adoption worker
-    /// sets. The first-light heal worker (in glue) sets it after rewriting an auto file, so the
-    /// next `scan_devices` reloads the registry, bumps `registry_gen`, and the seeded-key machinery
-    /// re-seeds every downstream panel — the exact reload chain a successful adoption already rides.
+    /// sets. The first-light heal worker (in glue) sets it after rewriting an auto file so the
+    /// device page rescans; the rewrite itself is what reloads the registry.
     pub fn synth_dirty_handle(&self) -> Arc<AtomicBool> {
         self.synth_dirty.clone()
     }
@@ -342,19 +377,17 @@ impl AppRuntime {
     /// Returns whether a reload actually happened, so the BACKGROUND completion path can tell
     /// that rows computed before this point were resolved against a now-stale registry.
     fn reload_registry_if_dirty(&mut self) -> bool {
-        if self.synth_dirty.swap(false, Ordering::SeqCst) {
-            if let Ok(reg) = Registry::load() {
-                self.registry = reg;
-                // A def behind an existing unit id may have changed (learning→real, edited auto
-                // file) — bump the generation so a same-unit selection re-seeds the panel.
-                self.registry_gen = self.registry_gen.wrapping_add(1);
-            }
-            // Keep the app-layer shared cache (hidwatch arming + glue capability gating) in step with
-            // this reload, so a freshly-adopted device's event pipe arms + gates without a restart.
-            crate::hidwatch::reload_registry();
+        let adopted = self.synth_dirty.swap(false, Ordering::SeqCst);
+        let (registry, generation) = neuron::registry::shared_with_generation();
+        if generation != self.registry_seen {
+            self.registry = registry;
+            self.registry_seen = generation;
+            // A def behind an existing unit id may have changed (learning→real, edited auto
+            // file) — bump the generation so a same-unit selection re-seeds the panel.
+            self.registry_gen = self.registry_gen.wrapping_add(1);
             return true;
         }
-        false
+        adopted
     }
 
     /// Fold a finished BACKGROUND scan (see [`scan_hardware`]) into `self` — the exact same
@@ -431,8 +464,19 @@ impl AppRuntime {
         //   (a) STRIKE rows — pids some dialect CLAIMED but whose probe never answered after
         //       UNRESPONSIVE_STRIKES retries. The attempted-ledger retains ONLY live+unrecognized
         //       pids, so an entry here is guaranteed still on the bus — no separate liveness check.
+        let refused = self.synth_refused.lock().map(|r| r.clone()).unwrap_or_default();
         for (&(family, pid), &(_, strikes)) in &self.synth_attempted {
-            if strikes < UNRESPONSIVE_STRIKES {
+            let why = refused.get(&(family, pid));
+            // Every recorded reason shows at once, silence included: a reason lands only when a
+            // probe has finished, so the row never sits beside its own "learning" row, and its words
+            // ("not answering yet") promise nothing. Without a reason the probe is still out or left
+            // none, which takes a few tries. A raw HID collection that isn't a keyboard isn't a device.
+            let show = match why {
+                Some(neuron::synth::Refusal::NotKeyboard) => false,
+                None => strikes >= UNRESPONSIVE_STRIKES,
+                Some(_) => true,
+            };
+            if !show {
                 continue;
             }
             // The key already CARRIES the claiming family (`key.0`), so the label no longer
@@ -449,7 +493,7 @@ impl AppRuntime {
                 name,
                 pid,
                 format!("unresponsive-{pid:04x}"),
-                format!("unresponsive · claimed by {family}, never answered"),
+                why.map_or_else(|| "not answering yet".to_string(), neuron::synth::Refusal::words),
                 // The plane's family is the claiming dialect (`key.0`) — a placeholder row carries
                 // it like a real row so its selection identity is complete even while inert.
                 family.to_string(),
@@ -503,6 +547,9 @@ impl AppRuntime {
         // Retain iff some enumerated pipe STILL yields this exact key AND the registry can't resolve
         // its pid — key-qualified so a twin family's pipe on the same pid can't keep a stale entry
         // alive (both parts preserved from the bare-pid retain: same-key liveness + still-unknown).
+        if let Ok(mut refused) = self.synth_refused.lock() {
+            refused.retain(|key, _| self.synth_attempted.contains_key(key));
+        }
         self.synth_attempted.retain(|key, _| {
             // Still-unknown is a FAMILY question (key.0 = the claiming dialect): a stale retry entry
             // survives only while a pipe still maps to this exact key AND that family is unadopted.
@@ -550,7 +597,7 @@ impl AppRuntime {
                 }
                 // A key that stayed silent retries on the slow cadence — WITHOUT the
                 // "learning…" row, so a never-answering pipe doesn't flash UI every minute.
-                Some((at, _strikes)) if now.duration_since(*at) >= SYNTH_RETRY => unknown.push(key),
+                Some((at, strikes)) if self.retry_due(key, *at, *strikes, now) => unknown.push(key),
                 Some(_) => {}
             }
         }
@@ -578,6 +625,7 @@ impl AppRuntime {
         running.extend(unknown.iter().copied());
         drop(running);
         let dirty = self.synth_dirty.clone();
+        let refused_sink = self.synth_refused.clone();
         let inflight = self.synth_inflight.clone();
         let running = self.synth_running.clone();
         let release_keys = unknown.clone(); // the worker consumes `unknown`; the guard needs its own
@@ -602,14 +650,51 @@ impl AppRuntime {
             // for a DIFFERENT key must not also probe — and double-write the auto file of — a key
             // this worker already owns. Keying on (dialect, pid) is what makes that scope precise
             // when two families share a pid: this worker's key never selects the other's pipe.
-            if let Ok(reg) = Registry::load() {
+            {
+                let reg = neuron::registry::shared();
                 if let Ok(a) = neuron::synth::adopt_keys(&reg, &unknown) {
+                    for b in &a.retired {
+                        eprintln!("[adopt] set aside an outdated generated file: {}", b.display());
+                    }
+                    if let Ok(mut refused) = refused_sink.lock() {
+                        for k in &unknown {
+                            refused.remove(k);
+                        }
+                        refused.extend(a.refused.iter().cloned());
+                    }
+                    if !a.refused.is_empty() {
+                        dirty.store(true, Ordering::SeqCst);
+                    }
                     if !a.adopted.is_empty() {
                         dirty.store(true, Ordering::SeqCst);
                     }
                 }
             }
         });
+    }
+
+    /// Forget a failed adoption so the next scan probes the key again at once, as on a replug:
+    /// its strikes, backoff and refusal reason reset. A probe still running is left to finish.
+    pub fn retry_adoption(&mut self, dialect: &str, pid: u16) {
+        self.synth_attempted.retain(|key, _| !(key.0 == dialect && key.1 == pid));
+        if let Ok(mut refused) = self.synth_refused.lock() {
+            refused.retain(|key, _| !(key.0 == dialect && key.1 == pid));
+        }
+    }
+
+    /// Is a failed key due another adoption try? Silence backs off from [`SYNTH_RETRY`] up to half an
+    /// hour; a reason another try can't change (a parrot board, a broken file) waits for a replug,
+    /// which forgets the key.
+    fn retry_due(&self, key: AdoptKey, at: std::time::Instant, strikes: u32, now: std::time::Instant) -> bool {
+        let definite = self
+            .synth_refused
+            .lock()
+            .is_ok_and(|r| r.get(&key).is_some_and(|why| !why.transient()));
+        if definite {
+            return false;
+        }
+        let wait = SYNTH_RETRY.saturating_mul(1 << strikes.saturating_sub(1).min(5)).min(SYNTH_RETRY_MAX);
+        now.duration_since(at) >= wait
     }
 
     /// Is an auto-adoption in flight, or its result not yet folded into the device list? The
@@ -636,8 +721,8 @@ impl AppRuntime {
         self.adoption_active()
             || self
                 .synth_attempted
-                .values()
-                .any(|(at, _strikes)| at.elapsed() >= SYNTH_RETRY)
+                .iter()
+                .any(|(key, (at, strikes))| self.retry_due(*key, *at, *strikes, std::time::Instant::now()))
     }
 
     /// Open the currently-selected device (or the first recognized one).
@@ -687,6 +772,12 @@ impl AppRuntime {
             &self.selected_dialect,
         )
         .map(|(def, _)| def.clone())
+    }
+
+    /// The def driving `pid` on `unit`, for work on a board that is not the selection.
+    pub fn def_at(&self, pid: u16, unit: &str) -> Option<DeviceDef> {
+        let infos = transport::enumerate().ok()?;
+        resolve_plane(&self.registry, &infos, pid, unit, "").map(|(def, _)| def.clone())
     }
 
     // ── performance setters (gated) ──────────────────────────────────────
@@ -889,14 +980,15 @@ impl AppRuntime {
         }
     }
 
-    /// Apply the in-game polling split (wired/dongle Hz) — verify-gated (`NEURON_INGAME_POLL_WRITE`).
-    pub fn apply_ingame_polling(&self, wired: u32, dongle: u32) -> String {
+    /// Apply the HyperPolling rate — verify-gated (`NEURON_INGAME_POLL_WRITE`). `set_in_game_polling`
+    /// ignores its dongle argument; 1000 fills that slot.
+    pub fn apply_ingame_polling(&self, wired: u32) -> String {
         if self.writes_paused() {
             return "writes paused".into();
         }
         match self.open_selected() {
-            Ok(d) => match neuron::writes::set_in_game_polling(&d, wired, dongle) {
-                Ok(()) => format!("in-game polling {wired}/{dongle} Hz"),
+            Ok(d) => match neuron::writes::set_in_game_polling(&d, wired, 1000) {
+                Ok(()) => format!("in-game polling {wired} Hz"),
                 Err(e) => format!("in-game polling [gated]: {e}"),
             },
             Err(e) => format!("no device: {e}"),
@@ -1041,7 +1133,7 @@ impl AppRuntime {
             .and_then(|d| d.lighting)
             .map(|l| match l.protocol {
                 neuron::lighting::Protocol::Legacy => (30, true),
-                neuron::lighting::Protocol::Matrix => (30, false),
+                _ => (30, false),
             })
     }
 
@@ -1083,46 +1175,62 @@ impl AppRuntime {
         defs: Vec<neuron::pattern::LayerDef>,
         pid: u16,
         unit: &str,
+        hint: neuron::pattern::TransitionHint,
         on_done: impl FnOnce(Option<String>, Arc<AtomicBool>) + Send + 'static,
     ) -> String {
         if self.writes_paused() {
             return "writes paused".into();
         }
-        if defs.is_empty() {
-            return "no layers".into();
+        if !crate::host::owns_surface(pid, unit) {
+            if let Some(existing) = self.anim.get(unit) {
+                if existing.target_pid == pid && !existing.stop.load(Ordering::SeqCst) {
+                    let Ok(mut scene) = existing.scene.lock() else { return "lighting control unavailable".into(); };
+                    if let Some(handle) = &scene.handle {
+                        return match handle.publish(defs, hint) {
+                            Ok(_) => "compositing".into(), Err(error) => format!("scene rejected: {error}"),
+                        };
+                    }
+                    scene.pending = Some((defs, hint));
+                    return "compositing".into();
+                }
+            }
         }
-        // Stop THIS board's prior LOCAL stream first — before EITHER pipe below — so a board that
-        // was streaming app-side when the host came up (the runtime host toggle) can't end up with
-        // both the old anim thread AND the host writer painting it: the exact double-writer race
-        // the host exists to kill. Other boards keep streaming.
         if let Some(a) = self.anim.remove(unit) {
             a.stop.store(true, Ordering::SeqCst);
+            self.retiring_lighting.entry(unit.into()).or_default().push(a.finished);
         }
-        // HOST INTEGRATION: when the protocol host owns this device's writer,
-        // the app must NOT stream on its own thread. Push the stack as the
-        // host's animated BASE layer instead — games/tools paint above it and
-        // it returns when they release. No app-side stream to reconcile, so
-        // on_done is skipped; the "compositing" indicator reads host::has_lighting.
-        if crate::host::active() {
-            let fps = self.light_fps.load(Ordering::Relaxed);
-            if crate::host::set_lighting(pid, unit, defs.clone(), fps) {
-                return "compositing (host)".into();
+        if crate::host::owns_surface(pid, unit) {
+            // Starting a hosted writer is prohibited until the previous local owner has ceased.
+            if self.retiring_lighting.get(unit).is_some_and(|tokens| tokens.iter().any(|done| !done.load(Ordering::Acquire))) {
+                return "lighting ownership handoff pending".into();
             }
-            // Device not bridged by the host — fall through to a local stream
-            // (defs still owned; the clone above is only spent on the host path).
+            return match crate::host::set_lighting(pid, unit, defs, self.light_fps.load(Ordering::Relaxed), hint) {
+                crate::host::LightingRoute::Hosted => "compositing (host)".into(),
+                _ => "host-owned lighting unavailable".into(),
+            };
         }
+        self.retiring_lighting.retain(|_, tokens| {
+            tokens.retain(|done| !done.load(Ordering::Acquire)); !tokens.is_empty()
+        });
+        let prior = self.retiring_lighting.get(unit).cloned().unwrap_or_default();
         let stop = Arc::new(AtomicBool::new(false));
         // this stream's OWN fps copy, seeded from the GUI's current value — so re-pacing or selecting
         // another board can never change THIS stream's speed.
         let fps_src = Arc::new(AtomicU32::new(self.light_fps.load(Ordering::Relaxed)));
+        let scene = Arc::new(Mutex::new(LocalSceneControl::default()));
+        let finished = Arc::new(AtomicBool::new(false));
         self.anim.insert(
             unit.to_string(),
             AnimStream {
+                target_pid: pid,
                 stop: stop.clone(),
                 fps: fps_src.clone(),
+                scene: scene.clone(),
+                finished: finished.clone(),
             },
         );
         let unit = unit.to_string();
+        let scene_control = scene;
         // `on_done` (glue) is the SOLE cleanup authority: it removes this board's `anim` entry and
         // clears the "compositing" indicator. The worker returns its outcome and `done` calls
         // `on_done` exactly once — with the real error, a synthesized error on spawn refusal, or
@@ -1134,7 +1242,10 @@ impl AppRuntime {
             "neuron-runtime-anim",
             move || {
             let outcome: Result<(), String> = (|| {
-                let reg = Registry::load().map_err(|e| format!("registry: {e}"))?;
+                await_lighting_stop(&prior)?;
+                if stop.load(Ordering::SeqCst) || neuron::writes::writes_paused() { return Ok(()); }
+                if crate::host::owns_surface(pid, &unit) { return Err("surface ownership changed before local start".into()); }
+                let reg = neuron::registry::shared();
                 let infos = transport::enumerate().map_err(|e| format!("enumerate: {e}"))?;
                 for i in &infos {
                     // find_for_pipe: the family-aware control-pipe def, so a two-family unit streams
@@ -1150,14 +1261,38 @@ impl AppRuntime {
                                 .lighting
                                 .clone()
                                 .ok_or_else(|| "device has no lighting".to_string())?;
-                            let mut comp = neuron::pattern::Compositor::from_defs(&defs);
-                            let lights = Lights::new(&d, ldef);
+                            let target = neuron::pattern::SurfaceIdentity { pid: i.pid, unit: i.instance(), plane: "base".into(), dimensions: (ldef.rows, ldef.cols) };
+                            let mut live = neuron::pattern::LiveComposite::new(target, defs.clone()).map_err(|e| format!("scene: {e:?}"))?;
+                            {
+                                let mut scene = scene_control.lock().map_err(|_| "lighting control unavailable")?;
+                                if let Some((pending, hint)) = scene.pending.take() { live.handle().publish(pending, hint)?; }
+                                scene.handle = Some(live.handle());
+                            }
+                            let health = Arc::new(neuron::lighting::StreamHealth::default());
+                            let lit_unit = i.instance();
+                            let report_unit = lit_unit.clone();
+                            health.on_change(move |refused| crate::glue::set_light_refused(&report_unit, refused));
+                            // The lamp clears however the stream ends, a panic included.
+                            struct ClearLamp(String);
+                            impl Drop for ClearLamp {
+                                fn drop(&mut self) {
+                                    crate::glue::set_light_refused(&self.0, false);
+                                }
+                            }
+                            let _clear_lamp = ClearLamp(lit_unit);
+                            let lights = Lights::new(&d, ldef).with_health(health);
                             let streamed = lights
-                                // LIVE fps: read the shared atomic each frame so the GUI's fps
-                                // control re-paces this running composite without a restart.
-                                .animate(&mut comp, || fps_src.load(Ordering::Relaxed), 86_400, || {
-                                    stop.load(Ordering::SeqCst) || neuron::writes::writes_paused()
-                                })
+                                .animate_frames(
+                                    || fps_src.load(Ordering::Relaxed),
+                                    |now, fps| {
+                                        let cycle = neuron::pattern::quantized_time(now, fps);
+                                        live.render_cycle(cycle, now, cycle).map(|frame| frame.pixels.clone()).map_err(anyhow::Error::msg)
+                                    },
+                                    86_400,
+                                    || {
+                                        stop.load(Ordering::SeqCst) || neuron::writes::writes_paused()
+                                    },
+                                )
                                 .map_err(|e| format!("animate: {e}"));
                             // CUSTODY RELEASE (the DPI-16000 trap): streaming lighting holds this board
                             // in driver mode (every write flips it via ensure_custody), which defers its
@@ -1174,7 +1309,7 @@ impl AppRuntime {
                             // painting it. Also skipped under the writes-paused kill-switch — the
                             // stream ALSO exits on pause, and a paused state must freeze every device
                             // write (exit-restore + the next wake-reassert still cover the lease).
-                            if !crate::host::active() && !neuron::writes::writes_paused() {
+                            if !crate::host::owns_surface(pid, &unit) && !neuron::writes::writes_paused() {
                                 let _ = d.release_custody();
                             }
                             return streamed;
@@ -1187,6 +1322,7 @@ impl AppRuntime {
             },
             move |res| {
                 // res: Some(err_opt) = worker ran; None = thread refused or panicked.
+                finished.store(true, Ordering::Release);
                 let err = res.unwrap_or_else(|| Some("lighting thread could not start".into()));
                 on_done(err, stop_for_done);
             },
@@ -1207,19 +1343,47 @@ impl AppRuntime {
         }
         if let Some(a) = self.anim.remove(unit) {
             a.stop.store(true, Ordering::SeqCst);
+            self.retiring_lighting.entry(unit.into()).or_default().push(a.finished);
         }
     }
 
     /// Stop EVERY live lighting stream (the writes-paused kill-switch / shutdown).
     pub fn stop_all_animation(&mut self) {
-        for (_, a) in self.anim.drain() {
+        for (unit, a) in self.anim.drain() {
             a.stop.store(true, Ordering::SeqCst);
+            self.retiring_lighting.entry(unit).or_default().push(a.finished);
         }
         // Host-owned base layers are streams too — composited through the arbiter, not this map —
         // so the global stop must drop them as well, or a host-managed board would sail through
         // the kill-switch/Observe transition with its last frame latched while every local stream
         // was cut. Mirrors `stop_animation`'s per-board `clear_lighting`; no-op when host inactive.
         crate::host::clear_all_lighting();
+    }
+
+    #[cfg(test)]
+    pub fn install_live_fixture(&mut self, live: &neuron::pattern::LiveComposite) {
+        let handle = live.handle();
+        let unit = handle.target().unit.clone();
+        self.anim.insert(unit, AnimStream {
+            target_pid: handle.target().pid,
+            stop: Arc::new(AtomicBool::new(false)), fps: Arc::new(AtomicU32::new(30)),
+            scene: Arc::new(Mutex::new(LocalSceneControl { handle: Some(handle), pending: None })),
+            finished: Arc::new(AtomicBool::new(true)),
+        });
+    }
+
+    pub fn lighting_stop_tokens(&self) -> Vec<Arc<AtomicBool>> {
+        self.retiring_lighting.values().flatten().cloned().collect()
+    }
+
+    pub fn base_scene(&self, pid: u16, unit: &str) -> Option<neuron::pattern::LiveSceneHandle> {
+        if let Some(scene) = crate::host::base_scene(pid, unit) { return Some(scene); }
+        self.anim.get(unit)?.scene.lock().ok()?.handle.clone()
+    }
+
+    #[cfg(test)]
+    pub fn base_frame(&self, pid: u16, unit: &str) -> Option<Arc<neuron::pattern::BaseFrame>> {
+        self.base_scene(pid, unit)?.latest()
     }
 
     /// Is this board's lighting stream currently live? (Host base counts — the app
@@ -1381,10 +1545,26 @@ impl AppRuntime {
             &self.selected_dialect,
         );
 
-        // The UI slider values are fallbacks only — applied where the device did not answer.
-        p.dpi = p.dpi.or(Some(dpi));
-        p.polling_hz = p.polling_hz.or(Some(hz));
-        p.brightness = p.brightness.or(Some(brightness));
+        // The UI slider values are fallbacks only, applied where the device did not answer, and only
+        // for a setting the selected device has: a keyboard's profile must not carry the DPI and
+        // polling sliders left over from the mouse viewed before it.
+        use neuron::registry::Capability;
+        let selected_has = |cap: Capability| {
+            self.registry
+                .devices
+                .iter()
+                .filter(|d| self.selected_pid == 0 || d.product_ids().any(|p| p == self.selected_pid))
+                .any(|d| d.supports(cap))
+        };
+        if selected_has(Capability::SetDpi) {
+            p.dpi = p.dpi.or(Some(dpi));
+        }
+        if selected_has(Capability::SetPolling) {
+            p.polling_hz = p.polling_hz.or(Some(hz));
+        }
+        if selected_has(Capability::SetBrightness) {
+            p.brightness = p.brightness.or(Some(brightness));
+        }
 
         // capture_from_devices can't synthesize a LayerDef stack from raw effect registers, so the
         // caller hands us the LIVE compositor stack — that's what gets saved as this profile's lighting.
@@ -1411,7 +1591,10 @@ impl AppRuntime {
                 // Compare against the PROCESS-WIDE cursor too, not just our display copy: an
                 // async apply updates the cell on its worker before this copy catches up, and
                 // a delete landing in that window used to leave the cell dangling.
-                if self.active_profile == name || neuron::profile::active() == name {
+                let key = neuron::profile::Profile::file_key(name);
+                if neuron::profile::Profile::file_key(&self.active_profile) == key
+                    || neuron::profile::Profile::file_key(&neuron::profile::active()) == key
+                {
                     self.active_profile = "—".into();
                     neuron::profile::set_active("");
                     // The profile is gone, so its host-side key suppression must go with it.
@@ -1811,7 +1994,7 @@ pub fn pending_diagnostic_stations() -> Vec<DiagProbe> {
 /// first paint on activation. Each sub-read is best-effort — an asleep mouse falls back to stage 0 /
 /// last-known charge rather than aborting.
 fn publish_source_vitals(forced: bool) {
-    let Ok(reg) = Registry::load() else { return };
+    let reg = neuron::registry::shared();
     let Ok(infos) = transport::enumerate() else { return };
     // Candidate control interfaces, then the LOWEST instance wins — enumeration order is not
     // stable, and with two identical battery mice an order-dependent pick would alternate which
@@ -1940,9 +2123,7 @@ pub struct PerfSnapshot {
 /// (`io_gate`), same as every other getter path.
 pub fn read_perf_snapshot(pid: u16, unit: &str, dialect: &str) -> PerfSnapshot {
     let mut snap = PerfSnapshot::default();
-    let Ok(reg) = Registry::load() else {
-        return snap;
-    };
+    let reg = neuron::registry::shared();
     let Ok(infos) = transport::enumerate() else {
         return snap;
     };
@@ -1955,6 +2136,10 @@ pub fn read_perf_snapshot(pid: u16, unit: &str, dialect: &str) -> PerfSnapshot {
     let Some((def, i)) = resolve_plane(&reg, &infos, pid, unit, dialect) else {
         return snap;
     };
+    // Every read below is a razer_report getter (power, DPI table, lift-off, game mode).
+    if !neuron::dialect::speaks_razer_codes(&def.dialect) {
+        return snap;
+    }
     let Ok(d) = Device::open_path(def.clone(), i.pid, &i.path) else {
         return snap;
     };
@@ -2069,6 +2254,9 @@ fn learning_row(i: &transport::HidDeviceInfo, family: &str, instance: String) ->
         cap_plate: false,
         cap_game_mode: false,
         adopting: true,
+        learned: false,
+        lighting_trust: 0,
+        lights_silent: false,
     }
 }
 
@@ -2119,6 +2307,9 @@ fn placeholder_row(
         cap_plate: false,
         cap_game_mode: false,
         adopting: true,
+        learned: false,
+        lighting_trust: 0,
+        lights_silent: false,
     }
 }
 
@@ -2217,9 +2408,7 @@ fn scan_units(registry: &Registry, infos: &[transport::HidDeviceInfo]) -> Vec<De
 /// that calls this, then folds the result in via `AppRuntime::finish_background_scan` once it
 /// hops back to the UI thread (`slint::invoke_from_event_loop`).
 pub fn scan_hardware() -> Option<(Vec<transport::HidDeviceInfo>, Vec<DeviceState>)> {
-    let registry = Registry::load().unwrap_or(Registry {
-        devices: Vec::new(),
-    });
+    let registry = neuron::registry::shared();
     let infos = transport::enumerate().ok()?;
     let out = scan_units(&registry, &infos);
     Some((infos, out))
@@ -2264,10 +2453,15 @@ fn read_device_state(
         cap_bright_set: def.supports(neuron::registry::Capability::SetBrightness),
         cap_scroll: def.supports(neuron::registry::Capability::SetScrollStage),
         cap_store: def.supports(neuron::registry::Capability::Storage),
-        cap_idle: def.supports(neuron::registry::Capability::Battery),
+        // The sleep timer is a razer_report power-class write; a battery alone doesn't make one.
+        cap_idle: def.supports(neuron::registry::Capability::Battery)
+            && neuron::dialect::speaks_razer_codes(&def.dialect),
         cap_plate: def.has_side_plates(),
         cap_game_mode: def.supports(neuron::registry::Capability::SetGameMode),
         adopting: false,
+        learned: def.origin == neuron::registry::DefOrigin::Auto,
+        lighting_trust: neuron::calibrate::lighting_trust(def).map_or(0, neuron::calibrate::LightingTrust::lamp),
+        lights_silent: neuron::synth::lighting_went_unanswered(def),
     };
     // Park this device's host lighting writer for the whole getter sweep —
     // without the gate, streaming frames clobber every getter's pending reply
@@ -2291,6 +2485,7 @@ fn read_device_state(
         if let Ok(br) = cap::brightness_percent(&d) {
             st.brightness = format!("{br}%");
             st.brightness_n = Some(br);
+            st.connected = true; // a QMK board answers brightness and nothing above
         }
         if let Ok(b) = cap::battery_percent(&d) {
             // charge falls back to the LAST-KNOWN state on a read blip (never a phantom "unplugged"),
@@ -2302,6 +2497,7 @@ fn read_device_state(
             st.charging = charging;
             st.battery = format!("{b}%");
             st.battery_frac = Some((f32::from(b) / 100.0).clamp(0.0, 1.0));
+            st.connected = true;
             // passive scan (from_event = false): feed the edge-detector off this read we already
             // did — but only from the one designated unit per pid (the detector is pid-keyed;
             // two twins feeding it would interleave two batteries and fabricate edges).
@@ -2352,6 +2548,9 @@ fn icon_for(def: &DeviceDef) -> &'static str {
 fn snapshot_device(def: &DeviceDef, pid: u16, path: &transport::DevicePath) -> String {
     use neuron::backup::{GetterSnap, IfaceSnap, Snapshot};
     use neuron::discover;
+    if !neuron::dialect::speaks_razer_codes(&def.dialect) {
+        return format!("backup reads razer_report getters; {} speaks {}", def.name, def.dialect);
+    }
     let Ok(d) = Device::open_path(def.clone(), pid, path) else {
         return "device unreachable".into();
     };
@@ -2407,6 +2606,50 @@ fn snapshot_device(def: &DeviceDef, pid: u16, path: &transport::DevicePath) -> S
 mod tests {
     use super::*;
 
+    #[test]
+    fn local_scene_edits_reuse_controls_and_preview_reads_never_drive_simulation() {
+        let _cwd = crate::testsupport::cwd_guard("local_scene_updates");
+        let mut rt = AppRuntime::load();
+        let target = neuron::pattern::SurfaceIdentity { pid: 0x0226, unit: "fixture-unit".into(), plane: "base".into(), dimensions: (1, 2) };
+        let mut live = neuron::pattern::LiveComposite::new(target, vec![neuron::pattern::LayerDef::default()]).unwrap();
+        let handle = live.handle();
+        let stop = Arc::new(AtomicBool::new(false));
+        let fps = Arc::new(AtomicU32::new(30));
+        let scene = Arc::new(Mutex::new(LocalSceneControl { handle: Some(handle), pending: None }));
+        rt.anim.insert("fixture-unit".into(), AnimStream { target_pid: 0x0226, stop: stop.clone(), fps: fps.clone(), scene: scene.clone(), finished: Arc::new(AtomicBool::new(false)) });
+        for blue in 1..100 {
+            let defs = vec![neuron::pattern::LayerDef { spectrum: neuron::spectrum::Spectrum::solid(Rgb::new(0, 0, blue)), ..Default::default() }];
+            assert_eq!(rt.start_layers(defs, 0x0226, "fixture-unit", neuron::pattern::TransitionHint::Edit, |_, _| panic!("ordinary update started a worker")), "compositing");
+        }
+        assert!(Arc::ptr_eq(&rt.anim["fixture-unit"].stop, &stop));
+        assert!(Arc::ptr_eq(&rt.anim["fixture-unit"].fps, &fps));
+        assert!(Arc::ptr_eq(&rt.anim["fixture-unit"].scene, &scene));
+        let t = std::time::Duration::ZERO;
+        let emitted = live.render_cycle(t, t, t).unwrap();
+        assert_eq!(emitted.accepted_scene_revision, 99);
+        for _ in 0..100 { assert_eq!(rt.base_frame(0x0226, "fixture-unit").unwrap().frame_id, 1); }
+        assert!(rt.base_frame(0x0226, "other-unit").is_none());
+        assert_eq!(emitted.pixels[0], Rgb::new(0, 0, 99));
+        let done = Arc::new(AtomicBool::new(true));
+        assert!(await_lighting_stop(&[done]).is_ok());
+    }
+
+    #[test]
+    fn retry_adoption_forgets_strikes_and_reason_for_that_key_only() {
+        let _cwd = crate::testsupport::cwd_guard("retry_adoption_forgets");
+        let mut rt = AppRuntime::load();
+        let (mine, other) = (("razer", 0x7777u16), ("razer", 0x7778u16));
+        let now = std::time::Instant::now();
+        for key in [mine, other] {
+            rt.synth_attempted.insert(key, (now, 4));
+            rt.synth_refused.lock().unwrap().insert(key, neuron::synth::Refusal::Silent);
+        }
+        rt.retry_adoption("razer", 0x7777);
+        assert!(!rt.synth_attempted.contains_key(&mine));
+        assert!(!rt.synth_refused.lock().unwrap().contains_key(&mine));
+        assert!(rt.synth_attempted.contains_key(&other) && rt.synth_refused.lock().unwrap().contains_key(&other));
+    }
+
     /// The stale-rows race (review finding, 2026-07-09): an adoption finishing while a background
     /// scan is in flight sets `synth_dirty` AFTER the worker resolved its rows against the old
     /// registry. `finish_background_scan` must SAY SO (stale = true) so its caller re-kicks one
@@ -2415,6 +2658,7 @@ mod tests {
     /// true; clean completion → stale false (no infinite re-kick loop).
     #[test]
     fn background_scan_reports_stale_rows_when_an_adoption_landed_mid_flight() {
+        let _cwd = crate::testsupport::cwd_guard("background_scan_stale_rows");
         let mut rt = AppRuntime::load();
         // adoption lands mid-flight: the worker has computed rows, then this flag flips.
         rt.synth_dirty.store(true, Ordering::SeqCst);

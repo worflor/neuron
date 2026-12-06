@@ -112,10 +112,10 @@ thread_local! {
 
 /// RAII guard returned by [`suppress_key_reads`]: live key reads on THIS thread report UP until it
 /// drops (panic-safe). Scope it around a hot render that does not need real key state.
-pub struct KeyReadGuard(());
+pub struct KeyReadGuard(bool, std::marker::PhantomData<std::rc::Rc<()>>);
 impl Drop for KeyReadGuard {
     fn drop(&mut self) {
-        SUPPRESS_KEY_READS.with(|s| s.set(false));
+        SUPPRESS_KEY_READS.with(|s| s.set(self.0));
     }
 }
 
@@ -124,12 +124,61 @@ impl Drop for KeyReadGuard {
 /// syscalls entirely. See [`SUPPRESS_KEY_READS`].
 #[must_use]
 pub fn suppress_key_reads() -> KeyReadGuard {
-    SUPPRESS_KEY_READS.with(|s| s.set(true));
-    KeyReadGuard(())
+    KeyReadGuard(SUPPRESS_KEY_READS.with(|s| s.replace(true)), std::marker::PhantomData)
 }
 
 pub(crate) fn key_reads_suppressed() -> bool {
     SUPPRESS_KEY_READS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn key_reads_scripted() -> bool {
+    SCRIPTED_KEYS.with(|s| s.borrow().is_some())
+}
+
+thread_local! {
+    /// While set on a thread, [`key_down`] and [`macro_key_down`] report this down-state instead of
+    /// the OS's. Lets an offline renderer drive the live-input patterns from a recorded or authored
+    /// key script; it only changes what a read returns and never synthesizes input.
+    static SCRIPTED_KEYS: std::cell::RefCell<Option<[bool; 256]>> = const { std::cell::RefCell::new(None) };
+}
+
+/// RAII guard returned by [`script_key_reads`]: key reads on THIS thread return the scripted state
+/// until it drops. Every key starts UP.
+pub struct ScriptedKeys(());
+
+impl ScriptedKeys {
+    /// Set one virtual-key's scripted state. Out-of-range keys are ignored.
+    pub fn set(&self, vk: i32, down: bool) {
+        if let Ok(i) = usize::try_from(vk) {
+            SCRIPTED_KEYS.with(|s| {
+                if let Some(keys) = s.borrow_mut().as_mut() {
+                    if let Some(slot) = keys.get_mut(i) {
+                        *slot = down;
+                    }
+                }
+            });
+        }
+    }
+}
+
+impl Drop for ScriptedKeys {
+    fn drop(&mut self) {
+        SCRIPTED_KEYS.with(|s| *s.borrow_mut() = None);
+    }
+}
+
+/// Replace live key reads on the current thread with a scripted state for the guard's lifetime.
+/// Macro keys read as UP while it is active.
+#[must_use]
+pub fn script_key_reads() -> ScriptedKeys {
+    SCRIPTED_KEYS.with(|s| *s.borrow_mut() = Some([false; 256]));
+    ScriptedKeys(())
+}
+
+fn scripted_key(vk: i32) -> Option<bool> {
+    SCRIPTED_KEYS.with(|s| {
+        s.borrow().as_ref().map(|keys| usize::try_from(vk).ok().and_then(|i| keys.get(i).copied()).unwrap_or(false))
+    })
 }
 
 /// Read the current pressed state of one virtual-key. Reads only (never injects), so it is safe
@@ -141,20 +190,24 @@ pub fn key_down(vk: i32) -> bool {
     if SUPPRESS_KEY_READS.with(std::cell::Cell::get) {
         return false;
     }
+    if let Some(down) = scripted_key(vk) {
+        return down;
+    }
+    // the suite never reads the real keyboard: a key held while it runs would change what it checks
+    if cfg!(test) {
+        return false;
+    }
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     // SAFETY: GetAsyncKeyState is a pure read of the async key state for a valid VK in 0..256.
     unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
 }
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 pub fn key_down(vk: i32) -> bool {
-    if SUPPRESS_KEY_READS.with(std::cell::Cell::get) {
+    if SUPPRESS_KEY_READS.with(|s| s.get()) {
         return false;
     }
-    crate::linux_input::physical_key_down(vk)
+    scripted_key(vk).unwrap_or(false)
 }
-
-#[cfg(not(any(windows, target_os = "linux")))]
-pub fn key_down(_vk: i32) -> bool { false }
 
 /// Held-state bitmask for the Razer macro keys — bit `i` = the i-th macro key (M(i+1)) currently held.
 /// The macro keys arrive on Razer's Driver-Mode `0x04` HID report (decoded by `neuron-app::macrokeys`),
@@ -361,7 +414,7 @@ pub fn set_macro_held(mask: u8) {
 /// suppression `key_down` honours, so the lighting tile-grid thumbnails skip the macro scan too. `i ≥ 8`
 /// is always `false` (the mask is 8 bits). Pure read of shared state — safe regardless of the input gate.
 pub fn macro_key_down(i: usize) -> bool {
-    if SUPPRESS_KEY_READS.with(std::cell::Cell::get) {
+    if SUPPRESS_KEY_READS.with(std::cell::Cell::get) || SCRIPTED_KEYS.with(|s| s.borrow().is_some()) {
         return false;
     }
     i < 8 && (MACRO_HELD.load(std::sync::atomic::Ordering::Relaxed) & (1 << i)) != 0
@@ -369,7 +422,7 @@ pub fn macro_key_down(i: usize) -> bool {
 
 /// Snapshot which of all 256 virtual-keys are currently down — the *baseline* a capture starts
 /// from, so a key already held when capture begins is ignored (we only detect a fresh press).
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn baseline() -> [bool; 256] {
     let mut b = [false; 256];
     for (vk, slot) in b.iter_mut().enumerate() {
@@ -383,18 +436,18 @@ fn baseline() -> [bool; 256] {
 /// the capture, e.g. the user closed the bind dialog). Keys already held when capture starts are
 /// ignored (baseline-then-detect). The GUI's press-to-bind owns an `Arc<AtomicBool>` and clones it
 /// into the capture worker. Blocking; run on a worker thread in a GUI.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 pub fn capture_keypress_until(stop: &std::sync::atomic::AtomicBool) -> Option<i32> {
     capture_filtered_until(stop, |_| true)
 }
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(windows))]
 pub fn capture_keypress_until(_stop: &std::sync::atomic::AtomicBool) -> Option<i32> {
     None
 }
 
 /// Core capture loop: snapshot the baseline, then poll until a key passing `accept` transitions
 /// down (returns its VK), ESC is pressed, or `stop` is set (both return `None`).
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn capture_filtered_until(
     stop: &std::sync::atomic::AtomicBool,
     accept: impl Fn(i32) -> bool,
@@ -418,6 +471,27 @@ fn capture_filtered_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scripted_key_reads_report_the_script_and_clear_on_drop() {
+        {
+            let keys = script_key_reads();
+            assert!(!key_down(0x41));
+            keys.set(0x41, true);
+            keys.set(300, true);
+            assert!(key_down(0x41));
+            assert!(!key_down(0x42));
+            assert!(!macro_key_down(0));
+            keys.set(0x41, false);
+            assert!(!key_down(0x41));
+            keys.set(0x41, true);
+        }
+        assert!(SCRIPTED_KEYS.with(|s| s.borrow().is_none()));
+        let _quiet = suppress_key_reads();
+        let keys = script_key_reads();
+        keys.set(0x41, true);
+        assert!(!key_down(0x41), "suppression outranks a script");
+    }
 
     #[test]
     fn key_observation_readers_attach_at_head_are_independent_and_report_overflow() {
@@ -447,11 +521,11 @@ mod tests {
         let mut ring = ObservationRing { events: std::collections::VecDeque::new(), sequence: 0, dropped: 0 };
         let mut cursor = ring.sequence;
         ring.push(None, 0x07, 0x05, true, 1.0);
-        assert_eq!(ring.read(&mut cursor, true).0, []);
-        assert_eq!(ring.read(&mut cursor, false).0, []);
+        assert!(ring.read(&mut cursor, true).0.is_empty());
+        assert!(ring.read(&mut cursor, false).0.is_empty());
         ring.push(None, 0x07, 0x06, true, 2.0);
-        assert_eq!(ring.read(&mut cursor, true).0, []);
-        assert_eq!(ring.read(&mut cursor, false).0, []);
+        assert!(ring.read(&mut cursor, true).0.is_empty());
+        assert!(ring.read(&mut cursor, false).0.is_empty());
     }
 
     #[test]
@@ -514,5 +588,20 @@ mod tests {
             assert_eq!(WaitForSingleObject(first.handle(), 0), WAIT_OBJECT_0);
             assert_eq!(WaitForSingleObject(second.handle(), 0), WAIT_OBJECT_0);
         }
+    }
+}
+
+#[cfg(test)]
+mod scoped_key_read_tests {
+    use super::*;
+    #[test]
+    fn nested_suppression_restores_the_outer_guard_after_unwind() {
+        let script = script_key_reads(); script.set(0x41, true);
+        assert!(key_down(0x41));
+        let outer = suppress_key_reads();
+        let _ = std::panic::catch_unwind(|| { let _inner = suppress_key_reads(); panic!("failed preview"); });
+        assert!(!key_down(0x41));
+        drop(outer);
+        assert!(key_down(0x41));
     }
 }

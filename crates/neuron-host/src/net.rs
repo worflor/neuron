@@ -337,6 +337,11 @@ fn serve_conn(
 /// (nonblocking accept polled ≤50ms, connections bounded by a 100ms read timeout plus a 500ms
 /// write timeout).
 const CHROMA_SERVER_DROP_DEADLINE: Duration = Duration::from_secs(1);
+/// How long a Chroma connection may sit between requests before its slot is given back. Clients
+/// reconnect on a closed keep-alive socket; the 15 s session lease is unaffected.
+const CHROMA_KEEPALIVE_IDLE: Duration = Duration::from_mins(1);
+/// How long half a request may wait for the rest of it.
+const CHROMA_PARTIAL_IDLE: Duration = Duration::from_secs(10);
 
 pub struct ChromaHttpServer {
     stop: Arc<AtomicBool>,
@@ -452,7 +457,8 @@ fn serve_chroma_conn(
     let _ = stream.set_nodelay(true);
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
-    // Keep-alive loop: serve requests until EOF/error/stop. Session lifecycle
+    let mut last_byte = Instant::now();
+    // Keep-alive loop: serve requests until EOF/error/stop/idle. Session lifecycle
     // is the lease, not this socket.
     'conn: loop {
         // Read until a full header block is buffered.
@@ -460,20 +466,47 @@ fn serve_chroma_conn(
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            if let Some(parsed) = parse_http_request(&buf) {
-                break parsed;
+            match parse_http_request(&buf) {
+                Ok(Some(parsed)) => break parsed,
+                Ok(None) => {}
+                Err(()) => {
+                    let resp = HttpResponse { status: 400, body: "{\"result\":400}".into() };
+                    let _ = write_http_response(&mut stream, &resp);
+                    return;
+                }
             }
             if buf.len() > (1 << 20) {
                 return; // hostile/corrupt request — drop the connection
             }
+            // A connection that stopped talking gives its client slot back: half a request
+            // after a short wait, an idle keep-alive socket after a longer one.
+            let idle = if buf.is_empty() { CHROMA_KEEPALIVE_IDLE } else { CHROMA_PARTIAL_IDLE };
+            if last_byte.elapsed() > idle {
+                return;
+            }
             match stream.read(&mut chunk) {
                 Ok(0) => return, // EOF between requests: normal
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    last_byte = Instant::now();
+                }
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
                 Err(_) => return,
             }
         };
         buf.drain(..consumed);
+
+        // A page that DNS-rebinds its own name onto 127.0.0.1 becomes same-origin with this server
+        // and could drive and read every session; its requests still carry that foreign Host.
+        if !host_is_loopback(req.host.as_deref()) {
+            handle.publish(
+                "host.chroma.http",
+                Value::Text(format!("{} {} -> 403 foreign host", req.method, req.path)),
+            );
+            let resp = HttpResponse { status: 403, body: "{\"result\":403}".into() };
+            let _ = write_http_response(&mut stream, &resp);
+            return;
+        }
 
         let resp = {
             let mut srv = server.lock().unwrap_or_else(PoisonError::into_inner);
@@ -494,39 +527,67 @@ fn serve_chroma_conn(
     }
 }
 
-/// Parse one HTTP/1.1 request from the front of `buf`. Returns the request
-/// and how many bytes it consumed, or None if incomplete. Minimal by design:
-/// request line + headers (only Content-Length matters) + exact-length body.
-fn parse_http_request(buf: &[u8]) -> Option<(HttpRequest, usize)> {
-    let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
-    let head = std::str::from_utf8(&buf[..header_end]).ok()?;
+/// Parse one HTTP/1.1 request from the front of `buf`. Returns the request and how many bytes it
+/// consumed, `Ok(None)` while incomplete, or `Err` for a head that can never become a request
+/// (non-UTF-8, no request line, a Content-Length that isn't a number or is over the cap, or a
+/// chunked body this server doesn't frame). Minimal by design: request line + headers (only
+/// Content-Length and Host matter) + exact-length body.
+fn parse_http_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, ()> {
+    let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4) else {
+        return Ok(None);
+    };
+    let head = std::str::from_utf8(&buf[..header_end]).map_err(|_| ())?;
     let mut lines = head.split("\r\n");
-    let mut request_line = lines.next()?.split_whitespace();
-    let method = request_line.next()?.to_uppercase();
+    let mut request_line = lines.next().ok_or(())?.split_whitespace();
+    let method = request_line.next().ok_or(())?.to_uppercase();
     // Strip any query string; the Chroma routes are path-only.
-    let path = request_line.next()?.split('?').next()?.to_string();
+    let path = request_line.next().ok_or(())?.split('?').next().unwrap_or("").to_string();
     let mut content_length = 0usize;
+    let mut host = None;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().ok()?;
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().map_err(|_| ())?;
+            } else if name.eq_ignore_ascii_case("host") {
+                host = Some(value.trim().to_string());
+            } else if name.eq_ignore_ascii_case("transfer-encoding") && !value.trim().eq_ignore_ascii_case("identity") {
+                return Err(());
             }
         }
     }
     if content_length > (1 << 20) {
-        return None; // over the sanity cap; caller drops the connection
+        return Err(()); // over the sanity cap
     }
     let total = header_end + content_length;
     if buf.len() < total {
-        return None;
+        return Ok(None);
     }
     let body = buf[header_end..total].to_vec();
-    Some((HttpRequest { method, path, body }, total))
+    Ok(Some((HttpRequest { method, path, body, host }, total)))
+}
+
+/// A `Host` naming this machine's loopback, with or without a port. A request without one (an
+/// HTTP/1.0 client) is not from a browser, which always sends it. `chromasdk.io` is the name
+/// Razer's web SDK uses for the local server; its owner points it at 127.0.0.1.
+fn host_is_loopback(host: Option<&str>) -> bool {
+    let Some(host) = host else { return true };
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host.rsplit_once(':').map_or(host, |(name, _)| name)
+    };
+    let name = name.strip_suffix('.').unwrap_or(name);
+    name.eq_ignore_ascii_case("localhost")
+        || name.eq_ignore_ascii_case("chromasdk.io")
+        || name == "127.0.0.1"
+        || name == "::1"
 }
 
 fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Result<()> {
     let reason = match resp.status {
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         _ => "OK",
     };
@@ -834,6 +895,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_request_head_that_can_never_complete_is_refused() {
+        let ok = b"PUT /chromasdk HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}";
+        let (req, used) = parse_http_request(ok).unwrap().unwrap();
+        assert_eq!((req.method.as_str(), req.body.as_slice(), used), ("PUT", &b"{}"[..], ok.len()));
+        assert!(parse_http_request(&ok[..ok.len() - 1]).unwrap().is_none(), "body still arriving");
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: x").unwrap().is_none(), "head still arriving");
+        for bad in [
+            &b"PUT / HTTP/1.1\r\nContent-Length: abc\r\n\r\n"[..],
+            b"PUT / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            b"PUT / HTTP/1.1\r\nX: \xff\r\n\r\n",
+            b"PUT / HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n",
+            b"\r\n\r\n",
+        ] {
+            assert!(parse_http_request(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
     fn adapter_client_slots_are_bounded_and_released() {
         let slots = ClientSlots::new();
         let mut held: Vec<_> = (0..MAX_ADAPTER_CLIENTS)
@@ -997,6 +1076,37 @@ mod tests {
                 return (status, body);
             }
         }
+    }
+
+    #[test]
+    fn chroma_accepts_only_loopback_host_names() {
+        for ok in [None, Some("localhost"), Some("LOCALHOST:54235"), Some("127.0.0.1:54235"),
+                   Some("127.0.0.1"), Some("[::1]:54235"), Some("[::1]"), Some("localhost.:54235"),
+                   Some("chromasdk.io:54235")] {
+            assert!(host_is_loopback(ok), "{ok:?}");
+        }
+        for bad in [Some("evil.example"), Some("evil.example:54235"), Some("localhost.evil.example"),
+                    Some("127.0.0.1.nip.io"), Some(""), Some("[::2]:54235")] {
+            assert!(!host_is_loopback(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn chroma_refuses_a_rebound_host_over_a_real_socket() {
+        let host = Host::spawn().expect("spawn host");
+        let server = ChromaHttpServer::bind("127.0.0.1:0", host.handle()).expect("bind");
+        let mut s = TcpStream::connect(server.addr()).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let body = r#"{"title":"Rebound page"}"#;
+        let req = format!(
+            "POST /razer/chromasdk HTTP/1.1\r\nHost: evil.example:54235\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let (status, _) = read_http(&mut s);
+        assert_eq!(status, 403);
+        assert!(server.sessions().is_empty(), "a foreign Host opened a session");
     }
 
     #[test]

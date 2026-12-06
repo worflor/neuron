@@ -304,11 +304,31 @@ pub fn cast(cmd: CastCmd) -> Result<()> {
             if let Some(p) = a.activation {
                 notes.push(authoring::apply_cast_set(&mut cfg, CastSet::Activation(p)).map_err(anyhow::Error::msg)?);
             }
+            // Deadzone and sectors limit each other; the pair is judged on where it ends up, so
+            // lowering both (or raising both) works in either flag order.
+            let mut pair = Vec::new();
             if let Some(d) = a.deadzone {
-                notes.push(authoring::apply_cast_set(&mut cfg, CastSet::Deadzone(d)).map_err(anyhow::Error::msg)?);
+                pair.push(CastSet::Deadzone(d));
             }
             if let Some(n) = a.sectors {
-                notes.push(authoring::apply_cast_set(&mut cfg, CastSet::Sectors(n)).map_err(anyhow::Error::msg)?);
+                pair.push(CastSet::Sectors(n));
+            }
+            let apply_pair = |cfg: &mut CastConfig, steps: &[CastSet]| -> Result<Vec<String>, String> {
+                steps.iter().map(|s| authoring::apply_cast_set(cfg, s.clone())).collect()
+            };
+            let mut first = cfg.clone();
+            match apply_pair(&mut first, &pair) {
+                Ok(n) => {
+                    cfg = first;
+                    notes.extend(n);
+                }
+                Err(e) => {
+                    pair.reverse();
+                    let mut second = cfg.clone();
+                    let n = apply_pair(&mut second, &pair).map_err(|_| anyhow::Error::msg(e))?;
+                    cfg = second;
+                    notes.extend(n);
+                }
             }
             if let Some(x) = a.assist {
                 notes.push(authoring::apply_cast_set(&mut cfg, CastSet::Assist(x)).map_err(anyhow::Error::msg)?);

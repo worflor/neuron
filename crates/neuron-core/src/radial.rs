@@ -112,7 +112,7 @@ pub fn sector_for(dx: f64, dy: f64, n: usize) -> usize {
 // simple and the rich both fall out, and `max_sectors` still bounds how many wedges stay honest.
 
 /// The screen-space bearing (radians, `atan2(dy, dx)` with dy DOWN-positive: east=0, south=+π/2,
-/// west=±π, north=−π/2) of prompt option `i` of `n`. Option 0 sits at WEST; the rest step clockwise.
+/// west=±π, north=−π/2) of prompt option `i` of `n`. Options start west and step counterclockwise.
 #[must_use]
 pub fn wedge_bearing(i: usize, n: usize) -> f64 {
     std::f64::consts::PI - (i as f64) * (TAU / n.max(1) as f64)
@@ -148,12 +148,8 @@ fn ang_dist(a: f64, b: f64) -> f64 {
     d.min(TAU - d)
 }
 
-/// The stroke's INTENT direction — attention-weighted over the WHOLE path, recency dominant.
-/// Each displacement increment is weighted by `exp(-s/τ)` where `s` is its arc distance from
-/// the stroke's END and `τ` is 30% of the total arc: the latest motion speaks loudest, the
-/// history still votes (the Logos-attention idea, arc-length-normalized so it's speed- and
-/// scale-invariant). A change of mind (left… no, RIGHT), a circling approach, a wandering
-/// start — all resolve to where the hand MEANT to end, not to geometric purity.
+/// Integrate stroke direction along the path with weight `exp(-s/τ)`, where `s` is the arc
+/// distance from the end and `τ` is 30% of the total arc length.
 #[must_use]
 pub fn intent_vector(path: &[C]) -> (f64, f64) {
     if path.len() < 2 {
@@ -175,7 +171,12 @@ pub fn intent_vector(path: &[C]) -> (f64, f64) {
     for w in path.windows(2).rev() {
         let (dx, dy) = (w[1].re - w[0].re, w[1].im - w[0].im);
         let seg = (dx * dx + dy * dy).sqrt();
-        let wgt = (-(s + seg * 0.5) / tau).exp();
+        if seg == 0.0 {
+            continue;
+        }
+        let span = seg / tau;
+        // Average the weight over this segment so adding points on it leaves the integral unchanged.
+        let wgt = (-s / tau).exp() * (-(-span).exp_m1() / span);
         vx += dx * wgt;
         vy += dy * wgt;
         s += seg;
@@ -399,6 +400,19 @@ mod tests {
         // degenerate inputs stay quiet
         assert_eq!(intent_vector(&[]), (0.0, 0.0));
         assert_eq!(intent_vector(&[C { re: 1.0, im: 1.0 }]), (0.0, 0.0));
+    }
+
+    #[test]
+    fn intent_is_unchanged_by_subdividing_a_straight_segment() {
+        let corner = C { re: 100.0, im: 0.0 };
+        let end = C { re: 100.0, im: 8.0 };
+        let coarse = [C { re: 0.0, im: 0.0 }, corner, end];
+        let mut dense: Vec<_> = (0..=10).map(|i| C { re: f64::from(i) * 10.0, im: 0.0 }).collect();
+        dense.push(end);
+        let a = intent_vector(&coarse);
+        let b = intent_vector(&dense);
+        assert_eq!(sector_for(a.0, a.1, 8), 2, "east, even with coarse sampling");
+        assert!((a.0 - b.0).abs() < 1e-12 && (a.1 - b.1).abs() < 1e-12);
     }
 
     #[test]

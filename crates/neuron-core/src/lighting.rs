@@ -98,6 +98,35 @@ impl Rgb {
         format!("{:02X}{:02X}{:02X}", self.r, self.g, self.b)
     }
 
+    /// Convert sRGB 8-bit channels to linear light floats in 0.0..=1.0.
+    #[must_use]
+    pub fn to_linear(self) -> [f32; 3] {
+        let lin = |v: u8| {
+            let c = f32::from(v) / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        [lin(self.r), lin(self.g), lin(self.b)]
+    }
+
+    /// Convert linear light float channels [0.0..=1.0] back to sRGB 8-bit bytes.
+    #[must_use]
+    pub fn from_linear(linear: [f32; 3]) -> Self {
+        let srgb = |v: f32| {
+            let v = v.clamp(0.0, 1.0);
+            let c = if v <= 0.0031308 {
+                12.92 * v
+            } else {
+                1.055 * v.powf(1.0 / 2.4) - 0.055
+            };
+            (c * 255.0).round().clamp(0.0, 255.0) as u8
+        };
+        Rgb::new(srgb(linear[0]), srgb(linear[1]), srgb(linear[2]))
+    }
+
     /// Parse "RRGGBB" (optional leading #).
     #[must_use]
     pub fn parse(s: &str) -> Option<Rgb> {
@@ -216,6 +245,20 @@ pub enum Protocol {
     Legacy,
     /// class 0x0F — newer devices (per-LED matrix).
     Matrix,
+    /// QMK VIA: one colour for the whole board on a lighting channel ([`crate::via`]).
+    Via,
+    /// Vial's per-LED lighting over VIA ([`crate::via`]).
+    Vialrgb,
+    /// Logitech HID++ 2.0: zone colour (0x8070) or per-key (0x8081) ([`crate::hidpp`]).
+    Hidpp,
+}
+
+impl Protocol {
+    /// Speaks `razer_report` lighting: effect and frame commands, settling, custom frames.
+    #[must_use]
+    pub fn is_razer(self) -> bool {
+        matches!(self, Protocol::Legacy | Protocol::Matrix)
+    }
 }
 
 /// Per-device lighting definition (registry TOML `[lighting]`). Semantics are in code; these
@@ -241,7 +284,8 @@ pub struct LightingDef {
     /// and the stream flickers. Extended-matrix devices MUST set `custom_id = 0x08` in their TOML.
     #[serde(default = "default_custom_id")]
     pub custom_id: u8,
-    /// command to set a whole-device effect.
+    /// command to set a whole-device effect (Razer protocols).
+    #[serde(default)]
     pub effect: CommandSpec,
     /// command to set one custom frame row (optional; enables custom/emulated effects).
     #[serde(default)]
@@ -249,7 +293,41 @@ pub struct LightingDef {
     /// command to set brightness (optional).
     #[serde(default)]
     pub brightness: Option<CommandSpec>,
+    /// How matrix effect reports are sized; see [`Framing`].
+    #[serde(default)]
+    pub framing: Framing,
+    /// Full argument bytes of the matrix custom-frame display, when they are not the effect
+    /// prefix plus `custom_id`: keyboards display at `[00, 00, 08]` while their effects address
+    /// the backlight LED.
+    #[serde(default)]
+    pub display_args: Option<Vec<u8>>,
+    /// QMK lighting channel the colour is set on (`protocol = "via"`).
+    #[serde(default)]
+    pub channel: Option<u8>,
+    /// The device's own LEDs in wire order, `[id, row, col]`: the id its protocol addresses
+    /// (Vial LED index, HID++ key or zone id) and the cell of the `rows`×`cols` frame it shows.
+    #[serde(default)]
+    pub leds: Vec<[u16; 3]>,
 }
+
+/// How matrix (class 0x0F) effect reports are laid out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Framing {
+    /// `data_size` is the argument count; colour effects carry a `00 00 01` preamble. The Naga's
+    /// live-verified layout.
+    #[default]
+    Compact,
+    /// openrazer's extended-matrix layout (razerchromacommon.c): fixed `data_size` per effect
+    /// (off, spectrum, wave 6; static, breathing, reactive, starlight 9; custom display 0x0C),
+    /// breathing's one-colour type byte, wave direction and speed, reactive and starlight speed.
+    Fixed,
+}
+
+/// Wave direction and speed for the fixed layout: openrazer's default speed 0x28, direction 1.
+const FIXED_WAVE: [u8; 2] = [0x01, 0x28];
+/// Reactive and starlight speed for the fixed layout (openrazer clamps to 1..=4 / 1..=3).
+const FIXED_SPEED: u8 = 0x01;
 
 fn default_custom_id() -> u8 {
     0x05
@@ -269,10 +347,15 @@ impl LightingDef {
         let (args, size) = match self.protocol {
             // OpenRazer standard_matrix_effect_custom_frame: [CUSTOMFRAME, varstore], data_size 0x02.
             Protocol::Legacy => (vec![self.custom_id, self.varstore], Some(0x02u8)),
-            Protocol::Matrix => {
-                let mut a = self.effect.args.clone();
-                a.push(self.custom_id);
-                (a, None)
+            // The families never display a Razer custom frame; `Lights` routes them to their own
+            // protocol, so their arm only has to be total.
+            Protocol::Matrix | Protocol::Via | Protocol::Vialrgb | Protocol::Hidpp => {
+                let a = self.display_args.clone().unwrap_or_else(|| {
+                    let mut a = self.effect.args.clone();
+                    a.push(self.custom_id);
+                    a
+                });
+                (a, (self.framing == Framing::Fixed).then_some(0x0C))
             }
         };
         Report {
@@ -316,14 +399,33 @@ impl LightingDef {
     pub fn native_effect_report(&self, e: Effect, color: Option<Rgb>, persist: bool) -> Option<Report> {
         let id = *self.effects.get(e.name())?;
         match self.protocol {
+            Protocol::Via | Protocol::Vialrgb | Protocol::Hidpp => None,
             Protocol::Matrix => {
                 let mut args = self.effect.args.clone(); // [varstore, led]
                 args.push(id);
-                if e.uses_color() {
-                    let c = color.unwrap_or(Rgb::new(0, 255, 0));
-                    // extended-matrix colour effects carry a `00 00 01` (one-colour) preamble,
-                    // then RGB — confirmed live on the Naga (static red rendered).
-                    args.extend_from_slice(&[0x00, 0x00, 0x01, c.r, c.g, c.b]);
+                let c = color.unwrap_or(Rgb::new(0, 255, 0));
+                let mut size = None;
+                match self.framing {
+                    Framing::Compact => {
+                        if e.uses_color() {
+                            // extended-matrix colour effects carry a `00 00 01` (one-colour)
+                            // preamble, then RGB — confirmed live on the Naga (static red rendered).
+                            args.extend_from_slice(&[0x00, 0x00, 0x01, c.r, c.g, c.b]);
+                        }
+                    }
+                    Framing::Fixed => {
+                        let (tail, fixed): (Vec<u8>, u8) = match e {
+                            Effect::Off | Effect::Spectrum => (Vec::new(), 0x06),
+                            Effect::Wave => (FIXED_WAVE.to_vec(), 0x06),
+                            Effect::Static => (vec![0x00, 0x00, 0x01, c.r, c.g, c.b], 0x09),
+                            Effect::Breathing => (vec![0x01, 0x00, 0x01, c.r, c.g, c.b], 0x09),
+                            Effect::Reactive | Effect::Starlight => {
+                                (vec![0x00, FIXED_SPEED, 0x01, c.r, c.g, c.b], 0x09)
+                            }
+                        };
+                        args.extend_from_slice(&tail);
+                        size = Some(fixed);
+                    }
                 }
                 // VARSTORE persists the effect to onboard memory (survives with no software) —
                 // only the Matrix dialect has storage, and its varstore byte is args[0] (the very
@@ -340,14 +442,16 @@ impl LightingDef {
                     id: self.effect.id,
                     args,
                     tx: self.effect.transaction_id,
-                    size: None, // matrix keeps data_size = args.len() (Naga byte-identical)
+                    // Compact keeps data_size = args.len() (Naga byte-identical).
+                    size,
                 })
             }
             Protocol::Legacy => {
                 let c = color.unwrap_or(Rgb::new(0, 255, 0));
                 // OpenRazer standard_matrix_effect_* — exact arg layout + FIXED data_size per effect.
                 let (mut args, size): (Vec<u8>, u8) = match e {
-                    Effect::Off | Effect::Spectrum => (vec![id], 0x01),
+                    Effect::Off => (vec![id], 0x01),
+                    Effect::Spectrum => (vec![id], 0x01),
                     Effect::Static => (vec![id, c.r, c.g, c.b], 0x04),
                     // wave: [WAVE, direction] (1=left,2=right); default to 0x01.
                     Effect::Wave => (vec![id, 0x01], 0x02),
@@ -424,7 +528,7 @@ impl LightingDef {
         }
         let size = match self.protocol {
             Protocol::Legacy => Some(cf.size),
-            Protocol::Matrix => None,
+            Protocol::Matrix | Protocol::Via | Protocol::Vialrgb | Protocol::Hidpp => None,
         };
         Some(Report {
             class: cf.class,
@@ -476,11 +580,7 @@ impl Report {
     /// Transparent hex preview (the "raw, transparent" motto) — what would hit the wire.
     #[must_use]
     pub fn preview(&self) -> String {
-        use std::fmt::Write as _;
-        let mut a = String::new();
-        for b in &self.args {
-            let _ = write!(a, "{b:02X} ");
-        }
+        let a: String = self.args.iter().map(|b| format!("{b:02X} ")).collect();
         // data_size is the explicit size if set (legacy fixed value) else the arg count.
         let ds = self.size.unwrap_or_else(|| self.args.len().min(80) as u8);
         format!(
@@ -507,18 +607,16 @@ pub fn render_frame(effect: Effect, rows: u8, cols: u8, phase: f32, base: Rgb) -
     let mut f = vec![Rgb::BLACK; n];
     match effect {
         Effect::Off => {}
-        Effect::Static => {
-            f.fill(base);
-        }
+        Effect::Static => f.iter_mut().for_each(|c| *c = base),
         Effect::Breathing => {
             // smooth raised-cosine glow, float precision: brightness 0->1->0
             let b = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
-            for c in &mut f { *c = base.scale_f(b); }
+            f.iter_mut().for_each(|c| *c = base.scale_f(b));
         }
         Effect::Spectrum => {
             // whole device cycles hue together (continuous; hue wraps in from_hsv)
             let c = Rgb::from_hsv(phase * 360.0, 1.0, 1.0);
-            f.fill(c);
+            f.iter_mut().for_each(|x| *x = c);
         }
         Effect::Wave => {
             // a travelling rainbow: hue = column position + time, scrolling smoothly
@@ -531,7 +629,7 @@ pub fn render_frame(effect: Effect, rows: u8, cols: u8, phase: f32, base: Rgb) -
         }
         Effect::Starlight | Effect::Reactive => {
             // not deterministically emulatable here; caller should prefer native.
-            f.fill(base);
+            f.iter_mut().for_each(|c| *c = base);
         }
     }
     f
@@ -754,8 +852,8 @@ pub fn vk_to_name(vk: i32) -> Option<&'static str> {
         0xA3 => "RCTRL",
         0xA4 => "LALT",
         0xA5 => "RALT",
-        // VK_LWIN + VK_RWIN → the board has one WIN key.
-        0x5B | 0x5C => "WIN",
+        0x5B => "WIN", // VK_LWIN
+        0x5C => "WIN", // VK_RWIN → the board has one WIN key
         0x5D => "MENU",
         // arrows
         0x25 => "LEFT",
@@ -792,6 +890,70 @@ pub fn vk_to_name(vk: i32) -> Option<&'static str> {
         0x6D => "NUMSUBTRACT",
         0x6E => "NUMDECIMAL",
         0x6F => "NUMDIVIDE",
+        _ => return None,
+    })
+}
+
+/// The key name a HID Keyboard-page usage (0x07) carries in [`razer_key_cell`]'s ANSI table.
+#[must_use]
+pub fn hid_usage_key(usage: u16) -> Option<&'static str> {
+    const LETTERS: [&str; 26] = [
+        "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U",
+        "V", "W", "X", "Y", "Z",
+    ];
+    const DIGITS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
+    const FKEYS: [&str; 12] = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"];
+    const NUMPAD: [&str; 11] = ["NUM1", "NUM2", "NUM3", "NUM4", "NUM5", "NUM6", "NUM7", "NUM8", "NUM9", "NUM0", "NUMDECIMAL"];
+    let u = usize::from(usage);
+    Some(match usage {
+        0x04..=0x1D => LETTERS[u - 0x04],
+        0x1E..=0x27 => DIGITS[u - 0x1E],
+        0x28 => "ENTER",
+        0x29 => "ESC",
+        0x2A => "BACKSPACE",
+        0x2B => "TAB",
+        0x2C => "SPACE",
+        0x2D => "MINUS",
+        0x2E => "EQUALS",
+        0x2F => "LEFTBRACKET",
+        0x30 => "RIGHTBRACKET",
+        0x31 => "BACKSLASH",
+        0x33 => "SEMICOLON",
+        0x34 => "QUOTE",
+        0x35 => "BACKTICK",
+        0x36 => "COMMA",
+        0x37 => "PERIOD",
+        0x38 => "SLASH",
+        0x39 => "CAPSLOCK",
+        0x3A..=0x45 => FKEYS[u - 0x3A],
+        0x46 => "PRINTSCREEN",
+        0x47 => "SCROLLLOCK",
+        0x48 => "PAUSE",
+        0x49 => "INSERT",
+        0x4A => "HOME",
+        0x4B => "PAGEUP",
+        0x4C => "DELETE",
+        0x4D => "END",
+        0x4E => "PAGEDOWN",
+        0x4F => "RIGHT",
+        0x50 => "LEFT",
+        0x51 => "DOWN",
+        0x52 => "UP",
+        0x53 => "NUMLOCK",
+        0x54 => "NUMDIVIDE",
+        0x55 => "NUMMULTIPLY",
+        0x56 => "NUMSUBTRACT",
+        0x57 => "NUMADD",
+        0x58 => "NUMENTER",
+        0x59..=0x63 => NUMPAD[u - 0x59],
+        0x65 => "MENU",
+        0xE0 => "LCTRL",
+        0xE1 => "LSHIFT",
+        0xE2 => "LALT",
+        0xE3 => "WIN",
+        0xE4 => "RCTRL",
+        0xE5 => "RSHIFT",
+        0xE6 => "RALT",
         _ => return None,
     })
 }
@@ -1168,7 +1330,7 @@ impl Canvas {
         }
     }
     pub fn fill(&mut self, c: Rgb) {
-        self.px.fill(c);
+        self.px.iter_mut().for_each(|p| *p = c);
     }
     pub fn set(&mut self, row: u8, col: u8, c: Rgb) {
         let i = row as usize * self.cols as usize + col as usize;
@@ -1188,6 +1350,54 @@ pub struct Lights<'a> {
     /// host control on this handle, so every render path can call it unconditionally and only the
     /// first call pays the round-trip.
     controlled: std::cell::Cell<bool>,
+    /// Where a stream reports how its writes fare, when someone is watching.
+    health: Option<std::sync::Arc<StreamHealth>>,
+}
+
+/// How a lighting stream's writes are faring over its recent sends. A board that refuses most of
+/// them is dark however healthy the stream looks; one that leaves rows unanswered still lights.
+/// The watcher hears only a change of verdict, never each send.
+#[derive(Default)]
+pub struct StreamHealth {
+    recent: std::sync::Mutex<std::collections::VecDeque<crate::dialect::Sent>>,
+    refused: std::sync::atomic::AtomicBool,
+    on_change: std::sync::OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
+}
+
+impl StreamHealth {
+    const WINDOW: usize = 30;
+    /// Sends seen before a verdict is given, so one bad first frame is not a dark board.
+    const SAMPLE: usize = 8;
+
+    /// Call `f` with the new verdict whenever it changes. Set once.
+    pub fn on_change(&self, f: impl Fn(bool) + Send + Sync + 'static) {
+        let _ = self.on_change.set(Box::new(f));
+    }
+
+    /// Is the board refusing most of what the stream sends?
+    #[must_use]
+    pub fn refused(&self) -> bool {
+        self.refused.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn record(&self, sent: crate::dialect::Sent) {
+        let Ok(mut recent) = self.recent.lock() else { return };
+        recent.push_back(sent);
+        if recent.len() > Self::WINDOW {
+            recent.pop_front();
+        }
+        if recent.len() < Self::SAMPLE {
+            return;
+        }
+        let lost = recent.iter().filter(|s| **s == crate::dialect::Sent::Lost).count();
+        let now = lost * 2 > recent.len();
+        drop(recent);
+        if self.refused.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
+            if let Some(f) = self.on_change.get() {
+                f(now);
+            }
+        }
+    }
 }
 
 // ── animate-loop helpers: pure, testable row-dedup + deadline pacing ──────────────────────
@@ -1213,7 +1423,7 @@ pub fn changed_rows_into(prev: Option<&[Rgb]>, cur: &[Rgb], cols: usize, out: &m
             out.push(row); // no comparable previous frame → resend every row.
             continue;
         }
-        let Some(p) = prev else { out.push(row); continue };
+        let p = prev.unwrap();
         let start = row * cols;
         let end = (start + cols).min(cur.len());
         if cur[start..end] != p[start..end] {
@@ -1257,7 +1467,7 @@ pub fn pace(
         (deadline, deadline - now)
     } else {
         let lag = now - deadline;
-        let clamped = if lag > dt { deadline + lag.saturating_sub(dt) } else { deadline };
+        let clamped = if lag > dt { deadline + lag.checked_sub(dt).unwrap() } else { deadline };
         (clamped, Duration::ZERO)
     }
 }
@@ -1265,7 +1475,14 @@ pub fn pace(
 impl<'a> Lights<'a> {
     #[must_use]
     pub fn new(dev: &'a crate::device::Device, def: LightingDef) -> Self {
-        Lights { dev, def, controlled: std::cell::Cell::new(false) }
+        Lights { dev, def, controlled: std::cell::Cell::new(false), health: None }
+    }
+
+    /// Report how streamed writes fare to `health`.
+    #[must_use]
+    pub fn with_health(mut self, health: std::sync::Arc<StreamHealth>) -> Self {
+        self.health = Some(health);
+        self
     }
     pub fn def(&self) -> &LightingDef {
         &self.def
@@ -1284,7 +1501,14 @@ impl<'a> Lights<'a> {
         if self.controlled.get() {
             return Ok(());
         }
-        if self.dev.def.custody == crate::registry::Custody::Firmware {
+        if !self.def.protocol.is_razer() {
+            crate::family::take(self.dev, &self.def)?;
+            self.controlled.set(true);
+            return Ok(());
+        }
+        if self.dev.def.custody() == crate::registry::Custody::Firmware
+            || crate::writes::refuses_mode_writes(&self.dev.def)
+        {
             crate::writes::ensure_custody(self.dev);
         } else if self.dev.run("device_mode").map_or(0, |m| m[0]) != 0x03 {
             crate::writes::set_device_mode(self.dev, 0x03)?;
@@ -1300,6 +1524,17 @@ impl<'a> Lights<'a> {
     /// an ERROR, not a silent flat-fill approximation: `set_effect` must agree with `available()`.
     pub fn set_effect(&self, e: Effect, color: Option<Rgb>, persist: bool) -> anyhow::Result<()> {
         self.ensure_control()?;
+        if !self.def.protocol.is_razer() {
+            // The families take frames only: off is black, every other effect a rendered frame.
+            let frame = match e {
+                Effect::Off => vec![Rgb::new(0, 0, 0); self.def.led_count()],
+                _ if e.is_emulatable() => {
+                    render_frame(e, self.def.rows, self.def.cols, 0.0, color.unwrap_or(Rgb::new(0, 255, 0)))
+                }
+                _ => anyhow::bail!("effect '{}' is not available on this device", e.name()),
+            };
+            return self.paint_px(&frame);
+        }
         if let Some(rep) = self.def.native_effect_report(e, color, persist) {
             self.dev.apply_lighting(&rep)?;
         } else if e.is_emulatable() {
@@ -1337,6 +1572,12 @@ impl<'a> Lights<'a> {
         // Driver mode is a render-path guarantee, not caller homework (memoized — free after the
         // first call on this handle). Without it the firmware ACKs every row and paints nothing.
         self.ensure_control()?;
+        if !self.def.protocol.is_razer() {
+            return match crate::family::paint(self.dev, &self.def, px)? {
+                crate::dialect::Sent::Lost => anyhow::bail!("the device refused the colour"),
+                _ => Ok(()),
+            };
+        }
         for r in self.def.frame_reports(px) {
             self.dev.apply_lighting(&r)?;
         }
@@ -1354,10 +1595,39 @@ impl<'a> Lights<'a> {
         comp: &mut crate::pattern::Compositor,
         fps: impl Fn() -> u32,
         secs: u64,
+        stop: impl FnMut() -> bool,
+    ) -> anyhow::Result<()> {
+        self.animate_with_updates(comp, fps, |_| {}, secs, stop)
+    }
+
+    /// Stream an animation to the device with periodic in-place compositor updates.
+    pub fn animate_with_updates(
+        &self,
+        comp: &mut crate::pattern::Compositor,
+        fps: impl Fn() -> u32,
+        mut update_comp: impl FnMut(&mut crate::pattern::Compositor),
+        secs: u64,
+        stop: impl FnMut() -> bool,
+    ) -> anyhow::Result<()> {
+        self.animate_frames(fps, |now, rate| {
+            update_comp(comp);
+            Ok(comp.render_at_time(self.def.rows, self.def.cols, crate::pattern::quantized_time(now, rate)).into())
+        }, secs, stop)
+    }
+
+    /// Pace an I/O-free frame producer through the existing transport and row-dedup path.
+    pub fn animate_frames(
+        &self,
+        fps: impl Fn() -> u32,
+        mut produce: impl FnMut(std::time::Duration, u32) -> anyhow::Result<std::sync::Arc<[Rgb]>>,
+        secs: u64,
         mut stop: impl FnMut() -> bool,
     ) -> anyhow::Result<()> {
         use std::time::{Duration, Instant};
         self.ensure_control()?;
+        if !self.def.protocol.is_razer() {
+            return self.animate_family(fps, produce, secs, stop);
+        }
         let display = self.def.custom_display_report();
         let cols = self.def.cols as usize;
         // TUNABLE rate: `fps()` is read EVERY frame (not captured once) so the user can re-pace a
@@ -1373,49 +1643,55 @@ impl<'a> Lights<'a> {
         // unchanged needn't be re-sent — it keeps displaying. We cache the last frame we actually
         // SENT and each tick push only the rows that changed (and latch only then). A static effect
         // collapses to ~zero HID traffic after the first paint; a partial-change effect pushes just
-        // the moving rows. `last_frame = None` until the first paint (and on any fps change, which
-        // re-quantizes the phase) forces a FULL resend so the board is never left partially stale.
+        // the moving rows. Only first paint or an uncertain send invalidates the comparison baseline.
         // Both work buffers (`changed`, the cache) are reused across ticks — the only per-frame
         // Vec<Rgb> we can't avoid is the Compositor's `render()` output (it owns the composited frame).
         let mut last_frame: Option<Vec<Rgb>> = None;
         let mut changed: Vec<usize> = Vec::new();
-        let mut last_fps: u32 = 0; // fps is clamped to 1..=30, so 0 forces a full first paint.
         let run_start = Instant::now();
         let mut next = run_start; // deadline-pacing anchor (separate from the wall-clock phase).
         while !stop() && run_start.elapsed().as_secs_f64() < secs as f64 {
             let fps = fps().clamp(1, MAX_STREAM_FPS);
             let dt = Duration::from_millis(1000 / u64::from(fps));
-            // Quantize the SHARED render clock to 1/fps steps via the ONE helper the GUI preview also
-            // calls (`quantized_t` off the process-global `render_epoch`), so the on-screen mirror steps
-            // in the identical discrete frames the device does (chunky at 6fps, smooth at 30) — same
-            // epoch + same formula ⇒ the preview provably matches the board. Wall-clock (not
-            // frame_index/fps) keeps the phase CONTINUOUS when fps is re-tuned mid-stream, and the shared
-            // epoch (not this stream's start) means a restart can't jump it.
-            // `render_elapsed()` wraps at 4096s in the duration domain, so the f32 phase stays frame-precise
-            // at any uptime (a raw `.as_secs_f32()` decays to a stutter after ~a day).
-            let elapsed = crate::pattern::quantized_t(crate::pattern::render_elapsed(), fps);
-            let frame = comp.render(self.def.rows, self.def.cols, elapsed);
+            let frame = produce(crate::pattern::render_elapsed_time(), fps)?;
+            anyhow::ensure!(frame.len() == usize::from(self.def.rows) * cols, "producer frame shape mismatch");
+            if stop() { break; }
+            changed_rows_into(last_frame.as_deref(), &frame, cols, &mut changed);
 
-            // Which rows differ from what's already on the board? A live fps change re-quantizes the
-            // phase, so drop the cache (prev = None) → resend everything that tick.
-            let prev = if fps == last_fps { last_frame.as_deref() } else { None };
-            changed_rows_into(prev, &frame, cols, &mut changed);
-            last_fps = fps;
-
-            // Push only the changed rows; LATCH (commit the frame) only if we actually wrote ≥1 row.
+            // Push only the changed rows; LATCH (commit the frame) only if we actually wrote ≥1 row
+            // and none was lost. An unconfirmed row still latches (some boards never answer frame
+            // rows), but leaves the frame uncertain so the next one is sent whole.
+            use crate::dialect::Sent;
             let mut sent_any = false;
+            let mut lost = false;
             let mut frame_complete = true;
             for &row in &changed {
+                if stop() { frame_complete = false; lost = true; break; }
                 if let Some(rep) = self.def.row_report(&frame, row) {
-                    if !self.dev.send_lighting_fast(&rep) {
-                        frame_complete = false;
-                        break;
+                    let sent = self.dev.send_lighting_fast(&rep);
+                    if let Some(h) = &self.health {
+                        h.record(sent);
+                    }
+                    match sent {
+                        Sent::Taken => {}
+                        Sent::Unconfirmed => frame_complete = false,
+                        Sent::Lost => {
+                            frame_complete = false;
+                            lost = true;
+                            break;
+                        }
                     }
                     sent_any = true;
                 }
             }
-            if sent_any && frame_complete && !self.dev.send_lighting_fast(&display) {
-                frame_complete = false;
+            if sent_any && !lost {
+                let latched = if stop() { Sent::Unconfirmed } else { self.dev.send_lighting_fast(&display) };
+                if let Some(h) = &self.health {
+                    h.record(latched);
+                }
+                if latched != Sent::Taken {
+                    frame_complete = false;
+                }
             }
 
             // An incomplete drain leaves device state uncertain; resend the next frame.
@@ -1430,6 +1706,41 @@ impl<'a> Lights<'a> {
             // DEADLINE pacing: anchor the next wake to `next += dt` rather than `sleep(dt - work)`,
             // so a slow frame is compensated and the cadence can't drift; an overrun skips the sleep
             // and `pace` clamps the lag to one frame so there's no catch-up burst after a stall.
+            next += dt;
+            let (nd, nap) = pace(next, Instant::now(), dt);
+            next = nd;
+            if !nap.is_zero() {
+                std::thread::sleep(nap);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`animate_frames`](Self::animate_frames) for a VIA, Vial or HID++ device: the same pacing,
+    /// stop and health reporting, with each frame handed to its family, which sends only the LEDs
+    /// that changed.
+    fn animate_family(
+        &self,
+        fps: impl Fn() -> u32,
+        mut produce: impl FnMut(std::time::Duration, u32) -> anyhow::Result<std::sync::Arc<[Rgb]>>,
+        secs: u64,
+        mut stop: impl FnMut() -> bool,
+    ) -> anyhow::Result<()> {
+        use std::time::{Duration, Instant};
+        let run_start = Instant::now();
+        let mut next = run_start;
+        while !stop() && run_start.elapsed().as_secs_f64() < secs as f64 {
+            let fps = fps().clamp(1, MAX_STREAM_FPS);
+            let dt = Duration::from_millis(1000 / u64::from(fps));
+            let frame = produce(crate::pattern::render_elapsed_time(), fps)?;
+            anyhow::ensure!(frame.len() == self.def.led_count(), "producer frame shape mismatch");
+            if stop() {
+                break;
+            }
+            let sent = crate::family::paint(self.dev, &self.def, &frame)?;
+            if let Some(h) = &self.health {
+                h.record(sent);
+            }
             next += dt;
             let (nd, nap) = pace(next, Instant::now(), dt);
             next = nd;
@@ -1480,6 +1791,10 @@ mod tests {
                 args: vec![0x00, 0x00],
                 transaction_id: None,
             }),
+            framing: Framing::Compact,
+            display_args: None,
+            channel: None,
+            leds: Vec::new(),
         }
     }
 
@@ -1532,7 +1847,52 @@ mod tests {
                 args: vec![0x01, 0x05],
                 transaction_id: None,
             }),
+            framing: Framing::Compact,
+            display_args: None,
+            channel: None,
+            leds: Vec::new(),
         }
+    }
+
+    /// The fixed layout reproduces openrazer's documented extended-matrix packets byte for byte
+    /// (razerchromacommon.c at cd5c4243: the comment tables above each builder, VARSTORE swapped
+    /// for NOSTORE): static `00 05 01 00 00 01 RGB` size 9, wave `00 05 04 dir 28` size 6 with
+    /// direction 1 (the daemon's `WAVE_DIRS = (1, 2)` on these boards),
+    /// breathing `00 05 02 01 00 01 RGB` size 9, reactive `00 05 05 00 01 01 RGB` size 9,
+    /// spectrum and off size 6, custom display `00 00 08` size 0x0C.
+    #[test]
+    fn fixed_framing_matches_openrazer_extended_packets() {
+        let mut d = matrix_def();
+        d.framing = Framing::Fixed;
+        d.effect.args = vec![0x00, 0x05];
+        d.display_args = Some(vec![0x00, 0x00, 0x08]);
+        for (name, id) in [("breathing", 0x02), ("wave", 0x04), ("reactive", 0x05), ("starlight", 0x07)] {
+            d.effects.insert(name.into(), id);
+        }
+        let red = Some(Rgb::new(0xFF, 0x00, 0x00));
+        let built = |e: Effect| {
+            let r = d.native_effect_report(e, red, false).unwrap();
+            (r.args, r.size)
+        };
+        assert_eq!(built(Effect::Static), (vec![0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0xFF, 0x00, 0x00], Some(0x09)));
+        assert_eq!(built(Effect::Wave), (vec![0x00, 0x05, 0x04, 0x01, 0x28], Some(0x06)));
+        assert_eq!(built(Effect::Breathing), (vec![0x00, 0x05, 0x02, 0x01, 0x00, 0x01, 0xFF, 0x00, 0x00], Some(0x09)));
+        assert_eq!(built(Effect::Reactive), (vec![0x00, 0x05, 0x05, 0x00, 0x01, 0x01, 0xFF, 0x00, 0x00], Some(0x09)));
+        assert_eq!(built(Effect::Spectrum), (vec![0x00, 0x05, 0x03], Some(0x06)));
+        assert_eq!(built(Effect::Off), (vec![0x00, 0x05, 0x00], Some(0x06)));
+        let persisted = d.native_effect_report(Effect::Static, red, true).unwrap();
+        assert_eq!(persisted.args[0], 0x01, "persist still sets VARSTORE");
+        let display = d.custom_display_report();
+        assert_eq!((display.args, display.size), (vec![0x00, 0x00, 0x08], Some(0x0C)));
+    }
+
+    #[test]
+    fn compact_framing_is_unchanged() {
+        let d = matrix_def();
+        let r = d.native_effect_report(Effect::Static, Some(Rgb::new(1, 2, 3)), false).unwrap();
+        assert_eq!((r.args, r.size), (vec![0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 1, 2, 3], None));
+        let display = d.custom_display_report();
+        assert_eq!((display.args, display.size), (vec![0x00, 0x00, 0x05], None));
     }
 
     #[test]
@@ -1651,7 +2011,7 @@ mod tests {
         assert!(reps.is_empty(), "zero-col device emits no rows, never an underflowed stop_col");
         // an empty frame on a normal device is also safe (every row's span is empty → skipped).
         let d2 = matrix_def();
-        assert_eq!(d2.frame_reports(&[]), []);
+        assert!(d2.frame_reports(&[]).is_empty());
     }
 
     #[test]
@@ -1711,7 +2071,7 @@ mod tests {
     #[test]
     fn changed_rows_zero_cols_is_empty() {
         let cur = vec![Rgb::BLACK; 6];
-        assert_eq!(changed_rows(None, &cur, 0).len(), 0);
+        assert!(changed_rows(None, &cur, 0).is_empty());
     }
 
     #[test]
@@ -1751,6 +2111,139 @@ mod tests {
     }
 
     // ── DEADLINE PACING: `pace` ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn paced_producer_preserves_row_cache_across_fps_changes_and_uses_only_frame_reports() {
+        use std::sync::{Arc, Mutex};
+        use std::cell::Cell;
+        struct Trace(Arc<Mutex<Vec<Vec<u8>>>>);
+        impl crate::transport::Transport for Trace {
+            fn set_feature(&self, bytes: &[u8]) -> anyhow::Result<()> { self.0.lock().unwrap().push(bytes.to_vec()); Ok(()) }
+            fn get_feature(&self, bytes: &mut [u8]) -> anyhow::Result<usize> {
+                let trace = self.0.lock().unwrap();
+                let raw: [u8; crate::protocol::BUF_LEN] = trace.last().unwrap().as_slice().try_into().unwrap();
+                let mut reply = crate::protocol::Report::from_buf(&raw); reply.status = 0x02;
+                bytes.copy_from_slice(&reply.to_buf()); Ok(bytes.len())
+            }
+        }
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let def: crate::registry::DeviceDef = toml::from_str(include_str!("../devices/razer-blackwidow-chroma-v2.toml")).unwrap();
+        let device = crate::device::Device::with_transport(def, 0x0226, Box::new(Trace(reports.clone())));
+        let mut grid = matrix_def(); grid.rows = 2;
+        let lights = Lights::new(&device, grid.clone());
+        lights.controlled.set(true); // The trace begins after initial safe takeover.
+        let tick = Cell::new(0);
+        lights.animate_frames(|| if tick.get() == 0 { 30 } else { 29 }, |_, _| {
+            let mut frame = vec![Rgb::new(50, 60, 70); 4];
+            if tick.get() >= 2 { frame[2] = Rgb::new(70, 80, 90); }
+            tick.set(tick.get() + 1);
+            Ok(frame.into())
+        }, 1, || tick.get() >= 4).unwrap();
+        let trace = reports.lock().unwrap();
+        let rows = trace.iter().filter(|r| r[7] == grid.custom_frame.as_ref().unwrap().class && r[8] == grid.custom_frame.as_ref().unwrap().id).count();
+        assert_eq!(rows, 3, "two initial rows, no static FPS resend, then only the changed row");
+        assert!(trace.iter().all(|r| (r[7], r[8]) == (0x0F, 0x03) || (r[7], r[8]) == (0x0F, 0x02)));
+        assert_eq!(trace.iter().filter(|r| r[8] == 0x02).count(), 2);
+    }
+
+    #[test]
+    fn a_board_that_answers_busy_still_latches_its_frames() {
+        use std::sync::{Arc, Mutex};
+        use std::cell::Cell;
+        struct BusyRows(Arc<Mutex<Vec<Vec<u8>>>>);
+        impl crate::transport::Transport for BusyRows {
+            fn set_feature(&self, bytes: &[u8]) -> anyhow::Result<()> { self.0.lock().unwrap().push(bytes.to_vec()); Ok(()) }
+            fn get_feature(&self, bytes: &mut [u8]) -> anyhow::Result<usize> {
+                let trace = self.0.lock().unwrap();
+                let raw: [u8; crate::protocol::BUF_LEN] = trace.last().unwrap().as_slice().try_into().unwrap();
+                let mut reply = crate::protocol::Report::from_buf(&raw);
+                reply.status = if raw[8] == 0x03 { 0x01 } else { 0x02 };
+                bytes.copy_from_slice(&reply.to_buf()); Ok(bytes.len())
+            }
+        }
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let def: crate::registry::DeviceDef = toml::from_str(include_str!("../devices/razer-blackwidow-chroma-v2.toml")).unwrap();
+        let device = crate::device::Device::with_transport(def, 0x0226, Box::new(BusyRows(reports.clone())));
+        let mut grid = matrix_def(); grid.rows = 2;
+        let lights = Lights::new(&device, grid);
+        lights.controlled.set(true);
+        let tick = Cell::new(0);
+        lights.animate_frames(|| 30, |_, _| {
+            tick.set(tick.get() + 1);
+            Ok(vec![Rgb::new(50, 60, 70); 4].into())
+        }, 1, || tick.get() >= 3).unwrap();
+        let trace = reports.lock().unwrap();
+        assert_eq!(trace.iter().filter(|r| r[8] == 0x03).count(), 2, "rows taken on busy are not resent");
+        assert_eq!(trace.iter().filter(|r| r[8] == 0x02).count(), 1, "the frame is latched");
+    }
+
+    #[test]
+    fn a_board_that_refuses_its_rows_is_reported_once() {
+        use std::sync::{Arc, Mutex};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::cell::Cell;
+        struct Refusing(Arc<Mutex<Vec<Vec<u8>>>>, u8);
+        impl crate::transport::Transport for Refusing {
+            fn set_feature(&self, bytes: &[u8]) -> anyhow::Result<()> { self.0.lock().unwrap().push(bytes.to_vec()); Ok(()) }
+            fn get_feature(&self, bytes: &mut [u8]) -> anyhow::Result<usize> {
+                let trace = self.0.lock().unwrap();
+                let raw: [u8; crate::protocol::BUF_LEN] = trace.last().unwrap().as_slice().try_into().unwrap();
+                let mut reply = crate::protocol::Report::from_buf(&raw);
+                reply.status = if raw[8] == 0x03 { self.1 } else { 0x02 };
+                bytes.copy_from_slice(&reply.to_buf()); Ok(bytes.len())
+            }
+        }
+        let run = |row_status: u8| {
+            let def: crate::registry::DeviceDef = toml::from_str(include_str!("../devices/razer-blackwidow-chroma-v2.toml")).unwrap();
+            let device = crate::device::Device::with_transport(def, 0x0226, Box::new(Refusing(Arc::new(Mutex::new(Vec::new())), row_status)));
+            let mut grid = matrix_def(); grid.rows = 2;
+            let health = Arc::new(StreamHealth::default());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            health.on_change(move |_| { seen.fetch_add(1, Ordering::SeqCst); });
+            let lights = Lights::new(&device, grid).with_health(health.clone());
+            lights.controlled.set(true);
+            let tick = Cell::new(0);
+            lights.animate_frames(|| 30, |_, _| {
+                tick.set(tick.get() + 1);
+                Ok(vec![Rgb::new(50, 60, 70); 4].into())
+            }, 2, || tick.get() >= 12).unwrap();
+            (health.refused(), calls.load(Ordering::SeqCst))
+        };
+        assert_eq!(run(0x03), (true, 1), "a board failing every row is refused, said once");
+        assert_eq!(run(0x02), (false, 0), "a healthy board never trips it");
+    }
+
+    #[test]
+    fn a_board_that_never_answers_its_rows_still_latches_and_resends_whole_frames() {
+        use std::sync::{Arc, Mutex};
+        use std::cell::Cell;
+        struct SilentRows(Arc<Mutex<Vec<Vec<u8>>>>);
+        impl crate::transport::Transport for SilentRows {
+            fn set_feature(&self, bytes: &[u8]) -> anyhow::Result<()> { self.0.lock().unwrap().push(bytes.to_vec()); Ok(()) }
+            fn get_feature(&self, bytes: &mut [u8]) -> anyhow::Result<usize> {
+                let trace = self.0.lock().unwrap();
+                let raw: [u8; crate::protocol::BUF_LEN] = trace.last().unwrap().as_slice().try_into().unwrap();
+                let mut reply = crate::protocol::Report::from_buf(&raw);
+                reply.status = if raw[8] == 0x03 { 0x00 } else { 0x02 };
+                bytes.copy_from_slice(&reply.to_buf()); Ok(bytes.len())
+            }
+        }
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let def: crate::registry::DeviceDef = toml::from_str(include_str!("../devices/razer-blackwidow-chroma-v2.toml")).unwrap();
+        let device = crate::device::Device::with_transport(def, 0x0226, Box::new(SilentRows(reports.clone())));
+        let mut grid = matrix_def(); grid.rows = 2;
+        let lights = Lights::new(&device, grid);
+        lights.controlled.set(true);
+        let tick = Cell::new(0);
+        lights.animate_frames(|| 30, |_, _| {
+            tick.set(tick.get() + 1);
+            Ok(vec![Rgb::new(50, 60, 70); 4].into())
+        }, 1, || tick.get() >= 3).unwrap();
+        let trace = reports.lock().unwrap();
+        assert_eq!(trace.iter().filter(|r| r[8] == 0x02).count(), 2, "every frame is latched");
+        assert_eq!(trace.iter().filter(|r| r[8] == 0x03).count(), 4, "unconfirmed frames are resent whole");
+    }
 
     #[test]
     fn pace_ahead_sleeps_the_remainder() {
@@ -1996,15 +2489,12 @@ mod tests {
         );
         assert_eq!(f.len(), 2);
         // degenerate dims return an empty/clean frame, never panic.
-        assert_eq!(
-            render_vitals(
-                Vitals { battery_pct: 50, charging: false, active_stage: 0, stage_count: 2 },
-                0,
-                0,
-                0.0
-            )
-            .len(),
-            0
-        );
+        assert!(render_vitals(
+            Vitals { battery_pct: 50, charging: false, active_stage: 0, stage_count: 2 },
+            0,
+            0,
+            0.0
+        )
+        .is_empty());
     }
 }

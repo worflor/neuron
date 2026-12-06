@@ -91,11 +91,13 @@ _BOUND_IMPORTS = {
     "__future__", "collections", "datetime", "functools", "itertools", "json", "math",
     "operator", "random", "re", "statistics", "string", "time",
 }
-_RAW_ONLY_HELPERS = {"run"}
+# obs_request reaches the whole obs-websocket API (stream targets, new sources, plugin vendor
+# requests); the named obs_* helpers cover BOUND's needs.
+_RAW_ONLY_HELPERS = {"run", "obs_request"}
 
 
 def _requires_raw(*_args, **_kwargs):
-    return "[requires RAW]"
+    return _nh._undone("[requires RAW]")
 
 
 class _BoundNeuron:
@@ -113,15 +115,99 @@ _BOUND_NEURON = _BoundNeuron()
 _REAL_IMPORT = _builtins.__import__
 
 
+# Stdlib modules expose their own imports (`re.enum.sys`) and a few string-driven attribute lookups
+# (`operator.attrgetter`, `string.Formatter`) that reach any loaded object, past the AST check.
+# A macro gets a copy of the module's public surface with those removed.
+_BOUND_HIDDEN = {"operator": {"attrgetter", "methodcaller"}, "string": {"Formatter"}}
+_bound_proxies = {}
+
+
+def _bound_proxy(mod):
+    name = mod.__name__
+    proxy = _bound_proxies.get(name)
+    if proxy is None:
+        proxy = _bound_proxies[name] = type(mod)(name)
+        hidden = _BOUND_HIDDEN.get(name, ())
+        members = vars(proxy)  # setattr on a module is audited, and sealed processes refuse it
+        for k, v in vars(mod).items():
+            if k.startswith("_") or k in hidden:
+                continue
+            if isinstance(v, type(mod)):
+                if not v.__name__.startswith(name + "."):
+                    continue
+                v = _bound_proxy(v)
+            members[k] = v
+    return proxy
+
+
 def _bound_import(name, globals=None, locals=None, fromlist=(), level=0):
     root = name.split(".", 1)[0]
     if level:
         raise ImportError("relative imports require RAW mode")
     if root == "neuron":
         return _BOUND_NEURON
+    if root in _STDLIB_INTERNAL_IMPORTS:
+        return _REAL_IMPORT(name, globals, locals, fromlist, level)
     if root not in _BOUND_IMPORTS:
         raise ImportError("import %r requires RAW mode" % root)
-    return _REAL_IMPORT(name, globals, locals, fromlist, level)
+    _REAL_IMPORT(name)
+    return _bound_proxy(sys.modules[name if fromlist else root])
+
+
+# Allowed stdlib modules import these through the calling frame's `__import__`, which in a macro
+# is `_bound_import` (datetime.strptime loads `_strptime`, codec lookup loads `encodings.*`).
+# Macro source still cannot name them: the source check uses `_BOUND_IMPORTS` alone.
+_STDLIB_INTERNAL_IMPORTS = {"_strptime", "encodings"}
+
+
+# The AST policy above keeps ordinary BOUND code honest, but string-driven reflection
+# (operator.attrgetter, str.format fields, a public `sys` on an allowed module) reaches any loaded
+# object. The runtime wall is the boundary: once sealed, this process refuses every audited
+# operation that touches the machine. Audit hooks cannot be removed once added.
+_BOUND_DENIED_EVENTS = {
+    "open", "import", "code.__new__", "object.__setattr__", "object.__delattr__",
+    "pickle.find_class", "marshal.load", "marshal.loads", "builtins.breakpoint",
+    "sys.addaudithook", "cpython.run_command", "cpython.run_file", "cpython.run_module",
+    # the ways to find the wall's own closure and rewrite it (cell contents are unaudited)
+    "gc.get_objects", "gc.get_referrers", "gc.get_referents", "sys._getframe",
+    "sys._current_frames", "sys._current_exceptions", "sys.settrace", "sys.setprofile",
+}
+_BOUND_DENIED_PREFIXES = (
+    "os.", "subprocess.", "_winapi.", "ctypes.", "socket.", "winreg.", "msvcrt.", "shutil.",
+    "tempfile.", "glob.", "mmap.", "sqlite3.", "urllib.", "http.", "ftplib.", "smtplib.",
+    "poplib.", "imaplib.", "nntplib.", "telnetlib.", "webbrowser.", "pty.", "fcntl.",
+    "resource.", "syslog.", "_posixsubprocess.", "_wmi.",
+)
+# Loaded before sealing: macros may import these, and stdlib code reaches some lazily (strptime,
+# codec lookups) where a fresh import after sealing would be refused.
+_BOUND_PRELOAD = (
+    "_strptime", "ast", "encodings.ascii", "encodings.latin_1", "encodings.utf_8_sig",
+    "encodings.utf_16", "encodings.utf_16_be", "encodings.utf_16_le", "encodings.utf_32",
+    "encodings.utf_32_be", "encodings.utf_32_le", "encodings.cp1252", "encodings.cp437",
+    "encodings.mbcs", "encodings.unicode_escape", "encodings.raw_unicode_escape",
+    "encodings.base64_codec", "encodings.hex_codec", "encodings.idna", "unicodedata",
+)
+
+
+def _seal_bound_process():
+    for name in sorted(_BOUND_IMPORTS) + list(_BOUND_PRELOAD):
+        try:
+            _REAL_IMPORT(name)
+        except ImportError:
+            pass
+
+    # The policy lives only in this closure: a module global (or a `sys.modules["__main__"]`
+    # attribute) is a mutable object any reflection can reach and edit, and the audit hook list
+    # itself is not visible from Python.
+    denied = frozenset(_BOUND_DENIED_EVENTS)
+    prefixes = tuple(_BOUND_DENIED_PREFIXES)
+
+    def _wall(event, _args):
+        if event in denied or event.startswith(prefixes):
+            raise PermissionError("BOUND macros can't use %s; add `# neuron: raw` for full Python" % event)
+
+    sys.addaudithook(_wall)
+    del globals()["_BOUND_DENIED_EVENTS"], globals()["_BOUND_DENIED_PREFIXES"]
 
 
 _BOUND_BUILTINS = dict(vars(_builtins))
@@ -140,6 +226,13 @@ def _literal_expr(node):
         return True
     except Exception:
         return False
+
+
+# str.format / format_map resolve `{0.attr[key]}` fields in C with no audit event, reaching module
+# globals and the environment past the dunder check. f-strings stay allowed: their expressions
+# are AST-visible. Method names are the only handle, so the name is what BOUND refuses.
+_BOUND_FORMAT_ATTRS = {"format", "format_map"}
+_FORMAT_REFUSAL = "str.format/format_map traverse attributes and require RAW mode; use an f-string"
 
 
 def _policy_fail(node, msg):
@@ -178,6 +271,15 @@ def _validate_bound_module(source):
                 _policy_fail(node, "import %r requires RAW mode" % root)
         elif isinstance(node, ast.Attribute) and node.attr.startswith("_"):
             _policy_fail(node, "private/dunder attribute access requires RAW mode")
+        elif isinstance(node, ast.Attribute) and node.attr in _BOUND_FORMAT_ATTRS and isinstance(node.ctx, ast.Load):
+            _policy_fail(node, _FORMAT_REFUSAL)
+        elif isinstance(node, ast.MatchClass):
+            # class patterns read attributes by name without an ast.Attribute node
+            for kw in node.kwd_attrs:
+                if kw.startswith("_"):
+                    _policy_fail(node, "private/dunder attribute access requires RAW mode")
+                if kw in _BOUND_FORMAT_ATTRS:
+                    _policy_fail(node, _FORMAT_REFUSAL)
         elif isinstance(node, ast.Name):
             if node.id.startswith("__"):
                 _policy_fail(node, "dunder names require RAW mode")
@@ -748,6 +850,9 @@ _EPHEMERAL_MAX = 4
 _ephemeral_slots = threading.BoundedSemaphore(_EPHEMERAL_MAX)
 
 
+_RETURN_CAP = 1024 * 1024  # same limit as the clipboard contract
+
+
 def _fire_callable(mid, fn, ctx, opts, mock=False, authorized=False, arm_generation=0, contract=None):
     _nh._set_ctx(ctx)
     _nh._set_mid(mid)
@@ -768,7 +873,12 @@ def _fire_callable(mid, fn, ctx, opts, mock=False, authorized=False, arm_generat
             if len(rv.encode("utf-8")) > 1024 * 1024:
                 return False, None, "clipboard transform output exceeds 1048576 bytes"
             return True, rv, tail
-        return True, (str(rv) if rv is not None else None), tail
+        val = str(rv) if rv is not None else None
+        if val is not None and len(val) > _RETURN_CAP // 4:  # cheap pre-check; 4 bytes/char worst case
+            raw = val.encode("utf-8", "replace")
+            if len(raw) > _RETURN_CAP:
+                val = raw[:_RETURN_CAP].decode("utf-8", "ignore") + "\n[truncated at 1048576 bytes]"
+        return True, val, tail
     except BaseException:
         return False, None, traceback.format_exc()
     finally:
@@ -915,6 +1025,8 @@ _nh._set_host_dispatch(_dispatch_fire)   # neuron.invoke(wait=False): enqueue on
 
 
 def main():
+    if _BOUND:
+        _seal_bound_process()
     _send({"t": "ready", "py": sys.version.split()[0], "platform": sys.platform,
            "mode": _HOST_MODE})
     while True:

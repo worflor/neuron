@@ -8,16 +8,19 @@
 //! Neuron CLI — the lightweight, open replacement for Razer Synapse.
 
 mod cast_cmd;
+mod compat_cmd;
 mod control;
 mod device_cmds;
 mod light;
 mod live;
 mod macro_cmd;
 mod out;
+mod palette_cmd;
 mod profile_cmd;
-mod seams_cmd;
 mod setup_cmd;
+mod share_cmd;
 mod spec;
+mod update_cmd;
 
 use anyhow::{bail, Context, Result};
 use cast_cmd::{CastCmd, GestureCmd};
@@ -26,20 +29,19 @@ use macro_cmd::MacroCmd;
 use profile_cmd::ProfileCmd;
 use spec::BindCmd;
 use std::fmt::Write as _;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 use std::sync::atomic::{AtomicU8, Ordering};
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 use std::sync::Arc;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 use neuron::{
+    audio,
     device::DeviceSession,
     executor::{DispatchExecutor, DispatchOutcome, IntentRunner, TurboRuntime},
 };
-#[cfg(any(windows, target_os = "linux"))]
-use neuron::audio;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 use neuron::intent::ProfileCursor;
 use neuron::{
     backup,
@@ -80,6 +82,38 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)] // parsed once per process; boxing every variant buys nothing
 enum Cmd {
+    /// Hardware compatibility: collect evidence and prepare a report
+    Compat {
+        #[command(subcommand)]
+        action: compat_cmd::CompatCmd,
+    },
+    /// Write a bug report for an issue or a coding agent; sends nothing
+    ///
+    /// report.md from the bug template, the crash log's tail, a pre-filled issue link and a
+    /// prompt for your coding agent, with your home folder, user and PC names scrubbed.
+    Report {
+        #[command(subcommand)]
+        action: ReportCmd,
+    },
+    /// Your palette library: save, use, rename, reorder and delete palettes
+    Palette {
+        #[command(subcommand)]
+        action: palette_cmd::PaletteCmd,
+    },
+    /// Share an effect or spectrum as a code, link or file; read or keep one
+    ///
+    /// A code carries the whole creation; nothing is fetched. Reading one changes nothing, and
+    /// keeping one never replaces a saved effect: the same look is recognised, a taken name gets
+    /// the next free one.
+    Share {
+        #[command(subcommand)]
+        action: share_cmd::ShareCmd,
+    },
+    /// Check for, install or preview an update; the app does the work
+    Update {
+        #[command(subcommand)]
+        action: update_cmd::UpdateCmd,
+    },
     /// List connected, recognized Razer devices
     ///
     /// A device no definition covers yet is reported as `new device ...`; `neuron adopt` learns
@@ -237,7 +271,7 @@ enum Cmd {
         #[command(subcommand)]
         action: GestureCmd,
     },
-    /// Mic and speaker volume and mute (Core Audio / PulseAudio)
+    /// Mic and speaker volume and mute (Windows Core Audio)
     ///
     /// The OS audio path, so it works on any endpoint, not only Razer ones.
     Audio {
@@ -313,12 +347,6 @@ enum Cmd {
     Reload,
     /// Version, run root, app running, active profile, counts
     Status,
-    /// What this machine's desktop will and will not tell Neuron (Linux)
-    ///
-    /// Every Linux seam in one place: session, focus, windows, screenshots, input, devices, audio,
-    /// clipboard, autostart, the GNOME Desktop Bridge — each with the provider that is answering, or
-    /// the reason none is. Every probe is read-only, so it is safe on someone else's machine.
-    Seams,
     /// Everything an agent can name: actions, triggers, lighting
     ///
     /// Pass --json for the full machine-readable form.
@@ -980,11 +1008,11 @@ fn twin_cmd(action: TwinCmd) -> Result<()> {
 /// old spellings, the debug harnesses) stay reachable by name. A test keeps this table and the
 /// command tree in step.
 const HELP_GROUPS: &[(&str, &[&str])] = &[
-    ("Devices", &["list", "info", "battery", "adopt", "storage", "mode", "backup", "verify", "badge", "button"]),
+    ("Devices", &["list", "info", "battery", "adopt", "storage", "mode", "backup", "verify", "badge", "button", "compat"]),
     ("Feel", &["feel"]),
     ("Input", &["bind", "control", "action", "trigger", "cast", "gesture", "radial", "macro", "pocket", "run", "watch", "pads", "rumble", "audio", "twin"]),
-    ("Lighting", &["lighting"]),
-    ("Setup", &["profile", "config", "dump", "apply", "reload", "status", "seams", "catalog", "import"]),
+    ("Lighting", &["lighting", "palette", "share"]),
+    ("Setup", &["profile", "config", "dump", "apply", "reload", "status", "catalog", "import", "report", "update"]),
 ];
 
 /// Exit for a command line clap rejected: help and version as clap prints them, anything else as
@@ -1102,6 +1130,22 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run() -> Result<()> {
+    let cli = {
+        use clap::FromArgMatches as _;
+        Cli::from_arg_matches(&grouped_command().try_get_matches().unwrap_or_else(|e| usage_error(&e))).unwrap_or_else(|e| e.exit())
+    };
+    out::set_json(cli.json);
+    out::set_verbose(cli.verbose);
+    live::set_skip(cli.no_live);
+    // Compatibility export/replay must work even with broken app config and must never migrate it.
+    let command = match cli.cmd {
+        Cmd::Compat { action } => return compat_cmd::run(action),
+        // a bug report must work however broken the config is, and must not migrate it
+        Cmd::Report { action } => return report_cmd(action),
+        // updating must work however broken the config is
+        Cmd::Update { action } => return update_cmd::run(action),
+        command => command,
+    };
     neuron::screenshot::install_completion_sink(|message| eprintln!("[screenshot] {message}"));
     // Before ANY config read: carry a build-tree config universe forward (see
     // `runroot::adopt_legacy_run_root`). Both binaries do this because either one can be the first
@@ -1110,18 +1154,16 @@ fn run() -> Result<()> {
     if let Some((from, to)) = neuron::runroot::adopt_legacy_run_root()? {
         eprintln!("carried config forward: {} -> {}", from.display(), to.display());
     }
-    let cli = {
-        use clap::FromArgMatches as _;
-        Cli::from_arg_matches(&grouped_command().try_get_matches().unwrap_or_else(|e| usage_error(&e))).unwrap_or_else(|e| e.exit())
-    };
-    out::set_json(cli.json);
-    out::set_verbose(cli.verbose);
-    live::set_skip(cli.no_live);
     let reg = Registry::load()?;
     // Adoption is NOT a startup step (it would give read-only commands a hidden HID-probe + file
     // write): it fires lazily inside device resolution, the moment a command actually reaches for
     // the bus and comes up short. See `adopt_and_reload`.
-    match cli.cmd {
+    match command {
+        Cmd::Compat { action } => compat_cmd::run(action)?,
+        Cmd::Report { action } => report_cmd(action)?,
+        Cmd::Update { action } => update_cmd::run(action)?,
+        Cmd::Share { action } => share_cmd::run(action)?,
+        Cmd::Palette { action } => palette_cmd::run(action)?,
         Cmd::List => list(&reg)?,
         Cmd::Discover { emit } => discover_cmd(emit),
         Cmd::Adopt { dry_run } => adopt_cmd(&reg, dry_run)?,
@@ -1179,7 +1221,6 @@ fn run() -> Result<()> {
         Cmd::Apply(a) => setup_cmd::apply(a)?,
         Cmd::Reload => setup_cmd::reload()?,
         Cmd::Status => setup_cmd::status()?,
-        Cmd::Seams => seams_cmd::report()?,
         Cmd::Catalog => setup_cmd::catalog()?,
         Cmd::Run { seconds, safe } => run_daemon(&reg, seconds, safe),
         Cmd::Lighting { action } => lighting_cmd(&reg, action)?,
@@ -1415,11 +1456,6 @@ fn profile_apply(reg: &Registry, name: &str) -> Result<()> {
     // its next `reconcile` and (de)installs the WH_KEYBOARD_LL suppression hook to match — so apply
     // works from the daemon's AppFocus->ProfileSwitch path AND the one-shot CLI `profile apply`.
     neuron::hook::set_policy(report.gaming_mode);
-    // Record the cursor — `apply` means "this profile is the active one" (the GUI's apply does
-    // this through its ProfileSwitch intent; a one-shot CLI apply used to skip it, so a profile
-    // applied from the terminal left the spine without its binds sidecar and the daemon without
-    // its gaming policy). One file, both binaries, no split-brain — see `profile::set_active`.
-    neuron::profile::set_active(name);
     if report.gaming_mode.any() {
         say!(
             "  gaming-mode -> policy active (host-side Alt+Tab/Win/Alt+F4 suppression {})",
@@ -1436,6 +1472,12 @@ fn profile_apply(reg: &Registry, name: &str) -> Result<()> {
             "applied": report.applied, "gated": report.gated, "skipped": report.skipped,
             "gaming_mode": report.gaming_mode.any(),
         }));
+    }
+    // A device that isn't plugged in is a note; a write the device refused, or a profile none of
+    // whose settings landed anywhere, is a failed run.
+    let refused = report.skipped.iter().any(|l| l.contains("VERIFY FAILED"));
+    if refused || (report.applied.is_empty() && !report.skipped.is_empty()) {
+        bail!("profile '{name}' did not apply: {}", report.skipped.join("; "));
     }
     Ok(())
 }
@@ -2019,6 +2061,9 @@ fn lighting_show(reg: &Registry) -> Result<()> {
             match l.protocol {
                 lighting::Protocol::Legacy => "class 0x03",
                 lighting::Protocol::Matrix => "class 0x0F",
+                lighting::Protocol::Via => "QMK VIA, one colour",
+                lighting::Protocol::Vialrgb => "VialRGB, per LED",
+                lighting::Protocol::Hidpp => "HID++ 2.0",
             },
             l.rows,
             l.cols,
@@ -2282,6 +2327,7 @@ fn lighting_effect(
                         "     ACK-confirmed (no read-back: this board exposes no reliable lighting getter)."
                     );
                 }
+                lighting::Protocol::Via | lighting::Protocol::Vialrgb | lighting::Protocol::Hidpp => {}
             }
         }
         println!();
@@ -2711,7 +2757,7 @@ fn parse_hex16(s: &str) -> Result<u16> {
 
 /// A parsed `--mute on|off|toggle` request — the pure decode shared by `audio mic` and `audio out`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, test))]
 enum MuteAction {
     On,
     Off,
@@ -2721,7 +2767,7 @@ enum MuteAction {
 /// Parse a `--mute` value string into a [`MuteAction`]. Accepts the friendly synonyms the CLI has
 /// always taken (on/true/1/mute, off/false/0/unmute, toggle). Pure + case-insensitive, so the whole
 /// accepted-vocabulary is unit-testable without touching Core Audio.
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, test))]
 fn parse_mute(s: &str) -> Result<MuteAction> {
     match s.to_lowercase().as_str() {
         "on" | "true" | "1" | "mute" => Ok(MuteAction::On),
@@ -3134,7 +3180,7 @@ fn prof_pump_cmd() {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn run_daemon(reg: &Registry, seconds: Option<u64>, safe: bool) {
     // ARM real input synthesis for live use. This is the one place the CLI daemon flips the
     // process-wide safety gate ON so bound key/click/macro actions actually fire. `--safe` keeps
@@ -3148,10 +3194,8 @@ fn run_daemon(reg: &Registry, seconds: Option<u64>, safe: bool) {
         neuron::writes::set_writes_paused(true);
         println!("Neuron daemon — SAFE MODE: input DISARMED + device writes PAUSED (observe + dry-run only).");
     } else {
-        let available = neuron::controls::live_input_available();
-        neuron::action::arm_input(available);
+        neuron::action::arm_input(true);
         neuron::writes::set_writes_paused(false);
-        if !available { println!("live input unavailable: check /dev/input and /dev/uinput access"); }
     }
 
     // Restore the remembered profile cursor FIRST — before the spine is built. A profile's
@@ -3185,7 +3229,7 @@ fn run_daemon(reg: &Registry, seconds: Option<u64>, safe: bool) {
     println!("\nstopped.");
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(windows))]
 fn run_daemon(_reg: &Registry, _seconds: Option<u64>, _safe: bool) {
     println!(
         "the remap daemon is Windows-only for now: control events and action dispatch have no \
@@ -3197,12 +3241,12 @@ fn run_daemon(_reg: &Registry, _seconds: Option<u64>, _safe: bool) {
 /// Carry out a daemon [`Intent`] — the typed work an `Action` delegates because the stateless
 /// Action layer has no device handle / profile store / stage cursor. The Engine reports the
 /// intent (a clean dry-run line); HERE is where it becomes real device/profile state.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn run_intent(devices: &mut DeviceSession<'_>, intent: &neuron::action::Intent) -> String {
     run_intent_recording(devices, intent, true)
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn run_intent_recording(devices: &mut DeviceSession<'_>, intent: &neuron::action::Intent, record_undo: bool) -> String {
     let mut cursor = CliProfileCursor;
     let before = cursor.active_profile();
@@ -3223,10 +3267,10 @@ fn run_intent_recording(devices: &mut DeviceSession<'_>, intent: &neuron::action
         .unwrap_or_else(|| "app intent needs the resident app - run neuron-app".into())
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 struct CliProfileCursor;
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 impl neuron::intent::ProfileCursor for CliProfileCursor {
     fn active_profile(&self) -> String {
         daemon_active_profile()
@@ -3240,11 +3284,11 @@ impl neuron::intent::ProfileCursor for CliProfileCursor {
 /// `profile::active()` cell the GUI and every other apply path use — so a button-cycle and a manual
 /// `profile apply` never disagree about "what's applied now". (This used to be a thread-local that
 /// diverged from the global, so a cycle could step from a stale cursor.)
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn daemon_active_profile() -> String {
     neuron::profile::active()
 }
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn set_daemon_active_profile(name: &str) {
     neuron::profile::set_active(name);
 }
@@ -3254,14 +3298,14 @@ fn set_daemon_active_profile(name: &str) {
 /// state, and drive a held-down [`Action::Turbo`] autofire while the trigger stays down. This is
 /// the single dispatch entry the run-daemon uses for buttons, the mic tap, gestures, radial flicks
 /// and app focus alike — the "one dispatcher" made live.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 struct CliWorkerIntent {
     intent: neuron::action::Intent,
     ticket: Arc<AtomicU8>,
     reply: std::sync::mpsc::Sender<String>,
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn cli_worker_callback(tx: SyncSender<CliWorkerIntent>) -> neuron::executor::WorkerIntent {
     Arc::new(move |intent| {
         let ticket = Arc::new(AtomicU8::new(0));
@@ -3300,13 +3344,13 @@ fn cli_worker_callback(tx: SyncSender<CliWorkerIntent>) -> neuron::executor::Wor
     })
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 struct CliIntentRunner<'a, 'reg> {
     devices: &'a mut DeviceSession<'reg>,
     worker_callback: neuron::executor::WorkerIntent,
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 impl IntentRunner for CliIntentRunner<'_, '_> {
     fn run_intent(&mut self, intent: &neuron::action::Intent) -> String {
         if matches!(intent, neuron::action::Intent::Undo) {
@@ -3322,7 +3366,7 @@ impl IntentRunner for CliIntentRunner<'_, '_> {
 
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn undo_latest(devices: &mut DeviceSession<'_>) -> String {
     use neuron::session_undo::{AudioValue, Entry};
     if !neuron::safety::input_armed() { return "undo is disarmed".into(); }
@@ -3337,7 +3381,7 @@ fn undo_latest(devices: &mut DeviceSession<'_>) -> String {
             neuron::session_undo::restore_transaction(&record.entry, read, |state| {
                 if !neuron::safety::input_armed() { return Err("undo is disarmed".into()); }
                 let neuron::session_undo::State::Audio(value) = state else { return Err("undo entry is not audio".into()); };
-                let ok = match value { AudioValue::Volume(v) => ctl.set_volume(*v), AudioValue::Mute(v) => ctl.set_mute(*v).is_ok() };
+                let ok = match value { AudioValue::Volume(v) => ctl.set_volume(*v), AudioValue::Mute(v) => ctl.set_mute(*v) };
                 if ok { Ok(()) } else { Err(format!("audio endpoint '{id}' restore failed")) }
             }).map_err(|e| format!("undo: audio endpoint '{id}': {e}"))
         }
@@ -3360,7 +3404,7 @@ fn undo_latest(devices: &mut DeviceSession<'_>) -> String {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn fire_trigger(
     devices: &mut DeviceSession<'_>,
     exec: &mut DispatchExecutor,
@@ -3368,15 +3412,6 @@ fn fire_trigger(
     trigger: &neuron::engine::Trigger,
     worker_callback: neuron::executor::WorkerIntent,
 ) -> Option<DispatchOutcome> {
-    // An event this process injected is not an intent — feeding it back into the engine would make
-    // one bind fire itself. Windows knows its own injections by the extra-info tag; on Linux the
-    // provenance is the input page, which is why the check lives here.
-    #[cfg(target_os = "linux")]
-    if let neuron::engine::Trigger::Input { page, usage, pid: Some(pid) } = trigger {
-        if neuron::intercept::owns(*page, *usage, pid.get()) {
-            return None;
-        }
-    }
     let mut intents = CliIntentRunner { devices, worker_callback };
     let outcome = exec.fire(&rt.engine, trigger, &mut intents)?;
     rt.note_fired(trigger);
@@ -3389,7 +3424,7 @@ fn fire_trigger(
 /// Audio, so a toggle = a physical tap -> a [`Trigger::MicTap`]) and the foreground app (a focus
 /// change -> a [`Trigger::AppFocus`]). Backward compatible: the same bindings/cast/app configs,
 /// now executed through the spine instead of three separate dispatchers.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn run_listen(reg: &Registry, seconds: Option<u64>, rt: neuron::controls::Runtime) {
     use neuron::controls::{HoldEdges, InputEdge, MIC_TAP};
     use neuron::engine::Trigger;
@@ -3402,9 +3437,6 @@ fn run_listen(reg: &Registry, seconds: Option<u64>, rt: neuron::controls::Runtim
     }
     neuron::session_undo::clear();
     let _undo_reset = SessionUndoReset;
-
-    #[cfg(target_os = "linux")]
-    neuron::intercept::configure_from_engine_with(&rt.engine, Some(rt.cast_trigger));
 
     let mic = audio::resolve_capture(None);
     let ctl = mic.as_ref().and_then(|e| audio::VolumeCtl::open(&e.id));
@@ -3422,17 +3454,6 @@ fn run_listen(reg: &Registry, seconds: Option<u64>, rt: neuron::controls::Runtim
     // cursor itself covers all of them, instead of a rebuild bolted onto each switch site (the GUI
     // does the equivalent through its reload command).
     let mut spine_profile = neuron::profile::active();
-    // Startup parity with the tick branch below: a remembered gaming profile's host-side
-    // suppression must arm at launch, not only after the first profile SWITCH.
-    let startup_gaming = (!spine_profile.is_empty())
-        .then(|| neuron::profile::Profile::load(&spine_profile).ok())
-        .flatten();
-    if let Some(applied) = &startup_gaming {
-        neuron::hook::set_policy(applied.gaming_mode());
-    }
-    if neuron::hook::policy().any() {
-        println!("  (gaming-mode: host-side chord suppression active from profile '{spine_profile}')");
-    }
 
     // GamingMode suppression hook (Alt+Tab / Win / Alt+F4 / Alt+Esc). Installed HERE — on the thread that
     // pumps the Raw-Input message loop inside `controls::listen` — because a WH_KEYBOARD_LL hook only
@@ -3511,21 +3532,9 @@ fn run_listen(reg: &Registry, seconds: Option<u64>, rt: neuron::controls::Runtim
                 let now = neuron::profile::active();
                 if now != spine_profile {
                     spine_profile = now;
-                    // The profile's gaming-mode flags are HOST-side suppression (this daemon's
-                    // hook on Windows, this daemon's evdev grab/filter on Linux) — a profile
-                    // applied by ANOTHER process (a one-shot `neuron profile apply`, the GUI)
-                    // can only reach this daemon through the run root it left behind. Re-read
-                    // the policy from the newly active profile so the carrier matches what
-                    // apply() would have pushed, exactly like the GUI's own reconcile does.
-                    if let Ok(applied) = neuron::profile::Profile::load(&spine_profile) {
-                        neuron::hook::set_policy(applied.gaming_mode());
-                    }
                     *rt.borrow_mut() = neuron::controls::build_runtime();
-                    #[cfg(target_os = "linux")]
-                    {
-                        let runtime = rt.borrow();
-                        neuron::intercept::configure_from_engine_with(&runtime.engine, Some(runtime.cast_trigger));
-                    }
+                    // The old profile's turbos go with its binds, as in the GUI's reload.
+                    turbos.borrow_mut().clear();
                 }
             }
             {
@@ -3612,13 +3621,11 @@ fn run_listen(reg: &Registry, seconds: Option<u64>, rt: neuron::controls::Runtim
             }
         },
     );
-    #[cfg(target_os = "linux")]
-    neuron::intercept::deactivate();
     // measurement harness read-out: this session's pump counters (see `neuron prof pump`).
     prof_pump_cmd();
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn audio_cmd(action: AudioCmd) -> Result<()> {
     match action {
         AudioCmd::List => audio_list(),
@@ -3639,7 +3646,7 @@ fn audio_cmd(action: AudioCmd) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(windows))]
 fn audio_cmd(_action: AudioCmd) -> Result<()> {
     anyhow::bail!(
         "audio endpoints are Windows-only for now: neuron reads them through Core Audio and \
@@ -3650,7 +3657,7 @@ fn audio_cmd(_action: AudioCmd) -> Result<()> {
 /// Poll Razer audio endpoints for volume/mute changes. The `BlackShark` knob/mute and the
 /// Seiren tap surface as Core Audio changes (UAC feature-unit), not Raw Input HID — this is
 /// the channel a Core-Audio-based remap listens on.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn audio_monitor(seconds: u64) {
     use std::time::{Duration, Instant};
     let mut watched: Vec<(String, audio::VolumeCtl, f32, bool)> = Vec::new();
@@ -3704,7 +3711,7 @@ fn audio_monitor(seconds: u64) {
     println!("\ndone.");
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn audio_list() {
     for flow in [audio::Flow::Capture, audio::Flow::Render] {
         let eps = audio::endpoints(flow);
@@ -3726,7 +3733,7 @@ fn audio_list() {
 
 /// Resolve the capture endpoint to act on (shared logic in `audio::resolve_capture`):
 /// explicit needle, else the user's Razer/Seiren mic, else the first capture endpoint.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn resolve_mic(device: Option<&str>) -> Result<neuron::audio::Endpoint> {
     audio::resolve_capture(device).ok_or_else(|| match device {
         Some(n) => anyhow::anyhow!("no capture device matching '{n}'"),
@@ -3734,13 +3741,15 @@ fn resolve_mic(device: Option<&str>) -> Result<neuron::audio::Endpoint> {
     })
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn audio_mic(
     device: Option<String>,
     gain: Option<f32>,
     nudge: Option<f32>,
     mute: Option<String>,
 ) -> Result<()> {
+    // Parsed before anything is set: a rejected command writes nothing.
+    let mute = mute.as_deref().map(parse_mute).transpose()?;
     let ep = resolve_mic(device.as_deref())?;
     let ctl = audio::VolumeCtl::open(&ep.id)
         .ok_or_else(|| anyhow::anyhow!("failed to open volume control for '{}'", ep.name))?;
@@ -3755,7 +3764,7 @@ fn audio_mic(
         acted = true;
     }
     if let Some(m) = mute {
-        match parse_mute(&m)? {
+        match m {
             MuteAction::On => {
                 ctl.set_mute(true);
             }
@@ -3781,13 +3790,15 @@ fn audio_mic(
 
 /// Show or control an OUTPUT endpoint (headphones / sound card / speakers) — the render mirror of
 /// `audio_mic`, resolving generically by name substring or the system's active output.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn audio_out(
     device: Option<String>,
     vol: Option<f32>,
     nudge: Option<f32>,
     mute: Option<String>,
 ) -> Result<()> {
+    // Parsed before anything is set: a rejected command writes nothing.
+    let mute = mute.as_deref().map(parse_mute).transpose()?;
     let ep = audio::resolve_render(device.as_deref())
         .ok_or_else(|| anyhow::anyhow!("no output endpoint found"))?;
     let ctl = audio::VolumeCtl::open(&ep.id)
@@ -3803,7 +3814,7 @@ fn audio_out(
         acted = true;
     }
     if let Some(m) = mute {
-        match parse_mute(&m)? {
+        match m {
             MuteAction::On => {
                 ctl.set_mute(true);
             }
@@ -3876,6 +3887,9 @@ fn adopt_and_reload() -> Option<Registry> {
     let a = neuron::synth::adopt_unknown(&reg).ok()?;
     for s in &a.skipped {
         eprintln!("adoption skipped {s}");
+    }
+    for b in &a.retired {
+        eprintln!("set aside an outdated generated file: {}", b.display());
     }
     if a.adopted.is_empty() {
         return None;
@@ -3962,6 +3976,9 @@ fn polling_cmd(reg: &Registry, hz: Option<u32>) -> Result<()> {
 }
 
 fn brightness_cmd(reg: &Registry, pct: Option<u8>) -> Result<()> {
+    if let Some(p) = pct.filter(|&p| p > 100) {
+        bail!("brightness {p} must be 0-100");
+    }
     // brightness is DUAL-DIALECT (matrix top-level command vs legacy lighting-block spec), so resolve
     // it by CAPABILITY — the command-name path skipped legacy boards (the BlackWidow) that can only
     // write brightness through the lighting block.
@@ -3991,7 +4008,11 @@ fn brightness_cmd(reg: &Registry, pct: Option<u8>) -> Result<()> {
     out::emit(&serde_json::json!({ "percent": got, "requested": pct, "verified": verified }), || match pct {
         Some(_) => println!("brightness -> {got}%  [{}]", if verified == Some(true) { "verified" } else { "MISMATCH" }),
         None => println!("brightness: {got}%"),
-    })
+    })?;
+    if verified == Some(false) {
+        bail!("the device reports {got}%, not the {}% written", pct.unwrap_or_default());
+    }
+    Ok(())
 }
 
 /// Keyboard FIRMWARE game mode — the FN+F10 Win-key kill (`GAME_LED` state). No arg reads it; `on`/
@@ -4048,11 +4069,7 @@ fn key_down(vk: i32) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
 }
-#[cfg(target_os = "linux")]
-fn key_down(vk: i32) -> bool {
-    neuron::capture::key_down(vk)
-}
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(windows))]
 fn key_down(_vk: i32) -> bool {
     false
 }
@@ -4304,6 +4321,40 @@ fn unknown_devices(reg: &Registry) -> Vec<(u16, String)> {
         .collect()
 }
 
+#[derive(Subcommand)]
+enum ReportCmd {
+    /// Write a bug report under the run root's `reports` folder
+    Bug {
+        /// what happened, in your own words (the issue's title is its first line)
+        #[arg(long, default_value = "")]
+        what: String,
+    },
+}
+
+fn report_cmd(action: ReportCmd) -> Result<()> {
+    let ReportCmd::Bug { what } = action;
+    let root = neuron::runroot::run_root();
+    let devices = Registry::load().map(|reg| neuron::report::connected_devices(&reg)).unwrap_or_default();
+    let input = neuron::report::Input {
+        what,
+        version: env!("CARGO_PKG_VERSION").into(),
+        devices,
+        crash_log: std::fs::read_to_string(root.join("neuron-crash.log")).ok(),
+        flight: None,
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let report = neuron::report::build(&input, &root, &neuron::report::Private::current(), now, &neuron::report::skill_location())?;
+    out::done(
+        serde_json::json!({ "dir": report.dir, "zip": report.zip, "issue_url": report.issue_url, "agent_prompt": report.agent_prompt }),
+        format!("Report written to {}
+Attach {} to a new issue: {}
+Or give your coding agent this prompt:
+{}",
+            report.dir.display(), report.zip.display(), report.issue_url, report.agent_prompt),
+    );
+    Ok(())
+}
+
 fn list(reg: &Registry) -> Result<()> {
     let infos = transport::enumerate()?;
     let mut rows = Vec::new();
@@ -4406,6 +4457,9 @@ fn discover_cmd(emit: bool) {
                 for s in &a.skipped {
                     println!("skipped {s}");
                 }
+                for b in &a.retired {
+                    println!("set aside an outdated generated file: {}", b.display());
+                }
                 if a.adopted.is_empty() {
                     println!("nothing to adopt: every connected device is already in the registry.");
                 }
@@ -4447,8 +4501,10 @@ fn adopt_cmd(reg: &Registry, dry_run: bool) -> Result<()> {
             let known = reg
                 .find_by_pid(i.vid, i.pid).map_or_else(|| "unknown: `neuron adopt` would write this".into(), |d| format!("known: curated def '{}' would shadow this", d.name));
             println!(
-                "# ── pid {:04x} · round-trip ~{}ms · {} ──────────────────────\n",
-                i.pid, s.roundtrip_ms, known
+                "# ── pid {:04x} · round-trip {} · {} ──────────────────────\n",
+                i.pid,
+                s.roundtrip_ms.map_or_else(|| "not measured".to_string(), |ms| format!("~{ms}ms")),
+                known
             );
             println!("{}", neuron::synth::emit_toml(&s));
         }
@@ -4460,6 +4516,9 @@ fn adopt_cmd(reg: &Registry, dry_run: bool) -> Result<()> {
     let a = neuron::synth::adopt_unknown(reg)?;
     for s in &a.skipped {
         println!("skipped {s}");
+    }
+    for b in &a.retired {
+        println!("set aside an outdated generated file: {}", b.display());
     }
     if a.adopted.is_empty() {
         println!("nothing to adopt: every connected device is already in the registry.");
@@ -4696,7 +4755,7 @@ mod tests {
     #[test]
     fn parses_dpi_stages_empty_is_read_only() {
         match parse(&["neuron", "dpi-stages"]) {
-            Cmd::DpiStages { stages, .. } => assert_eq!(stages.len(), 0),
+            Cmd::DpiStages { stages, .. } => assert!(stages.is_empty()),
             _ => panic!("expected DpiStages"),
         }
     }
@@ -4916,8 +4975,8 @@ mod tests {
         buf[3..10].copy_from_slice(&[0x01, 0x06, 0x40, 0x06, 0x40, 0x00, 0x00]); // 1600
         assert_eq!(decode_dpi_stages(&buf), vec![1600]);
         // too short to hold the header at all → empty, no panic.
-        assert_eq!(decode_dpi_stages(&[0x01, 0x00]).len(), 0);
-        assert_eq!(decode_dpi_stages(&[]).len(), 0);
+        assert!(decode_dpi_stages(&[0x01, 0x00]).is_empty());
+        assert!(decode_dpi_stages(&[]).is_empty());
         assert_eq!(decode_dpi_active(&[0x00]), None);
     }
 

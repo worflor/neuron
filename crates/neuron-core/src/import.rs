@@ -152,7 +152,7 @@ fn mapping_log_text(bytes: &[u8]) -> Option<String> {
     if body.len() < 2 || body.iter().skip(1).step_by(2).take(64).any(|&b| b != 0) {
         return None;
     }
-    let units: Vec<u16> = body.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+    let units: Vec<u16> = body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
     let text = String::from_utf16_lossy(&units);
     (text.contains("Mapping") && text.contains("(ModulePid=0x") && text.contains("INPUT: ")).then_some(text)
 }
@@ -186,11 +186,13 @@ pub fn import_mapping_log(text: &str) -> Imported {
         let dev = row_pid.map(crate::registry::CanonicalPid::of);
         let trigger = if let Some(sc) = input.strip_prefix("SC ") {
             let (sc, ext) = scan_pair(sc);
-            let Some(usage) = sc.and_then(|sc| usage_for_scancode(sc, ext)) else {
-                unhandled += 1;
-                continue;
-            };
-            Trigger::Input { page: 0x07, usage: u16::from(usage), pid: dev }
+            match sc.and_then(|sc| usage_for_scancode(sc, ext)) {
+                Some(usage) => Trigger::Input { page: 0x07, usage: u16::from(usage), pid: dev },
+                None => {
+                    unhandled += 1;
+                    continue;
+                }
+            }
         } else if let Some(n) = input.strip_prefix("MBTN ").and_then(hex_u8) {
             Trigger::Input { page: 0x09, usage: u16::from(n), pid: dev }
         } else {
@@ -364,7 +366,7 @@ pub fn import_synapse3(zip_bytes: &[u8]) -> Result<Imported> {
     // The profile name lives in Profiles/<guid>.xml; use it for the Neuron profile name.
     let profile_member = zip
         .file_names()
-        .find(|n| n.contains("Profiles/") && n.to_ascii_lowercase().ends_with(".xml"))
+        .find(|n| n.contains("Profiles/") && n.ends_with(".xml"))
         .map(std::string::ToString::to_string);
     let profile_name = profile_member
         .and_then(|n| read_member(&mut zip, &n))
@@ -376,7 +378,7 @@ pub fn import_synapse3(zip_bytes: &[u8]) -> Result<Imported> {
     // ── features: dispatch each Features/<profile>/<guid>.xml on its stable GUID ──────────────
     let feature_members: Vec<String> = zip
         .file_names()
-        .filter(|n| n.contains("Features/") && n.to_ascii_lowercase().ends_with(".xml"))
+        .filter(|n| n.contains("Features/") && n.ends_with(".xml"))
         .map(std::string::ToString::to_string)
         .collect();
 
@@ -415,7 +417,7 @@ pub fn import_chroma_effects(zip_bytes: &[u8]) -> Result<Imported> {
     // the last static frame wins (these exports are typically one effect file).
     let members: Vec<String> = zip
         .file_names()
-        .filter(|n| n.to_ascii_lowercase().ends_with(".xml"))
+        .filter(|n| n.ends_with(".xml"))
         .map(std::string::ToString::to_string)
         .collect();
     if members.is_empty() {
@@ -544,7 +546,7 @@ fn ingest_feature(feat: FeatureGuid, xml: &str, out: &mut Imported) {
             ));
         }
         FeatureGuid::LightingEffects => ingest_lighting(xml, out),
-        FeatureGuid::Mappings => out.note("mappings section reached the wrong ingester; skipping".to_string()),
+        FeatureGuid::Mappings => unreachable!("Mappings routed to ingest_mappings"),
     }
 }
 
@@ -1202,7 +1204,8 @@ fn hid_usage_default_scancode(usage: u16) -> Option<u16> {
         46 => 13,
         47 => 26,
         48 => 27,
-        49 | 50 => 43,
+        49 => 43,
+        50 => 43,
         51 => 39,
         52 => 40,
         53 => 41,
@@ -1222,17 +1225,21 @@ fn hid_usage_default_scancode(usage: u16) -> Option<u16> {
         67 => 68,
         68 => 87,
         69 => 88,
-        79 | 94 => 77,
-        80 | 92 => 75,
-        81 | 90 => 80,
-        82 | 96 => 72,
+        79 => 77,
+        80 => 75,
+        81 => 80,
+        82 => 72,
         85 => 55,
         86 => 74,
         87 => 78,
         89 => 79,
+        90 => 80,
         91 => 81,
+        92 => 75,
         93 => 76,
+        94 => 77,
         95 => 71,
+        96 => 72,
         97 => 73,
         98 => 82,
         99 => 83,
@@ -1352,7 +1359,8 @@ fn scalar(xml: &str, tag: &str) -> Option<String> {
                 // `<Tag></Tag>` lands here) -> no text.
                 return None;
             }
-            Ok(Event::Eof) | Err(_) => return None,
+            Ok(Event::Eof) => return None,
+            Err(_) => return None,
             _ => {}
         }
         buf.clear();
@@ -1420,7 +1428,8 @@ fn split_blocks(xml: &str, tag: &str) -> Vec<String> {
                     current.push_str(&String::from_utf8_lossy(t.as_ref()));
                 }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => break,
+            Err(_) => break,
             _ => {}
         }
         buf.clear();
@@ -2120,7 +2129,6 @@ mod tests {
     /// dep — the frozen dep set stays unchanged).
     #[test]
     fn prop_scalar_and_split_blocks_round_trip() {
-        use std::fmt::Write as _;
         // simple deterministic PRNG
         let mut state: u64 = 0x9E3779B97F4A7C15;
         let mut next = || {
@@ -2153,7 +2161,7 @@ mod tests {
             let mut expected = Vec::new();
             for i in 0..n {
                 let v = format!("{val}{i}");
-                let _ = write!(doc,"<S><{tag}>{v}</{tag}></S>");
+                doc.push_str(&format!("<S><{tag}>{v}</{tag}></S>"));
                 expected.push(v);
             }
             doc.push_str("</L>");

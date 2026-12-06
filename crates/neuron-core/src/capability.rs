@@ -86,7 +86,11 @@ pub fn dpi(dev: &Device) -> Result<(u16, u16)> {
     let a = dev.run("dpi")?;
     let x = (u16::from(a[1]) << 8) | u16::from(a[2]);
     let y = (u16::from(a[3]) << 8) | u16::from(a[4]);
-    Ok((x, y))
+    if x == 0 || x == 0xFFFF {
+        anyhow::bail!("the device's DPI is unknown (it reported {x} x {y})");
+    }
+    // a blank Y is a device without a separate one
+    Ok((x, if y == 0 || y == 0xFFFF { x } else { y }))
 }
 
 /// Where a write lands. Volatile = NOSTORE (live, reverts on power-cycle); Persist = VARSTORE
@@ -127,7 +131,8 @@ impl Store {
 /// the reconcile's correctness depends on every writer declaring itself, which is the type system's
 /// job now rather than a convention six call sites had to remember. The matching `dpi` getter is
 /// read from the same varstore plane after the SET; an ACK without matching bytes fails and rolls
-/// back the provisional provenance and durable intent.
+/// back the provisional provenance and durable intent. A device that never answers keeps the
+/// durable intent, so the next wake reassert applies it.
 pub fn set_dpi(dev: &Device, x: u16, y: u16, store: Store, cause: crate::dpi_origin::Cause) -> Result<()> {
     // Both provenance channels are claimed BEFORE the write, and rolled back if it is refused.
     //
@@ -182,7 +187,9 @@ pub fn set_dpi(dev: &Device, x: u16, y: u16, store: Store, cause: crate::dpi_ori
     })();
     if let Err(e) = landed {
         crate::dpi_origin::rollback(dev.pid, &dev.dpi_unit, prev_stamp);
-        if let Some(snap) = prev_intent {
+        // A device that never answered (asleep, out of range) refused nothing: the claim stays, so
+        // its wake reassert lands the value the user asked for.
+        if let Some(snap) = prev_intent.filter(|_| !crate::dialect::is_no_reply(&e)) {
             let _ = crate::feel_intent::restore(dev.pid, snap);
         }
         return Err(e);
@@ -286,6 +293,14 @@ pub fn set_polling_hz_hires(dev: &Device, hz: u32) -> Result<u32> {
 /// own verified varstore and LED prefix. Both paths read back that exact prefix before succeeding.
 pub fn set_brightness(dev: &Device, pct: u8, store: Store) -> Result<()> {
     let level = (u16::from(pct.min(100)) * 255 / 100) as u8;
+    // VIA writes are always unsaved and checked by their own read-back; `store` has no meaning there.
+    if dev.def.dialect == "via" {
+        // while neuron paints a colour on the board, the slider scales what it paints
+        if let Some(r) = crate::family::set_level(dev, level) {
+            return r;
+        }
+        return crate::via::set_brightness(dev, level);
+    }
     anyhow::ensure!(
         dev.def.has_command("brightness"),
         "brightness write on '{}' has no read-back getter",
@@ -332,8 +347,11 @@ pub fn set_brightness(dev: &Device, pct: u8, store: Store) -> Result<()> {
 
 /// Lighting brightness as a percentage. Response arg[2] is raw 0..255 (Synapse shows %).
 pub fn brightness_percent(dev: &Device) -> Result<u8> {
-    let a = dev.run("brightness")?;
-    Ok(((u32::from(a[2]) * 100 + 127) / 255) as u8)
+    let raw = match crate::family::level(dev) {
+        Some(level) => level,
+        None => dev.run("brightness")?[2],
+    };
+    Ok(((u32::from(raw) * 100 + 127) / 255) as u8)
 }
 
 /// The single onboard pool. Everything — macros, profiles, our files — draws from the

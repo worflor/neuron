@@ -35,10 +35,10 @@ on:
         description: "Version label for a manual build (defaults to the workspace version)"
         required: false
 
+# Each job asks for only what it needs: the build and its signing step can read the source and
+# nothing more; only the publish job can write releases and attestations.
 permissions:
-  contents: write # create the release + upload assets
-  id-token: write # provenance attestation signing
-  attestations: write # record the attestation
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -77,6 +77,12 @@ jobs:
             echo "::error::release label $version does not match workspace version $cargo_ver"
             exit 1
           fi
+          # The updater has no pre-release channel: a published pre-release would become the
+          # latest release every copy is offered, and the app inside it reports the bare version.
+          if [ "${{ github.event_name }}" = "push" ] && [ "$version" != "$cargo_ver" ]; then
+            echo "::error::pre-release tag $version: tag the bare version $cargo_ver, or use a manual test build"
+            exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       # Provenance attestations only work on public repos. SOURCE.txt tells users to verify
@@ -94,6 +100,9 @@ jobs:
     name: windows x86_64
     needs: preflight
     runs-on: windows-latest
+    # The update signing key is a secret of the `release` environment, which only `v*` tags may
+    # enter; a manual test build stays outside it and is built unsigned.
+    environment: ${{ github.event_name == 'push' && 'release' || '' }}
     # `-Mode full` runs the test compile, a clippy compile, four feature checks, and a ThinLTO
     # release build, all on 2 cores - 60 min would time out before that finishes.
     timeout-minutes: 180
@@ -107,11 +116,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, pinned: it runs beside the release signing key
         with:
+          # Match the validated release compiler; moving stable also changes Clippy's gates.
+          toolchain: 1.96.0
           components: clippy # -Mode full runs clippy; without this it reports a phantom failure
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3, pinned: it runs beside the release signing key
         with:
           cache-on-failure: true # same reason as ci.yml: a failed run must still warm the cache
 
@@ -137,22 +148,56 @@ jobs:
           CARGO_TARGET_DIR: target
         run: ./packaging/package-windows.ps1 -Version '${{ needs.preflight.outputs.version }}'
 
+      # The release's title and words come from its CHANGELOG.md section, the same section the
+      # in-app updater shows; a tag without one fails here.
+      - name: Release notes from the changelog
+        shell: pwsh
+        run: |
+          & target/release/neuron-release.exe notes --version '${{ needs.preflight.outputs.version }}' --repo-root . --out dist
+          if ($LASTEXITCODE -ne 0) {
+            if ('${{ github.event_name }}' -eq 'push') { throw 'CHANGELOG.md has no section for this release' }
+            Write-Output '::warning::CHANGELOG.md has no section for this version; this test build gets generated notes'
+            exit 0
+          }
+
+      # The in-app updater acts only on a manifest signed with the key compiled into Neuron. The
+      # package step built the signing tool alongside the CLI; the key reaches this step only.
+      - name: Sign the update manifest
+        shell: pwsh
+        env:
+          NEURON_UPDATE_SIGNING_KEY: ${{ secrets.NEURON_UPDATE_SIGNING_KEY }}
+        run: |
+          if (-not $env:NEURON_UPDATE_SIGNING_KEY) {
+            if ('${{ github.event_name }}' -eq 'push') { throw 'NEURON_UPDATE_SIGNING_KEY is not set; a tagged release must carry a signed update manifest' }
+            Write-Output '::warning::NEURON_UPDATE_SIGNING_KEY is not set; this test build has no update manifest'
+            exit 0
+          }
+          & target/release/neuron-release.exe manifest --version '${{ needs.preflight.outputs.version }}' --dist dist --repo-root . --key-env NEURON_UPDATE_SIGNING_KEY
+          if ($LASTEXITCODE -ne 0) { throw 'update manifest signing failed' }
+          & target/release/neuron-release.exe verify --dir dist
+          if ($LASTEXITCODE -ne 0) { throw 'the signed update manifest does not verify' }
+
       - uses: actions/upload-artifact@v7
         with:
           name: package-windows
           path: |
             dist/*-setup.exe
             dist/*.zip
+            dist/neuron-update.json*
+            dist/release-notes.md
+            dist/release-title.txt
           if-no-files-found: error
 
   publish:
+    permissions:
+      contents: write # create the release + upload assets
+      id-token: write # provenance attestation signing
+      attestations: write # record the attestation
     name: draft release
     needs: [preflight, windows]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7 # for .github/releases/<tag>.md
-
       # Flatten the package artifact so SHA256SUMS.txt lists the downloaded filename.
       - uses: actions/download-artifact@v8
         with:
@@ -192,15 +237,40 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -euo pipefail
-          # Hand-written notes in .github/releases/<tag>.md win; otherwise GitHub generates them.
-          notes=".github/releases/${VERSION}.md"
-          if [ -f "$notes" ]; then notes_args=(--notes-file "$notes"); else notes_args=(--generate-notes); fi
-          assets=(dist/*-setup.exe dist/*.zip dist/SHA256SUMS.txt)
-          gh release create "$VERSION" "${assets[@]}" \
+          # The windows job wrote the title and notes from CHANGELOG.md; only a test build lacks them.
+          if [ -f dist/release-notes.md ]; then
+            notes_args=(--notes-file dist/release-notes.md)
+            title="$(cat dist/release-title.txt)"
+          else
+            notes_args=(--generate-notes)
+            title="neuron $VERSION"
+          fi
+          # each asset carries a label saying what it is for (`file#label`); names and URLs are
+          # unchanged, so the signed manifest and the checksums still match
+          assets=()
+          for f in dist/*-setup.exe; do assets+=("$f#Windows installer (start here)"); done
+          for f in dist/*.zip; do assets+=("$f#Portable ZIP (no install)"); done
+          assets+=("dist/SHA256SUMS.txt#Checksums")
+          if [ -f dist/neuron-update.json ]; then assets+=("dist/neuron-update.json#Update manifest (used by the app)"); fi
+          if [ -f dist/neuron-update.json.sig ]; then assets+=("dist/neuron-update.json.sig#Update signature (used by the app)"); fi
+          # --target pins a manual build's draft to the commit that was built, not whatever the
+          # default branch holds when it is published.
+          if ! gh release create "$VERSION" "${assets[@]}" \
             --draft \
-            --title "neuron $VERSION" \
-            "${notes_args[@]}" \
-            || gh release upload "$VERSION" "${assets[@]}" --clobber
+            --target "$GITHUB_SHA" \
+            --title "$title" \
+            "${notes_args[@]}"; then
+            if [ "$(gh release view "$VERSION" --json isDraft --jq '.isDraft')" != true ]; then
+              echo "::error::refusing to replace assets on a published release"
+              exit 1
+            fi
+            gh release upload "$VERSION" "${assets[@]}" --clobber
+            # a draft left by an earlier run keeps its old words unless they are replaced too
+            if [ -f dist/release-notes.md ]; then
+              gh release edit "$VERSION" --title "$title" --notes-file dist/release-notes.md
+            fi
+          fi

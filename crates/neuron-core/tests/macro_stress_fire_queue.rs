@@ -113,7 +113,9 @@ fn drain_notifies(rx: &Receiver<BeaconEvent>, settle: Duration, max: Duration) -
     let mut out = Vec::new();
     let deadline = Instant::now() + max;
     loop {
-        let left = settle.min(deadline.saturating_duration_since(Instant::now()));
+        let until_deadline = deadline.saturating_duration_since(Instant::now());
+        // The quiet period counts only once notifications have started arriving.
+        let left = if out.is_empty() { until_deadline } else { settle.min(until_deadline) };
         if left.is_zero() {
             break;
         }
@@ -131,19 +133,37 @@ fn drain_notifies(rx: &Receiver<BeaconEvent>, settle: Duration, max: Duration) -
 fn drain_log_for(host: &MacroHost, settle: Duration, max: Duration) -> Vec<String> {
     let mut acc = Vec::new();
     let deadline = Instant::now() + max;
-    let mut last = Instant::now();
+    // The quiet period counts only once output has started; a slow first line is not silence.
+    let mut last: Option<Instant> = None;
     loop {
         let batch = host.drain_log();
         if !batch.is_empty() {
             acc.extend(batch);
-            last = Instant::now();
+            last = Some(Instant::now());
         }
-        if Instant::now() >= deadline || last.elapsed() >= settle {
+        if Instant::now() >= deadline || last.is_some_and(|t| t.elapsed() >= settle) {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
     acc
+}
+
+/// The drop lines logged for `ids`: collected until each macro has `want` (a busy machine can pause
+/// between one queue's lines and the next, so a quiet spell is not the end), then for one more
+/// quiet spell, so a surplus drop still shows in the count.
+fn drain_drops(host: &MacroHost, ids: &[&str], want: usize) -> Vec<String> {
+    let dropped = |lines: &[String], id: &str| {
+        lines.iter().filter(|l| l.contains("fire queue full") && l.contains(&format!("'{id}'"))).count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut lines = Vec::new();
+    while Instant::now() < deadline && ids.iter().any(|id| dropped(&lines, id) < want) {
+        lines.extend(host.drain_log());
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    lines.extend(drain_log_for(host, Duration::from_millis(600), Duration::from_secs(5)));
+    lines
 }
 
 /// Fire `id` `n` times rapidly with `app = "seq=NNNN"` (the queue-filling burst).
@@ -198,7 +218,7 @@ fn fire_queue_stress_e2e() {
 
         burst(host, "fqa", N); // 256 buffer behind the frozen worker, 44 overflow
         // drops happen as the protocol loop processes the burst (worker frozen → nothing drains).
-        let drop_lines = drain_log_for(host, Duration::from_millis(500), Duration::from_secs(8));
+        let drop_lines = drain_drops(host, &["fqa"], N - QMAX);
         let drops = drop_lines.iter().filter(|l| l.contains("fire queue full")).count();
         assert!(drops >= 1, "overflow must log at least one drop: {drop_lines:?}");
         assert_eq!(drops, N - QMAX, "with the worker frozen, exactly N-256 fires drop");
@@ -267,7 +287,7 @@ fn fire_queue_stress_e2e() {
         for id in ids {
             burst(host, id, N);
         }
-        let drop_lines = drain_log_for(host, Duration::from_millis(600), Duration::from_secs(10));
+        let drop_lines = drain_drops(host, &ids, N - QMAX);
         for id in ids {
             let d = drop_lines.iter().filter(|l| l.contains("fire queue full") && l.contains(&format!("'{id}'"))).count();
             assert_eq!(d, N - QMAX, "macro {id} must drop exactly N-256 (independent cap): {drop_lines:?}");

@@ -74,7 +74,7 @@ fn end_capture_without_window() {
     CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
     neuron::intercept::set_paused(false);
     crate::buttonfw::capture_ended();
-    RECORDING.store(false, Ordering::Relaxed);
+    RECORDING.store(0, Ordering::Relaxed);
     // the stop flag belongs to the worker that just finished — drop it with everything else so no
     // stale cell survives into the next capture.
     CANCEL.with(|c| *c.borrow_mut() = None);
@@ -139,7 +139,7 @@ pub fn begin_chord(app: &AppWindow, on_done: impl Fn(&AppWindow, i32, &[&str], &
 
 /// The modifier names held *right now*, excluding `pressed` itself (so a captured Ctrl press is
 /// "ctrl", not "ctrl+ctrl"). Side-agnostic — chords serialize with the generic names.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn held_modifiers(pressed: i32) -> Vec<&'static str> {
     use neuron::capture::key_down;
     let mut mods = Vec::new();
@@ -159,7 +159,7 @@ fn held_modifiers(pressed: i32) -> Vec<&'static str> {
     mods
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(windows))]
 fn held_modifiers(_pressed: i32) -> Vec<&'static str> {
     Vec::new()
 }
@@ -248,34 +248,36 @@ fn finish_ctl(gen: u64, pkt: Option<(u16, u16, Option<neuron::registry::Canonica
 }
 
 /// How long a macro-page candidate waits for its possible keyboard twin.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 const TWIN_SETTLE: std::time::Duration = std::time::Duration::from_millis(80);
 
 /// Pure selection state shared by resident-stream capture and the no-resident fallback below.
 /// One physical Naga press can emit TWO events: its fixed keyboard usage plus the receiver's vendor
 /// deferred-button code. Prefer the keyboard identity because the input interceptor can replace it.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 #[derive(Default)]
 struct ControlCaptureState {
     macro_candidate: Option<(CapturedControl, std::time::Instant)>,
-    /// Each device's last snapshot, so the capture takes the control just pressed, not one that
-    /// was already held.
-    seen: std::collections::HashMap<Option<neuron::registry::CanonicalPid>, Vec<(u16, u16)>>,
+    /// Each source's last snapshot, so the capture takes the control just pressed, not one that
+    /// was already held. Keyed per stream: one dongle reports pointer, keyboard and vendor
+    /// collections under one pid, and comparing one stream's snapshot with another's makes a
+    /// held control look freshly pressed.
+    seen: std::collections::HashMap<(Option<neuron::registry::CanonicalPid>, neuron::controls::Stream), Vec<(u16, u16)>>,
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 impl ControlCaptureState {
     fn observe(&mut self, ev: &neuron::controls::ControlEvent) -> Option<CapturedControl> {
-        let before = self.seen.insert(ev.pid, ev.hits.clone()).unwrap_or_default();
-        let fresh: Vec<(u16, u16)> = ev.hits.iter().filter(|h| !before.contains(h)).copied().collect();
+        let before = self.seen.insert(ev.bucket(), ev.hits.clone()).unwrap_or_default();
+        // Left mouse operates the capture dialog itself. Only the pointer's: a pad's Button 1 stays
+        // bindable, as do side buttons (2-5), keyboard, consumer, telephony and macro controls.
+        // Dropped before the pick, so a held left button can't hide a side button pressed with it.
+        let pointer_left = |h: &(u16, u16)| *h == (0x09, 1) && ev.stream == neuron::controls::Stream::Pointer;
+        let fresh: Vec<(u16, u16)> =
+            ev.hits.iter().filter(|h| !before.contains(h) && !pointer_left(h)).copied().collect();
         // A button pressed while a stick sits past its threshold is the button the user means.
         let analog = |p: u16| matches!(p, neuron::analog::AXIS_POS_PAGE | neuron::analog::AXIS_NEG_PAGE | neuron::analog::HAT_PAGE);
         let &(page, usage) = fresh.iter().find(|h| !analog(h.0)).or_else(|| fresh.first())?;
-        // Left mouse operates the capture dialog itself. Only the pointer's: a pad's Button 1 stays
-        // bindable, as do side buttons (2-5), keyboard, consumer, telephony and macro controls.
-        if (page, usage) == (0x09, 1) && ev.stream == neuron::controls::Stream::Pointer {
-            return None;
-        }
         // Every source — resident observer, injected deferred-button report, standalone fallback —
         // hands over the canonical device identity directly now; the stream it arrived on is a
         // separate field, so there is no bucket prefix left to unpack.
@@ -311,7 +313,7 @@ impl ControlCaptureState {
 /// target window per process and usage pair; the old transient listener stole those registrations,
 /// then left the live dispatcher deaf after a rebind. A standalone listener remains only as the
 /// honest fallback when no resident pump exists.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn capture_control_until(stop: &AtomicBool) -> Option<CapturedControl> {
     if neuron::controls::held_registry_live() {
         capture_control_from_resident(stop)
@@ -320,7 +322,7 @@ fn capture_control_until(stop: &AtomicBool) -> Option<CapturedControl> {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn capture_control_from_resident(stop: &AtomicBool) -> Option<CapturedControl> {
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::{Duration, Instant};
@@ -350,7 +352,7 @@ fn capture_control_from_resident(stop: &AtomicBool) -> Option<CapturedControl> {
 
 /// CLI/headless fallback for the rare case where the GUI resident pump is not alive. With no
 /// resident owner there is nothing to steal, so a temporary Raw-Input listener is correct here.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn capture_control_standalone(stop: &AtomicBool) -> Option<CapturedControl> {
     use std::cell::{Cell, RefCell};
 
@@ -377,7 +379,7 @@ fn capture_control_standalone(stop: &AtomicBool) -> Option<CapturedControl> {
     found.get()
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(windows))]
 fn capture_control_until(_stop: &AtomicBool) -> Option<CapturedControl> {
     None
 }
@@ -388,12 +390,13 @@ fn capture_control_until(_stop: &AtomicBool) -> Option<CapturedControl> {
 // (the mouse keeps working the UI, and clicking STOP must not record itself). ESC or STOP ends
 // the take; whatever was played stays.
 
-/// Whether a sequence recording is currently running (drives the REC/STOP toggle).
-static RECORDING: AtomicBool = AtomicBool::new(false);
+/// The capture generation of the sequence recording that is running, 0 when none (drives the
+/// REC/STOP toggle). Tagged so a finished older take can't clear a newer one.
+static RECORDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// True while the key-sequence recorder is rolling.
 pub fn recording() -> bool {
-    RECORDING.load(Ordering::Relaxed)
+    RECORDING.load(Ordering::Relaxed) != 0
 }
 
 /// Toggle-off for an in-flight recording: the worker notices and posts the take.
@@ -414,7 +417,7 @@ pub fn begin_keyseq(app: &AppWindow, on_done: impl Fn(&AppWindow, Option<String>
     CANCEL.with(|c| *c.borrow_mut() = Some(stop.clone()));
     SEQ_HANDLER.with(|h| *h.borrow_mut() = Some(Box::new(on_done)));
     CAP_WINDOW.with(|c| *c.borrow_mut() = Some(app.as_weak()));
-    RECORDING.store(true, Ordering::Relaxed);
+    RECORDING.store(gen, Ordering::Relaxed);
 
     let st = app.global::<State>();
     st.set_capture_active(true);
@@ -430,7 +433,7 @@ pub fn begin_keyseq(app: &AppWindow, on_done: impl Fn(&AppWindow, Option<String>
         "neuron-seq-recorder",
         move || record_keyseq_until(&stop),
         move |grammar| {
-            RECORDING.store(false, Ordering::Relaxed);
+            let _ = RECORDING.compare_exchange(gen, 0, Ordering::Relaxed, Ordering::Relaxed);
             let _ = slint::invoke_from_event_loop(move || finish_seq(gen, grammar.flatten()));
         },
     );
@@ -459,7 +462,7 @@ fn finish_seq(gen: u64, grammar: Option<String>) {
 /// The recording loop: poll keyboard edges, time holds and gaps, render the grammar. Holds under
 /// 150 ms read as taps and gaps under 120 ms as "as fast as you can" — the grammar stays clean for
 /// normal playing and exact where your timing was deliberate (rounded to 10 ms).
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn record_keyseq_until(stop: &AtomicBool) -> Option<String> {
     use neuron::capture::{is_mouse_vk, key_down, VK_ESCAPE};
     use std::time::Instant;
@@ -569,7 +572,7 @@ fn record_keyseq_until(stop: &AtomicBool) -> Option<String> {
     Some(out.join(" "))
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(windows))]
 fn record_keyseq_until(_stop: &AtomicBool) -> Option<String> {
     None
 }
@@ -640,21 +643,15 @@ mod tests {
             ),
         ) {
             use neuron::controls::Stream;
-            let streams = [
-                Stream::Pointer,
-                Stream::Keyboard,
-                Stream::Pad(crate::controls::pad_stream("a pad")),
-                Stream::Collection(7),
-                Stream::Deferred,
-            ];
+            let streams = [Stream::Pointer, Stream::Keyboard, Stream::Pad, Stream::Collection(7), Stream::Deferred];
             let pages = [0x09u16, 0x07, neuron::analog::AXIS_POS_PAGE];
             let mut state = ControlCaptureState::default();
-            let mut last: std::collections::HashMap<Option<neuron::registry::CanonicalPid>, Vec<(u16, u16)>> = std::collections::HashMap::default();
+            let mut last: std::collections::HashMap<(Option<neuron::registry::CanonicalPid>, Stream), Vec<(u16, u16)>> = std::collections::HashMap::default();
             for (dev, stream, hits) in events {
                 let pid = Some(neuron::registry::CanonicalPid::of(0x100 + dev));
                 let hits: Vec<(u16, u16)> = hits.into_iter().map(|(p, u)| (pages[usize::from(p)], u + 1)).collect();
                 let ev = neuron::controls::ControlEvent { pid, stream: streams[stream], hits: hits.clone(), raw: Vec::new() };
-                let before = last.insert(pid, hits.clone()).unwrap_or_default();
+                let before = last.insert((pid, streams[stream]), hits.clone()).unwrap_or_default();
                 if let Some(c) = state.observe(&ev) {
                     proptest::prop_assert!(!(c.page == 0x09 && c.usage == 1 && streams[stream] == Stream::Pointer));
                     if c.page != neuron::controls::RAZER_MACRO_PAGE {
@@ -664,6 +661,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_dongles_streams_keep_separate_baselines_and_held_left_hides_nothing() {
+        use neuron::controls::{ControlEvent, Stream};
+        let pid = Some(neuron::registry::CanonicalPid::of(0x00b9));
+        let ev = |stream, hits: Vec<(u16, u16)>| ControlEvent { pid, stream, hits, raw: Vec::new() };
+        let mut state = ControlCaptureState::default();
+        state.observe(&ev(Stream::Pointer, vec![(0x09, 4)]));
+        assert!(state.observe(&ev(Stream::Keyboard, Vec::new())).is_none());
+        let c = state.observe(&ev(Stream::Pointer, vec![(0x09, 4), (0x09, 5)])).expect("a fresh press");
+        assert_eq!((c.page, c.usage), (0x09, 5), "the keyboard collection's report doesn't reset the pointer's baseline");
+
+        let mut state = ControlCaptureState::default();
+        state.observe(&ev(Stream::Pointer, Vec::new()));
+        let c = state.observe(&ev(Stream::Pointer, vec![(0x09, 1), (0x09, 4)])).expect("side button under a held left");
+        assert_eq!((c.page, c.usage), (0x09, 4));
     }
 
     #[cfg(windows)]
@@ -756,7 +771,7 @@ mod tests {
         // Simulate the state a live capture leaves behind, then the dead-window completion.
         CAPTURE_ACTIVE.store(true, Ordering::Relaxed);
         neuron::intercept::set_paused(true);
-        RECORDING.store(true, Ordering::Relaxed);
+        RECORDING.store(1, Ordering::Relaxed);
         CAP_WINDOW.with(|c| *c.borrow_mut() = None); // a Weak that cannot upgrade
 
         end_capture_without_window();
@@ -766,7 +781,7 @@ mod tests {
             "the dispatcher gate MUST come down — a stuck latch kills every binding process-wide"
         );
         assert!(
-            !RECORDING.load(Ordering::Relaxed),
+            !recording(),
             "the REC/STOP toggle must not wedge in 'recording' either"
         );
         assert!(

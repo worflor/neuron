@@ -54,6 +54,28 @@ fn parse_polling(v: &str) -> Result<u32, String> {
     }
 }
 
+/// Check a whole profile's device settings against the ranges [`set_profile_field`] enforces, so a
+/// profile built another way (`profile save` flags, an imported bundle) holds no value `profile set`
+/// would refuse.
+pub fn check_profile_fields(p: &Profile) -> Result<(), String> {
+    if let Some(d) = p.dpi {
+        parse_dpi(&d.to_string())?;
+    }
+    if p.dpi_stages.len() > 5 {
+        return Err("a DPI stage list holds at most 5 stages".into());
+    }
+    for s in &p.dpi_stages {
+        parse_dpi(&s.to_string())?;
+    }
+    if let Some(h) = p.polling_hz {
+        parse_polling(&h.to_string())?;
+    }
+    if let Some(b) = p.brightness.filter(|&b| b > 100) {
+        return Err(format!("brightness '{b}' must be 0-100"));
+    }
+    Ok(())
+}
+
 /// Set one profile field from text. `unset` clears an optional setting. The value ranges match the
 /// device verbs (DPI 100-30000, polling 125/250/500/1000, brightness 0-100).
 pub fn set_profile_field(p: &mut Profile, key: &str, value: &str) -> Result<(), String> {
@@ -114,13 +136,16 @@ pub fn set_profile_field(p: &mut Profile, key: &str, value: &str) -> Result<(), 
 
 /// Create an empty profile. Errors on a reserved/invalid name or one that already exists.
 pub fn create_profile(name: &str) -> Result<Profile, String> {
+    // Trimmed before the existence check: the profile saves under the trimmed name, and an
+    // untrimmed " x" sanitizes to a different file than the "x" it would overwrite.
+    let name = name.trim();
     if let Some(why) = crate::profile::name_conflict(name) {
         return Err(why);
     }
     if Profile::path(name).exists() {
         return Err(format!("profile '{name}' already exists"));
     }
-    let p = Profile { name: name.trim().to_string(), ..Profile::default() };
+    let p = Profile { name: name.to_string(), ..Profile::default() };
     p.save()?;
     Ok(p)
 }
@@ -141,8 +166,9 @@ pub fn export_profile(name: &str) -> Result<ProfileBundle, String> {
 }
 
 /// Write a bundle as a profile. An existing profile of that name is replaced only with `replace`.
-/// Returns the name it landed under.
-pub fn import_bundle(b: &ProfileBundle, replace: bool) -> Result<String, String> {
+/// Binds that run code and onboard-memory writes it adds are refused unless `allow_code`; see
+/// [`crate::setup::code_it_adds`]. Returns the name it landed under.
+pub fn import_bundle(b: &ProfileBundle, replace: bool, allow_code: bool) -> Result<String, String> {
     let name = b.profile.name.trim();
     if let Some(why) = crate::profile::name_conflict(name) {
         return Err(why);
@@ -150,8 +176,22 @@ pub fn import_bundle(b: &ProfileBundle, replace: bool) -> Result<String, String>
     if Profile::path(name).exists() && !replace {
         return Err(format!("profile '{name}' already exists (pass --replace to overwrite it)"));
     }
-    save_bundle(b)?;
-    Ok(name.to_string())
+    check_profile_fields(&b.profile).map_err(|e| format!("profile import refused: {e}"))?;
+    if !allow_code {
+        let doc = crate::setup::Setup { profiles: Some(vec![b.clone()]), ..crate::setup::Setup::default() };
+        let found = crate::setup::code_it_adds(&doc);
+        if !found.is_empty() {
+            return Err(format!(
+                "profile import refused: {}. Pass --allow-code if you trust where it came from",
+                found.join("; ")
+            ));
+        }
+    }
+    // Saved under the name that was checked, not the bundle's untrimmed one.
+    let mut b = b.clone();
+    b.profile.name = name.to_string();
+    save_bundle(&b)?;
+    Ok(b.profile.name)
 }
 
 /// Save a bundle unconditionally (the caller has decided overwriting is fine).
@@ -182,11 +222,12 @@ pub fn rename_profile(from: &str, to: &str) -> Result<RenameReport, String> {
     let landed = Profile::rename(from, to)?;
     let mut rules = AppRules::load();
     let mut moved = 0;
-    for r in rules.rules.iter_mut().filter(|r| r.profile == from) {
+    let from_key = Profile::file_key(from);
+    for r in rules.rules.iter_mut().filter(|r| Profile::file_key(&r.profile) == from_key) {
         r.profile.clone_from(&landed);
         moved += 1;
     }
-    if rules.default.as_deref() == Some(from) {
+    if rules.default.as_deref().is_some_and(|d| Profile::file_key(d) == from_key) {
         rules.default = Some(landed.clone());
         moved += 1;
     }
@@ -219,11 +260,16 @@ pub struct DeleteReport {
 /// and reported as dangling; a fallback that named it is cleared, because a dangling fallback would
 /// fail on every unmatched focus change with nothing in the route list to show why.
 pub fn delete_profile(name: &str) -> Result<DeleteReport, String> {
-    Profile::load(name).map_err(|_| format!("no profile '{name}'"))?;
+    // Existence, not a clean load: a profile with a bad value is listed as broken so it can be
+    // fixed or deleted.
+    if !Profile::path(name).exists() {
+        return Err(format!("no profile '{name}'"));
+    }
     let binds_removed = crate::authoring::RuleStore::Profile(name.to_string()).load().map_or(0, |r| r.len());
     Profile::delete(name)?;
     let mut rules = AppRules::load();
-    let was_fallback = rules.default.as_deref() == Some(name);
+    let key = Profile::file_key(name);
+    let was_fallback = rules.default.as_deref().is_some_and(|d| Profile::file_key(d) == key);
     let fallback_save_error = if was_fallback {
         rules.default = None;
         rules.save().err()
@@ -232,7 +278,7 @@ pub fn delete_profile(name: &str) -> Result<DeleteReport, String> {
     };
     Ok(DeleteReport {
         binds_removed,
-        dangling_routes: rules.rules.iter().filter(|r| r.profile == name).map(|r| r.app.clone()).collect(),
+        dangling_routes: rules.rules.iter().filter(|r| Profile::file_key(&r.profile) == key).map(|r| r.app.clone()).collect(),
         was_fallback,
         fallback_save_error,
     })
@@ -345,6 +391,10 @@ pub const APP_PREF_KINDS: &[(&str, &str)] = &[
     ("ui_accent", "string"),
     ("weave_accent", "string"),
     ("weave_material", "string"),
+    ("picker_v2", "bool"),
+    ("picker_journal", "bool"),
+    ("roll_mode", "string"),
+    ("roll_wild", "string"),
     ("phoenix", "bool"),
     ("notif_enabled", "bool"),
     ("notif_placement", "string"),
@@ -362,6 +412,8 @@ pub const APP_PREF_KINDS: &[(&str, &str)] = &[
     ("notif_battery", "bool"),
     ("notif_side_plate", "bool"),
     ("notif_game", "bool"),
+    ("notif_update", "bool"),
+    ("update_auto", "bool"),
     ("notif_volume", "float"),
     ("notif_sound", "string"),
     ("notif_panel", "bool"),
@@ -537,6 +589,18 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_out_of_range_is_refused_however_it_was_built() {
+        let p = Profile { name: "x".into(), dpi: Some(5), ..Default::default() };
+        assert!(check_profile_fields(&p).is_err());
+        let p = Profile { name: "x".into(), polling_hz: Some(333), ..Default::default() };
+        assert!(check_profile_fields(&p).is_err());
+        let p = Profile { name: "x".into(), brightness: Some(250), ..Default::default() };
+        assert!(check_profile_fields(&p).is_err());
+        let p = Profile { name: "x".into(), dpi: Some(1600), dpi_stages: vec![800, 1600], polling_hz: Some(1000), brightness: Some(80), ..Default::default() };
+        assert!(check_profile_fields(&p).is_ok());
+    }
+
+    #[test]
     fn profile_fields_validate_and_unset() {
         let mut p = Profile::default();
         set_profile_field(&mut p, "dpi", "1600").unwrap();
@@ -592,6 +656,39 @@ mod tests {
         let del = delete_profile("b").unwrap();
         assert_eq!(del.dangling_routes, vec!["valorant".to_string()]);
         assert!(del.was_fallback);
+    }
+
+    #[test]
+    fn padded_names_and_aliases_resolve_to_the_same_profile() {
+        let _r = root();
+        create_profile("game").unwrap();
+        assert!(create_profile("game ").is_err(), "a padded name can't overwrite 'game'");
+        let mut b = export_profile("game").unwrap();
+        b.profile.name = " game".into();
+        assert!(import_bundle(&b, false, false).is_err(), "the padded import sees 'game' exists");
+        b.profile.name = " fresh".into();
+        assert_eq!(import_bundle(&b, false, false).unwrap(), "fresh");
+        assert!(export_profile("fresh").is_ok(), "landed under the name it reported");
+
+        // Routes written under other spellings of the same file key (a case-insensitive disk lets
+        // `route add` accept them; written directly so the test holds on Linux too).
+        let mut rules = AppRules::load();
+        rules.rules.push(AppRule { app: "valorant".into(), profile: "GAME".into() });
+        rules.default = Some("Game".into());
+        rules.save().unwrap();
+        assert_eq!(rename_profile("game", "arena").unwrap().routes_followed, 2, "aliases follow a rename");
+        let del = delete_profile("arena").unwrap();
+        assert!(del.was_fallback);
+        assert_eq!(del.dangling_routes, vec!["valorant".to_string()]);
+    }
+
+    #[test]
+    fn a_profile_that_does_not_load_can_still_be_deleted() {
+        let _r = root();
+        create_profile("broken").unwrap();
+        std::fs::write(Profile::path("broken"), "dpi = \"nope\"\n").unwrap();
+        delete_profile("broken").unwrap();
+        assert!(!Profile::path("broken").exists());
     }
 
     #[test]

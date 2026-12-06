@@ -91,6 +91,10 @@ pub enum ProfileCmd {
         /// overwrite a profile of the same name
         #[arg(long)]
         replace: bool,
+        /// accept binds that run commands or programs, and onboard-memory writes, that the
+        /// profile adds; without it they are listed and refused
+        #[arg(long)]
+        allow_code: bool,
     },
     /// Which profile a focused app switches to
     Route {
@@ -226,6 +230,7 @@ pub fn run(cmd: ProfileCmd, reg: &Registry) -> Result<()> {
                 persist,
                 ..Default::default()
             };
+            neuron::manage::check_profile_fields(&p).map_err(anyhow::Error::msg)?;
             if p.is_empty() {
                 bail!("nothing to save: pass at least one setting flag (see 'neuron profile save --help'), or use `profile new` and `profile set`");
             }
@@ -261,9 +266,15 @@ pub fn run(cmd: ProfileCmd, reg: &Registry) -> Result<()> {
             crate::profile_apply(reg, &name)
         }
         ProfileCmd::Delete { name, yes } => {
-            let b = manage::export_profile(&name).map_err(|_| anyhow::anyhow!("no profile '{name}' (neuron profile list)"))?;
+            if !Profile::path(&name).exists() {
+                bail!("no profile '{name}' (neuron profile list)");
+            }
             if !yes {
-                out::note(format!("'{name}': {} and {} bind(s)", b.profile.summary(), b.rules.len()));
+                // A broken profile (one bad value) can still be deleted; it just can't be summarized.
+                match manage::export_profile(&name) {
+                    Ok(b) => out::note(format!("'{name}': {} and {} bind(s)", b.profile.summary(), b.rules.len())),
+                    Err(e) => out::note(format!("'{name}' does not load ({e})")),
+                }
                 bail!("refusing to delete without --yes");
             }
             let rep = manage::delete_profile(&name).map_err(anyhow::Error::msg)?;
@@ -296,7 +307,7 @@ pub fn run(cmd: ProfileCmd, reg: &Registry) -> Result<()> {
             }
             Ok(())
         }
-        ProfileCmd::Import { file, replace } => {
+        ProfileCmd::Import { file, replace, allow_code } => {
             let spec = if file == "-" { "-".to_string() } else { format!("@{file}") };
             let text = crate::spec::read_spec(&spec)?;
             let b: ProfileBundle = if text.trim_start().starts_with('{') {
@@ -314,7 +325,7 @@ pub fn run(cmd: ProfileCmd, reg: &Registry) -> Result<()> {
             if neuron::authoring::has_errors(&layer_issues) {
                 bail!("{}", layer_issues.iter().map(|x| x.message.as_str()).collect::<Vec<_>>().join("; "));
             }
-            let landed = manage::import_bundle(&b, replace).map_err(anyhow::Error::msg)?;
+            let landed = manage::import_bundle(&b, replace, allow_code).map_err(anyhow::Error::msg)?;
             let back = manage::export_profile(&landed).map_err(anyhow::Error::msg)?;
             live::finish(bundle_json(&back), format!("imported '{landed}'"));
             Ok(())

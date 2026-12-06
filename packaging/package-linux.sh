@@ -35,7 +35,8 @@ fi
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target-lane-release-linux}"
 if [[ "${NEURON_SKIP_BUILD:-0}" != 1 ]]; then
-    cargo build --release -p neuron-app -p neuron-cli --locked
+    # Marks the binaries as a packaged release, which is what lets the in-app updater run.
+    NEURON_RELEASE_BUILD=1 cargo build --release -p neuron-app -p neuron-cli --locked
 fi
 cli="$CARGO_TARGET_DIR/release/neuron"
 app="$CARGO_TARGET_DIR/release/neuron-app"
@@ -61,7 +62,11 @@ rm -rf -- "$stage"
 mkdir -p "$stage"
 cp "$cli" "$app" "$stage/"
 cp README.md LICENSE.md THIRD-PARTY-NOTICES.md SECURITY.md "$stage/"
-cp -R LICENSES skills "$stage/"
+cp -R LICENSES "$stage/"
+git ls-files -z -- skills ':(exclude)skills/neuron-promo/**' | while IFS= read -r -d '' asset; do
+    mkdir -p "$stage/$(dirname "$asset")"
+    cp "$asset" "$stage/$asset"
+done
 cp packaging/linux/70-neuron.rules "$stage/"
 # The GNOME bridge ships with the package: the focus file is what app-aware profiles read, and
 # the window/screenshot API is the only route mutter leaves open to anything outside the shell.

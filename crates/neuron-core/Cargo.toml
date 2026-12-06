@@ -62,6 +62,7 @@ serde_json.workspace = true
 toml.workspace = true
 anyhow.workspace = true
 base64 = "0.22"
+sha2 = "0.10"
 csv = "1.3"
 regex = "1.11"
 png = "0.17"
@@ -86,9 +87,14 @@ tar = "0.4"
 flate2 = "1"
 dirs = "6"
 
+# The self-updater (update/): `ureq` fetches GitHub release metadata and assets over rustls;
+# `ring` (already rustls's crypto provider) verifies the release manifest's Ed25519 signature.
+ureq = "3"
+ring = "0.17"
+
 # Build-time only: fetch + verify the python-build-standalone tarball for the build target.
 # `ureq` is a small blocking HTTP client (rustls, no OpenSSL); `sha2` checks the download
-# against the release's SHA256SUMS manifest. Neither ships in the final binary.
+# against the release's SHA256SUMS manifest. `sha2` is also used by compatibility bundle hashing.
 #
 # `tar` + `flate2` are reused from [dependencies] to stream-slim the upstream
 # install_only_stripped tarball at build time (drop pip/ensurepip/venv, test suite, idlelib/
@@ -106,11 +112,6 @@ flate2 = "1"
 # would pull in its own abstraction over the same syscalls.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-evdev = "0.13.2"
-# In-process Wayland clipboard (ext/wlr-data-control) for compositors that speak it (wlroots,
-# KDE); GNOME is served by the xclip-over-XWayland fallback instead. Pure-Rust wire client — no
-# system Wayland libraries, so a headless daemon host carries none of this weight at runtime.
-wl-clipboard-rs = "0.9"
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.59"
@@ -130,6 +131,7 @@ features = [
     "Win32_System_Shutdown",  # LockWorkStation — the `system · lock` action
     "Win32_System_Power",     # SetSuspendState — the `system · sleep` action
     "Win32_System_Threading",
+    "Win32_System_Registry", # reads Windows Dynamic Lighting's own setting (dynlight.rs)
     "Win32_System_LibraryLoader", # GameInput.dll is loaded on demand: absent on some Windows 10 installs
     "Win32_System_DataExchange",
     "Win32_System_Memory",
@@ -147,7 +149,3 @@ flate2 = "1"
 [[test]]
 name = "build_script"
 path = "build.rs"
-
-[lints]
-workspace = true
-

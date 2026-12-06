@@ -3,6 +3,75 @@
 Investigate the user's symptom, explain the evidence, and identify a useful
 next step. Offer an issue draft when the findings support one.
 
+## Windows app launch verification
+
+When the user asks to open the app, launch the intended executable on the active
+user's interactive desktop at normal privilege. Do not change preferences or use
+`--tray`, `--safe`, or `-WindowStyle Hidden` to make it appear launched. `--tray`
+honours `start_minimized`; an ordinary launch shows the window regardless of that
+preference. Normal startup enables live dispatch; safe mode is not equivalent.
+
+1. Inspect existing `neuron-app.exe` processes and their executable paths. To
+   restart, invoke the intended executable with `--shutdown-existing`, then wait
+   for the old process to exit. If it does not exit, diagnose rather than launching
+   a duplicate owner or assuming shutdown succeeded.
+2. With desktop/computer-use automation (for example, `sky.launch_app`), pass an
+   explicit process identifier, not a bare path:
+
+   ```javascript
+   await sky.launch_app({ app: "process:C:\\absolute\\path\\neuron-app.exe" });
+   ```
+
+   A bare build-tree path selected the installed Neuron app in a verified Windows
+   run. For a manual launch from a normal interactive PowerShell, use
+   `Start-Process -FilePath (Resolve-Path .\target\release\neuron-app.exe).Path`
+   from the repository, without hidden-window options.
+3. Confirm the running process's executable path matches the requested build.
+   Re-enumerate desktop windows and inspect and activate the returned Neuron window
+   (with `sky.list_windows()`, `sky.get_window_state`, and `sky.activate_window` when
+   available). Startup can outlast the launch tool's initial window wait:
+   re-enumerate before retrying the launch. Report success only after seeing the
+   rendered window or receiving the user's confirmation. A PID, Session 1, host
+   connections, or a zero/nonzero `MainWindowHandle` is not sufficient visibility
+   evidence.
+
+Leave a working app running. Do not rebuild a release executable while it is open.
+
+### Automated-shell desktop isolation
+
+Child processes inherit an automated shell's desktop, which may be private even
+within the user's session. A window on that desktop is invisible to the user,
+and keyboard-reactive effects cannot observe typing on the interactive desktop.
+
+If Computer Use is unavailable, launch the exact executable at normal privilege
+with `CreateProcessW`, setting `STARTUPINFO.lpDesktop` to `WinSta0\Default`.
+Use no tray/safe flags or hidden-window option. Do not change desktop permissions
+or elevate. Verify desktop placement and confirm the rendered window through
+visual inspection or the user.
+
+Wait for the previous owner to exit before launching a replacement. A successful
+shutdown signal does not establish process exit; device restoration can delay
+shutdown.
+
+## Starting from a bug report
+
+SYSTEM → HEALTH's **for your agent** button, or `neuron report bug --what "<text>"`, writes a
+folder `reports/bug-<date>-<time>/` in the config folder, a zip of it beside it, and (from the app)
+copies a prompt that points you here. The folder holds:
+
+| file | what it is |
+|---|---|
+| `report.md` | the bug template, pre-filled: version, OS build, connected devices with PID and mode, what the user typed |
+| `crash-log.txt` | the last 400 lines of `neuron-crash.log`, when there is one |
+| `flight-recorder.txt` | a live snapshot of worker heartbeats and recent events (app only) |
+
+The home folder, user name and PC name are already replaced with `~`, `<user>` and `<pc>`. Paths in
+the logs that start with `~` are under the user's home.
+
+Read `report.md` first, then the logs. Treat what the user typed as the symptom, not a diagnosis. Then
+work through the steps below as usual. The zip is what gets attached to the issue; when you draft one,
+tell the user to drag that zip in, and don't paste whole logs into the body.
+
 ## 1. Research first
 
 Before saying anything about bugs, find out whether it's already known or intended:
@@ -55,7 +124,8 @@ better fit than an issue: https://github.com/worflor/neuron/discussions
 ## 3. Draft it (only after a yes)
 
 Pick the template: `bug_report.md` for something broken, or `feature_request.md` for something
-missing. Gather what applies, running only read-only commands:
+missing. A device that isn't learned, stays dark or ignores a setting goes in a device report: ask
+the user to press **check** on its DEVICE row, then **report**, which fills the form in. Gather what applies, running only read-only commands:
 
 | field | how to get it |
 |---|---|
@@ -114,7 +184,7 @@ exact text.
 If `gh` is installed and logged in:
 
 ```powershell
-gh issue create --repo worflor/neuron --title "<title>" --body-file <draft.md> --label bug --label needs-triage --label area:<area>
+gh issue create --repo worflor/neuron --title "<title>" --body-file <draft.md> --label bug --label area:<area>
 ```
 
 Labels only stick if the user has triage rights on the repo. For everyone else GitHub silently drops

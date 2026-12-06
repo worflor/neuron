@@ -13,7 +13,8 @@ and clipboard snapshot supplied by its caller.
 
 Run `neuron macro prelude` for the exact `neuron` module in the user's build.
 When working in this repository, [`runtime/host/neuron.py`](../../runtime/host/neuron.py)
-is the source and [the macro overview](../../docs/GDD.md#macros--beacons) explains the runtime.
+is the source, [the macro API reference](../../docs/reference/MACROS.md) documents every helper,
+and [the macro overview](../../docs/GDD.md#macros--beacons) explains the runtime.
 Check helper names and return values against the installed prelude.
 `neuron macro check <file.py>` parses a candidate without executing it.
 
@@ -27,6 +28,10 @@ Check helper names and return values against the installed prelude.
   or an agent harness. RAW is ordinary Python with the user's account
   authority. The input arm gate covers Neuron helpers; it does not contain
   direct RAW Python effects. BOUND cannot invoke a RAW macro.
+
+BOUND refuses private/dunder attributes, imports outside its allowlist, and the
+`.format` / `.format_map` methods (their `{0.attr}` fields traverse objects);
+write `f"..."` or `%` formatting instead.
 
 Keep a macro BOUND when Neuron's helpers are enough. For RAW integrations,
 use explicit destinations, timeouts and error handling so a missing service

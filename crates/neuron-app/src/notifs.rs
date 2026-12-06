@@ -1076,7 +1076,7 @@ fn direction(prev: Option<&str>, value: f64) -> Dir {
 fn kind_anchor(k: Kind) -> i32 {
     match k {
         Kind::Profile => 0,
-        Kind::Brightness | Kind::Scroll => 1,
+        Kind::Brightness | Kind::Scroll | Kind::Update => 1,
         // sniper shares DPI's pitch home — same aim family, and the card title tells them apart
         Kind::Dpi | Kind::Sniper | Kind::Macro => 2,
         Kind::Polling => 3,
@@ -1162,6 +1162,7 @@ pub(crate) fn kind_glyph(k: Kind) -> crate::overlay::WedgeGlyph {
         Kind::Battery => G::Battery,
         Kind::SidePlate => G::SidePlate,
         Kind::Game => G::Screen,
+        Kind::Update => G::Network,
     }
 }
 
@@ -1218,6 +1219,7 @@ fn emit_sample(kind: Kind) {
         Kind::Battery => confirm::battery(20, "Battery low", Some(45)),
         Kind::SidePlate => confirm::side_plate("12-button"),
         Kind::Game => confirm::game_scene("Overwatch", "left menu"),
+        Kind::Update => confirm::update_available("0.1.8"),
     }
 }
 

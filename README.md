@@ -1,65 +1,41 @@
 # neuron
 
-a lean, mean, do-what-i-say control layer for razer gear, built by Woflo Labs
-as an *anti-synapse*. (woflo labs is a publishing name, not a company - it's me,
-one person, obsessed with research in my free time)
+**your razer hardware. your rules.**
 
-two small executables, one shared core. no account, no cloud, no telemetry. no "please update razer central." it talks to your mouse and keyboard directly: the same `razer_report` HID bytes synapse sends, worked out from wire captures (USBPcap), the open-source [openrazer](https://github.com/openrazer/openrazer) driver, and a lot of live probing. it does exactly what you tell it then fricks off. no kernel driver, no vendor SDK 😳
+neuron is my replacement for Razer Synapse: a free Windows app and CLI for DPI, polling, lighting, profiles and button remapping. i reverse-engineered how Synapse talks to my Razer hardware and built my own controls in Rust. no account, cloud sync, telemetry, extra kernel driver or vendor SDK.
+
+i don't run Synapse anymore. neuron handles my Naga V2 Pro and BlackWidow Chroma V2 every day. if something's missing, i build it in.
+
+**more than a replacement.** layered reactive lighting, Python macros, app-aware binds, radial menus and gesture controls. it's the Synapse stuff i needed, plus the things i always wanted.
+
+**not just for Razer.** gamepads, the radial, spellweaving, app-aware profiles, clipboard tools and window actions run on ordinary Windows input, so they don't care what brand your mouse, keyboard or pad is. Razer hardware gets device controls and lighting on top. Logitech mice and keyboards and QMK boards with VIA are learned too. [here's what works on what](docs/STATUS.md).
+
+**[download for Windows](https://github.com/worflor/neuron/releases/latest)** · [FAQ & manual help](docs/FAQ.md) · [check device support](docs/STATUS.md) · [help test yours](#help-neuron-on-your-hardware)
 
 <p align="center"><img src="docs/media/hero-desktop.webp" alt="The neuron window on a desktop, with a spellweaving stroke mid-cast and three change confirmations in the corner" width="100%"></p>
 
 | | |
 |---|---|
-| **what** | a tray-resident app and a CLI built to replace razer synapse |
-| **platform** | windows app + CLI. linux app + CLI build from source and now drive real hardware on a fedora/gnome desktop, but the linux release is deferred and the overlay does not match the windows one yet; no mac |
-| **hardware** | razer mice + keyboards over raw HID; daily-driven and hardware-verified on a Naga V2 Pro + BlackWidow Chroma V2. other `razer_report` devices need their own checks. experimental Logitech HID++ discovery is read-only and has no hardware verification |
-| **install** | use the windows installer or unpack its portable zip anywhere writable, or build from source: `cargo build --release` |
-| **footprint** | no vendor driver, account, or cloud; your config is plain TOML |
-| **license** | most of Neuron is GPL-3.0-or-later with a linking exception; Engram and the eigenmotion research modules have separate Woflo Labs community-source terms. [the exact split](LICENSE.md) |
-
-> **status: beta mk1.** windows-first, single dev, very much a personal project with too much ambition. mk1 is the same release language my other tools use, and it means exactly this: until now the only eyes and hands on this thing were mine. it works on my desk every day but *obviously* hasn't been tested on yours, and that gap is the whole definition. that goes for getting it onto your desk too: the windows install path has been run end to end here, and a linux box running neuron now drives a razer device over hidraw under gnome 50 on wayland — one desk, still mine, and a linux install run is not done. once it has survived desks that aren't mine, it graduates to mk2. where each feature actually stands, and what evidence is behind each one, is tracked in [state of the project](docs/STATUS.md).
-
----
-
-## contents
-
-- [why this exists](#why-this-exists)
-- [the idea: `trigger → action`](#the-idea-trigger--action)
-- [what it does](#what-it-does)
-- [won't surprise you](#wont-surprise-you)
-- [get it](#get-it)
-- [contributing](#contributing)
-- [honesty: proven, gated, absent](#honesty-proven-gated-absent)
-- [philosophy / non-goals](#philosophy--non-goals)
-
-the full feature depth — every subsystem, up close — lives in
-**[the feature design doc](docs/GDD.md)**. how it's built is
-**[the technical design doc](docs/TDD.md)**. what actually works today, graded
-honestly, is **[state of the project](docs/STATUS.md)**.
+| **status** | Windows beta, daily-driven on the Naga V2 Pro and BlackWidow Chroma V2. got other Razer gear? [help test it](#help-neuron-on-your-hardware) |
+| **platforms** | Windows 10/11 download. Linux builds from source and hasn't run on Razer hardware yet. no macOS backend |
+| **under the hood** | shared trigger → action engine; verified hardware reads/writes; an [evidence ledger](crates/neuron-core/protocol/ledger.toml) for the protocol |
+| **docs** | [features (GDD)](docs/GDD.md) · [architecture (TDD)](docs/TDD.md) · [project status](docs/STATUS.md) · [Luma-T model card](https://huggingface.co/woflo/Luma-T) |
+| **license** | mostly GPL-3.0-or-later with an exception; some research components have separate community-source terms. [details](LICENSE.md) |
 
 ---
 
 ## why this exists
 
-i ran synapse 1. then 2... and hated it but survived with it. then 3 came out and i reluctantly downloaded it, but it's *still synapse*. i figured 3 was the ceiling. then **4**??? and one day the app told me i *had* to update!? i said nuh uh. neuron started roughly there. (the other half of the spark: i wanted to use my mouse's onboard storage like a little usb drive. and cast spells.)
+i've been through Synapse 1, 2, 3... and then 4 showed up and wanted to tell me when to update my mouse software. i said nuh uh. i like my Razer hardware. i just got tired of what came with controlling it.
 
-to be clear, i love my razer hardware. this is anti-*synapse*: a multi-process, account-gated, cloud-synced ~2GB install that re-enables features you turned off, forgets settings, phones home, and bolts a login screen onto your *mouse dpi*. a fine idea drowned in shittification.
-
-neuron is the opposite design, on purpose:
-
-- **one resident app process, with a hidden window in tray mode.** the live remap loop runs *inside* it. Python workers start on the first macro, a manual arm, or an editor action; they are not separate device-control daemons.
-- **no cloud, no account.** your config is plain TOML on your disk. you can read it, diff it, and check it into git if you want :P
-- **deterministic.** it changes what you ask and nothing else. no surprise re-enables, no "smart" anything you turned off three separate times. new Python macros start BOUND to Neuron's capability surface; add `# neuron: raw` when you deliberately want full Python to LITERALLY do whatever you want. true freedom, with the escalation visible in source.
-- **on-device first.** push settings to the mouse's onboard memory and you can uninstall *everything*. the dream is no software at all. (older hardware has no onboard storage, so we make do.)
-
-i'll be honest about the name, though: neuron isn't a faithful, minimal re-implementation of synapse. it's closer to *synapse+++*: it does **more** (gestures, an open effects engine, real-code macros, a whiteboard tool built in, a suite of hand-built actions). all of it is built low-level, and every decision has a reason i can point at. it's meant for *me*, and replacing slop with slop would defeat the whole point. more, sure. bloat, never.
+i wanted the basic stuff to work without an account, background clutter or having to fight a settings app. then i wanted better lighting. then i wanted to cast spells with my mouse, and somehow ended up training [Luma-T](#luma-t-autocomplete-for-the-colour-picker), a small neural network to help pick palette colours. you can probably see where this went :P
 
 
 ## the idea: `trigger → action`
 
 everything in neuron is **one primitive**. *something happened* (a `Trigger`) so *do this* (an `Action`). that's the magic. a button press, a drawn glyph, a radial flick, the foreground app changing, a tap on your mic, a held hypershift layer are all `Trigger`s; a keystroke, a macro, a dpi cycle, a profile switch, a python script, "teleport to the other monitor" are all `Action`s.
 
-that isn't a description of the architecture, it's the reason the thing is worth building. because a drawn glyph and a button press are *the same kind of event*, anything you can bind to one you can bind to the other, and a new input source doesn't need a new pipeline to hang off. there is exactly one dispatch engine in here.
+because a drawn glyph and a button press are *the same kind of event*, anything you can bind to one you can bind to the other, and a new input source doesn't need a new pipeline to hang off. there is exactly one dispatch engine in here.
 
 **press-to-bind anything and everything**: don't like my setup? make it yours.
 
@@ -80,29 +56,57 @@ that isn't a description of the architecture, it's the reason the thing is worth
 
 the short tour. each line links into [the feature doc](docs/GDD.md), which has the real depth.
 
+| | |
+|---|---|
+| **[device control](docs/GDD.md#talks-to-your-gear)** | DPI and stage cycles, polling, brightness, scroll stages, lift-off, battery and idle settings on supported hardware. no Synapse needed. |
+| **[lighting](docs/GDD.md#lighting)** | layer effects (fire, shallow-water ripples, typing heat, audio meters), gradients, blends and typing reactions. build palettes with [Luma-T](#luma-t-autocomplete-for-the-colour-picker), paint per-key lighting, use live system data, and fade smoothly between looks. share a look or a palette as a link a friend can open in their browser or in neuron. |
+| **[buttons & profiles](docs/GDD.md#the-spine)** | remap supported controls, use HyperShift and Naga side-plate layers, and switch profiles automatically for different apps. |
+| **[spellweaving & radial](docs/GDD.md#spellweaving)** | draw a glyph or flick a wheel to trigger the same actions as a button. teleport windows, summon tools, even draw on your screen. |
+| **[macros & beacons](docs/GDD.md#macros--beacons)** | Python macros, a visual block editor, persistent state and on-screen questions from your scripts. BOUND by default, RAW when you want full Python. |
+| **[audio & other actions](docs/reference/CLI.md#triggers-and-actions)** | bind mic mute/gain, output switching, clipboard cleanup, screenshots, undo and window actions to your controls. |
+| **[games & RGB tools](docs/reference/PROTOCOL-HOST.md)** | opt-in Chroma and OpenRGB connections let games paint through neuron alongside your own lighting, with a Chroma lab to isolate, recolour, hide or react to game effects. tuned on one game so far. |
+| **[life after Synapse](docs/GDD.md#life-after-synapse)** | import supported Synapse exports, clean up its Windows services, and investigate unfamiliar devices. |
+| **[gamepads](docs/GDD.md#controllers-and-anything-else-with-buttons)** | buttons, sticks and triggers can become binds. aim the radial with a stick and use rumble where it's been verified on Windows. |
+| **[app & CLI](docs/reference/CLI.md)** | use the app to set things up, or the CLI to change the same settings by hand. configs stay on disk as plain TOML. |
+
+### Luma-T: autocomplete for the colour picker
+
+yes, the app built to escape a 2GB mouse driver now has an AI in the colour picker.
+
+**[Luma-T](https://huggingface.co/woflo/Luma-T)** is a 663k-parameter generative colour palette model i trained for neuron, built right into its picker to collaborate with you while you edit and play with your lighting. it doesn't even need a GPU or an internet connection. two small models work side by side in real time: a **592k set transformer palette core** that imagines where your palette could go next, and a **70k taste model** that decides what's actually worth showing you. both fit in under 3 MB.
+
+- **see what it's thinking.** colours that feel out of place get an amber squiggle, like a spellchecker's. behind the colour square, faint contour rings trace where stronger fits live, and hills along the hue bar point toward matching hues.
+- **preview in an instant.** auto-predict suggestions for the colour you're editing land right inside the square as dots; full-palette adjustments appear as pills underneath. hover to try them live across your palette and gear, click to keep (or from the keyboard: `Tab` to preview, `Tab` or `Enter` to keep), `Esc` to let go, or `hold` any colour to lock it down.
+- **only speaks when it beats yours.** the taste model measures every idea against leaving your palette untouched. if yours already wins, it stays quiet. hit `ask` (`more` for another round) whenever you want second opinions, or `roll` (`R`) to generate a cohesive palette around the colours you held or your own presets.
+- **adapts to your taste.** every suggestion you keep or pass over shapes its taste right on your machine. turn it off anytime in preferences, or drop in your own model.
+
 <p align="center"><img src="docs/media/lighting-aurora-loop.webp" alt="The lighting page: an aurora effect running on the keyboard render while every catalog tile plays its own preview" width="100%"></p>
+
+<table>
+<tr>
+<td width="50%"><img src="docs/media/effect-fire-aurora.webp" alt="Fire running through the aurora gradient on a keyboard"><br><sub><b>fire</b> in aurora</sub></td>
+<td width="50%"><img src="docs/media/effect-typing-heat-rainbow.webp" alt="Typing Heat in rainbow, a sentence spreading heat across the keys"><br><sub><b>typing heat</b> in rainbow, a sentence being typed</sub></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/media/effect-ripple-bubble.webp" alt="Ripple in the bubble gradient, rings spreading from each keystroke"><br><sub><b>ripple</b> in bubble</sub></td>
+<td width="50%"><img src="docs/media/effect-cascade-bubble.webp" alt="Cascade in matrix mode with the bubble gradient"><br><sub><b>cascade</b> in matrix mode, in bubble</sub></td>
+</tr>
+</table>
+
+<p align="center"><sub>each is one chip on its tile. these are neuron's own pattern-engine frames on a generic keyboard model rendered in Blender, not a photo; the optics are an estimate.</sub></p>
 
 <p align="center"><img src="docs/media/device-feel.webp" alt="The device page: dpi with its stage table on the fader, the side plate readout, and the verify-gated shelf for unconfirmed writes" width="100%"></p>
 
-| | |
-|---|---|
-| **[talks to your gear](docs/GDD.md#talks-to-your-gear)** | dpi (single or the whole stage table), polling to 8000 Hz where the hardware has it, brightness, idle timer, scroll stage, lift-off distance, onboard storage, battery. reads decode the device's own bytes and match synapse byte-for-byte. no driver, no vendor SDK: razer's control collection answers feature reports on an access-zero handle, and that one trick is the whole foundation. |
-| **[lighting](docs/GDD.md#lighting)** | native firmware effects invoked by their real effect-id, per-key frames painted at the device's true LED count, and an open effects engine where a look is a **pattern** (shape and motion) composed with a **spectrum** (colour as a whole program). presets are pure data, from fire and aurora to Wildlife's seasonal cellular habitat. live vitals drop in as another layer in the same stack. |
-| **[audio](docs/GDD.md#audio)** | mute and gain for any mic or output, and flipping your default device, from a binding. your mic's mute is itself a trigger. |
-| **[actions](docs/reference/CLI.md#triggers-and-actions)** | absolute mic gain stays distinct from relative nudges; dial actions can scroll at the pointer or at a hold-anchored window. Undo restores the last successful audio, profile, or app lighting change only while its resource still matches. |
-| **[the spine](docs/GDD.md#the-spine)** | binds, hypershift layers with four stances (hold · latch · smart · one-shot), side-plate layers that scope binds to the plate actually seated on the mouse, and app-aware profile switching with a fallback so closing a game puts you back. |
-| **[spellweaving](docs/GDD.md#spellweaving)** | hold, weave a stroke, release, and it fires as a real keybind. recognised by **eigenmotion** — a stroke fit as a damped complex oscillator, where the eigenvalues are the stroke's identity, so it's invariant to where you drew it, how big, and how fast. the same capture drives a family of instruments: teleport, tether, whiteboard, glance, window verbs, dial, knockback, control. |
-| **[macros & beacons](docs/GDD.md#macros--beacons)** | bundled CPython starts on demand and stays **warm** in two authority domains: new macros are BOUND to Neuron's brokered capabilities, while `# neuron: raw` is the explicit full-Python escape hatch. every macro gets a frozen trigger snapshot, persistent state, macro composition, and beacons; RAW and BOUND never share an interpreter. don't want to write Python? the block builder edits the same source document and preserves module-level code/metadata while you work visually. |
-| **[life after synapse](docs/GDD.md#life-after-synapse)** | import your synapse export (it's a zip of plaintext XML), purge synapse off the machine properly, and point `neuron discover` at hardware it's never seen to fingerprint it into a TOML. |
-| **[the app](docs/GDD.md#the-app)** | a tray-resident GUI in four sections — device, lighting, input, system — plus profiles as one object: its settings, its lighting, and its binds. |
-
-<p align="center"><img src="docs/media/macro-blocks.webp" alt="The macro workshop in blocks view: press, ask, then a yes branch and a no branch" width="100%"></p>
-
-<p align="center"><img src="docs/media/profiles-sheet.webp" alt="The profiles sheet: saved profiles with their dpi, polling, brightness and lighting, and auto-switch by app" width="55%"></p>
+<table>
+<tr>
+<td width="58%"><img src="docs/media/macro-blocks.webp" alt="The macro workshop in blocks view: press, ask, then a yes branch and a no branch"></td>
+<td width="42%"><img src="docs/media/profiles-sheet.webp" alt="The profiles sheet: saved profiles with their dpi, polling, brightness and lighting, and auto-switch by app"></td>
+</tr>
+</table>
 
 ## won't surprise you
 
-this is a tool whose whole job is injecting input and writing to your hardware, so the safety has to be real. three mechanisms, always on:
+neuron can change hardware settings, send input and run Python. the boring safety stuff matters.
 
 <table>
 <tr>
@@ -111,68 +115,61 @@ this is a tool whose whole job is injecting input and writing to your hardware, 
 </tr>
 </table>
 
-- **[the arm gate](docs/GDD.md#the-arm-gate).** every synthesised keystroke, click, and process-spawn goes through one process-wide switch. it starts **disarmed**, and only the running app or daemon arms it: a normal launch does, so your binds work after logon, `--safe` doesn't, turning it off is one instant flip and turning it back on asks first. tests can't arm it — there's a test whose only job is enforcing that. reads are always safe.
-- **[writes that verify themselves](docs/GDD.md#writes-that-verify-themselves).** writes are volatile (`NOSTORE`) unless you ask for storage, with one exception: `scroll` stores the stage onboard by default, the way synapse does (`--volatile` opts out). every write then re-reads the matching getter and confirms the bytes it sent actually landed. a mismatch is a hard error, never a silent success. when there's no opcode it trusts, it refuses rather than guessing at your hardware.
-- **[confirmations](docs/GDD.md#confirmations).** nothing changes silently. every committed change pops a small card *after* it actually lands — and unlike the OSD this replaces, you can move it, batch it, or turn it off.
+- **[input has a switch](docs/GDD.md#the-arm-gate).** a normal Windows launch arms live binds when the input engine starts. `--safe` keeps input disarmed and device writes paused. disarming is instant; turning input back on manually asks first.
+- **[hardware changes get checked](docs/GDD.md#writes-that-verify-themselves).** settings like DPI and polling check back with your device to confirm what landed. anything neuron isn't sure your hardware supports stays locked unless you explicitly opt in.
+- **[notifications are yours](docs/GDD.md#confirmations).** on-screen cards tell you when supported changes land. move them, quiet them, or turn them off entirely.
+- **[stays out of your games](docs/FAQ.md#does-it-work-with-anti-cheat).** no kernel driver, nothing injected into games, no game memory read. neuron listens to your input and talks to your devices the same way Synapse does.
 
-a thing that remaps your buttons and runs python on a keypress is, by definition, an input hook, which is exactly why you get the full source. read it, build it yourself, throw the binary at virustotal.
+and if you turn on RAW Python macros, they run with your Windows account's full permissions, not inside a sandbox. [here's the actual security model](SECURITY.md).
 
 ## get it
 
-### with an agent
+**Windows 10/11 (x86_64): [download the latest release](https://github.com/worflor/neuron/releases/latest).** grab the installer for a normal setup, or the portable ZIP to run it from a folder. both have the app and CLI. after that, neuron updates itself: a small pill in the header says when a new release is out, and one click installs it.
 
-if you'd rather not install the windows release by hand, point your AI agent at [`skills/neuron-lazy-update`](skills/neuron-lazy-update/SKILL.md). it's in the repo and the windows packages. the linux updater waits for a linux release asset.
+the builds aren't code-signed, so SmartScreen may ask before the first run: **More info → Run anyway**. every release carries `SHA256SUMS.txt` and a provenance attestation if you want to check what you got. [install and build details](#build).
 
-it can install or update neuron, restore a portable update, run CLI commands for you, and answer questions from the docs. installer-managed updates stay in Windows Setup so install and uninstall remain one coherent lifecycle. when something doesn't work, it looks into it first, and offers to draft a proper issue only if it turns out to be a real, unreported bug. it checks every download before installing and never overwrites your config. it's written to be followed step by step, so it doesn't need a frontier model.
+> **steam at 50 stars.** if this repo hits 50 stars, i'll put neuron on Steam too. it'll still be free and on GitHub; Steam would just be another way to get it :P
 
-for something that looks broken, start with [troubleshooting and bug reports](skills/neuron-lazy-update/issues.md): known limits, setup checks, existing reports, then a useful issue if it is new. for writing Python macros, [macros in neuron](skills/neuron-macros/SKILL.md) covers the API, authority modes, beacons, and how to check a macro before running it.
+### just use it
 
-the script under it does the risky parts and reports plain status lines, one per platform — `neuron-update.ps1` for windows, `neuron-update.sh` for linux. you can run either yourself without an agent anywhere in the loop; `--action check` (or `-Action check`) only reads.
+open neuron from Start, or run `neuron-app.exe` from the portable folder. DEVICE handles hardware settings, LIGHTING builds your effects, and INPUT is for buttons and gestures. profiles are in the header; SYSTEM has diagnostics and the safety switches. no terminal needed.
+
+the [FAQ](docs/FAQ.md) covers installing, updating, profiles, macros and troubleshooting. want to do more by hand? the [CLI reference](docs/reference/CLI.md) covers the same engine, including backups and compatibility tools.
+
+<details>
+<summary><b>optional: using a coding agent</b></summary>
+
+if you already use OpenCode, Claude Code or something similar, neuron includes [setup and update](skills/neuron-lazy-update/SKILL.md), [CLI configuration](skills/neuron-cli/SKILL.md), [macros](skills/neuron-macros/SKILL.md) and [compatibility research](skills/neuron-compat/SKILL.md) skills. they're a shortcut for workflows you can also do yourself. check any device changes and review evidence before sharing it.
+
+</details>
 
 ### build
-
-windows packages provide an installer and portable zip, each with the app and CLI. both include the license bundle, the agent skills, and a `SOURCE.txt` naming the source commit and build method. linux packaging is deferred; the source still builds there.
-
-the windows builds are **not code-signed**. windows SmartScreen may warn on first run. check `SHA256SUMS.txt` against the downloaded installer or zip, then read the packaged `SOURCE.txt` for the exact commit and build method. github-built artifacts may also carry a provenance attestation; locally built artifacts do not. when an attestation is attached, verify it with:
-
-```
-gh attestation verify neuron-<version>-windows-x86_64.zip --repo woflolabs/neuron
-```
-
-The `open / run` action uses the existing shell helper. A Windows URL example is
-`start "" "https://example.com"`; a bare URL is not a shell command. Shell scripts use that
-same helper, while Python macros alone use the warm Macro Host.
-
-the installer places neuron in `%LOCALAPPDATA%\Programs\Neuron` and adds a Start menu shortcut. the zip stays portable: extract it anywhere writable and run `neuron-app.exe`.
-
-windows packages include the native Chroma broker. Windows Setup provisions it before
-replacing app files after one elevation prompt; declining cancels without leaving a partial
-installer-managed update. the portable updater provisions it automatically after copying the
-app, and a manually extracted portable copy asks when Connections first needs it. the tray and
-macros stay at limited privilege. repeat installs do not prompt again while the protected broker
-already matches the package.
-Chroma REST and OpenRGB work without elevation.
 
 ```
 cargo build --release      # -> target/release/neuron.exe (CLI) + neuron-app.exe (GUI)
 .\validate.ps1             # the gates: the suite, disarmed. the same ones CI runs.
 ```
 
-if the window cannot open on a VM, remote desktop, or an older graphics driver, launch the app with `NEURON_RENDERER=software`. that selects Slint's software UI renderer for that run; it does not change device control or the Windows overlay instruments.
+on a VM, remote desktop, or older GPU driver, pass `NEURON_RENDERER=software` to use Slint's software UI renderer without affecting device control or overlays. Linux builds from source (`cargo build --release`), with packaging deferred.
+
+<details>
+<summary><b>release verification, Chroma broker & build profiles</b></summary>
+
+- **release verification:** GitHub-built Windows archives include `SHA256SUMS.txt`, `SOURCE.txt`, and provenance attestations (`gh attestation verify neuron-<version>-windows-x86_64.zip --repo worflor/neuron`).
+- **Chroma broker:** Windows packages provision the native Chroma broker after one UAC prompt so the tray and macros stay at limited privilege; Chroma REST and OpenRGB work without elevation.
+- **cargo profiles:** `--profile release-size` builds small, `--profile release-fast` builds quick, and `RUSTFLAGS="-C target-cpu=native"` enables native codegen outside the repo. `Cargo.toml` keeps `unwind` (not `abort`) so cleanup runs and panics get logged instead of leaving your gear mid-state.
+
+</details>
 
 ### where your config lives
 
 both binaries resolve every runtime path against one **run root**, so the tray app (autostarted from `System32`) and a CLI you type from anywhere read the same config. it is never the working directory. the same three rules decide it on both platforms:
 
-- **the binary's own folder** when the release archive carries `portable.flag`. this is the portable layout: copy the folder, keep your setup.
-- **the per-user data dir** for installer and source builds — `%LOCALAPPDATA%\neuron` on windows, `$XDG_DATA_HOME/neuron` (usually `~/.local/share/neuron`) on linux. config stays across installer upgrades and out of `target/`, where one `cargo clean` would destroy it.
-- **`NEURON_RUN_DIR`** whenever you set it, which wins over both. pin it if you want your config somewhere specific.
+- **the binary's own folder** when the release archive carries `portable.flag`. copy the folder, keep your setup.
+- **the per-user data dir** for installer and source builds: `%LOCALAPPDATA%\neuron` on windows, `$XDG_DATA_HOME/neuron` (usually `~/.local/share/neuron`) on linux. config survives installer upgrades and `cargo clean`.
+- **`NEURON_RUN_DIR`** whenever you set it, which wins over both.
 
-a symlink on your `PATH` doesn't change any of this: the binary resolves its real location, so a marked portable copy stays portable and `~/.local/bin/neuron` is safe.
-
-upgrading from v0.1.1's Windows installer, or from a build that kept config in `target/release`? the first launch carries the old beside-the-executable config forward and prints where it went. it copies rather than moves, so the old folder stays put as a backup. if that copy fails, neuron reports the error and stops before using partial config; the next launch retries.
-
-the normal `--release` build is tuned for snappy runtime (ThinLTO, stripped). use `--profile release-size` if you want it small, `--profile release-fast` if you want it quick, and `RUSTFLAGS="-C target-cpu=native"` outside the repo for native codegen. we keep cargo's default `unwind` (not `abort`), deliberately (see the comment in `Cargo.toml`): cleanup still runs when something panics, so the app never leaves your gear in a state you didn't ask for. every panic gets logged.
+a symlink on your `PATH` doesn't change any of this: the binary resolves its real location, so a marked portable copy stays portable and `~/.local/bin/neuron` is safe. upgrading from an older beside-the-executable layout copies config forward on first launch and leaves the old folder as a backup.
 
 ### the CLI
 
@@ -197,88 +194,69 @@ neuron macro prelude                 the `neuron` module reference (ctx + helper
 `neuron <noun> <verb>`, with `--json` on everything. the full reference is **[docs/reference/CLI.md](docs/reference/CLI.md)**; an agent driving it reads **[skills/neuron-cli](skills/neuron-cli/SKILL.md)**.
 
 ```
-devices   list · info · battery · adopt · storage · mode · backup · verify · badge · button
+devices   list · info · battery · adopt · storage · mode · backup · verify · badge · button · compat
 feel      feel (show · timing · sniper · dpi · polling · stages · scroll · lod · brightness ·
           game-mode · idle)
 input     bind · control · action · trigger · cast · gesture · radial · macro · pocket ·
           run [--safe] · watch · pads · rumble · audio · twin
 lighting  lighting (catalog · stack · fps · apply · effect · …)
-setup     profile · config · dump · apply · reload · status · catalog · import
+setup     profile · config · dump · apply · reload · status · catalog · import · report · update
 gui       neuron-app  [--safe · --tray · --purge-synapse · --scan-synapse]
 ```
 
 </details>
 
-Clipboard tools live on the same Trigger → Action path: ordered bounded text transforms,
-full-format pockets, in-session displaced-state history, and screen/window/region screenshots.
-`neuron pocket --help` lists pocket management and history commands; `neuron action list` shows the
-typed action forms.
+clipboard tools live on the same `Trigger → Action` path: ordered bounded text transforms, full-format pockets, in-session displaced-state history, and screen/window/region screenshots. `neuron pocket --help` lists pocket management and history commands; `neuron action list` shows the typed action forms.
+
+## help neuron on your hardware
+
+i can't own every Razer mouse and keyboard, so this is where you come in. plug yours in, press **check** on its row, then **report**: a device report opens with the device, your system and the check filled in. add what worked and what didn't. a partial result is still useful. no row for it? [file a device report](https://github.com/worflor/neuron/issues/new?template=device_report.yml) by hand.
+
+want to dig deeper? [Compatibility Lab](docs/reference/COMPATIBILITY-LAB.md#try-it-yourself) walks you through read-only steps that inspect your device and export a report you can read before you share it. nothing uploads on its own. the optional [`neuron-compat` skill](skills/neuron-compat/SKILL.md) can guide the same steps.
 
 ## contributing
 
-neuron is one person, one desk, one vendor gone deep. that's the point, but it also means a handful of pieces are wide open, and some are shaped so you can own one cleanly without reading the whole tree.
+want to write code or design an effect instead? there's plenty to pick up without learning the whole tree. [CONTRIBUTING.md](CONTRIBUTING.md) has the device work, lighting patterns, presets, protocol adapters and larger ports, with the groundwork for each spelled out. [neuron · orbit](https://github.com/users/worflor/projects/1) is the issue board; anything in *Up for grabs* is ready to claim.
 
-the honest map of what's pickable — a device's wire-captured leftovers (scroll stages, side-plate maps), a lighting pattern (one registry entry plus a `field()` generator), a preset (pure data, zero code), a neuron-host protocol adapter, or one of the bigger chunks like the linux/mac port — is in **[CONTRIBUTING.md](CONTRIBUTING.md)**, graded by how much groundwork is already done. the board, **[neuron · orbit](https://github.com/users/worflor/projects/1)**, is the front door: anything in *Up for grabs* is blessed and ready to claim.
-
-new to the tree entirely? **[AGENTS.md](AGENTS.md)** is the fast orientation — the layout, the three hard invariants, and what "verified" has to mean here before you claim it.
-
-the short version of the gates: `cargo test --workspace` is green or it doesn't go in; tests may never arm input; device writes read-back-verify or stay gated. and please don't run `cargo fmt --all` — the source is hand-formatted, and a blanket format would bury your change in ~1900 lines of noise.
+new to the tree? [AGENTS.md](AGENTS.md) is the orientation for people and coding agents alike: the tree, where each kind of change goes, the gates, and which doc owns which topic. two rules hold everywhere: tests can't arm input, and unknown hardware commands stay gated until there's evidence for them.
 
 ### the legal bit
 
-most changes land under GPL-3.0-or-later with the Neuron-Woflo exception. Engram and three reusable codec/eigenmotion modules keep their Woflo Labs community-source terms because they're research components rather than neuron-specific application code. [the license file](LICENSE.md) shows the exact four paths and how the combined build works.
+most changes land under GPL-3.0-or-later with the Neuron-Woflo exception. [Engram](https://github.com/worflor/engram) and three reusable codec/eigenmotion modules keep their Woflo Labs community-source terms because they're research components rather than neuron-specific application code. [the license file](LICENSE.md) shows the exact four paths and how the combined build works.
 
 what you write stays yours. the checkbox on a pull request gives Woflo Labs enough permission to ship, maintain, relicense, and commercially license an accepted contribution, with a promise that work accepted into the public project stays available in source form under a public project license. the full agreement is [here](LICENSES/CONTRIBUTOR-AGREEMENT-1.0.md); if an employer or client might own your work, please clear it with them before sending it.
 
 ## honesty: proven, gated, absent
 
-the full per-feature status (solid to barely-started) lives in [state of the project](docs/STATUS.md); this section is just the device-write ledger.
+[the full status page](docs/STATUS.md) tracks feature maturity and hardware testing; the [protocol ledger](crates/neuron-core/protocol/ledger.toml) holds the byte-level evidence.
 
-**linux is in progress**: the app and CLI build from source, and a razer device has now been driven over hidraw on fedora 44 with gnome 50 — dpi, polling, brightness and battery each read back what was written — but no linux download is published yet. the [runtime parity branch](https://github.com/woflolabs/neuron/tree/codex/linux-runtime-parity) carries the live input, overlay, and audio backends: live binds and remaps grab the device's evdev node and replay through uinput; the overlay uses GTK/Cairo and still needs the windows renderer's full look; audio controls and meters use the PulseAudio-compatible server available with PulseAudio or PipeWire through `pactl` and `parec` (`pulseaudio-utils` on Ubuntu). it needs GTK 3, AppIndicator, `xclip` (clipboard fallback) at runtime; tray chords bind over the X11 protocol itself on Xorg sessions (no helper binary), and `gtk-layer-shell` is optional on layer-shell compositors (sway, Hyprland, KDE) — dlopen'd, so its absence is a fallback, never a failure to start. load the `uinput` module and install the bundled udev rule to grant the active desktop user access to razer hidraw and input nodes, `/dev/uinput`, neuron's own virtual nodes, and gamepad nodes — without that virtual-node rule a compositor ignores synthesized input entirely, so the armed path looks fine and does nothing. the app stays disarmed when input access is unavailable.
-
-on gnome, a wayland session will not let any app read another app's windows, so the window verbs and app-aware profiles need the bundled shell bridge in [`packaging/linux/gnome-shell`](packaging/linux/gnome-shell/README.md): it republishes the window list, raises and moves a window, reads its real state back, screens, and knows where the pointer is — the things mutter alone can read. install it and log back in: gnome loads extensions at shell start only, so there is no in-session path, though the app does turn it on for you when it finds it installed.
-
-that bridge is gnome's. the same verbs work on other desktops through their own mechanisms — sway and i3 over their socket, hyprctl, x11/ewmh on a plain X session, and `neuron seams` will tell you which of them your session is using and what it can do. where a desktop genuinely cannot do something, the verb says which desktop and what to use instead, rather than reporting "unavailable".
-
-screenshots run through a chain too: the bridge where it exists, then the desktop's own screenshot tool (grim, spectacle, or an X11 tool), each verified by reading back the image it wrote. the xdg portal is last and asks every time. region selection is a rubber-band drag over the screen with escape to cancel, and the rect is chosen before the capture so the selector is never in the picture.
-
-gamepads read through the kernel's own gamepad abi, so every vendor's pad works through one path rather than one per vendor, and `neuron pads` shows live sticks and buttons. rumble rides the same interface — the pad's two motors, uploaded once and updated thereafter — so `neuron rumble --tour` walks a pad that has them. trigger motors are not driven on linux: the interface sets two strengths and an xbox pad's triggers are neither.
-
-everything else — settings, lighting, input, clipboard, audio — needs no extension. if you try a source build, [tell me what happened](https://github.com/worflor/neuron/issues). mac seam is unwritten.
-
-on linux, [openrazer](https://github.com/openrazer/openrazer) is the mature option while neuron's hardware path gets real-device testing. if you want one panel for every RGB brand under the sun, that's [OpenRGB](https://openrgb.org). neuron's verified writes remain Razer-focused; the experimental HID++ dialect only discovers read-only Logitech capabilities so far.
-
-every device write is sorted by how sure i am of it:
+on linux, [OpenRazer](https://github.com/openrazer/openrazer) is the mature option, and [OpenRGB](https://openrgb.org) covers broader RGB hardware.
 
 | capability | status |
 |---|---|
 | reads: dpi, battery, polling, brightness, storage, lighting state | **proven** on hardware |
-| dpi · polling · lighting writes | **proven** on hardware; current setters require matching read-back |
-| brightness write | **proven**: matrix and legacy setters read back the same varstore and LED region; live round-trip checked on the Naga V2 Pro and BlackWidow Chroma V2 |
+| dpi · polling · lighting settings | **proven** on named hardware; setters read back and live lighting checks protocol replies |
+| brightness write | **proven**: matrix and legacy setters round-trip checked on the Naga V2 Pro and BlackWidow Chroma V2 |
 | dpi-stage table · scroll-stage select | **wire-confirmed** off synapse (USBPcap) + round-tripped |
-| symmetric lift-off distance | **proven**: reads back clean on the Naga |
-| asymmetric lift-off distance (split lift/landing) | **proven**: set/read round-trip on the Naga (the `0x0B/0x85` getter echoes mode=async + the lift/landing pair; the physical split confirmed by feel) |
-| idle/sleep timer | **proven**: set/read round-trip on the naga (write echoes back on the getter); behind the `idle-power-write` feature, which both shipped binaries turn on (a bare `neuron-core` library build leaves it off) |
-| thumb-grid binds in firmware (`02/0C`) | **proven** live on the Naga V2 Pro: read back through `02/8C`, and the pressed key emitted the bound one. volatile direct profile, **normal mode only**, re-applied by neuron on connect and wake (`neuron button plan` / `apply` from the CLI). `15/02` reads back but does not change what a key emits, so nothing uses it any more |
-| in-game hi-res polling · scroll *stage* table · snap-tap (SOCD) | **gated** behind `NEURON_*_WRITE` until a capture confirms; payloads unit-tested, still read-back-verified |
+| symmetric & asymmetric lift-off distance | **proven**: set/read round-trip on the Naga (`0x0B/0x85` echoes split lift/landing; confirmed by feel) |
+| idle/sleep timer | **proven**: set/read round-trip on the Naga (enabled in shipped binaries via `idle-power-write`) |
+| thumb-grid binds in firmware (`02/0C`) | **proven** on the Naga V2 Pro: volatile, **normal mode only**, read back via `02/8C` and re-applied on connect/wake |
+| in-game hi-res polling · scroll *stage* table · snap-tap (SOCD) | **gated** behind `NEURON_*_WRITE` until a capture confirms; payloads unit-tested |
+| colour on Logitech (HID++ per-key and zones) and QMK (VIA, VialRGB) | **source-derived**: RAM-only writes the open-source projects agree on, read back where the protocol can; not yet run on a real device |
 | debounce | **no known opcode**: bails with a "needs RE" note, never a blind write |
-| saving binds into an onboard slot | **known, unused**: `02/0C` with profile 1-5 persists across power cycles per naga-companion; neuron keeps binds volatile |
+| saving binds into an onboard slot | **known, unused**: `02/0C` slots 1–5 persist across power cycles, but neuron keeps binds volatile |
 
-things it flat-out doesn't do, so you know before you install:
+things it doesn't do, so you know before you install:
 
-- **doesn't crack synapse's encrypted cloud profiles.** the AES'd account cache is the lock-in, and we don't touch it. the plaintext in-app *export* is what migration can read.
-- **doesn't pretend CPython is a hostile-code sandbox.** BOUND is the safer default capability tier, not an adversarial isolation promise. RAW remains full unsandboxed Python one explicit source line away; if you choose RAW, it can do anything your user account can.
-- **no telemetry, no account, no cloud.**
+- **can't read synapse's encrypted cloud profiles.** import uses the plaintext *export* Synapse makes for you.
+- **doesn't sandbox RAW macros.** BOUND macros run in a restricted Python mode; RAW ones can do anything your Windows account can, so only run RAW code you trust.
+- **no telemetry, account, or cloud.** Luma-T runs completely offline too. the one thing neuron asks the internet is whether a newer release is out, and `NEURON_NO_UPDATE` turns that off.
 
 ## philosophy / non-goals
 
-- no cloud. no account. no telemetry. ever.
-- do what's asked, change nothing else.
-- the device's own numbers are the truth: no weird filters or translations.
-- novelty done well (spellweaving, radial, the open effects engine) is the fun. reheated gimmicks are not, and won't be added.
-- lean is a feature. every background cost has to earn itself.
-- more than synapse is fine; bloat is not. every extra thing here is deliberate and low-level, or it doesn't ship.
-- built for one desk: mine. if it fits yours too, great; that was never the requirement.
-- when neuron doesn't know something about your hardware, it says so instead of guessing.
+- do what's asked, change nothing else; if neuron doesn't know something about your hardware, it says so and doesn't guess.
+- lean is a feature. every background cost has to earn itself, and extra features only ship if they stay deliberate and low-level.
+- novelty done well (spellweaving, radial, the open effects engine, Luma-T) is the fun. reheated gimmicks are not.
+- started on my desk. i'm building the tools to make it work on more of yours, one verified device at a time.
 
 built from first principles because the alternative is a 2GB login screen for a mouse.

@@ -120,11 +120,9 @@ impl StandardPad {
     }
 }
 
-/// Start this platform's standard-pad sources (idempotent). Windows: GameInput, for pads whose HID
-/// reaches no background process. Linux: evdev, which is the kernel's own gamepad ABI — every vendor
-/// driver reports `BTN_SOUTH`…`BTN_NORTH` and `ABS_X`/`ABS_Y` through it, so one arm covers every
-/// pad rather than one arm per vendor. A new platform adds its native gamepad API here (macOS
-/// GameController) and everything above the [`StandardPad`] is already shared.
+/// Start this platform's standard-pad sources (idempotent). Windows: GameInput, for pads whose
+/// HID reaches no background process. A new platform adds its native gamepad API here (Linux
+/// evdev, macOS GameController) and everything above the [`StandardPad`] is already shared.
 pub fn start_platform_sources() {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     STARTED.get_or_init(|| {
@@ -133,20 +131,13 @@ pub fn start_platform_sources() {
             crate::hid_haptics::register();
             crate::gameinput::start();
         }
-        #[cfg(target_os = "linux")]
-        {
-            // The rumble sink first: a pad's worker claims its motors as it opens the node, and a
-            // claim with no sink registered would be a motor nobody can drive.
-            crate::haptics::register(crate::pad_rumble_linux::sink());
-            crate::pad_linux::start();
-        }
     });
 }
 
 /// A human name for a standard-pad control.
 #[must_use]
 pub fn control_label(page: u16, usage: u16) -> Option<String> {
-    use button::{SOUTH, EAST, WEST, NORTH, LEFT_SHOULDER, RIGHT_SHOULDER, BACK, START, LEFT_STICK, RIGHT_STICK, HOME, CAPTURE};
+    use button::*;
     if page != PAD_PAGE {
         return None;
     }
@@ -201,7 +192,7 @@ mod tests {
     #[test]
     fn a_resting_pad_is_two_sticks_and_two_triggers_with_nothing_pressed() {
         let mut d = Device::default();
-        assert_eq!(run(&mut d, &StandardPad::default(), 0, 1_000), []);
+        assert!(run(&mut d, &StandardPad::default(), 0, 1_000).is_empty());
         assert_eq!(d.sticks().len(), 2, "left and right sticks pair up");
     }
 

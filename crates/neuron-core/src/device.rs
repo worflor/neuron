@@ -135,7 +135,7 @@ impl Device {
     /// Send a command, then busy-poll for the echoed reply until SUCCESS (or terminal error).
     /// Returns the 80-byte argument payload. Read-only commands are non-mutating.
     pub fn exec(&self, cmd: &CommandSpec) -> Result<[u8; 80]> {
-        self.exec_dynamic(cmd.class, cmd.id, cmd.size, &cmd.args)
+        self.on_wire(cmd.transaction_id.unwrap_or(self.def.transaction_id), cmd.class, cmd.id, cmd.size, &cmd.args)
     }
 
     /// Like `exec` but with caller-supplied class/id/size/args — needed for lighting, whose
@@ -162,6 +162,24 @@ impl Device {
         size: u8,
         args: &[u8],
     ) -> Result<[u8; 80]> {
+        // Raw class/id pairs are razer_report codes. Another family reads the same bytes as its
+        // own command space: VIA takes the class as its command id (0x0B, the lift-off getter's
+        // class, is VIA's bootloader jump; 0x07 is a custom-value SET), and HID++ takes it as a
+        // feature index. Those families run only the named commands their own definition holds.
+        self.dialect()?; // an unknown family is refused as such first
+        if !crate::dialect::speaks_razer_codes(&self.def.dialect) {
+            anyhow::bail!(
+                "{} speaks {}, not razer_report: raw command {class:#04x}/{id:#04x} refused",
+                self.def.name,
+                self.def.dialect
+            );
+        }
+        self.on_wire(transaction_id, class, id, size, args)
+    }
+
+    /// Frame and send through the device's own dialect. Named commands from the definition come
+    /// here directly; raw codes only via [`exec_dynamic_tx`](Self::exec_dynamic_tx)'s family check.
+    fn on_wire(&self, transaction_id: u8, class: u8, id: u8, size: u8, args: &[u8]) -> Result<[u8; 80]> {
         self.dialect()?
             .exec(self.transport.as_ref(), transaction_id, class, id, size, args)
     }
@@ -193,8 +211,9 @@ impl Device {
         Ok(())
     }
 
-    /// Fast streaming write: send the report, wait the device's round-trip, then drain the reply ONCE
-    /// (no busy-poll retry loop). The `razer_report` protocol requires the response to be read before the
+    /// Fast streaming write: send the report, wait the device's round-trip, then drain the reply
+    /// briefly, never re-sending; the result says whether the device took it
+    /// ([`Sent`](crate::dialect::Sent)). The `razer_report` protocol requires the response to be read before the
     /// next command — skip it and the device ignores every subsequent write (frozen frame). It ALSO
     /// requires giving the link time to carry the command: on a 2.4 GHz dongle the SET round-trips
     /// host→dongle→mouse→back, and reading/firing again before that completes overruns the device and
@@ -204,8 +223,8 @@ impl Device {
     ///
     /// ROUTED through the device's protocol [`Dialect`](crate::dialect::Dialect): the
     /// build-frame/set/wait/drain body now lives in `dialect::RazerDialect::exec_fast`, which
-    /// receives `self.def.stream_wait_us` as the wait discipline — byte-identical to before.
-    pub fn send_lighting_fast(&self, rep: &crate::lighting::Report) -> bool {
+    /// receives `self.def.stream_wait_us` as the wait discipline.
+    pub fn send_lighting_fast(&self, rep: &crate::lighting::Report) -> crate::dialect::Sent {
         let size = rep.size.unwrap_or_else(|| rep.args.len().min(80) as u8);
         let tx = rep.tx.unwrap_or(self.def.transaction_id);
         // Fire-and-forget path: a silent no-op on a mistagged def is the SAFE failure (Finding 2).
@@ -213,8 +232,12 @@ impl Device {
         // already refuses to select such a def — so reaching here at all means a def slipped through;
         // the right move is to put NOTHING on the wire rather than razer-frame it blindly.
         let Ok(dialect) = self.dialect() else {
-            return false;
+            return crate::dialect::Sent::Lost;
         };
+        // A lighting Report is razer_report framing; the families paint through `crate::family`.
+        if !crate::dialect::speaks_razer_codes(&self.def.dialect) {
+            return crate::dialect::Sent::Lost;
+        }
         dialect.exec_fast(
             self.transport.as_ref(),
             tx,
@@ -234,8 +257,14 @@ impl Device {
     /// receiving a razer-framed mode packet it would misread. FAIL CLOSED on an unknown dialect,
     /// exactly like [`exec_dynamic_tx`](Self::exec_dynamic_tx) — a def we can't identify gets no bytes.
     pub fn release_custody(&self) -> Result<()> {
+        crate::family::release(self);
         self.dialect()?
             .release_custody(self.transport.as_ref(), &self.def)
+    }
+
+    /// The open pipe, for a family's own lighting framing ([`crate::family`]).
+    pub(crate) fn transport(&self) -> &dyn crate::transport::Transport {
+        self.transport.as_ref()
     }
 
     /// Run a named command from the device's registry command map.
@@ -254,7 +283,7 @@ impl Device {
             .def
             .command(name)
             .with_context(|| format!("device '{}' has no command '{}'", self.def.name, name))?;
-        self.exec_dynamic(cmd.class, cmd.id, cmd.size, args)
+        self.on_wire(cmd.transaction_id.unwrap_or(self.def.transaction_id), cmd.class, cmd.id, cmd.size, args)
     }
 }
 

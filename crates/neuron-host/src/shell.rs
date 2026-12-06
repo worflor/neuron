@@ -63,6 +63,7 @@ pub enum Cmd {
     },
     SetContent { id: LayerId, content: Content, now: Instant, reply: Sender<bool> },
     Refresh { id: LayerId, now: Instant, reply: Sender<bool> },
+    Promote { id: LayerId, now: Instant, reply: Sender<bool> },
     Release { id: LayerId },
     ReleaseOwner { owner: SourceId },
     Resolve { surface: String, now: Instant, reply: Sender<Option<Vec<Option<Rgb>>>> },
@@ -140,6 +141,11 @@ pub struct HostHandle {
 }
 
 impl HostHandle {
+    /// Refresh and raise an existing layer within its band, keeping its render state.
+    pub fn promote(&self, id: LayerId, now: Instant) -> bool {
+        self.request(|reply| Cmd::Promote { id, now, reply }).unwrap_or(false)
+    }
+
     fn request<T>(&self, build: impl FnOnce(Sender<T>) -> Cmd) -> Option<T> {
         let (rtx, rrx) = channel();
         self.tx.send(build(rtx)).ok()?;
@@ -259,6 +265,9 @@ fn run(rx: Receiver<Cmd>) {
     // or timeout would then drop BOTH sessions' claims. Carry the high-water mark
     // across rebirths so an id is never reused while its original owner may live.
     let mut next_source: u64 = 1;
+    // Surviving adapters also retain layer handles; reusing one would let a stale
+    // refresh, content update or release act on another session's new claim.
+    let mut next_layer: u64 = 1;
     let Ok(mut governor) = Governor::new(Config::critically_damped(0.8)) else {
         eprintln!("neuron-host: invalid default governor configuration");
         return;
@@ -266,6 +275,7 @@ fn run(rx: Receiver<Cmd>) {
     loop {
         let mut kernel = Kernel::new();
         kernel.next_source = next_source;
+        kernel.arbiter.next_layer = next_layer;
         for info in seed.clone() {
             kernel.declare(info);
         }
@@ -275,6 +285,7 @@ fn run(rx: Receiver<Cmd>) {
         // plain `u64` — worst case a fault mid-`next_source()` leaves it one short
         // of incremented, still >= every id ever issued, so never reused.
         next_source = kernel.next_source;
+        next_layer = kernel.arbiter.next_layer;
         match outcome {
             Ok(Flow::Stop) => break,
             Err(_) => match governor.on_crash(Instant::now()) {
@@ -346,6 +357,9 @@ fn apply(kernel: &mut Kernel, seed: &mut Vec<SurfaceInfo>, cmd: Cmd) {
         }
         Cmd::Refresh { id, now, reply } => {
             let _ = reply.send(kernel.refresh(id, now));
+        }
+        Cmd::Promote { id, now, reply } => {
+            let _ = reply.send(kernel.arbiter.promote(id, now));
         }
         Cmd::Release { id } => kernel.release(id),
         Cmd::ReleaseOwner { owner } => kernel.release_owner(owner),
@@ -578,13 +592,75 @@ mod tests {
         h.poison(); // kernel thread panics; governor schedules a rebirth
 
         // This request queues during the rebirth sleep and is served by the
-        // reborn kernel — so its answer reflects the post-rebirth counter.
-        let c = h.next_source();
+        // reborn kernel — so its answer reflects the post-rebirth counter. A
+        // loaded machine can miss the 2 s request deadline across the rebirth,
+        // so ask again rather than fail on timing.
+        let c = (0..5)
+            .map(|_| h.next_source())
+            .find(|c| *c != SourceId(u64::MAX))
+            .unwrap_or(SourceId(u64::MAX));
         assert_ne!(c, SourceId(u64::MAX), "kernel answered after rebirth");
         assert!(
             c.0 > b.0,
             "reused a source id across rebirth: {c:?} not above {b:?}"
         );
+    }
+
+    #[test]
+    fn stale_layer_handles_cannot_touch_a_new_claim_after_rebirth() {
+        let host = Host::spawn().expect("spawn host");
+        let mut h = host.handle();
+        h.declare(SurfaceInfo::grid("kbd", "Board", SurfaceKind::Keyboard, 1, 1));
+        let old_owner = h.next_source();
+        let stale = h.claim(
+            "kbd", old_owner, band::SESSION, LeaseSpec::Pinned,
+            Content::Fill(Rgb(255, 0, 0)), Instant::now(),
+        ).unwrap();
+
+        for _ in 0..2 {
+            h.poison();
+            let owner = h.next_source();
+            let current = h.claim(
+                "kbd", owner, band::SESSION, LeaseSpec::Pinned,
+                Content::Fill(Rgb(0, 0, 255)), Instant::now(),
+            ).expect("claim after rebirth");
+
+            assert!(!h.refresh(stale, Instant::now()), "stale layer must require a re-claim");
+            assert!(!h.set_content(stale, Content::Fill(Rgb(255, 0, 0)), Instant::now()));
+            h.release(stale);
+            assert_eq!(h.resolve("kbd", Instant::now()), Some(vec![Some(Rgb(0, 0, 255))]));
+            assert!(h.refresh(current, Instant::now()), "new claim survives stale operations");
+        }
+    }
+
+    #[test]
+    fn openrgb_reassert_recovers_when_another_session_claims_first_after_rebirth() {
+        use crate::adapters::openrgb::{ids, packet, OrgbConn};
+        use crate::paint::PaintPolicy;
+
+        let host = Host::spawn().expect("spawn host");
+        let mut h = host.handle();
+        h.declare(SurfaceInfo::grid("kbd", "Board", SurfaceKind::Keyboard, 1, 1));
+        let mut client = OrgbConn::new(&mut h, PaintPolicy::opaque());
+        client.feed(&packet(0, ids::SET_CLIENT_NAME, b"survivor"), &mut h, Instant::now());
+        let mut payload = 0u32.to_le_bytes().to_vec();
+        payload.extend_from_slice(&[255, 0, 0, 0]);
+        client.feed(&packet(0, ids::UPDATESINGLELED, &payload), &mut h, Instant::now());
+        assert_eq!(h.resolve("kbd", Instant::now()), Some(vec![Some(Rgb(255, 0, 0))]));
+
+        h.poison();
+        let other = h.next_source();
+        let competing = h.claim(
+            "kbd", other, band::SESSION, LeaseSpec::Pinned,
+            Content::Fill(Rgb(0, 0, 255)), Instant::now(),
+        ).expect("competing claim after rebirth");
+        client.reassert(&mut h, Instant::now());
+        assert_eq!(h.resolve("kbd", Instant::now()), Some(vec![Some(Rgb(255, 0, 0))]));
+        assert_eq!(h.claims("kbd", Instant::now())[0].label.as_deref(), Some("survivor"));
+
+        client.disconnected(&mut h);
+        assert!(h.refresh(competing, Instant::now()), "disconnect preserves the other session");
+        assert_eq!(h.resolve("kbd", Instant::now()), Some(vec![Some(Rgb(0, 0, 255))]));
     }
 
     // ── TASK 2 (second half): claim fight racing a real kernel fault ───────

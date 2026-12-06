@@ -29,6 +29,20 @@ thread_local! {
 /// Open a native file-open dialog filtered to Synapse exports, on a worker thread. Invokes `on_pick`
 /// with the chosen path on the UI thread (empty string = cancelled / dialog unavailable).
 pub fn pick_synapse_export(app: &AppWindow, on_pick: impl Fn(&AppWindow, String) + 'static) {
+    pick(app, SYNAPSE, on_pick);
+}
+
+/// Pick a `.neuronshare` file (or a saved-effect TOML someone sent).
+pub fn pick_share_file(app: &AppWindow, on_pick: impl Fn(&AppWindow, String) + 'static) {
+    pick(app, SHARE, on_pick);
+}
+
+/// A dialog's title and WinForms filter.
+type Spec = (&'static str, &'static str);
+const SYNAPSE: Spec = ("Select a Synapse export", "Synapse exports (*.synapse3;*.ChromaEffects)|*.synapse3;*.ChromaEffects|All files (*.*)|*.*");
+const SHARE: Spec = ("Open a look", "looks (*.neuronshare;*.toml;*.ChromaEffects;*.synapse3)|*.neuronshare;*.toml;*.ChromaEffects;*.synapse3|neuron shares (*.neuronshare;*.toml)|*.neuronshare;*.toml|Synapse exports (*.ChromaEffects;*.synapse3)|*.ChromaEffects;*.synapse3|All files (*.*)|*.*");
+
+fn pick(app: &AppWindow, spec: Spec, on_pick: impl Fn(&AppWindow, String) + 'static) {
     let id = NEXT_PICK_ID.fetch_add(1, Ordering::Relaxed);
     let weak = app.as_weak();
     PICK_HANDLERS.with(|handlers| {
@@ -42,7 +56,7 @@ pub fn pick_synapse_export(app: &AppWindow, on_pick: impl Fn(&AppWindow, String)
         );
     });
     if !crate::worker::spawn_detached("neuron-file-dialog", move || {
-        let path = open_dialog();
+        let path = open_dialog(spec);
         let _ = slint::invoke_from_event_loop(move || finish(id, path));
     }) {
         finish(id, String::new());
@@ -67,75 +81,28 @@ fn take_request<T>(pending: &mut HashMap<u64, T>, id: u64) -> Option<T> {
 /// Run the native `OpenFileDialog` (PowerShell/WinForms) and return the selected path, or "" if the
 /// user cancelled or the dialog could not be shown.
 #[cfg(windows)]
-fn open_dialog() -> String {
-    const SCRIPT: &str = r"
-Add-Type -AssemblyName System.Windows.Forms | Out-Null
+fn open_dialog((title, filter): Spec) -> String {
+    // both strings are this file's constants, never user text, so the quoting is fixed
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms | Out-Null
 $d = New-Object System.Windows.Forms.OpenFileDialog
-$d.Title = 'Select a Synapse export'
-$d.Filter = 'Synapse exports (*.synapse3;*.ChromaEffects)|*.synapse3;*.ChromaEffects|All files (*.*)|*.*'
+$d.Title = '{title}'
+$d.Filter = '{filter}'
 $d.CheckFileExists = $true
-if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }
-";
+if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Out.Write($d.FileName) }}
+"
+    );
     let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-Command", SCRIPT])
-        .output(); // subprocess-exempt: zenity/kdialog wait for the USER to pick a file — a deadline here would cancel the dialog
+        .args(["-NoProfile", "-STA", "-Command", &script])
+        .output();
     match out {
         Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         Err(_) => String::new(),
     }
 }
 
-/// Run a native file-open dialog on Linux. GNOME's `zenity` and KDE's `kdialog` are the two
-/// desktop-standard pickers; whichever is installed answers. If neither is present the honest
-/// empty string is returned and the wizard's type-the-path fallback remains usable (the UI says
-/// so). Fixed argv only — never a shell string; `--file-selection` filters per the spec.
-///
-/// # Why the fall-through is decided by WHICH zenity error, not by stdout
-///
-/// zenity answers CANCEL with a nonzero exit and empty stdout, and answers NOT INSTALLED by
-/// `spawn` failing outright. The fall-through to kdialog must happen only for the second. This used
-/// to fall through on an empty-stdout nonzero — i.e. on cancel — so a user who pressed Escape in
-/// zenity got a SECOND dialog from kdialog, and on a KDE-less box an error they had not asked for.
-/// Cancellation is an answer; only absence of the tool is a reason to try another tool.
-#[cfg(target_os = "linux")]
-fn open_dialog() -> String {
-    // zenity filter syntax: --file-filter='Label | pattern1 pattern2'
-    let zenity = std::process::Command::new("zenity")
-        .args([
-            "--file-selection",
-            "--title=Select a Synapse export",
-            "--file-filter=Synapse exports | *.synapse3 *.ChromaEffects",
-            "--file-filter=All files | *",
-        ])
-        .output(); // subprocess-exempt: zenity/kdialog wait for the USER to pick a file — a deadline here would cancel the dialog
-    match zenity {
-        // The user picked a file.
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        // zenity RAN and refused — that is the user cancelling (nonzero exit, empty stdout), or an
-        // error zenity itself reported. Either way it answered: do not open a second dialog on top.
-        Ok(_) => String::new(),
-        // zenity could not even be spawned: absent (or unexecutable). This is the ONLY case where
-        // trying kdialog is right.
-        Err(_) => {
-            let kdialog = std::process::Command::new("kdialog")
-                .args([
-                    "--getopenfilename",
-                    ".",
-                    "Synapse exports (*.synapse3 *.ChromaEffects)",
-                ])
-                .output(); // subprocess-exempt: zenity/kdialog wait for the USER to pick a file — a deadline here would cancel the dialog
-            match kdialog {
-                Ok(out) if out.status.success() => {
-                    String::from_utf8_lossy(&out.stdout).trim().to_string()
-                }
-                _ => String::new(),
-            }
-        }
-    }
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-fn open_dialog() -> String {
+#[cfg(not(windows))]
+fn open_dialog(_: Spec) -> String {
     String::new()
 }
 

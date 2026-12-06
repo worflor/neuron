@@ -75,11 +75,11 @@ pub fn run_shared_intent_observe(
     cause: crate::dpi_origin::Cause,
     mut on_profile_applied: impl FnMut(&crate::profile::ApplyReport),
 ) -> Option<String> {
-    use Intent::{Teleport, Whiteboard, Knockback, Glance, Summon, Banish, Pin, Fullscreen, Kill, Tether, Dial, Control, Echo, DpiSet, DpiCycle, ScrollStageCycle, ProfileSwitch, ProfileCycle, LightingLayer, Undo};
+    use Intent::{Teleport, Whiteboard, Knockback, Glance, Summon, Banish, Pin, Kill, Tether, Dial, Control, Echo, DpiSet, DpiCycle, ScrollStageCycle, GameMode, ProfileSwitch, ProfileCycle, LightingLayer, Undo};
 
     match intent {
         Teleport | Whiteboard | Knockback | Glance(_) | Summon(..) | Banish(_) | Pin(_)
-        | Fullscreen(_) | Kill(_) | Tether(..) | Dial(_) | Control => return None,
+        | Kill(_) | Tether(..) | Dial(_) | Control => return None,
         LightingLayer(_) => return Some("lighting layer unavailable: this runtime has no active lighting compositor".into()),
         Undo => return Some("undo unavailable: this runtime has no session restore adapter".into()),
         Echo => return Some("echo is handled by the dispatch executor".into()),
@@ -96,7 +96,9 @@ pub fn run_shared_intent_observe(
             // can't ask the mouse for an impossible sensitivity.
             let dpi = (*dpi).clamp(100, 30_000);
             match devices.with_writable("set_dpi", |d| {
-                cap::set_dpi(d, dpi, dpi, cap::Store::Persist, cause)?;
+                // Volatile, as DpiCycle: a bind or macro loop must not wear onboard flash, and the
+                // durable intent this records is what wake reasserts heal from.
+                cap::set_dpi(d, dpi, dpi, cap::Store::Volatile, cause)?;
                 Ok((d.pid, d.dpi_unit.clone())) // preserve the selected physical unit in the confirm baseline
             }) {
                 Ok((pid, unit)) => {
@@ -155,6 +157,15 @@ pub fn run_shared_intent_observe(
                 Err(e) => format!("scroll stage skipped ({e})"),
             }
         }
+        GameMode => match devices.with_writable("set_game_mode", |d| {
+            let on = !cap::game_mode(d)?;
+            cap::set_game_mode(d, on)?;
+            Ok(on)
+        }) {
+            Ok(true) => "game mode on · Win key off".into(),
+            Ok(false) => "game mode off".into(),
+            Err(e) => format!("game mode skipped ({e})"),
+        },
         ProfileSwitch(name) => match Profile::load(name) {
             Ok(p) => {
                 let prev = cursor.active_profile();
@@ -202,10 +213,8 @@ pub fn run_shared_intent_observe(
             }
         }
         Teleport | Whiteboard | Knockback | Glance(_) | Summon(..) | Banish(_) | Pin(_)
-        | Fullscreen(_) | Kill(_) | Echo | Tether(..) | Dial(_) | Control | LightingLayer(_) | Undo => {
-            // Dispatched before the shared write gate; reaching it here would be a router bug,
-            // which skips loudly rather than panicking on the dispatch path.
-            "intent skipped (handled before the shared write gate)".to_string()
+        | Kill(_) | Echo | Tether(..) | Dial(_) | Control | LightingLayer(_) | Undo => {
+            unreachable!("handled before shared write gate")
         }
     })
 }

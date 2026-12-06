@@ -33,8 +33,10 @@ impl AppFocusSwitch {
         }
     }
 
+    /// Focus edges of the foreground app. neuron's own windows are not an edge: tuning a profile in
+    /// the GUI must not read as leaving the game and switch to the fallback underneath you.
     pub fn poll(&mut self) -> Option<String> {
-        self.poll_with(crate::app::foreground_app)
+        self.poll_with(|| crate::app::foreground_app().filter(|a| !crate::app::is_neuron(a)))
     }
 
     pub fn poll_with(&mut self, mut foreground: impl FnMut() -> Option<String>) -> Option<String> {

@@ -58,13 +58,13 @@ use neuron::pattern::LayerDef;
 /// The app's base lighting on one surface: its arbiter layer, the band it's
 /// pinned at, and the layer stack it was built from.
 struct BaseLayer {
-    layer: LayerId,
+    layer: Option<LayerId>,
     band: i32,
-    /// The stack this base renders. Retained so a kernel rebirth (which sweeps
-    /// every lease — base is never reborn) can be recovered by re-claiming fresh
-    /// `Content::Live` from the SAME defs, without the app's higher layers having
-    /// to re-drive it. See [`heartbeat`].
-    defs: Vec<LayerDef>,
+    content: CompositorContent,
+}
+
+impl BaseLayer {
+    fn has_claim(&self) -> bool { self.layer.is_some() && self.content.healthy() }
 }
 
 struct HostState {
@@ -624,7 +624,15 @@ pub fn apply_protocol_prefs() {
             )
             .ok();
         }
-        (false, true) => s.chroma = None, // Drop joins the accept loop
+        (false, true) => {
+            // Off reads as off at once: release the REST sessions' layers rather than leaving
+            // them to paint until their leases lapse. Drop then joins the accept loop.
+            if let Some(chroma) = s.chroma.take() {
+                for (owner, _) in chroma.sessions() {
+                    s.handle.release_owner(owner);
+                }
+            }
+        }
         _ => {}
     }
     // The native (SHM) face of the same switch: bring the server up, or release its game
@@ -886,7 +894,7 @@ struct ChromaShm {
     /// The PID [`refresh_chroma_shm`] saw active as of the last tick (`None` = no game has been
     /// seen since this face came up, or since the one that was here left). Lets it detect a fresh
     /// ACTIVATION — a game connecting, or a different game taking over from the one that was
-    /// here — and force a re-claim so the newly-active painter gets the newest (i.e. topmost
+    /// here — and raise the existing layers so the newly-active painter gets the newest (i.e. topmost
     /// within its priority band) seq, instead of forever holding the lowest seq it was born with
     /// at host bring-up. See the "seq fairness" note in `refresh_chroma_shm`.
     last_shm_game_pid: Option<u32>,
@@ -1025,7 +1033,7 @@ fn spawn_chroma_shm(
 /// Did the native game change since the last tick — a fresh connect (`None` → `Some`) or a
 /// different game taking over from the one that was here (`Some(old)` → `Some(new)`, `old != new`)?
 /// Deliberately NOT true for `Some` → `None` (a game leaving): that must keep the existing layer's
-/// fade-out running, not restart it. Pure so `refresh_chroma_shm`'s seq-fairness re-claim (see
+/// fade-out running, not restart it. Pure so `refresh_chroma_shm`'s same-band promotion (see
 /// there) is unit-testable without a live arbiter.
 fn shm_game_activated(previous: Option<u32>, current: Option<u32>) -> bool {
     matches!(current, Some(pid) if previous != Some(pid))
@@ -1038,7 +1046,8 @@ fn refresh_chroma_shm(s: &mut HostState, now: Instant) {
     let Some(shm) = s.chroma_shm.as_mut() else { return };
     // Is a native game painting RIGHT NOW? Drives both liveness (below) and the alpha a
     // re-claimed layer is born at (a swept-mid-paint layer must NOT restart its fade-in).
-    let present = shm.handle.any_client_connected();
+    let current_pid = shm.handle.first_live_client().map(|app| app.id);
+    let present = current_pid.is_some();
     if present {
         shm.last_live = Some(now);
     }
@@ -1047,9 +1056,8 @@ fn refresh_chroma_shm(s: &mut HostState, now: Instant) {
     // bring-up, so absent this check a native game holds the LOWEST seq in the SESSION band
     // forever — any REST/OpenRGB client connecting later permanently composites on top of it,
     // even while the game is the thing actually on screen. Detecting the PID transition below and
-    // forcing a fresh re-claim gives the newly (or newly-different) active game the band's newest
+    // raising the existing layers gives the newly active game the band's newest
     // seq, so "whoever most recently became active sits on top" holds the way a user expects.
-    let current_pid = present.then(|| shm.handle.registered_apps().first().map(|a| a.id)).flatten();
     let activated = shm_game_activated(shm.last_shm_game_pid, current_pid);
     shm.last_shm_game_pid = current_pid;
     // Whether to keep the leases alive this tick:
@@ -1074,39 +1082,11 @@ fn refresh_chroma_shm(s: &mut HostState, now: Instant) {
     let src = shm.src;
     let policy = Arc::clone(&shm.policy);
     let mut h = s.handle.clone();
-    if activated {
-        // Release and re-claim EVERY layer right now, via the same claim recipe the rebirth path
-        // below uses, so this activation lands with a fresh (highest) seq in the band. Forced to
-        // 0.0 here — NOT the "present ⇒ 1.0" heuristic below, which exists for a layer that was
-        // swept mid-paint by a stall — because this is a genuinely fresh activation and should
-        // crossfade in like any new connection, not pop to full brightness.
-        for l in &mut shm.layers {
-            h.release(l.id);
-            let layer = ChromaShmLayer::new(
-                Arc::clone(&handle),
-                l.key.clone(),
-                l.device_type,
-                l.leds,
-                Arc::clone(&policy),
-                0.0,
-            );
-            if let Some(id) = h.claim(
-                &l.key,
-                src,
-                band::SESSION,
-                LeaseSpec::Ttl(SHM_LEASE_TTL),
-                Content::Live(Box::new(layer)),
-                now,
-            ) {
-                l.id = id;
-            }
-        }
-        return;
-    }
     for l in &mut shm.layers {
-        // A live refresh pushes the deadline out; `false` = the layer was swept (lease lapsed
-        // during a stall or a kernel rebirth) re-claim an identical one from its recipe.
-        if !h.refresh(l.id, now) {
+        // A quick handoff must keep the old device coverage until its replacement
+        // paints or the fade clears it. Refresh and raise the existing content in place.
+        let retained = if activated { h.promote(l.id, now) } else { h.refresh(l.id, now) };
+        if !retained {
             // Born at the CURRENT on-screen alpha: 1.0 if a game is live (it was swept
             // mid-paint by a UI-stall lease lapse — DON'T dip the board to black and fade it
             // back), 0.0 otherwise (fading out, or a never-live kernel-rebirth re-claim).
@@ -1116,7 +1096,7 @@ fn refresh_chroma_shm(s: &mut HostState, now: Instant) {
                 l.device_type,
                 l.leds,
                 Arc::clone(&policy),
-                if present { 1.0 } else { 0.0 },
+                if present && !activated { 1.0 } else { 0.0 },
             );
             if let Some(id) = h.claim(
                 &l.key,
@@ -1147,9 +1127,7 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
         );
         return false;
     };
-    let Ok(reg) = neuron::registry::Registry::load() else {
-        return false;
-    };
+    let reg = neuron::registry::shared();
     let host = match Host::spawn() {
         Ok(host) => host,
         Err(err) => {
@@ -1306,18 +1284,25 @@ fn native_chroma_status(
         Some(shm) => {
             let server = &shm.handle;
             let game = server
-                .any_client_connected()
-                .then(|| server.live_summary())
-                .flatten()
-                .map(|(devices, effect)| {
-                    let game = server
-                        .registered_apps()
-                        .first()
-                        .and_then(|a| crate::purge::process_name(a.id))
+                .first_live_client()
+                .and_then(|app| {
+                    use neuron_host::adapters::chroma_shm::Effect;
+                    let since = server.client_registration_tick(app.id);
+                    let frames: Vec<_> = server.frames().into_iter()
+                        .filter(|frame| since.is_none_or(|tick| frame.tick_ms >= tick))
+                        .collect();
+                    let mut lit = frames.iter().filter(|frame| {
+                        frame.cells.iter().any(|&(r, g, b)| (r | g | b) != 0)
+                            || frame.cells.is_empty() && frame.effect != Effect::None
+                    });
+                    let first = lit.next()?;
+                    // DeviceClass::ALL starts with the keyboard, so the first lit frame
+                    // provides its effect when it is painting.
+                    let devices = 1 + lit.count();
+                    let effect = first.effect.name();
+                    let game = crate::purge::process_name(app.id)
                         .unwrap_or_else(|| "a game".to_string());
-                    let streams = server
-                        .frames()
-                        .into_iter()
+                    let streams = frames.into_iter()
                         .map(|frame| {
                             let cells = frame.cells_at(0);
                             let lit = cells.iter().filter(|&&(r, g, b)| (r | g | b) != 0).count();
@@ -1346,7 +1331,7 @@ fn native_chroma_status(
                         })
                         .collect();
                     let covered_by = covered_by_decision(&tops, shm.src, base_owner);
-                    NativeChroma { game, devices, effect: effect.to_lowercase(), streams, covered_by }
+                    Some(NativeChroma { game, devices, effect: effect.to_lowercase(), streams, covered_by })
                 });
             (true, game)
         }
@@ -1505,7 +1490,7 @@ pub fn has_lighting(pid: u16, unit: &str) -> bool {
     let Some(s) = g.as_ref() else { return false };
     surface_keys(&s.bridge, pid, unit)
         .iter()
-        .any(|key| s.base.contains_key(key))
+        .any(|key| s.base.get(key).is_some_and(BaseLayer::has_claim))
 }
 
 /// Who is actually in control of a board right now — the ownership truth no
@@ -1649,23 +1634,29 @@ pub fn io_gate_all() -> Vec<IoGate> {
         .collect()
 }
 
-/// Push the app's lighting stack as the animated base layer, at `fps`. `unit` names the ONE
-/// physical board the stack targets (the app's device model is unit-keyed; each board's stream is
-/// applied to exactly that board's surface). An empty unit is the pid-level form — per-model
-/// config with no unit in hand — and fans the SAME stack out to every surface the pid maps to,
-/// each unit claimed explicitly. Set-or-claim per surface so re-applying re-uses the same layer
-/// (no flicker); each surface's fps atomic is its own shared writer pace — one knob drives render
-/// AND write cadence, exactly like the app's own streams. `false` only if the host is inactive or
-/// the addressed board isn't bridged (caller falls back to a local stream); a partial failure
-/// across a pid-level fan-out still returns true if at least one landed.
-pub fn set_lighting(pid: u16, unit: &str, defs: Vec<LayerDef>, fps: u32) -> bool {
-    let mut g = guard();
-    let Some(s) = g.as_mut() else { return false };
-    let keys: Vec<String> = surface_keys(&s.bridge, pid, unit);
-    if keys.is_empty() {
-        return false;
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LightingRoute { Hosted, LocalEligible, HostOwnedUnavailable }
 
+pub fn owns_surface(pid: u16, unit: &str) -> bool {
+    guard().as_ref().is_some_and(|s| !surface_keys(&s.bridge, pid, unit).is_empty())
+}
+
+pub fn base_scene(pid: u16, unit: &str) -> Option<neuron::pattern::LiveSceneHandle> {
+    let g = guard();
+    let s = g.as_ref()?;
+    surface_keys(&s.bridge, pid, unit).iter().find_map(|key| {
+        let base = s.base.get(key)?;
+        base.has_claim().then(|| base.content.handle())
+    })
+}
+
+/// Route a scene per physical surface. A failed hosted claim never permits a local writer.
+pub fn set_lighting(pid: u16, unit: &str, defs: Vec<LayerDef>, fps: u32, hint: neuron::pattern::TransitionHint) -> LightingRoute {
+    let mut g = guard();
+    let Some(s) = g.as_mut() else { return LightingRoute::LocalEligible };
+    let keys: Vec<String> = surface_keys(&s.bridge, pid, unit);
+    if keys.is_empty() { return LightingRoute::LocalEligible; }
+    let total = keys.len();
     // Normally the user's lighting is the BASE layer and games sit above it at SESSION. When
     // "my lighting always wins" is on, the base claims the OVERRIDE band instead, outranking every
     // visitor (they keep painting underneath but never show — the suppressed case). A live toggle
@@ -1677,7 +1668,7 @@ pub fn set_lighting(pid: u16, unit: &str, defs: Vec<LayerDef>, fps: u32) -> bool
         band::BASE
     };
     let now = Instant::now();
-    let mut any = false;
+    let mut accepted = 0;
     for key in keys {
         let Some((rows, cols)) = s.bridge.grid_of(&key) else {
             continue;
@@ -1689,50 +1680,40 @@ pub fn set_lighting(pid: u16, unit: &str, defs: Vec<LayerDef>, fps: u32) -> bool
             fps.clamp(1, neuron::lighting::MAX_STREAM_FPS),
             std::sync::atomic::Ordering::Relaxed,
         );
-        let content = Content::Live(Box::new(CompositorContent::new(
-            defs.clone(),
-            rows,
-            cols,
-            pace,
-        )));
         let mut h = s.handle.clone();
         if let Some(existing) = s.base.get(&key) {
             // Reuse the layer (no flicker) only if it's already at the right band;
             // a band change or a vanished layer (kernel rebirth) falls through to
             // a fresh claim.
-            if existing.band == want_band && h.set_content(existing.layer, content.clone(), now) {
-                // Keep the retained defs current with what's actually rendering,
-                // so a later rebirth recovery rebuilds THIS stack, not a stale one.
-                if let Some(base) = s.base.get_mut(&key) {
-                    base.defs.clone_from(&defs);
+            // Heartbeat checks claim liveness; ordinary edits never wait on the actor's render work.
+            if existing.band == want_band && existing.content.healthy() {
+                if let Err(error) = existing.content.update_scene(defs.clone(), hint) {
+                    eprintln!("neuron-host: scene rejected for {key}: {error}");
+                    continue;
                 }
-                any = true;
+                if existing.layer.is_some() { accepted += 1; }
                 continue;
             }
-            if let Some(old) = s.base.remove(&key) {
-                h.release(old.layer);
-            }
         }
-        if let Some(layer) = h.claim(
+        let target = neuron::pattern::SurfaceIdentity { pid, unit: unit.to_string(), plane: key.clone(), dimensions: (rows, cols) };
+        let live = match CompositorContent::new_bound(defs.clone(), target, pace) {
+            Ok(live) => live,
+            Err(error) => { eprintln!("neuron-host: invalid scene for {key}: {error:?}"); continue; }
+        };
+        if let Some(layer) = s.base.remove(&key).and_then(|old| old.layer) { h.release(layer); }
+        let content = Content::Live(Box::new(live.clone()));
+        let layer = h.claim(
             &key,
             s.base_owner,
             want_band,
             LeaseSpec::Pinned,
             content,
             now,
-        ) {
-            s.base.insert(
-                key,
-                BaseLayer {
-                    layer,
-                    band: want_band,
-                    defs: defs.clone(),
-                },
-            );
-            any = true;
-        }
+        );
+        if layer.is_some() { accepted += 1; }
+        s.base.insert(key, BaseLayer { layer, band: want_band, content: live });
     }
-    any
+    if accepted == total { LightingRoute::Hosted } else { LightingRoute::HostOwnedUnavailable }
 }
 
 /// Live re-pace a board's base (the fps slider), no restart. `unit` names the board; empty
@@ -1756,9 +1737,7 @@ pub fn clear_lighting(pid: u16, unit: &str) {
     let Some(s) = g.as_mut() else { return };
     let keys: Vec<String> = surface_keys(&s.bridge, pid, unit);
     for key in keys {
-        if let Some(b) = s.base.remove(&key) {
-            s.handle.clone().release(b.layer);
-        }
+        if let Some(layer) = s.base.remove(&key).and_then(|b| b.layer) { s.handle.clone().release(layer); }
     }
 }
 
@@ -1772,13 +1751,11 @@ pub fn clear_all_lighting() {
     let Some(s) = g.as_mut() else { return };
     let mut h = s.handle.clone();
     for (_key, b) in s.base.drain() {
-        h.release(b.layer);
+        if let Some(layer) = b.layer { h.release(layer); }
     }
 }
 
-/// Does the host hold a base-lighting layer for ANY board? The global twin of [`has_lighting`],
-/// so [`crate::runtime::AppRuntime::any_animating`] can count host-composited boards as live even
-/// though the app owns no local writer for them.
+/// Includes pending base claims so a safety stop also cancels their recovery intent.
 pub fn any_lighting() -> bool {
     let g = guard();
     g.as_ref().is_some_and(|s| !s.base.is_empty())
@@ -1823,7 +1800,7 @@ pub fn heartbeat() {
     let dead: Vec<String> = s
         .base
         .iter()
-        .filter(|(_, b)| !h.refresh(b.layer, now))
+        .filter(|(_, b)| !b.content.healthy() || b.layer.is_none_or(|layer| !h.refresh(layer, now)))
         .map(|(k, _)| k.clone())
         .collect();
     for key in dead {
@@ -1831,23 +1808,20 @@ pub fn heartbeat() {
         // defs — same stack, same band, a fresh compositor. Reuses the exact
         // claim path `set_lighting` uses; the per-surface fps atomic persists in
         // the bridge, so pace carries across the rebirth untouched.
-        let Some(old) = s.base.remove(&key) else { continue };
-        let Some((rows, cols)) = s.bridge.grid_of(&key) else { continue };
-        let Some(pace) = s.bridge.pace(&key) else { continue };
-        let content = Content::Live(Box::new(CompositorContent::new(
-            old.defs.clone(),
-            rows,
-            cols,
-            pace,
-        )));
-        if let Some(layer) =
-            h.claim(&key, s.base_owner, old.band, LeaseSpec::Pinned, content, now)
-        {
-            s.base.insert(
-                key,
-                BaseLayer { layer, band: old.band, defs: old.defs },
-            );
-        }
+        let Some(mut old) = s.base.remove(&key) else { continue };
+        if let Some(layer) = old.layer.take() { h.release(layer); }
+        let Some((rows, cols)) = s.bridge.grid_of(&key) else { s.base.insert(key, old); continue };
+        let Some(pace) = s.bridge.pace(&key) else { s.base.insert(key, old); continue };
+        let defs = old.content.handle().desired_definitions().to_vec();
+        let mut target = old.content.handle().target().clone();
+        target.dimensions = (rows, cols);
+        let live = match CompositorContent::new_bound(defs.clone(), target, pace) {
+            Ok(live) => live,
+            Err(error) => { eprintln!("neuron-host: recovery scene failed: {error}"); s.base.insert(key, old); continue; }
+        };
+        let content = Content::Live(Box::new(live.clone()));
+        let layer = h.claim(&key, s.base_owner, old.band, LeaseSpec::Pinned, content, now);
+        s.base.insert(key, BaseLayer { layer, band: old.band, content: live });
     }
     // The native-Chroma game layers ride the SAME tick: refresh their Heartbeat leases while a
     // game is live (or fading out), re-claim any a rebirth swept, and let them lapse — base back —
@@ -1859,6 +1833,24 @@ pub fn heartbeat() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_base_retains_desired_scene_without_claiming_live_output() {
+        let content = CompositorContent::new(vec![LayerDef::default()], 1, 2,
+            Arc::new(std::sync::atomic::AtomicU32::new(30))).unwrap();
+        let pending = BaseLayer { layer: None, band: band::BASE, content };
+        let handle = pending.content.handle();
+        assert!(!pending.has_claim());
+        assert!(handle.latest().is_none());
+        let scene = vec![LayerDef { spectrum: neuron::spectrum::Spectrum::solid(
+            neuron::lighting::Rgb::new(0, 150, 100)), ..Default::default() }];
+        pending.content.update_scene(scene.clone(), neuron::pattern::TransitionHint::Edit).unwrap();
+        assert!(!pending.has_claim());
+        assert!(neuron::pattern::same_scene_contents(&handle.desired_definitions(), &scene));
+        let restored = CompositorContent::new_bound(handle.desired_definitions().to_vec(),
+            handle.target().clone(), Arc::new(std::sync::atomic::AtomicU32::new(30))).unwrap();
+        assert!(neuron::pattern::same_scene_contents(&restored.handle().accepted_definitions(), &scene));
+    }
 
     /// The one blend mapping both paint lanes share (Chroma games + OpenRGB tools).
     #[test]

@@ -232,15 +232,16 @@ pub fn plan_for(def: &DeviceDef, rules: &[Rule], held: Option<crate::controls::C
                     },
                     _ => None,
                 };
-                if let Some((mods, usage)) = firmware {
-                    Role::Performed { mods, usage }
-                } else {
-                    let private = private_by_stock.get(&stock_usage).copied().or_else(|| {
-                        let usage = next_private()?;
-                        private_by_stock.insert(stock_usage, usage);
-                        Some(usage)
-                    });
-                    private.map_or(Role::Stock, |usage| Role::Private { usage })
+                match firmware {
+                    Some((mods, usage)) => Role::Performed { mods, usage },
+                    None => {
+                        let private = private_by_stock.get(&stock_usage).copied().or_else(|| {
+                            let usage = next_private()?;
+                            private_by_stock.insert(stock_usage, usage);
+                            Some(usage)
+                        });
+                        private.map_or(Role::Stock, |usage| Role::Private { usage })
+                    }
                 }
             };
             ButtonPlan { id, stock_usage, role }
@@ -347,7 +348,7 @@ static PRIVATE_POOL_QUARANTINED: AtomicBool = AtomicBool::new(false);
 /// Suppress every private-pool key while stock restoration is unverified.
 #[must_use]
 pub fn private_pool_quarantined(usage: u16) -> bool {
-    u8::try_from(usage).is_ok_and(|u| PRIVATE_POOL.contains(&u))
+    u8::try_from(usage).ok().is_some_and(|u| PRIVATE_POOL.contains(&u))
         && PRIVATE_POOL_QUARANTINED.load(Ordering::Acquire)
 }
 
@@ -384,7 +385,7 @@ fn apply_impl(d: &Device, plan: &[ButtonPlan], live_guard: bool, safety_stock: b
         instance: d.dpi_unit.clone(),
     };
     let mut live = Vec::with_capacity(plan.len());
-    let mut succeeded = std::collections::BTreeSet::default();
+    let mut succeeded = std::collections::BTreeSet::new();
     let mut first_err = None;
     for p in plan {
         let _arm = if live_guard && p.role != Role::Stock {
@@ -398,6 +399,7 @@ fn apply_impl(d: &Device, plan: &[ButtonPlan], live_guard: bool, safety_stock: b
         let want = p.record();
         let ok = match read(d, p.id) {
             Ok(have) if have == want || (p.role == Role::Stock && have.as_keyboard() == Some((0, p.stock_usage))) => Ok(()),
+            Err(e) if crate::dialect::is_no_reply(&e) => Err(e),
             _ => write_impl(d, p.id, want, safety_stock),
         };
         match ok {
@@ -406,7 +408,13 @@ fn apply_impl(d: &Device, plan: &[ButtonPlan], live_guard: bool, safety_stock: b
                 succeeded.insert(p.id);
             }
             Err(e) => {
+                let silent = crate::dialect::is_no_reply(&e);
                 first_err.get_or_insert(e);
+                // A device that did not answer will not answer the next button either; asking
+                // anyway costs a full reply timeout per button (a sleeping wireless mouse).
+                if silent {
+                    break;
+                }
             }
         }
     }
@@ -564,6 +572,26 @@ mod tests {
     }
 
     #[test]
+    fn a_device_that_never_answers_is_asked_once_not_once_per_button() {
+        use crate::transport::mock::{Fault, MockDevice};
+        let pid = 0xFDB1;
+        let mut phantom = MockDevice::razer(pid, "sleeping naga");
+        // One silent conversation: the first send plus the dialect's five re-arms.
+        for _ in 0..6 {
+            phantom = phantom.faulting(Fault::Silence);
+        }
+        let phantom = std::sync::Arc::new(phantom);
+        let d = Device::with_transport(naga(), pid, Box::new(phantom.handle()));
+        assert!(d.def.buttons.len() > 2, "the Naga declares many buttons");
+
+        let err = restore_stock_safety(&d).expect_err("an unanswered restore fails");
+        assert!(crate::dialect::is_no_reply(&err), "{err:#}");
+        let asked = phantom.asked();
+        let first = asked[0];
+        assert!(asked.iter().all(|c| *c == first), "only the first command was tried: {asked:02x?}");
+    }
+
+    #[test]
     fn records_match_the_live_wire_bytes() {
         // 2026-09-29, Naga V2 Pro: stock '=' read back as [02 01 00 2e], the 'g' write as [02 02 00 0a].
         assert_eq!(Record::stock(0x2E).0, [0x02, 0x01, 0x00, 0x2E, 0, 0, 0]);
@@ -601,7 +629,7 @@ mod tests {
         let mut table = Table::default();
         table.0.insert(key.clone(), vec![previous]);
 
-        table.record_applied_plan(key, &[requested], &std::collections::BTreeSet::default());
+        table.record_applied_plan(key, &[requested], &std::collections::BTreeSet::new());
 
         assert_eq!(table.private_source(0x73), Some((pid, "unit-a".into(), 0x2D)));
     }
@@ -625,7 +653,7 @@ mod tests {
             bind(0x20, key("h"), Some("hypershift")),                       // '3' layered → host
             bind(0x21, key("j"), Some("plate:12-button")),                  // '4' plate layer = base
         ];
-        let plan = plan(&def, &rules, None, &mut std::collections::BTreeSet::default());
+        let plan = plan(&def, &rules, None, &mut Default::default());
         let role = |stock: u8| plan.iter().find(|p| p.stock_usage == stock).unwrap().role;
         assert_eq!(role(0x2E), Role::Performed { mods: 0, usage: 0x0A });
         assert_eq!(role(0x1E), Role::Performed { mods: 0x01, usage: 0x16 });
@@ -642,7 +670,7 @@ mod tests {
     fn two_devices_never_share_a_private_key_and_f13_is_the_last_handed_out() {
         let def = naga();
         let rules = vec![bind(0x1F, Action::Run { cmd: "calc".into() }, None), bind(0x20, Action::Run { cmd: "x".into() }, None)];
-        let mut taken = std::collections::BTreeSet::default();
+        let mut taken = std::collections::BTreeSet::new();
         let privates = |plan: &[ButtonPlan]| -> Vec<u8> {
             plan.iter().filter_map(|p| match p.role { Role::Private { usage } => Some(usage), _ => None }).collect()
         };
@@ -657,7 +685,7 @@ mod tests {
     fn six_button_bank_uses_saved_stock_binds_without_a_plate_announcement() {
         let pid = CanonicalPid::of(0x00A7);
         let rules = [bind(0x1E, key("h"), None), bind(0x1F, Action::MouseButton { button: crate::action::MouseButtonKind::Middle }, None)];
-        let mut taken = std::collections::BTreeSet::default();
+        let mut taken = Default::default();
         let plan = plan_for(&naga(), &rules, None, Plate::Seated(None), &mut taken);
         let role = |id| plan.iter().find(|p| p.id == id).unwrap().role;
         assert_eq!(role(0x50), Role::Performed { mods: 0, usage: 0x0B });
@@ -665,7 +693,7 @@ mod tests {
         assert_eq!(role(0x51), Role::Private { usage: 0x73 });
         assert_eq!(role(0x51), role(0x41));
         assert_eq!(taken.len(), 1, "aliased banks must not exhaust the private pool");
-        let stock = plan_for(&naga(), &[], None, Plate::Seated(None), &mut std::collections::BTreeSet::default());
+        let stock = plan_for(&naga(), &[], None, Plate::Seated(None), &mut Default::default());
         for (id, usage) in (0x50..=0x55).zip(0x1E..=0x23) {
             let p = stock.iter().find(|p| p.id == id).unwrap();
             assert_eq!(p.record(), Record::stock(usage));
@@ -689,7 +717,7 @@ mod tests {
             (Some("plate:12-button"), Role::Performed { mods: 0, usage: 0x0A }),
             (None, Role::Stock),
         ] {
-            let plan = plan_for(&naga(), &rules, None, Plate::Seated(plate), &mut std::collections::BTreeSet::default());
+            let plan = plan_for(&naga(), &rules, None, Plate::Seated(plate), &mut Default::default());
             for id in [0x40, 0x50] {
                 assert_eq!(plan.iter().find(|p| p.id == id).unwrap().role, expected);
             }
@@ -701,7 +729,7 @@ mod tests {
         let rules: Vec<_> = (0x1E..=0x27).chain([0x2D, 0x2E])
             .map(|usage| bind(usage, Action::MouseButton { button: crate::action::MouseButtonKind::Middle }, None))
             .collect();
-        let mut taken = std::collections::BTreeSet::default();
+        let mut taken = Default::default();
         let plan = plan_for(&naga(), &rules, None, Plate::Seated(None), &mut taken);
         assert_eq!(plan.len(), 18);
         assert!(plan.iter().all(|p| matches!(p.role, Role::Private { .. })));
@@ -726,7 +754,7 @@ mod tests {
             bind(0x2D, key("space"), Some("plate:12-button")),
             bind(0x2D, Action::MouseButton { button: crate::action::MouseButtonKind::Back }, Some("plate:2-button")),
         ];
-        let role = |plate| plan_for(&naga(), &rules, None, plate, &mut std::collections::BTreeSet::default()).into_iter().find(|p| p.id == 0x4A).unwrap().role;
+        let role = |plate| plan_for(&naga(), &rules, None, plate, &mut Default::default()).into_iter().find(|p| p.id == 0x4A).unwrap().role;
         assert_eq!(role(Plate::Seated(Some("plate:12-button"))), Role::Performed { mods: 0, usage: 0x2C });
         assert!(matches!(role(Plate::Seated(Some("plate:2-button"))), Role::Private { .. }), "a click is the host's");
         assert_eq!(role(Plate::Seated(None)), Role::Stock, "no plate announced: neither plate's bind can fire");
@@ -737,7 +765,7 @@ mod tests {
     fn a_device_any_bind_is_not_a_button_bind() {
         let mut r = bind(0x2E, key("g"), None);
         r.trigger = Trigger::Input { page: 0x07, usage: 0x2E, pid: None };
-        assert!(plan(&naga(), &[r], None, &mut std::collections::BTreeSet::default()).iter().all(|p| p.role == Role::Stock));
+        assert!(plan(&naga(), &[r], None, &mut Default::default()).iter().all(|p| p.role == Role::Stock));
     }
 
     #[test]
@@ -747,7 +775,7 @@ mod tests {
             &naga(),
             &[bind(0x2E, key("g"), None), bind(0x2D, Action::Run { cmd: "calc".into() }, None)],
             None,
-            &mut std::collections::BTreeSet::default(),
+            &mut Default::default(),
         );
         let private = match plan.iter().find(|p| p.stock_usage == 0x2D).unwrap().role {
             Role::Private { usage } => usage,
@@ -770,7 +798,7 @@ mod tests {
         // The '=' button emitting its stock key means the firmware lost its function.
         assert_eq!(t.translate(pid, "unit-a", 0x2E), (0x2E, true));
         assert!(!t.performs(pid, 0x2E), "the host performs its binds again until re-applied");
-        assert_eq!(t.private_keys(), []);
+        assert!(t.private_keys().is_empty());
     }
 
     #[test]
@@ -780,7 +808,7 @@ mod tests {
             &naga(),
             &[bind(0x2D, Action::Run { cmd: "calc".into() }, None)],
             None,
-            &mut std::collections::BTreeSet::default(),
+            &mut Default::default(),
         );
         let mut t = Table::default();
         t.0.insert(DeviceKey { pid, instance: "unit-a".into() }, plan);
@@ -791,14 +819,14 @@ mod tests {
     #[test]
     fn multi_unit_queries_fail_closed_and_forget_only_the_removed_unit() {
         let pid = CanonicalPid::of(0x00A7);
-        let performed = plan(&naga(), &[bind(0x2E, key("g"), None)], None, &mut std::collections::BTreeSet::default());
+        let performed = plan(&naga(), &[bind(0x2E, key("g"), None)], None, &mut Default::default());
         let mut t = Table::default();
         t.0.insert(DeviceKey { pid, instance: "unit-a".into() }, performed.clone());
-        t.0.insert(DeviceKey { pid, instance: "unit-b".into() }, performed);
+        t.0.insert(DeviceKey { pid, instance: "unit-b".into() }, performed.clone());
         assert!(t.performs(pid, 0x2E));
         assert!(t.covers(pid, 0x2E));
 
-        let stock = plan(&naga(), &[], None, &mut std::collections::BTreeSet::default());
+        let stock = plan(&naga(), &[], None, &mut Default::default());
         t.0.insert(DeviceKey { pid, instance: "unit-b".into() }, stock);
         assert!(!t.performs(pid, 0x2E));
         assert!(!t.covers(pid, 0x2E));
@@ -811,7 +839,7 @@ mod tests {
     #[test]
     fn duplicate_private_usages_are_not_attributed_to_either_unit() {
         let pid = CanonicalPid::of(0x00A7);
-        let plan = plan(&naga(), &[bind(0x1F, Action::Run { cmd: "calc".into() }, None)], None, &mut std::collections::BTreeSet::default());
+        let plan = plan(&naga(), &[bind(0x1F, Action::Run { cmd: "calc".into() }, None)], None, &mut Default::default());
         let private = plan.iter().find_map(|p| match p.role { Role::Private { usage } => Some(usage), _ => None }).unwrap();
         let mut t = Table::default();
         for instance in ["unit-a", "unit-b"] {
@@ -823,7 +851,7 @@ mod tests {
     #[test]
     fn a_held_trigger_always_goes_to_the_host() {
         let held = crate::controls::ControlRef { page: 0x07, usage: 0x2E, pid: Some(CanonicalPid::of(0x00A7)) };
-        let p = plan(&naga(), &[bind(0x2E, key("g"), None)], Some(held), &mut std::collections::BTreeSet::default());
+        let p = plan(&naga(), &[bind(0x2E, key("g"), None)], Some(held), &mut Default::default());
         assert!(matches!(p.iter().find(|p| p.stock_usage == 0x2E).unwrap().role, Role::Private { .. }));
     }
 }

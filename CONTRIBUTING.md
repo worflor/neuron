@@ -1,6 +1,12 @@
 # contributing to neuron
 
-neuron is a one-person project with room for focused contributions. you can work on a device, lighting pattern, preset, or protocol adapter without learning the whole tree.
+neuron started with the hardware on my desk. i'd like to get it working on a lot more of yours. you don't have to write code to help with that, although you're welcome to.
+
+## got hardware i don't have?
+
+try neuron on it, or just help investigate where support is missing. press **check** on the device's row on DEVICE, then **report**: a device report opens with the device, your system and the check filled in. add what actually happened; "lighting works, buttons don't" is useful information. no row for it? [file a device report](https://github.com/worflor/neuron/issues/new?template=device_report.yml) by hand, or [start a discussion](https://github.com/worflor/neuron/discussions) if you're not sure yet.
+
+want to go beyond a short report? [Compatibility Lab](docs/reference/COMPATIBILITY-LAB.md#try-it-yourself) explains how to collect read-only device information and prepare a shareable bundle from the CLI. review it before attaching anything. you can do the whole thing yourself, including filing the issue.
 
 ## where the work lives
 
@@ -25,20 +31,14 @@ the honest map, graded by how much groundwork is already done.
 
 ### bigger pieces, if you want to own a real chunk
 
-- **the linux runtime and mac port.** Linux has a hidraw transport and a Slint GUI with device settings, lighting editor, GTK tray, and best-effort global hotkeys. The CLI builds and passes local tests, but has no published Linux package or Razer hardware verification. Live input, overlays, and audio are being developed on [`codex/linux-runtime-parity`](https://github.com/worflor/neuron/tree/codex/linux-runtime-parity); the overlay still needs visual parity with Windows. A native Linux hardware run is the most useful next check. Mac has no backend yet. Discuss the scope on [#1](https://github.com/worflor/neuron/issues/1) before starting platform work.
-- **another vendor.** Device protocols use a `Dialect` trait. Razer and Logitech HID++ 2.0 dialects exist, but no Logitech device has been tested on hardware; its byte layouts come from libratbag, Solaar and Logitech documentation. If you can test one, start with [#2](https://github.com/worflor/neuron/issues/2). Other-brand lighting can use a future OpenRGB *client* adapter ([#9](https://github.com/worflor/neuron/issues/9)); neuron-host currently provides the server side only. New vendor dialects need design discussion before implementation. Avoid per-vendor LED SDK DLLs because they add driver and maintenance risk.
+- **the linux runtime and mac port.** Linux has a hidraw transport and a Slint GUI with device settings, lighting editor, GTK tray and global hotkeys; the CLI builds and passes local tests. Live input, overlays and audio are being developed on [`codex/linux-runtime-parity`](https://github.com/worflor/neuron/tree/codex/linux-runtime-parity); the overlay still needs visual parity with Windows. A native Linux hardware run is the most useful next check. Mac has no backend yet. Discuss the scope on [#1](https://github.com/worflor/neuron/issues/1) before starting platform work.
+- **another vendor.** Device protocols use a `Dialect` trait. Razer, Logitech HID++ 2.0 and QMK VIA dialects exist; the Logitech and VIA byte layouts come from Solaar, libratbag, QMK and Logitech's documentation, so a run on a real Logitech mouse or VIA board is the most useful next check. Start with [#2](https://github.com/worflor/neuron/issues/2). Other-brand lighting can use a future OpenRGB *client* adapter ([#9](https://github.com/worflor/neuron/issues/9)); neuron-host currently provides the server side only. New vendor dialects need design discussion before implementation. Avoid per-vendor LED SDK DLLs because they add driver and maintenance risk.
 
 ## the layout
 
-so you know where things live:
+[AGENTS.md](AGENTS.md#the-tree) has the crate map, and [where each kind of change goes](AGENTS.md#where-a-change-goes). the rule everywhere: semantics live in `neuron-core` as typed, tested code; device wiring lives in data.
 
-- `neuron-core` is the headless engine (protocol, registry, lighting, the trigger/action spine, gestures, macros) and it's portable by construction.
-- `neuron-app` is the GUI and live driver on Windows; its Linux GUI has partial runtime backends.
-- `neuron-cli` is a thin front-end.
-- `neuron-host` is a separate protocol hub (an OpenRGB / Chroma-REST bridge, so neuron can drive a mixed-brand rig).
-- `engram` is the Woflo Labs gesture codec, included under its own terms.
-
-the rule everywhere: semantics live in `neuron-core` as typed, tested code; device wiring lives in data.
+for doc changes (or a **Docs & onboarding** pass), [keeping the docs true](AGENTS.md#keeping-the-docs-true) lists which doc owns each topic, and [`worflor/agentic-toolkit`](https://github.com/worflor/agentic-toolkit) holds the skills used for periodic doc health (`project-shaping`, `anti-slop`).
 
 ## the gates
 
@@ -56,16 +56,16 @@ The CI build jobs are configured for code changes; docs-only changes skip them.
 
 **don't run `cargo fmt --all`.** the source is hand-formatted and there's no `rustfmt.toml` pinning that style, so a blanket format rewrites ~1900 sites across the repo and buries your change in noise. match the surrounding style. Clippy is a gate in full mode; address warnings in code you change.
 
-three hard invariants:
+the three hard invariants (tests may never arm input; no guessing at hardware; more, never bloat) are spelled out in [AGENTS.md](AGENTS.md#the-invariants-spelled-out). a passing mock test isn't physical verification, and new unverified commands need a gate or an explicit ledger exception.
 
-1. **tests may never arm input.** there's a test whose only job is enforcing that. don't break it.
-2. **device writes read-back-verify, or they stay gated.** a write either confirms itself against the device's own bytes, or it lives behind a `NEURON_*_WRITE` gate until a capture proves it. a mismatch must fail loudly; do not infer hardware safety from a passing unit test.
-3. **more, never bloat.** neuron does a lot on purpose, but every addition must justify its complexity and background cost.
-
-the diagnostics bench on the system page is the "prove it works" surface: read-only, always safe, and the fastest way to show a change actually landed on real hardware instead of just compiling.
+with a device on your desk, its row's **check** shows what that device answers, and the SYSTEM diagnostics bench runs nine read-only probes across the stack. both are read-only evidence, not a guarantee that every control works.
 
 ## building it (windows gotchas)
 
+- `powershell -NoProfile -ExecutionPolicy Bypass -File .\skills\neuron-lazy-update\scripts\neuron-update.ps1 -Action status` shows the running copy, installed checkpoint and startup target. `-Json` gives agents the same state without parsing prose.
+- `.\release.ps1` builds and runs your checkout for this session. It preserves another copy's startup target; `-UseAtStartup` explicitly makes this checkout the startup copy. Keep an installed release as a checkpoint if useful. `-NoRelaunch` builds without stopping an unrelated installed app.
+- `powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\test-lifecycle.ps1` tests copy detection and startup ownership using fixtures, without changing the live installation. The Windows validation gate runs it too. A clean Windows VM is still needed to verify the real setup/UAC/uninstall path.
+- Local packages are checkpoints too: `packaging/package-windows.ps1` refuses to overwrite existing versioned assets without `-ReplaceExisting`. Keep their version-specific `*.SHA256SUMS.txt`; the plain `SHA256SUMS.txt` tracks the most recently packaged version.
 - kill the running tray instance before a release build. windows locks the live `.exe` and the build fails.
 - don't run two builds at once. it corrupts the incremental cache (you'll get bogus `LNK2019 anon.*.llvm`); clear `target/debug/incremental` to recover.
 - `cargo clean` is safe. your config does not live in `target/` — a source build puts the run root in `%LOCALAPPDATA%\neuron` for exactly that reason (see [where your config lives](README.md#where-your-config-lives)). test binaries are the exception on purpose: they live in `target/*/deps`, so their run root stays beside them and the suite can never touch your real profiles.

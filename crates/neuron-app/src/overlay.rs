@@ -113,9 +113,7 @@ pub enum Tone {
 pub fn select_screenshot_region() -> Option<neuron::screenshot::Rect> {
     #[cfg(windows)]
     { region_selector::select() }
-    #[cfg(target_os = "linux")]
-    { crate::overlay_region_linux::select_region() }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(windows))]
     { None }
 }
 
@@ -605,14 +603,7 @@ pub struct TwinBeat {
 #[cfg(windows)]
 pub use imp::SpellOverlay;
 
-#[cfg(target_os = "linux")]
-#[path = "overlay_linux.rs"]
-pub(crate) mod linux;
-
-#[cfg(target_os = "linux")]
-pub use linux::SpellOverlay;
-
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(windows))]
 pub use stub::SpellOverlay;
 
 // ── the notification PROOF TAP's public face (see `imp::proof`) ────────────────────────────────
@@ -624,16 +615,7 @@ pub use stub::SpellOverlay;
 pub fn proof_arm(dir: &str, crop: (i32, i32, i32, i32), scale: u32) {
     #[cfg(windows)]
     imp::proof::arm(dir, crop, scale);
-    // The Linux arm renders each command through the same `draw` the window uses and writes the frames
-    // as PNGs, so the harness produces something to look at here too. It used to write nothing at all on
-    // every platform but Windows, which is how a Linux overlay that never became visible went unnoticed:
-    // the harness ran clean and had nothing to show.
-    #[cfg(target_os = "linux")]
-    {
-        let _ = crop; // the Linux arm renders a whole surface, so there is nothing to crop to
-        linux::proof_arm(dir, scale);
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(windows))]
     let _ = (dir, crop, scale);
 }
 
@@ -641,8 +623,6 @@ pub fn proof_arm(dir: &str, crop: (i32, i32, i32, i32), scale: u32) {
 pub fn proof_disarm() {
     #[cfg(windows)]
     imp::proof::disarm();
-    #[cfg(target_os = "linux")]
-    linux::proof_disarm();
 }
 
 /// Frames written since the last `proof_arm`.
@@ -651,17 +631,13 @@ pub fn proof_frames() -> u32 {
     {
         imp::proof::frames()
     }
-    #[cfg(target_os = "linux")]
-    {
-        linux::proof_frames()
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(windows))]
     {
         0
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(windows))]
 mod stub {
     use super::{DigestView, GlyphHint, NotifySlot, WeaveMode};
     /// No-op overlay until the per-OS body lands (see module docs).
@@ -3257,40 +3233,17 @@ mod imp {
         }
     }
 
-    /// f32 mirror of `neuron::radial::intent_vector`, normalized — the live wedge highlight
-    /// must agree with the wedge the engine will commit (same arc-recency attention weighting:
-    /// increments weighted by exp(-s/τ), s = arc distance from the stroke's end, τ = 30% of
-    /// the total arc).
+    /// `neuron::radial::intent_vector` over the live stroke, normalized: the highlight is computed
+    /// by the same function that commits the wedge, so the two can't disagree near a boundary.
     fn intent_vec(points: &[(f32, f32)]) -> (f32, f32) {
-        if points.len() < 2 {
-            return (0.0, 0.0);
-        }
-        let total: f32 = points
-            .windows(2)
-            .map(|w| {
-                let (dx, dy) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
-                (dx * dx + dy * dy).sqrt()
-            })
-            .sum();
-        if total <= 1e-6 {
-            return (0.0, 0.0);
-        }
-        let tau = (total * 0.30).max(1e-6);
-        let mut s = 0.0f32;
-        let (mut vx, mut vy) = (0.0f32, 0.0f32);
-        for w in points.windows(2).rev() {
-            let (dx, dy) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
-            let seg = (dx * dx + dy * dy).sqrt();
-            let wgt = (-(s + seg * 0.5) / tau).exp();
-            vx += dx * wgt;
-            vy += dy * wgt;
-            s += seg;
-        }
+        let path: Vec<neuron::glyph::C> =
+            points.iter().map(|&(x, y)| neuron::glyph::C::new(f64::from(x), f64::from(y))).collect();
+        let (vx, vy) = neuron::radial::intent_vector(&path);
         let m = (vx * vx + vy * vy).sqrt();
         if m <= 1e-6 {
             (0.0, 0.0)
         } else {
-            (vx / m, vy / m)
+            ((vx / m) as f32, (vy / m) as f32)
         }
     }
 

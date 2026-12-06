@@ -40,7 +40,17 @@ impl Vault {
 
     #[must_use]
     pub fn load() -> Self {
-        Self::load_from(&Self::path()).unwrap_or_default()
+        let p = Self::path();
+        let Ok(raw) = std::fs::read(&p) else { return Self::default() };
+        match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                // The next save would replace it: keep the original bytes first.
+                eprintln!("neuron: {} does not parse ({e}); starting from an empty vault", p.display());
+                crate::salvage::backup_degraded_bytes(&p, &raw);
+                Self::default()
+            }
+        }
     }
 
     pub fn load_from(p: &Path) -> Result<Self> {
@@ -55,7 +65,7 @@ impl Vault {
 
     pub fn save_to(&self, p: &Path) -> Result<()> {
         let txt = serde_json::to_string_pretty(self).context("serialize vault")?;
-        std::fs::write(p, txt).with_context(|| format!("write {}", p.display()))?;
+        crate::salvage::atomic_write(p, txt.as_bytes()).with_context(|| format!("write {}", p.display()))?;
         Ok(())
     }
 

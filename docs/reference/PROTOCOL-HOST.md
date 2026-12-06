@@ -109,6 +109,12 @@ the device.
 
 Chroma REST sessions use a 15-second lease. Effect writes and heartbeats
 refresh it. When a session stops, the lease expires and its claim is released.
+Native Chroma can retain the last frame in shared memory after a game exits.
+A class can paint after its frame advances or its write timestamp matches
+the current client registration. The first retained frame alone does not
+establish activity. When native game paint
+fades out, the configured base shows through. LEDs with no base finish the
+fade to black so the device cannot retain the game's last colour.
 OpenRGB has no protocol heartbeat, so its claims remain for the connection
 and release on disconnect. The shell also sweeps expired leases independently
 of frame rendering and publishes release events on the bus.

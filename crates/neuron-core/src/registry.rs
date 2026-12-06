@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// A single vendor command: class / id / requested data size, plus any fixed leading
 /// argument bytes (e.g. varstore + `led_id` for lighting).
-#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq, Default)]
 pub struct CommandSpec {
     pub class: u8,
     pub id: u8,
@@ -40,6 +40,11 @@ pub struct ControlInterface {
     pub usage_page: u16,
     pub usage: u16,
     pub feature_report_len: u16,
+    /// The USB interface the collection sits on. Set when a board exposes the same collection
+    /// shape on more than one interface and only one of them carries lighting; a path that names
+    /// no interface still matches.
+    #[serde(default)]
+    pub interface: Option<u8>,
 }
 
 /// The serde default for [`DeviceDef::dialect`]: every TOML that predates the dialect field
@@ -70,9 +75,6 @@ pub struct EventMap {
     pub usage_page: u16,
     pub usage: u16,
     pub feature_len: u16,
-    // The value is currently zero-sized, but the MAP shape is the TOML format (`[events.reports]`
-    // maps report names to kinds) — a set would change every curated device file.
-    #[allow(clippy::zero_sized_map_values)]
     reports: BTreeMap<String, EventKind>,
 }
 
@@ -143,6 +145,10 @@ pub struct DeviceDef {
     /// spec (`"mouse:back"`). A plate reuses thumb-grid ids, so its factory keys are grid keys.
     #[serde(default)]
     pub side_plate_binds: BTreeMap<String, BTreeMap<String, String>>,
+    /// The keyboard's printed Fn layer, re-created by the host while driver mode hands Fn to it:
+    /// `[fn_binds]` maps a key's keyboard usage (`"0x3b"`) to an action spec (`"media:vol-down"`).
+    #[serde(default)]
+    pub fn_binds: BTreeMap<String, String>,
     /// Optional device-PUSHED event vocabulary (an `[events]` table). Devices that push no such
     /// reports simply omit the table (`None`) — no every-device tax for a Naga-only or Seiren-only
     /// behaviour.
@@ -152,9 +158,10 @@ pub struct DeviceDef {
     /// from the factory. See [`crate::buttons`].
     #[serde(default)]
     pub buttons: Vec<ButtonSpec>,
-    /// Which device mode neuron keeps the device in. See [`Custody`].
+    /// Which device mode neuron keeps the device in, when the def says. Read it through
+    /// [`DeviceDef::custody`], which supplies the default by device kind.
     #[serde(default)]
-    pub custody: Custody,
+    pub custody: Option<Custody>,
 }
 
 /// Who owns a razer device while neuron runs, i.e. which `device_mode` host writes happen in.
@@ -228,6 +235,22 @@ impl DeviceDef {
             .map(std::string::String::as_str)
     }
 
+    /// Which device mode neuron keeps this device in: the def's own `custody`, else by kind. Razer
+    /// mice take lighting and DPI in normal mode: openrazer switches one of its 121 mouse models to
+    /// driver mode, the Basilisk V3 X HyperSpeed (`daemon/openrazer_daemon/hardware/mouse.py`
+    /// L2011-L2028 @cd5c4243), so a mouse defaults to firmware custody. Everything else defaults to
+    /// driver.
+    #[must_use]
+    pub fn custody(&self) -> Custody {
+        const DRIVER_MODE_MICE: &[u16] = &[0x00B9];
+        self.custody.unwrap_or_else(|| {
+            let mouse = self.vendor_id == crate::dialect::RAZER_VID
+                && self.has_command("dpi")
+                && !self.modes.iter().any(|m| DRIVER_MODE_MICE.contains(&m.product_id));
+            if mouse { Custody::Firmware } else { Custody::Driver }
+        })
+    }
+
     /// Does this device's registry expose a command under `name`? The registry-driven answer to
     /// "can I run this on this device" — cheaper and more honest than a hardcoded per-device match.
     /// Callers (CLI/GUI) use it to grey-out a control the device can't do rather than firing a
@@ -235,6 +258,13 @@ impl DeviceDef {
     #[must_use]
     pub fn has_command(&self, name: &str) -> bool {
         self.commands.contains_key(name)
+    }
+
+    /// The transaction id lighting writes go out at: the lighting block's own override when it
+    /// carries one (the Chroma V2's split brain), else the device default. `None` without lighting.
+    #[must_use]
+    pub fn lighting_tx(&self) -> Option<u8> {
+        self.lighting.as_ref().map(|l| l.effect.transaction_id.unwrap_or(self.transaction_id))
     }
 
     /// Does this device expose a given semantic [`Capability`]? This is the additive, registry-driven
@@ -439,8 +469,109 @@ impl Capability {
     }
 }
 
+#[derive(Clone)]
 pub struct Registry {
     pub devices: Vec<DeviceDef>,
+}
+
+// ── THE SHARED REGISTRY ─────────────────────────────────────────────────────────────────────────
+//
+// One snapshot for the whole process. It reloads when the definition folders change on disk
+// (adoption, the CLI, a hand edit) or a writer calls `invalidate`. Each call returns the current
+// snapshot; a holder keeps the one it took (the dispatch worker and host bring-up hold theirs for
+// their lifetime).
+
+/// What the definition folders looked like when the snapshot was loaded: each file's name, size
+/// and modification time, plus the run root and discovery override that change what loads.
+#[derive(Clone, PartialEq, Eq)]
+struct DefsFingerprint(Vec<(std::path::PathBuf, u64, Option<std::time::SystemTime>)>);
+
+/// Bumped by [`invalidate`]. Part of the fingerprint because a same-size rewrite inside one
+/// filesystem timestamp tick changes neither size nor modification time.
+static DEFS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Make the next [`shared`] call reload. Code that writes a definition file calls this after the
+/// write, so a rewrite that keeps the file's size is never missed.
+pub fn invalidate() {
+    DEFS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A `*.toml` that is a device definition. Settle records (`*.settle.toml`, calibrate.rs) share
+/// the folder but are not definitions.
+fn is_def_file(p: &std::path::Path) -> bool {
+    p.extension().is_some_and(|x| x == "toml")
+        && !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".settle.toml"))
+}
+
+fn defs_fingerprint() -> DefsFingerprint {
+    let root = crate::runroot::run_root().join("devices");
+    let mut entries = vec![(
+        root.clone(),
+        u64::from(std::env::var("NEURON_PURE_DISCOVERY").is_ok_and(|v| v == "1"))
+            | (DEFS_EPOCH.load(std::sync::atomic::Ordering::SeqCst) << 1),
+        None,
+    )];
+    for dir in [root.clone(), root.join("auto")] {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if is_def_file(&path) {
+                let meta = entry.metadata().ok();
+                entries.push((
+                    path,
+                    meta.as_ref().map_or(0, std::fs::Metadata::len),
+                    meta.and_then(|m| m.modified().ok()),
+                ));
+            }
+        }
+    }
+    entries.sort();
+    DefsFingerprint(entries)
+}
+
+struct SharedRegistry {
+    fingerprint: DefsFingerprint,
+    generation: u64,
+    registry: std::sync::Arc<Registry>,
+}
+
+static SHARED: std::sync::Mutex<Option<SharedRegistry>> = std::sync::Mutex::new(None);
+
+/// The process-wide registry snapshot, reloaded first if the definition folders changed since it
+/// was taken. Every holder of the returned `Arc` keeps a consistent snapshot for as long as it
+/// needs one; a later call may return a newer one. If a reload fails the previous snapshot stays.
+#[must_use]
+pub fn shared() -> std::sync::Arc<Registry> {
+    shared_with_generation().0
+}
+
+/// [`shared`] together with its generation, which increases by one at every reload. A consumer that
+/// derives state from the registry compares generations to know when to rebuild it.
+#[must_use]
+pub fn shared_with_generation() -> (std::sync::Arc<Registry>, u64) {
+    let fingerprint = defs_fingerprint();
+    let mut slot = SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(s) = slot.as_ref() {
+        if s.fingerprint == fingerprint {
+            return (std::sync::Arc::clone(&s.registry), s.generation);
+        }
+    }
+    let generation = slot.as_ref().map_or(1, |s| s.generation + 1);
+    match Registry::load() {
+        Ok(registry) => {
+            refresh_event_identities(&registry);
+            let registry = std::sync::Arc::new(registry);
+            *slot = Some(SharedRegistry { fingerprint, generation, registry: std::sync::Arc::clone(&registry) });
+            (registry, generation)
+        }
+        Err(e) => {
+            eprintln!("neuron: device definitions failed to load: {e}");
+            match slot.as_ref() {
+                Some(s) => (std::sync::Arc::clone(&s.registry), s.generation),
+                None => (std::sync::Arc::new(Registry { devices: Vec::new() }), 0),
+            }
+        }
+    }
 }
 
 // ── CANONICAL EVENT PID ─────────────────────────────────────────────────────────────────────────
@@ -453,31 +584,47 @@ pub struct Registry {
 // (the stable, documented identity), and triggers/captures/the held registry all speak that one
 // pid. Transport/control identity is untouched — `razer_report` still opens the live pid.
 
-/// The event-identity tables (canonical map + alias set), built from ONE successful registry
-/// load and cached. A FAILED load is NOT cached — it returns `None` (callers degrade to identity
-/// behaviour) and the next call retries, so a transient startup race or a momentarily-bad def
-/// file can never freeze canonicalization off for the whole process. Def edits still need a
-/// restart once a load has succeeded, like the rest of the registry surface.
-#[allow(clippy::type_complexity)]
-fn event_identity_tables(
-) -> Option<std::sync::Arc<(std::collections::HashMap<u16, u16>, std::collections::HashSet<u16>)>>
-{
-    static CACHE: std::sync::Mutex<
-        Option<std::sync::Arc<(std::collections::HashMap<u16, u16>, std::collections::HashSet<u16>)>>,
-    > = std::sync::Mutex::new(None);
-    let mut g = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if g.is_none() {
-        if let Ok(r) = Registry::load() {
-            let map = build_canonical_map(&r.devices);
-            let aliases = r
-                .devices
-                .iter()
-                .flat_map(|d| d.event_alias_pids.iter().copied())
-                .collect();
-            *g = Some(std::sync::Arc::new((map, aliases)));
-        }
+type EventIdentities = std::sync::Arc<(std::collections::HashMap<u16, u16>, std::collections::HashSet<u16>)>;
+static EVENT_IDENTITIES: std::sync::Mutex<Option<EventIdentities>> = std::sync::Mutex::new(None);
+
+/// Learn newly adopted event PIDs without changing identities already owned this session. A PID
+/// whose definition goes away keeps its identity until restart, so a held key or a capture in
+/// flight never changes identity under it; nothing can be bound through it, since the registry
+/// no longer lists the device.
+pub fn refresh_event_identities(registry: &Registry) {
+    let mut cache = EVENT_IDENTITIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fresh = event_identities(registry);
+    *cache = Some(match cache.as_ref() {
+        None => fresh,
+        Some(previous) => extend_event_identities(previous, &fresh),
+    });
+}
+
+fn extend_event_identities(previous: &EventIdentities, fresh: &EventIdentities) -> EventIdentities {
+    let (mut map, mut aliases) = (**previous).clone();
+    for (&raw, &canonical) in &fresh.0 {
+        let canonical = previous.0.get(&canonical).copied().unwrap_or(canonical);
+        map.entry(raw).or_insert(canonical);
     }
-    g.clone()
+    aliases.extend(&fresh.1);
+    std::sync::Arc::new((map, aliases))
+}
+
+fn event_identities(registry: &Registry) -> EventIdentities {
+    let map = build_canonical_map(&registry.devices);
+    let aliases = registry.devices.iter().flat_map(|d| d.event_alias_pids.iter().copied()).collect();
+    std::sync::Arc::new((map, aliases))
+}
+
+/// Cache a successful load; failed loads retry. Runtime adoption refreshes the same tables.
+fn event_identity_tables() -> Option<EventIdentities> {
+    if let Some(tables) = EVENT_IDENTITIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
+        return Some(tables);
+    }
+    // Loading the shared snapshot refreshes the tables. Called without holding EVENT_IDENTITIES:
+    // `shared_with_generation` takes SHARED and then EVENT_IDENTITIES.
+    let _ = shared_with_generation();
+    EVENT_IDENTITIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
 /// A device's EVENT identity, canonicalized — the type the whole input spine speaks.
@@ -628,7 +775,25 @@ fn subsumed(existing: &[DeviceDef], def: &DeviceDef) -> bool {
     })
 }
 
+/// The definitions compiled into the binary.
+pub(crate) const BUILTINS: &[&str] = &[
+    include_str!("../devices/razer-naga-v2-pro.toml"),
+    include_str!("../devices/razer-blackwidow-chroma-v2.toml"),
+];
+
 impl Registry {
+    /// Razer event PIDs eligible for deferred macro-key input. DPI-device ownership
+    /// takes precedence, including receiver aliases; firmware custody stays untouched.
+    #[must_use]
+    pub fn razer_macro_key_pids(&self) -> BTreeSet<u16> {
+        let razer = |d: &&DeviceDef| d.vendor_id == crate::dialect::RAZER_VID && d.dialect == "razer";
+        let mice: BTreeSet<u16> = self.devices.iter().filter(razer)
+            .filter(|d| d.supports(Capability::Dpi)).flat_map(DeviceDef::owned_event_pids).collect();
+        self.devices.iter().filter(razer)
+            .filter(|d| d.has_command("device_mode") && !d.supports(Capability::Dpi) && d.custody() == Custody::Driver)
+            .flat_map(DeviceDef::owned_event_pids).filter(|pid| !mice.contains(pid)).collect()
+    }
+
     pub fn load() -> Result<Self> {
         let mut devices = Vec::new();
 
@@ -637,10 +802,6 @@ impl Registry {
         // (probe → `crate::synth` → devices/auto/) — the live end-to-end test for auto-adoption
         // on hardware that normally has a curated def. Off (unset) in any real run.
         if std::env::var("NEURON_PURE_DISCOVERY").map_or(true, |v| v != "1") {
-            const BUILTINS: &[&str] = &[
-                include_str!("../devices/razer-naga-v2-pro.toml"),
-                include_str!("../devices/razer-blackwidow-chroma-v2.toml"),
-            ];
             for src in BUILTINS {
                 let def = toml::from_str::<DeviceDef>(src)?;
                 // Builtins are compile-embedded with KNOWN dialect ids — unlike external files they
@@ -677,10 +838,23 @@ impl Registry {
             if let Ok(rd) = std::fs::read_dir(dir) {
                 for entry in rd.flatten() {
                     let p = entry.path();
-                    if p.extension().is_some_and(|x| x == "toml") && p.is_file() {
+                    if is_def_file(&p) && p.is_file() {
                         if let Ok(txt) = std::fs::read_to_string(&p) {
-                            if let Ok(mut def) = toml::from_str::<DeviceDef>(&txt) {
+                            let mut def = match toml::from_str::<DeviceDef>(&txt) {
+                                Ok(def) => def,
+                                Err(e) => {
+                                    eprintln!("neuron: ignoring device file {}: {e}", p.display());
+                                    continue;
+                                }
+                            };
+                            {
                                 def.origin = origin.clone();
+                                // A file is an output of discovery, never a source of authority:
+                                // what it may send is bounded by Neuron's protocol knowledge.
+                                if let Err(why) = crate::defcheck::check(&def) {
+                                    eprintln!("neuron: ignoring device file {}: {why}", p.display());
+                                    continue;
+                                }
                                 // REJECT UNROUTABLE at the LOAD boundary: a def we cannot ROUTE (its
                                 // `dialect` resolves to no registered family — a typo or a stale
                                 // user-editable auto file) is dead weight that would OCCUPY its pid.
@@ -692,6 +866,13 @@ impl Registry {
                                 // that file" surface (synth's `adopt_filtered`) and the failure is
                                 // REPORTED instead of silent.
                                 if crate::dialect::by_id(&def.dialect).is_none() {
+                                    continue;
+                                }
+                                // An outdated generated file stays unloaded; adoption moves it aside
+                                // and rebuilds it. Loading never writes.
+                                if origin == DefOrigin::Auto
+                                    && crate::synth::is_stale_auto_def(&p, &txt, &def)
+                                {
                                     continue;
                                 }
                                 if !subsumed(&devices, &def) {
@@ -821,6 +1002,138 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    fn write_def(dir: &std::path::Path, pid: u16) {
+        let auto = dir.join("devices").join("auto");
+        std::fs::create_dir_all(&auto).unwrap();
+        for literal in ["0x00A7", "0x00A8", "0x00A9"] {
+            assert!(BUILTINS[0].contains(literal), "the fixture rewrites {literal}, which the builtin no longer has");
+        }
+        let text = BUILTINS[0]
+            .replace("0x00A7", &format!("0x{pid:04X}"))
+            .replace("0x00A8", &format!("0x{:04X}", pid + 1))
+            .replace("0x00A9", &format!("0x{:04X}", pid + 2));
+        std::fs::write(auto.join(format!("razer-{pid:04x}.toml")), text).unwrap();
+    }
+
+    #[test]
+    fn settle_records_are_not_device_files() {
+        let p = std::path::Path::new;
+        assert!(is_def_file(p("devices/auto/razer-00a7.toml")));
+        assert!(!is_def_file(p("devices/auto/razer-00a7.settle.toml")));
+        assert!(!is_def_file(p("devices/auto/razer-00a7.json")));
+    }
+
+    #[test]
+    fn the_shared_snapshot_is_reused_until_the_definitions_change() {
+        let root = crate::authoring::test_run_root();
+        let (first, generation) = shared_with_generation();
+        let (again, same) = shared_with_generation();
+        assert!(std::sync::Arc::ptr_eq(&first, &again) && generation == same, "an unchanged folder reuses the snapshot");
+
+        write_def(&root.dir, 0x7B10);
+        let (added, next) = shared_with_generation();
+        assert!(next > generation, "a new definition file reloads");
+        assert!(added.find_by_pid(crate::dialect::RAZER_VID, 0x7B10).is_some(), "and the new device is in the snapshot");
+        assert!(first.find_by_pid(crate::dialect::RAZER_VID, 0x7B10).is_none(), "a held snapshot does not change under its holder");
+
+        let path = root.dir.join("devices").join("auto").join("razer-7b10.toml");
+        let edited = std::fs::read_to_string(&path).unwrap().replacen("name = ", "name = \"Edited\" # ", 1);
+        std::fs::write(&path, edited).unwrap();
+        assert!(shared_with_generation().1 > next, "an edited definition file reloads");
+    }
+
+    #[test]
+    fn a_same_size_rewrite_in_one_timestamp_tick_reloads_after_invalidate() {
+        let root = crate::authoring::test_run_root();
+        write_def(&root.dir, 0x7B30);
+        let path = root.dir.join("devices").join("auto").join("razer-7b30.toml");
+        let before = shared();
+        let tx_line = |d: &DeviceDef| d.transaction_id;
+        let original = before.find_by_pid(crate::dialect::RAZER_VID, 0x7B30).map(tx_line).unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        // A heal-style rewrite: same length, same timestamp.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let from = format!("transaction_id = 0x{original:02X}");
+        assert!(text.contains(&from), "fixture names its transaction id as {from}");
+        let to = format!("transaction_id = 0x{:02X}", original ^ 0x20);
+        std::fs::write(&path, text.replacen(&from, &to, 1)).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+
+        let unseen = shared();
+        assert_eq!(unseen.find_by_pid(crate::dialect::RAZER_VID, 0x7B30).map(tx_line), Some(original),
+            "size and timestamp alone cannot see this rewrite");
+        invalidate();
+        let seen = shared();
+        assert_eq!(seen.find_by_pid(crate::dialect::RAZER_VID, 0x7B30).map(tx_line), Some(original ^ 0x20));
+    }
+
+    #[test]
+    fn concurrent_readers_never_see_the_generation_go_back() {
+        let root = crate::authoring::test_run_root();
+        let start = shared_with_generation().1;
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let mut last = 0;
+                    for _ in 0..40 {
+                        let (_, generation) = shared_with_generation();
+                        assert!(generation >= last, "generation went from {last} to {generation}");
+                        last = generation;
+                    }
+                    last
+                })
+            })
+            .collect();
+        write_def(&root.dir, 0x7B20);
+        let seen: Vec<u64> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(seen.iter().all(|&g| g >= start));
+        assert!(shared().find_by_pid(crate::dialect::RAZER_VID, 0x7B20).is_some());
+    }
+
+    #[test]
+    fn adoption_extends_event_identity_without_retargeting_existing_owners() {
+        let previous = std::sync::Arc::new((HashMap::from([(0x4560, 0x4560), (0x4561, 0x4560)]), HashSet::from([0x4561])));
+        let fresh = std::sync::Arc::new((HashMap::from([(0x4561, 0x4561), (0x4562, 0x4561), (0x4563, 0x4563)]), HashSet::from([0x4562])));
+        let extended = extend_event_identities(&previous, &fresh);
+        assert_eq!(extended.0[&0x4561], 0x4560);
+        assert_eq!(extended.0[&0x4562], 0x4560);
+        assert_eq!(extended.0[&0x4563], 0x4563);
+        assert_eq!(extended.1, HashSet::from([0x4561, 0x4562]));
+    }
+
+    #[test]
+    fn macro_key_ownership_tracks_adoption_without_claiming_mice_or_other_families() {
+        let (mut mouse, mut keyboard) = builtins();
+        mouse.modes[0].product_id = 0x4560;
+        mouse.event_alias_pids = vec![0x4561];
+        keyboard.modes[0].product_id = 0x4562;
+        keyboard.event_alias_pids = vec![0x4561, 0x4563];
+        let mut reg = Registry { devices: vec![mouse] };
+        assert!(reg.razer_macro_key_pids().is_empty());
+        reg.devices.push(keyboard.clone());
+        assert_eq!(reg.razer_macro_key_pids(), BTreeSet::from([0x4562, 0x4563]));
+
+        let mut foreign = keyboard.clone();
+        foreign.dialect = "hidpp".into();
+        foreign.modes[0].product_id = 0x4564;
+        foreign.event_alias_pids.clear();
+        reg.devices.push(foreign);
+        let mut other_vendor = keyboard.clone();
+        other_vendor.vendor_id = 0x046D;
+        other_vendor.modes[0].product_id = 0x4565;
+        reg.devices.push(other_vendor);
+        keyboard.custody = Some(Custody::Firmware);
+        keyboard.modes[0].product_id = 0x4566;
+        keyboard.event_alias_pids.clear();
+        reg.devices.push(keyboard);
+        assert_eq!(reg.razer_macro_key_pids(), BTreeSet::from([0x4562, 0x4563]));
+
+        reg.devices[1].commands.remove("device_mode");
+        assert!(reg.razer_macro_key_pids().is_empty());
+    }
 
     /// Parse just the two embedded builtins (no `devices/` dir, no I/O) so capability tests are
     /// hermetic and deterministic regardless of the working directory.
@@ -1364,7 +1677,7 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         for cap in Capability::ALL {
             let l = cap.label();
-            assert_ne!(l, "");
+            assert!(!l.is_empty());
             assert!(seen.insert(l), "duplicate capability label: {l}");
         }
         assert_eq!(seen.len(), Capability::ALL.len());

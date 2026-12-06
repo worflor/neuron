@@ -12,24 +12,22 @@
 // Actions), Radial (folded into Spellweaving), and Import (a wizard flow) aren't top-level seats.
 
 import {
-    DeviceRow, ChromaDeviceRow, ChromaStreamRow, RuleRow, BadgeView, ProfileRow, AppRuleRow, EffectRow, RadialSector, GlyphChip, ImportLine,
+    LightingStackRow,
+    LightingFix,
+    DeviceRow, CheckLine, ChromaDeviceRow, ChromaStreamRow, RuleRow, BadgeView, ProfileRow, AppRuleRow, EffectRow, RadialSector, GlyphChip, ImportLine,
     DiagRow, ActionChoice, OrganRow, MaterialCard, KnobRow, PingKind,
-    PocketCard, ClipboardVariable, ClipboardOperationRow, BeaconMacro, RhythmBindRow, MacroBlock, MacroCard, EffectTile, EffectParam,
-    SpectrumStop, SpectrumFrame,
+    PocketCard, ClipboardVariable, ClipboardOperationRow, BeaconMacro, RhythmBindRow, MacroBlock, MacroCard, EffectTileMeta, EffectParam,
+    SpectrumStop, SpectrumFrame, GradientPreset, PairChip, AssistOffer, StopDoubt, PaletteChip,
     ChromaLabCell, ChromaLabSwatch, ChromaLabStrip, ChromaLabTemplate, ChromaLabMark, ChromaLabScene,
-    LightingLayerChoice, LightingPresetChoice
+    LightingLayerChoice, LightingPresetChoice, NoteRow, NoteMedia
 } from "models.slint";
 
 export global State {
     // ── global runtime status (mirrored in the header + tray) ────────────
     in-out property <bool> writes-paused: false;     // the device-write safety gate switch
     in-out property <bool> input-armed: false;       // SAFE-MODE gate: real SendInput is a no-op unless ARMED
-    // ARM STANCE — one selector over the two gates above (the header pills still read the bools live):
-    // 0 OBSERVE (paused + safe) · 1 DEVICE (writes on, safe) · 2 INPUT (synth on, paused) · 3 LIVE (both).
-    in-out property <int> arm-stance: 0;
-    callback set-arm-stance(int);
+    in-out property <string> arm-held;                // why an armed stance is waiting on button custody; empty = not waiting
     in-out property <bool> hypershift-on: false;     // software hold-layer active
-    in-out property <bool> runtime-active: false;    // the LIVE dispatch loop is running
     in-out property <string> active-profile: "—";
     in-out property <int> profile-degraded-count: 0;
     in-out property <string> profile-degraded-detail: "";
@@ -40,9 +38,11 @@ export global State {
     in-out property <string> status-kind: "info";    // "info" | "listen" | "note" (provisional) | "err" (consequence)
     in-out property <bool> status-stale: false;      // message has aged out (dim it — freshness is honest)
     in-out property <string> focused-app: "—";       // app-aware switch input
-    // Why `focused-app` has no value, when it has none (Wayland hides other apps' focus from
-    // apps). Empty when a provider is answering. Display only — routing reads `focused-app`.
-    in-out property <string> focus-hint: "";
+    in-out property <bool> undo-available: false;    // session_undo has a reversible entry
+    in-out property <string> undo-label: "";         // short kind label ("profile" / "lighting" / "audio")
+    in-out property <bool> organ-stall: false;       // any watched worker stalled — lights quiet SYSTEM nav dot
+    callback undo-last();
+    callback jump-to-fired-rule();
 
     // ── LIVE DISPATCH readouts (pushed from the worker thread) ───────────
     in-out property <string> live-last-trigger: "—"; // last trigger the engine fired
@@ -57,9 +57,7 @@ export global State {
 
     // ── BEACON (two-part macros: a python macro is asking yes/no) ────────
     in-out property <bool> beacon-active: false;      // a prompt is presented at the cursor
-    in-out property <string> beacon-text: "";         // "macro · question"
     in-out property <string> beacon-macro: "";        // the id of the macro presenting right now ("" = none)
-    in-out property <string> beacon-hint: "";         // the answer gesture, spelled out
     in-out property <int> beacon-count: 0;            // presented + queued prompts
     // the macros whose source calls neuron.ask — the SYSTEM panel's live BEACONS registry. Refreshed
     // at startup + after a macro save. `test-beacon` MOCK-fires one (real ask, no real-world effects).
@@ -76,6 +74,13 @@ export global State {
     // a cross-panel "jump to the macro editor" request: set by the SYSTEM→BEACONS "author a macro"
     // link, consumed ONCE by the INPUT→DIRECT page Flickable (app.slint), which scrolls to MACRO.
     in-out property <bool> macro-jump-pending: false;
+    // cross-panel jump target on SYSTEM ("beacons" | "connections" | "reliability"), consumed once by app.slint
+    in-out property <string> system-jump-target: "";
+    // pre-fill needle for ProfilesMenu's AUTO-SWITCH BY APP composer (e.g., clicking `focus <app>`)
+    in-out property <string> app-rule-prefill: "";
+    // pending request from BindingsPanel / fired-rule jump to filter or switch layer on INPUT→DIRECT
+    in-out property <int> input-layer-request: -1;
+    in-out property <string> macro-bind-request: "";
     in-out property <string> gesture-predict: "";    // live "what the stroke is becoming" (chip highlight)
     callback try-teleport();                         // prime teleport on a plain hold (no rhythm needed)
     callback try-whiteboard();                       // open a whiteboard session right now
@@ -223,10 +228,10 @@ export global State {
     in-out property <string> idle-readout: "—";       // live read of the current device value
     callback idle-edited(string);
     callback apply-idle(float);
-    // IN-GAME polling (wired/dongle split). Verify-gated (NEURON_INGAME_POLL_WRITE).
-    in-out property <float> ingame-wired-hz: 1000;
-    in-out property <float> ingame-dongle-hz: 1000;
-    callback apply-ingame-polling(float, float);
+    // HYPERPOLLING rate. 0 = unknown (nothing read it, no profile carries one). Verify-gated
+    // (NEURON_INGAME_POLL_WRITE).
+    in-out property <float> ingame-wired-hz: 0;
+    callback apply-ingame-polling(float);
     // GAMING MODE / disable-alt-tab (host-side LL hook, no device write).
     // KEY GUARD — a multi-select of OS chords to swallow mid-game (one control, grows by chord, not
     // by a new toggle each time). Each bool is one chip; `apply-gaming-mode` rebuilds the live policy.
@@ -254,8 +259,6 @@ export global State {
     in-out property <int> lod-lift: 8;                 // lift-off level 2..26 (async mode)
     in-out property <int> lod-land: 8;                 // landing level 1..25 (async mode)
     callback apply-lod-async(int, int);
-    // DEBOUNCE — honest hardware-pending stub (greyed, [gated]); no opcode known.
-    in-out property <bool> debounce-supported: false;
     in-out property <string> perf-status: "";          // last perf-control result line
 
     // ── Lighting ─────────────────────────────────────────────────────────
@@ -271,8 +274,6 @@ export global State {
     in-out property <int> grid-cols: 0;
     in-out property <[color]> grid-px;               // rows*cols, row-major
     in-out property <string> grid-kind: "";          // registry icon hint ("keyboard"/"mouse"/…)
-    in-out property <bool> light-paint-mode: false;  // EFFECTS (live render) vs PAINT (per-LED)
-    in-out property <bool> animating: false;
     callback preview-tick();                         // mirror the applied effect onto the render
     callback apply-effect(int);                      // effect index -> set on device
     callback stop-animation();
@@ -296,7 +297,45 @@ export global State {
     in-out property <string> light-user-effect: ""; // slug of the saved effect now live ("" = none); lights its tile
     callback save-user-effect(string);               // save the current stack under this name
     callback delete-user-effect(string);             // delete a saved effect by slug
-    in-out property <[EffectTile]> light-user-tiles; // YOUR-EFFECTS shelf — saved by the user
+    callback share-user-effect(string);              // copy a share code for a saved effect (tile slug)
+    callback paste-share();                          // read a share code from the clipboard
+    callback open-share-file();                      // read a .neuronshare file
+    callback keep-received-share();                  // keep the received effect as a new saved effect
+    callback dismiss-received-share();
+    in-out property <bool> share-received: false;    // a received share is open for inspection
+    in-out property <string> share-received-name;
+    in-out property <string> share-received-summary; // kind, layers, patterns
+    in-out property <string> share-received-detail;  // what it needs: live inputs, placement
+    in-out property <string> share-received-words;   // the sender's credit and note, as they wrote them
+    in-out property <bool> share-received-keepable: true; // false when keeping it can't work (the plan says why)
+    in-out property <string> share-received-plan;    // where keeping puts it
+    in-out property <bool> share-received-kept: false; // already on the shelf (kept, or the same look)
+    in-out property <string> share-received-kind;    // "effect" | "spectrum"
+    in-out property <bool> share-received-trying: false; // the received effect is on the board, undoably
+    in-out property <image> share-received-ramp;     // its colour: a spectrum, or an effect's top layer
+    in-out property <[SpectrumStop]> share-received-stops; // where that colour's stops sit
+    in-out property <bool> share-received-wake: false; // the arrival plays when this turns true
+    in-out property <bool> share-on-clipboard: false; // the clipboard holds a share that reads
+    in-out property <bool> clipboard-watched: false;  // this platform tells us when the clipboard changes
+    in-out property <string> share-copied;           // the tile whose link just reached the clipboard
+    in-out property <string> share-noting;           // the tile whose link is waiting on a note
+    in-out property <int> palette-noting: -1;        // the palette chip whose link is waiting on a note
+    callback share-tile-with-note(string, string);   // tile slug, note ("" = none): copy its link
+    callback share-palette-with-note(int, string);   // chip index, note: copy its link
+    callback try-received-share();                   // effect: put it on the board; again puts back what was
+    callback use-received-share();                   // spectrum: into the selected layer
+    // PALETTES — the spectrum editor's shelf: the built-in ramps, then your library in your order.
+    in-out property <[PaletteChip]> palette-chips;
+    in-out property <int> palette-renaming: -1;      // the chip being renamed inline
+    callback use-palette(int);                       // into the selected layer
+    callback palette-action(int, string);            // a right-click menu choice on a chip
+    callback rename-palette(int, string);
+    callback save-palette();                         // the selected layer's spectrum into the library
+    // SAVED-EFFECT and CATALOG TILES: right-click actions, and inline rename of a saved effect
+    callback tile-action(string, string);            // (tile slug, menu key)
+    in-out property <string> effect-renaming;        // tile slug of the saved effect being renamed
+    callback rename-user-effect(string, string);     // (tile slug, new name)
+    in-out property <[EffectTileMeta]> light-user-tiles; // YOUR-EFFECTS shelf — saved by the user
 
     // ── Lighting UNIFIED SURFACE — the render-first, tile-driven page ─────
     // ONE grid of live-preview tiles (effects AND data modes together); picking one plays it on the
@@ -306,9 +345,9 @@ export global State {
     // The catalog is THREE SHELVES, grouped by what feeds each look (the registry's taxonomy):
     // pure light shows / driven by live typing / fed by a real data source. Same tile grammar on
     // every shelf; the split is the information.
-    in-out property <[EffectTile]> light-tiles;        // EFFECTS shelf — light shows on a clock
-    in-out property <[EffectTile]> light-input-tiles;  // REACTS-TO-KEYS shelf — driven by live typing
-    in-out property <[EffectTile]> light-data-tiles;   // LIVE-DATA shelf — audio/screen/battery/OBS/mic/…
+    in-out property <[EffectTileMeta]> light-tiles;        // EFFECTS shelf — light shows on a clock
+    in-out property <[EffectTileMeta]> light-input-tiles;  // REACTS-TO-KEYS shelf — driven by live typing
+    in-out property <[EffectTileMeta]> light-data-tiles;   // LIVE-DATA shelf — audio/screen/battery/OBS/mic/…
     in-out property <string> light-effect: "";        // the active tile's slug (lights the tile, drives the knobs); "" = none
     in-out property <[EffectParam]> light-params;     // the active effect's auto-rendered param controls (range/enum/toggle)
     // STREAM RATE — the frame-rate the live effect runs at, driving BOTH the device stream AND this
@@ -319,19 +358,62 @@ export global State {
     in-out property <bool> light-fps-legacy: false;   // selected board is a slow legacy keyboard (~6 fps)
     in-out property <bool> light-is-readout: false;   // the SELECTED layer is a live device readout (vitals), not a tunable effect
     callback set-light-fps(float);                     // re-pace the live stream + preview together (1–30)
+    in-out property <[image]> light-swatches;
+    in-out property <[image]> light-input-swatches;
+    in-out property <[image]> light-data-swatches;
+    in-out property <[image]> light-user-swatches;
+    in-out property <bool> light-hero-visible;
+    callback tile-demand(int, int, int, int, int);
     callback tile-preview-tick();                     // re-render the grid swatches (animated, ~throttled)
+    callback pick-pair(string, int);                  // (effect slug, gradient idx) — pick the tile with that gradient
     callback pick-tile(string);                       // slug → make it the active single effect, play on render + show knobs
     callback set-param-range(string, float);          // (param key, value) — a slider edit
     callback set-param-enum(string, int);             // (param key, index) — a segment edit
     callback set-param-toggle(string, bool);          // (param key, on) — a switch edit
-    // STACK — the optional spatial composite. `light-stack-count` is how many effects are layered
-    // (1 = the simple single-effect default; >1 = you stacked). A light strip shows the stack; +stack
-    // adds the active effect as another layer; tapping a strip cell selects that layer as the active one.
+    callback boost-param-preview(string, bool);       // (param key, active) — promote picker options to live rate while hovered/open
+    // Stack callbacks use authored bottom-to-top indices; the inspector lists the topmost row first.
     in-out property <int> light-stack-count: 0;
     callback stack-current();                          // add the active effect as another layer on top
+    callback stack-tile(string, bool);                 // insert a catalog look above/below the selected layer
     callback select-stack(int);                        // make stack layer `i` the active (knobs follow it)
     callback remove-stack(int);                        // drop stack layer `i`
     callback move-stack(int, int);                     // reorder layer `i` in the stack (dir -1 down / +1 up)
+    callback set-layer-blend(int);
+    callback set-layer-opacity(float);
+    callback set-layer-duck(int, bool);                 // layer `i` ducks what's beneath it, or stops
+    callback toggle-stack(int);
+    in-out property <int> light-layer-blend: 0;
+    in-out property <float> light-layer-opacity: 100;
+    in-out property <[LightingStackRow]> light-stack-rows;
+    // STACK SENSE — the stack read the way the eye sees it (glue/stacksense.rs). A trouble in the stack
+    // ("Wave buried under Wildlife", "" for none) and what would fix it sit in a strip above the rows;
+    // each row carries what the board shows while it's pointed at (see LightingStackRow); `blend` is
+    // the blend the selected layer's fixes suggest, marked in the picker's list (-1: none).
+    in-out property <string> light-sense-trouble;
+    in-out property <string> light-sense-trouble-short;  // the same, one layer named and the rest counted
+    in-out property <int> light-sense-tier: 0;          // how bad it is: 0 note, 1 warning, 2 error
+    in-out property <[LightingFix]> light-sense-offers;
+    in-out property <int> light-sense-blend: -1;
+    // the layer whose row is pointed at (authored index, -1: none): the board shows its `focus`
+    in-out property <int> light-focus-layer: -1;
+    // per cell, the layer that shows there (authored index, -1: nothing lit), and the cell the pointer
+    // is over on the board (-1: none): pointing at a key lights the row of the layer it shows
+    in-out property <[int]> light-cell-owner;
+    in-out property <int> light-pointed-cell: -1;
+    callback light-sense-preview(int);                  // play offer `i` on the board, changing nothing; -1 stops
+    // bumped whenever a reading lands or the stack moves under a fix playing: the strip lets go of it
+    in-out property <int> light-sense-epoch: 0;
+    // the offers on show were measured on a stack that has since changed; they dim and do nothing
+    // until the next reading lands
+    in-out property <bool> light-sense-stale: false;
+    callback light-sense-accept(int);                   // keep offer `i`
+    // the opacity rail's temperature: per opacity, how unseen (cold), clear (warm) and buried-or-
+    // washed (hot) the selected layer's stack is; white-on-alpha strips the theme tints
+    in-out property <bool> light-opacity-zoned: false;
+    in-out property <image> light-opacity-cold;
+    in-out property <image> light-opacity-warm;
+    in-out property <image> light-opacity-hot;
+    in-out property <[image]> light-blend-previews;     // the stack under each blend, in the picker's order
     // PAINT — a brush you pick up ON the render (not a top-level mode). Off = effects play; on = your
     // pointer paints cells in the brush colour over the current frame.
     in-out property <bool> light-brush-on: false;     // is the per-key brush picked up?
@@ -375,6 +457,51 @@ export global State {
     // directly on click/drag; the editor clamps it into 0..length-1 so a delete never strands the picker.
     in-out property <int> light-sel-stop: 0;
     callback set-stop-color(int, string);              // (stop idx, hex) — recolour a stop
+    // The second colour picker (lightness × vividness plane + hue rail) and its suggestion row.
+    in-out property <bool> picker-v2;                   // which picker the spectrum editor shows; persisted
+    callback set-picker-v2(bool);
+    in-out property <image> picker-plane;               // vividness → right, lightness → up, at the stop's hue
+    in-out property <image> picker-rail;                // every hue at the stop's lightness and vividness
+    in-out property <float> picker-hue;                 // 0..1, the cursor on the rail
+    in-out property <float> picker-vivid;               // 0..1 of the most chroma the display shows there
+    in-out property <float> picker-light;               // 0..1
+    in-out property <[float]> picker-marks;             // the other stops' hues, ticked on the rail
+    callback picker-plane-pick(float, float);           // (vivid, light) — recolour the selected stop
+    callback picker-hue-pick(float);
+    callback picker-sync();                             // the selected stop changed: re-point the picker
+    callback picker-nudge(float, float, float);         // (vivid, light, hue) steps from the keyboard
+    in-out property <[bool]> light-pins;                // per stop: held against every suggestion
+    in-out property <[StopDoubt]> light-doubts;         // per stop: whether the colour model would change it, and to what
+    in-out property <image> doubt-wave;                 // the wavy mark under a doubted stop (white; colourized where drawn)
+    in-out property <image> picker-terrain;             // contour lines over the plane: where the model would move the stop
+    in-out property <bool> picker-terrain-on;
+    in-out property <image> picker-ridge;               // over the rail: a skyline of how high that ground gets at each hue
+    in-out property <bool> picker-ridge-on;
+    in-out property <bool> light-sel-pinned;            // the selected stop is one of them
+    callback toggle-pin();                              // hold the selected stop, or let it go
+    in-out property <int> assist-keyed: -1;             // the offer stepped to from the keyboard and on show, or -1
+    in-out property <[AssistOffer]> assist-offers;      // suggestions for the palette being edited: ramps first, then single colours
+    in-out property <int> assist-ramps;                 // how many lead the list as ramps; the rest sit in the picker
+    pure callback assist-at(float, float, float, float) -> int; // the single-colour offer under plane point (x, y) of (w, h) px, or -1
+    callback assist-preview(int);                       // show offer i on the live palette; -1 puts it back
+    callback assist-accept(int);                        // keep offer i
+    callback assist-dismiss(int);                       // wave off offer i (a roll, or an option asked for)
+    in-out property <bool> assist-showing;              // an offer is on the live palette, not yet kept
+    in-out property <image> assist-before;              // the palette as it was while one is
+    in-out property <bool> assist-keys;                 // the picker has the keyboard
+    in-out property <bool> assist-tab-held;             // Tab is down: the offers show their numbers
+    in-out property <int> assist-prime: -1;             // the row of the first choice (option 1), or -1
+    pure callback assist-option(int) -> int;            // the row of option n, the way back for 0, or -1
+    in-out property <bool> assist-can-ask;              // a colour model is there to ask outright
+    in-out property <bool> assist-asking;               // it was asked about the palette as it is
+    callback assist-ask();                              // ask it outright, or for its next few options
+    in-out property <[string]> roll-modes;              // what a roll can start from, by name
+    in-out property <[string]> roll-wilds;              // how far it can stray, by name
+    in-out property <int> roll-mode;
+    in-out property <int> roll-wild;
+    callback roll();                                    // roll a palette and put it on show
+    callback roll-choose(int, int);                     // (mode, wildness) for the next rolls
+    in-out property <int> picker-focus;                 // bumped to hand the picker the keyboard
     callback add-stop(float);                          // (at 0..1) — insert a stop (colour sampled there), select it
     callback remove-stop(int);                         // (stop idx) — delete (a palette never drops below 1 stop)
     callback move-stop(int, float);                    // (stop idx, at 0..1) — reposition along the gradient
@@ -384,17 +511,31 @@ export global State {
     // MOTION row — the active palette's intra-frame animation. `speed` always applies; `depth` only to
     // breathe, `chaos` only to flow (the UI shows the relevant knob by `light-motion`).
     in-out property <string> light-motion: "hold";     // hold | drift | cycle | breathe | flow
-    in-out property <float> light-motion-speed: 1.0;
+    in-out property <float> light-motion-speed: 1.0;  // magnitude; direction is projected separately
+    in-out property <bool> light-motion-reversed: false;
     in-out property <float> light-motion-depth: 0.5;   // breathe dip 0..1
     in-out property <float> light-motion-chaos: 0.5;   // flow octaves 0..1
     callback set-motion(string);                       // kind — keeps speed/depth/chaos across a switch
     callback set-motion-speed(float);
+    callback reverse-motion();
     callback set-motion-depth(float);
     callback set-motion-chaos(float);
     // GRADIENT INTERPOLATION — how colour blends between stops. "rgb" (default, predictable) | "hsv"
     // (perceptual: the shortest hue path, so 2-stop+ gradients stay vivid). Per active-frame palette.
-    in-out property <string> light-interp: "rgb";      // rgb | hsv
-    callback set-interp(string);                        // rgb | hsv — the gradient colour space
+    in-out property <string> light-interp: "rgb";      // rgb | hsv | oklab
+    in-out property <[GradientPreset]> gradient-presets;   // the base-colour gradient chips (built once at startup)
+    in-out property <[string]> light-name-chars;           // the palette's name, one string per character
+    in-out property <[color]> light-name-ramp;             // the palette sampled forward-then-back (a seamless loop) for the name's flow
+    in-out property <[string]> light-effect-chars;         // the selected layer's display name, one string per character (the EFFECT header's painted name)
+    // The selected effect's OWN default look, reserved first in its row: a solid leads the colour row,
+    // a gradient leads the gradient row. Empty key = no layer.
+    in-out property <string> default-chip-key;
+    in-out property <bool> default-chip-solid;
+    in-out property <image> default-chip-swatch;
+    in-out property <color> default-chip-col;
+    callback apply-default-chip();                      // restore the effect's default stops, keep motion + blend
+    callback apply-gradient(int);                      // preset idx — swap the active palette's stops, keep motion + blend
+    callback set-interp(string);                        // rgb | hsv | oklab — the gradient colour space
     // TIMELINE / sequencer — the keyframe track. The model `light-seq` is the SINGLE source of truth for
     // the frame count: `light-seq.length` 1 = no sequence (the timeline collapses); >1 = a sequence, with
     // `light-active-frame` the frame the strip + motion above are editing (the scrubber). (There is no
@@ -471,8 +612,11 @@ export global State {
     in-out property <int> action-choice: 0;           // selected action index
     in-out property <string> action-param: "";        // the action's parameter (key name / cmd / delta)
     in-out property <string> clipboard-pattern: "";
+    in-out property <string> clipboard-sample: "order 7391 shipped";
     in-out property <string> clipboard-preview: "";
     in-out property <string> clipboard-preview-status: "sample a pattern";
+    in-out property <string> clipboard-pipeline-preview: "";
+    in-out property <string> clipboard-pipeline-status: "";
     in-out property <[string]> clipboard-operations: [];
     in-out property <[string]> clipboard-macros: [];
     in-out property <int> clipboard-macro-index: 0;
@@ -502,7 +646,17 @@ export global State {
     callback remove-clipboard-variable(int, string, string, string, bool);
     callback clear-clipboard-variables();
     callback preview-clipboard-example(string, string, string, bool);
+    callback paste-clipboard-sample();
     callback forget-pocket(string);
+    in-out property <bool> pocket-inspect-open: false;
+    in-out property <string> pocket-inspect-name: "";
+    in-out property <string> pocket-inspect-kind: "";
+    in-out property <string> pocket-inspect-summary: "";
+    in-out property <string> pocket-inspect-formats: "";
+    in-out property <string> pocket-inspect-body: "";
+    callback inspect-pocket(string);
+    callback copy-pocket-text(string);
+    callback bind-macro(string);
     callback capture-action-param();                   // press-to-fill: capture a key/chord/button into the param
     callback record-action-keys();                     // toggle the key-sequence recorder (REC ⇄ STOP)
     in-out property <bool> recording-keys: false;      // a sequence take is rolling
@@ -517,21 +671,7 @@ export global State {
     callback begin-edit-rule(int, bool);               // (row, hyper) open the inline editor for that rule
     callback commit-edit-rule();                        // save the in-place edit (trigger + action)
     callback cancel-edit-rule();                         // close the inline editor without saving
-    // mic gain/mute are surfaced here as Actions (no longer a top-level Audio panel)
-    in-out property <string> mic-name: "—";
-    // Gain and mute readings belong to the last opened endpoint only while this is true.
-    in-out property <bool> mic-reading-valid: false;
-    in-out property <float> mic-gain: 100;
-    in-out property <bool> mic-muted: false;
-    callback refresh-mic();
-    // OUTPUT (render) side — headphones / sound card / speakers volume + mute (Core Audio, generic).
-    // The matching bindable Actions are out-gain / out-mute in the palette.
-    in-out property <string> out-name: "—";
-    // Endpoint loss invalidates both readings before a replacement is opened.
-    in-out property <bool> out-reading-valid: false;
-    in-out property <float> out-gain: 100;
-    in-out property <bool> out-muted: false;
-    callback refresh-out();
+    // mic gain/mute are surfaced as Actions (no top-level Audio panel)
     // macro authoring: source is runtime truth. New source is BOUND; one compiler line opts into RAW
     // full-power CPython. The UI toggle edits that line rather than storing a second preference.
     in-out property <string> macro-name: "";          // the macro's name (file stem + registry id)
@@ -650,6 +790,7 @@ export global State {
     callback delete-rhythm(int);                        // unbind a rhythm (remove the RhythmBind by taps)
     in-out property <int> radial-sectors: 8;
     in-out property <int> pad-feel: 100;              // the radial's feel on a pad's motors, % (0 = off)
+    in-out property <bool> pad-haptics-connected: false; // at least one rumble gamepad is currently connected
     callback set-pad-feel(int);                       // persist a strength
     callback feel-pad();                              // play the knob's phrase on the connected pad
     in-out property <int> radial-max: 16;             // COMPUTED cap: 2π·deadzone / hand-jitter (no manual cap)
@@ -708,6 +849,8 @@ export global State {
     // `set-ui-accent` recolours the whole instrument live (Theme.accent + derived) and persists;
     // `set-weave-accent` retints the spellweaving cast/glyph/sigil and persists.
     in-out property <string> ui-accent: "4af2b0";
+    in-out property <float> ui-accent-contrast: 13.7;
+    in-out property <bool> ui-accent-contrast-low: false;
     in-out property <string> weave-accent: "4af2b0";
     in-out property <color> weave-accent-col: #4af2b0;   // parsed weave colour (Rust keeps in sync), for the preview swatch
     callback set-ui-accent(string);
@@ -876,9 +1019,21 @@ export global State {
     callback set-snap-tap(bool);                          // enable/disable (perf-gated runtime write)
     callback write-flight-dump();                         // append a live snapshot to neuron-crash.log
     callback open-crash-log();                            // open neuron-crash.log in the default viewer
+    callback report-bug(string, bool);                    // write a bug report of what happened; true = copy a coding-agent prompt instead of opening the issue
     callback toggle-writes-paused();
     callback toggle-input-armed();                    // SAFE-MODE: arm/disarm real input synthesis
     callback open-config-dir();
+    callback open-repo();                             // neuron's GitHub page, from the SYSTEM nameplate
+    callback report-device(string, string);           // (name, link mode) -> the device report form, filled in
+    // DEVICE CHECK — the read-only questions put to one row's device, answered in a drawer on that row.
+    in-out property <string> check-id;                // the row id whose drawer is open; "" none
+    in-out property <bool> check-busy;
+    in-out property <[CheckLine]> check-lines;
+    in-out property <[string]> check-notes;
+    in-out property <string> check-said;              // what the last copy or report did
+    callback check-device(string, string, string, string); // (row id, dialect, pid hex, name)
+    callback check-copy();
+    callback check-report(string, string);            // (name, link mode)
 
     // PURGE SYNAPSE — kill every Razer Synapse process + demote its respawning services to manual.
     // Razer's slopware is a hydra (Synapse 3 esp.); this button sets the SYSTEM services to demand-start
@@ -912,7 +1067,41 @@ export global State {
     in-out property <int> diag-skip: 0;
     in-out property <string> diag-summary: "Run diagnostics to prove every capability live.";
     callback run-diagnostics();
+    callback copy-diagnostics();
 
     // generic: jump to a page (the ONE audited navigation entrypoint for tray + cross-panel links)
     callback goto-page(int);
+
+    // ── UPDATES — the header pill and the SYSTEM row ─────────────────────
+    // phase: "" (nothing to show) · "available" · "downloading" · "ready" · "installing" ·
+    // "installed" (Setup replaced the files under a running copy; restart to use them) ·
+    // "error" (update-error says what, in a few words) · "updated" (this launch is a fresh install)
+    in-out property <string> update-phase: "";
+    in-out property <string> update-version: "";     // the incoming (or just-installed) version, no "v"
+    in-out property <float> update-progress: 0;      // 0..1 while downloading
+    in-out property <string> update-error: "";
+    in-out property <bool> update-install-queued: false;   // "& install" was pressed mid-download
+    in-out property <[NoteRow]> update-notes;        // the incoming release's notes (or the installed one's)
+    in-out property <[NoteMedia]> update-media;
+    in-out property <bool> update-notes-open: false; // the what's-new drawer under the pill
+    in-out property <string> update-status: "";      // SYSTEM line: "up to date · checked 2h ago", "off: …"
+    in-out property <bool> update-checking: false;
+    in-out property <bool> update-enabled: false;    // this copy can update itself at all
+    in-out property <bool> update-auto: true;        // automatic checks (pref)
+    // the installed version's own notes, bundled in the binary, for SYSTEM's what's-new
+    in-out property <[NoteRow]> installed-notes;
+    in-out property <[NoteMedia]> installed-media;
+    in-out property <bool> installed-notes-open: false;
+    callback update-download();
+    callback update-install();      // download if needed, then install and restart
+    callback update-dismiss();
+    callback update-check-now();
+    callback update-restart();      // start the version Setup just installed under this one
+    callback update-set-auto(bool);
+    callback update-open-release();
+    // the animated notes picture on show: its current frame, and which picture it belongs to
+    in-out property <image> media-frame;
+    in-out property <string> media-frame-of: "";
+    callback media-play(string);
+    callback media-stop(string);
 }

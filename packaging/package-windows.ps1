@@ -5,7 +5,8 @@
 param(
     [string]$Version,
     [switch]$SkipBuild,
-    [switch]$AllowDirty
+    [switch]$AllowDirty,
+    [switch]$ReplaceExisting
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,6 +38,9 @@ $name = "neuron-$Version-windows-x86_64"
 $stage = Join-Path $dist $name
 $zip = Join-Path $dist "$name.zip"
 $setup = Join-Path $dist "$name-setup.exe"
+if (-not $ReplaceExisting -and ((Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath $setup))) {
+    throw "package assets already exist for $Version; use -ReplaceExisting only to intentionally replace this local package"
+}
 $resolvedDist = [IO.Path]::GetFullPath($dist)
 $resolvedStage = [IO.Path]::GetFullPath($stage)
 if (-not $resolvedStage.StartsWith($resolvedDist + [IO.Path]::DirectorySeparatorChar,
@@ -57,7 +61,10 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Chroma broker release build failed' }
         $previousBrokerHash = $env:NEURON_BROKER_SHA256
         $previousInstallerHash = $env:NEURON_BROKER_INSTALLER_SHA256
+        $previousReleaseBuild = $env:NEURON_RELEASE_BUILD
         try {
+            # Marks the binaries as a packaged release, which is what lets the in-app updater run.
+            $env:NEURON_RELEASE_BUILD = '1'
             $env:NEURON_BROKER_SHA256 = (Get-FileHash -LiteralPath (Join-Path $target 'release\neuron-chroma-broker.exe') -Algorithm SHA256).Hash
             $env:NEURON_BROKER_INSTALLER_SHA256 = (Get-FileHash -LiteralPath (Join-Path $repo 'packaging/windows/install-chroma-broker.ps1') -Algorithm SHA256).Hash
             & cargo build --release -p neuron-app -p neuron-cli --locked
@@ -67,6 +74,8 @@ try {
             else { $env:NEURON_BROKER_SHA256 = $previousBrokerHash }
             if ($null -eq $previousInstallerHash) { Remove-Item Env:NEURON_BROKER_INSTALLER_SHA256 -ErrorAction SilentlyContinue }
             else { $env:NEURON_BROKER_INSTALLER_SHA256 = $previousInstallerHash }
+            if ($null -eq $previousReleaseBuild) { Remove-Item Env:NEURON_RELEASE_BUILD -ErrorAction SilentlyContinue }
+            else { $env:NEURON_RELEASE_BUILD = $previousReleaseBuild }
         }
     }
 
@@ -105,7 +114,7 @@ try {
     }
     # Stage repository assets from the tracked manifest. A developer's docs/ tree may also
     # contain ignored raw device captures; those are local research data, not package content.
-    $trackedAssets = @(& git -c core.quotePath=false ls-files -- LICENSES skills docs)
+    $trackedAssets = @(& git -c core.quotePath=false ls-files -- LICENSES skills docs ':(exclude)skills/neuron-promo/**')
     if ($LASTEXITCODE -ne 0) { throw 'git ls-files failed while staging package assets' }
     foreach ($relative in $trackedAssets) {
         $sourcePath = Join-Path $repo $relative
@@ -166,6 +175,8 @@ license terms are in the repository.
             (Split-Path -Leaf $_)
     }
     [IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'),
+        (($checksums -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText((Join-Path $dist "$name.SHA256SUMS.txt"),
         (($checksums -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
     Write-Host "Packaged $setup, $zip and SHA256SUMS.txt"
 } finally {

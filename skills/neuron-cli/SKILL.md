@@ -126,6 +126,11 @@ neuron apply setup.toml                       # the real thing (dump backup.toml
 removes profiles, macros, badges and preference keys the document omits. Add `--strict` to make a macro
 or profile name that does not exist an error instead of a warning.
 
+A document that adds RAW macros, command- or program-running binds, path screenshots or
+onboard-memory profiles is refused with each item listed. Show the user that list. Pass
+`--allow-code` only after the user, having seen it, says they trust where the file came from;
+never add it on your own to make an apply succeed.
+
 **Bring a Synapse 3 layout across.** Synapse 3 keeps profiles in an encrypted account cache, but its
 service logs every mapping it pushed to a device. `neuron import` (no file) lists those logs; importing one
 previews the user's layer as binds.
@@ -176,7 +181,7 @@ not loop on it.
   (`feel stages --active`, `feel scroll STAGE`) count from 1.
 - `neuron status` says `app running: yes, on another run root` when an app is up but not on your
   `NEURON_RUN_DIR`. Edits there are not signalled (`"live": "other-root"`); the app is untouched.
-- `neuron list` never writes: a new device shows as ``new device NAME: run `neuron adopt` ``. With several
+- `neuron list` never writes: a new device shows as ``new device NAME (pid PID): run `neuron adopt` to learn it``; a running app learns it on its own when it's plugged in. With several
   devices `info` takes `--pid`.
 - Device verbs are `neuron feel dpi|polling|stages|scroll|lod|brightness|game-mode|idle|sniper`; the
   top-level spellings still work but are hidden. Import a Synapse export with `neuron import FILE`.

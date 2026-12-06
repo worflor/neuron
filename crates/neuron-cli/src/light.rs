@@ -25,7 +25,7 @@ pub struct TargetArgs {
 }
 
 impl TargetArgs {
-    fn target(&self) -> Result<LightTarget> {
+    pub fn target(&self) -> Result<LightTarget> {
         match (&self.profile, &self.pid) {
             (Some(p), None) => Ok(LightTarget::Profile(p.clone())),
             (None, Some(pid)) => {
@@ -61,9 +61,18 @@ pub struct LayerArgs {
     /// a whole spectrum as JSON/TOML
     #[arg(long)]
     spectrum: Option<String>,
-    /// normal | add | screen | cut
+    /// normal | add | screen | multiply | cut
     #[arg(long)]
     blend: Option<String>,
+    /// how much of the blended result shows, 0-100
+    #[arg(long, value_name = "PERCENT")]
+    opacity: Option<f32>,
+    /// dim what's beneath the layer's lit keys, so it reads on top of a busy stack
+    #[arg(long, conflicts_with = "no_duck")]
+    duck: bool,
+    /// stop ducking
+    #[arg(long)]
+    no_duck: bool,
     /// explicit LED cells, row-major indexes: 0,1,2
     #[arg(long, value_delimiter = ',')]
     region: Option<Vec<u32>>,
@@ -97,6 +106,9 @@ impl LayerArgs {
             }
             _ => None,
         };
+        if self.opacity.is_some_and(|p| !(0.0..=100.0).contains(&p)) {
+            bail!("--opacity is a percentage, 0-100");
+        }
         let params = self
             .params
             .iter()
@@ -115,6 +127,14 @@ impl LayerArgs {
             motion: self.motion.clone(),
             spectrum: self.spectrum.as_deref().map(crate::spec::read_spec).transpose()?,
             blend: self.blend.clone(),
+            opacity: self.opacity.map(|p| p / 100.0),
+            duck: if self.duck {
+                Some(true)
+            } else if self.no_duck {
+                Some(false)
+            } else {
+                None
+            },
             region: self.region.clone(),
             rect,
             params,
@@ -204,6 +224,13 @@ pub enum EffectCmd {
         /// path to the effect file
         path: String,
     },
+    /// Rename a user effect; a name another effect has is refused
+    Rename {
+        /// the effect's slug or name
+        slug: String,
+        /// its new name
+        to: String,
+    },
     /// Delete a user effect
     Delete {
         /// the effect's slug or name
@@ -229,10 +256,12 @@ fn stack_json(t: &LightTarget, stack: &[LayerDef]) -> Value {
 
 fn describe(i: usize, l: &LayerDef) -> String {
     format!(
-        "[{i}] {}{}  blend={}{}{}",
+        "[{i}] {}{}  blend={}{}{}{}{}",
         l.pattern,
         neuron::pattern::slug_for_layer(l).map_or(String::new(), |s| format!(" ({s})")),
         l.blend.as_str(),
+        if l.opacity < 1.0 { format!("  opacity={}%", (l.opacity * 100.0).round()) } else { String::new() },
+        if l.duck { "  ducks" } else { "" },
         if l.region.is_empty() { String::new() } else { format!("  region={} cell(s)", l.region.len()) },
         if l.enabled { "" } else { "  [off]" },
     )
@@ -401,6 +430,12 @@ pub fn effect(cmd: EffectCmd) -> Result<()> {
                     format!("imported {slug} from {path}", slug = saved.slug)
                 },
             );
+            Ok(())
+        }
+        EffectCmd::Rename { slug, to } => {
+            let slug = neuron::user_effects::slug_for(&slug);
+            let new_slug = neuron::user_effects::rename(&slug, &to).map_err(anyhow::Error::msg)?;
+            live::finish(json!({ "slug": new_slug, "was": slug, "name": to.trim() }), format!("renamed {slug} to '{}' ({new_slug})", to.trim()));
             Ok(())
         }
         EffectCmd::Delete { slug, yes } => {
