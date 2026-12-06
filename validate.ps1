@@ -142,6 +142,10 @@ if ($Mode -eq 'lint') {
     # sources against the policy in deny.toml. Requires `cargo install cargo-deny`.
     if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {
         Invoke-Gate 'cargo deny' { cargo deny check }
+    } elseif ($env:CI) {
+        # In CI the lane MUST run these (the workflow installs them); a silent skip there
+        # would present the supply-chain gates as run when they never were.
+        Invoke-Gate 'cargo deny' { Write-Host "cargo-deny missing in CI (the workflow installs it before this lane)"; $global:LASTEXITCODE = 1 }
     } else {
         Write-Host "skipped: cargo deny (cargo-deny not installed; cargo install cargo-deny)" -ForegroundColor DarkGray
     }
@@ -151,6 +155,8 @@ if ($Mode -eq 'lint') {
     # but is the canonical source and catches things deny may miss.
     if (Get-Command cargo-audit -ErrorAction SilentlyContinue) {
         Invoke-Gate 'cargo audit' { cargo audit --deny warnings }
+    } elseif ($env:CI) {
+        Invoke-Gate 'cargo audit' { Write-Host "cargo-audit missing in CI (the workflow installs it before this lane)"; $global:LASTEXITCODE = 1 }
     } else {
         Write-Host "skipped: cargo audit (cargo-audit not installed; cargo install cargo-audit)" -ForegroundColor DarkGray
     }

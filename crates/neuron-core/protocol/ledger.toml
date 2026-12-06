@@ -509,7 +509,7 @@ evidence = [
   { kind = "source", src = "openrazer", at = "driver/razercommon.c#L26-L35", what = "SET_REPORT 0x21/0x09 wValue 0x0300, the kernel-side equivalent" },
 ]
 conflicts = [
-  "Linux hidraw path is not verified on hardware for razer_report beyond an ignored checkpoint test (transport/hidraw.rs); the live grade covers Windows only.",
+  "Linux hidraw was exercised on real Razer hardware during parity-branch development (Fedora 44 / GNOME 50: enumeration, info, battery, DPI, polling and brightness read-backs recorded in STATUS.md) but has not been re-verified on the merged tree — no device attached at merge QA (2026-12-06); the live grade still covers Windows only until a dated Linux read-back lands here.",
 ]
 
 [[fact]]

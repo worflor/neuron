@@ -20,9 +20,9 @@ neuron is a tray-resident replacement for Razer Synapse: an app and CLI over one
 core that speaks `razer_report` HID directly. Experimental Logitech HID++ and QMK VIA
 dialects adopt devices too, not yet run on real hardware. No account, no cloud, no telemetry,
 no kernel driver, no vendor SDK. Windows ships the app and CLI. Linux
-builds both from source, with a GUI and hidraw transport; its release is deferred
-while live input, overlays, audio, and hardware behavior are verified. Runtime
-backend work is on `codex/linux-runtime-parity`. Mac is unwritten.
+builds both from source with a GUI, hidraw transport, evdev/uinput live input,
+GTK overlays, and PulseAudio-compatible audio; its release is deferred while
+hardware behavior is re-verified on current main. Mac is unwritten.
 
 The whole product is one primitive:
 
@@ -45,7 +45,7 @@ code; device wiring lives in data.**
 | crate | what it is |
 |---|---|
 | `crates/neuron-core` | The headless engine: HID protocol, device registry, lighting, the trigger/action spine, gestures, macros, profiles, and the process-wide safety gates. Portable by construction. |
-| `crates/neuron-app` | The Slint GUI and live driver. Windows is the release target; Linux has a partial source-build runtime. |
+| `crates/neuron-app` | The Slint GUI and live driver. Windows is the release target; Linux builds the same GUI from source (GTK overlays and tray). |
 | `crates/neuron-cli` | A thin front-end over core, plus a headless daemon run path. |
 | `crates/neuron-host` | The protocol hub: ownership arbiter, signal bus, and the OpenRGB / Chroma adapters other apps drive neuron through. |
 | `crates/engram` | Woflo Labs trajectory codec — the eigenmotion math behind gesture recognition. Its own license; see `LICENSE.md`. |

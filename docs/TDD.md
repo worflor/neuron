@@ -59,7 +59,7 @@ Startup flow:
 5. On Windows, initialize COM as STA for winit/Slint/tray compatibility.
 6. Build the Slint window eagerly but hidden, install `glue`, and retain the window plus app runtime in `Resident`.
 7. Seed the tray from that real resident runtime, avoiding a second throwaway config/runtime load.
-8. Start live dispatch with `dispatch::LiveRuntime::start`. Its worker first verifies every button-capable device's stock baseline, with both input gates shut, and arms only if that passes, so a wireless mouse asleep behind its receiver never holds up the window. On non-Windows builds, the UI reports live dispatch as unavailable instead of pretending a device backend exists.
+8. Start live dispatch with `dispatch::LiveRuntime::start`. Its worker first verifies every button-capable device's stock baseline, with both input gates shut, and arms only if that passes, so a wireless mouse asleep behind its receiver never holds up the window. The launch arms input only when the platform reports live input actually available (`controls::live_input_available()`: the evdev source plus a writable uinput); otherwise the UI says so plainly instead of pretending a backend exists.
 9. Leave the Python Macro Host sidecars cold at startup; they warm only on a manual GUI arm, a macro invocation, or a macro editor action.
 10. Start the beacon/spellweaving service.
 11. Show the window unless launch preferences request tray startup. `--tray` only starts hidden when `app.toml` says start-minimized; autostart can be configured for tray or visible-window launch.
@@ -72,14 +72,14 @@ The default Slint UI renderer is FemtoVG/OpenGL; software is compiled in and can
 Core long-lived workers:
 
 - UI event loop and tray/hotkey event wake in `main.rs`; a 500 ms timer handles status aging, safety projection, tray menu sync, and reliability refresh.
-- On Windows, live dispatch worker in `dispatch.rs`; on non-Windows no live worker/command sender is installed and the UI reports the backend unavailable.
+- Live dispatch worker in `dispatch.rs` on both platforms; on Linux it is fed by the evdev/uinput listener in `controls`.
 - Beacon router and weave presenter in `beacon.rs`.
 - Python Macro Host sidecar and event reader in `neuron-core/src/macros`.
 - Optional lighting animation worker in `runtime.rs`.
 - Optional overlay/window instrument workers, such as spell overlay, teleport scry, whiteboard, knockback, and glance helpers.
 - On Windows, audio cache worker in `beacon::audio_cache` so Core Audio reads do not block hot input paths.
 
-Cross-platform state today is explicit but still hardware-unverified on Linux. Linux has hidraw transport, evdev/uinput live input, a GTK overlay, and PulseAudio-compatible audio. Windows remains the daily-driver runtime with real Razer device verification; Linux input and HID need the same native hardware exercise.
+Cross-platform state today is explicit. Linux has hidraw transport, evdev/uinput live input, a GTK/Cairo overlay, and PulseAudio-compatible audio, all integrated on the same seams Windows uses. Windows remains the daily-driver runtime with real Razer device verification; the Linux device-write paths were exercised on real hardware during parity development (see §9) and are re-verified on current main as devices are attached.
 
 ## 4. Core Runtime Loop And Logical Flow
 
@@ -406,7 +406,7 @@ Tray actions are intentionally routed through the same `State` callbacks where p
 
 ### 5.2 Live Dispatch Flow
 
-`dispatch::LiveRuntime::start` starts `neuron-live-dispatch` on Windows. It owns a stop flag, join handle, and a private command channel. Public calls such as `request_reload`, `inject_trigger`, manual profile apply, gaming-policy changes, and the tray HyperShift latch send `LiveCommand`s into that worker so hook reconciliation, profile device writes, and live dispatch state stay on the input-pump thread. The gaming policy itself is a process-global cell updated before notifying the worker. On non-Windows builds no worker or live command sender is installed.
+`dispatch::LiveRuntime::start` starts `neuron-live-dispatch`. It owns a stop flag, join handle, and a private command channel. Public calls such as `request_reload`, `inject_trigger`, manual profile apply, gaming-policy changes, and the tray HyperShift latch send `LiveCommand`s into that worker so hook reconciliation, profile device writes, and live dispatch state stay on the input-pump thread. The gaming policy itself is a process-global cell updated before notifying the worker. On Linux the worker's input pump is the evdev listener (`controls::linux`), which also owns the per-device grabs the intercept claims need; on Windows it is the Raw Input pump.
 
 The worker:
 
@@ -845,7 +845,7 @@ Mitigation:
 
 ### Risk: Cross-Platform Runtime Boundary
 
-The core HID path identity is backend-owned. Linux has hidraw, evdev/uinput input capture and synthesis, a GTK/Cairo overlay, and PulseAudio-compatible control and capture. The hidraw path is verified on real Razer hardware (Fedora 44 / GNOME 50: enumeration, `info`, `battery`, DPI, polling and brightness each read back the value written — see `docs/STATUS.md`); the evdev/uinput path is verified on real input hardware and against a live compositor, but not against a Razer device specifically, and overlay placement depends on the compositor. The app must report unavailable live input when device access is missing rather than claiming it is armed.
+The core HID path identity is backend-owned. Linux has hidraw, evdev/uinput input capture and synthesis, a GTK/Cairo overlay, and PulseAudio-compatible control and capture. The hidraw path was verified on real Razer hardware during parity development (Fedora 44 / GNOME 50: enumeration, `info`, `battery`, DPI, polling and brightness each read back the value written — see `docs/STATUS.md`); it has not yet been re-verified on the merged tree (no device attached at merge QA, 2026-12-06). The evdev/uinput path is verified on real input hardware and against a live compositor, but not against a Razer device specifically, and overlay placement depends on the compositor. The app must report unavailable live input when device access is missing rather than claiming it is armed.
 
 Mitigation:
 
@@ -858,11 +858,11 @@ Mitigation:
 | Subsystem | Current state | Remaining check |
 |---|---|---|
 | Engine and trigger resolution | Portable core | Keep platform effects behind existing seams. |
-| HID transport | Windows verified; Linux hidraw verified on real Razer hardware (read-back on Fedora 44) | Re-run after any transport change; the evdev/uinput path is not Razer-specific. |
-| Main GUI and tray | Windows daily-driven; Linux Slint window and GTK tray build | Exercise Linux desktop behavior outside WSL2. |
-| OS audio control | Windows implemented | Linux backend on `codex/linux-runtime-parity` needs integration and desktop testing. |
+| HID transport | Windows verified; Linux hidraw exercised on real Razer hardware pre-merge (read-backs on Fedora 44), re-verification pending a device | Re-run after any transport change; the evdev/uinput path is not Razer-specific. |
+| Main GUI and tray | Windows daily-driven; Linux Slint window and GTK tray exercised live on Fedora 44 / GNOME 50.5 | Keep exercising Linux desktop behavior per release. |
+| OS audio control | Windows implemented; Linux pactl/parec backend integrated and desktop-exercised | Keep both honest read-backs on change. |
 | Live input and dispatch | Windows implemented | Linux evdev/uinput verified on real input hardware and a live compositor; test with a Razer device specifically. |
-| Overlays and window instruments | Windows implemented | Linux overlay prototype needs the Windows visual renderer and compositor testing. |
+| Overlays and window instruments | Windows implemented; Linux GTK/Cairo renderer mirrors the shared card/weave spec (Windows material pipeline absent) | Compositor placement testing per desktop (layer-shell where available, X11 popup otherwise). |
 | macOS | No backend | Transport, input, audio, surfaces and window management. |
 
 ### Risk: Docs Drift

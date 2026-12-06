@@ -156,7 +156,9 @@ jobs:
     if: needs.gate.outputs.code == 'true'
     runs-on: ubuntu-latest
     # The Linux app is part of the suite and links GTK/AppIndicator/X11 dependencies.
-    timeout-minutes: 60
+    # 90: the validate step now draws real GUI frames under Xvfb, and the lint lane
+    # installs cargo-deny/cargo-audit (compiled, not prebuilt) before running.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, pinned to the same commit as release.yml
@@ -166,7 +168,7 @@ jobs:
       - name: Linux GUI build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libfontconfig1-dev libasound2-dev libudev-dev
+          sudo apt-get install -y libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libfontconfig1-dev libasound2-dev libudev-dev xvfb
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3, pinned to the same commit as release.yml
         with:
           cache-on-failure: true
@@ -177,9 +179,18 @@ jobs:
           key: pbs-${{ runner.os }}-${{ hashFiles('crates/neuron-core/build.rs') }}
           restore-keys: pbs-${{ runner.os }}-
 
+      # The GUI tier draws real frames only with a display; without one it used to skip
+      # silently green. Xvfb provides the display and NEURON_REQUIRE_GUI makes a missing
+      # one fail loudly instead of passing empty.
       - name: validate
-        shell: pwsh
-        run: ./validate.ps1 -Mode ${{ inputs.depth == 'full' && 'full' || 'quick' }}
+        shell: bash
+        env:
+          NEURON_REQUIRE_GUI: "1"
+        run: xvfb-run -a pwsh -NoProfile -File ./validate.ps1 -Mode ${{ inputs.depth == 'full' && 'full' || 'quick' }}
+
+      - name: Install supply-chain lints
+        timeout-minutes: 20
+        run: cargo install cargo-deny cargo-audit --locked
 
       # After the suite so a formatting advisory never masks a test failure. Cannot fail the job.
       - name: lint

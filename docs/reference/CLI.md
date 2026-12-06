@@ -324,6 +324,17 @@ also set an explicit PNG `path` and `clipboard` destination. The native screensh
 Windows-only. Headless CLI/daemon screen and window captures report their completion to stderr;
 region selection requires the resident app overlay and is refused immediately by the CLI/daemon.
 
+### seams (Linux)
+
+`seams` answers, read-only, what this machine's desktop will and will not tell neuron:
+session lock state, the focus/window provider chain (GNOME Desktop Bridge, sway/i3,
+Hyprland, focus file, X11), the screenshot path that would actually be used, input
+sources and output (`/dev/uinput`), Razer devices, audio endpoints, the clipboard
+provider, pads, autostart registration, and the bridge itself — each with the
+provider that is answering or the reason none is. Every probe is read-only.
+`--json` emits the same report as one document (`platform`, `session`, `seams[]`
+with `name`/`value`/`ready`, `ready`, `total`).
+
 ### config, status, reload
 
 `config path`; `config app list|get KEY|set KEY VALUE|unset KEY` for the GUI's `app.toml` (notifications,
