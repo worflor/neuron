@@ -193,39 +193,48 @@ mod linux_ambient {
         if image.is_null() {
             return None;
         }
-        let grabbed = (|| {
-            // SAFETY: `image` is a live XImage from XGetImage above; read only, destroyed below.
-            let (red, green, blue) = unsafe { ((*image).red_mask, (*image).green_mask, (*image).blue_mask) };
-            let mut cells = Vec::with_capacity(cols * rows);
-            for row in 0..rows {
-                for col in 0..cols {
-                    // 3x3 samples per zone (centre + quadrant points), averaged — a downscale
-                    // in spirit, honest about being a sample grid rather than an area integral.
-                    let (mut r_sum, mut g_sum, mut b_sum, mut n) = (0u32, 0u32, 0u32, 0u32);
-                    for sy in 0..3u32 {
-                        for sx in 0..3u32 {
-                            let px = ((col as u32 * 3 + sx) * width / (cols as u32 * 3)).min(width - 1);
-                            let py = ((row as u32 * 3 + sy) * height / (rows as u32 * 3)).min(height - 1);
-                            // SAFETY: (px, py) is inside the image by construction.
-                            let pixel = unsafe { get_pixel(image, px as i32, py as i32) };
-                            r_sum += channel(pixel, red);
-                            g_sum += channel(pixel, green);
-                            b_sum += channel(pixel, blue);
-                            n += 1;
-                        }
-                    }
-                    cells.push(Rgb::new(
-                        (r_sum / n) as u8,
-                        (g_sum / n) as u8,
-                        (b_sum / n) as u8,
-                    ));
-                }
-            }
-            Some(cells)
-        })();
+        let grabbed = cells_from_image(image, get_pixel, cols, rows);
         // SAFETY: `image` came from XGetImage and has not been destroyed yet.
         unsafe { destroy_image(image) };
         grabbed
+    }
+
+    /// Zone-average a grabbed root image. The image is read-only here and destroyed by the caller.
+    fn cells_from_image(
+        image: *mut crate::app::XImage,
+        get_pixel: unsafe extern "C" fn(*mut crate::app::XImage, i32, i32) -> u64,
+        cols: usize,
+        rows: usize,
+    ) -> Option<Vec<Rgb>> {
+        // SAFETY: `image` is a live XImage from XGetImage; read only, destroyed by the caller.
+        let (width, height) = unsafe { ((*image).width.max(0) as u32, (*image).height.max(0) as u32) };
+        let (red, green, blue) = unsafe { ((*image).red_mask, (*image).green_mask, (*image).blue_mask) };
+        let mut cells = Vec::with_capacity(cols * rows);
+        for row in 0..rows {
+            for col in 0..cols {
+                // 3x3 samples per zone (centre + quadrant points), averaged — a downscale
+                // in spirit, honest about being a sample grid rather than an area integral.
+                let (mut r_sum, mut g_sum, mut b_sum, mut n) = (0u32, 0u32, 0u32, 0u32);
+                for sy in 0..3u32 {
+                    for sx in 0..3u32 {
+                        let px = ((col as u32 * 3 + sx) * width / (cols as u32 * 3)).min(width - 1);
+                        let py = ((row as u32 * 3 + sy) * height / (rows as u32 * 3)).min(height - 1);
+                        // SAFETY: (px, py) is inside the image by construction.
+                        let pixel = unsafe { get_pixel(image, px as i32, py as i32) };
+                        r_sum += channel(pixel, red);
+                        g_sum += channel(pixel, green);
+                        b_sum += channel(pixel, blue);
+                        n += 1;
+                    }
+                }
+                cells.push(Rgb::new(
+                    (r_sum / n) as u8,
+                    (g_sum / n) as u8,
+                    (b_sum / n) as u8,
+                ));
+            }
+        }
+        Some(cells)
     }
 
     #[cfg(test)]

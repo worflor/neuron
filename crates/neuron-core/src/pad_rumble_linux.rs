@@ -265,7 +265,9 @@ mod tests {
             "not a pad key",
             Rumble { low: 1.0, high: 1.0, left_trigger: 0.0, right_trigger: 0.0 }
         ));
-        assert!(sink.set("not a pad key", Rumble::OFF), "silencing is never a failure");
+        // `haptics::set`'s contract is "false when no backend owns the device" — that holds
+        // for OFF too: an owned pad's silence succeeds, an unknown device owns nothing here.
+        assert!(!sink.set("not a pad key", Rumble::OFF));
     }
 
     /// Trigger motors are named rather than mapped onto the wrong motor, because a pad with four motors
