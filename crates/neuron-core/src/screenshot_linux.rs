@@ -595,9 +595,31 @@ mod tests {
 
     /// The stub bridge: it answers with a real PNG written where it was asked to, and records every
     /// call so a test can assert what neuron asked for — not merely that something happened.
-    fn calls() -> &'static Mutex<Vec<String>> {
-        static CALLS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    fn calls() -> &'static Mutex<Vec<(std::thread::ThreadId, String)>> {
+        static CALLS: OnceLock<Mutex<Vec<(std::thread::ThreadId, String)>>> = OnceLock::new();
         CALLS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    thread_local! {
+        /// The thread that installed the current stub: only ITS calls are this test's
+        /// conversation. Recording is thread-scoped because other tests in this binary
+        /// legitimately probe the same process-global bridge transport (through paths
+        /// that predate the seam lock's coverage), and their pings must not land in this
+        /// test's call count.
+        static OWNER: std::cell::Cell<Option<std::thread::ThreadId>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// The calls made by the thread that installed the stub — "one ping, one capture, and
+    /// no more" is a claim about THIS grab, not about whatever else the suite probed meanwhile.
+    fn own_calls() -> Vec<String> {
+        let owner = OWNER.with(|cell| cell.get());
+        calls()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(id, _)| Some(*id) == owner)
+            .map(|(_, args)| args.clone())
+            .collect()
     }
 
     /// Install the stub: it writes a real PNG where asked and replies `(true, '<path>')`. `failure`
@@ -606,10 +628,14 @@ mod tests {
     /// The presence cache is dropped on the way in: a capture now ASKS whether the bridge is up before
     /// choosing a backend, and a cached `false` from an earlier test would send it to the tool arms.
     fn stub(failure: Option<String>) {
+        OWNER.with(|cell| cell.set(Some(std::thread::current().id())));
         crate::bridge::forget_presence();
         calls().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         crate::bridge::install(Arc::new(move |args: &[String]| {
-            calls().lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(args.join(" "));
+            calls()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((std::thread::current().id(), args.join(" ")));
             if let Some(message) = failure.clone() {
                 return Ok(format!("(false, '{message}'),"));
             }
@@ -785,7 +811,7 @@ mod tests {
         let line = capture(CaptureTarget::Screen, Some("/tmp/neuron-never.png"), true);
         assert_eq!(line, "screenshot [disarmed]");
         assert!(
-            calls().lock().unwrap().is_empty(),
+            own_calls().is_empty(),
             "not even the presence Ping: a disarmed capture touches nothing"
         );
     }
@@ -800,7 +826,7 @@ mod tests {
         assert_eq!(bytes, png(64, 32));
         // Two calls: the Ping that chose this backend, then the capture itself. Asserting the second
         // alone would miss a capture that asked a tool first and then the bridge.
-        let asked = calls().lock().unwrap().clone();
+        let asked = own_calls();
         assert!(asked[0].contains("org.neuron.Desktop.Ping"), "{asked:?}");
         assert!(asked[1].contains("org.neuron.Desktop.TakeScreenshot"), "{asked:?}");
         // The run root holds no half-finished shot — asserted through the DIRECTORY, not through a
@@ -816,7 +842,7 @@ mod tests {
         let _guard = exclusive();
         stub(None);
         grab(CaptureTarget::Window).expect("the stub answers");
-        let asked = calls().lock().unwrap().clone();
+        let asked = own_calls();
         assert!(asked[0].contains("org.neuron.Desktop.Ping"), "{asked:?}");
         assert!(asked[1].contains("org.neuron.Desktop.TakeWindowScreenshot"), "{asked:?}");
     }
@@ -886,7 +912,7 @@ mod tests {
         stub(None);
         grab(CaptureTarget::Screen).expect("the stub answers");
         assert_eq!(
-            calls().lock().unwrap().len(),
+            own_calls().len(),
             2,
             "one Ping to choose the backend and one capture, and no more"
         );
