@@ -650,6 +650,10 @@ pub fn owns(page: u16, usage: u16, pid: u16) -> bool {
     if standing_down() || !crate::action::input_armed() {
         return false;
     }
+    #[cfg(target_os = "linux")]
+    if !crate::linux_input::grabbed(pid) {
+        return false;
+    }
     let physkey = match page {
         0x07 => match sys::physkey_for_usage(usage) {
             Some(p) => p,
@@ -1132,11 +1136,42 @@ mod sys {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 mod sys {
-    //! Non-Windows placeholder — the ONE module a Linux/macOS port fills. The shared code (the
+    pub fn physkey_for_usage(usage: u16) -> Option<u16> {
+        crate::linux_input::keycode_for_usage(usage)
+    }
+    // The reverse map, and it is NOT optional on this platform: the private-pool quarantine and the
+    // private-button delivery path both identify a firmware-assigned F13..F24 by its HID usage, so a
+    // platform that cannot answer this cannot honour a failed button restore.
+    pub fn usage_for_physkey(physkey: u16) -> Option<u16> {
+        crate::linux_input::usage_for_keycode(physkey)
+    }
+    pub fn inject(physkey: u16, down: bool) {
+        let _ = crate::linux_input::emit_key(physkey, down);
+    }
+    pub fn inject_mouse(button: u16, down: bool) {
+        let code = match button {
+            1..=5 => 0x10F + button,
+            _ => return,
+        };
+        let _ = crate::linux_input::emit_key(code, down);
+    }
+    // No hook to install: the Linux shim decides per event inside the evdev listener, and the
+    // per-device grab it needs is taken there (see `controls::linux::reconcile_grab`). Reporting
+    // "installed" keeps ACTIVE aligned with the configured claim set; `standing_down` and the
+    // arm gate still gate every decision.
+    pub fn install() -> bool { true }
+    pub fn uninstall() {}
+    pub fn install_mouse() -> bool { true }
+    pub fn uninstall_mouse() {}
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+mod sys {
+    //! Non-Windows, non-Linux placeholder — the ONE module a macOS port fills. The shared code (the
     //! correlation core, arming, engine wiring) is complete and portable; only these verbs are
-    //! OS-specific. Today they no-op, so the shim compiles everywhere but only *acts* on Windows.
+    //! OS-specific, and they no-op so the shim compiles everywhere but only *acts* on a filled port.
     //!
     //! ## Filling this in
     //! **Linux (evdev + uinput) — the simplest of the three.** `EVIOCGRAB` a specific `/dev/input`

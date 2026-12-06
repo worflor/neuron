@@ -1677,7 +1677,74 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::{ClipState, ImpWriteError, Pocket};
+
+    /// The change token for what the clipboard holds now.
+    ///
+    /// Windows has `GetClipboardSequenceNumber` for this: a counter the OS bumps on every write, so
+    /// a read-then-write pair can prove nothing changed in between. A Linux selection has no such
+    /// counter — `wl-copy`/`xclip` expose no revision at all — so the honest substitute is a
+    /// fingerprint of the CONTENT: two snapshots of identical content share a token, and any real
+    /// change to any carried format moves it. The property the compare-and-set needs ("the board
+    /// still holds what I read") is preserved; the property it cannot offer ("something wrote, even
+    /// to identical bytes") never mattered, because a write of identical bytes changes nothing the
+    /// user can see.
+    fn token(state: &ClipState) -> u64 {
+        let ClipState::Carryable(pocket) = state else { return 0 };
+        let mut hash = 0x811C_9DC5u64;
+        let mut feed = |bytes: &[u8]| {
+            for byte in bytes {
+                hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0193);
+            }
+        };
+        for format in &pocket.formats {
+            feed(&format.id.to_le_bytes());
+            feed(&format.bytes);
+        }
+        hash
+    }
+
+    pub fn sequence() -> u64 {
+        token(&crate::clipboard_linux::read_clip_state())
+    }
+
+    pub fn read_text(max: usize) -> Option<String> {
+        crate::clipboard_linux::read_text().filter(|t| t.len() <= max)
+    }
+
+    pub fn read_clip_snapshot() -> (ClipState, u64) {
+        let state = crate::clipboard_linux::read_clip_state();
+        let token = token(&state);
+        (state, token)
+    }
+
+    pub fn set_clipboard_if_sequence(
+        pocket: &Pocket,
+        expected: u64,
+        rollback: &Pocket,
+        _require_armed: bool,
+    ) -> Result<(), ImpWriteError> {
+        // No contention signal exists here: an X11 selection is owned by the process that holds it,
+        // and a data-control offer is served asynchronously. A write that fails is a write that
+        // failed, and the rollback is the honest response.
+        let current = crate::clipboard_linux::read_clip_state();
+        if token(&current) != expected {
+            return Err(ImpWriteError::Changed);
+        }
+        if crate::clipboard_linux::set_clipboard(pocket) {
+            return Ok(());
+        }
+        if crate::clipboard_linux::set_clipboard(rollback) {
+            Err(ImpWriteError::WriteFailed)
+        } else {
+            Err(ImpWriteError::RollbackFailed)
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     use super::{ClipState, Pocket};
     pub fn sequence() -> u64 {

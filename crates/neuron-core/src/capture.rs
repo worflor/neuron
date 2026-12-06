@@ -201,7 +201,21 @@ pub fn key_down(vk: i32) -> bool {
     // SAFETY: GetAsyncKeyState is a pure read of the async key state for a valid VK in 0..256.
     unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn key_down(vk: i32) -> bool {
+    if SUPPRESS_KEY_READS.with(std::cell::Cell::get) {
+        return false;
+    }
+    if let Some(down) = scripted_key(vk) {
+        return down;
+    }
+    if cfg!(test) {
+        return false;
+    }
+    crate::linux_input::physical_key_down(vk)
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn key_down(vk: i32) -> bool {
     if SUPPRESS_KEY_READS.with(|s| s.get()) {
         return false;
