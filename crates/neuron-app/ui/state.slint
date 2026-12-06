@@ -38,6 +38,7 @@ export global State {
     in-out property <string> status-kind: "info";    // "info" | "listen" | "note" (provisional) | "err" (consequence)
     in-out property <bool> status-stale: false;      // message has aged out (dim it — freshness is honest)
     in-out property <string> focused-app: "—";       // app-aware switch input
+    in-out property <string> focus-hint: "";         // why the focused app is unknown (Linux agents)
     in-out property <bool> undo-available: false;    // session_undo has a reversible entry
     in-out property <string> undo-label: "";         // short kind label ("profile" / "lighting" / "audio")
     in-out property <bool> organ-stall: false;       // any watched worker stalled — lights quiet SYSTEM nav dot

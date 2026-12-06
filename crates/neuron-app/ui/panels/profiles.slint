@@ -354,6 +354,7 @@ export component ProfilesMenu inherits VerticalLayout {
             Rectangle {}
             // the live signal this routing switches on
             if State.focused-app != "" && State.focused-app != "—" : Stat { label: "now"; value: State.focused-app; }
+            if (State.focused-app == "—" || State.focused-app == "") && State.focus-hint != "" : Mono { text: State.focus-hint; color: Theme.text-faint; }
         }
         // nothing to route to yet — reveal the whole apparatus only once a profile exists (no dead fields).
         // Only in the fully-empty state — with orphaned rules still listed below, "save a profile

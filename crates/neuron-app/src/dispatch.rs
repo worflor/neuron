@@ -1986,7 +1986,12 @@ fn post_status(weak: &slint::Weak<AppWindow>, status: &Arc<Mutex<LiveStatus>>) {
             st.set_hypershift_on(!snap.held_layers.is_empty());
             if !snap.focused_app.is_empty() {
                 st.set_focused_app(snap.focused_app.clone().into());
+                st.set_focus_hint("".into());
                 crate::glue::note_focused_app(&app, &snap.focused_app);
+            } else {
+                // Focus unknown: say why (on Linux, which agent this desktop is missing)
+                // instead of leaving a bare dash to guess at.
+                st.set_focus_hint(crate::focus_hint().into());
             }
             if !snap.last_trigger.is_empty() {
                 st.set_live_last_trigger(snap.last_trigger.clone().into());

@@ -294,6 +294,43 @@ fn shield_std_pipes() {
     }
 }
 
+
+/// Why the focused app is unknown, when it is: on Linux the answer needs a small agent —
+/// and which agent depends on the desktop. The hint is therefore built from what this
+/// session IS and what IS answering, never from a hard-coded desktop name: the desktop
+/// module knows what each family can be told, and this only adds the two states that are
+/// about neuron's own bundled agent (installed-but-not-loaded, XWayland-only coverage).
+#[cfg(target_os = "linux")]
+pub(crate) fn focus_hint() -> String {
+    let provider = neuron::desktop::focus_provider();
+    if provider != neuron::desktop::NONE && provider != neuron::desktop::X11 {
+        return String::new();
+    }
+    let session = neuron::desktop::Session::detect();
+    let bridge_installed = bridge_enable::bridge_installed();
+    const RELOGIN: &str =
+        "the bridge is installed but not running — GNOME loads extensions at shell start, so log out and back in";
+    const XWAYLAND_ONLY: &str =
+        "XWayland windows only — an agent for this desktop adds its native windows";
+    if session == neuron::desktop::Session::X11 {
+        return String::new(); // EWMH sees everything here; nothing to explain
+    }
+    match provider {
+        // Something IS answering, but only for XWayland clients: the truth is partial, and the
+        // user deserves to know which half works.
+        neuron::desktop::X11 => {
+            if bridge_installed { RELOGIN.into() } else { XWAYLAND_ONLY.into() }
+        }
+        // Nothing is answering: name the agent THIS desktop would need.
+        _ => session.agent_hint().to_string(),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn focus_hint() -> String {
+    String::new()
+}
+
 fn main() {
     #[cfg(windows)]
     shield_std_pipes();
@@ -386,6 +423,10 @@ fn main() {
     if !one_shot {
         post_shares_from_args();
     }
+    // Single-instance claim. On Windows this is the named mutex + show event. On Linux the
+    // stub below always claims: the real guard there is the shutdown `Listener` bind +
+    // `resident_answers()` probe at startup, which hands over before this point — so the
+    // "showed the running copy" path is Windows-only, and Linux second launches simply exit.
     let instance = if one_shot {
         None
     } else {
