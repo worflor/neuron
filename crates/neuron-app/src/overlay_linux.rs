@@ -1148,6 +1148,34 @@ fn glyph(ctx: &gtk::cairo::Context, g: WedgeGlyph, cx: f64, cy: f64, r: f64, k: 
             ctx.move_to(cx, cy + r * 0.72);
             ctx.line_to(cx, cy + r * 0.80);
         }
+        WedgeGlyph::Network => {
+            // wifi: nested arcs over a dot (the universal signal fan), opening upward.
+            let (ox, oy) = (cx, cy + r * 0.55);
+            ctx.arc(ox, oy, r * 0.14, 0.0, std::f64::consts::TAU);
+            ctx.move_to(ox + r * 0.40, oy);
+            ctx.arc(ox, oy, r * 0.40, std::f64::consts::TAU * 0.62, std::f64::consts::TAU * 0.88);
+            ctx.move_to(ox + r * 0.68, oy);
+            ctx.arc(ox, oy, r * 0.68, std::f64::consts::TAU * 0.62, std::f64::consts::TAU * 0.88);
+            ctx.move_to(ox + r * 0.96, oy);
+            ctx.arc(ox, oy, r * 0.96, std::f64::consts::TAU * 0.62, std::f64::consts::TAU * 0.88);
+        }
+        WedgeGlyph::Ethernet => {
+            // an RJ45 plug: a body with a little latch + two contact pins (the wired link).
+            let (l, t, rr, bm) = (cx - r * 0.45, cy - r * 0.40, cx + r * 0.45, cy + r * 0.40);
+            ctx.move_to(l, t);
+            ctx.line_to(rr, t);
+            ctx.line_to(rr, bm);
+            ctx.line_to(l, bm);
+            ctx.close_path();
+            for x in [cx - r * 0.15, cx + r * 0.15] {
+                ctx.move_to(x, bm);
+                ctx.line_to(x, bm + r * 0.22); // latch
+            }
+            for x in [cx - r * 0.20, cx + r * 0.20] {
+                ctx.move_to(x, t);
+                ctx.line_to(x, t - r * 0.22); // pins
+            }
+        }
         // Any other mark can only reach a weave surface, not a card; a card would show an empty
         // chip, so draw nothing rather than a wrong glyph. (The engine maps only the marks above.)
         _ => return,
@@ -1698,6 +1726,8 @@ fn card_glyph(g: WedgeGlyph) -> bool {
             | WedgeGlyph::Screen
             | WedgeGlyph::SidePlate
             | WedgeGlyph::Ask
+            | WedgeGlyph::Network
+            | WedgeGlyph::Ethernet
     )
 }
 
