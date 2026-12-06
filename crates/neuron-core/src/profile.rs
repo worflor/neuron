@@ -1598,7 +1598,7 @@ mod tests {
     }
 
     // The correspondence under test IS `is_empty()` vs `summary()` — no other spelling names it.
-    #[allow(clippy::assert_is_empty)]
+    #[allow(unknown_lints, clippy::assert_is_empty)]
     #[test]
     fn summary_names_a_gaming_only_profile() {
         // a profile that only captures host-side gaming suppression is NOT empty and must not
@@ -1613,7 +1613,7 @@ mod tests {
     }
 
     // See above: the test names the correspondence, so it asserts `is_empty()` directly.
-    #[allow(clippy::assert_is_empty)]
+    #[allow(unknown_lints, clippy::assert_is_empty)]
     #[test]
     fn summary_matches_is_empty() {
         // the invariant that keeps the sheet + CLI honest: "(empty)" appears IFF is_empty(). Each

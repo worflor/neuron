@@ -1193,6 +1193,7 @@ fn fake_clip() -> &'static Mutex<Option<FakeClip>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClipboardWriteError { Changed, Busy, Disarmed, WriteFailed, RollbackFailed }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "linux", allow(dead_code))] // `Busy` is constructed by the Windows/stub imps only; a Linux selection has no contention signal
 enum ImpWriteError { Changed, Busy, Disarmed, WriteFailed, RollbackFailed }
 
 fn read_clip_snapshot() -> (ClipState, u64) {
@@ -1333,6 +1334,7 @@ pub(crate) fn snapshot_for_action() -> Result<(Pocket, u64), &'static str> {
     }
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))] // only the Windows imp (and tests) consult it
 fn skip_clipboard_derivative(id: u32, present: &[u32]) -> Result<bool, ()> {
     // Metafile-pict blocks contain nested GDI handles, so copying their HGLOBAL bytes cannot carry them.
     match id {
@@ -1724,11 +1726,14 @@ mod imp {
         pocket: &Pocket,
         expected: u64,
         rollback: &Pocket,
-        _require_armed: bool,
+        require_armed: bool,
     ) -> Result<(), ImpWriteError> {
         // No contention signal exists here: an X11 selection is owned by the process that holds it,
         // and a data-control offer is served asynchronously. A write that fails is a write that
         // failed, and the rollback is the honest response.
+        if require_armed && !crate::action::input_armed() {
+            return Err(ImpWriteError::Disarmed);
+        }
         let current = crate::clipboard_linux::read_clip_state();
         if token(&current) != expected {
             return Err(ImpWriteError::Changed);

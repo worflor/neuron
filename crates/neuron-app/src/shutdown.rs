@@ -496,6 +496,7 @@ pub struct Instance;
 
 #[cfg(not(windows))]
 impl Instance {
+    #[allow(clippy::unnecessary_wraps)] // same Option signature as the Windows claim, which can refuse
     pub fn claim(_wait: std::time::Duration) -> Option<Self> {
         Some(Self)
     }

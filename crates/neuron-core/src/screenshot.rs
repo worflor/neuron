@@ -66,9 +66,9 @@ fn capture_resolved(target: CaptureTarget, window_rect: Option<Rect>, path: Opti
     if !crate::action::input_armed() { return "screenshot [disarmed]".into(); }
     if !clipboard && path.is_none() { return "screenshot: choose the clipboard or a PNG path".into(); }
     #[cfg(target_os = "linux")]
-    { let _ = window_rect; return crate::screenshot_linux::capture(target, path, clipboard); }
+    { let _ = window_rect; crate::screenshot_linux::capture(target, path, clipboard) }
     #[cfg(not(any(windows, target_os = "linux")))]
-    { let _ = (target, path, clipboard); return "screenshot: capture is unsupported on this platform".into(); }
+    { let _ = (target, path, clipboard); "screenshot: capture is unsupported on this platform".into() }
     #[cfg(windows)]
     {
         let rect = match target {
@@ -357,6 +357,7 @@ pub(crate) fn encode_png(pixels: &Pixels) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
+#[cfg(any(windows, test))] // only the Windows capture arm builds a DIB (tests pin its layout)
 fn to_dib(pixels: &Pixels) -> Option<Vec<u8>> {
     let (width, height) = (i32::try_from(pixels.width).ok()?, i32::try_from(pixels.height).ok()?);
     if pixels.bgra.len() != (pixels.width as usize).checked_mul(pixels.height as usize)?.checked_mul(4)? { return None; }

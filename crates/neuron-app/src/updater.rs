@@ -850,6 +850,7 @@ fn watch_session_end() {
 }
 
 #[cfg(not(windows))]
+#[allow(clippy::exit)] // before the event loop exists there is no orderly quit to ask for; the process must simply end
 fn watch_session_end() {
     let hooked = update::signals::on_termination(|| {
         clean_exit();

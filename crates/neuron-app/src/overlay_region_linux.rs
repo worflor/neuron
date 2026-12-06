@@ -46,7 +46,7 @@ const ESCAPE_KEYSYM: u32 = 0xFF1B;
 
 /// How long a selection may take before it is abandoned. Long enough for a deliberate drag, short enough
 /// that a lost button-up cannot leave the app showing a dimmed screen indefinitely.
-const TIMEOUT: Duration = Duration::from_secs(60);
+const TIMEOUT: Duration = Duration::from_mins(1);
 
 /// How long the caller waits for a reply, allowing for the toolkit thread being busy for a moment.
 /// Longer than [`TIMEOUT`], so the SELECTOR's own deadline is what ends a stuck selection rather than a
