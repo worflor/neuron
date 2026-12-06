@@ -227,7 +227,12 @@ pub fn capture(seconds: u64, only: Option<CanonicalPid>) -> Result<Option<Contro
     impl Cap {
         fn on_event(&self, ev: &neuron::controls::ControlEvent) {
             let Some(&(page, usage)) = ev.hits.first() else { return };
-            if (page, usage) == (0x09, 1) || self.only.is_some_and(|w| ev.pid != Some(w)) {
+            // ESC cancels (the contract): the Windows pump checks it before dispatch, but
+            // the Linux pump delivers the event first — exclude it here or ESC binds itself.
+            if (page, usage) == (0x09, 1)
+                || (page, usage) == (0x07, 0x29)
+                || self.only.is_some_and(|w| ev.pid != Some(w))
+            {
                 return;
             }
             let c = ControlRef { page, usage, pid: ev.pid };

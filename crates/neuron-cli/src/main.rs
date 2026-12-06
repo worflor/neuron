@@ -3090,11 +3090,13 @@ fn rumble_cmd(r: neuron::haptics::Rumble, ms: u64, tour: bool) -> Result<()> {
     } else {
         vec![(r, ms)]
     };
-    // Name what this platform's rumble cannot do (trigger motors on Linux) BEFORE the
-    // tour claims each motor in turn — a silent step reads as a dead motor.
+    // Name what this platform's rumble cannot do (trigger motors on Linux). The tour
+    // printed this before its per-motor claims above; for a one-shot rumble print it here.
     #[cfg(target_os = "linux")]
-    if let Some(reason) = steps.iter().find_map(|(step, _)| neuron::pad_rumble_linux::unfulfilled(step)) {
-        println!("  note: {reason}");
+    if !tour {
+        if let Some(reason) = steps.iter().find_map(|(step, _)| neuron::pad_rumble_linux::unfulfilled(step)) {
+            println!("  note: {reason}");
+        }
     }
     let total: u64 = steps.iter().map(|(_, ms)| ms).sum();
     for p in &pads {

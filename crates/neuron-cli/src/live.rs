@@ -53,7 +53,12 @@ pub fn app_running() -> Option<bool> {
     }
     // Bound first (like the app's own probe): an unbound socket has no address for the
     // pong to come back to, so the reply would time out even from a live resident.
-    let probe_path = std::env::temp_dir().join(format!("neuron-probe-{}.sock", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let probe_path = std::env::temp_dir().join(format!(
+        "neuron-probe-{}-{}.sock",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let _ = std::fs::remove_file(&probe_path);
     let Ok(socket) = UnixDatagram::bind(&probe_path) else {
         return None;

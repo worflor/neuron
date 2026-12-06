@@ -547,8 +547,6 @@ fn unreadable_pad_nodes(pads: &[Pad], enumerated: &[String]) -> Vec<String> {
     out
 }
 
-/// Whether a sysfs modalias lists a face-button or d-pad key code in its `k…` group
-/// (BTN_SOUTH `0x130`, BTN_NORTH `0x133`, BTN_DPAD_UP `0x220`, hex in the modalias).
 /// Whether the device publishes stick axes, from the world-readable
 /// `capabilities/abs` bitmask: word 0 (the LAST hex word sysfs prints) bit 0 = ABS_X,
 /// bit 1 = ABS_Y. The modalias `a…` group is packed range letters with no comma before
@@ -561,9 +559,11 @@ fn sysfs_abs_has_sticks(sysroot: &str) -> bool {
     let Some(word0) = mask.split_whitespace().next_back() else {
         return false;
     };
-    u64::from_str_radix(word0, 16).is_ok_and(|bits| bits & 0b11 == 0b11)
+    u64::from_str_radix(word0, 16).is_ok_and(|bits| bits & 0b11 != 0)
 }
 
+/// Whether a sysfs modalias lists a face-button or d-pad key code in its `k…` group
+/// (BTN_SOUTH `0x130`, BTN_NORTH `0x133`, BTN_DPAD_UP `0x220`, hex in the modalias).
 fn modalias_has_pad_button(modalias: &str) -> bool {
     let Some(kgroup) = modalias.split(",k").nth(1) else {
         return false;

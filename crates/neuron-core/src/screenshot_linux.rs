@@ -201,10 +201,19 @@ fn grab(target: CaptureTarget) -> Result<Vec<u8>, String> {
         Ok(bytes) => Ok(bytes),
         Err(tool_error) => {
             failures.push(tool_error);
-            portal_capture().map_err(|portal_error| {
-                failures.push(format!("portal: {portal_error}"));
-                failures.join("; ")
-            })
+            match portal_capture() {
+                // Full decode, same as the bridge arm: a header-valid but truncated PNG
+                // must not commit as a capture.
+                Ok(bytes) if crate::screenshot::png_to_pixels(&bytes).is_some() => Ok(bytes),
+                Ok(_) => {
+                    failures.push("portal: returned an image this build cannot decode".into());
+                    Err(failures.join("; "))
+                }
+                Err(portal_error) => {
+                    failures.push(format!("portal: {portal_error}"));
+                    Err(failures.join("; "))
+                }
+            }
         }
     }
 }

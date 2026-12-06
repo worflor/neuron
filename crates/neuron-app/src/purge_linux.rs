@@ -150,13 +150,17 @@ pub fn run_purge_and_log() -> String {
             // Stop EVERY scope actually found: a mixed session (user daemon + stale
             // system one) needs both commands — stopping one and reporting "stopped"
             // would leave the other conflicting daemon running.
-            let scopes: Vec<bool> = [
-                conflict.detail.contains("system scope"),
-                conflict.detail.contains("user scope"),
-            ]
-            .into_iter()
-            .filter(|system_scoped| *system_scoped || !conflict.detail.contains("user scope") && !conflict.detail.contains("system scope"))
-            .collect();
+            // Each entry is "is system-scoped": present scopes only, defaulting to the user stop.
+            let mut scopes: Vec<bool> = Vec::new();
+            if conflict.detail.contains("system scope") {
+                scopes.push(true);
+            }
+            if conflict.detail.contains("user scope") {
+                scopes.push(false);
+            }
+            if scopes.is_empty() {
+                scopes.push(false);
+            }
             for system_scoped in scopes {
                 // The scope decides the only command that can work: a packaged daemon is a SYSTEM
                 // unit on every current distro, and `--user` on it exits 5 ("unit not found").

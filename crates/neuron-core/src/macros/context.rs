@@ -286,9 +286,15 @@ fn explorer_path(app: Option<&str>, title: Option<&str>) -> Option<std::path::Pa
         "xterm", "st", "nautilus", "dolphin", "thunar", "pcmanfm", "nemo", "caja",
     ];
     let app_id = app.unwrap_or(&window.app_id).to_ascii_lowercase();
-    // Token match, not substring: "st" must not admit Steam or System Settings.
+    // Short names match by token only ("st" must not admit Steam or System Settings);
+    // longer names substring-match so `gnome-terminal-server` finds "gnome-terminal".
     let tokens: Vec<&str> = app_id.split(['.', '-', '_']).collect();
-    if !CWD_APPS.iter().any(|known| app_id == *known || tokens.contains(known)) {
+    let known_match = |known: &&str| {
+        app_id == *known
+            || tokens.iter().any(|token| token == known)
+            || (known.len() > 2 && app_id.contains(known))
+    };
+    if !CWD_APPS.iter().any(known_match) {
         return None;
     }
     let cwd = std::fs::read_link(format!("/proc/{}/cwd", window.pid)).ok()?;

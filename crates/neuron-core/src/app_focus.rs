@@ -99,6 +99,9 @@ impl AppFocusSwitch {
         }
     }
 
+    /// Legacy probe (test callers): `None` preserves `last` (no unknown edge) — deliberately
+    /// unlike [`poll_edge_with`](Self::poll_edge_with), where Absent clears it. The live
+    /// dispatch path uses `poll_edge`; this remains only for the older test surface.
     pub fn poll_with(&mut self, mut foreground: impl FnMut() -> Option<String>) -> Option<String> {
         if self.last_check.elapsed() < self.interval {
             return None;

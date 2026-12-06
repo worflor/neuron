@@ -621,7 +621,7 @@ mod platform {
             // later. One probe at bind time would leave the successor listenerless for
             // life, so re-probe a few times before concluding a live owner holds it.
             let mut bound = None;
-            for _ in 0..4 {
+            for attempt in 0..4 {
                 if path.exists() && !answers_ping(path) {
                     let _ = std::fs::remove_file(path);
                 }
@@ -630,7 +630,10 @@ mod platform {
                         bound = Some(bound_socket);
                         break;
                     }
-                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(150)),
+                    Err(_) if attempt < 3 => {
+                        std::thread::sleep(std::time::Duration::from_millis(150))
+                    }
+                    Err(_) => break,
                 }
             }
             let Some(bound) = bound else { return Self::dead() };

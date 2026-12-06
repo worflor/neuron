@@ -142,7 +142,12 @@ mod linux_ambient {
             // TYPE being wayland, not on an "X11" label: a bare X11 session with
             // XDG_SESSION_TYPE unset (startx) still grabs, and XOpenDisplay simply fails
             // honestly where no server answers.
-            if std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland") {
+            // Same session test the desktop detector uses: type (any case) or a live
+            // WAYLAND_DISPLAY both mean the X root is not the desktop.
+            let wayland = std::env::var("XDG_SESSION_TYPE")
+                .is_ok_and(|v| v.eq_ignore_ascii_case("wayland"))
+                || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty());
+            if wayland {
                 return None;
             }
             let x = crate::app::X11::open()?;

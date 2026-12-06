@@ -714,6 +714,7 @@ pub fn listen_passive(
     seconds: Option<u64>,
     stop: &std::sync::atomic::AtomicBool,
     _esc_stops: bool,
+    _on_event: impl FnMut(&ControlEvent),
     mut on_tick: impl FnMut() -> std::time::Duration,
 ) {
     use std::time::Instant;
