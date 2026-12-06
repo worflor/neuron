@@ -998,6 +998,9 @@ mod tests {
     /// returns the same value the slow path computed rather than something stale or empty.
     #[test]
     fn a_memoized_read_agrees_with_the_fresh_one() {
+        // foreground_app() probes the desktop chain (bridge present included): take the
+        // seam lock so its pings cannot land in another module's recording transport.
+        let _guard = crate::testkit::seam_lock();
         super::forget_foreground_memo();
         let fresh = super::foreground_app();
         let memoized = super::foreground_app();
@@ -1016,6 +1019,7 @@ mod tests {
 
     #[test]
     fn clearing_the_memo_forces_a_working_re_query() {
+        let _guard = crate::testkit::seam_lock();
         let first = super::foreground_app();
         super::forget_foreground_memo();
         let after = super::foreground_app();
