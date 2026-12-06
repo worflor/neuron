@@ -118,8 +118,7 @@ fn enabled() -> bool {
         }
     }
     call("GetExtensionInfo", EXTENSION)
-        .map(|answer| enabled_by_shell(&answer))
-        .unwrap_or(false)
+        .is_ok_and(|answer| enabled_by_shell(&answer))
 }
 
 /// `gnome-extensions info` answers a small report, and this asks for the `Enabled:` line by name.
@@ -148,8 +147,7 @@ pub(crate) fn enabled_by_shell(answer: &str) -> bool {
     // Everything up to the next key, so a `state` or `name` field cannot be read as the answer.
     let value = rest
         .split_once(',')
-        .map(|(value, _)| value)
-        .unwrap_or(rest);
+        .map_or(rest, |(value, _)| value);
     value.contains("true")
 }
 

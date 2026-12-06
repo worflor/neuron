@@ -80,7 +80,7 @@ impl LayerShell {
         LOADED.get_or_init(|| {
             // SAFETY: null-terminated literal names; a successful handle lives for the process
             // (RTLD_LAZY + no dlclose, matching how app.rs holds libX11).
-            let lib = [b"libgtk-layer-shell.so.0\0".as_ptr(), b"libgtk-layer-shell.so\0".as_ptr()]
+            let lib = [c"libgtk-layer-shell.so.0".as_ptr(), c"libgtk-layer-shell.so".as_ptr()]
                 .iter()
                 .find_map(|name| {
                     let handle = unsafe { libc::dlopen(name.cast(), libc::RTLD_LAZY) };
@@ -221,10 +221,8 @@ fn top_margin(edge: Edge, margin: i32) -> i32 {
     }
 }
 
-fn bottom_margin(edge: Edge, _margin: i32) -> i32 {
-    match edge {
-        _ => 0,
-    }
+fn bottom_margin(_edge: Edge, _margin: i32) -> i32 {
+    0
 }
 
 fn left_margin(edge: Edge, margin: i32) -> i32 {

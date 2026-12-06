@@ -80,6 +80,8 @@ const WEAVE: i32 = 900;
 /// X11 popup placement gives the notification column, and the margin the compositor clamps to the
 /// output when the screen is too small to honour it.
 const LAYER_MARGIN: i32 = 40;
+// `From` is not const, so a const initializer keeps the cast.
+#[allow(clippy::cast_lossless)]
 const WEAVE_CENTER: f64 = WEAVE as f64 / 2.0;
 
 enum Cmd {
@@ -110,8 +112,9 @@ enum Visibility {
 fn visibility_of(cmd: &Cmd) -> Visibility {
     match cmd {
         Cmd::End | Cmd::Quit => Visibility::Lower,
-        Cmd::Push(_) | Cmd::Hint(_) | Cmd::Recognized(_) => Visibility::Raise,
-        Cmd::Begin(_) | Cmd::Stack(..) => Visibility::Raise,
+        Cmd::Push(_) | Cmd::Hint(_) | Cmd::Recognized(_) | Cmd::Begin(_) | Cmd::Stack(..) => {
+            Visibility::Raise
+        }
     }
 }
 
@@ -186,8 +189,8 @@ struct Frame {
     notification_mode: u8,
     tail: u32,
     top_corner: bool,
-    /// the animation frame, for the same breath curve the Windows renderer ticks.
-    frame: u32,
+    /// the animation tick, for the same breath curve the Windows renderer ticks.
+    tick: u32,
 }
 
 /// Make this window transparent to the pointer, on every backend.
@@ -319,8 +322,8 @@ impl Surface {
             // other callback in this app is walled the same way; this one was not.
             let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut frame = draw_frame.borrow_mut();
-                frame.frame = frame.frame.wrapping_add(1);
-                draw(ctx, &frame, h as f64);
+                frame.tick = frame.tick.wrapping_add(1);
+                draw(ctx, &frame, f64::from(h));
             }));
             if drawn.is_err() {
                 eprintln!("[neuron] an overlay frame failed to draw; the surface keeps its last one");
@@ -540,10 +543,8 @@ fn pump() {
                     surface.window.hide();
                 }
             }
-            if all.contains_key(&id) {
-                if let Some(surface) = all.get_mut(&id) {
-                    surface.apply(cmd);
-                }
+            if let Some(surface) = all.get_mut(&id) {
+                surface.apply(cmd);
             } else {
                 let monitor_h = gtk::gdk::Display::default()
                     .and_then(|display| display.primary_monitor().or_else(|| display.monitor(0)))
@@ -654,12 +655,12 @@ fn record(cmd: &Cmd) {
             frame.mode = Some(mode.clone());
             frame.top_corner = column;
         }
-        Cmd::Push(points) => frame.points = points.clone(),
-        Cmd::Hint(hint) => frame.hint = hint.clone(),
+        Cmd::Push(points) => frame.points.clone_from(points),
+        Cmd::Hint(hint) => frame.hint.clone_from(hint),
         Cmd::Recognized(hit) => frame.recognized = Some(*hit),
         Cmd::Stack(slots, mode, _, digest, tail) => {
             frame.mode = Some(WeaveMode::NotifyStack);
-            frame.slots = slots.clone();
+            frame.slots.clone_from(slots);
             frame.notification_mode = *mode;
             frame.digest = Some(digest.clone());
             frame.tail = *tail;
@@ -897,12 +898,12 @@ fn track_bar(
     let (x0, x1) = (x0.min(x1), x0.max(x1));
     let h = 3.0;
     ctx.set_source_rgba(accent.0, accent.1, accent.2, 0.16);
-    round_rect(ctx, (x0 + x1) * 0.5, y, (x1 - x0) * 0.5, h * 0.5, h * 0.5);
+    round_rect(ctx, f64::midpoint(x0, x1), y, (x1 - x0) * 0.5, h * 0.5, h * 0.5);
     let _ = ctx.fill();
     let fx = x0 + (x1 - x0) * fill.clamp(0.0, 1.0);
     if fx > x0 + 0.5 {
         ctx.set_source_rgba(accent.0, accent.1, accent.2, 0.9);
-        round_rect(ctx, (x0 + fx) * 0.5, y, (fx - x0) * 0.5, h * 0.5, h * 0.5);
+        round_rect(ctx, f64::midpoint(x0, fx), y, (fx - x0) * 0.5, h * 0.5, h * 0.5);
         let _ = ctx.fill();
     }
     if prev_fill >= 0.0 {
@@ -1080,7 +1081,7 @@ fn glyph(ctx: &gtk::cairo::Context, g: WedgeGlyph, cx: f64, cy: f64, r: f64, k: 
             // Brightness: a disc with radiating rays.
             ctx.arc(cx, cy, r * 0.38, 0.0, std::f64::consts::TAU);
             for i in 0..8 {
-                let a = i as f64 * std::f64::consts::FRAC_PI_4;
+                let a = f64::from(i) * std::f64::consts::FRAC_PI_4;
                 ctx.move_to(cx + a.cos() * r * 0.58, cy + a.sin() * r * 0.58);
                 ctx.line_to(cx + a.cos() * r * 0.96, cy + a.sin() * r * 0.96);
             }
@@ -1133,8 +1134,8 @@ fn glyph(ctx: &gtk::cairo::Context, g: WedgeGlyph, cx: f64, cy: f64, r: f64, k: 
             round_rect(ctx, cx, cy, r * 0.82, r * 0.56, 2.5);
             for (i, j) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                 let (dx, dy) = (
-                    cx + (i as f64 - 0.5) * r * 0.44,
-                    cy + (j as f64 - 0.5) * r * 0.28,
+                    cx + (f64::from(i) - 0.5) * r * 0.44,
+                    cy + (f64::from(j) - 0.5) * r * 0.28,
                 );
                 ctx.rectangle(dx - r * 0.10, dy - r * 0.08, r * 0.20, r * 0.16);
             }
@@ -1239,12 +1240,12 @@ fn draw_stack_card(
     let pop = (slot.scale - 1.0).max(0.0);
     let breath =
         (0.82 + 0.18 * neuron::effects::breathe_shape(frame as f32 * 0.05)) * (1.0 + pop * 2.5);
-    let grow = pop as f64 * 6.0;
+    let grow = f64::from(pop) * 6.0;
     let (shape, body) = card_shape(ctx, slot);
     let lay = crate::notifs::card_layout(shape);
     let hh = (h * 0.5).max(8.0) + grow;
     let hw = STACK_HALF - 1.0 + grow;
-    card_frame(ctx, cx, cy, hw, hh, ACCENT, breath as f64, slot.panel, f64::from(a));
+    card_frame(ctx, cx, cy, hw, hh, ACCENT, f64::from(breath), slot.panel, f64::from(a));
     let top = cy - hh;
     let chip_x = cx - hw + f64::from(crate::notifs::CHIP_DX);
     let tx = cx - hw + f64::from(crate::notifs::TEXT_DX);
@@ -1374,7 +1375,7 @@ fn draw_digest_card(
         STACK_HALF - 1.0,
         DIGEST_H * 0.5,
         ACCENT,
-        breath as f64,
+        f64::from(breath),
         true,
         a,
     );
@@ -1412,7 +1413,7 @@ fn draw_tail_pill(ctx: &gtk::cairo::Context, cx: f64, cy: f64, frame: u32, n: u3
         STACK_HALF - 1.0,
         STACK_TAIL_H * 0.5,
         ACCENT,
-        breath as f64,
+        f64::from(breath),
         false,
         1.0,
     );
@@ -1439,25 +1440,25 @@ fn draw_notify_stack(ctx: &gtk::cairo::Context, frame: &Frame, h: f64) {
             } else {
                 anchor - DIGEST_H * 0.5
             };
-            draw_digest_card(ctx, cx, cy, frame.frame, digest);
+            draw_digest_card(ctx, cx, cy, frame.tick, digest);
             return;
         }
     }
     let mut deepest = 0.0f64;
     for slot in &frame.slots {
         let (shape, _) = card_shape(ctx, slot);
-        let full = crate::notifs::card_layout(shape).height as f64;
-        let card_h = full * (1.0 - slot.collapse.clamp(0.0, 1.0) as f64);
-        deepest = deepest.max(slot.y as f64 + card_h);
+        let full = f64::from(crate::notifs::card_layout(shape).height);
+        let card_h = full * (1.0 - f64::from(slot.collapse.clamp(0.0, 1.0)));
+        deepest = deepest.max(f64::from(slot.y) + card_h);
         if slot.alpha <= 0.004 {
             continue;
         }
         let cy = if top_corner {
-            anchor + slot.y as f64 + card_h * 0.5
+            anchor + f64::from(slot.y) + card_h * 0.5
         } else {
-            anchor - slot.y as f64 - card_h * 0.5
+            anchor - f64::from(slot.y) - card_h * 0.5
         };
-        draw_stack_card(ctx, cx, cy, card_h, frame.frame, slot);
+        draw_stack_card(ctx, cx, cy, card_h, frame.tick, slot);
     }
     if frame.tail > 0 {
         let pill_cy = if top_corner {
@@ -1465,7 +1466,7 @@ fn draw_notify_stack(ctx: &gtk::cairo::Context, frame: &Frame, h: f64) {
         } else {
             anchor - deepest - STACK_CARD_GAP - STACK_TAIL_H * 0.5
         };
-        draw_tail_pill(ctx, cx, pill_cy, frame.frame, frame.tail);
+        draw_tail_pill(ctx, cx, pill_cy, frame.tick, frame.tail);
     }
 }
 
@@ -1663,9 +1664,9 @@ fn draw_weave(ctx: &gtk::cairo::Context, frame: &Frame) {
         ctx.set_source_rgba(ACCENT.0, ACCENT.1, ACCENT.2, 0.16);
         ctx.set_line_width(12.0);
         ctx.new_path();
-        ctx.move_to(WEAVE_CENTER + x as f64, WEAVE_CENTER + y as f64);
+        ctx.move_to(WEAVE_CENTER + f64::from(x), WEAVE_CENTER + f64::from(y));
         for &(x, y) in frame.points.iter().skip(1) {
-            ctx.line_to(WEAVE_CENTER + x as f64, WEAVE_CENTER + y as f64);
+            ctx.line_to(WEAVE_CENTER + f64::from(x), WEAVE_CENTER + f64::from(y));
         }
         let _ = ctx.stroke_preserve();
         ctx.set_source_rgba(ACCENT.0, ACCENT.1, ACCENT.2, 0.94);
@@ -1918,8 +1919,7 @@ mod tests {
     fn overlay_render_harness() {
         use crate::overlay::{WedgeView, Tone};
         let dir = std::env::var_os("NEURON_OVERLAY_SHOTS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("/tmp/neuron-overlay"));
+            .map_or_else(|| std::path::PathBuf::from("/tmp/neuron-overlay"), std::path::PathBuf::from);
         std::fs::create_dir_all(&dir).expect("shot dir");
 
         let save = |name: &str, w: i32, h: i32, f: &dyn Fn(&gtk::cairo::Context)| {
@@ -1930,7 +1930,7 @@ mod tests {
                 // A stand-in for what the overlay actually sits on: a mid-dark game frame, not
                 // transparency. The cards are translucent by design, and reviewing them over black
                 // would flatter them.
-                let sky = gtk::cairo::LinearGradient::new(0.0, 0.0, 0.0, h as f64);
+                let sky = gtk::cairo::LinearGradient::new(0.0, 0.0, 0.0, f64::from(h));
                 sky.add_color_stop_rgb(0.0, 0.16, 0.19, 0.24);
                 sky.add_color_stop_rgb(1.0, 0.07, 0.08, 0.11);
                 ctx.set_source(&sky).expect("gradient");
@@ -1972,7 +1972,7 @@ mod tests {
             fill: -1.0,
             prev_fill: -1.0,
             y: 96.0,
-            ..ranged.clone()
+            ..ranged
         };
         let ask = NotifySlot {
             ident: "ask".into(),
@@ -1986,7 +1986,7 @@ mod tests {
             panel: false,
             is_ask: true,
             y: 176.0,
-            ..ranged.clone()
+            ..ranged
         };
         let mut column = Frame {
             mode: Some(WeaveMode::NotifyStack),
@@ -1994,7 +1994,7 @@ mod tests {
             notification_mode: 0,
             tail: 2,
             top_corner: true,
-            frame: 12,
+            tick: 12,
             ..Frame::default()
         };
         column.slots[0].scale = 1.06;
@@ -2023,7 +2023,7 @@ mod tests {
             notification_mode: 2,
             tail: 0,
             top_corner: true,
-            frame: 30,
+            tick: 30,
             ..Frame::default()
         };
         save("notify-digest.png", COLUMN_W, 140, &|ctx| {
@@ -2089,11 +2089,11 @@ mod tests {
                 fans: Vec::new(),
             }),
             points: vec![(-40.0, 10.0), (0.0, 40.0), (60.0, 20.0)],
-            frame: 20,
+            tick: 20,
             ..Frame::default()
         };
         save("weave-radial.png", WEAVE, WEAVE, &|ctx| {
-            draw(ctx, &radial, WEAVE as f64);
+            draw(ctx, &radial, f64::from(WEAVE));
         });
 
         // THE DIAL and the ASK WHEEL.
@@ -2106,11 +2106,11 @@ mod tests {
                 mic: false,
                 muted: false,
             }),
-            frame: 8,
+            tick: 8,
             ..Frame::default()
         };
         save("weave-dial.png", WEAVE, WEAVE, &|ctx| {
-            draw(ctx, &dial, WEAVE as f64);
+            draw(ctx, &dial, f64::from(WEAVE));
         });
         let wheel = Frame {
             mode: Some(WeaveMode::Ask {
@@ -2118,11 +2118,11 @@ mod tests {
                 options: vec!["default".into(), "sniper".into(), "chill".into()],
                 detail: "the macro asked".into(),
             }),
-            frame: 8,
+            tick: 8,
             ..Frame::default()
         };
         save("weave-ask.png", WEAVE, WEAVE, &|ctx| {
-            draw(ctx, &wheel, WEAVE as f64);
+            draw(ctx, &wheel, f64::from(WEAVE));
         });
     }
 

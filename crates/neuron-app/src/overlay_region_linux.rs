@@ -76,16 +76,15 @@ pub fn select_region() -> Option<Rect> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(reply);
-    match answer.recv_timeout(wait()) {
-        Ok(rect) => rect,
-        Err(_) => {
-            // Drop the request so a late reply has nowhere to go, and take the selector down with it.
-            requests()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
-            None
-        }
+    if let Ok(rect) = answer.recv_timeout(wait()) {
+        rect
+    } else {
+        // Drop the request so a late reply has nowhere to go, and take the selector down with it.
+        requests()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        None
     }
 }
 
@@ -161,8 +160,8 @@ fn run_selector() -> Option<Rect> {
     } else {
         monitors
     };
-    let left = monitors.iter().map(|m| m.x()).min().unwrap_or(0);
-    let top = monitors.iter().map(|m| m.y()).min().unwrap_or(0);
+    let left = monitors.iter().map(gtk::Allocation::x).min().unwrap_or(0);
+    let top = monitors.iter().map(gtk::Allocation::y).min().unwrap_or(0);
     let right = monitors.iter().map(|m| m.x() + m.width()).max().unwrap_or(0);
     let bottom = monitors.iter().map(|m| m.y() + m.height()).max().unwrap_or(0);
     window.set_default_size(right - left, bottom - top);
@@ -278,7 +277,7 @@ fn run_selector() -> Option<Rect> {
             move_area.queue_draw();
         });
         let end_state = state.clone();
-        let end_area = area.clone();
+        let end_area = area;
         drag.connect_drag_end(move |_, x, y| {
             let mut state = end_state.borrow_mut();
             if let Some((ax, ay)) = state.anchor.take() {
@@ -338,7 +337,7 @@ impl State {
         let text = format!("{w_px} × {h_px}");
         ctx.select_font_face("Sans", gtk::cairo::FontSlant::Normal, gtk::cairo::FontWeight::Bold);
         ctx.set_font_size(13.0);
-        let Ok(extents) = ctx.text_extents(&text) else { return };
+        let Ok(extents) = ctx.text_extents(text.as_str()) else { return };
         // Keep the label inside the selection: a readout outside it would land in the dimmed area and read
         // as part of the desktop rather than as part of the selection.
         let pad = 6.0;
@@ -351,11 +350,11 @@ impl State {
             (y + h - box_h - 8.0).max(y + 8.0)
         };
         ctx.set_source_rgba(0.0, 0.0, 0.0, 0.72);
-        let _ = ctx.rectangle(bx, by, box_w, box_h);
+        ctx.rectangle(bx, by, box_w, box_h);
         let _ = ctx.fill();
         ctx.set_source_rgba(1.0, 1.0, 1.0, 0.95);
         ctx.move_to(bx + pad - extents.x_bearing(), by + pad - extents.y_bearing());
-        let _ = ctx.show_text(&text);
+        let _ = ctx.show_text(text.as_str());
     }
 
     /// The pre-drag hint, because an empty screen with no explanation is the classic bad affordance.
@@ -363,15 +362,15 @@ impl State {
         let text = "drag to select · esc to cancel";
         ctx.select_font_face("Sans", gtk::cairo::FontSlant::Normal, gtk::cairo::FontWeight::Normal);
         ctx.set_font_size(15.0);
-        let Ok(extents) = ctx.text_extents(&text) else { return };
+        let Ok(extents) = ctx.text_extents(text) else { return };
         let bx = (w - extents.width()) / 2.0;
         let by = h / 2.0;
         ctx.set_source_rgba(0.0, 0.0, 0.0, 0.72);
-        let _ = ctx.rectangle(bx - 14.0, by - 6.0, extents.width() + 28.0, extents.height() + 12.0);
+        ctx.rectangle(bx - 14.0, by - 6.0, extents.width() + 28.0, extents.height() + 12.0);
         let _ = ctx.fill();
         ctx.set_source_rgba(1.0, 1.0, 1.0, 0.92);
         ctx.move_to(bx - extents.x_bearing(), by - extents.y_bearing());
-        let _ = ctx.show_text(&text);
+        let _ = ctx.show_text(text);
     }
 }
 

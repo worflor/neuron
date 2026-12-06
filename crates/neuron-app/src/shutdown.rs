@@ -295,8 +295,7 @@ mod platform {
     fn send_request(path: &Path) -> bool {
         UnixDatagram::unbound()
             .and_then(|socket| socket.send_to(REQUEST_SHUTDOWN, path))
-            .map(|sent| sent == REQUEST_SHUTDOWN.len())
-            .unwrap_or(false)
+            .is_ok_and(|sent| sent == REQUEST_SHUTDOWN.len())
     }
 
     #[cfg(test)]
@@ -417,15 +416,15 @@ pub(crate) fn install_terminators() {
     }
     unsafe {
         let mut mask: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut mask);
+        libc::sigemptyset(&raw mut mask);
         let action = libc::sigaction {
-            sa_sigaction: on_terminate as libc::sighandler_t,
+            sa_sigaction: on_terminate as *const () as libc::sighandler_t,
             sa_mask: mask,
             sa_flags: 0,
             sa_restorer: None,
         };
         for sig in [libc::SIGTERM, libc::SIGINT] {
-            libc::sigaction(sig, &action, std::ptr::null_mut());
+            libc::sigaction(sig, &raw const action, std::ptr::null_mut());
         }
     }
 }

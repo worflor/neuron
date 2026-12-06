@@ -1262,7 +1262,7 @@ mod tests {
         assert_eq!(host_paint_disabled_devices(), vec!["unit-a".to_string()]);
         set_host_paint_device("unit-a", true);
         assert!(host_paint_device_enabled("unit-a"));
-        assert!(host_paint_disabled_devices().is_empty());
+        assert_eq!(host_paint_disabled_devices().len(), 0);
     }
 
     /// `host_base_always_wins` persists both ways.

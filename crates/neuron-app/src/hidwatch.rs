@@ -105,7 +105,7 @@ static SEED_PENDING: AtomicUsize = AtomicUsize::new(0);
 /// would ever notice). Saturating makes the worst case "an extra call does nothing", and only the
 /// real 1→0 transition ever signals.
 fn seed_done() {
-    let prev = SEED_PENDING.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+    let prev = SEED_PENDING.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
         Some(n.saturating_sub(1))
     });
     if prev == Ok(1) {

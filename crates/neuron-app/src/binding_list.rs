@@ -119,7 +119,7 @@ mod tests {
         let shrunk = select(&rows, "", 99, None);
         assert_eq!(shrunk.number, 0);
         assert_eq!(shrunk.indices, (0..8).collect::<Vec<i32>>());
-        assert!(select(&rows, "missing", 1, None).indices.is_empty());
+        assert_eq!(select(&rows, "missing", 1, None).indices.len(), 0);
     }
 
     #[test]

@@ -111,14 +111,15 @@ pub fn conflict_report() -> String {
 /// The report itself, over conflicts already found — so ONE scan can produce both the report and the
 /// decision, and the two cannot disagree.
 fn report_of(found: &[Conflict]) -> String {
+    use std::fmt::Write as _;
     if found.is_empty() {
         return "no Linux-side Razer owners conflict with neuron".into();
     }
     let mut out = String::new();
     for conflict in found {
-        out.push_str(&format!("found {}: {}", conflict.what, conflict.detail));
+        let _ = write!(out, "found {}: {}", conflict.what, conflict.detail);
         if let Some(remedy) = conflict.remedy {
-            out.push_str(&format!(" — {remedy}"));
+            let _ = write!(out, " — {remedy}");
         }
         out.push('\n');
     }
@@ -158,11 +159,13 @@ pub fn run_purge_and_log() -> String {
             }
             argv.extend(["stop".to_string(), "openrazer-daemon".to_string()]);
             match neuron::ipc::run("systemctl", &argv, STOP_TIMEOUT) {
-                Ok(_) => lines.push(format!("stopped the openrazer daemon ({stop_command})")),
+                Ok(_) => {
+                    lines.push(format!("stopped the openrazer daemon ({stop_command})"));
+                }
                 Err(why) => {
                     lines.push(format!(
                         "could not stop openrazer-daemon ({why}); stop it manually: {stop_command}"
-                    ))
+                    ));
                 }
             }
         }
@@ -187,7 +190,7 @@ mod tests {
     #[test]
     fn conflict_report_is_total_and_honest() {
         let report = conflict_report();
-        assert!(!report.is_empty());
+        assert_ne!(report.len(), 0);
         assert!(
             report.starts_with("found ") || report.starts_with("no Linux-side"),
             "report begins with a claim: {report}"

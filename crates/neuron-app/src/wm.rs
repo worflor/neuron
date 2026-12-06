@@ -570,6 +570,8 @@ fn live_stone(key: &str) -> Option<Anchor> {
 
 /// Every live anchor, read out under the lock and checked outside it. Order is arbitrary.
 fn live_stones() -> Vec<Anchor> {
+    // The intermediate Vec is load-bearing: the stones lock must drop before the OS calls below.
+    #[allow(clippy::needless_collect)]
     let anchors: Vec<Anchor> = stones()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

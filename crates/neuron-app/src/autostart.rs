@@ -441,7 +441,7 @@ fn set_unit(enabled: bool, exe: &std::path::Path) -> String {
     // that has stopped answering is a broken session rather than a slow one.
     let enabling = neuron::ipc::run(
         "systemctl",
-        &["--user".to_string(), verb.to_string(), unit.clone()],
+        &["--user".to_string(), verb.to_string(), unit],
         SYSTEMCTL_TIMEOUT,
     );
     let _ = neuron::ipc::run(

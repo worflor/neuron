@@ -120,7 +120,7 @@ fn shot() {
 
 fn save_snapshot(app: &AppWindow, path: &str) {
     let shot = app.window().take_snapshot().unwrap();
-    let rgb: Vec<u8> = shot.as_bytes().chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let rgb: Vec<u8> = shot.as_bytes().as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
     image::save_buffer(path, &rgb, shot.width(), shot.height(), image::ColorType::Rgb8).unwrap();
 }
 

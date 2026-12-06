@@ -2170,7 +2170,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     // owners that CAN conflict (openrazer). Runs the scan + scoped stop and shows
                     // the exact report.
                     let msg = crate::purge_linux::run_purge_and_log();
-                    st.set_purge_status(msg.clone().into());
+                    st.set_purge_status(msg.into());
                     st.set_status_line("checked for Linux-side Razer owners".into());
                 }
                 #[cfg(not(any(windows, target_os = "linux")))]
@@ -11944,7 +11944,7 @@ mod macro_canvas_tests {
         let MacroNode::Ask { no, .. } = &t2[1] else {
             panic!("ask");
         };
-        assert!(no.is_empty());
+        assert_eq!(no.len(), 0);
     }
 
     #[test]

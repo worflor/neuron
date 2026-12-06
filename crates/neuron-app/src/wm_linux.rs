@@ -73,7 +73,7 @@ fn innermost_at(windows: &[Window], x: i32, y: i32) -> Option<&Window> {
         .min_by_key(|window| {
             window.rect.map_or((i64::MAX, i64::MAX), |(left, top, right, bottom)| {
                 (
-                    ((right - left) as i64) * ((bottom - top) as i64),
+                    (i64::from(right - left)) * (i64::from(bottom - top)),
                     window.id as i64,
                 )
             })
@@ -497,7 +497,7 @@ mod tests {
         let dialog = window(2, Some((800, 400, 1200, 700)));
         let tiny_elsewhere = window(3, Some((10, 10, 20, 20)));
         let no_rect = window(4, None);
-        let desktop = vec![app.clone(), dialog.clone(), tiny_elsewhere.clone(), no_rect.clone()];
+        let desktop = vec![app, dialog, tiny_elsewhere, no_rect.clone()];
 
         // Inside both the app and the dialog: the smaller one is on top, so the dialog is the pick.
         assert_eq!(innermost_at(&desktop, 900, 500).map(|w| w.id), Some(2));
@@ -525,7 +525,7 @@ mod tests {
         assert_eq!(friendly_title(&blank), "kitty", "the app id is better than a blank title");
         let nothing = Window { id: 3, ..Window::default() };
         assert_eq!(friendly_title(&nothing), "window");
-        assert!(!friendly_title(&nothing).is_empty());
+        assert_ne!(friendly_title(&nothing), "");
     }
 
     #[test]
@@ -538,7 +538,7 @@ mod tests {
             backend.toggle_topmost(1).unwrap_err(),
             backend.summon_to(1, (10, 10)).unwrap_err(),
         ] {
-            assert!(!error.is_empty());
+            assert_ne!(error, "");
         }
     }
 }

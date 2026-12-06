@@ -216,7 +216,7 @@ impl Tray {
         EVENT_WAKE.with(|slot| *slot.borrow_mut() = Some(Box::new(wake)));
         // The channel was created in `build` (shared with the Wayland chord watcher); clone the
         // sender for the OS-side handlers this wires up.
-        let tx = self.channel.borrow_mut().take().expect("install_wake runs once");
+        let Some(tx) = self.channel.borrow_mut().take() else { return }; // install_wake runs once
         let menu_tx = tx.clone();
         MenuEvent::set_event_handler(Some(move |ev| {
             if menu_tx.try_send(QueuedEvent::Menu(ev)).is_ok() {
@@ -570,13 +570,13 @@ mod tests {
             Some(TrayAction::Open)
         ));
         // Bare modifiers are not a chord.
-        assert!(matches!(chord_action(&[(0x07, 0xE0), (0x07, 0xE2)]), None));
+        assert!(chord_action(&[(0x07, 0xE0), (0x07, 0xE2)]).is_none());
         // A letter without both modifiers is typing, not a chord.
-        assert!(matches!(chord_action(&[(0x07, 0x0B)]), None));
-        assert!(matches!(chord_action(&[(0x07, 0xE0), (0x07, 0x0B)]), None));
+        assert!(chord_action(&[(0x07, 0x0B)]).is_none());
+        assert!(chord_action(&[(0x07, 0xE0), (0x07, 0x0B)]).is_none());
         // Some other key with the modifiers held is not ours.
-        assert!(matches!(chord_action(&[(0x07, 0xE0), (0x07, 0xE2), (0x07, 0x04)]), None));
+        assert!(chord_action(&[(0x07, 0xE0), (0x07, 0xE2), (0x07, 0x04)]).is_none());
         // Nothing held at all.
-        assert!(matches!(chord_action(&[]), None));
+        assert!(chord_action(&[]).is_none());
     }
 }

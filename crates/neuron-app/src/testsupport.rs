@@ -559,8 +559,7 @@ mod conventions {
                 called_from.push(file.file_name().unwrap_or_default().to_string_lossy().to_string());
             }
             let own_production = std::fs::read_to_string(&declaring)
-                .map(|c| strip_test_region(&c).contains(&format!("{function}(")))
-                .unwrap_or(false);
+                .is_ok_and(|c| strip_test_region(&c).contains(&format!("{function}(")));
             if called_from.is_empty() && !own_production {
                 orphans.push(format!("{relative}::{function}"));
             }

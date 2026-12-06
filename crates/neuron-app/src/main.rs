@@ -1488,12 +1488,12 @@ mod phoenix {
                 let mut mask: libc::sigset_t = std::mem::zeroed();
                 libc::sigemptyset(&raw mut mask);
                 let action = libc::sigaction {
-                    sa_sigaction: fault_relaunch as libc::sighandler_t,
+                    sa_sigaction: fault_relaunch as *const () as libc::sighandler_t,
                     sa_mask: mask,
                     sa_flags: 0,
                     sa_restorer: None,
                 };
-                libc::sigaction(sig, &action, std::ptr::null_mut());
+                libc::sigaction(sig, &raw const action, std::ptr::null_mut());
             }
         }
     }

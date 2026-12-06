@@ -1986,8 +1986,8 @@ mod tests {
     fn live_status_default_is_inert() {
         let s = LiveStatus::default();
         assert_eq!(s.fired, 0);
-        assert!(s.last_trigger.is_empty());
-        assert!(s.held_layers.is_empty());
+        assert_eq!(s.last_trigger.len(), 0);
+        assert_eq!(s.held_layers.len(), 0);
     }
 
     /// Setting + reading the gaming policy round-trips through the process-global cell. This never

@@ -2457,8 +2457,9 @@ mod tests {
                 p.name,
                 p.state
             );
-            assert!(
-                !p.detail.is_empty(),
+            assert_ne!(
+                p.detail.len(),
+                0,
                 "probe '{}' must explain itself",
                 p.name
             );
@@ -2491,7 +2492,7 @@ mod tests {
             "unexpected state '{}'",
             p.state
         );
-        assert!(!p.detail.is_empty());
+        assert_ne!(p.detail.len(), 0);
     }
 
     /// The spine `RuleView` assembly maps every config source into a tagged row (base layer).
@@ -2503,7 +2504,7 @@ mod tests {
         assert!(hyper.is_empty());
         // every base row carries a non-empty trigger + a known kind.
         for r in &base {
-            assert!(!r.trigger.is_empty());
+            assert_ne!(r.trigger.len(), 0);
             assert_eq!(r.layer, "base");
             assert!(matches!(
                 r.kind,
