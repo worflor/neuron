@@ -803,6 +803,10 @@ mod tests {
     /// report sees a change the user just made.
     #[test]
     fn the_cache_is_reused_and_refresh_re_asks() {
+        // providers() probes process-global seams (the bridge transport among them):
+        // take the suite's seam lock like every other such test, or this probe's pings
+        // land in another module's recording transport mid-assertion.
+        let _guard = crate::testkit::seam_lock();
         let first = providers();
         let again = providers();
         assert_eq!(first, again, "a second question inside the TTL must not re-probe");

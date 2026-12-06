@@ -1686,15 +1686,13 @@ mod phoenix {
         let now_epoch = monotonic_secs();
         let (respawns, chain_start) = match std::env::var("NEURON_PHOENIX_RESPAWNS") {
             Ok(value) => {
-                let (count, first) = value
-                    .split_once(':')
-                    .map(|(c, f)| {
-                        (
-                            c.parse::<u32>().unwrap_or(0),
-                            f.parse::<u64>().unwrap_or(now_epoch),
-                        )
-                    })
-                    .unwrap_or_else(|| (value.parse().unwrap_or(0), now_epoch));
+                let (count, first) = match value.split_once(':') {
+                    Some((c, f)) => (
+                        c.parse::<u32>().unwrap_or(0),
+                        f.parse::<u64>().unwrap_or(now_epoch),
+                    ),
+                    None => (value.parse().unwrap_or(0), now_epoch),
+                };
                 if now_epoch.saturating_sub(first) > 600 {
                     (0, now_epoch)
                 } else {
