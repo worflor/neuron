@@ -62,7 +62,9 @@ pub fn app_running() -> Option<bool> {
         let _ = std::fs::remove_file(&probe_path);
         return Some(false);
     }
-    let _ = socket.set_read_timeout(Some(Duration::from_millis(300)));
+    // Same patience as the app's own startup probe (1500 ms): a wedged or busy resident
+    // under load must not read as absent — `presence()` short-circuits to No on false.
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(1500)));
     let sent = socket.send(b"ping").is_ok();
     let mut buf = [0u8; 16];
     let answer = sent && matches!(socket.recv(&mut buf), Ok(n) if &buf[..n] == b"pong");

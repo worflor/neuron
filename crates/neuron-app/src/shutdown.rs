@@ -616,10 +616,24 @@ mod platform {
             // fail — a datagram to a live socket is accepted by the kernel whether or not anybody reads it,
             // which is how the old probe reported "someone is home" about a socket nobody was bound to, and
             // told the instance that WAS home to quit.
-            if path.exists() && !answers_ping(path) {
-                let _ = std::fs::remove_file(path);
+            // A dying predecessor (crash respawn) can still answer this probe while its
+            // fault handler writes its breadcrumb — then answers no more a few hundred ms
+            // later. One probe at bind time would leave the successor listenerless for
+            // life, so re-probe a few times before concluding a live owner holds it.
+            let mut bound = None;
+            for _ in 0..4 {
+                if path.exists() && !answers_ping(path) {
+                    let _ = std::fs::remove_file(path);
+                }
+                match UnixDatagram::bind(path) {
+                    Ok(bound_socket) => {
+                        bound = Some(bound_socket);
+                        break;
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(150)),
+                }
             }
-            let Ok(bound) = UnixDatagram::bind(path) else { return Self::dead() };
+            let Some(bound) = bound else { return Self::dead() };
             // The reader gets its own handle: `recv` on this socket is what blocks, and it must not be the
             // UI thread that blocks.
             let Ok(reader) = bound.try_clone() else { return Self::dead() };

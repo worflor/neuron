@@ -647,8 +647,16 @@ pub fn read_clip_state() -> ClipState {
     if offered.is_empty() {
         return ClipState::Empty;
     }
+    // Text targets in TEXT_TARGETS priority order FIRST (UTF8_STRING before STRING/
+    // COMPOUND_TEXT): the dedup below keeps the first format per pocket id, so the
+    // owner's listing order must not lock in a lossy Latin-1 decode when UTF-8 was offered.
+    let mut ordered: Vec<&String> = TEXT_TARGETS
+        .iter()
+        .filter_map(|want| offered.iter().find(|have| have.as_str() == *want))
+        .collect();
+    ordered.extend(offered.iter().filter(|have| !TEXT_TARGETS.contains(&have.as_str())));
     let mut formats = Vec::new();
-    for target in &offered {
+    for target in &ordered {
         if let Some(bytes) = read_bytes(target) {
             if let Some(carried) = carry(target, &bytes) {
                 // Several offered targets carry the SAME pocket format (every text target

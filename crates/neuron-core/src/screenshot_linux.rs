@@ -69,7 +69,7 @@ pub fn capture(target: CaptureTarget, path: Option<&str>, clipboard: bool) -> St
     if !crate::action::input_armed() { return "screenshot [disarmed]".into(); }
     let (width, height) = match png_dimensions(&bytes) {
         Ok(dimensions) => dimensions,
-        Err(error) => return format!("screenshot: the bridge returned an unreadable image ({error})"),
+        Err(error) => return format!("screenshot: the capture backend returned an unreadable image ({error})"),
     };
     let image = clipboard.then(|| (CLIP_PNG, bytes.clone()));
     // The shell already encoded the PNG, so there is no encoder step to fail here.
@@ -186,9 +186,10 @@ fn grab(target: CaptureTarget) -> Result<Vec<u8>, String> {
     if crate::bridge::present() {
         match bridge_capture(target) {
             // Unchecked bytes would only fail later at `png_dimensions` in `capture` — with
-            // the whole chain already skipped. Validate here so a corrupt bridge PNG also
-            // falls through to tools/portal like every other bridge failure.
-            Ok(bytes) if png_dimensions(&bytes).is_ok() => return Ok(bytes),
+            // the whole chain already skipped. Validate by DECODE here (IHDR-only dims would
+            // pass a PNG truncated after its header) so a corrupt bridge PNG also falls
+            // through to tools/portal like every other bridge failure.
+            Ok(bytes) if crate::screenshot::png_to_pixels(&bytes).is_some() => return Ok(bytes),
             Ok(_) => failures.push("bridge: returned an unreadable image".into()),
             Err(error) => failures.push(format!("bridge: {error}")),
         }

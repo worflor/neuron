@@ -3060,6 +3060,17 @@ fn rumble_cmd(r: neuron::haptics::Rumble, ms: u64, tour: bool) -> Result<()> {
     if pads.is_empty() {
         bail!("no pad with motors found");
     }
+    #[cfg(target_os = "linux")]
+    if tour {
+        // Before the tour's per-motor claims print below: the trigger steps in it cannot
+        // be driven by this interface, and saying so after claiming them would mislead.
+        println!("  note: {}", neuron::pad_rumble_linux::unfulfilled(&Rumble {
+            low: 0.0,
+            high: 0.0,
+            left_trigger: 1.0,
+            right_trigger: 0.0,
+        }).unwrap_or_default());
+    }
     let steps: Vec<(Rumble, u64)> = if tour {
         let motor = |i: usize, v: f32| {
             let mut m = [0.0f32; 4];

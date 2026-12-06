@@ -147,33 +147,41 @@ pub fn run_purge_and_log() -> String {
     match daemon {
         None => lines.push("nothing to stop — no competing daemon is running".into()),
         Some(conflict) => {
-            // The scope decides the only command that can work: a packaged daemon is a SYSTEM unit on
-            // every current distro, and `--user` on it exits 5 ("unit not found") — which is what this
-            // printed as the remedy.
-            let system_scoped = conflict.detail.contains("system scope");
-            let stop_command = if system_scoped {
-                "sudo systemctl stop openrazer-daemon"
-            } else {
-                "systemctl --user stop openrazer-daemon"
-            };
-            // Bounded: `systemctl stop` waits for the unit's own TimeoutStopSec — 90 seconds by default —
-            // and talks to a bus that can be wedged, so an unbounded wait here froze the whole app from a
-            // button labelled "purge".
-            // `ipc::run` passes argv AFTER the program name: the program is the first word,
-            // the rest are its arguments (`sudo` fronts a system-scope stop).
-            let (program, argv): (&str, Vec<String>) = if system_scoped {
-                ("sudo", vec!["systemctl".to_string(), "stop".to_string(), "openrazer-daemon".to_string()])
-            } else {
-                ("systemctl", vec!["--user".to_string(), "stop".to_string(), "openrazer-daemon".to_string()])
-            };
-            match neuron::ipc::run(program, &argv, STOP_TIMEOUT) {
-                Ok(_) => {
-                    lines.push(format!("stopped the openrazer daemon ({stop_command})"));
-                }
-                Err(why) => {
-                    lines.push(format!(
-                        "could not stop openrazer-daemon ({why}); stop it manually: {stop_command}"
-                    ));
+            // Stop EVERY scope actually found: a mixed session (user daemon + stale
+            // system one) needs both commands — stopping one and reporting "stopped"
+            // would leave the other conflicting daemon running.
+            let scopes: Vec<bool> = [
+                conflict.detail.contains("system scope"),
+                conflict.detail.contains("user scope"),
+            ]
+            .into_iter()
+            .filter(|system_scoped| *system_scoped || !conflict.detail.contains("user scope") && !conflict.detail.contains("system scope"))
+            .collect();
+            for system_scoped in scopes {
+                // The scope decides the only command that can work: a packaged daemon is a SYSTEM
+                // unit on every current distro, and `--user` on it exits 5 ("unit not found").
+                // `sudo -n`: never prompt invisibly on a nulled stdin (the GUI button would
+                // burn the whole timeout on a password nobody can type) — fail fast to the
+                // manual remedy line instead. Works instantly where sudo is cached/nopasswd.
+                let (program, argv): (&str, Vec<String>) = if system_scoped {
+                    ("sudo", vec!["-n".to_string(), "systemctl".to_string(), "stop".to_string(), "openrazer-daemon".to_string()])
+                } else {
+                    ("systemctl", vec!["--user".to_string(), "stop".to_string(), "openrazer-daemon".to_string()])
+                };
+                let stop_command = if system_scoped {
+                    "sudo systemctl stop openrazer-daemon"
+                } else {
+                    "systemctl --user stop openrazer-daemon"
+                };
+                match neuron::ipc::run(program, &argv, STOP_TIMEOUT) {
+                    Ok(_) => {
+                        lines.push(format!("stopped the openrazer daemon ({stop_command})"));
+                    }
+                    Err(why) => {
+                        lines.push(format!(
+                            "could not stop openrazer-daemon ({why}); stop it manually: {stop_command}"
+                        ));
+                    }
                 }
             }
         }

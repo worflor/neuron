@@ -286,7 +286,9 @@ fn explorer_path(app: Option<&str>, title: Option<&str>) -> Option<std::path::Pa
         "xterm", "st", "nautilus", "dolphin", "thunar", "pcmanfm", "nemo", "caja",
     ];
     let app_id = app.unwrap_or(&window.app_id).to_ascii_lowercase();
-    if !CWD_APPS.iter().any(|known| app_id.contains(known)) {
+    // Token match, not substring: "st" must not admit Steam or System Settings.
+    let tokens: Vec<&str> = app_id.split(['.', '-', '_']).collect();
+    if !CWD_APPS.iter().any(|known| app_id == *known || tokens.contains(known)) {
         return None;
     }
     let cwd = std::fs::read_link(format!("/proc/{}/cwd", window.pid)).ok()?;

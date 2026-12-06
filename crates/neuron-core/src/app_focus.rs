@@ -12,6 +12,18 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(1200);
 
+/// What one foreground probe actually saw — three answers, because "our own window" and
+/// "no answer at all" must not be conflated into one `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusProbe {
+    /// A real (non-neuron) app is focused.
+    App(String),
+    /// NEURON's own window is focused.
+    SelfWindow,
+    /// No provider answered (lock screen, dead provider).
+    Absent,
+}
+
 /// One poll's verdict for the foreground app (see [`AppFocusSwitch::poll_edge`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FocusEdge {
@@ -57,25 +69,33 @@ impl AppFocusSwitch {
     /// lock screen / dead provider is an event the UI must reflect (clear the stale app,
     /// show why), not silence. `poll` alone cannot tell "no edge" from "unknown now".
     pub fn poll_edge(&mut self) -> FocusEdge {
-        self.poll_edge_with(|| crate::app::foreground_app().filter(|a| !crate::app::is_neuron(a)))
+        self.poll_edge_with(|| match crate::app::foreground_app() {
+            Some(app) if crate::app::is_neuron(&app) => FocusProbe::SelfWindow,
+            Some(app) => FocusProbe::App(app),
+            None => FocusProbe::Absent,
+        })
     }
 
-    pub fn poll_edge_with(&mut self, mut foreground: impl FnMut() -> Option<String>) -> FocusEdge {
+    pub fn poll_edge_with(&mut self, mut foreground: impl FnMut() -> FocusProbe) -> FocusEdge {
         if self.last_check.elapsed() < self.interval {
             return FocusEdge::Unchanged;
         }
         self.last_check = Instant::now();
         match foreground() {
-            Some(app) if self.last.as_deref() != Some(app.as_str()) => {
+            FocusProbe::App(app) if self.last.as_deref() != Some(app.as_str()) => {
                 self.last = Some(app.clone());
                 FocusEdge::Focused(app)
             }
-            Some(_) => FocusEdge::Unchanged,
-            None if self.last.is_some() => {
+            // Same app, or neuron's own window: not an edge, and NOT "unknown" — tuning a
+            // profile in the GUI must not read as leaving the game (the documented intent).
+            // `last` survives a visit to our own window, so returning to the same app is
+            // no edge either.
+            FocusProbe::App(_) | FocusProbe::SelfWindow => FocusEdge::Unchanged,
+            FocusProbe::Absent if self.last.is_some() => {
                 self.last = None;
                 FocusEdge::Unknown
             }
-            None => FocusEdge::Unchanged,
+            FocusProbe::Absent => FocusEdge::Unchanged,
         }
     }
 
@@ -107,6 +127,29 @@ impl Default for AppFocusSwitch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn our_own_window_is_not_unknown_nor_an_edge() {
+        let mut switch = AppFocusSwitch::with_interval(Duration::ZERO);
+        assert_eq!(
+            switch.poll_edge_with(|| FocusProbe::App("game.exe".into())),
+            FocusEdge::Focused("game.exe".into())
+        );
+        // Tuning a profile in neuron's own GUI: not an edge, and the game stays "last".
+        switch.force_due();
+        assert_eq!(switch.poll_edge_with(|| FocusProbe::SelfWindow), FocusEdge::Unchanged);
+        switch.force_due();
+        assert_eq!(
+            switch.poll_edge_with(|| FocusProbe::App("game.exe".into())),
+            FocusEdge::Unchanged,
+            "returning to the same app after our own window is no edge"
+        );
+        // Genuine absence IS unknown, exactly once.
+        switch.force_due();
+        assert_eq!(switch.poll_edge_with(|| FocusProbe::Absent), FocusEdge::Unknown);
+        switch.force_due();
+        assert_eq!(switch.poll_edge_with(|| FocusProbe::Absent), FocusEdge::Unchanged);
+    }
 
     #[test]
     fn emits_only_focus_change_edges() {

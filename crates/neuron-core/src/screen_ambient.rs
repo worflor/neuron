@@ -137,10 +137,12 @@ mod linux_ambient {
         fn grab(&mut self, cols: usize, rows: usize) -> Option<Vec<Rgb>> {
             // An XWayland root on a Wayland session is NOT the desktop surface (native
             // windows are absent from it): grabbing it would present a black grid as a
-            // successful capture. Only an actual X11 session has a root worth reading;
-            // Wayland compositors offer third parties no screencopy protocol, so the
-            // honest answer there is dark (None), as before.
-            if crate::desktop::Session::detect() != crate::desktop::Session::X11 {
+            // successful capture. Wayland compositors offer third parties no screencopy
+            // protocol, so the honest answer there is dark (None). Gated on the SESSION
+            // TYPE being wayland, not on an "X11" label: a bare X11 session with
+            // XDG_SESSION_TYPE unset (startx) still grabs, and XOpenDisplay simply fails
+            // honestly where no server answers.
+            if std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland") {
                 return None;
             }
             let x = crate::app::X11::open()?;

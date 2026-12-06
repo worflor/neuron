@@ -218,7 +218,7 @@ fn act_seam() -> Seam {
             format!("nothing will act on a window — {}", neuron::desktop::Session::detect().agent_hint()),
         );
     }
-    Seam::ok("act", format!("{} · {}", resolution.act, act_gaps(resolution.act)))
+    Seam::ok("act", act_gaps(resolution.act))
 }
 
 /// What this act provider can and cannot do, per verb — read live from the capability matrix.

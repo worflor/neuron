@@ -535,7 +535,7 @@ fn unreadable_pad_nodes(pads: &[Pad], enumerated: &[String]) -> Vec<String> {
         let modalias = std::fs::read_to_string(format!("{sysroot}/modalias")).unwrap_or_default();
         // Face buttons alone also match full keyboards (their modalias lists game keys in the
         // same k-group): a pad also publishes absolute axes (the sticks). Require both.
-        if !modalias_has_pad_button(&modalias) || !modalias_has_stick_axes(&modalias) {
+        if !modalias_has_pad_button(&modalias) || !sysfs_abs_has_sticks(&sysroot) {
             continue;
         }
         out.push(format!(
@@ -549,14 +549,19 @@ fn unreadable_pad_nodes(pads: &[Pad], enumerated: &[String]) -> Vec<String> {
 
 /// Whether a sysfs modalias lists a face-button or d-pad key code in its `k…` group
 /// (BTN_SOUTH `0x130`, BTN_NORTH `0x133`, BTN_DPAD_UP `0x220`, hex in the modalias).
-/// Whether a sysfs modalias's `a…` group lists a stick axis (ABS_X `0` or ABS_Y `1`, hex).
-fn modalias_has_stick_axes(modalias: &str) -> bool {
-    let Some(agroup) = modalias.split(",a").nth(1) else {
+/// Whether the device publishes stick axes, from the world-readable
+/// `capabilities/abs` bitmask: word 0 (the LAST hex word sysfs prints) bit 0 = ABS_X,
+/// bit 1 = ABS_Y. The modalias `a…` group is packed range letters with no comma before
+/// the group letter, so it cannot be parsed the way the `k…` group can — the bitmask is
+/// the honest source.
+fn sysfs_abs_has_sticks(sysroot: &str) -> bool {
+    let Ok(mask) = std::fs::read_to_string(format!("{sysroot}/capabilities/abs")) else {
         return false;
     };
-    agroup.split(',').take_while(|token| {
-        !token.is_empty() && token.chars().all(|c| c.is_ascii_hexdigit())
-    }).any(|token| matches!(token, "0" | "1"))
+    let Some(word0) = mask.split_whitespace().next_back() else {
+        return false;
+    };
+    u64::from_str_radix(word0, 16).is_ok_and(|bits| bits & 0b11 == 0b11)
 }
 
 fn modalias_has_pad_button(modalias: &str) -> bool {
@@ -617,13 +622,17 @@ fn supervise() {
     let mut live: std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>> =
         std::collections::HashMap::new();
     let mut next_scan = std::time::Instant::now();
+    let mut last_skipped: Vec<String> = Vec::new();
     loop {
         if std::time::Instant::now() >= next_scan {
             next_scan = std::time::Instant::now() + RESCAN;
             let (found, skipped) = discover();
-            if !skipped.is_empty() {
+            // Log only on CHANGE: a permanently-attached unreadable/keys-only device would
+            // otherwise re-print the same line every scan for the process's whole life.
+            if !skipped.is_empty() && skipped != last_skipped {
                 eprintln!("[pads] {}", skipped.join("; "));
             }
+            last_skipped = skipped;
             // A worker that has ended stops being the owner of its pad, so its entry is dropped and the
             // next scan starts another one — which is what makes a pad that failed to open retry.
             live.retain(|_, alive| alive.load(std::sync::atomic::Ordering::SeqCst));

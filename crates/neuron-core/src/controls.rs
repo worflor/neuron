@@ -682,6 +682,51 @@ pub fn listen_until(
     linux::listen(seconds, stop, esc_stops, true, on_event, on_tick);
 }
 
+/// Passive sibling of [`listen_until`]: same pump, but it never GRABS. For a second process
+/// (CLI press-to-capture) working beside the resident pump: on Linux both readers receive
+/// events the kernel broadcasts — until the resident takes an exclusive grab for a claim,
+/// after which this reader sees nothing on that device (the honest limit of coexistence).
+/// On Windows Raw Input is broadcast by design, so this is `listen_until` there.
+#[cfg(target_os = "linux")]
+pub fn listen_passive(
+    seconds: Option<u64>,
+    stop: &std::sync::atomic::AtomicBool,
+    esc_stops: bool,
+    on_event: impl FnMut(&ControlEvent),
+    on_tick: impl FnMut() -> std::time::Duration,
+) {
+    linux::listen(seconds, stop, esc_stops, false, on_event, on_tick);
+}
+
+#[cfg(windows)]
+pub fn listen_passive(
+    seconds: Option<u64>,
+    stop: &std::sync::atomic::AtomicBool,
+    esc_stops: bool,
+    on_event: impl FnMut(&ControlEvent),
+    on_tick: impl FnMut() -> std::time::Duration,
+) {
+    win::listen(seconds, stop, esc_stops, on_event, on_tick);
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn listen_passive(
+    seconds: Option<u64>,
+    stop: &std::sync::atomic::AtomicBool,
+    _esc_stops: bool,
+    mut on_tick: impl FnMut() -> std::time::Duration,
+) {
+    use std::time::Instant;
+    let start = Instant::now();
+    while seconds.is_none_or(|s| start.elapsed().as_secs() < s) {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let _cadence = on_tick();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 // ─────────────────────────── the live spine: configs -> one Engine ───────────────────────────
 //
 

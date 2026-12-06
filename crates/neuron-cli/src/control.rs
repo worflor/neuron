@@ -206,10 +206,11 @@ fn catalog(page: &str) -> Result<()> {
 /// so the click that started the command can't bind itself. A Razer macro press that is followed
 /// within 80 ms by its keyboard twin resolves to the twin, as the GUI does.
 ///
-/// Two sources feed the same state machine: when the resident app already owns the input pump,
-/// this SUBSCRIBES passively (`observe_controls`) instead of opening a second grabbing listener
-/// beside it; with no app running it pumps `listen_until` itself. Either way the capture is
-/// bounded by `seconds` and ESC cancels.
+/// The pump is the PASSIVE one (`listen_passive`): it never grabs, so it can run beside the
+/// resident app's pump and read the same broadcast events. (An in-process subscription like
+/// `observe_controls` cannot cross processes, and a second grabbing listener would fight the
+/// resident for every device.) If the resident holds an exclusive grab on the pressed device,
+/// this capture sees nothing on it and times out honestly. Bounded by `seconds`; ESC cancels.
 #[cfg(any(windows, target_os = "linux"))]
 #[allow(clippy::unnecessary_wraps)] // one signature with the platform stub below, which fails with Err
 pub fn capture(seconds: u64, only: Option<CanonicalPid>) -> Result<Option<ControlRef>> {
@@ -254,28 +255,8 @@ pub fn capture(seconds: u64, only: Option<CanonicalPid>) -> Result<Option<Contro
     let cap = Cap { found: Cell::new(None), parked: Cell::new(None), only };
     let stop = AtomicBool::new(false);
     out::note("press the control to capture (ESC cancels)...");
-    let app_running = matches!(crate::live::presence(), crate::live::Presence::Here | crate::live::Presence::Elsewhere);
-    if app_running {
-        // Passive: the resident app's pump already owns the devices; a second grabbing
-        // listener beside it would double-grab every device.
-        let observer = neuron::controls::observe_controls();
-        let deadline = Instant::now() + Duration::from_secs(seconds);
-        loop {
-            if cap.found.get().is_some() || Instant::now() >= deadline {
-                break;
-            }
-            if neuron::capture::key_down(neuron::capture::VK_ESCAPE) {
-                break;
-            }
-            match observer.recv_timeout(Duration::from_millis(5)) {
-                Ok(ev) => cap.on_event(&ev),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-            cap.settle();
-        }
-    } else {
-        neuron::controls::listen_until(
+    {
+        neuron::controls::listen_passive(
             Some(seconds),
             &stop,
             true,

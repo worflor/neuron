@@ -84,7 +84,10 @@ pub fn paths() -> Vec<Path_> {
 /// the EWMH act arms (which find a display) and no screenshot tools at all: a desktop that can raise
 /// windows and cannot photograph one.
 fn is_x11_session() -> bool {
+    // Labelled X11, or unlabelled with a DISPLAY to talk to (startx sessions report
+    // `Unknown`): the EWMH probe answers for itself, and these tools just need a server.
     crate::desktop::Session::detect() == crate::desktop::Session::X11
+        || std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty())
 }
 
 /// The first path that would work, or `None`. One answer for the report and for [`capture`].

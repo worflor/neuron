@@ -1364,6 +1364,9 @@ fn ghost_paste(speed: GhostSpeed) -> String {
         #[cfg(windows)]
         ClipText::Busy => return "ghost-paste: clipboard busy \u{2014} try again".into(),
     };
+    #[cfg(target_os = "linux")]
+    let n = ghost_typable_len(&text);
+    #[cfg(not(target_os = "linux"))]
     let n = text.chars().count();
     if let Some(refusal) = ghost_precheck(&text) {
         return refusal;

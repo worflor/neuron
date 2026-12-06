@@ -414,7 +414,8 @@ fn main() {
     // SIGTERM/SIGINT must reach the teardown contract, not skip it. Session end, `systemctl --user
     // stop` and the autostart unit's own stop all send SIGTERM, whose default action kills the process
     // on the spot — devices left in driver mode, a keyboard left remapped to private F13–F24 keys.
-    // The handler only sets a flag; the UI tick quits the loop and the normal teardown runs.
+    // The updater's termination watcher (the ONE owner of those signals here) runs clean_exit
+    // and quits the event loop, so the normal teardown still runs.
     #[cfg(not(windows))]
     crate::updater::install_termination_watcher();
     let safe = flag("--safe");
@@ -1679,16 +1680,36 @@ mod phoenix {
         // Crash-loop bound that survives the 1-second uptime rule: a fault at 2 s uptime
         // would otherwise respawn forever. The count rides the environment across execs
         // (a fresh launch from the desktop starts at 0; only respawned children inherit an
-        // incremented one), cumulative within one crash chain, capped at 3.
-        let respawns: u32 = std::env::var("NEURON_PHOENIX_RESPAWNS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0);
+        // incremented one), capped at 3 within a 10-minute window — three crashes over a
+        // months-long tray lifetime are recurrence, not a loop, and must not permanently
+        // disarm the handler. Value format: `count:first_epoch`.
+        let now_epoch = monotonic_secs();
+        let (respawns, chain_start) = match std::env::var("NEURON_PHOENIX_RESPAWNS") {
+            Ok(value) => {
+                let (count, first) = value
+                    .split_once(':')
+                    .map(|(c, f)| {
+                        (
+                            c.parse::<u32>().unwrap_or(0),
+                            f.parse::<u64>().unwrap_or(now_epoch),
+                        )
+                    })
+                    .unwrap_or_else(|| (value.parse().unwrap_or(0), now_epoch));
+                if now_epoch.saturating_sub(first) > 600 {
+                    (0, now_epoch)
+                } else {
+                    (count, first)
+                }
+            }
+            Err(_) => (0, now_epoch),
+        };
         if respawns >= 3 {
-            eprintln!("neuron-app: crash restart refused (3 respawns in this crash chain already)");
+            eprintln!("neuron-app: crash restart refused (3 respawns within 10 minutes already)");
             return false;
         }
-        let Ok(respawn_env) = std::ffi::CString::new(format!("NEURON_PHOENIX_RESPAWNS={}", respawns + 1)) else {
+        let Ok(respawn_env) =
+            std::ffi::CString::new(format!("NEURON_PHOENIX_RESPAWNS={}:{}", respawns + 1, chain_start))
+        else {
             return false;
         };
         // The child's environment: ours, plus the incremented counter. Built from owned
