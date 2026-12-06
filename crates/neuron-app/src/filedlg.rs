@@ -94,14 +94,75 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::O
     );
     let out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-STA", "-Command", &script])
-        .output();
+        .output(); // subprocess-exempt: the dialog waits for the USER to pick a file — a deadline here would cancel it
     match out {
         Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         Err(_) => String::new(),
     }
 }
 
-#[cfg(not(windows))]
+/// Translate a WinForms filter (`Label (*.a;*.b)|*.a;*.b|All files (*.*)|*.*`) into
+/// `(label, space-joined patterns)` pairs for zenity/kdialog argv.
+#[cfg(target_os = "linux")]
+fn linux_filters(winforms: &str) -> Vec<(String, String)> {
+    let parts: Vec<&str> = winforms.split('|').collect();
+    let mut out = Vec::new();
+    for pair in parts.chunks(2) {
+        if pair.len() == 2 {
+            let label = pair[0].split(" (").next().unwrap_or(pair[0]).trim().to_string();
+            let patterns = pair[1].replace(';', " ");
+            out.push((label, patterns));
+        }
+    }
+    out
+}
+
+/// Run a native file-open dialog on Linux. GNOME's `zenity` and KDE's `kdialog` are the two
+/// desktop-standard pickers; whichever is installed answers. If neither is present the honest
+/// empty string is returned (the UI's type-the-path fallback remains usable).
+///
+/// # Why the fall-through is decided by WHICH error, not by stdout
+///
+/// zenity answers CANCEL with a nonzero exit and empty stdout, and answers NOT INSTALLED by
+/// `spawn` failing outright. The fall-through to kdialog must happen only for the second: falling
+/// through on cancel opens a second dialog on top of the user's Escape.
+#[cfg(target_os = "linux")]
+fn open_dialog((title, filter): Spec) -> String {
+    let filters = linux_filters(filter);
+    let mut zenity_args: Vec<String> = vec![
+        "--file-selection".into(),
+        format!("--title={title}"),
+    ];
+    for (label, patterns) in &filters {
+        zenity_args.push(format!("--file-filter={label} | {patterns}"));
+    }
+    let zenity = std::process::Command::new("zenity")
+        .args(&zenity_args)
+        .output(); // subprocess-exempt: zenity waits for the USER to pick a file — a deadline here would cancel the dialog
+    match zenity {
+        // The user picked a file.
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        // zenity RAN and refused — that is the user cancelling (nonzero exit, empty stdout), or an
+        // error zenity itself reported. Either way it answered: do not open a second dialog on top.
+        Ok(_) => String::new(),
+        // zenity could not even be spawned: absent (or unexecutable). This is the ONLY case where
+        // trying kdialog is right.
+        Err(_) => {
+            let first = filters.first().map(|(label, patterns)| format!("{label} ({patterns})")).unwrap_or_default();
+            let kdialog = std::process::Command::new("kdialog")
+                .args(["--getopenfilename", ".", &first])
+                .output(); // subprocess-exempt: kdialog waits for the USER to pick a file — a deadline here would cancel the dialog
+            match kdialog {
+                Ok(out) if out.status.success() => {
+                    String::from_utf8_lossy(&out.stdout).trim().to_string()
+                }
+                _ => String::new(),
+            }
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn open_dialog(_: Spec) -> String {
     String::new()
 }
@@ -110,6 +171,22 @@ fn open_dialog(_: Spec) -> String {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn winforms_filters_translate_to_zenity_pairs() {
+        assert_eq!(
+            linux_filters(SYNAPSE.1),
+            vec![
+                ("Synapse exports".into(), "*.synapse3 *.ChromaEffects".into()),
+                ("All files".into(), "*.*".into()),
+            ]
+        );
+        let share = linux_filters(SHARE.1);
+        assert_eq!(share.len(), 4);
+        assert_eq!(share[0].0, "looks");
+        assert_eq!(share[3], ("All files".into(), "*.*".into()));
+    }
 
     #[test]
     fn overlapping_dialogs_deliver_paths_to_their_own_handlers() {
