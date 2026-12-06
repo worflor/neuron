@@ -28,6 +28,7 @@ set -o pipefail
 REPO='worflor/neuron'
 BACKUP_ROOT='.neuron-update-backup'
 UDEV_RULE='/etc/udev/rules.d/70-neuron.rules'
+BRIDGE_EXTENSION='neuron-focus@woflolabs'
 DEFAULT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/neuron"
 
 action='check'
@@ -450,6 +451,17 @@ say 'installed' "$([ $installed -eq 1 ] && echo true || echo false)"
 # system-wide rule is a one-time sudo and the user's decision.
 if [ ! -f "$UDEV_RULE" ]; then
     flag 'NO_UDEV_RULE' "no $UDEV_RULE, so /dev/hidraw* stays root-only and 'neuron list' will likely find nothing. The archive ships 70-neuron.rules; installing it is one sudo, and the two commands are in SOURCE.txt. Do not run them for the user."
+fi
+
+# The GNOME Desktop Bridge: without it installed on this GNOME session, nothing on the
+# session can read the window list or capture the screen. Same rule as the udev rule —
+# report the exact remedy, never change the user's desktop session unasked. Extensions
+# load at shell start only, so the log-out is part of the remedy, not an optional extra.
+bridge_dir="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$BRIDGE_EXTENSION"
+if [ ! -d "$bridge_dir" ] && [ -d "$install_dir/gnome-shell/$BRIDGE_EXTENSION" ]; then
+    flag 'NO_DESKTOP_BRIDGE' "the GNOME Desktop Bridge is not installed, so focus-driven profiles see XWayland windows only on GNOME. Copy $install_dir/gnome-shell/$BRIDGE_EXTENSION to ~/.local/share/gnome-shell/extensions/ and run: gnome-extensions enable $BRIDGE_EXTENSION — then log out and back in (extensions load at shell start)."
+elif [ -d "$bridge_dir" ]; then
+    say 'desktop_bridge' 'installed'
 fi
 
 current=''

@@ -34,9 +34,16 @@ if [[ -n "$(git status --porcelain)" ]]; then
 fi
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target-lane-release-linux}"
+build_line='local Linux release'
 if [[ "${NEURON_SKIP_BUILD:-0}" != 1 ]]; then
     # Marks the binaries as a packaged release, which is what lets the in-app updater run.
     NEURON_RELEASE_BUILD=1 cargo build --release -p neuron-app -p neuron-cli --locked
+else
+    # Prebuilt binaries carry NEURON_RELEASE_BUILD only if they were built with it; nothing
+    # in the binary proves it from outside. Say so in the package instead of implying a
+    # verified release build.
+    build_line='local Linux release (PREBUILT binaries — release marking NOT verified; rebuild without NEURON_SKIP_BUILD=1 to be sure the in-app updater is enabled)'
+    echo 'warning: NEURON_SKIP_BUILD=1 — packaging prebuilt binaries without verifying release marking' >&2
 fi
 cli="$CARGO_TARGET_DIR/release/neuron"
 app="$CARGO_TARGET_DIR/release/neuron-app"
@@ -77,9 +84,9 @@ rm -rf "$stage"/gnome-shell/__pycache__
 printf 'portable\n' > "$stage/portable.flag"
 cat > "$stage/SOURCE.txt" <<EOF
 Neuron $version — Linux x86_64 app and CLI
-Repository: https://github.com/woflolabs/neuron
+Repository: https://github.com/worflor/neuron
 Commit: $head
-Build: local Linux release
+Build: $build_line
 Working tree at packaging: $dirty
 ELF glibc symbol floor: $floor
 
@@ -101,7 +108,6 @@ pactl and parec in pulseaudio-utils. Tray chords bind over the X11 protocol itse
 binary); on an Xorg session the tray chord hotkeys need no extension.
 
 For non-root Razer hidraw/evdev access and uinput output, from this directory run:
-  sudo modprobe uinput
   sudo modprobe uinput
   sudo install -m 0644 70-neuron.rules /etc/udev/rules.d/70-neuron.rules
   sudo udevadm control --reload-rules && sudo udevadm trigger

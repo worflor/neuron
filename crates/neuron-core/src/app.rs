@@ -166,7 +166,7 @@ pub(crate) use linux::focus_file_pair as linux_focus_file_pair;
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{
-    exe_for_pid, x11_active_window, x11_focused_window, x11_windows, X11,
+    exe_for_pid, x11_active_window, x11_focused_window, x11_windows, X11, XImage,
 };
 
 /// Where the pointer is, when this X server can say for certain. `None` everywhere it cannot, which
@@ -338,6 +338,29 @@ mod linux {
     /// One window's map state, the `State*` field of `XWindowAttributes` (Xlib is a 64-bit ABI here:
     /// an XID, then ints; the padding is part of the struct's own layout, so the field is read at
     /// its documented offset rather than guessed from a Rust mirror).
+    /// `XImage` prefix (Xlib.h): only the fields a pixel reader needs, in header order. The
+    /// trailing function-pointer block is never read — `XDestroyImage` owns the whole struct.
+    #[repr(C)]
+    pub(crate) struct XImage {
+        pub width: i32,
+        pub height: i32,
+        pub xoffset: i32,
+        pub format: i32,
+        pub data: *mut u8,
+        pub byte_order: i32,
+        pub bitmap_unit: i32,
+        pub bitmap_bit_order: i32,
+        pub bitmap_pad: i32,
+        pub depth: i32,
+        pub bytes_per_line: i32,
+        pub bits_per_pixel: i32,
+        pub red_mask: u64,
+        pub green_mask: u64,
+        pub blue_mask: u64,
+    }
+
+    const _: () = assert!(std::mem::offset_of!(XImage, red_mask) == 56, "XImage layout drifted from Xlib.h");
+
     #[repr(C)]
     #[derive(Default)]
     pub(crate) struct XWindowAttributes {
@@ -445,6 +468,28 @@ mod linux {
             *mut x::Atom, *mut i32, *mut u64, *mut u64, *mut *mut u8,
         ) -> i32,
         pub(crate) free: unsafe extern "C" fn(*mut core::ffi::c_void) -> i32,
+        /// `XGetImage(dpy, w, x, y, width, height, plane_mask, format)` — the screen-ambient
+        /// grabber's capture. Optional like the other non-focus symbols.
+        pub(crate) get_image: Option<
+            unsafe extern "C" fn(
+                *mut core::ffi::c_void, x::Window, i32, i32, u32, u32, u64, i32,
+            ) -> *mut XImage,
+        >,
+        pub(crate) destroy_image: Option<unsafe extern "C" fn(*mut XImage) -> i32>,
+        pub(crate) get_pixel: Option<unsafe extern "C" fn(*mut XImage, i32, i32) -> u64>,
+        pub(crate) get_geometry: Option<
+            unsafe extern "C" fn(
+                *mut core::ffi::c_void,
+                x::Window,
+                *mut x::Window,
+                *mut i32,
+                *mut i32,
+                *mut u32,
+                *mut u32,
+                *mut u32,
+                *mut i32,
+            ) -> i32,
+        >,
     }
 
     impl X11 {
@@ -556,6 +601,10 @@ mod linux {
                 warp_pointer: sym(b"XWarpPointer").map(|p| unsafe { fp(p) }),
                 get_prop: unsafe { fp(sym(b"XGetWindowProperty")?) },
                 free: unsafe { fp(sym(b"XFree")?) },
+                get_image: sym(b"XGetImage").map(|p| unsafe { fp(p) }),
+                destroy_image: sym(b"XDestroyImage").map(|p| unsafe { fp(p) }),
+                get_pixel: sym(b"XGetPixel").map(|p| unsafe { fp(p) }),
+                get_geometry: sym(b"XGetGeometry").map(|p| unsafe { fp(p) }),
             })
         }
 

@@ -352,8 +352,8 @@ pub fn read_text() -> Option<String> {
     // so trying the list would spend ~24 ms on an image-only or empty clipboard to save 4 ms on a
     // text one. And deliberately stateless (no "last success" cache): the clipboard changes under
     // us, and any cached answer is a staleness class. On a miss the slow path runs exactly as before.
-    if let Some(bytes) = read_bytes("UTF8_STRING") {
-        return decode_text(&bytes);
+    if let Some(text) = read_bytes("UTF8_STRING").and_then(|bytes| decode_text(&bytes)) {
+        return Some(text);
     }
     // Slow path: UTF8_STRING did not paste (empty clipboard, image-only, or an owner serving only
     // exotic targets). Enumerate the offers to distinguish "no text offered" (honest None, no
@@ -478,18 +478,21 @@ fn uri_list_from_hdrop(bytes: &[u8]) -> Option<Vec<u8>> {
         }
     }
     let mut text = String::from("copy\n");
-    let mut current = String::new();
+    let mut units: Vec<u16> = Vec::new();
     let mut written = 0;
     for &u in &wide {
         if u == 0 {
-            if !current.is_empty() {
+            if !units.is_empty() {
+                // Whole-string decode: per-unit `char::from_u32` turns surrogate pairs
+                // (non-BMP filename characters) into replacement chars and corrupts the path.
+                let current = String::from_utf16_lossy(&units);
                 text.push_str(&percent_encode_path(&current));
                 text.push('\n');
                 written += 1;
             }
-            current.clear();
+            units.clear();
         } else {
-            current.push(char::from_u32(u32::from(u)).unwrap_or('\u{FFFD}'));
+            units.push(u);
         }
     }
     (written == count && count > 0).then(|| text.into_bytes())
@@ -501,8 +504,8 @@ fn percent_decode_path(s: &str) -> Option<String> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() + 1 && i + 2 < bytes.len() + 1 {
-            let hex = bytes.get(i + 1..i + 3)?;
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = &bytes[i + 1..i + 3];
             let hi = hex.first().and_then(|c| (*c as char).to_digit(16));
             let lo = hex.get(1).and_then(|c| (*c as char).to_digit(16));
             if let (Some(h), Some(l)) = (hi, lo) {

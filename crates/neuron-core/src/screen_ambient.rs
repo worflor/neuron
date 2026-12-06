@@ -29,9 +29,10 @@
 //! the grid storage, the idle-stop, the grid→cell mapping, the colour boost — is platform-NEUTRAL and
 //! drives ANY grabber. Adding a platform is implementing ONE `impl ScreenGrabber` and selecting it in
 //! [`new_grabber`]: the Windows one ([`imp::WindowsGdiGrabber`], a `StretchBlt` HALFTONE downscale) is
-//! used on Windows; off-Windows the inert [`stub::NullGrabber`] grabs `None` so the board idles
-//! honestly dark. (`mod stub` is ALWAYS compiled — never cfg-gated — so its surface is type-checked on
-//! every build; the porting TODOs sit on its `grab`.)
+//! used on Windows; the Linux one ([`linux_ambient::X11Grabber`], the X root window through the
+//! dlopen'd libX11) serves X11 sessions and XWayland roots, and grabs `None` — honestly dark —
+//! where no X display answers. (`mod stub` is ALWAYS compiled — never cfg-gated — so its surface is
+//! type-checked on every build.)
 
 use crate::lighting::Rgb;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -93,15 +94,155 @@ trait ScreenGrabber: Send {
     fn grab(&mut self, cols: usize, rows: usize) -> Option<Vec<Rgb>>;
 }
 
-/// Build the platform grabber for this target — the one cfg-selected line. A real macOS/Linux port
-/// adds its `impl ScreenGrabber` and a matching arm here.
+/// Build the platform grabber for this target — the one cfg-selected line.
 #[cfg(windows)]
 fn new_grabber() -> Box<dyn ScreenGrabber> {
     Box::new(imp::WindowsGdiGrabber::new())
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn new_grabber() -> Box<dyn ScreenGrabber> {
+    Box::new(linux_ambient::X11Grabber)
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 fn new_grabber() -> Box<dyn ScreenGrabber> {
     Box::new(stub::NullGrabber)
+}
+
+/// The Linux grabber: the X root window through the same dlopen'd libX11 the focus arm uses
+/// (`XGetImage` + `XGetPixel`), zone-averaged here. On a pure-Wayland session with no
+/// XWayland root this honestly yields `None` (dark) — there is no screencopy protocol a
+/// third-party client may use, and pretending otherwise would be the failure this seam
+/// exists to prevent.
+#[cfg(target_os = "linux")]
+mod linux_ambient {
+    use super::{Rgb, ScreenGrabber};
+    use std::ffi::c_void;
+
+    /// `ZPixmap`: one combined pixel per point (X.h).
+    const ZPIXMAP: i32 = 2;
+
+    pub struct X11Grabber;
+
+    /// One channel of a pixel value under its mask, scaled to 8 bits.
+    fn channel(pixel: u64, mask: u64) -> u32 {
+        if mask == 0 {
+            return 0;
+        }
+        let shift = mask.trailing_zeros();
+        let max = mask >> shift;
+        (((pixel & mask) >> shift) * 255 / max) as u32
+    }
+
+    impl ScreenGrabber for X11Grabber {
+        fn grab(&mut self, cols: usize, rows: usize) -> Option<Vec<Rgb>> {
+            let x = crate::app::X11::open()?;
+            let get_image = x.get_image?;
+            let destroy_image = x.destroy_image?;
+            let get_pixel = x.get_pixel?;
+            let get_geometry = x.get_geometry?;
+            // SAFETY: XOpenDisplay(NULL) opens the caller's default display, closed on this
+            // thread before returning (the x11_wm open-per-call discipline).
+            let display = unsafe { (x.open)(core::ptr::null()) };
+            if display.is_null() {
+                return None;
+            }
+            let grabbed = grab_root(&x, display, get_image, destroy_image, get_pixel, get_geometry, cols, rows);
+            // SAFETY: `display` was opened just above on this thread.
+            unsafe { (x.close)(display) };
+            grabbed
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn grab_root(
+        x: &crate::app::X11,
+        display: *mut c_void,
+        get_image: unsafe extern "C" fn(*mut c_void, u64, i32, i32, u32, u32, u64, i32) -> *mut crate::app::XImage,
+        destroy_image: unsafe extern "C" fn(*mut crate::app::XImage) -> i32,
+        get_pixel: unsafe extern "C" fn(*mut crate::app::XImage, i32, i32) -> u64,
+        get_geometry: unsafe extern "C" fn(
+            *mut c_void, u64, *mut u64, *mut i32, *mut i32, *mut u32, *mut u32, *mut u32, *mut i32,
+        ) -> i32,
+        cols: usize,
+        rows: usize,
+    ) -> Option<Vec<Rgb>> {
+        // SAFETY: `root` reads the default root window of the live display.
+        let root = unsafe { (x.root)(display) };
+        let (mut width, mut height) = (0u32, 0u32);
+        let mut actual_root: u64 = 0;
+        let (mut gx, mut gy, mut border, mut depth) = (0i32, 0i32, 0u32, 0i32);
+        // SAFETY: every out-pointer names a live local of the right type.
+        let status = unsafe {
+            get_geometry(
+                display,
+                root,
+                &raw mut actual_root,
+                &raw mut gx,
+                &raw mut gy,
+                &raw mut width,
+                &raw mut height,
+                &raw mut border,
+                &raw mut depth,
+            )
+        };
+        if status == 0 || width == 0 || height == 0 {
+            return None;
+        }
+        // SAFETY: AllPlanes mask + ZPixmap over the root window's own geometry.
+        let image = unsafe { get_image(display, root, 0, 0, width, height, u64::MAX, ZPIXMAP) };
+        if image.is_null() {
+            return None;
+        }
+        let grabbed = (|| {
+            // SAFETY: `image` is a live XImage from XGetImage above; read only, destroyed below.
+            let (red, green, blue) = unsafe { ((*image).red_mask, (*image).green_mask, (*image).blue_mask) };
+            let mut cells = Vec::with_capacity(cols * rows);
+            for row in 0..rows {
+                for col in 0..cols {
+                    // 3x3 samples per zone (centre + quadrant points), averaged — a downscale
+                    // in spirit, honest about being a sample grid rather than an area integral.
+                    let (mut r_sum, mut g_sum, mut b_sum, mut n) = (0u32, 0u32, 0u32, 0u32);
+                    for sy in 0..3u32 {
+                        for sx in 0..3u32 {
+                            let px = ((col as u32 * 3 + sx) * width / (cols as u32 * 3)).min(width - 1);
+                            let py = ((row as u32 * 3 + sy) * height / (rows as u32 * 3)).min(height - 1);
+                            // SAFETY: (px, py) is inside the image by construction.
+                            let pixel = unsafe { get_pixel(image, px as i32, py as i32) };
+                            r_sum += channel(pixel, red);
+                            g_sum += channel(pixel, green);
+                            b_sum += channel(pixel, blue);
+                            n += 1;
+                        }
+                    }
+                    cells.push(Rgb::new(
+                        (r_sum / n) as u8,
+                        (g_sum / n) as u8,
+                        (b_sum / n) as u8,
+                    ));
+                }
+            }
+            Some(cells)
+        })();
+        // SAFETY: `image` came from XGetImage and has not been destroyed yet.
+        unsafe { destroy_image(image) };
+        grabbed
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The grab path against a real X server where one exists (a dev box's XWayland
+        /// counts): no display -> `None` is a pass; a display -> a full grid, no panic.
+        /// Headless CI takes the None branch and still exercises the open-failure path.
+        #[test]
+        fn grabbing_never_panics_and_sizes_correctly() {
+            let mut grabber = X11Grabber;
+            if let Some(cells) = grabber.grab(4, 2) {
+                assert_eq!(cells.len(), 8);
+            }
+        }
+    }
 }
 
 /// Millis since the process epoch of the last [`grid`] read — drives the idle auto-stop.

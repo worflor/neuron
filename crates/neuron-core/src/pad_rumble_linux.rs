@@ -101,7 +101,16 @@ fn data(rumble: &Rumble) -> FFEffectData {
 /// A pad's node, if this process can ask it about motors at all.
 fn open(device: &str) -> Option<Device> {
     let node = crate::pad_linux::Pad::node_of(device)?;
-    Device::open(node).ok()
+    let device = Device::open(node).ok()?;
+    // evdev's open falls back to a READ-ONLY fd when write access is denied — and FF upload
+    // on a read-only fd always fails. Treat that as "cannot drive this pad" here rather
+    // than reporting motor ownership the write path can never cash.
+    use std::os::fd::AsRawFd;
+    let flags = unsafe { libc::fcntl(device.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 || flags & libc::O_ACCMODE == libc::O_RDONLY {
+        return None;
+    }
+    Some(device)
 }
 
 /// Does this pad publish force feedback at all? A pad whose driver implements no FF effect has an empty

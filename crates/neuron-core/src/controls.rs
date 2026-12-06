@@ -354,7 +354,7 @@ pub fn live_input_available() -> bool {
     #[cfg(target_os = "linux")]
     {
         std::path::Path::new("/dev/input").is_dir()
-            && crate::linux_input::output_ready()
+            && crate::linux_input::output_writable()
             && evdev::enumerate().any(|(_, device)|
                 !device.name().is_some_and(|name| name.starts_with("neuron ")))
     }

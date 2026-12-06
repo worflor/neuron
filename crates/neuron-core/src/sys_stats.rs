@@ -359,10 +359,7 @@ mod linux {
 mod stub {
     #![allow(dead_code)]
 
-    /// THE SEAM (port here). Returns `(None, None)` → the board reads dark.
-    // TODO(linux): read `/proc/stat` (the `cpu` line's jiffies) for the (idle, kernel≈system+irq,
-    //   user) counters, and `/proc/meminfo` (1 - MemAvailable/MemTotal) for the load percent — both
-    //   pure file reads, no new crate deps.
+    /// THE SEAM. Returns `(None, None)` → the board reads dark.
     // TODO(macos): `host_statistics(HOST_CPU_LOAD_INFO)` for the CPU ticks and `host_statistics64`
     //   VM stats (or `sysctl` hw.memsize + vm_stat) for the memory load.
     pub fn sample() -> (Option<(u64, u64, u64)>, Option<u32>) {

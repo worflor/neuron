@@ -73,10 +73,15 @@ const IOC_SIZEMASK: u32 = 0x3FFF; // 14 bits
 /// kernel macro (`_IOC_TYPECHECK` doesn't apply here since the size is a runtime buffer length,
 /// not a fixed C type) — a `len` over 16383 bytes silently truncates the size field, which no real
 /// HID report ever approaches.
-fn feature_ioctl(nr: u32, len: usize) -> libc::c_ulong {
-    let size = (len as u32) & IOC_SIZEMASK;
+fn feature_ioctl(nr: u32, len: usize) -> Option<libc::c_ulong> {
+    // The size field is 14 bits: a longer report would silently truncate into a DIFFERENT
+    // ioctl number. Refuse instead — every caller here speaks 91-byte Razer reports.
+    let size = u32::try_from(len).ok()?;
+    if size > IOC_SIZEMASK {
+        return None;
+    }
     let dir = IOC_WRITE | IOC_READ;
-    u64::from((dir << IOC_DIRSHIFT) | (size << IOC_SIZESHIFT) | (HIDIOC_MAGIC << IOC_TYPESHIFT) | (nr << IOC_NRSHIFT)) as libc::c_ulong
+    Some(u64::from((dir << IOC_DIRSHIFT) | (size << IOC_SIZESHIFT) | (HIDIOC_MAGIC << IOC_TYPESHIFT) | (nr << IOC_NRSHIFT)) as libc::c_ulong)
 }
 
 fn last_os_error() -> std::io::Error {
@@ -204,9 +209,15 @@ fn current_dev_node(path: &DevicePath) -> Result<String> {
     let node = hidraw_dev_node(path)?;
     let raw = path.as_os_str().to_string_lossy();
     if let (Some((sysfs_path, _)), Some(name)) = (decode_path(&raw), node.strip_prefix("/dev/")) {
-        if let Ok(now) = std::fs::canonicalize(format!("/sys/class/hidraw/{name}")) {
-            if now.to_string_lossy() != sysfs_path {
+        // Fail CLOSED: if the sysfs check itself cannot be performed, the node may well
+        // have been reassigned by a replug — accepting it would aim a write at a stranger.
+        match std::fs::canonicalize(format!("/sys/class/hidraw/{name}")) {
+            Ok(now) if now.to_string_lossy() != sysfs_path => {
                 bail!("{node} now belongs to another device (replugged); rescan");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                bail!("{node}: cannot verify the node still belongs to this device ({error}); rescan");
             }
         }
     }
@@ -397,7 +408,8 @@ impl Transport for HidRaw {
     }
 
     fn set_feature(&self, buf: &[u8]) -> Result<()> {
-        let req = feature_ioctl(HIDIOCSFEATURE_NR, buf.len());
+        let req = feature_ioctl(HIDIOCSFEATURE_NR, buf.len())
+            .ok_or_else(|| anyhow::anyhow!("feature report of {} bytes exceeds the HID ioctl size field", buf.len()))?;
         let ret = retry_eintr(|| unsafe { libc::ioctl(self.fd, req as _, buf.as_ptr()) } as isize);
         if let Err(err) = ret {
             return Err(device_err("HIDIOCSFEATURE", &err));
@@ -406,7 +418,8 @@ impl Transport for HidRaw {
     }
 
     fn get_feature(&self, buf: &mut [u8]) -> Result<usize> {
-        let req = feature_ioctl(HIDIOCGFEATURE_NR, buf.len());
+        let req = feature_ioctl(HIDIOCGFEATURE_NR, buf.len())
+            .ok_or_else(|| anyhow::anyhow!("feature buffer of {} bytes exceeds the HID ioctl size field", buf.len()))?;
         let ret = match retry_eintr(|| unsafe { libc::ioctl(self.fd, req as _, buf.as_mut_ptr()) } as isize) {
             Ok(n) => n,
             Err(err) => return Err(device_err("HIDIOCGFEATURE", &err)),
@@ -684,7 +697,8 @@ mod tests {
         // include/uapi/asm-generic/ioctl.h: _IOC(dir,type,nr,size) =
         //   (dir<<30)|(type<<8)|(nr<<0)|(size<<16)
         // For len=91 (the razer_report feature length): dir=3, type='H'=0x48, nr=0x07, size=91.
-        let got = feature_ioctl(HIDIOCGFEATURE_NR, 91);
+        let got = feature_ioctl(HIDIOCGFEATURE_NR, 91).expect("91 fits the size field");
+        assert_eq!(feature_ioctl(HIDIOCGFEATURE_NR, 0x4000), None, "past 14 bits refuses");
         let want: u32 = (3u32 << 30) | (91u32 << 16) | (0x48u32 << 8) | 0x07;
         assert_eq!(got, libc::c_ulong::from(want));
     }

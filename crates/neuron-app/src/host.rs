@@ -1019,7 +1019,12 @@ fn spawn_chroma_shm(
     _policy: Arc<PaintPolicy>,
     _log_error: bool,
 ) -> (Option<ChromaShm>, Option<String>) {
-    (None, None)
+    // Say why, in the readout this feeds: native Chroma games speak Win32 shared memory,
+    // which has no Linux face. The REST face above still works.
+    (
+        None,
+        Some("native Chroma shared memory is Windows-only — games using the Razer SDK natively won't reach neuron on this platform (REST/Chroma lab still works)".into()),
+    )
 }
 
 /// Keep the native-Chroma game layers honest against the arbiter's lease model. Each host tick

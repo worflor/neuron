@@ -35,11 +35,10 @@
 //! ballistic envelope — EXCEPT one tiny seam: the [`Sampler`], a stateful handle that "reads the raw
 //! peak this tick". The neutral [`run`] loop owns all the timing/smoothing and just calls
 //! `Sampler::sample()`. Adding a platform is therefore implementing ONE small type, not editing the
-//! loop: the Windows one ([`imp::Sampler`], Core-Audio) is selected on Windows; off-Windows the inert
-//! [`stub::Sampler`] returns `None` so the board idles honestly dark. Drop a `CoreAudio` / `PipeWire`
-//! `Sampler` into the cfg below and the whole provider works unchanged. (`mod stub` is ALWAYS
-//! compiled — never cfg-gated — so its surface is type-checked on every build, the same drift guard
-//! `audio.rs` uses; the porting TODOs sit on its `sample`.)
+//! loop: the Windows one ([`imp::Sampler`], Core-Audio) is selected on Windows, the Linux one
+//! (`parec` peak samples) on Linux; elsewhere the inert [`stub::Sampler`] returns `None` so the
+//! board idles honestly dark. (`mod stub` is ALWAYS compiled — never cfg-gated — so its surface is
+//! type-checked on every build, the same drift guard `audio.rs` uses.)
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};

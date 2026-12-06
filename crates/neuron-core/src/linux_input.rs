@@ -224,9 +224,15 @@ pub fn note_relative(code: u16, value: i32) {
     if let Some(motion) = motion {
         MOTION.get_or_init(|| Mutex::new(Vec::new()))
             .lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            // `try_send`: never block the pump on a slow subscriber, and evict dead or full ones —
-            // a wedged receiver used to accumulate an unbounded backlog per dropped frame.
-            .retain(|tx| tx.try_send(motion).is_ok());
+            // `try_send`: never block the pump on a slow subscriber. Evict only the DEAD ones
+            // (Disconnected): a Full subscriber is a live capture whose buffer momentarily
+            // filled — evicting it would silently end that capture. The motion is dropped
+            // for that subscriber this frame, and the next one lands when it drains.
+            .retain(|tx| match tx.try_send(motion) {
+                Ok(()) => true,
+                Err(std::sync::mpsc::TrySendError::Full(_)) => true,
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+            });
     }
 }
 
@@ -287,6 +293,17 @@ pub fn grabbed(pid: CanonicalPid) -> bool {
     GRABBED.get_or_init(|| Mutex::new(HashMap::new()))
         .lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         .contains_key(&pid)
+}
+
+/// Can this session WRITE to /dev/uinput at all — the cheap half of `output_ready` that
+/// creates nothing. Opening the node for write and dropping it proves access; the virtual
+/// device itself is only minted by `output_ready` on the emit path, so a seam report or a
+/// GUI render asking "could input work here?" does not manufacture hardware as a side effect.
+pub fn output_writable() -> bool {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/uinput")
+        .is_ok()
 }
 
 pub fn output_ready() -> bool {

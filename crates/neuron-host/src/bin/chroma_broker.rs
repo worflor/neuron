@@ -26,4 +26,9 @@ fn main() {
 }
 
 #[cfg(not(windows))]
-fn main() {}
+fn main() {
+    // The broker's whole job is Win32 named shared-memory sections; they do not exist here.
+    // Exiting 0 silently would read as "broker running" to any supervisor watching it.
+    eprintln!("neuron chroma broker: native Chroma shared memory is Windows-only on this platform");
+    std::process::exit(1);
+}
