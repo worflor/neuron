@@ -34,22 +34,33 @@ const PACTL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1200
 /// cached; `None` on any doubt, because an unparseable version must not gate audio off a box whose
 /// pactl is merely old in an unexpected format.
 fn pactl_new_enough() -> bool {
-    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OK.get_or_init(|| {
-        let owned = vec!["--version".to_string()];
-        let out = crate::ipc::ask_env_until(
-            "pactl",
-            &owned,
-            &[("LC_ALL", "C")],
-            std::time::Instant::now() + PACTL_TIMEOUT,
-        )
-        .unwrap_or_default();
-        // "pactl 17.0" — major only; the json flag landed in 15 and nothing since removed it.
-        out.split_whitespace()
-            .nth(1)
-            .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
-            .is_some_and(|major| major >= 15)
-    })
+    // Only a DEFINITIVE parse is cached. A failed/unparseable probe (pactl momentarily
+    // missing, a wedged server at startup) decides nothing: caching its `false` would
+    // disable audio for the process lifetime on one bad moment. Undecided probes fall
+    // through and let the real call answer — a missing/too-old pactl fails there honestly.
+    static VERDICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(enough) = VERDICT.get() {
+        return *enough;
+    }
+    let owned = vec!["--version".to_string()];
+    let out = crate::ipc::ask_env_until(
+        "pactl",
+        &owned,
+        &[("LC_ALL", "C")],
+        std::time::Instant::now() + PACTL_TIMEOUT,
+    );
+    // "pactl 17.0" — major only; the json flag landed in 15 and nothing since removed it.
+    let major = out
+        .ok()
+        .and_then(|text| text.split_whitespace().nth(1).and_then(|v| v.split('.').next()?.parse::<u32>().ok()));
+    match major {
+        Some(major) => {
+            let enough = major >= 15;
+            let _ = VERDICT.set(enough);
+            enough
+        }
+        None => true,
+    }
 }
 
 fn pactl(args: &[&str]) -> Option<String> {

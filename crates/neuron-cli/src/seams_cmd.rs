@@ -140,8 +140,9 @@ fn session_lock_seam() -> Seam {
     match session_lock() {
         Some(true) => Seam::blocked("session", "LOCKED — focus, pointer and screenshot answers are the lock screen, not your desktop"),
         Some(false) => Seam::ok("session", "unlocked"),
-        // No logind, no session, or a systemd-free distro: nothing to report, and nothing to hide.
-        None => Seam::ok("session", "unlocked (no session monitor to ask)"),
+        // No logind, no session, or a systemd-free distro: nothing here can answer, so the
+        // row is not applicable — counting it ready would inflate the score with an unknown.
+        None => Seam::na("session", "unknown (no session monitor to ask)"),
     }
 }
 
@@ -450,7 +451,7 @@ fn input_sources_seam() -> Seam {
             if virtual_readable == virtual_total { "" } else { " — the compositor cannot read synthesized input" }
         ));
     }
-    let ready = razer_readable > 0 && virtual_readable == virtual_total;
+    let ready = razer_nodes > 0 && razer_readable == razer_nodes && virtual_readable == virtual_total;
     if ready { Seam::ok("input sources", value.join(" · ")) } else { Seam::blocked("input sources", value.join(" · ")) }
 }
 
@@ -600,22 +601,15 @@ fn audio_seam() -> Seam {
 /// compositors); the X11 selection is the universal fallback an XWayland session always has.
 #[cfg(target_os = "linux")]
 fn clipboard_seam() -> Seam {
-    let mut providers = Vec::new();
+    // Only the verdict the runtime itself acts on (`clipboard_linux::provider_name`): a
+    // data-control protocol that actually answered, or the X11 fallback that really runs
+    // xclip. Scanning PATH for lookalike tools would report providers (wl-copy, the xsel
+    // binary) this build never executes, as ready — presence is not a provider.
     match neuron::clipboard::linux_provider() {
-        "data-control" => providers.push("data-control"),
-        "x11" => providers.push("x11-selection"),
-        "none" => {}
-        other => providers.push(other),
-    }
-    for tool in ["xclip", "xsel", "wl-copy"] {
-        if neuron::screenshot::which(tool).is_some() {
-            providers.push(tool);
-        }
-    }
-    if providers.is_empty() {
-        Seam::blocked("clipboard", "no clipboard provider found (install xclip or wl-clipboard)")
-    } else {
-        Seam::ok("clipboard", providers.join(" · "))
+        "data-control" => Seam::ok("clipboard", "data-control"),
+        "x11" => Seam::ok("clipboard", "x11-selection · xclip"),
+        "none" => Seam::blocked("clipboard", "no clipboard provider found (install xclip, or wl-clipboard on a data-control compositor)"),
+        other => Seam::ok("clipboard", other),
     }
 }
 

@@ -297,7 +297,16 @@ fn probe(provider: &'static str) -> Option<Resolution> {
         SWAY | I3 if std::env::var_os(if provider == SWAY { "SWAYSOCK" } else { "I3SOCK" }).is_some() => {
             let list = if provider == SWAY { sway_windows() } else { i3_windows() }?;
             Some(Resolution {
-                focus: if list.iter().any(|window| window.focused) { provider } else { FILE },
+                // No focused leaf (layer-shell/lock focus): fall through the chain honestly —
+                // the file only if it actually answers, else no focus provider at all. Claiming
+                // FILE unasked would report a provider whose data may not exist.
+                focus: if list.iter().any(|window| window.focused) {
+                    provider
+                } else if focused_from_file().is_some() {
+                    FILE
+                } else {
+                    NONE
+                },
                 act: provider,
             })
         }

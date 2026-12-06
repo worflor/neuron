@@ -270,7 +270,17 @@ fn foreground_window_title() -> Option<String> {
 fn foreground_window_title() -> Option<String> {
     None
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn explorer_path(_app: Option<&str>, title: Option<&str>) -> Option<std::path::PathBuf> {
+    // The Linux twin of the Explorer-title heuristic: the window owning this title names its
+    // process, and a process's working directory is readable at /proc/<pid>/cwd. A terminal or
+    // file manager both answer their cwd there — the path a macro usually wants.
+    let title = title?;
+    let window = crate::desktop::windows().into_iter().find(|w| w.title == title)?;
+    let cwd = std::fs::read_link(format!("/proc/{}/cwd", window.pid)).ok()?;
+    cwd.is_dir().then_some(cwd)
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 fn explorer_path(_app: Option<&str>, _title: Option<&str>) -> Option<std::path::PathBuf> {
     None
 }
@@ -282,11 +292,32 @@ fn clipboard_text() -> Option<String> {
 fn clipboard_text() -> Option<String> {
     None
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn foreground_window() -> WindowHandle {
+    // The desktop's own window id for the focused window — the same opaque number the act
+    // arms take back for activation, so a later restore can find it again.
+    crate::desktop::focused_window()
+        .map(|window| WindowHandle(window.id as isize))
+        .unwrap_or_default()
+}
+#[cfg(target_os = "linux")]
+fn restore_foreground(handle: WindowHandle) -> bool {
+    if !handle.is_some() {
+        return false;
+    }
+    let Some(window) = crate::desktop::windows()
+        .into_iter()
+        .find(|w| w.id == handle.0 as u64)
+    else {
+        return false;
+    };
+    crate::desktop_act::activate(&window).is_ok()
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 fn foreground_window() -> WindowHandle {
     WindowHandle::default()
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn restore_foreground(_h: WindowHandle) -> bool {
     false
 }
@@ -312,7 +343,19 @@ pub(crate) fn focus_title(title: &str) -> String {
             "[focus refused]".into()
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        // Same contract as the Windows arm: find by exact title, focus verified by the desktop.
+        let Some(window) = crate::desktop::windows().into_iter().find(|w| w.title == title) else {
+            let _ = title;
+            return format!("[no window titled {title:?}]");
+        };
+        match crate::desktop_act::activate(&window) {
+            Ok(()) => "ok".into(),
+            Err(_) => "[focus refused]".into(),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = title;
         "[unsupported]".into()

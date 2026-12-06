@@ -197,8 +197,54 @@ mod xsel {
     /// `neuron seams` printed `clipboard  x11-selection` as **ok** on every one of them. So the tool has to
     /// be there, not just the display.
     pub fn available() -> bool {
-        std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty())
-            && crate::screenshot::which("xclip").is_some()
+        if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
+            return false;
+        }
+        let Some(xclip) = crate::screenshot::which("xclip") else {
+            return false;
+        };
+        // DISPLAY + a binary on PATH is presence, not reachability: a stale DISPLAY (ssh
+        // session, XWayland disabled) passes both and every xclip call then times out.
+        // Probe for real, bounded: ask for TARGETS. A completed run (any exit but the
+        // display-open failure) means an X server answered; empty selection is an error
+        // exit too, and still proves reachability. Cached briefly like the bridge's
+        // presence answer, because `provider_name` is asked on hot paths.
+        use std::sync::{Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+        static CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some((when, answer)) = *guard {
+                if when.elapsed() < Duration::from_secs(5) {
+                    return answer;
+                }
+            }
+        }
+        let probe = crate::ipc::run(
+            &xclip.display().to_string(),
+            &[
+                "-selection".to_string(),
+                "clipboard".to_string(),
+                "-o".to_string(),
+                "-t".to_string(),
+                "TARGETS".to_string(),
+            ],
+            Duration::from_millis(800),
+        );
+        let answer = match &probe {
+            Ok(_) => true,
+            Err(why) => {
+                !(why.contains("Can't open display")
+                    || why.contains("cannot open display")
+                    || why.contains("Unable to open display")
+                    || why.contains("did not answer within")
+                    || why.contains("could not run"))
+            }
+        };
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((Instant::now(), answer));
+        }
+        answer
     }
 
     /// The offered X targets (`xclip -o -t TARGETS`).
@@ -262,13 +308,14 @@ fn serve_all(types: Vec<(String, Vec<u8>)>) -> bool {
     if data_control::available() {
         data_control::serve(types)
     } else {
-        // xclip: one target per daemon; offering the list leaves only the last standing. Pick the
-        // best single type (text first) so a restore never silently empties the rest.
-        let pick = types
-            .iter()
-            .position(|(mime, _)| mime.starts_with("text/"))
-            .unwrap_or(0);
-        let (mime, bytes) = &types[pick];
+        // xclip: one target per daemon; offering the list leaves only the last standing. A
+        // multi-format pocket therefore CANNOT land whole here — refuse it (the caller rolls
+        // back to the original clipboard) rather than silently keeping one format and
+        // reporting the restore complete.
+        if types.len() > 1 {
+            return false;
+        }
+        let (mime, bytes) = &types[0];
         xsel::serve(mime, bytes)
     }
 }
@@ -493,9 +540,9 @@ fn percent_encode_path(s: &str) -> String {
 /// Read a pipe to EOF within `budget`, without blocking forever.
 ///
 /// Non-blocking, polled, and deadline-driven: a pipe whose other end is held open by an application that
-/// has stopped answering yields what arrived (possibly nothing) instead of parking the caller. What comes
-/// back is the bytes the owner actually sent — a truncated read is reported as short, so a caller can tell
-/// "the clipboard was empty" from "the clipboard never answered".
+/// has stopped answering yields a `TimedOut` error instead of parking the caller — never the partial
+/// prefix as if it were whole. Truncated bytes read back as a complete format would pocket half an
+/// image under a success verdict, so incompleteness is an error, not a short `Ok`.
 fn read_bounded(pipe: &mut (impl std::io::Read + std::os::fd::AsRawFd), budget: std::time::Duration) -> std::io::Result<Vec<u8>> {
     let fd = pipe.as_raw_fd();
     // SAFETY: `fd` is the pipe's own read end, live for this call, and O_NONBLOCK is a per-descriptor flag
@@ -521,7 +568,11 @@ fn read_bounded(pipe: &mut (impl std::io::Read + std::os::fd::AsRawFd), budget: 
             Ok(read) => out.extend_from_slice(&chunk[..read]),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 if std::time::Instant::now() >= deadline {
-                    break;
+                    restore();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "clipboard owner did not finish answering within the read budget",
+                    ));
                 }
                 // Wait for the owner to write or close, bounded by what is left of the budget.
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -531,7 +582,16 @@ fn read_bounded(pipe: &mut (impl std::io::Read + std::os::fd::AsRawFd), budget: 
                     libc::poll(&raw mut wait, 1, left.as_millis().clamp(1, i32::MAX as u128) as i32)
                 };
                 if ready <= 0 {
-                    break;
+                    // Poll ran out the budget (or was interrupted past it): the owner never
+                    // finished answering, which is the TimedOut case above, not a short Ok.
+                    if std::time::Instant::now() >= deadline {
+                        restore();
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "clipboard owner did not finish answering within the read budget",
+                        ));
+                    }
+                    continue;
                 }
             }
             // A broken pipe means the owner closed without finishing, which is EOF as far as we are concerned.
@@ -667,7 +727,9 @@ mod tests {
         let (mut reader, _writer) = std::io::pipe().expect("a pipe");
         let started = std::time::Instant::now();
         let got = read_bounded(&mut reader, Duration::from_millis(120));
-        assert_eq!(got.expect("a bounded read always returns"), Vec::<u8>::new());
+        // A never-answering owner is an ERROR, not an empty read: partial bytes must never
+        // pass as a complete format (see read_bounded's contract).
+        assert_eq!(got.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "the read must end at its deadline, not at the writer's convenience ({:?})",

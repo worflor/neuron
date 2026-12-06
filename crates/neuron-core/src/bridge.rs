@@ -92,6 +92,11 @@ fn installed() -> Option<Transport> {
 /// is still running after this is a shell that has stopped answering its own bus.
 const CALL_TIMEOUT: Duration = Duration::from_millis(400);
 
+/// Deadline for the screenshot methods: the shell encodes a full PNG before answering, which
+/// under load takes longer than a window verb's round trip. Timing one of those out and
+/// reporting the bridge absent would be exactly backwards.
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How long a `present()` answer is reused. The provider chains ask "can this session act?" on every
 /// button press, and the answer only changes when the extension is enabled — which needs a log-out.
 /// Caching it turns a `gdbus` spawn per press into one per [`PRESENT_TTL`].
@@ -105,10 +110,23 @@ const PRESENT_TTL: Duration = Duration::from_secs(5);
 /// is right for a caller that wants the message and wrong for one that wants to know whether the bridge
 /// is there at all.
 pub enum Reply {
-    /// The bridge answered. `Err(detail)` is the shell saying no, in its own words.
-    Answer(Result<String, String>),
+    /// The bridge answered, classified honestly (see [`Outcome`]).
+    Answer(Outcome),
     /// Nothing answered: no transport, no bus, no such name.
     Unreachable(String),
+}
+
+/// One bridge answer, in three honest shapes. The third exists because `present()` must not
+/// count a reply this client cannot parse as the bridge being there: `(uint32 2,)` from some
+/// other object on the bus is not this extension answering.
+pub enum Outcome {
+    /// `(true, '…')` — the shell said yes.
+    Yes(String),
+    /// `(false, '…')` — the shell is there and refused, in its own words. Presence, yes;
+    /// success, no.
+    No(String),
+    /// Bytes arrived that are not one `(ok, detail)` pair.
+    Unreadable(String),
 }
 
 /// Ask one method, keeping the two failures apart.
@@ -124,6 +142,9 @@ pub fn call_raw(method: &str, args: &[&str]) -> Reply {
         format!("{BUS_NAME}.{method}"),
     ];
     argv.extend(args.iter().map(|arg| (*arg).to_string()));
+    // Screenshot methods encode a PNG inside the shell; 400 ms is a hot-path budget for
+    // verbs, not for a 4K encode under load. Capture class gets its own, longer deadline.
+    let timeout = if method.contains("Screenshot") { CAPTURE_TIMEOUT } else { CALL_TIMEOUT };
     // The installed transport exists only under test; in a shipped build this is the one real path.
     #[cfg(test)]
     let raw = match installed() {
@@ -131,24 +152,25 @@ pub fn call_raw(method: &str, args: &[&str]) -> Reply {
             Ok(raw) => raw,
             Err(why) => return Reply::Unreachable(why),
         },
-        None => match crate::ipc::run("gdbus", &argv, CALL_TIMEOUT) {
+        None => match crate::ipc::run("gdbus", &argv, timeout) {
             Ok(raw) => raw,
             Err(why) => return Reply::Unreachable(why),
         },
     };
     #[cfg(not(test))]
-    let raw = match crate::ipc::run("gdbus", &argv, CALL_TIMEOUT) {
+    let raw = match crate::ipc::run("gdbus", &argv, timeout) {
         Ok(raw) => raw,
         Err(why) => return Reply::Unreachable(why),
     };
-    Reply::Answer(parse_pair(&raw))
+    Reply::Answer(parse_outcome(&raw))
 }
 
 /// Call one bridge method and return its `detail`: `Ok(detail)` when the shell said yes, `Err(detail)`
 /// when it said no or could not be reached. The detail is the shell's own wording.
 pub fn call(method: &str, args: &[&str]) -> Result<String, String> {
     match call_raw(method, args) {
-        Reply::Answer(answer) => answer,
+        Reply::Answer(Outcome::Yes(detail)) => Ok(detail),
+        Reply::Answer(Outcome::No(detail) | Outcome::Unreadable(detail)) => Err(detail),
         Reply::Unreachable(why) => Err(why),
     }
 }
@@ -178,7 +200,10 @@ pub fn present() -> bool {
     // "Present" means ANSWERING, not "said yes". A bridge that replies `(false, …)` is loaded and
     // loaded is the whole question; treating a refusal as absence is how the report tells a user to
     // log out on a session where their extension is already running.
-    let answer = matches!(call_raw("Ping", &[]), Reply::Answer(_));
+    // A parseable pair (yes OR a refusal in the shell's own words) means the extension is
+    // there. Unreadable bytes mean something answered that is not this bridge speaking our
+    // protocol — counting that as presence would claim act-capability for a name collision.
+    let answer = matches!(call_raw("Ping", &[]), Reply::Answer(Outcome::Yes(_) | Outcome::No(_)));
     if let Ok(mut guard) = presence_cache().lock() {
         *guard = Some((Instant::now(), answer));
     }
@@ -202,6 +227,15 @@ pub fn forget_presence() {
 /// separators that may live inside the message. A reply with no quotes at all is a shape this client
 /// does not speak, and it says so instead of guessing.
 pub fn parse_pair(raw: &str) -> Result<String, String> {
+    match parse_outcome(raw) {
+        Outcome::Yes(detail) => Ok(detail),
+        Outcome::No(detail) | Outcome::Unreadable(detail) => Err(detail),
+    }
+}
+
+/// [`parse_pair`] with the three outcomes kept apart, for callers (presence) that must tell
+/// "the shell refused" from "something answered in a shape we do not speak".
+pub fn parse_outcome(raw: &str) -> Outcome {
     let trimmed = raw.trim_start();
     let ok = if trimmed.starts_with("(true") {
         Some(true)
@@ -210,22 +244,22 @@ pub fn parse_pair(raw: &str) -> Result<String, String> {
     } else {
         None
     };
-    let quote = raw.find(['\'', '"']).ok_or_else(|| {
-        format!(
+    let Some(quote) = raw.find(['\'', '"']) else {
+        return Outcome::Unreadable(format!(
             "unreadable bridge reply (this build expects one (ok, detail) pair): {raw}"
-        )
-    })?;
+        ));
+    };
     let closer = if raw.as_bytes()[quote] == b'\'' { b'\'' } else { b'"' };
     let rest = &raw[quote + 1..];
-    let end = rest
-        .rfind(closer as char)
-        .ok_or_else(|| format!("unreadable bridge reply: {raw}"))?;
+    let Some(end) = rest.rfind(closer as char) else {
+        return Outcome::Unreadable(format!("unreadable bridge reply: {raw}"));
+    };
     let detail = rest[..end].replace("\\'", "'").replace("\\\"", "\"");
     match ok {
-        Some(true) => Ok(detail),
+        Some(true) => Outcome::Yes(detail),
         // A `(false, '…')` pair is the shell refusing, and its reason is the most useful thing here.
-        Some(false) => Err(detail),
-        None => Err(format!("unreadable bridge reply: {raw}")),
+        Some(false) => Outcome::No(detail),
+        None => Outcome::Unreadable(format!("unreadable bridge reply: {raw}")),
     }
 }
 

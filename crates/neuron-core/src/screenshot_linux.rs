@@ -50,10 +50,19 @@ pub fn capture(target: CaptureTarget, path: Option<&str>, clipboard: bool) -> St
     if matches!(target, CaptureTarget::Region) {
         return region_capture(path, clipboard);
     }
+    // A window capture grabs whatever is focused when the grab RUNS (the bridge's and the
+    // tools' own contract — there is no trigger-time handle to pin here the way Windows
+    // pins an HWND). Record the focused window across the grab and say so if focus moved:
+    // a success line for a different window than the bind fired on must not read as exact.
+    let focused_before = matches!(target, CaptureTarget::Window)
+        .then(|| crate::desktop::focused_window().map(|window| window.id));
     let bytes = match grab(target) {
         Ok(bytes) => bytes,
         Err(error) => return format!("screenshot: {error}"),
     };
+    let focus_moved = matches!(target, CaptureTarget::Window)
+        && focused_before.flatten().is_some()
+        && crate::desktop::focused_window().map(|window| window.id) != focused_before.flatten();
     // The gate is read again after the grab: a capture can take long enough for the user to
     // disarm it, and nothing may reach a file or the clipboard after that.
     if !crate::action::input_armed() { return "screenshot [disarmed]".into(); }
@@ -63,7 +72,12 @@ pub fn capture(target: CaptureTarget, path: Option<&str>, clipboard: bool) -> St
     };
     let image = clipboard.then(|| (CLIP_PNG, bytes.clone()));
     // The shell already encoded the PNG, so there is no encoder step to fail here.
-    commit_capture(Some(bytes), None, width, height, path, clipboard, image)
+    let line = commit_capture(Some(bytes), None, width, height, path, clipboard, image);
+    if focus_moved {
+        format!("{line} (note: focus moved during the grab; this is the window focused when it ran)")
+    } else {
+        line
+    }
 }
 
 /// The sentence for a mode this backend does not implement. A mode with no implementation says so
@@ -116,10 +130,18 @@ fn region_capture(path: Option<&str>, clipboard: bool) -> String {
 /// A region capture has to crop, and cropping is pixel work: the bridge answers PNG bytes, so those are
 /// decoded here. That decode is the one extra cost a region capture pays over a plain screen one.
 fn grab_pixels(target: CaptureTarget) -> Result<crate::screenshot::Pixels, String> {
+    // A PRESENT bridge that fails (timed out encoding, shell restarted mid-call) must not
+    // take the whole capture down with it: fall through to the tool/portal chain below,
+    // with the bridge's own words kept in the final error.
+    let mut failures: Vec<String> = Vec::new();
     if crate::bridge::present() {
-        let bytes = bridge_capture(target)?;
-        return crate::screenshot::png_to_pixels(&bytes)
-            .ok_or_else(|| "the bridge returned an image this build cannot decode".into());
+        match bridge_capture(target) {
+            Ok(bytes) => {
+                return crate::screenshot::png_to_pixels(&bytes)
+                    .ok_or_else(|| "the bridge returned an image this build cannot decode".into());
+            }
+            Err(error) => failures.push(format!("bridge: {error}")),
+        }
     }
     // The tool chain (grim, spectacle, an X11 tool) first, then the portal.
     //
@@ -131,13 +153,17 @@ fn grab_pixels(target: CaptureTarget) -> Result<crate::screenshot::Pixels, Strin
     let scratch = Scratch::new(target)?;
     match crate::screenshot_tools::capture(target, scratch.path()) {
         Ok(pixels) => Ok(pixels),
-        Err(tool_error) => match portal_capture() {
-            Ok(bytes) => crate::screenshot::png_to_pixels(&bytes)
-                .ok_or_else(|| "the portal returned an image this build cannot decode".into()),
-            Err(portal_error) => Err(format!(
-                "{tool_error}; the portal fallback also failed: {portal_error}"
-            )),
-        },
+        Err(tool_error) => {
+            failures.push(tool_error);
+            match portal_capture() {
+                Ok(bytes) => crate::screenshot::png_to_pixels(&bytes)
+                    .ok_or_else(|| "the portal returned an image this build cannot decode".into()),
+                Err(portal_error) => {
+                    failures.push(format!("the portal fallback also failed: {portal_error}"));
+                    Err(failures.join("; "))
+                }
+            }
+        }
     }
 }
 
@@ -145,17 +171,28 @@ fn grab_pixels(target: CaptureTarget) -> Result<crate::screenshot::Pixels, Strin
 /// desktop's own screenshot tool. Touches nothing but the shell or a screenshot program, which is why
 /// it is separable from the arm gate and directly testable.
 fn grab(target: CaptureTarget) -> Result<Vec<u8>, String> {
+    // Same fall-through rule as `grab_pixels`: a present-but-failing bridge (its encode
+    // timed out, the shell restarted) hands off to the tools and then the portal, and the
+    // final error names every arm that refused.
+    let mut failures: Vec<String> = Vec::new();
     if crate::bridge::present() {
-        return bridge_capture(target);
+        match bridge_capture(target) {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) => failures.push(format!("bridge: {error}")),
+        }
     }
     // A window capture through a tool is the tool's own business — grim and spectacle both need to be told
     // which window, and they are asked to by their own arguments — so this falls through to the portal
     // only when the tool chain has nothing at all.
     match tool_capture(target) {
         Ok(bytes) => Ok(bytes),
-        Err(tool_error) => portal_capture().map_err(|portal_error| {
-            format!("{portal_error} (and no screenshot tool answered either: {tool_error})")
-        }),
+        Err(tool_error) => {
+            failures.push(tool_error);
+            portal_capture().map_err(|portal_error| {
+                failures.push(format!("portal: {portal_error}"));
+                failures.join("; ")
+            })
+        }
     }
 }
 
@@ -775,13 +812,19 @@ mod tests {
         assert_eq!(scratch_files(), before, "and see it gone again");
     }
 
-    /// A bridge that refuses is reported as itself — no "saved to", no pretend path.
+    /// A bridge that refuses is reported as itself, first — then the fallback arms are
+    /// tried and named too, because a present-but-refusing bridge must not take the whole
+    /// capture down with it. No "saved to", no pretend path.
     #[test]
     fn a_refusing_bridge_is_named() {
         let _guard = exclusive();
         stub(Some("the focused window vanished".into()));
         let error = grab(CaptureTarget::Screen).expect_err("the stub refuses");
-        assert_eq!(error, "the focused window vanished");
+        assert!(
+            error.starts_with("bridge: the focused window vanished"),
+            "the bridge's own refusal leads: {error}"
+        );
+        assert!(error.contains("portal:"), "and the fallback arms are named: {error}");
     }
 
     /// A bridge that claims success but leaves no file is a failure, not a silent zero-byte capture.

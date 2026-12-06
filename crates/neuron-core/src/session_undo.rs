@@ -158,7 +158,7 @@ pub fn apply_audio_action(
 /// Apply a native audio Action through trusted endpoint reads and the process arm gate, then
 /// record its verified result for session Undo. This is the shared fallback used by direct and
 /// sequenced Actions, so audio mutations never bypass the receipt path.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn apply_native_audio_action(action: &Action) -> String {
     use crate::audio::{self, VolumeCtl};
     let result = apply_audio_action(
@@ -201,7 +201,7 @@ pub fn apply_native_audio_action(action: &Action) -> String {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn apply_native_audio_action(action: &Action) -> String {
     match action {
         Action::MicGain { .. } | Action::MicGainSet { .. } => "mic audio controls: windows-only".into(),

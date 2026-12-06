@@ -454,6 +454,13 @@ fn main() {
         purge::run_purge_and_log();
         return;
     }
+    // The Linux twin: Synapse does not exist here; the purge contract is the openrazer scan
+    // (report, stop the conflicting driver). Same one-shot shape — report and exit, no GUI.
+    #[cfg(target_os = "linux")]
+    if flag("--purge-synapse") {
+        purge_linux::run_purge_and_log();
+        return;
+    }
 
     // SYNAPSE SCAN (non-destructive preview): enumerate the rat process tree + Razer services that a
     // purge WOULD evict, write them to `neuron-synapse-scan.log`, and exit. Kills nothing — used to
@@ -461,6 +468,13 @@ fn main() {
     #[cfg(windows)]
     if flag("--scan-synapse") {
         purge::scan_and_log();
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if flag("--scan-synapse") {
+        let report = purge_linux::conflict_report();
+        purge_linux::write_scan_log(&report);
+        println!("{report}");
         return;
     }
 
@@ -682,7 +696,7 @@ fn main() {
     // tests construct State + glue but never reach main). A normal Windows launch arms input here
     // so tray remaps work after logon and after Windows crash recovery. `--safe` stays disarmed. The
     // loop installs the GamingMode hook and posts last-trigger/active-layer back to the UI.
-    let input_supported = cfg!(windows);
+    let input_supported = neuron::controls::live_input_available();
     let armed = arm_live_dispatch(safe, input_supported);
     // Build the weak handle + set the view inside a SHORT borrow, then start the worker and store it
     // in a SEPARATE borrow (the worker must not be created while a borrow of `resident` is held).
@@ -695,7 +709,11 @@ fn main() {
         st.set_input_armed(armed);
         st.set_status_line(
             if !input_supported {
-                "device settings and lighting are available; live remaps need a Linux input backend"
+                if cfg!(target_os = "linux") {
+                    "live input unavailable: grant access to /dev/input and /dev/uinput"
+                } else {
+                    "device settings and lighting are available; live remaps need a Linux input backend"
+                }
             } else if respawned {
                 "recovered from a crash — live dispatch restored"
             } else if safe {
@@ -829,7 +847,7 @@ fn main() {
         slint::TimerMode::Repeated,
         Duration::from_millis(500),
         move || {
-            if shutdown_listener.as_ref().is_some_and(shutdown::Listener::requested) {
+            if crate::shutdown::terminating() || shutdown_listener.as_ref().is_some_and(shutdown::Listener::requested) {
                 flight::trace("life", "graceful shutdown requested", 0);
                 if let Err(err) = slint::quit_event_loop() {
                     eprintln!("neuron-app: failed to honor graceful shutdown: {err}");

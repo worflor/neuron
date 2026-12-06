@@ -127,15 +127,21 @@ impl Sink for FfSink {
     fn set(&self, device: &str, rumble: Rumble) -> bool {
         let silent = rumble.low <= f32::EPSILON && rumble.high <= f32::EPSILON;
         if silent {
+            // Trigger-only requests drive NOTHING on this interface (two side motors only):
+            // reporting them delivered would be a lie the caller folds into its own verdict.
+            if unfulfilled(&rumble).is_some() {
+                return false;
+            }
             // Stopping does not need the node at all: the effect's own handle plays and stops it, and
-            // silencing something that was never started must succeed.
+            // silencing something that was never started must succeed — for a pad this sink owns.
+            // A device with no effect and no motors owns nothing here, and must not claim the write.
             return match with_slots(|map| map.get(device).cloned()) {
                 Some(effect) => effect
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .stop()
                     .is_ok(),
-                None => true,
+                None => self.owns(device),
             };
         }
         // The effect is uploaded once per pad and updated thereafter.

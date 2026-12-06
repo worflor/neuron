@@ -51,7 +51,9 @@ pub fn paths() -> Vec<Path_> {
     if crate::bridge::present() {
         out.push(Path_ { name: "gnome-bridge", exact: true });
     }
-    for (tool, name) in [("grim", "grim"), ("spectacle", "spectacle")] {
+    // Spectacle first, matching `screen()`'s dispatch order — the report must name the
+    // backend a capture would actually use, not the other one.
+    for (tool, name) in [("spectacle", "spectacle"), ("grim", "grim")] {
         if crate::screenshot::which(tool).is_some() {
             out.push(Path_ { name, exact: true });
             break;
@@ -65,9 +67,11 @@ pub fn paths() -> Vec<Path_> {
             }
         }
     }
-    if out.is_empty() && std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        // The portal always asks. It is named so the report can say "exact, if you answer the
-        // dialog", never "ready".
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        // The portal always asks, and it is the terminal fallback whenever the arms above
+        // fail — so it is listed whenever a capture would actually be attempted through it,
+        // not only when it is the sole path. Named so the report can say "exact, if you
+        // answer the dialog", never "ready".
         out.push(Path_ { name: "portal (asks you every time)", exact: false });
     }
     out

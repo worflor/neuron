@@ -76,6 +76,24 @@ pub fn request_instrument(id: u32) {
     INSTRUMENT_REQ.store(id, Ordering::SeqCst);
 }
 
+/// Are the live weave instruments (teleport, whiteboard, knockback, dial, control center)
+/// available on this platform? Their presenter needs the Windows capture loop; off-Windows the
+/// request would sit unconsumed, so dispatch refuses up front instead of priming nothing.
+#[must_use]
+pub fn instruments_live() -> bool {
+    cfg!(windows)
+}
+
+/// What to say instead, where they are not. Phrased as the sibling refusal (`glance::toggle`): what is
+/// missing, and what the platform does instead.
+#[must_use]
+pub fn instrument_refusal(what: &str) -> String {
+    format!(
+        "{what}: the live cast capture is Windows-only \u{2014} the trigger still binds, and the {what} will work \
+         as soon as neuron drives this compositor directly; nothing on screen was opened"
+    )
+}
+
 /// The primed dial's target code, read when instrument 3 lands.
 static DIAL_TARGET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 

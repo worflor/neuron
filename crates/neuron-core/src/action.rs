@@ -2400,7 +2400,18 @@ pub(crate) fn macro_type_text(text: &str) -> String {
         }
         "ok".into()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        // Same engine as ghost-paste, at Instant: the evdev emitter types US-ASCII with a real
+        // Shift; anything else is refused up front rather than typed half-way.
+        if let Some(refusal) = ghost_precheck(text) {
+            return refusal;
+        }
+        let typed = ghost_type(text, GhostSpeed::Instant);
+        let total = text.chars().count();
+        if typed == total { "ok".into() } else { format!("[typed {typed} of {total} chars]") }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = text;
         "[unsupported]".into()
@@ -2416,7 +2427,16 @@ pub(crate) fn macro_type_ghost(text: &str, speed: &str) -> String {
         ghost_type(text, GhostSpeed::parse(speed));
         "ok".into()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(refusal) = ghost_precheck(text) {
+            return refusal;
+        }
+        let typed = ghost_type(text, GhostSpeed::parse(speed));
+        let total = text.chars().count();
+        if typed == total { "ok".into() } else { format!("[typed {typed} of {total} chars]") }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (text, speed);
         "[unsupported]".into()
@@ -2503,8 +2523,10 @@ pub(crate) fn macro_mouse_to(x: i32, y: i32) -> String {
     }
     #[cfg(target_os = "linux")]
     {
+        // The corner-park walk cannot verify where the cursor landed (uinput reads nothing
+        // back), so the honest word is "moved", never Windows' verified "ok".
         if crate::linux_input::move_to_absolute(x, y) {
-            "ok".into()
+            "moved (unverified)".into()
         } else {
             "[uinput unavailable]".into()
         }
