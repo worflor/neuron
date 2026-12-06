@@ -186,19 +186,22 @@ fn context_no_backend_platforms_are_all_none() {
 
 /// CASE context_linux_probes_stay_well_formed — the Linux context reads the LIVE session, so the
 /// honest assertions are shape ones: the selection stays hard-None (the never-clobber guard),
-/// a window handle stays unavailable until a real window backend exists, and repeated captures
-/// never panic regardless of what the session holds.
+/// a recorded window handle is a real (nonzero) desktop window id when the session has a
+/// focused window to name, and repeated captures never panic regardless of what the session holds.
 #[cfg(target_os = "linux")]
 #[test]
 fn context_linux_probes_stay_well_formed() {
     for _ in 0..4 {
         let c = Context::capture();
         assert!(c.selection().is_none(), "capture never probes the selection");
-        assert!(!c.prev_window().is_some(), "no Linux foreground-window handle yet");
+        let handle = c.prev_window();
+        if handle.is_some() {
+            assert_ne!(handle.0, 0, "a recorded handle is a real window id, never the null handle");
+        }
         let _ = c.clipboard(); // Some or None — the session decides; must not panic either way
     }
     let live_ish = Context { prev_window: WindowHandle(0x1234_5678), ..Default::default() };
-    assert!(!live_ish.restore_foreground(), "restore needs a window backend Linux does not have yet");
+    assert!(!live_ish.restore_foreground(), "restoring a window id that does not exist fails cleanly");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
