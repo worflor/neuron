@@ -1323,17 +1323,35 @@ fn hold_mouse(button: MouseButtonKind, hold_ms: u32) -> String {
     format!("held mouse {button:?} {hold_ms}ms")
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn hold_mouse(button: MouseButtonKind, hold_ms: u32) -> String {
+    let code = match button {
+        MouseButtonKind::Left => 0x110,
+        MouseButtonKind::Right => 0x111,
+        MouseButtonKind::Middle => 0x112,
+        MouseButtonKind::Back => 0x113,
+        MouseButtonKind::Forward => 0x114,
+        _ => return press_mouse(button),
+    };
+    if !crate::linux_input::emit_key(code, true) {
+        return "hold mouse: uinput unavailable".into();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(u64::from(hold_ms)));
+    let _ = crate::linux_input::emit_key(code, false);
+    format!("held mouse {button:?} {hold_ms}ms")
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn hold_mouse(_button: MouseButtonKind, hold_ms: u32) -> String {
     std::thread::sleep(std::time::Duration::from_millis(hold_ms as u64));
-    "hold mouse: windows-only".into()
+    "hold mouse: unsupported on this platform".into()
 }
 
 // ── GHOST-PASTE ─────────────────────────────────────────────────────────────────────────────────
 
 /// Read the clipboard, then type it as keystrokes on a worker thread (so a long paste at a calm
 /// pace never blocks the dispatch tick). Arm-gated like every synthesis. Returns immediately.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn ghost_paste(speed: GhostSpeed) -> String {
     if !input_armed() {
         return "ghost-paste [disarmed]".into();
@@ -1343,12 +1361,18 @@ fn ghost_paste(speed: GhostSpeed) -> String {
         // Tell a genuinely empty clipboard apart from one another process is holding RIGHT NOW — the
         // old code reported both as "empty", which lied when the clipboard was just momentarily busy.
         ClipText::Text(_) | ClipText::Empty => return "ghost-paste: clipboard is empty".into(),
+        #[cfg(windows)]
         ClipText::Busy => return "ghost-paste: clipboard busy \u{2014} try again".into(),
     };
     let n = text.chars().count();
+    if let Some(refusal) = ghost_precheck(&text) {
+        return refusal;
+    }
     // Report the TRUTH: if the OS refuses the typing thread (resource exhaustion), no keystrokes
     // go out, so don't claim typing started — same honesty the sequence path keeps.
-    if !crate::worker::spawn_detached("neuron-ghost-paste", move || ghost_type(&text, speed)) {
+    if !crate::worker::spawn_detached("neuron-ghost-paste", move || {
+            ghost_type(&text, speed);
+        }) {
         return "ghost-paste: couldn't start typing (system busy)".into();
     }
     format!(
@@ -1358,9 +1382,9 @@ fn ghost_paste(speed: GhostSpeed) -> String {
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn ghost_paste(_speed: GhostSpeed) -> String {
-    "ghost-paste: windows-only".into()
+    "ghost-paste: unsupported on this platform".into()
 }
 
 /// Lock the workstation (the Win+L screen). Arm-gated so a test can never lock the dev out.
@@ -1379,9 +1403,26 @@ fn lock_workstation() -> String {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn lock_workstation() -> String {
-    "lock: windows-only".into()
+    if !input_armed() {
+        return "lock [disarmed]".into();
+    }
+    // Bounded: `loginctl` talks to a session bus, and this runs on the dispatch worker — a bus that has
+    // stopped answering would otherwise stop every other binding too.
+    match crate::ipc::run(
+        "loginctl",
+        &["lock-session".to_string()],
+        std::time::Duration::from_millis(1500),
+    ) {
+        Ok(_) => "locked".into(),
+        Err(why) => format!("lock failed ({why})"),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn lock_workstation() -> String {
+    "lock: unsupported on this platform".into()
 }
 
 /// Suspend the machine to standby. Arm-gated so a test never sleeps the dev's box. `SetSuspendState`
@@ -1401,16 +1442,34 @@ fn sleep_system() -> String {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn sleep_system() -> String {
-    "sleep: windows-only".into()
+    if !input_armed() {
+        return "sleep [disarmed]".into();
+    }
+    // logind carries out the suspend; exit status only says the REQUEST was accepted (the machine
+    // suspends asynchronously), so the message claims exactly that.
+    // Bounded, for the same reason.
+    match crate::ipc::run(
+        "loginctl",
+        &["suspend".to_string()],
+        std::time::Duration::from_millis(1500),
+    ) {
+        Ok(_) => "sleeping".into(),
+        Err(why) => format!("sleep failed ({why})"),
+    }
 }
 
-/// Type a string as real keystrokes: Unicode scan-codes for printables (layout-independent, types
-/// anything), real Enter/Tab for newlines/tabs, jittered per-key timing so the cadence reads
-/// organic. Re-checks the arm gate before EVERY key, so a `--safe` flip mid-paste stops it dead.
-#[cfg(windows)]
-fn ghost_type(text: &str, speed: GhostSpeed) {
+#[cfg(not(any(windows, target_os = "linux")))]
+fn sleep_system() -> String {
+    "sleep: unsupported on this platform".into()
+}
+
+/// Type a string as real keystrokes with jittered, organic per-key timing. The engine below owns
+/// the cadence and the arm-gate re-check before EVERY key (so a `--safe` flip mid-paste stops it
+/// dead); each platform supplies the single-char emitter.
+#[cfg(any(windows, target_os = "linux"))]
+fn ghost_engine(text: &str, speed: GhostSpeed, mut type_char: impl FnMut(char) -> bool) -> usize {
     use std::time::Duration;
     let (base, jit) = speed.timing();
     // a cheap xorshift seeded with wall-clock entropy so the cadence VARIES between pastes (the old
@@ -1439,21 +1498,26 @@ fn ghost_type(text: &str, speed: GhostSpeed) {
     };
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
+    let mut typed = 0usize;
     while i < chars.len() {
         if !input_armed() {
-            return;
+            break;
         }
         let c = chars[i];
-        match c {
-            '\r' => {
-                unsafe { win_key::tap(0x0D) }; // Enter
-                if chars.get(i + 1) == Some(&'\n') {
-                    i += 1; // \r\n is one newline
-                }
+        if c == '\r' {
+            // \r and \r\n are ONE newline keypress; emitting both would double-tap Enter.
+            if !type_char('\n') {
+                break;
             }
-            '\n' => unsafe { win_key::tap(0x0D) },
-            '\t' => unsafe { win_key::tap(0x09) },
-            _ => unsafe { win_key::unicode(c) },
+            typed += 1;
+            if chars.get(i + 1) == Some(&'\n') {
+                i += 1;
+            }
+        } else {
+            if !type_char(c) {
+                break;
+            }
+            typed += 1;
         }
         i += 1;
         let mut d = delay();
@@ -1469,23 +1533,151 @@ fn ghost_type(text: &str, speed: GhostSpeed) {
         }
         if d > 0 {
             std::thread::sleep(Duration::from_millis(d));
-        } else if i % 64 == 0 {
+        } else if typed.is_multiple_of(64) {
             // Instant pace still takes a 1ms breather every so often, so a huge paste can't outrun
             // the target's input queue and drop/reorder characters.
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+    typed
 }
 
+/// The Windows emitter: Unicode scan-codes for printables (layout-independent, types anything),
+/// real Enter/Tab for newlines/tabs. Never refuses a char.
+#[cfg(windows)]
+fn ghost_type(text: &str, speed: GhostSpeed) {
+    ghost_engine(text, speed, |c| {
+        match c {
+            '\n' => unsafe { win_key::tap(0x0D) },
+            '\t' => unsafe { win_key::tap(0x09) },
+            c => unsafe { win_key::unicode(c) },
+        }
+        true
+    });
+}
+
+/// The Linux emitter: evdev keys with a real Shift for the shifted half of ASCII — the same
+/// keystrokes a keyboard sends, so every Wayland and X11 surface that accepts a keyboard accepts
+/// it. Non-ASCII stops the run honestly: uinput cannot inject arbitrary Unicode without an
+/// input-method protocol the compositors do not grant to third parties.
+#[cfg(target_os = "linux")]
+fn ghost_type(text: &str, speed: GhostSpeed) -> usize {
+    ghost_engine(text, speed, |c| {
+        let tap = |code: Option<u16>| -> bool {
+            let Some(code) = code else { return false };
+            crate::linux_input::emit_key(code, true) && crate::linux_input::emit_key(code, false)
+        };
+        if c == '\n' {
+            return tap(crate::linux_input::keycode_for_name("enter"));
+        }
+        if c == '\t' {
+            return tap(crate::linux_input::keycode_for_name("tab"));
+        }
+        // (needs-shift, US-layout key VK) -> the portable key name the bind grammar shares.
+        let Some((shifted, vk)) = char_to_shifted_ascii(c) else { return false };
+        let name = crate::action::key_param_for_vk(vk);
+        let (Some(code), Some(shift)) =
+            (crate::linux_input::keycode_for_name(&name), crate::linux_input::keycode_for_name("shift"))
+        else {
+            return false;
+        };
+        if shifted && !crate::linux_input::emit_key(shift, true) {
+            return false;
+        }
+        let ok = crate::linux_input::emit_key(code, true) && crate::linux_input::emit_key(code, false);
+        if shifted {
+            let _ = crate::linux_input::emit_key(shift, false);
+        }
+        ok
+    })
+}
+
+/// The Windows typer can emit any Unicode char, so the precheck never refuses.
+#[cfg(windows)]
+fn ghost_precheck(_text: &str) -> Option<String> {
+    None
+}
+
+/// The Linux precheck: refuse up front when any char is off the US-keyboard ASCII set — better
+/// than typing half a sentence and stopping mid-word. Names the first culprit honestly.
+#[cfg(target_os = "linux")]
+fn ghost_precheck(text: &str) -> Option<String> {
+    if let Some(c) = text.chars().find(|c| {
+        !matches!(c, '\n' | '\t') && char_to_shifted_ascii(*c).is_none()
+    }) {
+        return Some(format!(
+            "ghost-paste: '{c}' has no Linux keystroke (IME-less text injection covers US-ASCII) — nothing sent"
+        ));
+    }
+    None
+}
+
+/// One ASCII char -> (needs-shift, Windows VK): the ghost typer's per-key mapping. `None` for
+/// anything not on a US keyboard — the caller refuses rather than approximating.
+#[cfg(target_os = "linux")]
+fn char_to_shifted_ascii(c: char) -> Option<(bool, u16)> {
+    Some(match c {
+        'a'..='z' => (false, 0x41 + (c as u16 - 'a' as u16)),
+        'A'..='Z' => (true, 0x41 + (c as u16 - 'A' as u16)),
+        '0'..='9' => (false, 0x30 + (c as u16 - '0' as u16)),
+        ' ' => (false, 0x20),
+        '!' => (true, 0x31),
+        '@' => (true, 0x32),
+        '#' => (true, 0x33),
+        '$' => (true, 0x34),
+        '%' => (true, 0x35),
+        '^' => (true, 0x36),
+        '&' => (true, 0x37),
+        '*' => (true, 0x38),
+        '(' => (true, 0x39),
+        ')' => (true, 0x30),
+        '-' => (false, 0xBD),
+        '_' => (true, 0xBD),
+        '=' => (false, 0xBB),
+        '+' => (true, 0xBB),
+        '[' => (false, 0xDB),
+        '{' => (true, 0xDB),
+        ']' => (false, 0xDD),
+        '}' => (true, 0xDD),
+        ';' => (false, 0xBA),
+        ':' => (true, 0xBA),
+        '\'' => (false, 0xDE),
+        '"' => (true, 0xDE),
+        '`' => (false, 0xC0),
+        '~' => (true, 0xC0),
+        ',' => (false, 0xBC),
+        '<' => (true, 0xBC),
+        '.' => (false, 0xBE),
+        '>' => (true, 0xBE),
+        '/' => (false, 0xBF),
+        '?' => (true, 0xBF),
+        '\\' => (false, 0xDC),
+        '|' => (true, 0xDC),
+        _ => return None,
+    })
+}
 /// What [`clipboard_text`] found: real text, an empty/non-text clipboard, or one another process is
 /// holding right now (contended — worth telling the user apart from a truly empty clipboard).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 enum ClipText {
     Text(String),
     Empty,
+    /// Another process owns the clipboard right now. Windows only: an X11/Wayland selection has no
+    /// such signal — a wedged provider times out inside the call instead of reporting contention.
+    #[cfg(windows)]
     Busy,
 }
 
+#[cfg(target_os = "linux")]
+fn clipboard_text() -> ClipText {
+    match crate::clipboard_linux::read_text() {
+        Some(text) => ClipText::Text(text),
+        // Linux selections don't expose Win32-style contention: an absent or empty clipboard
+        // both read as empty here, and a wedged X server times out inside the provider rather
+        // than blocking a macro press.
+        None => ClipText::Empty,
+    }
+}
 /// The current clipboard as text (`CF_UNICODETEXT`). Retries the open briefly so a momentary
 /// contention reads as [`ClipText::Busy`] rather than a false [`ClipText::Empty`].
 #[cfg(windows)]
@@ -1536,16 +1728,16 @@ fn clipboard_text() -> ClipText {
 
 // ── OUTPUT FLIP ─────────────────────────────────────────────────────────────────────────────────
 
-/// Switch the default render endpoint to the next in `devices` (host-side OS setting). Delegates
-/// to the audio layer's hand-rolled `IPolicyConfig`.
-#[cfg(windows)]
+/// Switch the default render endpoint to the next in `devices` (host-side OS setting). Windows
+/// uses the audio layer's hand-rolled `IPolicyConfig`; Linux the pactl default-sink flip.
+#[cfg(any(windows, target_os = "linux"))]
 fn out_flip(devices: &[String]) -> String {
     crate::audio::flip_output(devices)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn out_flip(_devices: &[String]) -> String {
-    "output flip: windows-only".into()
+    "output flip: unsupported on this platform".into()
 }
 
 /// Press a key DOWN, hold it `hold_ms`, then release — the real-hold primitive macros use.
@@ -1584,10 +1776,47 @@ fn hold_key(name: &str, hold_ms: u32) -> String {
     format!("held [{name}] {hold_ms}ms (vk 0x{vk:02X})")
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn hold_key(name: &str, hold_ms: u32) -> String {
+    use std::time::Duration;
+    let (mods, key) = parse_combo(name);
+    let Some(key_code) = crate::linux_input::keycode_for_name(&key) else {
+        return format!("unknown key '{name}'");
+    };
+    // Modifiers arrive as Windows VKs from `parse_combo`; `keycode_for_vk` walks VK -> key name ->
+    // evdev code so both platforms feed the same portable combo grammar.
+    let Some(mut codes) = mods
+        .into_iter()
+        .map(crate::linux_input::keycode_for_vk)
+        .collect::<Option<Vec<u16>>>()
+    else {
+        return format!("unknown modifier in '{name}'");
+    };
+    codes.push(key_code);
+    struct Held(Vec<u16>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            for code in self.0.iter().rev() {
+                let _ = crate::linux_input::emit_key(*code, false);
+            }
+        }
+    }
+    let mut held = Held(Vec::with_capacity(codes.len()));
+    for code in codes {
+        if !crate::linux_input::emit_key(code, true) {
+            return "hold key: uinput unavailable".into();
+        }
+        held.0.push(code);
+    }
+    crate::timing::sleep_precise(Duration::from_millis(u64::from(hold_ms)));
+    drop(held);
+    format!("held [{name}] {hold_ms}ms")
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn hold_key(name: &str, hold_ms: u32) -> String {
     std::thread::sleep(std::time::Duration::from_millis(hold_ms as u64));
-    format!("hold '{name}': windows-only")
+    format!("hold '{name}': unsupported on this platform")
 }
 
 fn dev(d: &Option<String>) -> String {
@@ -1922,10 +2151,31 @@ fn press_key(name: &str) -> String {
     format!("pressed [{name}] (vk 0x{vk:02X})")
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn press_key(name: &str) -> String {
-    format!("key '{name}': windows-only")
+    let (mods, key) = parse_combo(name);
+    let Some(code) = crate::linux_input::keycode_for_name(&key) else {
+        return format!("unknown key '{name}'");
+    };
+    let Some(mods) = mods.into_iter().map(crate::linux_input::keycode_for_vk).collect::<Option<Vec<_>>>() else {
+        return format!("unknown modifier in '{name}'");
+    };
+    let mut held = Vec::new();
+    for modifier in mods {
+        if !crate::linux_input::emit_key(modifier, true) {
+            release_keys(&held);
+            return "key: uinput unavailable".into();
+        }
+        held.push(modifier);
+    }
+    let pressed = crate::linux_input::emit_key(code, true);
+    if pressed { let _ = crate::linux_input::emit_key(code, false); }
+    for modifier in held.into_iter().rev() { let _ = crate::linux_input::emit_key(modifier, false); }
+    if pressed { format!("pressed [{name}]") } else { "key: uinput unavailable".into() }
 }
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn press_key(name: &str) -> String { format!("key '{name}': unsupported") }
 
 /// Press and HOLD a key combo (modifiers + key), returning the VKs now held in press order — so the
 /// caller releases them on the trigger's UP edge via [`release_keys`]. The held twin of
@@ -1961,12 +2211,31 @@ pub fn release_keys(vks: &[u16]) {
     }
 }
 
-#[cfg(not(windows))]
-pub fn press_and_hold(_name: &str) -> Vec<u16> {
-    Vec::new()
+#[cfg(target_os = "linux")]
+pub fn press_and_hold(name: &str) -> Vec<u16> {
+    let (mods, key) = parse_combo(name);
+    let Some(code) = crate::linux_input::keycode_for_name(&key) else { return Vec::new() };
+    let Some(mods) = mods.into_iter().map(crate::linux_input::keycode_for_vk).collect::<Option<Vec<_>>>() else { return Vec::new() };
+    let mut held = Vec::new();
+    for modifier in mods.into_iter().chain(std::iter::once(code)) {
+        if !crate::linux_input::emit_key(modifier, true) {
+            release_keys(&held);
+            return Vec::new();
+        }
+        held.push(modifier);
+    }
+    held
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn release_keys(codes: &[u16]) {
+    for &code in codes.iter().rev() { let _ = crate::linux_input::emit_key(code, false); }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn press_and_hold(_name: &str) -> Vec<u16> { Vec::new() }
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn release_keys(_vks: &[u16]) {}
 
 #[cfg(windows)]
@@ -1975,10 +2244,13 @@ fn press_media(key: MediaKind) -> String {
     format!("media {} (vk 0x{:02X})", key.label(), key.vk())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn press_media(key: MediaKind) -> String {
-    format!("media {}: windows-only", key.label())
+    format!("media {}: {}", key.label(), press_key(&key_param_for_vk(key.vk())))
 }
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn press_media(key: MediaKind) -> String { format!("media {}: unsupported", key.label()) }
 
 #[cfg(windows)]
 fn press_mouse(button: MouseButtonKind) -> String {
@@ -1986,10 +2258,32 @@ fn press_mouse(button: MouseButtonKind) -> String {
     format!("mouse {}", button.label())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn press_mouse(button: MouseButtonKind) -> String {
-    format!("mouse {}: windows-only", button.label())
+    use evdev::RelativeAxisCode;
+    let emitted = match button {
+        MouseButtonKind::ScrollLeft => crate::linux_input::emit_relative(RelativeAxisCode::REL_HWHEEL, -1),
+        MouseButtonKind::ScrollRight => crate::linux_input::emit_relative(RelativeAxisCode::REL_HWHEEL, 1),
+        button => {
+            let code = match button {
+                MouseButtonKind::Left => 0x110,
+                MouseButtonKind::Right => 0x111,
+                MouseButtonKind::Middle => 0x112,
+                MouseButtonKind::Back => 0x113,
+                MouseButtonKind::Forward => 0x114,
+                // Exhaustive over today's buttons; a future kind reports instead of panicking.
+                _ => return format!("mouse {}: unsupported on this session", button.label()),
+            };
+            let down = crate::linux_input::emit_key(code, true);
+            let up = crate::linux_input::emit_key(code, false);
+            down && up
+        }
+    };
+    if emitted { format!("mouse {}", button.label()) } else { "mouse: uinput unavailable".into() }
 }
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn press_mouse(button: MouseButtonKind) -> String { format!("mouse {}: unsupported", button.label()) }
 
 /// Narrow native effects exposed to the BOUND macro broker. These reuse the same SendInput gate and
 /// key/mouse primitives as ordinary Actions; Python no longer owns a parallel input implementation.
@@ -2021,7 +2315,22 @@ pub(crate) fn macro_hotkey(keys: &[String]) -> String {
         }
         "ok".into()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let Some(codes) = vks.into_iter().map(crate::linux_input::keycode_for_vk).collect::<Option<Vec<_>>>() else {
+            return "[unsupported key]".into();
+        };
+        let expected = codes.len();
+        let mut held = Vec::new();
+        for code in codes {
+            if !crate::linux_input::emit_key(code, true) { break; }
+            held.push(code);
+        }
+        let success = held.len() == expected;
+        release_keys(&held);
+        if success { "ok".into() } else { "[uinput unavailable]".into() }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = vks;
         "[unsupported]".into()
@@ -2040,7 +2349,14 @@ pub(crate) fn macro_key_down(name: &str) -> String {
         win_key::down(vk);
         "ok".into()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        match crate::linux_input::keycode_for_vk(vk) {
+            Some(code) if crate::linux_input::emit_key(code, true) => "ok".into(),
+            _ => "[uinput unavailable or unsupported key]".into(),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = vk;
         "[unsupported]".into()
@@ -2059,7 +2375,14 @@ pub(crate) fn macro_key_up(name: &str) -> String {
         win_key::up(vk);
         "ok".into()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        match crate::linux_input::keycode_for_vk(vk) {
+            Some(code) if crate::linux_input::emit_key(code, false) => "ok".into(),
+            _ => "[uinput unavailable or unsupported key]".into(),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = vk;
         "[unsupported]".into()
@@ -2130,7 +2453,16 @@ pub(crate) fn macro_scroll(notches: i32) -> String {
         win_mouse::scroll_vertical(notches);
         "ok".into()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        use evdev::RelativeAxisCode;
+        if crate::linux_input::emit_relative(RelativeAxisCode::REL_WHEEL, notches) {
+            "ok".into()
+        } else {
+            "[uinput unavailable]".into()
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = notches;
         "[unsupported]".into()
@@ -2146,7 +2478,14 @@ pub(crate) fn macro_mouse_move(dx: i32, dy: i32) -> String {
         win_mouse::move_relative(dx, dy);
         "ok".into()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        use evdev::RelativeAxisCode;
+        let x = dx == 0 || crate::linux_input::emit_relative(RelativeAxisCode::REL_X, dx);
+        let y = dy == 0 || crate::linux_input::emit_relative(RelativeAxisCode::REL_Y, dy);
+        if x && y { "ok".into() } else { "[uinput unavailable]".into() }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (dx, dy);
         "[unsupported]".into()
@@ -2162,7 +2501,15 @@ pub(crate) fn macro_mouse_to(x: i32, y: i32) -> String {
         win_mouse::move_absolute_screen(x, y);
         "ok".into()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        if crate::linux_input::move_to_absolute(x, y) {
+            "ok".into()
+        } else {
+            "[uinput unavailable]".into()
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (x, y);
         "[unsupported]".into()
