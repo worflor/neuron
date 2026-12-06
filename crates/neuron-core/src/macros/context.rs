@@ -404,6 +404,9 @@ mod tests {
 
     #[test]
     fn capture_does_not_panic() {
+        // capture() probes the desktop chain (bridge present among them): take the seam
+        // lock so its pings cannot land in another module's recording transport.
+        let _guard = crate::testkit::seam_lock();
         // Every probe is a read-only OS query that degrades to None — capture must always succeed.
         let _ = Context::capture();
     }
