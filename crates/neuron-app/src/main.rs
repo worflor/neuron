@@ -1632,6 +1632,8 @@ mod phoenix {
         _respawn_env: std::ffi::CString,
         _environ: Vec<std::ffi::CString>,
         envp: Vec<*const libc::c_char>,
+        respawns: u32,
+        chain_start: u64,
         log: std::ffi::CString,
         started: u64,
     }
@@ -1701,10 +1703,9 @@ mod phoenix {
             }
             Err(_) => (0, now_epoch),
         };
-        if respawns >= 3 {
-            eprintln!("neuron-app: crash restart refused (3 respawns within 10 minutes already)");
-            return false;
-        }
+        // No refusal here: the cap is enforced in the handler against the LIVE clock
+        // (below), so a burst-child that survives past the window re-arms instead of
+        // staying disarmed for its whole (possibly long) life.
         let Ok(respawn_env) =
             std::ffi::CString::new(format!("NEURON_PHOENIX_RESPAWNS={}:{}", respawns + 1, chain_start))
         else {
@@ -1737,6 +1738,8 @@ mod phoenix {
             _respawn_env: respawn_env,
             _environ: environ_owned,
             envp,
+            respawns,
+            chain_start,
             _safe: Some(safe_flag),
             argv,
             log,
@@ -1750,7 +1753,12 @@ mod phoenix {
         // `get`, never `get_or_init`: a `get_or_init` here would take a lock and possibly allocate,
         // which is the thing this handler must not do.
         if let Some(relaunch) = RELAUNCH.get() {
-            if monotonic_secs().saturating_sub(relaunch.started) > 1 {
+            // Crash-chain cap, judged NOW not at startup: a process that began as the 4th
+            // burst child but lived past the 10-minute anchor is armed again for a later,
+            // unrelated fault.
+            let chain_exhausted = relaunch.respawns >= 3
+                && monotonic_secs().saturating_sub(relaunch.chain_start) <= 600;
+            if !chain_exhausted && monotonic_secs().saturating_sub(relaunch.started) > 1 {
                 // SAFETY: fork is async-signal-safe, and the child execs before returning.
                 if libc::fork() == 0 {
                     // Signal masks survive exec: unblock the fault signals first, or the

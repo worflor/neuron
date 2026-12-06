@@ -289,10 +289,13 @@ fn explorer_path(app: Option<&str>, title: Option<&str>) -> Option<std::path::Pa
     // Short names match by token only ("st" must not admit Steam or System Settings);
     // longer names substring-match so `gnome-terminal-server` finds "gnome-terminal".
     let tokens: Vec<&str> = app_id.split(['.', '-', '_']).collect();
+    // Dotted Wayland app ids (`org.gnome.Terminal`) normalize to hyphenated form first,
+    // so the long-name substring rule finds "gnome-terminal" there too.
+    let dashed = app_id.replace('.', "-");
     let known_match = |known: &&str| {
         app_id == *known
             || tokens.iter().any(|token| token == known)
-            || (known.len() > 2 && app_id.contains(known))
+            || (known.len() > 2 && (app_id.contains(known) || dashed.contains(known)))
     };
     if !CWD_APPS.iter().any(known_match) {
         return None;
