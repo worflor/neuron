@@ -631,7 +631,7 @@ mod platform {
                         break;
                     }
                     Err(_) if attempt < 3 => {
-                        std::thread::sleep(std::time::Duration::from_millis(150))
+                        std::thread::sleep(std::time::Duration::from_millis(150));
                     }
                     Err(_) => break,
                 }
