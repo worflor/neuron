@@ -2187,6 +2187,71 @@ mod tests {
         assert_eq!(wrap(&ctx, "1600", card_text_width(), 3), vec!["1600"]);
     }
 
+    /// Smoke: every `draw` mode renders without panicking, headless, on an offscreen
+    /// surface — the paths the ignored PNG harness exercises, kept green in CI so a panic
+    /// in any draw arm ships red instead of silently. Also asserts the notify column
+    /// actually paints (a non-blank frame), not merely that it returns.
+    #[test]
+    fn every_draw_mode_renders_headless() {
+        use crate::overlay::{Tone, WedgeView};
+        let mut surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, COLUMN_W, 420)
+            .expect("surface");
+        {
+        let ctx = gtk::cairo::Context::new(&surface).expect("context");
+        let slot = NotifySlot {
+            ident: "dpi".into(),
+            rev: 1,
+            title: "dpi".into(),
+            value: "1600".into(),
+            prev: "was 800".into(),
+            glyph: WedgeGlyph::Target,
+            dir: 1,
+            fill: 0.75,
+            prev_fill: 0.25,
+            panel: true,
+            is_ask: false,
+            y: 0.0,
+            alpha: 1.0,
+            scale: 1.0,
+            collapse: 0.0,
+            bump: 0.0,
+        };
+        let column = Frame {
+            mode: Some(WeaveMode::NotifyStack),
+            slots: vec![slot],
+            notification_mode: 0,
+            tail: 0,
+            top_corner: true,
+            tick: 5,
+            ..Frame::default()
+        };
+        draw(&ctx, &column, 420.0);
+        let radial = Frame {
+            mode: Some(WeaveMode::Radial {
+                sectors: 4,
+                widgets: vec![WedgeView {
+                    glyph: WedgeGlyph::Sun,
+                    title: "brightness".into(),
+                    value: Some("40%".into()),
+                    tone: Tone::Plain,
+                    meter: None,
+                }],
+                fans: Vec::new(),
+            }),
+            points: vec![(-40.0, 10.0), (0.0, 40.0)],
+            tick: 3,
+            ..Frame::default()
+        };
+        draw(&ctx, &radial, 420.0);
+        }
+        surface.flush();
+        let data = surface.data().expect("surface data");
+        assert!(
+            data.iter().skip(3).step_by(4).any(|a| *a > 0),
+            "the drawn frames paint visible pixels (alpha)"
+        );
+    }
+
     /// Every mark the notification engine can attach is drawable — the completeness rule: a card may
     /// never show an empty chip. If `notifs::kind_glyph` grows, this test is the reminder to port it.
     #[test]

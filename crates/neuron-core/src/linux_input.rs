@@ -570,4 +570,36 @@ mod tests {
         assert_eq!(hit_for_keycode(KeyCode::BTN_SIDE.0), (0x09, 4));
         assert_eq!(hit_for_keycode(KeyCode::KEY_VOLUMEUP.0), (0x0C, 0xE9));
     }
+    /// The name/VK translator behind every synthesized key on Linux: plain names go through
+    /// the HID table, numpad/media names through the alias table, unknowns refuse.
+    #[test]
+    fn keycode_for_name_covers_letters_numpad_and_media() {
+        use evdev::KeyCode;
+        assert_eq!(keycode_for_name("a"), Some(KeyCode::KEY_A.0));
+        assert_eq!(keycode_for_name("A"), Some(KeyCode::KEY_A.0), "names fold case");
+        assert_eq!(keycode_for_name("num0"), keycode_for_usage(0x62));
+        for digit in 1..=9u16 {
+            assert_eq!(
+                keycode_for_name(&format!("num{digit}")),
+                keycode_for_usage(0x58 + digit),
+                "num{digit} rides usage {:#x}",
+                0x58 + digit
+            );
+        }
+        assert_eq!(keycode_for_name("volume-up"), Some(KeyCode::KEY_VOLUMEUP.0));
+        assert_eq!(keycode_for_name("volume-down"), Some(KeyCode::KEY_VOLUMEDOWN.0));
+        assert_eq!(keycode_for_name("media-play-pause"), Some(KeyCode::KEY_PLAYPAUSE.0));
+        assert_eq!(keycode_for_name("definitely-not-a-key"), None);
+        assert_eq!(keycode_for_name("num10"), None, "only num0..num9 exist");
+    }
+
+    #[test]
+    fn keycode_for_vk_round_trips_through_key_param() {
+        use evdev::KeyCode;
+        // VK 'A' (0x41) -> param "a" -> KEY_A; VK space (0x20) -> KEY_SPACE via its param name.
+        assert_eq!(keycode_for_vk(0x41), Some(KeyCode::KEY_A.0));
+        assert_eq!(keycode_for_vk(0x20), Some(KeyCode::KEY_SPACE.0));
+        assert_eq!(keycode_for_vk(0x10), Some(KeyCode::KEY_LEFTSHIFT.0), "VK_SHIFT names a shift key");
+    }
+
 }

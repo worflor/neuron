@@ -3600,6 +3600,20 @@ mod linux {
         })
     }
 
+    #[cfg(test)]
+    #[test]
+    fn gaming_vk_maps_only_the_chord_keys() {
+        use evdev::KeyCode as K;
+        assert_eq!(gaming_vk(K::KEY_TAB.0), Some(0x09));
+        assert_eq!(gaming_vk(K::KEY_F4.0), Some(0x73));
+        assert_eq!(gaming_vk(K::KEY_ESC.0), Some(0x1B));
+        assert_eq!(gaming_vk(K::KEY_LEFTMETA.0), Some(0x5B));
+        assert_eq!(gaming_vk(K::KEY_RIGHTMETA.0), Some(0x5C));
+        assert_eq!(gaming_vk(K::KEY_LEFTALT.0), Some(0xA4));
+        assert_eq!(gaming_vk(K::KEY_RIGHTALT.0), Some(0xA5));
+        assert_eq!(gaming_vk(K::KEY_A.0), None, "ordinary keys are never gaming-filtered");
+    }
+
     /// The gaming-mode filter on one KEY event of a GRABBED keyboard: update Alt tracking, then
     /// ask the shared policy. A swallowed chord dies here — no replay to the desktop, no dispatch
     /// to the engine — which is exactly what a Windows LL hook's `return 1` achieves.

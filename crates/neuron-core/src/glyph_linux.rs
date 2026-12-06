@@ -269,3 +269,39 @@ pub fn capture_slots_until(
     }
     Some((id, pts))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linux_input::Motion;
+    use std::sync::mpsc;
+
+    #[test]
+    fn drain_decimates_without_losing_endpoints_or_stamp_pairing() {
+        let (tx, rx) = mpsc::channel();
+        let mut acc = (0.0, 0.0);
+        let (mut pts, mut stamps) = (Vec::new(), Vec::new());
+        // 10 steps east, 1px each, stamps 100..110. max_pts 4 forces several decimations.
+        for i in 0..10 {
+            tx.send(Motion { dx: 1, dy: 0, at_ms: 100 + i }).expect("send");
+        }
+        assert!(drain(&rx, &mut acc, &mut pts, &mut stamps, 4));
+        assert_eq!(pts.len(), stamps.len(), "points and stamps stay 1:1 through decimation");
+        assert_eq!((pts[0].re, pts[0].im), (1.0, 0.0), "the first point survives");
+        let last = pts.last().expect("last point");
+        assert_eq!((last.re, last.im), (10.0, 0.0), "net displacement preserved");
+        assert_eq!(*stamps.last().expect("last stamp"), 109, "the last stamp rides with the last point");
+        assert!(pts.len() <= 4, "bounded by max_pts: {}", pts.len());
+    }
+
+    #[test]
+    fn drain_skips_zero_motion_and_reports_no_change() {
+        let (tx, rx) = mpsc::channel();
+        let mut acc = (3.0, 4.0);
+        let (mut pts, mut stamps) = (Vec::new(), Vec::new());
+        tx.send(Motion { dx: 0, dy: 0, at_ms: 1 }).expect("send");
+        assert!(!drain(&rx, &mut acc, &mut pts, &mut stamps, 16));
+        assert!(pts.is_empty() && stamps.is_empty());
+        assert_eq!(acc, (3.0, 4.0));
+    }
+}

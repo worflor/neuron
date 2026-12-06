@@ -540,4 +540,17 @@ mod tests {
         );
         assert_eq!(std::mem::align_of::<XClientMessage>(), 8, "Xlib's long fields are 8-aligned");
     }
+    #[test]
+    fn state_holds_scans_whole_words_and_ignores_a_partial_tail() {
+        let words = [111u64, 222, 333];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        assert!(state_holds(&bytes, 222));
+        assert!(!state_holds(&bytes, 224));
+        let mut partial = bytes.clone();
+        partial.extend_from_slice(&[9, 9, 9]);
+        assert!(state_holds(&partial, 333), "a partial trailing word hides nothing before it");
+        assert!(!state_holds(&partial, 0x0909_0909), "and matches nothing itself");
+        assert!(!state_holds(&[], 111));
+    }
+
 }
