@@ -657,11 +657,10 @@ fn service_while_halted(
 /// The worker body: arm input, install the gaming hook, build the engine, run the listen loop.
 ///
 /// PLATFORM-NEUTRAL: every callee here is portable or cfg-seamed at its source —
-/// [`neuron::controls::listen_until`] (Win32 Raw-Input pump on Windows, an inert tick-only loop
-/// off-Windows), [`neuron::hook`] (LL gaming hook on Windows, inert stubs off-Windows), and
-/// [`neuron::app_focus::AppFocusSwitch`] (foreground polling on Windows, `None` off-Windows). On a
-/// non-Windows host the loop still arms/builds the engine and processes reload/inject/profile
-/// commands on the tick — only hardware input edges are dormant (no source yet).
+/// [`neuron::controls::listen_until`] (Win32 Raw-Input pump on Windows, the evdev/uinput
+/// listener on Linux, an inert tick-only loop elsewhere), [`neuron::hook`] (LL gaming hook
+/// on Windows, inert stubs off-Windows), and [`neuron::app_focus::AppFocusSwitch`]
+/// (foreground polling via the desktop seam).
 fn run_worker(
     weak: slint::Weak<AppWindow>,
     stop: Arc<AtomicBool>,
@@ -1308,8 +1307,9 @@ fn mute_after_release(held: &std::collections::HashMap<neuron::engine::Trigger, 
 /// Callers need the id to ask `neuron::audio::is_default_capture_id` before arming the echo latch: a
 /// momentary bound to a NAMED secondary mic must not arm a latch the dispatch detector (which only
 /// ever samples the DEFAULT endpoint) would then consume against an unrelated real tap.
-/// Cross-platform via the `audio` seam: off-Windows `VolumeCtl::open` returns `None` (no audio
-/// backend), so the whole momentary path falls through to a no-op without any cfg gating here.
+/// Cross-platform via the `audio` seam: on a platform with no audio backend
+/// `VolumeCtl::open` returns `None`, so the whole momentary path falls through to a no-op
+/// without any cfg gating here.
 fn open_mic(device: Option<&str>) -> Option<(String, neuron::audio::VolumeCtl)> {
     neuron::audio::resolve_capture(device)
         .and_then(|e| neuron::audio::VolumeCtl::open(&e.id).map(|c| (e.id, c)))

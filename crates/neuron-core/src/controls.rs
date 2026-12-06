@@ -653,12 +653,13 @@ pub fn listen_until(
     win::listen(seconds, stop, esc_stops, on_event, on_tick);
 }
 
-/// Inert non-Windows twin of [`listen_until`] (IDENTICAL signature). There is no Raw-Input source
-/// off-Windows yet, so `on_event` is NEVER called (no hardware edges to diff). But the resident
-/// worker's tick drives reload / inject / profile-apply commands, so this still pumps `on_tick`
-/// every ~50 ms (matching the Windows path's `tick % 10` throttle cadence) until `stop` is set or
-/// the optional `seconds` budget elapses. `esc_stops` is meaningless without a key source and is
-/// ignored. This keeps the GUI's config plumbing live cross-platform while input itself is dormant.
+/// Inert non-Windows, non-Linux twin of [`listen_until`] (IDENTICAL signature). There is no
+/// input source on this platform yet, so `on_event` is NEVER called (no hardware edges to
+/// diff). But the resident worker's tick drives reload / inject / profile-apply commands, so
+/// this still pumps `on_tick` every ~50 ms (matching the Windows path's `tick % 10` throttle
+/// cadence) until `stop` is set or the optional `seconds` budget elapses. `esc_stops` is
+/// meaningless without a key source and is ignored. This keeps the GUI's config plumbing live
+/// cross-platform while input itself is dormant. (Linux runs the real evdev arm above.)
 ///
 /// NOTE (seam tradeoff): `listen_until` is ONE function with a single stable signature, so a
 /// `#[cfg]` pair (Win32 body + inert body) is the right tool here — unlike the multi-primitive

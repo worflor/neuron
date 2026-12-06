@@ -281,7 +281,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut acc = (0.0, 0.0);
         let (mut pts, mut stamps) = (Vec::new(), Vec::new());
-        // 10 steps east, 1px each, stamps 100..110. max_pts 4 forces several decimations.
+        // 10 steps east, 1px each, stamps 100..109. max_pts 4 forces several decimations.
         for i in 0..10 {
             tx.send(Motion { dx: 1, dy: 0, at_ms: 100 + i }).expect("send");
         }

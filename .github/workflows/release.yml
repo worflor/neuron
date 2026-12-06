@@ -7,11 +7,14 @@
 # Runs only on a pushed version tag or a manual
 # `workflow_dispatch` - never on push to main or on pull requests; `ci.yml` covers those.
 #
-# Windows release, three stages:
+# Three stages:
 #
 #   preflight (linux, ~10s)  - the refusals: tag vs Cargo version, private repo
 #     +-- windows            - installer + portable ZIP
+#     +-- linux              - source tarball, built as a packaging check (artifact only;
+#     |                        publish does not attach it yet)
 #           +-- publish      - one checksum file, one attestation pass, one draft release
+#                              (needs BOTH build jobs: a Linux packaging failure blocks the draft)
 #
 # The build job uploads an artifact and publishes nothing until the final stage.
 #
@@ -238,7 +241,7 @@ jobs:
       id-token: write # provenance attestation signing
       attestations: write # record the attestation
     name: draft release
-    needs: [preflight, windows]
+    needs: [preflight, windows, linux]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

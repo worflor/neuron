@@ -2187,17 +2187,25 @@ mod tests {
         assert_eq!(wrap(&ctx, "1600", card_text_width(), 3), vec!["1600"]);
     }
 
-    /// Smoke: every `draw` mode renders without panicking, headless, on an offscreen
-    /// surface — the paths the ignored PNG harness exercises, kept green in CI so a panic
-    /// in any draw arm ships red instead of silently. Also asserts the notify column
-    /// actually paints (a non-blank frame), not merely that it returns.
+    /// Smoke: every `draw` mode renders without panicking, headless — the paths the
+    /// ignored PNG harness exercises, kept green in CI so a panic in any draw arm ships
+    /// red instead of silently. Each frame is drawn on its own surface and must paint
+    /// visible pixels (alpha), checked per mode: `draw` Clear-paints first, so a
+    /// combined surface would only ever prove the LAST mode painted.
     #[test]
     fn every_draw_mode_renders_headless() {
         use crate::overlay::{Tone, WedgeView};
-        let mut surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, COLUMN_W, 420)
-            .expect("surface");
-        {
-        let ctx = gtk::cairo::Context::new(&surface).expect("context");
+        fn paints(frame: &Frame, w: i32, h: i32) -> bool {
+            let mut surface =
+                gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, w, h).expect("surface");
+            {
+                let ctx = gtk::cairo::Context::new(&surface).expect("context");
+                draw(&ctx, frame, f64::from(h));
+            }
+            surface.flush();
+            let data = surface.data().expect("surface data");
+            data.iter().skip(3).step_by(4).any(|a| *a > 0)
+        }
         let slot = NotifySlot {
             ident: "dpi".into(),
             rev: 1,
@@ -2225,7 +2233,7 @@ mod tests {
             tick: 5,
             ..Frame::default()
         };
-        draw(&ctx, &column, 420.0);
+        assert!(paints(&column, COLUMN_W, 420), "notify column paints");
         let radial = Frame {
             mode: Some(WeaveMode::Radial {
                 sectors: 4,
@@ -2242,14 +2250,37 @@ mod tests {
             tick: 3,
             ..Frame::default()
         };
-        draw(&ctx, &radial, 420.0);
-        }
-        surface.flush();
-        let data = surface.data().expect("surface data");
-        assert!(
-            data.iter().skip(3).step_by(4).any(|a| *a > 0),
-            "the drawn frames paint visible pixels (alpha)"
-        );
+        assert!(paints(&radial, WEAVE, WEAVE), "radial paints");
+        let dial = Frame {
+            mode: Some(WeaveMode::Dial {
+                value: "62%".into(),
+                device: "brightness".into(),
+                fill: 0.62,
+                glow: 0.0,
+                mic: false,
+                muted: false,
+            }),
+            tick: 8,
+            ..Frame::default()
+        };
+        assert!(paints(&dial, WEAVE, WEAVE), "dial paints");
+        let ask = Frame {
+            mode: Some(WeaveMode::Ask {
+                label: "which profile?".into(),
+                options: vec!["default".into(), "sniper".into(), "chill".into()],
+                detail: "the macro asked".into(),
+            }),
+            tick: 8,
+            ..Frame::default()
+        };
+        assert!(paints(&ask, WEAVE, WEAVE), "ask wheel paints");
+        let glyph = Frame {
+            mode: Some(WeaveMode::Glyph { hint: None }),
+            points: vec![(-60.0, 30.0), (0.0, -50.0), (70.0, 20.0)],
+            tick: 8,
+            ..Frame::default()
+        };
+        assert!(paints(&glyph, WEAVE, WEAVE), "glyph stroke paints");
     }
 
     /// Every mark the notification engine can attach is drawable — the completeness rule: a card may

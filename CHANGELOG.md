@@ -2,6 +2,9 @@
 
 ## unreleased
 
+### added
+- **Linux is a full runtime now.** the Linux build carries the same engine as Windows — hidraw device transport, evdev/uinput live input with per-device grabs, GTK overlays, pactl audio, the GNOME Desktop Bridge (`neuron seams` reports every seam honestly), the crash-respawn phoenix, and the headless daemon — integrated on current main and gated by the full validate suite on Linux.
+
 ### fixed
 - **a sleeping mouse at startup.** neuron checked your wireless mouse's buttons before it opened, so a mouse asleep behind its receiver held the window back several seconds. the check runs alongside now, and binds still wait for it.
 - **started by another program.** if a tool or terminal started neuron and then closed, neuron crashed on its next message, once while handing your mouse buttons back. that can't happen now.

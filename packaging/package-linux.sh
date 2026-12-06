@@ -54,7 +54,7 @@ done
     echo "release CLI version does not match package $version" >&2
     exit 2
 }
-floor="$(readelf -W --version-info "$cli" "$app" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -1)"
+floor="$(readelf -W --version-info "$cli" "$app" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -1 || true)"
 [[ -n "$floor" ]] || { echo 'could not determine glibc requirement' >&2; exit 2; }
 
 name="neuron-$version-linux-x86_64"

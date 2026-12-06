@@ -53,9 +53,9 @@ Important non-code state:
 Startup flow:
 
 1. On Windows, when stdout or stderr is a pipe, route it through a pipe neuron drains itself, so a launcher that closes its end cannot panic a print. Set the disarmed startup stance, then resolve the run root from `NEURON_RUN_DIR`, a portable package marked by `portable.flag`, or per-user data for an installed/build-tree binary. Config paths do not depend on the process current directory. A legacy v0.1.1 installer/build-tree migration holds a cross-process lock through marker creation, every no-clobber copy, and marker removal; an incomplete migration stops startup before config is read.
-2. Handle special one-shot paths: `--weave-proof` and, on Windows, `--purge-synapse`.
+2. Handle special one-shot paths: `--weave-proof`, `--purge-synapse` and `--scan-synapse` (the Synapse purge on Windows, the openrazer scan/purge on Linux).
 3. Trim `neuron-crash.log` past its cap, then install panic logging and native-fault breadcrumbs into it.
-4. On Windows, register application restart when Phoenix is enabled.
+4. On Windows, register application restart when Phoenix is enabled; on Linux, install the phoenix handler (SIGSEGV/SIGBUS/SIGABRT re-exec the same binary with `--tray --respawned`).
 5. On Windows, initialize COM as STA for winit/Slint/tray compatibility.
 6. Build the Slint window eagerly but hidden, install `glue`, and retain the window plus app runtime in `Resident`.
 7. Seed the tray from that real resident runtime, avoiding a second throwaway config/runtime load.
@@ -79,14 +79,14 @@ Core long-lived workers:
 - Optional overlay/window instrument workers, such as spell overlay, teleport scry, whiteboard, knockback, and glance helpers.
 - On Windows, audio cache worker in `beacon::audio_cache` so Core Audio reads do not block hot input paths.
 
-Cross-platform state today is explicit. Linux has hidraw transport, evdev/uinput live input, a GTK/Cairo overlay, and PulseAudio-compatible audio, all integrated on the same seams Windows uses. Windows remains the daily-driver runtime with real Razer device verification; the Linux device-write paths were exercised on real hardware during parity development (see §9) and are re-verified on current main as devices are attached.
+Cross-platform state today is explicit. Linux has hidraw transport, evdev/uinput live input, a GTK/Cairo overlay, and PulseAudio-compatible audio, all integrated on the same seams Windows uses. Windows remains the daily-driver runtime with real Razer device verification; the Linux device-write paths were exercised on real hardware during parity development (see §9) and are re-verified on this branch as devices are attached.
 
 ## 4. Core Runtime Loop And Logical Flow
 
 This section is the current runtime map. The central idea is one resident process with clear ownership boundaries:
 
 - Slint/UI state is owned by the main thread.
-- Live input dispatch is owned by the Windows live worker.
+- Live input dispatch is owned by the live dispatch worker.
 - Device intent execution is shared in core and receives a `DeviceSession` from the caller.
 - Safety gates are process-global and read by both UI and live paths.
 - Persisted config is the reload boundary between UI edits and the live engine.
@@ -242,7 +242,7 @@ Logical constraints:
 
 ### 4.4 Live Worker Loop
 
-The live worker is the core day-to-day loop. It owns Raw Input, live command draining, active held layers, held turbo cadence, cached command-capable device handles, and low-level gaming hook reconciliation.
+The live worker is the core day-to-day loop. It owns the platform input pump (Raw Input on Windows, the evdev listener on Linux), live command draining, active held layers, held turbo cadence, cached command-capable device handles, and low-level gaming hook reconciliation.
 
 ```mermaid
 flowchart TD
@@ -253,8 +253,8 @@ flowchart TD
     E --> F["controls::listen_until"]
 
     F --> G{"Event source"}
-    G -->|"Raw Input down"| H["HoldEdges: compute down edge"]
-    G -->|"Raw Input up"| I["Release input-owned layer/turbo/mic hold"]
+    G -->|"input down"| H["HoldEdges: compute down edge"]
+    G -->|"input up"| I["Release input-owned layer/turbo/mic hold"]
     G -->|"Tick"| J["Drain LiveCommand queue"]
 
     H --> K["Hold HyperShift layer if configured"]
@@ -368,7 +368,7 @@ stateDiagram-v2
 Safety invariants:
 
 - Tests must not arm real input.
-- A normal Windows GUI launch arms input when live dispatch starts, after the process has initialized disarmed. Windows crash recovery restores the same live stance.
+- A normal GUI launch arms input when live dispatch starts (when the platform reports live input available), after the process has initialized disarmed. Windows crash recovery restores the same live stance; Linux crash recovery goes through the phoenix respawn with the same stance.
 - `neuron-app --safe` sets Observe mode before host or window startup, disarming input and pausing device writes.
 - `neuron-cli run --safe` disarms input and pauses writes.
 - App/window intents are routed before the device write gate; device/profile intents are routed after it.
@@ -415,7 +415,7 @@ The worker:
 3. Creates one `DispatchExecutor`, one `DeviceSession`, a held-turbo map, and momentary mic state for the lifetime of the live loop.
 4. Installs/reconciles the gaming-mode low-level keyboard hook on the same thread that pumps input.
 5. Enters `controls::listen_until`.
-6. Converts Raw Input reports into per-control down/up edges with `HoldEdges`.
+6. Converts input reports (Raw Input on Windows, evdev edges on Linux) into per-control down/up edges with `HoldEdges`.
 7. On down:
    - hold any HyperShift layer activated by that trigger,
    - resolve and fire matching actions through `DispatchExecutor` and the unified `Engine`,
@@ -862,7 +862,7 @@ Mitigation:
 | Main GUI and tray | Windows daily-driven; Linux Slint window and GTK tray exercised live on Fedora 44 / GNOME 50.5 | Keep exercising Linux desktop behavior per release. |
 | OS audio control | Windows implemented; Linux pactl/parec backend integrated and desktop-exercised | Keep both honest read-backs on change. |
 | Live input and dispatch | Windows implemented | Linux evdev/uinput verified on real input hardware and a live compositor; test with a Razer device specifically. |
-| Overlays and window instruments | Windows implemented; Linux GTK/Cairo renderer mirrors the shared card/weave spec (Windows material pipeline absent) | Compositor placement testing per desktop (layer-shell where available, X11 popup otherwise). |
+| Overlays and window instruments | Windows implemented; Linux GTK/Cairo renderer mirrors the shared card/weave spec (Windows material pipeline absent; weave instruments refuse honestly off-Windows until a Linux cast capture lands) | Compositor placement testing per desktop (layer-shell where available, X11 popup otherwise). |
 | macOS | No backend | Transport, input, audio, surfaces and window management. |
 
 ### Risk: Docs Drift

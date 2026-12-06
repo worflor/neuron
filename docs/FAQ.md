@@ -98,7 +98,7 @@ security issues should be [reported privately](https://github.com/worflor/neuron
 
 ### does it work on Linux or macOS?
 
-Windows is the downloadable release. Linux builds the app and CLI from source but hasn't run on Razer hardware yet, and has no download. macOS has no backend. [current platform status](STATUS.md).
+Windows is the downloadable release. Linux builds the app and CLI from source with the full runtime — its device paths ran on Razer hardware during development and are being re-verified on current code — and has no download yet. macOS has no backend. [current platform status](STATUS.md).
 
 ### is it free? can i read the source?
 

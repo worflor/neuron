@@ -17,7 +17,7 @@ i don't run Synapse anymore. neuron handles my Naga V2 Pro and BlackWidow Chroma
 | | |
 |---|---|
 | **status** | Windows beta, daily-driven on the Naga V2 Pro and BlackWidow Chroma V2. got other Razer gear? [help test it](#help-neuron-on-your-hardware) |
-| **platforms** | Windows 10/11 download. Linux builds from source and hasn't run on Razer hardware yet. no macOS backend |
+| **platforms** | Windows 10/11 download. Linux builds from source (full runtime; Razer hardware runs during development, re-verification ongoing). no macOS backend |
 | **under the hood** | shared trigger → action engine; verified hardware reads/writes; an [evidence ledger](crates/neuron-core/protocol/ledger.toml) for the protocol |
 | **docs** | [features (GDD)](docs/GDD.md) · [architecture (TDD)](docs/TDD.md) · [project status](docs/STATUS.md) · [Luma-T model card](https://huggingface.co/woflo/Luma-T) |
 | **license** | mostly GPL-3.0-or-later with an exception; some research components have separate community-source terms. [details](LICENSE.md) |
@@ -150,7 +150,7 @@ cargo build --release      # -> target/release/neuron.exe (CLI) + neuron-app.exe
 .\validate.ps1             # the gates: the suite, disarmed. the same ones CI runs.
 ```
 
-on a VM, remote desktop, or older GPU driver, pass `NEURON_RENDERER=software` to use Slint's software UI renderer without affecting device control or overlays. Linux builds from source (`cargo build --release`), with packaging deferred.
+on a VM, remote desktop, or older GPU driver, pass `NEURON_RENDERER=software` to use Slint's software UI renderer without affecting device control or overlays. Linux builds from source (`cargo build --release`); `packaging/package-linux.sh` cuts a tarball (built in CI on tags, not yet a published download).
 
 <details>
 <summary><b>release verification, Chroma broker & build profiles</b></summary>

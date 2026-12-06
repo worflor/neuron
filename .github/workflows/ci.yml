@@ -4,7 +4,7 @@
 
 # The gate on every push and pull request.
 #
-# This file deliberately contains no cargo commands. The gates live in `validate.ps1` at the
+# The suite/gates run through validate.ps1; the only direct cargo call is installing the lint tools. The gates live in `validate.ps1` at the
 # repo root, and both CI and a human run the same script, so "it passed on my machine" stays
 # meaningful. This workflow only decides which mode runs on which runner.
 #
@@ -168,7 +168,7 @@ jobs:
       - name: Linux GUI build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libfontconfig1-dev libasound2-dev libudev-dev xvfb
+          sudo apt-get install -y libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libfontconfig1-dev libasound2-dev libudev-dev xvfb mesa-utils
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3, pinned to the same commit as release.yml
         with:
           cache-on-failure: true
@@ -186,13 +186,18 @@ jobs:
         shell: bash
         env:
           NEURON_REQUIRE_GUI: "1"
+          # The GUI harness forces its own software backend per test; this covers the rest
+          # (FemtoVG GL context creation under Xvfb is runner-image-dependent, and a missing
+          # context must not turn the GUI tier into an environment failure).
+          SLINT_BACKEND: "winit-software"
         run: xvfb-run -a pwsh -NoProfile -File ./validate.ps1 -Mode ${{ inputs.depth == 'full' && 'full' || 'quick' }}
 
       - name: Install supply-chain lints
         timeout-minutes: 20
         run: cargo install cargo-deny cargo-audit --locked
 
-      # After the suite so a formatting advisory never masks a test failure. Cannot fail the job.
+      # After the suite so a formatting advisory never masks a test failure. The parse
+      # gates and (in CI) cargo-deny/cargo-audit DO fail the job; rustfmt stays advisory.
       - name: lint
         shell: pwsh
         run: ./validate.ps1 -Mode lint
