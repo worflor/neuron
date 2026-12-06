@@ -526,7 +526,7 @@ fn transform_snapshot_compute_commit(
 }
 
 fn capture_transform_snapshot() -> Result<(Pocket, String, u64), String> {
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     if fake_clip().lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
         return Err("clipboard transform: clipboard access is unsupported on this platform".into());
     }

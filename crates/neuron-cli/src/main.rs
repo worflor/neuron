@@ -3079,6 +3079,12 @@ fn rumble_cmd(r: neuron::haptics::Rumble, ms: u64, tour: bool) -> Result<()> {
     } else {
         vec![(r, ms)]
     };
+    // Name what this platform's rumble cannot do (trigger motors on Linux) BEFORE the
+    // tour claims each motor in turn — a silent step reads as a dead motor.
+    #[cfg(target_os = "linux")]
+    if let Some(reason) = steps.iter().find_map(|(step, _)| neuron::pad_rumble_linux::unfulfilled(step)) {
+        println!("  note: {reason}");
+    }
     let total: u64 = steps.iter().map(|(_, ms)| ms).sum();
     for p in &pads {
         println!("rumble {p}");
@@ -3504,8 +3510,21 @@ fn run_listen(reg: &Registry, seconds: Option<u64>, rt: neuron::controls::Runtim
     // Pads that only a platform API delivers (GameInput) feed the same pump.
     neuron::pad::start_platform_sources();
 
-    neuron::controls::listen(
+    // Graceful stop: SIGTERM/SIGINT (systemctl --user stop, timeout, session end) set the
+    // stop flag the pump checks, so teardown (intercept deactivate, grab release) runs
+    // instead of the process dying mid-grab. One signal owner for the daemon's lifetime.
+    static DAEMON_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    fn stop_daemon_on_signal() {
+        DAEMON_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    match neuron::update::signals::on_termination(stop_daemon_on_signal) {
+        Ok(()) => {}
+        Err(error) => eprintln!("neuron: termination signals not handled ({error}); stopping via ESC still works"),
+    }
+    neuron::controls::listen_until(
         seconds,
+        &DAEMON_STOP,
+        true,
         |ev| {
             for edge in edges.borrow_mut().edges(ev) {
                 match edge {
@@ -3577,7 +3596,7 @@ fn run_listen(reg: &Registry, seconds: Option<u64>, rt: neuron::controls::Runtim
                     .tick(&mut exec.borrow_mut(), &mut intents);
             }
             if !tick.is_multiple_of(10) {
-                return; // throttle the periodic polls to ~50 ms
+                return std::time::Duration::from_millis(5); // throttle the periodic polls to ~50 ms
             }
             // mic tap (Core Audio mute toggle) -> a MicTap trigger AND its raw Input usage, so a
             // binding written either way (Trigger::MicTap or Input 0xF000/0x01) still fires.
@@ -3649,6 +3668,7 @@ fn run_listen(reg: &Registry, seconds: Option<u64>, rt: neuron::controls::Runtim
                     worker_callback.clone(),
                 );
             }
+            std::time::Duration::from_millis(5)
         },
     );
     // measurement harness read-out: this session's pump counters (see `neuron prof pump`).

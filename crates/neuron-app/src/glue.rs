@@ -2477,10 +2477,22 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 {
                     // Synapse does not exist on Linux; the purge contract transfers to the Linux
                     // owners that CAN conflict (openrazer). Runs the scan + scoped stop and shows
-                    // the exact report.
-                    let msg = crate::purge_linux::run_purge_and_log();
-                    st.set_purge_status(msg.into());
-                    st.set_status_line("checked for Linux-side Razer owners".into());
+                    // the exact report — on a worker: the stop can wait out a wedged unit's
+                    // systemd timeout, and this callback owns the UI thread.
+                    let weak = app.as_weak();
+                    st.set_purge_status("checking for Linux-side Razer owners…".into());
+                    if !crate::worker::spawn_detached("neuron-purge-linux", move || {
+                        let msg = crate::purge_linux::run_purge_and_log();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(app) = weak.upgrade() {
+                                let st = app.global::<State>();
+                                st.set_purge_status(msg.into());
+                                st.set_status_line("checked for Linux-side Razer owners".into());
+                            }
+                        });
+                    }) {
+                        st.set_purge_status("could not start the purge check (system busy)".into());
+                    }
                 }
                 #[cfg(not(any(windows, target_os = "linux")))]
                 {
@@ -5856,6 +5868,13 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let w = app.as_weak();
         // the try-buttons: open an instrument for real, right now — the playground IS the app.
         app.global::<State>().on_try_teleport(move || {
+            if !crate::beacon::instruments_live() {
+                if let Some(app) = w.upgrade() {
+                    app.global::<State>()
+                        .set_status_line(crate::beacon::instrument_refusal("teleport").into());
+                }
+                return;
+            }
             crate::beacon::request_instrument(1);
             if let Some(app) = w.upgrade() {
                 app.global::<State>()
@@ -5866,6 +5885,13 @@ pub fn install(app: &AppWindow) -> SharedRt {
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
         app.global::<State>().on_try_whiteboard(move || {
+            if !crate::beacon::instruments_live() {
+                if let Some(app) = w.upgrade() {
+                    app.global::<State>()
+                        .set_status_line(crate::beacon::instrument_refusal("whiteboard").into());
+                }
+                return;
+            }
             crate::beacon::request_instrument(2);
             if let Some(app) = w.upgrade() {
                 app.global::<State>()

@@ -344,6 +344,20 @@ fn main() {
         }
         return;
     }
+    // One-shot launches (self-test harnesses, the Synapse purge/scan) do their job and exit:
+    // they neither take the instance slot nor count as a start of an updated version. Decided
+    // HERE, before the single-instance guard below, so a one-shot launched while the resident
+    // app is running still runs instead of handing over and exiting.
+    let respawned = flag("--respawned");
+    let elevated_purge = flag("--purge-synapse");
+    let one_shot = elevated_purge
+        || ["--weave-proof", "--notif-proof", "--scan-synapse"].into_iter().any(flag);
+    // A share opened from outside (a `neuron://` link, a .neuronshare file) posts to the run
+    // root's inbox FIRST — a second launch on Linux exits at the resident probe below, and
+    // the share it carried must already be waiting for the running copy.
+    if !one_shot {
+        post_shares_from_args();
+    }
     #[cfg(windows)]
     let shutdown_listener = match shutdown::Listener::new() {
         Ok(listener) => Some(listener),
@@ -353,7 +367,9 @@ fn main() {
         }
     };
     #[cfg(not(windows))]
-    let shutdown_listener = {
+    let shutdown_listener = if one_shot {
+        None
+    } else {
         // A second instance is not a warning to print and then ignore: two residents means two dispatch
         // engines, two tray icons, and two uinput writers, so every remap lands TWICE on the desktop —
         // exactly the kind of "is this a bug?" report the product exists to prevent. The probe is the
@@ -361,7 +377,14 @@ fn main() {
         // "someone is bound and answering". A confirmed resident is handed the job (focused via its own
         // tray) and this process exits before any device is touched; an unbound endpoint is the
         // ordinary first-instance case and startup continues.
-        if shutdown::resident_answers() {
+        // A crash respawn is the legitimate successor, not a rival: its predecessor is dying
+        // (that is why it respawned), and its listener may still answer a ping for the few
+        // milliseconds the fault handler takes to breadcrumb and exit. Exempt it, or the
+        // respawn hands over to the corpse and is lost.
+        if !respawned && shutdown::resident_answers() {
+            // Hand over properly: ask the resident to show its window (a desktop double-click
+            // must surface the app, not silently exit into the void).
+            let _ = shutdown::request_show_existing();
             eprintln!("neuron-app: an instance is already running for this session — handing over to it");
             std::process::exit(0);
         }
@@ -376,7 +399,8 @@ fn main() {
             // re-probes: a resident answering means hand over and exit, and only a silent endpoint
             // means continue unbound. Without the re-probe the loser runs on as a second resident —
             // two dispatch engines, two uinput writers, every remap landing twice.
-            if shutdown::resident_answers() {
+            if !respawned && shutdown::resident_answers() {
+                let _ = shutdown::request_show_existing();
                 eprintln!("neuron-app: an instance is already running for this session — handing over to it");
                 std::process::exit(0);
             }
@@ -391,10 +415,9 @@ fn main() {
     // stop` and the autostart unit's own stop all send SIGTERM, whose default action kills the process
     // on the spot — devices left in driver mode, a keyboard left remapped to private F13–F24 keys.
     // The handler only sets a flag; the UI tick quits the loop and the normal teardown runs.
-    #[cfg(target_os = "linux")]
-    crate::shutdown::install_terminators();
+    #[cfg(not(windows))]
+    crate::updater::install_termination_watcher();
     let safe = flag("--safe");
-    let respawned = flag("--respawned");
     let startup_mode = initial_runtime_mode(safe);
     neuron::safety::set_mode(startup_mode);
     // Config never depends on the process CWD: every Neuron runtime path resolves through
@@ -408,21 +431,10 @@ fn main() {
     // `cargo clean` destroys them (and the `backups/` safety net with them, since it lived in
     // there too). Copies once, never clobbers, no-ops afterwards. The elevated Synapse purge skips
     // it: an administrator process must not copy along paths a limited process can redirect.
-    let elevated_purge = flag("--purge-synapse");
-    // One-shot launches (the self-test harnesses, the Synapse purge and scan) do their job and exit:
-    // they neither take the instance slot nor count as a start of an updated version.
-    let one_shot = elevated_purge
-        || ["--weave-proof", "--notif-proof", "--scan-synapse"].into_iter().any(flag);
     // ONE DEVICE OWNER per session. A second launch raises the running copy instead of starting
     // a rival that fights it for every device. Claimed before the update guard counts this start,
     // so a launch that only raised the running copy is never a failed start of a new version. A
     // crash respawn may start while its predecessor is still being torn down, so it waits longer.
-    // A share opened from outside (a `neuron://` link, a .neuronshare file) waits in the run root's
-    // inbox for whichever copy ends up showing it: this one, or the one already running, which the
-    // claim below brings forward.
-    if !one_shot {
-        post_shares_from_args();
-    }
     // Single-instance claim. On Windows this is the named mutex + show event. On Linux the
     // stub below always claims: the real guard there is the shutdown `Listener` bind +
     // `resident_answers()` probe at startup, which hands over before this point — so the
@@ -892,7 +904,7 @@ fn main() {
         slint::TimerMode::Repeated,
         Duration::from_millis(500),
         move || {
-            if crate::shutdown::terminating() || shutdown_listener.as_ref().is_some_and(shutdown::Listener::requested) {
+            if shutdown_listener.as_ref().is_some_and(shutdown::Listener::requested) {
                 flight::trace("life", "graceful shutdown requested", 0);
                 if let Err(err) = slint::quit_event_loop() {
                     eprintln!("neuron-app: failed to honor graceful shutdown: {err}");
@@ -910,7 +922,9 @@ fn main() {
                     acted = true;
                     handle_tray(&poll_res, action);
                 }
-                if instance.as_ref().is_some_and(shutdown::Instance::show_requested) {
+                if shutdown_listener.as_ref().is_some_and(shutdown::Listener::show_requested)
+                    || instance.as_ref().is_some_and(shutdown::Instance::show_requested)
+                {
                     acted = true;
                     flight::trace("life", "window show requested (second launch)", 0);
                     show_window(&poll_res);
@@ -1614,6 +1628,9 @@ mod phoenix {
         _respawned: std::ffi::CString,
         _safe: Option<std::ffi::CString>,
         argv: [*const libc::c_char; 5],
+        _respawn_env: std::ffi::CString,
+        _environ: Vec<std::ffi::CString>,
+        envp: Vec<*const libc::c_char>,
         log: std::ffi::CString,
         started: u64,
     }
@@ -1659,10 +1676,48 @@ mod phoenix {
         } else {
             [exe.as_ptr(), tray.as_ptr(), respawned.as_ptr(), std::ptr::null(), std::ptr::null()]
         };
+        // Crash-loop bound that survives the 1-second uptime rule: a fault at 2 s uptime
+        // would otherwise respawn forever. The count rides the environment across execs
+        // (a fresh launch from the desktop starts at 0; only respawned children inherit an
+        // incremented one), cumulative within one crash chain, capped at 3.
+        let respawns: u32 = std::env::var("NEURON_PHOENIX_RESPAWNS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        if respawns >= 3 {
+            eprintln!("neuron-app: crash restart refused (3 respawns in this crash chain already)");
+            return false;
+        }
+        let Ok(respawn_env) = std::ffi::CString::new(format!("NEURON_PHOENIX_RESPAWNS={}", respawns + 1)) else {
+            return false;
+        };
+        // The child's environment: ours, plus the incremented counter. Built from owned
+        // CStrings (the struct keeps them alive) — `libc::environ` is not exposed by the
+        // pinned libc, and rebuilding from `vars_os` here is ordinary startup work.
+        let environ_owned: Vec<std::ffi::CString> = std::env::vars_os()
+            .filter_map(|(key, value)| {
+                let mut entry = key.into_encoded_bytes();
+                if std::env::var_os("NEURON_PHOENIX_RESPAWNS").is_some()
+                    && entry.starts_with(b"NEURON_PHOENIX_RESPAWNS=")
+                {
+                    return None; // replaced by the incremented copy below
+                }
+                entry.push(b'=');
+                entry.extend_from_slice(&value.into_encoded_bytes());
+                std::ffi::CString::new(entry).ok()
+            })
+            .collect();
+        let mut envp: Vec<*const libc::c_char> =
+            environ_owned.iter().map(|entry| entry.as_ptr()).collect();
+        envp.push(respawn_env.as_ptr());
+        envp.push(std::ptr::null());
         let _ = RELAUNCH.set(Relaunch {
             _exe: exe,
             _tray: tray,
             _respawned: respawned,
+            _respawn_env: respawn_env,
+            _environ: environ_owned,
+            envp,
             _safe: Some(safe_flag),
             argv,
             log,
@@ -1679,9 +1734,20 @@ mod phoenix {
             if monotonic_secs().saturating_sub(relaunch.started) > 1 {
                 // SAFETY: fork is async-signal-safe, and the child execs before returning.
                 if libc::fork() == 0 {
-                    // SAFETY: the vector is NUL-terminated (`argv[3]` is a null pointer) and every
-                    // entry points into a `CString` that outlives this call — it lives in a static.
-                    unsafe { libc::execv(relaunch.argv[0], relaunch.argv.as_ptr()) };
+                    // Signal masks survive exec: unblock the fault signals first, or the
+                    // respawned process would run with SIGSEGV blocked and a second fault
+                    // would never reach this handler. sigprocmask is async-signal-safe.
+                    unsafe {
+                        let mut set: libc::sigset_t = std::mem::zeroed();
+                        libc::sigemptyset(&raw mut set);
+                        for s in [libc::SIGSEGV, libc::SIGBUS, libc::SIGABRT] {
+                            libc::sigaddset(&raw mut set, s);
+                        }
+                        libc::sigprocmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
+                    }
+                    // SAFETY: argv/envp are NUL-terminated and every entry points into data
+                    // that outlives this call — it lives in a static.
+                    unsafe { libc::execve(relaunch.argv[0], relaunch.argv.as_ptr(), relaunch.envp.as_ptr()) };
                     libc::_exit(127);
                 }
             }

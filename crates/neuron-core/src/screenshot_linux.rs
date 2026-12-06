@@ -54,15 +54,16 @@ pub fn capture(target: CaptureTarget, path: Option<&str>, clipboard: bool) -> St
     // tools' own contract — there is no trigger-time handle to pin here the way Windows
     // pins an HWND). Record the focused window across the grab and say so if focus moved:
     // a success line for a different window than the bind fired on must not read as exact.
+    // Identity is (id, title, pid): FILE-provider windows carry id 0, so id alone would
+    // never see drift on exactly the sessions with no bridge.
     let focused_before = matches!(target, CaptureTarget::Window)
-        .then(|| crate::desktop::focused_window().map(|window| window.id));
+        .then(|| crate::desktop::focused_window().map(|w| (w.id, w.title.clone(), w.pid)));
     let bytes = match grab(target) {
         Ok(bytes) => bytes,
         Err(error) => return format!("screenshot: {error}"),
     };
     let focus_moved = matches!(target, CaptureTarget::Window)
-        && focused_before.flatten().is_some()
-        && crate::desktop::focused_window().map(|window| window.id) != focused_before.flatten();
+        && crate::desktop::focused_window().map(|w| (w.id, w.title.clone(), w.pid)) != focused_before.flatten();
     // The gate is read again after the grab: a capture can take long enough for the user to
     // disarm it, and nothing may reach a file or the clipboard after that.
     if !crate::action::input_armed() { return "screenshot [disarmed]".into(); }
@@ -73,7 +74,9 @@ pub fn capture(target: CaptureTarget, path: Option<&str>, clipboard: bool) -> St
     let image = clipboard.then(|| (CLIP_PNG, bytes.clone()));
     // The shell already encoded the PNG, so there is no encoder step to fail here.
     let line = commit_capture(Some(bytes), None, width, height, path, clipboard, image);
-    if focus_moved {
+    // The note belongs on a SUCCESS line only ("screenshot WxH …"): failure/disarm lines
+    // already say they failed, and a drift note on them would read as a partial success.
+    if focus_moved && line.starts_with("screenshot ") && !line.starts_with("screenshot:") {
         format!("{line} (note: focus moved during the grab; this is the window focused when it ran)")
     } else {
         line
@@ -136,10 +139,10 @@ fn grab_pixels(target: CaptureTarget) -> Result<crate::screenshot::Pixels, Strin
     let mut failures: Vec<String> = Vec::new();
     if crate::bridge::present() {
         match bridge_capture(target) {
-            Ok(bytes) => {
-                return crate::screenshot::png_to_pixels(&bytes)
-                    .ok_or_else(|| "the bridge returned an image this build cannot decode".into());
-            }
+            Ok(bytes) => match crate::screenshot::png_to_pixels(&bytes) {
+                Some(pixels) => return Ok(pixels),
+                None => failures.push("bridge: returned an image this build cannot decode".into()),
+            },
             Err(error) => failures.push(format!("bridge: {error}")),
         }
     }
@@ -156,8 +159,13 @@ fn grab_pixels(target: CaptureTarget) -> Result<crate::screenshot::Pixels, Strin
         Err(tool_error) => {
             failures.push(tool_error);
             match portal_capture() {
-                Ok(bytes) => crate::screenshot::png_to_pixels(&bytes)
-                    .ok_or_else(|| "the portal returned an image this build cannot decode".into()),
+                Ok(bytes) => match crate::screenshot::png_to_pixels(&bytes) {
+                    Some(pixels) => Ok(pixels),
+                    None => {
+                        failures.push("portal: returned an image this build cannot decode".into());
+                        Err(failures.join("; "))
+                    }
+                },
                 Err(portal_error) => {
                     failures.push(format!("the portal fallback also failed: {portal_error}"));
                     Err(failures.join("; "))
@@ -177,7 +185,11 @@ fn grab(target: CaptureTarget) -> Result<Vec<u8>, String> {
     let mut failures: Vec<String> = Vec::new();
     if crate::bridge::present() {
         match bridge_capture(target) {
-            Ok(bytes) => return Ok(bytes),
+            // Unchecked bytes would only fail later at `png_dimensions` in `capture` — with
+            // the whole chain already skipped. Validate here so a corrupt bridge PNG also
+            // falls through to tools/portal like every other bridge failure.
+            Ok(bytes) if png_dimensions(&bytes).is_ok() => return Ok(bytes),
+            Ok(_) => failures.push("bridge: returned an unreadable image".into()),
             Err(error) => failures.push(format!("bridge: {error}")),
         }
     }

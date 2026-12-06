@@ -237,9 +237,10 @@ pub fn parse_pair(raw: &str) -> Result<String, String> {
 /// "the shell refused" from "something answered in a shape we do not speak".
 pub fn parse_outcome(raw: &str) -> Outcome {
     let trimmed = raw.trim_start();
-    let ok = if trimmed.starts_with("(true") {
+    // The comma is part of the shape: `(truex, '…')` from some other object is not our pair.
+    let ok = if trimmed.starts_with("(true,") {
         Some(true)
-    } else if trimmed.starts_with("(false") {
+    } else if trimmed.starts_with("(false,") {
         Some(false)
     } else {
         None

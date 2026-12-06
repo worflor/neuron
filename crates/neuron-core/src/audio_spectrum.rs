@@ -669,8 +669,6 @@ mod stub {
         /// THE SEAM (port here). Returns `None` → the analyser reports not-live.
         // TODO(macos): CoreAudio — an output tap (AudioHardwareCreateProcessTap / an aggregate
         //   device's IOProc) for "speakers", an AudioQueue input for "mic"; append mono f32.
-        // TODO(linux): PipeWire — a capture stream on the default sink's monitor ("speakers") or
-        //   the default source ("mic"); append mono f32.
         pub fn read(&mut self, _out: &mut Vec<f32>) -> Option<u32> {
             None
         }

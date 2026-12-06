@@ -15,7 +15,8 @@
 //! Windows captures use `GetForegroundWindow`/`GetWindowTextW` for the title, read-only clipboard
 //! access, and a best-effort Explorer path. Live selection is deliberately unavailable: probing
 //! it by sending Copy would change the user's clipboard. Synthetic contexts may supply selection.
-//! On non-Windows the platform probes return `None`.
+//! On Linux the probes read the desktop chain (focused window id/title, /proc cwd for
+//! terminal/file-manager windows) and the X11/Wayland clipboard; elsewhere they return `None`.
 
 /// An opaque OS window handle, captured so focus can be restored later. Stored as a pointer-
 //  sized integer to stay `Copy`/serde-free and platform-neutral at this layer.
@@ -133,7 +134,7 @@ impl Context {
 
     /// Restore focus to the window that was foreground when the trigger fired — the last act of
     /// a quick in-game macro ("focus Discord, type, Alt-Tab back"). Returns `true` if the call
-    /// succeeded. No-op (returns `false`) on a null handle or non-Windows.
+    /// succeeded. No-op (returns `false`) on a null handle.
     #[must_use]
     pub fn restore_foreground(&self) -> bool {
         restore_foreground(self.prev_window)
@@ -260,23 +261,34 @@ fn restore_foreground(h: WindowHandle) -> bool {
 
 #[cfg(target_os = "linux")]
 fn foreground_window_title() -> Option<String> {
-    // The shell extension's focus file carries the focused window's title alongside the pid —
-    // the one place a Wayland-native window's title is visible to us. X11/EWMH titles would need
-    // an X round trip per query; the Windows arm's context capture calls this per press, so the
-    // file (already read for the pid) is the right cost. None when the extension is absent.
-    crate::app::linux_focus_file_pair().and_then(|(_, title, _)| title)
+    // The desktop chain's focused window carries a title on sway/i3/Hyprland/X11; the shell
+    // extension's focus file is the GNOME-Wayland fallback (the one place a native Wayland
+    // window's title is visible to us). Desktop first: it is the same probe `capture` uses
+    // for the handle, so title and handle name the SAME window.
+    crate::desktop::focused_window()
+        .and_then(|window| (!window.title.is_empty()).then_some(window.title))
+        .or_else(|| crate::app::linux_focus_file_pair().and_then(|(_, title, _)| title))
 }
 #[cfg(not(any(windows, target_os = "linux")))]
 fn foreground_window_title() -> Option<String> {
     None
 }
 #[cfg(target_os = "linux")]
-fn explorer_path(_app: Option<&str>, title: Option<&str>) -> Option<std::path::PathBuf> {
-    // The Linux twin of the Explorer-title heuristic: the window owning this title names its
-    // process, and a process's working directory is readable at /proc/<pid>/cwd. A terminal or
-    // file manager both answer their cwd there — the path a macro usually wants.
+fn explorer_path(app: Option<&str>, title: Option<&str>) -> Option<std::path::PathBuf> {
+    // The Linux twin of the Explorer-title heuristic, with the same guard discipline: the
+    // WINDOW's process cwd (/proc/<pid>/cwd) is only meaningful for a terminal or file
+    // manager — a browser's launch directory is not "the folder". The window owning this
+    // title names the process; gate on its app_id (or the passed app) being one of those.
     let title = title?;
     let window = crate::desktop::windows().into_iter().find(|w| w.title == title)?;
+    const CWD_APPS: &[&str] = &[
+        "kitty", "alacritty", "wezterm", "ghostty", "gnome-terminal", "konsole", "foot",
+        "xterm", "st", "nautilus", "dolphin", "thunar", "pcmanfm", "nemo", "caja",
+    ];
+    let app_id = app.unwrap_or(&window.app_id).to_ascii_lowercase();
+    if !CWD_APPS.iter().any(|known| app_id.contains(known)) {
+        return None;
+    }
     let cwd = std::fs::read_link(format!("/proc/{}/cwd", window.pid)).ok()?;
     cwd.is_dir().then_some(cwd)
 }
@@ -295,10 +307,18 @@ fn clipboard_text() -> Option<String> {
 #[cfg(target_os = "linux")]
 fn foreground_window() -> WindowHandle {
     // The desktop's own window id for the focused window — the same opaque number the act
-    // arms take back for activation, so a later restore can find it again.
-    crate::desktop::focused_window()
+    // arms take back for activation, so a later restore can find it again. Prefer the
+    // enumerated list's focused entry (real ids on sway/i3/Hyprland/X11) over
+    // `focused_window()`'s FILE stub (id 0), so restore works in mixed sessions too.
+    crate::desktop::windows()
+        .into_iter()
+        .find(|window| window.focused)
         .map(|window| WindowHandle(window.id as isize))
-        .unwrap_or_default()
+        .unwrap_or_else(|| {
+            crate::desktop::focused_window()
+                .map(|window| WindowHandle(window.id as isize))
+                .unwrap_or_default()
+        })
 }
 #[cfg(target_os = "linux")]
 fn restore_foreground(handle: WindowHandle) -> bool {

@@ -69,10 +69,8 @@ const IOC_DIRSHIFT: u32 = 30;
 const IOC_SIZEMASK: u32 = 0x3FFF; // 14 bits
 
 /// Build the `_IOC(_IOC_WRITE|_IOC_READ, 'H', nr, len)` request number for HIDIOCSFEATURE/
-/// HIDIOCGFEATURE. `len` is masked to the 14-bit size field rather than asserted, matching the
-/// kernel macro (`_IOC_TYPECHECK` doesn't apply here since the size is a runtime buffer length,
-/// not a fixed C type) — a `len` over 16383 bytes silently truncates the size field, which no real
-/// HID report ever approaches.
+/// HIDIOCGFEATURE. `None` when `len` exceeds the 14-bit size field (the kernel macro would
+/// truncate it into a different request; no real HID report approaches the limit).
 fn feature_ioctl(nr: u32, len: usize) -> Option<libc::c_ulong> {
     // The size field is 14 bits: a longer report would silently truncate into a DIFFERENT
     // ioctl number. Refuse instead — every caller here speaks 91-byte Razer reports.

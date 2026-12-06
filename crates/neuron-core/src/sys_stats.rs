@@ -304,7 +304,9 @@ mod linux {
             return None;
         }
         let jiffy: Vec<u64> = fields.map(|f| f.parse::<u64>().ok()).collect::<Option<_>>()?;
-        let [user, nice, system, idle, iowait, irq, softirq, steal] = jiffy[..].try_into().ok()?;
+        // Real kernels append guest/guest_nice (10 fields): take the classic eight and
+        // ignore the rest — guest time is already counted inside user/nice there.
+        let [user, nice, system, idle, iowait, irq, softirq, steal] = jiffy.get(..8)?.try_into().ok()?;
         Some((
             idle.saturating_add(iowait),
             system.saturating_add(idle).saturating_add(iowait)
@@ -379,8 +381,10 @@ mod tests {
         // busy = kernel + user - idle must count user+nice+system+irq+softirq+steal, never iowait.
         #[test]
         fn cpu_line_maps_to_the_windows_counter_shape() {
+            // A REAL aggregate line has ten fields (…steal guest guest_nice) — the parser
+            // must take the first eight and ignore the appended guest columns.
             let (idle, kernel, user) =
-                super::linux::parse_cpu_line("cpu  100 20 30 500 40 5 5 10").expect("valid line");
+                super::linux::parse_cpu_line("cpu  100 20 30 500 40 5 5 10 7 3").expect("valid line");
             assert_eq!(idle, 540); // idle + iowait
             assert_eq!(user, 120); // user + nice
             // kernel includes idle: system+idle+iowait+irq+softirq+steal

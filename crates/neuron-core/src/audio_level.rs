@@ -288,8 +288,12 @@ mod imp {
             if let Some(p) = self.meter.as_ref()?.try_peak() {
                 Some(p)
             } else {
-                // a failure HRESULT means the endpoint died → drop the handle so the next tick re-opens.
+                // The endpoint died → drop the handle so the next tick re-opens. That death
+                // IS a failure for backoff purposes: a `parec` that spawns and immediately
+                // dies registers its failure here, not at open, and without this stamp it
+                // would re-spawn every tick forever (the storm `may_retry` exists to prevent).
                 self.meter = None;
+                self.last_failure = Some(std::time::Instant::now());
                 None
             }
         }
@@ -315,8 +319,6 @@ mod stub {
         /// THE SEAM (port here). Returns `None` → the board reads dark.
         // TODO(macos): implement via CoreAudio — read a peak from an AudioQueue/AURemoteIO tap on the
         //   default output (or input for "mic"); return the 0.0..=1.0 sample.
-        // TODO(linux): implement via PipeWire (or PulseAudio) — subscribe to the monitor source of the
-        //   default sink ("speakers") or the default source ("mic") and return its peak.
         pub fn sample(&mut self) -> Option<f32> {
             None
         }

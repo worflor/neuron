@@ -29,7 +29,7 @@ pub enum ControlCmd {
     },
     /// The human name of a control from its HID page and usage (decimal or 0x hex)
     Name { page: String, usage: String },
-    /// Press a control on any device to learn its identity (Windows). Prints the trigger to bind.
+    /// Press a control on any device to learn its identity. Prints the trigger to bind.
     Capture {
         /// give up after this many seconds
         #[arg(long, default_value_t = 30)]
@@ -205,61 +205,100 @@ fn catalog(page: &str) -> Result<()> {
 /// Press-to-bind: wait for the first control event and return its identity. Left mouse is skipped
 /// so the click that started the command can't bind itself. A Razer macro press that is followed
 /// within 80 ms by its keyboard twin resolves to the twin, as the GUI does.
-#[cfg(windows)]
-#[allow(clippy::unnecessary_wraps)] // one signature with the non-Windows stub, which fails
+///
+/// Two sources feed the same state machine: when the resident app already owns the input pump,
+/// this SUBSCRIBES passively (`observe_controls`) instead of opening a second grabbing listener
+/// beside it; with no app running it pumps `listen_until` itself. Either way the capture is
+/// bounded by `seconds` and ESC cancels.
+#[cfg(any(windows, target_os = "linux"))]
 pub fn capture(seconds: u64, only: Option<CanonicalPid>) -> Result<Option<ControlRef>> {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     const TWIN_SETTLE: Duration = Duration::from_millis(80);
-    let stop = AtomicBool::new(false);
-    let found: Cell<Option<ControlRef>> = Cell::new(None);
-    let parked: Cell<Option<(ControlRef, Instant)>> = Cell::new(None);
-    out::note("press the control to capture (ESC cancels)...");
-    neuron::controls::listen_until(
-        Some(seconds),
-        &stop,
-        true,
-        |ev| {
+    // The twin-settle state machine, shared by both sources below.
+    struct Cap {
+        found: Cell<Option<ControlRef>>,
+        parked: Cell<Option<(ControlRef, Instant)>>,
+        only: Option<CanonicalPid>,
+    }
+    impl Cap {
+        fn on_event(&self, ev: &neuron::controls::ControlEvent) {
             let Some(&(page, usage)) = ev.hits.first() else { return };
-            if (page, usage) == (0x09, 1) || only.is_some_and(|w| ev.pid != Some(w)) {
+            if (page, usage) == (0x09, 1) || self.only.is_some_and(|w| ev.pid != Some(w)) {
                 return;
             }
             let c = ControlRef { page, usage, pid: ev.pid };
-            match parked.get() {
-                None if page == RAZER_MACRO_PAGE => parked.set(Some((c, Instant::now()))),
+            match self.parked.get() {
+                None if page == RAZER_MACRO_PAGE => self.parked.set(Some((c, Instant::now()))),
                 Some((p, at)) => {
                     if at.elapsed() >= TWIN_SETTLE {
-                        found.set(Some(p));
+                        self.found.set(Some(p));
                     } else if page != RAZER_MACRO_PAGE && c.pid == p.pid {
-                        found.set(Some(c));
-                    }
-                    if found.get().is_some() {
-                        stop.store(true, Ordering::Relaxed);
+                        self.found.set(Some(c));
                     }
                 }
-                None => {
-                    found.set(Some(c));
-                    stop.store(true, Ordering::Relaxed);
-                }
+                None => self.found.set(Some(c)),
             }
-        },
-        || {
-            if let Some((p, at)) = parked.get() {
+        }
+        fn settle(&self) {
+            if let Some((p, at)) = self.parked.get() {
                 if at.elapsed() >= TWIN_SETTLE {
-                    found.set(Some(p));
-                    stop.store(true, Ordering::Relaxed);
+                    self.found.set(Some(p));
+                    self.parked.set(None);
                 }
             }
-            Duration::from_millis(5)
-        },
-    );
-    Ok(found.get())
+        }
+    }
+    let cap = Cap { found: Cell::new(None), parked: Cell::new(None), only };
+    let stop = AtomicBool::new(false);
+    out::note("press the control to capture (ESC cancels)...");
+    let app_running = matches!(crate::live::presence(), crate::live::Presence::Here | crate::live::Presence::Elsewhere);
+    if app_running {
+        // Passive: the resident app's pump already owns the devices; a second grabbing
+        // listener beside it would double-grab every device.
+        let observer = neuron::controls::observe_controls();
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        loop {
+            if cap.found.get().is_some() || Instant::now() >= deadline {
+                break;
+            }
+            if neuron::capture::key_down(neuron::capture::VK_ESCAPE) {
+                break;
+            }
+            match observer.recv_timeout(Duration::from_millis(5)) {
+                Ok(ev) => cap.on_event(&ev),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            cap.settle();
+        }
+    } else {
+        neuron::controls::listen_until(
+            Some(seconds),
+            &stop,
+            true,
+            |ev| {
+                cap.on_event(ev);
+                if cap.found.get().is_some() {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            },
+            || {
+                cap.settle();
+                if cap.found.get().is_some() {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                Duration::from_millis(5)
+            },
+        );
+    }
+    Ok(cap.found.get())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn capture(_seconds: u64, _only: Option<CanonicalPid>) -> Result<Option<ControlRef>> {
-    bail!("press-to-capture needs the Windows control listener; name the control instead (`neuron control catalog`)")
+    bail!("press-to-capture needs a control listener this platform does not have; name the control instead (`neuron control catalog`)")
 }
 
 #[cfg(test)]

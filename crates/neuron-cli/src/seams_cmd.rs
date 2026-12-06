@@ -61,7 +61,9 @@ pub fn report() -> Result<()> {
         "session": session_facts(),
         "seams": seams.iter().map(|seam| json!({ "name": seam.name, "value": seam.value, "ready": seam.ready })).collect::<Vec<_>>(),
         "ready": ready,
-        "total": seams.len(),
+        // Same denominator as the human line: applicable seams only, so `ready == total`
+        // is reachable on a session where n/a rows exist.
+        "total": applicable,
     });
     out::emit(&document, || {
         for seam in &seams {
@@ -490,7 +492,16 @@ fn pads_seam() -> Seam {
     let (found, skipped) = neuron::pad_linux::discover();
     if !found.is_empty() {
         let names: Vec<String> = found.iter().map(|pad| pad.key.clone()).collect();
-        let mut seam = Seam::ok("pads", names.join(", "));
+        let value = names.join(", ");
+        let unreadable = skipped.iter().filter(|s| s.contains("cannot read it")).count();
+        if unreadable > 0 {
+            // A pad this session cannot read is a shortfall, not a footnote: the row must
+            // not read green while a found pad's twin sits outside reach (mirrors the
+            // input-sources all-readable rule in the same report).
+            let value = format!("{value} · skipped: {}", skipped.join("; "));
+            return Seam::blocked("pads", value);
+        }
+        let mut seam = Seam::ok("pads", value);
         if !skipped.is_empty() {
             seam.value = format!("{} · skipped: {}", seam.value, skipped.join("; "));
         }

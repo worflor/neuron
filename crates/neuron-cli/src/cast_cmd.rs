@@ -56,7 +56,7 @@ pub struct SetArgs {
     /// the hold control: mouse:4, key:f13, macro:M1, input:0x09/0x04@pid (or JSON), or --capture
     #[arg(long)]
     trigger: Option<String>,
-    /// press the control instead (Windows)
+    /// press the control instead
     #[arg(long, conflicts_with = "trigger")]
     capture: bool,
     /// activation rhythm: `hold`, `tap hold`, `tap tap hold`, `tap tap`

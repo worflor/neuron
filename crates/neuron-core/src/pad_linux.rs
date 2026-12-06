@@ -433,12 +433,16 @@ pub fn start() {
 pub fn discover() -> (Vec<Pad>, Vec<String>) {
     let mut pads = Vec::new();
     let mut skipped = Vec::new();
+    // Every node `enumerate` handed back (resolved or not): the unreadable walk below must
+    // not re-report a readable-but-unresolved pad as unreadable.
+    let mut enumerated: Vec<String> = Vec::new();
     // `enumerate` is lazy and infallible; each node's `open()` below is the permission test.
     for (node_path, node) in evdev::enumerate() {
         // Opening for read is also the permission test: a node the user cannot read never opens, and
         // `evdev::enumerate` only hands back nodes whose device directory is visible — so an
         // unreadable pad is invisible here, which is why `skipped` speaks about node directories too.
         let node_path = node_path.display().to_string();
+        enumerated.push(node_path.clone());
         let name = node.name().unwrap_or("unnamed pad").to_string();
         // Our own virtual nodes are not pads: a replaying control has a stick on it, and feeding one
         // back in would make neuron's own output look like a user's input.
@@ -490,7 +494,7 @@ pub fn discover() -> (Vec<Pad>, Vec<String>) {
             None => {}
         }
     }
-    skipped.extend(unreadable_pad_nodes(&pads));
+    skipped.extend(unreadable_pad_nodes(&pads, &enumerated));
     (pads, skipped)
 }
 
@@ -502,8 +506,9 @@ pub fn discover() -> (Vec<Pad>, Vec<String>) {
 /// pad-shaped when its modalias carries a face/d-pad button code (BTN_SOUTH 0x130,
 /// BTN_NORTH 0x133, BTN_DPAD_UP 0x220 — the same triples `looks_like_a_pad` checks in the
 /// opened-device world), which keeps keyboards and mice out of a pads report.
-fn unreadable_pad_nodes(pads: &[Pad]) -> Vec<String> {
+fn unreadable_pad_nodes(pads: &[Pad], enumerated: &[String]) -> Vec<String> {
     let known: std::collections::HashSet<&str> = pads.iter().map(|pad| pad.node.as_str()).collect();
+    let enumerated: std::collections::HashSet<&str> = enumerated.iter().map(String::as_str).collect();
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir("/dev/input") else {
         return out;
@@ -513,7 +518,10 @@ fn unreadable_pad_nodes(pads: &[Pad]) -> Vec<String> {
         let Some(node_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !node_name.starts_with("event") || known.contains(path.to_str().unwrap_or_default()) {
+        if !node_name.starts_with("event")
+            || known.contains(path.to_str().unwrap_or_default())
+            || enumerated.contains(path.to_str().unwrap_or_default())
+        {
             continue;
         }
         let sysroot = format!("/sys/class/input/{node_name}/device");
@@ -525,7 +533,9 @@ fn unreadable_pad_nodes(pads: &[Pad]) -> Vec<String> {
             continue;
         }
         let modalias = std::fs::read_to_string(format!("{sysroot}/modalias")).unwrap_or_default();
-        if !modalias_has_pad_button(&modalias) {
+        // Face buttons alone also match full keyboards (their modalias lists game keys in the
+        // same k-group): a pad also publishes absolute axes (the sticks). Require both.
+        if !modalias_has_pad_button(&modalias) || !modalias_has_stick_axes(&modalias) {
             continue;
         }
         out.push(format!(
@@ -539,6 +549,16 @@ fn unreadable_pad_nodes(pads: &[Pad]) -> Vec<String> {
 
 /// Whether a sysfs modalias lists a face-button or d-pad key code in its `k…` group
 /// (BTN_SOUTH `0x130`, BTN_NORTH `0x133`, BTN_DPAD_UP `0x220`, hex in the modalias).
+/// Whether a sysfs modalias's `a…` group lists a stick axis (ABS_X `0` or ABS_Y `1`, hex).
+fn modalias_has_stick_axes(modalias: &str) -> bool {
+    let Some(agroup) = modalias.split(",a").nth(1) else {
+        return false;
+    };
+    agroup.split(',').take_while(|token| {
+        !token.is_empty() && token.chars().all(|c| c.is_ascii_hexdigit())
+    }).any(|token| matches!(token, "0" | "1"))
+}
+
 fn modalias_has_pad_button(modalias: &str) -> bool {
     let Some(kgroup) = modalias.split(",k").nth(1) else {
         return false;

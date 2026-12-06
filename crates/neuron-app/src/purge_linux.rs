@@ -48,6 +48,7 @@ fn scan() -> Vec<Conflict> {
     // "system scope" string that nothing produced — the `--user` branch always ran, and against a
     // system unit it exits 5 ("unit not found"), which the remedy then told the user to type again.
     let mut daemons = Vec::new();
+    let (mut has_system_daemon, mut has_user_daemon) = (false, false);
     if let Ok(proc) = std::fs::read_dir("/proc") {
         for entry in proc.flatten() {
             let name = entry.file_name();
@@ -69,6 +70,7 @@ fn scan() -> Vec<Conflict> {
                                 .map(|uid| uid == 0)
                         })
                         .unwrap_or(false);
+                    if system { has_system_daemon = true; } else { has_user_daemon = true; }
                     let scope = if system { "system scope" } else { "user scope" };
                     daemons.push(format!("{comm} (pid {name}, {scope})"));
                 }
@@ -79,10 +81,14 @@ fn scan() -> Vec<Conflict> {
         found.push(Conflict {
             what: "openrazer daemon",
             detail: daemons.join(", "),
-            // Scope-correct in the common case; the stop path below re-derives it per process, so a
-            // mixed-scope session (a user daemon AND a stale system one) gets the right command for
-            // each — which is what this one-liner cannot express and the report explains instead.
-            remedy: Some("stop it with: systemctl --user stop openrazer-daemon"),
+            // Scope-correct remedy: the stop path works per scope below, so the report names
+            // the command for the scope(s) actually found — never a `--user` remedy for a
+            // system unit (which exits 5, unit not found).
+            remedy: Some(match (has_system_daemon, has_user_daemon) {
+                (true, true) => "stop the system one with: sudo systemctl stop openrazer-daemon; the user one with: systemctl --user stop openrazer-daemon",
+                (true, false) => "stop it with: sudo systemctl stop openrazer-daemon",
+                _ => "stop it with: systemctl --user stop openrazer-daemon",
+            }),
         });
     }
 
@@ -153,12 +159,14 @@ pub fn run_purge_and_log() -> String {
             // Bounded: `systemctl stop` waits for the unit's own TimeoutStopSec — 90 seconds by default —
             // and talks to a bus that can be wedged, so an unbounded wait here froze the whole app from a
             // button labelled "purge".
-            let mut argv = vec!["systemctl".to_string()];
-            if !system_scoped {
-                argv.push("--user".to_string());
-            }
-            argv.extend(["stop".to_string(), "openrazer-daemon".to_string()]);
-            match neuron::ipc::run("systemctl", &argv, STOP_TIMEOUT) {
+            // `ipc::run` passes argv AFTER the program name: the program is the first word,
+            // the rest are its arguments (`sudo` fronts a system-scope stop).
+            let (program, argv): (&str, Vec<String>) = if system_scoped {
+                ("sudo", vec!["systemctl".to_string(), "stop".to_string(), "openrazer-daemon".to_string()])
+            } else {
+                ("systemctl", vec!["--user".to_string(), "stop".to_string(), "openrazer-daemon".to_string()])
+            };
+            match neuron::ipc::run(program, &argv, STOP_TIMEOUT) {
                 Ok(_) => {
                     lines.push(format!("stopped the openrazer daemon ({stop_command})"));
                 }

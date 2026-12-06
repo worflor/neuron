@@ -849,9 +849,23 @@ fn watch_session_end() {
     }
 }
 
+/// Install the termination-signal watcher (SIGTERM/SIGINT/SIGHUP -> clean_exit + quit). The
+/// ONE owner of those signals on this platform: `main` installs it at startup (before the
+/// window exists, so a stop during startup still tears down cleanly) and `updater::start`
+/// re-calls it harmlessly. A second sigaction-based handler elsewhere would be replaced by
+/// this one (one disposition per signal), leaving its flag permanently dead.
+#[cfg(not(windows))]
+pub(crate) fn install_termination_watcher() {
+    watch_session_end();
+}
+
 #[cfg(not(windows))]
 #[allow(clippy::exit)] // before the event loop exists there is no orderly quit to ask for; the process must simply end
 fn watch_session_end() {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let hooked = update::signals::on_termination(|| {
         clean_exit();
         // before the event loop exists there is no orderly quit to ask for

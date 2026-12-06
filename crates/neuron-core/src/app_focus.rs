@@ -12,6 +12,17 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(1200);
 
+/// One poll's verdict for the foreground app (see [`AppFocusSwitch::poll_edge`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusEdge {
+    /// Still the same app (or not due for a probe).
+    Unchanged,
+    /// A (new) app is focused.
+    Focused(String),
+    /// Focus became unknown (lock screen, provider gone): the last known app is stale.
+    Unknown,
+}
+
 pub struct AppFocusSwitch {
     last: Option<String>,
     last_check: Instant,
@@ -36,7 +47,36 @@ impl AppFocusSwitch {
     /// Focus edges of the foreground app. neuron's own windows are not an edge: tuning a profile in
     /// the GUI must not read as leaving the game and switch to the fallback underneath you.
     pub fn poll(&mut self) -> Option<String> {
-        self.poll_with(|| crate::app::foreground_app().filter(|a| !crate::app::is_neuron(a)))
+        match self.poll_edge() {
+            FocusEdge::Focused(app) => Some(app),
+            FocusEdge::Unchanged | FocusEdge::Unknown => None,
+        }
+    }
+
+    /// Like [`poll`](Self::poll) but reports the became-unknown edge too: focus lost to a
+    /// lock screen / dead provider is an event the UI must reflect (clear the stale app,
+    /// show why), not silence. `poll` alone cannot tell "no edge" from "unknown now".
+    pub fn poll_edge(&mut self) -> FocusEdge {
+        self.poll_edge_with(|| crate::app::foreground_app().filter(|a| !crate::app::is_neuron(a)))
+    }
+
+    pub fn poll_edge_with(&mut self, mut foreground: impl FnMut() -> Option<String>) -> FocusEdge {
+        if self.last_check.elapsed() < self.interval {
+            return FocusEdge::Unchanged;
+        }
+        self.last_check = Instant::now();
+        match foreground() {
+            Some(app) if self.last.as_deref() != Some(app.as_str()) => {
+                self.last = Some(app.clone());
+                FocusEdge::Focused(app)
+            }
+            Some(_) => FocusEdge::Unchanged,
+            None if self.last.is_some() => {
+                self.last = None;
+                FocusEdge::Unknown
+            }
+            None => FocusEdge::Unchanged,
+        }
     }
 
     pub fn poll_with(&mut self, mut foreground: impl FnMut() -> Option<String>) -> Option<String> {

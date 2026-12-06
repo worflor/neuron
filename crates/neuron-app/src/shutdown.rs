@@ -76,6 +76,12 @@ mod platform {
             // SAFETY: self owns a live per-process shutdown event for the process lifetime.
             unsafe { WaitForSingleObject(self.shutdown.0, 0) == WAIT_OBJECT_0 }
         }
+
+        /// Show requests arrive through the Instance event on Windows (see `Instance`),
+        /// not the shutdown listener — this arm never reports one.
+        pub fn show_requested(&self) -> bool {
+            false
+        }
     }
 
     struct ProcessImage {
@@ -536,6 +542,9 @@ mod platform {
     const REQUEST_SHUTDOWN: &[u8] = b"shutdown";
     /// The probe's own message, which the listener answers and never acts on.
     const PING: &[u8] = b"ping";
+    /// A second launch asking the resident to show its window (the Linux twin of the
+    /// Windows Instance show event): the listener records it, the UI tick raises the window.
+    const SHOW: &[u8] = b"show";
     const PONG: &[u8] = b"pong";
 
     /// A socket path for the liveness probe and the protocol test, in a temp directory of this process's
@@ -587,6 +596,8 @@ mod platform {
         path: Option<PathBuf>,
         /// Set by the reader when a shutdown request arrives, cleared by whoever acts on it.
         asked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Same for a show request (a second launch raising this window).
+        asked_show: std::sync::Arc<std::sync::atomic::AtomicBool>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -614,8 +625,10 @@ mod platform {
             let Ok(reader) = bound.try_clone() else { return Self::dead() };
             let _ = reader.set_read_timeout(Some(READ_WAIT));
             let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let asked_show = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let (thread_asked, thread_stop) = (asked.clone(), stop.clone());
+            let (thread_asked, thread_show, thread_stop) =
+                (asked.clone(), asked_show.clone(), stop.clone());
             let started = neuron::worker::spawn_named("neuron-shutdown", move || {
                 let mut buf = [0u8; 64];
                 while !thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -623,6 +636,8 @@ mod platform {
                     let Ok((read, from)) = reader.recv_from(&mut buf) else { continue };
                     if is_request(&buf[..read]) {
                         thread_asked.store(true, std::sync::atomic::Ordering::Release);
+                    } else if &buf[..read] == SHOW {
+                        thread_show.store(true, std::sync::atomic::Ordering::Release);
                     } else if &buf[..read] == PING {
                         // Only a sender with a path of its own can be replied to; a probe that wanted an
                         // answer was written knowing that.
@@ -641,6 +656,7 @@ mod platform {
             Self {
                 path: Some(path.to_path_buf()),
                 asked,
+                asked_show,
                 stop,
             }
         }
@@ -650,6 +666,7 @@ mod platform {
             Self {
                 path: None,
                 asked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                asked_show: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             }
         }
@@ -663,6 +680,11 @@ mod platform {
         /// the same datagram.
         pub fn request(&self) -> bool {
             self.asked.swap(false, std::sync::atomic::Ordering::AcqRel)
+        }
+
+        /// Has a second launch asked this app to show its window? Consumes the request.
+        pub fn take_show(&self) -> bool {
+            self.asked_show.swap(false, std::sync::atomic::Ordering::AcqRel)
         }
     }
 
@@ -717,6 +739,10 @@ mod platform {
             self.0.as_ref().is_some_and(Channel::request)
         }
 
+        pub fn show_requested(&self) -> bool {
+            self.0.as_ref().is_some_and(Channel::take_show)
+        }
+
         /// Is an endpoint bound? The Windows arm reports a failed bind to the user; this is its Linux
         /// equivalent, so "this instance owns no listener" is said out loud instead of inferred from a
         /// silence.
@@ -727,6 +753,15 @@ mod platform {
 
     pub fn signal_existing() -> bool {
         socket_path().is_some_and(|path| send_request(&path))
+    }
+
+    /// Ask the resident instance to show its window (second-launch hand-over).
+    pub fn request_show_existing() -> bool {
+        socket_path().is_some_and(|path| {
+            UnixDatagram::unbound()
+                .and_then(|socket| socket.send_to(SHOW, path))
+                .is_ok_and(|sent| sent == SHOW.len())
+        })
     }
 
     fn send_request(path: &Path) -> bool {
@@ -820,54 +855,8 @@ mod platform {
     }
 }
 
-/// The SIGTERM/SIGINT flag.
-///
-/// Session end, `systemctl --user stop`, and the autostart unit's own stop all send SIGTERM, whose
-/// DEFAULT action is to kill the process on the spot — which skips the whole teardown contract:
-/// devices left in driver mode, a keyboard left remapped to private F13–F24 keys, no tray cleanup.
-/// That is the difference between "the app quit" and "the app was killed", and on a box where the
-/// session ends every day it is the normal path, not an exotic one.
-///
-/// The handler's entire body is one atomic store, which is async-signal-safe; the UI tick reads the
-/// flag and quits the event loop, so the normal teardown runs. A handler that called
-/// `slint::quit_event_loop()` directly would be calling into the event loop from a signal context,
-/// which is undefined behaviour — the flag is what makes this safe.
 #[cfg(target_os = "linux")]
-static TERMINATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Has a SIGTERM or SIGINT arrived? The UI tick asks this every 500 ms.
-#[cfg(target_os = "linux")]
-pub(crate) fn terminating() -> bool {
-    TERMINATING.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// Install the SIGTERM/SIGINT handler. Called once at startup.
-///
-/// The handler is `extern "C"` and does nothing but set the flag — no allocation, no locking, no
-/// event-loop call. `sa_mask` is empty and `SA_RESTART` is deliberately NOT set: a signal arriving
-/// during a blocking read should interrupt it, not restart it into a wait that cannot see the flag.
-#[cfg(target_os = "linux")]
-pub(crate) fn install_terminators() {
-    unsafe extern "C" fn on_terminate(_sig: libc::c_int) {
-        TERMINATING.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-    unsafe {
-        let mut mask: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&raw mut mask);
-        let action = libc::sigaction {
-            sa_sigaction: on_terminate as *const () as libc::sighandler_t,
-            sa_mask: mask,
-            sa_flags: 0,
-            sa_restorer: None,
-        };
-        for sig in [libc::SIGTERM, libc::SIGINT] {
-            libc::sigaction(sig, &raw const action, std::ptr::null_mut());
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub use platform::{resident_answers, signal_existing, Listener};
+pub use platform::{request_show_existing, resident_answers, signal_existing, Listener};
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub struct Listener;
@@ -880,6 +869,9 @@ impl Listener {
     pub fn requested(&self) -> bool {
         false
     }
+    pub fn show_requested(&self) -> bool {
+        false
+    }
     pub fn is_bound(&self) -> bool {
         false
     }
@@ -887,6 +879,11 @@ impl Listener {
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn signal_existing() -> bool {
+    false
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn request_show_existing() -> bool {
     false
 }
 

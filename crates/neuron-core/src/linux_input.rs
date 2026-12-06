@@ -339,10 +339,13 @@ pub fn emit_key(code: u16, down: bool) -> bool {
 /// with deltas small enough to sit in libinput's flat-acceleration zone — the recipe verified
 /// against a live GNOME session, where compositors instead remap ABS axes through their own
 /// tablet-space transforms. Target must be non-negative: the corner is (0,0) by construction.
-pub fn move_to_absolute(x: i32, y: i32) -> bool {
+pub fn move_to_absolute(x: i32, y: i32) -> Result<(), &'static str> {
     use evdev::RelativeAxisCode as R;
-    if x < 0 || y < 0 || !output_ready() {
-        return false;
+    if x < 0 || y < 0 {
+        return Err("negative coordinates are outside the (0,0) corner this walk can reach");
+    }
+    if !output_ready() {
+        return Err("uinput unavailable");
     }
     // Corner park: generous enough to reach the edge from any position even with a
     // lower-acceleration profile, small enough not to flood the input queue.
@@ -350,7 +353,7 @@ pub fn move_to_absolute(x: i32, y: i32) -> bool {
     for _ in 0..PARK_STEPS {
         let ok = emit_relative(R::REL_X, -200) & emit_relative(R::REL_Y, -200);
         if !ok {
-            return false;
+            return Err("uinput unavailable");
         }
         std::thread::sleep(std::time::Duration::from_millis(6));
     }
@@ -378,7 +381,7 @@ pub fn move_to_absolute(x: i32, y: i32) -> bool {
         let dy = y.signum() * y.abs().min(STEP);
         let ok = (dx == 0 || emit_relative(R::REL_X, dx)) & (dy == 0 || emit_relative(R::REL_Y, dy));
         if !ok {
-            return false;
+            return Err("uinput unavailable");
         }
         x -= dx;
         y -= dy;
@@ -387,7 +390,11 @@ pub fn move_to_absolute(x: i32, y: i32) -> bool {
     }
     // Anything left over is a target too far to walk: report failure, never a partial move reported as
     // success.
-    x == 0 && y == 0
+    if x == 0 && y == 0 {
+        Ok(())
+    } else {
+        Err("target is beyond the bounded walk for one absolute move")
+    }
 }
 
 /// How many steps this move is allowed, derived from the distance rather than picked.
@@ -461,7 +468,8 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(5),
             "5000 undrained events must not block the pump"
         );
-        // The neglected subscription was evicted when its buffer filled; a fresh one works.
+        // The neglected subscription's buffer filled and stayed (Full retains it, dropping
+        // frames); a fresh subscriber still receives new events.
         let fresh = observe_motion();
         note_relative(RelativeAxisCode::REL_X.0, 7);
         let got: Vec<_> = fresh.try_iter().collect();

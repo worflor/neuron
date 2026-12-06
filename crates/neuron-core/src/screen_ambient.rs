@@ -135,6 +135,14 @@ mod linux_ambient {
 
     impl ScreenGrabber for X11Grabber {
         fn grab(&mut self, cols: usize, rows: usize) -> Option<Vec<Rgb>> {
+            // An XWayland root on a Wayland session is NOT the desktop surface (native
+            // windows are absent from it): grabbing it would present a black grid as a
+            // successful capture. Only an actual X11 session has a root worth reading;
+            // Wayland compositors offer third parties no screencopy protocol, so the
+            // honest answer there is dark (None), as before.
+            if crate::desktop::Session::detect() != crate::desktop::Session::X11 {
+                return None;
+            }
             let x = crate::app::X11::open()?;
             let get_image = x.get_image?;
             let destroy_image = x.destroy_image?;
@@ -518,8 +526,7 @@ mod stub {
         /// THE SEAM (port here). Returns `None` → the board reads dark.
         // TODO(macos): implement via Core Graphics — `CGDisplayCreateImage` (or ScreenCaptureKit on
         //   modern macOS) then draw into a `cols × rows` CGContext to get the averaged zone grid.
-        // TODO(linux): implement via X11 `XGetImage`/`XShmGetImage` of the root window + a downscale,
-        //   or a PipeWire screencast portal stream on Wayland; map the pixels to row-major RGB.
+        // TODO(macos): implement via ScreenCaptureKit's shareable-content capture.
         fn grab(&mut self, _cols: usize, _rows: usize) -> Option<Vec<Rgb>> {
             None
         }

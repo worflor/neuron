@@ -1455,7 +1455,7 @@ fn sleep_system() -> String {
         &["suspend".to_string()],
         std::time::Duration::from_millis(1500),
     ) {
-        Ok(_) => "sleeping".into(),
+        Ok(_) => "sleep requested".into(),
         Err(why) => format!("sleep failed ({why})"),
     }
 }
@@ -1598,12 +1598,20 @@ fn ghost_precheck(_text: &str) -> Option<String> {
     None
 }
 
+/// How many keystrokes the Linux ghost engine emits for `text`: a CRLF pair is ONE Enter
+/// (the engine folds it), a lone CR is an Enter too. The macro arms compare the engine's
+/// typed count against this, not the raw char count.
+#[cfg(target_os = "linux")]
+fn ghost_typable_len(text: &str) -> usize {
+    text.replace("\r\n", "\n").chars().count()
+}
+
 /// The Linux precheck: refuse up front when any char is off the US-keyboard ASCII set — better
 /// than typing half a sentence and stopping mid-word. Names the first culprit honestly.
 #[cfg(target_os = "linux")]
 fn ghost_precheck(text: &str) -> Option<String> {
     if let Some(c) = text.chars().find(|c| {
-        !matches!(c, '\n' | '\t') && char_to_shifted_ascii(*c).is_none()
+        !matches!(c, '\n' | '\r' | '\t') && char_to_shifted_ascii(*c).is_none()
     }) {
         return Some(format!(
             "ghost-paste: '{c}' has no Linux keystroke (IME-less text injection covers US-ASCII) — nothing sent"
@@ -2408,7 +2416,7 @@ pub(crate) fn macro_type_text(text: &str) -> String {
             return refusal;
         }
         let typed = ghost_type(text, GhostSpeed::Instant);
-        let total = text.chars().count();
+        let total = ghost_typable_len(text);
         if typed == total { "ok".into() } else { format!("[typed {typed} of {total} chars]") }
     }
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -2433,7 +2441,7 @@ pub(crate) fn macro_type_ghost(text: &str, speed: &str) -> String {
             return refusal;
         }
         let typed = ghost_type(text, GhostSpeed::parse(speed));
-        let total = text.chars().count();
+        let total = ghost_typable_len(text);
         if typed == total { "ok".into() } else { format!("[typed {typed} of {total} chars]") }
     }
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -2524,11 +2532,11 @@ pub(crate) fn macro_mouse_to(x: i32, y: i32) -> String {
     #[cfg(target_os = "linux")]
     {
         // The corner-park walk cannot verify where the cursor landed (uinput reads nothing
-        // back), so the honest word is "moved", never Windows' verified "ok".
-        if crate::linux_input::move_to_absolute(x, y) {
-            "moved (unverified)".into()
-        } else {
-            "[uinput unavailable]".into()
+        // back), so the honest word is "moved", never Windows' verified "ok". Refusals name
+        // their real reason (negative coords / too far), not a blanket "unavailable".
+        match crate::linux_input::move_to_absolute(x, y) {
+            Ok(()) => "moved (unverified)".into(),
+            Err(reason) => format!("[{reason}]"),
         }
     }
     #[cfg(not(any(windows, target_os = "linux")))]

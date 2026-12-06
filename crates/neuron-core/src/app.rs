@@ -876,6 +876,16 @@ mod linux {
 
     /// A window's title, or `None` when it has none (a dock icon, a menu).
     fn window_title(x: &X11, d: *mut core::ffi::c_void, win: x::Window) -> Option<String> {
+        // `_NET_WM_NAME` (UTF-8, what modern apps set) FIRST: XFetchName's Latin-1 WM_NAME
+        // shadows it whenever both exist, showing mojibake for any non-Latin-1 title.
+        let atom = x.intern(d, b"_NET_WM_NAME");
+        let utf8 = x.intern(d, b"UTF8_STRING");
+        if let Some(bytes) = x.property_with_type(d, win, atom, utf8) {
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
         if let Some(fetch) = x.fetch_name {
             let mut name: *mut u8 = std::ptr::null_mut();
             // SAFETY: on success XFetchName allocates a buffer Xlib owns; it is freed below.
@@ -889,10 +899,7 @@ mod linux {
                 }
             }
         }
-        // `_NET_WM_NAME` is the UTF-8 title modern apps set; XFetchName only speaks Latin-1.
-        let atom = x.intern(d, b"_NET_WM_NAME");
-        let utf8 = x.intern(d, b"UTF8_STRING");
-        x.property_with_type(d, win, atom, utf8).map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+        None
     }
 
     /// The EWMH active window id — "is an X provider answering at all", one step short of resolving

@@ -39,7 +39,29 @@ pub fn app_running() -> Option<bool> {
     Some(false)
 }
 
-#[cfg(not(windows))]
+/// Linux twin of the Windows presence event: ping the app's shutdown datagram socket
+/// (`$XDG_RUNTIME_DIR/neuron/shutdown.sock`, the same endpoint its startup probe uses)
+/// and report whether anything answers `pong`. No socket path (no session runtime dir)
+/// stays `None` — unknown, not "no app".
+#[cfg(target_os = "linux")]
+pub fn app_running() -> Option<bool> {
+    use std::os::unix::net::UnixDatagram;
+    let path = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|dir| std::path::PathBuf::from(dir).join("neuron/shutdown.sock"))?;
+    if !path.exists() {
+        return Some(false);
+    }
+    let socket = UnixDatagram::unbound().ok()?;
+    socket.set_read_timeout(Some(Duration::from_millis(300))).ok()?;
+    socket.send_to(b"ping", &path).ok()?;
+    let mut buf = [0u8; 16];
+    match socket.recv(&mut buf) {
+        Ok(n) if &buf[..n] == b"pong" => Some(true),
+        _ => Some(false),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn app_running() -> Option<bool> {
     None
 }

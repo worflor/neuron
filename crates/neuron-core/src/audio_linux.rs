@@ -31,8 +31,8 @@ const PACTL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1200
 /// `pactl --format=json` needs pactl 15+. Older than that, the flag is rejected, the parse gets
 /// nothing, and every endpoint on the box vanishes with no error anywhere — the same silent shape
 /// the locale bug had. Probed once per process (a version string cannot change mid-session) and
-/// cached; `None` on any doubt, because an unparseable version must not gate audio off a box whose
-/// pactl is merely old in an unexpected format.
+/// cached once definitive; an unparseable version must not gate audio off a box whose
+/// pactl is merely old in an unexpected format, so undecided probes fall through (TTL-cached).
 fn pactl_new_enough() -> bool {
     // Only a DEFINITIVE parse is cached. A failed/unparseable probe (pactl momentarily
     // missing, a wedged server at startup) decides nothing: caching its `false` would
@@ -41,6 +41,14 @@ fn pactl_new_enough() -> bool {
     static VERDICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if let Some(enough) = VERDICT.get() {
         return *enough;
+    }
+    // Undecided answers are re-probed at most once per TTL — an unparseable version format
+    // would otherwise double every pactl call with a `--version` spawn, forever.
+    static UNDECIDED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    if let Ok(guard) = UNDECIDED_AT.lock() {
+        if guard.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30)) {
+            return true;
+        }
     }
     let owned = vec!["--version".to_string()];
     let out = crate::ipc::ask_env_until(
@@ -59,7 +67,12 @@ fn pactl_new_enough() -> bool {
             let _ = VERDICT.set(enough);
             enough
         }
-        None => true,
+        None => {
+            if let Ok(mut guard) = UNDECIDED_AT.lock() {
+                *guard = Some(std::time::Instant::now());
+            }
+            true
+        }
     }
 }
 

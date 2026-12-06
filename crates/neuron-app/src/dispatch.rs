@@ -1253,7 +1253,17 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
     //      winning while the UI lamp lit the first.
     //   2. The `AppFocus` TRIGGER still fires, so a hand-authored `app focus 'x' -> <anything>` bind
     //      in a sidecar keeps working. Those are real binds; routing isn't.
-    if let Some(app) = ctx.switcher.poll() {
+    let focus_edge = ctx.switcher.poll_edge();
+    if matches!(focus_edge, neuron::app_focus::FocusEdge::Unknown) {
+        // Focus became unknown (lock screen, bridge unload): clear the stale app so the
+        // hint caption can explain why, instead of showing the last app forever.
+        ctx.status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .focused_app.clear();
+        post_status(&ctx.weak, &ctx.status);
+    }
+    if let neuron::app_focus::FocusEdge::Focused(app) = focus_edge {
         {
             let mut s = ctx
                 .status
@@ -1987,6 +1997,7 @@ fn post_status(weak: &slint::Weak<AppWindow>, status: &Arc<Mutex<LiveStatus>>) {
             if snap.focused_app.is_empty() {
                 // Focus unknown: say why (on Linux, which agent this desktop is missing)
                 // instead of leaving a bare dash to guess at.
+                st.set_focused_app("\u{2014}".into());
                 st.set_focus_hint(crate::focus_hint().into());
             } else {
                 st.set_focused_app(snap.focused_app.clone().into());

@@ -211,12 +211,19 @@ mod xsel {
         // presence answer, because `provider_name` is asked on hot paths.
         use std::sync::{Mutex, OnceLock};
         use std::time::{Duration, Instant};
-        static CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+        static CACHE: OnceLock<Mutex<Option<(Instant, bool, String)>>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(None));
+        // The verdict is about THIS display + THIS xclip: a DISPLAY change (ssh in/out,
+        // XWayland toggling) must re-probe, not inherit the old answer for its TTL.
+        let cache_key = format!(
+            "{}|{}",
+            std::env::var("DISPLAY").unwrap_or_default(),
+            xclip.display()
+        );
         if let Ok(guard) = cache.lock() {
-            if let Some((when, answer)) = *guard {
-                if when.elapsed() < Duration::from_secs(5) {
-                    return answer;
+            if let Some((when, answer, key)) = &*guard {
+                if *key == cache_key && when.elapsed() < Duration::from_secs(5) {
+                    return *answer;
                 }
             }
         }
@@ -242,7 +249,7 @@ mod xsel {
             }
         };
         if let Ok(mut guard) = cache.lock() {
-            *guard = Some((Instant::now(), answer));
+            *guard = Some((Instant::now(), answer, cache_key));
         }
         answer
     }
@@ -302,6 +309,16 @@ fn read_bytes(target: &str) -> Option<Vec<u8>> {
 }
 
 fn serve_all(types: Vec<(String, Vec<u8>)>) -> bool {
+    if types.is_empty() {
+        return false;
+    }
+    // Collapse duplicate offers (same MIME twice — e.g. two text formats a pocket carried
+    // before snapshot dedup existed): they are one offer, not two formats.
+    let mut seen = std::collections::HashSet::new();
+    let mut types: Vec<(String, Vec<u8>)> = types
+        .into_iter()
+        .filter(|(mime, _)| seen.insert(mime.clone()))
+        .collect();
     if types.is_empty() {
         return false;
     }
@@ -584,6 +601,13 @@ fn read_bounded(pipe: &mut (impl std::io::Read + std::os::fd::AsRawFd), budget: 
                 let ready = unsafe {
                     libc::poll(&raw mut wait, 1, left.as_millis().clamp(1, i32::MAX as u128) as i32)
                 };
+                if ready > 0 && wait.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+                    restore();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "clipboard pipe failed mid-read",
+                    ));
+                }
                 if ready <= 0 {
                     // Poll ran out the budget (or was interrupted past it): the owner never
                     // finished answering, which is the TimedOut case above, not a short Ok.
@@ -627,7 +651,11 @@ pub fn read_clip_state() -> ClipState {
     for target in &offered {
         if let Some(bytes) = read_bytes(target) {
             if let Some(carried) = carry(target, &bytes) {
-                if !carried.bytes.is_empty() {
+                // Several offered targets carry the SAME pocket format (every text target
+                // maps to CF_UNICODETEXT): keep the first only. Duplicates would make the
+                // pocket multi-format on paper — and un-restorable on the single-target
+                // X11 provider below, refusing even ordinary text copies.
+                if !carried.bytes.is_empty() && !formats.iter().any(|f: &ClipFormat| f.id == carried.id) {
                     formats.push(carried);
                 }
             }
@@ -645,6 +673,7 @@ pub fn read_clip_state() -> ClipState {
 /// the exchange semantics (live content moves into the slot, the slot's emptiness moves out)
 /// need the write to succeed even when "what moves out" is nothing.
 pub fn set_clipboard(pocket: &Pocket) -> bool {
+    // (duplicate offers are collapsed in `serve_all` below)
     let _guard = crate::clipboard::clipboard_guard();
     let mut types = Vec::new();
     for format in &pocket.formats {
