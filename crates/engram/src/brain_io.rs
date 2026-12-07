@@ -26,16 +26,65 @@
 //!     [K: PAIRS × 16B] [G: PAIRS × 16B] [S: PAIRS × 4B f32]
 
 use crate::brain::{Brain, DreamEntry, Well};
+use crate::segment::is_permutation;
 use num_complex::Complex64;
 
 const MAGIC: [u8; 4] = *b"ENBR";
 const VERSION: u8 = 1;
+const MAX_BRAIN_DIM: usize = 4096;
+const MAX_BRAIN_BYTES: usize = 128 * 1024 * 1024;
+const MAX_BRAIN_WELLS: usize = 65536;
+
+fn valid_dimension(dim: usize, pairs: usize) -> bool {
+    (2..=MAX_BRAIN_DIM).contains(&dim) && dim.is_multiple_of(2) && pairs == dim / 2
+}
+
+fn serialized_size(brain: &Brain) -> Option<usize> {
+    let p = brain.pairs;
+    if !valid_dimension(brain.dim, p) || brain.wells.len() > MAX_BRAIN_WELLS
+        || brain.dream.len() > brain.dream_capacity()
+    {
+        return None;
+    }
+    u32::try_from(brain.total_absorbed).ok()?;
+    u32::try_from(brain.next_well_id).ok()?;
+    u16::try_from(brain.name.len()).ok()?;
+    let mut size = 36 + brain.name.len() + brain.dream.len() * p * 36;
+    if let Some(pairing) = &brain.reference_pairing {
+        if !is_permutation(pairing, brain.dim) {
+            return None;
+        }
+        size += pairing.len() * 4;
+    }
+    for (name, well) in &brain.wells {
+        u16::try_from(name.len()).ok()?;
+        u32::try_from(well.count).ok()?;
+        size = size.checked_add(6 + name.len() + p * 16)?;
+        if well.sum_k.len() != p || size > MAX_BRAIN_BYTES {
+            return None;
+        }
+    }
+    if size > MAX_BRAIN_BYTES
+        || brain.dream.iter().any(|entry| entry.k.len() != p || entry.g.len() != p || entry.s.len() != p)
+    {
+        return None;
+    }
+    Some(size)
+}
 
 /// Serialize a Brain to bytes.
+///
+/// Panics if the brain has malformed shapes or exceeds the reader's format limits.
 #[must_use]
 pub fn save(brain: &Brain) -> Vec<u8> {
+    try_save(brain).expect("brain exceeds format limits or has malformed shapes")
+}
+
+/// Serialize a brain or return `None` for inconsistent shapes or unrepresentable fields.
+#[must_use]
+pub fn try_save(brain: &Brain) -> Option<Vec<u8>> {
     let p = brain.pairs;
-    let mut buf = Vec::with_capacity(64 * 1024);
+    let mut buf = Vec::with_capacity(serialized_size(brain)?);
 
     // Header
     buf.extend_from_slice(&MAGIC);
@@ -95,13 +144,13 @@ pub fn save(brain: &Brain) -> Vec<u8> {
         }
     }
 
-    buf
+    Some(buf)
 }
 
 /// Deserialize a Brain from bytes.
 #[must_use]
 pub fn load(data: &[u8]) -> Option<Brain> {
-    if data.len() < 5 || data[..4] != MAGIC {
+    if !(5..=MAX_BRAIN_BYTES).contains(&data.len()) || data[..4] != MAGIC {
         return None;
     }
     let mut pos = 4;
@@ -117,9 +166,10 @@ pub fn load(data: &[u8]) -> Option<Brain> {
     let alpha = read_f32(data, &mut pos)?;
     let total_absorbed = read_u32(data, &mut pos)? as usize;
     let next_well_id = read_u32(data, &mut pos)? as usize;
-    if pairs != dim / 2 {
+    if !valid_dimension(dim, pairs) {
         return None;
     }
+    let mut brain = Brain::new(dim, alpha);
 
     // Name
     let name_len = read_u16(data, &mut pos)? as usize;
@@ -138,6 +188,9 @@ pub fn load(data: &[u8]) -> Option<Brain> {
         for _ in 0..dim {
             pairing.push(read_i32(data, &mut pos)?);
         }
+        if !is_permutation(&pairing, dim) {
+            return None;
+        }
         Some(pairing)
     } else if has_pairing == 0 {
         None
@@ -149,7 +202,7 @@ pub fn load(data: &[u8]) -> Option<Brain> {
     let n_wells = read_u32(data, &mut pos)? as usize;
     let well_payload = pairs.checked_mul(16)?;
     let min_well_size = 6_usize.checked_add(well_payload)?;
-    if n_wells > data.len().saturating_sub(pos) / min_well_size {
+    if n_wells > MAX_BRAIN_WELLS || n_wells > data.len().saturating_sub(pos) / min_well_size {
         return None;
     }
     let mut wells = std::collections::HashMap::with_capacity(n_wells);
@@ -159,6 +212,9 @@ pub fn load(data: &[u8]) -> Option<Brain> {
         let wname = std::str::from_utf8(wname_bytes)
             .ok()?
             .to_string();
+        let std::collections::hash_map::Entry::Vacant(well) = wells.entry(wname) else {
+            return None;
+        };
         let count = read_u32(data, &mut pos)? as usize;
         let mut sum_k = Vec::with_capacity(pairs);
         for _ in 0..pairs {
@@ -166,15 +222,14 @@ pub fn load(data: &[u8]) -> Option<Brain> {
             let im = read_f64(data, &mut pos)?;
             sum_k.push(Complex64::new(re, im));
         }
-        wells.insert(wname, Well { sum_k, count });
+        well.insert(Well { sum_k, count });
     }
 
     // Dream buffer
     let n_dream = read_u32(data, &mut pos)? as usize;
     let dream_item_size = pairs.checked_mul(36)?;
-    if (dream_item_size == 0 && n_dream != 0)
-        || n_dream > data.len().saturating_sub(pos) / dream_item_size.max(1)
-    {
+    if n_dream > brain.dream_capacity()
+        || n_dream.checked_mul(dream_item_size)? != data.len().checked_sub(pos)? {
         return None;
     }
     let mut dream = Vec::with_capacity(n_dream);
@@ -198,7 +253,6 @@ pub fn load(data: &[u8]) -> Option<Brain> {
         dream.push(DreamEntry { k, g, s });
     }
 
-    let mut brain = Brain::new(dim, alpha);
     brain.name = name;
     brain.wells = wells;
     brain.reference_pairing = reference_pairing;
@@ -241,6 +295,45 @@ fn read_f64(data: &[u8], pos: &mut usize) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_requires_a_permutation_for_reference_pairing() {
+        let mut brain = Brain::new(4, 0.01);
+        let pairing = vec![2, 0, 3, 1];
+        brain.reference_pairing = Some(pairing.clone());
+        let bytes = save(&brain);
+        assert_eq!(load(&bytes).unwrap().reference_pairing, Some(pairing));
+
+        for pairing in [[2_i32, 0, 3, 3], [2, -1, 3, 1], [2, 0, 4, 1]] {
+            let mut changed = bytes.clone();
+            for (field, index) in changed[28..44].chunks_exact_mut(4).zip(pairing) {
+                field.copy_from_slice(&index.to_le_bytes());
+            }
+            assert!(load(&changed).is_none());
+        }
+    }
+
+    #[test]
+    fn wider_brains_and_larger_well_registries_still_roundtrip() {
+        let wide = Brain::new(1026, 0.01);
+        assert_eq!(load(&save(&wide)).unwrap().dim, wide.dim);
+
+        let mut brain = Brain::new(2, 0.01);
+        for i in 0..4097 {
+            brain.wells.insert(i.to_string(), Well::new(1));
+        }
+        assert_eq!(load(&save(&brain)).unwrap().wells.len(), brain.wells.len());
+    }
+
+    #[test]
+    fn checked_save_rejects_unrepresentable_names_and_shapes() {
+        let mut brain = Brain::new(2, 0.01);
+        brain.name = "a".repeat(usize::from(u16::MAX) + 1);
+        assert!(try_save(&brain).is_none());
+        brain.name.clear();
+        brain.wells.insert("short".into(), Well::new(0));
+        assert!(try_save(&brain).is_none());
+    }
 
     #[test]
     fn save_load_empty_brain() {
@@ -363,8 +456,40 @@ mod tests {
         assert!(load(&huge_dream).is_none());
 
         let mut huge_dimension = save(&Brain::new(8, 0.005));
-        huge_dimension[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
-        huge_dimension[9..13].copy_from_slice(&0_u32.to_le_bytes());
+        let dim = u32::MAX - 1;
+        huge_dimension[5..9].copy_from_slice(&dim.to_le_bytes());
+        huge_dimension[9..13].copy_from_slice(&(dim / 2).to_le_bytes());
         assert!(load(&huge_dimension).is_none());
+    }
+
+    #[test]
+    fn load_rejects_degenerate_dimensions_and_excess_dream_entries() {
+        let brain = Brain::new(2, 0.005);
+        let empty = save(&brain);
+        for dim in [0_u32, 1, 3] {
+            let mut bytes = empty.clone();
+            bytes[5..9].copy_from_slice(&dim.to_le_bytes());
+            bytes[9..13].copy_from_slice(&(dim / 2).to_le_bytes());
+            assert!(load(&bytes).is_none());
+        }
+
+        let mut bytes = empty;
+        let count = brain.dream_capacity() + 1;
+        bytes[32..36].copy_from_slice(&(count as u32).to_le_bytes());
+        bytes.resize(bytes.len() + count * 36, 0);
+        assert!(load(&bytes).is_none());
+    }
+
+    #[test]
+    fn load_rejects_duplicate_well_names() {
+        let mut brain = Brain::new(2, 0.005);
+        brain.wells.insert("a".into(), Well::new(1));
+        brain.wells.insert("b".into(), Well::new(1));
+        let mut bytes = save(&brain);
+        assert_eq!(load(&bytes).unwrap().wells.len(), 2);
+        let second_name = 32 + (2 + 1 + 4 + 16) + 2;
+        assert_eq!(bytes[second_name], b'b');
+        bytes[second_name] = b'a';
+        assert!(load(&bytes).is_none());
     }
 }

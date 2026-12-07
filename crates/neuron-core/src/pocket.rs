@@ -1240,10 +1240,7 @@ pub fn clipboard_text_within(max_bytes: usize) -> Option<String> {
 /// the same serializer and test seam as pockets, so they inherit the process-wide clipboard lock
 /// and retry rules.
 pub(crate) fn macro_clipboard_get() -> Option<String> {
-    match read_clip_state() {
-        ClipState::Carryable(p) => p.get(CF_UNICODETEXT).map(utf16_to_string),
-        ClipState::Empty | ClipState::Busy | ClipState::Uncarryable => None,
-    }
+    clipboard_text_within(1024 * 1024)
 }
 
 pub(crate) fn macro_clipboard_set(text: &str) -> bool {
@@ -1496,30 +1493,9 @@ mod imp {
         if unsafe { IsClipboardFormatAvailable(super::CF_UNICODETEXT) } == 0 {
             return None;
         }
-        let _guard = crate::clipboard::clipboard_guard();
-        // SAFETY: this thread owns the process clipboard lock and keeps the clipboard open while it
-        // reads the one clipboard-owned handle, then closes it before returning.
-        unsafe {
-            if !open_clipboard_retry(ptr::null_mut()) {
-                return None;
-            }
-            let h = GetClipboardData(super::CF_UNICODETEXT); // owned by the clipboard: do not free
-            let p = if h.is_null() { ptr::null_mut() } else { GlobalLock(h) };
-            let text = if p.is_null() {
-                None
-            } else {
-                let size = GlobalSize(h);
-                // SAFETY: GlobalSize bounds the locked block, and `p` is its live, aligned address.
-                let out = (size <= max).then(|| {
-                    let units = std::slice::from_raw_parts(p as *const u16, size / 2);
-                    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-                    String::from_utf16_lossy(&units[..end])
-                });
-                GlobalUnlock(h);
-                out
-            };
-            CloseClipboard();
-            text
+        match crate::clipboard::read_unicodetext(9, Some(max), None) {
+            crate::clipboard::ClipboardText::Text(s) => Some(s),
+            _ => None,
         }
     }
 

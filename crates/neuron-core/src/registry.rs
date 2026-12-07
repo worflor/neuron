@@ -950,46 +950,21 @@ impl Registry {
             .find(|d| d.matches_control(info))
     }
 
-    /// Reorder `infos` so each multi-link device's control pipes come in its declared mode order
-    /// (wired first). Pipes of other devices keep their positions, so first-match resolution still
-    /// picks between DEVICES by enumeration order but between one device's LINKS by preference.
-    ///
-    /// Why: a HyperSpeed dongle enumerates whether or not the mouse is on the other end, so with
-    /// the mouse on its cable the dongle pipe is present but dead (every request times out). An
-    /// enumerated wired pid is a live data link to the device itself, so it wins.
-    pub fn prefer_live_links(&self, infos: &mut Vec<crate::transport::HidDeviceInfo>) {
-        let rank = |i: &crate::transport::HidDeviceInfo| -> Option<(u16, usize)> {
-            let def = self.find_for_pipe(i)?;
-            if def.modes.len() < 2 {
-                return None;
-            }
-            let idx = def.modes.iter().position(|m| m.product_id == i.pid)?;
-            Some((def.modes[0].product_id, idx))
-        };
-        let mut groups: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
-        for (slot, i) in infos.iter().enumerate() {
-            if let Some((group, _)) = rank(i) {
-                groups.entry(group).or_default().push(slot);
+    /// Prefer higher-ranked links within each positively identified physical unit.
+    pub fn prefer_live_links(&self, infos: &mut [crate::transport::HidDeviceInfo]) {
+        for slot in 0..infos.len() {
+            let remaining = &infos[slot + 1..];
+            let preferred = self.preferred_link_for(&infos[slot], remaining);
+            if let Some(offset) = preferred.and_then(|better| remaining.iter().position(|i| std::ptr::eq(i, better))) {
+                infos.swap(slot, slot + 1 + offset);
             }
         }
-        let mut order: Vec<usize> = (0..infos.len()).collect();
-        for slots in groups.values().filter(|s| s.len() > 1) {
-            let mut sorted = slots.clone();
-            sorted.sort_by_key(|&s| rank(&infos[s]).map_or(usize::MAX, |(_, idx)| idx));
-            for (&slot, &src) in slots.iter().zip(&sorted) {
-                order[slot] = src;
-            }
-        }
-        let mut taken: Vec<Option<crate::transport::HidDeviceInfo>> =
-            std::mem::take(infos).into_iter().map(Some).collect();
-        *infos = order.into_iter().filter_map(|s| taken[s].take()).collect();
     }
 
-    /// The pipe that should stand in for `info` when `info` is a lower-preference link of a device
-    /// whose better link is also enumerated (the mouse on its cable with its dongle still plugged).
-    /// `None` when `info` is already the best link, or when the pairing is ambiguous: with two units
-    /// of the same device, a dongle can't be matched to a cable without a serial read, so nothing
-    /// is collapsed.
+    /// A preferred control pipe for this same physical device and protocol family.
+    ///
+    /// Registry mode order ranks links only after OS topology proves they belong to one unit.
+    /// Independent product IDs, model names, enumeration order and device counts prove no pairing.
     #[must_use]
     pub fn preferred_link_for<'a>(
         &self,
@@ -997,27 +972,43 @@ impl Registry {
         infos: &'a [crate::transport::HidDeviceInfo],
     ) -> Option<&'a crate::transport::HidDeviceInfo> {
         let def = self.find_for_pipe(info)?;
-        if def.modes.len() < 2 {
+        let rank = |pid| def.modes.iter().position(|m| m.product_id == pid);
+        let mine = rank(info.pid)?;
+        if mine == 0 {
             return None;
         }
-        let rank_of = |pid: u16| def.modes.iter().position(|m| m.product_id == pid);
-        let mine = rank_of(info.pid)?;
-        let mut links: BTreeMap<u16, BTreeSet<String>> = BTreeMap::new();
-        for i in infos {
-            if rank_of(i.pid).is_some() && self.find_for_pipe(i).is_some_and(|d| d.name == def.name) {
-                links.entry(i.pid).or_default().insert(i.instance());
+        let candidates = || infos.iter().filter_map(move |i| {
+            let other = rank(i.pid)?;
+            if other >= mine || !self.find_for_pipe(i).is_some_and(|d| std::ptr::eq(d, def)) {
+                return None;
             }
-        }
-        if links.values().any(|units| units.len() > 1) {
-            return None;
-        }
-        let best = links.keys().copied().min_by_key(|&pid| rank_of(pid))?;
-        if rank_of(best)? >= mine {
-            return None;
-        }
-        infos
-            .iter()
-            .find(|i| i.pid == best && self.find_for_pipe(i).is_some_and(|d| d.name == def.name))
+            Some((other, i))
+        });
+        candidates().next()?;
+        let physical_group = crate::transport::physical_group(info)?;
+        candidates()
+            .filter(|(_, i)| crate::transport::physical_group(i).as_ref() == Some(&physical_group))
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, i)| i)
+    }
+
+    /// Resolve a control pipe matching the supplied selection. An absent named unit has no fallback.
+    #[must_use]
+    pub fn resolve_control<'a>(
+        &'a self,
+        infos: &'a [crate::transport::HidDeviceInfo],
+        pid: u16,
+        unit: &str,
+        dialect: &str,
+    ) -> Option<(&'a DeviceDef, &'a crate::transport::HidDeviceInfo)> {
+        let (def, info) = infos.iter().find_map(|i| {
+            if (pid != 0 && i.pid != pid) || (!unit.is_empty() && i.instance() != unit) {
+                return None;
+            }
+            let def = self.find_for_pipe(i)?;
+            (dialect.is_empty() || def.dialect == dialect).then_some((def, i))
+        })?;
+        Some((def, self.preferred_link_for(info, infos).unwrap_or(info)))
     }
 
     /// Is the FAMILY that claims a pipe on (vid, pid) already covered by a loaded def? Family-scoped,
@@ -1273,34 +1264,39 @@ leds = [[0, 0, 0], [1, 0, 1]]
     }
 
     #[test]
-    fn a_mouse_on_its_cable_is_reached_through_the_cable_not_its_idle_dongle() {
+    fn different_product_ids_prefer_a_cable_only_with_positive_identity() {
         let (naga, bw) = builtins();
         let reg = Registry { devices: vec![naga, bw] };
-        // Enumeration order observed live 2026-09-29: keyboard, dongle (dead link), cable.
         let mut infos = vec![
             control_pipe(0x0221, r"\\?\hid#vid_1532&pid_0221#kbd"),
             control_pipe(0x00A8, r"\\?\hid#vid_1532&pid_00a8#dongle"),
             control_pipe(0x00A7, r"\\?\hid#vid_1532&pid_00a7#cable"),
         ];
-        assert_eq!(reg.preferred_link_for(&infos[1], &infos).map(|i| i.pid), Some(0x00A7));
-        assert!(reg.preferred_link_for(&infos[2], &infos).is_none(), "the cable is already best");
-        assert!(reg.preferred_link_for(&infos[0], &infos).is_none(), "single-link devices untouched");
+        assert!(reg.preferred_link_for(&infos[1], &infos).is_none());
         reg.prefer_live_links(&mut infos);
-        let order: Vec<u16> = infos.iter().map(|i| i.pid).collect();
-        assert_eq!(order, [0x0221, 0x00A7, 0x00A8], "other devices keep their slots");
+        assert_eq!(infos.iter().map(|i| i.pid).collect::<Vec<_>>(), [0x0221, 0x00A8, 0x00A7]);
     }
 
     #[test]
-    fn two_identical_mice_are_never_paired_by_guesswork() {
+    fn mixed_links_of_two_mice_keep_their_own_units() {
+        use crate::transport::{self, firmware::{Behaviour, FirmwareBackend, Role, Unit}};
+        let _serial = transport::mock::test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (naga, _) = builtins();
         let reg = Registry { devices: vec![naga] };
-        let infos = vec![
-            control_pipe(0x00A8, r"\\?\hid#vid_1532&pid_00a8#dongle-a"),
-            control_pipe(0x00A8, r"\\?\hid#vid_1532&pid_00a8#dongle-b"),
-            control_pipe(0x00A7, r"\\?\hid#vid_1532&pid_00a7#cable"),
-        ];
-        assert!(reg.preferred_link_for(&infos[0], &infos).is_none());
-        assert!(reg.preferred_link_for(&infos[1], &infos).is_none());
+        let mut backend = FirmwareBackend::new();
+        for (pid, group) in [(0x00A8, "mouse-a"), (0x00A8, "mouse-b"), (0x00A7, "mouse-a")] {
+            backend.with(Unit::new(pid, "Naga V2 Pro", group, Behaviour::extended(&[0x1f], 1, 2))
+                .collection(2, 1, 2, 91, Role::Control));
+        }
+        let _bus = transport::install_backend(std::sync::Arc::new(backend));
+        let mut infos = transport::enumerate().unwrap();
+        let (_, selected) = reg.resolve_control(&infos, infos[0].pid, &infos[0].instance(), "razer").unwrap();
+        assert_eq!(selected.path, infos[2].path);
+        assert!(reg.resolve_control(&infos[1..], infos[0].pid, &infos[0].instance(), "razer").is_none());
+        let (_, selected) = reg.resolve_control(&infos, infos[1].pid, &infos[1].instance(), "razer").unwrap();
+        assert_eq!(selected.path, infos[1].path);
+        reg.prefer_live_links(&mut infos);
+        assert_eq!(infos.iter().map(|i| i.pid).collect::<Vec<_>>(), [0x00A7, 0x00A8, 0x00A8]);
     }
 
     fn builtins() -> (DeviceDef, DeviceDef) {

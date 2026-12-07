@@ -17,19 +17,22 @@ const MAX_BLOCK: usize = 128;
 /// Maximum autocorrelation lag to search.
 const MAX_LAG: usize = 128;
 
+// Exact greedy matching revisits the remaining correlations for every pair.
+const MAX_AUTO_PAIRING_DIM: usize = 512;
+
 /// Derive natural complex pairs from the trajectory's correlation structure.
 ///
 /// Greedily matches the two most correlated dimensions, removes them,
 /// and repeats. Output: pairing\[D\] where pairing\[2k\], pairing\[2k+1\]
 /// are the original dimension indices for pair k.
 ///
-/// Cost: O(D² · T) for correlation + O(D²) for greedy matching.
+/// Cost: O(D² · T + D³). Dimensions above 512 use adjacent pairs to bound matching work.
 #[must_use]
 pub fn derive_pairing(w: &[f32], t: usize, dim: usize) -> Vec<i32> {
     debug_assert_eq!(dim % 2, 0);
     let p = dim / 2;
 
-    if t < 2 || dim < 2 {
+    if t < 2 || !(2..=MAX_AUTO_PAIRING_DIM).contains(&dim) {
         return (0..dim as i32).collect();
     }
 
@@ -104,8 +107,10 @@ pub fn derive_pairing(w: &[f32], t: usize, dim: usize) -> Vec<i32> {
                 if used[j] {
                     continue;
                 }
-                if corr[i * dim + j] > best_val {
-                    best_val = corr[i * dim + j];
+                // A non-finite correlation has no weight, but both indices must still be paired.
+                let value = corr[i * dim + j].max(0.0);
+                if value > best_val {
+                    best_val = value;
                     best_i = i;
                     best_j = j;
                 }
@@ -120,6 +125,19 @@ pub fn derive_pairing(w: &[f32], t: usize, dim: usize) -> Vec<i32> {
     }
 
     pairing
+}
+
+pub(crate) fn is_permutation(pairing: &[i32], dim: usize) -> bool {
+    if pairing.len() != dim {
+        return false;
+    }
+    let mut seen = vec![false; dim];
+    pairing.iter().all(|&index| {
+        let Some(slot) = usize::try_from(index).ok().and_then(|index| seen.get_mut(index)) else {
+            return false;
+        };
+        !std::mem::replace(slot, true)
+    })
 }
 
 /// Apply a pairing permutation to reorder dimensions.
@@ -347,6 +365,22 @@ mod tests {
         for (a, b) in w.iter().zip(restored.iter()) {
             assert!((a - b).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn non_finite_columns_still_form_a_permutation() {
+        let values = [0.0, 2.0, f32::NAN, f32::INFINITY, 1.0, 3.0, f32::NAN, 0.0];
+        assert_eq!(derive_pairing(&values, 2, 4), [0, 1, 2, 3]);
+        assert_eq!(derive_pairing(&[f32::NAN; 8], 2, 4), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn wide_inputs_use_adjacent_pairs() {
+        let dim = MAX_AUTO_PAIRING_DIM + 2;
+        let mut values = vec![0.0; dim * 2];
+        values[dim] = 1.0;
+        values[dim + 2] = 1.0;
+        assert_eq!(derive_pairing(&values, 2, dim), (0..dim as i32).collect::<Vec<_>>());
     }
 
     #[test]

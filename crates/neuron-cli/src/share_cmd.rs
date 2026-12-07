@@ -82,24 +82,15 @@ pub enum ShareCmd {
 
 /// Read the input argument, bounded: a share is at most a few MiB of text in any carrier.
 fn read_input(arg: &str) -> Result<String> {
-    use std::io::Read as _;
-    const LIMIT: u64 = 4 << 20;
-    let mut text = String::new();
     if arg == "-" {
-        std::io::stdin().take(LIMIT + 1).read_to_string(&mut text)?;
+        Ok(share::read_text(std::io::stdin().lock())?)
     } else if let Some(path) = arg.strip_prefix('@') {
-        std::fs::File::open(path)
-            .map_err(|e| anyhow::anyhow!("reading {path}: {e}"))?
-            .take(LIMIT + 1)
-            .read_to_string(&mut text)
-            .map_err(|e| anyhow::anyhow!("reading {path}: {e}"))?;
+        use anyhow::Context as _;
+        let file = std::fs::File::open(path).with_context(|| format!("reading {path}"))?;
+        share::read_text(file).with_context(|| format!("reading {path}"))
     } else {
-        text = arg.to_string();
+        Ok(arg.to_string())
     }
-    if text.len() as u64 > LIMIT {
-        bail!("that's more than a share can be");
-    }
-    Ok(text)
 }
 
 fn emit_share(share: &Share, file: Option<&str>, as_link: bool) -> Result<()> {

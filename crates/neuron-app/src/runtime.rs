@@ -139,6 +139,192 @@ const SYNTH_RETRY: std::time::Duration = std::time::Duration::from_mins(1);
 /// The longest wait between adoption tries for a device that stays silent.
 const SYNTH_RETRY_MAX: std::time::Duration = std::time::Duration::from_mins(30);
 
+/// Device identity + onboard-persist stance snapshotted from the UI thread for off-thread I/O.
+#[derive(Clone, Debug)]
+pub struct DeviceTarget {
+    pub pid: u16,
+    pub unit: String,
+    pub dialect: String,
+    pub persist: bool,
+}
+
+impl DeviceTarget {
+    fn store(&self) -> Store {
+        Store::from_persist(self.persist)
+    }
+
+    pub fn is_selected_in(&self, rt: &AppRuntime) -> bool {
+        self.pid == rt.selected_pid && self.unit == rt.selected_unit
+            && self.dialect == rt.selected_dialect
+    }
+}
+
+/// Read-back state for symmetric vs. asymmetric lift-off distance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LodReadout {
+    Async(u8, u8),
+    Symmetric(u8),
+    Unread,
+}
+
+/// Batched settings payload for the everyday deck's "Apply feel" button.
+#[derive(Clone, Debug)]
+pub struct FeelApplyRequest {
+    pub dpi: Option<u16>,
+    pub polling_hz: Option<u32>,
+    pub brightness: Option<u8>,
+    pub dpi_stages: Option<(Vec<neuron::writes::DpiStage>, u8)>,
+}
+
+/// Outcome of a batched feel apply, including any hardware-snapped polling rate.
+#[derive(Clone, Debug)]
+pub struct FeelApplyResult {
+    pub summary: String,
+    pub actual_polling: Option<u32>,
+}
+
+type DeviceJob = Box<dyn FnOnce() + Send>;
+const DEVICE_IO_CAPACITY: usize = 16;
+static DEVICE_IO: DeviceIo = DeviceIo::new();
+
+struct DeviceIo(Mutex<DeviceIoState>);
+
+struct DeviceIoState {
+    closed: bool,
+    worker: Option<DeviceIoWorker>,
+}
+
+struct DeviceIoWorker {
+    sender: std::sync::mpsc::SyncSender<DeviceJob>,
+    stop: Arc<AtomicBool>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl DeviceIo {
+    const fn new() -> Self {
+        Self(Mutex::new(DeviceIoState { closed: false, worker: None }))
+    }
+
+    fn enqueue(&self, job: DeviceJob) -> Result<(), String> {
+        use std::sync::mpsc::{sync_channel, TrySendError};
+        let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return Err("device I/O is shutting down".into());
+        }
+        if state.worker.as_ref().is_none_or(|w| w.handle.is_finished()) {
+            let (sender, receiver) = sync_channel::<DeviceJob>(DEVICE_IO_CAPACITY);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopping = stop.clone();
+            let handle = crate::worker::spawn_named("neuron-device-io", move || {
+                for job in receiver {
+                    if stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    job();
+                }
+            }).map_err(|e| format!("couldn't start device I/O: {e}"))?;
+            state.worker = Some(DeviceIoWorker { sender, stop, handle });
+        }
+        let worker = state.worker.as_ref().ok_or("device I/O worker unavailable")?;
+        worker.sender.try_send(job).map_err(|e| match e {
+            TrySendError::Full(_) => "device I/O is busy",
+            TrySendError::Disconnected(_) => "device I/O worker stopped",
+        }.into())
+    }
+
+    fn close(&self) -> Option<std::thread::JoinHandle<()>> {
+        let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.closed = true;
+        let DeviceIoWorker { sender, stop, handle } = state.worker.take()?;
+        stop.store(true, Ordering::Release);
+        drop(sender);
+        Some(handle)
+    }
+}
+
+/// Discard queued work and hand the caller the in-flight worker to join before releasing custody.
+pub fn close_device_io() -> Option<std::thread::JoinHandle<()>> {
+    DEVICE_IO.close()
+}
+
+/// Run device I/O on a serialized background worker and post `complete` back to the Slint event loop.
+pub fn submit_device_io<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    complete: impl FnOnce(Result<T, &'static str>) + Send + 'static,
+) -> Result<(), String> {
+    DEVICE_IO.enqueue(Box::new(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+            .map_err(|_| "device I/O failed unexpectedly");
+        let _ = slint::invoke_from_event_loop(move || complete(result));
+    }))
+}
+
+/// Parse a `800/1600/3200` DPI stage string and clamp `active` into range.
+pub fn parse_dpi_stages_input(
+    list: &str,
+    active: u8,
+) -> Result<(Vec<neuron::writes::DpiStage>, u8), String> {
+    // Parse with ACCOUNTING: garbage or out-of-range tokens refuse the whole apply with the
+    // offenders named rather than silently writing half the list.
+    let mut stages: Vec<neuron::writes::DpiStage> = Vec::new();
+    let mut bad: Vec<String> = Vec::new();
+    for tok in list
+        .split(['/', ',', ' '])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        match tok.parse::<u16>() {
+            Ok(v) if (100..=30_000).contains(&v) => {
+                stages.push(neuron::writes::DpiStage::symmetric(v));
+            }
+            _ => bad.push(tok.to_string()),
+        }
+    }
+    if !bad.is_empty() {
+        return Err(format!(
+            "invalid stage(s) {} — use numbers 100–30000, e.g. 800/1600/3200",
+            bad.join(", ")
+        ));
+    }
+    if stages.is_empty() {
+        return Err("no DPI stages — e.g. 800/1600/3200".into());
+    }
+    let active = (active as usize).min(stages.len() - 1) as u8;
+    Ok((stages, active))
+}
+
+/// Parse a `tactile/free` scroll stage string into firmware mode bytes.
+pub fn parse_scroll_stages_input(list: &str) -> Result<Vec<u8>, String> {
+    let mut modes = Vec::new();
+    let mut bad = Vec::new();
+    for tok in list
+        .split(['/', ',', ' '])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let t = tok.to_lowercase();
+        if t.starts_with("free") {
+            modes.push(1u8);
+        } else if t.starts_with("tact") {
+            modes.push(0u8);
+        } else if let Ok(v) = t.parse::<u8>() {
+            modes.push(v);
+        } else {
+            bad.push(tok.to_string());
+        }
+    }
+    if !bad.is_empty() {
+        return Err(format!(
+            "invalid scroll mode(s) {} — use tactile/free",
+            bad.join(", ")
+        ));
+    }
+    if modes.is_empty() {
+        return Err("no scroll modes — e.g. tactile/free".into());
+    }
+    Ok(modes)
+}
+
 /// The resident runtime state. UI-thread owned (held in an `Rc<RefCell<_>>` by the glue).
 pub struct AppRuntime {
     pub registry: std::sync::Arc<Registry>,
@@ -343,6 +529,16 @@ impl AppRuntime {
         self.synth_dirty.clone()
     }
 
+    pub fn target(&self) -> DeviceTarget {
+        DeviceTarget {
+            pid: self.selected_pid,
+            unit: self.selected_unit.clone(),
+            dialect: self.selected_dialect.clone(),
+            persist: self.persist,
+        }
+    }
+
+    #[cfg(test)]
     fn store(&self) -> Store {
         Store::from_persist(self.persist)
     }
@@ -740,32 +936,13 @@ impl AppRuntime {
     /// race that read every getter as "—" and could fail a read-back verify.
     /// Derefs to [`Device`], so every getter/setter call site is unchanged.
     pub fn open_selected(&self) -> anyhow::Result<GatedDevice> {
-        let infos = transport::enumerate()?;
-        match resolve_plane(
-            &self.registry,
-            &infos,
-            self.selected_pid,
-            &self.selected_unit,
-            &self.selected_dialect,
-        ) {
-            Some((def, i)) => {
-                let gate = crate::host::io_gate(i.pid);
-                Device::open_path(def.clone(), i.pid, &i.path)
-                    .map(|dev| GatedDevice { _gate: gate, dev })
-            }
-            None => anyhow::bail!("no recognized Razer device connected"),
-        }
+        open_target(&self.registry, &self.target())
     }
 
     /// The def of the selected device, if known/connected.
     pub fn selected_def(&self) -> Option<DeviceDef> {
         let infos = transport::enumerate().ok()?;
-        // The one plane resolver: the selected (pid, unit, dialect) plane, unit-precise then
-        // pid-healed. Sharpens the old pid-only match with the same unit + family precision every
-        // other selection consumer uses, so a two-family unit returns the picked family's def, not
-        // find_by_pid's first-by-pid one.
-        resolve_plane(
-            &self.registry,
+        self.registry.resolve_control(
             &infos,
             self.selected_pid,
             &self.selected_unit,
@@ -774,186 +951,66 @@ impl AppRuntime {
         .map(|(def, _)| def.clone())
     }
 
-    /// The def driving `pid` on `unit`, for work on a board that is not the selection.
-    pub fn def_at(&self, pid: u16, unit: &str) -> Option<DeviceDef> {
-        let infos = transport::enumerate().ok()?;
-        resolve_plane(&self.registry, &infos, pid, unit, "").map(|(def, _)| def.clone())
-    }
-
     // ── performance setters (gated) ──────────────────────────────────────
 
+    #[cfg(test)]
     pub fn apply_dpi(&self, dpi: u16) -> String {
         if self.writes_paused() {
             return "writes paused".into();
         }
         match self.open_selected() {
-            Ok(d) => {
-                let _ = d.run("device_mode"); // wake / ensure reachable
-                // DUAL-PLANE by design (2026-07-23): volatile first so the mouse acts right now,
-                // then onboard-persist so hardware truth survives power-cycles and zero-software
-                // operation. A device without a working persist plane keeps the volatile success
-                // (its durability is the host's feel-intent reassert-on-wake instead).
-                match cap::set_dpi(&d, dpi, dpi, cap::Store::Volatile, neuron::dpi_origin::Cause::UserApplied) {
-                    Ok(()) => {
-                        let onboard = cap::set_dpi(&d, dpi, dpi, cap::Store::Persist, neuron::dpi_origin::Cause::UserApplied);
-                        // confirmation fires past the committed write — same as apply_polling /
-                        // apply_brightness. Absolute set → no prior read, so no old→new.
-                        neuron::confirm::dpi_unit(d.pid, &d.dpi_unit, u32::from(dpi), None);
-                        match onboard {
-                            Ok(()) => format!("DPI -> {dpi} (saved to mouse)"),
-                            Err(e) => format!("DPI -> {dpi} (onboard save unavailable: {e})"),
-                        }
-                    }
-                    Err(e) => format!("DPI failed: {e}"),
-                }
-            }
+            Ok(d) => write_dpi_on(&d, dpi),
             Err(e) => format!("no device: {e}"),
         }
     }
 
     /// Apply a polling rate. Returns the status line plus the SNAPPED rate the device actually
     /// took (so the UI control can settle onto the real detent, not the dragged value).
+    #[cfg(test)]
     pub fn apply_polling(&self, hz: u32) -> (String, Option<u32>) {
         if self.writes_paused() {
             return ("writes paused".into(), None);
         }
         match self.open_selected() {
-            Ok(d) => match cap::set_polling_hz(&d, hz) {
-                Ok(actual) => {
-                    // confirmation fires past the committed write — and NOT on the profile-apply
-                    // path (that goes through apply_with_session), so a profile switch stays one card.
-                    neuron::confirm::polling(actual, None);
-                    (format!("polling -> {actual} Hz"), Some(actual))
-                }
-                Err(e) => (format!("polling failed: {e}"), None),
-            },
+            Ok(d) => write_polling_on(&d, hz),
             Err(e) => (format!("no device: {e}"), None),
         }
     }
 
+    #[cfg(test)]
     pub fn apply_brightness(&self, pct: u8) -> String {
         if self.writes_paused() {
             return "writes paused".into();
         }
         match self.open_selected() {
-            Ok(d) => match cap::set_brightness(&d, pct, self.store()) {
-                Ok(()) => {
-                    neuron::confirm::brightness(u32::from(pct), None);
-                    format!("brightness -> {pct}%")
-                }
-                Err(e) => format!("brightness failed: {e}"),
-            },
+            Ok(d) => write_brightness_on(&d, pct, self.store()),
             Err(e) => format!("no device: {e}"),
         }
     }
 
     // ── surfaced perf controls (Synapse buries these) ─────────────────────
 
-    /// Read the device's current LED idle-off timeout (seconds) — the read side of `set_idle_secs`,
-    /// proven live at 0x07/0x83. `None` if no device / asleep / unsupported.
-    pub fn read_idle_secs(&self) -> Option<u16> {
-        let d = self.open_selected().ok()?;
-        cap::idle_timeout_secs(&d).ok()
-    }
-
-    /// Apply the full DPI STAGE LIST (the cycle) as one table — `writes::set_dpi_stages`, the
-    /// verify-gated write. `list` is "/"-separated DPI values; `active` is the active stage index.
+    #[cfg(test)]
     pub fn apply_dpi_stages(&self, list: &str, active: u8) -> String {
-        // Parse with ACCOUNTING: a precision instrument never guesses. Garbage or out-of-range
-        // tokens refuse the whole apply with the offenders named, rather than silently writing
-        // half the list the user typed.
-        let mut stages: Vec<neuron::writes::DpiStage> = Vec::new();
-        let mut bad: Vec<String> = Vec::new();
-        for tok in list
-            .split(['/', ',', ' '])
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            match tok.parse::<u16>() {
-                Ok(v) if (100..=30_000).contains(&v) => {
-                    stages.push(neuron::writes::DpiStage::symmetric(v));
-                }
-                _ => bad.push(tok.to_string()),
-            }
-        }
-        if !bad.is_empty() {
-            return format!(
-                "invalid stage(s) {} — use numbers 100–30000, e.g. 800/1600/3200",
-                bad.join(", ")
-            );
-        }
-        if stages.is_empty() {
-            return "no DPI stages — e.g. 800/1600/3200".into();
-        }
-        // a stale UI index must never ship out-of-range to the device.
-        let active = (active as usize).min(stages.len() - 1) as u8;
-        // kill-switch AFTER parse (parse is read-only and its accounting is useful even while
-        // paused; also keeps the parse honest under the process-global pause other code may flip).
+        let (stages, active) = match parse_dpi_stages_input(list, active) {
+            Ok(parsed) => parsed,
+            Err(msg) => return msg,
+        };
         if self.writes_paused() {
             return "writes paused".into();
         }
         match self.open_selected() {
-            Ok(d) => {
-                let _ = d.run("device_mode");
-                // DUAL-PLANE by design (2026-07-23): volatile (acts now) then onboard-persist
-                // (survives power-cycle / zero-software) — see apply_dpi. The writer records the
-                // host feel intent itself, from the declared cause.
-                match neuron::writes::set_dpi_stages(&d, &stages, active, cap::Store::Volatile, neuron::dpi_origin::Cause::UserApplied) {
-                    Ok(()) => {
-                        let onboard =
-                            neuron::writes::set_dpi_stages(&d, &stages, active, cap::Store::Persist, neuron::dpi_origin::Cause::UserApplied);
-                        match onboard {
-                            Ok(()) => format!(
-                                "DPI stages [{}] active {} (saved to mouse)",
-                                fmt_stages(&stages),
-                                active + 1
-                            ),
-                            Err(e) => format!(
-                                "DPI stages [{}] active {} (onboard save unavailable: {e})",
-                                fmt_stages(&stages),
-                                active + 1
-                            ),
-                        }
-                    }
-                    Err(e) => format!("DPI stages failed: {e}"),
-                }
-            }
+            Ok(d) => write_dpi_stages_on(&d, &stages, active),
             Err(e) => format!("no device: {e}"),
         }
     }
 
-    /// Apply `HyperScroll` wheel stages (class 0x0B) — verify-gated + hardware-pending; surfaces the
-    /// honest gated message when the env flag is unset. `list` is "/"-separated mode names/bytes.
+    #[cfg(test)]
     pub fn apply_scroll_stages(&self, list: &str) -> String {
-        // map "tactile"/"free" friendly names to mode bytes (0 tactile / 1 free-spin).
-        let mut modes = Vec::new();
-        let mut bad = Vec::new();
-        for tok in list
-            .split(['/', ',', ' '])
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            let t = tok.to_lowercase();
-            if t.starts_with("free") {
-                modes.push(1u8);
-            } else if t.starts_with("tact") {
-                modes.push(0u8);
-            } else if let Ok(v) = t.parse::<u8>() {
-                modes.push(v);
-            } else {
-                bad.push(tok.to_string());
-            }
-        }
-        if !bad.is_empty() {
-            return format!(
-                "invalid scroll mode(s) {} — use tactile/free",
-                bad.join(", ")
-            );
-        }
-        if modes.is_empty() {
-            return "no scroll modes — e.g. tactile/free".into();
-        }
-        // kill-switch AFTER parse — see apply_dpi_stages.
+        let modes = match parse_scroll_stages_input(list) {
+            Ok(modes) => modes,
+            Err(msg) => return msg,
+        };
         if self.writes_paused() {
             return "writes paused".into();
         }
@@ -963,133 +1020,6 @@ impl AppRuntime {
                 Err(e) => format!("scroll stages [gated]: {e}"),
             },
             Err(e) => format!("no device: {e}"),
-        }
-    }
-
-    /// Apply the LED idle-off timeout (seconds) — verify-gated (`NEURON_IDLE_WRITE`), honest [gated].
-    pub fn apply_idle(&self, secs: u32) -> String {
-        if self.writes_paused() {
-            return "writes paused".into();
-        }
-        match self.open_selected() {
-            Ok(d) => match neuron::writes::set_idle_secs(&d, secs) {
-                Ok(()) => format!("idle-off -> {secs}s"),
-                Err(e) => format!("idle-off [gated]: {e}"),
-            },
-            Err(e) => format!("no device: {e}"),
-        }
-    }
-
-    /// Apply the HyperPolling rate — verify-gated (`NEURON_INGAME_POLL_WRITE`). `set_in_game_polling`
-    /// ignores its dongle argument; 1000 fills that slot.
-    pub fn apply_ingame_polling(&self, wired: u32) -> String {
-        if self.writes_paused() {
-            return "writes paused".into();
-        }
-        match self.open_selected() {
-            Ok(d) => match neuron::writes::set_in_game_polling(&d, wired, 1000) {
-                Ok(()) => format!("in-game polling {wired} Hz"),
-                Err(e) => format!("in-game polling [gated]: {e}"),
-            },
-            Err(e) => format!("no device: {e}"),
-        }
-    }
-
-    /// Apply the symmetric LIFT-OFF DISTANCE level (0 low / 1 medium / 2 high) — verify-gated
-    /// (`writes::set_lift_off_distance` re-reads 0x0B/0x85) + env-gated (`NEURON_LOD_WRITE`).
-    pub fn apply_lift_off_distance(&self, level: u8) -> String {
-        if self.writes_paused() {
-            return "writes paused".into();
-        }
-        let label = lod_label(level);
-        match self.open_selected() {
-            Ok(d) => match neuron::writes::set_lift_off_distance(&d, level) {
-                Ok(()) => format!("lift-off distance -> {label}"),
-                Err(e) => format!("lift-off distance [gated]: {e}"),
-            },
-            Err(e) => format!("no device: {e}"),
-        }
-    }
-
-    /// Read the device's current symmetric LIFT-OFF DISTANCE level (0..2) — the read side of
-    /// `apply_lift_off_distance` (0x0B/0x85). `None` if no device / asleep / unsupported.
-    pub fn lift_off_distance(&self) -> Option<u8> {
-        let d = self.open_selected().ok()?;
-        neuron::writes::lift_off_distance(&d).ok()
-    }
-
-    /// Apply the ASYMMETRIC LIFT-OFF distance — separate LIFT (2..=26) and LANDING (1..=25) levels —
-    /// verify-gated (`writes::set_lift_off_asymmetric` re-reads the shared 0x0B/0x85 getter and
-    /// confirms mode=async + the pair). The split / Focus-Pro-30K flex; mirrors `apply_lift_off_distance`.
-    pub fn apply_lift_off_asymmetric(&self, lift: u8, landing: u8) -> String {
-        if self.writes_paused() {
-            return "writes paused".into();
-        }
-        match self.open_selected() {
-            Ok(d) => match neuron::writes::set_lift_off_asymmetric(&d, lift, landing) {
-                Ok(()) => format!("lift-off split -> lift {lift} / landing {landing}"),
-                Err(e) => format!("lift-off split [gated]: {e}"),
-            },
-            Err(e) => format!("no device: {e}"),
-        }
-    }
-
-    /// Read the device's current ASYMMETRIC lift-off pair `(lift, landing)` (1-based levels) — the
-    /// read side of `apply_lift_off_asymmetric`. `Some` only when the device is in async (split) mode;
-    /// `None` if symmetric / no device / asleep / unsupported.
-    pub fn lift_off_async(&self) -> Option<(u8, u8)> {
-        let d = self.open_selected().ok()?;
-        neuron::writes::lift_off_async(&d)
-    }
-
-    /// Apply Snap Tap (SOCD) on/off — the MECHANICAL ADVANTAGES "edge" write. Verify-gated +
-    /// env-gated (`writes::set_snap_tap` re-reads 0x02/0xA7; `NEURON_SNAP_TAP_WRITE` opens the
-    /// boundary). Uses the default A/D counter-strafe pair. Honest `[gated]` on hardware that can't
-    /// do it (the user's `BlackWidow` Chroma V2), exactly like the LOD / idle / in-game-polling writes.
-    pub fn apply_snap_tap(&self, enable: bool) -> String {
-        if self.writes_paused() {
-            return "writes paused".into();
-        }
-        let pairs = [neuron::writes::SnapTapPair::ad()];
-        match self.open_selected() {
-            Ok(d) => match neuron::writes::set_snap_tap(&d, &pairs, enable) {
-                Ok(()) => format!("snap tap -> {}", if enable { "on" } else { "off" }),
-                Err(e) => format!("snap tap [gated]: {e}"),
-            },
-            Err(e) => format!("no device: {e}"),
-        }
-    }
-
-    /// TOGGLE the keyboard FIRMWARE game mode (the FN+F10 Win-key kill) — a read-modify-write against
-    /// the DEVICE, not the UI. The checkbox is seeded ASYNCHRONOUSLY (see glue's `seed_perf_async`) and
-    /// is cleared to false on every device switch, so it can be stale for the first ~500ms after a
-    /// switch — deriving the write from it sent INVERTED commands (a click in that window on an already
-    /// game-mode board wrote ON again instead of off; review-caught). The device is the ONLY truthful
-    /// source of "current", so we read it (`cap::game_mode`) in the SAME open we write through: read
-    /// truth → write `!current` (which `cap::set_game_mode` read-back verifies, bailing on MISMATCH) →
-    /// return `(Some(new_state), status)`. Any step failing returns `(None, honest error)` so the caller
-    /// posts the error and leaves the display cache untouched. Honours writes-paused first.
-    pub fn toggle_game_mode(&self) -> (Option<bool>, String) {
-        if self.writes_paused() {
-            return (None, "writes paused".into());
-        }
-        let d = match self.open_selected() {
-            Ok(d) => d,
-            Err(e) => return (None, format!("no device: {e}")),
-        };
-        // READ device truth — the toggle's pivot. Never the UI cache (stale post-switch).
-        let current = match neuron::capability::game_mode(&d) {
-            Ok(c) => c,
-            Err(e) => return (None, format!("game mode [unreadable]: {e}")),
-        };
-        let want = !current;
-        match neuron::capability::set_game_mode(&d, want) {
-            Ok(()) if want => (
-                Some(true),
-                "keyboard game mode -> ON \u{00b7} Win key dead in firmware".to_string(),
-            ),
-            Ok(()) => (Some(false), "keyboard game mode -> off".to_string()),
-            Err(e) => (None, format!("game mode [failed]: {e}")),
         }
     }
 
@@ -1137,30 +1067,9 @@ impl AppRuntime {
             })
     }
 
+    #[cfg(test)]
     pub fn apply_effect(&self, name: &str, color: Rgb) -> String {
-        if self.writes_paused() {
-            return "writes paused".into();
-        }
-        let Some(eff) = Effect::from_name(name) else {
-            return format!("unknown effect '{name}'");
-        };
-        match self.open_selected() {
-            Ok(d) => {
-                let Some(def) = d.def.lighting.clone() else {
-                    return "device has no lighting".into();
-                };
-                let lights = Lights::new(&d, def);
-                if let Err(e) = lights.ensure_control() {
-                    return format!("control failed: {e}");
-                }
-                let col = if eff.uses_color() { Some(color) } else { None };
-                match lights.set_effect(eff, col, self.persist) {
-                    Ok(()) => format!("effect -> {name}"),
-                    Err(e) => format!("effect failed: {e}"),
-                }
-            }
-            Err(e) => format!("no device: {e}"),
-        }
+        apply_effect_target(&self.target(), name, color).0
     }
 
     /// Stream the LAYER COMPOSITOR live on a worker thread (re-opens its own device). The compositor is
@@ -1376,6 +1285,10 @@ impl AppRuntime {
         self.retiring_lighting.values().flatten().cloned().collect()
     }
 
+    pub fn lighting_stop_tokens_for(&self, unit: &str) -> Vec<Arc<AtomicBool>> {
+        self.retiring_lighting.get(unit).cloned().unwrap_or_default()
+    }
+
     pub fn base_scene(&self, pid: u16, unit: &str) -> Option<neuron::pattern::LiveSceneHandle> {
         if let Some(scene) = crate::host::base_scene(pid, unit) { return Some(scene); }
         self.anim.get(unit)?.scene.lock().ok()?.handle.clone()
@@ -1506,12 +1419,7 @@ impl AppRuntime {
         }
     }
 
-    /// Save the FULL current device state into a named profile — a real read-back of every
-    /// capability the hardware exposes, not just the three slider values. Reads (best-effort): the
-    /// active DPI + the full DPI STAGE LIST (the cycle), polling, brightness, idle-off timeout, and
-    /// the current lighting effect from a matrix device. Falls back to the passed slider values when
-    /// a device is absent/asleep so a headless save still captures the UI's intent. Also folds in the
-    /// host-side gaming-mode toggles (no device read needed).
+    #[cfg(test)]
     pub fn save_profile_from_devices(
         &mut self,
         name: &str,
@@ -1520,63 +1428,19 @@ impl AppRuntime {
         brightness: u8,
         lighting: Vec<neuron::pattern::LayerDef>,
     ) -> String {
-        // one reserved-name check for every naming door — "gui" would aim this profile's binds
-        // sidecar at gui.rules.toml (the binds you authored in the app), and a Windows device name
-        // fails the write with an opaque OS error instead of a sentence.
-        if let Some(why) = neuron::profile::name_conflict(name) {
-            return why;
-        }
-        // Full device read-back now lives in core (shared with the CLI): active DPI + the full stage
-        // list, polling, brightness, idle-off, and the current matrix effect — plus the host-side
-        // gaming-mode policy. An absent/asleep device simply leaves those fields None.
-        // Park every bridged writer for the fleet-wide read (core walks devices itself, so the
-        // per-open gate can't reach in — same reply-clobber race as the row sweep).
-        let _gates = crate::host::io_gate_all();
-        let mut p = neuron::profile::capture_from_devices(
-            &self.registry,
+        let (saved, msg) = save_profile_from_devices_target(
+            &self.target(),
             name,
             self.gaming_mode,
-            self.persist,
-            // respect the device the user picked in the UI — pid, physical unit, AND dialect, so a
-            // rig with two identical devices captures the exact board being edited, not its twin,
-            // and a future multi-family unit captures the exact control PLANE (not first-family).
-            self.selected_pid,
-            &self.selected_unit,
-            &self.selected_dialect,
+            dpi,
+            hz,
+            brightness,
+            lighting,
         );
-
-        // The UI slider values are fallbacks only, applied where the device did not answer, and only
-        // for a setting the selected device has: a keyboard's profile must not carry the DPI and
-        // polling sliders left over from the mouse viewed before it.
-        use neuron::registry::Capability;
-        let selected_has = |cap: Capability| {
-            self.registry
-                .devices
-                .iter()
-                .filter(|d| self.selected_pid == 0 || d.product_ids().any(|p| p == self.selected_pid))
-                .any(|d| d.supports(cap))
-        };
-        if selected_has(Capability::SetDpi) {
-            p.dpi = p.dpi.or(Some(dpi));
+        if saved {
+            self.reload_profiles();
         }
-        if selected_has(Capability::SetPolling) {
-            p.polling_hz = p.polling_hz.or(Some(hz));
-        }
-        if selected_has(Capability::SetBrightness) {
-            p.brightness = p.brightness.or(Some(brightness));
-        }
-
-        // capture_from_devices can't synthesize a LayerDef stack from raw effect registers, so the
-        // caller hands us the LIVE compositor stack — that's what gets saved as this profile's lighting.
-        p.lighting = lighting;
-
-        match p.save() {
-            Ok(()) => {
-                self.reload_profiles();
-                format!("captured profile '{name}': {}", p.summary())
-            }
-            Err(e) => format!("save failed: {e}"),
-        }
+        msg
     }
 
     pub fn delete_profile(&mut self, name: &str) -> String {
@@ -1742,41 +1606,6 @@ impl AppRuntime {
 
     fn save_app_rules(&self) -> Result<(), String> {
         self.app_rules.save()
-    }
-
-    // ── backup ───────────────────────────────────────────────────────────
-
-    /// Snapshot ONE physical unit's getter space, addressed by its `path_instance` (the row's
-    /// unit id) — so backing up one of two identical devices snapshots the one you clicked.
-    ///
-    /// PLANE decision (DIALECT-RND): backup resolves the unit's FIRST resolvable plane (the first
-    /// pipe `find_for_pipe` claims), NOT a selection-precise (unit, dialect) plane — deliberately.
-    /// Backup targets the ROW's unit, not the current SELECTION, and today every unit is N=1 (one
-    /// plane) so "first plane" IS the only plane and the snapshot is exact. A future multi-family
-    /// unit snapshotting its first plane is acceptable-and-documented: a plane-specific backup can
-    /// arrive with real multi-plane hardware (it would need the dialect threaded through the State
-    /// callback + panels/device.slint callsite — out of this migration's edit scope). The sweep
-    /// reads the raw getter space regardless of family, so it never MIS-reads the wrong plane.
-    pub fn backup(&self, unit: &str) -> String {
-        let infos = match transport::enumerate() {
-            Ok(v) => v,
-            Err(e) => return format!("enumerate failed: {e}"),
-        };
-        for i in &infos {
-            if i.instance() != unit {
-                continue;
-            }
-            // find_for_pipe: only the def that DRIVES this collection as its control pipe (family-
-            // aware) is the right one to sweep — a non-control sibling of the right unit resolves to
-            // None here and we keep looking, same as the old matches_control skip.
-            if let Some(def) = self.registry.find_for_pipe(i).cloned() {
-                // the backup sweep reads the ENTIRE getter space — park the
-                // host writer or streaming frames clobber half the replies.
-                let _gate = crate::host::io_gate(i.pid);
-                return snapshot_device(&def, i.pid, &i.path);
-            }
-        }
-        "device not found".into()
     }
 
     // ── diagnostics: the in-app test harness ("prove it works to me") ─────
@@ -2087,8 +1916,9 @@ fn trigger_kind(t: &Trigger) -> &'static str {
 /// frames resume when this drops). Derefs to [`Device`] so the whole
 /// getter/setter surface uses it unchanged — the gate rides along invisibly.
 pub struct GatedDevice {
-    _gate: Option<crate::host::IoGate>,
     dev: Device,
+    // Keep the writer parked until the transport handle has closed.
+    _gate: Option<crate::host::IoGate>,
 }
 
 impl std::ops::Deref for GatedDevice {
@@ -2133,9 +1963,10 @@ pub fn read_perf_snapshot(pid: u16, unit: &str, dialect: &str) -> PerfSnapshot {
     // either exposes each getter or it honestly doesn't. Deliberately NO cross-plane fallback sweep
     // — the review's "the sweep stops at the first pipe" dissolves because the pipe is no longer
     // ARBITRARY (it's the plane the user picked), so reading only that plane's getters is right.
-    let Some((def, i)) = resolve_plane(&reg, &infos, pid, unit, dialect) else {
+    let Some((def, i)) = reg.resolve_control(&infos, pid, unit, dialect) else {
         return snap;
     };
+    let _gate = crate::host::io_gate(i.pid);
     // Every read below is a razer_report getter (power, DPI table, lift-off, game mode).
     if !neuron::dialect::speaks_razer_codes(&def.dialect) {
         return snap;
@@ -2162,51 +1993,6 @@ pub fn read_perf_snapshot(pid: u16, unit: &str, dialect: &str) -> PerfSnapshot {
     // no game_mode command (every mouse) errors before any I/O, so `.ok()` = None for free.
     snap.game_mode = neuron::capability::game_mode(&d).ok();
     snap
-}
-
-/// Resolve the SELECTED control plane among enumerated pipes: the pipe of `unit` (pid-healed
-/// when the unit left) whose resolving def speaks `dialect`. Empty dialect = first resolvable
-/// plane (pre-selection / stateless callers). The one resolution rule for `open_selected`,
-/// `selected_def`, and the perf snapshot — first-family-wins on a multi-plane unit was the
-/// review-caught identity gap. Two passes like `open_selected`'s old shape: pass 0 exact unit,
-/// pass 1 pid-only healing; within a pass, `find_for_pipe` gives the family-aware control def and
-/// we accept iff the dialect gate passes. Today N=1 (one plane per unit) so pass 0 finds the exact
-/// pipe and the list is byte-identical; the dialect gate only ever excludes a SECOND family's pipe
-/// on a future multi-family unit.
-fn resolve_plane<'a>(
-    reg: &'a Registry,
-    infos: &'a [transport::HidDeviceInfo],
-    pid: u16,
-    unit: &str,
-    dialect: &str,
-) -> Option<(&'a DeviceDef, &'a transport::HidDeviceInfo)> {
-    for relaxed in [false, true] {
-        for i in infos {
-            // find_for_pipe: the def that DRIVES this control pipe (family-aware), so a two-family
-            // unit resolves each pipe under the family that can frame it.
-            let Some(def) = reg.find_for_pipe(i) else {
-                continue;
-            };
-            if (pid != 0 && i.pid != pid)
-                || !(relaxed || unit.is_empty() || i.instance() == unit)
-            {
-                continue;
-            }
-            // The dialect leg of the plane identity: empty = first resolvable plane (stateless /
-            // pre-selection); otherwise only the pipe whose def speaks the picked family qualifies.
-            if !(dialect.is_empty() || def.dialect == dialect) {
-                continue;
-            }
-            // A selection made on the dongle follows the mouse onto its cable (and back).
-            if let Some(better) = reg.preferred_link_for(i, infos) {
-                if let Some(better_def) = reg.find_for_pipe(better) {
-                    return Some((better_def, better));
-                }
-            }
-            return Some((def, i));
-        }
-    }
-    None
 }
 
 /// The transient row for a device whose adoption probe is in flight: honest name (the USB
@@ -2341,7 +2127,6 @@ fn scan_units(registry: &Registry, infos: &[transport::HidDeviceInfo]) -> Vec<De
         if !def.is_operable() {
             continue;
         }
-        // One row per physical device: a dongle whose mouse is on its cable is not a second device.
         if registry.preferred_link_for(i, infos).is_some() {
             continue;
         }
@@ -2391,6 +2176,426 @@ fn scan_units(registry: &Registry, infos: &[transport::HidDeviceInfo]) -> Vec<De
         out.push(st);
     }
     out
+}
+
+/// Resolve the [`DeviceDef`] for `(pid, unit, dialect)` on a background worker thread.
+pub fn resolve_def(pid: u16, unit: &str, dialect: &str) -> Option<DeviceDef> {
+    let reg = neuron::registry::shared();
+    let infos = transport::enumerate().ok()?;
+    reg.resolve_control(&infos, pid, unit, dialect).map(|(def, _)| def.clone())
+}
+
+fn open_target(reg: &Registry, target: &DeviceTarget) -> anyhow::Result<GatedDevice> {
+    let infos = transport::enumerate()?;
+    match resolve_io_target(reg, &infos, target) {
+        Some((def, i)) => {
+            let gate = crate::host::require_io_gate(i.pid)?;
+            Device::open_path(def.clone(), i.pid, &i.path)
+                .map(|dev| GatedDevice { _gate: gate, dev })
+        }
+        None => anyhow::bail!("the selected device is no longer connected"),
+    }
+}
+
+fn resolve_io_target<'a>(
+    reg: &'a Registry,
+    infos: &'a [transport::HidDeviceInfo],
+    target: &DeviceTarget,
+) -> Option<(&'a DeviceDef, &'a transport::HidDeviceInfo)> {
+    if target.pid == 0 || target.unit.is_empty() || target.dialect.is_empty() {
+        return None;
+    }
+    reg.resolve_control(infos, target.pid, &target.unit, &target.dialect)
+}
+
+fn write_dpi_on(d: &Device, dpi: u16) -> String {
+    let _ = d.run("device_mode"); // wake / ensure reachable
+    // DUAL-PLANE by design (2026-07-23): volatile first so the mouse acts right now, then
+    // onboard-persist so hardware truth survives power-cycles and zero-software operation.
+    match cap::set_dpi(d, dpi, dpi, cap::Store::Volatile, neuron::dpi_origin::Cause::UserApplied) {
+        Ok(()) => {
+            let onboard = cap::set_dpi(d, dpi, dpi, cap::Store::Persist, neuron::dpi_origin::Cause::UserApplied);
+            neuron::confirm::dpi_unit(d.pid, &d.dpi_unit, u32::from(dpi), None);
+            match onboard {
+                Ok(()) => format!("DPI -> {dpi} (saved to mouse)"),
+                Err(e) => format!("DPI -> {dpi} (onboard save unavailable: {e})"),
+            }
+        }
+        Err(e) => format!("DPI failed: {e}"),
+    }
+}
+
+fn write_polling_on(d: &Device, hz: u32) -> (String, Option<u32>) {
+    match cap::set_polling_hz(d, hz) {
+        Ok(actual) => {
+            neuron::confirm::polling(actual, None);
+            (format!("polling -> {actual} Hz"), Some(actual))
+        }
+        Err(e) => (format!("polling failed: {e}"), None),
+    }
+}
+
+fn write_brightness_on(d: &Device, pct: u8, store: Store) -> String {
+    match cap::set_brightness(d, pct, store) {
+        Ok(()) => {
+            neuron::confirm::brightness(u32::from(pct), None);
+            format!("brightness -> {pct}%")
+        }
+        Err(e) => format!("brightness failed: {e}"),
+    }
+}
+
+fn write_dpi_stages_on(d: &Device, stages: &[neuron::writes::DpiStage], active: u8) -> String {
+    let _ = d.run("device_mode");
+    match neuron::writes::set_dpi_stages(d, stages, active, cap::Store::Volatile, neuron::dpi_origin::Cause::UserApplied) {
+        Ok(()) => {
+            let onboard = neuron::writes::set_dpi_stages(
+                d,
+                stages,
+                active,
+                cap::Store::Persist,
+                neuron::dpi_origin::Cause::UserApplied,
+            );
+            match onboard {
+                Ok(()) => format!(
+                    "DPI stages [{}] active {} (saved to mouse)",
+                    fmt_stages(stages),
+                    active + 1
+                ),
+                Err(e) => format!(
+                    "DPI stages [{}] active {} (onboard save unavailable: {e})",
+                    fmt_stages(stages),
+                    active + 1
+                ),
+            }
+        }
+        Err(e) => format!("DPI stages failed: {e}"),
+    }
+}
+
+fn read_lod_on(d: &Device) -> LodReadout {
+    if let Some((lift, land)) = neuron::writes::lift_off_async(d) {
+        return LodReadout::Async(lift, land);
+    }
+    match neuron::writes::lift_off_distance(d) {
+        Ok(lvl) => LodReadout::Symmetric(lvl.min(2)),
+        Err(_) => LodReadout::Unread,
+    }
+}
+
+pub fn apply_dpi_target(target: &DeviceTarget, dpi: u16) -> String {
+    if neuron::writes::writes_paused() {
+        return "writes paused".into();
+    }
+    let reg = neuron::registry::shared();
+    match open_target(&reg, target) {
+        Ok(d) => write_dpi_on(&d, dpi),
+        Err(e) => format!("no device: {e}"),
+    }
+}
+
+pub fn apply_polling_target(target: &DeviceTarget, hz: u32) -> (String, Option<u32>) {
+    if neuron::writes::writes_paused() {
+        return ("writes paused".into(), None);
+    }
+    let reg = neuron::registry::shared();
+    match open_target(&reg, target) {
+        Ok(d) => write_polling_on(&d, hz),
+        Err(e) => (format!("no device: {e}"), None),
+    }
+}
+
+pub fn apply_brightness_target(target: &DeviceTarget, pct: u8) -> String {
+    if neuron::writes::writes_paused() {
+        return "writes paused".into();
+    }
+    let reg = neuron::registry::shared();
+    match open_target(&reg, target) {
+        Ok(d) => write_brightness_on(&d, pct, target.store()),
+        Err(e) => format!("no device: {e}"),
+    }
+}
+
+/// Apply all requested everyday feel settings over a single device enumeration and open.
+pub fn apply_feel_target(target: &DeviceTarget, req: FeelApplyRequest) -> FeelApplyResult {
+    if neuron::writes::writes_paused() {
+        return FeelApplyResult { summary: "writes paused".into(), actual_polling: None };
+    }
+    if req.dpi.is_none()
+        && req.polling_hz.is_none()
+        && req.brightness.is_none()
+        && req.dpi_stages.is_none()
+    {
+        return FeelApplyResult { summary: "nothing to apply".into(), actual_polling: None };
+    }
+    let reg = neuron::registry::shared();
+    let d = match open_target(&reg, target) {
+        Ok(d) => d,
+        Err(e) => {
+            return FeelApplyResult {
+                summary: format!("no device: {e}"),
+                actual_polling: None,
+            };
+        }
+    };
+    let mut lines = Vec::new();
+    let mut actual_polling = None;
+    if let Some(dpi) = req.dpi {
+        lines.push(write_dpi_on(&d, dpi));
+    }
+    if let Some(hz) = req.polling_hz {
+        let (msg, actual) = write_polling_on(&d, hz);
+        actual_polling = actual;
+        lines.push(msg);
+    }
+    if let Some(pct) = req.brightness {
+        lines.push(write_brightness_on(&d, pct, target.store()));
+    }
+    if let Some((stages, active)) = req.dpi_stages {
+        lines.push(write_dpi_stages_on(&d, &stages, active));
+    }
+    FeelApplyResult {
+        summary: lines.join(" · "),
+        actual_polling,
+    }
+}
+
+pub fn apply_dpi_stages_target(
+    target: &DeviceTarget,
+    stages: &[neuron::writes::DpiStage],
+    active: u8,
+) -> String {
+    if neuron::writes::writes_paused() {
+        return "writes paused".into();
+    }
+    let reg = neuron::registry::shared();
+    match open_target(&reg, target) {
+        Ok(d) => write_dpi_stages_on(&d, stages, active),
+        Err(e) => format!("no device: {e}"),
+    }
+}
+
+pub fn apply_scroll_stages_target(target: &DeviceTarget, modes: &[u8]) -> String {
+    if neuron::writes::writes_paused() {
+        return "writes paused".into();
+    }
+    let reg = neuron::registry::shared();
+    match open_target(&reg, target) {
+        Ok(d) => match neuron::writes::set_scroll_stages(&d, modes, 0, target.store()) {
+            Ok(()) => format!("scroll stages ({} mode(s)) applied", modes.len()),
+            Err(e) => format!("scroll stages [gated]: {e}"),
+        },
+        Err(e) => format!("no device: {e}"),
+    }
+}
+
+pub fn apply_idle_target(target: &DeviceTarget, secs: u32) -> (String, Option<u16>) {
+    if neuron::writes::writes_paused() {
+        return ("writes paused".into(), None);
+    }
+    let reg = neuron::registry::shared();
+    match open_target(&reg, target) {
+        Ok(d) => {
+            let msg = match neuron::writes::set_idle_secs(&d, secs) {
+                Ok(()) => format!("idle-off -> {secs}s"),
+                Err(e) => format!("idle-off [gated]: {e}"),
+            };
+            let readout = cap::idle_timeout_secs(&d).ok();
+            (msg, readout)
+        }
+        Err(e) => (format!("no device: {e}"), None),
+    }
+}
+
+pub fn apply_ingame_polling_target(target: &DeviceTarget, wired: u32) -> String {
+    if neuron::writes::writes_paused() {
+        return "writes paused".into();
+    }
+    let reg = neuron::registry::shared();
+    match open_target(&reg, target) {
+        Ok(d) => match neuron::writes::set_in_game_polling(&d, wired, 1000) {
+            Ok(()) => format!("in-game polling {wired} Hz"),
+            Err(e) => format!("in-game polling [gated]: {e}"),
+        },
+        Err(e) => format!("no device: {e}"),
+    }
+}
+
+pub fn apply_lod_target(target: &DeviceTarget, level: u8) -> (String, LodReadout) {
+    if neuron::writes::writes_paused() {
+        return ("writes paused".into(), LodReadout::Unread);
+    }
+    let label = lod_label(level);
+    let reg = neuron::registry::shared();
+    match open_target(&reg, target) {
+        Ok(d) => {
+            let msg = match neuron::writes::set_lift_off_distance(&d, level) {
+                Ok(()) => format!("lift-off distance -> {label}"),
+                Err(e) => format!("lift-off distance [gated]: {e}"),
+            };
+            let readout = read_lod_on(&d);
+            (msg, readout)
+        }
+        Err(e) => (format!("no device: {e}"), LodReadout::Unread),
+    }
+}
+
+pub fn apply_lod_async_target(
+    target: &DeviceTarget,
+    lift: u8,
+    landing: u8,
+) -> (String, LodReadout) {
+    if neuron::writes::writes_paused() {
+        return ("writes paused".into(), LodReadout::Unread);
+    }
+    let reg = neuron::registry::shared();
+    match open_target(&reg, target) {
+        Ok(d) => {
+            let msg = match neuron::writes::set_lift_off_asymmetric(&d, lift, landing) {
+                Ok(()) => format!("lift-off split -> lift {lift} / landing {landing}"),
+                Err(e) => format!("lift-off split [gated]: {e}"),
+            };
+            let readout = read_lod_on(&d);
+            (msg, readout)
+        }
+        Err(e) => (format!("no device: {e}"), LodReadout::Unread),
+    }
+}
+
+pub fn apply_snap_tap_target(target: &DeviceTarget, enable: bool) -> String {
+    if neuron::writes::writes_paused() {
+        return "writes paused".into();
+    }
+    let pairs = [neuron::writes::SnapTapPair::ad()];
+    let reg = neuron::registry::shared();
+    match open_target(&reg, target) {
+        Ok(d) => match neuron::writes::set_snap_tap(&d, &pairs, enable) {
+            Ok(()) => format!("snap tap -> {}", if enable { "on" } else { "off" }),
+            Err(e) => format!("snap tap [gated]: {e}"),
+        },
+        Err(e) => format!("no device: {e}"),
+    }
+}
+
+pub fn toggle_game_mode_target(target: &DeviceTarget) -> (Option<bool>, String) {
+    if neuron::writes::writes_paused() {
+        return (None, "writes paused".into());
+    }
+    let reg = neuron::registry::shared();
+    let d = match open_target(&reg, target) {
+        Ok(d) => d,
+        Err(e) => return (None, format!("no device: {e}")),
+    };
+    let current = match neuron::capability::game_mode(&d) {
+        Ok(c) => c,
+        Err(e) => return (None, format!("game mode [unreadable]: {e}")),
+    };
+    let want = !current;
+    match neuron::capability::set_game_mode(&d, want) {
+        Ok(()) if want => (
+            Some(true),
+            "keyboard game mode -> ON \u{00b7} Win key dead in firmware".to_string(),
+        ),
+        Ok(()) => (Some(false), "keyboard game mode -> off".to_string()),
+        Err(e) => (None, format!("game mode [failed]: {e}")),
+    }
+}
+
+pub fn apply_effect_target(target: &DeviceTarget, name: &str, color: Rgb) -> (String, bool) {
+    if neuron::writes::writes_paused() {
+        return ("writes paused".into(), false);
+    }
+    let Some(eff) = Effect::from_name(name) else {
+        return (format!("unknown effect '{name}'"), false);
+    };
+    let reg = neuron::registry::shared();
+    match open_target(&reg, target) {
+        Ok(d) => {
+            let Some(def) = d.def.lighting.clone() else {
+                return ("device has no lighting".into(), false);
+            };
+            let lights = Lights::new(&d, def);
+            if let Err(e) = lights.ensure_control() {
+                return (format!("control failed: {e}"), false);
+            }
+            let col = if eff.uses_color() { Some(color) } else { None };
+            match lights.set_effect(eff, col, target.persist) {
+                Ok(()) => (format!("effect -> {name}"), true),
+                Err(e) => (format!("effect failed: {e}"), false),
+            }
+        }
+        Err(e) => (format!("no device: {e}"), false),
+    }
+}
+
+/// Snapshot one physical unit's getter space to a timestamped backup JSON (read-only).
+pub fn backup_unit(unit: &str) -> String {
+    let reg = neuron::registry::shared();
+    let infos = match transport::enumerate() {
+        Ok(v) => v,
+        Err(e) => return format!("enumerate failed: {e}"),
+    };
+    for i in &infos {
+        if i.instance() != unit {
+            continue;
+        }
+        if let Some(def) = reg.find_for_pipe(i).cloned() {
+            let _gate = crate::host::io_gate(i.pid);
+            return snapshot_device(&def, i.pid, &i.path);
+        }
+    }
+    "device not found".into()
+}
+
+/// Capture and save a profile from live devices off the UI thread.
+pub fn save_profile_from_devices_target(
+    target: &DeviceTarget,
+    name: &str,
+    gaming_mode: neuron::writes::GamingMode,
+    dpi: u16,
+    hz: u32,
+    brightness: u8,
+    lighting: Vec<neuron::pattern::LayerDef>,
+) -> (bool, String) {
+    if let Some(why) = neuron::profile::name_conflict(name) {
+        return (false, why);
+    }
+    let registry = neuron::registry::shared();
+    let (mut p, selected_def) = if target.pid != 0 {
+        let device = match open_target(&registry, target) {
+            Ok(device) => device,
+            Err(e) => return (false, format!("capture failed: {e}")),
+        };
+        let profile = neuron::profile::capture_from_device(name, gaming_mode, target.persist, Some(&device));
+        (profile, Some(device.def.clone()))
+    } else {
+        let _gates = crate::host::io_gate_all();
+        let profile = neuron::profile::capture_from_devices(
+            &registry, name, gaming_mode, target.persist, 0, "", "",
+        );
+        (profile, None)
+    };
+    use neuron::registry::Capability;
+    let selected_has = |cap: Capability| {
+        selected_def.as_ref().map_or_else(
+            || registry.devices.iter().any(|d| d.supports(cap)),
+            |def| def.supports(cap),
+        )
+    };
+    if selected_has(Capability::SetDpi) {
+        p.dpi = p.dpi.or(Some(dpi));
+    }
+    if selected_has(Capability::SetPolling) {
+        p.polling_hz = p.polling_hz.or(Some(hz));
+    }
+    if selected_has(Capability::SetBrightness) {
+        p.brightness = p.brightness.or(Some(brightness));
+    }
+    p.lighting = lighting;
+    match p.save() {
+        Ok(()) => (true, format!("captured profile '{name}': {}", p.summary())),
+        Err(e) => (false, format!("save failed: {e}")),
+    }
 }
 
 /// The BACKGROUND half of a device scan — free-standing (not a method): the UI's `AppRuntime` is
@@ -2605,6 +2810,60 @@ fn snapshot_device(def: &DeviceDef, pid: u16, path: &transport::DevicePath) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_device_io_rejects_new_work_and_drops_waiting_jobs_before_handoff() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let io = DeviceIo::new();
+        let (entered, in_flight) = channel();
+        let (release, finish) = channel();
+        let (wrote, writes) = channel();
+        let active_write = wrote.clone();
+        io.enqueue(Box::new(move || {
+            entered.send(()).unwrap();
+            finish.recv_timeout(Duration::from_secs(5)).unwrap();
+            active_write.send("in-flight write finished").unwrap();
+        })).unwrap();
+        in_flight.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        for _ in 0..DEVICE_IO_CAPACITY {
+            let queued_write = wrote.clone();
+            io.enqueue(Box::new(move || { let _ = queued_write.send("queued write ran"); })).unwrap();
+        }
+        assert_eq!(io.enqueue(Box::new(|| {})).unwrap_err(), "device I/O is busy");
+        let worker = io.close().unwrap();
+        assert_eq!(io.enqueue(Box::new(|| {})).unwrap_err(), "device I/O is shutting down");
+        assert!(!worker.is_finished(), "firmware handoff must wait for the in-flight job");
+        release.send(()).unwrap();
+        assert!(neuron_host::worker::join_bounded(worker, Duration::from_secs(5), "test device I/O").is_some());
+        wrote.send("firmware handoff").unwrap();
+        assert_eq!(writes.try_iter().collect::<Vec<_>>(), ["in-flight write finished", "firmware handoff"]);
+    }
+
+    #[test]
+    fn queued_device_settings_never_retarget_an_identical_device() {
+        let _cwd = crate::testsupport::cwd_guard("queued_device_target");
+        let reg = Registry::load().unwrap();
+        let make_pipe = |unit: &str| {
+            let mut info = transport::mock::MockDevice::razer(0x00a7, "Naga V2 Pro").info;
+            info.usage_page = 1;
+            info.path = transport::DevicePath::from_str_for_tests(&format!(
+                r"\?\hid#vid_1532&pid_00a7&mi_02#{unit}#{{fixture}}"
+            ));
+            info
+        };
+        let selected = make_pipe("selected");
+        let other = make_pipe("other");
+        let target = DeviceTarget {
+            pid: selected.pid, unit: selected.instance(), dialect: "razer".into(), persist: false,
+        };
+        assert_ne!(selected.instance(), other.instance());
+        let (_, matched) = resolve_io_target(&reg, std::slice::from_ref(&selected), &target).unwrap();
+        assert_eq!(matched.instance(), selected.instance());
+        assert!(resolve_io_target(&reg, &[other], &target).is_none());
+    }
 
     #[test]
     fn local_scene_edits_reuse_controls_and_preview_reads_never_drive_simulation() {

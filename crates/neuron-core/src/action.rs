@@ -1335,20 +1335,36 @@ fn hold_mouse(_button: MouseButtonKind, hold_ms: u32) -> String {
 /// pace never blocks the dispatch tick). Arm-gated like every synthesis. Returns immediately.
 #[cfg(windows)]
 fn ghost_paste(speed: GhostSpeed) -> String {
-    if !input_armed() {
+    let Some(epoch) = crate::safety::InputEpoch::capture() else {
         return "ghost-paste [disarmed]".into();
+    };
+    static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering;
+    if ACTIVE.swap(true, Ordering::AcqRel) {
+        return "ghost-paste: already typing".into();
     }
+    struct PasteSlot;
+    impl Drop for PasteSlot {
+        fn drop(&mut self) {
+            ACTIVE.store(false, Ordering::Release);
+        }
+    }
+    let slot = PasteSlot;
     let text = match clipboard_text() {
         ClipText::Text(t) if !t.is_empty() => t,
         // Tell a genuinely empty clipboard apart from one another process is holding RIGHT NOW — the
         // old code reported both as "empty", which lied when the clipboard was just momentarily busy.
         ClipText::Text(_) | ClipText::Empty => return "ghost-paste: clipboard is empty".into(),
         ClipText::Busy => return "ghost-paste: clipboard busy \u{2014} try again".into(),
+        ClipText::TooLarge => return format!("ghost-paste: clipboard exceeds {MAX_GHOST_PASTE_UNITS} UTF-16 units"),
     };
     let n = text.chars().count();
     // Report the TRUTH: if the OS refuses the typing thread (resource exhaustion), no keystrokes
     // go out, so don't claim typing started — same honesty the sequence path keeps.
-    if !crate::worker::spawn_detached("neuron-ghost-paste", move || ghost_type(&text, speed)) {
+    if !crate::worker::spawn_detached("neuron-ghost-paste", move || {
+        let _slot = slot;
+        ghost_type(&text, speed, || epoch.is_current());
+    }) {
         return "ghost-paste: couldn't start typing (system busy)".into();
     }
     format!(
@@ -1410,7 +1426,7 @@ fn sleep_system() -> String {
 /// anything), real Enter/Tab for newlines/tabs, jittered per-key timing so the cadence reads
 /// organic. Re-checks the arm gate before EVERY key, so a `--safe` flip mid-paste stops it dead.
 #[cfg(windows)]
-fn ghost_type(text: &str, speed: GhostSpeed) {
+fn ghost_type(text: &str, speed: GhostSpeed, authorized: impl Fn() -> bool) -> bool {
     use std::time::Duration;
     let (base, jit) = speed.timing();
     // a cheap xorshift seeded with wall-clock entropy so the cadence VARIES between pastes (the old
@@ -1440,8 +1456,8 @@ fn ghost_type(text: &str, speed: GhostSpeed) {
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        if !input_armed() {
-            return;
+        if !authorized() {
+            return false;
         }
         let c = chars[i];
         match c {
@@ -1475,6 +1491,7 @@ fn ghost_type(text: &str, speed: GhostSpeed) {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+    true
 }
 
 /// What [`clipboard_text`] found: real text, an empty/non-text clipboard, or one another process is
@@ -1484,53 +1501,24 @@ enum ClipText {
     Text(String),
     Empty,
     Busy,
+    TooLarge,
 }
+
+#[cfg(windows)]
+const MAX_GHOST_PASTE_UNITS: usize = 4096;
 
 /// The current clipboard as text (`CF_UNICODETEXT`). Retries the open briefly so a momentary
 /// contention reads as [`ClipText::Busy`] rather than a false [`ClipText::Empty`].
 #[cfg(windows)]
 fn clipboard_text() -> ClipText {
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, OpenClipboard,
-    };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-    const CF_UNICODETEXT: u32 = 13;
-    // Serialize this process's clipboard window against every other clipboard user — see
-    // `crate::clipboard` for why there is exactly one process-wide lock.
-    let _guard = crate::clipboard::clipboard_guard();
-    unsafe {
-        // A clipboard manager / RDP / a browser can hold the clipboard for a few ms — retry before
-        // giving up so we don't misreport contention as "empty".
-        let mut opened = false;
-        for _ in 0..10 {
-            if OpenClipboard(std::ptr::null_mut()) != 0 {
-                opened = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+    match crate::clipboard::read_unicodetext(9, Some(2 * (MAX_GHOST_PASTE_UNITS + 1)), None) {
+        crate::clipboard::ClipboardText::Text(s) if s.encode_utf16().count() > MAX_GHOST_PASTE_UNITS => {
+            ClipText::TooLarge
         }
-        if !opened {
-            return ClipText::Busy;
-        }
-        let h = GetClipboardData(CF_UNICODETEXT);
-        let out = if h.is_null() {
-            ClipText::Empty
-        } else {
-            let p = GlobalLock(h.cast()) as *const u16;
-            if p.is_null() {
-                ClipText::Empty
-            } else {
-                let mut len = 0;
-                while *p.add(len) != 0 {
-                    len += 1;
-                }
-                let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
-                GlobalUnlock(h.cast());
-                ClipText::Text(s)
-            }
-        };
-        CloseClipboard();
-        out
+        crate::clipboard::ClipboardText::Text(s) => ClipText::Text(s),
+        crate::clipboard::ClipboardText::Busy => ClipText::Busy,
+        crate::clipboard::ClipboardText::Empty => ClipText::Empty,
+        crate::clipboard::ClipboardText::TooLarge => ClipText::TooLarge,
     }
 }
 
@@ -2084,18 +2072,22 @@ pub(crate) fn macro_type_text(text: &str) -> String {
     }
 }
 
-pub(crate) fn macro_type_ghost(text: &str, speed: &str) -> String {
+pub(crate) fn macro_type_ghost(text: &str, speed: &str, authorized: impl Fn() -> bool) -> String {
     if !input_armed() {
         return "[disarmed]".into();
     }
     #[cfg(windows)]
     {
-        ghost_type(text, GhostSpeed::parse(speed));
-        "ok".into()
+        let Some(epoch) = crate::safety::InputEpoch::capture() else { return "[disarmed]".into() };
+        if ghost_type(text, GhostSpeed::parse(speed), || epoch.is_current() && authorized()) {
+            "ok".into()
+        } else {
+            "[disarmed]".into()
+        }
     }
     #[cfg(not(windows))]
     {
-        let _ = (text, speed);
+        let _ = (text, speed, authorized);
         "[unsupported]".into()
     }
 }

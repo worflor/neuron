@@ -9,13 +9,48 @@
 
 use crate::encode::dequantize;
 use crate::predict::{from_complex, predict_all, to_complex};
-use crate::segment::undo_pairing;
+use crate::segment::{is_permutation, undo_pairing};
 use crate::types::{Block, Mode, Packet, SEED_COUNT};
 
 /// Decode a single block back to a trajectory segment \[length × dim\]. `micro_size` is the
 /// packet's `micro_block`, the sub-block span the encoder fitted its micro oscillators over.
+///
+/// Panics if the block has inconsistent dimensions or arrays. Use [`try_decode_block`] to
+/// check caller-provided blocks.
 #[must_use]
 pub fn decode_block(block: &Block, dim: usize, micro_size: usize) -> Vec<f32> {
+    try_decode_block(block, dim, micro_size).expect("invalid block shape")
+}
+
+/// Decode a caller-provided block or return `None` if its dimensions or arrays are inconsistent.
+#[must_use]
+pub fn try_decode_block(block: &Block, dim: usize, micro_size: usize) -> Option<Vec<f32>> {
+    if dim == 0 || !dim.is_multiple_of(2) || !valid_block_shape(block, dim, micro_size) {
+        return None;
+    }
+    Some(decode_valid_block(block, dim, micro_size))
+}
+
+fn valid_block_shape(block: &Block, dim: usize, micro_size: usize) -> bool {
+    let p = dim / 2;
+    if block.length.checked_mul(dim) != Some(block.residuals.len())
+        || block.seed1.len() != dim || block.seed2.len() != dim
+    {
+        return false;
+    }
+    if matches!(block.mode, Mode::Cascaded | Mode::Linear)
+        && (block.macro_k.len() != p || block.macro_g.len() != p || block.scales.len() != p
+            || block.residuals.len() / 2 > isize::MAX as usize / std::mem::size_of::<num_complex::Complex64>())
+    {
+        return false;
+    }
+    block.mode != Mode::Cascaded
+        || (block.micro_ks.len() == block.micro_gs.len()
+            && block.micro_ks.len() <= block.length.div_ceil(micro_size.max(1))
+            && block.micro_ks.iter().chain(&block.micro_gs).all(|coeffs| coeffs.len() == p))
+}
+
+fn decode_valid_block(block: &Block, dim: usize, micro_size: usize) -> Vec<f32> {
     let length = block.length;
     let p = dim / 2;
 
@@ -102,17 +137,34 @@ pub fn decode_block(block: &Block, dim: usize, micro_size: usize) -> Vec<f32> {
 }
 
 /// Decode a full Packet back to trajectory \[T × D\].
+///
+/// Panics if the packet has an invalid shape. Use [`try_decode`] to check caller-provided packets.
 #[must_use]
 pub fn decode(packet: &Packet) -> Vec<f32> {
+    try_decode(packet).expect("invalid packet shape")
+}
+
+/// Decode a caller-provided packet or return `None` for inconsistent dimensions, pairing, or blocks.
+#[must_use]
+pub fn try_decode(packet: &Packet) -> Option<Vec<f32>> {
+    let dim = packet.dim;
+    let values = packet.length.checked_mul(dim)?;
+    if (packet.length != 0 && (dim == 0 || !dim.is_multiple_of(2)))
+        || values > isize::MAX as usize / std::mem::size_of::<f32>()
+        || packet.pairs != dim / 2 || !is_permutation(&packet.pairing, dim)
+        || !packet.has_block_coverage()
+        || !packet.blocks.iter().all(|block| valid_block_shape(block, dim, packet.micro_block))
+    {
+        return None;
+    }
     if packet.length == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
 
-    let dim = packet.dim;
-    let mut out = vec![0.0_f32; packet.length * dim];
+    let mut out = vec![0.0_f32; values];
 
     for blk in &packet.blocks {
-        let decoded = decode_block(blk, dim, packet.micro_block);
+        let decoded = decode_valid_block(blk, dim, packet.micro_block);
         let start = blk.start * dim;
         let end = start + blk.length * dim;
         out[start..end].copy_from_slice(&decoded[..blk.length * dim]);
@@ -127,7 +179,7 @@ pub fn decode(packet: &Packet) -> Vec<f32> {
     }
 
     // Undo pairing to restore original dimension order
-    undo_pairing(&out, packet.length, dim, &packet.pairing)
+    Some(undo_pairing(&out, packet.length, dim, &packet.pairing))
 }
 
 #[cfg(test)]
@@ -146,6 +198,33 @@ mod tests {
         let blk = encode_block(&data, &seed1, &seed2, 2, dim, 4);
         let decoded = decode_block(&blk, dim, 4);
         assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn checked_decode_rejects_inconsistent_in_memory_packets() {
+        let packet = encode(&[1.0, 2.0], 1, 2, None);
+        assert_eq!(try_decode(&packet), Some(vec![1.0, 2.0]));
+
+        let mut changed = packet.clone();
+        changed.pairing = vec![1, 1];
+        assert!(try_decode(&changed).is_none());
+
+        let mut changed = packet.clone();
+        changed.blocks[0].start = 1;
+        assert!(try_decode(&changed).is_none());
+
+        let mut changed = packet;
+        let _ = changed.blocks[0].residuals.pop();
+        assert!(try_decode(&changed).is_none());
+        assert!(try_decode_block(&changed.blocks[0], 2, 4).is_none());
+    }
+
+    #[test]
+    fn checked_decode_rejects_inconsistent_cascaded_arrays() {
+        let mut packet = encode(&[1.0, 2.0], 1, 2, None);
+        packet.blocks[0].mode = Mode::Cascaded;
+        packet.blocks[0].micro_ks.push(vec![num_complex::Complex64::ZERO]);
+        assert!(try_decode(&packet).is_none());
     }
 
     #[test]

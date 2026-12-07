@@ -80,13 +80,25 @@ function Test-LimitedStartupTask($task, $exe) {
         $task.Principal.RunLevel -eq 'Limited' -and
         $task.Principal.LogonType -eq 'Interactive' -and
         $principalSid -eq $identity.User.Value -and
-        $task.Settings.ExecutionTimeLimit -eq 'PT0S'
+        $task.Settings.ExecutionTimeLimit -eq 'PT0S' -and
+        $null -ne $task.Settings.Priority -and
+        $task.Settings.Priority -le 4
 }
 
 function Get-ReleaseLaunchMode($task, $exe, $useAtStartup) {
     if ($useAtStartup) { return 'register' }
     if (Test-LimitedStartupTask $task $exe) { return 'task' }
     return 'direct'
+}
+
+function Register-LimitedStartupTask($taskName, $exe) {
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $action = New-ScheduledTaskAction -Execute $exe -Argument '--tray' -WorkingDirectory (Split-Path -Parent $exe)
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $trigger.Delay = 'PT15S'
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -Priority 4 -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
 }
 
 function Get-ReleaseProcesses {
@@ -195,17 +207,10 @@ if (-not $NoRelaunch) {
     $task = Get-StartupTask
     $launchMode = Get-ReleaseLaunchMode $task $AppExe $UseAtStartup
     if ($launchMode -eq 'register') {
-        $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-        $dir = Split-Path -Parent $AppExe
         if ($task.TaskName -ne $TaskName -or -not (Test-LimitedStartupTask $task $AppExe)) {
             Write-Step 'Repairing the limited startup task'
-            $action = New-ScheduledTaskAction -Execute $AppExe -Argument '--tray' -WorkingDirectory $dir
-            $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
-            $trigger.Delay = 'PT15S'
-            $limited = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-            $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
             try {
-                Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $limited -Settings $settings -Force -ErrorAction Stop | Out-Null
+                Register-LimitedStartupTask $TaskName $AppExe
             } catch {
                 throw "could not replace the old startup task with a limited task: $_. Remove the old task with administrator permission, then retry."
             }

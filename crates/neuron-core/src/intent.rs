@@ -11,7 +11,7 @@
 
 use crate::action::Intent;
 use crate::capability as cap;
-use crate::device::DeviceSession;
+use crate::device::{Device, DeviceSession};
 use crate::profile::{self, Profile};
 
 pub trait ProfileCursor {
@@ -73,6 +73,43 @@ pub fn run_shared_intent_observe(
     cursor: &mut impl ProfileCursor,
     intent: &Intent,
     cause: crate::dpi_origin::Cause,
+    on_profile_applied: impl FnMut(&crate::profile::ApplyReport),
+) -> Option<String> {
+    run_intent(devices, cursor, intent, cause, None, on_profile_applied)
+}
+
+/// Run a firmware button's shared intent. DPI and scroll cycles use the open device that
+/// emitted the press. Profile cycling retains its process-wide settings scope.
+pub fn run_deferred_button_intent(
+    devices: &mut DeviceSession<'_>,
+    cursor: &mut impl ProfileCursor,
+    intent: &Intent,
+    source: &Device,
+) -> Option<String> {
+    run_intent(devices, cursor, intent, crate::dpi_origin::Cause::UserCycled, Some(source), |_| {})
+}
+
+fn with_cycle_device<T>(
+    devices: &mut DeviceSession<'_>,
+    source: Option<&Device>,
+    cmd: &str,
+    mut op: impl FnMut(&Device) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    match source {
+        Some(device) => {
+            anyhow::ensure!(device.def.has_command(cmd), "device has no '{cmd}' command");
+            op(device)
+        }
+        None => devices.with_writable(cmd, op),
+    }
+}
+
+fn run_intent(
+    devices: &mut DeviceSession<'_>,
+    cursor: &mut impl ProfileCursor,
+    intent: &Intent,
+    cause: crate::dpi_origin::Cause,
+    source: Option<&Device>,
     mut on_profile_applied: impl FnMut(&crate::profile::ApplyReport),
 ) -> Option<String> {
     use Intent::{Teleport, Whiteboard, Knockback, Glance, Summon, Banish, Pin, Kill, Tether, Dial, Control, Echo, DpiSet, DpiCycle, ScrollStageCycle, GameMode, ProfileSwitch, ProfileCycle, LightingLayer, Undo};
@@ -122,7 +159,7 @@ pub fn run_shared_intent_observe(
             let profile_stages: Vec<u16> = Profile::load(&cursor.active_profile())
                 .map(|p| p.dpi_stages)
                 .unwrap_or_default();
-            let result = devices.with_writable("set_dpi", |d| {
+            let result = with_cycle_device(devices, source, "set_dpi", |d| {
                 let stages = if profile_stages.is_empty() {
                     crate::writes::read_persisted_dpi_stages(d)
                 } else {
@@ -146,7 +183,7 @@ pub fn run_shared_intent_observe(
             // Current stage and enabled count both come from the device: the firmware walks the
             // stage itself in normal mode, so a host-side cursor goes stale and then asks for a
             // stage the device rejects on every press.
-            match devices.with_writable("set_scroll_stage", |d| {
+            match with_cycle_device(devices, source, "set_scroll_stage", |d| {
                 let (from, to, count) = crate::writes::cycle_device_scroll_stage(d, dir.step())?;
                 Ok((d.pid, from, to, count))
             }) {

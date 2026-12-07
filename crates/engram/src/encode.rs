@@ -12,7 +12,7 @@
 
 use crate::fit::fit_all;
 use crate::predict::{compute_pair_rms, energy, from_complex, predict_all, to_complex};
-use crate::segment::{apply_pairing, derive_block_sizes, derive_pairing, segment};
+use crate::segment::{apply_pairing, derive_block_sizes, derive_pairing, is_permutation, segment};
 use crate::types::{
     Block, LINEAR_G, LINEAR_K, MACHINE_EPS, MIN_BLOCK, Mode, Packet, SEED_COUNT, STATIC_G, STATIC_K,
 };
@@ -97,6 +97,8 @@ pub fn dequantize(quant: &[f32], scales: &[f32], length: usize, dim: usize) -> V
 ///
 /// Tries Cascaded (macro + micro oscillators) and Linear (constant velocity),
 /// picks the mode with lower residual energy. Static and Raw are early exits.
+///
+/// Panics on a dimension or slice shape that cannot describe the requested block.
 #[must_use]
 pub fn encode_block(
     data: &[f32],  // [length × dim] row-major
@@ -106,35 +108,51 @@ pub fn encode_block(
     dim: usize,
     micro_size: usize,
 ) -> Block {
+    assert!(dim > 0 && dim.is_multiple_of(2), "block dimension must be positive and even");
+    let values = length.checked_mul(dim).expect("block shape overflows");
+    let data = data.get(..values).expect("block input is shorter than its shape");
+    let seed1 = seed1.get(..dim).expect("block seed1 is shorter than its dimension");
+    let seed2 = seed2.get(..dim).expect("block seed2 is shorter than its dimension");
+    let micro_size = micro_size.max(1);
     let p = dim / 2;
     let signal_energy = energy(data);
 
-    // --- RAW fallback ---
-    if length < SEED_COUNT + 1 {
-        return Block {
-            mode: Mode::Raw,
-            start: 0,
-            length,
-            macro_k: vec![Complex64::ZERO; p],
-            macro_g: vec![Complex64::ZERO; p],
-            micro_ks: Vec::new(),
-            micro_gs: Vec::new(),
-            residuals: data.to_vec(),
-            seed1: seed1.to_vec(),
-            seed2: seed2.to_vec(),
-            scales: vec![0.0; p],
-            pair_rms: None,
-            signal_energy,
-            residual_energy: signal_energy,
-            macro_capture: 0.0,
-            micro_capture: 0.0,
-        };
+    let raw = || Block {
+        mode: Mode::Raw,
+        start: 0,
+        length,
+        macro_k: vec![Complex64::ZERO; p],
+        macro_g: vec![Complex64::ZERO; p],
+        micro_ks: Vec::new(),
+        micro_gs: Vec::new(),
+        residuals: data.to_vec(),
+        seed1: seed1.to_vec(),
+        seed2: seed2.to_vec(),
+        scales: vec![0.0; p],
+        pair_rms: None,
+        signal_energy,
+        residual_energy: signal_energy,
+        macro_capture: 0.0,
+        micro_capture: 0.0,
+    };
+    if length <= SEED_COUNT || !signal_energy.is_finite()
+        || seed1.iter().chain(seed2).any(|v| !v.is_finite())
+    {
+        return raw();
     }
 
-    // --- STATIC detection ---
+    // The decoder holds the preceding seed, which may differ after a transition.
     let signal_scale_sq = signal_energy / (length * dim) as f64;
+    let static_threshold = MACHINE_EPS * signal_scale_sq.max(MACHINE_EPS);
     let variance = compute_variance(data, length, dim);
-    if variance < MACHINE_EPS * signal_scale_sq.max(MACHINE_EPS) {
+    if variance < static_threshold {
+        let hold_error = data.iter().zip(seed1.iter().cycle()).map(|(&value, &previous)| {
+            let diff = f64::from(value) - f64::from(previous);
+            diff * diff
+        }).sum::<f64>() / values as f64;
+        if hold_error >= static_threshold {
+            return raw();
+        }
         return Block {
             mode: Mode::Static,
             start: 0,
@@ -248,7 +266,10 @@ pub fn encode_block(
     let linear_energy = energy(&linear_resid);
 
     // --- MODE SELECTION ---
-    if cascaded_energy <= linear_energy {
+    if !cascaded_energy.is_finite() && !linear_energy.is_finite() {
+        return raw();
+    }
+    if cascaded_energy.is_finite() && (!linear_energy.is_finite() || cascaded_energy <= linear_energy) {
         let pair_rms = compute_pair_rms(&cascaded_resid, length, dim);
         let (quant, scales) = quantize(&cascaded_resid, length, dim);
         let quant_energy = energy(&quant); // approx, not dequantized
@@ -328,6 +349,9 @@ fn compute_variance(data: &[f32], length: usize, dim: usize) -> f64 {
 /// Encode a full trajectory into a Packet.
 ///
 /// The main entry point: pairing → segmentation → block encoding → assembly.
+///
+/// Derives a pairing if the supplied indices do not form a permutation.
+/// Panics if a nonempty trajectory has an invalid dimension or insufficient samples.
 #[must_use]
 pub fn encode(
     trajectory: &[f32], // [T × D] row-major
@@ -350,9 +374,13 @@ pub fn encode(
         };
     }
 
+    assert!(dim > 0 && dim.is_multiple_of(2), "trajectory dimension must be positive and even");
+    let values = t.checked_mul(dim).expect("trajectory shape overflows");
+    let trajectory = trajectory.get(..values).expect("trajectory input is shorter than its shape");
+
     // Derive or use given pairing
     let owned_pairing;
-    let pair_ref = if let Some(p) = pairing { p } else {
+    let pair_ref = if let Some(p) = pairing.filter(|p| is_permutation(p, dim)) { p } else {
         owned_pairing = derive_pairing(trajectory, t, dim);
         &owned_pairing
     };
@@ -544,6 +572,23 @@ mod tests {
         assert_eq!(packet.length, 1);
         assert_eq!(packet.blocks.len(), 1);
         assert_eq!(packet.blocks[0].mode, Mode::Raw);
+    }
+
+    #[test]
+    fn bad_pairing_is_derived_and_non_finite_blocks_use_raw_samples() {
+        let w = [1.0, 2.0, f32::NAN, 4.0, 5.0, 6.0];
+        let packet = encode(&w, 3, 2, Some(&[2, 0]));
+        assert_eq!(packet.pairing, [0, 1]);
+        assert_eq!(packet.blocks[0].mode, Mode::Raw);
+        assert!(packet.blocks[0].residuals.iter().zip(w).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    #[test]
+    fn held_value_change_at_a_block_boundary_preserves_new_samples() {
+        let data = [3.25; 8];
+        let block = encode_block(&data, &[1.0; 2], &[1.0; 2], 4, 2, 4);
+        assert_eq!(crate::decode::decode_block(&block, 2, 4), data);
+        assert_eq!(block.seed1, [1.0; 2]);
     }
 
     #[test]

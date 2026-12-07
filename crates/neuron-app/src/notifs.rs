@@ -206,11 +206,24 @@ struct Slot {
 /// while any note is alive, advancing phases + easing each slot's animation, and pushes the whole
 /// slot list to the overlay each tick (which renders it). The AUDIO cue fires per note exactly as
 /// before (a coalesce still plays its tone).
+const OVERLAY_IDLE_DROP: Duration = Duration::from_secs(12);
+
+/// How long [`run`] may stay blocked before dropping an idle [`SpellOverlay`], if any.
+fn overlay_idle_wait(has_overlay: bool, empty_since: Option<Instant>, now: Instant) -> Option<Duration> {
+    if !has_overlay {
+        return None;
+    }
+    let Some(since) = empty_since else {
+        return Some(OVERLAY_IDLE_DROP);
+    };
+    Some(OVERLAY_IDLE_DROP.saturating_sub(now.saturating_duration_since(since)))
+}
+
 pub fn run(rx: Receiver<Note>) {
-    // The card overlay is created lazily; the audio engine opens its output stream once up front
-    // (silent until struck). Either may be absent — no audio device, or notifications off — and both
-    // paths then degrade to no-ops.
+    // The card overlay is created lazily and dropped after OVERLAY_IDLE_DROP idle; the audio
+    // engine opens its output stream once up front (silent until struck).
     let mut overlay: Option<crate::overlay::SpellOverlay> = None;
+    let mut empty_since: Option<Instant> = None;
     let mut sound = SoundEngine::new(crate::prefs::notif_volume());
     let mut music = Music::new();
     let mut slots: Vec<Slot> = Vec::new();
@@ -218,16 +231,24 @@ pub fn run(rx: Receiver<Note>) {
     let mut last_tick: Option<Instant> = None; // the reflow spring's dt anchor (reset while idle)
 
     loop {
-        // No live cards → BLOCK until the next note (zero idle cost). With cards alive, wait only a
-        // tick so the animation advances even between notes.
+        // No live cards → wait at most until the idle overlay should be dropped, then block on
+        // `rx.recv()` with zero wakeups.
         let recv = if slots.is_empty() {
-            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            match overlay_idle_wait(overlay.is_some(), empty_since, Instant::now()) {
+                Some(d) if d.is_zero() => {
+                    overlay = None;
+                    empty_since = None;
+                    rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                }
+                Some(rem) => rx.recv_timeout(rem),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            }
         } else {
             rx.recv_timeout(TICK)
         };
         match recv {
             Ok(n) => handle_note(&mut slots, &mut sound, &mut music, n),
-            Err(RecvTimeoutError::Timeout) => {} // just tick
+            Err(RecvTimeoutError::Timeout) => {} // just tick or drop idle overlay
             Err(RecvTimeoutError::Disconnected) => return,
         }
         // drain any other notes already queued (a burst) before we tick/animate, so a flood
@@ -244,13 +265,21 @@ pub fn run(rx: Receiver<Note>) {
             if !pushed_empty {
                 if let Some(ov) = overlay.as_ref() {
                     ov.end(); // the stack emptied — fade the overlay out.
+                    empty_since = Some(Instant::now());
                 }
                 pushed_empty = true;
+            }
+            if overlay_idle_wait(overlay.is_some(), empty_since, Instant::now())
+                .is_some_and(|d| d.is_zero())
+            {
+                overlay = None;
+                empty_since = None;
             }
             last_tick = None; // start the spring fresh on the next card (no catapult from idle)
             continue;
         }
         pushed_empty = false;
+        empty_since = None;
         // THE REAL ANCHOR — pass the user's ACTUAL (nx, ny) fractions to the overlay (NOT a snapped
         // corner). The overlay centres the column block on `nx` (clamped on-screen) and grows it from
         // `ny` (top half → down, bottom half → up), so a centre placement renders centred and a corner
@@ -1515,5 +1544,24 @@ mod tests {
         let crit_floor = crit.iter().map(|n| n.1).fold(f32::INFINITY, f32::min);
         assert!(crit_floor >= low_floor, "critical is at least as hard as low");
         assert!(crit.len() >= low.len(), "critical is at least as insistent as low");
+    }
+
+    #[test]
+    fn idle_overlay_drops_only_after_idle_duration() {
+        let now = Instant::now();
+        assert_eq!(overlay_idle_wait(false, None, now), None);
+        assert_eq!(
+            overlay_idle_wait(false, Some(now), now + OVERLAY_IDLE_DROP),
+            None
+        );
+        assert_eq!(overlay_idle_wait(true, None, now), Some(OVERLAY_IDLE_DROP));
+        assert_eq!(
+            overlay_idle_wait(true, Some(now), now + Duration::from_secs(5)),
+            Some(OVERLAY_IDLE_DROP.saturating_sub(Duration::from_secs(5)))
+        );
+        assert_eq!(
+            overlay_idle_wait(true, Some(now), now + OVERLAY_IDLE_DROP),
+            Some(Duration::ZERO)
+        );
     }
 }

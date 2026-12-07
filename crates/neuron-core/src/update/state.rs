@@ -8,7 +8,9 @@
 
 use super::client::LatestRelease;
 use serde::{Deserialize, Serialize};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dismissal {
@@ -26,6 +28,12 @@ pub struct Pending {
     /// Where the handoff writes its exit code, when it can.
     #[serde(default)]
     pub outcome: String,
+    /// The installer uses a per-attempt lease to keep an early launch from clearing this record.
+    #[serde(default)]
+    pub leased: bool,
+    /// The target's probation becomes active only when the target launches.
+    #[serde(default)]
+    pub next_probation: Option<Probation>,
 }
 
 /// A freshly installed version that has not yet run long enough to count as healthy.
@@ -37,6 +45,12 @@ pub struct Probation {
     pub kept: String,
     /// Launches of `version` that have not exited cleanly or proved themselves.
     pub starts: u32,
+    /// Identifies the restore work directory across retries.
+    #[serde(default)]
+    pub restore: Option<u128>,
+    /// Package files absent before the update, with their installed SHA-256.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub introduced: std::collections::BTreeMap<String, String>,
 }
 
 /// A version that failed probation and was replaced by the one before it.
@@ -48,6 +62,8 @@ pub struct RolledBack {
     pub crash_log: String,
     #[serde(default)]
     pub kept: String,
+    #[serde(default)]
+    pub confirmed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,21 +151,12 @@ impl State {
         dir(run_root).join("state.json")
     }
 
-    /// Take the launch guard's fields from `disk`. The guard (probation, a rollback notice, the
-    /// version to skip) writes the record outside the running updater, which holds its own copy:
-    /// saving that copy whole would restore what the guard had cleared.
-    pub fn adopt_guard(&mut self, disk: &State) {
-        self.probation.clone_from(&disk.probation);
-        self.rolled_back.clone_from(&disk.rolled_back);
-        self.skip.clone_from(&disk.skip);
-    }
-
     /// Never fails: a missing or unreadable record is a fresh one.
     pub fn load(run_root: &Path) -> Self {
         std::fs::read(Self::path(run_root)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
-    pub fn save(&self, run_root: &Path) -> std::io::Result<()> {
+    pub(super) fn save(&self, run_root: &Path) -> std::io::Result<()> {
         let path = Self::path(run_root);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -157,6 +164,70 @@ impl State {
         let body = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         crate::salvage::atomic_write(&path, &body)
     }
+
+    /// Read and change the latest record under the same cross-process lock as rollback.
+    /// A prepared rollback owns the record until the helper commits or the launch guard retries.
+    pub fn edit<T, E>(run_root: &Path, edit: impl FnOnce(&mut Self) -> Result<T, E>) -> Result<(T, Self), E>
+    where E: From<io::Error> {
+        let start = Instant::now();
+        let _lock = loop {
+            match try_lock(run_root) {
+                Ok(lock) => break lock,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && start.elapsed() < Duration::from_secs(2) =>
+                    std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let mut latest = Self::load(run_root);
+        if latest.probation.as_ref().is_some_and(|p| p.restore.is_some()) {
+            return Err(io::Error::other("a rollback is pending").into());
+        }
+        let before = latest.clone();
+        let result = edit(&mut latest)?;
+        if latest != before {
+            latest.save(run_root)?;
+        }
+        Ok((result, latest))
+    }
+
+    /// Publish a check only if no other check has changed the cache during the request.
+    pub fn merge_check(&mut self, before: &Self, checked: &Self) {
+        if self.etag == before.etag && self.release == before.release && self.last_check == before.last_check
+            && self.failures == before.failures && self.retry_at == before.retry_at
+        {
+            self.etag.clone_from(&checked.etag);
+            self.release.clone_from(&checked.release);
+            self.last_check = checked.last_check;
+            self.failures = checked.failures;
+            self.retry_at = checked.retry_at;
+        }
+    }
+}
+
+pub(super) fn try_lock(run_root: &Path) -> io::Result<std::fs::File> {
+    let work = dir(run_root).join("restore");
+    std::fs::create_dir_all(&work)?;
+    try_lock_file(&work.join("restore.lock"))
+}
+
+pub(super) fn try_lock_file(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let file = options.open(path).map_err(|e| {
+        #[cfg(windows)]
+        if e.raw_os_error() == Some(32) {
+            return io::Error::new(io::ErrorKind::WouldBlock, e);
+        }
+        e
+    })?;
+    #[cfg(not(windows))]
+    file.try_lock().map_err(io::Error::from)?;
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -168,19 +239,42 @@ mod tests {
         let root = std::env::temp_dir().join(format!("neuron-update-state-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(State::load(&root), State::default());
-        let s = State { etag: Some("\"abc\"".into()), failures: 2, pending: Some(Pending { from: "0.1.7".into(), to: "0.1.8".into(), started: 5, outcome: String::new() }), ..State::default() };
+        let s = State { etag: Some("\"abc\"".into()), failures: 2, pending: Some(Pending { from: "0.1.7".into(), to: "0.1.8".into(), started: 5, ..Pending::default() }), ..State::default() };
         s.save(&root).unwrap();
         assert_eq!(State::load(&root), s);
         std::fs::write(State::path(&root), b"{not json").unwrap();
         assert_eq!(State::load(&root), State::default());
-        // the updater's copy, saved after the guard cleared a rollback, keeps it cleared
-        let mut ours = State { rolled_back: Some(RolledBack { from: "0.1.8".into(), to: "0.1.7".into(), crash_log: String::new(), kept: String::new() }), failures: 3, ..State::default() };
-        ours.adopt_guard(&State::default());
-        assert!(ours.rolled_back.is_none() && ours.failures == 3);
         assert_eq!(Live::load(&root), None);
         let live = Live { phase: "downloading".into(), version: "0.1.8".into(), progress: 0.5, enabled: true, at_ms: 9, ..Live::default() };
         live.save(&root).unwrap();
         assert_eq!(Live::load(&root), Some(live));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_late_check_preserves_the_newer_check_and_install_record() {
+        let root = std::env::temp_dir().join(format!("neuron-update-check-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let slow_before = State::load(&root);
+        let mut slow = slow_before.clone();
+        slow.last_check = Some(10);
+        slow.etag = Some("slow".into());
+        let pending = Pending { from: "1.0.0".into(), to: "2.0.0".into(), ..Pending::default() };
+        let (_, after) = State::edit(&root, |st| -> io::Result<_> {
+            st.pending = Some(pending.clone());
+            st.greeted = Some("1.0.0".into());
+            Ok(())
+        }).unwrap();
+        let mut fast = after.clone();
+        fast.last_check = Some(11);
+        fast.etag = Some("fast".into());
+        State::edit(&root, |st| -> io::Result<_> { st.merge_check(&after, &fast); Ok(()) }).unwrap();
+        State::edit(&root, |st| -> io::Result<_> { st.merge_check(&slow_before, &slow); Ok(()) }).unwrap();
+        let latest = State::load(&root);
+        assert_eq!(latest.last_check, Some(11));
+        assert_eq!(latest.etag.as_deref(), Some("fast"));
+        assert_eq!(latest.pending, Some(pending));
+        assert_eq!(latest.greeted.as_deref(), Some("1.0.0"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

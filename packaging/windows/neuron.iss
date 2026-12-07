@@ -297,7 +297,7 @@ begin
     ' -Argument ''--tray'' -WorkingDirectory ' + PowerShellLiteral(AppDir) + ';' +
     '$trigger=New-ScheduledTaskTrigger -AtLogOn -User $user;$trigger.Delay=''PT15S'';' +
     '$principal=New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited;' +
-    '$settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) ' +
+    '$settings=New-ScheduledTaskSettingsSet -Priority 4 -ExecutionTimeLimit ([TimeSpan]::Zero) ' +
     '-MultipleInstances IgnoreNew -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries;' +
     'Register-ScheduledTask -TaskName ''Neuron'' -Action $action -Trigger $trigger ' +
     '-Principal $principal -Settings $settings -Force|Out-Null"';
@@ -463,10 +463,20 @@ begin
     Log('Neuron tray relaunch failed with exit code ' + IntToStr(ResultCode));
 end;
 
+procedure WriteUpdaterOutcome(Code: Integer);
+var
+  Outcome: String;
+begin
+  Outcome := ExpandConstant('{param:NEURONOUTCOME|}');
+  if (Outcome <> '') and (not SaveStringToFile(Outcome, IntToStr(Code), False)) then
+    Log('Could not record the updater outcome');
+end;
+
 procedure RestoreFailedSetupState();
 begin
   if (not PreserveOtherCopy) and RestoreAutostart and (not RegisterLimitedAutostartTask()) then
     Log('Could not restore the limited startup task after setup stopped');
+  WriteUpdaterOutcome(1);
   RestartInstalledTray();
 end;
 
@@ -616,6 +626,7 @@ begin
     RaiseException('Neuron setup could not remove its disabled startup task.');
   end;
   CompletedInstall := True;
+  WriteUpdaterOutcome(0);
   RestartInstalledTray();
 end;
 

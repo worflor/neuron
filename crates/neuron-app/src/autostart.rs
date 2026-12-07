@@ -6,6 +6,68 @@
 //! are user-writable, so its `RunLevel` must never be HighestAvailable. The old task name is
 //! recognized only long enough to migrate it without losing the user's autostart choice.
 
+use std::io::{Read, Seek, SeekFrom};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const CHILD_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_CAPTURE_BYTES: u64 = 1024 * 1024;
+
+/// Run scheduler helpers with file-backed output so descendants cannot keep a pipe open and
+/// strand startup. A hung helper is terminated after a fixed bound.
+fn run_bounded(command: &mut Command) -> Result<Output, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stem = format!("neuron-autostart-{}-{id}", std::process::id());
+    let out_path = std::env::temp_dir().join(format!("{stem}.out"));
+    let err_path = std::env::temp_dir().join(format!("{stem}.err"));
+    let open_capture = |path: &std::path::Path| {
+        std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)
+    };
+    let out = open_capture(&out_path).map_err(|e| e.to_string())?;
+    let err = match open_capture(&err_path) {
+        Ok(file) => file,
+        Err(e) => {
+            drop(out);
+            let _ = std::fs::remove_file(out_path);
+            return Err(e.to_string());
+        }
+    };
+    let result = (|| {
+        let read_capture = |mut file: std::fs::File| -> std::io::Result<Vec<u8>> {
+            file.seek(SeekFrom::Start(0))?;
+            let mut bytes = Vec::new();
+            file.take(MAX_CAPTURE_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_CAPTURE_BYTES {
+                return Err(std::io::Error::other("scheduler helper output exceeds 1 MiB"));
+            }
+            Ok(bytes)
+        };
+        let mut child = command.stdout(Stdio::from(out.try_clone().map_err(|e| e.to_string())?))
+            .stderr(Stdio::from(err.try_clone().map_err(|e| e.to_string())?)).spawn()
+            .map_err(|e| e.to_string())?;
+        let deadline = Instant::now() + CHILD_TIMEOUT;
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.try_wait();
+                return Err("scheduler helper timed out".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let stdout = read_capture(out).map_err(|e| e.to_string())?;
+        let stderr = read_capture(err).map_err(|e| e.to_string())?;
+        Ok(Output { status, stdout, stderr })
+    })();
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let _ = std::fs::remove_file(out_path);
+    let _ = std::fs::remove_file(err_path);
+    result
+}
+
 #[cfg(windows)]
 const TASK: &str = "Neuron";
 #[cfg(windows)]
@@ -26,17 +88,15 @@ $action = New-ScheduledTaskAction -Execute $env:NEURON_TASK_EXE -Argument '--tra
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 $trigger.Delay = 'PT15S'
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+$settings = New-ScheduledTaskSettingsSet -Priority 4 -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 Register-ScheduledTask -TaskName 'Neuron' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 ";
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = exe.parent().ok_or("exe has no parent directory")?;
-    let output = std::process::Command::new("powershell.exe")
+    let output = run_bounded(std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
         .env("NEURON_TASK_EXE", &exe)
-        .env("NEURON_TASK_DIR", dir)
-        .output()
-        .map_err(|e| e.to_string())?;
+        .env("NEURON_TASK_DIR", dir))?;
     if output.status.success() {
         Ok(())
     } else {
@@ -56,11 +116,9 @@ try {
 }
 Unregister-ScheduledTask -TaskName $env:NEURON_TASK_NAME -Confirm:$false
 ";
-    let output = std::process::Command::new("powershell.exe")
+    let output = run_bounded(std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .env("NEURON_TASK_NAME", name)
-        .output()
-        .map_err(|e| e.to_string())?;
+        .env("NEURON_TASK_NAME", name))?;
     if output.status.success() {
         Ok(())
     } else {
@@ -95,16 +153,14 @@ pub fn migrate_legacy_task() {
 /// eliminate, so it must read as failure everywhere up the chain.
 #[cfg(windows)]
 pub fn reap_legacy_run_key() -> Option<bool> {
-    let present = std::process::Command::new("reg")
-        .args(["query", LEGACY_RUN_KEY, "/v", LEGACY_VALUE])
-        .output()
+    let present = run_bounded(std::process::Command::new("reg")
+        .args(["query", LEGACY_RUN_KEY, "/v", LEGACY_VALUE]))
         .is_ok_and(|o| o.status.success());
     if !present {
         return None;
     }
-    let deleted = std::process::Command::new("reg")
-        .args(["delete", LEGACY_RUN_KEY, "/v", LEGACY_VALUE, "/f"])
-        .output()
+    let deleted = run_bounded(std::process::Command::new("reg")
+        .args(["delete", LEGACY_RUN_KEY, "/v", LEGACY_VALUE, "/f"]))
         .is_ok_and(|o| o.status.success());
     if deleted {
         eprintln!("neuron: removed the retired unelevated Run-key launcher (the task owns startup)");
@@ -121,9 +177,8 @@ pub fn reap_legacy_run_key() -> Option<bool> {
 /// then remove the key. If task registration fails, the key stays.
 #[cfg(windows)]
 pub fn migrate_legacy_run_key() {
-    let present = std::process::Command::new("reg")
-        .args(["query", LEGACY_RUN_KEY, "/v", LEGACY_VALUE])
-        .output()
+    let present = run_bounded(std::process::Command::new("reg")
+        .args(["query", LEGACY_RUN_KEY, "/v", LEGACY_VALUE]))
         .is_ok_and(|o| o.status.success());
     if !present {
         return;
@@ -189,9 +244,8 @@ pub fn set(enabled: bool) -> String {
 /// bytes on others; decode both ways and take whichever parsed.
 #[cfg(windows)]
 fn query_task_xml_named(name: &str) -> Option<String> {
-    let o = std::process::Command::new("schtasks")
-        .args(["/query", "/tn", name, "/xml"])
-        .output()
+    let o = run_bounded(std::process::Command::new("schtasks")
+        .args(["/query", "/tn", name, "/xml"]))
         .ok()?;
     if !o.status.success() {
         return None;
@@ -218,9 +272,9 @@ fn query_task_xml() -> Option<String> {
 
 pub(crate) fn current_user_sid() -> Option<String> {
     const SCRIPT: &str = "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value";
-    let output = std::process::Command::new("powershell.exe")
+    let output = run_bounded(std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .output()
+        )
         .ok()?;
     output
         .status
@@ -232,9 +286,73 @@ pub(crate) fn current_user_sid() -> Option<String> {
 fn task_is_healthy(xml: &str, expected_command: &str, current_sid: &str) -> bool {
     task_xml_is_enabled(xml)
         && !task_xml_is_elevated(xml)
-        && task_xml_command(xml)
-            .is_some_and(|command| command.eq_ignore_ascii_case(expected_command))
+        && task_xml_priority_is_normal(xml)
+        && task_xml_has_expected_launch(xml, expected_command)
         && task_principal_is_current_interactive(xml, current_sid)
+}
+
+fn task_xml_has_expected_launch(xml: &str, expected_command: &str) -> bool {
+    let Some(actions) = xml_block(xml, "Actions") else { return false };
+    let exec_count = actions.match_indices("<Exec").filter(|(i, _)| {
+        actions.as_bytes().get(*i + "<Exec".len()).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+    }).count();
+    exec_count == 1
+        && xml_block(actions, "Exec").is_some_and(|exec| {
+            task_xml_command(exec).is_some_and(|command| command.eq_ignore_ascii_case(expected_command))
+                && xml_element(exec, "Arguments").is_some_and(|args| args.trim() == "--tray")
+        })
+}
+
+fn task_xml_priority_is_normal(xml: &str) -> bool {
+    xml_block(xml, "Settings")
+        .and_then(|settings| xml_element(settings, "Priority"))
+        .and_then(|priority| priority.trim().parse::<u8>().ok())
+        .is_some_and(|priority| priority <= 4)
+}
+
+fn task_needs_priority_repair(xml: &str, expected_command: &str) -> bool {
+    task_xml_is_enabled(xml)
+        && !task_xml_is_elevated(xml)
+        && task_xml_has_expected_launch(xml, expected_command)
+        && !task_xml_priority_is_normal(xml)
+}
+
+/// Give this binary's enabled, limited startup task normal CPU and memory priority.
+#[cfg(windows)]
+pub fn repair_task_priority() {
+    const SCRIPT: &str = r"
+$ErrorActionPreference = 'Stop'
+$task = Get-ScheduledTask -TaskName 'Neuron' -TaskPath '\'
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = [string]$task.Principal.UserId
+if ($principal -notlike 'S-1-*') {
+    $principal = ([Security.Principal.NTAccount]::new($principal)).Translate([Security.Principal.SecurityIdentifier]).Value
+}
+if ($principal -ne $identity.User.Value -or $task.Principal.LogonType -ne 'Interactive' -or
+    $task.Principal.RunLevel -ne 'Limited' -or -not $task.Settings.Enabled -or
+    $task.Settings.Priority -le 4 -or @($task.Actions).Count -ne 1 -or
+    $task.Actions[0].Execute -ne $env:NEURON_TASK_EXE -or $task.Actions[0].Arguments -ne '--tray' -or
+    -not ($task.Triggers | Where-Object { $_.Enabled -and $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' })) {
+    return
+}
+$task.Settings.Priority = 4
+$updated = Set-ScheduledTask -TaskName 'Neuron' -TaskPath '\' -Settings $task.Settings
+if ($updated.Settings.Priority -ne 4) { throw 'scheduled task priority did not update' }
+";
+    let Some(xml) = query_task_xml() else { return };
+    let Some(exe) = std::env::current_exe().ok() else { return };
+    if !task_needs_priority_repair(&xml, &exe.to_string_lossy()) {
+        return;
+    }
+    match run_bounded(std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env("NEURON_TASK_EXE", exe))
+    {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => eprintln!("neuron: could not repair autostart task priority: {}",
+            String::from_utf8_lossy(&output.stderr).trim()),
+        Err(err) => eprintln!("neuron: could not repair autostart task priority: {err}"),
+    }
 }
 
 fn task_xml_is_enabled(xml: &str) -> bool {
@@ -315,9 +433,9 @@ mod tests {
     const SID: &str = "S-1-5-21-100-200-300-1001";
     const HEALTHY_TASK: &str = r#"<Task>
   <Principals><Principal id="Author"><UserId>S-1-5-21-100-200-300-1001</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
-  <Settings><Enabled>true</Enabled></Settings>
+  <Settings><Enabled>true</Enabled><Priority>4</Priority></Settings>
   <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>
-  <Actions><Exec><Command>C:\Neuron\neuron-app.exe</Command></Exec></Actions>
+  <Actions><Exec><Command>C:\Neuron\neuron-app.exe</Command><Arguments>--tray</Arguments></Exec></Actions>
 </Task>"#;
 
     #[test]
@@ -363,5 +481,43 @@ mod tests {
             r"C:\Other\neuron-app.exe",
             SID
         ));
+    }
+
+    #[test]
+    fn task_health_requires_normal_priority_and_detects_repairable_tasks() {
+        let missing_priority = HEALTHY_TASK.replace("<Priority>4</Priority>", "");
+        let below_normal = HEALTHY_TASK.replace("<Priority>4</Priority>", "<Priority>7</Priority>");
+        let above_normal = HEALTHY_TASK.replace("<Priority>4</Priority>", "<Priority>3</Priority>");
+
+        assert!(!task_is_healthy(&missing_priority, r"C:\Neuron\neuron-app.exe", SID));
+        assert!(!task_is_healthy(&below_normal, r"C:\Neuron\neuron-app.exe", SID));
+        assert!(task_is_healthy(&above_normal, r"C:\Neuron\neuron-app.exe", SID));
+
+        assert!(task_needs_priority_repair(&missing_priority, r"C:\Neuron\neuron-app.exe"));
+        assert!(task_needs_priority_repair(&below_normal, r"C:\Neuron\neuron-app.exe"));
+        assert!(!task_needs_priority_repair(HEALTHY_TASK, r"C:\Neuron\neuron-app.exe"));
+        assert!(!task_needs_priority_repair(&below_normal, r"C:\Other\neuron-app.exe"));
+        assert!(!task_needs_priority_repair(
+            &below_normal.replace("LeastPrivilege", "HighestAvailable"),
+            r"C:\Neuron\neuron-app.exe"
+        ));
+        assert!(!task_needs_priority_repair(
+            &below_normal.replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>"),
+            r"C:\Neuron\neuron-app.exe"
+        ));
+    }
+
+    #[test]
+    fn task_health_requires_one_tray_exec_action() {
+        let no_args = HEALTHY_TASK.replace("<Arguments>--tray</Arguments>", "");
+        let wrong_args = HEALTHY_TASK.replace("--tray", "--safe");
+        let two_execs = HEALTHY_TASK.replace(
+            "</Actions>",
+            "<Exec><Command>C:\\Other\\app.exe</Command><Arguments>--tray</Arguments></Exec></Actions>",
+        );
+        assert!(!task_is_healthy(&no_args, r"C:\Neuron\neuron-app.exe", SID));
+        assert!(!task_is_healthy(&wrong_args, r"C:\Neuron\neuron-app.exe", SID));
+        assert!(!task_is_healthy(&two_execs, r"C:\Neuron\neuron-app.exe", SID));
+        assert!(task_is_healthy(HEALTHY_TASK, r"C:\Neuron\neuron-app.exe", SID));
     }
 }

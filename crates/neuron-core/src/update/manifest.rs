@@ -72,6 +72,9 @@ pub struct Manifest {
     #[serde(default)]
     pub media: Vec<MediaFile>,
     pub assets: Vec<Asset>,
+    /// Setup uses the same staged files as the Windows ZIP, apart from its portable marker.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub setup_payload: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,8 +128,24 @@ impl Manifest {
             }
             platforms.push(a.platform.clone());
         }
+        if self.setup_payload.iter().any(|(path, sha)| !payload_path_ok(path) || !is_sha256(sha)) {
+            return bad("setup payload entry is invalid");
+        }
         Ok(version)
     }
+}
+
+/// Paths eligible for removal during rollback must be unambiguous on both platforms.
+pub(super) fn payload_path_ok(path: &str) -> bool {
+    path.split('/').all(|part| {
+        let stem = part.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+        let numbered_device = ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(*prefix).is_some_and(|suffix| suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_digit())
+        });
+        !part.is_empty() && !part.ends_with(['.', ' ']) && !part.starts_with(' ')
+            && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") && !numbered_device
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b' '))
+    })
 }
 
 /// A release asset filename: no separators, no traversal.
@@ -217,6 +236,7 @@ pub(crate) mod tests {
                 Asset { platform: "windows-x86_64-setup".into(), name: format!("neuron-v{version}-windows-x86_64-setup.exe"), size: 5, sha256: "b".repeat(64) },
                 Asset { platform: "linux-x86_64".into(), name: format!("neuron-v{version}-linux-x86_64.tar.gz"), size: 6, sha256: "c".repeat(64) },
             ],
+            setup_payload: Default::default(),
         }
     }
 

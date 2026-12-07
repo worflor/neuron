@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
-//! The macro editor's unsaved-source path must retain its first action while its authority lane
-//! starts. This has its own test process so no earlier test can accidentally prewarm that lane.
+//! The macro editor's unsaved-source path retains the first request during Python startup.
 
 use neuron::macros::{macro_host, Context};
 use std::time::{Duration, Instant};
@@ -30,12 +29,18 @@ fn first_source_fire_survives_a_cold_sidecar() {
     host.set_armed(false);
 
     let ctx = Context::synthetic(Some("first-source.exe".into()), None, None, None, None);
-    let status = host.fire_source_mock(
-        "e2e_cold_source",
-        "# neuron: raw\ndef macro(ctx):\n    print('cold-source:' + ctx.app)\n",
+    let refused = host.fire_source_mock(
+        "e2e_raw_preview",
+        "# neuron: raw\ndef macro(ctx):\n    pass\n",
         &ctx,
     );
-    assert!(status.contains("queued"), "cold source fire was not retained: {status}");
+    assert!(refused.contains("previews require BOUND source"), "{refused}");
+    let status = host.fire_source_mock(
+        "e2e_cold_source",
+        "def macro(ctx):\n    print('outside-tail' + 'x' * 5000)\n    print('cold-source:' + ctx.app)\n",
+        &ctx,
+    );
+    assert!(status.contains("dispatched"), "cold source fire was not retained: {status}");
 
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut log = Vec::new();
@@ -53,6 +58,7 @@ fn first_source_fire_survives_a_cold_sidecar() {
         1,
         "the first cold source fire must execute exactly once: {log:?}"
     );
+    assert!(!log.iter().any(|line| line.contains("outside-tail")));
 
     std::env::set_current_dir(prev).ok();
     let _ = std::fs::remove_dir_all(&tmp);

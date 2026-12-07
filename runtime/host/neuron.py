@@ -380,169 +380,41 @@ def invoke(name, wait=True, **opts):
 
 
 # ── persistent state: a tiny per-macro key/value store that survives across fires AND restarts ──
-# JSON on disk, one file per macro id (a stable per-user dir; override with NEURON_MACRO_STATE).
-# Writes are atomic (temp + os.replace) so a crash mid-write can't corrupt the store. Each macro
-# owns its own lock: load→mutate→replace stays serialized within ONE namespace while unrelated
-# macros can persist concurrently instead of head-of-line blocking behind somebody else's AV retry.
-#
-# UNDER LOAD: Windows Defender / Search Indexer / backup agents routinely grab a *transient* handle
-# on a file the instant it's created or renamed — open()/os.replace() then raises PermissionError
-# ("Access is denied", WinError 5) or OSError 32 (sharing violation) for a few milliseconds, even
-# though nothing in-process is contending (the per-macro lock already rules that out). This has
-# nothing to do with our own concurrency: it's an external, self-clearing lock on the file. The fix
-# is a short bounded retry around the actual filesystem calls — NOT a broader lock, since the
-# contender isn't another thread of ours. A real (non-transient) I/O error still surfaces after the
-# retry budget is exhausted, so genuine failures aren't hidden.
+# The host owns the on-disk store for both authority modes so updates use the same lock and limits.
 import json as _json  # noqa: E402
-import time as _time  # noqa: E402
-
-_state_locks = {}
-_state_locks_guard = threading.Lock()
-
-
-def _state_lock_for(mid):
-    key = str(mid)
-    with _state_locks_guard:
-        lock = _state_locks.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _state_locks[key] = lock
-        return lock
-
-
-# Windows AV/indexer handle-steals clear in low single-digit milliseconds; 40 tries * 25ms = up to 1s
-# of retrying before we give up, which is generous for a "cold, never a hot path" store.
-_STATE_IO_RETRIES = 40
-_STATE_IO_RETRY_DELAY = 0.025
-
-
-def _retry_transient(fn):
-    """Run fn() (an actual filesystem op), retrying ONLY the transient sharing/permission errors an
-    external process (AV/indexer/backup) can momentarily impose on a file we just created or renamed.
-    Re-raises the last error once the retry budget is spent, so a genuine failure still surfaces."""
-    last = None
-    for attempt in range(_STATE_IO_RETRIES):
-        try:
-            return fn()
-        except (PermissionError, OSError) as e:
-            # WinError 5 = access denied, WinError 32 = sharing violation — both are the external
-            # transient-handle pattern. Anything else (disk full, path too long, ...) isn't transient;
-            # fail fast instead of burning the retry budget on something that'll never clear.
-            winerr = getattr(e, "winerror", None)
-            if winerr not in (5, 32) and not isinstance(e, PermissionError):
-                raise
-            last = e
-            if attempt == _STATE_IO_RETRIES - 1:
-                raise
-            _time.sleep(_STATE_IO_RETRY_DELAY)
-    raise last  # pragma: no cover — loop always returns or raises above
-
-
-def _state_dir():
-    base = os.environ.get("NEURON_MACRO_STATE")
-    if not base:
-        root = (os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_DATA_HOME")
-                or os.path.join(os.path.expanduser("~"), ".local", "share"))
-        base = os.path.join(root, "neuron", "macro_state")
-    return base
-
-
-def _state_path(mid):
-    safe = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in str(mid)) or "_"
-    return os.path.join(_state_dir(), safe + ".json")
-
-
-def _state_read(mid):
-    def _do():
-        with open(_state_path(mid), "r", encoding="utf-8") as f:
-            d = _json.load(f)
-            return d if isinstance(d, dict) else {}
-    try:
-        return _retry_transient(_do)
-    except FileNotFoundError:
-        return {}  # no store yet — a legitimate, non-transient "empty" state
-    except Exception:
-        return {}  # corrupt JSON / anything else non-transient — degrade gracefully, never raise
-
-
-def _state_write(mid, d):
-    p = _state_path(mid)
-
-    def _do():
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        tmp = p + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            _json.dump(d, f, ensure_ascii=False)
-        os.replace(tmp, p)  # atomic — a crash mid-write leaves the prior store intact
-
-    try:
-        _retry_transient(_do)
-        return True
-    except Exception:
-        return False
 
 
 def store(key, value):
     """Persist a JSON-able value under key for THIS macro."""
-    if _BOUND:
-        try:
-            _json.dumps(value)
-        except Exception:
-            return False
+    try:
         return _act("state_store", {"key": str(key), "value": value}, gated=False) == "true"
-    mid = getattr(_tls, "mid", "?")
-    with _state_lock_for(mid):
-        d = _state_read(mid)
-        d[str(key)] = value
-        return _state_write(mid, d)
+    except (TypeError, ValueError):
+        return False
 
 
 def load(key, default=None):
     """Read a value saved by store() for THIS macro (or default if unset). Never raises."""
-    if _BOUND:
-        raw = _act("state_load", {"key": str(key)}, gated=False)
-        try:
-            payload = _json.loads(raw)
-            return payload.get("value") if payload.get("found") else default
-        except Exception:
-            return default
-    mid = getattr(_tls, "mid", "?")
-    with _state_lock_for(mid):
-        return _state_read(mid).get(str(key), default)
+    raw = _act("state_load", {"key": str(key)}, gated=False)
+    try:
+        payload = _json.loads(raw)
+        return payload.get("value") if payload.get("found") else default
+    except Exception:
+        return default
 
 
 def forget(key=None):
     """Delete one stored key, or (key=None) wipe THIS macro's whole store."""
-    if _BOUND:
-        arg = None if key is None else str(key)
-        return _act("state_forget", arg, gated=False) == "true"
-    mid = getattr(_tls, "mid", "?")
-    with _state_lock_for(mid):
-        if key is None:
-            try:
-                os.remove(_state_path(mid))
-            except FileNotFoundError:
-                pass
-            except Exception:
-                return False
-            return True
-        d = _state_read(mid)
-        d.pop(str(key), None)
-        return _state_write(mid, d)
+    return _act("state_forget", None if key is None else str(key), gated=False) == "true"
 
 
 def stored():
     """The whole stored dict for THIS macro (a copy)."""
-    if _BOUND:
-        raw = _act("state_stored", gated=False)
-        try:
-            value = _json.loads(raw)
-            return value if isinstance(value, dict) else {}
-        except Exception:
-            return {}
-    mid = getattr(_tls, "mid", "?")
-    with _state_lock_for(mid):
-        return dict(_state_read(mid))
+    raw = _act("state_stored", gated=False)
+    try:
+        value = _json.loads(raw)
+        return value if isinstance(value, dict) else {}
+    except Exception:
+        return {}
 
 
 # ── device / app control: a macro can drive NEURON ITSELF (DPI, profile, scroll stage) ──────────
@@ -597,12 +469,19 @@ def _act_outcome(verb, arg=None, timeout=5.0, gated=True):
         _act_seq[0] += 1
         rid = _act_seq[0]
         _acts[rid] = {"event": ev, "ok": False, "msg": None}
-    _host_send({
-        "t": "act", "rid": rid, "id": getattr(_tls, "mid", "?"),
-        "verb": verb, "arg": arg, "mock": getattr(_tls, "mock", False),
-        "authorized": getattr(_tls, "authorized", False),
-        "arm_generation": getattr(_tls, "arm_generation", 0),
-    })
+    try:
+        sent = _host_send({
+            "t": "act", "rid": rid, "id": getattr(_tls, "mid", "?"),
+            "verb": verb, "arg": arg, "mock": getattr(_tls, "mock", False),
+            "authorized": getattr(_tls, "authorized", False),
+            "arm_generation": getattr(_tls, "arm_generation", 0),
+        })
+    except (TypeError, ValueError, OSError):
+        sent = False
+    if sent is False:
+        with _act_lock:
+            _acts.pop(rid, None)
+        return False, "[request could not be sent]"
     done = ev.wait(timeout)
     with _act_lock:
         slot = _acts.pop(rid, None)
@@ -805,6 +684,8 @@ if _IS_WIN:
     _k.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
     _k.GlobalLock.restype = ctypes.c_void_p
     _k.GlobalLock.argtypes = [_HANDLE]
+    _k.GlobalSize.restype = ctypes.c_size_t
+    _k.GlobalSize.argtypes = [_HANDLE]
     _k.GlobalUnlock.restype = wintypes.BOOL
     _k.GlobalUnlock.argtypes = [_HANDLE]
 
@@ -1098,7 +979,13 @@ def clipboard_get():
         if not p:
             return None
         try:
-            return ctypes.c_wchar_p(p).value
+            size = _kernel32.GlobalSize(h)
+            if size < 2 or size > 1024 * 1024:
+                return None
+            data = ctypes.string_at(p, size & ~1)
+            # Search aligned UTF-16 code units within the locked allocation.
+            end = next((i for i in range(0, len(data), 2) if data[i:i + 2] == b"\0\0"), len(data))
+            return data[:end].decode("utf-16-le", errors="replace")
         finally:
             _kernel32.GlobalUnlock(h)
     finally:

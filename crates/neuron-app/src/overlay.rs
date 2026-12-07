@@ -372,10 +372,34 @@ impl WedgeView {
 }
 
 /// One second-tier fan option (e.g. an output device): a label and whether it's the CURRENT one.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FanView {
     pub label: String,
     pub active: bool,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) struct RadialAudioUpdate {
+    pub sector: usize,
+    pub widget: WedgeView,
+    pub fan: Option<Vec<FanView>>,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) enum AudioRefresh {
+    Radial(Vec<RadialAudioUpdate>),
+    Control { out: String, fill: f32 },
+}
+
+#[cfg(any(windows, test))]
+impl AudioRefresh {
+    fn applies_to(&self, mode: &WeaveMode, visible: bool, fading: bool) -> bool {
+        visible && !fading && matches!(
+            (self, mode),
+            (Self::Radial(_), WeaveMode::Radial { .. })
+                | (Self::Control { .. }, WeaveMode::Control { .. })
+        )
+    }
 }
 
 /// The LIVE next-glyph prediction shown while drawing a free gesture: the action the stroke is
@@ -637,6 +661,35 @@ pub fn proof_frames() -> u32 {
     }
 }
 
+const IDLE_RELEASE: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleWait {
+    Forever,
+    TimeoutMs(u32),
+    ReleaseNow,
+}
+
+fn idle_wait_action(
+    has_resources: bool,
+    hidden_since: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> IdleWait {
+    if !has_resources {
+        return IdleWait::Forever;
+    }
+    let Some(since) = hidden_since else {
+        return IdleWait::TimeoutMs(IDLE_RELEASE.as_millis() as u32);
+    };
+    let elapsed = now.saturating_duration_since(since);
+    if elapsed >= IDLE_RELEASE {
+        IdleWait::ReleaseNow
+    } else {
+        let rem = IDLE_RELEASE.saturating_sub(elapsed).as_millis();
+        IdleWait::TimeoutMs(rem.clamp(1, u128::from(u32::MAX)) as u32)
+    }
+}
+
 #[cfg(not(windows))]
 mod stub {
     use super::{DigestView, GlyphHint, NotifySlot, WeaveMode};
@@ -665,9 +718,10 @@ mod stub {
 
 #[cfg(windows)]
 mod imp {
-    use super::{DigestView, GlyphHint, NotifySlot, Tone, WeaveMode, WedgeGlyph};
+    use super::{AudioRefresh, DigestView, FanView, GlyphHint, NotifySlot, Tone, WeaveMode, WedgeGlyph, WedgeView};
     use std::f32::consts::TAU;
-    use std::sync::mpsc::{channel, Sender};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
     use std::time::Duration;
 
@@ -941,6 +995,7 @@ mod imp {
 
     enum Cmd {
         Begin(WeaveMode),
+        RefreshAudio(AudioRefresh),
         Push(Vec<(f32, f32)>),
         Hint(Option<GlyphHint>),
         Recognized(bool),
@@ -956,33 +1011,105 @@ mod imp {
 
     /// Handle to the overlay's render thread. Created per-weave on the capture worker; dropping it
     /// tears the render thread + window down (after the fade, if you `end()` first).
-    pub struct SpellOverlay {
-        tx: Sender<Cmd>,
+    #[derive(Default)]
+    struct Mailbox(Mutex<VecDeque<Cmd>>);
+
+    impl Mailbox {
+        const CAPACITY: usize = 16;
+
+        fn push(&self, cmd: Cmd) {
+            let mut queue = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(&cmd, Cmd::Quit) {
+                queue.clear();
+            } else if queue.len() == Self::CAPACITY {
+                match &cmd {
+                    Cmd::Begin(_) | Cmd::End | Cmd::Stack(..) => {
+                        // A complete presentation or its end supersedes queued visual deltas.
+                        queue.clear();
+                    }
+                    _ => return,
+                }
+            }
+            queue.push_back(cmd);
+        }
+
+        fn pop(&self) -> Option<Cmd> {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop_front()
+        }
+    }
+
+    struct Renderer {
+        mailbox: Arc<Mailbox>,
         handle: Option<JoinHandle<()>>,
         wake: usize,
     }
 
+    impl Renderer {
+        fn spawn() -> Option<Self> {
+            let mailbox = Arc::new(Mailbox::default());
+            // SAFETY: unnamed event with null security attributes; the handle stays open until
+            // the render thread has joined.
+            let wake = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) } as usize;
+            if wake == 0 { return None; }
+            let commands = Arc::clone(&mailbox);
+            let handle = crate::worker::spawn_named("neuron-spell-overlay", move || render_thread(commands, wake)).ok();
+            if handle.is_none() {
+                // SAFETY: thread creation failed, so no worker can observe this handle.
+                unsafe { CloseHandle(wake as _); }
+                return None;
+            }
+            handle.map(|handle| Self { mailbox, handle: Some(handle), wake })
+        }
+
+        fn send(&self, cmd: Cmd) {
+            self.mailbox.push(cmd);
+            // SAFETY: the event is owned by this Renderer and outlives every send.
+            unsafe { SetEvent(self.wake as _); }
+        }
+
+        fn finished(&self) -> bool {
+            self.handle.as_ref().is_none_or(JoinHandle::is_finished)
+        }
+    }
+
+    impl Drop for Renderer {
+        fn drop(&mut self) {
+            self.send(Cmd::Quit);
+            if let Some(handle) = self.handle.take() { let _ = handle.join(); }
+            if self.wake != 0 {
+                // SAFETY: no sender or render thread can use the event after join.
+                unsafe { CloseHandle(self.wake as _); }
+            }
+        }
+    }
+
+    pub struct SpellOverlay {
+        renderer: std::sync::Mutex<Option<Renderer>>,
+    }
+
     impl SpellOverlay {
         pub fn spawn() -> Self {
-            let (tx, rx) = channel::<Cmd>();
-            // The auto-reset event wakes a hidden window for commands without a 16ms idle poll.
-            // SAFETY: unnamed event with null security attributes; the handle stays open until
-            // the render thread has joined in Drop.
-            let wake = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) } as usize;
-            // SpellOverlay owns this handle and joins it on Drop — routed through the
-            // handle-returning primitive.
-            let handle = crate::worker::spawn_named("neuron-spell-overlay", move || render_thread(rx, wake)).ok();
-            SpellOverlay { tx, handle, wake }
+            SpellOverlay { renderer: std::sync::Mutex::new(Renderer::spawn()) }
         }
         fn send(&self, cmd: Cmd) {
-            if self.tx.send(cmd).is_ok() && self.wake != 0 {
-                // SAFETY: the event is owned by this SpellOverlay and outlives every send.
-                unsafe { SetEvent(self.wake as _); }
+            let mut renderer = self.renderer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if renderer.as_ref().is_some_and(Renderer::finished) {
+                *renderer = None;
+            }
+            if renderer.is_none() && matches!(&cmd, Cmd::Begin(_) | Cmd::Stack(..)) {
+                *renderer = Renderer::spawn();
+            }
+            if let Some(active) = renderer.as_ref() {
+                active.send(cmd);
             }
         }
         /// Show the sigil for `mode`, anchored at the current cursor; resets the stroke.
         pub fn begin(&self, mode: WeaveMode) {
             self.send(Cmd::Begin(mode));
+        }
+        /// Refresh readouts on the active weave while its stroke and animation continue.
+        pub(crate) fn refresh_audio(&self, refresh: AudioRefresh) {
+            self.send(Cmd::RefreshAudio(refresh));
         }
         /// Feed the accumulated stroke (points relative to the anchor, in mouse units), MOVING the
         /// already-owned `Vec` straight across the `Cmd` channel — ONE allocation per tick. Every
@@ -1023,16 +1150,7 @@ mod imp {
     }
 
     impl Drop for SpellOverlay {
-        fn drop(&mut self) {
-            self.send(Cmd::Quit);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
-            if self.wake != 0 {
-                // SAFETY: no sender or render thread can use the event after join.
-                unsafe { CloseHandle(self.wake as _); }
-            }
-        }
+        fn drop(&mut self) { self.renderer.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take(); }
     }
 
     struct Particle {
@@ -1063,6 +1181,7 @@ mod imp {
         }
     }
 
+    #[derive(Default)]
     struct Buffers {
         glow: Vec<f32>,  // phosphor intensity
         white: Vec<f32>, // white-hot core / flare intensity
@@ -1441,13 +1560,18 @@ mod imp {
         }
     }
 
-    fn render_thread(rx: std::sync::mpsc::Receiver<Cmd>, wake: usize) {
-        unsafe {
-            // the overlay's layered window + its W×H top-down BGRA DIB live in one LayeredSurface;
-            // the bespoke render loop (dirty-tile compositing, the per-frame present, the
-            // NOTOPMOST→TOPMOST topmost flip) stays exactly as it was below — only the
-            // window/DIB/present plumbing moved into the seam.
-            let surf = match crate::surface::LayeredSurface::new(&crate::surface::SurfaceSpec::new(
+    struct RenderResources {
+        surf: crate::surface::LayeredSurface,
+        buf: Buffers,
+    }
+
+    fn ensure_resources<'a>(
+        resources: &'a mut Option<RenderResources>,
+        full_redraw: &mut bool,
+        prev_proc: &mut TileSet,
+    ) -> Option<&'a mut RenderResources> {
+        if resources.is_none() {
+            let surf = crate::surface::LayeredSurface::new(&crate::surface::SurfaceSpec::new(
                 "NeuronSpellOverlay",
                 WS_EX_LAYERED
                     | WS_EX_TRANSPARENT
@@ -1456,14 +1580,20 @@ mod imp {
                     | WS_EX_TOOLWINDOW,
                 W,
                 H,
-            )) {
-                Some(s) => s,
-                None => return,
-            };
-            let hwnd = surf.hwnd();
-            let px = surf.bits();
+            ))?;
+            *resources = Some(RenderResources { surf, buf: Buffers::new() });
+            *prev_proc = TileSet::new();
+            *full_redraw = true;
+        }
+        resources.as_mut()
+    }
 
-            let mut buf = Buffers::new();
+    fn render_thread(mailbox: Arc<Mailbox>, wake: usize) {
+        unsafe {
+            // The overlay's layered window and compositor float buffers (~88 MiB) are allocated
+            // lazily on the first visible weave/notification and released after IDLE_RELEASE idle.
+            let mut resources: Option<RenderResources> = None;
+            let mut hidden_since: Option<std::time::Instant> = None;
             let mut points: Vec<(f32, f32)> = Vec::new();
             let mut particles: Vec<Particle> = Vec::new();
             let mut rng = Rng(0x9E3779B9);
@@ -1548,9 +1678,18 @@ mod imp {
                     DispatchMessageW(&raw const msg);
                 }
                 let mut quit = false;
-                while let Ok(cmd) = rx.try_recv() {
+                while let Some(cmd) = mailbox.pop() {
                     match cmd {
                         Cmd::Begin(m) => {
+                            let Some(res) =
+                                ensure_resources(&mut resources, &mut full_redraw, &mut prev_proc)
+                            else {
+                                visible = false;
+                                fading = false;
+                                continue;
+                            };
+                            let hwnd = res.surf.hwnd();
+                            hidden_since = None;
                             // ask/signal modes carry captions: rasterize once, composite per frame.
                             ask_label = None;
                             ask_detail = None;
@@ -1591,34 +1730,8 @@ mod imp {
                                         .collect();
                                 }
                                 WeaveMode::Radial { widgets, fans, .. } => {
-                                    // each wedge → a render-ready card (icon kept procedural; the
-                                    // title + the big live value are rasterized text masks).
-                                    for v in widgets {
-                                        wedge_views.push(WedgeR {
-                                            glyph: v.glyph,
-                                            tone: v.tone,
-                                            meter: v.meter,
-                                            title: rasterize_text(&ellipsize(&v.title, 14), 11),
-                                            value: v.value.as_ref().and_then(|s| {
-                                                rasterize_text(&ellipsize(s, 10), 15)
-                                            }),
-                                        });
-                                    }
-                                    // rasterize every wedge's fan options (most are empty); the
-                                    // render shows the live wedge's fan when the stroke reaches out.
-                                    for opts in fans {
-                                        fan_labels.push(
-                                            opts.iter()
-                                                .map(|o| FanR {
-                                                    label: rasterize_text(
-                                                        &ellipsize(&o.label, 16),
-                                                        12,
-                                                    ),
-                                                    active: o.active,
-                                                })
-                                                .collect(),
-                                        );
-                                    }
+                                    wedge_views.extend(widgets.iter().map(WedgeR::radial));
+                                    fan_labels.extend(fans.iter().map(|fan| rasterize_fan(fan)));
                                 }
                                 WeaveMode::Dial { value, device, .. } => {
                                     dial_value = rasterize_text(value, 21);
@@ -1641,21 +1754,13 @@ mod imp {
                                         _ => WedgeGlyph::Network,  // wifi or unknown
                                     };
                                     let net_tone = if *link == 0 { Tone::Off } else { Tone::Live };
-                                    let card =
-                                        |glyph, tone, title: &str, value: &str, meter| WedgeR {
-                                            glyph,
-                                            tone,
-                                            meter,
-                                            title: rasterize_text(&ellipsize(title, 14), 11),
-                                            value: rasterize_text(&ellipsize(value, 12), 15),
-                                        };
                                     ctl_cards.push((
-                                        card(net_glyph, net_tone, "network", net, None),
+                                        WedgeR::control(net_glyph, net_tone, "network", net, None),
                                         0.0,
                                         -62.0,
                                     ));
                                     ctl_cards.push((
-                                        card(
+                                        WedgeR::control(
                                             WedgeGlyph::Speaker,
                                             Tone::Live,
                                             "output",
@@ -1666,7 +1771,7 @@ mod imp {
                                         26.0,
                                     ));
                                     ctl_cards.push((
-                                        card(
+                                        WedgeR::control(
                                             WedgeGlyph::Bluetooth,
                                             if *bt_on { Tone::Active } else { Tone::Inert },
                                             "bluetooth",
@@ -1746,6 +1851,34 @@ mod imp {
                             visible = true;
                             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         }
+                        Cmd::RefreshAudio(refresh) if refresh.applies_to(&mode, visible, fading) => {
+                            match refresh {
+                                AudioRefresh::Radial(updates) => {
+                                    for update in updates {
+                                        if let Some(widget) = wedge_views.get_mut(update.sector) {
+                                            *widget = WedgeR::radial(&update.widget);
+                                        }
+                                        if let Some((labels, fan)) =
+                                            fan_labels.get_mut(update.sector).zip(update.fan)
+                                        {
+                                            *labels = rasterize_fan(&fan);
+                                        }
+                                    }
+                                }
+                                AudioRefresh::Control { out, fill } => {
+                                    if let Some((card, _, _)) = ctl_cards.get_mut(1) {
+                                        card.meter = Some(fill);
+                                        if let WeaveMode::Control { out: name, .. } = &mut mode {
+                                            if *name != out {
+                                                card.value = rasterize_text(&ellipsize(&out, 12), 15);
+                                                *name = out;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Cmd::RefreshAudio(_) => {}
                         // Sets ONLY the trail points — deliberately does NOT touch the live glyph
                         // hint. beacon's predict-throttle relies on the last `Cmd::Hint` persisting
                         // across the Pushes between recomputes; clearing it here would make the
@@ -1786,6 +1919,15 @@ mod imp {
                             }
                         }
                         Cmd::Stack(slots, smode, place, digest, tail) => {
+                            let Some(res) =
+                                ensure_resources(&mut resources, &mut full_redraw, &mut prev_proc)
+                            else {
+                                visible = false;
+                                fading = false;
+                                continue;
+                            };
+                            let hwnd = res.surf.hwnd();
+                            hidden_since = None;
                             // ONE engine frame of the notification stack. Reconcile the rasters
                             // against the new slot list — reuse a cached card when its ident+rev are
                             // unchanged (re-cut text only when the engine bumped `rev`), so the 60fps
@@ -1926,11 +2068,13 @@ mod imp {
                             // restart it, or the fade would never complete), and KILL the recognition
                             // flare ring so it can't keep expanding (and ballooning the dirty cover)
                             // during the fade — the post-beacon "radial never recovers" lag.
-                            if !fading {
-                                fade_started = std::time::Instant::now();
+                            if visible {
+                                if !fading {
+                                    fade_started = std::time::Instant::now();
+                                }
+                                fading = true;
+                                flare_ring = 0.0;
                             }
-                            fading = true;
-                            flare_ring = 0.0;
                         }
                         Cmd::Quit => {
                             quit = true;
@@ -1943,32 +2087,39 @@ mod imp {
                 }
 
                 if visible {
-                    frame = frame.wrapping_add(frame_step); // wall-rate: 1 at 16ms, 2 at 33ms
-                    // the stage clock: survives re-begins; a stillpoint dilates it (visuals
-                    // breathe slower while the rhythm itself stays true).
-                    if let WeaveMode::Twin { dilate, .. } = &mode {
-                        twin_clock += 1.0 - 0.62 * dilate.clamp(0.0, 1.0);
-                    }
-                    if fading {
-                        // exponential ease-out: the sigil lingers faintly then sublimates, instead of
-                        // a linear ramp that snaps off at the end. With the frozen early-out + the
-                        // grain-damp below, the dissolve reads smooth, not dithered.
-                        //
-                        // WALL-CLOCK, not per-frame: the decay is keyed to REAL elapsed time (×0.82
-                        // every 16ms), so a slow render frame can't stretch the fade. The old
-                        // `fade *= 0.82` per frame meant a heavy frame (e.g. an expanding flare ring
-                        // ballooning the cover to ~150–520ms) made the ~22-frame fade take SECONDS —
-                        // the "radial never recovers after a beacon" lag. Time-keyed, the fade always
-                        // completes in ~0.35s no matter how slow each frame is.
-                        fade = 0.82_f32.powf(fade_started.elapsed().as_secs_f32() * 1000.0 / 16.0);
-                        if fade <= 0.012 {
-                            fade = 0.0;
-                            visible = false;
-                            ShowWindow(hwnd, SW_HIDE);
+                    if let Some(res) = resources.as_mut() {
+                        let surf = &mut res.surf;
+                        let mut buf = std::mem::take(&mut res.buf);
+                        let hwnd = surf.hwnd();
+                        let px = surf.bits();
+                        frame = frame.wrapping_add(frame_step); // wall-rate: 1 at 16ms, 2 at 33ms
+                        // the stage clock: survives re-begins; a stillpoint dilates it (visuals
+                        // breathe slower while the rhythm itself stays true).
+                        if let WeaveMode::Twin { dilate, .. } = &mode {
+                            twin_clock += 1.0 - 0.62 * dilate.clamp(0.0, 1.0);
                         }
-                    } else {
-                        charge = (charge + 0.08).min(1.0);
-                    }
+                        if fading {
+                            // exponential ease-out: the sigil lingers faintly then sublimates, instead of
+                            // a linear ramp that snaps off at the end. With the frozen early-out + the
+                            // grain-damp below, the dissolve reads smooth, not dithered.
+                            //
+                            // WALL-CLOCK, not per-frame: the decay is keyed to REAL elapsed time (×0.82
+                            // every 16ms), so a slow render frame can't stretch the fade. The old
+                            // `fade *= 0.82` per frame meant a heavy frame (e.g. an expanding flare ring
+                            // ballooning the cover to ~150–520ms) made the ~22-frame fade take SECONDS —
+                            // the "radial never recovers after a beacon" lag. Time-keyed, the fade always
+                            // completes in ~0.35s no matter how slow each frame is.
+                            fade = 0.82_f32.powf(fade_started.elapsed().as_secs_f32() * 1000.0 / 16.0);
+                            if fade <= 0.012 {
+                                fade = 0.0;
+                                visible = false;
+                                fading = false;
+                                hidden_since = Some(std::time::Instant::now());
+                                ShowWindow(hwnd, SW_HIDE);
+                            }
+                        } else {
+                            charge = (charge + 0.08).min(1.0);
+                        }
                     flare = (flare - 0.045).max(0.0);
                     // the recognition flare ring must NOT keep expanding while FADING OUT: its
                     // set_ring band grows with radius, inflating the dirty cover (484→~1376 tiles) and
@@ -3158,6 +3309,38 @@ mod imp {
                         SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     }
+                    res.buf = buf;
+                    }
+                }
+                if !visible
+                    && super::idle_wait_action(
+                        resources.is_some(),
+                        hidden_since,
+                        std::time::Instant::now(),
+                    ) == super::IdleWait::ReleaseNow
+                {
+                    resources = None;
+                    hidden_since = None;
+                    prev_proc = TileSet::new();
+                    full_redraw = true;
+                    origin = POINT { x: i32::MIN, y: i32::MIN };
+                    points.clear();
+                    particles.clear();
+                    stack_cards.clear();
+                    stack_digest = None;
+                    ask_label = None;
+                    ask_detail = None;
+                    ask_pass = None;
+                    ask_opts.clear();
+                    wedge_views.clear();
+                    fan_labels.clear();
+                    dial_value = None;
+                    dial_device = None;
+                    ctl_cards.clear();
+                    ctl_ssid = None;
+                    glyph_hint_title = None;
+                    twin_hint = None;
+                    twin_hint_str.clear();
                 }
 
                 // an idle beacon (an un-engaged ask wheel) breathes at half rate — it can sit for
@@ -3213,10 +3396,19 @@ mod imp {
                     }
                 }
                 if !visible && wake != 0 {
+                    let timeout_ms = match super::idle_wait_action(
+                        resources.is_some(),
+                        hidden_since,
+                        std::time::Instant::now(),
+                    ) {
+                        super::IdleWait::Forever => INFINITE,
+                        super::IdleWait::ReleaseNow => 0,
+                        super::IdleWait::TimeoutMs(ms) => ms,
+                    };
                     // SAFETY: this thread owns its window/message queue; the auto-reset event is
                     // closed only after this thread joins. Commands signal it after enqueueing.
                     let result = MsgWaitForMultipleObjectsEx(
-                        1, &(wake as _), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE,
+                        1, &(wake as _), timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE,
                     );
                     if result == WAIT_FAILED {
                         std::thread::sleep(Duration::from_millis(16));
@@ -3227,9 +3419,7 @@ mod imp {
                 }
             }
 
-            // surf's Drop restores the bitmap, deletes the DIB + mem DC, releases the screen DC,
-            // and destroys the window — exactly the old inline teardown order.
-            drop(surf);
+            drop(resources);
         }
     }
 
@@ -4374,9 +4564,51 @@ mod imp {
         title: Option<TextRaster>,
         value: Option<TextRaster>,
     }
+
+    impl WedgeR {
+        fn radial(view: &WedgeView) -> Self {
+            // SAFETY: The rasterizer owns its GDI objects and receives only borrowed text.
+            let (title, value) = unsafe {
+                (
+                    rasterize_text(&ellipsize(&view.title, 14), 11),
+                    view.value.as_ref().and_then(|s| rasterize_text(&ellipsize(s, 10), 15)),
+                )
+            };
+            Self {
+                glyph: view.glyph,
+                tone: view.tone,
+                meter: view.meter,
+                title,
+                value,
+            }
+        }
+
+        fn control(glyph: WedgeGlyph, tone: Tone, title: &str, value: &str, meter: Option<f32>) -> Self {
+            // SAFETY: The rasterizer owns its GDI objects and receives only borrowed text.
+            let (title, value) = unsafe {
+                (rasterize_text(&ellipsize(title, 14), 11), rasterize_text(&ellipsize(value, 12), 15))
+            };
+            Self {
+                glyph,
+                tone,
+                meter,
+                title,
+                value,
+            }
+        }
+    }
+
     struct FanR {
         label: Option<TextRaster>,
         active: bool,
+    }
+
+    fn rasterize_fan(fan: &[FanView]) -> Vec<FanR> {
+        fan.iter().map(|o| FanR {
+            // SAFETY: The rasterizer owns its GDI objects and receives only borrowed text.
+            label: unsafe { rasterize_text(&ellipsize(&o.label, 16), 12) },
+            active: o.active,
+        }).collect()
     }
 
     /// A render-ready notification card in the STACK: the rasterized text (title small, value LARGE,
@@ -5405,6 +5637,24 @@ mod imp {
         }
 
         #[test]
+        fn renderer_mailbox_bounds_visual_work_and_keeps_lifecycle_commands() {
+            let mailbox = Mailbox::default();
+            for _ in 0..Mailbox::CAPACITY * 2 {
+                mailbox.push(Cmd::Push(Vec::new()));
+            }
+            assert_eq!(mailbox.0.lock().unwrap().len(), Mailbox::CAPACITY);
+            mailbox.push(Cmd::End);
+            assert!(matches!(mailbox.pop(), Some(Cmd::End)));
+            assert!(mailbox.pop().is_none());
+            for _ in 0..Mailbox::CAPACITY {
+                mailbox.push(Cmd::Hint(None));
+            }
+            mailbox.push(Cmd::Begin(WeaveMode::Glyph { hint: None }));
+            assert!(matches!(mailbox.pop(), Some(Cmd::Begin(_))));
+            assert!(mailbox.pop().is_none());
+        }
+
+        #[test]
         fn box_marks_the_anchor_tile() {
             let mut ts = TileSet::new();
             ts.set_box(CX - 10.0, CY - 10.0, CX + 10.0, CY + 10.0);
@@ -5462,5 +5712,44 @@ mod imp {
             u.or_with(&b);
             assert_eq!(count(&u), count(&a) + count(&b), "disjoint union sums");
         }
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn audio_refresh_requires_a_matching_weave_that_is_still_active() {
+        let radial = WeaveMode::Radial { sectors: 4, widgets: Vec::new(), fans: Vec::new() };
+        let glyph = WeaveMode::Glyph { hint: None };
+        let refresh = AudioRefresh::Radial(Vec::new());
+        assert!(refresh.applies_to(&radial, true, false));
+        assert!(!refresh.applies_to(&glyph, true, false));
+        assert!(!refresh.applies_to(&radial, false, false));
+        assert!(!refresh.applies_to(&radial, true, true));
+    }
+
+    #[test]
+    fn idle_wait_action_releases_only_after_idle_timeout() {
+        let now = Instant::now();
+        assert_eq!(idle_wait_action(false, None, now), IdleWait::Forever);
+        assert_eq!(
+            idle_wait_action(false, Some(now), now + IDLE_RELEASE),
+            IdleWait::Forever
+        );
+        assert_eq!(
+            idle_wait_action(true, None, now),
+            IdleWait::TimeoutMs(IDLE_RELEASE.as_millis() as u32)
+        );
+        assert_eq!(
+            idle_wait_action(true, Some(now), now + Duration::from_secs(3)),
+            IdleWait::TimeoutMs(7_000)
+        );
+        assert_eq!(
+            idle_wait_action(true, Some(now), now + IDLE_RELEASE),
+            IdleWait::ReleaseNow
+        );
     }
 }

@@ -26,8 +26,10 @@ const REPORT: &str = "https://github.com/worflor/neuron/issues/new";
 /// The longest the worker sleeps at once, so a wall-clock deadline passed during system sleep
 /// is noticed soon after resume.
 const MAX_NAP: Duration = Duration::from_mins(15);
-/// Notes images are drawn at most ~420 px wide; decode to twice that for high-DPI glass.
-const MEDIA_MAX_WIDTH: u32 = 840;
+/// Notes images are drawn at most ~420 px wide; retain at most twice that per side.
+const MEDIA_MAX_SIDE: u32 = 840;
+const MEDIA_MAX_SOURCE_SIDE: u32 = 8192;
+const MEDIA_MAX_SOURCE_PIXELS: u64 = 8 * 1024 * 1024;
 /// Opening the window checks again when the last check is older than this.
 const STALE: u64 = 3600;
 
@@ -62,6 +64,8 @@ struct Ctl {
 static CTL: OnceLock<Ctl> = OnceLock::new();
 static UI: OnceLock<slint::Weak<AppWindow>> = OnceLock::new();
 static RELEASE_URL: Mutex<String> = Mutex::new(String::new());
+static RECORD_WRITE: Mutex<()> = Mutex::new(());
+static HEALTH_CHECKED: AtomicBool = AtomicBool::new(false);
 
 fn ctl() -> &'static Ctl {
     CTL.get_or_init(|| Ctl { req: Mutex::new(Requests::default()), cv: Condvar::new() })
@@ -232,16 +236,25 @@ pub(crate) fn note_media(px: &[Pixels]) -> slint::ModelRc<NoteMedia> {
 /// Decode one image, bounded in bytes and pixels. Off the UI thread. An animated WebP or GIF keeps
 /// its first frame here; the player decodes the rest while it is on show.
 fn decode(bytes: &[u8], alt: &str, id: &str) -> Option<Pixels> {
+    use image::ImageDecoder;
+
     if bytes.len() as u64 > update::manifest::MAX_MEDIA_BYTES {
         return None;
     }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    reader.limits(limits);
-    let rgba = fit(reader.decode().ok()?);
+    limits.max_image_width = Some(MEDIA_MAX_SOURCE_SIDE);
+    limits.max_image_height = Some(MEDIA_MAX_SOURCE_SIDE);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MEDIA_MAX_SOURCE_PIXELS {
+        return None;
+    }
+    limits.reserve(decoder.total_bytes()).ok()?;
+    decoder.set_limits(limits).ok()?;
+    let rgba = fit(image::DynamicImage::from_decoder(decoder).ok()?);
     let (w, h) = rgba.dimensions();
     if w == 0 || h == 0 {
         return None;
@@ -258,29 +271,30 @@ fn decode(bytes: &[u8], alt: &str, id: &str) -> Option<Pixels> {
     })
 }
 
-/// Scale down to the width the drawer draws at.
+/// Scale down to the drawer's pixel budget.
 fn fit(img: image::DynamicImage) -> image::RgbaImage {
-    if img.width() > MEDIA_MAX_WIDTH {
-        let h = (u64::from(img.height()) * u64::from(MEDIA_MAX_WIDTH) / u64::from(img.width().max(1))).max(1) as u32;
-        return img.resize_exact(MEDIA_MAX_WIDTH, h, image::imageops::FilterType::Triangle).to_rgba8();
+    let side = img.width().max(img.height());
+    if side > MEDIA_MAX_SIDE {
+        let fit = |n| (u64::from(n) * u64::from(MEDIA_MAX_SIDE) / u64::from(side)).max(1) as u32;
+        return img.resize_exact(fit(img.width()), fit(img.height()), image::imageops::FilterType::Triangle).into_rgba8();
     }
-    img.to_rgba8()
+    img.into_rgba8()
 }
 
 /// Media for the running version's own notes, from the `docs/` the package installs beside it.
 /// A source build has none beside it and reads them from the tree it was built from.
 pub(crate) fn local_media(r: &notes::Release, exe_dir: &Path) -> Vec<Pixels> {
+    use std::io::Read as _;
+
     let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     r.media
         .iter()
         .take(update::manifest::MAX_MEDIA)
         .filter_map(|m| {
             let path = [exe_dir, tree.as_path()].iter().map(|d| d.join(&m.path)).find(|p| p.is_file())?;
-            let len = std::fs::metadata(&path).ok()?.len();
-            if len > update::manifest::MAX_MEDIA_BYTES {
-                return None;
-            }
-            decode(&std::fs::read(path).ok()?, &m.alt, &m.path)
+            let mut bytes = Vec::new();
+            std::fs::File::open(path).ok()?.take(update::manifest::MAX_MEDIA_BYTES + 1).read_to_end(&mut bytes).ok()?;
+            decode(&bytes, &m.alt, &m.path)
         })
         .collect()
 }
@@ -290,14 +304,15 @@ pub(crate) fn local_media(r: &notes::Release, exe_dir: &Path) -> Vec<Pixels> {
 /// The last picture asked for plays; asking for another, or stopping, ends the one before.
 pub(crate) mod player {
     use super::{State, UI};
-    use image::AnimationDecoder;
+    use image::{AnimationDecoder, ImageDecoder};
     use slint::ComponentHandle;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
-    /// Frames read at most to time one pass, and the longest pass the slideshow waits out.
-    const MAX_FRAMES: u32 = 2000;
+    const MAX_FRAMES: u32 = 512;
+    const MAX_FRAME_PIXELS: u64 = 4 * 1024 * 1024;
+    const MAX_PASS_PIXELS: u64 = 128 * 1024 * 1024;
     const MAX_PASS_MS: u128 = 60_000;
 
     static FILES: Mutex<Vec<(String, Arc<[u8]>)>> = Mutex::new(Vec::new());
@@ -305,14 +320,35 @@ pub(crate) mod player {
     /// Bumped by every play and stop; a playing thread holding an older ticket ends.
     static TICKET: AtomicU64 = AtomicU64::new(0);
 
-    fn frames(bytes: &[u8]) -> Option<image::Frames<'_>> {
+    fn canvas_pixels(w: u32, h: u32) -> Option<u64> {
+        let pixels = u64::from(w) * u64::from(h);
+        (pixels > 0 && pixels <= MAX_FRAME_PIXELS && w <= super::MEDIA_MAX_SOURCE_SIDE && h <= super::MEDIA_MAX_SOURCE_SIDE).then_some(pixels)
+    }
+
+    fn frame_budget(pixels: u64) -> u32 {
+        (MAX_PASS_PIXELS / pixels).min(u64::from(MAX_FRAMES)) as u32
+    }
+
+    fn frames(bytes: &[u8]) -> Option<(image::Frames<'_>, u32)> {
         let cur = std::io::Cursor::new(bytes);
         match image::guess_format(bytes).ok()? {
             image::ImageFormat::WebP => {
                 let d = image::codecs::webp::WebPDecoder::new(cur).ok()?;
-                d.has_animation().then(|| d.into_frames())
+                let (w, h) = d.dimensions();
+                let cap = frame_budget(canvas_pixels(w, h)?);
+                d.has_animation().then(|| (d.into_frames(), cap))
             }
-            image::ImageFormat::Gif => Some(image::codecs::gif::GifDecoder::new(cur).ok()?.into_frames()),
+            image::ImageFormat::Gif => {
+                let mut d = image::codecs::gif::GifDecoder::new(cur).ok()?;
+                let (w, h) = d.dimensions();
+                let pixels = canvas_pixels(w, h)?;
+                let mut limits = image::Limits::default();
+                // The decoder reserves the previous canvas, current frame, and composited canvas.
+                // Tying its allocation limit to the canvas bounds even out-of-canvas frame data.
+                limits.max_alloc = Some(3 * pixels * 4);
+                d.set_limits(limits).ok()?;
+                Some((d.into_frames(), frame_budget(pixels)))
+            }
             _ => None,
         }
     }
@@ -330,13 +366,14 @@ pub(crate) mod player {
         if image::guess_format(bytes).ok()? == image::ImageFormat::WebP {
             let d = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
             let (n, ms) = (d.num_frames(), d.loop_duration());
+            let (w, h) = d.dimensions();
+            if !d.is_animated() || n < 2 || n > frame_budget(canvas_pixels(w, h)?) {
+                return None;
+            }
             // a pass whose frames average 10 ms or less is one a browser would slow down; time
             // those frame by frame below, by the same rule as `hold`
-            if d.is_animated() && n > 1 && ms > 10 * u64::from(n) {
+            if ms > 10 * u64::from(n) {
                 return Some(u128::from(ms).min(MAX_PASS_MS) as u32);
-            }
-            if !d.is_animated() || n < 2 {
-                return None;
             }
         }
         timed(bytes)
@@ -346,12 +383,13 @@ pub(crate) mod player {
     fn timed(bytes: &[u8]) -> Option<u32> {
         let mut total = Duration::ZERO;
         let mut n = 0u32;
-        for f in frames(bytes)? {
+        let (frames, cap) = frames(bytes)?;
+        for f in frames {
+            if n == cap {
+                return None;
+            }
             total += hold(&f.ok()?);
             n += 1;
-            if n >= MAX_FRAMES {
-                break;
-            }
         }
         (n > 1).then(|| total.as_millis().min(MAX_PASS_MS) as u32)
     }
@@ -374,17 +412,13 @@ pub(crate) mod player {
         let id = id.to_string();
         crate::worker::spawn_detached("neuron-notes-player", move || {
             let current = || TICKET.load(Ordering::SeqCst) == ticket;
+            let queued = Arc::new(AtomicBool::new(false));
             let mut due = Instant::now();
             while current() {
-                let Some(pass) = frames(&bytes) else { return };
-                for f in pass {
+                let Some((pass, cap)) = frames(&bytes) else { return };
+                for f in pass.take(cap as usize) {
                     let Ok(f) = f else { return };
                     let wait = hold(&f);
-                    // handed over at full size: the drawer scales it as it draws, and a resize
-                    // here costs more than the decode
-                    let px = f.into_buffer();
-                    let (w, h) = px.dimensions();
-                    let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(px.as_raw(), w, h);
                     match due.checked_duration_since(Instant::now()) {
                         Some(early) => std::thread::sleep(early),
                         // fell behind (the machine was busy): carry on from now, never race to catch up
@@ -393,8 +427,17 @@ pub(crate) mod player {
                     if !current() {
                         return;
                     }
+                    due += wait;
+                    if queued.swap(true, Ordering::AcqRel) {
+                        continue;
+                    }
+                    let px = super::fit(image::DynamicImage::ImageRgba8(f.into_buffer()));
+                    let (w, h) = px.dimensions();
+                    let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(px.as_raw(), w, h);
                     let (ui, id) = (ui.clone(), id.clone());
-                    let _ = slint::invoke_from_event_loop(move || {
+                    let queued = queued.clone();
+                    if slint::invoke_from_event_loop(move || {
+                        queued.store(false, Ordering::Release);
                         if TICKET.load(Ordering::SeqCst) != ticket {
                             return;
                         }
@@ -403,8 +446,9 @@ pub(crate) mod player {
                             st.set_media_frame(slint::Image::from_rgba8(buf));
                             st.set_media_frame_of(id.as_str().into());
                         }
-                    });
-                    due += wait;
+                    }).is_err() {
+                        return;
+                    }
                 }
             }
         });
@@ -447,6 +491,23 @@ pub(crate) mod player {
             let mut png = Vec::new();
             image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
             assert_eq!(super::pass_ms(&png), None);
+        }
+
+        #[test]
+        fn an_over_budget_gif_falls_back_to_its_first_frame() {
+            use image::codecs::gif::GifEncoder;
+            let mut gif = Vec::new();
+            {
+                let mut enc = GifEncoder::new(&mut gif);
+                for _ in 0..=super::MAX_FRAMES {
+                    let buf = image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]));
+                    enc.encode_frame(image::Frame::new(buf)).unwrap();
+                }
+            }
+            assert_eq!(super::pass_ms(&gif), None);
+            assert!(super::super::decode(&gif, "still", "large.gif").unwrap().anim.is_none());
+            assert_eq!(super::frame_budget(2048 * 2048), 32);
+            assert!(super::canvas_pixels(2048, 2049).is_none());
         }
 
         #[test]
@@ -814,16 +875,31 @@ pub fn launch_guard() -> bool {
         &crate::flight::crash_log_path(),
         true,
     );
-    let update::guard::Verdict::RollBack(handoff) = verdict else { return false };
-    crate::flight::trace("update", "restoring the previous version", 0);
-    match install::spawn(&handoff) {
-        Ok(_) => true,
-        Err(e) => {
-            crate::flight::trace("update", "restore did not start", 0);
-            eprintln!("neuron: could not start the restore: {e}");
-            update::guard::restore_unstarted(&neuron::runroot::run_root(), &Version::current());
-            false
+    let handoff = match verdict {
+        update::guard::Verdict::Continue | update::guard::Verdict::Probation => return false,
+        update::guard::Verdict::RollBack(handoff) => handoff,
+        update::guard::Verdict::Blocked(e) => {
+            crate::flight::trace("update", "restore could not be prepared", 0);
+            eprintln!("neuron: could not prepare the restore: {e}");
+            return true;
         }
+    };
+    crate::flight::trace("update", "restoring the previous version", 0);
+    if let Err(e) = install::spawn(&handoff) {
+        crate::flight::trace("update", "restore did not start", 0);
+        eprintln!("neuron: could not start the restore: {e}");
+    }
+    true
+}
+
+fn prove_healthy() {
+    HEALTH_CHECKED.store(true, Ordering::Release);
+    let Ok(_write) = RECORD_WRITE.try_lock() else {
+        slint::Timer::single_shot(Duration::from_secs(1), prove_healthy);
+        return;
+    };
+    if update::guard::proved_healthy(&neuron::runroot::run_root(), &Version::current()) {
+        crate::flight::trace("update", "new version proved itself", 0);
     }
 }
 
@@ -834,11 +910,7 @@ fn start_health_clock() {
         std::thread::sleep(update::guard::HEALTHY_AFTER);
         // Proved on the UI thread: a wedged event loop never runs it, so a hung version stays on
         // probation.
-        let _ = slint::invoke_from_event_loop(|| {
-            if update::guard::proved_healthy(&neuron::runroot::run_root(), &Version::current()) {
-                crate::flight::trace("update", "new version proved itself", 0);
-            }
-        });
+        let _ = slint::invoke_from_event_loop(prove_healthy);
     });
 }
 
@@ -904,6 +976,7 @@ pub fn clean_exit() {
     static DONE: AtomicBool = AtomicBool::new(false);
     CANCEL.store(true, Ordering::SeqCst);
     if !DONE.swap(true, Ordering::SeqCst) {
+        let _write = RECORD_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         update::guard::clean_exit(&neuron::runroot::run_root(), &Version::current());
     }
 }
@@ -928,26 +1001,25 @@ struct Worker {
     offer: Option<Offer>,
     view: View,
     launched: u64,
-    /// An install is under way: probation is this worker's to write.
-    owns_guard: bool,
 }
 
 impl Worker {
     fn new(engine: Engine) -> Self {
         let rec = Record::load(&engine.run_root);
-        Self { engine, rec, offer: None, view: View { enabled: true, ..View::default() }, launched: now_unix(), owns_guard: false }
+        Self { engine, rec, offer: None, view: View { enabled: true, ..View::default() }, launched: now_unix() }
     }
 
-    /// Save the record, keeping what the launch guard wrote since this worker loaded it, unless
-    /// this worker is the one installing (it then writes probation itself).
-    fn save(&mut self) {
-        if !self.owns_guard {
-            let disk = Record::load(&self.engine.run_root);
-            self.rec.adopt_guard(&disk);
-        }
-        if let Err(e) = self.rec.save(&self.engine.run_root) {
-            crate::flight::trace("update", "state not saved", 0);
-            eprintln!("neuron: update state not saved: {e}");
+    fn edit_record(&mut self, edit: impl FnOnce(&mut Record)) {
+        let _write = RECORD_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match Record::edit(&self.engine.run_root, |latest| -> std::io::Result<_> {
+            edit(latest);
+            Ok(())
+        }) {
+            Ok(((), latest)) => self.rec = latest,
+            Err(e) => {
+                crate::flight::trace("update", "state not saved", 0);
+                eprintln!("neuron: update state not saved: {e}");
+            }
         }
     }
 
@@ -957,16 +1029,20 @@ impl Worker {
 
     /// What the previous launch's handoff came to.
     fn landed(&mut self) {
-        if let Some(p) = self.rec.pending.take() {
-            match install::landed(&p, &self.engine.current) {
-                install::Landed::Updated(v) => self.rec.fresh_install = Some(v),
+        if let Some(p) = self.rec.pending.clone() {
+            if !matches!(install::settle_launch(&p), Ok(true)) {
+                return;
+            }
+            let fresh = match install::landed(&p, &self.engine.current) {
+                install::Landed::Updated(v) => Some(v),
                 install::Landed::Failed { to, reason } => {
                     self.view.phase = "error";
                     self.view.version = to;
                     self.view.error = reason;
+                    None
                 }
-            }
-            self.save();
+            };
+            self.clear_pending(&p, fresh);
         }
         let current = self.engine.current.to_string();
         match self.rec.fresh_install.clone() {
@@ -979,10 +1055,11 @@ impl Worker {
                     self.view.media = Some(local_media(&r, &exe_dir()));
                 }
             }
-            Some(_) => {
-                self.rec.fresh_install = None;
-                self.save();
-            }
+            Some(v) => self.edit_record(|latest| {
+                if latest.fresh_install.as_ref() == Some(&v) {
+                    latest.fresh_install = None;
+                }
+            }),
             None => {}
         }
         self.view.status = format!("v{current}");
@@ -1005,9 +1082,13 @@ impl Worker {
                 self.dismiss();
             }
             if req.greeted && self.view.greet {
-                self.rec.greeted.clone_from(&self.rec.fresh_install);
+                let greeted = self.rec.fresh_install.clone();
                 self.view.greet = false;
-                self.save();
+                self.edit_record(|latest| {
+                    if latest.fresh_install == greeted {
+                        latest.greeted = greeted;
+                    }
+                });
             }
             let timed = crate::prefs::update_auto() && now_unix() >= due;
             let stale = req.stale && crate::prefs::update_auto() && self.rec.last_check.is_none_or(|t| now_unix().saturating_sub(t) >= STALE);
@@ -1049,11 +1130,16 @@ impl Worker {
         if self.view.phase == "rolled-back" {
             RELEASE_URL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         } else if self.view.phase == "updated" {
-            self.rec.fresh_install = None;
+            let fresh = self.rec.fresh_install.clone();
+            self.edit_record(|latest| {
+                if latest.fresh_install == fresh {
+                    latest.fresh_install = None;
+                }
+            });
         } else if let Some(o) = &self.offer {
-            self.rec.dismissed = Some(update::state::Dismissal { version: o.version.to_string(), at: now_unix() });
+            let dismissed = update::state::Dismissal { version: o.version.to_string(), at: now_unix() };
+            self.edit_record(|latest| latest.dismissed = Some(dismissed));
         }
-        self.save();
         self.view.phase = "";
         self.view.notes = None;
         self.view.media = None;
@@ -1065,7 +1151,10 @@ impl Worker {
         self.view.notes = None;
         self.view.media = None;
         self.publish();
-        let result = self.engine.check(&mut self.rec);
+        let before = Record::load(&self.engine.run_root);
+        let mut checked = before.clone();
+        let result = self.engine.check(&mut checked);
+        self.edit_record(|latest| latest.merge_check(&before, &checked));
         self.view.checking = false;
         match result {
             Ok(Some(offer)) => self.offered(offer, manual),
@@ -1096,7 +1185,6 @@ impl Worker {
                 }
             }
         }
-        self.save();
         self.publish();
     }
 
@@ -1108,16 +1196,23 @@ impl Worker {
         let show = manual || policy::offer(&v, &self.engine.current, dismissed.as_ref().map(|(dv, at)| (dv, *at)), now_unix());
         self.view.status = format!("v{v} available");
         if show {
-            if manual {
-                self.rec.dismissed = None;
-            }
             self.view.phase = if self.engine.package_ready(&offer) { "ready" } else { "available" };
             self.view.version = v.to_string();
             self.view.error.clear();
             self.view.notes = Some(offer.manifest.release_notes().map(|r| rows(&r)).unwrap_or_default());
             self.view.media = Some(Vec::new());
-            if self.rec.announced.as_deref() != Some(&v.to_string()) {
-                self.rec.announced = Some(v.to_string());
+            let version = v.to_string();
+            let mut notify = false;
+            self.edit_record(|latest| {
+                if manual {
+                    latest.dismissed = None;
+                }
+                notify = latest.announced.as_ref() != Some(&version);
+                if notify {
+                    latest.announced = Some(version);
+                }
+            });
+            if notify {
                 neuron::confirm::update_available(&v.to_string());
             }
         }
@@ -1206,41 +1301,83 @@ impl Worker {
     }
 
     fn fail(&mut self, reason: String) {
-        self.owns_guard = true;
-        self.rec.pending = None;
-        if let Some(p) = self.rec.probation.take() {
-            let _ = std::fs::remove_dir_all(p.kept);
-        }
-        self.save();
         self.view.phase = "error";
         self.view.error = reason;
         self.view.queued = false;
         self.publish();
     }
 
+    fn clear_pending(&mut self, pending: &update::state::Pending, fresh: Option<String>) {
+        let _write = RECORD_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = Record::edit(&self.engine.run_root, |latest| -> std::io::Result<_> {
+            if latest.pending.as_ref() != Some(pending) {
+                return Ok(None);
+            }
+            latest.pending = None;
+            if fresh.is_some() {
+                latest.fresh_install = fresh;
+            }
+            let unused = pending.next_probation.as_ref().filter(|p| {
+                latest.probation.as_ref().is_none_or(|current| current.kept != p.kept)
+                    && latest.rolled_back.as_ref().is_none_or(|rb| rb.kept != p.kept)
+            });
+            Ok(unused.map(|p| p.kept.clone()))
+        });
+        let (unused, latest) = match result {
+            Ok(result) => result,
+            Err(e) => {
+                eprintln!("neuron: could not clear the install handoff: {e}");
+                return;
+            }
+        };
+        self.rec = latest;
+        if let Some(kept) = unused {
+            let _ = std::fs::remove_dir_all(kept);
+        }
+        if HEALTH_CHECKED.load(Ordering::Acquire) {
+            let _ = slint::invoke_from_event_loop(prove_healthy);
+        }
+    }
+
+    fn prepare_handoff(&mut self, offer: &Offer) -> Result<install::Handoff, client::Error> {
+        let _write = RECORD_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (handoff, latest) = Record::edit(&self.engine.run_root, |latest| {
+            self.engine.prepare_install(offer, &exe_dir(), std::process::id(), true, latest)
+        })?;
+        self.rec = latest;
+        Ok(handoff)
+    }
+
     fn install(&mut self) {
         let Some(offer) = self.offer.clone() else { return };
+        if Record::load(&self.engine.run_root).pending.is_some() {
+            return self.fail("an earlier install is still pending".into());
+        }
         if elevated() {
             self.fail("elevated · start neuron normally".into());
             return;
         }
         self.view.phase = "installing";
         self.publish();
-        self.owns_guard = true;
-        let handoff = match self.engine.prepare_install(&offer, &exe_dir(), std::process::id(), true, &mut self.rec) {
+        let handoff = match self.prepare_handoff(&offer) {
             Ok(h) => h,
             Err(e) => return self.fail(e.short()),
         };
-        self.save();
         crate::flight::trace("update", "install handed off", 0);
         let mut child = match install::spawn(&handoff) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("neuron: installer did not start: {e}");
+                if let Some(p) = self.rec.pending.clone() {
+                    self.clear_pending(&p, None);
+                }
                 return self.fail("installer did not start".into());
             }
         };
         if handoff.self_quit {
+            if !self.rec.pending.as_ref().is_some_and(|p| install::wait_for_lease(&mut child, p)) {
+                return self.fail("installer did not take ownership".into());
+            }
             let _ = slint::invoke_from_event_loop(|| {
                 let _ = slint::quit_event_loop();
             });
@@ -1257,9 +1394,6 @@ impl Worker {
             self.publish();
             return;
         };
-        if let Some(p) = &self.rec.pending {
-            let _ = std::fs::write(&p.outcome, code.to_string());
-        }
         if code == 0 {
             // Setup finished without needing this process gone: the new files are in place and
             // a restart picks them up

@@ -49,8 +49,11 @@ const HEADER_LEN: usize = 64;
 
 /// Resource ceilings, enforced before allocation and during inflation.
 const MAX_DECODED: usize = 1 << 20;
+/// Maximum UTF-8 input size across share carriers.
+pub const MAX_INPUT_BYTES: usize = 4 * MAX_DECODED;
 const MAX_COMPRESSED: usize = 256 << 10;
 const MAX_DEPTH: usize = 32;
+const MAX_URL_UNESCAPE_PASSES: usize = 4;
 const MAX_LAYERS: usize = 128;
 const MAX_NAME_CHARS: usize = 128;
 const MAX_CREDIT_CHARS: usize = 128;
@@ -242,7 +245,7 @@ fn validate(creation: &Creation) -> Result<(), ShareError> {
 
 /// JSON read with the rules a share needs that serde_json's defaults don't give: a duplicate key is
 /// an error (two readers could each keep a different one), and nesting is bounded.
-fn strict_json(text: &str) -> Result<Value, ShareError> {
+fn strict_json(text: &str) -> Result<Value, serde_json::Error> {
     struct Strict(Value);
     struct Visit(usize);
     impl<'de> serde::de::DeserializeSeed<'de> for Visit {
@@ -291,9 +294,8 @@ fn strict_json(text: &str) -> Result<Value, ShareError> {
         }
     }
     let mut de = serde_json::Deserializer::from_str(text);
-    let Strict(v) = serde::de::DeserializeSeed::deserialize(Visit(0), &mut de)
-        .map_err(|e| ShareError::Unreadable(e.to_string()))?;
-    de.end().map_err(|_| ShareError::Unreadable("text after the share".into()))?;
+    let Strict(v) = serde::de::DeserializeSeed::deserialize(Visit(0), &mut de)?;
+    de.end()?;
     Ok(v)
 }
 
@@ -341,8 +343,72 @@ fn typed<T: serde::de::DeserializeOwned + Serialize>(payload: &Value) -> Result<
     Ok(parsed)
 }
 
+fn check_keys(value: &Value, allowed: &[&str], path: &str) -> Result<(), ShareError> {
+    if let Some(key) = value.as_object().and_then(|fields| fields.keys().find(|key| !allowed.contains(&key.as_str()))) {
+        return Err(ShareError::NeedsNewer(format!("it uses {path}{key}")));
+    }
+    Ok(())
+}
+
+fn check_palette_fields(value: &Value, path: &str, frame: bool) -> Result<(), ShareError> {
+    let allowed = if frame {
+        &["stops", "motion", "speed", "depth", "chaos", "interp", "hold", "fade", "ease"][..]
+    } else {
+        &["stops", "motion", "speed", "depth", "chaos", "interp", "play", "seq"][..]
+    };
+    check_keys(value, allowed, path)?;
+    for (key, tags) in [
+        ("play", &["once", "loop", "pingpong", "ping-pong"][..]),
+        ("motion", &["hold", "drift", "cycle", "breathe", "flow"][..]),
+        ("interp", &["rgb", "hsv", "oklab"][..]),
+        ("ease", &["linear", "smooth", "snap"][..]),
+    ] {
+        if let Some(tag) = value.get(key).and_then(Value::as_str) {
+            if !tags.iter().any(|known| known.eq_ignore_ascii_case(tag)) {
+                return Err(ShareError::NeedsNewer(format!("it uses {path}{key} = {tag:?}")));
+            }
+        }
+    }
+    if let Some(stops) = value.get("stops").and_then(Value::as_array) {
+        for (index, stop) in stops.iter().enumerate() {
+            check_keys(stop, &["col", "at"], &format!("{path}stops[{index}]."))?;
+        }
+    }
+    Ok(())
+}
+
+fn check_spectrum_fields(value: &Value, path: &str) -> Result<(), ShareError> {
+    check_palette_fields(value, path, false)?;
+    if let Some(frames) = value.get("seq").and_then(Value::as_array) {
+        for (index, frame) in frames.iter().enumerate() {
+            check_palette_fields(frame, &format!("{path}seq[{index}]."), true)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_effect_fields(value: &Value) -> Result<(), ShareError> {
+    check_keys(value, &["name", "tags", "layers", "origin", "credit"], "")?;
+    if let Some(layers) = value.get("layers").and_then(Value::as_array) {
+        for (index, layer) in layers.iter().enumerate() {
+            let path = format!("layers[{index}].");
+            check_keys(layer, &[
+                "id", "pattern", "params", "spectrum", "region", "blend", "opacity",
+                "enabled", "duck", "frame", "attachment", "boundary",
+            ], &path)?;
+            if let Some(spectrum) = layer.get("spectrum") {
+                check_spectrum_fields(spectrum, &format!("{path}spectrum."))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn from_envelope_json(text: &str) -> Result<Share, ShareError> {
-    let value = strict_json(text)?;
+    from_envelope(strict_json(text).map_err(|e| ShareError::Unreadable(e.to_string()))?)
+}
+
+fn from_envelope(value: Value) -> Result<Share, ShareError> {
     let env: Envelope = serde_json::from_value(value).map_err(|e| {
         let msg = e.to_string();
         if msg.contains("unknown field") {
@@ -360,6 +426,7 @@ fn from_envelope_json(text: &str) -> Result<Share, ShareError> {
     }
     let creation = match env.kind.as_str() {
         "effect" => {
+            check_effect_fields(&env.payload)?;
             let mut e: UserEffect = typed(&env.payload)?;
             e.layers = portable_layers(&e.layers);
             // provenance is the receiver's to record, never the sender's to claim
@@ -368,6 +435,10 @@ fn from_envelope_json(text: &str) -> Result<Share, ShareError> {
             Creation::Effect(e)
         }
         "spectrum" => {
+            check_keys(&env.payload, &["name", "spectrum"], "payload.")?;
+            if let Some(spectrum) = env.payload.get("spectrum") {
+                check_spectrum_fields(spectrum, "spectrum.")?;
+            }
             let s: SpectrumPayload = typed(&env.payload)?;
             Creation::Spectrum { name: s.name, spectrum: s.spectrum }
         }
@@ -493,7 +564,8 @@ fn unframe(bytes: &[u8]) -> Result<Vec<u8>, ShareError> {
 pub fn to_code(share: &Share) -> Result<String, ShareError> {
     use base64::Engine;
     let text = to_file_text(share)?;
-    let compact = serde_json::to_vec(&strict_json(&text)?).map_err(|e| ShareError::Invalid(e.to_string()))?;
+    let value = strict_json(&text).map_err(|e| ShareError::Invalid(e.to_string()))?;
+    let compact = serde_json::to_vec(&value).map_err(|e| ShareError::Invalid(e.to_string()))?;
     if compact.len() > MAX_DECODED {
         return Err(ShareError::TooLarge(format!("{} bytes", compact.len())));
     }
@@ -506,11 +578,20 @@ pub fn to_code(share: &Share) -> Result<String, ShareError> {
     Ok(format!("{CODE_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(framed)))
 }
 
+fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return None;
+    }
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+}
+
 /// Whether `text` carries a share code, as written or escaped by a URL: the cheap test before
 /// [`decode`] is worth running on text nobody said was a share (a clipboard, a launch argument).
 #[must_use]
 pub fn holds_share(text: &str) -> bool {
-    text.contains(CODE_PREFIX) || text.to_ascii_lowercase().contains("neuron-share%")
+    text.contains(CODE_PREFIX) || find_ascii_ignore_case(text, "neuron-share%").is_some()
 }
 
 /// The share as a link: the static page at [`LINK_BASE`] decodes the code after `#` in the browser,
@@ -520,17 +601,19 @@ pub fn to_link(share: &Share) -> Result<String, ShareError> {
     Ok(format!("{LINK_BASE}{}", to_code(share)?))
 }
 
-/// `%XX` escapes undone, for a code that came through a URL (`neuron://`, a link a browser or chat
-/// re-encoded). Anything that isn't a valid escape is kept as written.
-fn unescape_url(text: &str) -> String {
+/// `%XX` escapes undone once, returning `None` if nothing changed. Anything that isn't a valid
+/// escape is kept as written.
+fn unescape_url(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
+    let mut changed = false;
     let mut i = 0;
     while i < bytes.len() {
         let hex = |b: u8| (b as char).to_digit(16);
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
                 out.push((h * 16 + l) as u8);
+                changed = true;
                 i += 3;
                 continue;
             }
@@ -538,7 +621,28 @@ fn unescape_url(text: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    if !changed {
+        return None;
+    }
+    Some(String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+/// Iteratively decode at most [`MAX_URL_UNESCAPE_PASSES`] URL-encoding layers starting at the first
+/// `neuron-share%` marker, avoiding quadratic whole-input recursion on crafted `%25...` inputs.
+fn unescape_share_code(input: &str) -> Option<String> {
+    let start = find_ascii_ignore_case(input, "neuron-share%")?;
+    let mut current = std::borrow::Cow::Borrowed(&input[start..]);
+    for _ in 0..MAX_URL_UNESCAPE_PASSES {
+        let next = unescape_url(&current)?;
+        if next.contains(CODE_PREFIX) {
+            return Some(next);
+        }
+        if find_ascii_ignore_case(&next, "neuron-share%").is_none() {
+            break;
+        }
+        current = std::borrow::Cow::Owned(next);
+    }
+    None
 }
 
 // ── the inbox ──────────────────────────────────────────────────────────────────────────────────
@@ -552,17 +656,30 @@ fn inbox_dir() -> std::path::PathBuf {
 /// How long an entry waits: past this, whoever opened it has moved on, and it is dropped unseen.
 const INBOX_FRESH: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// Read a complete text carrier with the same byte limit used by [`decode`].
+pub fn read_text(input: impl std::io::Read) -> Result<String, ShareError> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    input.take(MAX_INPUT_BYTES as u64 + 1).read_to_end(&mut bytes)
+        .map_err(|e| ShareError::Unreadable(e.to_string()))?;
+    check_input_size(bytes.len())?;
+    String::from_utf8(bytes).map_err(|_| ShareError::Unreadable("its text isn't UTF-8".into()))
+}
+
+fn check_input_size(len: usize) -> Result<(), ShareError> {
+    if len > MAX_INPUT_BYTES {
+        return Err(ShareError::TooLarge(format!("more than {MAX_INPUT_BYTES} bytes of input")));
+    }
+    Ok(())
+}
+
 /// Leave what was opened for the running app to show. Text that reads as a share is accepted, and so
 /// is a code that doesn't (damaged on the way), so the app can say why; anything else is refused.
 /// The inbox is a doorway, never a store: entries are taken once and go stale in two minutes.
 pub fn post_to_inbox(text: &str) -> Result<(), ShareError> {
-    if text.len() > 4 * MAX_DECODED {
-        return Err(ShareError::TooLarge(format!("{} bytes of input", text.len())));
-    }
-    if let Err(e) = decode(text) {
-        if !holds_share(text) {
-            return Err(e);
-        }
+    check_input_size(text.len())?;
+    if !holds_share(text) {
+        decode(text)?;
     }
     write_inbox(text)
 }
@@ -571,9 +688,7 @@ pub fn post_to_inbox(text: &str) -> Result<(), ShareError> {
 /// was opened as a share, so one that is damaged or from a newer neuron still reaches the app, which
 /// says why it can't be shown.
 pub fn post_file_to_inbox(text: &str) -> Result<(), ShareError> {
-    if text.len() > 4 * MAX_DECODED {
-        return Err(ShareError::TooLarge(format!("{} bytes of input", text.len())));
-    }
+    check_input_size(text.len())?;
     write_inbox(text)
 }
 
@@ -585,49 +700,88 @@ fn write_inbox(text: &str) -> Result<(), ShareError> {
     crate::salvage::atomic_write(&path, text.as_bytes()).map_err(|e| ShareError::Store(e.to_string()))
 }
 
-/// Take everything waiting in the inbox, oldest first, emptying it. Stale entries are dropped with the
-/// rest, and a share posted twice (a double-clicked link) comes back once.
-#[must_use]
-pub fn take_inbox() -> Vec<String> {
+fn inbox_entries() -> Vec<std::path::PathBuf> {
     let Ok(read) = std::fs::read_dir(inbox_dir()) else { return Vec::new() };
     let mut entries: Vec<std::path::PathBuf> =
-        read.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "share")).collect();
-    entries.sort();
+        read.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "share")).collect();
+    entries.sort_unstable();
     entries
-        .into_iter()
-        .filter_map(|p| {
-            let fresh = std::fs::metadata(&p)
-                .and_then(|m| m.modified())
-                .is_ok_and(|at| at.elapsed().map_or(true, |age| age <= INBOX_FRESH));
-            let text = std::fs::read_to_string(&p).ok();
-            let _ = std::fs::remove_file(&p);
-            text.filter(|t| fresh && t.len() <= 4 * MAX_DECODED)
-        })
-        .fold(Vec::new(), |mut out: Vec<String>, t| {
-            out.retain(|seen| seen != &t);
-            out.push(t);
-            out
-        })
+}
+
+fn read_inbox_entry(path: &std::path::Path) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if metadata.len() > MAX_INPUT_BYTES as u64
+        || metadata.modified().ok()?.elapsed().is_ok_and(|age| age > INBOX_FRESH)
+    {
+        return None;
+    }
+    read_text(std::fs::File::open(path).ok()?).ok()
+}
+
+/// Take the newest valid share, or the newest readable entry's error when no share is valid.
+#[must_use]
+pub fn take_latest_inbox() -> Option<Result<Share, ShareError>> {
+    let mut latest = None;
+    let mut newest_error = None;
+    for path in inbox_entries().into_iter().rev() {
+        if latest.is_none() {
+            if let Some(text) = read_inbox_entry(&path) {
+                match decode(&text) {
+                    Ok(share) => latest = Some(Ok(share)),
+                    Err(error) if newest_error.is_none() => newest_error = Some(error),
+                    Err(_) => {}
+                }
+            }
+        }
+        let _ = std::fs::remove_file(path);
+    }
+    latest.or_else(|| newest_error.map(Err))
+}
+
+/// Take everything waiting in the inbox, oldest first. A repeat counts at its latest posting.
+#[must_use]
+pub fn take_inbox() -> Vec<String> {
+    let mut latest = std::collections::HashMap::new();
+    for (position, path) in inbox_entries().into_iter().enumerate() {
+        if let Some(text) = read_inbox_entry(&path) {
+            latest.insert(text, position);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+    let mut entries: Vec<_> = latest.into_iter().collect();
+    entries.sort_unstable_by_key(|&(_, position)| position);
+    entries.into_iter().map(|(text, _)| text).collect()
 }
 
 /// Read a share from whatever was pasted or opened: a code (also inside surrounding chat text), a
 /// `.neuronshare` file's JSON, or a saved-effect TOML bundle from `light saved export`.
 pub fn decode(input: &str) -> Result<Share, ShareError> {
-    if input.len() > 4 * MAX_DECODED {
-        return Err(ShareError::TooLarge(format!("{} bytes of input", input.len())));
-    }
-    if !input.contains(CODE_PREFIX) && holds_share(input) {
-        // each pass undoes one layer of escaping, so a link escaped twice reads too
-        let unescaped = unescape_url(input);
-        if unescaped != input {
-            return decode(&unescaped);
+    check_input_size(input.len())?;
+    let trimmed = input.trim_start_matches('\u{feff}').trim();
+    let json_error = if trimmed.starts_with('{') {
+        match strict_json(trimmed) {
+            Ok(value) => return from_envelope(value),
+            Err(error) if error.is_data() => return Err(ShareError::Unreadable(error.to_string())),
+            Err(error) => Some(error),
         }
-    }
-    if let Some(at) = input.find(CODE_PREFIX) {
+    } else {
+        None
+    };
+    let unescaped = if input.contains(CODE_PREFIX) {
+        None
+    } else {
+        unescape_share_code(input)
+    };
+    let code_source = unescaped.as_deref().unwrap_or(input);
+    if let Some(at) = code_source.find(CODE_PREFIX) {
         use base64::Engine;
-        let rest = &input[at + CODE_PREFIX.len()..];
+        let rest = &code_source[at + CODE_PREFIX.len()..];
         let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).unwrap_or(rest.len());
         let token = &rest[..end];
+        if token.len() > ((MAX_DECODED + HEADER_LEN) * 4).div_ceil(3) {
+            return Err(ShareError::TooLarge("the encoded share exceeds its frame limit".into()));
+        }
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(token)
             .map_err(|_| ShareError::Unreadable("the code is incomplete or mistyped".into()))?;
@@ -639,17 +793,20 @@ pub fn decode(input: &str) -> Result<Share, ShareError> {
         let text = std::str::from_utf8(&json).map_err(|_| ShareError::Unreadable("its text isn't UTF-8".into()))?;
         return from_envelope_json(text);
     }
-    let trimmed = input.trim_start_matches('\u{feff}').trim();
-    if trimmed.starts_with('{') {
-        return from_envelope_json(trimmed);
+    if let Some(error) = json_error {
+        return Err(ShareError::Unreadable(error.to_string()));
     }
     // The older saved-effect bundle: TOML, as `neuron light saved export` writes it.
-    match toml::from_str::<UserEffect>(trimmed) {
-        Ok(e) => {
+    match toml::from_str::<toml::Value>(trimmed) {
+        Ok(raw) => {
+            let value = serde_json::to_value(&raw).map_err(|e| ShareError::Invalid(e.to_string()))?;
+            check_effect_fields(&value)?;
+            let e: UserEffect = raw.try_into().map_err(|e: toml::de::Error| ShareError::Invalid(e.to_string()))?;
             let creation = Creation::Effect(UserEffect { layers: portable_layers(&e.layers), origin: None, credit: None, ..e });
             validate(&creation)?;
             Ok(Share { creation, credit: None, note: None })
         }
+        Err(_) if holds_share(input) => Err(ShareError::Unreadable("the share code is incomplete or over-escaped".into())),
         Err(_) => Err(ShareError::Unreadable("it isn't a neuron share code or file".into())),
     }
 }
@@ -957,6 +1114,49 @@ mod tests {
     }
 
     #[test]
+    fn toml_refuses_unknown_fields_and_play_modes() {
+        let Creation::Effect(e) = effect("Dusk", "axis").creation else { unreachable!() };
+        let source = toml::to_string_pretty(&e).unwrap();
+        assert!(matches!(decode(&format!("future_knob = []\n{source}")), Err(ShareError::NeedsNewer(_))));
+        let frame = r##"
+name = "sequence"
+[[layers]]
+pattern = "uniform"
+[layers.spectrum]
+play = "wibble"
+[[layers.spectrum.seq]]
+stops = ["#ff0000"]
+"##;
+        assert!(matches!(decode(frame), Err(ShareError::NeedsNewer(_))));
+        assert!(decode(&frame.replace("wibble", "ping-pong")).is_ok());
+    }
+
+    #[test]
+    fn seeded_share_carrier_mutations_are_total() {
+        let share = effect("Dusk", "axis");
+        let json = to_file_text(&share).unwrap();
+        let code = to_code(&share).unwrap();
+        let Creation::Effect(effect) = share.creation else { unreachable!() };
+        let toml = toml::to_string_pretty(&effect).unwrap();
+        let mut rng = 0x8172_4376_u32;
+        for carrier in [json, code, toml] {
+            for _ in 0..512 {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                let mut bytes = carrier.as_bytes().to_vec();
+                let at = rng as usize % bytes.len();
+                bytes[at] ^= (rng >> 24) as u8;
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    if let Ok(decoded) = decode(text) {
+                        assert!(validate(&decoded.creation).is_ok());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn keeping_never_replaces_and_recognises_the_same_look() {
         let _root = crate::authoring::test_run_root();
         let s = effect("Dusk", "axis");
@@ -1073,6 +1273,47 @@ mod tests {
     }
 
     #[test]
+    fn url_unescaping_is_bounded_and_preserves_json_notes() {
+        let mut s = effect("Dusk", "axis");
+        s.note = Some("check neuron-share%20foo or neuron-share:v1:literal".into());
+        let json = to_file_text(&s).unwrap();
+        assert_eq!(decode(&json).unwrap(), s, "JSON note containing percent marker must stay literal");
+
+        let code = to_code(&s).unwrap();
+        let mut escaped = code.replace(':', "%3A");
+        for _ in 1..MAX_URL_UNESCAPE_PASSES {
+            escaped = escaped.replace('%', "%25");
+        }
+        assert_eq!(decode(&format!("neuron://share#{escaped}")).unwrap(), s, "4 passes decode cleanly");
+
+        let over_escaped = escaped.replace('%', "%25");
+        assert!(matches!(decode(&over_escaped), Err(ShareError::Unreadable(_))), "5th pass is rejected");
+
+        let nested = "25".repeat(120_000);
+        let over_escaped = format!("neuron-share%{nested}3Av1%{nested}3Aabc");
+        assert!(matches!(decode(&over_escaped), Err(ShareError::Unreadable(_))));
+    }
+
+    #[test]
+    fn a_brace_prefixed_chat_message_can_carry_a_share() {
+        let share = effect("Dusk", "axis");
+        let code = to_code(&share).unwrap();
+        assert_eq!(decode(&format!("{{note}} {code}")).unwrap(), share);
+        assert_eq!(decode(&format!(r#"{{"room":1}} {code}"#)).unwrap(), share);
+        let invalid_envelope = format!(r#"{{"format":999,"note":"{code}"}}"#);
+        assert!(decode(&invalid_envelope).is_err(), "a code inside an invalid envelope is data");
+    }
+
+    #[test]
+    fn reads_complete_carriers_with_a_strict_byte_limit() {
+        let input = vec![b' '; MAX_INPUT_BYTES];
+        assert_eq!(read_text(input.as_slice()).unwrap().len(), MAX_INPUT_BYTES);
+        let oversize = std::io::Read::chain(input.as_slice(), &b"x"[..]);
+        assert!(matches!(read_text(oversize), Err(ShareError::TooLarge(_))));
+        assert!(matches!(read_text(&[0xFF][..]), Err(ShareError::Unreadable(_))));
+    }
+
+    #[test]
     fn the_inbox_hands_over_shares_in_order_and_refuses_anything_else() {
         let _root = crate::authoring::test_run_root();
         let _ = take_inbox();
@@ -1085,7 +1326,14 @@ mod tests {
         // a damaged code still waits, so the app can say what's wrong with it
         let damaged = format!("{}x", &b[..b.len() - 4]);
         post_to_inbox(&damaged).unwrap();
-        assert_eq!(take_inbox(), vec![b, a, damaged], "oldest first, a repeat counted at its latest");
+        assert_eq!(take_inbox(), vec![b, a.clone(), damaged.clone()], "oldest first, a repeat counted at its latest");
         assert!(take_inbox().is_empty(), "taking empties it");
+        post_to_inbox(&a).unwrap();
+        post_to_inbox(&damaged).unwrap();
+        std::fs::write(inbox_dir().join("zzz.share"), [0xFF]).unwrap();
+        assert_eq!(take_latest_inbox().unwrap().unwrap(), decode(&a).unwrap());
+        assert!(take_inbox().is_empty(), "the newest-only drain also clears older entries");
+        post_to_inbox(&damaged).unwrap();
+        assert!(matches!(take_latest_inbox(), Some(Err(_))));
     }
 }

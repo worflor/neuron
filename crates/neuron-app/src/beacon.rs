@@ -124,14 +124,34 @@ pub fn editor_weave_active() -> bool {
 /// strip owns holds of the cast key). Same pause contract as [`editor_weave_active`].
 static BEACON_PRESENTING: AtomicBool = AtomicBool::new(false);
 
-/// True from the instant the SYSTEM panel's "test" button mock-fires a beacon until that beacon
-/// is answered/retired (queue + current drains to 0 — cleared in [`mirror_count`]). The per-macro
-/// sidecar worker is SERIAL: without this gate, rapid test clicks QUEUE mock fires behind the one
-/// blocked in `neuron.ask`, so answering one instantly raises the next ("the beacon never stops"),
-/// and the presenter — pinned in `present()` with `current = Some` for the whole backlog — never
-/// reaches the idle arm that runs the radial/spellweave, starving it. The gate makes test fires
-/// strictly one-at-a-time, so the backlog (and the lag/starvation it causes) can't form.
-pub static TEST_BEACON_INFLIGHT: AtomicBool = AtomicBool::new(false);
+static TEST_BEACON_INFLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Keeps the System and Workshop beacon previews from creating overlapping prompt queues.
+pub struct TestBeaconPermit(());
+
+impl TestBeaconPermit {
+    pub fn claim() -> Option<Self> {
+        (!TEST_BEACON_INFLIGHT.swap(true, Ordering::AcqRel)).then(|| Self(()))
+    }
+
+    pub fn run(
+        self,
+        name: &str,
+        work: impl FnOnce() -> String + Send + 'static,
+        done: impl FnOnce(Option<String>) + Send + 'static,
+    ) {
+        crate::worker::spawn_notify(name, work, move |result| {
+            drop(self);
+            done(result);
+        });
+    }
+}
+
+impl Drop for TestBeaconPermit {
+    fn drop(&mut self) {
+        TEST_BEACON_INFLIGHT.store(false, Ordering::Release);
+    }
+}
 
 pub fn beacon_presenting() -> bool {
     BEACON_PRESENTING.load(Ordering::SeqCst)
@@ -360,9 +380,6 @@ pub fn start(weak: slint::Weak<AppWindow>) {
                     q.lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .current = None;
-                    // a panic mid-present would otherwise strand a test beacon's gate (the queued==0
-                    // clear in mirror_count never runs), locking the test button — release it here.
-                    TEST_BEACON_INFLIGHT.store(false, Ordering::SeqCst);
                     mirror_count(&weak, &shared);
                     std::thread::sleep(std::time::Duration::from_millis(40));
                 }
@@ -476,17 +493,10 @@ fn live_weave(
 
     // gesture-only mode draws the rune sigil; radial/auto show the wedge wheel (a flick is the
     // common case and the wheel is the aim aid — a drawn glyph still gets the comet trail).
-    // The LIVE wheel carries its wedge labels — and wedges bound to live state are WIDGETS:
-    // a volume wedge says the volume, a mic wedge says whether you're hot, the active profile
-    // wears its dot. Read once per weave (host-side, instant), refreshed by the dial.
-    let weave_mode = match cast.mode {
-        neuron::cast::Mode::Gesture => crate::overlay::WeaveMode::Glyph { hint: None },
-        _ => crate::overlay::WeaveMode::Radial {
-            sectors: cast.sectors.max(1) as u8,
-            widgets: radial_widgets(&cast),
-            fans: radial_fans(&cast),
-        },
-    };
+    let radial_mode = !matches!(cast.mode, neuron::cast::Mode::Gesture);
+    let radial = std::cell::Cell::new(&[][..]);
+    let audio_demand = std::cell::RefCell::new(None);
+    let audio_frame = std::cell::RefCell::new(None);
     let active = std::cell::Cell::new(u32::MAX);
     // A gamepad stick aiming the radial while the weave trigger is held (see `radial::StickAim`).
     let stick_aim = std::cell::RefCell::new(neuron::radial::StickAim::default());
@@ -494,10 +504,7 @@ fn live_weave(
     let stick_source_lost = std::cell::Cell::new(false);
     let stick_epoch = std::time::Instant::now();
     // How many options each wedge fans into, so the knob can mark the second tier's rim.
-    let fan_counts: Vec<usize> = match &weave_mode {
-        crate::overlay::WeaveMode::Radial { fans, .. } => fans.iter().map(Vec::len).collect(),
-        _ => Vec::new(),
-    };
+    let fan_counts = std::cell::RefCell::new(Vec::new());
     // a "fire via the spine" rhythm landed (capture id >= 100): carries the tap count so, after
     // the capture ends WITHOUT a drawing session, we inject `Trigger::Cast { taps }` and the live
     // Engine resolves it to the bound action — the proof that a rhythm is a first-class trigger.
@@ -546,9 +553,6 @@ fn live_weave(
     // the ANALOG DIAL (instrument 3): the live value 0..1, the last stroke point (for per-frame
     // velocity), and a smoothed turn-speed (drives the gauge's pulse + coarse/fine label).
     let dial = std::cell::RefCell::new(crate::dialweave::Dial::default());
-    // THE CONTROL CENTER (instrument 6): the system-state snapshot taken once at activation (it
-    // reads live Win32 — net/wifi/bluetooth — so it's taken on the press, not re-read per frame).
-    let control: std::cell::RefCell<Option<crate::control::Glance>> = std::cell::RefCell::new(None);
     // whiteboard by request TOGGLES its session — which lives on its OWN thread, so the weave
     // service (teleport, glyphs, beacons) keeps working while the board is open. The weave
     // thread being captive inside the session was the "whiteboard bricks the spell system" bug.
@@ -708,7 +712,7 @@ fn live_weave(
         // ── THE STICK: while the weave is held, a pushed gamepad stick aims the wheel. The cancel
         // predicate ticks every few ms whether or not the mouse moves, so a stick-only user aims
         // here; the overlay just draws the stroke it is given. ──
-        if active.get() == 0 && matches!(weave_mode, crate::overlay::WeaveMode::Radial { .. }) {
+        if active.get() == 0 && radial_mode {
             let sample = if let Some(source) = stick_source.borrow().as_ref() {
                 neuron::analog::stick_on_source(cast.trigger.pid, source).map(|(x, y)| (source.clone(), x, y))
             } else {
@@ -716,7 +720,7 @@ fn live_weave(
             };
             if let Some((source, x, y)) = sample {
                 // The wheel as a knob under the stick, felt on the pad (see `neuron::knob`).
-                neuron::knob::aim(&source.path, x, y, cast.sectors, &fan_counts);
+                neuron::knob::aim(&source.path, x, y, cast.sectors, &fan_counts.borrow());
                 if let Some((ax, ay)) = stick_aim.borrow_mut().observe(x, y, stick_epoch.elapsed().as_secs_f64()) {
                     if stick_aim.borrow().engaged() && stick_source.borrow().is_none() {
                         *stick_source.borrow_mut() = Some(source);
@@ -733,9 +737,8 @@ fn live_weave(
             }
         }
         // ── THE DIAL: while the wheel is up, scrolling over a sound wedge TURNS it — the
-        // widget you can twist. Each tick = ±2%; the wedge's label updates in place (pinned
-        // re-begin keeps the wheel exactly where it is). ──
-        if active.get() == 0 && matches!(weave_mode, crate::overlay::WeaveMode::Radial { .. }) {
+        // widget you can twist. Each tick = ±2%, followed by a fresh cached reading. ──
+        if active.get() == 0 && radial_mode {
             let ticks = neuron::glyph::take_wheel_ticks();
             if ticks != 0 {
                 let aim = weave_aim.get();
@@ -768,15 +771,34 @@ fn live_weave(
                             } => out_ctl(None).map(|c| c.nudge(delta)).is_some(),
                             _ => false,
                         };
-                        if turned {
-                            overlay.begin(crate::overlay::WeaveMode::Radial {
-                                sectors: cast.sectors.max(1) as u8,
-                                widgets: radial_widgets(&cast),
-                                fans: radial_fans(&cast),
-                            });
+                        if turned && audio_demand.borrow().is_some() {
+                            audio_cache::request_poll();
                         }
                     }
                 }
+            }
+        }
+        if let Some((generation, before)) = audio_frame.borrow_mut().as_mut() {
+            if let Some((next_generation, next)) = audio_cache::changed_since(*generation) {
+                use crate::overlay::AudioRefresh;
+                if active.get() == 6 {
+                    if let Some((out, fill)) = control_audio_update(before, &next) {
+                        overlay.refresh_audio(AudioRefresh::Control { out, fill });
+                    }
+                } else {
+                    let updates = radial_audio_updates(radial.get(), cast.sectors, before, &next);
+                    if !updates.is_empty() {
+                        let mut counts = fan_counts.borrow_mut();
+                        for update in &updates {
+                            if let Some(fan) = &update.fan {
+                                counts[update.sector] = fan.len();
+                            }
+                        }
+                        overlay.refresh_audio(AudioRefresh::Radial(updates));
+                    }
+                }
+                *generation = next_generation;
+                *before = next;
             }
         }
         let c_prompt = prompt_pending(shared);
@@ -861,9 +883,11 @@ fn live_weave(
                     // THE CONTROL CENTER: glance the live system once (net/wifi/bluetooth, Win32 —
                     // taken here so the per-frame render never touches a blocking API) + the audio
                     // cache for the output readout, then paint the glance card.
+                    audio_demand.replace(Some(audio_cache::begin_full()));
                     let g = crate::control::glance();
-                    overlay.begin(control_mode(&g));
-                    control.replace(Some(g));
+                    let frame = audio_cache::versioned_snap();
+                    overlay.begin(control_mode(&g, &frame.1));
+                    audio_frame.replace(Some(frame));
                 }
                 fire if fire >= 100 => {
                     // A "fire via the spine" rhythm (capture id = 100 + taps): record the tap count
@@ -875,7 +899,33 @@ fn live_weave(
                 _ => {
                     // the dial reads fresh ticks only — drop whatever the idle wait gathered
                     let _ = neuron::glyph::take_wheel_ticks();
-                    overlay.begin(weave_mode.clone());
+                    use crate::overlay::WeaveMode;
+                    if radial_mode {
+                        let actions = cast.active_radial(crate::dispatch::hypershift_held());
+                        let reads_audio = actions.iter().take(cast.sectors).any(|action| {
+                            audio_interest(action).is_some()
+                        });
+                        if reads_audio {
+                            audio_demand.replace(Some(audio_cache::begin_full()));
+                        }
+                        let frame = audio_cache::versioned_snap();
+                        let fans = radial_fans(actions, cast.sectors, &frame.1);
+                        fan_counts.replace(fans.iter().map(Vec::len).collect());
+                        overlay.begin(WeaveMode::Radial {
+                            sectors: cast.sectors.max(1) as u8,
+                            widgets: widgets_for(actions, cast.sectors, &frame.1),
+                            fans,
+                        });
+                        radial.set(actions);
+                        if reads_audio {
+                            audio_frame.replace(Some(frame));
+                        }
+                    } else {
+                        if cast.gestures.values().any(|action| audio_interest(action).is_some()) {
+                            audio_demand.replace(Some(audio_cache::begin_full()));
+                        }
+                        overlay.begin(WeaveMode::Glyph { hint: None });
+                    }
                 }
             }
         },
@@ -1001,6 +1051,7 @@ fn live_weave(
             }
         },
     );
+    drop(audio_demand.into_inner());
 
     // any path out of the capture retires an open scry portal — it lives only while aiming —
     // and the click guard (clicks must only ever be swallowed while a weave aims).
@@ -1207,7 +1258,7 @@ fn prompt_pending(shared: &Shared) -> bool {
 /// output rides the audio cache (same source the wheel's widgets use — no inline COM here); the
 /// bluetooth wedge says present/absent. All pre-formatted so the render never touches a live API.
 #[cfg(windows)]
-fn control_mode(g: &crate::control::Glance) -> crate::overlay::WeaveMode {
+fn control_mode(g: &crate::control::Glance, ac: &audio_cache::Snap) -> crate::overlay::WeaveMode {
     use crate::control::Link;
     let link = match g.link {
         Link::Ethernet => 1u8,
@@ -1222,10 +1273,7 @@ fn control_mode(g: &crate::control::Glance) -> crate::overlay::WeaveMode {
     } else {
         g.link.label().to_string()
     };
-    // the output device + its level, from the off-thread audio cache (instant, never COM here).
-    let ac = audio_cache::snap();
-    let out = ac.out_name.clone().unwrap_or_else(|| "—".into());
-    let out_fill = ac.out.map_or(0.0, |(lvl, _)| lvl);
+    let (out, out_fill) = control_audio(ac);
     let bt = if g.bt_present {
         "on \u{00b7} flick"
     } else {
@@ -1242,19 +1290,98 @@ fn control_mode(g: &crate::control::Glance) -> crate::overlay::WeaveMode {
     }
 }
 
+#[cfg(any(windows, test))]
+fn control_audio(snap: &audio_cache::Snap) -> (String, f32) {
+    (
+        snap.out_name.clone().unwrap_or_else(|| "—".into()),
+        snap.out.map_or(0.0, |(level, _)| level),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn control_audio_update(
+    before: &audio_cache::Snap,
+    next: &audio_cache::Snap,
+) -> Option<(String, f32)> {
+    let display = control_audio(next);
+    (display != control_audio(before)).then_some(display)
+}
+
+#[cfg(any(windows, test))]
+enum AudioInterest {
+    Output,
+    Mic,
+    Flip,
+}
+
+#[cfg(any(windows, test))]
+fn audio_interest(action: &neuron::action::Action) -> Option<AudioInterest> {
+    use neuron::action::{Action, DialTarget};
+    match action {
+        Action::OutputGain { .. } | Action::OutputMute { .. }
+        | Action::Dial { target: DialTarget::OutputVolume } => Some(AudioInterest::Output),
+        Action::MicGain { .. } | Action::MicGainSet { .. } | Action::MicMute { .. }
+        | Action::Dial { target: DialTarget::MicVolume } => Some(AudioInterest::Mic),
+        Action::OutputFlip { .. } => Some(AudioInterest::Flip),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn radial_audio_updates(
+    actions: &[neuron::action::Action],
+    sectors: usize,
+    before: &audio_cache::Snap,
+    next: &audio_cache::Snap,
+) -> Vec<crate::overlay::RadialAudioUpdate> {
+    use neuron::action::Action;
+    actions.iter().take(sectors).enumerate().filter_map(|(sector, action)| {
+        let fan = match audio_interest(action)? {
+            AudioInterest::Output if before.out != next.out => None,
+            AudioInterest::Mic if before.mic != next.mic => None,
+            AudioInterest::Flip if before.out_name != next.out_name
+                || before.renders != next.renders || before.default_id != next.default_id =>
+            {
+                let Action::OutputFlip { devices } = action else { return None };
+                let fan = output_fan(next, devices);
+                let changed = fan != output_fan(before, devices);
+                if !changed && before.out_name == next.out_name {
+                    return None;
+                }
+                changed.then_some(fan)
+            }
+            _ => return None,
+        };
+        Some(crate::overlay::RadialAudioUpdate {
+            sector,
+            widget: wedge_view_from(action, next),
+            fan,
+        })
+    }).collect()
+}
+
 /// The wheel's wedge WIDGETS — each wedge is a live instrument readout (icon + value + tone +
 /// meter), built data-driven from the bound action + live host state (Core Audio, the profile
 /// cursor, live window counts, tether stones). Host-side reads only — instant, no device wakes.
 #[cfg(windows)]
 pub(crate) fn radial_widgets(cast: &neuron::cast::CastConfig) -> Vec<crate::overlay::WedgeView> {
     // show the HyperShift wedge set while a HyperShift layer is held (matches what the engine fires).
-    let radial = cast.active_radial(crate::dispatch::hypershift_held());
-    (0..cast.sectors)
-        .map(|i| match radial.get(i) {
-            Some(neuron::action::Action::Noop) | None => crate::overlay::WedgeView::blank(),
-            Some(a) => wedge_view(a),
-        })
-        .collect()
+    widgets_for(
+        cast.active_radial(crate::dispatch::hypershift_held()),
+        cast.sectors,
+        &audio_cache::snap(),
+    )
+}
+
+#[cfg(windows)]
+fn widgets_for(
+    radial: &[neuron::action::Action],
+    sectors: usize,
+    ac: &audio_cache::Snap,
+) -> Vec<crate::overlay::WedgeView> {
+    (0..sectors).map(|i| {
+        radial.get(i).map_or_else(crate::overlay::WedgeView::blank, |a| wedge_view_from(a, ac))
+    }).collect()
 }
 
 /// THE SECOND-TIER COMMIT: if the stroke reached OUT past the rim of a fannable wedge, it picked
@@ -1309,36 +1436,14 @@ fn resolve_fan(cast: &neuron::cast::CastConfig, path: &[neuron::glyph::C]) -> Op
 /// `OutputFlip`) lists its sub-options; everything else is empty. Generic — any future fannable
 /// action plugs in here.
 #[cfg(windows)]
-fn radial_fans(cast: &neuron::cast::CastConfig) -> Vec<Vec<crate::overlay::FanView>> {
-    // pure-Rust filtering over the CACHED render list (no Core-Audio COM on the weave thread —
-    // `flip_candidates`/`default_render_id` here used to hang a cast permanently when an endpoint
-    // stalled). Mirrors `flip_candidates`: empty devices = all connected; else substring match.
-    let ac = audio_cache::snap();
-    let radial = cast.active_radial(crate::dispatch::hypershift_held());
-    (0..cast.sectors)
+fn radial_fans(
+    radial: &[neuron::action::Action],
+    sectors: usize,
+    ac: &audio_cache::Snap,
+) -> Vec<Vec<crate::overlay::FanView>> {
+    (0..sectors)
         .map(|i| match radial.get(i) {
-            Some(neuron::action::Action::OutputFlip { devices }) => {
-                let cands: Vec<&(String, String)> = if devices.is_empty() {
-                    ac.renders.iter().collect()
-                } else {
-                    devices
-                        .iter()
-                        .filter_map(|n| {
-                            let nl = n.to_lowercase();
-                            ac.renders
-                                .iter()
-                                .find(|(name, _)| name.to_lowercase().contains(&nl))
-                        })
-                        .collect()
-                };
-                cands
-                    .into_iter()
-                    .map(|(name, id)| crate::overlay::FanView {
-                        active: ac.default_id.as_deref() == Some(id.as_str()),
-                        label: name.clone(),
-                    })
-                    .collect()
-            }
+            Some(neuron::action::Action::OutputFlip { devices }) => output_fan(ac, devices),
             // SUMMON fans out when MORE THAN ONE window of the app is open — each option summons
             // that exact window. A single match (or none) doesn't fan: the plain wedge action
             // raises the one or LAUNCHES the app, so the second tier only appears when there's a
@@ -1360,6 +1465,22 @@ fn radial_fans(cast: &neuron::cast::CastConfig) -> Vec<Vec<crate::overlay::FanVi
             _ => Vec::new(),
         })
         .collect()
+}
+
+#[cfg(windows)]
+fn output_fan(ac: &audio_cache::Snap, devices: &[String]) -> Vec<crate::overlay::FanView> {
+    let view = |(name, id): &(String, String)| crate::overlay::FanView {
+        active: ac.default_id.as_deref() == Some(id.as_str()),
+        label: name.clone(),
+    };
+    // Match the dispatch order without re-enumerating devices on the capture thread.
+    if devices.is_empty() {
+        ac.renders.iter().map(view).collect()
+    } else {
+        devices.iter().filter_map(|device| {
+            ac.renders.iter().find(|(name, _)| neuron::audio::endpoint_matches_product(name, device))
+        }).map(view).collect()
+    }
 }
 
 /// The current foreground top-level window (its `GA_ROOT`), for marking the live summon-fan option.
@@ -1385,7 +1506,8 @@ fn foreground_hwnd() -> isize {
 /// these cached values (instant, never COM); if COM stalls, only this refresher thread waits and
 /// the cache serves last-known — the cast always proceeds.
 pub(crate) mod audio_cache {
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     /// Trim an audio endpoint name to the identifying part: the hardware in parentheses if
@@ -1406,9 +1528,37 @@ pub(crate) mod audio_cache {
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Demand {
+        Idle,
+        MicOnly,
+        Full,
+    }
+
+    const FULL_LEASE: Duration = Duration::from_secs(15);
+
+    #[derive(Clone, Copy, Debug, Default)]
+    struct DemandState {
+        mic_rules: bool,
+        window_shown: bool,
+        full_until: Option<Instant>,
+        full_users: usize,
+        poll_requested: bool,
+    }
+
+    fn classify_demand(s: &DemandState, now: Instant) -> Demand {
+        if s.full_users > 0 || s.full_until.is_some_and(|until| now < until) {
+            Demand::Full
+        } else if s.mic_rules || s.window_shown {
+            Demand::MicOnly
+        } else {
+            Demand::Idle
+        }
+    }
+
     #[cfg(test)]
     mod tests {
-        use super::short_device;
+        use super::*;
 
         #[test]
         fn keeps_the_hardware_in_parentheses() {
@@ -1427,9 +1577,83 @@ pub(crate) mod audio_cache {
             assert_eq!(out.chars().count(), 22);
             assert!(out.ends_with('\u{2026}'));
         }
+
+        #[test]
+        fn demand_classification_follows_lease_and_consumers() {
+            let now = Instant::now();
+            assert_eq!(classify_demand(&DemandState::default(), now), Demand::Idle);
+            assert_eq!(
+                classify_demand(
+                    &DemandState { mic_rules: true, ..DemandState::default() },
+                    now
+                ),
+                Demand::MicOnly
+            );
+            assert_eq!(
+                classify_demand(
+                    &DemandState { window_shown: true, ..DemandState::default() },
+                    now
+                ),
+                Demand::MicOnly
+            );
+            let s_full = DemandState {
+                full_until: Some(now + Duration::from_secs(5)),
+                ..DemandState::default()
+            };
+            assert_eq!(classify_demand(&s_full, now), Demand::Full);
+            assert_eq!(
+                classify_demand(&s_full, now + Duration::from_secs(5)),
+                Demand::Idle
+            );
+            let s_full_with_mic = DemandState { mic_rules: true, ..s_full };
+            assert_eq!(
+                classify_demand(&s_full_with_mic, now + Duration::from_secs(5)),
+                Demand::MicOnly
+            );
+            assert_eq!(
+                classify_demand(&DemandState { full_users: 1, ..s_full }, now + FULL_LEASE),
+                Demand::Full
+            );
+        }
+
+        #[test]
+        fn generation_changes_only_when_published_audio_changes() {
+            let mut cache = Snap::default();
+            let generation = AtomicU64::new(0);
+            publish(&mut cache, &generation, Snap::default());
+            assert_eq!(generation.load(Ordering::Relaxed), 0);
+
+            let active = Snap {
+                out: Some((0.4, false)),
+                mic: Some((0.5, true)),
+                renders: vec![("Headphones".into(), "headphones".into())],
+                default_id: Some("headphones".into()),
+                ..Snap::default()
+            };
+            publish(&mut cache, &generation, active.clone());
+            publish(&mut cache, &generation, active.clone());
+            assert_eq!(generation.load(Ordering::Relaxed), 1);
+
+            let without_mic = Snap { mic: None, ..active };
+            publish(&mut cache, &generation, without_mic.clone());
+            publish(&mut cache, &generation, without_mic);
+            assert_eq!(generation.load(Ordering::Relaxed), 2);
+            assert_eq!(cache.mic, None);
+            assert_eq!(cache.out, Some((0.4, false)));
+        }
+
+        #[test]
+        fn refused_audio_worker_can_be_retried() {
+            let started = AtomicBool::new(false);
+            ensure_started(&started, || false);
+            assert!(!started.load(Ordering::Relaxed));
+            ensure_started(&started, || true);
+            assert!(started.load(Ordering::Relaxed));
+            ensure_started(&started, || panic!("duplicate audio worker"));
+        }
     }
 
-    #[derive(Clone, Default)]
+    #[derive(Clone, Default, PartialEq)]
     pub struct Snap {
         /// (volume 0..1, muted) of the default RENDER endpoint, or None if unavailable.
         pub out: Option<(f32, bool)>,
@@ -1451,63 +1675,193 @@ pub(crate) mod audio_cache {
         renders: Vec::new(),
         default_id: None,
     });
-    static START: std::sync::Once = std::sync::Once::new();
+    static DEMAND: Mutex<DemandState> = Mutex::new(DemandState {
+        mic_rules: false,
+        window_shown: false,
+        full_until: None,
+        full_users: 0,
+        poll_requested: false,
+    });
+    static DEMAND_CV: Condvar = Condvar::new();
+    static WINDOW_SHOWN: AtomicBool = AtomicBool::new(false);
+    static GEN: AtomicU64 = AtomicU64::new(0);
+    static STARTED: AtomicBool = AtomicBool::new(false);
 
     struct Topology {
+        demand: Demand,
         snap: Snap,
         out_ctl: Option<neuron::audio::VolumeCtl>,
         mic_ctl: Option<neuron::audio::VolumeCtl>,
     }
 
-    pub fn snap() -> Snap {
+    #[cfg(windows)]
+    pub(super) fn snap() -> Snap {
         CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    /// Spawn the refresher once (from `beacon::start`). Idempotent.
-    pub fn ensure() {
-        START.call_once(|| {
-            crate::worker::spawn_detached("neuron-audio-cache", || {
-                // Endpoint discovery and COM activation are much costlier than reading held controls.
-                let mut topology = read_topology();
-                let mut topology_at = Instant::now();
-                let mut publish_topology = true;
-                let read = |c: &neuron::audio::VolumeCtl| Some((c.try_get_volume()?, c.try_get_mute()?));
-                loop {
-                    if topology_at.elapsed() >= Duration::from_secs(2) {
-                        topology = read_topology();
-                        topology_at = Instant::now();
-                        publish_topology = true;
-                    }
-                    let mut out = topology.out_ctl.as_ref().map(read);
-                    let mut mic = topology.mic_ctl.as_ref().map(read);
-                    // A failed read means the endpoint went away (sleep, default-device change):
-                    // re-resolve now rather than publish a fake 0% until the next topology pass.
-                    if matches!(out, Some(None)) || matches!(mic, Some(None)) {
-                        topology = read_topology();
-                        topology_at = Instant::now();
-                        publish_topology = true;
-                        out = topology.out_ctl.as_ref().map(read);
-                        mic = topology.mic_ctl.as_ref().map(read);
-                    }
-                    let (out, mic) = (out.flatten(), mic.flatten());
-                    let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if publish_topology {
-                        *cache = topology.snap.clone();
-                        publish_topology = false;
-                    }
-                    cache.out = out;
-                    cache.mic = mic;
-                    drop(cache);
-                    std::thread::sleep(Duration::from_millis(400));
-                }
-            });
-        });
+    pub(crate) fn mic_muted() -> Option<bool> {
+        CACHE.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mic.map(|(_, muted)| muted)
     }
 
-    fn read_topology() -> Topology {
+    #[cfg(windows)]
+    pub(crate) fn versioned_snap() -> (u64, Snap) {
+        let cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (GEN.load(Ordering::Relaxed), cache.clone())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn changed_since(generation: u64) -> Option<(u64, Snap)> {
+        (GEN.load(Ordering::Acquire) != generation).then(versioned_snap)
+    }
+
+    fn publish(cache: &mut Snap, generation: &AtomicU64, next: Snap) {
+        if *cache != next {
+            *cache = next;
+            generation.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn set_mic_rules(on: bool) {
+        {
+            let mut g = DEMAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.mic_rules = on;
+        }
+        DEMAND_CV.notify_all();
+        if on {
+            ensure();
+        }
+    }
+
+    pub(crate) fn set_window_shown(on: bool) {
+        WINDOW_SHOWN.store(on, Ordering::Relaxed);
+        {
+            let mut g = DEMAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.window_shown = on;
+        }
+        DEMAND_CV.notify_all();
+        if on {
+            ensure();
+        }
+    }
+
+    pub(crate) fn window_shown() -> bool {
+        WINDOW_SHOWN.load(Ordering::Relaxed)
+    }
+
+    #[cfg(windows)]
+    pub(crate) struct FullDemand;
+
+    #[cfg(windows)]
+    impl Drop for FullDemand {
+        fn drop(&mut self) {
+            let mut g = DEMAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.full_users -= 1;
+            g.full_until = Some(Instant::now() + FULL_LEASE);
+            DEMAND_CV.notify_all();
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn begin_full() -> FullDemand {
+        DEMAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner).full_users += 1;
+        DEMAND_CV.notify_all();
+        ensure();
+        FullDemand
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn request_poll() {
+        DEMAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner).poll_requested = true;
+        DEMAND_CV.notify_all();
+        ensure();
+    }
+
+    fn ensure_started(started: &AtomicBool, spawn: impl FnOnce() -> bool) {
+        if started.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+            && !spawn()
+        {
+            started.store(false, Ordering::Release);
+        }
+    }
+
+    /// Start the refresher if absent, allowing the next consumer to retry a refused spawn.
+    pub fn ensure() {
+        ensure_started(&STARTED, || crate::worker::spawn_detached("neuron-audio-cache", refresh));
+    }
+
+    fn refresh() {
+        let mut cached_top: Option<(Topology, Instant)> = None;
+        let read = |ctl: &neuron::audio::VolumeCtl| Some((ctl.try_get_volume()?, ctl.try_get_mute()?));
+        loop {
+            let demand = loop {
+                let mut g = DEMAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let demand = classify_demand(&g, Instant::now());
+                if demand != Demand::Idle {
+                    g.poll_requested = false;
+                    break demand;
+                }
+                drop(g);
+                if cached_top.take().is_some() {
+                    let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let next = Snap { mic: None, ..cache.clone() };
+                    publish(&mut cache, &GEN, next);
+                }
+                let g = DEMAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                drop(DEMAND_CV
+                    .wait_while(g, |s| classify_demand(s, Instant::now()) == Demand::Idle)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner));
+            };
+            if cached_top.as_ref().is_some_and(|(top, at)| {
+                top.demand != demand || at.elapsed() >= Duration::from_secs(2)
+            }) {
+                cached_top = None;
+            }
+            let (top, topology_at) =
+                cached_top.get_or_insert_with(|| (read_topology(demand), Instant::now()));
+            let mut out = top.out_ctl.as_ref().map(read);
+            let mut mic = top.mic_ctl.as_ref().map(read);
+            // An endpoint can disappear before the periodic topology refresh.
+            if matches!(out, Some(None)) || matches!(mic, Some(None)) {
+                *top = read_topology(demand);
+                *topology_at = Instant::now();
+                out = top.out_ctl.as_ref().map(read);
+                mic = top.mic_ctl.as_ref().map(read);
+            }
+            {
+                let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut next = if demand == Demand::Full {
+                    Snap { out: out.flatten(), ..top.snap.clone() }
+                } else {
+                    cache.clone()
+                };
+                next.mic = mic.flatten();
+                publish(&mut cache, &GEN, next);
+            }
+            let g = DEMAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = DEMAND_CV
+                .wait_timeout_while(g, Duration::from_millis(400), |s| {
+                    !s.poll_requested && classify_demand(s, Instant::now()) == demand
+                })
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn read_topology(demand: Demand) -> Topology {
+        let mic_ctl = neuron::audio::resolve_capture(None)
+            .and_then(|e| neuron::audio::VolumeCtl::open(&e.id));
+        if demand != Demand::Full {
+            return Topology {
+                demand,
+                snap: Snap::default(),
+                out_ctl: None,
+                mic_ctl,
+            };
+        }
         let default_id = neuron::audio::default_render_id();
         let renders: Vec<(String, String)> = neuron::audio::flip_candidates(&[])
             .into_iter()
@@ -1518,10 +1872,10 @@ pub(crate) mod audio_cache {
             .as_ref()
             .map(|e| short_device(&e.name));
         Topology {
+            demand,
             snap: Snap { out_name, renders, default_id, ..Snap::default() },
             out_ctl: out_ep.and_then(|e| neuron::audio::VolumeCtl::open(&e.id)),
-            mic_ctl: neuron::audio::resolve_capture(None)
-                .and_then(|e| neuron::audio::VolumeCtl::open(&e.id)),
+            mic_ctl,
         }
     }
 }
@@ -1531,6 +1885,11 @@ pub(crate) mod audio_cache {
 /// the weave thread — see [`audio_cache`]) plus instant host reads (profile, window count, tether).
 #[cfg(windows)]
 fn wedge_view(a: &neuron::action::Action) -> crate::overlay::WedgeView {
+    wedge_view_from(a, &audio_cache::snap())
+}
+
+#[cfg(windows)]
+fn wedge_view_from(a: &neuron::action::Action, ac: &audio_cache::Snap) -> crate::overlay::WedgeView {
     use crate::overlay::{Tone, WedgeGlyph, WedgeView};
     use neuron::action::{Action, DialTarget};
     let mk = |glyph, title: &str, value: Option<String>, tone, meter| WedgeView {
@@ -1555,7 +1914,6 @@ fn wedge_view(a: &neuron::action::Action) -> crate::overlay::WedgeView {
         ),
         None => mk(glyph, title, None, Tone::Inert, None),
     };
-    let ac = audio_cache::snap();
     match a {
         Action::OutputGain { .. } | Action::OutputMute { .. } => {
             audio_view(ac.out, WedgeGlyph::Speaker, "output")
@@ -1594,7 +1952,7 @@ fn wedge_view(a: &neuron::action::Action) -> crate::overlay::WedgeView {
         Action::OutputFlip { .. } => mk(
             WedgeGlyph::Flip,
             "flip output",
-            ac.out_name,
+            ac.out_name.clone(),
             Tone::Active,
             None,
         ),
@@ -2037,6 +2395,11 @@ fn present(
     }
     let _presenting = Presenting;
     mirror_active(weak, shared, Some(p));
+    let mut default_on_drop = DefaultOnDrop::new(|| {
+        macro_host().answer(p.pid, None);
+        overlay.end();
+        mirror_active(weak, shared, None);
+    });
 
     // Beacons are CLICK-THROUGH and additive — answering mid-game without alt-tabbing is the whole
     // point — so they ALWAYS present, even over an exclusive-fullscreen game. No defer, no toggle.
@@ -2135,6 +2498,7 @@ fn present(
 
     if let Some(idx) = verdict {
         macro_host().answer(p.pid, Some(idx));
+        default_on_drop.resolve();
         overlay.recognized(true);
         let picked = p.options.get(idx).map_or("?", String::as_str);
         post_status(weak, format!("beacon \u{2192} {picked} \u{00b7} {}", p.text));
@@ -2143,6 +2507,7 @@ fn present(
         // its default NOW so an abandoned prompt never pins the worker until the full sidecar-side
         // timeout — harmless if the sidecar already timed out or died (an expired pid is ignored).
         macro_host().answer(p.pid, None);
+        default_on_drop.resolve();
         overlay.recognized(false);
         post_status(weak, format!("beacon passed \u{00b7} {}", p.text));
     }
@@ -2150,6 +2515,19 @@ fn present(
     // presenter's), so nothing here waits on an animation before the next prompt or weave.
     overlay.end();
     mirror_active(weak, shared, None);
+}
+
+struct DefaultOnDrop<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> DefaultOnDrop<F> {
+    fn new(resolve_default: F) -> Self { Self(Some(resolve_default)) }
+    fn resolve(&mut self) { self.0 = None; }
+}
+
+impl<F: FnOnce()> Drop for DefaultOnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(resolve_default) = self.0.take() { resolve_default(); }
+    }
 }
 
 // The verdict rule now lives in ONE place for every prompt: `neuron::radial::pick_wedge` (the radial
@@ -2193,12 +2571,6 @@ fn mirror_count(weak: &slint::Weak<AppWindow>, shared: &Shared) {
         let g = q.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         g.queue.len() + usize::from(g.current.is_some())
     };
-    // a "test" beacon's gate lifts the moment nothing is queued/presenting — the mock fire it
-    // raised has been answered or retired, so the SYSTEM panel can mock-fire again (see
-    // [`TEST_BEACON_INFLIGHT`]). Notify events don't touch the queue, so this can't lift early.
-    if queued == 0 {
-        TEST_BEACON_INFLIGHT.store(false, Ordering::SeqCst);
-    }
     let w = weak.clone();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(app) = w.upgrade() {
@@ -2229,6 +2601,120 @@ pub(crate) fn post_status(weak: &slint::Weak<AppWindow>, line: String) {
 #[cfg(test)]
 mod tests {
     use neuron::glyph::C;
+
+    #[test]
+    fn presenter_unwind_resolves_default_and_clears_prompt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = super::DefaultOnDrop::new(|| { calls.fetch_add(1, Ordering::SeqCst); });
+            panic!("simulated presenter panic");
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let mut completed = super::DefaultOnDrop::new(|| { calls.fetch_add(1, Ordering::SeqCst); });
+        completed.resolve();
+        drop(completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn beacon_preview_releases_the_next_test_without_a_prompt() {
+        use super::TestBeaconPermit;
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let test = TestBeaconPermit::claim().unwrap();
+        let (finish, wait) = channel();
+        let (done, result) = channel();
+        test.run(
+            "beacon-preview-test",
+            move || {
+                wait.recv().unwrap();
+                "source test timed out".into()
+            },
+            move |status| done.send(status).unwrap(),
+        );
+        assert!(TestBeaconPermit::claim().is_none());
+        finish.send(()).unwrap();
+        assert_eq!(
+            result.recv_timeout(Duration::from_secs(2)).unwrap().as_deref(),
+            Some("source test timed out"),
+        );
+        assert!(TestBeaconPermit::claim().is_some());
+    }
+
+    #[test]
+    fn control_readout_tracks_only_output_name_and_level() {
+        use super::{audio_cache::Snap, control_audio_update};
+        let before = Snap {
+            out_name: Some("Speakers".into()),
+            out: Some((0.4, false)),
+            mic: Some((0.6, true)),
+            ..Snap::default()
+        };
+        let after = Snap {
+            out: Some((0.4, true)),
+            mic: None,
+            default_id: Some("speakers".into()),
+            ..before.clone()
+        };
+        assert_eq!(control_audio_update(&before, &after), None);
+        let after = Snap { out_name: Some("Headphones".into()), ..after };
+        assert_eq!(control_audio_update(&before, &after), Some(("Headphones".into(), 0.4)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn radial_audio_refresh_updates_only_wedges_consuming_the_change() {
+        use super::{audio_cache::Snap, radial_audio_updates};
+        use neuron::action::{Action, DialTarget, SummonMode};
+        let actions = [
+            Action::Dial { target: DialTarget::MicVolume },
+            Action::Summon { window: "Editor".into(), mode: SummonMode::default() },
+            Action::OutputFlip { devices: Vec::new() },
+            Action::Dial { target: DialTarget::OutputVolume },
+        ];
+        let before = Snap {
+            mic: Some((0.2, false)),
+            out: Some((0.6, false)),
+            out_name: Some("Speakers".into()),
+            renders: vec![("Speakers".into(), "speakers".into())],
+            default_id: Some("speakers".into()),
+        };
+        let after_mic = Snap { mic: Some((0.2, true)), ..before.clone() };
+        let mic = radial_audio_updates(&actions, actions.len(), &before, &after_mic);
+        assert_eq!(mic.len(), 1);
+        assert_eq!(mic[0].sector, 0);
+        assert_eq!(mic[0].widget.value.as_deref(), Some("muted"));
+        assert!(mic[0].fan.is_none());
+
+        let mut after_flip = after_mic.clone();
+        after_flip.renders.push(("Headphones".into(), "headphones".into()));
+        after_flip.default_id = Some("headphones".into());
+        after_flip.out_name = Some("Headphones".into());
+        let flip = radial_audio_updates(&actions, actions.len(), &after_mic, &after_flip);
+        assert_eq!(flip.len(), 1);
+        assert_eq!(flip[0].sector, 2);
+        assert_eq!(flip[0].widget.value.as_deref(), Some("Headphones"));
+        let fan = flip[0].fan.as_ref().unwrap();
+        assert!(!fan[0].active);
+        assert!(fan[1].active);
+        assert!(radial_audio_updates(&actions, actions.len(), &after_flip, &after_flip).is_empty());
+    }
+
+    #[test]
+    fn radial_audio_demand_requires_a_cached_readout() {
+        use super::{AudioInterest, audio_interest};
+        use neuron::action::{Action, DialTarget};
+        assert!(audio_interest(&Action::Noop).is_none());
+        assert!(audio_interest(&Action::Dial { target: DialTarget::ScrollHover }).is_none());
+        assert!(matches!(
+            audio_interest(&Action::Dial { target: DialTarget::MicVolume }),
+            Some(AudioInterest::Mic)
+        ));
+    }
 
     fn path(dx: f64, dy: f64) -> Vec<C> {
         vec![C::new(0.0, 0.0), C::new(dx / 2.0, dy / 2.0), C::new(dx, dy)]

@@ -6,7 +6,7 @@
 //!
 //! Regenerate: run one test per process, each with an empty `NEURON_RUN_DIR` (no real config is
 //! read), `SLINT_BACKEND=winit-software` and `SLINT_SCALE_FACTOR=2` for the window scenes:
-//! `NEURON_SHOT_SCENE=<device|lighting|input|weave|system|profiles> NEURON_SHOT_OUT=<png>
+//! `NEURON_SHOT_SCENE=<device|lighting|input|weave|system|profiles|check|share> NEURON_SHOT_OUT=<png>
 //! cargo test -p neuron-app --bin neuron-app -- --ignored --exact readme_shots::shot`.
 //! `NEURON_SHOT_GRADIENT=1` renders a three-stop Uniform palette in the lighting scene.
 //! The `layers` scene is the lighting page with Wildlife buried over Tidepool; `NEURON_SHOT_LAYERS`
@@ -183,14 +183,14 @@ fn device_index(app: &AppWindow, needle: &str) -> i32 {
 fn select_and_open(app: &AppWindow, scene: &str) {
     let st = app.global::<State>();
     let (page, view) = match scene {
-        "device" | "profiles" => (0, 0),
-        "lighting" | "layers" => (1, 0),
+        "device" | "profiles" | "check" => (0, 0),
+        "lighting" | "layers" | "share" => (1, 0),
         "input" | "macro" | "controllers" => (2, 0),
         "weave" => (2, 1),
         "system" => (3, 0),
         _ => (scene.parse().unwrap_or(0), 0),
     };
-    let lit = matches!(scene, "lighting" | "layers");
+    let lit = matches!(scene, "lighting" | "layers" | "share");
     let dev = if lit { "BlackWidow" } else { "Naga" };
     st.invoke_select_device(device_index(app, dev));
     st.set_page(page);
@@ -524,6 +524,106 @@ fn finish_seed(app: &AppWindow, scene: &str) {
     }
     crate::binding_list::refresh(app, false);
     crate::binding_list::refresh(app, true);
+    if scene == "check" {
+        seed_check(app);
+    }
+    if scene == "share" {
+        seed_share(app, env("NEURON_SHOT_SHARE").as_deref() == Some("palette"));
+    }
+}
+
+/// A board neuron learned on plug-in, its check open: the lamps a check draws for each collection
+/// and transaction id, demo answers. A second device has not answered yet. `NEURON_SHOT_CHECK=rest`
+/// leaves the check closed, the row showing what neuron trusts about its lighting.
+fn seed_check(app: &AppWindow) {
+    use crate::ui::{CheckCell, CheckLine, DeviceRow};
+    let st = app.global::<State>();
+    let learned = DeviceRow {
+        name: "Razer BlackWidow V4 X".into(),
+        pid: "0293".into(),
+        mode: "wired".into(),
+        icon: "keyboard".into(),
+        kind: "keyboard".into(),
+        id: "unit-1".into(),
+        dialect: "razer".into(),
+        connected: true,
+        learned: true,
+        lighting_trust: 1,
+        ..Default::default()
+    };
+    let waiting = DeviceRow {
+        name: "Razer device".into(),
+        pid: "02f1".into(),
+        icon: "keyboard".into(),
+        kind: "keyboard".into(),
+        dialect: "razer".into(),
+        codename: "unrecognized".into(),
+        mode: "not answering yet".into(),
+        id: "unit-8".into(),
+        adopting: true,
+        ..Default::default()
+    };
+    st.set_devices(model(vec![learned, waiting]));
+    st.set_selected_device(0);
+    st.set_page(0);
+    if env("NEURON_SHOT_CHECK").as_deref() == Some("rest") {
+        return;
+    }
+    st.set_check_id("unit-1".into());
+    let line = |label: &str, in_use: bool, states: [i32; 4]| CheckLine {
+        label: label.into(),
+        in_use,
+        cells: model(["1F", "3F", "9F", "FF"].iter().zip(states).map(|(tx, state)| CheckCell { tx: (*tx).into(), state }).collect()),
+    };
+    st.set_check_lines(model(vec![
+        line("if0 01/0006", false, [0, 0, 0, 0]),
+        line("if2 0C/0001", false, [2, 3, 0, 0]),
+        line("if3 0C/0001", true, [1, 1, 0, 0]),
+    ]));
+    st.set_check_notes(model(vec![shared("Windows Dynamic Lighting can take its lights")]));
+    st.set_check_busy(false);
+}
+
+/// A friend's look arriving from a link, on the lighting page (`NEURON_SHOT_SHARE=palette` for a
+/// palette instead). Demo names and note.
+fn seed_share(app: &AppWindow, palette: bool) {
+    // "neon diner" wears a neon sign's colours: night, hot pink, cyan
+    let neon = neuron::spectrum::Spectrum::gradient(vec![
+        neuron::lighting::Rgb::new(10, 6, 30),
+        neuron::lighting::Rgb::new(255, 40, 160),
+        neuron::lighting::Rgb::new(40, 240, 255),
+    ]);
+    let layer = |p: &str| {
+        let mut l = neuron::pattern::preset_layer(p).expect("a preset");
+        l.spectrum = neon.clone();
+        l
+    };
+    let creation = if palette {
+        neuron::share::Creation::Spectrum {
+            name: "last train".into(),
+            spectrum: neuron::spectrum::Spectrum::gradient(vec![
+                neuron::lighting::Rgb::new(20, 24, 90),
+                neuron::lighting::Rgb::new(120, 40, 160),
+                neuron::lighting::Rgb::new(250, 120, 60),
+            ]),
+        }
+    } else {
+        neuron::share::Creation::Effect(neuron::user_effects::UserEffect {
+            origin: None,
+            credit: None,
+            name: "neon diner".into(),
+            tags: Vec::new(),
+            layers: vec![layer("fire"), layer("typingheat")],
+        })
+    };
+    let share = neuron::share::Share {
+        creation,
+        credit: Some(if palette { "Jun" } else { "Mira" }.into()),
+        note: Some(if palette { "for the late shift" } else { "the one from the stream. try it with the lights off" }.into()),
+    };
+    let share = neuron::share::decode(&neuron::share::to_link(&share).expect("a link")).expect("the link reads");
+    crate::glue::show_received_share(app, share);
+    app.global::<State>().set_share_received_wake(true);
 }
 
 // Overlay instruments: the real renderer, tapped where its pixels leave for the screen.

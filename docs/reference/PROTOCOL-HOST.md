@@ -107,6 +107,11 @@ lease. The arbiter resolves the visible frame. Neuron's profile lighting is
 the base layer; a game or tool can paint above it without writing directly to
 the device.
 
+Chroma REST accepts native localhost clients. It rejects requests with browser origin or Fetch
+Metadata headers, and registration requests that declare a media type must declare JSON.
+Each partial request has a fixed completion deadline measured from its first bytes.
+Native Chroma shared memory is a separate compatibility channel. The vendor client opens global
+objects with full access, so local processes that can open those objects can alter their contents.
 Chroma REST sessions use a 15-second lease. Effect writes and heartbeats
 refresh it. When a session stops, the lease expires and its claim is released.
 Native Chroma can retain the last frame in shared memory after a game exits.

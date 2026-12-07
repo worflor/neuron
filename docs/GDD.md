@@ -66,7 +66,9 @@ first, how neuron reaches a protected device without installing a driver. razer'
 
 the bread and butter: DPI (a single value or the full stage cycle), polling rate, brightness, idle/sleep timer, scroll stage, lift-off distance, onboard-storage accounting, battery and charge state. reads decode the device's own bytes and match synapse byte-for-byte: DPI comes back as a big-endian X/Y pair, the onboard pool reports the same "% remaining" math synapse shows (`free = available + recycle`).
 
-a bind on the naga's thumb grid runs **in the mouse itself** whenever the mouse can express it. bind a thumb key to `g` or `ctrl+s` and neuron writes that into the mouse's own button table (`02/0C`), so the button emits the key at the source: no hook, no injection, no double-send. a bind the firmware can't express (a macro, an app action, anything on a hypershift layer) gets a private key only that button sends (`f13`-`f24`), which neuron swallows and runs. every write is read back through `02/8C`. the functions live in the mouse's volatile direct profile, which only runs in normal device mode, so neuron keeps the naga in normal mode, puts them back on connect and wake, and returns every button to factory when it exits or input is disarmed.
+Settings and profile capture follow the selected device. A cable and receiver appear as separate links unless the operating system identifies them as part of the same device. When a selected link disappears before its queued operation starts, the operation reports that the device is unavailable.
+
+a bind on the naga's thumb grid runs **in the mouse itself** whenever the mouse can express it. bind a thumb key to `g` or `ctrl+s` and neuron writes that into the mouse's own button table (`02/0C`), so the button emits the key at the source: no hook, no injection, no double-send. a bind the firmware can't express (a macro, an app action, anything on a hypershift layer) gets a private key only that button sends (`f13`-`f24`), which neuron swallows and runs. every write is read back through `02/8C`. the functions live in the mouse's volatile direct profile, which only runs in normal device mode, so neuron keeps the naga in normal mode, puts them back on connect and wake, and restores the factory button functions when input is disarmed. On exit, it starts that restore once ongoing device work has stopped.
 
 some of it the device just *volunteers*. press the onboard DPI button, toggle the scroll stage, or snap a magnetic side-plate onto a Naga and the mouse pushes its own HID report saying so; neuron hears it on a separate read channel and turns it into a live readout, the same instant-OSD path synapse listens on without polling.
 
@@ -145,7 +147,8 @@ restores what was there), and `keep` puts a copy on your shelf beside yours, lea
 if you were trying it; a shared palette goes into the layer or into your palettes. the same look
 already saved is recognised, a taken name gets the next free one, and a name in any script keeps as
 written, so keeping never replaces anything. a share from a newer neuron, or one a chat mangled, is
-refused whole with the reason.
+refused whole with the reason. share text is limited to 4 MiB, and a link can pass through up to four
+layers of URL escaping.
 
 **your palettes.** the row of ramps under the spectrum editor is a shelf: the built-in ones, then
 yours in your order. the `+` keeps the layer's palette; right-click a chip to use, share, rename, move
@@ -237,7 +240,7 @@ an action or try-button that primes teleport, dial or control onto "the next hol
 - **knockback**: a rhythm familiar. you drum on the cast trigger while idle or in queue, and a spectral twin knocks your rhythm back with a small flourish for you to finish. there's no difficulty: you play, and the twin adapts to your rhythm.
 - **control**: a quick wheel of system state. which network you're on (ethernet/wifi + SSID + whether you're actually online), your current output device, and a bluetooth toggle, all from instant win32 reads.
 
-and since every one of these is just an `Action`, the palette is full of plainer ones you can hang off *any* trigger, weave or not: autofire/turbo, media keys, lock, sleep, **echo** ("do that again", replay the last action in the current context), **ghost-paste** (the clipboard typed as real keystrokes, so it lands in game chats and RDP), **clipboard transform** (ordered text operations, including one stored Python macro), a portable **pocket** clipboard that carries every format and can persist to disk, and **curtain**, a panic privacy overlay across every monitor.
+and since every one of these is just an `Action`, the palette is full of plainer ones you can hang off *any* trigger, weave or not: autofire/turbo, media keys, lock, sleep, **echo** ("do that again", replay the last action in the current context), **ghost-paste** (the clipboard typed as real keystrokes for game chats and RDP, one paste at a time and up to 4,096 UTF-16 units), **clipboard transform** (ordered text operations, including one stored Python macro), a portable **pocket** clipboard that carries every format and can persist to disk, and **curtain**, a panic privacy overlay across every monitor.
 
 new input is the whole reason for building an engine instead of a settings panel.
 
@@ -264,6 +267,8 @@ every macro gets a snapshot of **where you were when you fired it**: foreground 
 a macro can drive neuron itself, too. through the broker it can set DPI, flip a profile, nudge brightness, mute the mic, read the battery, check which profile is live, use a **key-value store** that survives restarts, and **call another macro**. BOUND's store is host-owned but file-compatible with RAW, so changing modes does not fork its memory.
 
 don't want to write python? the GUI has a **block builder**: drag typed nodes (type, click, open, ask, notify, plus `if` / `repeat` / `for-each`) and it edits the same Python source document. module-level imports, options, helpers, comments around the entry, and the BOUND/RAW directive survive structural edits; statements the visual model does not understand remain raw Python nodes.
+
+the Workshop runs editor source once in its own Python process. after 30 seconds it reports a timeout and closes that process, including any open beacon from that test.
 
 **beacons: a macro can stop and ask you something.** `neuron.ask("deploy it?")` pauses just that one macro and floats a quiet line at the top of your monitor: no focus steal, no dialog box. hold your cast trigger and an answer wheel appears under the cursor: flick west for yes, east for no, up or down to pass (the macro takes its default). bailing costs nothing. answering doesn't synthesise any input, so `ask` and `notify` work even in SAFE mode. a macro can talk to you while every keystroke is disarmed. and on the CLI the same question just shows up in your terminal (`[beacon] asks: deploy it?  [y/n]`), so it works headless too.
 

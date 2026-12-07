@@ -1576,7 +1576,7 @@ fn a_share_goes_out_and_a_friends_comes_in() {
     shot("link-copied");
     st.set_share_copied("".into());
 
-    // in: a friend's look, sent with a note, read from a link the way the clipboard watch reads it
+    // in: a friend's link arrives through the launch inbox while the window is already open
     let theirs = neuron::share::Share {
         creation: neuron::share::Creation::Effect(neuron::user_effects::UserEffect {
             origin: None,
@@ -1589,12 +1589,17 @@ fn a_share_goes_out_and_a_friends_comes_in() {
         note: Some("the one from the stream. try it with the lights off".into()),
     };
     let link = neuron::share::to_link(&theirs).expect("a link");
-    let theirs = neuron::share::decode(&link).expect("the link reads");
     st.set_share_on_clipboard(true);
     pump(200);
     shot("paste-ready");
-    glue::show_received_share(&app, theirs);
-    st.set_share_received_wake(true);
+    neuron::share::post_to_inbox(&link).expect("post the link");
+    assert!(glue::open_share_inbox(&app), "the worker accepts the inbox read");
+    for _ in 0..30 {
+        pump(100);
+        if st.get_share_received() { break; }
+    }
+    assert_eq!(st.get_share_received_name().as_str(), "neon diner");
+    assert!(st.get_share_received_words().contains("from Mira"));
     pump(900);
     shot("a-friends-look-arrives");
     assert!(neuron::user_effects::list().unwrap().len() == 1, "opening it saves nothing");

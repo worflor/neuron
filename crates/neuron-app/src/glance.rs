@@ -362,6 +362,89 @@ mod imp {
         }
     }
 
+    unsafe fn handle_cmd(
+        cmd: GCmd,
+        tiles: &mut Vec<Tile>,
+        mem: &mut Memory,
+        anchor: &mut (i32, i32),
+        poss: &mut Option<(isize, isize, (i32, i32), std::time::Instant)>,
+    ) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        // contain a per-command panic so one bad tiling command can't kill the pump.
+        crate::worker::contain("neuron-glance", || match cmd {
+            GCmd::Hide => {
+                for t in tiles.drain(..) {
+                    destroy_tile(&t);
+                }
+                let _ = STEP_IN
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+            }
+            GCmd::Return => snap_home(poss, tiles, true),
+            GCmd::Show(found, cursor) => {
+                for t in tiles.drain(..) {
+                    destroy_tile(&t);
+                }
+                *anchor = unpack(ANCHOR.load(Ordering::SeqCst))
+                    .unwrap_or((cursor.0 + 24, cursor.1 + 24));
+                let cell = cell_for(found.len());
+                for (src, _, rect) in &found {
+                    // the tile's aspect follows what it SHOWS: a remembered crop's shape,
+                    // else the whole window's.
+                    let crop = mem.crops.get(src).copied();
+                    let aspect = match crop {
+                        Some((l, tp, r, b)) => {
+                            (r - l).max(1) as f32 / (b - tp).max(1) as f32
+                        }
+                        None => {
+                            (rect.2 - rect.0).max(1) as f32
+                                / (rect.3 - rect.1).max(1) as f32
+                        }
+                    };
+                    // a remembered custom size wins — RE-FIT to the current aspect
+                    // (area-preserving) so nothing ever renders stretched; else
+                    // aspect-fit into the cell.
+                    let size = match mem.sizes.get(src) {
+                        Some(&s) => refit(s, aspect),
+                        None => refit(fit(*rect, cell), aspect),
+                    };
+                    let docked = !mem.floats.contains_key(src);
+                    if let Some(mut t) = spawn_tile(*src, size, docked, aspect) {
+                        t.collapsed = mem.collapsed.get(src).copied().unwrap_or(false);
+                        if let Some(&mp) = mem.marks.get(src) {
+                            t.mark = clamp_to_screen(mp, (ARM + 2, ARM + 2));
+                            t.parked = true;
+                        }
+                        if crop.is_some() {
+                            t.crop = crop;
+                            retarget_thumb(&t, t.size); // aim the glass at the carved region
+                        }
+                        tiles.push(t);
+                    }
+                }
+                layout(tiles, *anchor);
+                // floats reappear where the session last saw them, clamped on-screen
+                for t in tiles.iter_mut().filter(|t| !t.docked) {
+                    if let Some(&fp) = mem.floats.get(&t.src) {
+                        let p = clamp_to_screen(fp, t.size);
+                        place(t, p.0, p.1);
+                    }
+                }
+                // apply remembered collapse state (the bracket folds to the tile's
+                // corner unless the user parked it somewhere this session)
+                for t in tiles.iter_mut() {
+                    if t.collapsed {
+                        ShowWindow(t.win, SW_HIDE);
+                        if !t.parked {
+                            t.mark = (t.expected.0 - PAD, t.expected.1 - PAD);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     fn engine_thread(rx: Receiver<GCmd>) {
         use windows_sys::Win32::Foundation::POINT;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -382,76 +465,28 @@ mod imp {
             let mut poss: Option<(isize, isize, (i32, i32), std::time::Instant)> = None;
             let mut frame_panics = 0u32; // per-frame tail panic streak (contain_frame throttle)
             loop {
-                while let Ok(cmd) = rx.try_recv() {
-                    // contain a per-command panic so one bad tiling command can't kill the pump.
-                    crate::worker::contain("neuron-glance", || match cmd {
-                        GCmd::Hide => {
-                            for t in tiles.drain(..) {
-                                destroy_tile(&t);
-                            }
-                        }
-                        GCmd::Return => snap_home(&mut poss, &mut tiles, true),
-                        GCmd::Show(found, cursor) => {
-                            for t in tiles.drain(..) {
-                                destroy_tile(&t);
-                            }
-                            anchor = unpack(ANCHOR.load(Ordering::SeqCst))
-                                .unwrap_or((cursor.0 + 24, cursor.1 + 24));
-                            let cell = cell_for(found.len());
-                            for (src, _, rect) in &found {
-                                // the tile's aspect follows what it SHOWS: a remembered crop's shape,
-                                // else the whole window's.
-                                let crop = mem.crops.get(src).copied();
-                                let aspect = match crop {
-                                    Some((l, tp, r, b)) => {
-                                        (r - l).max(1) as f32 / (b - tp).max(1) as f32
-                                    }
-                                    None => {
-                                        (rect.2 - rect.0).max(1) as f32
-                                            / (rect.3 - rect.1).max(1) as f32
-                                    }
-                                };
-                                // a remembered custom size wins — RE-FIT to the current aspect
-                                // (area-preserving) so nothing ever renders stretched; else
-                                // aspect-fit into the cell.
-                                let size = match mem.sizes.get(src) {
-                                    Some(&s) => refit(s, aspect),
-                                    None => refit(fit(*rect, cell), aspect),
-                                };
-                                let docked = !mem.floats.contains_key(src);
-                                if let Some(mut t) = spawn_tile(*src, size, docked, aspect) {
-                                    t.collapsed = mem.collapsed.get(src).copied().unwrap_or(false);
-                                    if let Some(&mp) = mem.marks.get(src) {
-                                        t.mark = clamp_to_screen(mp, (ARM + 2, ARM + 2));
-                                        t.parked = true;
-                                    }
-                                    if crop.is_some() {
-                                        t.crop = crop;
-                                        retarget_thumb(&t, t.size); // aim the glass at the carved region
-                                    }
-                                    tiles.push(t);
-                                }
-                            }
-                            layout(&mut tiles, anchor);
-                            // floats reappear where the session last saw them, clamped on-screen
-                            for t in tiles.iter_mut().filter(|t| !t.docked) {
-                                if let Some(&fp) = mem.floats.get(&t.src) {
-                                    let p = clamp_to_screen(fp, t.size);
-                                    place(t, p.0, p.1);
-                                }
-                            }
-                            // apply remembered collapse state (the bracket folds to the tile's
-                            // corner unless the user parked it somewhere this session)
-                            for t in &mut tiles {
-                                if t.collapsed {
-                                    ShowWindow(t.win, SW_HIDE);
-                                    if !t.parked {
-                                        t.mark = (t.expected.0 - PAD, t.expected.1 - PAD);
-                                    }
-                                }
-                            }
-                        }
-                    });
+                if tiles.is_empty() && poss.is_none() {
+                    let Ok(first) = rx.recv() else {
+                        break;
+                    };
+                    handle_cmd(first, &mut tiles, &mut mem, &mut anchor, &mut poss);
+                    while let Ok(cmd) = rx.try_recv() {
+                        handle_cmd(cmd, &mut tiles, &mut mem, &mut anchor, &mut poss);
+                    }
+                    if tiles.is_empty() && poss.is_none() {
+                        continue;
+                    }
+                    // Refresh baseline button/key states after blocking idle so held inputs do not trigger false edges.
+                    prev_lmb = neuron::glyph::key_down(0x01);
+                    prev_rmb = neuron::glyph::key_down(0x02);
+                    prev_esc = neuron::glyph::key_down(0x1B);
+                } else {
+                    while let Ok(cmd) = rx.try_recv() {
+                        handle_cmd(cmd, &mut tiles, &mut mem, &mut anchor, &mut poss);
+                    }
+                    if tiles.is_empty() && poss.is_none() {
+                        continue;
+                    }
                 }
                 // the message pump is NOT contained: a panic across the `extern "system"`
                 // window-proc ABI aborts the process, so catch_unwind here would be dead code.

@@ -660,11 +660,14 @@ impl Familiar {
             return None;
         }
         let blen = u32::from_le_bytes([data[5], data[6], data[7], data[8]]) as usize;
-        let brain_end = 9 + blen;
+        let brain_end = 9usize.checked_add(blen)?;
         if data.len() < brain_end {
             return None;
         }
         let brain = brain_io::load(&data[9..brain_end])?;
+        if brain.dim != crate::rhythm::EMBED_DIM {
+            return None;
+        }
         let side: SideSave = serde_json::from_slice(&data[brain_end..]).ok()?;
         Some(Familiar {
             cfg: side.cfg,
@@ -997,6 +1000,13 @@ mod tests {
         assert_eq!(loaded.memory_len(), fam.memory_len());
         assert_eq!(loaded.signals().palette_depth, fam.signals().palette_depth);
         assert_eq!(loaded.save(), bytes, "re-save must match");
+    }
+
+    #[test]
+    fn a_familiar_refuses_a_brain_with_a_different_embedding_width() {
+        let mut familiar = Familiar::new(TwinConfig::default());
+        familiar.brain = engram::brain::Brain::new(crate::rhythm::EMBED_DIM + 2, 0.02);
+        assert!(Familiar::load(&familiar.save()).is_none());
     }
 
     #[test]

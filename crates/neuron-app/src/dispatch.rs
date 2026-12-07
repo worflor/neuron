@@ -95,11 +95,11 @@ fn host_intent_callback(
     runtime_id: u64,
     stop: Arc<AtomicBool>,
     pending: Arc<AtomicUsize>,
-    status: Arc<Mutex<LiveStatus>>,
+    status: Arc<StatusChannel>,
     weak: slint::Weak<AppWindow>,
 ) -> WorkerIntent {
     Arc::new(move |intent| {
-        let fired_at_submit = status.lock().unwrap_or_else(std::sync::PoisonError::into_inner).fired;
+        let fired_at_submit = status.lock().fired;
         let result = if stop.load(Ordering::SeqCst) {
             "host intent unavailable: runtime stopped".into()
         } else if pending.fetch_add(1, Ordering::SeqCst) >= HOST_INTENT_LIMIT {
@@ -135,7 +135,7 @@ fn host_intent_callback(
             }
         };
         if !stop.load(Ordering::SeqCst) {
-            let mut current = status.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut current = status.lock();
             if current.fired == fired_at_submit {
                 current.last_trigger = "macro host action".into();
                 current.last_action.clone_from(&result);
@@ -317,6 +317,80 @@ pub struct LiveStatus {
     pub active_profile: String,
 }
 
+/// Latest-wins channel for UI status snapshots: at most one Slint closure sits in flight at a
+/// time, reading the newest state once invoked.
+struct StatusChannel {
+    inner: Mutex<LiveStatus>,
+    pending: AtomicBool,
+}
+
+impl StatusChannel {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(LiveStatus::default()),
+            pending: AtomicBool::new(false),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LiveStatus> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn snapshot(&self) -> LiveStatus {
+        self.lock().clone()
+    }
+}
+
+fn schedule_status_post<E, A>(status: &Arc<StatusChannel>, enqueue: E, apply: A) -> bool
+where
+    E: FnOnce(Box<dyn FnOnce() + Send>) -> bool,
+    A: FnOnce(LiveStatus) + Send + 'static,
+{
+    if status
+        .pending
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return false;
+    }
+    let ch = Arc::clone(status);
+    let task: Box<dyn FnOnce() + Send> = Box::new(move || {
+        // Clear before taking the snapshot so any write occurring concurrently is either seen
+        // by this pass or triggers one fresh follow-up schedule.
+        ch.pending.store(false, Ordering::SeqCst);
+        let snap = ch.snapshot();
+        apply(snap);
+    });
+    if enqueue(task) {
+        true
+    } else {
+        status.pending.store(false, Ordering::SeqCst);
+        false
+    }
+}
+
+/// Does the active engine bind an audio-polled mic tap (`MicTap` or pid-less `MIC_TAP` input)?
+fn engine_watches_mic_tap(engine: &neuron::engine::Engine) -> bool {
+    let (mic_page, mic_usage) = MIC_TAP;
+    engine
+        .rules
+        .iter()
+        .chain(engine.layers.values().flatten())
+        .any(|r| {
+            matches!(r.trigger, Trigger::MicTap)
+                || matches!(
+                    r.trigger,
+                    Trigger::Input {
+                        page,
+                        usage,
+                        pid: None,
+                    } if page == mic_page && usage == mic_usage
+                )
+        })
+}
+
 /// The resident live-dispatch runtime. Owns the worker thread + its stop flag. Dropping it (or
 /// calling [`stop`](LiveRuntime::stop)) tears the worker down cleanly and disarms input.
 pub struct LiveRuntime {
@@ -328,6 +402,7 @@ pub struct LiveRuntime {
 /// The status line while an armed launch waits on the stock-button check; the dispatch worker
 /// replaces it with ARMED when the check passes (and leaves any other line alone).
 pub const ARMING_LINE: &str = "arming once each device's buttons check out";
+pub const RECOVERY_ARMING_LINE: &str = "recovered from a crash — waiting for the device button check";
 
 impl LiveRuntime {
     /// Start the live device-event loop on a worker thread. `armed` arms real input synthesis
@@ -371,7 +446,7 @@ impl LiveRuntime {
                     st.set_input_armed(actual_armed);
                     if let Some(e) = restore_error {
                         st.set_status_line(format!("input disarmed; button stock restore failed: {e}").into());
-                    } else if actual_armed && st.get_status_line().as_str() == ARMING_LINE {
+                    } else if actual_armed && matches!(st.get_status_line().as_str(), ARMING_LINE | RECOVERY_ARMING_LINE) {
                         st.set_status_line("live dispatch ARMED — remaps and macros fire".into());
                     }
                 }
@@ -398,7 +473,7 @@ impl LiveRuntime {
 
     /// [`stop`](Self::stop), but give up on the join after `deadline` and leave the thread to
     /// process exit. For quit only, so a worker wedged in a device call cannot hang it.
-    pub fn stop_within(&mut self, deadline: Option<Duration>) {
+    pub fn stop_within(&mut self, deadline: Option<Duration>) -> bool {
         {
             let mut live = LIVE_TX
                 .lock()
@@ -412,30 +487,29 @@ impl LiveRuntime {
         // wake it so it re-checks `stop` at the top of its loop and exits immediately, keeping
         // this join fast instead of stalling out the rest of a stale interval.
         neuron::controls::wake_pump();
-        if let Some(h) = self.handle.take() {
+        let stopped = self.handle.take().is_none_or(|h| {
             match deadline {
-                Some(d) => {
-                    let _ = neuron_host::worker::join_bounded(h, d, "live dispatch");
-                }
-                None => {
-                    let _ = h.join();
-                }
+                Some(d) => neuron_host::worker::join_bounded(h, d, "live dispatch").is_some(),
+                None => h.join().is_ok(),
             }
-        }
+        });
         // A normal worker exit restores stock in `run_worker`. Cover only spawn failure or a
         // teardown that unwound before that footer; repeated `stop`/Drop calls stay idempotent.
-        if neuron::action::input_armed() {
+        if deadline.is_none() && neuron::action::input_armed() {
             if let Err(e) = crate::buttonfw::set_stance(false, neuron::writes::writes_paused()) {
                 eprintln!("[buttons] teardown stock restore failed: {e}");
             }
         }
         neuron::session_undo::clear();
+        stopped
     }
 }
 
 impl Drop for LiveRuntime {
     fn drop(&mut self) {
-        self.stop();
+        if self.handle.is_some() {
+            self.stop();
+        }
     }
 }
 
@@ -459,7 +533,7 @@ struct LiveCtx<'a> {
     exec: RefCell<DispatchExecutor>,
     devices: RefCell<neuron::device::DeviceSession<'a>>,
     /// Status shared with the UI: only post deltas (the loop runs hot, the UI updates on events).
-    status: Arc<Mutex<LiveStatus>>,
+    status: Arc<StatusChannel>,
     weak: slint::Weak<AppWindow>,
     /// Edge-detector: a Razer report is the SET of buttons currently down, so we DIFF successive
     /// reports into per-button down/up edges. This fixes multi-button chords (every newly-pressed
@@ -496,6 +570,7 @@ struct LiveCtx<'a> {
     /// under-poll (10×!) at idle. `None` until the first poll.
     last_poll: Option<Instant>,
     reload_pending: bool,
+    watches_mic_tap: bool,
     injected: Vec<Trigger>,
     hypershift_latch: bool,
     applied_hypershift_latch: bool,
@@ -521,11 +596,13 @@ impl<'a> LiveCtx<'a> {
     /// — a test must never install the real LL hook or race another test on the process-global
     /// desired-policy cell; `hook` starts (and, in every test, stays) `None`.
     fn for_tests(reg: &'a neuron::registry::Registry, live_rx: Receiver<LiveCommand>) -> Self {
+        let rt = controls::build_runtime();
+        let watches_mic_tap = engine_watches_mic_tap(&rt.engine);
         LiveCtx {
-            rt: RefCell::new(controls::build_runtime()),
+            rt: RefCell::new(rt),
             exec: RefCell::new(DispatchExecutor::new()),
             devices: RefCell::new(neuron::device::DeviceSession::new(reg)),
-            status: Arc::new(Mutex::new(LiveStatus::default())),
+            status: Arc::new(StatusChannel::new()),
             weak: slint::Weak::default(),
             edges: RefCell::new(HoldEdges::new()),
             momentary: RefCell::new(std::collections::HashMap::new()),
@@ -541,6 +618,7 @@ impl<'a> LiveCtx<'a> {
             tick: 0,
             last_poll: None,
             reload_pending: false,
+            watches_mic_tap,
             injected: Vec::new(),
             hypershift_latch: false,
             applied_hypershift_latch: false,
@@ -685,16 +763,18 @@ fn run_worker(
     );
     // Build the ONE unified spine (bindings.toml + cast.toml + profiles/*.rules.toml + apps.toml).
     let rt = controls::build_runtime();
+    let watches_mic_tap = engine_watches_mic_tap(&rt.engine);
     crate::chroma_lab::set_rules_listen(rt.binds_game_light());
+    crate::beacon::audio_cache::set_mic_rules(watches_mic_tap);
     let exec = DispatchExecutor::new();
     let reg = neuron::registry::shared();
     let devices = neuron::device::DeviceSession::new(&reg);
     let pending_intents = Arc::new(AtomicUsize::new(0));
 
     // Status shared with the UI: only post deltas (the loop runs hot, the UI updates on events).
-    let status = Arc::new(Mutex::new(LiveStatus::default()));
+    let status = Arc::new(StatusChannel::new());
     {
-        let mut s = status.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = status.lock();
         s.held_layers = String::new();
     }
     post_status(&weak, &status);
@@ -730,6 +810,7 @@ fn run_worker(
         tick: 0,
         last_poll: None,
         reload_pending: false,
+        watches_mic_tap,
         injected: Vec::new(),
         hypershift_latch: false,
         applied_hypershift_latch: false,
@@ -807,10 +888,12 @@ fn run_worker(
             crate::flight::trace("life", "dispatch breaker tripped — halting respawns until Reload", 0);
             {
                 let c = ctx.borrow();
-                let mut s = c.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                s.last_trigger = "dispatch halted".into();
-                s.last_action =
-                    format!("live dispatch halted after repeated faults: {breadcrumb} — reload to retry");
+                {
+                    let mut s = c.status.lock();
+                    s.last_trigger = "dispatch halted".into();
+                    s.last_action =
+                        format!("live dispatch halted after repeated faults: {breadcrumb} — reload to retry");
+                }
                 post_status(&c.weak, &c.status);
             }
             let revived = {
@@ -1017,10 +1100,7 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
                     neuron::hook::set_policy(applied.policy);
                     ctx.gaming_policy_dirty = true;
                     {
-                        let mut s = ctx
-                            .status
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut s = ctx.status.lock();
                         s.last_trigger = format!("profile {name}");
                         s.last_action.clone_from(&applied.summary);
                         s.active_profile.clone_from(&name);
@@ -1033,10 +1113,7 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
                 let msg = undo_latest(&mut ctx.devices.borrow_mut());
                 let active_profile = neuron::profile::active();
                 {
-                    let mut s = ctx
-                        .status
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut s = ctx.status.lock();
                     s.last_action.clone_from(&msg);
                     s.active_profile.clone_from(&active_profile);
                 }
@@ -1079,7 +1156,10 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
         key_remap_release_all(&ctx.held_keys); // nor a held remapped key
         sniper_release_all(&ctx.devices, &ctx.sniper); // nor a held sniper (restore the DPI)
         *ctx.rt.borrow_mut() = controls::build_runtime();
+        let watches_mic_tap = engine_watches_mic_tap(&ctx.rt.borrow().engine);
+        ctx.watches_mic_tap = watches_mic_tap;
         crate::chroma_lab::set_rules_listen(ctx.rt.borrow().binds_game_light());
+        crate::beacon::audio_cache::set_mic_rules(watches_mic_tap);
         // Re-arm the remap shim from the rebuilt engine (a rebind/added binding takes effect
         // here) — including the cast trigger's held-bind claim.
         {
@@ -1128,10 +1208,7 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
                 // matched nothing in the engine — that must never be a silent fizzle.
                 crate::flight::trace("cast", "injected trigger matched NOTHING", 0);
                 {
-                    let mut s = ctx
-                        .status
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut s = ctx.status.lock();
                     s.last_trigger = t.describe();
                     s.last_action =
                         "cast hit nothing \u{2014} not bound in the engine (reload/config mismatch?)".into();
@@ -1186,65 +1263,70 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
     // take_self_mute_write`) so a change neuron caused itself (hidwatch's hardware-mute bridge,
     // the panel's mic toggle, a momentary hold, `Action::MicMute`) never re-fires as if it were a
     // fresh external tap.
-    if let Some(now) = crate::beacon::audio_cache::snap().mic.map(|(_, m)| m) {
-        // Edge-detect on dispatch's OWN cache stream (`ctx.last_mute`), NOT the shared pill baseline:
-        // a fresher source can seed the baseline while this ~400ms cache still lags, and firing off
-        // that cross-source disagreement would be a phantom tap. First sample (`None`) is never an
-        // edge.
-        let own_edge = ctx.last_mute.is_some_and(|prev| prev != now);
-        // Decide MicTap's EFFECTS. Only an EDGE can be a tap; and an edge that is OUR OWN write
-        // finally surfacing must not fire. `consume_self_write_on_edge` answers the latter AND closes
-        // the self-write window on that edge — so the suppression is bounded by "our write surfaced",
-        // not by a wall clock, and therefore survives an arbitrarily-delayed cache observation
-        // (endpoint stall / pump starvation) that a fixed-duration window could not cover. A non-edge
-        // sample can't be our write surfacing, so it never consumes the window.
-        let fire = own_edge && !neuron::mic_state::consume_self_write_on_edge();
-        // Publish the pill on an own-stream edge, OR to seed it when nothing has published yet (the
-        // launch reconcile unit may have read Unknown or not run). Never publish this (possibly
-        // stale) reading OVER a value a fresher source already seeded — that flips the pill backward.
-        if own_edge || crate::glue::mic_tap_baseline().is_none() {
-            crate::glue::publish_mic_state(now);
+    if ctx.watches_mic_tap || crate::beacon::audio_cache::window_shown() {
+        if let Some(now) = crate::beacon::audio_cache::mic_muted() {
+            // Edge-detect on dispatch's OWN cache stream (`ctx.last_mute`), NOT the shared pill baseline:
+            // a fresher source can seed the baseline while this ~400ms cache still lags, and firing off
+            // that cross-source disagreement would be a phantom tap. First sample (`None`) is never an
+            // edge.
+            let own_edge = ctx.last_mute.is_some_and(|prev| prev != now);
+            // Decide MicTap's EFFECTS. Only an EDGE can be a tap; and an edge that is OUR OWN write
+            // finally surfacing must not fire. `consume_self_write_on_edge` answers the latter AND closes
+            // the self-write window on that edge — so the suppression is bounded by "our write surfaced",
+            // not by a wall clock, and therefore survives an arbitrarily-delayed cache observation
+            // (endpoint stall / pump starvation) that a fixed-duration window could not cover. A non-edge
+            // sample can't be our write surfacing, so it never consumes the window.
+            let self_write = own_edge && neuron::mic_state::consume_self_write_on_edge();
+            let fire = ctx.watches_mic_tap && own_edge && !self_write;
+            // Publish the pill on an own-stream edge, OR to seed it when nothing has published yet (the
+            // launch reconcile unit may have read Unknown or not run). Never publish this (possibly
+            // stale) reading OVER a value a fresher source already seeded — that flips the pill backward.
+            if own_edge || crate::glue::mic_tap_baseline().is_none() {
+                crate::glue::publish_mic_state(now);
+            }
+            ctx.last_mute = Some(now);
+            if fire {
+                // A mic tap is a real input edge, so it is stamped like one — otherwise this whole class of
+                // trigger would be invisible to `press_to_output` / `edge_to_done`. It is NOT an injected
+                // `ControlEvent` (it is detected here, by polling Core Audio), so nothing upstream has
+                // wrapped it; a live capture proved the gap — the toggles produced `resolve` samples with
+                // no end-to-end reading at all. ONE `with_edge` spans both triggers because one physical
+                // tap fires both, and the instrument measures the tap, not each rule it matches.
+                neuron::latency::with_edge(Instant::now(), || {
+                    fire_trigger(
+                        &mut ctx.devices.borrow_mut(),
+                        &mut ctx.rt.borrow_mut(),
+                        &mut ctx.exec.borrow_mut(),
+                        &Trigger::MicTap,
+                        &ctx.status,
+                        &ctx.weak,
+                        ctx.worker_callback.clone(),
+                    );
+                    let (p, u) = MIC_TAP;
+                    // pid: None — this detector watches the OS default-capture mute, so the DEVICE that
+                    // caused the edge is genuinely unknowable here (a hotkey, another app, any mic).
+                    // Only pid-less rules match (engine semantics: a rule's `Some(pid)` requires an
+                    // exact fired pid). Device-attributed taps come from the HID edge instead —
+                    // `hidwatch::fire_mic_tap` fires this same trigger with the true pid — so a rule
+                    // pinned to a specific mic still works, via the path that actually knows the device.
+                    fire_trigger(
+                        &mut ctx.devices.borrow_mut(),
+                        &mut ctx.rt.borrow_mut(),
+                        &mut ctx.exec.borrow_mut(),
+                        &Trigger::Input {
+                            page: p,
+                            usage: u,
+                            pid: None,
+                        },
+                        &ctx.status,
+                        &ctx.weak,
+                        ctx.worker_callback.clone(),
+                    );
+                });
+            }
         }
-        ctx.last_mute = Some(now);
-        if fire {
-            // A mic tap is a real input edge, so it is stamped like one — otherwise this whole class of
-            // trigger would be invisible to `press_to_output` / `edge_to_done`. It is NOT an injected
-            // `ControlEvent` (it is detected here, by polling Core Audio), so nothing upstream has
-            // wrapped it; a live capture proved the gap — the toggles produced `resolve` samples with
-            // no end-to-end reading at all. ONE `with_edge` spans both triggers because one physical
-            // tap fires both, and the instrument measures the tap, not each rule it matches.
-            neuron::latency::with_edge(Instant::now(), || {
-                fire_trigger(
-                    &mut ctx.devices.borrow_mut(),
-                    &mut ctx.rt.borrow_mut(),
-                    &mut ctx.exec.borrow_mut(),
-                    &Trigger::MicTap,
-                    &ctx.status,
-                    &ctx.weak,
-                    ctx.worker_callback.clone(),
-                );
-                let (p, u) = MIC_TAP;
-                // pid: None — this detector watches the OS default-capture mute, so the DEVICE that
-                // caused the edge is genuinely unknowable here (a hotkey, another app, any mic).
-                // Only pid-less rules match (engine semantics: a rule's `Some(pid)` requires an
-                // exact fired pid). Device-attributed taps come from the HID edge instead —
-                // `hidwatch::fire_mic_tap` fires this same trigger with the true pid — so a rule
-                // pinned to a specific mic still works, via the path that actually knows the device.
-                fire_trigger(
-                    &mut ctx.devices.borrow_mut(),
-                    &mut ctx.rt.borrow_mut(),
-                    &mut ctx.exec.borrow_mut(),
-                    &Trigger::Input {
-                        page: p,
-                        usage: u,
-                        pid: None,
-                    },
-                    &ctx.status,
-                    &ctx.weak,
-                    ctx.worker_callback.clone(),
-                );
-            });
-        }
+    } else {
+        ctx.last_mute = None;
     }
     // app-aware switch. Two separate things happen on a focus change, and keeping them separate is
     // the point:
@@ -1256,10 +1338,7 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
     //      in a sidecar keeps working. Those are real binds; routing isn't.
     if let Some(app) = ctx.switcher.poll() {
         {
-            let mut s = ctx
-                .status
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut s = ctx.status.lock();
             s.focused_app.clone_from(&app);
         }
         post_status(&ctx.weak, &ctx.status);
@@ -1599,7 +1678,7 @@ fn key_remap_press(
     rt: &std::cell::RefCell<neuron::controls::Runtime>,
     held: &KeyHoldMap,
     trigger: &Trigger,
-    status: &Arc<Mutex<LiveStatus>>,
+    status: &Arc<StatusChannel>,
     weak: &slint::Weak<AppWindow>,
 ) -> bool {
     if held.borrow().contains_key(trigger) {
@@ -1615,7 +1694,7 @@ fn key_remap_press(
     held.borrow_mut().insert(trigger.clone(), vks);
     rt.borrow_mut().note_fired(trigger); // a real trigger fired: spend one-shot layers, etc.
     {
-        let mut s = status.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = status.lock();
         s.last_trigger = trigger.describe();
         s.last_action = format!("hold [{key}]");
         s.fired += 1;
@@ -1649,7 +1728,7 @@ fn fire_trigger(
     rt: &mut neuron::controls::Runtime,
     exec: &mut DispatchExecutor,
     trigger: &Trigger,
-    status: &Arc<Mutex<LiveStatus>>,
+    status: &Arc<StatusChannel>,
     weak: &slint::Weak<AppWindow>,
     worker_callback: Option<WorkerIntent>,
 ) -> Option<DispatchOutcome> {
@@ -1664,7 +1743,7 @@ fn fire_trigger(
         rt.note_fired(trigger);
     }
     {
-        let mut s = status.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = status.lock();
         s.last_trigger.clone_from(&outcome.trigger);
         s.last_action.clone_from(&outcome.action);
         s.fired += 1;
@@ -1859,10 +1938,7 @@ fn route_focus_to_profile(ctx: &LiveCtx, app: &str) {
     // layer stack into the compositor and restreams it. It has to live on the UI thread, which is
     // where those layers are — this thread cannot touch them.
     {
-        let mut s = ctx
-            .status
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = ctx.status.lock();
         s.last_action = line;
         s.active_profile = neuron::profile::active();
     }
@@ -1913,7 +1989,7 @@ fn apply_profile_live(
 /// `HyperShift`). Only posts when it changed (cheap on the hot path).
 fn publish_held(
     rt: &std::cell::RefCell<neuron::controls::Runtime>,
-    status: &Arc<Mutex<LiveStatus>>,
+    status: &Arc<StatusChannel>,
     weak: &slint::Weak<AppWindow>,
 ) {
     let held: String = {
@@ -1931,7 +2007,7 @@ fn publish_held(
     LAYER_HELD.store(!held.is_empty(), Ordering::Relaxed);
     push_hold_state();
     let changed = {
-        let mut s = status.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = status.lock();
         if s.held_layers == held {
             false
         } else {
@@ -1960,40 +2036,43 @@ fn install_gaming_hook(slot: &mut Option<neuron::hook::Hook>) {
     neuron::hook::reconcile(slot);
 }
 
-/// Post the current status snapshot to the UI thread. The closure must be `Send`, so it carries a
-/// plain `LiveStatus` (cloned out of the mutex) and reaches the view through the weak handle.
-fn post_status(weak: &slint::Weak<AppWindow>, status: &Arc<Mutex<LiveStatus>>) {
-    let snap = status.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+/// Post the current status snapshot to the UI thread, coalescing bursts so at most one closure
+/// sits in flight on the Slint queue.
+fn post_status(weak: &slint::Weak<AppWindow>, status: &Arc<StatusChannel>) {
     let weak = weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(app) = weak.upgrade() {
-            let st = app.global::<State>();
-            st.set_hypershift_on(!snap.held_layers.is_empty());
-            if !snap.focused_app.is_empty() {
-                st.set_focused_app(snap.focused_app.clone().into());
-                crate::glue::note_focused_app(&app, &snap.focused_app);
+    schedule_status_post(
+        status,
+        |task| slint::invoke_from_event_loop(task).is_ok(),
+        move |snap| {
+            if let Some(app) = weak.upgrade() {
+                let st = app.global::<State>();
+                st.set_hypershift_on(!snap.held_layers.is_empty());
+                if !snap.focused_app.is_empty() {
+                    st.set_focused_app(snap.focused_app.clone().into());
+                    crate::glue::note_focused_app(&app, &snap.focused_app);
+                }
+                if !snap.last_trigger.is_empty() {
+                    st.set_live_last_trigger(snap.last_trigger.clone().into());
+                    st.set_live_last_action(snap.last_action.clone().into());
+                    st.set_live_fired(snap.fired as i32);
+                    // NO status-line write: live telemetry has its own dedicated strip slot, and
+                    // stomping the status line erased deliberate feedback ("binding added") with
+                    // background scroll-wheel noise before the user could read it.
+                }
+                // a live ProfileSwitch/Cycle moved the cursor — mirror it into the header pill,
+                // the GUI runtime, and the Profiles panel highlight. Read the process-wide cell
+                // NOW, not the snapshot: `snap.active_profile` is a cache refreshed only when a
+                // trigger fires, so after a delete/apply cleared the cell, a later status post
+                // (tick, focus change) would re-assert the deleted profile from the stale copy.
+                // The cell is the ONE cursor; display time reads display truth.
+                let live_cursor = neuron::profile::active();
+                if !live_cursor.is_empty() {
+                    crate::glue::note_live_profile(&app, &live_cursor);
+                }
+                st.set_live_held(snap.held_layers.into());
             }
-            if !snap.last_trigger.is_empty() {
-                st.set_live_last_trigger(snap.last_trigger.clone().into());
-                st.set_live_last_action(snap.last_action.clone().into());
-                st.set_live_fired(snap.fired as i32);
-                // NO status-line write: live telemetry has its own dedicated strip slot, and
-                // stomping the status line erased deliberate feedback ("binding added") with
-                // background scroll-wheel noise before the user could read it.
-            }
-            // a live ProfileSwitch/Cycle moved the cursor — mirror it into the header pill,
-            // the GUI runtime, and the Profiles panel highlight. Read the process-wide cell
-            // NOW, not the snapshot: `snap.active_profile` is a cache refreshed only when a
-            // trigger fires, so after a delete/apply cleared the cell, a later status post
-            // (tick, focus change) would re-assert the deleted profile from the stale copy.
-            // The cell is the ONE cursor; display time reads display truth.
-            let live_cursor = neuron::profile::active();
-            if !live_cursor.is_empty() {
-                crate::glue::note_live_profile(&app, &live_cursor);
-            }
-            st.set_live_held(snap.held_layers.into());
-        }
-    });
+        },
+    );
 }
 
 #[cfg(test)]
@@ -2110,6 +2189,178 @@ mod tests {
         assert_eq!(s.fired, 0);
         assert!(s.last_trigger.is_empty());
         assert!(s.held_layers.is_empty());
+    }
+
+    #[test]
+    fn engine_watches_mic_tap_detects_direct_layered_and_synthetic_rules() {
+        use neuron::action::Action;
+        use neuron::engine::{Engine, Rule};
+
+        let base = Engine::new(vec![]);
+        assert!(!engine_watches_mic_tap(&base));
+
+        let direct = Engine::new(vec![Rule::new(Trigger::MicTap, Action::Noop)]);
+        assert!(engine_watches_mic_tap(&direct));
+
+        let layered = Engine::new(vec![]).with_layer_rule(
+            "hypershift",
+            Rule::on_layer(
+                "hypershift",
+                Trigger::Input {
+                    page: MIC_TAP.0,
+                    usage: MIC_TAP.1,
+                    pid: None,
+                },
+                Action::Noop,
+            ),
+        );
+        assert!(engine_watches_mic_tap(&layered));
+
+        let pid_specific = Engine::new(vec![Rule::new(
+            Trigger::Input {
+                page: MIC_TAP.0,
+                usage: MIC_TAP.1,
+                pid: Some(neuron::registry::CanonicalPid::of(0x1234)),
+            },
+            Action::Noop,
+        )]);
+        assert!(!engine_watches_mic_tap(&pid_specific));
+    }
+
+    #[test]
+    fn status_channel_coalesces_burst_and_delivers_latest() {
+        let ch = Arc::new(StatusChannel::new());
+        let mut queue: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+        let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        for label in ["first", "second", "third"] {
+            ch.lock().last_trigger = label.into();
+            let d = Arc::clone(&delivered);
+            let scheduled = schedule_status_post(
+                &ch,
+                |task| {
+                    queue.push(task);
+                    true
+                },
+                move |snap| d.lock().unwrap().push(snap.last_trigger),
+            );
+            assert_eq!(scheduled, label == "first");
+        }
+        assert_eq!(queue.len(), 1);
+        for task in queue.drain(..) {
+            task();
+        }
+        assert_eq!(delivered.lock().unwrap().as_slice(), &["third".to_string()]);
+    }
+
+    #[test]
+    fn status_channel_reschedules_after_drain() {
+        let ch = Arc::new(StatusChannel::new());
+        let mut queue: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+        let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        ch.lock().last_trigger = "a".into();
+        let d1 = Arc::clone(&delivered);
+        assert!(schedule_status_post(
+            &ch,
+            |task| {
+                queue.push(task);
+                true
+            },
+            move |snap| d1.lock().unwrap().push(snap.last_trigger),
+        ));
+        for task in queue.drain(..) {
+            task();
+        }
+
+        ch.lock().last_trigger = "b".into();
+        let d2 = Arc::clone(&delivered);
+        assert!(schedule_status_post(
+            &ch,
+            |task| {
+                queue.push(task);
+                true
+            },
+            move |snap| d2.lock().unwrap().push(snap.last_trigger),
+        ));
+        for task in queue.drain(..) {
+            task();
+        }
+        assert_eq!(
+            delivered.lock().unwrap().as_slice(),
+            &["a".to_string(), "b".to_string()]
+        );
+    }
+
+    #[test]
+    fn status_channel_clears_pending_when_enqueue_fails() {
+        let ch = Arc::new(StatusChannel::new());
+        ch.lock().last_trigger = "dropped".into();
+        assert!(!schedule_status_post(&ch, |_task| false, |_snap| {}));
+        assert!(!ch.pending.load(Ordering::SeqCst));
+
+        ch.lock().last_trigger = "recovered".into();
+        let seen = Arc::new(Mutex::new(None));
+        let seen_c = Arc::clone(&seen);
+        let mut queue = Vec::new();
+        assert!(schedule_status_post(
+            &ch,
+            |task| {
+                queue.push(task);
+                true
+            },
+            move |snap| *seen_c.lock().unwrap() = Some(snap.last_trigger),
+        ));
+        for task in queue {
+            task();
+        }
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("recovered"));
+    }
+
+    #[test]
+    fn status_channel_does_not_lose_mutation_after_pending_clears() {
+        let ch = Arc::new(StatusChannel::new());
+        let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+        ch.lock().last_action = "one".into();
+
+        let mut task1 = None;
+        let d1 = Arc::clone(&delivered);
+        assert!(schedule_status_post(
+            &ch,
+            |task| {
+                task1 = Some(task);
+                true
+            },
+            move |snap| d1.lock().unwrap().push(snap.last_action),
+        ));
+
+        let mut guard = ch.lock();
+        guard.last_action = "two".into();
+        let mut task2 = None;
+        std::thread::scope(|scope| {
+            let first_task = task1.take().expect("task1 queued");
+            scope.spawn(first_task);
+            while ch.pending.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            guard.last_action = "three".into();
+            drop(guard);
+
+            let d2 = Arc::clone(&delivered);
+            assert!(schedule_status_post(
+                &ch,
+                |task| {
+                    task2 = Some(task);
+                    true
+                },
+                move |snap| d2.lock().unwrap().push(snap.last_action),
+            ));
+        });
+        if let Some(t2) = task2 {
+            t2();
+        }
+        let log = delivered.lock().unwrap();
+        assert_eq!(log.last().map(String::as_str), Some("three"));
     }
 
     /// Setting + reading the gaming policy round-trips through the process-global cell. This never
@@ -2467,10 +2718,7 @@ mod tests {
         tx.send(LiveCommand::Inject(trigger)).unwrap();
         live_tick(&mut ctx);
 
-        let s = ctx
-            .status
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s = ctx.status.lock();
         assert_eq!(
             s.last_action, "nothing to echo yet",
             "the injected trigger must fire through the real executor (fresh history -> this exact report)"
@@ -2821,12 +3069,7 @@ mod tests {
             let sniper = ctx.sniper.borrow().len().min(255) as u8;
             let layers = ctx.rt.borrow().engine.held_layers().count().min(255) as u8;
             let latch = u8::from(ctx.hypershift_latch);
-            let fired = (ctx
-                .status
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .fired
-                % 256) as u8;
+            let fired = (ctx.status.lock().fired % 256) as u8;
             [momentary, held_keys, sniper, layers, latch, fired]
         }
 

@@ -19,7 +19,7 @@
 
 use crate::mic;
 use crate::migrate;
-use crate::runtime::AppRuntime;
+use crate::runtime::{self, AppRuntime};
 use crate::ui::{
     AppRuleRow, AppWindow, BadgeView, BeaconMacro, ChromaDeviceRow, ChromaStreamRow, CheckCell, CheckLine, ClipboardOperationRow, ClipboardVariable, DeviceRow, DiagRow, EffectParam,
     EffectRow, EffectTileMeta, GlyphChip, ImportLine, KnobRow, LightingLayerChoice, LightingPresetChoice, MacroBlock, MacroCard, MaterialCard, OrganRow,
@@ -2248,15 +2248,26 @@ pub fn install(app: &AppWindow) -> SharedRt {
             }
         });
     });
-    bind(app, &shared, |app, sh| {
+    bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
-        let sh = sh.clone();
         // the row hands over its UNIT id (`DeviceRow.id`), so backing up one of two identical
         // devices snapshots exactly the board whose button was clicked.
         app.global::<State>().on_backup_device(move |unit| {
-            if let Some(app) = w.upgrade() {
-                let msg = sh.borrow().rt.backup(unit.as_str());
-                app.global::<State>().set_status_line(msg.into());
+            let Some(_app) = w.upgrade() else { return };
+            let unit = unit.to_string();
+            let w2 = w.clone();
+            if let Err(e) = runtime::submit_device_io(
+                move || runtime::backup_unit(&unit),
+                move |result| {
+                    if let Some(app) = w2.upgrade() {
+                        let msg = result.unwrap_or_else(str::to_string);
+                        app.global::<State>().set_status_line(msg.into());
+                    }
+                },
+            ) {
+                if let Some(app) = w.upgrade() {
+                    app.global::<State>().set_status_line(e.into());
+                }
             }
         });
     });
@@ -2275,8 +2286,14 @@ pub fn install(app: &AppWindow) -> SharedRt {
     bind(app, &shared, |app, sh| {
         let w = app.as_weak();
         let sh = sh.clone();
-        app.global::<State>()
-            .on_apply_dpi(move |v| status(&w, &sh, |rt| rt.apply_dpi(v as u16)));
+        app.global::<State>().on_apply_dpi(move |v| {
+            submit_status_io(
+                &w,
+                &sh,
+                move |t| runtime::apply_dpi_target(&t, v as u16),
+                |_app, _sh, _target, msg| msg,
+            );
+        });
     });
     // polling gets its own handler: the device returns the SNAPPED rate, and the control settles
     // onto that real detent instead of keeping the requested value.
@@ -2284,26 +2301,33 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_apply_polling(move |v| {
-            if let Some(app) = w.upgrade() {
-                let (msg, actual) = {
-                    let mut s = sh.borrow_mut();
-                    s.rt.persist = app.global::<State>().get_persist_to_onboard();
-                    s.rt.apply_polling(v as u32)
-                };
-                let st = app.global::<State>();
-                if let Some(hz) = actual {
-                    st.set_polling_hz(hz as f32);
-                }
-                st.set_status_line(msg.into());
-                spawn_background_scan(&app.as_weak());
-            }
+            submit_status_io(
+                &w,
+                &sh,
+                move |t| runtime::apply_polling_target(&t, v as u32),
+                move |app, sh, target, (msg, actual)| {
+                    let st = app.global::<State>();
+                    if let Some(hz) = actual.filter(|_| target.is_selected_in(&sh.borrow().rt)
+                        && st.get_polling_hz() as u32 == v as u32)
+                    {
+                        st.set_polling_hz(hz as f32);
+                    }
+                    msg
+                },
+            );
         });
     });
     bind(app, &shared, |app, sh| {
         let w = app.as_weak();
         let sh = sh.clone();
-        app.global::<State>()
-            .on_apply_brightness(move |v| status(&w, &sh, |rt| rt.apply_brightness(v as u8)));
+        app.global::<State>().on_apply_brightness(move |v| {
+            submit_status_io(
+                &w,
+                &sh,
+                move |t| runtime::apply_brightness_target(&t, v as u8),
+                |_app, _sh, _target, msg| msg,
+            );
+        });
     });
 
     // ── the EVERYDAY DECK's global apply + reload ────────────────────────
@@ -2315,57 +2339,74 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_apply_feel(move || {
-            if let Some(app) = w.upgrade() {
-                let st = app.global::<State>();
-                if st.get_writes_paused() {
-                    st.set_status_line("writes paused".into());
-                    return;
-                }
-                // snapshot the draft State the deck has been editing.
-                let can_dpi = st.get_sel_can_dpi();
-                let can_poll = st.get_sel_can_poll();
-                // The fader rides SetBrightness (the WRITE), not cap_light (a lighting block).
-                // Synthesis only emits a brightness write after its matching getter answers.
-                let can_bright_set = st.get_sel_can_bright_set();
-                let can_store = st.get_sel_can_store();
-                let dpi = st.get_dpi() as u16;
-                let hz = st.get_polling_hz() as u32;
-                let pct = st.get_brightness() as u8;
-                let stages = st.get_dpi_stages().to_string();
-                let active = st.get_dpi_active_stage().max(0) as u8;
-                let stages_ok = can_dpi && st.get_dpi_stages_valid();
-                // one borrow for the whole batch; collect a single confirmation line.
-                let mut lines: Vec<String> = Vec::new();
-                {
-                    let mut s = sh.borrow_mut();
-                    s.rt.persist = can_store && st.get_persist_to_onboard();
-                    if can_dpi {
-                        lines.push(s.rt.apply_dpi(dpi));
-                    }
-                    if can_poll {
-                        let (msg, actual) = s.rt.apply_polling(hz);
-                        if let Some(a) = actual {
+            let Some(app) = w.upgrade() else { return };
+            let st = app.global::<State>();
+            if st.get_writes_paused() || neuron::writes::writes_paused() {
+                st.set_status_line("writes paused".into());
+                return;
+            }
+            // snapshot the draft State the deck has been editing.
+            let can_dpi = st.get_sel_can_dpi();
+            let can_poll = st.get_sel_can_poll();
+            // The fader rides SetBrightness (the WRITE), not cap_light (a lighting block).
+            // Synthesis only emits a brightness write after its matching getter answers.
+            let can_bright_set = st.get_sel_can_bright_set();
+            let can_store = st.get_sel_can_store();
+            let dpi = st.get_dpi() as u16;
+            let hz = st.get_polling_hz() as u32;
+            let pct = st.get_brightness() as u8;
+            let stages = st.get_dpi_stages().to_string();
+            let active = st.get_dpi_active_stage().max(0) as u8;
+            let dpi_stages = if can_dpi && st.get_dpi_stages_valid() {
+                runtime::parse_dpi_stages_input(stages.as_str(), active).ok()
+            } else {
+                None
+            };
+            let req = runtime::FeelApplyRequest {
+                dpi: can_dpi.then_some(dpi),
+                polling_hz: can_poll.then_some(hz),
+                brightness: can_bright_set.then_some(pct),
+                dpi_stages,
+            };
+            if req.dpi.is_none()
+                && req.polling_hz.is_none()
+                && req.brightness.is_none()
+                && req.dpi_stages.is_none()
+            {
+                st.set_status_line("nothing to apply".into());
+                spawn_background_scan(&w);
+                return;
+            }
+            let persist = can_store && st.get_persist_to_onboard();
+            let target = {
+                let mut s = sh.borrow_mut();
+                s.rt.persist = persist;
+                s.rt.target()
+            };
+            let applied = target.clone();
+            let w2 = w.clone();
+            if let Err(e) = runtime::submit_device_io(
+                move || runtime::apply_feel_target(&target, req),
+                move |result| {
+                    if let Some(app) = w2.upgrade() {
+                        let st = app.global::<State>();
+                        let res = match result {
+                            Ok(res) => res,
+                            Err(e) => { st.set_status_line(e.into()); return; }
+                        };
+                        if let Some(a) = res.actual_polling.filter(|_| {
+                            st.get_polling_hz() as u32 == hz && UI_SHARED.with(|s| s.borrow()
+                                .as_ref().is_some_and(|sh| applied.is_selected_in(&sh.borrow().rt)))
+                        }) {
                             st.set_polling_hz(a as f32);
                         }
-                        lines.push(msg);
+                        st.set_status_line(res.summary.into());
+                        // re-seed the rows from the device so the readouts match what was just committed.
+                        spawn_background_scan(&w2);
                     }
-                    if can_bright_set {
-                        lines.push(s.rt.apply_brightness(pct));
-                    }
-                    if stages_ok {
-                        lines.push(s.rt.apply_dpi_stages(stages.as_str(), active));
-                    }
-                }
-                st.set_status_line(
-                    if lines.is_empty() {
-                        "nothing to apply".to_string()
-                    } else {
-                        lines.join(" · ")
-                    }
-                    .into(),
-                );
-                // re-seed the rows from the device so the readouts match what was just committed.
-                spawn_background_scan(&app.as_weak());
+                },
+            ) {
+                st.set_status_line(e.into());
             }
         });
     });
@@ -2517,42 +2558,72 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_apply_effect(move |idx| {
-            if let Some(app) = w.upgrade() {
-                let st = app.global::<State>();
-                // the global write kill-switch gates effect application too (it was a partial lie —
-                // animate/push were gated but selecting a chip still wrote to the device).
-                if st.get_writes_paused() {
-                    st.set_status_line("writes paused — effect not applied".into());
-                    return;
-                }
-                if !st.get_light_color_valid() {
-                    st.set_status_line(
-                        "colour must be hex like 4af2b0 — using last valid swatch".into(),
-                    );
-                }
-                let col = brush(&app);
-                let (msg, ok) = {
-                    let mut s = sh.borrow_mut();
-                    // kill THIS board's running generator first — a 30fps repaint would erase this
-                    // write within a frame and the click would look dead. (Other boards are untouched.)
-                    let (sel, sel_unit) = (s.rt.selected_pid, s.rt.selected_unit.clone());
-                    s.rt.stop_animation(sel, &sel_unit);
-                    s.rt.persist = st.get_persist_to_onboard();
-                    let name = s.rt.effects().get(idx as usize).map(|e| e.0.clone());
-                    match name {
-                        Some(n) => {
-                            let m = s.rt.apply_effect(&n, col);
-                            let ok = m.starts_with("effect ->");
-                            (m, ok)
-                        }
-                        None => ("no effect".into(), false),
+            let Some(app) = w.upgrade() else { return };
+            use slint::Model;
+            let st = app.global::<State>();
+            // the global write kill-switch gates effect application too (it was a partial lie —
+            // animate/push were gated but selecting a chip still wrote to the device).
+            if st.get_writes_paused() || neuron::writes::writes_paused() {
+                st.set_status_line("writes paused — effect not applied".into());
+                return;
+            }
+            if !st.get_light_color_valid() {
+                st.set_status_line(
+                    "colour must be hex like 4af2b0 — using last valid swatch".into(),
+                );
+            }
+            let col = brush(&app);
+            let persist = st.get_persist_to_onboard();
+            let model_name = usize::try_from(idx)
+                .ok()
+                .and_then(|i| st.get_effects().row_data(i))
+                .map(|e| e.name.to_string());
+            let (target, name) = {
+                let mut s = sh.borrow_mut();
+                s.rt.persist = persist;
+                let name = model_name
+                    .or_else(|| s.rt.effects().get(idx as usize).map(|e| e.0.clone()));
+                (s.rt.target(), name)
+            };
+            let Some(name) = name else {
+                st.set_status_line("no effect".into());
+                return;
+            };
+            let applied = target.clone();
+            let selected = target.clone();
+            let (release, stopped) = std::sync::mpsc::channel::<Vec<_>>();
+            let w2 = w.clone();
+            match runtime::submit_device_io(
+                move || {
+                    let Ok(tokens) = stopped.recv() else {
+                        return ("effect canceled before lighting stopped".into(), false);
+                    };
+                    if let Err(e) = runtime::await_lighting_stop(&tokens) {
+                        return (e, false);
                     }
-                };
-                // the accent marks what the device is ACTUALLY running — only on success.
-                if ok {
-                    st.set_applied_effect(idx);
+                    runtime::apply_effect_target(&target, &name, col)
+                },
+                move |result| {
+                    if let Some(app) = w2.upgrade() {
+                        let st = app.global::<State>();
+                        let (msg, ok) = result.unwrap_or_else(|e| (e.into(), false));
+                        // the accent marks what the device is ACTUALLY running — only on success.
+                        if ok && UI_SHARED.with(|s| s.borrow().as_ref()
+                            .is_some_and(|sh| applied.is_selected_in(&sh.borrow().rt)))
+                        {
+                            st.set_applied_effect(idx);
+                        }
+                        st.set_status_line(msg.into());
+                    }
+                },
+            ) {
+                Ok(()) => {
+                    // Stop only this board, and only once the queue has accepted the replacement.
+                    let mut s = sh.borrow_mut();
+                    s.rt.stop_animation(selected.pid, &selected.unit);
+                    let _ = release.send(s.rt.lighting_stop_tokens_for(&selected.unit));
                 }
-                st.set_status_line(msg.into());
+                Err(e) => st.set_status_line(e.into()),
             }
         });
     });
@@ -2811,18 +2882,38 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 }
             });
         }
-        // PASTE a share: read it from the clipboard and open it in the receiving strip. Reading
-        // changes nothing; the strip says what it is, what it needs and where keeping puts it.
+        // PASTE a share: read clipboard + decode + plan off the UI thread.
         {
             let w = app.as_weak();
             app.global::<State>().on_paste_share(move || {
                 let Some(app) = w.upgrade() else { return };
-                let st = app.global::<State>();
-                let Some(text) = neuron::pocket::clipboard_text() else {
-                    st.set_status_line("the clipboard has no text: copy a share code first".into());
-                    return;
-                };
-                open_share_text(&app, &text);
+                let weak = app.as_weak();
+                let accepted = crate::light_metadata::submit(
+                    || {
+                        let Some(text) = neuron::pocket::clipboard_text_within(SHARE_CLIPBOARD_BYTES) else {
+                            return Ok(None);
+                        };
+                        let share = neuron::share::decode(&text).map_err(|e| e.to_string())?;
+                        Ok(Some(prepare_received_share(share)))
+                    },
+                    move |result: Result<Option<PreparedShare>, String>| {
+                        let Some(app) = weak.upgrade() else { return };
+                        let st = app.global::<State>();
+                        match result {
+                            Ok(Some(prepared)) => {
+                                st.invoke_goto_page(1);
+                                show_prepared_share(&app, prepared);
+                            }
+                            Ok(None) => {
+                                st.set_status_line("the clipboard has no text: copy a share code first".into());
+                            }
+                            Err(e) => st.set_status_line(e.into()),
+                        }
+                    },
+                );
+                if let Err(e) = accepted {
+                    app.global::<State>().set_status_line(format!("paste not accepted: {e}").into());
+                }
             });
         }
         // OPEN a share file: the same strip as a pasted code. Read off the UI thread, bounded.
@@ -2846,18 +2937,16 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     let weak = app.as_weak();
                     let accepted = crate::light_metadata::submit(
                         move || {
-                            use std::io::Read as _;
-                            let mut text = String::new();
-                            std::fs::File::open(&path)
-                                .and_then(|f| f.take(4 << 20).read_to_string(&mut text))
-                                .map_err(|e| format!("{path}: {e}"))?;
-                            neuron::share::decode(&text).map_err(|e| e.to_string())
+                            let file = std::fs::File::open(&path).map_err(|e| format!("{path}: {e}"))?;
+                            let text = neuron::share::read_text(file).map_err(|e| format!("{path}: {e}"))?;
+                            let share = neuron::share::decode(&text).map_err(|e| e.to_string())?;
+                            Ok::<_, String>(prepare_received_share(share))
                         },
                         move |result| {
                             let Some(app) = weak.upgrade() else { return };
                             let st = app.global::<State>();
                             match result {
-                                Ok(share) => show_received_share(&app, share),
+                                Ok(prepared) => show_prepared_share(&app, prepared),
                                 Err(e) => st.set_status_line(e.into()),
                             }
                         },
@@ -2872,8 +2961,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
             app.global::<State>().on_keep_received_share(move || {
                 let Some(app) = w.upgrade() else { return };
                 let st = app.global::<State>();
-                let Some(share) = RECEIVED_SHARE.with(|r| r.borrow().clone()) else { return };
-                let id = neuron::share::content_id(&share.creation);
+                let Some(ReceivedShare { id, share }) = RECEIVED_SHARE.with(|r| r.borrow().clone()) else { return };
                 let effect = matches!(share.creation, neuron::share::Creation::Effect(_));
                 let weak = app.as_weak();
                 let accepted = crate::light_metadata::submit(
@@ -2894,7 +2982,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                                 };
                                 // the strip may have moved on to another share, or closed, meanwhile
                                 let still = st.get_share_received()
-                                    && RECEIVED_SHARE.with(|r| r.borrow().as_ref().is_some_and(|s| neuron::share::content_id(&s.creation) == id));
+                                    && RECEIVED_SHARE.with(|r| r.borrow().as_ref().is_some_and(|s| s.id == id));
                                 if still {
                                     // kept while trying: the look stays on the board, it's yours now
                                     library::settle_try(&app);
@@ -4748,23 +4836,53 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_save_current_profile(move |name| {
-            if let Some(app) = w.upgrade() {
-                let st = app.global::<State>();
-                let (dpi, hz, br) = (
-                    st.get_dpi() as u16,
-                    st.get_polling_hz() as u32,
-                    st.get_brightness() as u8,
-                );
-                let msg = {
-                    // the captured profile carries the LIVE compositor stack (core can't read a
-                    // LayerDef stack back from the device's effect registers).
-                    let lighting = sh.borrow().light_layers.clone();
-                    let mut s = sh.borrow_mut();
-                    s.rt.persist = st.get_persist_to_onboard();
-                    s.rt.save_profile_from_devices(name.as_str(), dpi, hz, br, lighting)
-                };
-                refresh_profiles(&app, &sh);
-                st.set_status_line(msg.into());
+            let Some(app) = w.upgrade() else { return };
+            let st = app.global::<State>();
+            let name_str = name.to_string();
+            if let Some(why) = neuron::profile::name_conflict(&name_str) {
+                st.set_status_line(why.into());
+                return;
+            }
+            let (dpi, hz, br) = (
+                st.get_dpi() as u16,
+                st.get_polling_hz() as u32,
+                st.get_brightness() as u8,
+            );
+            // the captured profile carries the LIVE compositor stack (core can't read a
+            // LayerDef stack back from the device's effect registers).
+            let (target, lighting, gaming_mode) = {
+                let persist = st.get_persist_to_onboard();
+                let mut s = sh.borrow_mut();
+                s.rt.persist = persist;
+                (s.rt.target(), s.light_layers.clone(), s.rt.gaming_mode)
+            };
+            let w2 = w.clone();
+            if let Err(e) = runtime::submit_device_io(
+                move || {
+                    runtime::save_profile_from_devices_target(
+                        &target,
+                        &name_str,
+                        gaming_mode,
+                        dpi,
+                        hz,
+                        br,
+                        lighting,
+                    )
+                },
+                move |result| {
+                    if let Some(app) = w2.upgrade() {
+                        let (saved, msg) = result.unwrap_or_else(|e| (false, e.into()));
+                        if saved {
+                            if let Some(sh) = UI_SHARED.with(|s| s.borrow().clone()) {
+                                sh.borrow_mut().rt.reload_profiles();
+                                refresh_profiles(&app, &sh);
+                            }
+                        }
+                        app.global::<State>().set_status_line(msg.into());
+                    }
+                },
+            ) {
+                st.set_status_line(e.into());
             }
         });
     });
@@ -5304,32 +5422,22 @@ pub fn install(app: &AppWindow) -> SharedRt {
             if id.is_empty() {
                 return;
             }
-            // ONE test beacon at a time. The sidecar runs a macro's fires on a SERIAL worker, so a
-            // second mock fire would queue BEHIND the first's neuron.ask() and only surface once it's
-            // answered — rapid clicks build a backlog that "never stops" and starves the radial weave
-            // (the presenter stays pinned in present() the whole time). This gate (lifted when the
-            // beacon clears, see beacon::mirror_count) makes a test fire strictly one-at-a-time.
-            if crate::beacon::TEST_BEACON_INFLIGHT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let Some(test) = crate::beacon::TestBeaconPermit::claim() else {
                 if let Some(app) = w.upgrade() {
                     app.global::<State>().set_status_line(
-                        "a test beacon is already waiting — answer it before testing another".into(),
+                        "a beacon test is already running".into(),
                     );
                 }
                 return;
-            }
+            };
             if let Some(app) = w.upgrade() {
                 app.global::<State>().set_status_line(
-                    format!("mock-firing '{id}' — its beacon will appear; answer it (nothing real runs)")
+                    format!("previewing beacons for '{id}' — requires BOUND mode")
                         .into(),
                 );
             }
             let back = w.clone();
-            // TEST_BEACON_INFLIGHT was just claimed above and is normally released either by
-            // `mirror_count` (a real beacon rose) or by the "failed dispatch" branch below — a spawn
-            // refusal or a worker panic hits NEITHER of those, so it must be released here too via
-            // `spawn_notify`'s `None`, or the gate would stay locked forever with no beacon ever
-            // coming to clear it.
-            crate::worker::spawn_notify(
+            test.run(
                 "neuron-glue-testbeacon",
                 move || {
                     let host = neuron::macros::macro_host();
@@ -5342,17 +5450,9 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     let ctx = neuron::macros::Context::capture();
                     // Preview the file itself instead of re-registering it: a test button must never
                     // mutate the live registry or durable source merely to show a beacon.
-                    host.fire_source_mock(&id, &src, &ctx)
+                    host.invoke_source_mock(&id, &src, &ctx)
                 },
                 move |result: Option<String>| {
-                    // a successful dispatch raises a beacon that mirror_count will clear the gate for;
-                    // anything else (a FAILED dispatch, or no result at all) releases the gate here or
-                    // the test button would stay locked until the next real beacon clears.
-                    let dispatched = matches!(&result, Some(r) if r.contains("dispatched"));
-                    if !dispatched {
-                        crate::beacon::TEST_BEACON_INFLIGHT
-                            .store(false, std::sync::atomic::Ordering::SeqCst);
-                    }
                     let msg = result.unwrap_or_else(|| "worker failed to start".to_string());
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(app) = back.upgrade() {
@@ -5385,39 +5485,28 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 let n = name.trim();
                 if n.is_empty() { "draft".to_string() } else { n.to_string() }
             };
-            // ONE test beacon at a time — shares the serial-sidecar gate with the SYSTEM panel's test.
-            if crate::beacon::TEST_BEACON_INFLIGHT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let Some(test) = crate::beacon::TestBeaconPermit::claim() else {
                 if let Some(app) = w.upgrade() {
                     app.global::<State>().set_status_line(
-                        "a test beacon is already waiting — answer it before testing another".into(),
+                        "a beacon test is already running".into(),
                     );
                 }
                 return;
-            }
+            };
             if let Some(app) = w.upgrade() {
                 app.global::<State>().set_macro_status(
-                    "previewing your asks — answer the beacon at your cursor (nothing real runs)".into(),
+                    "previewing asks — answer the beacon at your cursor".into(),
                 );
             }
             let back = w.clone();
-            // same gate, same strand risk as the SYSTEM-panel test beacon above: a spawn refusal or
-            // a worker panic never dispatches, so nothing would ever release TEST_BEACON_INFLIGHT —
-            // `spawn_notify`'s `None` is what closes that gap.
-            crate::worker::spawn_notify(
+            test.run(
                 "neuron-glue-testasks",
                 move || {
                     let host = neuron::macros::macro_host();
                     let ctx = neuron::macros::Context::capture();
-                    host.fire_source_mock(&id, &source, &ctx)
+                    host.invoke_source_mock(&id, &source, &ctx)
                 },
                 move |result: Option<String>| {
-                    // a failed dispatch (or no result at all) raises no beacon, so release the shared
-                    // gate here (else it'd stay locked until the next real beacon clears it).
-                    let dispatched = matches!(&result, Some(r) if r.contains("dispatched"));
-                    if !dispatched {
-                        crate::beacon::TEST_BEACON_INFLIGHT
-                            .store(false, std::sync::atomic::Ordering::SeqCst);
-                    }
                     let msg = result.unwrap_or_else(|| "worker failed to start".to_string());
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(app) = back.upgrade() {
@@ -7288,23 +7377,29 @@ fn maybe_settle(sh: &SharedRt, pid: u16, unit: &str, selected: bool) {
     if neuron::writes::writes_paused() || sh.borrow().rt.healed_units.contains(unit) {
         return;
     }
-    // Enumerates once per unit (device-switch/restore only, never per frame). Bail unless it's an
-    // AUTO def carrying lighting (the only thing worth/allowed to heal).
-    let def = if selected { sh.borrow().rt.selected_def() } else { sh.borrow().rt.def_at(pid, unit) };
-    let Some(def) = def else { return };
-    if def.origin != neuron::registry::DefOrigin::Auto || def.lighting.is_none() {
-        return;
-    }
     // Once per unit per run: insert returns false if we already checked this unit — then bail.
     if !sh.borrow_mut().rt.healed_units.insert(unit.to_string()) {
         return;
     }
-    let dirty = sh.borrow().rt.synth_dirty_handle();
+    let (dialect, dirty) = {
+        let s = sh.borrow();
+        (
+            if selected { s.rt.selected_dialect.clone() } else { String::new() },
+            s.rt.synth_dirty_handle(),
+        )
+    };
     let unit = unit.to_string();
     // `healed_units` above is a permanent once-per-unit-per-run marker, not a busy latch — nothing
     // clears it on any path, so a spawn refusal just means this unit's heal is skipped for the
     // run (identical in effect to the def already being verified-as-is). Nothing else to report.
     crate::worker::spawn_detached("neuron-glue-txheal", move || {
+        // Resolve off the UI thread so enumerating HID pipes cannot stall the window.
+        let Some(def) = runtime::resolve_def(pid, &unit, &dialect) else {
+            return;
+        };
+        if def.origin != neuron::registry::DefOrigin::Auto || def.lighting.is_none() {
+            return;
+        }
         // `io_gate` parks the host lighting writer for the ACK'd calibration and heal writes. The
         // anim stream may still write on its own handle; the read-backs re-send through it.
         let _gate = crate::host::io_gate(pid);
@@ -7521,9 +7616,31 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
         let sh = sh.clone();
         app.global::<State>()
             .on_apply_dpi_stages(move |list, active| {
-                perf(&w, &sh, |rt| {
-                    rt.apply_dpi_stages(list.as_str(), active.max(0) as u8)
-                });
+                if let Some(app) = w.upgrade() {
+                    let st = app.global::<State>();
+                    if st.get_writes_paused() || neuron::writes::writes_paused() {
+                        st.set_perf_status("writes paused".into());
+                        st.set_status_line("writes paused".into());
+                        return;
+                    }
+                    let (stages, active) = match runtime::parse_dpi_stages_input(
+                        list.as_str(),
+                        active.max(0) as u8,
+                    ) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            st.set_perf_status(msg.clone().into());
+                            st.set_status_line(msg.into());
+                            return;
+                        }
+                    };
+                    submit_perf_io(
+                        &w,
+                        &sh,
+                        move |t| runtime::apply_dpi_stages_target(&t, &stages, active),
+                        |_app, _sh, _t, msg| msg,
+                    );
+                }
             });
     });
     bind(app, shared, |app, _sh| {
@@ -7538,7 +7655,28 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_apply_scroll_stages(move |list| {
-            perf(&w, &sh, |rt| rt.apply_scroll_stages(list.as_str()));
+            if let Some(app) = w.upgrade() {
+                let st = app.global::<State>();
+                if st.get_writes_paused() || neuron::writes::writes_paused() {
+                    st.set_perf_status("writes paused".into());
+                    st.set_status_line("writes paused".into());
+                    return;
+                }
+                let modes = match runtime::parse_scroll_stages_input(list.as_str()) {
+                    Ok(m) => m,
+                    Err(msg) => {
+                        st.set_perf_status(msg.clone().into());
+                        st.set_status_line(msg.into());
+                        return;
+                    }
+                };
+                submit_perf_io(
+                    &w,
+                    &sh,
+                    move |t| runtime::apply_scroll_stages_target(&t, &modes),
+                    |_app, _sh, _t, msg| msg,
+                );
+            }
         });
     });
     bind(app, shared, |app, _sh| {
@@ -7553,35 +7691,60 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_apply_idle(move |secs| {
-            perf(&w, &sh, |rt| rt.apply_idle(secs as u32));
-            // the read-back line must show the device's NEW value (or its refusal).
-            if let Some(app) = w.upgrade() {
-                refresh_idle_readout(&app, &sh);
-            }
+            submit_perf_io(
+                &w,
+                &sh,
+                move |t| runtime::apply_idle_target(&t, secs as u32),
+                |app, sh, target, (msg, readout)| {
+                    if target.is_selected_in(&sh.borrow().rt) {
+                        let st = app.global::<State>();
+                        match readout {
+                            Some(s) => {
+                                st.set_idle_readout(format!("{s}s").into());
+                                st.set_idle_secs(f32::from(s));
+                                st.set_idle_secs_text(s.to_string().into());
+                                sync_idle_editor(&st);
+                            }
+                            None => st.set_idle_readout("—".into()),
+                        }
+                    }
+                    msg
+                },
+            );
         });
     });
     bind(app, shared, |app, sh| {
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_apply_lod(move |lvl| {
-            perf(&w, &sh, |rt| rt.apply_lift_off_distance(lvl.max(0) as u8));
-            // the read-back line must show the device's NEW level (or its refusal).
-            if let Some(app) = w.upgrade() {
-                refresh_lod_readout(&app, &sh);
-            }
+            submit_perf_io(
+                &w,
+                &sh,
+                move |t| runtime::apply_lod_target(&t, lvl.max(0) as u8),
+                |app, sh, target, (msg, readout)| {
+                    if target.is_selected_in(&sh.borrow().rt) {
+                        apply_lod_readout(app, readout);
+                    }
+                    msg
+                },
+            );
         });
     });
     bind(app, shared, |app, sh| {
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_apply_lod_async(move |lift, land| {
-            perf(&w, &sh, |rt| {
-                rt.apply_lift_off_asymmetric(lift.max(0) as u8, land.max(0) as u8)
-            });
-            // the read-back must show the device's NEW split pair (or its refusal / a snap to even).
-            if let Some(app) = w.upgrade() {
-                refresh_lod_readout(&app, &sh);
-            }
+            submit_perf_io(
+                &w,
+                &sh,
+                move |t| runtime::apply_lod_async_target(&t, lift.max(0) as u8, land.max(0) as u8),
+                |app, sh, target, (msg, readout)| {
+                    if target.is_selected_in(&sh.borrow().rt) {
+                        apply_lod_readout(app, readout);
+                    }
+                    msg
+                },
+            );
         });
     });
     bind(app, shared, |app, sh| {
@@ -7589,15 +7752,21 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
         let sh = sh.clone();
         app.global::<State>()
             .on_apply_ingame_polling(move |hz| {
-                let mut pid = 0;
-                perf(&w, &sh, |rt| {
-                    pid = rt.selected_pid;
-                    rt.apply_ingame_polling(hz as u32)
-                });
-                if let Some(app) = w.upgrade() {
-                    let known = neuron::writes::verified_in_game_polling(pid).unwrap_or(0);
-                    app.global::<State>().set_ingame_wired_hz(known as f32);
-                }
+                submit_perf_io(
+                    &w,
+                    &sh,
+                    move |t| {
+                        let msg = runtime::apply_ingame_polling_target(&t, hz as u32);
+                        let known = neuron::writes::verified_in_game_polling(t.pid).unwrap_or(0);
+                        (msg, known)
+                    },
+                    |app, sh, target, (msg, known)| {
+                        if target.is_selected_in(&sh.borrow().rt) {
+                            app.global::<State>().set_ingame_wired_hz(known as f32);
+                        }
+                        msg
+                    },
+                );
             });
     });
     // SNAP TAP (MECHANICAL ADVANTAGES) — perf-gated like the device writes. The UI passes the
@@ -7607,11 +7776,15 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_set_snap_tap(move |enable| {
-            perf(&w, &sh, |rt| rt.apply_snap_tap(enable));
-            // reflect the device's real state: if the write was gated/refused, the toggle snaps back.
-            if let Some(app) = w.upgrade() {
-                refresh_snap_tap(&app, &sh);
-            }
+            submit_perf_io(
+                &w,
+                &sh,
+                move |t| runtime::apply_snap_tap_target(&t, enable),
+                |app, sh, _t, msg| {
+                    refresh_snap_tap(app, sh);
+                    msg
+                },
+            );
         });
     });
     bind(app, shared, |app, sh| {
@@ -7654,15 +7827,19 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_toggle_game_mode(move || {
-            if let Some(app) = w.upgrade() {
-                let st = app.global::<State>();
-                let (now, msg) = sh.borrow().rt.toggle_game_mode();
-                if let Some(v) = now {
-                    st.set_game_mode_on(v);
-                }
-                st.set_perf_status(msg.clone().into());
-                st.set_status_line(msg.into());
-            }
+            submit_perf_io(
+                &w,
+                &sh,
+                move |t| runtime::toggle_game_mode_target(&t),
+                |app, sh, target, (now, msg)| {
+                    if target.is_selected_in(&sh.borrow().rt) {
+                        if let Some(v) = now {
+                            app.global::<State>().set_game_mode_on(v);
+                        }
+                    }
+                    msg
+                },
+            );
         });
     });
     // sniper: bind the hold CONTROL by pressing it (the SAME press-to-bind every other trigger
@@ -7745,27 +7922,21 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
     });
 }
 
-/// Run a perf-control op (honors writes-paused via the runtime), show its result in perf-status +
-/// the global status line, and re-read the channel rows the op may have changed.
-fn perf(w: &slint::Weak<AppWindow>, sh: &SharedRt, op: impl FnOnce(&mut AppRuntime) -> String) {
-    if let Some(app) = w.upgrade() {
-        let persist = app.global::<State>().get_persist_to_onboard();
-        let msg = {
-            let mut s = sh.borrow_mut();
-            s.rt.persist = persist;
-            op(&mut s.rt)
-        };
-        let st = app.global::<State>();
-        st.set_perf_status(msg.clone().into());
-        st.set_status_line(msg.into());
-        // The rows come from a BACKGROUND rescan, not a synchronous one. `refresh_devices` ->
-        // `scan_devices` enumerates and opens every unit, which the timer path already moved
-        // off-thread for exactly this reason; doing it inline here put that same
-        // hundreds-of-ms stall at the end of every device write, on top of the write's own
-        // round-trips. The status line above is already set, so the window stays live and the
-        // rows land a moment later.
-        spawn_background_scan(w);
-    }
+/// Snapshot the active target and sync `rt.persist` from the UI toggle before off-thread device I/O.
+fn snapshot_write_target(app: &AppWindow, sh: &SharedRt) -> runtime::DeviceTarget {
+    let persist = app.global::<State>().get_persist_to_onboard();
+    let mut s = sh.borrow_mut();
+    s.rt.persist = persist;
+    s.rt.target()
+}
+
+fn submit_perf_io<T: Send + 'static>(
+    w: &slint::Weak<AppWindow>,
+    sh: &SharedRt,
+    work: impl FnOnce(runtime::DeviceTarget) -> T + Send + 'static,
+    on_done: impl FnOnce(&AppWindow, &SharedRt, &runtime::DeviceTarget, T) -> String + Send + 'static,
+) {
+    submit_target_io(w, sh, true, work, on_done);
 }
 
 /// Small helper: register a callback against the app + shared runtime.
@@ -7773,38 +7944,52 @@ fn bind(app: &AppWindow, shared: &SharedRt, f: impl FnOnce(&AppWindow, &SharedRt
     f(app, shared);
 }
 
-/// Run a runtime op that returns a status line, show it, and refresh the channel readouts so the
-/// instrument's own rows never contradict its own confirmation message.
-fn status(w: &slint::Weak<AppWindow>, sh: &SharedRt, op: impl FnOnce(&mut AppRuntime) -> String) {
-    if let Some(app) = w.upgrade() {
-        let persist = app.global::<State>().get_persist_to_onboard();
-        let msg = {
-            let mut s = sh.borrow_mut();
-            s.rt.persist = persist;
-            op(&mut s.rt)
-        };
-        app.global::<State>().set_status_line(msg.into());
-        // The rows come from a BACKGROUND rescan, not a synchronous one. `refresh_devices` ->
-        // `scan_devices` enumerates and opens every unit, which the timer path already moved
-        // off-thread for exactly this reason; doing it inline here put that same
-        // hundreds-of-ms stall at the end of every device write, on top of the write's own
-        // round-trips. The status line above is already set, so the window stays live and the
-        // rows land a moment later.
-        spawn_background_scan(w);
-    }
+/// Run a device write off the UI thread, surface its status line, and refresh device rows.
+fn submit_status_io<T: Send + 'static>(
+    w: &slint::Weak<AppWindow>,
+    sh: &SharedRt,
+    work: impl FnOnce(runtime::DeviceTarget) -> T + Send + 'static,
+    on_done: impl FnOnce(&AppWindow, &SharedRt, &runtime::DeviceTarget, T) -> String + Send + 'static,
+) {
+    submit_target_io(w, sh, false, work, on_done);
 }
 
-/// Refresh the idle-timeout read-back line (the device's CURRENT value, best-effort).
-fn refresh_idle_readout(app: &AppWindow, sh: &SharedRt) {
-    let st = app.global::<State>();
-    match sh.borrow().rt.read_idle_secs() {
-        Some(s) => {
-            st.set_idle_readout(format!("{s}s").into());
-            st.set_idle_secs(f32::from(s));
-            st.set_idle_secs_text(s.to_string().into());
-            sync_idle_editor(&st);
+fn submit_target_io<T: Send + 'static>(
+    w: &slint::Weak<AppWindow>,
+    sh: &SharedRt,
+    perf_status: bool,
+    work: impl FnOnce(runtime::DeviceTarget) -> T + Send + 'static,
+    on_done: impl FnOnce(&AppWindow, &SharedRt, &runtime::DeviceTarget, T) -> String + Send + 'static,
+) {
+    let Some(app) = w.upgrade() else { return };
+    let status = move |app: &AppWindow, msg: String| {
+        let st = app.global::<State>();
+        if perf_status {
+            st.set_perf_status(msg.clone().into());
         }
-        None => st.set_idle_readout("—".into()),
+        st.set_status_line(msg.into());
+    };
+    if app.global::<State>().get_writes_paused() || neuron::writes::writes_paused() {
+        status(&app, "writes paused".into());
+        return;
+    }
+    let target = snapshot_write_target(&app, sh);
+    let applied = target.clone();
+    let w2 = w.clone();
+    if let Err(e) = runtime::submit_device_io(
+        move || work(target),
+        move |result| {
+            let Some(app) = w2.upgrade() else { return };
+            let Some(sh) = UI_SHARED.with(|s| s.borrow().clone()) else { return };
+            let msg = match result {
+                Ok(res) => on_done(&app, &sh, &applied, res),
+                Err(e) => e.into(),
+            };
+            status(&app, msg);
+            spawn_background_scan(&w2);
+        },
+    ) {
+        status(&app, e);
     }
 }
 
@@ -7863,29 +8048,25 @@ fn refresh_snap_tap(app: &AppWindow, _sh: &SharedRt) {
     }
 }
 
-/// Re-read the device's lift-off-distance and mirror it into the LOD controls + readout. Reads the
-/// SHARED 0x0B/0x85 getter once via two runtime calls: if the device is in ASYMMETRIC (split) mode it
-/// seeds `lod-async = true` + the lift/landing pair; otherwise it seeds the symmetric `lod-level`.
-/// Best-effort: a device that doesn't answer (asleep / no sensor-config) shows "—" and leaves state.
-fn refresh_lod_readout(app: &AppWindow, sh: &SharedRt) {
+/// Mirror an off-thread lift-off-distance read-back into the UI controls and readout label.
+fn apply_lod_readout(app: &AppWindow, readout: runtime::LodReadout) {
     let st = app.global::<State>();
-    // ASYMMETRIC first: a Some means the device reports split mode (args[2] == 0x04).
-    if let Some((lift, land)) = sh.borrow().rt.lift_off_async() {
-        st.set_lod_async(true);
-        st.set_lod_lift(i32::from(lift));
-        st.set_lod_land(i32::from(land));
-        st.set_lod_readout(format!("lift {lift} / land {land}").into());
-        return;
-    }
-    // Otherwise SYMMETRIC (or unreadable).
-    match sh.borrow().rt.lift_off_distance() {
-        Some(lvl) => {
+    match readout {
+        runtime::LodReadout::Async(lift, land) => {
+            st.set_lod_async(true);
+            st.set_lod_lift(i32::from(lift));
+            st.set_lod_land(i32::from(land));
+            st.set_lod_readout(format!("lift {lift} / land {land}").into());
+        }
+        runtime::LodReadout::Symmetric(lvl) => {
             let lvl = i32::from(lvl.min(2));
             st.set_lod_async(false);
             st.set_lod_level(lvl);
             st.set_lod_readout(lod_level_label(lvl).into());
         }
-        None => st.set_lod_readout("\u{2014}".into()),
+        runtime::LodReadout::Unread => {
+            st.set_lod_readout("\u{2014}".into());
+        }
     }
 }
 
@@ -10402,13 +10583,20 @@ fn light_tile_catalog() -> Vec<TileSpec> {
 /// without changing anything the store persists. Strip it and the value is the effect's real slug.
 const USER_TILE_PREFIX: &str = "user:";
 
+#[derive(Clone)]
+struct ReceivedShare {
+    id: String,
+    share: neuron::share::Share,
+}
+
 thread_local! {
     /// The share open in the receiving strip: held in memory only, dropped on dismiss or exit.
-    static RECEIVED_SHARE: std::cell::RefCell<Option<neuron::share::Share>> = const { std::cell::RefCell::new(None) };
+    static RECEIVED_SHARE: std::cell::RefCell<Option<ReceivedShare>> = const { std::cell::RefCell::new(None) };
     /// The content of the share last shown or copied here, so the clipboard watch never re-opens it.
     static SEEN_SHARE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// The clipboard's change counter when the watch last looked; None until it has.
     static CLIPBOARD_SEEN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static CLIPBOARD_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Note a share as already seen here: copied out, or shown in the strip.
@@ -10421,10 +10609,12 @@ fn saved_name(slug: &str) -> String {
     neuron::user_effects::load(slug).map_or_else(|_| slug.to_string(), |e| e.name)
 }
 
+// CF_UNICODETEXT uses two bytes per UTF-16 unit, including its terminator.
+const SHARE_CLIPBOARD_BYTES: usize = 2 * (neuron::share::MAX_INPUT_BYTES + 1);
+
 /// A share someone copied (a link or a code) wakes in neuron while its window is up: the counter is
-/// cheap to read, and the clipboard is only opened after something new was copied, for its text
-/// alone. Only text with neuron's share prefix is looked at, it never leaves this process, and the
-/// same share opens once.
+/// cheap to read, and clipboard reads + decode + plan run off the UI thread so large or crafted
+/// clipboard text cannot stall the Slint event loop.
 pub(crate) fn watch_clipboard(app: &AppWindow) {
     let st = app.global::<State>();
     let seq = neuron::pocket::clipboard_sequence();
@@ -10435,33 +10625,61 @@ pub(crate) fn watch_clipboard(app: &AppWindow) {
     if !st.get_clipboard_watched() {
         st.set_clipboard_watched(true);
     }
-    let before = CLIPBOARD_SEEN.with(|c| c.replace(Some(seq)));
-    if before == Some(seq) {
+    let before = CLIPBOARD_SEEN.with(std::cell::Cell::get);
+    if before == Some(seq) || CLIPBOARD_PENDING.with(std::cell::Cell::get) {
         return;
     }
-    let text = neuron::pocket::clipboard_text_within(4 << 20).filter(|t| neuron::share::holds_share(t));
-    let Some(text) = text else {
-        st.set_share_on_clipboard(false);
-        return;
-    };
-    let decoded = neuron::share::decode(&text);
-    st.set_share_on_clipboard(decoded.is_ok());
-    match decoded {
-        Ok(share) => {
-            let id = neuron::share::content_id(&share.creation);
-            // on the clipboard when neuron started: a look left by the share page's "get neuron"
-            // opens, but one already kept (often your own copied link) only lights paste
-            if before.is_none() && matches!(neuron::share::plan(&share, None), Ok(neuron::share::Plan::AlreadySaved { .. })) {
-                SEEN_SHARE.with(|s| *s.borrow_mut() = Some(id));
+    let weak = app.as_weak();
+    let accepted = crate::light_metadata::submit(
+        move || -> Result<Option<PreparedShare>, String> {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let Some(text) = neuron::pocket::clipboard_text_within(SHARE_CLIPBOARD_BYTES)
+                    .filter(|t| neuron::share::holds_share(t))
+                else {
+                    return Ok(None);
+                };
+                let share = neuron::share::decode(&text).map_err(|e| e.to_string())?;
+                Ok(Some(prepare_received_share(share)))
+            }))
+            .unwrap_or_else(|_| Err("clipboard share check failed unexpectedly".into()))
+        },
+        move |result| {
+            CLIPBOARD_PENDING.with(|pending| pending.set(false));
+            if neuron::pocket::clipboard_sequence() != seq {
                 return;
             }
-            if SEEN_SHARE.with(|s| s.borrow().as_deref() == Some(id.as_str())) {
+            let Some(app) = weak.upgrade() else { return };
+            let st = app.global::<State>();
+            if !st.get_window_shown() {
                 return;
             }
-            app.global::<State>().invoke_goto_page(1); // LIGHTING
-            show_received_share(app, share);
-        }
-        Err(e) => app.global::<State>().set_status_line(format!("the share on your clipboard: {e}").into()),
+            CLIPBOARD_SEEN.with(|seen| seen.set(Some(seq)));
+            match result {
+                Ok(Some(prepared)) => {
+                    st.set_share_on_clipboard(true);
+                    let id = &prepared.received.id;
+                    // on the clipboard when neuron started: a look left by the share page's "get neuron"
+                    // opens, but one already kept (often your own copied link) only lights paste
+                    if before.is_none() && prepared.already_saved {
+                        SEEN_SHARE.with(|s| *s.borrow_mut() = Some(id.clone()));
+                        return;
+                    }
+                    if SEEN_SHARE.with(|s| s.borrow().as_deref() == Some(id.as_str())) {
+                        return;
+                    }
+                    st.invoke_goto_page(1); // LIGHTING
+                    show_prepared_share(&app, prepared);
+                }
+                Ok(None) => st.set_share_on_clipboard(false),
+                Err(e) => {
+                    st.set_share_on_clipboard(false);
+                    st.set_status_line(format!("the share on your clipboard: {e}").into());
+                }
+            }
+        },
+    );
+    if accepted.is_ok() {
+        CLIPBOARD_PENDING.with(|pending| pending.set(true));
     }
 }
 
@@ -10491,15 +10709,49 @@ fn import_lighting_file(app: &AppWindow, sh: &SharedRt, path: String) {
     if let Err(e) = accepted { st.set_status_line(format!("import not accepted: {e}").into()); }
 }
 
+struct PreparedShare {
+    received: ReceivedShare,
+    plan_text: String,
+    kept: bool,
+    keepable: bool,
+    already_saved: bool,
+}
+
+fn prepare_received_share(share: neuron::share::Share) -> PreparedShare {
+    let (kind, shelf) = match &share.creation {
+        neuron::share::Creation::Effect(_) => ("effect", "your effects"),
+        neuron::share::Creation::Spectrum { .. } => ("spectrum", "your palettes"),
+    };
+    let (plan_text, kept, keepable, already_saved) = match neuron::share::plan(&share, None) {
+        Ok(neuron::share::Plan::AlreadySaved { slug }) => {
+            let name = if kind == "effect" { saved_name(&slug) } else { slug };
+            (format!("already in {shelf}, as '{name}'"), true, true, true)
+        }
+        Ok(neuron::share::Plan::Save { name, renamed: true }) => {
+            (format!("keeps it in {shelf} as '{name}' (the name is taken)"), false, true, false)
+        }
+        Ok(neuron::share::Plan::Save { .. }) => (format!("keep puts it in {shelf}"), false, true, false),
+        Err(e) => (e.to_string(), false, false, false),
+    };
+    let id = neuron::share::content_id(&share.creation);
+    PreparedShare { received: ReceivedShare { id, share }, plan_text, kept, keepable, already_saved }
+}
+
 /// Open a decoded share in the receiving strip. Effects can be tried and kept, a spectrum used and
 /// kept. Everything here is already decoded and checked; the arrival only plays it in.
+#[cfg(test)]
 pub(crate) fn show_received_share(app: &AppWindow, share: neuron::share::Share) {
+    show_prepared_share(app, prepare_received_share(share));
+}
+
+fn show_prepared_share(app: &AppWindow, prepared: PreparedShare) {
+    let PreparedShare { received, plan_text: plan, kept, keepable, .. } = prepared;
+    let ReceivedShare { id, share } = &received;
     let st = app.global::<State>();
-    mark_share_seen(&share);
+    SEEN_SHARE.with(|s| *s.borrow_mut() = Some(id.clone()));
     // the same share arriving twice (copied, then opened as a link) is already here
-    let id = neuron::share::content_id(&share.creation);
-    let showing = RECEIVED_SHARE.with(|r| r.borrow().as_ref().map(|s| neuron::share::content_id(&s.creation)));
-    if st.get_share_received() && showing.as_deref() == Some(id.as_str()) {
+    let showing = RECEIVED_SHARE.with(|r| r.borrow().as_ref().is_some_and(|s| &s.id == id));
+    if st.get_share_received() && showing {
         return;
     }
     // a look still on trial from the share before goes back before this one arrives
@@ -10507,7 +10759,7 @@ pub(crate) fn show_received_share(app: &AppWindow, share: neuron::share::Share) 
         library::end_try(app, &sh);
     }
     // what it needs comes first; the sender's own words get a line of their own
-    let needs = neuron::share::needs(&share);
+    let needs = neuron::share::needs(share);
     let mut words = Vec::new();
     if let Some(c) = &share.credit {
         words.push(format!("from {c}"));
@@ -10515,18 +10767,9 @@ pub(crate) fn show_received_share(app: &AppWindow, share: neuron::share::Share) 
     if let Some(n) = &share.note {
         words.push(format!("\u{201c}{}\u{201d}", n.split_whitespace().collect::<Vec<_>>().join(" ")));
     }
-    let (kind, shelf) = match &share.creation {
-        neuron::share::Creation::Effect(_) => ("effect", "your effects"),
-        neuron::share::Creation::Spectrum { .. } => ("spectrum", "your palettes"),
-    };
-    let (plan, kept, keepable) = match neuron::share::plan(&share, None) {
-        Ok(neuron::share::Plan::AlreadySaved { slug }) => {
-            let name = if kind == "effect" { saved_name(&slug) } else { slug };
-            (format!("already in {shelf}, as '{name}'"), true, true)
-        }
-        Ok(neuron::share::Plan::Save { name, renamed: true }) => (format!("keeps it in {shelf} as '{name}' (the name is taken)"), false, true),
-        Ok(neuron::share::Plan::Save { .. }) => (format!("keep puts it in {shelf}"), false, true),
-        Err(e) => (e.to_string(), false, false),
+    let kind = match &share.creation {
+        neuron::share::Creation::Effect(_) => "effect",
+        neuron::share::Creation::Spectrum { .. } => "spectrum",
     };
     st.set_share_received_kind(kind.into());
     st.set_share_received_trying(false);
@@ -10567,7 +10810,7 @@ pub(crate) fn show_received_share(app: &AppWindow, share: neuron::share::Share) 
     // from the top: reset every beat, then wake on the next frame so the strip plays in
     st.set_share_received_wake(false);
     st.set_share_received(true);
-    RECEIVED_SHARE.with(|r| *r.borrow_mut() = Some(share));
+    RECEIVED_SHARE.with(|r| *r.borrow_mut() = Some(received));
     let weak = app.as_weak();
     slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
         if let Some(app) = weak.upgrade() {
@@ -10579,17 +10822,28 @@ pub(crate) fn show_received_share(app: &AppWindow, share: neuron::share::Share) 
     });
 }
 
-/// Open text that holds a share (a pasted code, a link, a file's contents) where it belongs: the
-/// Lighting page, in front, with the receiving strip. Unreadable text says why on the status line.
-pub(crate) fn open_share_text(app: &AppWindow, text: &str) {
-    let st = app.global::<State>();
-    match neuron::share::decode(text) {
-        Ok(share) => {
-            st.invoke_goto_page(1); // LIGHTING
-            show_received_share(app, share);
-        }
-        Err(e) => st.set_status_line(e.to_string().into()),
+/// Consume the launch inbox and prepare its newest share on the lighting metadata worker.
+pub(crate) fn open_share_inbox(app: &AppWindow) -> bool {
+    let weak = app.as_weak();
+    let accepted = crate::light_metadata::submit(
+        || neuron::share::take_latest_inbox().map(|result| result.map(prepare_received_share)),
+        move |result| {
+            let Some(result) = result else { return };
+            let Some(app) = weak.upgrade() else { return };
+            let st = app.global::<State>();
+            match result {
+                Ok(prepared) => {
+                    st.invoke_goto_page(1); // LIGHTING
+                    show_prepared_share(&app, prepared);
+                }
+                Err(e) => st.set_status_line(e.to_string().into()),
+            }
+        },
+    );
+    if let Err(e) = &accepted {
+        app.global::<State>().set_status_line(format!("couldn't open share: {e}").into());
     }
+    accepted.is_ok()
 }
 
 /// Build the [`neuron::pattern::LayerDef`] a preset slug describes (the look the tile picker applies),
@@ -11154,7 +11408,10 @@ fn poll_saved_effects(app: &AppWindow, _sh: &SharedRt, force: bool) {
     if !due { return; }
     let weak = app.as_weak();
     let accepted = crate::light_metadata::submit(
-        crate::light_metadata::catalog,
+        || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(crate::light_metadata::catalog))
+                .unwrap_or_else(|_| Err("saved lighting catalog check failed unexpectedly".into()))
+        },
         move |result| {
             let Some(app) = weak.upgrade() else { return; };
             install_saved_catalog(&app, result);

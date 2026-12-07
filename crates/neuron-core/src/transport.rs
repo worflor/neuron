@@ -127,13 +127,18 @@ impl HidDeviceInfo {
 /// cannot group them.
 #[must_use]
 pub fn unit_key(info: &HidDeviceInfo) -> String {
+    physical_group(info).map_or_else(|| info.instance(), |(_, k)| format!("unit:{k}"))
+}
+
+/// OS-provided physical grouping, with no fallback to a path-derived key.
+pub(crate) fn physical_group(info: &HidDeviceInfo) -> Option<(research::Grouping, String)> {
     use research::Grouping;
-    match research_metadata(&info.path) {
-        Ok(m) if matches!(m.grouping, Grouping::WindowsContainer | Grouping::LinuxUsbAncestor) => {
-            m.group_key.map_or_else(|| info.instance(), |k| format!("unit:{k}"))
-        }
-        _ => info.instance(),
+    let metadata = research_metadata(&info.path).ok()?;
+    if matches!(metadata.grouping, Grouping::WindowsContainer | Grouping::LinuxUsbAncestor) {
+        return metadata.group_key.filter(|key| !key.trim().is_empty())
+            .map(|key| (metadata.grouping, key));
     }
+    None
 }
 
 /// The USB interface number in a HID collection path: Windows `mi_XX` (hex), or the Linux sysfs

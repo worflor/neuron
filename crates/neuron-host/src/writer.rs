@@ -15,8 +15,8 @@
 //! a static scene is free) and DEADLINE pacing (`next += dt`, clamped forward
 //! on overrun — a slow frame never causes a catch-up burst).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -187,6 +187,13 @@ impl Default for WriterCore {
     }
 }
 
+struct PauseState {
+    stop: bool,
+    pause: usize,
+    parked: bool,
+    exited: bool,
+}
+
 /// A writer's PAUSE valve — the transient-I/O coordination seam. The device
 /// has ONE feature-report channel; a streaming writer's `set_feature` can
 /// clobber the pending reply of any concurrent getter (opened on its own
@@ -203,24 +210,86 @@ impl Default for WriterCore {
 /// the exact feature-report race this valve exists to close.
 #[derive(Clone)]
 pub struct WriterPauser {
-    pause: Arc<AtomicUsize>,
-    parked: Arc<AtomicBool>,
+    state: Arc<(Mutex<PauseState>, Condvar)>,
 }
 
+const PAUSE_ENGAGE_TIMEOUT: Duration = Duration::from_millis(100);
+
 impl WriterPauser {
+    /// Request shutdown on each writer, then wait against one deadline for the sinks to drop.
+    #[must_use]
+    pub fn stop_all_and_wait(pausers: &[Self], timeout: Duration) -> bool {
+        for pauser in pausers {
+            let (lock, cv) = &*pauser.state;
+            lock.lock().unwrap_or_else(PoisonError::into_inner).stop = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + timeout;
+        pausers.iter().all(|pauser| {
+            let (lock, cv) = &*pauser.state;
+            let state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let (state, _) = cv.wait_timeout_while(state, remaining, |s| !s.exited)
+                .unwrap_or_else(PoisonError::into_inner);
+            state.exited
+        })
+    }
+
     /// Raise the valve one level, and wait (bounded ~100ms) until the writer
     /// confirms it has parked — the bound keeps a dead/stopped writer from
     /// hanging callers; on timeout the caller proceeds and risks at most the
     /// old racy behaviour. A nested `engage` on an already-parked writer
     /// returns as soon as it observes the standing `parked` flag.
     pub fn engage(&self) {
-        self.pause.fetch_add(1, Ordering::Relaxed);
-        for _ in 0..50 {
-            if self.parked.load(Ordering::Relaxed) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(2));
+        Self::engage_all(std::slice::from_ref(self));
+    }
+
+    /// Engage a slice of pausers concurrently, waking all writers before waiting
+    /// against one shared ~100ms timeout budget.
+    pub fn engage_all(pausers: &[Self]) {
+        let _ = Self::pause_all(pausers, PAUSE_ENGAGE_TIMEOUT);
+    }
+
+    /// Park every writer or release all pause claims added by this call.
+    #[must_use]
+    pub fn try_engage_all(pausers: &[Self]) -> bool {
+        if Self::pause_all(pausers, PAUSE_ENGAGE_TIMEOUT) {
+            return true;
         }
+        for pauser in pausers {
+            pauser.release();
+        }
+        false
+    }
+
+    fn pause_all(pausers: &[Self], timeout: Duration) -> bool {
+        for pauser in pausers {
+            let (lock, cv) = &*pauser.state;
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.pause += 1;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + timeout;
+        let mut all_parked = true;
+        for pauser in pausers {
+            let (lock, cv) = &*pauser.state;
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !guard.parked && !guard.exited {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next, res) = cv
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard = next;
+                if res.timed_out() {
+                    break;
+                }
+            }
+            all_parked &= guard.parked || guard.exited;
+        }
+        all_parked
     }
 
     /// Drop one level. Frames flow again only when the count reaches zero (the
@@ -228,11 +297,20 @@ impl WriterPauser {
     /// so a stray double-release can never underflow the counter and strand the
     /// writer parked.
     pub fn release(&self) {
-        // Atomic saturating decrement: decrement only while positive, so a stray
-        // double-release can never wrap the counter and strand the writer parked.
-        let _ = self
-            .pause
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| (v > 0).then(|| v - 1));
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.pause = guard.pause.saturating_sub(1);
+        cv.notify_all();
+    }
+
+    #[cfg(test)]
+    fn pause_depth(&self) -> usize {
+        self.state.0.lock().unwrap_or_else(PoisonError::into_inner).pause
+    }
+
+    #[cfg(test)]
+    fn is_parked(&self) -> bool {
+        self.state.0.lock().unwrap_or_else(PoisonError::into_inner).parked
     }
 }
 
@@ -248,10 +326,7 @@ const WRITER_DROP_DEADLINE: Duration = Duration::from_secs(1);
 
 /// The paced writer thread for one surface. Dropping it stops and joins.
 pub struct Writer {
-    stop: Arc<AtomicBool>,
-    /// Depth of live pause gates (0 = flowing). See [`WriterPauser`].
-    pause: Arc<AtomicUsize>,
-    parked: Arc<AtomicBool>,
+    state: Arc<(Mutex<PauseState>, Condvar)>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -279,31 +354,56 @@ impl Writer {
         make_sink: impl FnOnce() -> S + Send + 'static,
     ) -> std::io::Result<Writer> {
         let surface = surface.into();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = stop.clone();
-        let pause = Arc::new(AtomicUsize::new(0));
-        let parked = Arc::new(AtomicBool::new(false));
-        let (pause_flag, parked_flag) = (pause.clone(), parked.clone());
+        let state = Arc::new((
+            Mutex::new(PauseState { stop: false, pause: 0, parked: false, exited: false }),
+            Condvar::new(),
+        ));
+        let worker_state = state.clone();
         let thread = crate::worker::spawn_named(&format!("neuron-writer-{surface}"), move || {
+                struct Exited<'a>(&'a (Mutex<PauseState>, Condvar));
+                impl Drop for Exited<'_> {
+                    fn drop(&mut self) {
+                        let (lock, cv) = self.0;
+                        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.exited = true;
+                        cv.notify_all();
+                    }
+                }
+                let _exited = Exited(&worker_state);
                 let mut sink = make_sink();
                 let mut core = WriterCore::new();
                 let mut heal = HealPolicy::new();
                 let mut next = Instant::now();
                 let mut faults: u64 = 0;
-                while !stop_flag.load(Ordering::Relaxed) {
-                    // PARKED? A transient reader (getter sweep, read-back-verified
-                    // setter) holds the pause valve: skip resolve/write entirely —
-                    // the feature-report channel belongs to the reader until
-                    // release. The heal policy's clock freezes (no tick()), and
-                    // the deadline re-bases on resume, so parking never causes a
-                    // catch-up burst or a spurious quiet-heal.
-                    if pause_flag.load(Ordering::Relaxed) > 0 {
-                        parked_flag.store(true, Ordering::Relaxed);
-                        thread::sleep(Duration::from_millis(2));
-                        next = Instant::now();
-                        continue;
+                let (lock, cv) = &*worker_state;
+                loop {
+                    {
+                        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        // PARKED? A transient reader (getter sweep, read-back-verified
+                        // setter) holds the pause valve: skip resolve/write entirely —
+                        // the feature-report channel belongs to the reader until
+                        // release. The heal policy's clock freezes (no tick()), and
+                        // the deadline re-bases on resume, so parking never causes a
+                        // catch-up burst or a spurious quiet-heal.
+                        if guard.pause > 0 {
+                            guard.parked = true;
+                            cv.notify_all();
+                            guard = cv
+                                .wait_while(guard, |s| s.pause > 0)
+                                .unwrap_or_else(PoisonError::into_inner);
+                            guard.parked = false;
+                            if guard.stop {
+                                break;
+                            }
+                            drop(guard);
+                            next = Instant::now();
+                            continue;
+                        }
+                        if guard.stop {
+                            break;
+                        }
+                        guard.parked = false;
                     }
-                    parked_flag.store(false, Ordering::Relaxed);
                     // ONE clamp domain across the whole pipeline (MAX_WRITER_FPS ≡ core's
                     // MAX_STREAM_FPS, parity-tested): the writer must never tick faster than the
                     // content layer quantizes, or the extra ticks are pure kernel-resolve churn
@@ -355,23 +455,31 @@ impl Writer {
                     let (nd, nap) = pace(next, Instant::now(), dt);
                     next = nd;
                     if !nap.is_zero() {
-                        thread::sleep(nap);
+                        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        let _ = cv
+                            .wait_timeout_while(guard, nap, |s| !s.stop && s.pause == 0)
+                            .unwrap_or_else(PoisonError::into_inner);
                     }
                 }
             })?;
-        Ok(Writer { stop, pause, parked, thread: Some(thread) })
+        Ok(Writer { state, thread: Some(thread) })
     }
 
     /// The pause valve for transient-I/O coordination (see [`WriterPauser`]).
     #[must_use]
     pub fn pauser(&self) -> WriterPauser {
-        WriterPauser { pause: self.pause.clone(), parked: self.parked.clone() }
+        WriterPauser { state: self.state.clone() }
     }
 }
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        {
+            let (lock, cv) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.stop = true;
+            cv.notify_all();
+        }
         if let Some(t) = self.thread.take() {
             crate::worker::join_bounded(t, WRITER_DROP_DEADLINE, "neuron-writer");
         }
@@ -639,27 +747,27 @@ mod tests {
         // Two overlapping gates on the SAME writer — the finding's scenario
         // (e.g. a sniper press mid profile-apply). Both raise the same valve.
         pauser.engage(); // engage() blocks until the writer confirms it parked
-        assert_eq!(pauser.pause.load(Ordering::Relaxed), 1);
-        assert!(pauser.parked.load(Ordering::Relaxed), "writer parks under the first gate");
+        assert_eq!(pauser.pause_depth(), 1);
+        assert!(pauser.is_parked(), "writer parks under the first gate");
         pauser.engage();
-        assert_eq!(pauser.pause.load(Ordering::Relaxed), 2, "gates nest, not clobber");
+        assert_eq!(pauser.pause_depth(), 2, "gates nest, not clobber");
 
         // First release must NOT resume the writer — a second gate is still live.
         // A bare-bool valve would reopen here and reintroduce the report race.
         pauser.release();
-        assert_eq!(pauser.pause.load(Ordering::Relaxed), 1);
+        assert_eq!(pauser.pause_depth(), 1);
         thread::sleep(Duration::from_millis(20)); // ample time to wrongly resume
         assert!(
-            pauser.parked.load(Ordering::Relaxed),
+            pauser.is_parked(),
             "writer stays parked while any gate is held"
         );
 
         // The last release resumes it.
         pauser.release();
-        assert_eq!(pauser.pause.load(Ordering::Relaxed), 0);
+        assert_eq!(pauser.pause_depth(), 0);
         let deadline = Instant::now() + Duration::from_secs(1);
         let resumed = loop {
-            if !pauser.parked.load(Ordering::Relaxed) {
+            if !pauser.is_parked() {
                 break true;
             }
             if Instant::now() >= deadline {
@@ -672,7 +780,75 @@ mod tests {
         // Saturating: a stray extra release can't underflow the counter and
         // strand the writer parked forever.
         pauser.release();
-        assert_eq!(pauser.pause.load(Ordering::Relaxed), 0, "release saturates at zero");
+        assert_eq!(pauser.pause_depth(), 0, "release saturates at zero");
+    }
+
+    #[test]
+    fn strict_pause_rolls_back_every_claim_when_a_stopping_writer_is_still_live() {
+        let paused = WriterPauser { state: Arc::new((
+            Mutex::new(PauseState { stop: false, pause: 1, parked: true, exited: false }),
+            Condvar::new(),
+        )) };
+        let stopping = WriterPauser { state: Arc::new((
+            Mutex::new(PauseState { stop: true, pause: 0, parked: false, exited: false }),
+            Condvar::new(),
+        )) };
+        let group = [paused.clone(), stopping.clone()];
+        assert!(!WriterPauser::try_engage_all(&group));
+        assert_eq!(paused.pause_depth(), 1, "the outer pause survives");
+        assert_eq!(stopping.pause_depth(), 0, "the aborted acquisition is unwound");
+        stopping.state.0.lock().unwrap().exited = true;
+        assert!(WriterPauser::try_engage_all(&group));
+        for pauser in group {
+            pauser.release();
+        }
+    }
+
+    #[test]
+    fn shutdown_requires_writer_exit_not_just_a_stop_request() {
+        let pauser = WriterPauser { state: Arc::new((
+            Mutex::new(PauseState { stop: false, pause: 0, parked: false, exited: false }),
+            Condvar::new(),
+        )) };
+        assert!(!WriterPauser::stop_all_and_wait(std::slice::from_ref(&pauser), Duration::ZERO));
+        let mut state = pauser.state.0.lock().unwrap();
+        assert!(state.stop);
+        state.exited = true;
+        drop(state);
+        assert!(WriterPauser::stop_all_and_wait(&[pauser], Duration::ZERO));
+    }
+
+    #[test]
+    fn slow_writer_parks_immediately_and_engage_all_bounds_concurrent_wait() {
+        use crate::api::{LeaseSpec, SurfaceInfo, SurfaceKind};
+        use crate::arbiter::{band, Content};
+        use crate::shell::Host;
+
+        let host = Host::spawn().expect("spawn host");
+        let mut h = host.handle();
+        let mut writers = Vec::new();
+        for name in ["kbd-a", "kbd-b", "kbd-c"] {
+            h.declare(SurfaceInfo::grid(name, "Board", SurfaceKind::Keyboard, 1, 1));
+            let owner = h.next_source();
+            h.claim(name, owner, band::BASE, LeaseSpec::Pinned, Content::Fill(Rgb(1, 2, 3)), Instant::now())
+                .unwrap();
+            let sink = MockSink::new();
+            writers.push(Writer::spawn(host.handle(), name, 1, move || sink).expect("spawn writer"));
+        }
+        // Let all 3 1-fps writers finish their first frame and enter their ~1000ms nap.
+        thread::sleep(Duration::from_millis(40));
+
+        let pausers: Vec<WriterPauser> = writers.iter().map(Writer::pauser).collect();
+        let start = Instant::now();
+        WriterPauser::engage_all(&pausers);
+        let elapsed = start.elapsed();
+
+        assert!(elapsed < Duration::from_millis(250), "engage_all took {elapsed:?} instead of waking slow writers");
+        assert!(pausers.iter().all(WriterPauser::is_parked), "all writers must park concurrently");
+
+        for p in &pausers {
+            p.release();
+        }
     }
 
     /// The sibling the test above stops short of: it only checks the `parked` BOOKKEEPING flag,

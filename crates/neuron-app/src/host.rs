@@ -126,6 +126,22 @@ struct HostState {
 /// poll); writer threads never touch this — they hold their own channel
 /// handles into the kernel.
 static HOST: Mutex<Option<HostState>> = Mutex::new(None);
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+pub fn begin_shutdown() {
+    EXITING.store(true, Ordering::Release);
+}
+
+pub fn stop_writers_for_shutdown() -> Result<(), String> {
+    let pausers: Vec<_> = guard().as_ref().into_iter().flat_map(|state| {
+        state.bridge.surfaces.iter().filter_map(|surface| state.bridge.pauser(&surface.key))
+    }).collect();
+    if neuron_host::writer::WriterPauser::stop_all_and_wait(&pausers, Duration::from_millis(1500)) {
+        Ok(())
+    } else {
+        Err("a hosted lighting writer still owns its device".into())
+    }
+}
 
 fn guard() -> std::sync::MutexGuard<'static, Option<HostState>> {
     HOST.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1116,6 +1132,9 @@ fn refresh_chroma_shm(s: &mut HostState, now: Instant) {
 fn refresh_chroma_shm(_s: &mut HostState, _now: Instant) {}
 
 fn bring_up(g: &mut Option<HostState>) -> bool {
+    if EXITING.load(Ordering::Acquire) {
+        return false;
+    }
     // THE machine-wide ownership check, ahead of everything else: the protocol ports are the
     // wrong token for it (a Chroma/OpenRGB squatter — usually real Synapse — should only take
     // down that one adapter), but TWO NEURON HOSTS both attaching device writers is exactly the
@@ -1589,6 +1608,22 @@ impl Drop for IoGate {
 }
 
 pub fn io_gate(pid: u16) -> Option<IoGate> {
+    let pausers = io_pausers(pid)?;
+    neuron_host::writer::WriterPauser::engage_all(&pausers);
+    Some(IoGate(pausers))
+}
+
+/// Interactive settings require an acknowledgement before taking the wire.
+pub fn require_io_gate(pid: u16) -> anyhow::Result<Option<IoGate>> {
+    let Some(pausers) = io_pausers(pid) else { return Ok(None) };
+    anyhow::ensure!(
+        neuron_host::writer::WriterPauser::try_engage_all(&pausers),
+        "lighting writer is busy; retry the device setting"
+    );
+    Ok(Some(IoGate(pausers)))
+}
+
+fn io_pausers(pid: u16) -> Option<Vec<neuron_host::writer::WriterPauser>> {
     let pausers: Vec<_> = {
         let g = guard();
         let s = g.as_ref()?;
@@ -1598,15 +1633,8 @@ pub fn io_gate(pid: u16) -> Option<IoGate> {
             .filter_map(|k| s.bridge.pauser(k))
             .collect()
     };
-    if pausers.is_empty() {
-        return None;
-    }
-    // engage OUTSIDE the HOST lock — the wait is bounded (~100ms) but the UI
-    // thread polls status through this mutex; never hold it while waiting.
-    for p in &pausers {
-        p.engage();
-    }
-    Some(IoGate(pausers))
+    // The host lock is released before callers wait for a writer.
+    (!pausers.is_empty()).then_some(pausers)
 }
 
 /// Gate EVERY bridged device at once — for whole-fleet reads (the profile
@@ -1625,13 +1653,11 @@ pub fn io_gate_all() -> Vec<IoGate> {
             None => Vec::new(),
         }
     };
-    pausers
-        .into_iter()
-        .map(|p| {
-            p.engage();
-            IoGate(vec![p])
-        })
-        .collect()
+    if pausers.is_empty() {
+        return Vec::new();
+    }
+    neuron_host::writer::WriterPauser::engage_all(&pausers);
+    vec![IoGate(pausers)]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

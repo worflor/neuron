@@ -795,7 +795,6 @@ fn lit_devices(reg: &Registry) -> Vec<(DeviceDef, u16, transport::DevicePath)> {
     let mut seen = std::collections::BTreeSet::new();
     if let Ok(infos) = transport::enumerate() {
         for i in &infos {
-            // A dongle whose mouse is on its cable is a dead link: paint the cable instead.
             if reg.preferred_link_for(i, &infos).is_some() {
                 continue;
             }
@@ -813,45 +812,10 @@ fn lit_devices(reg: &Registry) -> Vec<(DeviceDef, u16, transport::DevicePath)> {
     out
 }
 
-/// Open the device the caller SELECTED (the GUI passes its `selected_pid` + `selected_unit` so
-/// capture reads the exact physical device the user picked on a multi-device rig — two identical
-/// devices share a pid, and only the unit (`transport::path_instance`) tells them apart). `pid ==
-/// 0` means "no selection" → returns `None` so the caller falls back to a capability search;
-/// `None` too if that pid isn't a connected, recognized control device.
-///
-/// Unit semantics mirror the GUI's `open_selected`: when the named unit is PRESENT, it is the
-/// only acceptable match — a twin must never answer for it. Only when the unit is entirely gone
-/// from the enumeration (unplugged/re-ported since the scan) does the match relax to pid-level,
-/// the same "selection follows reality" healing the app does. `dialect` is the selected control
-/// PLANE's family (same accept rule as the app's `resolve_plane`): empty = any family (the
-/// stateless caller / no selection), else only a pipe whose def speaks that family qualifies — so
-/// a future multi-family unit captures the exact plane the user picked, not first-family-wins.
 fn open_selected_device(reg: &Registry, pid: u16, unit: &str, dialect: &str) -> Option<Device> {
-    if pid == 0 {
-        return None;
-    }
     let infos = transport::enumerate().ok()?;
-    // A pipe is acceptable iff it's the SELECTED pid AND some family resolves it as a control pipe
-    // (find_for_pipe = pipe-precise, family-aware) whose dialect matches the selected PLANE (empty
-    // dialect = any family — the stateless CLI passes "").
-    let matches = |i: &transport::HidDeviceInfo| {
-        i.pid == pid
-            && reg
-                .find_for_pipe(i)
-                .is_some_and(|def| dialect.is_empty() || def.dialect == dialect)
-    };
-    if !unit.is_empty() {
-        if let Some(i) = infos.iter().find(|i| matches(i) && i.instance() == unit) {
-            let i = reg.preferred_link_for(i, &infos).unwrap_or(i);
-            let def = reg.find_for_pipe(i)?.clone();
-            return Device::open_path(def, i.pid, &i.path).ok();
-        }
-        // named unit not enumerated — heal to pid-level below.
-    }
-    let i = infos.iter().find(|i| matches(i))?;
-    let i = reg.preferred_link_for(i, &infos).unwrap_or(i);
-    let def = reg.find_for_pipe(i)?.clone();
-    Device::open_path(def, i.pid, &i.path).ok()
+    let (def, info) = reg.resolve_control(&infos, pid, unit, dialect)?;
+    Device::open_path(def.clone(), info.pid, &info.path).ok()
 }
 
 /// Capture the CURRENT connected-device state into a [`Profile`] — the shared read path both the CLI
@@ -876,6 +840,22 @@ pub fn capture_from_devices(
     selected_unit: &str,
     selected_dialect: &str,
 ) -> Profile {
+    let numeric = if selected_pid == 0 && selected_unit.is_empty() && selected_dialect.is_empty() {
+        Device::open_with_command(reg, "dpi").ok()
+    } else {
+        open_selected_device(reg, selected_pid, selected_unit, selected_dialect)
+    };
+    capture_from_device(name, gaming, persist, numeric.as_ref())
+}
+
+/// Capture the numeric getters of an already-open control plane and the given host settings.
+#[must_use]
+pub fn capture_from_device(
+    name: &str,
+    gaming: crate::writes::GamingMode,
+    persist: bool,
+    device: Option<&Device>,
+) -> Profile {
     let mut p = Profile {
         name: name.to_string(),
         persist,
@@ -885,14 +865,8 @@ pub fn capture_from_devices(
         disable_alt_esc: gaming.disable_alt_esc,
         ..Default::default()
     };
-    // Numeric settings come from the SELECTED device when the GUI picked one (so a multi-device rig
-    // captures the device the user is looking at — down to the exact physical unit of a duplicate
-    // pair — not whatever enumerates first); with no selection (the stateless CLI, pid 0) fall back
-    // to the first dpi-capable device.
-    let numeric = open_selected_device(reg, selected_pid, selected_unit, selected_dialect)
-        .or_else(|| Device::open_with_command(reg, "dpi").ok());
-    if let Some(d) = numeric {
-        if let Ok((x, _)) = crate::capability::dpi(&d) {
+    if let Some(d) = device {
+        if let Ok((x, _)) = crate::capability::dpi(d) {
             p.dpi = Some(x);
         }
         // Active-first (0x04/0x86 = the user's REAL cycle), slot-table fallback (0x04/0x83) for
@@ -902,13 +876,13 @@ pub fn capture_from_devices(
         if let Ok(s) = d.run("dpi_stages_active").or_else(|_| d.run("dpi_stages")) {
             p.dpi_stages = writes::decode_dpi_stages(&s);
         }
-        if let Ok(hz) = crate::capability::polling_rate_hz(&d) {
+        if let Ok(hz) = crate::capability::polling_rate_hz(d) {
             p.polling_hz = Some(hz);
         }
-        if let Ok(b) = crate::capability::brightness_percent(&d) {
+        if let Ok(b) = crate::capability::brightness_percent(d) {
             p.brightness = Some(b);
         }
-        if let Ok(secs) = crate::capability::idle_timeout_secs(&d) {
+        if let Ok(secs) = crate::capability::idle_timeout_secs(d) {
             p.idle_secs = Some(u32::from(secs));
         }
     }
@@ -1354,6 +1328,30 @@ fn sanitize(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_with_a_missing_selection_never_reads_its_replacement() {
+        use crate::transport::mock::{test_lock, MockBackend, MockDevice};
+        let _serial = test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let def: DeviceDef = toml::from_str(include_str!("../devices/razer-naga-v2-pro.toml")).unwrap();
+        let reg = Registry { devices: vec![def] };
+        let mut replacement = MockDevice::razer(0x00A7, "Naga V2 Pro");
+        replacement.info.usage_page = 1;
+        let mut backend = MockBackend::new();
+        let replacement = backend.with(replacement);
+        let _bus = transport::install_backend(std::sync::Arc::new(backend));
+
+        let _ = capture_from_devices(
+            &reg, "selected", crate::writes::GamingMode::default(), false,
+            0x00A7, "missing-unit", "razer",
+        );
+        assert!(replacement.log().is_empty());
+
+        let _ = capture_from_devices(
+            &reg, "stateless", crate::writes::GamingMode::default(), false, 0, "", "",
+        );
+        assert!(!replacement.log().is_empty());
+    }
 
     #[test]
     fn degraded_apprules_drops_the_bad_rule_and_keeps_the_rest() {

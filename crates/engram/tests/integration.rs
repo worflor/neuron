@@ -340,3 +340,44 @@ fn compression_ratio_is_meaningful() {
         );
     }
 }
+
+#[test]
+fn seeded_malformed_codec_inputs_are_safe_to_read() {
+    fn next(state: &mut u64) -> usize {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state as usize
+    }
+
+    let dim = 4;
+    let length = 24;
+    let signal: Vec<_> = (0..length * dim).map(|i| (i as f32 * 0.17).sin()).collect();
+    let packet = encode(&signal, length, dim, None);
+    let mut brain = Brain::new(dim, 0.005);
+    brain.absorb(&packet, Some("test"));
+    let full = to_wire(&packet);
+    let compact = to_wire_compact(&packet);
+    let saved = brain_io::save(&brain);
+    let mut state = 0xC0DE_E427_1928_A55Eu64;
+
+    for valid in [&full, &compact, &saved] {
+        for case in 0..1024 {
+            let mut bytes = valid.clone();
+            for _ in 0..(1 + case % 8) {
+                let index = next(&mut state) % bytes.len();
+                bytes[index] ^= (next(&mut state) as u8) | 1;
+            }
+            if case % 4 == 0 {
+                bytes.truncate(next(&mut state) % bytes.len());
+            }
+            for raw in [from_wire(&bytes), from_wire_compact(&bytes)].into_iter().flatten() {
+                assert_eq!(decode(&raw).len(), raw.length * raw.dim);
+            }
+            if let Some(read) = brain_io::load(&bytes) {
+                assert_eq!(read.pairs * 2, read.dim);
+                assert!(read.dream.len() <= read.dream_capacity());
+            }
+        }
+    }
+}

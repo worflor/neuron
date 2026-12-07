@@ -195,7 +195,8 @@ app applies this plan whenever input is armed.
 `macro list`, `macro show NAME`, `macro add NAME (FILE \| - \| --source TEXT) [--mode raw\|bound]
 [--no-check]`, `macro rm NAME` (reports binds still naming it), `macro mode NAME raw\|bound`, `macro check
 (FILE \| - \| --name N)`, `macro run (NAME \| --file F) [--arm]` (input helpers are traced, not fired,
-unless `--arm`; `macro run --file F` is the GUI's test button, a candidate run once and never stored), `macro options NAME [--set JSON]`, `macro prelude`. A macro runs from a trigger with
+unless `--arm`; `macro run --file F` runs a candidate once in a disposable Python process and gives
+it up to 10 minutes to finish), `macro options NAME [--set JSON]`, `macro prelude`. A macro runs from a trigger with
 `--action macro:NAME`. `add` checks the source with the bundled Python and registers it warm;
 `--no-check` writes the file without a runtime.
 

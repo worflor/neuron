@@ -207,27 +207,22 @@ impl Engine {
 
     /// Re-verify the downloaded package, build the handoff and record it as pending in `st`.
     pub fn prepare_install(&self, offer: &Offer, install_dir: &Path, pid: u32, relaunch: bool, st: &mut State) -> Result<install::Handoff, Error> {
+        if st.pending.is_some() {
+            return Err(Error::Io("an earlier install is still pending".into()));
+        }
         let asset = offer.asset().ok_or(Error::NoAsset)?;
         let package = self.package_path(offer).ok_or(Error::NoAsset)?;
         if !self.package_ready(offer) {
             return Err(Error::HashMismatch);
         }
-        // Updating again while this version is still on probation: the proven version's kept copy
-        // stays the rollback target, rather than a copy of a version that hasn't proved itself
-        // (whose own kept copy would otherwise be left on disk for good).
-        let (previous, kept) = match guard::probation_rollback_target(st, &self.current) {
-            Some(target) => target,
-            None => {
-                let kept = guard::kept_dir(&self.run_root, &self.current.to_string());
-                guard::keep_previous(self.platform, install_dir, &package, &kept).map_err(|e| match e.raw_os_error() {
-                    Some(112 | 39 | 28) => Error::DiskFull,
-                    _ => Error::Io(format!("previous version not kept: {e}")),
-                })?;
-                (self.current.clone(), kept)
-            }
+        let payload = match self.platform {
+            Platform::WindowsSetup => offer.manifest.setup_payload.clone(),
+            platform => guard::package_payload(platform, &package)?,
         };
-        let work = self.dir().join("handoff");
-        let _ = std::fs::remove_dir_all(&work);
+        let earlier = st.probation.as_ref().filter(|p| Version::parse(&p.version).as_ref() == Some(&self.current));
+        let introduced = guard::introduced_files(install_dir, &payload, earlier, self.platform != Platform::LinuxPortable)?;
+        let attempt = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos().to_string();
+        let work = self.dir().join("handoff").join(&attempt);
         let handoff = install::plan(&install::Inputs {
             platform: self.platform,
             package: &package,
@@ -238,13 +233,39 @@ impl Engine {
             relaunch,
         })
         .map_err(|e| Error::Io(e.to_string()))?;
+        // Keep the proven version's rollback target through a chained update.
+        let keep_path = |version: &Version| guard::kept_dir(&self.run_root, &version.to_string()).join(&attempt);
+        let backup_error = |e: std::io::Error| match e.raw_os_error() {
+            Some(112 | 39 | 28) => Error::DiskFull,
+            _ => Error::Io(format!("previous version not kept: {e}")),
+        };
+        let (previous, kept) = match guard::probation_rollback_target(st, &self.current) {
+            Some((previous, kept)) => {
+                let dest = keep_path(&previous);
+                let earlier = earlier.ok_or_else(|| Error::Io("the probation rollback target is missing".into()))?;
+                guard::keep_chained(install_dir, &kept, &payload, earlier, self.platform != Platform::LinuxPortable, &dest)
+                    .map_err(backup_error)?;
+                (previous, dest)
+            }
+            None if st.probation.as_ref().is_some_and(|p| Version::parse(&p.version).as_ref() == Some(&self.current)) => {
+                return Err(Error::Io("the probation rollback target is missing".into()));
+            }
+            None => {
+                let kept = keep_path(&self.current);
+                guard::keep_payload(self.platform, install_dir, &payload, &kept).map_err(backup_error)?;
+                (self.current.clone(), kept)
+            }
+        };
+        let mut next_probation = guard::probation(&previous, &offer.version, &kept);
+        next_probation.introduced = introduced;
         st.pending = Some(state::Pending {
             from: self.current.to_string(),
             to: offer.version.to_string(),
             started: now_unix(),
             outcome: install::outcome_path(&work).to_string_lossy().into_owned(),
+            leased: true,
+            next_probation: Some(next_probation),
         });
-        guard::begin_probation(st, &previous, &offer.version, &kept);
         Ok(handoff)
     }
 }

@@ -54,6 +54,59 @@ pub fn log_path(work: &Path) -> PathBuf {
     work.join("apply.log")
 }
 
+fn lease_path(work: &Path) -> PathBuf {
+    work.join("apply.lock")
+}
+
+fn ready_path(work: &Path) -> PathBuf {
+    work.join("apply.ready")
+}
+
+fn cancelled_path(work: &Path) -> PathBuf {
+    work.join("apply.cancelled")
+}
+
+fn outcome(pending: &super::state::Pending) -> Option<i32> {
+    std::fs::read_to_string(&pending.outcome).ok()?.trim().parse().ok()
+}
+
+/// An early launch leaves a live installer alone. Retire an idle attempt before startup can
+/// consume its record, so a delayed wrapper cannot subsequently apply it.
+pub fn settle_launch(pending: &super::state::Pending) -> std::io::Result<bool> {
+    if !pending.leased || outcome(pending).is_some() {
+        return Ok(true);
+    }
+    let work = Path::new(&pending.outcome).parent().ok_or_else(|| std::io::Error::other("missing handoff directory"))?;
+    let _lease = match super::state::try_lock_file(&lease_path(work)) {
+        Ok(lease) => lease,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(outcome(pending).is_some()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    if outcome(pending).is_none() {
+        std::fs::File::create(cancelled_path(work))?;
+    }
+    Ok(true)
+}
+
+/// The portable app quits only after the helper has acquired its lease.
+pub fn wait_for_lease(child: &mut std::process::Child, pending: &super::state::Pending) -> bool {
+    let Some(work) = Path::new(&pending.outcome).parent() else { return false };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return false;
+        }
+        if ready_path(work).is_file() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 /// A shell wait for `pid` to exit that gives up after 120 s, as the Windows wrappers do: a hung
 /// app must not hold an update or a rollback back forever. What runs next checks for itself
 /// whether the app is still there.
@@ -83,6 +136,26 @@ fn sh_quote(p: &Path) -> String {
 fn windows_powershell() -> PathBuf {
     let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     root.join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe")
+}
+
+fn powershell_handoff(work: &Path, body: &str, self_quit: bool) -> Handoff {
+    let acquire = format!(
+        "$ErrorActionPreference='Stop'\n$lease=[IO.File]::Open({}, 'OpenOrCreate', 'ReadWrite', 'None')\nif ([IO.File]::Exists({})) {{ exit 1 }}\n[IO.File]::WriteAllText({}, '')\n",
+        ps_literal(&lease_path(work)), ps_literal(&cancelled_path(work)), ps_literal(&ready_path(work)),
+    );
+    let utf16: Vec<u8> = acquire.encode_utf16().chain(body.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+    Handoff {
+        program: windows_powershell(),
+        args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-EncodedCommand"]
+            .into_iter().map(OsString::from).chain(std::iter::once(OsString::from(encoded))).collect(),
+        self_quit,
+    }
+}
+
+fn windows_restart(exe: &Path, dir: &Path) -> String {
+    format!("$exe={}\n$alive=@(Get-Process -Name neuron-app -ErrorAction SilentlyContinue | Where-Object {{ try {{ $_.Path -ieq $exe }} catch {{ $false }} }})\nif ($alive.Count -eq 0) {{ Start-Process -FilePath $exe -WorkingDirectory {} }}", ps_literal(exe), ps_literal(dir))
 }
 
 /// Copy the update script out of the verified archive. The archive's hash is signed, so its
@@ -141,23 +214,25 @@ pub fn plan(inputs: &Inputs<'_>) -> std::io::Result<Handoff> {
     let _ = std::fs::remove_file(outcome_path(inputs.work));
     match inputs.platform {
         Platform::WindowsSetup => {
-            let mut dir = OsString::from("/DIR=");
-            dir.push(inputs.install_dir.as_os_str());
-            let mut log = OsString::from("/LOG=");
-            log.push(log_path(inputs.work).as_os_str());
-            Ok(Handoff {
-                program: inputs.package.to_path_buf(),
-                args: vec!["/VERYSILENT".into(), "/SUPPRESSMSGBOXES".into(), "/NORESTART".into(), dir, log],
-                self_quit: false,
-            })
+            let args = PathBuf::from(format!("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=\"{}\" /LOG=\"{}\" /NEURONOUTCOME=\"{}\"",
+                inputs.install_dir.display(), log_path(inputs.work).display(), outcome_path(inputs.work).display()));
+            let restart = if inputs.relaunch {
+                windows_restart(&inputs.install_dir.join("neuron-app.exe"), inputs.install_dir)
+            } else { String::new() };
+            let body = format!(
+                "$code=1\ntry {{ $proc=Start-Process -FilePath {} -ArgumentList {} -PassThru; $proc.WaitForExit(); $code=$proc.ExitCode }} catch {{ }}\n$out={}\n$legacy=-not [IO.File]::Exists($out)\nif ($legacy) {{ [IO.File]::WriteAllText($out, [string]$code) }}\n$lease.Dispose()\nif ($legacy) {{ {restart} }}\nexit $code",
+                ps_literal(inputs.package), ps_literal(&args), ps_literal(&outcome_path(inputs.work)),
+            );
+            Ok(powershell_handoff(inputs.work, &body, false))
         }
         Platform::WindowsPortable => {
             let script = extract_script(inputs.platform, inputs.package, inputs.work)?;
             let sums = write_sums(inputs)?;
             let exe = inputs.install_dir.join("neuron-app.exe");
             let body = [
-                "$ErrorActionPreference='Continue'".to_string(),
                 format!("try {{ Wait-Process -Id {} -Timeout 120 -ErrorAction SilentlyContinue }} catch {{ }}", inputs.pid),
+                format!("if (Get-Process -Id {} -ErrorAction SilentlyContinue) {{ exit 1 }}", inputs.pid),
+                "$ErrorActionPreference='Continue'".into(),
                 "$code=1".into(),
                 format!(
                     "try {{ & {} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {} -Action apply -InstallDir {} -ZipPath {} -SumsPath {} -NoRelaunch *> {}; $code=$LASTEXITCODE }} catch {{ $code=1 }}",
@@ -169,33 +244,27 @@ pub fn plan(inputs: &Inputs<'_>) -> std::io::Result<Handoff> {
                     ps_literal(&log_path(inputs.work)),
                 ),
                 format!("[IO.File]::WriteAllText({}, [string]$code)", ps_literal(&outcome_path(inputs.work))),
-                format!("$exe={}", ps_literal(&exe)),
-                "$alive=@(Get-Process -Name neuron-app -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -ieq $exe } catch { $false } })".into(),
-                format!("if ($alive.Count -eq 0) {{ Start-Process -FilePath $exe -WorkingDirectory {} }}", ps_literal(inputs.install_dir)),
+                "$lease.Dispose()".into(),
+                if inputs.relaunch { windows_restart(&exe, inputs.install_dir) } else { String::new() },
             ]
             .join("\n");
-            let utf16: Vec<u8> = body.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            use base64::Engine as _;
-            let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
-            Ok(Handoff {
-                program: windows_powershell(),
-                args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-EncodedCommand"]
-                    .into_iter()
-                    .map(OsString::from)
-                    .chain(std::iter::once(OsString::from(encoded)))
-                    .collect(),
-                self_quit: true,
-            })
+            Ok(powershell_handoff(inputs.work, &body, true))
         }
         Platform::LinuxPortable => {
             let script = extract_script(inputs.platform, inputs.package, inputs.work)?;
             let sums = write_sums(inputs)?;
             let app = inputs.install_dir.join("neuron-app");
             let body = format!(
-                "trap '' HUP; {wait} \
+                "trap '' HUP; exec 9<> {lease}; flock -n 9 || exit 1; \
+                 test ! -e {cancelled} && touch {ready} || exit 1; \
+                 {wait} if kill -0 {pid} 2>/dev/null; then exit 1; fi; \
                  bash {script} --action apply --install-dir {dir} --archive {pkg} --sums {sums} > {log} 2>&1; \
-                 echo $? > {out}; \
+                 echo $? > {out} || exit 1; exec 9>&-; \
                  if {relaunch} && ! pgrep -x neuron-app >/dev/null 2>&1; then cd {dir} && nohup {app} >/dev/null 2>&1 & fi",
+                lease = sh_quote(&lease_path(inputs.work)),
+                cancelled = sh_quote(&cancelled_path(inputs.work)),
+                ready = sh_quote(&ready_path(inputs.work)),
+                pid = inputs.pid,
                 wait = sh_wait_for(inputs.pid),
                 script = sh_quote(&script),
                 dir = sh_quote(inputs.install_dir),
@@ -283,16 +352,16 @@ pub enum Landed {
 /// Compare the running version with a recorded handoff.
 pub fn landed(pending: &super::state::Pending, running: &super::version::Version) -> Landed {
     let to = super::version::Version::parse(&pending.to);
-    if to.as_ref() == Some(running) {
+    let code = outcome(pending);
+    if to.as_ref() == Some(running) && code.is_none_or(|c| c == 0) {
         return Landed::Updated(pending.to.clone());
     }
     let work = Path::new(&pending.outcome).parent().map(Path::to_path_buf);
-    let code = std::fs::read_to_string(&pending.outcome).ok().and_then(|s| s.trim().parse::<i32>().ok());
     let flag = work.as_deref().and_then(|w| std::fs::read(log_path(w)).ok()).and_then(|b| last_flag(&decode_log(&b)));
     let reason = match (flag, code) {
         (Some(f), _) => f,
-        (None, Some(c)) => setup_exit_reason(c),
-        (None, None) => "install did not take".into(),
+        (None, Some(c)) if c != 0 => setup_exit_reason(c),
+        (None, _) => "install did not take".into(),
     };
     Landed::Failed { to: pending.to.clone(), reason }
 }
@@ -389,15 +458,26 @@ mod tests {
         w.finish().unwrap();
     }
 
+    fn decoded_command(handoff: &Handoff) -> String {
+        use base64::Engine as _;
+        let encoded = handoff.args.last().unwrap().to_string_lossy();
+        let raw = base64::engine::general_purpose::STANDARD.decode(encoded.as_bytes()).unwrap();
+        let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16(&units).unwrap()
+    }
+
     #[test]
     fn setup_handoff_uses_the_silent_inno_flags_for_this_directory() {
         let work = scratch("setup");
         let dir = Path::new(r"C:\Users\Some One\AppData\Local\Programs\Neuron");
         let pkg = work.join("neuron-v0.1.8-windows-x86_64-setup.exe");
         let h = plan(&Inputs { platform: Platform::WindowsSetup, package: &pkg, install_dir: dir, work: &work, package_sha256: "", pid: 1, relaunch: false }).unwrap();
-        assert_eq!(h.program, pkg);
-        assert_eq!(&h.args[..3], &["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"].map(OsString::from));
-        assert_eq!(h.args[3], OsString::from(format!("/DIR={}", dir.display())));
+        let script = decoded_command(&h);
+        assert!(script.contains(&ps_literal(&pkg)));
+        assert!(script.contains("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"));
+        assert!(script.contains(&format!("/DIR=\"{}\"", dir.display())));
+        assert!(script.contains(&format!("/NEURONOUTCOME=\"{}\"", outcome_path(&work).display())));
+        assert!(script.find("apply.lock").unwrap() < script.find("Start-Process").unwrap());
         assert!(!h.self_quit, "setup signals the running tray itself");
         let _ = std::fs::remove_dir_all(&work);
     }
@@ -416,11 +496,7 @@ mod tests {
         assert_eq!(std::fs::read(work.join("w").join("neuron-update.ps1")).unwrap(), b"# the release script");
         let sums = std::fs::read_to_string(work.join("w").join("SHA256SUMS.txt")).unwrap();
         assert_eq!(sums, format!("{}  neuron-v0.1.8-windows-x86_64.zip\n", "d".repeat(64)));
-        use base64::Engine as _;
-        let encoded = h.args.last().unwrap().to_string_lossy().into_owned();
-        let raw = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
-        let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let script = String::from_utf16(&units).unwrap();
+        let script = decoded_command(&h);
         assert!(script.contains("Wait-Process -Id 4242"));
         assert!(script.contains("-Action apply") && script.contains("-NoRelaunch") && script.contains("-SumsPath"));
         assert!(script.contains("it''s installed"), "paths are PowerShell literals");
@@ -465,12 +541,15 @@ mod tests {
     #[test]
     fn the_next_launch_learns_whether_the_install_took() {
         let work = scratch("landed");
-        let pending = Pending { from: "0.1.7".into(), to: "0.1.8".into(), started: 1, outcome: outcome_path(&work).to_string_lossy().into_owned() };
+        let pending = Pending { from: "0.1.7".into(), to: "0.1.8".into(), started: 1, outcome: outcome_path(&work).to_string_lossy().into_owned(), ..Pending::default() };
         assert_eq!(landed(&pending, &Version::parse("0.1.8").unwrap()), Landed::Updated("0.1.8".into()));
         let old = Version::parse("0.1.7").unwrap();
         assert_eq!(landed(&pending, &old), Landed::Failed { to: "0.1.8".into(), reason: "install did not take".into() });
         std::fs::write(outcome_path(&work), "7").unwrap();
         assert_eq!(landed(&pending, &old), Landed::Failed { to: "0.1.8".into(), reason: "setup stopped before install".into() });
+        std::fs::write(outcome_path(&work), "1").unwrap();
+        let new = Version::parse("0.1.8").unwrap();
+        assert_eq!(landed(&pending, &new), Landed::Failed { to: "0.1.8".into(), reason: "setup failed (1)".into() });
         let mut utf16 = vec![0xFF, 0xFE];
         for u in "install_dir: x\r\nFLAG: HASH_MISMATCH - the zip does not match\r\nRESULT: blocked\r\n".encode_utf16() {
             utf16.extend_from_slice(&u.to_le_bytes());
@@ -478,5 +557,24 @@ mod tests {
         std::fs::write(log_path(&work), utf16).unwrap();
         assert_eq!(landed(&pending, &old), Landed::Failed { to: "0.1.8".into(), reason: "hash mismatch".into() });
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_launch_waits_for_a_live_installer_and_retires_an_unstarted_one() {
+        let work = scratch("lease");
+        let pending = Pending { outcome: outcome_path(&work).to_string_lossy().into_owned(), leased: true, ..Pending::default() };
+        let lease = super::super::state::try_lock_file(&lease_path(&work)).unwrap();
+        assert!(!settle_launch(&pending).unwrap());
+        assert!(!cancelled_path(&work).exists());
+
+        std::fs::write(outcome_path(&work), "0").unwrap();
+        assert!(settle_launch(&pending).unwrap());
+        assert!(!cancelled_path(&work).exists());
+        drop(lease);
+
+        std::fs::remove_file(outcome_path(&work)).unwrap();
+        assert!(settle_launch(&pending).unwrap());
+        assert!(cancelled_path(&work).is_file());
+        std::fs::remove_dir_all(work).unwrap();
     }
 }

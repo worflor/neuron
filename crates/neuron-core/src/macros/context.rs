@@ -193,51 +193,13 @@ fn explorer_path(app: Option<&str>, title: Option<&str>) -> Option<std::path::Pa
 
 #[cfg(windows)]
 fn clipboard_text() -> Option<String> {
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, OpenClipboard,
-    };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-
-    // CF_UNICODETEXT = 13.
-    const CF_UNICODETEXT: u32 = 13;
     // Measured separately from the rest of `capture` (see `latency::CTX_CLIPBOARD`): this is the only
     // part that waits on a resource other processes contend for, so it is the only part whose cost is
     // not ours to simply make smaller.
     let _t = crate::latency::start(&crate::latency::CTX_CLIPBOARD);
-    // Serialize this process's clipboard window against every other clipboard user — see
-    // `crate::clipboard` for why there is exactly one process-wide lock.
-    let _guard = crate::clipboard::clipboard_guard();
-    unsafe {
-        // OpenClipboard(NULL) associates with the current task; can fail if another process holds
-        // it — degrade to None rather than block.
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return None;
-        }
-        let h: HANDLE = GetClipboardData(CF_UNICODETEXT);
-        if h.is_null() {
-            CloseClipboard();
-            return None;
-        }
-        let ptr = GlobalLock(h) as *const u16;
-        if ptr.is_null() {
-            CloseClipboard();
-            return None;
-        }
-        // The block is a NUL-terminated UTF-16 string; find its length (cap to stay bounded).
-        let mut len = 0usize;
-        while len < 1 << 20 && *ptr.add(len) != 0 {
-            len += 1;
-        }
-        let slice = std::slice::from_raw_parts(ptr, len);
-        let s = String::from_utf16_lossy(slice);
-        GlobalUnlock(h);
-        CloseClipboard();
-        if s.is_empty() {
-            None
-        } else {
-            Some(s)
-        }
+    match crate::clipboard::read_unicodetext(0, None, Some(1 << 20)) {
+        crate::clipboard::ClipboardText::Text(s) if !s.is_empty() => Some(s),
+        _ => None,
     }
 }
 

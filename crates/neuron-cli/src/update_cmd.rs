@@ -163,9 +163,13 @@ fn check() -> Result<()> {
     let platform = policy::availability(&policy::Environment::detect(&exe_dir, false, true)).map_err(|d| anyhow::anyhow!(d.describe()))?;
     let root = neuron::runroot::run_root();
     let engine = Engine { ep: client::Endpoints::github(update::REPO, key), run_root: root.clone(), platform, current: Version::current() };
-    let mut rec = state::State::load(&root);
-    let result = engine.check(&mut rec);
-    rec.save(&root)?;
+    let before = state::State::load(&root);
+    let mut checked = before.clone();
+    let result = engine.check(&mut checked);
+    let ((), rec) = state::State::edit(&root, |latest| -> std::io::Result<_> {
+        latest.merge_check(&before, &checked);
+        Ok(())
+    })?;
     let offered = match result {
         Ok(Some(offer)) => Some(offer.version.to_string()),
         Ok(None) => None,

@@ -134,8 +134,10 @@ impl Imported {
 /// [`Imported`] bundle. Detects the format by content (it's a ZIP regardless of extension),
 /// unzips it, parses the plaintext XML, and normalizes.
 pub fn import_export(path: &Path) -> Result<Imported> {
-    let bytes = std::fs::read(path)
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(MAX_EXPORT_BYTES + 1).read_to_end(&mut bytes)
         .with_context(|| format!("reading Synapse export {}", path.display()))?;
+    check_export_size(&bytes)?;
     if let Some(text) = mapping_log_text(&bytes) {
         return Ok(import_mapping_log(&text));
     }
@@ -334,26 +336,28 @@ fn key_name_for_usage(usage: u8) -> Option<String> {
 /// Content-detecting import over raw bytes (so the GUI can hand us an in-memory upload). Both
 /// export kinds are ZIPs; we route by which member files are present.
 pub fn import_export_bytes(bytes: &[u8]) -> Result<Imported> {
-    let zip = zip::ZipArchive::new(Cursor::new(bytes))
-        .context("export is not a ZIP (Synapse exports are ZIPs with a fake extension)")?;
-    let names: Vec<String> = zip.file_names().map(std::string::ToString::to_string).collect();
-    let has_device_info = names.iter().any(|n| n.ends_with("DeviceInfo.xml"));
+    let archive = ImportArchive::open(bytes)?;
+    let has_device_info = archive.zip.file_names().any(|n| n.ends_with("DeviceInfo.xml"));
     if has_device_info {
-        import_synapse3(bytes)
+        parse_synapse3(archive)
     } else {
         // A `.ChromaEffects` export is a bare lighting XML (one or more, no DeviceInfo.xml).
-        import_chroma_effects(bytes)
+        parse_chroma_effects(archive)
     }
 }
 
 /// Parse a `*.synapse3` device-profile ZIP into an [`Imported`] bundle (`DeviceInfo` + Features +
 /// Mappings).
 pub fn import_synapse3(zip_bytes: &[u8]) -> Result<Imported> {
-    let mut zip = zip::ZipArchive::new(Cursor::new(zip_bytes)).context("opening .synapse3 ZIP")?;
+    parse_synapse3(ImportArchive::open(zip_bytes)?)
+}
+
+fn parse_synapse3(mut archive: ImportArchive<'_>) -> Result<Imported> {
     let mut out = Imported::default();
 
     // ── identity: DeviceInfo.xml + the profile name ──────────────────────────────────────────
-    if let Some(info) = read_member_ending(&mut zip, "DeviceInfo.xml") {
+    let device_info = archive.zip.file_names().find(|n| n.ends_with("DeviceInfo.xml")).map(str::to_owned);
+    if let Some(info) = archive.read_optional(device_info.as_deref())? {
         let name = scalar(&info, "Name");
         let pid = scalar(&info, "Product_ID");
         if let Some(n) = &name {
@@ -364,19 +368,18 @@ pub fn import_synapse3(zip_bytes: &[u8]) -> Result<Imported> {
         }
     }
     // The profile name lives in Profiles/<guid>.xml; use it for the Neuron profile name.
-    let profile_member = zip
+    let profile_member = archive.zip
         .file_names()
         .find(|n| n.contains("Profiles/") && n.ends_with(".xml"))
         .map(std::string::ToString::to_string);
-    let profile_name = profile_member
-        .and_then(|n| read_member(&mut zip, &n))
+    let profile_name = archive.read_optional(profile_member.as_deref())?
         .and_then(|xml| scalar(&xml, "Name"));
     out.profile.name = profile_name
         
         .unwrap_or_else(|| "synapse-import".to_string());
 
     // ── features: dispatch each Features/<profile>/<guid>.xml on its stable GUID ──────────────
-    let feature_members: Vec<String> = zip
+    let feature_members: Vec<String> = archive.zip
         .file_names()
         .filter(|n| n.contains("Features/") && n.ends_with(".xml"))
         .map(std::string::ToString::to_string)
@@ -389,12 +392,15 @@ pub fn import_synapse3(zip_bytes: &[u8]) -> Result<Imported> {
             .next()
             .and_then(|f| f.strip_suffix(".xml"))
             .unwrap_or("");
-        let Some(xml) = read_member(&mut zip, &member) else {
-            continue;
-        };
         match FeatureGuid::from_guid(stem) {
-            Some(FeatureGuid::Mappings) => ingest_mappings(&xml, &mut out),
-            Some(feat) => ingest_feature(feat, &xml, &mut out),
+            Some(feat) => {
+                if let Some(xml) = archive.read_member(&member)? {
+                    match feat {
+                        FeatureGuid::Mappings => ingest_mappings(&xml, &mut out),
+                        _ => ingest_feature(feat, &xml, &mut out),
+                    }
+                }
+            }
             None => out.note(format!(
                 "unknown feature GUID {stem} — skipped (forward-compatible)"
             )),
@@ -408,14 +414,16 @@ pub fn import_synapse3(zip_bytes: &[u8]) -> Result<Imported> {
 /// reactive/audiometer/colorwheel layers (keeping only a basic named effect or a resolvable
 /// static frame).
 pub fn import_chroma_effects(zip_bytes: &[u8]) -> Result<Imported> {
-    let mut zip =
-        zip::ZipArchive::new(Cursor::new(zip_bytes)).context("opening .ChromaEffects ZIP")?;
+    parse_chroma_effects(ImportArchive::open(zip_bytes)?)
+}
+
+fn parse_chroma_effects(mut archive: ImportArchive<'_>) -> Result<Imported> {
     let mut out = Imported::default();
     out.profile.name = "chroma-import".to_string();
 
     // One or more lighting XMLs (named by GUID). Ingest each into the profile's lighting fields;
     // the last static frame wins (these exports are typically one effect file).
-    let members: Vec<String> = zip
+    let members: Vec<String> = archive.zip
         .file_names()
         .filter(|n| n.ends_with(".xml"))
         .map(std::string::ToString::to_string)
@@ -424,7 +432,7 @@ pub fn import_chroma_effects(zip_bytes: &[u8]) -> Result<Imported> {
         anyhow::bail!("no XML inside .ChromaEffects archive");
     }
     for member in members {
-        if let Some(xml) = read_member(&mut zip, &member) {
+        if let Some(xml) = archive.read_member(&member)? {
             ingest_lighting(&xml, &mut out);
         }
     }
@@ -1306,32 +1314,52 @@ fn vk_name(vk: u16) -> Option<String> {
 /// exports' XML members are tens of KB, so 16 MiB is orders of magnitude of headroom while keeping
 /// a hostile file from exhausting memory.
 const MAX_MEMBER_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_EXPORT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ARCHIVE_MEMBERS: usize = 1024;
+const MAX_INFLATED_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Read a ZIP member by exact name to a UTF-8 string (lossy). `None` if absent/unreadable — or if
-/// it inflates past [`MAX_MEMBER_BYTES`] (a bomb is "unreadable", never a partial parse: truncating
-/// mid-document would hand the XML layer a corrupted record and call it the file's content).
-fn read_member(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str) -> Option<String> {
-    let f = zip.by_name(name).ok()?;
-    // Reject on the DECLARED size first (cheap), then cap the actual read too — the declared size
-    // is attacker-controlled metadata and may lie small.
-    if f.size() > MAX_MEMBER_BYTES {
-        return None;
-    }
-    let mut buf = Vec::new();
-    // +1 so a stream that lies about its size and runs past the cap is detected (the extra byte
-    // arrives) instead of silently truncated at exactly the cap.
-    f.take(MAX_MEMBER_BYTES + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > MAX_MEMBER_BYTES {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&buf).into_owned())
+fn check_export_size(bytes: &[u8]) -> Result<()> {
+    anyhow::ensure!(bytes.len() as u64 <= MAX_EXPORT_BYTES, "Synapse export exceeds the input size limit");
+    Ok(())
 }
 
-/// Read the first member whose name ends with `suffix` (e.g. "DeviceInfo.xml", which may be at a
-/// nested path).
-fn read_member_ending(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, suffix: &str) -> Option<String> {
-    let name = zip.file_names().find(|n| n.ends_with(suffix))?.to_string();
-    read_member(zip, &name)
+struct ImportArchive<'a> {
+    zip: zip::ZipArchive<Cursor<&'a [u8]>>,
+    remaining: u64,
+}
+
+impl<'a> ImportArchive<'a> {
+    fn open(bytes: &'a [u8]) -> Result<Self> {
+        check_export_size(bytes)?;
+        let zip = zip::ZipArchive::new(Cursor::new(bytes)).context("opening the Synapse export ZIP")?;
+        anyhow::ensure!(zip.len() <= MAX_ARCHIVE_MEMBERS, "Synapse export has too many ZIP members");
+        Ok(Self { zip, remaining: MAX_INFLATED_BYTES })
+    }
+
+    fn read_optional(&mut self, name: Option<&str>) -> Result<Option<String>> {
+        match name {
+            Some(name) => self.read_member(name),
+            None => Ok(None),
+        }
+    }
+
+    fn read_member(&mut self, name: &str) -> Result<Option<String>> {
+        let Ok(file) = self.zip.by_name(name) else { return Ok(None) };
+        if file.size() > MAX_MEMBER_BYTES {
+            return Ok(None);
+        }
+        anyhow::ensure!(file.size() <= self.remaining, "Synapse export exceeds the decompression budget");
+        let mut bytes = Vec::new();
+        let read = file.take(MAX_MEMBER_BYTES.min(self.remaining) + 1).read_to_end(&mut bytes);
+        let size = bytes.len() as u64;
+        // Charge even a partial or CRC-invalid read against the shared budget.
+        anyhow::ensure!(size <= self.remaining, "Synapse export exceeds the decompression budget");
+        self.remaining -= size;
+        if read.is_err() || size > MAX_MEMBER_BYTES {
+            return Ok(None);
+        }
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    }
 }
 
 /// Extract the trimmed text of the FIRST `<tag>...</tag>` in `xml`. Lightweight pull-parse — the
@@ -2263,6 +2291,32 @@ mod tests {
             out.profile.lighting.is_empty(),
             "nothing from the bomb may be ingested as content"
         );
+    }
+
+    #[test]
+    fn import_limits_member_count_and_total_inflated_work() {
+        use std::io::Write as _;
+
+        let archive_with = |count, body: &[u8]| {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default();
+            for i in 0..count {
+                zip.start_file(format!("{i}.xml"), options).unwrap();
+                zip.write_all(body).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        let excessive_entries = archive_with(MAX_ARCHIVE_MEMBERS + 1, b"");
+        assert!(import_export_bytes(&excessive_entries).unwrap_err().to_string().contains("too many ZIP members"));
+
+        let bytes = archive_with(2, b"<Effects/>");
+        let mut archive = ImportArchive::open(&bytes).unwrap();
+        archive.remaining = 19;
+        assert!(parse_chroma_effects(archive).unwrap_err().to_string().contains("decompression budget"));
+
+        let mut archive = ImportArchive::open(&bytes).unwrap();
+        archive.remaining = 20;
+        assert!(parse_chroma_effects(archive).is_ok(), "an exact budget is accepted");
     }
 
     #[test]

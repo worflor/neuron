@@ -62,3 +62,97 @@ impl Drop for ClipboardOwner {
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0); }
     }
 }
+
+/// Decode raw `CF_UNICODETEXT` bytes up to the first NUL code unit or `max_units`, without
+/// trusting NUL termination or pointer alignment.
+pub fn decode_cf_unicodetext_bytes(bytes: &[u8], max_units: Option<usize>) -> String {
+    let units = bytes.chunks_exact(2).take(max_units.unwrap_or(usize::MAX))
+        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .take_while(|&unit| unit != 0);
+    char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
+}
+
+/// Outcome of a bounded read from the OS `CF_UNICODETEXT` clipboard format.
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardText {
+    Text(String),
+    Empty,
+    Busy,
+    TooLarge,
+}
+
+/// Read `CF_UNICODETEXT` under [`clipboard_guard`], bounding the `GlobalLock` scan with `GlobalSize`.
+#[cfg(windows)]
+pub fn read_unicodetext(
+    retries: usize,
+    max_bytes: Option<usize>,
+    max_units: Option<usize>,
+) -> ClipboardText {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+
+    let _guard = clipboard_guard();
+    // SAFETY: `clipboard_guard` serializes OpenClipboard..CloseClipboard process-wide, and
+    // `GlobalSize` bounds the locked clipboard allocation before reading any bytes.
+    unsafe {
+        let mut opened = false;
+        for attempt in 0..=retries {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            if attempt < retries {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        if !opened {
+            return ClipboardText::Busy;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT);
+        let out = if h.is_null() {
+            ClipboardText::Empty
+        } else {
+            let p = GlobalLock(h.cast());
+            if p.is_null() {
+                ClipboardText::Empty
+            } else {
+                let size = GlobalSize(h.cast());
+                let out = if size > isize::MAX as usize || max_bytes.is_some_and(|max| size > max) {
+                    ClipboardText::TooLarge
+                } else if size < 2 {
+                    ClipboardText::Text(String::new())
+                } else {
+                    let bytes = std::slice::from_raw_parts(p.cast::<u8>(), size);
+                    ClipboardText::Text(decode_cf_unicodetext_bytes(bytes, max_units))
+                };
+                GlobalUnlock(h.cast());
+                out
+            }
+        };
+        CloseClipboard();
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_cf_unicodetext_bytes;
+
+    #[test]
+    fn decode_stops_at_nul_ignores_trailing_and_handles_unterminated_and_odd_bytes() {
+        let with_nul = [b'h', 0, b'i', 0, 0, 0, b'x', 0, b'y', 0];
+        assert_eq!(decode_cf_unicodetext_bytes(&with_nul, None), "hi");
+
+        let unterminated = [b'a', 0, b'b', 0, b'c', 0];
+        assert_eq!(decode_cf_unicodetext_bytes(&unterminated, None), "abc");
+
+        let odd = [b'a', 0, b'b', 0, 0xFF];
+        assert_eq!(decode_cf_unicodetext_bytes(&odd, None), "ab");
+
+        assert_eq!(decode_cf_unicodetext_bytes(&unterminated, Some(2)), "ab");
+    }
+}

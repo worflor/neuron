@@ -462,25 +462,18 @@ fn json_u64(v: &Json, key: &str) -> Option<u64> {
 
 /// Minimal JSON string-escaping for values we emit (scene/input names).
 fn json_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            _ => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    serde_json::Value::from(s).to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outbound_strings_escape_every_json_control_character() {
+        let text: String = (0u8..=0x1f).map(char::from).chain(['"', '\\', 'é']).collect();
+        assert_eq!(serde_json::from_str::<String>(&json_string(&text)).unwrap(), text);
+    }
 
     #[test]
     fn json_frames_require_complete_syntax() {

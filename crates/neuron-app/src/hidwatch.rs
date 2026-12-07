@@ -53,9 +53,77 @@ use neuron::registry::EventKind;
 use neuron::transport::DevicePath;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+struct DeviceMutations {
+    state: Mutex<DeviceMutationState>,
+    idle: Condvar,
+}
+
+struct DeviceMutationState {
+    closed: bool,
+    active: usize,
+}
+
+pub(crate) struct DeviceMutation<'a>(&'a DeviceMutations);
+
+impl Drop for DeviceMutation<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active -= 1;
+        if state.active == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+impl DeviceMutations {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(DeviceMutationState { closed: false, active: 0 }),
+            idle: Condvar::new(),
+        }
+    }
+
+    fn begin(&self) -> Option<DeviceMutation<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return None;
+        }
+        state.active += 1;
+        Some(DeviceMutation(self))
+    }
+
+    fn close(&self) {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).closed = true;
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (state, _) = self.idle.wait_timeout_while(state, timeout, |state| state.active != 0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active == 0
+    }
+}
+
+static DEVICE_MUTATIONS: DeviceMutations = DeviceMutations::new();
+
+/// Hold through a background device operation that can change firmware state or custody.
+pub(crate) fn begin_device_mutation() -> Option<DeviceMutation<'static>> {
+    DEVICE_MUTATIONS.begin()
+}
+
+/// Close admission before waiting for background device mutations to finish.
+pub(crate) fn close_device_mutations() {
+    DEVICE_MUTATIONS.close();
+}
+
+/// Report whether all admitted operations finished before the deadline.
+pub(crate) fn wait_for_device_mutations(timeout: Duration) -> bool {
+    DEVICE_MUTATIONS.wait(timeout)
+}
 
 /// Settle window for the device-push BATCHER. Every pushed settings-report (dpi / scroll / side plate)
 /// joins a batch and waits this much quiet before the batch is decided. Two jobs in one window:
@@ -880,7 +948,7 @@ fn decode(
                 // indistinguishable from a wake-restore afterwards — but distinguishable HERE.
                 crate::flight::trace("dpi", "deferred button intent", u64::from(buf[1]));
                 if let Some(tx) = button_worker() {
-                    let _ = tx.send((pid, intent));
+                    let _ = tx.send((pid, path.clone(), intent));
                 }
             }
             None => {
@@ -928,6 +996,7 @@ fn decode(
                 if reassert_due(pid, &unit) {
                     let announced = dpi as u16;
                     crate::worker::spawn_detached("neuron-hidwatch-dpi", move || {
+                        let Some(_mutation) = begin_device_mutation() else { return };
                         maybe_reconcile_announced(pid, &unit, announced);
                     });
                 }
@@ -971,6 +1040,7 @@ fn decode(
             note_wake(pid, &unit);
             let reassert = reassert_due(pid, &unit);
             crate::worker::spawn_detached("neuron-hidwatch-charge", move || {
+                let Some(_mutation) = begin_device_mutation() else { return };
                 if let Some((b, c)) = settle_charge(pid) { neuron::vitals::observe(pid, b, c, true) } else {
                     neuron::vitals::mark_stale(pid);
                     if verbose() {
@@ -1092,6 +1162,8 @@ fn button_intent(code: u8) -> Option<neuron::action::Intent> {
     }
 }
 
+type DeferredButton = (u16, DevicePath, neuron::action::Intent);
+
 /// The SINGLE deferred-button implementer. Lazily spawned on first press; every mapped press is sent
 /// down this one channel so presses execute STRICTLY in order and never race each other on the device's
 /// one control pipe (two cycle-writes interleaving would corrupt the step). Returns the send-end; the
@@ -1099,14 +1171,14 @@ fn button_intent(code: u8) -> Option<neuron::action::Intent> {
 // `service_sender` caches the send-end ONLY once the worker actually spawned — so a refused spawn
 // (resource exhaustion) can't leave presses flowing into a dead channel forever; the next press
 // retries. `None` = the worker can't start right now, so the press is dropped honestly.
-fn button_worker() -> Option<std::sync::mpsc::Sender<(u16, neuron::action::Intent)>> {
-    static TX: crate::worker::Service<(u16, neuron::action::Intent)> =
-        crate::worker::Service::new();
+fn button_worker() -> Option<std::sync::mpsc::Sender<DeferredButton>> {
+    static TX: crate::worker::Service<DeferredButton> = crate::worker::Service::new();
     crate::worker::service_sender(&TX, "neuron-hidwatch-button", |rx| {
         // drain CONTAINS a panic per press (a malformed HID reply slice-indexing, say) so one bad
         // press can't kill the serial button worker for the rest of the run.
-        crate::worker::drain(rx, "neuron-hidwatch-button", |(pid, intent)| {
-            fulfill_button(pid, intent);
+        crate::worker::drain(rx, "neuron-hidwatch-button", |(pid, path, intent)| {
+            let Some(_mutation) = begin_device_mutation() else { return };
+            fulfill_button(pid, &path, intent);
         });
     })
 }
@@ -1118,12 +1190,13 @@ fn button_worker() -> Option<std::sync::mpsc::Sender<(u16, neuron::action::Inten
 /// event is a REQUEST we must satisfy. WHY fresh, not cached — the lighting stream's driver lease comes
 /// and goes, so a cached mode would either drop presses (stale "normal") or double-apply (stale
 /// "driver"); the getter round-trip is cheap next to the write it guards. Past the gate, the request
-/// rides the SAME shared cycle policy the CLI/GUI dispatch use (`run_shared_intent`: stage lookup,
+/// rides the same shared cycle policy the CLI/GUI dispatch use (stage lookup,
 /// read-back-verified volatile writes, confirmation cards) so there is one implementation.
 ///
 /// Every exit leaves a flight breadcrumb: a press that does nothing is otherwise invisible.
-fn fulfill_button(pid: u16, intent: neuron::action::Intent) {
-    let Some(d) = open_device(pid) else {
+fn fulfill_button(pid: u16, path: &DevicePath, intent: neuron::action::Intent) {
+    let reg = neuron::registry::shared();
+    let Some(d) = open_deferred_device(&reg, pid, path) else {
         crate::flight::trace("button", "deferred press dropped: device did not open", u64::from(pid));
         return;
     };
@@ -1136,16 +1209,9 @@ fn fulfill_button(pid: u16, intent: neuron::action::Intent) {
         }
         return;
     }
-    drop(d); // the gate handle is done; run_shared_intent opens its own writable via the session.
-    let reg = neuron::registry::shared();
     let mut devices = neuron::device::DeviceSession::new(&reg);
     let mut cursor = neuron::intent::ProcessProfileCursor;
-    if let Some(msg) = neuron::intent::run_shared_intent(
-        &mut devices,
-        &mut cursor,
-        &intent,
-        neuron::dpi_origin::Cause::UserCycled,
-    ) {
+    if let Some(msg) = neuron::intent::run_deferred_button_intent(&mut devices, &mut cursor, &intent, &d) {
         let failed = msg.contains("skipped") || msg.contains("failed");
         crate::flight::trace(
             "button",
@@ -1156,6 +1222,26 @@ fn fulfill_button(pid: u16, intent: neuron::action::Intent) {
             eprintln!("[hidwatch] pid={pid:04x}: 04-family button -> {msg}");
         }
     }
+}
+
+fn open_deferred_device(
+    reg: &neuron::registry::Registry,
+    pid: u16,
+    path: &DevicePath,
+) -> Option<neuron::device::Device> {
+    use neuron::transport;
+    let infos = transport::enumerate().ok()?;
+    let source = infos.iter().find(|i| i.pid == pid && &i.path == path)?;
+    let unit = transport::unit_key(source);
+    let (control, def) = infos.iter().find_map(|i| {
+        if i.vid != source.vid || i.pid != pid || transport::unit_key(i) != unit {
+            return None;
+        }
+        let def = reg.defs_for_pid(i.vid, i.pid)
+            .find(|def| def.dialect == "razer" && def.matches_control(i))?;
+        Some((i, def))
+    })?;
+    neuron::device::Device::open_path(def.clone(), pid, &control.path).ok()
 }
 
 /// Resolve a side-plate hardware strap-code to its human label via the device's registry
@@ -1435,6 +1521,7 @@ fn settle_charge(pid: u16) -> Option<(u8, bool)> {
 /// without this pass the mouse would sit on foreign state until the next sleep/wake.
 pub fn startup_reassert() {
     crate::worker::spawn_detached("neuron-feel-reassert", || {
+        let Some(_mutation) = begin_device_mutation() else { return };
         let reg = neuron::registry::shared();
         let Ok(infos) = neuron::transport::enumerate() else { return };
         let mut seen: HashSet<(u16, String)> = HashSet::new();
@@ -1763,6 +1850,21 @@ fn reconcile_now(pid: u16, d: &neuron::device::Device) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn closing_device_mutations_rejects_new_work_and_waits_for_admitted_work() {
+        let mutations = DeviceMutations::new();
+        let first = mutations.begin().unwrap();
+        let second = mutations.begin().unwrap();
+        mutations.close();
+        assert!(mutations.begin().is_none());
+        assert!(!mutations.wait(Duration::ZERO));
+        drop(first);
+        assert!(!mutations.wait(Duration::ZERO));
+        drop(second);
+        assert!(mutations.wait(Duration::ZERO));
+        assert!(mutations.begin().is_none());
+    }
+
     // The Naga V2 Pro's dongle PID — the device that ships the `[side_plates]` map.
     const NAGA_PID: u16 = 0x00A8;
 
@@ -1858,6 +1960,43 @@ mod tests {
             opened.dpi_unit,
             neuron::transport::path_instance(&path_a.as_os_str().to_string_lossy())
         );
+    }
+
+    #[test]
+    fn deferred_dpi_button_writes_only_to_the_unit_that_reported_it() {
+        use neuron::transport::{install_backend, mock::{MockBackend, MockDevice}};
+
+        let _cwd = crate::testsupport::cwd_guard("deferred_button_identity");
+        let _serial = neuron::transport::mock::test_lock().lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut backend = MockBackend::new();
+        let mut add = |unit| {
+            let mut device = MockDevice::razer(NAGA_PID, "Naga V2 Pro")
+                .answering(0x00, 0x84, &[0x03, 0])
+                .answering(0x04, 0x86, &[1, 1, 1, 1, 3, 32, 3, 32, 0, 0])
+                .answering(0x04, 0x85, &[0, 3, 32, 3, 33])
+                .answering(0x04, 0x05, &[]);
+            device.info.path = DevicePath::from_str_for_tests(&format!(r"\\?\hid#vid_1532&pid_00a8&mi_02#{unit}"));
+            device.info.usage_page = 1;
+            device.info.usage = 2;
+            backend.with(device)
+        };
+        let first = add("deferred-first");
+        let source = add("deferred-source");
+        let _installed = install_backend(Arc::new(backend));
+
+        let missing = DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_00a8&mi_02#gone");
+        fulfill_button(NAGA_PID, &missing, button_intent(0x52).unwrap());
+        assert!(first.asked().is_empty());
+        assert!(source.asked().is_empty());
+
+        fulfill_button(NAGA_PID, &source.info.path, button_intent(0x52).unwrap());
+        assert!(first.asked().is_empty());
+        let requests = source.asked();
+        assert_eq!(requests.first(), Some(&(0x00, 0x84)));
+        let write = requests.iter().position(|cmd| *cmd == (0x04, 0x05)).unwrap();
+        // The unchanged Y axis fails read-back, without publishing to the shared confirmation sink.
+        assert!(requests[write + 1..].contains(&(0x04, 0x85)));
     }
 
     /// Deferred-button classification: plate keys become bindable macro-page hits, the cycle

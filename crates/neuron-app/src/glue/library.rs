@@ -436,7 +436,7 @@ pub(super) fn install(app: &AppWindow, sh: &SharedRt) {
                 None => {}
             }
             let Some(neuron::share::Share { creation: neuron::share::Creation::Effect(effect), .. }) =
-                RECEIVED_SHARE.with(|r| r.borrow().clone())
+                RECEIVED_SHARE.with(|r| r.borrow().as_ref().map(|s| s.share.clone()))
             else {
                 return;
             };
@@ -471,7 +471,7 @@ pub(super) fn install(app: &AppWindow, sh: &SharedRt) {
         st.on_use_received_share(move || {
             let Some(app) = w.upgrade() else { return };
             if let Some(neuron::share::Share { creation: neuron::share::Creation::Spectrum { name, spectrum }, .. }) =
-                RECEIVED_SHARE.with(|r| r.borrow().clone())
+                RECEIVED_SHARE.with(|r| r.borrow().as_ref().map(|s| s.share.clone()))
             {
                 if use_spectrum(&app, &sh, spectrum) {
                     status(&app, format!("this layer now uses '{name}'"));
