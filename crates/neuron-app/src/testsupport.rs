@@ -678,7 +678,7 @@ mod conventions {
     #[test]
     fn no_file_parse_falls_back_to_a_default_unseen() {
         const READ_ONLY: &[(&str, &str)] = &[
-            ("authoring.rs", "fn load_gui_rules"), // display only; every mutator uses try_load_gui_rules
+            ("authoring.rs", "fn load_rules_in"), // display only; every mutator uses try_load_rules_in
             ("setup.rs", "fn badges_table"),        // dump only; nothing saves from it
         ];
         let root = workspace_root();

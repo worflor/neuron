@@ -858,6 +858,89 @@ fn hypershift_rule_remove_targets_its_own_tier() {
     );
 }
 
+/// A bind authored while a profile is active is that profile's (#37). The add flow writes to the
+/// active profile unless "every profile" is picked; every-profile binds wear ALL on the list and
+/// stay editable; each verb edits the file its row came from; another profile doesn't show them.
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn binds_authored_on_a_profile_stay_on_it() {
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _cwd = crate::testsupport::cwd_guard("apptest_profile_binds");
+    use crate::editor::BindStore;
+    use neuron::engine::Trigger;
+    use slint::Model;
+    let name = "a profile with quite a long name";
+    for n in [name, "other"] {
+        neuron::profile::Profile { name: n.into(), ..Default::default() }.save().unwrap();
+    }
+    neuron::profile::set_active(name);
+    let shared = glue::install(&app);
+    let st = app.global::<State>();
+    st.set_active_profile(name.into());
+    let pid = Some(neuron::registry::CanonicalPid::of(0x00B9));
+    let button = |usage| Trigger::Input { page: 0x09, usage, pid };
+    crate::editor::add_gui_rule(button(5), crate::editor::build_action("key", "e"), false).unwrap();
+
+    let key = (0..st.get_action_choices().row_count())
+        .find(|&i| st.get_action_choices().row_data(i).is_some_and(|c| c.id == "key"))
+        .expect("the key action is in the palette");
+    let add = |usage: u16, every: bool| {
+        glue::set_captured_control(crate::capture::CapturedControl { page: 0x09, usage, pid });
+        st.set_action_choice(key as i32);
+        st.set_action_param("d".into());
+        st.set_bind_hypershift(false);
+        st.set_bind_every_profile(every);
+        st.invoke_add_binding();
+    };
+    add(2, false);
+    add(4, true);
+    let profile = BindStore::Profile(name.into());
+    assert_eq!(crate::editor::load_rules_in(&profile).into_iter().map(|r| r.trigger).collect::<Vec<_>>(), vec![button(2)]);
+    assert_eq!(crate::editor::load_gui_rules().into_iter().map(|r| r.trigger).collect::<Vec<_>>(), vec![button(5), button(4)]);
+
+    let rows = st.get_rules();
+    let n = rows.row_count();
+    assert_eq!(st.get_editable_count(), 3);
+    let tail: Vec<_> = (n - 3..n).map(|i| rows.row_data(i).unwrap()).collect();
+    assert_eq!(tail.iter().map(|r| r.every).collect::<Vec<_>>(), vec![false, true, true], "the profile's own first, then every profile's");
+
+    st.set_page(2);
+    st.set_window_shown(true);
+    st.set_bind_add_open(true);
+    for width in [900.0, 1240.0] {
+        app.window().set_size(slint::LogicalSize::new(width, 1400.0));
+        app.show().expect("show the window");
+        let frame = snap(&app).expect("the bind page draws");
+        if let Some(dir) = std::env::var_os("NEURON_INSPECTOR_SHOTS") {
+            let path = std::path::Path::new(&dir).join(format!("profile-binds-{width}.png"));
+            image::save_buffer(&path, frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8).unwrap();
+        }
+    }
+    st.set_bind_add_open(false);
+
+    // editing the first every-profile row edits gui.rules, not the profile
+    st.invoke_begin_edit_rule((n - 2) as i32, false);
+    st.set_action_param("q".into());
+    st.invoke_commit_edit_rule();
+    assert_eq!(crate::editor::load_gui_rules()[0].action, crate::editor::build_action("key", "q"));
+    assert_eq!(crate::editor::load_rules_in(&profile)[0].action, crate::editor::build_action("key", "d"));
+    // removing the profile's row leaves every profile's binds alone
+    st.invoke_remove_rule((n - 3) as i32);
+    assert!(crate::editor::load_rules_in(&profile).is_empty());
+    assert_eq!(crate::editor::load_gui_rules().len(), 2);
+
+    // on another profile the list carries only every profile's binds
+    add(2, false);
+    neuron::profile::set_active("other");
+    glue::refresh_rules(&app, &shared);
+    let rows = st.get_rules();
+    let shown: Vec<_> = (0..rows.row_count()).map(|i| rows.row_data(i).unwrap().trigger.to_string()).collect();
+    assert_eq!(st.get_editable_count(), 2, "{shown:?}");
+    neuron::profile::set_active("");
+}
+
 // ── DEVICE PUSH -> VIEW ────────────────────────────────────────────────────────────────────────
 // The device announces every onboard change over HID within milliseconds. `apply_observation` is
 // where that lands on the view, and it takes an `&AppWindow` precisely so this can drive it

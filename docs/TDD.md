@@ -399,7 +399,7 @@ write state -> save if needed -> refresh invalidated models -> request live relo
 
 Examples:
 
-- GUI-authored binding edits update the always-live `profiles/gui.rules.toml`, refresh rule views, and call `dispatch::request_reload`. Imported `<name>.rules.toml` binds join the engine only while that profile is active; `bindings.toml` is lifted into typed `Trigger::Input -> Action` rules by the live builder.
+- Binds authored on the INPUT page go to the active profile's `<name>.rules.toml`, or to `profiles/gui.rules.toml` (live on every profile) when no profile is active or the author picks "every profile" (`authoring::BindStore`). Each edit refreshes the rule views and calls `dispatch::request_reload`. Imported `<name>.rules.toml` binds join the engine only while that profile is active; `bindings.toml` is lifted into typed `Trigger::Input -> Action` rules by the live builder.
 - Cast/radial/glyph edits save `cast.toml` or `gestures.json`, refresh their panels, and call `dispatch::request_reload`.
 - App rules save `apps.toml`, refresh rule views, and call `dispatch::request_reload`.
 - Profile apply writes live device/profile state, updates gaming-mode policy for the low-level hook, and mirrors the active profile into the process-global profile cursor used by live profile cycling.
@@ -459,7 +459,7 @@ The engine folds:
 - `profiles/gui.rules.toml` and the active profile's `<name>.rules.toml` sidecar, preserving `Rule.layer`.
 - `apps.toml` into `Trigger::AppFocus -> Action::ProfileSwitch` rules.
 
-The GUI rule table uses the same `build_runtime_from(...).engine.to_rules()` assembly for read-only rows, excluding only `profiles/gui.rules.toml` so GUI-authored rows can remain removable with stable edit indexes.
+The GUI rule table uses the same `build_runtime_from(...).engine.to_rules()` assembly for read-only rows, excluding the two authored stores (`controls::load_provenance_sidecars`). Their rows follow as the editable tail, the active profile's first and then every profile's, and `glue::bind_target` maps a tail index back to its store.
 
 Profile delete, rename, save, and imported-rules writes share an on-disk lifecycle lock. A rules loader also takes that lock and repairs an interrupted delete before reading: it restores a staged sidecar when its profile still exists and finishes deleting the stage when the profile is gone. Conflicting canonical and staged sidecars are preserved and reported. Profile listing and rules loading stop on a recovery failure.
 
@@ -710,7 +710,7 @@ Unless noted otherwise, files resolve under the **run root**:
 | GUI prefs & live lighting stack | `app.toml` | `prefs.rs`, `glue.rs`, `manage.rs` |
 | Device profiles | `profiles/<name>.toml` | `profile.rs`, `runtime.rs` |
 | Device-control bindings | `bindings.toml` | `bindings.rs`, CLI/manual paths |
-| Imported/GUI rules | `profiles/*.rules.toml`; GUI-authored rules use `profiles/gui.rules.toml` | importer/editor paths |
+| Imported/GUI rules | `profiles/<name>.rules.toml` per profile; `profiles/gui.rules.toml` for binds live on every profile | importer/editor paths |
 | App focus rules | `apps.toml` | `profile.rs`, `runtime.rs`, `glue.rs` |
 | Cast/radial/glyph action config | `cast.toml` | `editor.rs`, `glue.rs`; core `cast.rs` owns path/load/save |
 | Feel/HyperShift timing | `feel.toml` | `feel.rs`, `glue.rs`; `controls.rs` reads it during `build_runtime` |

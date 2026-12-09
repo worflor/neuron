@@ -497,6 +497,12 @@ thread_local! {
     static CAPTURED_CONTROL: RefCell<Option<crate::capture::CapturedControl>> = const { RefCell::new(None) };
 }
 
+/// Stand in for a press-to-bind capture.
+#[cfg(test)]
+pub(crate) fn set_captured_control(c: crate::capture::CapturedControl) {
+    CAPTURED_CONTROL.with(|cell| *cell.borrow_mut() = Some(c));
+}
+
 /// Read the currently-selected action (palette id + parameter) from the State action picker.
 fn current_action(st: &State) -> (String, String) {
     let idx = st.get_action_choice().max(0) as usize;
@@ -4035,8 +4041,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 st.set_editing_rule(-1);
                 // the live engine reloads from the same disk truth.
                 crate::dispatch::request_reload();
-                let mut rules = sh.borrow().rt.spine_rules();
-                rules.extend(crate::editor::load_gui_rules());
+                let rules = sh.borrow().rt.live_rules();
                 let n = neuron::engine::Engine::new(rules).to_rules().len();
                 st.set_status_line(format!("bindings reloaded ({n} spine rules)").into());
             }
@@ -4054,7 +4059,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     st.set_status_line(PROVENANCE_ROW_NOTE.into());
                     return;
                 };
-                match crate::editor::remove_gui_rule_in_tier(gui_idx, false) {
+                let (store, n) = bind_target(gui_idx, false);
+                match crate::editor::remove_rule_in(&store, n, false) {
                     Ok(()) => {
                         // removing a row shifts the editable tail — close the inline editor so a stale
                         // `editing-rule` can't commit into the wrong slot after the reindex.
@@ -4082,7 +4088,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     st.set_status_line(PROVENANCE_ROW_NOTE.into());
                     return;
                 };
-                match crate::editor::remove_gui_rule_in_tier(gui_idx, true) {
+                let (store, n) = bind_target(gui_idx, true);
+                match crate::editor::remove_rule_in(&store, n, true) {
                     Ok(()) => {
                         st.set_editing_rule(-1); // close the inline editor — the hyper list reindexed
                         refresh_rules(&app, &sh);
@@ -4106,7 +4113,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 let Some(gui_idx) = gui_row_index(&st, row, false) else {
                     return; // a provenance row — not reorderable here
                 };
-                match crate::editor::move_gui_rule_in_tier(gui_idx, false, dir) {
+                let (store, n) = bind_target(gui_idx, false);
+                match crate::editor::move_rule_in(&store, n, false, dir) {
                     Ok(()) => {
                         st.set_editing_rule(-1); // reordering shifts indices — close the inline editor
                         refresh_rules(&app, &sh);
@@ -4129,7 +4137,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 let Some(gui_idx) = gui_row_index(&st, row, true) else {
                     return; // a provenance row — not reorderable here
                 };
-                match crate::editor::move_gui_rule_in_tier(gui_idx, true, dir) {
+                let (store, n) = bind_target(gui_idx, true);
+                match crate::editor::move_rule_in(&store, n, true, dir) {
                     Ok(()) => {
                         st.set_editing_rule(-1); // reordering shifts indices — close the inline editor
                         refresh_rules(&app, &sh);
@@ -4233,9 +4242,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                                 pid: c.pid,
                             };
                             let hyper = st.get_bind_hypershift();
-                            let engine = neuron::engine::Engine::from_rules(
-                                sh.borrow().rt.spine_rules(),
-                            );
+                            let engine = neuron::engine::Engine::from_rules(sh.borrow().rt.live_rules());
                             let existing = if hyper {
                                 engine.layers.values().flatten().find(|r| {
                                     r.action != neuron::action::Action::Noop
@@ -4289,7 +4296,12 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 let action = crate::editor::build_action(&id, &param);
                 let trigger = neuron::engine::Trigger::Input { page: c.page, usage: c.usage, pid: c.pid };
                 let hyper = st.get_bind_hypershift();
-                match crate::editor::add_gui_rule(trigger, action, hyper) {
+                let store = if st.get_bind_every_profile() {
+                    crate::editor::BindStore::Every
+                } else {
+                    crate::editor::BindStore::for_new_binds()
+                };
+                match crate::editor::add_rule_in(&store, trigger, action, hyper) {
                     Ok(outcome) => {
                         sh.borrow_mut().rt.bindings = neuron::bindings::Bindings::load();
                         refresh_rules(&app, &sh);
@@ -4304,11 +4316,14 @@ pub fn install(app: &AppWindow) -> SharedRt {
                         st.set_action_param("".into());
                         refresh_param_suggestions(&st);
                         st.set_status_line(
-                            match outcome {
-                                crate::editor::AddOutcome::Added(n) => {
-                                    format!("binding added ({n} GUI rule(s)) — live now: press it and watch the lamp")
+                            match (outcome, &store) {
+                                (crate::editor::AddOutcome::Added(_), crate::editor::BindStore::Profile(p)) => {
+                                    format!("binding added to {p} — live while it's active: press it and watch the lamp")
                                 }
-                                crate::editor::AddOutcome::Replaced(_) => {
+                                (crate::editor::AddOutcome::Added(_), crate::editor::BindStore::Every) => {
+                                    "binding added — live now: press it and watch the lamp".to_string()
+                                }
+                                (crate::editor::AddOutcome::Replaced(_), _) => {
                                     "re-bound — the old action was replaced".to_string()
                                 }
                             }
@@ -4342,7 +4357,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     st.set_status_line(PROVENANCE_ROW_NOTE.into());
                     return;
                 };
-                let Some(rule) = crate::editor::gui_rule_in_tier(n, hyper) else {
+                let (store, n) = bind_target(n, hyper);
+                let Some(rule) = crate::editor::rule_in(&store, n, hyper) else {
                     st.set_status_line("couldn't find that binding to edit".into());
                     return;
                 };
@@ -4400,6 +4416,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     st.set_status_line(PROVENANCE_ROW_NOTE.into());
                     return;
                 };
+                let (store, n) = bind_target(n, hyper);
                 let (id, param) = current_action(&st);
                 if let Err(e) = crate::editor::validate_action(&id, &param) {
                     st.set_status_line(e.into());
@@ -4413,12 +4430,12 @@ pub fn install(app: &AppWindow) -> SharedRt {
                         usage: c.usage,
                         pid: c.pid,
                     },
-                    None => if let Some(r) = crate::editor::gui_rule_in_tier(n, hyper) { r.trigger } else {
+                    None => if let Some(r) = crate::editor::rule_in(&store, n, hyper) { r.trigger } else {
                         st.set_status_line("that binding is gone — reload and try again".into());
                         return;
                     },
                 };
-                match crate::editor::edit_gui_rule_in_tier(n, hyper, trigger, action) {
+                match crate::editor::edit_rule_in(&store, n, hyper, trigger, action) {
                     Ok(()) => {
                         sh.borrow_mut().rt.bindings = neuron::bindings::Bindings::load();
                         st.set_editing_rule(-1);
@@ -8670,8 +8687,7 @@ fn collect_macro_ids(action: &neuron::action::Action, out: &mut Vec<String>) {
 /// than once; each label is `Trigger::describe()` (what the bindings list shows). Macros referenced
 /// by no rule simply don't appear (the catalog renders them as "(unbound)").
 fn macro_trigger_map(sh: &SharedRt) -> HashMap<String, Vec<String>> {
-    let mut rules = sh.borrow().rt.spine_rules();
-    rules.extend(crate::editor::load_gui_rules());
+    let rules = sh.borrow().rt.live_rules();
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
     for r in &rules {
         let mut ids = Vec::new();
@@ -9271,15 +9287,15 @@ const PROVENANCE_ROW_NOTE: &str =
 ///
 /// Both tiers are assembled identically in [`refresh_rules`]: engine/TOML-sourced provenance rows
 /// LEAD, and the GUI-authored (`gui.rules.toml`) rows are the removable TAIL. Every editor verb
-/// addresses the GUI tier by ITS OWN index (`editor::{gui_rule_in_tier, remove_gui_rule_in_tier,
-/// move_gui_rule_in_tier}` all count only GUI rules), so the leading provenance count must be
-/// subtracted before handing an index across that boundary.
+/// addresses the authored tail by ITS OWN index ([`bind_target`] then splits it between the active
+/// profile's binds and every profile's), so the leading provenance count must be subtracted before
+/// handing an index across that boundary.
 ///
 /// The HYPER tier used to skip this step entirely, on a comment asserting that `AppRuntime::rules()`
 /// "contributes no hyper rows ... empty by construction". That invariant was never true:
 /// `rules()` partitions the WHOLE spine on `layer.is_some()`, and `spine_rules()` folds in
-/// bindings.toml, cast.toml, apps.toml and every `profiles/*.rules.toml` sidecar except
-/// gui.rules.toml — any of which may hand-author a hypershift-layered rule (hand-editable TOML is
+/// bindings.toml, cast.toml, apps.toml and every live sidecar the bind page doesn't author
+/// — any of which may hand-author a hypershift-layered rule (hand-editable TOML is
 /// the app's stated config model, so this is a supported thing to do, not a hypothetical). With a
 /// single such rule present, the raw row index was off by the number of leading provenance rows, so
 /// the hyper verbs silently addressed the WRONG binding: edit opened another rule, reorder moved
@@ -9321,6 +9337,18 @@ fn gui_row_index_of(total: i32, editable: i32, row: i32) -> Option<usize> {
     }
     let first_editable = total - editable;
     (row >= first_editable).then(|| (row - first_editable) as usize)
+}
+
+/// The store and tier index behind an editable row: [`refresh_rules`] lists the active profile's
+/// binds first, then every profile's.
+fn bind_target(tail: usize, hyper: bool) -> (crate::editor::BindStore, usize) {
+    match crate::editor::BindStore::active_profile() {
+        Some(p) => {
+            let n = crate::editor::tier_len_in(&p, hyper);
+            if tail < n { (p, tail) } else { (crate::editor::BindStore::Every, tail - n) }
+        }
+        None => (crate::editor::BindStore::Every, tail),
+    }
 }
 
 /// Re-read the glyph vault and the cast config after a core edit wrote them.
@@ -9455,19 +9483,29 @@ pub fn refresh_rules(app: &AppWindow, sh: &SharedRt) {
             layer: r.layer.into(),
             kind: r.kind.into(),
             removable: false,
+            every: false,
         }
     };
     let mut base: Vec<RuleRow> = base_views.into_iter().map(view_row).collect();
     let mut hyper: Vec<RuleRow> = hyper_views.into_iter().map(view_row).collect();
-    let gui = crate::editor::load_gui_rules();
     let mut editable_base = 0i32;
     let mut editable_hyper = 0i32;
     // the HOLD KEY — a Noop activator on the hypershift layer — is surfaced on its own (REACHED BY),
     // never as a shifted "binding"; pull it out so the list shows only real shifted actions.
     let mut hold_label: Option<String> = None;
-    for r in &gui {
+    // The editable tail: the active profile's binds, then every profile's (marked as such only while
+    // a profile is active). `bind_target` maps a tail index back the same way.
+    let profile = crate::editor::BindStore::active_profile();
+    let mut authored: Vec<(neuron::engine::Rule, bool)> = Vec::new();
+    if let Some(p) = &profile {
+        authored.extend(crate::editor::load_rules_in(p).into_iter().map(|r| (r, false)));
+    }
+    authored.extend(crate::editor::load_gui_rules().into_iter().map(|r| (r, profile.is_some())));
+    for (r, every) in &authored {
         if r.layer.as_deref() == Some("hypershift") && r.action == neuron::action::Action::Noop {
-            hold_label = Some(trigger_text(&r.trigger));
+            if *every || profile.is_none() {
+                hold_label = Some(trigger_text(&r.trigger));
+            }
             continue;
         }
         let (control, emblem, device) = rule_badge(&r.trigger);
@@ -9486,6 +9524,7 @@ pub fn refresh_rules(app: &AppWindow, sh: &SharedRt) {
             .into(),
             kind: trigger_kind_str(&r.trigger).into(),
             removable: true,
+            every: *every,
         };
         if r.layer.is_some() {
             hyper.push(row);
@@ -13756,7 +13795,7 @@ mod reconcile_units_tests {
     }
 
     /// BOTH rule tiers lead with read-only provenance rows, so BOTH must subtract that lead before
-    /// handing an index to `editor::*_gui_rule_in_tier` (which counts only GUI-authored rules).
+    /// handing an index to [`bind_target`] (which counts only authored rules).
     ///
     /// The hyper tier used to pass the raw row index straight through, on a comment claiming
     /// `AppRuntime::rules()` yields no hyper rows. It does: `rules()` splits the whole spine on

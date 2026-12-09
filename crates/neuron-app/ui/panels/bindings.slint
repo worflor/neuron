@@ -356,6 +356,21 @@ component WireEditor inherits Card {
                 picker := ActionPicker {}
             }
         }
+        // where a new bind lives while a profile is active: that profile, or every profile
+        if !root.editing && State.active-profile != "—" && State.active-profile != "" : HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout { alignment: center; Mono { text: "LIVES ON"; color: Theme.text-dim; } }
+            VerticalLayout {
+                alignment: center;
+                SplitToggle {
+                    options: [State.active-profile, "every profile"];
+                    index: State.bind-every-profile ? 1 : 0;
+                    min-cell: 96px;
+                    picked(i) => { State.bind-every-profile = (i == 1); }
+                }
+            }
+            Rectangle {}
+        }
         // commit — a live readout of the wire (lit when both ends connect) + the key that lays it
         HorizontalLayout {
             spacing: 10px;
@@ -563,10 +578,12 @@ component RuleLine inherits Rectangle {
         // at rest, brighten on hover) + a delete; toml rows say where they live instead. Sized for the
         // WIDER (removable) state so the right edge never goes ragged between the two.
         Rectangle {
-            width: 100px;
+            width: 132px;
             if root.r.removable : HorizontalLayout {
                 alignment: end;
                 spacing: 2px;
+                // live on every profile, not only the active one
+                if root.r.every : VerticalLayout { alignment: center; Pill { text: "ALL"; tint: Theme.text-faint; } }
                 // ↑ dead on the first editable row, ↓ dead on the last — a boundary move reads gated.
                 VerticalLayout { alignment: center; RowGlyph { glyph: "\u{2191}"; enabled: root.can-up; clicked => { root.reorder(-1); } } }   // ↑
                 VerticalLayout { alignment: center; RowGlyph { glyph: "\u{2193}"; enabled: root.can-down; clicked => { root.reorder(1); } } }    // ↓
@@ -646,8 +663,9 @@ component RuleList inherits VerticalLayout {
     for source in root.indices : VerticalLayout {
         if !(State.editing-rule == source && State.editing-rule-hyper == root.hyper) : RuleLine {
             r: root.rules[source];
-            can-up: root.query == "" && source > root.first-removable;
-            can-down: root.query == "" && source < root.rules.length - 1;
+            // a row moves only among the binds of its own store (this profile, or every profile)
+            can-up: root.query == "" && source > root.first-removable && root.rules[source - 1].every == root.rules[source].every;
+            can-down: root.query == "" && source < root.rules.length - 1 && root.rules[source + 1].every == root.rules[source].every;
             remove => { root.remove(source); }
             edit => { State.begin-edit-rule(source, root.hyper); }
             reorder(dir) => { root.reorder(source, dir); }
@@ -1056,7 +1074,7 @@ export component BindingsPanel inherits VerticalLayout {
         : State.hypershift-mode == "smart" ? 2 : 3;
     // THE LAYER FLIP — author one layer at a time (0 = base, 1 = hypershift), WEAVE-style.
     property <int> view-layer: 0;
-    property <bool> add-open: false;     // the inline "+ bind a control" expander
+    property <bool> add-open <=> State.bind-add-open;   // the inline "+ bind a control" expander
     property <bool> feel-open: false;    // the tucked-away feel/forgiveness sliders
     // HYPERSHIFT, the WEAVE-lean way — opt-in, config tucked.
     property <bool> hyper-open: false;    // the user explicitly opened the HyperShift editor
@@ -1376,6 +1394,7 @@ export component BindingsPanel inherits VerticalLayout {
                             // action can never leak into the next fresh bind.
                             clicked => {
                                 State.bind-hypershift = (root.view-layer == 1);
+                                State.bind-every-profile = false;
                                 State.bind-trigger-ready = false;
                                 State.bind-trigger-label = "—";
                                 State.bind-trigger-badge.pid = "";

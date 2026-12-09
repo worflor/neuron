@@ -6,6 +6,7 @@ lots more hardening. i went over the edges of neuron again: updates, imports, li
 ### new
 - **Common Sans.** neuron is set in Common Sans now, SemiBold for words and Bold where it leans. every figure is the same width, so a live number holds still while it changes. Consolas is one click away, right here or in SYSTEM. <!-- control: typeface --> <!-- show: settings.typeface -->
 - **show me.** a note about something you can try takes you to it and rings it.
+- **the scroll wheel.** wheel up, wheel down and tilt left and right bind like buttons now, on any mouse or keypad with a wheel. press-to-bind picks them up, and a bind on one mouse keeps that scroll from reaching the app. (#36)
 - **Dynamic Lighting devices.** neuron learns any keyboard, mouse or light strip that speaks HID LampArray, the standard behind Windows Dynamic Lighting, whoever made it. the device says where each lamp sits and which key it lights, so effects land on the right keys. while Dynamic Lighting is on in Windows, neuron leaves those devices to it. not yet run on a real one; i don't own one.
   - **dark boards.** a keyboard whose own lighting never answers or never lands, like the BlackWidow V4 X, lights through its Dynamic Lighting side instead, in the same row. (#23)
 
@@ -19,6 +20,7 @@ lots more hardening. i went over the edges of neuron again: updates, imports, li
   - **devices.** two connections are only treated as one device when Windows says they are, and button actions and settings stay on the device you picked.
 
 ### fixed
+- **binds on a profile.** a bind added in the app went on every profile, so it fired on all of them. it belongs to the profile you're on now. the add panel can still put one on every profile, and those wear ALL in the list. (#37)
 - **device reports.** **report** on a device check opened File Explorer instead of the issue. it opens your browser now. (#37)
 - **trying a look.** quitting while you tried a friend's look left it as your saved one. your own comes back now unless you keep theirs.
 - **a sleeping mouse at startup.** neuron checked your wireless mouse's buttons before it opened, so a mouse asleep behind its receiver held the window back several seconds. the check runs alongside now, and binds still wait for it.

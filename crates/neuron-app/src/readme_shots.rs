@@ -63,6 +63,7 @@ fn rule(control: &str, emblem: &str, device: &str, action: &str, kind: &str, lay
         layer: layer.into(),
         kind: kind.into(),
         removable: true,
+        every: false,
     }
 }
 

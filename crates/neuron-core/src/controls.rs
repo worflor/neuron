@@ -99,6 +99,27 @@ pub const MIC_TAP: (u16, u16) = (0xF000, 0x01);
 /// what the hardware reports. Decoded by the keyboard macro reader, labelled by [`control_label`].
 pub const RAZER_MACRO_PAGE: u16 = 0xFF1A;
 
+/// Synthetic page for a mouse's wheel: each notch or tilt is a press and release of one usage, so
+/// a wheel binds like a button. Decoded from Raw Input's `RI_MOUSE_WHEEL` / `RI_MOUSE_HWHEEL`.
+pub const WHEEL_PAGE: u16 = 0xFE3A;
+pub const WHEEL_UP: u16 = 0;
+pub const WHEEL_DOWN: u16 = 1;
+pub const WHEEL_LEFT: u16 = 2;
+pub const WHEEL_RIGHT: u16 = 3;
+
+/// The wheel control one Raw Input or hook event names: `vertical` for the scroll axis, `delta`
+/// its signed amount (positive is up, or right for a tilt). `None` for a zero delta.
+#[must_use]
+pub fn wheel_usage(vertical: bool, delta: i16) -> Option<u16> {
+    match (vertical, delta.signum()) {
+        (_, 0) => None,
+        (true, 1) => Some(WHEEL_UP),
+        (true, _) => Some(WHEEL_DOWN),
+        (false, 1) => Some(WHEEL_RIGHT),
+        (false, _) => Some(WHEEL_LEFT),
+    }
+}
+
 /// Reserved Keyboard/Keypad identities for legacy generic modifier keys. They are not HID usages;
 /// held-state lookup treats each as a query matching the corresponding left or right usage.
 pub const CONTROL_ANY_SHIFT: u16 = 0xE8;
@@ -308,6 +329,13 @@ pub fn control_label(page: u16, usage: u16) -> String {
         0x07 => kbd_usage_name(usage).map_or_else(|| format!("Key 0x{usage:02X}"), str::to_string),
         0xFF07 => format!("Scancode 0x{usage:03X}"),
         0x09 => format!("Button {usage}"),
+        WHEEL_PAGE => match usage {
+            WHEEL_UP => "Wheel up".to_string(),
+            WHEEL_DOWN => "Wheel down".to_string(),
+            WHEEL_LEFT => "Tilt left".to_string(),
+            WHEEL_RIGHT => "Tilt right".to_string(),
+            _ => format!("Wheel 0x{usage:02X}"),
+        },
         // Razer macro keys: the protocol code → a stable name. M1=0x20.. (EMERGENT: any code the
         // board reports labels itself), FN=0x01, and an unknown code stays bindable as raw hex.
         RAZER_MACRO_PAGE => match usage {
@@ -2023,11 +2051,15 @@ pub fn load_rule_sidecars() -> Vec<Rule> {
     load_rule_sidecars_with(|name| sidecar_is_live(name, &crate::profile::active()))
 }
 
+/// The live sidecars minus the ones the bind page lists as its own editable rows: `gui.rules.toml`
+/// and the active profile's sidecar.
 #[must_use]
-pub fn load_rule_sidecars_except(excluded_file_name: &str) -> Vec<Rule> {
+pub fn load_provenance_sidecars() -> Vec<Rule> {
     let active = crate::profile::active();
+    let own = crate::authoring::BindStore::active_profile()
+        .and_then(|s| s.path().file_name().map(|n| n.to_string_lossy().into_owned()));
     load_rule_sidecars_with(move |name| {
-        name != excluded_file_name && sidecar_is_live(name, &active)
+        name != GUI_RULES_FILE && own.as_deref() != Some(name) && sidecar_is_live(name, &active)
     })
 }
 
@@ -3843,6 +3875,37 @@ pub(crate) mod win {
                                                     }
                                                 }
                                                 if changed {
+                                                    super::note_held(&path, pid, super::Stream::Pointer, set);
+                                                    on_event(&ControlEvent {
+                                                        pid,
+                                                        stream: super::Stream::Pointer,
+                                                        hits: set.clone(),
+                                                        raw: Vec::new(),
+                                                    });
+                                                }
+                                            }
+                                            // A wheel notch or tilt: one press and release of its
+                                            // wheel control. usButtonData is the signed delta.
+                                            const RI_MOUSE_WHEEL: u16 = 0x0400;
+                                            const RI_MOUSE_HWHEEL: u16 = 0x0800;
+                                            let delta = ri.data.mouse.Anonymous.Anonymous.usButtonData as i16;
+                                            let wheel = if flags & RI_MOUSE_WHEEL != 0 {
+                                                super::wheel_usage(true, delta)
+                                            } else if flags & RI_MOUSE_HWHEEL != 0 {
+                                                super::wheel_usage(false, delta)
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(usage) = wheel {
+                                                let raw_pid = u16::from_str_radix(&pid_from_path(&path), 16).unwrap_or(0);
+                                                crate::intercept::on_raw_wheel(usage, raw_pid);
+                                                let key = (super::WHEEL_PAGE, usage);
+                                                for down in [true, false] {
+                                                    if down {
+                                                        set.push(key);
+                                                    } else {
+                                                        set.retain(|&k| k != key);
+                                                    }
                                                     super::note_held(&path, pid, super::Stream::Pointer, set);
                                                     on_event(&ControlEvent {
                                                         pid,

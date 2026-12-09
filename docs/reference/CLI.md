@@ -97,6 +97,7 @@ are the same typed value the config files hold.
 
 ```text
 --trigger mouse:4                     --action key:ctrl+shift+s
+--trigger mouse:tilt-left@00ab        --action key:alt+left
 --trigger key:f13@00a8                --action dpi:1600
 --trigger macro:M1                    --action macro:my_macro
 --trigger input:0x09/0x04@00a8        --action '{"type":"run","cmd":"start \"\" \"https://example.com\""}'
@@ -107,6 +108,10 @@ are the same typed value the config files hold.
 --trigger mic-tap  hold:LAYER  cast:2  game-light:APP/EFFECT
 --trigger '{"kind":"input","page":9,"usage":4}'
 ```
+
+`mouse:` takes a button (`left`, `right`, `middle`, `back`, `forward`, `1`..`32`) or a wheel direction
+(`wheel-up`, `wheel-down`, `tilt-left`, `tilt-right`); each wheel notch or tilt is one press. A wheel bind
+scoped to a mouse with `@pid` stops that mouse's scroll in that direction from reaching the app.
 
 `neuron action list` prints the shorthand ids with a short description of what each does, its parameter
 grammar, and a JSON example of every action variant (`does` in `--json`); `neuron trigger list` does the same for triggers. `neuron action check SPEC` and

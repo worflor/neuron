@@ -324,6 +324,15 @@ Picked from #36, #37 and a read-only sweep of the 0.2.x share and release-notes 
   briefly locked file. The Setup wrapper turns a stale `10` outcome into `0` when Setup exits 0, so
   a failed final outcome write cannot roll back a good install. `neuron-update.ps1` leaves the
   backup live when created files could not be removed, so rollback can be retried.
+- #37 GUI binds fired on every profile: the bind editor wrote `gui.rules.toml` whatever profile
+  was active. New binds go to the active profile's sidecar (`authoring::BindStore`), the add panel
+  can choose every profile, every-profile rows wear ALL, and each verb edits its row's own store.
+- #36 wheel and tilt: Raw Input `RI_MOUSE_WHEEL`/`RI_MOUSE_HWHEEL` decode into `WHEEL_PAGE`
+  controls (one press and release per notch), and the mouse hook takes `WM_MOUSEWHEEL` /
+  `WM_MOUSEHWHEEL` for a pid-scoped wheel bind, attributed like the middle and X buttons.
+  Unverified on hardware.
+- Update helpers spawned from a PowerShell 7 session inherited its `PSModulePath`, and the restore
+  lost `Get-FileHash`; they hash with .NET and spawn without that variable.
 
 ### Leads, not fixed
 - Red-team, left as designed: a launch whose kept copy is missing stays blocked (with the message
@@ -331,13 +340,8 @@ Picked from #36, #37 and a read-only sweep of the 0.2.x share and release-notes 
   per-read frame cap drops the rest of a flood; macro state files over 2 MiB are refused.
 - `settle_launch` can retire an update whose PowerShell wrapper has not taken its lease yet, if a
   second launch lands in that window (unverified ordering).
-- #36 wheel and tilt: Raw Input `RI_MOUSE_WHEEL`/`RI_MOUSE_HWHEEL` are not decoded into controls,
-  so they cannot be captured or bound. A remap also needs the mouse hook to swallow wheel
-  messages per device (`intercept.rs`); HID interception, owner's call.
 - #37 capture and CLI mouse binds on the Basilisk V3 X HyperSpeed: its check reads device mode 03
   (driver mode). No code-level cause found; needs the reporter's flight recorder or hardware.
-- #37 GUI binds fire on every profile: the bind editor writes `gui.rules.toml`, which is live on
-  every profile by design (`controls::sidecar_is_live`). Per-profile editing is a product decision.
 - Share, not changed: `lost_fields` refuses a hand-written share that spells out a default
   (`"ease":"linear"`); the palette library's lock is per process, so a CLI and the app writing at
   the same moment can lose one edit; the clipboard watch reacts to a damaged code.

@@ -33,7 +33,7 @@ everything in neuron is **one primitive**. *something happened* (a `Trigger`) so
 
 | trigger | fires when |
 |---|---|
-| `Input` | a hardware button or key goes down |
+| `Input` | a hardware button or key goes down, or a mouse wheel notches or tilts (each notch is one press) |
 | `Gesture` | a drawn glyph is recognised |
 | `RadialSector` | a held flick lands in a wheel sector |
 | `AppFocus` | the foreground app matches (e.g. `valorant.exe`, `obs.exe`) |
@@ -364,7 +364,7 @@ book buttons open a guide: a tooltip that a drag on its title bar turns into a w
 
 the footer is a row of things you can click: an undo for the last profile, lighting or audio change, what fired last (click it for the rule that did it), and the app in front (click it to start an app rule for it).
 
-profiles open as a sheet from the header wherever you are, saving and restoring the other sections as one bundle (read back from the live device, not from the sliders). a profile is one object: its settings, its lighting stack, and its binds, which are live only while it's the active profile. rename it and its binds and auto-switch rules follow; delete it and they go with it. the profile you're on survives a restart.
+profiles open as a sheet from the header wherever you are, saving and restoring the other sections as one bundle (read back from the live device, not from the sliders). a profile is one object: its settings, its lighting stack, and its binds, which are live only while it's the active profile. a bind you add while a profile is active is that profile's; the add panel can put it on every profile instead, and those binds wear ALL in the list. rename it and its binds and auto-switch rules follow; delete it and they go with it. the profile you're on survives a restart.
 
 the SYSTEM page ends in neuron's nameplate and one small **star on GitHub** key, beside "a star helps people find neuron". the app doesn't ask for stars anywhere else.
 

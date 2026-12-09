@@ -2478,6 +2478,27 @@ mod tests {
         );
     }
 
+    /// A wheel notch from a mouse reaches a bind scoped to that mouse: its press-and-release snapshot
+    /// pair turns into one Down and one Up, and the Down resolves to the bind (#36).
+    #[test]
+    fn a_wheel_notch_fires_a_bind_on_its_mouse() {
+        let _g = crate::testsupport::cwd_guard("dispatch_wheel_notch");
+        let pid = Some(neuron::registry::CanonicalPid::of(0x0244));
+        let wheel = |usage| Trigger::Input { page: neuron::controls::WHEEL_PAGE, usage, pid };
+        crate::editor::add_gui_rule(wheel(neuron::controls::WHEEL_DOWN), crate::editor::build_action("key", "d"), false).unwrap();
+        let reg = neuron::registry::Registry { devices: Vec::new() };
+        let (_tx, rx) = channel();
+        let ctx = LiveCtx::for_tests(&reg, rx);
+        let notch = |hits: Vec<(u16, u16)>| ControlEvent { pid, stream: neuron::controls::Stream::Pointer, hits, raw: Vec::new() };
+        let key = (neuron::controls::WHEEL_PAGE, neuron::controls::WHEEL_DOWN);
+        let down = ctx.edges.borrow_mut().edges(&notch(vec![key]));
+        let up = ctx.edges.borrow_mut().edges(&notch(Vec::new()));
+        assert!(matches!(down.as_slice(), [InputEdge::Down(t)] if *t == wheel(neuron::controls::WHEEL_DOWN)), "{down:?}");
+        assert!(matches!(up.as_slice(), [InputEdge::Up(_)]), "{up:?}");
+        assert_eq!(ctx.rt.borrow().engine.resolve(&wheel(neuron::controls::WHEEL_DOWN)).len(), 1);
+        assert!(ctx.rt.borrow().engine.resolve(&wheel(neuron::controls::WHEEL_UP)).is_empty());
+    }
+
     /// THE auto-switch guarantee, end to end: focusing a linked app must swap which profile's BINDS
     /// are live, not just its device settings. A profile carries three things — settings, lighting,
     /// and a `<name>.rules.toml` sidecar that is in scope only while that profile is active — and

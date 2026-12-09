@@ -1320,21 +1320,50 @@ pub fn gui_rules_path() -> std::path::PathBuf {
     crate::profile::profiles_dir().join("gui.rules.toml")
 }
 
-/// Load the GUI-authored spine rules (the removable, editable set the Bindings panel owns), for
-/// reading. A file that won't parse reads as empty; anything that saves uses [`try_load_gui_rules`].
-pub fn load_gui_rules() -> Vec<Rule> {
-    match std::fs::read_to_string(gui_rules_path()) {
-        Ok(s) => toml::from_str::<RuleDoc>(&s)
-            .map(|d| d.rules)
-            .unwrap_or_default(),
+/// Where an authored bind lives: one profile's sidecar (live only while that profile is active) or
+/// `gui.rules.toml` (live on every profile, and when none is active).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BindStore {
+    Profile(String),
+    Every,
+}
+
+impl BindStore {
+    #[must_use]
+    pub fn path(&self) -> std::path::PathBuf {
+        match self {
+            Self::Profile(name) => crate::profile::Profile::rules_path(name),
+            Self::Every => gui_rules_path(),
+        }
+    }
+
+    /// The active profile's store, when a loadable profile is active; `None` otherwise.
+    #[must_use]
+    pub fn active_profile() -> Option<Self> {
+        let name = crate::profile::active();
+        (!name.is_empty() && crate::profile::Profile::load(&name).is_ok()).then_some(Self::Profile(name))
+    }
+
+    /// Where a new bind goes by default: the active profile, else every profile.
+    #[must_use]
+    pub fn for_new_binds() -> Self {
+        Self::active_profile().unwrap_or(Self::Every)
+    }
+}
+
+/// Load a store's rules for reading. A file that won't parse reads as empty; anything that saves
+/// uses [`try_load_rules_in`].
+pub fn load_rules_in(store: &BindStore) -> Vec<Rule> {
+    match std::fs::read_to_string(store.path()) {
+        Ok(s) => toml::from_str::<RuleDoc>(&s).map(|d| d.rules).unwrap_or_default(),
         Err(_) => Vec::new(),
     }
 }
 
-/// Load the GUI rules for a read-modify-write. Unlike [`load_gui_rules`], a file that exists but
-/// won't read or parse is an error, so the caller never saves an empty set over it.
-pub fn try_load_gui_rules() -> Result<Vec<Rule>, String> {
-    let path = gui_rules_path();
+/// Load a store's rules for a read-modify-write. A file that exists but won't read or parse is an
+/// error, so the caller never saves an empty set over it.
+pub fn try_load_rules_in(store: &BindStore) -> Result<Vec<Rule>, String> {
+    let path = store.path();
     match std::fs::read_to_string(&path) {
         Ok(s) => toml::from_str::<RuleDoc>(&s).map(|d| d.rules).map_err(|e| format!("{}: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -1342,16 +1371,108 @@ pub fn try_load_gui_rules() -> Result<Vec<Rule>, String> {
     }
 }
 
-/// Save the GUI-authored spine rules back to the sidecar. Atomic (temp file + rename) — every add
-/// / edit / delete on the Bindings panel writes here, so a torn write on this path is not a cold
-/// corner case.
-pub fn save_gui_rules(rules: &[Rule]) -> Result<(), String> {
+/// Save a store's rules. Atomic (temp file + rename): every add, edit and delete on the Bindings
+/// panel writes here.
+pub fn save_rules_in(store: &BindStore, rules: &[Rule]) -> Result<(), String> {
     std::fs::create_dir_all(crate::profile::profiles_dir()).map_err(|e| e.to_string())?;
     let doc = RuleDoc {
         rules: rules.to_vec(),
     };
     let body = toml::to_string_pretty(&doc).map_err(|e| e.to_string())?;
-    crate::salvage::atomic_write(&gui_rules_path(), body.as_bytes()).map_err(|e| e.to_string())
+    crate::salvage::atomic_write(&store.path(), body.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Load the every-profile rules (`gui.rules.toml`) for reading.
+pub fn load_gui_rules() -> Vec<Rule> {
+    load_rules_in(&BindStore::Every)
+}
+
+/// Load the every-profile rules for a read-modify-write.
+pub fn try_load_gui_rules() -> Result<Vec<Rule>, String> {
+    try_load_rules_in(&BindStore::Every)
+}
+
+/// Save the every-profile rules.
+pub fn save_gui_rules(rules: &[Rule]) -> Result<(), String> {
+    save_rules_in(&BindStore::Every, rules)
+}
+
+/// The flat indices of one tier's rows in `rules`, in display order. The hypershift hold key (a
+/// `Noop` activator on that layer) is surfaced on its own and never counted as a row.
+fn tier_indices(rules: &[Rule], hypershift: bool) -> Vec<usize> {
+    rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            let is_hold_key = hypershift && r.layer.is_some() && r.action == Action::Noop;
+            r.layer.is_some() == hypershift && !is_hold_key
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// How many rows a store shows in one tier.
+#[must_use]
+pub fn tier_len_in(store: &BindStore, hypershift: bool) -> usize {
+    tier_indices(&load_rules_in(store), hypershift).len()
+}
+
+/// Author one rule in `store`. Re-binding a trigger already bound in that store and tier replaces
+/// its action in place instead of stacking a duplicate.
+pub fn add_rule_in(store: &BindStore, trigger: Trigger, action: Action, hypershift: bool) -> Result<AddOutcome, String> {
+    let mut rules = try_load_rules_in(store)?;
+    if let Some(existing) = rules.iter_mut().find(|r| r.trigger == trigger && r.layer.is_some() == hypershift) {
+        existing.action = action;
+        let n = rules.len();
+        save_rules_in(store, &rules)?;
+        return Ok(AddOutcome::Replaced(n));
+    }
+    let mut rule = Rule::new(trigger, action);
+    rule.layer = hypershift.then(|| "hypershift".to_string());
+    rules.push(rule);
+    let n = rules.len();
+    save_rules_in(store, &rules)?;
+    Ok(AddOutcome::Added(n))
+}
+
+/// Remove the `n`-th row of a tier in `store`.
+pub fn remove_rule_in(store: &BindStore, n: usize, hypershift: bool) -> Result<(), String> {
+    let mut rules = try_load_rules_in(store)?;
+    let i = *tier_indices(&rules, hypershift).get(n).ok_or("no such binding in that tier")?;
+    rules.remove(i);
+    save_rules_in(store, &rules)
+}
+
+/// Move the `n`-th row of a tier in `store` by `dir` among its tier siblings. A move past either
+/// end is a no-op.
+pub fn move_rule_in(store: &BindStore, n: usize, hypershift: bool, dir: i32) -> Result<(), String> {
+    let mut rules = try_load_rules_in(store)?;
+    let tier = tier_indices(&rules, hypershift);
+    if n >= tier.len() {
+        return Err("no such binding in that tier".into());
+    }
+    let target = n as i32 + dir;
+    if target < 0 || target as usize >= tier.len() {
+        return Ok(());
+    }
+    rules.swap(tier[n], tier[target as usize]);
+    save_rules_in(store, &rules)
+}
+
+/// The `n`-th row of a tier in `store`.
+#[must_use]
+pub fn rule_in(store: &BindStore, n: usize, hypershift: bool) -> Option<Rule> {
+    let rules = load_rules_in(store);
+    tier_indices(&rules, hypershift).get(n).map(|&i| rules[i].clone())
+}
+
+/// Overwrite the trigger and action of the `n`-th row of a tier in `store`.
+pub fn edit_rule_in(store: &BindStore, n: usize, hypershift: bool, trigger: Trigger, action: Action) -> Result<(), String> {
+    let mut rules = try_load_rules_in(store)?;
+    let i = *tier_indices(&rules, hypershift).get(n).ok_or("no such binding in that tier")?;
+    rules[i].trigger = trigger;
+    rules[i].action = action;
+    save_rules_in(store, &rules)
 }
 
 /// How [`add_gui_rule`] landed: appended fresh, or replaced an existing rule for the same trigger.
@@ -1363,34 +1484,12 @@ pub enum AddOutcome {
     Replaced(usize),
 }
 
-/// Author one rule (a captured HID control trigger -> a chosen Action), optionally on the
-/// `HyperShift` layer. Re-binding an already-bound trigger REPLACES its action in place (the
-/// behaviour every keybind UI trains users to expect) instead of silently stacking a duplicate.
-pub fn add_gui_rule(
-    trigger: Trigger,
-    action: Action,
-    hypershift: bool,
-) -> Result<AddOutcome, String> {
-    let mut rules = try_load_gui_rules()?;
-    let layer = hypershift.then(|| "hypershift".to_string());
-    if let Some(existing) = rules
-        .iter_mut()
-        .find(|r| r.trigger == trigger && r.layer.is_some() == hypershift)
-    {
-        existing.action = action;
-        let n = rules.len();
-        save_gui_rules(&rules)?;
-        return Ok(AddOutcome::Replaced(n));
-    }
-    let mut rule = Rule::new(trigger, action);
-    rule.layer = layer;
-    rules.push(rule);
-    let n = rules.len();
-    save_gui_rules(&rules)?;
-    Ok(AddOutcome::Added(n))
+/// Author one rule in the every-profile store. See [`add_rule_in`].
+pub fn add_gui_rule(trigger: Trigger, action: Action, hypershift: bool) -> Result<AddOutcome, String> {
+    add_rule_in(&BindStore::Every, trigger, action, hypershift)
 }
 
-/// Remove the GUI-authored rule at `idx` (an index into [`load_gui_rules`]).
+/// Remove the every-profile rule at flat index `idx` (an index into [`load_gui_rules`]).
 pub fn remove_gui_rule(idx: usize) -> Result<(), String> {
     let mut rules = try_load_gui_rules()?;
     if idx >= rules.len() {
@@ -1400,106 +1499,24 @@ pub fn remove_gui_rule(idx: usize) -> Result<(), String> {
     save_gui_rules(&rules)
 }
 
-/// Remove the `n`-th GUI-authored rule of a given layer tier (base vs hypershift). The Bindings panel
-/// lists base + hypershift GUI rules in SEPARATE columns, so a row index in one column is the n-th
-/// rule of that tier — not a flat index into the mixed [`load_gui_rules`] vec. This maps it back.
+/// Remove the `n`-th every-profile rule of a tier. See [`remove_rule_in`].
 pub fn remove_gui_rule_in_tier(n: usize, hypershift: bool) -> Result<(), String> {
-    let rules = try_load_gui_rules()?;
-    // find the flat index of the n-th rule whose layer-tier matches.
-    let mut seen = 0usize;
-    for (i, r) in rules.iter().enumerate() {
-        // the Noop activator on the hypershift layer is the HOLD KEY — surfaced + removed separately
-        // (clear_hypershift_hold) and filtered OUT of the shifted list, so skip it to keep indices aligned.
-        let is_hold_key = hypershift && r.layer.is_some() && r.action == Action::Noop;
-        if r.layer.is_some() == hypershift && !is_hold_key {
-            if seen == n {
-                return remove_gui_rule(i);
-            }
-            seen += 1;
-        }
-    }
-    Err("no such GUI rule in that tier".into())
+    remove_rule_in(&BindStore::Every, n, hypershift)
 }
 
-/// Reorder: move the `n`-th GUI-authored rule of a tier by `dir` (-1 = up / earlier, +1 = down /
-/// later) among its tier siblings, then save. Uses the SAME tier-index mapping as
-/// [`remove_gui_rule_in_tier`] (the hold-key Noop is filtered out so `n` lines up with the row
-/// index). A move past either end is a CLAMPED no-op (not an error). Order is the display order, so
-/// this is purely how a user ARRANGES their binds — it never changes what fires (each trigger is its
-/// own rule), it just rewrites the row sequence in `gui.rules.toml`.
+/// Move the `n`-th every-profile rule of a tier. See [`move_rule_in`].
 pub fn move_gui_rule_in_tier(n: usize, hypershift: bool, dir: i32) -> Result<(), String> {
-    let mut rules = try_load_gui_rules()?;
-    // flat-vec indices of this tier's rows, in display order (hold-key excluded, exactly as the
-    // remover/inverse do — so swapping among them matches what the list shows).
-    let tier: Vec<usize> = rules
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| {
-            let is_hold_key = hypershift && r.layer.is_some() && r.action == Action::Noop;
-            r.layer.is_some() == hypershift && !is_hold_key
-        })
-        .map(|(i, _)| i)
-        .collect();
-    if n >= tier.len() {
-        return Err("no such GUI rule in that tier".into());
-    }
-    let target = n as i32 + dir;
-    if target < 0 || target as usize >= tier.len() {
-        return Ok(()); // clamped at the ends — a no-op
-    }
-    // swap the two tier rows' FLAT positions: other-tier rows keep their place, and because the
-    // display follows flat order, the n-th and target-th tier rows exchange in the list.
-    rules.swap(tier[n], tier[target as usize]);
-    save_gui_rules(&rules)
+    move_rule_in(&BindStore::Every, n, hypershift, dir)
 }
 
-/// Fetch a clone of the `n`-th GUI-authored rule of a tier (base vs hypershift) — the inverse lookup
-/// of [`remove_gui_rule_in_tier`], so an editor opening on a row can read its real trigger + action.
-/// Skips the hold-key Noop activator exactly as the remover does, so `n` lines up with the row index.
+/// The `n`-th every-profile rule of a tier. See [`rule_in`].
 pub fn gui_rule_in_tier(n: usize, hypershift: bool) -> Option<Rule> {
-    let rules = load_gui_rules();
-    let mut seen = 0usize;
-    for r in &rules {
-        let is_hold_key = hypershift && r.layer.is_some() && r.action == Action::Noop;
-        if r.layer.is_some() == hypershift && !is_hold_key {
-            if seen == n {
-                return Some(r.clone());
-            }
-            seen += 1;
-        }
-    }
-    None
+    rule_in(&BindStore::Every, n, hypershift)
 }
 
-/// Edit the `n`-th GUI-authored rule of a tier IN PLACE — overwrite its trigger + action, then save.
-/// Pairs with [`gui_rule_in_tier`] (same indexing) for inline rule editing: unlike [`add_gui_rule`]
-/// (which keys off the trigger), this targets the exact row, so a TRIGGER change rebinds that one rule
-/// without leaving the original behind or stacking a duplicate.
-pub fn edit_gui_rule_in_tier(
-    n: usize,
-    hypershift: bool,
-    trigger: Trigger,
-    action: Action,
-) -> Result<(), String> {
-    let mut rules = try_load_gui_rules()?;
-    let mut seen = 0usize;
-    let mut target: Option<usize> = None;
-    for (i, r) in rules.iter().enumerate() {
-        let is_hold_key = hypershift && r.layer.is_some() && r.action == Action::Noop;
-        if r.layer.is_some() == hypershift && !is_hold_key {
-            if seen == n {
-                target = Some(i);
-                break;
-            }
-            seen += 1;
-        }
-    }
-    let Some(i) = target else {
-        return Err("no such GUI rule in that tier".into());
-    };
-    rules[i].trigger = trigger;
-    rules[i].action = action;
-    save_gui_rules(&rules)
+/// Overwrite the `n`-th every-profile rule of a tier. See [`edit_rule_in`].
+pub fn edit_gui_rule_in_tier(n: usize, hypershift: bool, trigger: Trigger, action: Action) -> Result<(), String> {
+    edit_rule_in(&BindStore::Every, n, hypershift, trigger, action)
 }
 
 /// The `HyperShift` HOLD KEY — the control you hold to REACH the second layer. Stored as a `Noop` rule
@@ -1891,6 +1908,16 @@ pub fn parse_trigger(spec: &str) -> Result<Trigger, String> {
             Ok(input(0x07, usage))
         }
         "mouse" => {
+            let wheel = match body.to_ascii_lowercase().as_str() {
+                "wheel-up" | "wheelup" => Some(crate::controls::WHEEL_UP),
+                "wheel-down" | "wheeldown" => Some(crate::controls::WHEEL_DOWN),
+                "tilt-left" | "wheel-left" => Some(crate::controls::WHEEL_LEFT),
+                "tilt-right" | "wheel-right" => Some(crate::controls::WHEEL_RIGHT),
+                _ => None,
+            };
+            if let Some(usage) = wheel {
+                return Ok(input(crate::controls::WHEEL_PAGE, usage));
+            }
             let usage = match body.to_ascii_lowercase().as_str() {
                 "left" => 1,
                 "right" => 2,
@@ -1901,7 +1928,7 @@ pub fn parse_trigger(spec: &str) -> Result<Trigger, String> {
                     .parse::<u16>()
                     .ok()
                     .filter(|u| (1..=32).contains(u))
-                    .ok_or_else(|| format!("'{body}' is not a mouse button: 1..32, left, right, middle, back, forward"))?,
+                    .ok_or_else(|| format!("'{body}' is not a mouse button: 1..32, left, right, middle, back, forward, wheel-up, wheel-down, tilt-left, tilt-right"))?,
             };
             Ok(input(0x09, usage))
         }
@@ -3255,6 +3282,67 @@ mod tests {
         assert_eq!(loaded[1].layer.as_deref(), Some("hypershift"));
         remove_gui_rule(0).unwrap();
         assert_eq!(load_gui_rules().len(), 1);
+    }
+
+    /// A mouse wheel is bindable by name: each direction is its own control, named in the list and
+    /// round-tripped by its spec (#36).
+    #[test]
+    fn the_wheel_parses_and_names_as_four_controls() {
+        use crate::controls::{control_label, wheel_usage, WHEEL_DOWN, WHEEL_LEFT, WHEEL_PAGE, WHEEL_RIGHT, WHEEL_UP};
+        let pid = Some(crate::registry::CanonicalPid::of(0x00AB));
+        for (spec, usage, name) in [
+            ("mouse:wheel-up@00ab", WHEEL_UP, "Wheel up"),
+            ("mouse:wheel-down@00ab", WHEEL_DOWN, "Wheel down"),
+            ("mouse:tilt-left@00ab", WHEEL_LEFT, "Tilt left"),
+            ("mouse:tilt-right@00ab", WHEEL_RIGHT, "Tilt right"),
+        ] {
+            assert_eq!(parse_trigger(spec).unwrap(), Trigger::Input { page: WHEEL_PAGE, usage, pid }, "{spec}");
+            assert_eq!(control_label(WHEEL_PAGE, usage), name);
+            assert_eq!(parse_trigger(&format!("input:0x{WHEEL_PAGE:x}/0x{usage:x}@00ab")).unwrap(), Trigger::Input { page: WHEEL_PAGE, usage, pid });
+        }
+        assert_eq!(wheel_usage(true, 120), Some(WHEEL_UP));
+        assert_eq!(wheel_usage(true, -15), Some(WHEEL_DOWN), "a high-resolution notch still counts");
+        assert_eq!(wheel_usage(false, 120), Some(WHEEL_RIGHT));
+        assert_eq!(wheel_usage(false, -120), Some(WHEEL_LEFT));
+        assert_eq!(wheel_usage(true, 0), None);
+    }
+
+    /// A bind authored while a profile is active belongs to that profile: it lands in the
+    /// profile's sidecar, is live only while the profile is active, and every-profile binds stay
+    /// in `gui.rules.toml` (#37).
+    #[test]
+    fn new_binds_belong_to_the_active_profile() {
+        let _g = cwd_guard();
+        let key = |usage| Trigger::Input { page: 0x09, usage, pid: Some(crate::registry::CanonicalPid::of(0x00B9)) };
+        crate::profile::set_active("");
+        assert_eq!(BindStore::for_new_binds(), BindStore::Every, "no profile active: every profile");
+
+        crate::profile::Profile { name: "Desktop".into(), ..Default::default() }.save().unwrap();
+        crate::profile::set_active("Desktop");
+        let store = BindStore::for_new_binds();
+        assert_eq!(store, BindStore::Profile("Desktop".into()));
+        add_rule_in(&store, key(2), build_action("key", "d"), false).unwrap();
+        add_rule_in(&BindStore::Every, key(3), build_action("key", "e"), false).unwrap();
+
+        assert_eq!(load_rules_in(&store).len(), 1, "the profile's own bind is in its sidecar");
+        assert_eq!(load_gui_rules().len(), 1, "and gui.rules holds only the every-profile one");
+        let live = |active: &str| {
+            crate::profile::set_active(active);
+            crate::controls::load_rule_sidecars().into_iter().map(|r| r.trigger).collect::<Vec<_>>()
+        };
+        let on_desktop = live("Desktop");
+        assert!(on_desktop.contains(&key(2)) && on_desktop.contains(&key(3)), "both live on Desktop");
+        crate::profile::Profile { name: "Game".into(), ..Default::default() }.save().unwrap();
+        let on_game = live("Game");
+        assert!(!on_game.contains(&key(2)), "Desktop's bind is not live on another profile");
+        assert!(on_game.contains(&key(3)), "an every-profile bind is");
+
+        crate::profile::set_active("Desktop");
+        edit_rule_in(&store, 0, false, key(4), build_action("key", "f")).unwrap();
+        assert_eq!(rule_in(&store, 0, false).map(|r| r.trigger), Some(key(4)));
+        remove_rule_in(&store, 0, false).unwrap();
+        assert_eq!(tier_len_in(&store, false), 0);
+        crate::profile::set_active("");
     }
 
     /// `remove_gui_rule_in_tier` removes the n-th rule of the correct tier even when base + hyper

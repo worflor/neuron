@@ -211,7 +211,8 @@ export struct RuleRow {
     action: string,     // Action::describe()
     layer: string,      // "base" | "hypershift" | ""
     kind: string,       // "input" | "gesture" | "radial" | "app" | "mic" | "hold" | "cast"
-    removable: bool,    // GUI-authored (gui.rules.toml) -> deletable; toml-sourced -> read-only
+    removable: bool,    // authored on the bind page -> editable; toml-sourced -> read-only
+    every: bool,        // lives on every profile, shown while a profile is active
 }
 
 // A saved profile card. The captured values ride as separate readout fields (data as the hero,

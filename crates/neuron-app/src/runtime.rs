@@ -1389,16 +1389,24 @@ impl AppRuntime {
         (base, hyper)
     }
 
-    /// Spine `Rule`s assembled from the same sources as live dispatch, excluding GUI-authored rows
-    /// that the editor appends separately as removable UI entries.
+    /// Spine `Rule`s assembled from the same sources as live dispatch, excluding the authored binds
+    /// (the active profile's and every profile's) that the editor appends as its editable rows.
     pub fn spine_rules(&self) -> Vec<Rule> {
-        // Scoped to the active profile by the loader, so this list shows the binds that are
-        // actually live right now — not every profile's binds at once.
-        let sidecars =
-            neuron::controls::load_rule_sidecars_except(neuron::controls::GUI_RULES_FILE);
+        let sidecars = neuron::controls::load_provenance_sidecars();
         neuron::controls::build_runtime_from(&self.bindings, &self.cast, &self.app_rules, &sidecars)
             .engine
             .to_rules()
+    }
+
+    /// Every live rule: [`Self::spine_rules`] plus the authored binds (the active profile's and
+    /// every profile's).
+    pub fn live_rules(&self) -> Vec<Rule> {
+        let mut rules = self.spine_rules();
+        if let Some(p) = crate::editor::BindStore::active_profile() {
+            rules.extend(crate::editor::load_rules_in(&p));
+        }
+        rules.extend(crate::editor::load_gui_rules());
+        rules
     }
 
     // ── profiles ─────────────────────────────────────────────────────────

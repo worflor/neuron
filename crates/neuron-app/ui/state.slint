@@ -602,6 +602,8 @@ export global State {
     // Set a device's badge: (pid hex, emblem key or "" for automatic, name or "" for automatic).
     callback badge-set(string, string, string);
     in-out property <bool> bind-hypershift: false;    // author this on the HyperShift layer
+    in-out property <bool> bind-every-profile: false; // author this on every profile, not the active one
+    in-out property <bool> bind-add-open: false;      // the bind page's inline "+ bind a control" is open
     // DUPLICATE-TRIGGER honesty: set by glue at capture time when the captured trigger is ALREADY
     // claimed by another rule on the SAME layer (base vs HyperShift). The live dispatch runs EVERY
     // matching rule (executor resolves all, not first-wins), so a second bind doesn't replace — both
