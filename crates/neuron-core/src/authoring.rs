@@ -3300,11 +3300,26 @@ mod tests {
             assert_eq!(control_label(WHEEL_PAGE, usage), name);
             assert_eq!(parse_trigger(&format!("input:0x{WHEEL_PAGE:x}/0x{usage:x}@00ab")).unwrap(), Trigger::Input { page: WHEEL_PAGE, usage, pid });
         }
-        assert_eq!(wheel_usage(true, 120), Some(WHEEL_UP));
-        assert_eq!(wheel_usage(true, -15), Some(WHEEL_DOWN), "a high-resolution notch still counts");
-        assert_eq!(wheel_usage(false, 120), Some(WHEEL_RIGHT));
-        assert_eq!(wheel_usage(false, -120), Some(WHEEL_LEFT));
+        assert_eq!(wheel_usage(true, 1), Some(WHEEL_UP));
+        assert_eq!(wheel_usage(true, -2), Some(WHEEL_DOWN));
+        assert_eq!(wheel_usage(false, 1), Some(WHEEL_RIGHT));
+        assert_eq!(wheel_usage(false, -1), Some(WHEEL_LEFT));
         assert_eq!(wheel_usage(true, 0), None);
+    }
+
+    /// A wheel counts whole notches: a high-resolution wheel's small steps add up to one, a fast
+    /// flick of several notches counts each, and turning back drops the part-notch (#36).
+    #[test]
+    fn a_wheel_counts_whole_notches() {
+        let mut w = crate::controls::WheelAccum::new();
+        let small: Vec<i32> = (0..8).map(|_| w.add(15)).collect();
+        assert_eq!(small, [0, 0, 0, 0, 0, 0, 0, 1], "eight steps of 15 are one notch");
+        assert_eq!(w.add(360), 3);
+        assert_eq!(w.add(-120), -1);
+        assert_eq!(w.add(90), 0);
+        assert_eq!(w.add(-60), 0, "turning back drops the part-notch");
+        assert_eq!(w.add(-60), -1);
+        assert_eq!(w.add(0), 0);
     }
 
     /// A bind authored while a profile is active belongs to that profile: it lands in the

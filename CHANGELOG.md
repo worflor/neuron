@@ -1,5 +1,10 @@
 # changelog
 
+## unreleased
+
+### fixed
+- **wheel binds.** on a smooth-scrolling wheel a bind fired several times a notch. it fires once per notch now. with two mice, a scroll goes to the one in your hand, so binding one mouse's wheel leaves the other's alone. (#36)
+
 ## 0.2.1 · 2026-12-08
 lots more hardening. i went over the edges of neuron again: updates, imports, links, macros and the servers games talk to. it also has a new typeface, and notes that can show you where things are.
 

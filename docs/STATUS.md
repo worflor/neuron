@@ -8,7 +8,7 @@
 - **Linux:** the app and CLI build from source and haven't run on Razer hardware yet. **macOS:** no backend.
 - **Got different hardware?** press **check** on its row, then **report**, or [collect evidence yourself](reference/COMPATIBILITY-LAB.md#try-it-yourself).
 
-The current downloadable release is [v0.2.0](https://github.com/worflor/neuron/releases/tag/v0.2.0), published 2026-12-02 (Windows and Linux CI passed, checksums, the signed update manifest and the installer's provenance attestation verified). This page tracks v0.2.0 alongside current `main` ([`CHANGELOG.md`](../CHANGELOG.md)).
+The current downloadable release is [v0.2.1](https://github.com/worflor/neuron/releases/tag/v0.2.1), published 2026-12-09 (Windows and Linux CI passed, the installer's checksum and provenance attestation verified). This page tracks v0.2.1 alongside current `main` ([`CHANGELOG.md`](../CHANGELOG.md)).
 
 The Compatibility Lab inventories a machine's HID collections into a report you can read before sharing; it was checked against 30 collections across six Windows device groups. [How the Lab works](reference/COMPATIBILITY-LAB.md).
 
@@ -75,6 +75,13 @@ got one of these, or something else? press **check** on its row for a read-only 
 For device-write evidence and feature gates, see the [README ledger](../README.md#honesty-proven-gated-absent). Something marked solid breaks? [file it](https://github.com/worflor/neuron/issues) with the device and the steps.
 
 ## Current engineering checks
+
+v0.2.1 (2026-12-09): `./validate.ps1 -Mode full -Locked` passed locally, and the Windows and Linux
+CI jobs passed on the tagged commit. The release draft's installer matched `SHA256SUMS.txt` and
+`gh attestation verify` accepted it. It was installed with its setup over an earlier 0.2.1 build;
+the installed app and CLI reported 0.2.1, found both attached Razer devices, listed the wheel
+controls, round-tripped a share code, and `neuron update check` saw v0.2.1 once published. The
+wheel binds (#36) and the BlackWidow V4 X Dynamic Lighting path (#23) are unverified on hardware.
 
 v0.2.0 (2026-12-02): `./validate.ps1 -Mode full -Locked` passed locally and in the release
 workflow on Windows, and the Linux CI job passed on the tagged commit. From the published release,

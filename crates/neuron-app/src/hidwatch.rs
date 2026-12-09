@@ -1041,7 +1041,7 @@ fn decode(
             let reassert = reassert_due(pid, &unit);
             crate::worker::spawn_detached("neuron-hidwatch-charge", move || {
                 let Some(_mutation) = begin_device_mutation() else { return };
-                if let Some((b, c)) = settle_charge(pid) { neuron::vitals::observe(pid, b, c, true) } else {
+                if let Some((b, c)) = settle_charge(pid, &unit) { neuron::vitals::observe(pid, b, c, true) } else {
                     neuron::vitals::mark_stale(pid);
                     if verbose() {
                         eprintln!("[hidwatch] pid={pid:04x}: charge settle read failed");
@@ -1435,7 +1435,7 @@ fn flush_batch(pid: u16, unit: &str, b: Batch) {
         }
         if let Some((_, v)) = b.scroll {
             // An unreadable count (asleep link) still cards the stage, on a track that ends at it.
-            let count = scroll_stage_count(pid).unwrap_or(v);
+            let count = scroll_stage_count(pid, unit).unwrap_or(v);
             if v <= count {
                 neuron::confirm::observe_scroll(pid, v, count);
             }
@@ -1448,10 +1448,10 @@ fn flush_batch(pid: u16, unit: &str, b: Batch) {
     }
 }
 
-/// The device's enabled scroll-stage count (`0x15/0x81`), or `None` when it has no such getter or
-/// does not answer.
-fn scroll_stage_count(pid: u16) -> Option<u32> {
-    let d = open_device(pid)?;
+/// The enabled scroll-stage count (`0x15/0x81`) of the unit that reported the stage, or `None`
+/// when that unit is gone, has no such getter, or does not answer.
+fn scroll_stage_count(pid: u16, unit: &str) -> Option<u32> {
+    let d = open_device_for_unit(pid, unit)?;
     if !d.def.supports(neuron::registry::Capability::SetScrollStage) {
         return None;
     }
@@ -1482,12 +1482,12 @@ fn read_battery(pid: u16) -> Option<(u8, bool)> {
     Some((b, c))
 }
 
-/// After a `05 0c` poke, poll the charge state until it's STABLE (two identical reads) or a cap
+/// After a `05 0c` poke from `unit`, poll its charge state until it's STABLE (two identical reads) or a cap
 /// elapses, reusing ONE open handle — so the card lands as soon as the device latches (snappy) without
 /// trusting a fixed magic delay (reliable on slow-latching firmware). Cap: `NEURON_CHARGE_SETTLE_MS`
 /// (default 150, min 50).
-fn settle_charge(pid: u16) -> Option<(u8, bool)> {
-    let d = open_device(pid)?;
+fn settle_charge(pid: u16, unit: &str) -> Option<(u8, bool)> {
+    let d = open_device_for_unit(pid, unit)?;
     let cap_ms = std::env::var("NEURON_CHARGE_SETTLE_MS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
@@ -1991,12 +1991,44 @@ mod tests {
         assert!(source.asked().is_empty());
 
         fulfill_button(NAGA_PID, &source.info.path, button_intent(0x52).unwrap());
-        assert!(first.asked().is_empty());
+        assert!(first.asked().is_empty(), "the other unit was asked {:?}", first.asked());
         let requests = source.asked();
         assert_eq!(requests.first(), Some(&(0x00, 0x84)));
         let write = requests.iter().position(|cmd| *cmd == (0x04, 0x05)).unwrap();
         // The unchanged Y axis fails read-back, without publishing to the shared confirmation sink.
         assert!(requests[write + 1..].contains(&(0x04, 0x85)));
+    }
+
+    /// A scroll stage or wake from one of two same-model mice reads its count and charge from
+    /// that mouse, and a report with no unit reads nothing.
+    #[test]
+    fn stage_count_and_charge_read_the_unit_that_reported() {
+        use neuron::transport::{install_backend, mock::{MockBackend, MockDevice}};
+
+        let _cwd = crate::testsupport::cwd_guard("reporting_unit_reads");
+        let _serial = neuron::transport::mock::test_lock().lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut backend = MockBackend::new();
+        let mut add = |unit| {
+            let mut device = MockDevice::razer(NAGA_PID, "Naga V2 Pro")
+                .answering(0x15, 0x81, &[0x01, 0x02])
+                .answering(0x07, 0x80, &[0, 200])
+                .answering(0x07, 0x84, &[0, 0]);
+            device.info.path = DevicePath::from_str_for_tests(&format!(r"\\?\hid#vid_1532&pid_00a8&mi_02#{unit}"));
+            device.info.usage_page = 1;
+            device.info.usage = 2;
+            backend.with(device)
+        };
+        let first = add("reporting-first");
+        let source = add("reporting-source");
+        let _installed = install_backend(Arc::new(backend));
+
+        assert_eq!(scroll_stage_count(NAGA_PID, ""), None);
+        let unit = neuron::transport::path_instance(&source.info.path.as_os_str().to_string_lossy());
+        let _ = scroll_stage_count(NAGA_PID, &unit);
+        let _ = settle_charge(NAGA_PID, &unit);
+        assert!(first.asked().is_empty(), "the other unit was asked {:?}", first.asked());
+        assert!(!source.asked().is_empty(), "the reporting unit is the one read");
     }
 
     /// Deferred-button classification: plate keys become bindable macro-page hits, the cycle

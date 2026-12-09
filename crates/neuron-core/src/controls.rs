@@ -107,10 +107,42 @@ pub const WHEEL_DOWN: u16 = 1;
 pub const WHEEL_LEFT: u16 = 2;
 pub const WHEEL_RIGHT: u16 = 3;
 
-/// The wheel control one Raw Input or hook event names: `vertical` for the scroll axis, `delta`
-/// its signed amount (positive is up, or right for a tilt). `None` for a zero delta.
+/// One wheel notch in the units Windows reports (`WHEEL_DELTA`).
+pub const WHEEL_NOTCH: i32 = 120;
+
+/// One wheel axis's travel in whole notches. A high-resolution wheel reports a notch as several
+/// smaller deltas: the remainder carries until it makes a notch, and a change of direction drops it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WheelAccum {
+    rest: i32,
+}
+
+impl WheelAccum {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { rest: 0 }
+    }
+
+    /// Add one event's `delta`; returns the signed number of notches it completes.
+    pub fn add(&mut self, delta: i16) -> i32 {
+        let d = i32::from(delta);
+        if d == 0 {
+            return 0;
+        }
+        if self.rest.signum() == -d.signum() {
+            self.rest = 0;
+        }
+        self.rest += d;
+        let notches = self.rest / WHEEL_NOTCH;
+        self.rest -= notches * WHEEL_NOTCH;
+        notches
+    }
+}
+
+/// The wheel control a movement names: `vertical` for the scroll axis, `delta` its signed amount
+/// (positive is up, or right for a tilt). `None` for zero.
 #[must_use]
-pub fn wheel_usage(vertical: bool, delta: i16) -> Option<u16> {
+pub fn wheel_usage(vertical: bool, delta: i32) -> Option<u16> {
     match (vertical, delta.signum()) {
         (_, 0) => None,
         (true, 1) => Some(WHEEL_UP),
@@ -3474,6 +3506,10 @@ pub(crate) mod win {
             let mut hid_paths: std::collections::HashMap<isize, String> = std::collections::HashMap::new();
             // The same for keyboards and mice, whose held state lives in `down_sets`.
             let mut kbm_paths: std::collections::HashMap<isize, String> = std::collections::HashMap::new();
+            let mut wheel_rest: std::collections::HashMap<(String, bool), super::WheelAccum> =
+                std::collections::HashMap::new();
+            // The mouse last reported to the interceptor as active, and when.
+            let mut pointer_seen: (isize, Option<Instant>) = (0, None);
             let analog_epoch = Instant::now();
             let mut down_sets: std::collections::HashMap<String, (super::Stream, Vec<(u16, u16)>)> =
                 std::collections::HashMap::new();
@@ -3815,6 +3851,20 @@ pub(crate) mod win {
                                     RIM_TYPEMOUSE => {
                                         let flags =
                                             ri.data.mouse.Anonymous.Anonymous.usButtonFlags;
+                                        // Any movement, click or scroll that reached the desktop
+                                        // marks its mouse active, so a scroll the hook must
+                                        // attribute goes to the mouse in hand. Plain motion
+                                        // reports on a change of mouse or every 10 ms.
+                                        let now = Instant::now();
+                                        if flags != 0
+                                            || pointer_seen.0 != hdev
+                                            || pointer_seen.1.is_none_or(|at| now.duration_since(at) >= Duration::from_millis(10))
+                                        {
+                                            let path = kbm_paths.get(&hdev).cloned().unwrap_or_else(|| device_path(hdev));
+                                            let raw_pid = u16::from_str_radix(&pid_from_path(&path), 16).unwrap_or(0);
+                                            crate::intercept::on_raw_pointer(raw_pid);
+                                            pointer_seen = (hdev, Some(now));
+                                        }
                                         if flags != 0 {
                                             // (down-bit, up-bit, button number) for buttons 1..=5
                                             const BTN: [(u16, u16, u16); 5] = [
@@ -3885,20 +3935,23 @@ pub(crate) mod win {
                                                 }
                                             }
                                             // A wheel notch or tilt: one press and release of its
-                                            // wheel control. usButtonData is the signed delta.
+                                            // wheel control per whole notch. usButtonData is the
+                                            // signed delta.
                                             const RI_MOUSE_WHEEL: u16 = 0x0400;
                                             const RI_MOUSE_HWHEEL: u16 = 0x0800;
                                             let delta = ri.data.mouse.Anonymous.Anonymous.usButtonData as i16;
-                                            let wheel = if flags & RI_MOUSE_WHEEL != 0 {
-                                                super::wheel_usage(true, delta)
+                                            let axis = if flags & RI_MOUSE_WHEEL != 0 {
+                                                Some(true)
                                             } else if flags & RI_MOUSE_HWHEEL != 0 {
-                                                super::wheel_usage(false, delta)
+                                                Some(false)
                                             } else {
                                                 None
                                             };
-                                            if let Some(usage) = wheel {
-                                                let raw_pid = u16::from_str_radix(&pid_from_path(&path), 16).unwrap_or(0);
-                                                crate::intercept::on_raw_wheel(usage, raw_pid);
+                                            let notches = axis.map_or(0, |vertical| {
+                                                wheel_rest.entry((path.clone(), vertical)).or_default().add(delta)
+                                            });
+                                            let wheel = axis.and_then(|vertical| super::wheel_usage(vertical, notches));
+                                            for usage in std::iter::repeat_n(wheel, notches.unsigned_abs() as usize).flatten() {
                                                 let key = (super::WHEEL_PAGE, usage);
                                                 for down in [true, false] {
                                                     if down {

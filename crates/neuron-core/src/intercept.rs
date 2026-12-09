@@ -213,6 +213,13 @@ impl Interceptor {
         if let Some(&(pid, to)) = self.taken.get(&physkey) {
             return Some(Taken { pid, to, first: false });
         }
+        let (pid, to) = self.claim(physkey)?;
+        self.taken.insert(physkey, (pid, to));
+        Some(Taken { pid, to, first: true })
+    }
+
+    /// The device that would take a press of `physkey` now, and what it becomes; `None` passes it.
+    fn claim(&self, physkey: u16) -> Option<(crate::registry::CanonicalPid, KeyOut)> {
         let remaps = self.by_scancode.get(&physkey)?;
         let shifted = self.held.and_then(|held| {
             remaps.iter().find_map(|r| match r.to {
@@ -220,19 +227,17 @@ impl Interceptor {
                 _ => None,
             })
         });
-        let (pid, to) = match shifted {
-            Some(pid) => (pid, KeyOut::Swallow),
+        match shifted {
+            Some(pid) => Some((pid, KeyOut::Swallow)),
             None => {
                 let pid = self.attribute(physkey)?;
                 let to = remaps
                     .iter()
                     .find(|r| r.pid == pid && !matches!(r.to, KeyOut::SwallowWhileHeld(_)))?
                     .to;
-                (pid, to)
+                Some((pid, to))
             }
-        };
-        self.taken.insert(physkey, (pid, to));
-        Some(Taken { pid, to, first: true })
+        }
     }
 
     /// Stand down: release every taken key, as `(physkey, taken)`.
@@ -841,9 +846,43 @@ pub fn on_raw_mouse(button: u16, down: bool, pid: u16) {
     on_raw_keyboard(mouse_physkey(button), down, pid);
 }
 
-/// The Raw-Input reader's call for a wheel notch or tilt that reached the desktop.
-pub fn on_raw_wheel(usage: u16, pid: u16) {
-    on_raw_keyboard(wheel_physkey(usage), true, pid);
+/// The Raw-Input reader's call for any mouse movement, click or scroll that reached the desktop:
+/// `pid` becomes the active mouse that a hooked scroll or click is attributed to.
+pub fn on_raw_pointer(pid: u16) {
+    on_raw_keyboard(MOUSE_PHYSKEY_BASE, true, pid);
+}
+
+/// The scroll the hook has claimed so far, per axis (`[vertical, horizontal]`).
+#[cfg_attr(not(windows), allow(dead_code))]
+static HOOK_WHEEL: Mutex<[crate::controls::WheelAccum; 2]> =
+    Mutex::new([crate::controls::WheelAccum::new(); 2]);
+
+/// The HOOK's decision for one wheel event. A claimed direction takes every event, so no part of
+/// a notch scrolls the app underneath; its bind gets a press and release per whole notch.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn hook_wheel(vertical: bool, delta: i16, injected: bool) -> bool {
+    let Some(usage) = crate::controls::wheel_usage(vertical, i32::from(delta)) else { return false };
+    let physkey = wheel_physkey(usage);
+    {
+        let state = EDGE_TRANSITION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if injected || state.disarming || standing_down() || !crate::action::input_armed() {
+            return false;
+        }
+        let claimed = CORE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|c| c.claim(physkey).is_some());
+        if !claimed {
+            return false;
+        }
+    }
+    let notches = HOOK_WHEEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[usize::from(!vertical)].add(delta);
+    for _ in 0..notches.unsigned_abs() {
+        hook_edge(physkey, true, false);
+        hook_edge(physkey, false, false);
+    }
+    true
 }
 
 // ── the platform boundary: everything OS-specific lives in ONE place, `mod sys` ────────────────
@@ -988,19 +1027,14 @@ mod sys {
                         return 1; // swallow: the click never reaches the app underneath.
                     }
                 }
-                // A wheel notch or tilt is a press and its release at once. The release always
-                // runs, so a taken notch never stays held.
-                let wheel = match wparam as u32 {
-                    WM_MOUSEWHEEL => crate::controls::wheel_usage(true, (ms.mouseData >> 16) as i16),
-                    WM_MOUSEHWHEEL => crate::controls::wheel_usage(false, (ms.mouseData >> 16) as i16),
+                let vertical = match wparam as u32 {
+                    WM_MOUSEWHEEL => Some(true),
+                    WM_MOUSEHWHEEL => Some(false),
                     _ => None,
                 };
-                if let Some(usage) = wheel {
-                    let physkey = super::wheel_physkey(usage);
-                    let injected = ms.flags & LLMHF_INJECTED != 0;
-                    let taken = hook_edge(physkey, true, injected);
-                    hook_edge(physkey, false, injected);
-                    if taken {
+                if let Some(vertical) = vertical {
+                    let delta = (ms.mouseData >> 16) as i16;
+                    if super::hook_wheel(vertical, delta, ms.flags & LLMHF_INJECTED != 0) {
                         return 1; // swallow: the scroll never reaches the app underneath.
                     }
                 }
@@ -1323,6 +1357,23 @@ mod tests {
         assert_eq!(i.on_edge(wheel_physkey(WHEEL_UP), false), Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true }));
         assert_eq!(i.on_edge(wheel_physkey(WHEEL_DOWN), true), None, "the unbound direction scrolls");
         assert_ne!(wheel_physkey(WHEEL_UP), mouse_physkey(4), "wheel and buttons never share a physkey");
+    }
+
+    /// With two mice, a scroll goes to the mouse that moved last: moving the other mouse hands
+    /// its scroll back to the app, and a pure claim check takes nothing (#36).
+    #[test]
+    fn a_scroll_follows_the_mouse_that_moved_last() {
+        use crate::controls::WHEEL_UP;
+        let other = crate::registry::CanonicalPid::of(0x0099);
+        let mut i = Interceptor::new();
+        i.set_remaps([Remap { pid: naga(), from: wheel_physkey(WHEEL_UP), to: KeyOut::Swallow }]);
+        i.observe(MOUSE_PHYSKEY_BASE, naga(), 10);
+        assert_eq!(i.claim(wheel_physkey(WHEEL_UP)), Some((naga(), KeyOut::Swallow)));
+        assert!(i.taken.is_empty(), "checking a claim takes nothing");
+        i.observe(MOUSE_PHYSKEY_BASE, other, 20);
+        assert_eq!(i.claim(wheel_physkey(WHEEL_UP)), None, "the other mouse's scroll passes");
+        i.observe(MOUSE_PHYSKEY_BASE, naga(), 30);
+        assert_eq!(i.claim(wheel_physkey(WHEEL_UP)), Some((naga(), KeyOut::Swallow)));
     }
 
     #[test]
