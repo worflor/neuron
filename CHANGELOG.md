@@ -1,6 +1,7 @@
 # changelog
 
-## unreleased
+## 0.2.2 · 2026-12-09
+wheel fixes. smooth-scrolling wheels and two-mouse setups bind properly now, and a bind can let its control through.
 
 ### new
 - **let it through.** a bind on a key, button or wheel can let the original reach the app too: **original** in the bind editor, or `--pass-through` in the CLI. a wheel that steps DPI or volume keeps scrolling. (#36)

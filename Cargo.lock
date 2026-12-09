@@ -3510,7 +3510,7 @@ dependencies = [
 
 [[package]]
 name = "neuron"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3537,7 +3537,7 @@ dependencies = [
 
 [[package]]
 name = "neuron-app"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3564,7 +3564,7 @@ dependencies = [
 
 [[package]]
 name = "neuron-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3579,7 +3579,7 @@ dependencies = [
 
 [[package]]
 name = "neuron-host"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "ctor 0.2.9",
@@ -3594,7 +3594,7 @@ dependencies = [
 
 [[package]]
 name = "neuron-testkit"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "flate2",

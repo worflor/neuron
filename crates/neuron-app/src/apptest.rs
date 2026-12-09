@@ -3223,6 +3223,21 @@ fn the_real_release_notes_draw_in_the_update_drawer() {
     // a short window: the notes give way before the footer does, and the wheel reaches the rest
     app.window().set_size(slint::LogicalSize::new(1240.0, 520.0));
     let top = frame("update-real-notes-short");
+    let (_, _, _, view) = crate::uifit::rect_within(app.window(), "upd-drawer", "UpdateDrawer::scroll").expect("the notes' viewport is drawn");
+    let (_, _, _, notes) = crate::uifit::rect_within(app.window(), "upd-drawer", "UpdateDrawer::notes").expect("the notes are drawn");
+    // a short release fits whole; the wheel is then checked on the longest recent one
+    let top = if notes > view + 1.0 {
+        top
+    } else {
+        let long = neuron::update::notes::parse(changelog)
+            .into_iter()
+            .take(4)
+            .max_by_key(|r| crate::updater::rows(r).len())
+            .expect("the changelog has a release");
+        st.set_update_notes(crate::updater::note_rows(&crate::updater::rows(&long)));
+        st.set_update_media(crate::updater::note_media(&crate::updater::local_media(&long, &repo)));
+        frame("update-long-notes-short")
+    };
     // the drawer hangs under the pill at the window's right
     let at = slint::LogicalPosition::new(1000.0, 300.0);
     for _ in 0..40 {
