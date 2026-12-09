@@ -4228,6 +4228,11 @@ pub fn install(app: &AppWindow) -> SharedRt {
                         });
                         st.set_bind_trigger_label(label.into());
                         st.set_bind_trigger_badge(badge_view(c.pid));
+                        st.set_bind_can_pass(crate::editor::trigger_can_pass_through(&neuron::engine::Trigger::Input {
+                            page: c.page,
+                            usage: c.usage,
+                            pid: c.pid,
+                        }));
                         st.set_bind_trigger_ready(true);
                         // DUPLICATE-TRIGGER honesty: if another rule on the SAME target layer
                         // already claims this control, say so. The live executor RESOLVES + RUNS
@@ -4301,8 +4306,10 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 } else {
                     crate::editor::BindStore::for_new_binds()
                 };
-                match crate::editor::add_rule_in(&store, trigger, action, hyper) {
+                let pass_through = st.get_bind_pass_through() && crate::editor::trigger_can_pass_through(&trigger);
+                match crate::editor::add_rule_in(&store, trigger, action, hyper, pass_through) {
                     Ok(outcome) => {
+                        st.set_bind_pass_through(false);
                         sh.borrow_mut().rt.bindings = neuron::bindings::Bindings::load();
                         refresh_rules(&app, &sh);
                         crate::dispatch::request_reload();
@@ -4385,6 +4392,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     }
                 };
                 st.set_bind_trigger_label(label.into());
+                st.set_bind_can_pass(crate::editor::trigger_can_pass_through(&rule.trigger));
+                st.set_bind_pass_through(rule.pass_through);
                 st.set_bind_trigger_ready(true);
                 st.set_dup_trigger_note("".into()); // editing shows the rule's own wire — no clash note
                 // one editor owns the shared picker at a time — close the wedge / glyph / rhythm editors.
@@ -4435,8 +4444,10 @@ pub fn install(app: &AppWindow) -> SharedRt {
                         return;
                     },
                 };
-                match crate::editor::edit_rule_in(&store, n, hyper, trigger, action) {
+                let pass_through = st.get_bind_pass_through() && crate::editor::trigger_can_pass_through(&trigger);
+                match crate::editor::edit_rule_in(&store, n, hyper, trigger, action, pass_through) {
                     Ok(()) => {
+                        st.set_bind_pass_through(false);
                         sh.borrow_mut().rt.bindings = neuron::bindings::Bindings::load();
                         st.set_editing_rule(-1);
                         refresh_rules(&app, &sh);
@@ -4460,6 +4471,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 CAPTURED_CONTROL.with(|cell| *cell.borrow_mut() = None);
                 st.set_editing_rule(-1);
                 st.set_bind_trigger_ready(false);
+                st.set_bind_pass_through(false);
                 st.set_bind_trigger_label("—".into());
                 st.set_dup_trigger_note("".into());
                 st.set_status_line("edit cancelled".into());
@@ -9515,7 +9527,12 @@ pub fn refresh_rules(app: &AppWindow, sh: &SharedRt) {
             emblem: emblem.into(),
             device: device.into(),
             pid: trigger_pid(&r.trigger).into(),
-            action: r.action.describe().into(),
+            action: if r.pass_through {
+                format!("{} · passes through", r.action.describe())
+            } else {
+                r.action.describe()
+            }
+            .into(),
             layer: if r.layer.is_some() {
                 "hypershift"
             } else {

@@ -359,7 +359,7 @@ component WireEditor inherits Card {
         // where a new bind lives while a profile is active: that profile, or every profile
         if !root.editing && State.active-profile != "—" && State.active-profile != "" : HorizontalLayout {
             spacing: 10px;
-            VerticalLayout { alignment: center; Mono { text: "LIVES ON"; color: Theme.text-dim; } }
+            VerticalLayout { alignment: center; width: 64px; Mono { text: "LIVES ON"; color: Theme.text-dim; } }
             VerticalLayout {
                 alignment: center;
                 SplitToggle {
@@ -367,6 +367,22 @@ component WireEditor inherits Card {
                     index: State.bind-every-profile ? 1 : 0;
                     min-cell: 96px;
                     picked(i) => { State.bind-every-profile = (i == 1); }
+                }
+            }
+            Rectangle {}
+        }
+        // whether the bound key, click or scroll still reaches the app; letting it through also
+        // names the device exactly, where a blocked one is matched to the mouse in use
+        if State.bind-trigger-ready && State.bind-can-pass : HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout { alignment: center; width: 64px; Mono { text: "ORIGINAL"; color: Theme.text-dim; } }
+            VerticalLayout {
+                alignment: center;
+                SplitToggle {
+                    options: ["blocked", "passes through"];
+                    index: State.bind-pass-through ? 1 : 0;
+                    min-cell: 96px;
+                    picked(i) => { State.bind-pass-through = (i == 1); }
                 }
             }
             Rectangle {}
@@ -1395,6 +1411,8 @@ export component BindingsPanel inherits VerticalLayout {
                             clicked => {
                                 State.bind-hypershift = (root.view-layer == 1);
                                 State.bind-every-profile = false;
+                                State.bind-pass-through = false;
+                                State.bind-can-pass = false;
                                 State.bind-trigger-ready = false;
                                 State.bind-trigger-label = "—";
                                 State.bind-trigger-badge.pid = "";

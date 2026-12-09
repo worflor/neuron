@@ -2,6 +2,9 @@
 
 ## unreleased
 
+### new
+- **let it through.** a bind on a key, button or wheel can let the original reach the app too: **original** in the bind editor, or `--pass-through` in the CLI. a wheel that steps DPI or volume keeps scrolling. (#36)
+
 ### fixed
 - **wheel binds.** on a smooth-scrolling wheel a bind fired several times a notch. it fires once per notch now. with two mice, a scroll goes to the one in your hand, so binding one mouse's wheel leaves the other's alone. (#36)
 

@@ -1419,16 +1419,24 @@ pub fn tier_len_in(store: &BindStore, hypershift: bool) -> usize {
 
 /// Author one rule in `store`. Re-binding a trigger already bound in that store and tier replaces
 /// its action in place instead of stacking a duplicate.
-pub fn add_rule_in(store: &BindStore, trigger: Trigger, action: Action, hypershift: bool) -> Result<AddOutcome, String> {
+pub fn add_rule_in(
+    store: &BindStore,
+    trigger: Trigger,
+    action: Action,
+    hypershift: bool,
+    pass_through: bool,
+) -> Result<AddOutcome, String> {
     let mut rules = try_load_rules_in(store)?;
     if let Some(existing) = rules.iter_mut().find(|r| r.trigger == trigger && r.layer.is_some() == hypershift) {
         existing.action = action;
+        existing.pass_through = pass_through;
         let n = rules.len();
         save_rules_in(store, &rules)?;
         return Ok(AddOutcome::Replaced(n));
     }
     let mut rule = Rule::new(trigger, action);
     rule.layer = hypershift.then(|| "hypershift".to_string());
+    rule.pass_through = pass_through;
     rules.push(rule);
     let n = rules.len();
     save_rules_in(store, &rules)?;
@@ -1466,13 +1474,28 @@ pub fn rule_in(store: &BindStore, n: usize, hypershift: bool) -> Option<Rule> {
     tier_indices(&rules, hypershift).get(n).map(|&i| rules[i].clone())
 }
 
-/// Overwrite the trigger and action of the `n`-th row of a tier in `store`.
-pub fn edit_rule_in(store: &BindStore, n: usize, hypershift: bool, trigger: Trigger, action: Action) -> Result<(), String> {
+/// Overwrite the trigger, action and pass-through of the `n`-th row of a tier in `store`.
+pub fn edit_rule_in(
+    store: &BindStore,
+    n: usize,
+    hypershift: bool,
+    trigger: Trigger,
+    action: Action,
+    pass_through: bool,
+) -> Result<(), String> {
     let mut rules = try_load_rules_in(store)?;
     let i = *tier_indices(&rules, hypershift).get(n).ok_or("no such binding in that tier")?;
     rules[i].trigger = trigger;
     rules[i].action = action;
+    rules[i].pass_through = pass_through;
     save_rules_in(store, &rules)
+}
+
+/// Whether a bind on `trigger` blocks its control from the app unless told to let it through: a
+/// device-scoped key, middle/side button or wheel control.
+#[must_use]
+pub fn trigger_can_pass_through(trigger: &Trigger) -> bool {
+    crate::intercept::claim_for_rule(&Rule::new(trigger.clone(), Action::Noop)).is_some()
 }
 
 /// How [`add_gui_rule`] landed: appended fresh, or replaced an existing rule for the same trigger.
@@ -1486,7 +1509,7 @@ pub enum AddOutcome {
 
 /// Author one rule in the every-profile store. See [`add_rule_in`].
 pub fn add_gui_rule(trigger: Trigger, action: Action, hypershift: bool) -> Result<AddOutcome, String> {
-    add_rule_in(&BindStore::Every, trigger, action, hypershift)
+    add_rule_in(&BindStore::Every, trigger, action, hypershift, false)
 }
 
 /// Remove the every-profile rule at flat index `idx` (an index into [`load_gui_rules`]).
@@ -1516,7 +1539,8 @@ pub fn gui_rule_in_tier(n: usize, hypershift: bool) -> Option<Rule> {
 
 /// Overwrite the `n`-th every-profile rule of a tier. See [`edit_rule_in`].
 pub fn edit_gui_rule_in_tier(n: usize, hypershift: bool, trigger: Trigger, action: Action) -> Result<(), String> {
-    edit_rule_in(&BindStore::Every, n, hypershift, trigger, action)
+    let pass_through = rule_in(&BindStore::Every, n, hypershift).is_some_and(|r| r.pass_through);
+    edit_rule_in(&BindStore::Every, n, hypershift, trigger, action, pass_through)
 }
 
 /// The `HyperShift` HOLD KEY — the control you hold to REACH the second layer. Stored as a `Noop` rule
@@ -2301,6 +2325,7 @@ pub fn rule_json(index: usize, r: &Rule) -> serde_json::Value {
     serde_json::json!({
         "index": index,
         "layer": r.layer,
+        "pass_through": r.pass_through,
         "trigger": r.trigger,
         "action": r.action,
         "trigger_text": r.trigger.describe(),
@@ -2323,9 +2348,20 @@ pub fn store_add_rule(store: &RuleStore, trigger: Trigger, action: Action, layer
         store.save(&rules)?;
         return Ok(AddOutcome::Replaced(i));
     }
-    rules.push(Rule { trigger, action, layer });
+    rules.push(Rule { trigger, action, layer, pass_through: false });
     store.save(&rules)?;
     Ok(AddOutcome::Added(rules.len() - 1))
+}
+
+/// Set whether the rule at `index` lets its control through to the app.
+pub fn store_set_pass_through(store: &RuleStore, index: usize, pass_through: bool) -> Result<Rule, String> {
+    let mut rules = store.load()?;
+    let n = rules.len();
+    let r = rules.get_mut(index).ok_or_else(|| format!("no rule at index {index} ({n} rules)"))?;
+    r.pass_through = pass_through;
+    let edited = r.clone();
+    store.save(&rules)?;
+    Ok(edited)
 }
 
 /// Overwrite parts of the rule at `index`. `layer: Some(None)` moves it to the base layer.
@@ -3336,8 +3372,8 @@ mod tests {
         crate::profile::set_active("Desktop");
         let store = BindStore::for_new_binds();
         assert_eq!(store, BindStore::Profile("Desktop".into()));
-        add_rule_in(&store, key(2), build_action("key", "d"), false).unwrap();
-        add_rule_in(&BindStore::Every, key(3), build_action("key", "e"), false).unwrap();
+        add_rule_in(&store, key(2), build_action("key", "d"), false, false).unwrap();
+        add_rule_in(&BindStore::Every, key(3), build_action("key", "e"), false, false).unwrap();
 
         assert_eq!(load_rules_in(&store).len(), 1, "the profile's own bind is in its sidecar");
         assert_eq!(load_gui_rules().len(), 1, "and gui.rules holds only the every-profile one");
@@ -3353,7 +3389,7 @@ mod tests {
         assert!(on_game.contains(&key(3)), "an every-profile bind is");
 
         crate::profile::set_active("Desktop");
-        edit_rule_in(&store, 0, false, key(4), build_action("key", "f")).unwrap();
+        edit_rule_in(&store, 0, false, key(4), build_action("key", "f"), false).unwrap();
         assert_eq!(rule_in(&store, 0, false).map(|r| r.trigger), Some(key(4)));
         remove_rule_in(&store, 0, false).unwrap();
         assert_eq!(tier_len_in(&store, false), 0);

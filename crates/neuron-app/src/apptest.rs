@@ -909,6 +909,8 @@ fn binds_authored_on_a_profile_stay_on_it() {
     st.set_page(2);
     st.set_window_shown(true);
     st.set_bind_add_open(true);
+    st.set_bind_trigger_ready(true);
+    st.set_bind_can_pass(true);
     for width in [900.0, 1240.0] {
         app.window().set_size(slint::LogicalSize::new(width, 1400.0));
         app.show().expect("show the window");
@@ -919,6 +921,7 @@ fn binds_authored_on_a_profile_stay_on_it() {
         }
     }
     st.set_bind_add_open(false);
+    st.set_bind_trigger_ready(false);
 
     // editing the first every-profile row edits gui.rules, not the profile
     st.invoke_begin_edit_rule((n - 2) as i32, false);
@@ -938,6 +941,23 @@ fn binds_authored_on_a_profile_stay_on_it() {
     let rows = st.get_rules();
     let shown: Vec<_> = (0..rows.row_count()).map(|i| rows.row_data(i).unwrap().trigger.to_string()).collect();
     assert_eq!(st.get_editable_count(), 2, "{shown:?}");
+
+    // a bind told to let its control through stores that, says so on its row, and the choice
+    // resets for the next bind; editing it keeps the choice unless changed
+    st.set_bind_pass_through(true);
+    add(3, false);
+    assert!(!st.get_bind_pass_through(), "the choice resets after adding");
+    let other = BindStore::Profile("other".into());
+    assert!(crate::editor::load_rules_in(&other).iter().any(|r| r.trigger == button(3) && r.pass_through));
+    let rows = st.get_rules();
+    let row = (0..rows.row_count()).map(|i| rows.row_data(i).unwrap()).find(|r| r.removable && !r.every).expect("the new row");
+    assert!(row.action.ends_with("· passes through"), "{}", row.action);
+    let at = (0..rows.row_count()).position(|i| rows.row_data(i).unwrap().removable && !rows.row_data(i).unwrap().every).unwrap();
+    st.invoke_begin_edit_rule(at as i32, false);
+    assert!(st.get_bind_pass_through() && st.get_bind_can_pass(), "editing shows the stored choice");
+    st.set_bind_pass_through(false);
+    st.invoke_commit_edit_rule();
+    assert!(!crate::editor::load_rules_in(&other)[0].pass_through, "editing can block it again");
     neuron::profile::set_active("");
 }
 

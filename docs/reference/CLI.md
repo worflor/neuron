@@ -157,8 +157,8 @@ keeps the entry for retry. Its session journal clears when the resident session 
 |---|---|
 | `bind list [--layer L \| --base] [--profile P]` | binds with their indexes |
 | `bind show INDEX` | one bind |
-| `bind add --trigger T --action A [--layer L \| --hypershift] [--profile P] [--allow-missing-refs]` | add; the same trigger on the same layer is replaced. `--capture` presses a control instead of naming one |
-| `bind set INDEX [--trigger T] [--action A] [--layer L \| --base]` | edit in place |
+| `bind add --trigger T --action A [--layer L \| --hypershift] [--pass-through] [--profile P] [--allow-missing-refs]` | add; the same trigger on the same layer is replaced. `--capture` presses a control instead of naming one. A bind on one device's key, middle/side button or wheel blocks it from the app; `--pass-through` lets it through too |
+| `bind set INDEX [--trigger T] [--action A] [--layer L \| --base] [--pass-through true\|false]` | edit in place |
 | `bind rm INDEX` / `bind rm --trigger T [--layer L]` | remove |
 | `bind mv FROM TO` | reorder |
 | `bind clear (--base \| --layer L) --yes` | remove a whole layer |

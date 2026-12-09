@@ -50,6 +50,9 @@ pub struct AddArgs {
     /// shorthand for --layer hypershift
     #[arg(long, conflicts_with = "layer")]
     pub hypershift: bool,
+    /// let the key, click or scroll still reach the app (a device-scoped bind blocks it otherwise)
+    #[arg(long)]
+    pub pass_through: bool,
     /// accept a macro or profile name that does not exist yet (reported as a warning)
     #[arg(long)]
     pub allow_missing_refs: bool,
@@ -71,6 +74,9 @@ pub struct SetArgs {
     /// move it to the base layer
     #[arg(long, conflicts_with = "layer")]
     pub base: bool,
+    /// true: the control still reaches the app; false: the bind blocks it
+    #[arg(long)]
+    pub pass_through: Option<bool>,
     #[arg(long)]
     pub allow_missing_refs: bool,
     #[command(flatten)]
@@ -272,9 +278,10 @@ fn state(store: &RuleStore) -> Result<Value> {
 }
 
 fn line(i: usize, r: &Rule) -> String {
+    let through = if r.pass_through { "  (passes through)" } else { "" };
     match &r.layer {
-        Some(l) => format!("[{i}] ({l}) {}  ->  {}", r.trigger.describe(), r.action.describe()),
-        None => format!("[{i}] {}  ->  {}", r.trigger.describe(), r.action.describe()),
+        Some(l) => format!("[{i}] ({l}) {}  ->  {}{through}", r.trigger.describe(), r.action.describe()),
+        None => format!("[{i}] {}  ->  {}{through}", r.trigger.describe(), r.action.describe()),
     }
 }
 
@@ -321,7 +328,7 @@ pub fn bind(cmd: BindCmd) -> Result<()> {
             let trigger = trigger_from(a.trigger.as_deref(), a.capture)?;
             let action = authoring::parse_action(&read_spec(&a.action)?).map_err(anyhow::Error::msg)?;
             let layer = layer_arg(a.layer.as_ref(), a.hypershift);
-            let rule = Rule { trigger: trigger.clone(), action: action.clone(), layer: layer.clone() };
+            let rule = Rule { trigger: trigger.clone(), action: action.clone(), layer: layer.clone(), pass_through: a.pass_through };
             let issues = settle(authoring::check_rule(&rule, &Refs::default()), a.allow_missing_refs)?;
             warn_lines(&issues);
             let outcome = authoring::store_add_rule(&store, trigger, action, layer).map_err(anyhow::Error::msg)?;
@@ -329,6 +336,7 @@ pub fn bind(cmd: BindCmd) -> Result<()> {
                 AddOutcome::Added(i) => ("added", i),
                 AddOutcome::Replaced(i) => ("replaced", i),
             };
+            authoring::store_set_pass_through(&store, idx, a.pass_through).map_err(anyhow::Error::msg)?;
             let mut v = state(&store)?;
             let saved = v["rules"][idx].clone();
             v["outcome"] = word.into();
@@ -347,8 +355,8 @@ pub fn bind(cmd: BindCmd) -> Result<()> {
                 .map(|s| authoring::parse_action(&read_spec(s)?).map_err(anyhow::Error::msg))
                 .transpose()?;
             let layer = if a.base { Some(None) } else { a.layer.clone().map(Some) };
-            if trigger.is_none() && action.is_none() && layer.is_none() {
-                bail!("nothing to change: pass --trigger, --action, --layer or --base");
+            if trigger.is_none() && action.is_none() && layer.is_none() && a.pass_through.is_none() {
+                bail!("nothing to change: pass --trigger, --action, --layer, --base or --pass-through");
             }
             // validate what the rule will BE, not just the pieces
             let rules = store.load().map_err(anyhow::Error::msg)?;
@@ -357,10 +365,14 @@ pub fn bind(cmd: BindCmd) -> Result<()> {
                 trigger: trigger.clone().unwrap_or_else(|| cur.trigger.clone()),
                 action: action.clone().unwrap_or_else(|| cur.action.clone()),
                 layer: layer.clone().unwrap_or_else(|| cur.layer.clone()),
+                pass_through: a.pass_through.unwrap_or(cur.pass_through),
             };
             let issues = settle(authoring::check_rule(&next, &Refs::default()), a.allow_missing_refs)?;
             warn_lines(&issues);
-            let edited = authoring::store_edit_rule(&store, a.index, trigger, action, layer).map_err(anyhow::Error::msg)?;
+            let mut edited = authoring::store_edit_rule(&store, a.index, trigger, action, layer).map_err(anyhow::Error::msg)?;
+            if let Some(pass) = a.pass_through {
+                edited = authoring::store_set_pass_through(&store, a.index, pass).map_err(anyhow::Error::msg)?;
+            }
             let mut v = state(&store)?;
             v["index"] = a.index.into();
             v["rule"] = authoring::rule_json(a.index, &edited);

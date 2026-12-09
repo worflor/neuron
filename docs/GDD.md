@@ -58,6 +58,8 @@ polling and brightness aren't in that list on purpose. you set them from the GUI
 
 **press-to-bind anything and everything**: don't like my setup? make it yours
 
+a bind on one device's key, middle or side button, or wheel owns it: the app underneath never sees the press, only what the bind does. windows' input hook can block a press but can't say which device sent it, so neuron matches a blocked press to the device you're using: the last one to type, move, click or scroll where windows could see it. a wheel bind counts whole notches, so a smooth-scrolling wheel fires once per notch. set **original** to **passes through** and the press reaches the app as well; the bind then fires from the event windows tags with its device, so it never guesses.
+
 ## talks to your gear
 
 first, how neuron reaches a protected device without installing a driver. razer's vendor control collection answers `HidD_Get/SetFeature`, and those IOCTLs are `FILE_ANY_ACCESS`, so neuron opens the device with `dwDesiredAccess = 0`. windows blocks `GENERIC_READ/WRITE` on a mouse; it doesn't block access-zero feature reports. that gives neuron the same feature-report path synapse uses without bundling a kernel driver, and avoids the vulnerable-driver dependency that has caused trouble for other RGB tools.

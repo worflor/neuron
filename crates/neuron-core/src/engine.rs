@@ -110,6 +110,10 @@ pub struct Rule {
     /// The `HyperShift` layer this rule belongs to, or `None` for a base-layer rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer: Option<String>,
+    /// The bound control still reaches the app: its key, click or scroll is not blocked, and the
+    /// bind fires from the device-identified Raw Input event alongside it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pass_through: bool,
 }
 
 impl Rule {
@@ -120,6 +124,7 @@ impl Rule {
             trigger,
             action,
             layer: None,
+            pass_through: false,
         }
     }
     /// A rule that lives on a named `HyperShift` layer — only dispatches while that layer is held.
@@ -128,6 +133,7 @@ impl Rule {
             trigger,
             action,
             layer: Some(layer.into()),
+            pass_through: false,
         }
     }
     #[must_use]

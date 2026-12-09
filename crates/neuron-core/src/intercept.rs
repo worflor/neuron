@@ -503,7 +503,7 @@ pub fn configure(remaps: Vec<Remap>) {
 pub fn claim_for_rule(rule: &crate::engine::Rule) -> Option<Remap> {
     use crate::action::Action;
     use crate::engine::Trigger;
-    if rule.layer.is_some() {
+    if rule.layer.is_some() || rule.pass_through {
         return None; // hold-layer bindings keep their host-side semantics
     }
     let (page, usage, pid) = match &rule.trigger {
@@ -611,7 +611,7 @@ fn layer_claims(engine: &crate::engine::Engine) -> impl Iterator<Item = Remap> +
                 .collect();
             rules
                 .iter()
-                .filter(|r| !crate::engine::is_hold_key(r) && !firmware_managed(r))
+                .filter(|r| !crate::engine::is_hold_key(r) && !firmware_managed(r) && !r.pass_through)
                 .filter_map(|r| claim_for_rule(&crate::engine::Rule::new(r.trigger.clone(), crate::action::Action::Noop)))
                 .flat_map(move |base| {
                     holds.clone().into_iter().map(move |c| Remap { to: KeyOut::SwallowWhileHeld(c), ..base })
@@ -1374,6 +1374,27 @@ mod tests {
         assert_eq!(i.claim(wheel_physkey(WHEEL_UP)), None, "the other mouse's scroll passes");
         i.observe(MOUSE_PHYSKEY_BASE, naga(), 30);
         assert_eq!(i.claim(wheel_physkey(WHEEL_UP)), Some((naga(), KeyOut::Swallow)));
+    }
+
+    /// A pass-through bind claims nothing, on the base map or a shifted layer: its scroll, click or
+    /// key reaches the app, and the bind fires from the device-identified Raw Input event.
+    #[test]
+    fn a_pass_through_bind_claims_nothing() {
+        use crate::controls::{WHEEL_PAGE, WHEEL_UP};
+        let trigger = crate::engine::Trigger::Input { page: WHEEL_PAGE, usage: WHEEL_UP, pid: Some(naga()) };
+        let mut rule = crate::engine::Rule::new(trigger.clone(), crate::action::Action::Noop);
+        assert!(claim_for_rule(&rule).is_some());
+        rule.pass_through = true;
+        assert!(claim_for_rule(&rule).is_none());
+
+        let hold = crate::engine::Trigger::Input { page: 0x09, usage: 4, pid: Some(naga()) };
+        let mut shifted = crate::engine::Rule::on_layer("hypershift", trigger, crate::action::Action::Echo);
+        shifted.pass_through = true;
+        let engine = crate::engine::Engine::from_rules(vec![
+            crate::engine::Rule::on_layer("hypershift", hold, crate::action::Action::Noop),
+            shifted,
+        ]);
+        assert_eq!(layer_claims(&engine).count(), 0);
     }
 
     #[test]
