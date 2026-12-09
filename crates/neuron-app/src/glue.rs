@@ -2986,6 +2986,10 @@ pub fn install(app: &AppWindow) -> SharedRt {
                                 if still {
                                     // kept while trying: the look stays on the board, it's yours now
                                     library::settle_try(&app);
+                                    // the tried look is the saved one now
+                                    if let Some(sh) = UI_SHARED.with(|s| s.borrow().clone()) {
+                                        save_lighting(&sh);
+                                    }
                                     st.set_share_received_kept(true);
                                     st.set_share_received_plan(line.clone().into());
                                 }
@@ -10018,7 +10022,7 @@ fn save_lighting(sh: &SharedRt) {
         (
             s.rt.selected_pid,
             s.rt.light_fps.load(std::sync::atomic::Ordering::Relaxed),
-            s.light_layers.clone(),
+            library::persisted_layers(s.rt.selected_pid, s.layers_rev, s.light_layers.clone()),
             s.light_scene_set,
         )
     };
@@ -10728,7 +10732,7 @@ fn prepare_received_share(share: neuron::share::Share) -> PreparedShare {
             (format!("already in {shelf}, as '{name}'"), true, true, true)
         }
         Ok(neuron::share::Plan::Save { name, renamed: true }) => {
-            (format!("keeps it in {shelf} as '{name}' (the name is taken)"), false, true, false)
+            (format!("keeps it in {shelf} as '{name}'"), false, true, false)
         }
         Ok(neuron::share::Plan::Save { .. }) => (format!("keep puts it in {shelf}"), false, true, false),
         Err(e) => (e.to_string(), false, false, false),
@@ -12650,11 +12654,30 @@ fn open_in_file_manager(path: &std::path::Path) {
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
 }
 
-/// Open a web link in the default browser. Best effort, like [`open_in_file_manager`].
+/// Open a web link in the default browser. Best effort, like [`open_in_file_manager`]. Tests never
+/// open anything.
+///
+/// Windows goes through the URL's protocol handler, not `explorer.exe`: Explorer opens Documents
+/// instead of the browser when handed a long link (a filled-in device report runs to ~6 KB).
 pub(crate) fn open_external(url: &str) {
-    if !url.starts_with("https://") {
+    if !url.starts_with("https://") || cfg!(test) {
         return;
     }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (verb, file) = (wide("open"), wide(url));
+        // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call; a null window and
+        // null parameters/directory are permitted by ShellExecuteW.
+        let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+        // a value of 32 or less is a failure code; the URL protocol handler is the second route
+        if r as usize <= 32 {
+            let _ = std::process::Command::new("rundll32").arg("url.dll,FileProtocolHandler").arg(url).spawn();
+        }
+    }
+    #[cfg(not(windows))]
     open_in_file_manager(std::path::Path::new(url));
 }
 

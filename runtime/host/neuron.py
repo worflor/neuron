@@ -19,6 +19,7 @@ unsupported, refused): a string "[reason]" that is falsy, so `if neuron.key("f")
 
 import sys
 import os
+import math
 import time
 import threading
 import subprocess
@@ -201,26 +202,51 @@ def _deliver_answer(pid, choice):
         slot["event"].set()
 
 
+_DEFAULT_PROMPT_TIMEOUT = 300.0
+_MAX_PROMPT_TIMEOUT = 3600.0
+
+
+def _normalize_prompt_timeout(timeout):
+    if timeout is None:
+        return _DEFAULT_PROMPT_TIMEOUT
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return None
+    val = float(timeout)
+    if not math.isfinite(val):
+        return None
+    return max(0.0, min(val, _MAX_PROMPT_TIMEOUT))
+
+
 def _prompt(text, options, timeout=300, description=""):
     """THE prompt core — ask/choose/confirm are all thin wrappers over this ONE path. Present `options`
     as the answer wheel, BLOCK (this macro only) until the user flicks one, and return the chosen
     INDEX — or None if passed / timed out / no UI. The N=2 wheel IS yes/no/pass; an N-wide wheel is a
     radial menu; N=1 is a single confirm. Other macros keep firing while this one waits; never raises."""
     opts = [str(o) for o in options]
-    if _host_send is None or not opts:
+    wait_timeout = _normalize_prompt_timeout(timeout)
+    if _host_send is None or not opts or wait_timeout is None:
         return None
     ev = threading.Event()
     with _ask_lock:
         _ask_seq[0] += 1
         pid = _ASK_PREFIX | _ask_seq[0]
         _asks[pid] = {"event": ev, "choice": None}
-    _host_send({
-        "t": "prompt", "pid": pid, "id": getattr(_tls, "mid", "?"),
-        "text": str(text), "options": opts, "detail": str(description), "timeout": timeout,
-    })
-    answered = ev.wait(timeout)
-    with _ask_lock:
-        slot = _asks.pop(pid, None)
+    slot = None
+    answered = False
+    try:
+        try:
+            sent = _host_send({
+                "t": "prompt", "pid": pid, "id": getattr(_tls, "mid", "?"),
+                "text": str(text), "options": opts, "detail": str(description), "timeout": wait_timeout,
+            })
+        except (TypeError, ValueError, OSError):
+            return None
+        if sent is False:
+            return None
+        answered = ev.wait(wait_timeout)
+    finally:
+        with _ask_lock:
+            slot = _asks.pop(pid, None)
     if not answered:
         # timed out sidecar-side — tell the host so any UI still showing the prompt retires it.
         try:
@@ -682,6 +708,8 @@ if _IS_WIN:
     _u.SendInput.argtypes = [wintypes.UINT, ctypes.c_void_p, ctypes.c_int]
     _k.GlobalAlloc.restype = _HANDLE
     _k.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    _k.GlobalFree.restype = _HANDLE
+    _k.GlobalFree.argtypes = [_HANDLE]
     _k.GlobalLock.restype = ctypes.c_void_p
     _k.GlobalLock.argtypes = [_HANDLE]
     _k.GlobalSize.restype = ctypes.c_size_t
@@ -1004,20 +1032,28 @@ def clipboard_set(s):
     h = _kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(data))
     if not h:
         return _undone("clipboard write failed")
-    dst = _kernel32.GlobalLock(h)
-    if not dst:
-        return _undone("clipboard write failed")
-    ctypes.memmove(dst, data, len(data))
-    _kernel32.GlobalUnlock(h)
-    if _user32.OpenClipboard(0) == 0:
-        return _undone("clipboard busy")
+    owned = True
     try:
-        _user32.EmptyClipboard()
-        if _user32.SetClipboardData(_CF_UNICODETEXT, h):
-            return True
-        return _undone("clipboard write failed")
+        dst = _kernel32.GlobalLock(h)
+        if not dst:
+            return _undone("clipboard write failed")
+        try:
+            ctypes.memmove(dst, data, len(data))
+        finally:
+            _kernel32.GlobalUnlock(h)
+        if _user32.OpenClipboard(0) == 0:
+            return _undone("clipboard busy")
+        try:
+            _user32.EmptyClipboard()
+            if _user32.SetClipboardData(_CF_UNICODETEXT, h):
+                owned = False  # clipboard now owns the handle
+                return True
+            return _undone("clipboard write failed")
+        finally:
+            _user32.CloseClipboard()
     finally:
-        _user32.CloseClipboard()
+        if owned:
+            _kernel32.GlobalFree(h)
 
 
 def run(cmd, wait=False):
@@ -1033,9 +1069,14 @@ def run(cmd, wait=False):
     else:
         args = ["sh", "-c", cmd]
     if wait:
-        p = subprocess.run(args, env=env, capture_output=True, text=True)
+        p = subprocess.run(
+            args, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, close_fds=True,
+        )
         return (p.returncode, p.stdout)
-    subprocess.Popen(args, env=env)
+    subprocess.Popen(
+        args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, close_fds=True,
+    )
     return True
 
 

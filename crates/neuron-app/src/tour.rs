@@ -46,6 +46,7 @@ fn go(st: &State, step: usize) {
     let Some((id, title)) = WALK.with(|w| w.borrow().get(step).cloned()) else { return end(st) };
     let Some(t) = target(&id) else { return end(st) };
     st.set_update_notes_open(false);
+    st.set_tour_page(t.page);
     st.set_page(t.page);
     if !t.jump.is_empty() {
         st.set_system_jump_target(t.jump.into());

@@ -63,6 +63,10 @@ pub const SESSION_TTL: Duration = Duration::from_secs(15);
 const MAX_SESSIONS: usize = 64;
 /// Bound preloaded effects retained by one live session.
 const MAX_STORED_EFFECTS: usize = 256;
+/// Bound effect entries inside one batch request.
+const MAX_EFFECT_BATCH: usize = MAX_STORED_EFFECTS;
+/// Bound length of any client-supplied effect ID string.
+const MAX_EFFECT_ID_BYTES: usize = 64;
 /// Bound cells retained by one parsed effect; 8×24 keyboard CUSTOM2 remains supported.
 const MAX_GRID_CELLS: usize = 512;
 /// Bound user-authored title bytes retained by one live session.
@@ -357,20 +361,26 @@ impl ChromaServer {
             Ok(v) => v,
             Err(resp) => return resp,
         };
-        let mut results = Vec::new();
-        for action in &effects {
-            let code = self.apply(id, device, action.clone(), host, now);
-            results.push(serde_json::json!({ "result": code }));
-        }
-        if let Some(s) = self.sessions.get_mut(&id) {
+        let count = effects.len();
+        let code = {
+            let Some(s) = self.sessions.get_mut(&id) else {
+                return HttpResponse::err(404, rz::NOT_FOUND);
+            };
             s.last_seen = now;
-        }
-        match results.len() {
-            1 => HttpResponse::json(200, results.remove(0)),
-            _ => HttpResponse::json(
+            for action in effects {
+                Self::stage_action(s, device, action, host);
+            }
+            let policy = Arc::clone(&self.policy);
+            Self::reconcile_device(&policy, s, device, host, now)
+        };
+        if count == 1 {
+            HttpResponse::json(200, serde_json::json!({ "result": code }))
+        } else {
+            let results: Vec<_> = (0..count).map(|_| serde_json::json!({ "result": code })).collect();
+            HttpResponse::json(
                 200,
                 serde_json::json!({ "result": rz::SUCCESS, "results": results }),
-            ),
+            )
         }
     }
 
@@ -432,22 +442,38 @@ impl ChromaServer {
         let Some(ids) = parse_effect_ids(body) else {
             return HttpResponse::err(400, rz::INVALID_PARAMETER);
         };
-        let mut results = Vec::new();
-        for eid in &ids {
-            let stored = self.sessions.get(&id).and_then(|s| s.effects.get(eid)).cloned();
-            let code = match stored {
-                Some(e) => {
-                    // The stored effect targets whatever surface serves its
-                    // device kind NOW — honest against hotplug between create
-                    // and apply.
-                    self.apply(id, &e.device, e.action, host, now)
-                }
-                None => rz::NOT_FOUND,
+        let mut device_codes: HashMap<String, i64> = HashMap::new();
+        let mut targets: Vec<Option<String>> = Vec::with_capacity(ids.len());
+        {
+            let Some(s) = self.sessions.get_mut(&id) else {
+                return HttpResponse::err(404, rz::NOT_FOUND);
             };
-            results.push(serde_json::json!({ "id": eid, "result": code }));
-        }
-        if let Some(s) = self.sessions.get_mut(&id) {
             s.last_seen = now;
+            let mut staged = Vec::with_capacity(ids.len());
+            for eid in &ids {
+                if let Some(stored) = s.effects.get(eid).cloned() {
+                    targets.push(Some(stored.device.clone()));
+                    staged.push(stored);
+                } else {
+                    targets.push(None);
+                }
+            }
+            for stored in staged {
+                Self::stage_action(s, &stored.device, stored.action, host);
+                device_codes.entry(stored.device).or_insert(rz::SUCCESS);
+            }
+            let policy = Arc::clone(&self.policy);
+            for (dev, code) in &mut device_codes {
+                *code = Self::reconcile_device(&policy, s, dev, host, now);
+            }
+        }
+        let mut results = Vec::with_capacity(ids.len());
+        for (eid, dev) in ids.iter().zip(targets) {
+            let code = dev
+                .as_ref()
+                .and_then(|d| device_codes.get(d).copied())
+                .unwrap_or(rz::NOT_FOUND);
+            results.push(serde_json::json!({ "id": eid, "result": code }));
         }
         match results.len() {
             1 => HttpResponse::json(200, results.remove(0)),
@@ -506,7 +532,12 @@ impl ChromaServer {
             ));
         }
         let items: Vec<&serde_json::Value> = match v.get("effects").and_then(|e| e.as_array()) {
-            Some(batch) => batch.iter().collect(),
+            Some(batch) => {
+                if batch.len() > MAX_EFFECT_BATCH {
+                    return Err(HttpResponse::err(400, rz::INVALID_PARAMETER));
+                }
+                batch.iter().collect()
+            }
             None => vec![&v],
         };
         let mut actions = Vec::with_capacity(items.len());
@@ -519,18 +550,13 @@ impl ChromaServer {
         Ok(actions)
     }
 
-    /// Apply one action to the session's layer on `device`: set-or-claim; a
-    /// swept layer (game stalled past the TTL then resumed) is re-claimed
-    /// transparently.
-    fn apply(
-        &mut self,
-        id: u64,
+    /// Stage one action into `s` without reconciling host surfaces yet.
+    fn stage_action(
+        s: &mut Session,
         device: &str,
         action: Action,
         host: &mut dyn HostApi,
-        now: Instant,
-    ) -> i64 {
-        let Some(s) = self.sessions.get_mut(&id) else { return rz::NOT_FOUND };
+    ) {
         match action {
             Action::Clear => {
                 s.paints.remove(device);
@@ -539,12 +565,9 @@ impl ChromaServer {
                         host.release(dl.layer);
                     }
                 }
-                rz::SUCCESS
             }
             Action::Paint(paint) => {
                 s.paints.insert(device.to_string(), paint);
-                let policy = Arc::clone(&self.policy);
-                Self::reconcile_device(&policy, s, device, host, now)
             }
         }
     }
@@ -699,14 +722,29 @@ fn paint_to_cells(paint: &Paint, surface: &SurfaceInfo) -> Vec<Option<Rgb>> {
     }
 }
 
-/// `{"id": "..."}` or `{"ids": ["...", ...]}`.
+/// `{"id": "..."}` or `{"ids": ["...", ...]}`. Rejects duplicates and over-limit batches.
 fn parse_effect_ids(body: &[u8]) -> Option<Vec<String>> {
     let v = serde_json::from_slice::<serde_json::Value>(body).ok()?;
     if let Some(one) = v.get("id").and_then(|i| i.as_str()) {
+        if one.len() > MAX_EFFECT_ID_BYTES {
+            return None;
+        }
         return Some(vec![one.to_string()]);
     }
     let ids = v.get("ids")?.as_array()?;
-    ids.iter().map(|i| i.as_str().map(String::from)).collect()
+    if ids.len() > MAX_STORED_EFFECTS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    let mut seen = HashSet::with_capacity(ids.len());
+    for item in ids {
+        let s = item.as_str()?;
+        if s.len() > MAX_EFFECT_ID_BYTES || !seen.insert(s) {
+            return None;
+        }
+        out.push(s.to_string());
+    }
+    Some(out)
 }
 
 /// COLORREF-style BGR int → Rgb (R = v&0xFF, G = v>>8, B = v>>16).
@@ -1584,5 +1622,55 @@ mod tests {
         let frame = k.resolve("kbd", now).unwrap();
         // 200*128/255 ≈ 100, 100*128 ≈ 50, 50*128 ≈ 25 — a real tint, base not lost.
         assert_eq!(frame[0], Some(Rgb(100, 50, 25)), "a non-black tint darkens the base honestly");
+    }
+
+    #[test]
+    fn duplicate_effect_ids_and_oversized_batches_are_rejected() {
+        let mut k = kernel();
+        let mut srv = srv();
+        let now = Instant::now();
+        let id = open_session(&mut srv, &mut k, now);
+
+        let created = srv.handle(
+            &req(
+                "POST",
+                &format!("/razer/chromasdk/sess/{id}/keyboard"),
+                serde_json::json!({ "effect": "CHROMA_STATIC", "param": { "color": 255 } }),
+            ),
+            &mut k,
+            now,
+        );
+        assert_eq!(created.status, 200);
+        let eid = serde_json::from_str::<serde_json::Value>(&created.body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        for method in ["PUT", "DELETE"] {
+            let r = srv.handle(
+                &req(
+                    method,
+                    &format!("/razer/chromasdk/sess/{id}/effect"),
+                    serde_json::json!({ "ids": [eid, eid] }),
+                ),
+                &mut k,
+                now,
+            );
+            assert_eq!(r.status, 400, "{method} with duplicate ids must be rejected");
+        }
+
+        let big_batch: Vec<_> = (0..=MAX_EFFECT_BATCH)
+            .map(|_| serde_json::json!({ "effect": "CHROMA_STATIC", "param": { "color": 1 } }))
+            .collect();
+        let over = srv.handle(
+            &req(
+                "PUT",
+                &format!("/razer/chromasdk/sess/{id}/keyboard"),
+                serde_json::json!({ "effects": big_batch }),
+            ),
+            &mut k,
+            now,
+        );
+        assert_eq!(over.status, 400);
     }
 }

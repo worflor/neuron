@@ -583,10 +583,22 @@ impl Profile {
         devices: &mut crate::device::DeviceSession<'_>,
         paint_lighting: bool,
     ) -> ApplyReport {
+        self.apply_with_session_while(devices, paint_lighting, &|| true)
+    }
+
+    /// Like [`apply_with_session`], stopping before starting a new device step once `keep_going()`
+    /// returns `false`.
+    pub fn apply_with_session_while(
+        &self,
+        devices: &mut crate::device::DeviceSession<'_>,
+        paint_lighting: bool,
+        keep_going: &dyn Fn() -> bool,
+    ) -> ApplyReport {
         let mut r = ApplyReport::default();
         let store = Store::from_persist(self.persist);
 
         // --- DPI: prefer the FULL stage table (the cycle) over a single active DPI. ----------
+        if !keep_going() { return r; }
         if !self.dpi_stages.is_empty() {
             match devices.with_command("dpi_stages", |d| {
                 let stages: Vec<DpiStage> = self
@@ -640,6 +652,7 @@ impl Profile {
         }
 
         // --- Polling: in-game (wired/dongle) split first if present, else plain single rate. ---
+        if !keep_going() { return r; }
         if let Some((wired, dongle)) = self.in_game_polling {
             if writes::ingame_poll_write_enabled() {
                 match devices.with_command("set_polling", |d| {
@@ -666,6 +679,7 @@ impl Profile {
         }
 
         // --- Brightness. ----------------------------------------------------------------------
+        if !keep_going() { return r; }
         if let Some(b) = self.brightness {
             // brightness is dual-dialect, so it resolves by CAPABILITY (the command-name gate skipped
             // legacy boards that can only write via the lighting block).
@@ -679,6 +693,7 @@ impl Profile {
         }
 
         // --- LED idle/power timeout. ----------------------------------------------------------
+        if !keep_going() { return r; }
         if let Some(secs) = self.idle_secs {
             // The 0x07 power class shares the control interface that exposes `battery_level`, so we
             // key off that command. In practice this means idle-off only targets a device with the
@@ -701,9 +716,11 @@ impl Profile {
         // ONE representation — a static/imported frame is just a `custom` layer, a procedural look is
         // its pattern×spectrum layers. We composite the stack at t=0 (a profile captures a still, not a
         // running animation) and paint the resulting canvas.
+        if !keep_going() { return r; }
         if paint_lighting && !self.lighting.is_empty() {
             let mut any = false;
             for (def, pid, path) in lit_devices(devices.registry()) {
+                if !keep_going() { break; }
                 if let Ok(d) = Device::open_path(def.clone(), pid, &path) {
                     let l = def.lighting.clone().expect("lit device has lighting");
                     let cells = crate::pattern::Compositor::from_defs(&self.lighting)
@@ -801,9 +818,8 @@ fn lit_devices(reg: &Registry) -> Vec<(DeviceDef, u16, transport::DevicePath)> {
             // find_for_pipe: the def that DRIVES this pipe (its family's control-pipe rule), so a
             // two-family pid resolves each pipe to the family that can actually paint it.
             if let Some(def) = reg.find_for_pipe(i) {
-                // one lighting row per (pid, family) — two families on one pid are two independently-
-                // drivable lighting planes, and the pid-only key silently dropped the second (review-caught).
-                if def.lighting.is_some() && seen.insert((i.pid, def.dialect.clone())) {
+                // One lighting entry per (pid, unit, family) so two identical-PID boards both paint.
+                if def.lighting.is_some() && seen.insert((i.pid, transport::unit_key(i), def.dialect.clone())) {
                     out.push((def.clone(), i.pid, i.path.clone()));
                 }
             }
@@ -1328,6 +1344,48 @@ fn sanitize(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_lighting_paints_every_identical_unit() {
+        use crate::transport::{
+            self,
+            mock::{test_lock, MockBackend, MockDevice},
+            DevicePath,
+        };
+        let _serial = test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kbd_def: DeviceDef =
+            toml::from_str(include_str!("../devices/razer-blackwidow-chroma-v2.toml")).unwrap();
+        let reg = Registry { devices: vec![kbd_def] };
+        let mut backend = MockBackend::new();
+        let mut add = |unit: &str| {
+            let mut d = MockDevice::razer(0x0221, "BlackWidow Chroma V2")
+                .answering(0x00, 0x84, &[0x03, 0])
+                .answering(0x03, 0x0B, &[])
+                .answering(0x03, 0x0A, &[]);
+            d.info.usage_page = 1;
+            d.info.usage = 2;
+            d.info.path = DevicePath::from_str_for_tests(&format!(r"\\?\hid#vid_1532&pid_0221&mi_02#{unit}"));
+            backend.with(d)
+        };
+        let first = add("kbd-1");
+        let second = add("kbd-2");
+        let _bus = transport::install_backend(std::sync::Arc::new(backend));
+
+        let p = Profile {
+            name: "lit-twins".into(),
+            lighting: vec![crate::pattern::LayerDef {
+                pattern: "uniform".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let report = p.apply(&reg);
+        assert!(report.applied.iter().any(|s| s.contains("lighting")), "{report:?}");
+        for keyboard in [first, second] {
+            assert_eq!(keyboard.asked().iter().filter(|&&command| command == (0x03, 0x0B)).count(), 6);
+            assert!(keyboard.asked().contains(&(0x03, 0x0A)));
+        }
+    }
 
     #[test]
     fn capture_with_a_missing_selection_never_reads_its_replacement() {

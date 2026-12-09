@@ -617,7 +617,8 @@ export component AppWindow inherits Window {
 
     // ── WHAT'S NEW — the update pill's drawer, dropping from under the pill. Untouched, a click away
     // closes it; touched inside, it stays until closed. No scrim, the app stays live. A version
-    // that just landed opens it once, the first time the window is seen. ──
+    // that just landed opens it once, the first time the window is seen. Once a newer release is
+    // offered the drawer holds that one's notes, so it is not opened as a greeting. ──
     property <bool> greet-now: State.update-greet && State.window-shown && State.update-phase == "updated";
     changed greet-now => {
         if (root.greet-now) {
@@ -626,6 +627,9 @@ export component AppWindow inherits Window {
             State.update-greeted();
         }
     }
+    // a walk ends when you go to another page, so its card never floats over a page without its mark
+    property <int> page-now: State.page;
+    changed page-now => { if (State.tour-at != "" && State.page != State.tour-page) { State.tour-end(); } }
     property <bool> notes-open: State.update-notes-open;
     changed notes-open => { if (!root.notes-open) { State.update-notes-pinned = false; } }
     Rectangle {

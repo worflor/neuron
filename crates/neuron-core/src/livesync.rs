@@ -320,16 +320,21 @@ fn app_pid_path() -> PathBuf {
 pub fn publish_app_root() {
     let root = crate::runroot::run_root();
     let _ = std::fs::create_dir_all(&root);
-    let _ = std::fs::write(app_pid_path(), format!("{}
+    let stamp = format!("{}
 {}
-", std::process::id(), root.display()));
+", std::process::id(), root.display());
+    let _ = crate::salvage::atomic_write(&app_pid_path(), stamp.as_bytes());
 }
 
 /// CLI side: the pid of a live app that published this run root, if there is one. A pid the
 /// system has since given to another program does not count: the process must be neuron's app.
 #[must_use]
 pub fn app_on_this_root() -> Option<u32> {
-    let text = std::fs::read_to_string(app_pid_path()).ok()?;
+    app_on_root(&crate::runroot::run_root())
+}
+
+pub(crate) fn app_on_root(root: &std::path::Path) -> Option<u32> {
+    let text = std::fs::read_to_string(root.join("app.pid")).ok()?;
     let pid: u32 = text.lines().next()?.trim().parse().ok()?;
     // this very process counts too: a test (or a tool) publishing itself is still the publisher
     (pid == std::process::id() || pid_alive(pid)).then_some(pid)

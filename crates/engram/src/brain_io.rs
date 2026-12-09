@@ -41,7 +41,7 @@ fn valid_dimension(dim: usize, pairs: usize) -> bool {
 
 fn serialized_size(brain: &Brain) -> Option<usize> {
     let p = brain.pairs;
-    if !valid_dimension(brain.dim, p) || brain.wells.len() > MAX_BRAIN_WELLS
+    if !valid_dimension(brain.dim, p) || !brain.alpha.is_finite() || brain.wells.len() > MAX_BRAIN_WELLS
         || brain.dream.len() > brain.dream_capacity()
     {
         return None;
@@ -60,12 +60,21 @@ fn serialized_size(brain: &Brain) -> Option<usize> {
         u16::try_from(name.len()).ok()?;
         u32::try_from(well.count).ok()?;
         size = size.checked_add(6 + name.len() + p * 16)?;
-        if well.sum_k.len() != p || size > MAX_BRAIN_BYTES {
+        if well.sum_k.len() != p
+            || well.sum_k.iter().any(|c| !c.is_finite())
+            || size > MAX_BRAIN_BYTES
+        {
             return None;
         }
     }
     if size > MAX_BRAIN_BYTES
-        || brain.dream.iter().any(|entry| entry.k.len() != p || entry.g.len() != p || entry.s.len() != p)
+        || brain.dream.iter().any(|entry| {
+            entry.k.len() != p
+                || entry.g.len() != p
+                || entry.s.len() != p
+                || entry.k.iter().chain(&entry.g).any(|c| !c.is_finite())
+                || entry.s.iter().any(|v| !v.is_finite())
+        })
     {
         return None;
     }
@@ -166,7 +175,7 @@ pub fn load(data: &[u8]) -> Option<Brain> {
     let alpha = read_f32(data, &mut pos)?;
     let total_absorbed = read_u32(data, &mut pos)? as usize;
     let next_well_id = read_u32(data, &mut pos)? as usize;
-    if !valid_dimension(dim, pairs) {
+    if !valid_dimension(dim, pairs) || !alpha.is_finite() {
         return None;
     }
     let mut brain = Brain::new(dim, alpha);
@@ -220,6 +229,9 @@ pub fn load(data: &[u8]) -> Option<Brain> {
         for _ in 0..pairs {
             let re = read_f64(data, &mut pos)?;
             let im = read_f64(data, &mut pos)?;
+            if !re.is_finite() || !im.is_finite() {
+                return None;
+            }
             sum_k.push(Complex64::new(re, im));
         }
         well.insert(Well { sum_k, count });
@@ -238,17 +250,27 @@ pub fn load(data: &[u8]) -> Option<Brain> {
         for _ in 0..pairs {
             let re = read_f64(data, &mut pos)?;
             let im = read_f64(data, &mut pos)?;
+            if !re.is_finite() || !im.is_finite() {
+                return None;
+            }
             k.push(Complex64::new(re, im));
         }
         let mut g = Vec::with_capacity(pairs);
         for _ in 0..pairs {
             let re = read_f64(data, &mut pos)?;
             let im = read_f64(data, &mut pos)?;
+            if !re.is_finite() || !im.is_finite() {
+                return None;
+            }
             g.push(Complex64::new(re, im));
         }
         let mut s = Vec::with_capacity(pairs);
         for _ in 0..pairs {
-            s.push(read_f32(data, &mut pos)?);
+            let v = read_f32(data, &mut pos)?;
+            if !v.is_finite() {
+                return None;
+            }
+            s.push(v);
         }
         dream.push(DreamEntry { k, g, s });
     }
@@ -490,6 +512,21 @@ mod tests {
         let second_name = 32 + (2 + 1 + 4 + 16) + 2;
         assert_eq!(bytes[second_name], b'b');
         bytes[second_name] = b'a';
+        assert!(load(&bytes).is_none());
+    }
+
+    #[test]
+    fn try_save_and_load_reject_non_finite_values() {
+        let mut brain = Brain::new(2, 0.005);
+        let mut well = Well::new(1);
+        well.sum_k[0] = Complex64::new(f64::NAN, 0.0);
+        brain.wells.insert("bad".into(), well);
+        assert!(try_save(&brain).is_none());
+
+        let mut clean = Brain::new(2, 0.005);
+        clean.wells.insert("good".into(), Well::new(1));
+        let mut bytes = save(&clean);
+        bytes[13..17].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(load(&bytes).is_none());
     }
 }

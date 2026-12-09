@@ -241,7 +241,11 @@ pub fn shutdown() {
     if let Some(facade) = facade {
         facade.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stopped = true;
         facade.shared.1.notify_all();
-        if facade.worker.join().is_err() { eprintln!("neuron: lighting render worker panicked"); }
+        let _ = neuron_host::worker::join_bounded(
+            facade.worker,
+            std::time::Duration::from_secs(2),
+            "neuron-light-render",
+        );
     }
 }
 

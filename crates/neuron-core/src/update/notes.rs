@@ -131,7 +131,8 @@ fn heading(line: &str) -> Option<(Version, Option<String>)> {
 
 /// One section's markdown (as carried in a signed manifest) parsed into a [`Release`].
 pub fn parse_section(raw: &str) -> Option<Release> {
-    let mut lines = raw.lines();
+    let text = without_multiline_comments(raw);
+    let mut lines = text.lines();
     let (version, date) = heading(lines.next()?)?;
     let mut rel = Release {
         version,
@@ -168,15 +169,17 @@ pub fn parse_section(raw: &str) -> Option<Release> {
         }
         if t.starts_with("![") {
             // an image that is not a confined repo path is dropped, never shown as text
-            if let (Some(m), At::Head) = (media_line(t), &at) {
+            if let (Some(m), At::Head) = (media_line(without_comments(t).trim()), &at) {
                 rel.media.push(m);
             }
             continue;
         }
         match at {
             At::Thanks => {
-                let entry = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).unwrap_or(t);
-                rel.thanks.push(plain(entry));
+                let entry = plain(t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).unwrap_or(t));
+                if !entry.is_empty() {
+                    rel.thanks.push(entry);
+                }
             }
             At::Head | At::Group => {
                 if let Some(item) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
@@ -225,6 +228,7 @@ pub fn directives(s: &str) -> Vec<(String, String)> {
 /// shows them (a signed manifest's offer) and as GitHub's release page carries them.
 #[must_use]
 pub fn strip_directives(md: &str) -> String {
+    let md = without_multiline_comments(md);
     let mut out = String::with_capacity(md.len());
     for line in md.lines() {
         let kept = without_comments(line);
@@ -248,6 +252,21 @@ fn comments(s: &str) -> impl Iterator<Item = &str> {
         rest = &after[close + 3..];
         Some(after[..close].trim())
     })
+}
+
+/// `s` without the comments that span lines. Directives are read one line at a time, so a comment
+/// across lines carries none and is dropped whole rather than shown line by line.
+fn without_multiline_comments(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find("<!--") {
+        let Some(close) = rest[open + 4..].find("-->") else { break };
+        let end = open + 4 + close + 3;
+        out.push_str(if rest[open..end].contains('\n') { &rest[..open] } else { &rest[..end] });
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn without_comments(s: &str) -> String {
@@ -486,6 +505,17 @@ short, dry.
         assert!(offered.sections[0].items.iter().all(|i| i.show.is_empty() && i.control.is_empty()));
         assert!(!r.body("o/r", "v0.3.0").contains("<!--"));
         assert_eq!(directives("<!-- show: a.b --> <!-- Show: x --> <!-- show: two words --> <!-- show: c"), vec![("show".to_string(), "a.b".to_string())]);
+    }
+
+    #[test]
+    fn comments_never_show_as_text_or_cost_an_image() {
+        let md = "## 0.3.0\nhead.\n![a board](docs/media/a.webp) <!-- note -->\n<!--\nshow: x\n-->\n### new\n- **one.** body.\n### thanks\n<!-- tooling marker -->\n- someone for something.\n";
+        let r = parse_section(md).unwrap();
+        assert_eq!(r.headline, "head.", "a comment across lines is dropped whole");
+        assert_eq!(r.media.len(), 1, "a trailing comment keeps its image");
+        assert_eq!(r.thanks, vec!["someone for something.".to_string()], "a comment-only line adds no thanks");
+        let stripped = strip_directives(md);
+        assert!(!stripped.contains("<!--") && !stripped.contains("show: x"), "{stripped}");
     }
 
     #[test]

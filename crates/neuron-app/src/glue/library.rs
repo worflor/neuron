@@ -168,9 +168,18 @@ fn current_name(sh: &SharedRt) -> String {
 }
 
 thread_local! {
-    /// While a received effect is being tried: the stack it replaced, and the stack revision the
-    /// try left, so `put back` only restores over an unchanged board.
-    static TRYING: RefCell<Option<(Vec<neuron::pattern::LayerDef>, u64)>> = const { RefCell::new(None) };
+    /// While a received effect is being tried: the stack it replaced, the stack revision the try
+    /// left, so `put back` only restores over an unchanged board, and the device it is on.
+    static TRYING: RefCell<Option<(Vec<neuron::pattern::LayerDef>, u64, u16)>> = const { RefCell::new(None) };
+}
+
+/// The stack to save for `pid` at revision `rev`: while an untouched try is on the board, the look
+/// it replaced, so a quit or crash mid-try never leaves the tried look as the saved one.
+pub(super) fn persisted_layers(pid: u16, rev: u64, layers: Vec<neuron::pattern::LayerDef>) -> Vec<neuron::pattern::LayerDef> {
+    TRYING.with(|t| match t.borrow().as_ref() {
+        Some((was, at, on)) if *at == rev && *on == pid => was.clone(),
+        _ => layers,
+    })
 }
 
 /// A try that was kept: the look stays on the board, and there is nothing left to put back.
@@ -182,7 +191,7 @@ pub(super) fn settle_try(app: &AppWindow) {
 /// End a try: put back what it replaced if the board still shows it. `None` when nothing was being
 /// tried; `Some(true)` when the old look came back, `Some(false)` when the board had moved on.
 pub(super) fn end_try(app: &AppWindow, sh: &SharedRt) -> Option<bool> {
-    let (was, rev) = TRYING.with(|t| t.borrow_mut().take())?;
+    let (was, rev, _) = TRYING.with(|t| t.borrow_mut().take())?;
     app.global::<State>().set_share_received_trying(false);
     let (now, unchanged, pid, unit) = {
         let s = sh.borrow();
@@ -458,10 +467,10 @@ pub(super) fn install(app: &AppWindow, sh: &SharedRt) {
                 s.layers_rev = s.layers_rev.wrapping_add(1);
                 s.layers_rev
             };
+            TRYING.with(|t| *t.borrow_mut() = Some((was.clone(), rev, pid)));
             refresh_layers(&app, &sh);
             flush_lighting_save();
-            crate::undo::record_lighting(super::LightingCommit { pid, unit, before: was.clone(), after: next });
-            TRYING.with(|t| *t.borrow_mut() = Some((was, rev)));
+            crate::undo::record_lighting(super::LightingCommit { pid, unit, before: was, after: next });
             app.global::<State>().set_share_received_trying(true);
             status(&app, format!("trying '{}'", effect.name));
         });
@@ -478,5 +487,22 @@ pub(super) fn install(app: &AppWindow, sh: &SharedRt) {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_untouched_try_is_never_the_saved_look() {
+        let mine = vec![neuron::pattern::preset_layer("static").unwrap()];
+        let theirs = vec![neuron::pattern::preset_layer("fire").unwrap()];
+        TRYING.with(|t| *t.borrow_mut() = Some((mine.clone(), 7, 0x0226)));
+        assert_eq!(persisted_layers(0x0226, 7, theirs.clone()), mine, "mid-try, the replaced look is saved");
+        assert_eq!(persisted_layers(0x0226, 8, theirs.clone()), theirs, "an edit after the try is saved as is");
+        assert_eq!(persisted_layers(0x0084, 7, theirs.clone()), theirs, "another device is unaffected");
+        TRYING.with(|t| t.borrow_mut().take());
+        assert_eq!(persisted_layers(0x0226, 7, theirs.clone()), theirs, "once kept, the tried look is saved");
     }
 }

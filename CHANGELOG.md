@@ -1,6 +1,7 @@
 # changelog
 
-## unreleased
+## 0.2.1 · 2026-12-08
+lots more hardening. i went over the edges of neuron again: updates, imports, links, macros and the servers games talk to. it also has a new typeface, and notes that can show you where things are.
 
 ### new
 - **Common Sans.** neuron is set in Common Sans now, SemiBold for words and Bold where it leans. every figure is the same width, so a live number holds still while it changes. Consolas is one click away, right here or in SYSTEM. <!-- control: typeface --> <!-- show: settings.typeface -->
@@ -10,8 +11,16 @@
 
 ### better
 - **what's new.** after an update it opens by itself, once, the first time you see the window. a click elsewhere closes it until you use something in it; then it stays until you close it.
+- **hardening.** a long pass over the parts that face the outside.
+  - **updates.** a rollback removes the files the failed version added, keeps your own edits, and two copies of neuron sharing one config folder no longer act on each other's update. if neuron can't start after an update, it tells you why.
+  - **imports.** a Synapse export, a shared link or a saved gesture that is damaged or built to be huge is refused cleanly, never half-read.
+  - **Chroma and OpenRGB.** a web page can't drive your lights through the Chroma server, and a client that stalls mid-request is let go.
+  - **macros.** test runs from the Workshop are capped and time out, and a macro can't flood the app with messages or a huge clipboard.
+  - **devices.** two connections are only treated as one device when Windows says they are, and button actions and settings stay on the device you picked.
 
 ### fixed
+- **device reports.** **report** on a device check opened File Explorer instead of the issue. it opens your browser now. (#37)
+- **trying a look.** quitting while you tried a friend's look left it as your saved one. your own comes back now unless you keep theirs.
 - **a sleeping mouse at startup.** neuron checked your wireless mouse's buttons before it opened, so a mouse asleep behind its receiver held the window back several seconds. the check runs alongside now, and binds still wait for it.
 - **started by another program.** if a tool or terminal started neuron and then closed, neuron crashed on its next message, once while handing your mouse buttons back. that can't happen now.
 - **the crash log.** it never shrank, and on one machine reached 293 MB, slowing the SYSTEM page. it keeps its newest 4 MB.

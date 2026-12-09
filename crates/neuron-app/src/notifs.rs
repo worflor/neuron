@@ -21,7 +21,7 @@ use crate::sound::SoundEngine;
 use neuron::confirm::{Confirmation, Kind, Shape};
 use neuron::tone::{pentatonic_hz, Timbre};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -54,10 +54,27 @@ pub enum Note {
 /// The notification engine's own sender, stored so a macro's `neuron.notify()` ([`post_macro`]) and
 /// the beacon's ask ([`post_ask`]/[`clear_ask`]) can post onto the SAME surface confirmations use.
 /// Set once at startup (in `main`, beside `confirm::set_sink` + the forwarder).
-static NOTE_SINK: OnceLock<Sender<Note>> = OnceLock::new();
+static NOTE_SINK: OnceLock<SyncSender<Note>> = OnceLock::new();
+
+/// Maximum buffered notifications waiting for the engine thread.
+pub const NOTE_QUEUE_CAP: usize = 256;
+/// Maximum retained non-ask card slots so bursts stay O(1) per ingest.
+const MAX_SLOTS: usize = 32;
+const MAX_MACRO_NOTIF_TEXT_BYTES: usize = 512;
+
+fn truncate_str(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes.saturating_sub(3).min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
+}
 
 /// Hand the engine's `Note` sender to the macro-notify + ask paths. Called once at startup.
-pub fn set_note_sink(tx: Sender<Note>) {
+pub fn set_note_sink(tx: SyncSender<Note>) {
     let _ = NOTE_SINK.set(tx);
 }
 
@@ -71,11 +88,11 @@ pub fn post_ask(pid: u64, macro_id: &str, question: &str, grammar: &str) {
     let Some(tx) = NOTE_SINK.get() else {
         return;
     };
-    let _ = tx.send(Note::Ask {
+    let _ = tx.try_send(Note::Ask {
         pid,
-        macro_id: macro_id.to_string(),
-        question: question.to_string(),
-        grammar: grammar.to_string(),
+        macro_id: truncate_str(macro_id, 128),
+        question: truncate_str(question, MAX_MACRO_NOTIF_TEXT_BYTES),
+        grammar: truncate_str(grammar, 128),
     });
 }
 
@@ -83,7 +100,7 @@ pub fn post_ask(pid: u64, macro_id: &str, question: &str, grammar: &str) {
 /// (answered / passed / timeout / retire / stop / superseded), so an ask card never strands.
 pub fn clear_ask(pid: u64) {
     if let Some(tx) = NOTE_SINK.get() {
-        let _ = tx.send(Note::ClearAsk { pid });
+        let _ = tx.try_send(Note::ClearAsk { pid });
     }
 }
 
@@ -107,16 +124,16 @@ pub fn post_macro(id: &str, text: &str) {
     let title = if id.is_empty() || id == "?" {
         "Macro".to_string()
     } else {
-        id.to_string()
+        truncate_str(id, 128)
     };
     let seq = MACRO_SEQ.fetch_add(1, Ordering::Relaxed);
-    let _ = tx.send(Note::Confirm(Confirmation {
+    let _ = tx.try_send(Note::Confirm(Confirmation {
         kind: Kind::Macro,
         shape: Shape::Discrete {
-            label: text.to_string(),
+            label: truncate_str(text, MAX_MACRO_NOTIF_TEXT_BYTES),
         },
         title,
-        ident: format!("macro:{id}:{seq}"),
+        ident: format!("macro:{}:{seq}", truncate_str(id, 128)),
         prev: None,
     }));
 }
@@ -361,6 +378,12 @@ fn ingest(slots: &mut Vec<Slot>, card: CardData) {
         return;
     }
     // MISS — a new card, entering. Insert at the FRONT (newest nearest the corner).
+    let non_ask = slots.iter().filter(|s| !s.is_ask).count();
+    if non_ask >= MAX_SLOTS {
+        if let Some(oldest) = slots.iter().rposition(|s| !s.is_ask) {
+            slots.remove(oldest);
+        }
+    }
     slots.insert(
         0,
         Slot {

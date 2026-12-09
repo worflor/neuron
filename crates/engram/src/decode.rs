@@ -31,7 +31,7 @@ pub fn try_decode_block(block: &Block, dim: usize, micro_size: usize) -> Option<
     Some(decode_valid_block(block, dim, micro_size))
 }
 
-fn valid_block_shape(block: &Block, dim: usize, micro_size: usize) -> bool {
+pub(crate) fn valid_block_shape(block: &Block, dim: usize, micro_size: usize) -> bool {
     let p = dim / 2;
     if block.length.checked_mul(dim) != Some(block.residuals.len())
         || block.seed1.len() != dim || block.seed2.len() != dim

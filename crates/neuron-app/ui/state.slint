@@ -1093,6 +1093,7 @@ export global State {
     callback update-greeted();
     // "show me": the note being walked to (tour.rs). `tour-at` is the TourMark id lit, "" when none.
     in-out property <string> tour-at: "";
+    in-out property <int> tour-page: -1;  // the page the lit mark is on; leaving it ends the walk
     in-out property <string> tour-title: "";
     in-out property <int> tour-step: 0;
     in-out property <int> tour-steps: 0;

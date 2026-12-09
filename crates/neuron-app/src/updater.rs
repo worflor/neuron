@@ -40,6 +40,9 @@ static PREVIEW_RUN: AtomicU64 = AtomicU64::new(0);
 /// Stops an in-flight download at its next chunk. Set by dismissing, turning updates off and
 /// quitting; cleared when a download starts.
 static CANCEL: AtomicBool = AtomicBool::new(false);
+/// The window has greeted this launch's update. Set on the UI thread when it does, so a view
+/// published before the worker hears of it cannot raise the greeting again.
+static GREETED: AtomicBool = AtomicBool::new(false);
 /// How long setup may take before it is killed; it normally finishes in well under a minute.
 const SETUP_LIMIT: Duration = Duration::from_mins(10);
 
@@ -546,7 +549,7 @@ fn apply(app: &AppWindow, v: View) {
     st.set_update_status(v.status.into());
     st.set_update_checking(v.checking);
     st.set_update_enabled(v.enabled);
-    st.set_update_greet(v.greet);
+    st.set_update_greet(v.greet && !GREETED.load(Ordering::SeqCst));
     if let Some(rows) = &v.notes {
         st.set_update_notes(note_rows(rows));
     }
@@ -628,7 +631,10 @@ pub fn install(app: &AppWindow) {
         request(|r| r.dismiss = true);
     });
     st.on_update_check_now(|| request(|r| r.check = true));
-    st.on_update_greeted(|| request(|r| r.greeted = true));
+    st.on_update_greeted(|| {
+        GREETED.store(true, Ordering::SeqCst);
+        request(|r| r.greeted = true);
+    });
     st.on_update_restart(restart);
     st.on_media_play(|id| player::play(&id));
     st.on_media_stop(|id| player::stop(&id));
@@ -881,6 +887,18 @@ pub fn launch_guard() -> bool {
         update::guard::Verdict::Blocked(e) => {
             crate::flight::trace("update", "restore could not be prepared", 0);
             eprintln!("neuron: could not prepare the restore: {e}");
+            // a GUI build has no console, so a launch that ends here says why
+            #[cfg(windows)]
+            if !cfg!(test) {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+                let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+                let text = wide(&format!(
+                    "neuron couldn't start after an update: {e}.\n\nIf this keeps happening, reinstall neuron from {RELEASES}. Your settings are kept."
+                ));
+                let title = wide("neuron");
+                // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call; no owner window.
+                unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
+            }
             return true;
         }
     };
@@ -1003,6 +1021,32 @@ struct Worker {
     launched: u64,
 }
 
+fn settle_clear_pending(
+    run_root: &Path,
+    install_dir: &Path,
+    pending: &update::state::Pending,
+    fresh: Option<String>,
+) -> std::io::Result<(Option<String>, Record)> {
+    Record::edit(run_root, |latest| {
+        if latest.pending.as_ref() != Some(pending) {
+            return Ok(None);
+        }
+        if fresh.is_none() && install::partial_install_failed(pending, install_dir) {
+            // Startup recovery owns the pending attempt and its rollback copy.
+            return Ok(None);
+        }
+        latest.pending = None;
+        if let Some(v) = fresh {
+            latest.fresh_install = Some(v);
+        }
+        let unused = pending.next_probation.as_ref().filter(|p| {
+            latest.probation.as_ref().is_none_or(|current| current.kept != p.kept)
+                && latest.rolled_back.as_ref().is_none_or(|rb| rb.kept != p.kept)
+        });
+        Ok(unused.map(|p| p.kept.clone()))
+    })
+}
+
 impl Worker {
     fn new(engine: Engine) -> Self {
         let rec = Record::load(&engine.run_root);
@@ -1030,6 +1074,10 @@ impl Worker {
     /// What the previous launch's handoff came to.
     fn landed(&mut self) {
         if let Some(p) = self.rec.pending.clone() {
+            let current = self.engine.current.to_string();
+            if (p.from != current && p.to != current) || !p.matches_install_dir(&exe_dir()) {
+                return;
+            }
             if !matches!(install::settle_launch(&p), Ok(true)) {
                 return;
             }
@@ -1309,20 +1357,7 @@ impl Worker {
 
     fn clear_pending(&mut self, pending: &update::state::Pending, fresh: Option<String>) {
         let _write = RECORD_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let result = Record::edit(&self.engine.run_root, |latest| -> std::io::Result<_> {
-            if latest.pending.as_ref() != Some(pending) {
-                return Ok(None);
-            }
-            latest.pending = None;
-            if fresh.is_some() {
-                latest.fresh_install = fresh;
-            }
-            let unused = pending.next_probation.as_ref().filter(|p| {
-                latest.probation.as_ref().is_none_or(|current| current.kept != p.kept)
-                    && latest.rolled_back.as_ref().is_none_or(|rb| rb.kept != p.kept)
-            });
-            Ok(unused.map(|p| p.kept.clone()))
-        });
+        let result = settle_clear_pending(&self.engine.run_root, &exe_dir(), pending, fresh);
         let (unused, latest) = match result {
             Ok(result) => result,
             Err(e) => {
@@ -1401,6 +1436,9 @@ impl Worker {
             self.view.error.clear();
             self.publish();
         } else {
+            if let Some(pending) = self.rec.pending.clone() {
+                self.clear_pending(&pending, None);
+            }
             self.fail(install::setup_exit_reason(code));
         }
     }
@@ -1458,5 +1496,70 @@ mod tests {
     #[test]
     fn the_bundled_changelog_has_notes_for_some_release() {
         assert!(!notes::parse(CHANGELOG).is_empty());
+    }
+
+    #[test]
+    fn clear_pending_preserves_kept_copy_when_failed_install_mutated_payload() {
+        let root = std::env::temp_dir().join(format!("neuron-updater-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let install_dir = root.join("install");
+        let kept_dirty = root.join("kept-dirty");
+        let kept_clean = root.join("kept-clean");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::create_dir_all(&kept_dirty).unwrap();
+        std::fs::create_dir_all(&kept_clean).unwrap();
+        std::fs::write(install_dir.join("neuron-app.exe"), "partially overwritten").unwrap();
+        std::fs::write(kept_dirty.join("neuron-app.exe"), "old good").unwrap();
+        std::fs::write(kept_clean.join("neuron-app.exe"), "partially overwritten").unwrap();
+
+        let pending_dirty = update::state::Pending {
+            from: "0.1.7".into(),
+            to: "0.1.8".into(),
+            started: 0,
+            outcome: root.join("outcome-10.txt").to_string_lossy().into_owned(),
+            leased: false,
+            next_probation: Some(update::state::Probation {
+                version: "0.1.8".into(),
+                previous: "0.1.7".into(),
+                kept: kept_dirty.to_string_lossy().into_owned(),
+                starts: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        Record::edit(&root, |record| -> std::io::Result<_> {
+            record.pending = Some(pending_dirty.clone());
+            Ok(())
+        }).unwrap();
+        let (unused, saved) = settle_clear_pending(&root, &install_dir, &pending_dirty, None).unwrap();
+        assert!(unused.is_none(), "dirty partial install must keep rollback copy");
+        assert!(kept_dirty.is_dir());
+        assert_eq!(saved.pending, Some(pending_dirty));
+
+        let clean_outcome = root.join("outcome-1.txt");
+        std::fs::write(&clean_outcome, "1").unwrap();
+        let pending_clean = update::state::Pending {
+            from: "0.1.7".into(),
+            to: "0.1.8".into(),
+            started: 0,
+            outcome: clean_outcome.to_string_lossy().into_owned(),
+            leased: false,
+            next_probation: Some(update::state::Probation {
+                version: "0.1.8".into(),
+                previous: "0.1.7".into(),
+                kept: kept_clean.to_string_lossy().into_owned(),
+                starts: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        Record::edit(&root, |record| -> std::io::Result<_> {
+            record.pending = Some(pending_clean.clone());
+            Ok(())
+        }).unwrap();
+        let (unused, saved) = settle_clear_pending(&root, &install_dir, &pending_clean, None).unwrap();
+        assert_eq!(unused.as_deref(), Some(kept_clean.to_string_lossy().as_ref()));
+        assert!(saved.probation.is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

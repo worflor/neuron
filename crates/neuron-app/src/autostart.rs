@@ -73,7 +73,7 @@ const TASK: &str = "Neuron";
 #[cfg(windows)]
 const LEGACY_TASK: &str = "Neuron (elevated tray)";
 #[cfg(windows)]
-const LEGACY_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const LEGACY_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
 const LEGACY_VALUE: &str = "Neuron";
 
@@ -146,41 +146,83 @@ pub fn migrate_legacy_task() {
     }
 }
 
-/// Remove the RETIRED HKCU Run-key launcher if it still exists. Beside the task it is a duplicate
-/// startup. Ours to delete: the
-/// value name is our own. `None` = nothing to reap; `Some(deleted)` reports the DELETE's truth,
-/// not the attempt's — a surviving key is the exact failure mode this module exists to
-/// eliminate, so it must read as failure everywhere up the chain.
+#[cfg(windows)]
+fn legacy_registry_status(status: u32) -> std::io::Result<bool> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
+    match status {
+        ERROR_SUCCESS => Ok(true),
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(false),
+        other => Err(std::io::Error::from_raw_os_error(other as i32)),
+    }
+}
+
+#[cfg(windows)]
+fn legacy_run_key_present() -> Option<bool> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_NOEXPAND, RRF_RT_ANY};
+    let key: Vec<u16> = LEGACY_RUN_KEY.encode_utf16().chain([0]).collect();
+    let value: Vec<u16> = LEGACY_VALUE.encode_utf16().chain([0]).collect();
+    let mut size = 0;
+    // SAFETY: Both names are NUL-terminated. A null data buffer queries only its size.
+    let status = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), RRF_RT_ANY | RRF_NOEXPAND,
+            std::ptr::null_mut(), std::ptr::null_mut(), &raw mut size)
+    };
+    match legacy_registry_status(status) {
+        Ok(present) => Some(present),
+        Err(e) => {
+            eprintln!("neuron: failed to query legacy Run-key launcher: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LegacyRunKeyState {
+    Absent,
+    Removed,
+    Survived,
+    Unverified,
+}
+
+#[cfg(windows)]
+fn reap_legacy_run_key_state() -> LegacyRunKeyState {
+    use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, HKEY_CURRENT_USER};
+    let key: Vec<u16> = LEGACY_RUN_KEY.encode_utf16().chain([0]).collect();
+    let value: Vec<u16> = LEGACY_VALUE.encode_utf16().chain([0]).collect();
+    // SAFETY: Both names are NUL-terminated. This deletes only Neuron's named value.
+    let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr()) };
+    match legacy_registry_status(status) {
+        Ok(true) => {
+            eprintln!("neuron: removed the retired Run-key launcher");
+            LegacyRunKeyState::Removed
+        }
+        Ok(false) => LegacyRunKeyState::Absent,
+        Err(e) => {
+            eprintln!("neuron: could not remove the retired Run-key launcher: {e}");
+            match legacy_run_key_present() {
+                Some(true) => LegacyRunKeyState::Survived,
+                Some(false) => LegacyRunKeyState::Absent,
+                None => LegacyRunKeyState::Unverified,
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn reap_legacy_run_key() -> Option<bool> {
-    let present = run_bounded(std::process::Command::new("reg")
-        .args(["query", LEGACY_RUN_KEY, "/v", LEGACY_VALUE]))
-        .is_ok_and(|o| o.status.success());
-    if !present {
-        return None;
+    match reap_legacy_run_key_state() {
+        LegacyRunKeyState::Absent | LegacyRunKeyState::Unverified => None,
+        LegacyRunKeyState::Removed => Some(true),
+        LegacyRunKeyState::Survived => Some(false),
     }
-    let deleted = run_bounded(std::process::Command::new("reg")
-        .args(["delete", LEGACY_RUN_KEY, "/v", LEGACY_VALUE, "/f"]))
-        .is_ok_and(|o| o.status.success());
-    if deleted {
-        eprintln!("neuron: removed the retired unelevated Run-key launcher (the task owns startup)");
-    } else {
-        eprintln!(
-            "neuron: FAILED to remove the retired Run-key launcher — startup will \
-             double-launch (unelevated) until HKCU\\...\\Run value 'Neuron' is deleted"
-        );
-    }
-    Some(deleted)
 }
 
 /// Migrate a legacy Run-key install while preserving autostart intent: register the limited task,
 /// then remove the key. If task registration fails, the key stays.
 #[cfg(windows)]
 pub fn migrate_legacy_run_key() {
-    let present = run_bounded(std::process::Command::new("reg")
-        .args(["query", LEGACY_RUN_KEY, "/v", LEGACY_VALUE]))
-        .is_ok_and(|o| o.status.success());
-    if !present {
+    if legacy_run_key_present() != Some(true) {
         return;
     }
     // The task counts as already-holding-the-intent only when its logon trigger is live AND
@@ -224,11 +266,16 @@ pub fn set(enabled: bool) -> String {
             } else {
                 "start-with-Windows off (task removed)".into()
             };
-            if reap_legacy_run_key() == Some(false) {
-                msg.push_str(
+            match reap_legacy_run_key_state() {
+                LegacyRunKeyState::Survived => msg.push_str(
                     " — WARNING: the old Run-key launcher survived and will double-launch \
                      unelevated; delete HKCU\\...\\Run value 'Neuron' by hand",
-                );
+                ),
+                LegacyRunKeyState::Unverified => msg.push_str(
+                    " — WARNING: could not verify whether the old Run-key launcher is absent; \
+                     check HKCU\\...\\Run value 'Neuron'",
+                ),
+                LegacyRunKeyState::Absent | LegacyRunKeyState::Removed => {}
             }
             msg
         }
@@ -292,15 +339,14 @@ fn task_is_healthy(xml: &str, expected_command: &str, current_sid: &str) -> bool
 }
 
 fn task_xml_has_expected_launch(xml: &str, expected_command: &str) -> bool {
-    let Some(actions) = xml_block(xml, "Actions") else { return false };
-    let exec_count = actions.match_indices("<Exec").filter(|(i, _)| {
-        actions.as_bytes().get(*i + "<Exec".len()).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
-    }).count();
-    exec_count == 1
-        && xml_block(actions, "Exec").is_some_and(|exec| {
-            task_xml_command(exec).is_some_and(|command| command.eq_ignore_ascii_case(expected_command))
-                && xml_element(exec, "Arguments").is_some_and(|args| args.trim() == "--tray")
-        })
+    let Some(actions) = xml_block(xml, "Actions").map(str::trim) else { return false };
+    let Some((open, exec)) = actions.split_once('>') else { return false };
+    let Some(attrs) = open.strip_prefix("<Exec") else { return false };
+    let Some((exec, remaining)) = exec.split_once("</Exec>") else { return false };
+    (attrs.is_empty() || attrs.starts_with(char::is_whitespace))
+        && remaining.is_empty()
+        && task_xml_command(exec).is_some_and(|command| command.eq_ignore_ascii_case(expected_command))
+        && xml_element(exec, "Arguments").is_some_and(|args| args.trim() == "--tray")
 }
 
 fn task_xml_priority_is_normal(xml: &str) -> bool {
@@ -515,9 +561,21 @@ mod tests {
             "</Actions>",
             "<Exec><Command>C:\\Other\\app.exe</Command><Arguments>--tray</Arguments></Exec></Actions>",
         );
+        let other_action = HEALTHY_TASK.replace("</Actions>", "<ComHandler><ClassId>{00000000-0000-0000-0000-000000000000}</ClassId></ComHandler></Actions>");
         assert!(!task_is_healthy(&no_args, r"C:\Neuron\neuron-app.exe", SID));
         assert!(!task_is_healthy(&wrong_args, r"C:\Neuron\neuron-app.exe", SID));
         assert!(!task_is_healthy(&two_execs, r"C:\Neuron\neuron-app.exe", SID));
+        assert!(!task_is_healthy(&other_action, r"C:\Neuron\neuron-app.exe", SID));
         assert!(task_is_healthy(HEALTHY_TASK, r"C:\Neuron\neuron-app.exe", SID));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reg_query_distinguishes_absent_from_query_error() {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
+        assert!(legacy_registry_status(ERROR_SUCCESS).unwrap());
+        assert!(!legacy_registry_status(ERROR_FILE_NOT_FOUND).unwrap());
+        assert!(!legacy_registry_status(ERROR_PATH_NOT_FOUND).unwrap());
+        assert_eq!(legacy_registry_status(ERROR_ACCESS_DENIED).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
     }
 }

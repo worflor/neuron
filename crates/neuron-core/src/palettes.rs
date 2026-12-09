@@ -202,6 +202,9 @@ pub fn plan_add(name: &str, spectrum: &Spectrum) -> Result<Added, String> {
     if let Some(i) = all.iter().position(|p| identity(&p.spectrum) == id) {
         return Ok(Added::AlreadyHave { index: i, name: all[i].name.clone() });
     }
+    if all.len() >= MAX_PALETTES {
+        return Err(format!("the library holds at most {MAX_PALETTES} palettes"));
+    }
     Ok(Added::Saved { index: all.len(), name: free_name(&all, &name, None) })
 }
 

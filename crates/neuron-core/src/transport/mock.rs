@@ -76,6 +76,8 @@ pub enum Fault {
     CrossTalk,
     /// The reply frame carries this body instead of the scripted one.
     Garbage(Vec<u8>),
+    /// The next reply carries this body with a matching checksum.
+    ReplyBody(Vec<u8>),
     /// A structurally valid reply with a corrupted CRC byte; `razer_reply_status` must reject it.
     CrcCorrupt,
     /// `get_feature` fills only the first `n` bytes and leaves the rest untouched.
@@ -274,6 +276,13 @@ impl Transport for MockHandle {
                 if let Some(r) = reply.as_mut() {
                     let n = bytes.len().min(80);
                     r[9..9 + n].copy_from_slice(&bytes[..n]);
+                }
+            }
+            Some(Fault::ReplyBody(bytes)) => {
+                if let Some(r) = reply.as_mut() {
+                    let n = bytes.len().min(80);
+                    r[9..9 + n].copy_from_slice(&bytes[..n]);
+                    r[89] = crate::protocol::crc(r);
                 }
             }
             Some(Fault::CrcCorrupt) => {

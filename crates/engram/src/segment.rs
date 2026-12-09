@@ -265,7 +265,14 @@ fn linear_prediction_errors(w: &[f32], t: usize, dim: usize) -> Vec<f64> {
 /// Returns Vec<(start, end)> segment boundaries.
 #[must_use]
 pub fn segment(w: &[f32], t: usize, dim: usize, max_block: usize) -> Vec<(usize, usize)> {
-    if t <= MIN_BLOCK {
+    segment_with_min(w, t, dim, max_block, MIN_BLOCK)
+}
+
+#[must_use]
+pub(crate) fn segment_with_min(w: &[f32], t: usize, dim: usize, max_block: usize, min_block: usize) -> Vec<(usize, usize)> {
+    let min_block = min_block.max(MIN_BLOCK);
+    let max_block = max_block.max(min_block);
+    if t <= min_block {
         return if t > 0 { vec![(0, t)] } else { Vec::new() };
     }
 
@@ -300,7 +307,7 @@ pub fn segment(w: &[f32], t: usize, dim: usize, max_block: usize) -> Vec<(usize,
         }
 
         // Phase transition split (only if block is already MIN_BLOCK long)
-        if block_len >= MIN_BLOCK && err > threshold {
+        if block_len >= min_block && err > threshold {
             segments.push((block_start, t_idx));
             block_start = t_idx;
         }
@@ -309,7 +316,7 @@ pub fn segment(w: &[f32], t: usize, dim: usize, max_block: usize) -> Vec<(usize,
     // Final segment
     if block_start < t {
         // Merge trailing short segment with previous
-        if t - block_start < MIN_BLOCK && let Some(last) = segments.last_mut() {
+        if t - block_start < min_block && let Some(last) = segments.last_mut() {
             last.1 = t;
         } else {
             segments.push((block_start, t));

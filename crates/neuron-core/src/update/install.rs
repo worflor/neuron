@@ -66,6 +66,8 @@ fn cancelled_path(work: &Path) -> PathBuf {
     work.join("apply.cancelled")
 }
 
+pub const OUTCOME_PARTIAL_INSTALL: i32 = 10;
+
 fn outcome(pending: &super::state::Pending) -> Option<i32> {
     std::fs::read_to_string(&pending.outcome).ok()?.trim().parse().ok()
 }
@@ -73,13 +75,14 @@ fn outcome(pending: &super::state::Pending) -> Option<i32> {
 /// An early launch leaves a live installer alone. Retire an idle attempt before startup can
 /// consume its record, so a delayed wrapper cannot subsequently apply it.
 pub fn settle_launch(pending: &super::state::Pending) -> std::io::Result<bool> {
-    if !pending.leased || outcome(pending).is_some() {
+    if !pending.leased || outcome(pending) == Some(0) {
         return Ok(true);
     }
     let work = Path::new(&pending.outcome).parent().ok_or_else(|| std::io::Error::other("missing handoff directory"))?;
     let _lease = match super::state::try_lock_file(&lease_path(work)) {
         Ok(lease) => lease,
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(outcome(pending).is_some()),
+        // Setup can record a partial install before it finishes copying or unwinding.
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(outcome(pending) == Some(0)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err(e),
     };
@@ -220,7 +223,7 @@ pub fn plan(inputs: &Inputs<'_>) -> std::io::Result<Handoff> {
                 windows_restart(&inputs.install_dir.join("neuron-app.exe"), inputs.install_dir)
             } else { String::new() };
             let body = format!(
-                "$code=1\ntry {{ $proc=Start-Process -FilePath {} -ArgumentList {} -PassThru; $proc.WaitForExit(); $code=$proc.ExitCode }} catch {{ }}\n$out={}\n$legacy=-not [IO.File]::Exists($out)\nif ($legacy) {{ [IO.File]::WriteAllText($out, [string]$code) }}\n$lease.Dispose()\nif ($legacy) {{ {restart} }}\nexit $code",
+                "$code=1\ntry {{ $proc=Start-Process -FilePath {} -ArgumentList {} -PassThru; $proc.WaitForExit(); $code=$proc.ExitCode }} catch {{ }}\n$out={}\n$legacy=-not [IO.File]::Exists($out)\nif ($legacy) {{ [IO.File]::WriteAllText($out, [string]$code) }} elseif ($code -eq 0 -and [IO.File]::ReadAllText($out).Trim() -eq '10') {{ try {{ [IO.File]::WriteAllText($out, '0') }} catch {{ }} }}\n$lease.Dispose()\nif ($legacy -or $code -ne 0 -or [IO.File]::ReadAllText($out).Trim() -ne '0') {{ {restart} }}\nexit $code",
                 ps_literal(inputs.package), ps_literal(&args), ps_literal(&outcome_path(inputs.work)),
             );
             Ok(powershell_handoff(inputs.work, &body, false))
@@ -366,6 +369,93 @@ pub fn landed(pending: &super::state::Pending, running: &super::version::Version
     Landed::Failed { to: pending.to.clone(), reason }
 }
 
+fn non_reparse_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    meta.is_file()
+}
+
+fn tree_matches(kept: &Path, install: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(kept) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            return false;
+        };
+        let dst = install.join(entry.file_name());
+        if kind.is_dir() {
+            if !tree_matches(&entry.path(), &dst) {
+                return false;
+            }
+        } else if kind.is_file() {
+            if !non_reparse_file(&dst) {
+                return false;
+            }
+            let Ok(src_meta) = entry.metadata() else {
+                return false;
+            };
+            let Ok(dst_meta) = std::fs::symlink_metadata(&dst) else {
+                return false;
+            };
+            if src_meta.len() != dst_meta.len() {
+                return false;
+            }
+            let Ok(src_hash) = super::client::sha256_file(&entry.path()) else {
+                return false;
+            };
+            let Ok(dst_hash) = super::client::sha256_file(&dst) else {
+                return false;
+            };
+            if src_hash != dst_hash {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether `install_dir` still holds an untouched copy matching `pending`'s backed-up files.
+pub fn kept_matches_install_dir(pending: &super::state::Pending, install_dir: &Path) -> bool {
+    let Some(prob) = pending.next_probation.as_ref() else {
+        return true;
+    };
+    let kept = Path::new(&prob.kept);
+    if !kept.is_dir() || !tree_matches(kept, install_dir) {
+        return false;
+    }
+    prob.introduced
+        .keys()
+        .all(|rel| matches!(std::fs::symlink_metadata(install_dir.join(rel)), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+}
+
+/// True when a failed handoff may have left partial update files inside `install_dir`.
+pub fn partial_install_failed(pending: &super::state::Pending, install_dir: &Path) -> bool {
+    match outcome(pending) {
+        Some(0) => return false,
+        Some(OUTCOME_PARTIAL_INSTALL) => return true,
+        _ => {}
+    }
+    if let Some(baseline) = &pending.apply_baseline {
+        let current = if pending.baseline_whole_tree {
+            super::guard::setup_baseline(install_dir)
+        } else {
+            super::guard::apply_baseline(install_dir, baseline.keys().cloned())
+        };
+        return !current.is_ok_and(|current| &current == baseline);
+    }
+    pending.next_probation.as_ref().is_some_and(|p| p.previous == pending.from)
+        && !kept_matches_install_dir(pending, install_dir)
+}
+
 /// PowerShell's `*>` writes UTF-16; bash writes UTF-8.
 fn decode_log(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
@@ -405,6 +495,7 @@ pub fn setup_exit_reason(code: i32) -> String {
         0 => "installed".into(),
         2 | 5 => "setup cancelled".into(),
         7 | 8 => "setup stopped before install".into(),
+        OUTCOME_PARTIAL_INSTALL => "setup stopped partway through install".into(),
         other => format!("setup failed ({other})"),
     }
 }
@@ -560,6 +651,31 @@ mod tests {
     }
 
     #[test]
+    fn legacy_setup_baseline_detects_changed_and_new_files_before_the_app_changes() {
+        let work = scratch("legacy-setup-baseline");
+        let install = work.join("install");
+        std::fs::create_dir(&install).unwrap();
+        std::fs::write(install.join("neuron-app.exe"), "app").unwrap();
+        let cli = install.join("neuron.exe");
+        std::fs::write(&cli, "old cli").unwrap();
+        let outcome = outcome_path(&work);
+        std::fs::write(&outcome, "1").unwrap();
+        let pending = Pending {
+            outcome: outcome.to_string_lossy().into_owned(),
+            baseline_whole_tree: true,
+            apply_baseline: Some(super::super::guard::setup_baseline(&install).unwrap()),
+            ..Pending::default()
+        };
+        assert!(!partial_install_failed(&pending, &install));
+        std::fs::write(&cli, "new cli").unwrap();
+        assert!(partial_install_failed(&pending, &install));
+        std::fs::write(&cli, "old cli").unwrap();
+        std::fs::write(install.join("added.dll"), "new dll").unwrap();
+        assert!(partial_install_failed(&pending, &install));
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
     fn a_launch_waits_for_a_live_installer_and_retires_an_unstarted_one() {
         let work = scratch("lease");
         let pending = Pending { outcome: outcome_path(&work).to_string_lossy().into_owned(), leased: true, ..Pending::default() };
@@ -567,6 +683,9 @@ mod tests {
         assert!(!settle_launch(&pending).unwrap());
         assert!(!cancelled_path(&work).exists());
 
+        std::fs::write(outcome_path(&work), OUTCOME_PARTIAL_INSTALL.to_string()).unwrap();
+        assert!(!settle_launch(&pending).unwrap());
+        assert!(!cancelled_path(&work).exists());
         std::fs::write(outcome_path(&work), "0").unwrap();
         assert!(settle_launch(&pending).unwrap());
         assert!(!cancelled_path(&work).exists());

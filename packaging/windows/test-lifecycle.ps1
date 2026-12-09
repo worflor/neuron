@@ -199,7 +199,7 @@ try { & ([scriptblock]::Create($fixture.Command)) } finally {
     return [pscustomobject]@{Code=$code; Tasks=@($result.Tasks); Removed=@($result.Removed)}
 }
 
-function Invoke-UpdaterFixture($target, $action, $extraArgs = @(), $startupTaskDirs = @()) {
+function Invoke-UpdaterFixture($target, $action, $extraArgs = @(), $startupTaskDirs = @(), $allowBrokerNoop = $false) {
     $runnerPath = Join-Path $fixtureRoot 'updater-case.ps1'
     $scratch = Join-Path $fixtureRoot 'updater-scratch'
     $taskDirsPath = Join-Path $fixtureRoot 'updater-task-dirs.json'
@@ -207,7 +207,7 @@ function Invoke-UpdaterFixture($target, $action, $extraArgs = @(), $startupTaskD
     New-Item -ItemType Directory -Path $scratch -Force | Out-Null
     [IO.File]::WriteAllText($taskDirsPath, (ConvertTo-Json -InputObject @{Dirs=@($startupTaskDirs)}), $utf8)
     $runner = @'
-param($Updater, $FixtureRoot, $Target, $Action, $TaskDirsPath)
+param($Updater, $FixtureRoot, $Target, $Action, $TaskDirsPath, $AllowBrokerNoop)
 $ErrorActionPreference = 'Stop'
 $env:LOCALAPPDATA = $FixtureRoot
 $env:ProgramW6432 = Join-Path $FixtureRoot 'machine'
@@ -246,6 +246,8 @@ foreach ($definition in $ast.FindAll({param($node)
 }, $false)) {
     $replacement = if ($definition.Name -eq 'Stop-Neuron') {
         'function Stop-Neuron { return ''not-running'' }'
+    } elseif ($definition.Name -eq 'Ensure-ChromaBroker' -and $AllowBrokerNoop -eq '1') {
+        'function Ensure-ChromaBroker { }'
     } else { 'function ' + $definition.Name + ' { throw ''fixture forbids live lifecycle actions'' }' }
     $text = $text.Replace($definition.Extent.Text, $replacement)
 }
@@ -271,7 +273,8 @@ for ($i = 0; $i -lt $args.Count; $i++) {
 exit $LASTEXITCODE
 '@
     [IO.File]::WriteAllText($runnerPath, $runner, $utf8)
-    $output = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $runnerPath $updater $fixtureRoot $targetArgument $action $taskDirsPath @extraArgs
+    $brokerFlag = if ($allowBrokerNoop) { '1' } else { '0' }
+    $output = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $runnerPath $updater $fixtureRoot $targetArgument $action $taskDirsPath $brokerFlag @extraArgs
     $code = $LASTEXITCODE
     return [pscustomobject]@{Code=$code; Output=($output -join "`n"); Scratch=@(Get-ChildItem -LiteralPath $scratch -Force)}
 }
@@ -398,6 +401,62 @@ try {
     $result = Invoke-UpdaterFixture $rollbackCopy 'rollback' @('-NoRelaunch')
     Assert ($result.Code -eq 0 -and $result.Output -match 'installed_version: v0.1.3' -and $result.Output -match 'RESULT: rolled-back') ('rollback must restore the saved payload: ' + $result.Output)
     Assert ([IO.File]::ReadAllText((Join-Path $profileDir 'keep.toml')) -eq 'keep my profile') 'rollback must retain current user configuration'
+
+    $stagePayload = Join-Path $fixtureRoot 'payload-v015'
+    New-Item -ItemType Directory -Path (Join-Path $stagePayload 'extra') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $stagePayload 'neuron-app.exe'), 'v015-app', $utf8)
+    [IO.File]::WriteAllText((Join-Path $stagePayload 'SOURCE.txt'), 'Neuron v0.1.5 - fixture', $utf8)
+    [IO.File]::WriteAllText((Join-Path $stagePayload 'neuron-chroma-broker.exe'), 'broker', $utf8)
+    [IO.File]::WriteAllText((Join-Path $stagePayload 'install-chroma-broker.ps1'), '# broker', $utf8)
+    [IO.File]::WriteAllText((Join-Path $stagePayload 'extra/new-asset.txt'), 'fresh payload asset', $utf8)
+    $goodZip = Join-Path $fixtureRoot 'neuron-v0.1.5-windows-x86_64.zip'
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::CreateFromDirectory($stagePayload, $goodZip)
+    $zipHash = (Get-FileHash -Algorithm SHA256 -Path $goodZip).Hash.ToLower()
+    [IO.File]::WriteAllText([IO.Path]::ChangeExtension($goodZip, 'SHA256SUMS.txt'), "$zipHash  neuron-v0.1.5-windows-x86_64.zip`n", $utf8)
+
+    $rollbackNew = New-Copy 'rollback-new' 'v0.1.4' 'portable'
+    $result = Invoke-UpdaterFixture $rollbackNew 'apply' @('-ZipPath', $goodZip, '-NoRelaunch') @() $true
+    Assert ($result.Code -eq 0 -and $result.Output -match 'RESULT: updated') ('fixture zip apply must succeed: ' + $result.Output)
+    Assert ((Get-InstalledVersion $rollbackNew) -eq 'v0.1.5') 'apply must update SOURCE.txt'
+    Assert (Test-Path -LiteralPath (Join-Path $rollbackNew 'extra/new-asset.txt')) 'apply must copy newly introduced files'
+    $result = Invoke-UpdaterFixture $rollbackNew 'rollback' @('-NoRelaunch')
+    Assert ($result.Code -eq 0 -and $result.Output -match 'RESULT: rolled-back') ('rollback after apply must succeed: ' + $result.Output)
+    Assert ((Get-InstalledVersion $rollbackNew) -eq 'v0.1.4') 'rollback must restore previous SOURCE.txt'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $rollbackNew 'extra/new-asset.txt'))) 'rollback must delete unmodified files created by the update'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $rollbackNew 'extra'))) 'rollback must prune empty directories created by the update'
+
+    $rollbackModified = New-Copy 'rollback-modified' 'v0.1.4' 'portable'
+    $result = Invoke-UpdaterFixture $rollbackModified 'apply' @('-ZipPath', $goodZip, '-NoRelaunch') @() $true
+    Assert ($result.Code -eq 0 -and $result.Output -match 'RESULT: updated') 'second fixture zip apply must succeed'
+    [IO.File]::WriteAllText((Join-Path $rollbackModified 'extra/new-asset.txt'), 'user customized', $utf8)
+    $result = Invoke-UpdaterFixture $rollbackModified 'rollback' @('-NoRelaunch')
+    Assert ($result.Code -eq 0 -and $result.Output -match 'ROLLBACK_PRESERVED_MODIFIED' -and $result.Output -match 'RESULT: rolled-back') ('rollback must flag and keep modified created files: ' + $result.Output)
+    Assert ([IO.File]::ReadAllText((Join-Path $rollbackModified 'extra/new-asset.txt')) -eq 'user customized') 'rollback must keep user-modified created file content'
+
+    $lockedTarget = New-Copy 'locked-target' 'v0.1.4' 'portable'
+    $lockHandle = [IO.File]::Open((Join-Path $lockedTarget '.neuron-update.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    try {
+        $busy = Invoke-UpdaterFixture $lockedTarget 'apply' @('-ZipPath', $goodZip, '-NoRelaunch')
+        Assert ($busy.Code -ne 0 -and $busy.Output -match 'UPDATE_BUSY' -and $busy.Output -match 'RESULT: blocked') ('concurrent apply must report UPDATE_BUSY: ' + $busy.Output)
+        $busyRb = Invoke-UpdaterFixture $lockedTarget 'rollback' @('-NoRelaunch')
+        Assert ($busyRb.Code -ne 0 -and $busyRb.Output -match 'UPDATE_BUSY' -and $busyRb.Output -match 'RESULT: blocked') ('concurrent rollback must report UPDATE_BUSY: ' + $busyRb.Output)
+    } finally {
+        $lockHandle.Close()
+        $lockHandle.Dispose()
+    }
+
+    $inflightCopy = New-Copy 'inflight-recovery' 'v0.1.5' 'portable'
+    $inflightBackup = Join-Path $inflightCopy '.neuron-update-backup/v0.1.4-20261001-010203'
+    New-Item -ItemType Directory -Path $inflightBackup -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $inflightBackup 'SOURCE.txt'), 'Neuron v0.1.4 - fixture', $utf8)
+    [IO.File]::WriteAllText((Join-Path $inflightCopy 'orphan.txt'), 'partial write', $utf8)
+    [IO.File]::WriteAllText("$inflightBackup.created", (('a' * 64) + '  orphan.txt'), $utf8)
+    [IO.File]::WriteAllText("$inflightBackup.inflight", 'inflight', $utf8)
+    $recovered = Invoke-UpdaterFixture $inflightCopy 'apply' @('-ZipPath', $goodZip, '-NoRelaunch') @() $true
+    Assert ($recovered.Code -eq 0 -and $recovered.Output -match 'RECOVERED_INTERRUPTED_UPDATE' -and $recovered.Output -match 'RESULT: updated') ('apply must recover interrupted update first: ' + $recovered.Output)
+    Assert (-not (Test-Path -LiteralPath (Join-Path $inflightCopy 'orphan.txt'))) 'interrupted update recovery must remove orphaned created files'
+    Assert (-not (Test-Path -LiteralPath "$inflightBackup.inflight")) 'interrupted recovery must clear inflight marker'
 
     $startupA = New-Copy 'startup-a' 'v0.1.4' 'portable'
     $startupB = New-Copy 'startup-b' 'v0.1.5' 'installer'

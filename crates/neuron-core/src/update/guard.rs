@@ -116,6 +116,46 @@ fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::copy(from, to).map(|_| ())
 }
 
+pub(super) fn apply_baseline(install_dir: &Path, paths: impl IntoIterator<Item = String>) -> std::io::Result<BTreeMap<String, Option<String>>> {
+    paths.into_iter().map(|path| {
+        if !payload_path_ok(&path) {
+            return Err(std::io::Error::other("invalid update payload path"));
+        }
+        let digest = match regular_path(install_dir, &path)? {
+            Some(true) => Some(super::client::sha256_file(&install_dir.join(&path))?),
+            Some(false) => None,
+            None => return Err(std::io::Error::other("an update payload path is not a regular file")),
+        };
+        Ok((path, digest))
+    }).collect()
+}
+
+pub(super) fn setup_baseline(install_dir: &Path) -> std::io::Result<BTreeMap<String, Option<String>>> {
+    let mut work = vec![install_dir.to_path_buf()];
+    let mut files = BTreeMap::new();
+    while let Some(dir) = work.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_name() == ".neuron-update-backup" { continue; }
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes() & 0x400 != 0 { continue; }
+            }
+            if meta.is_dir() {
+                work.push(path);
+            } else if meta.is_file() {
+                let relative = path.strip_prefix(install_dir).map_err(std::io::Error::other)?;
+                let name = relative.to_str().ok_or_else(|| std::io::Error::other("invalid program filename"))?;
+                files.insert(name.replace('\\', "/"), Some(super::client::sha256_file(&path)?));
+            }
+        }
+    }
+    Ok(files)
+}
+
 fn copy_tree(from: &Path, to: &Path, skip: &dyn Fn(&Path) -> bool) -> std::io::Result<()> {
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
@@ -203,6 +243,25 @@ pub enum Verdict {
 
 /// Run at the very start of a launch, before any device is touched.
 pub fn on_launch(run_root: &Path, current: &Version, install_dir: &Path, pid: u32, crash_log: &Path, relaunch: bool) -> Verdict {
+    launch_check(run_root, current, install_dir, pid, crash_log, relaunch, true)
+}
+
+/// CLI launch guard: blocks while an installer is live and triggers rollback when the running
+/// version has already exceeded its probation limit, without consuming a GUI probation start on
+/// ordinary short-lived CLI commands.
+pub fn on_cli_launch(run_root: &Path, current: &Version, install_dir: &Path, pid: u32, crash_log: &Path) -> Verdict {
+    launch_check(run_root, current, install_dir, pid, crash_log, false, false)
+}
+
+fn launch_check(
+    run_root: &Path,
+    current: &Version,
+    install_dir: &Path,
+    pid: u32,
+    crash_log: &Path,
+    relaunch: bool,
+    count_start: bool,
+) -> Verdict {
     let initial = State::load(run_root);
     if initial.probation.is_none() && initial.pending.is_none() && initial.rolled_back.is_none() {
         return Verdict::Continue;
@@ -214,7 +273,13 @@ pub fn on_launch(run_root: &Path, current: &Version, install_dir: &Path, pid: u3
         Err(e) => return Verdict::Blocked(e.to_string()),
     };
     let mut st = State::load(run_root);
+    if st.probation.as_ref().is_some_and(|p| !super::state::matches_directory(p.install_dir.as_deref(), install_dir)) {
+        return Verdict::Continue;
+    }
     if let Some(pending) = st.pending.as_ref() {
+        if !pending.matches_install_dir(install_dir) {
+            return Verdict::Continue;
+        }
         match super::install::settle_launch(pending) {
             Ok(true) => {}
             Ok(false) => return Verdict::Blocked("an installer is still running".into()),
@@ -222,21 +287,36 @@ pub fn on_launch(run_root: &Path, current: &Version, install_dir: &Path, pid: u3
         }
     }
     let current_is = |v: &str| Version::parse(v).as_ref() == Some(current);
+    let interrupted = st.probation.as_ref().and_then(|p| p.interrupted.as_deref()).is_some_and(current_is);
     // Older builds recorded a completed rollback before starting the helper.
-    if let Some(rb) = st.rolled_back.as_ref() {
+    if let Some(rb) = st.rolled_back.as_ref().filter(|rb| super::state::matches_directory(rb.install_dir.as_deref(), install_dir)) {
         let legacy_outcome = super::install::outcome_path(&dir(run_root).join("restore"));
-        if current_is(&rb.from) || (current_is(&rb.to) && !rb.confirmed && !rb.kept.is_empty()
+        if interrupted || current_is(&rb.from) || (current_is(&rb.to) && !rb.confirmed && !rb.kept.is_empty()
             && !std::fs::read_to_string(legacy_outcome).is_ok_and(|s| s.trim() == "0"))
         {
             if st.probation.is_none() {
                 st.probation = Some(Probation {
                     version: rb.from.clone(), previous: rb.to.clone(), kept: rb.kept.clone(),
+                    install_dir: rb.install_dir.clone(),
                     starts: MAX_UNPROVEN_STARTS + 1, ..Probation::default()
                 });
             }
             st.rolled_back = None;
             if st.skip.as_ref() == st.probation.as_ref().map(|p| &p.version) {
                 st.skip = None;
+            }
+        }
+    }
+    if st.probation.as_ref().is_none_or(|p| p.restore.is_none()) {
+        if let Some(pending) = st.pending.as_ref().filter(|p| current_is(&p.from) || current_is(&p.to)) {
+            if super::install::partial_install_failed(pending, install_dir) {
+                let Some(mut p) = pending.next_probation.clone() else {
+                    return Verdict::Blocked("the partial install has no rollback copy".into());
+                };
+                p.starts = MAX_UNPROVEN_STARTS + 1;
+                p.interrupted = Some(pending.from.clone());
+                st.probation = Some(p);
+                st.pending = None;
             }
         }
     }
@@ -252,12 +332,22 @@ pub fn on_launch(run_root: &Path, current: &Version, install_dir: &Path, pid: u3
     let Some(mut p) = st.probation.take() else { return Verdict::Continue };
     let recovering = st.rolled_back.is_none()
         && p.starts > MAX_UNPROVEN_STARTS
-        && (current_is(&p.version) || current_is(&p.previous));
+        && (current_is(&p.version) || current_is(&p.previous) || p.interrupted.as_deref().is_some_and(current_is));
     if !current_is(&p.version) && !recovering {
-        if st.save(run_root).is_ok() && st.rolled_back.as_ref().is_none_or(|rb| rb.kept != p.kept) {
+        // Only the pre-update version launching cleanly can conclude that an update did not land.
+        // An unrelated third version sharing the same run root must never discard rollback state.
+        if count_start && current_is(&p.previous) && st.save(run_root).is_ok()
+            && st.rolled_back.as_ref().is_none_or(|rb| rb.kept != p.kept)
+        {
             let _ = std::fs::remove_dir_all(&p.kept);
         }
         return Verdict::Continue;
+    }
+    if !count_start && p.starts <= MAX_UNPROVEN_STARTS {
+        return Verdict::Probation;
+    }
+    if !count_start && crate::livesync::app_on_root(run_root).is_some() {
+        return Verdict::Blocked("the resident app still owns this installation".into());
     }
     p.starts = p.starts.saturating_add(1);
     if p.starts <= MAX_UNPROVEN_STARTS {
@@ -290,6 +380,7 @@ pub fn on_launch(run_root: &Path, current: &Version, install_dir: &Path, pid: u3
         crash_log: if kept_log { crash_copy.to_string_lossy().into_owned() } else { String::new() },
         kept: p.kept.clone(),
         confirmed: true,
+        install_dir: p.install_dir.clone(),
     });
     st.pending = None;
     st.fresh_install = None;
@@ -319,6 +410,7 @@ pub fn clean_exit(run_root: &Path, current: &Version) {
         if !handing_off(st.pending.as_ref(), current) {
             if let Some(p) = st.probation.as_mut().filter(|p| {
                 p.starts <= MAX_UNPROVEN_STARTS && Version::parse(&p.version).as_ref() == Some(current)
+                    && owns_current_executable(p.install_dir.as_deref())
             }) {
                 p.starts = p.starts.saturating_sub(1);
             }
@@ -327,11 +419,21 @@ pub fn clean_exit(run_root: &Path, current: &Version) {
     });
 }
 
+fn owns_current_executable(install_dir: Option<&Path>) -> bool {
+    install_dir.is_none_or(|expected| {
+        std::env::current_exe().is_ok_and(|exe| {
+            exe.parent().is_some_and(|parent| super::state::matches_directory(Some(expected), parent))
+        })
+    })
+}
+
 /// The running version has proved itself: end probation and delete the kept copy.
 pub fn proved_healthy(run_root: &Path, current: &Version) -> bool {
     let Ok((Some(kept), _)) = State::edit(run_root, |st| -> std::io::Result<_> {
         let Some(p) = st.probation.as_ref() else { return Ok(None) };
-        if p.starts > MAX_UNPROVEN_STARTS || handing_off(st.pending.as_ref(), current) || Version::parse(&p.version).as_ref() != Some(current) {
+        if p.starts > MAX_UNPROVEN_STARTS || handing_off(st.pending.as_ref(), current)
+            || Version::parse(&p.version).as_ref() != Some(current) || !owns_current_executable(p.install_dir.as_deref())
+        {
             return Ok(None);
         }
         Ok(st.probation.take().map(|p| PathBuf::from(p.kept)))
@@ -343,7 +445,9 @@ pub fn proved_healthy(run_root: &Path, current: &Version) -> bool {
 /// After a rollback has run: the line to show once, and the kept copy cleaned up.
 pub fn take_rollback_notice(run_root: &Path, current: &Version) -> Option<RolledBack> {
     let (rb, _) = State::edit(run_root, |st| -> std::io::Result<_> {
-        let matches = st.rolled_back.as_ref().is_some_and(|rb| Version::parse(&rb.to).as_ref() == Some(current));
+        let matches = st.rolled_back.as_ref().is_some_and(|rb| {
+            Version::parse(&rb.to).as_ref() == Some(current) && owns_current_executable(rb.install_dir.as_deref())
+        });
         Ok(matches.then(|| st.rolled_back.take()).flatten())
     }).ok()?;
     let rb = rb?;
@@ -408,7 +512,11 @@ try {
                 $rel=$_.FullName.Substring($root.Length).TrimStart('\')
                 $dest=Join-Path $dir $rel
                 [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest)) | Out-Null
-                [IO.File]::Copy($_.FullName, $dest, $true)
+                # a helper (the CLI, a scanner) may hold a file for a moment
+                for ($try = 0; ; $try++) {
+                    try { [IO.File]::Copy($_.FullName, $dest, $true); break }
+                    catch { if ($try -ge 20) { throw }; Start-Sleep -Milliseconds 250 }
+                }
             }
         }
         foreach ($line in [IO.File]::ReadAllLines($introduced)) {
@@ -954,6 +1062,137 @@ mod tests {
         assert!(kept.is_dir());
         assert_eq!(take_rollback_notice(&root, &old).unwrap().from, "0.1.8");
         assert!(!kept.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn another_version_on_shared_run_root_preserves_probation_and_kept_copy() {
+        let root = scratch("shared-other-version");
+        let (install, kept) = installed(&root);
+        let mut st = State::default();
+        let mut p = probation(&v("0.1.7"), &v("0.1.8"), &kept);
+        p.starts = MAX_UNPROVEN_STARTS;
+        st.probation = Some(p.clone());
+        st.save(&root).unwrap();
+
+        let crash = root.join("crash.log");
+        assert_eq!(on_launch(&root, &v("0.2.0"), &install, GONE, &crash, false), Verdict::Continue);
+        assert_eq!(State::load(&root).probation, Some(p), "unrelated version must not clear probation");
+        assert!(kept.is_dir(), "unrelated version must not delete the kept backup");
+        assert!(matches!(on_launch(&root, &v("0.1.8"), &install, GONE, &crash, false), Verdict::RollBack(_)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cli_launch_guard_triggers_rollback_when_over_limit_without_consuming_normal_probation() {
+        let root = scratch("cli-guard");
+        let (install, kept) = installed(&root);
+        let mut st = State::default();
+        let mut p = probation(&v("0.1.7"), &v("0.1.8"), &kept);
+        p.starts = 1;
+        st.probation = Some(p.clone());
+        st.save(&root).unwrap();
+
+        let crash = root.join("crash.log");
+        assert_eq!(on_cli_launch(&root, &v("0.1.8"), &install, GONE, &crash), Verdict::Probation);
+        assert_eq!(State::load(&root).probation.unwrap().starts, 1, "short CLI runs do not burn GUI probation starts");
+
+        p.starts = MAX_UNPROVEN_STARTS;
+        State { probation: Some(p.clone()), ..State::default() }.save(&root).unwrap();
+        assert_eq!(on_cli_launch(&root, &v("0.1.8"), &install, GONE, &crash), Verdict::Probation);
+        assert_eq!(State::load(&root).probation.unwrap().starts, MAX_UNPROVEN_STARTS);
+
+        p.starts += 1;
+        State { probation: Some(p), ..State::default() }.save(&root).unwrap();
+        let stamp = root.join("app.pid");
+        std::fs::write(&stamp, std::process::id().to_string()).unwrap();
+        assert!(matches!(on_cli_launch(&root, &v("0.1.8"), &install, GONE, &crash), Verdict::Blocked(_)));
+        std::fs::remove_file(stamp).unwrap();
+        let Verdict::RollBack(handoff) = on_cli_launch(&root, &v("0.1.8"), &install, GONE, &crash) else {
+            panic!("over-limit probation must trigger rollback from CLI launch");
+        };
+        assert!(handoff.self_quit);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn same_version_in_another_directory_leaves_a_handoff_intact() {
+        let root = scratch("other-install");
+        let (install, kept) = installed(&root);
+        let other = root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        let (old, target) = (v("0.1.7"), v("0.1.8"));
+        let state = State {
+            pending: Some(Pending {
+                from: old.to_string(), to: target.to_string(),
+                install_dir: Some(std::fs::canonicalize(&install).unwrap()),
+                next_probation: Some(probation(&old, &target, &kept)),
+                ..Pending::default()
+            }),
+            ..State::default()
+        };
+        state.save(&root).unwrap();
+        assert_eq!(on_launch(&root, &target, &other, GONE, &root.join("crash.log"), false), Verdict::Continue);
+        assert_eq!(State::load(&root), state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn chained_failure_compares_with_the_running_install_and_retries_from_it() {
+        let root = scratch("chained-partial");
+        let (install, kept) = installed(&root);
+        let (proven, running, offered) = (v("0.1.7"), v("0.1.8"), v("0.1.9"));
+        let old = probation(&proven, &running, &kept);
+        let outcome = root.join("apply.outcome");
+        std::fs::write(&outcome, "1").unwrap();
+        let pending = Pending {
+            from: running.to_string(), to: offered.to_string(),
+            outcome: outcome.to_string_lossy().into_owned(),
+            next_probation: Some(probation(&proven, &offered, &kept)),
+            apply_baseline: Some(apply_baseline(&install, [APP.into(), "docs/x.md".into()]).unwrap()),
+            ..Pending::default()
+        };
+        State { probation: Some(old), pending: Some(pending), ..State::default() }.save(&root).unwrap();
+        let crash = root.join("crash.log");
+        assert_eq!(on_launch(&root, &running, &install, GONE, &crash, false), Verdict::Probation);
+        assert_eq!(State::load(&root).probation.unwrap().version, running.to_string());
+        std::fs::write(install.join("docs/x.md"), "incoming payload").unwrap();
+        assert!(matches!(on_launch(&root, &running, &install, GONE, &crash, false), Verdict::RollBack(_)));
+        let Verdict::RollBack(retry) = on_launch(&root, &running, &install, GONE, &crash, false) else {
+            panic!("the interrupted source version can retry recovery");
+        };
+        assert!(crate::update::install::spawn(&retry).unwrap().wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(install.join("docs/x.md")).unwrap(), "old docs");
+        assert_eq!(State::load(&root).skip.as_deref(), Some("0.1.9"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn partial_failed_install_restores_from_kept_on_launch() {
+        let root = scratch("partial-install");
+        let (install, kept) = installed(&root);
+        let work = root.join("handoff");
+        std::fs::create_dir_all(&work).unwrap();
+        let outcome = super::super::install::outcome_path(&work);
+        std::fs::write(&outcome, super::super::install::OUTCOME_PARTIAL_INSTALL.to_string()).unwrap();
+
+        let pending = Pending {
+            from: "0.1.7".into(),
+            to: "0.1.8".into(),
+            started: 0,
+            outcome: outcome.to_string_lossy().into_owned(),
+            leased: false,
+            next_probation: Some(probation(&v("0.1.7"), &v("0.1.8"), &kept)),
+            ..Pending::default()
+        };
+        State { pending: Some(pending), ..State::default() }.save(&root).unwrap();
+
+        let crash = root.join("crash.log");
+        let Verdict::RollBack(handoff) = on_launch(&root, &v("0.1.7"), &install, GONE, &crash, false) else {
+            panic!("partial install must restore the kept copy instead of discarding it");
+        };
+        assert!(crate::update::install::spawn(&handoff).unwrap().wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(install.join(APP)).unwrap(), "old");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

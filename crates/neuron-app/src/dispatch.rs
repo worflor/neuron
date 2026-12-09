@@ -1095,7 +1095,7 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
                 if abandoned.load(Ordering::SeqCst) {
                     continue;
                 }
-                let result = apply_profile_live(&mut ctx.devices.borrow_mut(), &name, persist);
+                let result = apply_profile_live(&mut ctx.devices.borrow_mut(), &name, persist, &abandoned);
                 if let Ok(applied) = &result {
                     neuron::hook::set_policy(applied.policy);
                     ctx.gaming_policy_dirty = true;
@@ -1949,6 +1949,7 @@ fn apply_profile_live(
     devices: &mut neuron::device::DeviceSession<'_>,
     name: &str,
     persist: bool,
+    abandoned: &AtomicBool,
 ) -> Result<ProfileApplyResult, String> {
     if neuron::writes::writes_paused() {
         return Err("writes paused".into());
@@ -1961,8 +1962,14 @@ fn apply_profile_live(
     // Park every bridged host writer for the write batch — each setter is read-back verified, and
     // a streaming lighting frame can clobber a verify reply (the same race that blanked readouts).
     let _gates = crate::host::io_gate_all();
+    if abandoned.load(Ordering::Acquire) {
+        return Err("profile apply timed out".into());
+    }
     let prev = neuron::profile::active();
-    let report = profile.apply_with_session(devices, false);
+    let report = profile.apply_with_session_while(devices, false, &|| !abandoned.load(Ordering::Acquire));
+    if abandoned.load(Ordering::Acquire) {
+        return Err("profile apply timed out".into());
+    }
     if report.dpi_applied {
         note_profile_applied();
     }

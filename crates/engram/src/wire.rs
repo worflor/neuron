@@ -10,8 +10,11 @@
 //! The full reader also accepts v1, which only stored the first block's seeds.
 //! Compact v2 stores oscillator statistics without trajectory samples.
 
+use crate::decode::{try_decode_block, valid_block_shape};
+use crate::encode::dequantize;
+use crate::predict::{energy, from_complex, predict_all, to_complex};
 use crate::segment::is_permutation;
-use crate::types::{Block, Mode, Packet, SEED_COUNT};
+use crate::types::{Block, MACHINE_EPS, Mode, Packet, SEED_COUNT};
 use num_complex::Complex64;
 
 /// Wire format magic bytes.
@@ -22,10 +25,18 @@ const WIRE_VERSION_LEGACY_FULL: u8 = 1;
 /// Compact/brain format (K,G + `pair_rms` only, no residuals).
 const WIRE_VERSION_COMPACT: u8 = 2;
 const WIRE_VERSION_FULL: u8 = 3;
+/// Compact/brain format when `pairing` differs from identity (carries explicit pairing).
+const WIRE_VERSION_COMPACT_PAIRED: u8 = 4;
 
 /// Maximum number of scalar samples (`length * dim`) in a wire packet.
 /// Compact packets can represent these samples without carrying residual bytes.
 pub const MAX_WIRE_VALUES: usize = 4 * 1024 * 1024;
+/// Maximum number of blocks representable by the wire format's u16 block counter.
+pub const MAX_WIRE_BLOCKS: usize = u16::MAX as usize;
+
+fn is_identity_pairing(pairing: &[i32]) -> bool {
+    pairing.iter().enumerate().all(|(i, &v)| i32::try_from(i).ok() == Some(v))
+}
 
 // Compact blocks can omit even their coefficients on the wire. Cap the materialized arrays
 // independently of the input size so stationary trajectories can still use their short encoding.
@@ -219,32 +230,59 @@ fn f16_to_f32(bits: u16) -> f32 {
 
 // ─── Serialization ─────────────────────────────────────────────────
 
+/// Serialize a Packet into wire bytes, or return `None` when its shape exceeds wire limits.
+#[must_use]
+pub fn try_to_wire(packet: &Packet) -> Option<Vec<u8>> {
+    to_wire_inner(packet, false).ok()
+}
+
+/// Serialize a Packet into compact wire bytes, or return `None` when its shape exceeds limits.
+#[must_use]
+pub fn try_to_wire_compact(packet: &Packet) -> Option<Vec<u8>> {
+    to_wire_inner(packet, true).ok()
+}
+
 /// Serialize a Packet to wire bytes (full format).
 ///
 /// Panics if the packet exceeds wire limits or its dimensions, pairing, or blocks are malformed.
 #[must_use]
 pub fn to_wire(packet: &Packet) -> Vec<u8> {
-    to_wire_inner(packet, false)
+    to_wire_inner(packet, false).unwrap_or_else(|msg| panic!("{msg}"))
 }
 
 /// Serialize a Packet to compact/brain wire bytes (no residuals).
 ///
-/// Panics if the packet exceeds wire limits or its dimensions or blocks are malformed.
+/// Panics if the packet exceeds wire limits or its dimensions, pairing, or blocks are malformed.
 #[must_use]
 pub fn to_wire_compact(packet: &Packet) -> Vec<u8> {
-    to_wire_inner(packet, true)
+    to_wire_inner(packet, true).unwrap_or_else(|msg| panic!("{msg}"))
 }
 
-fn to_wire_inner(packet: &Packet, compact: bool) -> Vec<u8> {
+fn wire_check(cond: bool, msg: &'static str) -> Result<(), &'static str> {
+    if cond { Ok(()) } else { Err(msg) }
+}
+
+fn to_wire_inner(packet: &Packet, compact: bool) -> Result<Vec<u8>, &'static str> {
     let dim = packet.dim;
     let p = packet.pairs;
-    assert!(within_wire_budget(dim, packet.length), "packet exceeds wire sample budget");
-    assert!(!compact || compact_allocation_fits(dim, packet.length, packet.blocks.len()),
-        "compact wire packet exceeds materialization budget");
-    assert_eq!(p, dim / 2, "wire pair count must match the dimension");
-    assert!(packet.has_block_coverage(), "wire blocks must cover the declared frames");
+    wire_check(within_wire_budget(dim, packet.length), "packet exceeds wire sample budget")?;
+    wire_check(
+        !compact || compact_allocation_fits(dim, packet.length, packet.blocks.len()),
+        "compact wire packet exceeds materialization budget",
+    )?;
+    wire_check(p == dim / 2, "wire pair count must match the dimension")?;
+    wire_check(packet.has_block_coverage(), "wire blocks must cover the declared frames")?;
+    wire_check(is_permutation(&packet.pairing, dim), "wire pairing must be a permutation")?;
+    let macro_block = u16::try_from(packet.macro_block).map_err(|_| "wire macro block size")?;
+    let micro_block = u16::try_from(packet.micro_block).map_err(|_| "wire micro block size")?;
+    let n_blocks = u16::try_from(packet.blocks.len()).map_err(|_| "wire block count")?;
+    let identity_pairing = is_identity_pairing(&packet.pairing);
     let version = if compact {
-        WIRE_VERSION_COMPACT
+        if identity_pairing {
+            WIRE_VERSION_COMPACT
+        } else {
+            WIRE_VERSION_COMPACT_PAIRED
+        }
     } else {
         WIRE_VERSION_FULL
     };
@@ -257,13 +295,14 @@ fn to_wire_inner(packet: &Packet, compact: bool) -> Vec<u8> {
     write_u16_le(&mut buf, dim as u16);
     write_u32_le(&mut buf, packet.length as u32);
     write_f32_le(&mut buf, packet.alpha);
-    write_u16_le(&mut buf, u16::try_from(packet.macro_block).expect("wire macro block size"));
-    write_u16_le(&mut buf, u16::try_from(packet.micro_block).expect("wire micro block size"));
-    write_u16_le(&mut buf, u16::try_from(packet.blocks.len()).expect("wire block count"));
+    write_u16_le(&mut buf, macro_block);
+    write_u16_le(&mut buf, micro_block);
+    write_u16_le(&mut buf, n_blocks);
 
     if !compact {
-        assert!(is_permutation(&packet.pairing, dim), "wire pairing must be a permutation");
         buf.push(if packet.blocks.first().is_some_and(|b| b.start == SEED_COUNT) { 1 } else { 0 });
+    }
+    if !compact || !identity_pairing {
         for &idx in &packet.pairing {
             write_u16_le(&mut buf, idx as u16);
         }
@@ -271,17 +310,18 @@ fn to_wire_inner(packet: &Packet, compact: bool) -> Vec<u8> {
 
     // Per-block data
     for blk in &packet.blocks {
+        let blk_len = u16::try_from(blk.length).map_err(|_| "wire block length")?;
         buf.push(blk.mode as u8);
-        write_u16_le(&mut buf, u16::try_from(blk.length).expect("wire block length"));
+        write_u16_le(&mut buf, blk_len);
         if !compact {
-            assert_eq!(blk.seed1.len(), dim, "wire seed1 shape");
-            assert_eq!(blk.seed2.len(), dim, "wire seed2 shape");
+            wire_check(blk.seed1.len() == dim, "wire seed1 shape")?;
+            wire_check(blk.seed2.len() == dim, "wire seed2 shape")?;
             for &v in blk.seed1.iter().chain(&blk.seed2) {
                 write_f32_le(&mut buf, v);
             }
             buf.push(u8::from(blk.pair_rms.is_some()));
             if let Some(rms) = &blk.pair_rms {
-                assert_eq!(rms.len(), p, "wire pair RMS shape");
+                wire_check(rms.len() == p, "wire pair RMS shape")?;
                 for &v in rms {
                     write_f32_le(&mut buf, v);
                 }
@@ -290,8 +330,8 @@ fn to_wire_inner(packet: &Packet, compact: bool) -> Vec<u8> {
 
         match blk.mode {
             Mode::Cascaded => {
-                assert_eq!(blk.macro_k.len(), p, "wire macro K shape");
-                assert_eq!(blk.macro_g.len(), p, "wire macro G shape");
+                wire_check(blk.macro_k.len() == p, "wire macro K shape")?;
+                wire_check(blk.macro_g.len() == p, "wire macro G shape")?;
                 // Reset flag = 1 (always full K,G for now, delta-coding TBD)
                 buf.push(1);
                 for j in 0..p {
@@ -304,7 +344,7 @@ fn to_wire_inner(packet: &Packet, compact: bool) -> Vec<u8> {
                 if compact {
                     // Pair RMS as float16
                     if let Some(ref rms) = blk.pair_rms {
-                        assert_eq!(rms.len(), p, "wire pair RMS shape");
+                        wire_check(rms.len() == p, "wire pair RMS shape")?;
                         for &v in rms {
                             write_u16_le(&mut buf, f32_to_f16(v));
                         }
@@ -314,13 +354,16 @@ fn to_wire_inner(packet: &Packet, compact: bool) -> Vec<u8> {
                         }
                     }
                 } else {
-                    assert_eq!(blk.micro_ks.len(), blk.micro_gs.len(), "wire micro K/G counts differ");
-                    assert!(blk.micro_ks.len() <= blk.length.div_ceil(packet.micro_block.max(1)),
-                        "too many wire micro blocks");
-                    write_u16_le(&mut buf, u16::try_from(blk.micro_ks.len()).expect("wire micro block count"));
+                    wire_check(blk.micro_ks.len() == blk.micro_gs.len(), "wire micro K/G counts differ")?;
+                    wire_check(
+                        blk.micro_ks.len() <= blk.length.div_ceil(packet.micro_block.max(1)),
+                        "too many wire micro blocks",
+                    )?;
+                    let n_micro = u16::try_from(blk.micro_ks.len()).map_err(|_| "wire micro block count")?;
+                    write_u16_le(&mut buf, n_micro);
                     for (k, g) in blk.micro_ks.iter().zip(&blk.micro_gs) {
-                        assert_eq!(k.len(), p, "wire micro K shape");
-                        assert_eq!(g.len(), p, "wire micro G shape");
+                        wire_check(k.len() == p, "wire micro K shape")?;
+                        wire_check(g.len() == p, "wire micro G shape")?;
                         for &v in k.iter().chain(g) {
                             write_complex_f32(&mut buf, v);
                         }
@@ -331,7 +374,7 @@ fn to_wire_inner(packet: &Packet, compact: bool) -> Vec<u8> {
                 // No K,G needed (implied K=2, G=1)
                 if compact {
                     if let Some(ref rms) = blk.pair_rms {
-                        assert_eq!(rms.len(), p, "wire pair RMS shape");
+                        wire_check(rms.len() == p, "wire pair RMS shape")?;
                         for &v in rms {
                             write_u16_le(&mut buf, f32_to_f16(v));
                         }
@@ -348,8 +391,8 @@ fn to_wire_inner(packet: &Packet, compact: bool) -> Vec<u8> {
         }
 
         if !compact {
-            assert_eq!(blk.scales.len(), p, "wire scales shape");
-            assert_eq!(blk.residuals.len(), blk.length * dim, "wire residual shape");
+            wire_check(blk.scales.len() == p, "wire scales shape")?;
+            wire_check(blk.residuals.len() == blk.length * dim, "wire residual shape")?;
             for &v in &blk.scales {
                 write_f32_le(&mut buf, v);
             }
@@ -361,18 +404,20 @@ fn to_wire_inner(packet: &Packet, compact: bool) -> Vec<u8> {
             } else {
                 let size_offset = buf.len();
                 write_u32_le(&mut buf, 0);
-                pack_varints(&mut buf, blk.residuals.iter().map(|&v| {
-                    assert!(v >= i32::MIN as f32 && v < -(i32::MIN as f32) && v.fract() == 0.0,
-                        "wire quantized residual must be an i32");
-                    v as i32
-                }));
+                for &v in &blk.residuals {
+                    wire_check(
+                        v >= i32::MIN as f32 && v < -(i32::MIN as f32) && v.fract() == 0.0,
+                        "wire quantized residual must be an i32",
+                    )?;
+                }
+                pack_varints(&mut buf, blk.residuals.iter().map(|&v| v as i32));
                 let size = (buf.len() - size_offset - 4) as u32;
                 buf[size_offset..size_offset + 4].copy_from_slice(&size.to_le_bytes());
             }
         }
     }
 
-    buf
+    Ok(buf)
 }
 
 /// Deserialize wire bytes back to a Packet.
@@ -399,9 +444,11 @@ fn from_wire_inner(data: &[u8], compact: bool) -> Option<Packet> {
     let mut pos = 2;
 
     let version = read_u8(data, &mut pos)?;
-    if !matches!((compact, version), (true, WIRE_VERSION_COMPACT)
-        | (false, WIRE_VERSION_LEGACY_FULL | WIRE_VERSION_FULL))
-    {
+    if !matches!(
+        (compact, version),
+        (true, WIRE_VERSION_COMPACT | WIRE_VERSION_COMPACT_PAIRED)
+            | (false, WIRE_VERSION_LEGACY_FULL | WIRE_VERSION_FULL)
+    ) {
         return None;
     }
     let modern_full = version == WIRE_VERSION_FULL;
@@ -418,8 +465,10 @@ fn from_wire_inner(data: &[u8], compact: bool) -> Option<Packet> {
     {
         return None;
     }
-    let (global_bytes, min_block_bytes) = if compact {
+    let (global_bytes, min_block_bytes) = if version == WIRE_VERSION_COMPACT {
         (0, 3)
+    } else if version == WIRE_VERSION_COMPACT_PAIRED {
+        (dim * 2, 3)
     } else if modern_full {
         (1 + dim * 2, 8 + dim * 8 + p * 4)
     } else {
@@ -438,7 +487,7 @@ fn from_wire_inner(data: &[u8], compact: bool) -> Option<Packet> {
     } else {
         0
     };
-    let pairing: Vec<i32> = if compact {
+    let pairing: Vec<i32> = if version == WIRE_VERSION_COMPACT {
         (0..dim as i32).collect()
     } else {
         let pairing: Vec<_> = (0..dim)
@@ -457,6 +506,7 @@ fn from_wire_inner(data: &[u8], compact: bool) -> Option<Packet> {
 
     let mut blocks = Vec::with_capacity(n_blocks);
     let mut block_start = first_start;
+    let mut carried_seeds = (Vec::new(), Vec::new());
     for bi in 0..n_blocks {
         let mode_byte = read_u8(data, &mut pos)?;
         let mode = match mode_byte {
@@ -474,10 +524,14 @@ fn from_wire_inner(data: &[u8], compact: bool) -> Option<Packet> {
 
         let (seed1, seed2) = if modern_full {
             (read_f32_array(data, &mut pos, dim)?, read_f32_array(data, &mut pos, dim)?)
-        } else if version == WIRE_VERSION_LEGACY_FULL && bi == 0 {
-            (std::mem::take(&mut global_seed1), std::mem::take(&mut global_seed2))
+        } else if bi == 0 {
+            if version == WIRE_VERSION_LEGACY_FULL {
+                (std::mem::take(&mut global_seed1), std::mem::take(&mut global_seed2))
+            } else {
+                (vec![0.0; dim], vec![0.0; dim])
+            }
         } else {
-            (vec![0.0; dim], vec![0.0; dim])
+            (std::mem::take(&mut carried_seeds.0), std::mem::take(&mut carried_seeds.1))
         };
         let mut pair_rms = if modern_full {
             match read_u8(data, &mut pos)? {
@@ -568,7 +622,7 @@ fn from_wire_inner(data: &[u8], compact: bool) -> Option<Packet> {
             unpack_varints(packed, residual_count, modern_full)?
         };
 
-        blocks.push(Block {
+        let mut block = Block {
             mode,
             start: block_start,
             length: blk_length,
@@ -585,7 +639,10 @@ fn from_wire_inner(data: &[u8], compact: bool) -> Option<Packet> {
             residual_energy: 0.0,
             macro_capture: 0.0,
             micro_capture: 0.0,
-        });
+        };
+        let carry = (!modern_full && bi + 1 < n_blocks).then_some(&mut carried_seeds);
+        finish_wire_block(&mut block, dim, micro_block, compact, carry)?;
+        blocks.push(block);
         block_start = block_end;
     }
 
@@ -613,6 +670,95 @@ fn from_wire_inner(data: &[u8], compact: bool) -> Option<Packet> {
         pairing,
         blocks,
     })
+}
+
+fn finish_wire_block(
+    blk: &mut Block,
+    dim: usize,
+    micro_block: usize,
+    compact: bool,
+    next_seeds: Option<&mut (Vec<f32>, Vec<f32>)>,
+) -> Option<()> {
+    if !valid_block_shape(blk, dim, micro_block) {
+        return None;
+    }
+    let rms_energy = blk.pair_rms.as_ref().and_then(|rms| {
+        let e = (blk.length as f64)
+            * rms.iter().map(|&v| { let d = f64::from(v); d * d }).sum::<f64>();
+        e.is_finite().then_some(e)
+    });
+    match blk.mode {
+        Mode::Raw => {
+            blk.signal_energy = energy(&blk.residuals);
+            blk.residual_energy = blk.signal_energy;
+            if let Some((s1, s2)) = next_seeds {
+                *s1 = blk.residuals[(blk.length - 1) * dim..].to_vec();
+                *s2 = if blk.length >= 2 {
+                    blk.residuals[(blk.length - 2) * dim..(blk.length - 1) * dim].to_vec()
+                } else {
+                    blk.seed1.clone()
+                };
+            }
+        }
+        Mode::Static => {
+            blk.signal_energy = (blk.length as f64) * energy(&blk.seed1);
+            blk.residual_energy = 0.0;
+            blk.macro_capture = 100.0;
+            if let Some((s1, s2)) = next_seeds {
+                *s1 = blk.seed1.clone();
+                *s2 = blk.seed1.clone();
+            }
+        }
+        Mode::Linear | Mode::Cascaded => {
+            let recon = try_decode_block(blk, dim, micro_block)?;
+            blk.signal_energy = energy(&recon);
+            blk.residual_energy = if compact {
+                rms_energy.unwrap_or(0.0)
+            } else {
+                rms_energy.unwrap_or_else(|| {
+                    let resid = dequantize(&blk.residuals, &blk.scales, blk.length, dim);
+                    energy(&resid)
+                })
+            };
+            if blk.mode == Mode::Cascaded && !compact && dim > 0 {
+                let p = dim / 2;
+                let s1_c = to_complex(&blk.seed1, 1, dim);
+                let s2_c = to_complex(&blk.seed2, 1, dim);
+                let macro_pred = from_complex(
+                    &predict_all(&s1_c, &s2_c, &blk.macro_k, &blk.macro_g, blk.length),
+                    blk.length,
+                    p,
+                );
+                let macro_resid_energy: f64 = recon
+                    .iter()
+                    .zip(&macro_pred)
+                    .map(|(&a, &b)| {
+                        let d = f64::from(a) - f64::from(b);
+                        d * d
+                    })
+                    .sum();
+                blk.macro_capture = if blk.signal_energy > MACHINE_EPS {
+                    ((1.0 - macro_resid_energy / blk.signal_energy) * 100.0).max(0.0)
+                } else {
+                    0.0
+                };
+                blk.micro_capture = if macro_resid_energy > MACHINE_EPS {
+                    ((1.0 - blk.residual_energy / macro_resid_energy) * 100.0).max(0.0)
+                } else {
+                    0.0
+                };
+            }
+            if let Some((s1, s2)) = next_seeds {
+                *s1 = recon[(blk.length - 1) * dim..].to_vec();
+                *s2 = if blk.length >= 2 {
+                    recon[(blk.length - 2) * dim..(blk.length - 1) * dim].to_vec()
+                } else {
+                    blk.seed1.clone()
+                };
+            }
+        }
+    }
+    Some(())
 }
 
 #[cfg(test)]
@@ -919,5 +1065,87 @@ mod tests {
         let decoded = from_wire(&bytes).expect("should parse empty");
         assert_eq!(decoded.length, 0);
         assert!(decoded.blocks.is_empty());
+    }
+
+    #[test]
+    fn in_budget_long_trajectory_stays_within_u16_block_limit() {
+        let dim = 2;
+        let t = 524_296 / dim; // 262,148 frames; previously split into 65,537 blocks and panicked
+        assert!(within_wire_budget(dim, t));
+        let w = vec![0.0_f32; t * dim];
+        let packet = encode(&w, t, dim, None);
+        assert!(packet.blocks.len() <= MAX_WIRE_BLOCKS);
+        let full = from_wire(&to_wire(&packet)).expect("full deserialize");
+        let compact = from_wire_compact(&to_wire_compact(&packet)).expect("compact deserialize");
+        assert_eq!((full.length, compact.length), (t, t));
+    }
+
+    #[test]
+    fn wire_compact_preserves_non_identity_pairing() {
+        let dim = 4;
+        let t = 40;
+        let mut w = vec![0.0_f32; t * dim];
+        for r in 0..t {
+            w[r * dim] = (r as f64 * 0.25).sin() as f32;
+            w[r * dim + 1] = 100.0 + r as f32;
+            w[r * dim + 2] = (r as f64 * 0.25 + 0.1).sin() as f32;
+            w[r * dim + 3] = -50.0 - r as f32;
+        }
+        let pairing = vec![0, 2, 1, 3];
+        let packet = encode(&w, t, dim, Some(&pairing));
+        let bytes = to_wire_compact(&packet);
+        let restored = from_wire_compact(&bytes).expect("paired compact wire should parse");
+        assert_eq!(restored.pairing, pairing);
+        assert!(from_wire(&bytes).is_none());
+    }
+
+    #[test]
+    fn wire_restores_energy_and_capture_metadata() {
+        let dim = 4;
+        let t = 80;
+        let w: Vec<f32> = (0..t * dim)
+            .map(|i| ((i / dim) as f64 * 0.2 + (i % dim) as f64 * 0.1).sin() as f32)
+            .collect();
+        let packet = encode(&w, t, dim, None);
+        let restored = from_wire(&to_wire(&packet)).expect("full deserialize");
+        assert!(restored.total_energy() > 0.0);
+        assert!((restored.total_energy() - packet.total_energy()).abs() < 1.0);
+        assert!(restored.capture() > 50.0);
+    }
+
+    #[test]
+    fn legacy_v1_preserves_later_block_seeds() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&WIRE_MAGIC);
+        bytes.push(WIRE_VERSION_LEGACY_FULL);
+        write_u16_le(&mut bytes, 2); // dim
+        write_u32_le(&mut bytes, 5); // length = 1 + 4
+        write_f32_le(&mut bytes, 1.0); // alpha
+        write_u16_le(&mut bytes, 4); // macro
+        write_u16_le(&mut bytes, 4); // micro
+        write_u16_le(&mut bytes, 2); // n_blocks
+        write_u16_le(&mut bytes, 0);
+        write_u16_le(&mut bytes, 1);
+        for v in [3.25_f32, 3.25, 3.25, 3.25] {
+            write_f32_le(&mut bytes, v);
+        }
+        // Block 0: Static, length 1 (takes global_seed1 = [3.25, 3.25])
+        bytes.push(Mode::Static as u8);
+        write_u16_le(&mut bytes, 1);
+        write_f32_le(&mut bytes, 0.0); // scale
+        write_u32_le(&mut bytes, 2); // varint_len
+        bytes.extend_from_slice(&[0, 0]);
+        // Block 1: Static, length 4 (must inherit [3.25, 3.25] instead of [0.0, 0.0])
+        bytes.push(Mode::Static as u8);
+        write_u16_le(&mut bytes, 4);
+        write_f32_le(&mut bytes, 0.0); // scale
+        write_u32_le(&mut bytes, 8); // varint_len
+        bytes.extend_from_slice(&[0; 8]);
+
+        let packet = from_wire(&bytes).expect("legacy v1 should parse");
+        assert_eq!(packet.blocks[1].seed1, [3.25, 3.25]);
+        assert_eq!(packet.blocks[1].seed2, [3.25, 3.25]);
+        assert_eq!(decode(&packet), [3.25; 10]);
+        assert!((packet.total_energy() - 10.0 * 3.25 * 3.25).abs() < 1e-3);
     }
 }

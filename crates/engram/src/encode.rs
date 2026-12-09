@@ -12,7 +12,7 @@
 
 use crate::fit::fit_all;
 use crate::predict::{compute_pair_rms, energy, from_complex, predict_all, to_complex};
-use crate::segment::{apply_pairing, derive_block_sizes, derive_pairing, is_permutation, segment};
+use crate::segment::{apply_pairing, derive_block_sizes, derive_pairing, is_permutation, segment_with_min};
 use crate::types::{
     Block, LINEAR_G, LINEAR_K, MACHINE_EPS, MIN_BLOCK, Mode, Packet, SEED_COUNT, STATIC_G, STATIC_K,
 };
@@ -424,8 +424,11 @@ pub fn encode(
         };
     }
 
-    let (macro_size, micro_size) = derive_block_sizes(&wp, t, dim);
-    let segments = segment(&wp, t, dim, macro_size);
+    let (derived_macro, micro_size) = derive_block_sizes(&wp, t, dim);
+    // Keep encoded segment counts within the wire u16 block counter on long in-budget trajectories.
+    let min_block = MIN_BLOCK.max(t.div_ceil(crate::wire::MAX_WIRE_BLOCKS));
+    let macro_size = derived_macro.max(min_block);
+    let segments = segment_with_min(&wp, t, dim, macro_size, min_block);
 
     // Parallel block encoding across segments (rayon).
     // Each segment is independent: its own data slice, its own seeds.

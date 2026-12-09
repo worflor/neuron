@@ -34,6 +34,23 @@ pub struct Pending {
     /// The target's probation becomes active only when the target launches.
     #[serde(default)]
     pub next_probation: Option<Probation>,
+    /// Contents of paths a chained install could replace, before the attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_baseline: Option<std::collections::BTreeMap<String, Option<String>>>,
+    #[serde(default)]
+    pub baseline_whole_tree: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_dir: Option<PathBuf>,
+}
+
+impl Pending {
+    pub fn matches_install_dir(&self, dir: &Path) -> bool {
+        matches_directory(self.install_dir.as_deref(), dir)
+    }
+}
+
+pub(super) fn matches_directory(expected: Option<&Path>, dir: &Path) -> bool {
+    expected.is_none_or(|expected| std::fs::canonicalize(dir).is_ok_and(|actual| actual == expected))
 }
 
 /// A freshly installed version that has not yet run long enough to count as healthy.
@@ -48,6 +65,11 @@ pub struct Probation {
     /// Identifies the restore work directory across retries.
     #[serde(default)]
     pub restore: Option<u128>,
+    /// The version that was still running when a chained install partially applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_dir: Option<PathBuf>,
     /// Package files absent before the update, with their installed SHA-256.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub introduced: std::collections::BTreeMap<String, String>,
@@ -64,6 +86,8 @@ pub struct RolledBack {
     pub kept: String,
     #[serde(default)]
     pub confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

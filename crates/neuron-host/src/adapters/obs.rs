@@ -253,10 +253,12 @@ enum Json {
     Obj(Vec<(String, Json)>),
 }
 
+const MAX_JSON_DEPTH: usize = 64;
+
 fn parse_json(s: &str) -> Option<Json> {
     let bytes = s.as_bytes();
     let mut i = 0;
-    let v = parse_value(bytes, &mut i)?;
+    let v = parse_value(bytes, &mut i, 0)?;
     skip_ws(bytes, &mut i);
     (i == bytes.len()).then_some(v)
 }
@@ -267,11 +269,14 @@ fn skip_ws(b: &[u8], i: &mut usize) {
     }
 }
 
-fn parse_value(b: &[u8], i: &mut usize) -> Option<Json> {
+fn parse_value(b: &[u8], i: &mut usize, depth: usize) -> Option<Json> {
+    if depth >= MAX_JSON_DEPTH {
+        return None;
+    }
     skip_ws(b, i);
     match b.get(*i)? {
-        b'{' => parse_obj(b, i),
-        b'[' => parse_arr(b, i),
+        b'{' => parse_obj(b, i, depth + 1),
+        b'[' => parse_arr(b, i, depth + 1),
         b'"' => parse_str(b, i).map(Json::Str),
         b't' => lit(b, i, "true", Json::Bool(true)),
         b'f' => lit(b, i, "false", Json::Bool(false)),
@@ -289,7 +294,7 @@ fn lit(b: &[u8], i: &mut usize, word: &str, val: Json) -> Option<Json> {
     }
 }
 
-fn parse_obj(b: &[u8], i: &mut usize) -> Option<Json> {
+fn parse_obj(b: &[u8], i: &mut usize, depth: usize) -> Option<Json> {
     *i += 1; // {
     let mut out = Vec::new();
     let mut first = true;
@@ -309,12 +314,12 @@ fn parse_obj(b: &[u8], i: &mut usize) -> Option<Json> {
         skip_ws(b, i);
         if b.get(*i) != Some(&b':') { return None; }
         *i += 1;
-        out.push((key, parse_value(b, i)?));
+        out.push((key, parse_value(b, i, depth)?));
         first = false;
     }
 }
 
-fn parse_arr(b: &[u8], i: &mut usize) -> Option<Json> {
+fn parse_arr(b: &[u8], i: &mut usize, depth: usize) -> Option<Json> {
     *i += 1; // [
     let mut out = Vec::new();
     let mut first = true;
@@ -328,7 +333,7 @@ fn parse_arr(b: &[u8], i: &mut usize) -> Option<Json> {
             if b.get(*i) != Some(&b',') { return None; }
             *i += 1;
         }
-        out.push(parse_value(b, i)?);
+        out.push(parse_value(b, i, depth)?);
         first = false;
     }
 }
@@ -468,6 +473,15 @@ fn json_string(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deeply_nested_json_returns_inert_step_without_stack_overflow() {
+        let nested = format!("{}{}", "[".repeat(20_000), "]".repeat(20_000));
+        let mut client = ObsClient::new("");
+        assert_eq!(client.on_message(&nested), Step::default());
+        let nested_obj = format!("{}0{}", "{\"a\":".repeat(20_000), "}".repeat(20_000));
+        assert_eq!(client.on_message(&nested_obj), Step::default());
+    }
 
     #[test]
     fn outbound_strings_escape_every_json_control_character() {

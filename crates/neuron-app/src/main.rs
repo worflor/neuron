@@ -400,11 +400,13 @@ fn main() {
     }
     // A just-installed version that keeps failing to start hands off to restoring the previous one,
     // before anything here touches a device.
-    if !one_shot && updater::launch_guard() {
-        return;
+    if !one_shot {
+        // Publish the instance before checking recovery so the CLI can defer to this owner.
+        neuron::livesync::publish_app_root();
+        if updater::launch_guard() {
+            return;
+        }
     }
-    // Tells `neuron status` / live signalling which run root this app serves.
-    neuron::livesync::publish_app_root();
 
     // PROFILER (inert unless NEURON_PROFILE is set): 1 Hz hot-path counters + per-thread/sidecar
     // CPU to neuron_profile.log, so a "never stops" spin localizes to a counter or a thread.
@@ -703,14 +705,15 @@ fn main() {
         // notifies, AND the beacon's ask announcement (only the answer wheel stays a separate
         // surface). `confirm::set_sink` stays PURE — it still speaks `Confirmation`; a tiny forwarder
         // thread maps each into a `Note::Confirm`, so the core never learns the engine's enum.
-        let (note_tx, note_rx) = std::sync::mpsc::channel::<notifs::Note>();
+        let (note_tx, note_rx) = std::sync::mpsc::sync_channel::<notifs::Note>(notifs::NOTE_QUEUE_CAP);
         notifs::set_note_sink(note_tx.clone()); // backs post_macro / post_ask / clear_ask
         let (conf_tx, conf_rx) = std::sync::mpsc::channel::<neuron::confirm::Confirmation>();
         neuron::confirm::set_sink(Some(conf_tx));
         crate::worker::spawn_detached("neuron-notif-fwd", move || {
             while let Ok(c) = conf_rx.recv() {
-                if note_tx.send(notifs::Note::Confirm(c)).is_err() {
-                    break; // the engine went away
+                match note_tx.try_send(notifs::Note::Confirm(c)) {
+                    Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break, // the engine went away
                 }
             }
         });
@@ -1087,18 +1090,17 @@ fn main() {
     // the pump, where its join panics. The join is bounded so a wedged device call cannot hang quit.
     let live = resident.borrow_mut().live.take();
     let dispatch_finished = live.is_none_or(|mut live| live.stop_within(Some(Duration::from_secs(2))));
-    // Flush any still-debounced lighting save before teardown — a quit must never strand the last
-    // edit. Structural edits (stack/remove/tile-pick) already persist immediately; this catches a
-    // knob (speed/stop/timing) tweaked within the 400ms debounce window right before quitting.
-    glue::flush_lighting_save();
-    light_render::shutdown();
-    light_metadata::shutdown();
     let lighting_stops = resident.borrow().shared.as_ref().map_or_else(Vec::new, |shared| {
         let mut state = shared.borrow_mut();
         state.rt.stop_all_animation();
         state.rt.lighting_stop_tokens()
     });
     neuron::haptics::stop_all();
+    // Flush any still-debounced lighting save before teardown — a quit must never strand the last
+    // edit. Bounded joins keep a wedged UI render or disk task from blocking hardware restore.
+    glue::flush_lighting_save();
+    light_render::shutdown();
+    light_metadata::shutdown();
     let device_io_finished = device_io.is_none_or(|worker| {
         neuron_host::worker::join_bounded(worker, Duration::from_secs(2), "device I/O").is_some()
     });

@@ -655,6 +655,8 @@ fn inbox_dir() -> std::path::PathBuf {
 
 /// How long an entry waits: past this, whoever opened it has moved on, and it is dropped unseen.
 const INBOX_FRESH: std::time::Duration = std::time::Duration::from_secs(120);
+const MAX_INBOX_FILES: usize = 32;
+const MAX_INBOX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Read a complete text carrier with the same byte limit used by [`decode`].
 pub fn read_text(input: impl std::io::Read) -> Result<String, ShareError> {
@@ -692,9 +694,38 @@ pub fn post_file_to_inbox(text: &str) -> Result<(), ShareError> {
     write_inbox(text)
 }
 
+fn prune_inbox_for(incoming_bytes: u64) {
+    let mut live: Vec<(std::path::PathBuf, u64)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for path in inbox_entries() {
+        let keep = std::fs::metadata(&path).ok().filter(|meta| {
+            meta.len() <= MAX_INPUT_BYTES as u64
+                && meta.modified().ok().is_some_and(|at| at.elapsed().is_ok_and(|age| age <= INBOX_FRESH))
+        });
+        match keep {
+            Some(meta) => {
+                total_bytes = total_bytes.saturating_add(meta.len());
+                live.push((path, meta.len()));
+            }
+            None => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    let mut live = live.into_iter();
+    let mut count = live.len();
+    while count >= MAX_INBOX_FILES || total_bytes.saturating_add(incoming_bytes) > MAX_INBOX_BYTES {
+        let Some((oldest, size)) = live.next() else { break };
+        let _ = std::fs::remove_file(oldest);
+        count -= 1;
+        total_bytes = total_bytes.saturating_sub(size);
+    }
+}
+
 fn write_inbox(text: &str) -> Result<(), ShareError> {
     let dir = inbox_dir();
     std::fs::create_dir_all(&dir).map_err(|e| ShareError::Store(format!("{}: {e}", dir.display())))?;
+    prune_inbox_for(text.len() as u64);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let path = dir.join(format!("{stamp:032}-{}.share", std::process::id()));
     crate::salvage::atomic_write(&path, text.as_bytes()).map_err(|e| ShareError::Store(e.to_string()))

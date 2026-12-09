@@ -220,6 +220,19 @@ impl Engine {
             platform => guard::package_payload(platform, &package)?,
         };
         let earlier = st.probation.as_ref().filter(|p| Version::parse(&p.version).as_ref() == Some(&self.current));
+        if earlier.is_some_and(|p| !state::matches_directory(p.install_dir.as_deref(), install_dir)) {
+            return Err(Error::Io("another installation on this run root is still on probation".into()));
+        }
+        let baseline_whole_tree = self.platform == Platform::WindowsSetup && payload.is_empty();
+        let apply_baseline = if baseline_whole_tree {
+            Some(guard::setup_baseline(install_dir)?)
+        } else if earlier.is_some() {
+            let exe = if self.platform == Platform::LinuxPortable { "neuron-app" } else { "neuron-app.exe" };
+            let paths: std::collections::BTreeSet<_> = payload.keys().cloned().chain([exe.into()]).collect();
+            Some(guard::apply_baseline(install_dir, paths)?)
+        } else {
+            None
+        };
         let introduced = guard::introduced_files(install_dir, &payload, earlier, self.platform != Platform::LinuxPortable)?;
         let attempt = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos().to_string();
         let work = self.dir().join("handoff").join(&attempt);
@@ -258,6 +271,8 @@ impl Engine {
         };
         let mut next_probation = guard::probation(&previous, &offer.version, &kept);
         next_probation.introduced = introduced;
+        next_probation.install_dir = Some(std::fs::canonicalize(install_dir)?);
+        let canonical_install = next_probation.install_dir.clone();
         st.pending = Some(state::Pending {
             from: self.current.to_string(),
             to: offer.version.to_string(),
@@ -265,6 +280,9 @@ impl Engine {
             outcome: install::outcome_path(&work).to_string_lossy().into_owned(),
             leased: true,
             next_probation: Some(next_probation),
+            apply_baseline,
+            baseline_whole_tree,
+            install_dir: canonical_install,
         });
         Ok(handoff)
     }

@@ -68,6 +68,7 @@ var
   InstallOwnerSid: String;
   NeedsTaskCleanup: Boolean;
   PreparedInstall: Boolean;
+  MutatedFiles: Boolean;
   CompletedInstall: Boolean;
   PreserveOtherCopy: Boolean;
   CustomExitCode: Integer;
@@ -476,8 +477,13 @@ procedure RestoreFailedSetupState();
 begin
   if (not PreserveOtherCopy) and RestoreAutostart and (not RegisterLimitedAutostartTask()) then
     Log('Could not restore the limited startup task after setup stopped');
-  WriteUpdaterOutcome(1);
-  RestartInstalledTray();
+  if MutatedFiles then
+    WriteUpdaterOutcome(10)
+  else
+    WriteUpdaterOutcome(1);
+  { The updater wrapper restarts after giving up the installer lease. }
+  if ExpandConstant('{param:NEURONOUTCOME|}') = '' then
+    RestartInstalledTray();
 end;
 
 function EnsureProtectedChromaBroker(): String;
@@ -612,6 +618,11 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if CurStep = ssInstall then begin
+    MutatedFiles := True;
+    WriteUpdaterOutcome(10);
+    Exit;
+  end;
   if CurStep <> ssPostInstall then Exit;
   if PreserveOtherCopy then begin
     Log('Preserving the other Neuron copy and its startup target');

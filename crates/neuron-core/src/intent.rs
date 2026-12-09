@@ -78,7 +78,7 @@ pub fn run_shared_intent_observe(
     run_intent(devices, cursor, intent, cause, None, on_profile_applied)
 }
 
-/// Run a firmware button's shared intent. DPI and scroll cycles use the open device that
+/// Run a firmware button's shared intent. Single-device intents use the open device that
 /// emitted the press. Profile cycling retains its process-wide settings scope.
 pub fn run_deferred_button_intent(
     devices: &mut DeviceSession<'_>,
@@ -89,7 +89,7 @@ pub fn run_deferred_button_intent(
     run_intent(devices, cursor, intent, crate::dpi_origin::Cause::UserCycled, Some(source), |_| {})
 }
 
-fn with_cycle_device<T>(
+fn with_target_device<T>(
     devices: &mut DeviceSession<'_>,
     source: Option<&Device>,
     cmd: &str,
@@ -132,7 +132,7 @@ fn run_intent(
             // Clamp to the device's sane range (same band the cycle uses) so a stray config value
             // can't ask the mouse for an impossible sensitivity.
             let dpi = (*dpi).clamp(100, 30_000);
-            match devices.with_writable("set_dpi", |d| {
+            match with_target_device(devices, source, "set_dpi", |d| {
                 // Volatile, as DpiCycle: a bind or macro loop must not wear onboard flash, and the
                 // durable intent this records is what wake reasserts heal from.
                 cap::set_dpi(d, dpi, dpi, cap::Store::Volatile, cause)?;
@@ -159,7 +159,7 @@ fn run_intent(
             let profile_stages: Vec<u16> = Profile::load(&cursor.active_profile())
                 .map(|p| p.dpi_stages)
                 .unwrap_or_default();
-            let result = with_cycle_device(devices, source, "set_dpi", |d| {
+            let result = with_target_device(devices, source, "set_dpi", |d| {
                 let stages = if profile_stages.is_empty() {
                     crate::writes::read_persisted_dpi_stages(d)
                 } else {
@@ -183,7 +183,7 @@ fn run_intent(
             // Current stage and enabled count both come from the device: the firmware walks the
             // stage itself in normal mode, so a host-side cursor goes stale and then asks for a
             // stage the device rejects on every press.
-            match with_cycle_device(devices, source, "set_scroll_stage", |d| {
+            match with_target_device(devices, source, "set_scroll_stage", |d| {
                 let (from, to, count) = crate::writes::cycle_device_scroll_stage(d, dir.step())?;
                 Ok((d.pid, from, to, count))
             }) {
@@ -194,7 +194,7 @@ fn run_intent(
                 Err(e) => format!("scroll stage skipped ({e})"),
             }
         }
-        GameMode => match devices.with_writable("set_game_mode", |d| {
+        GameMode => match with_target_device(devices, source, "set_game_mode", |d| {
             let on = !cap::game_mode(d)?;
             cap::set_game_mode(d, on)?;
             Ok(on)
@@ -335,5 +335,63 @@ mod tests {
         assert_eq!(dpi_result.as_deref(), Some("[writes paused]"));
         assert_eq!(result.as_deref(), Some("[writes paused]"));
         assert_eq!(observed, 0, "a refused profile intent cannot invalidate a held DPI snapshot");
+    }
+
+    #[test]
+    fn deferred_dpi_set_and_game_mode_target_the_emitting_twin() {
+        use crate::transport::{
+            self,
+            mock::{test_lock, Fault, MockBackend, MockDevice},
+            DevicePath,
+        };
+        let _serial = test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mouse_def: crate::registry::DeviceDef =
+            toml::from_str(include_str!("../devices/razer-naga-v2-pro.toml")).unwrap();
+        let kbd_def: crate::registry::DeviceDef =
+            toml::from_str(include_str!("../devices/razer-blackwidow-chroma-v2.toml")).unwrap();
+        let reg = Registry { devices: vec![mouse_def.clone(), kbd_def.clone()] };
+
+        let mut backend = MockBackend::new();
+        let mut mouse = |unit: &str| {
+            let mut d = MockDevice::razer(0x00A7, "Naga V2 Pro")
+                .answering(0x00, 0x84, &[0x03, 0])
+                .answering(0x04, 0x05, &[])
+                .answering(0x04, 0x85, &[0, 0x06, 0x40, 0x06, 0x40]);
+            d.info.usage_page = 1;
+            d.info.usage = 2;
+            d.info.path = DevicePath::from_str_for_tests(&format!(r"\\?\hid#vid_1532&pid_00a7&mi_02#{unit}"));
+            backend.with(d)
+        };
+        let mouse_a = mouse("mouse-a");
+        let mouse_b = mouse("mouse-b");
+
+        let mut kbd = |unit: &str| {
+            let mut d = MockDevice::razer(0x0221, "BlackWidow Chroma V2")
+                .answering(0x03, 0x80, &[0x00, 0x08, 0x01])
+                .answering(0x03, 0x00, &[])
+                .faulting(Fault::ReplyBody(vec![0x00, 0x08, 0x00]));
+            d.info.usage_page = 1;
+            d.info.usage = 2;
+            d.info.path = DevicePath::from_str_for_tests(&format!(r"\\?\hid#vid_1532&pid_0221&mi_02#{unit}"));
+            backend.with(d)
+        };
+        let kbd_a = kbd("kbd-a");
+        let kbd_b = kbd("kbd-b");
+        let _bus = transport::install_backend(std::sync::Arc::new(backend));
+
+        let mut devices = DeviceSession::new(&reg);
+        let mut cursor = Cursor::default();
+
+        let dev_mouse_b = Device::open_path(mouse_def, 0x00A7, &mouse_b.info.path).unwrap();
+        let res = run_deferred_button_intent(&mut devices, &mut cursor, &Intent::DpiSet(1600), &dev_mouse_b);
+        assert_eq!(res.as_deref(), Some("DPI -> 1600"));
+        assert!(mouse_a.asked().is_empty(), "first mouse twin must not receive deferred DpiSet");
+        assert!(mouse_b.asked().contains(&(0x04, 0x05)), "source mouse twin must receive DpiSet");
+
+        let dev_kbd_b = Device::open_path(kbd_def, 0x0221, &kbd_b.info.path).unwrap();
+        let res = run_deferred_button_intent(&mut devices, &mut cursor, &Intent::GameMode, &dev_kbd_b);
+        assert_eq!(res.as_deref(), Some("game mode on · Win key off"));
+        assert!(kbd_a.asked().is_empty(), "first keyboard twin must not receive deferred GameMode");
+        assert_eq!(kbd_b.asked(), [(0x03, 0x80), (0x03, 0x00), (0x03, 0x80)]);
     }
 }

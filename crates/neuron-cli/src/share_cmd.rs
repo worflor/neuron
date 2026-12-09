@@ -179,7 +179,6 @@ pub fn run(cmd: ShareCmd) -> Result<()> {
                     };
                     match &plan {
                         Some(Plan::AlreadySaved { slug }) => println!("  already in {shelf}, as {slug}"),
-                        Some(Plan::Save { name, renamed: true }) => println!("  `share keep` adds it to {shelf} as '{name}' (the name is taken)"),
                         Some(Plan::Save { name, .. }) => println!("  `share keep` adds it to {shelf} as '{name}'"),
                         None => {}
                     }

@@ -56,10 +56,8 @@ const DETACHED_PROCESS: u32 = 0x0000_0008;
 /// dead session before the GUI could read it.)
 type LogRing = Arc<Mutex<VecDeque<String>>>;
 
-/// The beacon channel slot — where a UI (the GUI's beacon service, the CLI's terminal prompt)
-/// installs its [`Sender`]. MacroHost-level like the log ring, so it survives sidecar respawns.
-/// `None` (or a dropped receiver) means "no UI attached": prompts are auto-dismissed honestly.
-type BeaconSlot = Arc<Mutex<Option<Sender<BeaconEvent>>>>;
+/// Beacon event stream slot (bounded so a flooding macro cannot grow memory without limit).
+type BeaconSlot = Arc<Mutex<Option<SyncSender<BeaconEvent>>>>;
 
 /// An event from a macro's BEACON layer — the two-part "prime then activate" surface. A running
 /// macro calls `neuron.ask("…")` and blocks (its own worker thread only) until the user answers
@@ -137,6 +135,11 @@ const TRANSFORM_TEXT_BUDGET: Duration = Duration::from_secs(300);
 const WARM_TIMEOUT: Duration = Duration::from_secs(20);
 /// Bounded macro-log ring (last N lines kept; old dropped — a flood can't grow memory).
 const LOG_RING: usize = 400;
+const MAX_LOG_LINE_BYTES: usize = 8192;
+const MAX_LOG_RING_BYTES: usize = 512 * 1024;
+const MAX_NOTIFY_BYTES: usize = 1024;
+const MAX_BEACON_EVENTS: usize = 512;
+const SESSION_DROP_JOIN_BUDGET: Duration = Duration::from_millis(250);
 /// Circuit breaker: more than this many sidecar crashes inside the window trips a cooldown.
 const BREAKER_MAX: u32 = 4;
 const BREAKER_WINDOW: Duration = Duration::from_secs(30);
@@ -275,11 +278,29 @@ struct LinkState {
     arm_ack_generation: Option<u64>,
 }
 
+fn truncate_utf8(mut s: String, max_bytes: usize, suffix: &str) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let keep = max_bytes.saturating_sub(suffix.len());
+    let mut end = keep.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s.push_str(suffix);
+    s
+}
+
 impl Shared {
     fn push_log(&self, line: String) {
+        let line = truncate_utf8(line, MAX_LOG_LINE_BYTES, "...");
         let mut l = self.log.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if l.len() >= LOG_RING {
-            l.pop_front();
+        let mut total_bytes: usize = l.iter().map(String::len).sum();
+        while !l.is_empty() && (l.len() >= LOG_RING || total_bytes.saturating_add(line.len()) > MAX_LOG_RING_BYTES) {
+            if let Some(dropped) = l.pop_front() {
+                total_bytes = total_bytes.saturating_sub(dropped.len());
+            }
         }
         l.push_back(line);
     }
@@ -690,6 +711,17 @@ impl Session {
     }
 }
 
+fn join_within<T>(handle: JoinHandle<T>, deadline: Instant, name: &str) {
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            eprintln!("[macro] {name}: pipe thread did not exit before teardown deadline; detaching");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = handle.join();
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         // best-effort graceful shutdown, then make sure the process is gone (no orphan sidecars).
@@ -712,16 +744,16 @@ impl Drop for Session {
         // Closing the final sender lets an idle writer exit. If it was inside write_all, child
         // termination above closes the far end and releases it.
         drop(self.writer.take());
+        // Bound pipe-thread joins: a RAW grandchild holding stderr open must not stall teardown.
+        let join_deadline = Instant::now() + SESSION_DROP_JOIN_BUDGET;
         if let Some(h) = self.writer_thread.take() {
-            let _ = h.join();
+            join_within(h, join_deadline, "macro-host-writer");
         }
-        // The child's pipe write-ends are now closed, so the reader/logger threads hit EOF and
-        // exit; join them so teardown is deterministic (no thread/handle pile-up across respawns).
         if let Some(h) = self.reader.take() {
-            let _ = h.join();
+            join_within(h, join_deadline, "macro-host-reader");
         }
         if let Some(h) = self.logger.take() {
-            let _ = h.join();
+            join_within(h, join_deadline, "macro-host-logger");
         }
     }
 }
@@ -781,6 +813,8 @@ struct Inner {
     /// id -> the macro's DECLARED option manifest (its `NEURON_OPTIONS`, re-derived on register).
     /// The GUI renders controls from this; the user's chosen VALUES live on disk (`options_path`).
     options: BTreeMap<String, Value>,
+    /// id -> source that timed out during startup registration; skipped until edited or removed.
+    failed_startup: HashMap<String, String>,
     breaker: Breaker,
     bound_breaker: Breaker,
 }
@@ -895,6 +929,7 @@ impl MacroHost {
                 modes,
                 generations,
                 options: BTreeMap::new(),
+                failed_startup: HashMap::new(),
                 breaker: Breaker::default(),
                 bound_breaker: Breaker::default(),
             }),
@@ -914,7 +949,7 @@ impl MacroHost {
     /// With no listener installed, a macro's `ask` is auto-dismissed (returns its `default`) and
     /// the fact is logged — a beacon never strands a macro just because no UI is watching.
     pub fn beacon_events(&self) -> Receiver<BeaconEvent> {
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(MAX_BEACON_EVENTS);
         *self.beacon.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
         rx
     }
@@ -1048,7 +1083,7 @@ impl MacroHost {
     pub fn register(&self, id: &str, source: &str) -> Result<(), String> {
         validate_macro_id(id)?;
         let mode = mode_from_source(source)?;
-        self.check(source)?;
+        self.check_for(source, Some(id))?;
         let _mutation = self
             .mutations
             .lock()
@@ -1092,6 +1127,7 @@ impl MacroHost {
 
         {
             let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.failed_startup.remove(id);
             g.manifest.insert(id.to_string(), source.to_string());
             g.modes.insert(id.to_string(), mode);
             g.generations.insert(id.to_string(), generation);
@@ -1125,7 +1161,7 @@ impl MacroHost {
     ) -> Result<(u64, Value, Arc<Shared>), String> {
         let (rx, shared, rid, sent) = {
             let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.ensure_lane_locked(&mut g, mode)?;
+            self.ensure_lane_locked_for(&mut g, mode, Some(id))?;
             let s = lane_session_mut(&mut g, mode).unwrap();
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
@@ -1273,6 +1309,7 @@ impl MacroHost {
 
     fn forget_live(&self, id: &str) {
         let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.failed_startup.remove(id);
         g.manifest.remove(id);
         g.modes.remove(id);
         g.generations.remove(id);
@@ -1291,6 +1328,10 @@ impl MacroHost {
     /// Syntax-check + list top-level defs WITHOUT executing (the honest "dry-run" — Python is
     /// full-power, so we never claim a behavioural trace). Returns the def names on success.
     pub fn check(&self, source: &str) -> Result<Vec<String>, String> {
+        self.check_for(source, None)
+    }
+
+    fn check_for(&self, source: &str, replacing_id: Option<&str>) -> Result<Vec<String>, String> {
         let mode = mode_from_source(source)?;
         let mode_name = match mode {
             MacroMode::Bound => "bound",
@@ -1298,7 +1339,7 @@ impl MacroHost {
         };
         let (rx, shared, rid, rid_send) = {
             let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.ensure_lane_locked(&mut g, MacroMode::Raw)?;
+            self.ensure_lane_locked_for(&mut g, MacroMode::Raw, replacing_id)?;
             let s = lane_session_mut(&mut g, MacroMode::Raw).unwrap();
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
@@ -1932,6 +1973,9 @@ impl MacroHost {
             if let Err(e) = self.ensure_lane_locked(&mut g, mode) {
                 return format!("[{e}]");
             }
+            if g.failed_startup.contains_key(id) {
+                return format!("macro '{id}' error: macro '{id}' did not load (registration timed out)");
+            }
             let (armed, arm_generation) = self.arm_snapshot(false);
             let generation = g.generations.get(id).copied().unwrap_or(0);
             let s = lane_session_mut(&mut g, mode).unwrap();
@@ -2071,6 +2115,15 @@ impl MacroHost {
                 g.modes.insert(id.clone(), mode);
                 g.generations.insert(id, generation);
             } else {
+                if g.failed_startup.get(&id).is_some_and(|failed| failed != &src) {
+                    g.failed_startup.remove(&id);
+                    g.manifest.insert(id.clone(), src);
+                    if let Ok(mode) = mode_from_source(&g.manifest[&id]) {
+                        g.modes.insert(id.clone(), mode);
+                    }
+                    let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+                    g.generations.insert(id.clone(), generation);
+                }
                 if !g.generations.contains_key(&id) {
                     let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
                     g.generations.insert(id.clone(), generation);
@@ -2153,112 +2206,144 @@ impl MacroHost {
 
     /// Ensure one execution domain is warm. RAW and BOUND never share a Python process.
     fn ensure_lane_locked(&self, g: &mut Inner, mode: MacroMode) -> Result<(), String> {
-        self.sync_manifest(g);
-        let dead = lane_session(g, mode)
-            .map(|s| s.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).dead)
-            .unwrap_or(true);
-        if !dead {
-            return Ok(());
-        }
-        if lane_session(g, mode).is_some() {
-            lane_breaker_mut(g, mode).record_crash();
-            let old = lane_take(g, mode);
-            drop(old);
-        }
-        if lane_breaker_mut(g, mode).tripped() {
-            return Err(format!(
-                "{} macro sidecar disabled (crashed repeatedly — re-enable in Settings)",
-                mode.label()
-            ));
-        }
-        let session = match spawn_session(mode, self.log.clone(), self.beacon.clone(), false) {
-            Ok(s) => s,
-            Err(e) => {
-                lane_breaker_mut(g, mode).record_crash();
-                return Err(e);
-            }
-        };
-        lane_breaker_mut(g, mode).reset();
+        self.ensure_lane_locked_for(g, mode, None)
+    }
 
-        let mut sess = session;
-        {
-            let mut links = self.arm_links
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *links.slot_mut(mode) = Some(ArmLink {
-                writer: Arc::downgrade(sess.writer.as_ref().expect("live writer")),
-                shared: Arc::downgrade(&sess.shared),
-                process: Arc::downgrade(&sess.process),
-            });
-        }
-        let (armed, generation) = self.arm_snapshot(false);
-        // A fresh sidecar starts disarmed, so a disarmed state needs only to be queued; an armed
-        // one is confirmed before the sidecar takes fires.
-        let synced = if armed {
-            synchronize_arm(
-                sess.writer.as_ref().expect("live writer"),
-                &sess.shared,
-                armed,
-                generation,
-                SPAWN_ARM_ACK_TIMEOUT,
-                || sess.process.terminate(),
-            )
-        } else {
-            sess.writer.as_ref().expect("live writer").send_arm(armed, generation)
-        };
-        if !synced {
-            return Err(format!("{} macro sidecar arm sync failed", mode.label()));
-        }
-        let registrations: Vec<_> = g.manifest
-            .iter()
-            .filter(|(id, _)| g.modes.get(*id).copied() == Some(mode))
-            .map(|(id, src)| {
-                (id.clone(), src.clone(), g.generations.get(id).copied().unwrap_or(0))
-            })
-            .collect();
-        for (id, src, generation) in registrations {
-            let rid = sess.shared.next_rid.fetch_add(1, Ordering::Relaxed);
-            let (tx, rx) = channel();
-            sess.shared.pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(rid, tx);
-            if !sess.send(&json!({
-                "t": "register", "rid": rid, "id": id, "source": src, "generation": generation,
-            })) {
+    fn ensure_lane_locked_for(
+        &self,
+        g: &mut Inner,
+        mode: MacroMode,
+        skip_id: Option<&str>,
+    ) -> Result<(), String> {
+        self.sync_manifest(g);
+        loop {
+            let dead = lane_session(g, mode)
+                .map(|s| s.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).dead)
+                .unwrap_or(true);
+            if !dead {
+                return Ok(());
+            }
+            if lane_session(g, mode).is_some() {
+                lane_breaker_mut(g, mode).record_crash();
+                let old = lane_take(g, mode);
+                drop(old);
+            }
+            if lane_breaker_mut(g, mode).tripped() {
+                return Err(format!(
+                    "{} macro sidecar disabled (crashed repeatedly — re-enable in Settings)",
+                    mode.label()
+                ));
+            }
+            let mut sess = match spawn_session(mode, self.log.clone(), self.beacon.clone(), false) {
+                Ok(s) => s,
+                Err(e) => {
+                    lane_breaker_mut(g, mode).record_crash();
+                    return Err(e);
+                }
+            };
+            {
+                let mut links = self.arm_links
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *links.slot_mut(mode) = Some(ArmLink {
+                    writer: Arc::downgrade(sess.writer.as_ref().expect("live writer")),
+                    shared: Arc::downgrade(&sess.shared),
+                    process: Arc::downgrade(&sess.process),
+                });
+            }
+            let (armed, generation) = self.arm_snapshot(false);
+            // A fresh sidecar starts disarmed, so a disarmed state needs only to be queued; an armed
+            // one is confirmed before the sidecar takes fires.
+            let synced = if armed {
+                synchronize_arm(
+                    sess.writer.as_ref().expect("live writer"),
+                    &sess.shared,
+                    armed,
+                    generation,
+                    SPAWN_ARM_ACK_TIMEOUT,
+                    || sess.process.terminate(),
+                )
+            } else {
+                sess.writer.as_ref().expect("live writer").send_arm(armed, generation)
+            };
+            if !synced {
+                lane_breaker_mut(g, mode).record_crash();
+                sess.process.terminate();
+                sess.shared.mark_dead();
+                return Err(format!("{} macro sidecar arm sync failed", mode.label()));
+            }
+            let registrations: Vec<_> = g.manifest
+                .iter()
+                .filter(|(id, src)| {
+                    g.modes.get(*id).copied() == Some(mode)
+                        && skip_id != Some(id.as_str())
+                        && g.failed_startup.get(*id) != Some(*src)
+                })
+                .map(|(id, src)| {
+                    (id.clone(), src.clone(), g.generations.get(id).copied().unwrap_or(0))
+                })
+                .collect();
+            let mut quarantined = false;
+            for (id, src, generation) in registrations {
+                let rid = sess.shared.next_rid.fetch_add(1, Ordering::Relaxed);
+                let (tx, rx) = channel();
                 sess.shared.pending
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&rid);
-                return Err(format!("{} macro sidecar registration pipe failed", mode.label()));
-            }
-            match rx.recv_timeout(FIRE_BUDGET) {
-                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
-                    let options = reply.get("options").cloned().unwrap_or_else(|| json!({}));
-                    g.options.insert(id.clone(), options.clone());
-                    seed_option_defaults(&id, &options);
-                }
-                Ok(reply) => {
-                    g.options.remove(&id);
-                    self.push_log_line(format!(
-                        "[macro] '{id}' did not load: {}",
-                        reply.get("error").and_then(Value::as_str).unwrap_or("unknown error")
-                    ));
-                }
-                Err(_) => {
+                    .insert(rid, tx);
+                if !sess.send(&json!({
+                    "t": "register", "rid": rid, "id": id, "source": src, "generation": generation,
+                })) {
                     sess.shared.pending
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(&rid);
+                    lane_breaker_mut(g, mode).record_crash();
                     sess.process.terminate();
                     sess.shared.mark_dead();
-                    return Err(format!("{} macro sidecar registration timed out", mode.label()));
+                    return Err(format!("{} macro sidecar registration pipe failed", mode.label()));
+                }
+                match rx.recv_timeout(FIRE_BUDGET) {
+                    Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                        let options = reply.get("options").cloned().unwrap_or_else(|| json!({}));
+                        g.options.insert(id.clone(), options.clone());
+                        seed_option_defaults(&id, &options);
+                    }
+                    Ok(reply) => {
+                        g.options.remove(&id);
+                        self.push_log_line(format!(
+                            "[macro] '{id}' did not load: {}",
+                            reply.get("error").and_then(Value::as_str).unwrap_or("unknown error")
+                        ));
+                    }
+                    Err(_) => {
+                        sess.shared.pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&rid);
+                        g.options.remove(&id);
+                        g.failed_startup.insert(id.clone(), src);
+                        lane_breaker_mut(g, mode).record_crash();
+                        self.push_log_line(format!(
+                            "[macro] '{id}' did not load: registration timed out (skipped until edited)"
+                        ));
+                        sess.process.terminate();
+                        sess.shared.mark_dead();
+                        quarantined = true;
+                        break;
+                    }
                 }
             }
+            if quarantined {
+                // Retry once per hanging macro (bounded by the lane breaker) so healthy macros and
+                // repair saves remain available on a clean interpreter.
+                continue;
+            }
+            lane_breaker_mut(g, mode).reset();
+            crate::failpoint!("macro_host.ensure_locked.before_replace");
+            lane_set(g, mode, sess);
+            return Ok(());
         }
-        crate::failpoint!("macro_host.ensure_locked.before_replace");
-        lane_set(g, mode, sess);
-        Ok(())
     }
 
 }
@@ -2444,11 +2529,14 @@ fn spawn_session(
 fn beacon_deliver(beacon: &BeaconSlot, ev: BeaconEvent) -> bool {
     let mut slot = beacon.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     match slot.as_ref() {
-        Some(tx) if tx.send(ev).is_ok() => true,
-        Some(_) => {
-            *slot = None;
-            false
-        }
+        Some(tx) => match tx.try_send(ev) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => false,
+            Err(TrySendError::Disconnected(_)) => {
+                *slot = None;
+                false
+            }
+        },
         None => false,
     }
 }
@@ -3178,17 +3266,15 @@ fn reader_loop(
                 }
             }
             Some("notify") => {
-                let macro_id = v
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("?")
-                    .to_string();
-                let text = v
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                shared.push_log(format!("[{macro_id}] {text}"));
+                let macro_id = truncate_utf8(
+                    v.get("id").and_then(Value::as_str).unwrap_or("?").to_string(),
+                    128,
+                    "...",
+                );
+                let raw_text = v.get("text").and_then(Value::as_str).unwrap_or("");
+                let log_text = truncate_utf8(raw_text.to_string(), MAX_LOG_LINE_BYTES, "...");
+                shared.push_log(format!("[{macro_id}] {log_text}"));
+                let text = truncate_utf8(raw_text.to_string(), MAX_NOTIFY_BYTES, "...");
                 beacon_deliver(&beacon, BeaconEvent::Notify { macro_id, text });
             }
             Some("act") => {
