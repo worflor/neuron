@@ -326,6 +326,9 @@ pub fn relaunch_after(pid: u32, exe: &Path) -> Handoff {
 
 pub fn spawn(h: &Handoff) -> std::io::Result<std::process::Child> {
     let mut cmd = std::process::Command::new(&h.program);
+    // PowerShell 7 exports its own module path; Windows PowerShell inheriting it loads Core-only
+    // modules and loses cmdlets the helper scripts use. Without it, each builds its own default.
+    cmd.env_remove("PSModulePath");
     cmd.args(&h.args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

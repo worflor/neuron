@@ -529,7 +529,7 @@ try {
             }
             if ($item -is [IO.FileInfo] -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
                 $dest -ieq (Join-Path $dir $rel.Replace('/', '\')) -and
-                (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ieq $sha) {
+                [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes($dest))).Replace('-', '') -ieq $sha) {
                 [IO.File]::Delete($dest)
             }
         }
