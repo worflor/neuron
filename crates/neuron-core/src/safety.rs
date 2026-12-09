@@ -147,6 +147,11 @@ pub fn set_mode(mode: RuntimeMode) {
     set_state(mode.state());
 }
 
+/// `INPUT_ARMED` and `WRITES_PAUSED` are process-global, so every test that sets either one, or
+/// that drives a device write and needs writes unpaused, holds this lock.
+#[cfg(test)]
+pub(crate) static GATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,15 +164,9 @@ mod tests {
         assert_ne!(old, disarmed | 1);
         assert_eq!(disarmed_epoch(disarmed), disarmed);
     }
-    use std::sync::Mutex;
-
-    /// `INPUT_ARMED`/`WRITES_PAUSED` are process-global — EVERY test in this binary that touches
-    /// safety state (this module, plus `writes.rs`/`intent.rs`/`action.rs`'s own save/restore-style
-    /// tests) shares them. `TEST_LOCK` serializes the tests IN THIS MODULE against each other so two
-    /// don't interleave their sets; it can't serialize against tests in other files (out of scope for
-    /// this change — those files own their own tests), so this module additionally never assumes a
-    /// clean starting state: every test snapshots on entry and restores on exit via [`Restore`].
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// Every test in this module also snapshots on entry and restores on exit via [`Restore`], so
+    /// none assumes a clean starting state.
+    use super::GATE_TEST_LOCK as TEST_LOCK;
 
     /// RAII restore: snapshot `state()` when acquired, replay the snapshot in `Drop` — so a panicking
     /// `assert!` mid-test still restores the prior globals instead of leaking an armed/paused state
@@ -177,14 +176,21 @@ mod tests {
     /// "resting" state), but input always ends disarmed.
     struct Restore {
         _lock: std::sync::MutexGuard<'static, ()>,
+        _serial: std::sync::MutexGuard<'static, ()>,
         prior_writes_paused: bool,
     }
 
     impl Restore {
         fn acquire() -> Self {
+            // Device-write tests hold the transport lock; taking it first keeps a paused gate out
+            // of their way and keeps one lock order (transport, then gate) across the crate.
+            let serial = crate::transport::mock::test_lock()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let lock = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             Restore {
                 _lock: lock,
+                _serial: serial,
                 prior_writes_paused: writes_paused(),
             }
         }

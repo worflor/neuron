@@ -308,6 +308,8 @@ mod tests {
 
     #[test]
     fn writes_paused_short_circuits_device_intents_before_opening_hardware() {
+        let _serial = crate::transport::mock::test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _gate = crate::safety::GATE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let saved = crate::writes::writes_paused();
         crate::writes::set_writes_paused(true);
         let reg = Registry {
@@ -345,6 +347,7 @@ mod tests {
             DevicePath,
         };
         let _serial = test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _gate = crate::safety::GATE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mouse_def: crate::registry::DeviceDef =
             toml::from_str(include_str!("../devices/razer-naga-v2-pro.toml")).unwrap();
         let kbd_def: crate::registry::DeviceDef =

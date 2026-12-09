@@ -2065,7 +2065,8 @@ mod tests {
     #[test]
     fn writes_pause_gate_defaults_off_and_toggles() {
         // Default posture: writes are NOT paused (the kill-switch is opt-in). Toggle round-trips.
-        // Restore afterward so we don't leave the process-global flipped for sibling tests.
+        let _serial = crate::transport::mock::test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _gate = crate::safety::GATE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let saved = writes_paused();
         set_writes_paused(false);
         assert!(!writes_paused(), "default/cleared = writes allowed");
