@@ -199,6 +199,40 @@ fn verbose() -> bool {
     *V.get_or_init(|| std::env::var("NEURON_HIDWATCH").ok().as_deref() == Some("1"))
 }
 
+const BASILISK_WAKE_RECOVERY_DEBOUNCE: Duration = Duration::from_secs(5);
+
+fn is_basilisk_wake_report(pid: u16, buf: &[u8]) -> bool {
+    pid == 0x00B9 && buf.len() >= 6 && buf.starts_with(&[0x05, 0x09, 0x03])
+}
+
+fn has_physical_container_id(unit_key: &str) -> bool {
+    unit_key
+        .strip_prefix("unit:")
+        .is_some_and(|id| !id.trim().is_empty())
+}
+
+fn wake_recovery_stamps() -> &'static Mutex<HashMap<(u16, String), Instant>> {
+    static STAMPS: OnceLock<Mutex<HashMap<(u16, String), Instant>>> = OnceLock::new();
+    STAMPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn wake_recovery_due(pid: u16, physical_unit: &str) -> bool {
+    if !has_physical_container_id(physical_unit) {
+        return false;
+    }
+    let mut stamps = wake_recovery_stamps()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    let key = (pid, physical_unit.to_owned());
+    match stamps.get(&key) {
+        Some(&last) if now.duration_since(last) < BASILISK_WAKE_RECOVERY_DEBOUNCE => false,
+        _ => {
+            stamps.insert(key, now);
+            true
+        }
+    }
+}
 
 /// Arm the listener: a reader thread per readable, event-carrying collection of each connected Razer
 /// DPI-mouse, plus a hotplug monitor that re-arms after replug. Never fails the app.
@@ -526,9 +560,11 @@ fn arm_new(
     }
     let spawned = to_spawn.len();
     for (info, event_def, event_dialect, will_seed) in to_spawn {
+        let physical_unit = neuron::transport::unit_key(&info);
         spawn_reader(
             info.pid,
             info.path.clone(),
+            physical_unit,
             armed.clone(),
             event_def,
             event_dialect,
@@ -553,6 +589,7 @@ fn arm_new(
 fn spawn_reader(
     pid: u16,
     path: DevicePath,
+    physical_unit: String,
     armed: Arc<Mutex<HashSet<DevicePath>>>,
     def: Option<neuron::registry::DeviceDef>,
     dialect: Option<&'static dyn neuron::dialect::Dialect>,
@@ -651,7 +688,15 @@ fn spawn_reader(
                             }
                             eprintln!();
                         }
-                        decode(&buf[..n], pid, &path, def.as_ref(), dialect, &product);
+                        decode(
+                            &buf[..n],
+                            pid,
+                            &path,
+                            &physical_unit,
+                            def.as_ref(),
+                            dialect,
+                            &product,
+                        );
                         // lazy battery freshness — piggyback on activity (the device is awake; it's
                         // sending reports), throttled, off-thread so a slow open never stalls reads.
                         if neuron::vitals::due(pid, false) {
@@ -889,6 +934,7 @@ fn decode(
     buf: &[u8],
     pid: u16,
     path: &DevicePath,
+    physical_unit: &str,
     def: Option<&neuron::registry::DeviceDef>,
     dialect: Option<&'static dyn neuron::dialect::Dialect>,
     product: &str,
@@ -1009,6 +1055,23 @@ fn decode(
             if stage >= 1 {
                 let unit = neuron::transport::path_instance(&path.as_os_str().to_string_lossy());
                 batch_push_unit(pid, &unit, Push::Scroll(stage));
+            }
+        }
+        0x09 if is_basilisk_wake_report(pid, buf) => {
+            if !has_physical_container_id(physical_unit) {
+                return;
+            }
+            let event_instance =
+                neuron::transport::path_instance(&path.as_os_str().to_string_lossy());
+            note_wake(pid, &event_instance);
+            if wake_recovery_due(pid, physical_unit) {
+                crate::buttonfw::reapply();
+                crate::dispatch::request_reload();
+                crate::dispatch::request_basilisk_custody_recovery(
+                    pid,
+                    event_instance,
+                    physical_unit.to_owned(),
+                );
             }
         }
         // Power/charge poke — STATELESS. Settle the charge state (poll until it latches) then observe
@@ -1867,6 +1930,62 @@ mod tests {
 
     // The Naga V2 Pro's dongle PID — the device that ships the `[side_plates]` map.
     const NAGA_PID: u16 = 0x00A8;
+    const BASILISK_PID: u16 = 0x00B9;
+
+    #[test]
+    fn basilisk_wake_report_matches_only_its_wake_edge() {
+        let wake = [0x05, 0x09, 0x03, 0x01, 0, 0];
+        let sleep = [0x05, 0x09, 0x02, 0x01, 0, 0];
+        assert!(is_basilisk_wake_report(BASILISK_PID, &wake));
+        assert!(!is_basilisk_wake_report(BASILISK_PID, &sleep));
+        assert!(!is_basilisk_wake_report(NAGA_PID, &wake));
+        assert!(!is_basilisk_wake_report(BASILISK_PID, &[0x05, 0x09, 0x03]));
+    }
+
+    #[test]
+    fn basilisk_wake_recovery_debounces_per_physical_unit() {
+        const PID: u16 = 0xFE04;
+        const UNIT_A: &str = "unit:{basilisk-a}";
+        const UNIT_B: &str = "unit:{basilisk-b}";
+        let mut stamps = wake_recovery_stamps().lock().unwrap();
+        stamps.remove(&(PID, UNIT_A.into()));
+        stamps.remove(&(PID, UNIT_B.into()));
+        drop(stamps);
+
+        assert!(wake_recovery_due(PID, UNIT_A));
+        assert!(!wake_recovery_due(PID, UNIT_A));
+        assert!(wake_recovery_due(PID, UNIT_B));
+
+        let mut stamps = wake_recovery_stamps().lock().unwrap();
+        stamps.remove(&(PID, UNIT_A.into()));
+        stamps.remove(&(PID, UNIT_B.into()));
+    }
+
+    #[test]
+    fn basilisk_wake_recovery_requires_a_physical_container_before_debounce() {
+        const PID: u16 = 0xFE05;
+        const UNIT: &str = "unit:{basilisk-container-id}";
+        const INTERFACE: &str = r"\\?\hid#vid_1532&pid_00b9&mi_02#instance";
+        {
+            let mut stamps = wake_recovery_stamps().lock().unwrap();
+            stamps.remove(&(PID, UNIT.into()));
+            stamps.remove(&(PID, INTERFACE.into()));
+        }
+
+        assert!(has_physical_container_id(UNIT));
+        assert!(wake_recovery_due(PID, UNIT));
+        assert!(!has_physical_container_id(INTERFACE));
+        assert!(!wake_recovery_due(PID, INTERFACE));
+        assert!(!wake_recovery_stamps()
+            .lock()
+            .unwrap()
+            .contains_key(&(PID, INTERFACE.into())));
+
+        wake_recovery_stamps()
+            .lock()
+            .unwrap()
+            .remove(&(PID, UNIT.into()));
+    }
 
     /// The wake stamp is what separates "the user pressed a button" from "the firmware reloaded
     /// state" on a device whose DPI button neuron cannot attribute. It must decay.
@@ -2076,7 +2195,7 @@ mod tests {
         buf[1] = b1;
         buf[2] = b2;
         buf[3] = b3;
-        decode(&buf, NAGA_PID, &test_path(), None, None, "");
+        decode(&buf, NAGA_PID, &test_path(), "unit:test", None, None, "");
     }
     fn plate_report(id: u8) {
         feed(0x0e, id, 0);
@@ -2290,8 +2409,24 @@ mod tests {
     fn decode_ignores_short_or_foreign_reports() {
         // the existing guards must still hold — a non-0x05 lead byte or a too-short buffer is a no-op
         // (no panic), so the new arm can't destabilize the DPI/scroll/charge decoding.
-        decode(&[0x05, 0x0e], NAGA_PID, &test_path(), None, None, ""); // too short (< 6) — guarded
-        decode(&[0x02, 0x0e, 0x03, 0, 0, 0], NAGA_PID, &test_path(), None, None, ""); // neither 04 nor 05 lead — guarded
+        decode(
+            &[0x05, 0x0e],
+            NAGA_PID,
+            &test_path(),
+            "unit:test",
+            None,
+            None,
+            "",
+        ); // too short (< 6) — guarded
+        decode(
+            &[0x02, 0x0e, 0x03, 0, 0, 0],
+            NAGA_PID,
+            &test_path(),
+            "unit:test",
+            None,
+            None,
+            "",
+        ); // neither 04 nor 05 lead — guarded
     }
 
     #[test]

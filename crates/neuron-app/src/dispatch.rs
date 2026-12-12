@@ -42,6 +42,10 @@ use std::time::{Duration, Instant};
 
 enum LiveCommand {
     Reload,
+    RecoverBasiliskCustody {
+        event_instance: String,
+        unit_key: String,
+    },
     Inject(Trigger),
     /// Latch a context layer into a slot (`None` clears it). The seated side plate rides this:
     /// hidwatch decodes the plate's pushed report, and the live engine turns that fact into
@@ -159,10 +163,8 @@ fn send_live(cmd: LiveCommand) -> bool {
         .map(|(_, tx)| tx.clone());
     let sent = tx.is_some_and(|tx| tx.send(cmd).is_ok());
     if sent {
-        // Every LiveCommand (Reload/Inject/ToggleHyperShift/ApplyProfile/ReconcileGamingHook)
-        // funnels through this one function, so signaling the pump wake event here (see
-        // `neuron::controls::wake_pump`) covers all of them in one place: with the blocking-wait
-        // pump active, this wakes it immediately so the command is serviced on the next tick instead
+        // Every LiveCommand (including device recovery) funnels through this one function, so
+        // signaling the pump wake event here wakes the blocking-wait pump for the next tick instead
         // of waiting out the cadence. (Under `NEURON_PUMP=poll` the fixed sleep ignores it, harmless.)
         neuron::controls::wake_pump();
     }
@@ -180,6 +182,17 @@ static RELOAD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 pub fn request_reload() {
     RELOAD_GEN.fetch_add(1, Ordering::SeqCst);
     let _ = send_live(LiveCommand::Reload);
+}
+
+/// Queue Basilisk driver-mode recovery on the live device-I/O owner.
+pub fn request_basilisk_custody_recovery(pid: u16, event_instance: String, unit_key: String) {
+    if pid != 0x00B9 {
+        return;
+    }
+    let _ = send_live(LiveCommand::RecoverBasiliskCustody {
+        event_instance,
+        unit_key,
+    });
 }
 
 /// The current config generation (see [`request_reload`]).
@@ -1063,9 +1076,16 @@ fn live_cadence(ctx: &LiveCtx) -> Duration {
 /// the next tick.
 fn live_tick(ctx: &mut LiveCtx) -> Duration {
     ctx.tick = ctx.tick.wrapping_add(1);
+    let mut custody_recoveries = Vec::new();
     for cmd in ctx.live_rx.try_iter() {
         match cmd {
             LiveCommand::Reload => ctx.reload_pending = true,
+            LiveCommand::RecoverBasiliskCustody {
+                event_instance,
+                unit_key,
+            } => {
+                custody_recoveries.push((event_instance, unit_key));
+            }
             LiveCommand::Inject(trigger) => ctx.injected.push(trigger),
             LiveCommand::Latch { slot, layer } => {
                 // Engine mutation stays on this one thread, like every other live command.
@@ -1175,6 +1195,9 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         publish_held(&ctx.rt, &ctx.status, &ctx.weak);
+    }
+    for (event_instance, unit_key) in custody_recoveries {
+        recover_basilisk_custody(&event_instance, &unit_key);
     }
     // Firmware button functions landed or were lost: the interceptor's private-key claims and its
     // stand-down on firmware-performed buttons follow the table the devices actually hold.
@@ -1381,6 +1404,172 @@ fn mute_after_release(held: &std::collections::HashMap<neuron::engine::Trigger, 
         .filter(|h| h.id == released.id)
         .max_by_key(|h| h.seq)
         .map_or(released.restore, |h| h.while_held)
+}
+
+#[derive(Clone, Debug, Default)]
+struct BasiliskCustodyReport {
+    mode_before: Option<u8>,
+    write_attempted: bool,
+    write_succeeded: Option<bool>,
+    mode_after: Option<u8>,
+    error: Option<String>,
+}
+
+const BASILISK_DRIVER_MODE: u8 = 0x03;
+
+fn is_physical_unit_key(unit_key: &str) -> bool {
+    unit_key
+        .strip_prefix("unit:")
+        .is_some_and(|key| !key.trim().is_empty())
+}
+
+fn basilisk_custody_write_needed(mode: Option<u8>) -> bool {
+    mode != Some(BASILISK_DRIVER_MODE)
+}
+
+fn basilisk_custody_verified(mode: Option<u8>) -> bool {
+    mode == Some(BASILISK_DRIVER_MODE)
+}
+
+fn basilisk_control_candidate_eligible(
+    candidate_vid: u16,
+    candidate_pid: u16,
+    event_unit_key: &str,
+    candidate_unit_key: &str,
+    registry_is_razer_control: bool,
+    device_mode_available: bool,
+) -> bool {
+    candidate_vid == neuron::dialect::RAZER_VID
+        && candidate_pid == 0x00B9
+        && is_physical_unit_key(event_unit_key)
+        && is_physical_unit_key(candidate_unit_key)
+        && event_unit_key == candidate_unit_key
+        && registry_is_razer_control
+        && device_mode_available
+}
+
+/// Reacquire only the Basilisk's Driver-Mode lease. The live tick owns this command, the host
+/// writer is paused for the PID, and the transport serializes each DevicePath transaction.
+fn recover_basilisk_custody(event_instance: &str, unit_key: &str) {
+    const PID: u16 = 0x00B9;
+    if !is_physical_unit_key(unit_key) {
+        let error = "physical Container ID is unavailable; refusing PID-only recovery";
+        crate::flight::trace("custody", error, u64::from(PID));
+        eprintln!(
+            "[custody] Basilisk pid=00b9 event_instance={event_instance:?} unit_key={unit_key:?}: {error}"
+        );
+        return;
+    }
+    let _host_gate = crate::host::io_gate(PID);
+    let result = (|| {
+        let registry = neuron::registry::shared();
+        let mut infos = neuron::transport::enumerate()?;
+        registry.prefer_live_links(&mut infos);
+
+        let mut selected = None;
+        for info in &infos {
+            let candidate_unit_key = neuron::transport::unit_key(info);
+            if info.vid != neuron::dialect::RAZER_VID
+                || info.pid != PID
+                || candidate_unit_key != unit_key
+            {
+                continue;
+            }
+            let Some(def) = registry.find_for_pipe(info) else {
+                continue;
+            };
+            let device_mode_available = def.command("device_mode").is_some();
+            if basilisk_control_candidate_eligible(
+                info.vid,
+                info.pid,
+                unit_key,
+                &candidate_unit_key,
+                def.dialect == "razer",
+                device_mode_available,
+            ) {
+                selected = Some((info.path.clone(), info.pid, def.clone()));
+                break;
+            }
+        }
+
+        let (path, candidate_pid, def) = selected.ok_or_else(|| {
+            anyhow::anyhow!(
+                "no exact Basilisk control candidate for event instance {event_instance:?}, unit key {unit_key:?}"
+            )
+        })?;
+        let device = neuron::device::Device::open_path(def, candidate_pid, &path)?;
+        anyhow::ensure!(
+            device.def.dialect == "razer",
+            "Basilisk recovery resolved a non-Razer device"
+        );
+        anyhow::ensure!(
+            device.def.custody() == neuron::registry::Custody::Driver
+                && !neuron::writes::refuses_mode_writes(&device.def),
+            "Basilisk definition does not permit Driver-Mode recovery"
+        );
+
+        let mode_before = neuron::writes::device_mode(&device);
+        let mut report = BasiliskCustodyReport {
+            mode_before,
+            ..BasiliskCustodyReport::default()
+        };
+        if basilisk_custody_write_needed(mode_before) {
+            report.write_attempted = true;
+            report.write_succeeded = Some(
+                match neuron::writes::set_device_mode(&device, BASILISK_DRIVER_MODE) {
+                    Ok(_) => true,
+                    Err(error) => {
+                        report.error = Some(error.to_string());
+                        false
+                    }
+                },
+            );
+        }
+        report.mode_after = neuron::writes::device_mode(&device);
+        if !basilisk_custody_verified(report.mode_after) && report.error.is_none() {
+            report.error = Some("Driver Mode read-back did not confirm mode 3".into());
+        }
+        Ok::<_, anyhow::Error>(report)
+    })();
+
+    let report = match result {
+        Ok(report) => report,
+        Err(error) => BasiliskCustodyReport {
+            error: Some(error.to_string()),
+            ..BasiliskCustodyReport::default()
+        },
+    };
+    let unknown = u64::from(u8::MAX) + 1;
+    crate::flight::trace(
+        "custody",
+        "Basilisk mode before recovery",
+        report.mode_before.map_or(unknown, u64::from),
+    );
+    crate::flight::trace(
+        "custody",
+        "Basilisk recovery write attempted",
+        u64::from(report.write_attempted),
+    );
+    crate::flight::trace(
+        "custody",
+        "Basilisk recovery write success (2=not attempted)",
+        report.write_succeeded.map_or(2, u64::from),
+    );
+    crate::flight::trace(
+        "custody",
+        "Basilisk mode after recovery",
+        report.mode_after.map_or(unknown, u64::from),
+    );
+    crate::flight::trace(
+        "custody",
+        "Basilisk Driver Mode verified",
+        u64::from(basilisk_custody_verified(report.mode_after)),
+    );
+    if let Some(error) = report.error {
+        eprintln!(
+            "[custody] Basilisk pid=00b9 event_instance={event_instance:?} unit_key={unit_key:?}: {error}"
+        );
+    }
 }
 
 /// Open the mic `VolumeCtl` for a momentary action's (optional) device, WITH the resolved endpoint id.
@@ -2085,6 +2274,79 @@ fn post_status(weak: &slint::Weak<AppWindow>, status: &Arc<StatusChannel>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn basilisk_control_resolution_requires_the_same_physical_container() {
+        let unit = "unit:{basilisk-container-id}";
+        assert!(basilisk_control_candidate_eligible(
+            neuron::dialect::RAZER_VID,
+            0x00B9,
+            unit,
+            unit,
+            true,
+            true,
+        ));
+        assert!(!basilisk_control_candidate_eligible(
+            neuron::dialect::RAZER_VID,
+            0x00B9,
+            unit,
+            "unit:{another-mouse}",
+            true,
+            true,
+        ));
+        assert!(!basilisk_control_candidate_eligible(
+            neuron::dialect::RAZER_VID,
+            0x00B8,
+            unit,
+            unit,
+            true,
+            true,
+        ));
+        assert!(!basilisk_control_candidate_eligible(
+            0x1234, 0x00B9, unit, unit, true, true,
+        ));
+        assert!(!basilisk_control_candidate_eligible(
+            neuron::dialect::RAZER_VID,
+            0x00B9,
+            r"\\?\hid#vid_1532&pid_00b9&mi_02#instance",
+            r"\\?\hid#vid_1532&pid_00b9&mi_02#instance",
+            true,
+            true,
+        ));
+    }
+
+    #[test]
+    fn basilisk_control_resolution_requires_razer_control_and_device_mode() {
+        let unit = "unit:{basilisk-container-id}";
+        assert!(!basilisk_control_candidate_eligible(
+            neuron::dialect::RAZER_VID,
+            0x00B9,
+            unit,
+            unit,
+            false,
+            true,
+        ));
+        assert!(!basilisk_control_candidate_eligible(
+            neuron::dialect::RAZER_VID,
+            0x00B9,
+            unit,
+            unit,
+            true,
+            false,
+        ));
+    }
+
+    #[test]
+    fn basilisk_mode_write_is_idempotent_and_requires_readback_confirmation() {
+        assert!(basilisk_custody_write_needed(None));
+        assert!(basilisk_custody_write_needed(Some(0x00)));
+        assert!(basilisk_custody_write_needed(Some(0x02)));
+        assert!(!basilisk_custody_write_needed(Some(BASILISK_DRIVER_MODE)));
+
+        assert!(basilisk_custody_verified(Some(BASILISK_DRIVER_MODE)));
+        assert!(!basilisk_custody_verified(Some(0x00)));
+        assert!(!basilisk_custody_verified(None));
+    }
 
     #[test]
     fn expired_host_intent_cannot_be_claimed_or_mutated_late() {
