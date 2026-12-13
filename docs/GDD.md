@@ -121,10 +121,9 @@ The offers come from [Luma-T](https://huggingface.co/woflo/Luma-T), a learned co
 | `modeheld` | lights while a hold layer or sniper is engaged |
 | `signal` | a light your macros drive directly: `neuron.signal(n, v)` |
 
-Palette drift with a clamp boundary stays at the endpoint once it reaches it. Wrap and mirror boundaries keep the palette moving.
-Saving preserves exact stop positions and keyframe settings, even with a single stop or frame.
+palette drift with a clamp boundary stops at the end; wrap and mirror keep it moving. saving keeps exact stop positions and keyframe settings, down to a single stop or frame.
 
-the catalog groups presets by what feeds them: pure light shows, ones that react to your keys, and ones reading a live feed. Wildlife runs without live input and uses the same 64-second seasonal loop for its biology and four-frame default palette. A faint habitat glow follows its sunlight and soil even when colonies empty. Its key reactions use the passive read-side keyboard edge ring when the resident pump is available; polling-only surfaces keep best-effort behavior.
+the catalog groups presets by what feeds them: pure light shows, ones that react to your keys, and ones reading a live feed. Wildlife runs on its 64-second seasonal loop whether you type or not, leaving a faint sunlight-and-soil glow when colonies empty.
 
 and since a frame is just data, a data readout is just another layer. your device's live vitals (battery and charge) render as a `vitals` layer in the same stack as any effect, so you drop it wherever you want on the board, at whatever size, and stack it over a running effect with the effect showing through around it. edits stream to the board as you make them, there's no apply button. the CLI keeps the cross-device version too: **`lighting mirror`** paints one device's state onto another's LEDs, your mouse's battery gauge across the keyboard's number row. synapse silos every device and openrazer has no cross-device layer :P
 
@@ -170,15 +169,15 @@ a layer can also duck what's beneath it, like a sidechain: under each key it lig
 
 layers lit by audio, the screen or a live readout are left out of the judging: the recording can't play what you'll actually see.
 
-the inline `lighting-layer` action edits the selected UI stack through the same validator, persistence and existing streamer: toggle, enable/disable, push, pop, replace, move, change spectrum or pattern knobs, and set/clear a region mask. indexes are bottom-up (0 at the bottom); moving uses the destination index after removal. It clones and validates the full replacement before commit, preserves unrelated layer data, and a repeated push deliberately creates another layer. A headless daemon has no compositor stream, so it reports this action unavailable.
+the `lighting-layer` action edits the selected lighting stack directly (toggle, push, pop, replace, move, knobs, spectrum, or region mask; indexes count from the bottom, and headless daemons have no compositor stream to edit).
 
 ### audio
 
 turn the volume up or down and mute any mic or output (headphones, speakers, a USB dongle, whatever) and switch your default output from one device to another, all from a binding. you pick the device by name, so it works on anything without hard-coding.
 
-`mic-gain` remains a relative percentage-point nudge; `mic-gain-set` sets an absolute 0–100 percent value. Dial targets include output volume, mic volume, scroll under the pointer, and scroll anchored to the window and screen point captured at each hold. Scroll carries fractional wheel units, never emits during priming, never moves the cursor, and drops safely if the window identity or input desktop changes. Anchored delivery uses a bounded window message because `SendInput` alone cannot direct a wheel event to a stored point.
+`mic-gain` nudges volume in percentage points; `mic-gain-set` sets 0–100%. dial targets cover output volume, mic volume, and scrolling under the pointer or anchored to the window point you held over (ignoring priming and dropping cleanly if focus or desktop changes).
 
-Session Undo holds at most 20 successful reversible changes. It captures exact audio endpoint ids and profile or selected-lighting state, checks the current value against the recorded applied value before restoring, and retains stale or failed entries. A profile Undo reapplies the previous named profile and is recorded only when the apply report has no skipped or gated fields; it is not a byte-for-byte snapshot of hardware. Automatic app-focus profile switches and the first profile activation from an empty cursor are not journaled. Keystrokes, launches, arbitrary scripts and other actions without a reliable inverse are not recorded. The journal survives profile switches and clears when the resident session ends.
+session undo keeps up to 20 profile, lighting and audio changes (not keystrokes, scripts, app-focus switches, or profiles that skipped gated fields), checks that nothing else moved the setting before putting it back, and clears when neuron exits.
 
 there's nothing to reverse-engineer here: windows already lets you control every mic and speaker, and neuron just uses that (the same controls the volume mixer does). one nice side effect: your mic's mute *is* a trigger (`MicTap`), so toggling it can fire an action. and "output flip" swaps your default speakers exactly like you would in sound settings, skipping anything that's unplugged.
 
@@ -237,10 +236,10 @@ because a resolved weave is just another `Trigger`, it dispatches through the sa
 - **glance**: cast a target and every matching window opens as a live thumbnail tile in a magnetic collage; a right-drag crops a tile, a double-click steps you through the portal.
 - **window verbs**: summon / banish (with submodes: the hovered window, or any window behind others) / kill / pin.
 - **dial**: the next hold becomes an analog slide where speed *is* sensitivity, mapped to output volume, mic volume, or vertical scroll (under the pointer or anchored to the held window point).
-
-an action or try-button that primes teleport, dial or control onto "the next hold" waits 15 seconds for it. after that the trigger casts normally again, so a forgotten prime can't hijack a hold later.
 - **knockback**: a rhythm familiar. you drum on the cast trigger while idle or in queue, and a spectral twin knocks your rhythm back with a small flourish for you to finish. there's no difficulty: you play, and the twin adapts to your rhythm.
 - **control**: a quick wheel of system state. which network you're on (ethernet/wifi + SSID + whether you're actually online), your current output device, and a bluetooth toggle, all from instant win32 reads.
+
+an action or try-button that primes teleport, dial or control onto "the next hold" waits 15 seconds for it. after that the trigger casts normally again, so a forgotten prime can't hijack a hold later.
 
 and since every one of these is just an `Action`, the palette is full of plainer ones you can hang off *any* trigger, weave or not: autofire/turbo, media keys, lock, sleep, **echo** ("do that again", replay the last action in the current context), **ghost-paste** (the clipboard typed as real keystrokes for game chats and RDP, one paste at a time and up to 4,096 UTF-16 units), **clipboard transform** (ordered text operations, including one stored Python macro), a portable **pocket** clipboard that carries every format and can persist to disk, and **curtain**, a panic privacy overlay across every monitor.
 
@@ -298,7 +297,7 @@ receiving a command isn't the same as knowing the hardware kept the setting. neu
 
 lower-confidence write commands stay gated unless the ledger records an explicit exception and why. [the device-write ledger](../README.md#honesty-proven-gated-absent) says which ones.
 
-on Windows, the Basilisk V3 X HyperSpeed resumes its binds after idle. with input armed and writes enabled, neuron checks driver mode on the waking mouse and restores it if the mouse returned to normal mode.
+on Windows, when a Basilisk V3 X HyperSpeed wakes back in normal mode while input is armed and writes are enabled, neuron puts it back in driver mode so its binds come back.
 
 ### confirmations
 

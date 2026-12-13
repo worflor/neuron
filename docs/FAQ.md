@@ -8,7 +8,7 @@ the everyday questions: installing, using it, and getting help. no coding needed
 
 on Windows 10/11, [download the latest release](https://github.com/worflor/neuron/releases/latest). use the setup `.exe` for a normal install, or extract the portable ZIP and launch `neuron-app.exe`. the installer adds a Start menu shortcut; the portable version runs from its folder.
 
-the builds aren't code-signed, so SmartScreen may ask before the first run: click **More info → Run anyway**. each release carries `SHA256SUMS.txt` and `SOURCE.txt` if you want to check what you downloaded. native Chroma setup asks for admin approval once; neuron itself runs without elevation.
+the builds aren't code-signed, so SmartScreen may ask before the first run: click **More info → Run anyway**. each release carries `SHA256SUMS.txt` and a build provenance attestation, and the package includes `SOURCE.txt` if you want to check what you downloaded. native Chroma setup asks for admin approval once; neuron itself runs without elevation.
 
 ### where do i change my settings?
 
@@ -24,7 +24,7 @@ neuron can import supported plaintext Synapse exports. encrypted cloud-only prof
 
 ### do i need Razer gear?
 
-not for a lot of it. gamepads, spellweaving and the radial, app-aware profile switching, clipboard pockets and transforms, window, audio and screenshot actions, and macros run on ordinary Windows input, so they don't care what brand your gear is. device settings like DPI and polling, and per-key lighting, need supported Razer hardware. Logitech mice and keyboards read their name, battery and DPI, and QMK boards with VIA get brightness.
+not for a lot of it. gamepads, spellweaving and the radial, app-aware profile switching, clipboard pockets and transforms, window, audio and screenshot actions, and macros run on ordinary Windows input, so they don't care what brand your gear is. device settings like DPI and polling still need supported Razer hardware. Logitech HID++ mice and keyboards read their name, battery and DPI, QMK boards with VIA read brightness, and Logitech, QMK/VialRGB and Windows Dynamic Lighting (LampArray) devices are wired for lighting too — none of those three families have run on real hardware yet.
 
 ### does it work with anti-cheat?
 
