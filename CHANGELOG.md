@@ -1,5 +1,14 @@
 # changelog
 
+## 0.2.3 · 2026-12-13
+waking back up. the Basilisk V3 X HyperSpeed keeps its binds after it sleeps now, from neuron's first outside pull request.
+
+### fixed
+- **Basilisk V3 X HyperSpeed after idle.** when the mouse slept and woke back up on Windows, it dropped out of driver mode, so binds and HyperShift stopped working until the next write. neuron catches its wake event and puts it back in driver mode now. (#38, #39)
+
+### thanks
+thanks to @bettmitkasten-cell (#38, #39) for neuron's first pull request, tracking down the Basilisk V3 X HyperSpeed wake bug and testing the fix on their mouse.
+
 ## 0.2.2 · 2026-12-09
 wheel fixes. smooth-scrolling wheels and two-mouse setups bind properly now, and a bind can let its control through.
 
