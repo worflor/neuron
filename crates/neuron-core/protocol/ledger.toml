@@ -736,9 +736,10 @@ class = 0x00
 id = 0x84
 layout = "size 0x02 -> [mode, param]; 0x00 normal, 0x03 driver"
 meaning = "Read device mode. A normal-mode reply is all zeros, which `neuron probe` hides as 'no valid reply' (it drops empty replies): read the mode through writes::device_mode, not the probe verb."
-devices = ["00a7", "00a8", "0221"]
+devices = ["00a7", "00a8", "00b9", "0221"]
 grade = "live"
 evidence = [
+  { kind = "live", date = "2026-12-11", at = "https://github.com/worflor/neuron/issues/38#issuecomment-7628113494", what = "Contributor read mode 0 before recovery and verified mode 3 afterwards on a Basilisk V3 X HyperSpeed receiver (00b9), Windows 11." },
   { kind = "live", date = "2026-09-30", what = "Naga 00a7 (cable): writes::device_mode read Some(0) in normal mode and 03 in driver mode; `neuron probe 00a7 00 84` printed 'no valid reply' for the same normal-mode state (its classify() drops all-zero replies)" },
   { kind = "live", date = "2026-09-29", what = "Naga dongle answered 0x03 while awake with the tray holding driver mode" },
   { kind = "live", date = "2026-09-16", what = "Naga answers 03 with the tray running; with the tray stopped it reads not supported, because the mouse leaves driver mode when the lease drops (memory dpi-wander-membership-gate)" },
@@ -760,9 +761,10 @@ class = 0x00
 id = 0x04
 layout = "size 0x02, [mode, 0x00]; 0x03 driver, 0x00 normal"
 meaning = "Device-mode switch."
-devices = ["00a7", "00a8", "0221"]
+devices = ["00a7", "00a8", "00b9", "0221"]
 grade = "live"
 evidence = [
+  { kind = "live", date = "2026-12-11", at = "https://github.com/worflor/neuron/issues/38#issuecomment-7628113494", what = "Contributor restored Driver Mode and verified HyperShift across idle and wake on a Basilisk V3 X HyperSpeed receiver (00b9), Windows 11." },
   { kind = "live", date = "2026-07-07", what = "dpi_trap caught mode 0x03 <-> 0x00 transitions driven by ensure_driver writes on the Naga" },
   { kind = "live", date = "2026-06-21", what = "'mode driver' flips 00/04 = [03,00] (writes.rs doc, recorded in the first commit)" },
   { kind = "source", src = "openrazer", at = "driver/razerchromacommon.c#L25-L38", what = "mode forced to 0x00 or 0x03; 0x02 blocked as a factory test mode" },
@@ -890,9 +892,10 @@ dialect = "razer"
 kind = "mode"
 layout = "device_mode 03 00 -> 00 00 when the idle timer expires, on power cycle, RF toggle or suspend"
 meaning = "Firmware drops driver mode on its own; driver mode must be reasserted after wake."
-devices = ["00a8"]
+devices = ["00a8", "00b9"]
 grade = "live"
 evidence = [
+  { kind = "live", date = "2026-12-11", at = "https://github.com/worflor/neuron/issues/38#issuecomment-7628113494", what = "Contributor's Basilisk V3 X HyperSpeed receiver (00b9) answered mode 0 after idle and resumed HyperShift after verified mode 3 recovery on Windows 11." },
   { kind = "live", date = "2026-09-16", what = "Naga leaves driver mode when the tray's lease drops (00/84 then reads not supported)" },
   { kind = "source", src = "openrazer-issues", at = "https://github.com/openrazer/openrazer/issues/2454", what = "Basilisk V3 X HyperSpeed loses driver mode after its idle time" },
   { kind = "source", src = "openrazer-pr2904", at = "https://github.com/openrazer/openrazer/pull/2904", what = "Naga V3 Pro reverts 03 00 -> 00 00 after a 60 s idle" },
@@ -2492,13 +2495,15 @@ key = "razer/push/05-09"
 dialect = "razer"
 kind = "push"
 layout = "05 09 02 = entering sleep, 05 09 03 = waking"
-meaning = "Sleep/wake bracket. neuron sees it but does not decode it."
+meaning = "Sleep/wake bracket. Neuron uses the wake edge for Windows Basilisk V3 X HyperSpeed recovery."
 devices = ["00a8"]
 grade = "live"
-unused = true
 evidence = [
   { kind = "live", date = "2026-07-07", what = "true sleeps bracketed by 05 09 02 / 05 09 03 in the flash-recon trap logs" },
   { kind = "source", src = "naga-tray", at = "razer_naga.py#L24-L29", what = "05 09 <02|03> as the mouse falls asleep / wakes" },
+]
+conflicts = [
+  "Basilisk 00b9 recovery worked in the contributor's Windows test. The report did not include an event-pipe capture, so the byte-level evidence here covers 00a8.",
 ]
 
 [[fact]]

@@ -49,6 +49,8 @@
 //! `NEURON_HIDWATCH=1` additionally logs every raw report as hex (for decoding new devices) and the
 //! (otherwise-silent) battery-read failures.
 
+mod basilisk;
+
 use neuron::registry::EventKind;
 use neuron::transport::DevicePath;
 use std::collections::{HashMap, HashSet};
@@ -198,7 +200,6 @@ fn verbose() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var("NEURON_HIDWATCH").ok().as_deref() == Some("1"))
 }
-
 
 /// Arm the listener: a reader thread per readable, event-carrying collection of each connected Razer
 /// DPI-mouse, plus a hotplug monitor that re-arms after replug. Never fails the app.
@@ -526,9 +527,11 @@ fn arm_new(
     }
     let spawned = to_spawn.len();
     for (info, event_def, event_dialect, will_seed) in to_spawn {
+        let basilisk_container = basilisk::container(&info);
         spawn_reader(
             info.pid,
             info.path.clone(),
+            basilisk_container,
             armed.clone(),
             event_def,
             event_dialect,
@@ -553,6 +556,7 @@ fn arm_new(
 fn spawn_reader(
     pid: u16,
     path: DevicePath,
+    basilisk_container: Option<String>,
     armed: Arc<Mutex<HashSet<DevicePath>>>,
     def: Option<neuron::registry::DeviceDef>,
     dialect: Option<&'static dyn neuron::dialect::Dialect>,
@@ -651,7 +655,15 @@ fn spawn_reader(
                             }
                             eprintln!();
                         }
-                        decode(&buf[..n], pid, &path, def.as_ref(), dialect, &product);
+                        decode(
+                            &buf[..n],
+                            pid,
+                            &path,
+                            basilisk_container.as_deref(),
+                            def.as_ref(),
+                            dialect,
+                            &product,
+                        );
                         // lazy battery freshness — piggyback on activity (the device is awake; it's
                         // sending reports), throttled, off-thread so a slow open never stalls reads.
                         if neuron::vitals::due(pid, false) {
@@ -889,6 +901,7 @@ fn decode(
     buf: &[u8],
     pid: u16,
     path: &DevicePath,
+    basilisk_container: Option<&str>,
     def: Option<&neuron::registry::DeviceDef>,
     dialect: Option<&'static dyn neuron::dialect::Dialect>,
     product: &str,
@@ -1009,6 +1022,13 @@ fn decode(
             if stage >= 1 {
                 let unit = neuron::transport::path_instance(&path.as_os_str().to_string_lossy());
                 batch_push_unit(pid, &unit, Push::Scroll(stage));
+            }
+        }
+        0x09 if basilisk::is_wake_report(pid, buf) => {
+            if let Some(container) = basilisk_container {
+                let unit = neuron::transport::path_instance(&path.as_os_str().to_string_lossy());
+                note_wake(pid, &unit);
+                basilisk::queue_recovery(container);
             }
         }
         // Power/charge poke — STATELESS. Settle the charge state (poll until it latches) then observe
@@ -2076,7 +2096,7 @@ mod tests {
         buf[1] = b1;
         buf[2] = b2;
         buf[3] = b3;
-        decode(&buf, NAGA_PID, &test_path(), None, None, "");
+        decode(&buf, NAGA_PID, &test_path(), None, None, None, "");
     }
     fn plate_report(id: u8) {
         feed(0x0e, id, 0);
@@ -2290,8 +2310,32 @@ mod tests {
     fn decode_ignores_short_or_foreign_reports() {
         // the existing guards must still hold — a non-0x05 lead byte or a too-short buffer is a no-op
         // (no panic), so the new arm can't destabilize the DPI/scroll/charge decoding.
-        decode(&[0x05, 0x0e], NAGA_PID, &test_path(), None, None, ""); // too short (< 6) — guarded
-        decode(&[0x02, 0x0e, 0x03, 0, 0, 0], NAGA_PID, &test_path(), None, None, ""); // neither 04 nor 05 lead — guarded
+        decode(&[0x05, 0x0e], NAGA_PID, &test_path(), None, None, None, ""); // too short (< 6) — guarded
+        decode(&[0x02, 0x0e, 0x03, 0, 0, 0], NAGA_PID, &test_path(), None, None, None, ""); // neither 04 nor 05 lead — guarded
+    }
+
+    #[test]
+    fn basilisk_wake_decode_marks_wake_context_only_on_wake_with_container() {
+        const BASILISK_PID: u16 = 0x00B9;
+        let path = neuron::transport::DevicePath::from_str_for_tests(
+            r"\\?\hid#vid_1532&pid_00b9&mi_02#basilisk-decode-test#{4d1e55b2-f16f-11cf-88cb-001111000030}",
+        );
+        let unit = neuron::transport::path_instance(&path.as_os_str().to_string_lossy());
+        wake_stamps().lock().unwrap().remove(&(BASILISK_PID, unit.clone()));
+
+        // Sleep edge, foreign PID, and container-less wake must not stamp wake context.
+        decode(&[0x05, 0x09, 0x02, 0x01, 0, 0], BASILISK_PID, &path, Some("unit-a"), None, None, "");
+        assert!(!recent_wake(BASILISK_PID, &unit));
+        decode(&[0x05, 0x09, 0x03, 0x01, 0, 0], NAGA_PID, &path, Some("unit-a"), None, None, "");
+        assert!(!recent_wake(NAGA_PID, &unit));
+        decode(&[0x05, 0x09, 0x03, 0x01, 0, 0], BASILISK_PID, &path, None, None, None, "");
+        assert!(!recent_wake(BASILISK_PID, &unit));
+
+        // Wake edge with a Windows Container ID marks wake context (disarmed input means no device write).
+        assert!(!neuron::action::input_armed());
+        decode(&[0x05, 0x09, 0x03, 0x01, 0, 0], BASILISK_PID, &path, Some("unit-a"), None, None, "");
+        assert!(recent_wake(BASILISK_PID, &unit));
+        wake_stamps().lock().unwrap().remove(&(BASILISK_PID, unit));
     }
 
     #[test]

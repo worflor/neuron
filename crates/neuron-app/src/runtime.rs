@@ -247,6 +247,15 @@ pub fn close_device_io() -> Option<std::thread::JoinHandle<()>> {
     DEVICE_IO.close()
 }
 
+/// Queue device work that has no UI completion callback.
+pub(crate) fn queue_device_io(work: impl FnOnce() + Send + 'static) -> Result<(), String> {
+    DEVICE_IO.enqueue(Box::new(move || {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
+            eprintln!("[device I/O] background job panicked");
+        }
+    }))
+}
+
 /// Run device I/O on a serialized background worker and post `complete` back to the Slint event loop.
 pub fn submit_device_io<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,

@@ -240,6 +240,7 @@ on linux, [OpenRazer](https://github.com/openrazer/openrazer) is the mature opti
 | dpi-stage table · scroll-stage select | **wire-confirmed** off synapse (USBPcap) + round-tripped |
 | symmetric & asymmetric lift-off distance | **proven**: set/read round-trip on the Naga (`0x0B/0x85` echoes split lift/landing; confirmed by feel) |
 | idle/sleep timer | **proven**: set/read round-trip on the Naga (enabled in shipped binaries via `idle-power-write`) |
+| Basilisk V3 X HyperSpeed wake recovery | **contributor-tested**: driver mode restored and read back on Windows 11 over the USB receiver; integrated path has mock coverage and still needs a live run ([hardware report](https://github.com/worflor/neuron/issues/38#issuecomment-7628113494)) |
 | thumb-grid binds in firmware (`02/0C`) | **proven** on the Naga V2 Pro: volatile, **normal mode only**, read back via `02/8C` and re-applied on connect/wake |
 | in-game hi-res polling · scroll *stage* table · snap-tap (SOCD) | **gated** behind `NEURON_*_WRITE` until a capture confirms; payloads unit-tested |
 | colour on Logitech (HID++ per-key and zones), QMK (VIA, VialRGB) and HID LampArray devices | **source-derived**: RAM-only writes the open-source projects agree on, read back where the protocol can; not yet run on a real device |
