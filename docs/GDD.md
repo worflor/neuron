@@ -298,6 +298,8 @@ receiving a command isn't the same as knowing the hardware kept the setting. neu
 
 lower-confidence write commands stay gated unless the ledger records an explicit exception and why. [the device-write ledger](../README.md#honesty-proven-gated-absent) says which ones.
 
+on Windows, the Basilisk V3 X HyperSpeed resumes its binds after idle. with input armed and writes enabled, neuron checks driver mode on the waking mouse and restores it if the mouse returned to normal mode.
+
 ### confirmations
 
 committed changes can show a small on-screen card: DPI, polling, profile, lighting, battery and more. move them, group them or turn them off. optional sounds and battery thresholds are yours to configure. it's the useful part of Synapse's OSD without being stuck with it.
