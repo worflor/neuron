@@ -42,6 +42,20 @@ $LegacyTaskName = 'Neuron (elevated tray)'
 
 function Write-Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 
+function Get-FileSha256($path) {
+    $stream = [IO.File]::OpenRead($path)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            return ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '')
+        } finally {
+            $sha.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 function Get-StartupTask {
     $current = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     $legacy = Get-ScheduledTask -TaskName $LegacyTaskName -ErrorAction SilentlyContinue
@@ -178,15 +192,18 @@ if (-not $SkipBuild) {
     # redirected stderr line into a terminating error, so a logged build died on its first warning;
     # the exit code is the verdict.
     $previousPreference = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
+    $previousBrokerHash = $env:NEURON_BROKER_SHA256
+    $previousInstallerHash = $env:NEURON_BROKER_INSTALLER_SHA256
     try {
+        $ErrorActionPreference = 'Continue'
         & cargo build --release -p neuron-host --features bridge --bin neuron-chroma-broker
+        $ErrorActionPreference = $previousPreference
         if ($LASTEXITCODE -ne 0) { throw "broker build failed (exit $LASTEXITCODE)" }
-        $previousBrokerHash = $env:NEURON_BROKER_SHA256
-        $previousInstallerHash = $env:NEURON_BROKER_INSTALLER_SHA256
-        $env:NEURON_BROKER_SHA256 = (Get-FileHash -LiteralPath (Join-Path $ReleaseDir 'neuron-chroma-broker.exe') -Algorithm SHA256).Hash
-        $env:NEURON_BROKER_INSTALLER_SHA256 = (Get-FileHash -LiteralPath (Join-Path $RepoRoot 'packaging\windows\install-chroma-broker.ps1') -Algorithm SHA256).Hash
+        $env:NEURON_BROKER_SHA256 = Get-FileSha256 (Join-Path $ReleaseDir 'neuron-chroma-broker.exe')
+        $env:NEURON_BROKER_INSTALLER_SHA256 = Get-FileSha256 (Join-Path $RepoRoot 'packaging\windows\install-chroma-broker.ps1')
+        $ErrorActionPreference = 'Continue'
         & cargo build --release -p neuron-app -p neuron-cli
+        $ErrorActionPreference = $previousPreference
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
     } finally {
         $ErrorActionPreference = $previousPreference
