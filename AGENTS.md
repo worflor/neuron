@@ -337,10 +337,10 @@ So:
 
 Everything above applies to you. In addition:
 
-- **Stop and ask the owner** before implementing anything that touches HID
-  interception, device write paths, or the python bridge. These carry the `risky`
-  label for exactly this reason, and `risky` overrides every other signal, including
-  `freetime capable`.
+- **Treat HID interception, device writes, and the Python bridge as `risky`.**
+  Local edits and disarmed tests can proceed. When submitting a change, identify the
+  affected hardware (VID/PID for device-specific paths), the gates it relies on, and
+  what was verified on hardware. Follow the existing read-back and write-gate rules.
 - **Never `cargo fmt --all` to "clean up".** See above. It is the single most common
   well-intentioned way to ruin a PR here.
 - **Preserve unrelated working-tree changes.** This is an active one-person project;
