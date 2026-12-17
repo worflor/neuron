@@ -1167,7 +1167,7 @@ mod raw_input {
     use super::C;
     use std::ffi::c_void;
     use std::time::Duration;
-    use windows_sys::Win32::Foundation::{HWND, WAIT_FAILED};
+    use windows_sys::Win32::Foundation::{HANDLE, HWND, WAIT_FAILED};
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
         RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
@@ -1233,6 +1233,75 @@ mod raw_input {
         }
         crate::prof::bump(&crate::prof::CAPTURE_ARM);
         Some(hwnd)
+    }
+
+    struct OwnedRawHwnd(HWND);
+
+    impl Drop for OwnedRawHwnd {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was created by `setup` on this thread and owned solely by this guard.
+            unsafe {
+                if !self.0.is_null() {
+                    DestroyWindow(self.0);
+                }
+            }
+            crate::controls::rearm_raw_input();
+        }
+    }
+
+    /// Where mouse Raw Input arrives from. When the resident `controls::win::listen` pump is alive,
+    /// `glyph` passively subscribes to its `RIM_TYPEMOUSE` tap instead of registering a second
+    /// `(0x01, 0x02)` HWND — Windows Raw Input is per-process, last-caller-wins per usage pair.
+    enum MouseSource {
+        Resident(crate::controls::RawMouseSubscription),
+        Standalone(OwnedRawHwnd),
+    }
+
+    fn open_mouse_source() -> Option<MouseSource> {
+        if crate::controls::held_registry_live() {
+            crate::prof::bump(&crate::prof::CAPTURE_ARM);
+            Some(MouseSource::Resident(crate::controls::subscribe_raw_mouse()))
+        } else {
+            unsafe { setup() }.map(|h| MouseSource::Standalone(OwnedRawHwnd(h)))
+        }
+    }
+
+    fn apply_mouse_sample(
+        sample: crate::controls::RawMouseSample,
+        acc: &mut (f64, f64),
+        pts: &mut Vec<C>,
+        stamps: &mut Vec<u32>,
+        want_stamps: bool,
+    ) -> bool {
+        let mut moved = false;
+        let dx = f64::from(sample.dx);
+        let dy = f64::from(sample.dy);
+        if dx != 0.0 || dy != 0.0 {
+            acc.0 += dx;
+            acc.1 += dy;
+            pts.push(C::new(acc.0, acc.1));
+            if want_stamps {
+                stamps.push(sample.time_ms);
+            }
+            moved = true;
+        }
+        // wheel notches feed the depth dial (usButtonData is a signed delta when RI_MOUSE_WHEEL).
+        let flags = sample.button_flags;
+        if flags & 0x0400 != 0 {
+            let delta = i32::from(sample.button_data as i16);
+            WHEEL.fetch_add(delta, std::sync::atomic::Ordering::SeqCst);
+        }
+        // click edges feed the spectral verbs (RI_MOUSE_*_BUTTON_DOWN/UP)
+        if flags & 0x0001 != 0 {
+            L_DOWN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if flags & 0x0004 != 0 {
+            R_DOWN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if flags & 0x0008 != 0 {
+            R_UP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        moved
     }
 
     /// A stroke NEVER ends because a buffer filled — a gesture ends when the HAND ends it
@@ -1338,34 +1407,15 @@ mod raw_input {
                     if got != u32::MAX && got > 0 {
                         let ri = &*buf.as_ptr().cast::<RAWINPUT>();
                         if ri.header.dwType == RIM_TYPEMOUSE {
-                            let dx = f64::from(ri.data.mouse.lLastX);
-                            let dy = f64::from(ri.data.mouse.lLastY);
-                            if dx != 0.0 || dy != 0.0 {
-                                acc.0 += dx;
-                                acc.1 += dy;
-                                pts.push(C::new(acc.0, acc.1));
-                                if want_stamps {
-                                    stamps.push(msg.time);
-                                }
+                            let sample = crate::controls::RawMouseSample {
+                                dx: ri.data.mouse.lLastX,
+                                dy: ri.data.mouse.lLastY,
+                                button_flags: ri.data.mouse.Anonymous.Anonymous.usButtonFlags,
+                                button_data: ri.data.mouse.Anonymous.Anonymous.usButtonData,
+                                time_ms: msg.time,
+                            };
+                            if apply_mouse_sample(sample, acc, pts, stamps, want_stamps) {
                                 moved = true;
-                            }
-                            // wheel notches feed the depth dial (usButtonData is a signed
-                            // delta when RI_MOUSE_WHEEL is flagged).
-                            let flags = ri.data.mouse.Anonymous.Anonymous.usButtonFlags;
-                            if flags & 0x0400 != 0 {
-                                let delta =
-                                    i32::from(ri.data.mouse.Anonymous.Anonymous.usButtonData as i16);
-                                WHEEL.fetch_add(delta, std::sync::atomic::Ordering::SeqCst);
-                            }
-                            // click edges feed the spectral verbs (RI_MOUSE_*_BUTTON_DOWN/UP)
-                            if flags & 0x0001 != 0 {
-                                L_DOWN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            }
-                            if flags & 0x0004 != 0 {
-                                R_DOWN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            }
-                            if flags & 0x0008 != 0 {
-                                R_UP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             }
                         }
                     }
@@ -1375,6 +1425,31 @@ mod raw_input {
             DispatchMessageW(&raw const msg);
         }
         (moved, message_budget == 0)
+    }
+
+    fn drain_source(
+        source: &MouseSource,
+        acc: &mut (f64, f64),
+        pts: &mut Vec<C>,
+        stamps: &mut Vec<u32>,
+        want_stamps: bool,
+    ) -> (bool, bool) {
+        match source {
+            MouseSource::Resident(sub) => {
+                crate::prof::bump(&crate::prof::CAPTURE_POLL);
+                let mut batch = Vec::new();
+                let more = sub.drain_into(256, &mut batch);
+                let mut moved = false;
+                for sample in batch {
+                    if apply_mouse_sample(sample, acc, pts, stamps, want_stamps) {
+                        moved = true;
+                    }
+                }
+                (moved, more)
+            }
+            // SAFETY: `hwnd.0` is valid for the lifetime of `Standalone`.
+            MouseSource::Standalone(hwnd) => unsafe { drain(hwnd.0, acc, pts, stamps, want_stamps) },
+        }
     }
 
     #[cfg(test)]
@@ -1438,7 +1513,7 @@ mod raw_input {
             dead: bool,
         }
         unsafe {
-            let hwnd = setup()?;
+            let mut source = open_mouse_source()?;
             let key_wake = crate::capture::subscribe_key_transitions();
             let t0 = Instant::now();
             let mut keys: Vec<KeyState> = Vec::new();
@@ -1460,13 +1535,25 @@ mod raw_input {
             let mut pre: Vec<C> = Vec::new();
 
             let activated: (u32, Vec<C>) = 'wait: loop {
-                let (_, budget_exhausted) = drain(hwnd, &mut acc, &mut pre, &mut Vec::new(), false);
+                // If the resident listener went down or started while waiting, keep delivery seamless.
+                match &source {
+                    MouseSource::Standalone(_) if crate::controls::held_registry_live() => {
+                        source = MouseSource::Resident(crate::controls::subscribe_raw_mouse());
+                    }
+                    MouseSource::Resident(_) if !crate::controls::held_registry_live() => {
+                        if let Some(s) = open_mouse_source() {
+                            source = s;
+                        }
+                    }
+                    _ => {}
+                }
+                let (_, budget_exhausted) =
+                    drain_source(&source, &mut acc, &mut pre, &mut Vec::new(), false);
                 if pre.len() > 256 {
                     // bound the prebuffer (idle mouse noise between presses means nothing)
                     pre.drain(..pre.len() - 256);
                 }
                 if super::key_down(0x1B) || stop() {
-                    DestroyWindow(hwnd);
                     return None;
                 }
                 let now = Instant::now();
@@ -1526,10 +1613,6 @@ mod raw_input {
                         }
                     }
                 }
-                // The resident Raw Input listener signals key_wake on each control edge.
-                // Mouse motion wakes this thread through its own HWND. Keep a bounded
-                // reconciliation timeout for cancellation and missed OS transitions; CLI
-                // one-shots without a resident listener retain their 3 ms poll cadence.
                 let mut timeout = if crate::controls::held_registry_live() && key_wake.is_some() {
                     50u32
                 } else {
@@ -1543,15 +1626,32 @@ mod raw_input {
                         timeout = timeout.min(remaining.max(1).min(u32::MAX as u64) as u32);
                     }
                 }
-                // The wait sees the whole thread queue but drain only owns this HWND.
-                // Wait for new input so an old message for another window cannot spin us.
                 if budget_exhausted {
                     continue;
                 }
+                let mut handles: [HANDLE; 2] = [std::ptr::null_mut(); 2];
+                let mut nh = 0usize;
                 if let Some(wake) = key_wake.as_ref() {
-                    let handle = wake.handle();
+                    handles[nh] = wake.handle();
+                    nh += 1;
+                }
+                let wake_mask = match &source {
+                    MouseSource::Resident(sub) => {
+                        if let Some(h) = sub.wake_handle() {
+                            handles[nh] = h;
+                            nh += 1;
+                        }
+                        0
+                    }
+                    MouseSource::Standalone(_) => CAPTURE_WAIT_MESSAGES,
+                };
+                if nh > 0 || wake_mask != 0 {
                     let result = MsgWaitForMultipleObjectsEx(
-                        1, &raw const handle, timeout, CAPTURE_WAIT_MESSAGES, CAPTURE_WAIT_FLAGS,
+                        nh as u32,
+                        handles.as_ptr(),
+                        timeout,
+                        wake_mask,
+                        CAPTURE_WAIT_FLAGS,
                     );
                     if result == WAIT_FAILED {
                         std::thread::sleep(Duration::from_millis(3));
@@ -1575,20 +1675,13 @@ mod raw_input {
             on_activated(id);
             on_progress(&pts);
 
-            // ── hold capture + coyote tail. The stroke ends when the HAND ends it — a full
-            // buffer thins (compact) and keeps going, it never self-terminates the gesture.
-            // SAFETY DEADMAN: the loop ends on key-release or `stop()`, but if the trigger's
-            // key-state ever reads "held" forever (a swallowed/missed up-edge), this would spin
-            // with the CURSOR LOCKED — a frozen mouse + a dead cast key until restart. No real
-            // hold lasts 30s, so cap it: a stuck capture self-releases (cursor unlocks, thread
-            // returns) instead of bricking every mode. ──
+            // ── hold capture + coyote tail.
             let hold_start = Instant::now();
             while super::control_down(ctl) {
                 if stop() || hold_start.elapsed() > Duration::from_secs(30) {
-                    DestroyWindow(hwnd);
                     return None;
                 }
-                if drain(hwnd, &mut acc, &mut pts, &mut Vec::new(), false).0 {
+                if drain_source(&source, &mut acc, &mut pts, &mut Vec::new(), false).0 {
                     if pts.len() >= max_pts {
                         compact(&mut pts);
                     }
@@ -1601,7 +1694,7 @@ mod raw_input {
                 if super::control_down(ctl) {
                     break;
                 }
-                if drain(hwnd, &mut acc, &mut pts, &mut Vec::new(), false).0 {
+                if drain_source(&source, &mut acc, &mut pts, &mut Vec::new(), false).0 {
                     if pts.len() >= max_pts {
                         compact(&mut pts);
                     }
@@ -1609,7 +1702,6 @@ mod raw_input {
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
-            DestroyWindow(hwnd);
             Some((id, pts))
         }
     }
@@ -1627,175 +1719,166 @@ mod raw_input {
     ) -> Result<Vec<C>, ()> {
         use crate::feel::{PhraseWatcher, Watch};
         use std::time::Instant;
-        unsafe {
-            let hwnd = setup().ok_or(())?;
-            let mut acc = (0.0, 0.0);
-            let mut sink = Vec::new();
-            let mut activation_pts = Vec::new();
-            let mut activation_stamps = Vec::new();
-            let mut activation_acc = (0.0, 0.0);
-            let mut was_down = false;
+        let source = open_mouse_source().ok_or(())?;
+        let mut acc = (0.0, 0.0);
+        let mut sink = Vec::new();
+        let mut activation_pts = Vec::new();
+        let mut activation_stamps = Vec::new();
+        let mut activation_acc = (0.0, 0.0);
+        let mut was_down = false;
 
-            // ── wait for the activation rhythm; retain only the current press's motion ──
-            let t0 = Instant::now();
-            let mut watcher = PhraseWatcher::new(phrase.clone(), cfg);
-            let (toggle, mut pts) = loop {
-                if super::key_down(0x1B) || stop() {
-                    // ESC (or an external cancel) aborts — quietly, instantly.
-                    DestroyWindow(hwnd);
+        // ── wait for the activation rhythm; retain only the current press's motion ──
+        let t0 = Instant::now();
+        let mut watcher = PhraseWatcher::new(phrase.clone(), cfg);
+        let (toggle, mut pts) = loop {
+            if super::key_down(0x1B) || stop() {
+                // ESC (or an external cancel) aborts — quietly, instantly.
+                return Ok(Vec::new());
+            }
+            let now = t0.elapsed().as_millis() as u64;
+            let down = super::control_down(trigger);
+            if down && !was_down {
+                activation_acc = (0.0, 0.0);
+                activation_pts.clear();
+                activation_stamps.clear();
+            }
+            if down || was_down {
+                drain_source(&source, &mut activation_acc, &mut activation_pts, &mut activation_stamps, want_stamps);
+            } else {
+                drain_source(&source, &mut acc, &mut sink, &mut Vec::new(), false);
+                sink.clear();
+            }
+            was_down = down;
+            match watcher.feed(now, down) {
+                Watch::Activated { toggle } => {
+                    let points = if toggle { std::mem::take(&mut activation_pts) } else { Vec::new() };
+                    if toggle && want_stamps {
+                        stamps_out.extend(activation_stamps.iter().copied());
+                    }
+                    break (toggle, points);
+                }
+                // a broken rhythm costs nothing — the watcher already re-armed itself.
+                Watch::Pending | Watch::Reset => {}
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        };
+
+        let _cursor = super::cursor_lock::CursorLock::engage();
+        on_progress(&[]);
+
+        if toggle {
+            acc = activation_acc;
+            if !pts.is_empty() {
+                on_progress(&pts);
+            }
+        } else {
+            pts.clear();
+            acc = (0.0, 0.0);
+        }
+
+        if toggle {
+            let toggle_start = Instant::now();
+            let mut last_motion = Instant::now();
+            loop {
+                if stop() {
                     return Ok(Vec::new());
                 }
-                let now = t0.elapsed().as_millis() as u64;
-                let down = super::control_down(trigger);
-                if down && !was_down {
-                    activation_acc = (0.0, 0.0);
-                    activation_pts.clear();
-                    activation_stamps.clear();
-                }
-                if down || was_down {
-                    drain(hwnd, &mut activation_acc, &mut activation_pts, &mut activation_stamps, want_stamps);
+                let timed_out = if want_stamps {
+                    last_motion.elapsed() > Duration::from_secs(30)
                 } else {
-                    drain(hwnd, &mut acc, &mut sink, &mut Vec::new(), false);
-                    sink.clear();
-                }
-                was_down = down;
-                match watcher.feed(now, down) {
-                    Watch::Activated { toggle } => {
-                        let points = if toggle { std::mem::take(&mut activation_pts) } else { Vec::new() };
-                        if toggle && want_stamps {
-                            stamps_out.extend(activation_stamps.iter().copied());
-                        }
-                        break (toggle, points);
+                    toggle_start.elapsed() > Duration::from_mins(1)
+                };
+                if timed_out {
+                    if want_stamps {
+                        break; // commit
                     }
-                    // a broken rhythm costs nothing — the watcher already re-armed itself.
-                    Watch::Pending | Watch::Reset => {}
+                    return Ok(Vec::new());
                 }
-                std::thread::sleep(Duration::from_millis(3));
-            };
-
-            // Lock the OS cursor for the duration of the weave: physical motion still drives the
-            // gesture (Raw Input above reads it), but the cursor doesn't move, drag a window, or
-            // click. Released on drop when capture ends. (Cross-platform seam in `cursor_lock`.)
-            let _cursor = super::cursor_lock::CursorLock::engage();
-
-            // ACTIVATION TICK: one empty-progress call when the rhythm resolves (before captured
-            // motion), so an overlay can materialize immediately. Existing callers see a zero-length
-            // stroke, which they already ignore.
-            on_progress(&[]);
-
-            if toggle {
-                acc = activation_acc;
-                if !pts.is_empty() {
+                if super::key_down(0x1B) || super::control_down(trigger) {
+                    break;
+                }
+                if drain_source(&source, &mut acc, &mut pts, stamps_out, want_stamps).0 {
+                    last_motion = Instant::now();
+                    if pts.len() >= max_pts {
+                        compact(&mut pts);
+                    }
                     on_progress(&pts);
                 }
-            } else {
-                pts.clear();
-                acc = (0.0, 0.0);
+                std::thread::sleep(Duration::from_millis(2));
             }
-
-            if toggle {
-                // ── toggle capture: runs until the NEXT tap of the trigger (or ESC) ──
-                // capture until the closing tap's DOWN edge (responsive close) or ESC.
-                // SAFETY DEADMAN (mirrors the hold branch): a 60s cap so a closing tap that never
-                // registers — a flickered/missed key edge mid-stroke — can't strand this loop with the
-                // cursor LOCKED. 60s is far longer than any real glyph, even a deliberately slow one.
-                let toggle_start = Instant::now();
-                let mut last_motion = Instant::now();
-                loop {
-                    if stop() {
-                        DestroyWindow(hwnd);
-                        return Ok(Vec::new());
-                    }
-                    // deadman (see the hold branch): research path commits on 30s idle, normal path
-                    // discards on a hard 60s cap.
-                    let timed_out = if want_stamps {
-                        last_motion.elapsed() > Duration::from_secs(30)
-                    } else {
-                        toggle_start.elapsed() > Duration::from_mins(1)
-                    };
-                    if timed_out {
-                        if want_stamps {
-                            break; // commit
-                        }
-                        DestroyWindow(hwnd);
-                        return Ok(Vec::new());
-                    }
-                    if super::key_down(0x1B) || super::control_down(trigger) {
+            while super::control_down(trigger) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        } else {
+            let hold_start = Instant::now();
+            let mut last_motion = Instant::now();
+            while super::control_down(trigger) {
+                if stop() {
+                    return Ok(Vec::new());
+                }
+                let timed_out = if want_stamps {
+                    last_motion.elapsed() > Duration::from_secs(30)
+                } else {
+                    hold_start.elapsed() > Duration::from_secs(30)
+                };
+                if timed_out {
+                    if want_stamps {
                         break;
                     }
-                    if drain(hwnd, &mut acc, &mut pts, stamps_out, want_stamps).0 {
-                        last_motion = Instant::now();
-                        if pts.len() >= max_pts {
-                            compact(&mut pts);
-                        }
-                        on_progress(&pts);
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
+                    return Ok(Vec::new());
                 }
-                // swallow the closing press so it can't double as the next phrase's first tap
-                // (activation-to-deactivate must be free, not a hidden re-activation).
-                while super::control_down(trigger) {
-                    std::thread::sleep(Duration::from_millis(2));
+                if drain_source(&source, &mut acc, &mut pts, stamps_out, want_stamps).0 {
+                    last_motion = Instant::now();
+                    if pts.len() >= max_pts {
+                        compact(&mut pts);
+                    }
+                    on_progress(&pts);
                 }
-            } else {
-                // ── hold capture: while the final press is held. A full buffer THINS
-                // (compact) and keeps capturing — no gesture ever self-terminates. ──
-                // SAFETY DEADMAN (see capture_slots): a 30s cap so a stuck key-state can't spin
-                // here forever with the cursor LOCKED (frozen mouse + dead modes until restart).
-                let hold_start = Instant::now();
-                let mut last_motion = Instant::now();
-                while super::control_down(trigger) {
-                    if stop() {
-                        // retired mid-weave: the stroke must NOT commit (its owner withdrew it).
-                        DestroyWindow(hwnd);
-                        return Ok(Vec::new());
-                    }
-                    // SAFETY DEADMAN. NORMAL path: a hard 30s from press — a stuck key can't spin here
-                    // with the cursor LOCKED, and a 30s hold isn't a real flick, so discard. RESEARCH
-                    // path (want_stamps): there is NO cap on ACTIVE drawing — the deadman is 30s of NO
-                    // MOTION (a stuck key or a long mid-stroke pause), and it COMMITS the captured
-                    // stroke rather than losing a long deliberate trace. The stuck-cursor bound holds
-                    // either way (a wedged key produces no motion → releases in 30s).
-                    let timed_out = if want_stamps {
-                        last_motion.elapsed() > Duration::from_secs(30)
-                    } else {
-                        hold_start.elapsed() > Duration::from_secs(30)
-                    };
-                    if timed_out {
-                        if want_stamps {
-                            break; // commit what we have → coyote tail → Ok(pts)
-                        }
-                        DestroyWindow(hwnd);
-                        return Ok(Vec::new());
-                    }
-                    if drain(hwnd, &mut acc, &mut pts, stamps_out, want_stamps).0 {
-                        last_motion = Instant::now();
-                        if pts.len() >= max_pts {
-                            compact(&mut pts);
-                        }
-                        on_progress(&pts); // stream the live stroke to any overlay
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                // ── COYOTE TAIL: motion just after release still belongs to the stroke ──
-                // (cut short instantly by a re-press — the next weave must never wait on this)
-                let tail_end = Instant::now() + Duration::from_millis(cfg.coyote_ms);
-                while Instant::now() < tail_end {
-                    if super::control_down(trigger) {
-                        break; // spam: the user is already starting the next weave
-                    }
-                    if drain(hwnd, &mut acc, &mut pts, stamps_out, want_stamps).0 {
-                        if pts.len() >= max_pts {
-                            compact(&mut pts);
-                        }
-                        on_progress(&pts);
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
+                std::thread::sleep(Duration::from_millis(2));
             }
-            DestroyWindow(hwnd);
-            Ok(pts)
+            let tail_end = Instant::now() + Duration::from_millis(cfg.coyote_ms);
+            while Instant::now() < tail_end {
+                if super::control_down(trigger) {
+                    break;
+                }
+                if drain_source(&source, &mut acc, &mut pts, stamps_out, want_stamps).0 {
+                    if pts.len() >= max_pts {
+                        compact(&mut pts);
+                    }
+                    on_progress(&pts);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
+        Ok(pts)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn mouse_sample_updates_points_stamps_wheel_and_clicks() {
+        let _ = take_wheel_ticks();
+        let _ = take_click_edges();
+        let mut acc = (0.0, 0.0);
+        let mut pts = Vec::new();
+        let mut stamps = Vec::new();
+        assert!(apply_mouse_sample(
+            crate::controls::RawMouseSample {
+                dx: 5,
+                dy: -3,
+                button_flags: 0x0400 | 0x0001 | 0x0004 | 0x0008,
+                button_data: 120u16,
+                time_ms: 42,
+            },
+            &mut acc,
+            &mut pts,
+            &mut stamps,
+            true,
+        ));
+        assert_eq!(pts.len(), 1);
+        assert_eq!((pts[0].re, pts[0].im), (5.0, -3.0));
+        assert_eq!(stamps, vec![42]);
+        assert_eq!(take_wheel_ticks(), 1);
+        assert_eq!(take_click_edges(), (1, 1, 1));
     }
 }
 

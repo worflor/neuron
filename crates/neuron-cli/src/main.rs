@@ -2667,7 +2667,13 @@ fn watch_device_cmd(reg: &Registry, seconds: u64) -> Result<()> {
                             }
                             (0x05, 0x02) if n >= 4 => format!("dpi {}", u16::from_be_bytes([b[2], b[3]])),
                             (0x04, 0x00) => "deferred buttons released".to_string(),
-                            (0x04, c) => format!("deferred button {c:#04x}"),
+                            (0x04, c) => format!(
+                                "{} ({c:#04x})",
+                                neuron::controls::control_label(
+                                    neuron::controls::RAZER_MACRO_PAGE,
+                                    u16::from(c),
+                                )
+                            ),
                             _ => String::new(),
                         };
                         let hex: Vec<String> = b.iter().take(8).map(|x| format!("{x:02x}")).collect();

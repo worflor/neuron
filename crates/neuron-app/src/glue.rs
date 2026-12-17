@@ -4213,7 +4213,13 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_capture_trigger(move || {
             if let Some(app) = w.upgrade() {
                 let sh = sh.clone();
-                crate::capture::begin_control(&app, move |app, captured| {
+                let st = app.global::<State>();
+                let allow_left = if st.get_editing_rule() >= 0 {
+                    st.get_editing_rule_hyper()
+                } else {
+                    st.get_bind_hypershift()
+                };
+                crate::capture::begin_control_with(&app, allow_left, move |app, captured| {
                     let st = app.global::<State>();
                     if let Some(c) = captured {
                         // stash the captured (page,usage,pid) for add-binding, show its name.
@@ -4228,11 +4234,19 @@ pub fn install(app: &AppWindow) -> SharedRt {
                         });
                         st.set_bind_trigger_label(label.into());
                         st.set_bind_trigger_badge(badge_view(c.pid));
-                        st.set_bind_can_pass(crate::editor::trigger_can_pass_through(&neuron::engine::Trigger::Input {
-                            page: c.page,
-                            usage: c.usage,
-                            pid: c.pid,
-                        }));
+                        let hyper = if st.get_editing_rule() >= 0 {
+                            st.get_editing_rule_hyper()
+                        } else {
+                            st.get_bind_hypershift()
+                        };
+                        st.set_bind_can_pass(crate::editor::rule_can_pass_through(
+                            &neuron::engine::Trigger::Input {
+                                page: c.page,
+                                usage: c.usage,
+                                pid: c.pid,
+                            },
+                            hyper,
+                        ));
                         st.set_bind_trigger_ready(true);
                         // DUPLICATE-TRIGGER honesty: if another rule on the SAME target layer
                         // already claims this control, say so. The live executor RESOLVES + RUNS
@@ -4306,7 +4320,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 } else {
                     crate::editor::BindStore::for_new_binds()
                 };
-                let pass_through = st.get_bind_pass_through() && crate::editor::trigger_can_pass_through(&trigger);
+                let pass_through = st.get_bind_pass_through()
+                    && crate::editor::rule_can_pass_through(&trigger, hyper);
                 match crate::editor::add_rule_in(&store, trigger, action, hyper, pass_through) {
                     Ok(outcome) => {
                         st.set_bind_pass_through(false);
@@ -4392,7 +4407,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     }
                 };
                 st.set_bind_trigger_label(label.into());
-                st.set_bind_can_pass(crate::editor::trigger_can_pass_through(&rule.trigger));
+                st.set_bind_can_pass(crate::editor::rule_can_pass_through(&rule.trigger, hyper));
                 st.set_bind_pass_through(rule.pass_through);
                 st.set_bind_trigger_ready(true);
                 st.set_dup_trigger_note("".into()); // editing shows the rule's own wire — no clash note
@@ -4444,7 +4459,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
                         return;
                     },
                 };
-                let pass_through = st.get_bind_pass_through() && crate::editor::trigger_can_pass_through(&trigger);
+                let pass_through = st.get_bind_pass_through()
+                    && crate::editor::rule_can_pass_through(&trigger, hyper);
                 match crate::editor::edit_rule_in(&store, n, hyper, trigger, action, pass_through) {
                     Ok(()) => {
                         st.set_bind_pass_through(false);

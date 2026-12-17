@@ -222,6 +222,121 @@ pub fn last_action_desc() -> Option<String> {
         .clone()
 }
 
+/// Whether a Razer `04`-family cycle code (`0x50` Profile, `0x52` DPI, `0x57` Scroll Mode) is
+/// claimed by an active user rule or host trigger on `pid`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeferredClaim {
+    Unbound,
+    BoundExclusive,
+    BoundPassThrough,
+}
+
+#[derive(Default)]
+struct DeferredClaimTable {
+    cast_trigger: Option<neuron::controls::ControlRef>,
+    rules: Vec<(
+        Option<String>,
+        Option<neuron::registry::CanonicalPid>,
+        u16,
+        bool, // pass_through
+        bool, // hold key activator
+    )>,
+    held_layers: std::collections::HashSet<String>,
+}
+
+static DEFERRED_CLAIMS: Mutex<Option<DeferredClaimTable>> = Mutex::new(None);
+
+fn sync_deferred_rules(rt: &neuron::controls::Runtime) {
+    let rules = rt
+        .engine
+        .rules
+        .iter()
+        .chain(rt.engine.layers.values().flatten())
+        .filter_map(|r| match r.trigger {
+            Trigger::Input {
+                page: neuron::controls::RAZER_MACRO_PAGE,
+                usage,
+                pid,
+            } => Some((
+                r.layer.clone(),
+                pid,
+                usage,
+                r.pass_through,
+                neuron::engine::is_hold_key(r),
+            )),
+            _ => None,
+        })
+        .collect();
+    let held_layers = rt.engine.held_layers().map(str::to_string).collect();
+    let mut g = DEFERRED_CLAIMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *g = Some(DeferredClaimTable {
+        cast_trigger: Some(rt.cast_trigger),
+        rules,
+        held_layers,
+    });
+}
+
+fn sync_deferred_held_layers(rt: &neuron::controls::Runtime) {
+    let mut g = DEFERRED_CLAIMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(table) = g.as_mut() {
+        table.held_layers = rt.engine.held_layers().map(str::to_string).collect();
+    }
+}
+
+fn clear_deferred_claims() {
+    *DEFERRED_CLAIMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// Inspect whether the live engine claims a Razer deferred-button code (`0x50` / `0x52` / `0x57`)
+/// on `pid`. `hidwatch` falls back to hardware cycle intents only when `!= BoundExclusive`.
+#[must_use]
+pub fn deferred_button_claim(pid: u16, code: u8) -> DeferredClaim {
+    let canon = neuron::registry::CanonicalPid::of(pid);
+    let usage = u16::from(code);
+    let g = DEFERRED_CLAIMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(table) = g.as_ref() else {
+        return DeferredClaim::Unbound;
+    };
+    if table.cast_trigger.is_some_and(|c| {
+        c.page == neuron::controls::RAZER_MACRO_PAGE
+            && c.usage == usage
+            && c.pid.is_none_or(|p| p == canon)
+    }) {
+        return DeferredClaim::BoundExclusive;
+    }
+    let mut pass_through_match = false;
+    for (layer, rpid, rusage, pass_through, is_hold) in &table.rules {
+        if *rusage != usage || !rpid.is_none_or(|p| p == canon) {
+            continue;
+        }
+        let active = match layer {
+            None => true,
+            Some(_) if *is_hold => true,
+            Some(l) => table.held_layers.contains(l),
+        };
+        if !active {
+            continue;
+        }
+        if *is_hold || !*pass_through {
+            return DeferredClaim::BoundExclusive;
+        }
+        pass_through_match = true;
+    }
+    if pass_through_match {
+        DeferredClaim::BoundPassThrough
+    } else {
+        DeferredClaim::Unbound
+    }
+}
+
 /// Live mirror of "is the `HyperShift` layer currently held?" — updated every status tick from the
 /// engine's real held-layer set (source of truth). Read by the cast overlay (`beacon`) to swap the
 /// radial to its `HyperShift` set; an atomic so it crosses to the overlay loop without a lock.
@@ -839,6 +954,7 @@ fn run_worker(
         // Naga side-plate key bound to the weave) gets its keystroke swallowed device-scoped,
         // so holding it to weave stops typing into the focused app. See `intercept`.
         neuron::intercept::configure_from_engine_with(&rt.engine, Some(rt.cast_trigger));
+        sync_deferred_rules(&rt);
         crate::buttonfw::set_rules(rt.engine.to_rules(), Some(rt.cast_trigger));
     }
 
@@ -925,6 +1041,7 @@ fn run_worker(
     LAYER_HELD.store(false, Ordering::Relaxed);
     SNIPER_HELD.store(false, Ordering::Relaxed);
     push_hold_state();
+    clear_deferred_claims();
     neuron::intercept::deactivate(); // uninstall the remap-shim hook; the desktop returns to normal
     crate::buttonfw::stop(); // and every firmware-performed bind returns to its factory key
     drop(ctx); // the hook (among everything else) drops here (uninstalls)
@@ -1165,6 +1282,7 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
         {
             let rt = ctx.rt.borrow();
             neuron::intercept::configure_from_engine_with(&rt.engine, Some(rt.cast_trigger));
+            sync_deferred_rules(&rt);
             crate::buttonfw::set_rules(rt.engine.to_rules(), Some(rt.cast_trigger));
         }
         ctx.exec.borrow_mut().clear();
@@ -2001,6 +2119,7 @@ fn publish_held(
 ) {
     let held: String = {
         let r = rt.borrow();
+        sync_deferred_held_layers(&r);
         let mut v: Vec<&str> = r.engine.held_layers().collect();
         v.sort_unstable();
         v.join("+")
@@ -2098,6 +2217,51 @@ mod tests {
         let running = AtomicU8::new(TICKET_QUEUED);
         assert!(claim_host_intent(&running));
         assert!(!cancel_queued_host_intent(&running), "a running host intent is allowed to finish");
+    }
+
+    #[test]
+    fn deferred_button_claim_tracks_unbound_exclusive_passthrough_and_active_layer() {
+        let _g = crate::testsupport::cwd_guard("deferred_claim_test");
+        let basilisk = 0x00B9u16;
+        let canon = neuron::registry::CanonicalPid::of(basilisk);
+        let mut rt = neuron::controls::build_runtime_from(
+            &neuron::bindings::Bindings::default(),
+            &neuron::cast::CastConfig::default(),
+            &neuron::profile::AppRules::default(),
+            &[
+                neuron::engine::Rule {
+                    trigger: Trigger::Input {
+                        page: neuron::controls::RAZER_MACRO_PAGE,
+                        usage: 0x52,
+                        pid: Some(canon),
+                    },
+                    action: neuron::action::Action::Echo,
+                    layer: Some("hypershift".into()),
+                    pass_through: false,
+                },
+                neuron::engine::Rule {
+                    trigger: Trigger::Input {
+                        page: neuron::controls::RAZER_MACRO_PAGE,
+                        usage: 0x57,
+                        pid: Some(canon),
+                    },
+                    action: neuron::action::Action::Echo,
+                    layer: None,
+                    pass_through: true,
+                },
+            ],
+        );
+        sync_deferred_rules(&rt);
+        assert_eq!(deferred_button_claim(basilisk, 0x50), DeferredClaim::Unbound);
+        assert_eq!(deferred_button_claim(basilisk, 0x57), DeferredClaim::BoundPassThrough);
+        assert_eq!(deferred_button_claim(basilisk, 0x52), DeferredClaim::Unbound, "unheld hypershift bind keeps stock cycle");
+
+        rt.latch_layer("hypershift", true);
+        sync_deferred_held_layers(&rt);
+        assert_eq!(deferred_button_claim(basilisk, 0x52), DeferredClaim::BoundExclusive);
+
+        clear_deferred_claims();
+        assert_eq!(deferred_button_claim(basilisk, 0x57), DeferredClaim::Unbound);
     }
 
     // ── the mic-tap detector, END TO END ────────────────────────────────────────────────────────

@@ -85,14 +85,22 @@ pub fn wheel_physkey(usage: u16) -> u16 {
     mouse_physkey(WHEEL_BUTTON_BASE + usage)
 }
 
-/// The mouse-namespace physkey a claimable pointer control hooks as: middle/X buttons and the wheel.
-/// Left and right are never claimed: swallowing the primary buttons on a bad config would leave
-/// the desktop unusable.
+/// Left and right are never claimed unconditionally: swallowing primary buttons on the base
+/// layer would leave the desktop unusable.
 fn pointer_physkey(page: u16, usage: u16) -> Option<u16> {
     match page {
         0x09 if (3..=5).contains(&usage) => Some(mouse_physkey(usage)),
         crate::controls::WHEEL_PAGE if usage <= crate::controls::WHEEL_RIGHT => Some(wheel_physkey(usage)),
         _ => None,
+    }
+}
+
+/// Layered (`SwallowWhileHeld`) pointer claims also admit Left Click (`0x09/0x01`), which is
+/// only ever swallowed while the physical hold key is down.
+fn pointer_physkey_layered(page: u16, usage: u16) -> Option<u16> {
+    match page {
+        0x09 if usage == 1 => Some(mouse_physkey(1)),
+        _ => pointer_physkey(page, usage),
     }
 }
 
@@ -210,7 +218,11 @@ impl Interceptor {
         if !down {
             return self.taken.remove(&physkey).map(|(pid, to)| Taken { pid, to, first: true });
         }
-        if let Some(&(pid, to)) = self.taken.get(&physkey) {
+        if physkey & MOUSE_PHYSKEY_BASE != 0 {
+            // Mouse buttons never auto-repeat; evict any stale `taken` entry left by a missed
+            // release (e.g. across UAC/Secure Desktop) so Left Click can never stay stuck.
+            self.taken.remove(&physkey);
+        } else if let Some(&(pid, to)) = self.taken.get(&physkey) {
             return Some(Taken { pid, to, first: false });
         }
         let (pid, to) = self.claim(physkey)?;
@@ -222,8 +234,15 @@ impl Interceptor {
     fn claim(&self, physkey: u16) -> Option<(crate::registry::CanonicalPid, KeyOut)> {
         let remaps = self.by_scancode.get(&physkey)?;
         let shifted = self.held.and_then(|held| {
+            let active_mouse = (physkey & MOUSE_PHYSKEY_BASE != 0)
+                .then(|| self.attribute(physkey))
+                .flatten();
             remaps.iter().find_map(|r| match r.to {
-                KeyOut::SwallowWhileHeld(c) if held(c) => Some(r.pid),
+                KeyOut::SwallowWhileHeld(c)
+                    if held(c) && active_mouse.is_none_or(|active| active == r.pid) =>
+                {
+                    Some(r.pid)
+                }
                 _ => None,
             })
         });
@@ -337,6 +356,9 @@ fn reserve_emission(state: &mut EdgeState) -> Emission {
     Emission
 }
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// True while any active claim targets `mouse_physkey(1)` (`WM_LBUTTONDOWN`/`UP`), keeping
+/// ordinary primary clicks cold unless a HyperShift Left Click rule is configured.
+static HAS_LEFT_CLAIM: AtomicBool = AtomicBool::new(false);
 /// Temporarily suspend the shim WITHOUT tearing down the hook — set while a press-to-bind capture
 /// is in flight, so pressing a control to BIND it isn't swallowed/remapped (the user is binding it,
 /// not using it). Mirrors how the live dispatcher skips firing during capture.
@@ -439,6 +461,8 @@ pub fn configure(remaps: Vec<Remap>) {
     let any = !remaps.is_empty();
     let want_mouse = remaps.iter().any(|r| r.from & MOUSE_PHYSKEY_BASE != 0);
     let want_kbd = remaps.iter().any(|r| r.from & MOUSE_PHYSKEY_BASE == 0);
+    let has_left = remaps.iter().any(|r| r.from == mouse_physkey(1));
+    HAS_LEFT_CLAIM.store(has_left, Ordering::Relaxed);
     let keysets = device_keysets(&crate::registry::shared());
     // A config swap stands down the old remaps and releases their held outputs before the new
     // rules can own an edge. No key already withheld from the desktop is discarded.
@@ -499,6 +523,32 @@ pub fn configure(remaps: Vec<Remap>) {
 /// Cross-platform: the ONLY OS-specific step is [`sys::physkey_for_usage`] (HID usage → platform
 /// key-id — scancodes on Windows, evdev keycodes on Linux, …). A new platform gets this for free
 /// once its `sys` fills that one function.
+fn claim_physkey(page: u16, usage: u16, allow_left: bool) -> Option<u16> {
+    match page {
+        0x07 => sys::physkey_for_usage(usage),
+        0xFF07 => Some(usage),
+        _ if allow_left => pointer_physkey_layered(page, usage),
+        _ => pointer_physkey(page, usage),
+    }
+}
+
+/// Whether `trigger` can be swallowed by the hook (so `pass_through` toggles apply).
+#[must_use]
+pub fn can_claim_trigger(trigger: &crate::engine::Trigger, hypershift: bool) -> bool {
+    let crate::engine::Trigger::Input { page, usage, pid: Some(_) } = trigger else {
+        return false;
+    };
+    claim_physkey(*page, *usage, hypershift).is_some()
+}
+
+fn claim_for_layered_rule(rule: &crate::engine::Rule) -> Option<Remap> {
+    let crate::engine::Trigger::Input { page, usage, pid: Some(pid) } = &rule.trigger else {
+        return None;
+    };
+    let from = claim_physkey(*page, *usage, true)?;
+    Some(Remap { pid: *pid, from, to: KeyOut::Swallow })
+}
+
 #[must_use]
 pub fn claim_for_rule(rule: &crate::engine::Rule) -> Option<Remap> {
     use crate::action::Action;
@@ -520,11 +570,7 @@ pub fn claim_for_rule(rule: &crate::engine::Rule) -> Option<Remap> {
         ),
         _ => return None,
     };
-    let from = match page {
-        0x07 => sys::physkey_for_usage(usage)?,
-        0xFF07 => usage, // unmapped key: the usage IS already a raw platform key-id (make | E0 flag)
-        _ => pointer_physkey(page, usage)?, // consumer/macro/etc. have no OS emission to suppress — engine-only
-    };
+    let from = claim_physkey(page, usage, false)?;
     // THE OWNERSHIP PRINCIPLE, device-agnostic: a pid-scoped BOUND control owns its input.
     //   * a plain `Key` remap on a keyboard key REPLACES the keystroke (Scancode target);
     //   * every other action — and every mouse-button bind — SWALLOWS the original emission and
@@ -612,7 +658,7 @@ fn layer_claims(engine: &crate::engine::Engine) -> impl Iterator<Item = Remap> +
             rules
                 .iter()
                 .filter(|r| !crate::engine::is_hold_key(r) && !firmware_managed(r) && !r.pass_through)
-                .filter_map(|r| claim_for_rule(&crate::engine::Rule::new(r.trigger.clone(), crate::action::Action::Noop)))
+                .filter_map(claim_for_layered_rule)
                 .flat_map(move |base| {
                     holds.clone().into_iter().map(move |c| Remap { to: KeyOut::SwallowWhileHeld(c), ..base })
                 })
@@ -689,6 +735,7 @@ pub fn deactivate() {
     let (pending, _emission) = {
         let mut state = EDGE_TRANSITION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         ACTIVE.store(false, Ordering::SeqCst);
+        HAS_LEFT_CLAIM.store(false, Ordering::Relaxed);
         let pending = if !state.disarming { take_transition_edges() } else { Vec::new() };
         let emission = (!pending.is_empty()).then(|| reserve_emission(&mut state));
         if emission.is_some() {
@@ -911,14 +958,16 @@ mod sys {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_MIDDLEDOWN,
-        MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_XDOWN,
+        MOUSEEVENTF_XUP, MOUSEINPUT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
         UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
-        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT,
-        WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
 
     const LLMHF_INJECTED: u32 = 0x01;
@@ -1013,6 +1062,8 @@ mod sys {
             // Never touch our OWN injected replays — pass them straight through (no loop).
             if ms.dwExtraInfo != INJECT_SIG {
                 let button_edge = match wparam as u32 {
+                    WM_LBUTTONDOWN if super::HAS_LEFT_CLAIM.load(Ordering::Relaxed) => Some((1u16, true)),
+                    WM_LBUTTONUP if super::HAS_LEFT_CLAIM.load(Ordering::Relaxed) => Some((1u16, false)),
                     WM_MBUTTONDOWN => Some((3u16, true)),
                     WM_MBUTTONUP => Some((3u16, false)),
                     WM_XBUTTONDOWN | WM_XBUTTONUP => {
@@ -1155,7 +1206,9 @@ mod sys {
             return;
         }
         let (flags, data) = match (button, down) {
-            (3, true) => (MOUSEEVENTF_MIDDLEDOWN, 0u32),
+            (1, true) => (MOUSEEVENTF_LEFTDOWN, 0u32),
+            (1, false) => (MOUSEEVENTF_LEFTUP, 0),
+            (3, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
             (3, false) => (MOUSEEVENTF_MIDDLEUP, 0),
             (4, true) => (MOUSEEVENTF_XDOWN, u32::from(XBUTTON1)),
             (4, false) => (MOUSEEVENTF_XUP, u32::from(XBUTTON1)),
@@ -1661,5 +1714,64 @@ mod tests {
         *CORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = previous;
         ACTIVE.store(was_active, Ordering::SeqCst);
         PAUSED.store(was_paused, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn hypershift_left_click_is_claimed_only_while_hold_is_down_and_for_active_mouse() {
+        use crate::action::Action;
+        use crate::engine::{Engine, Rule, Trigger};
+
+        FN_DOWN.with(|f| f.set(false));
+        let other_mouse = crate::registry::CanonicalPid::of(0x0099);
+        let left_trigger = Trigger::Input { page: 0x09, usage: 1, pid: Some(naga()) };
+        let hold_trigger = Trigger::Input {
+            page: crate::controls::RAZER_MACRO_PAGE,
+            usage: 0x01,
+            pid: Some(kbd()),
+        };
+
+        assert!(claim_for_rule(&Rule::new(left_trigger.clone(), Action::Echo)).is_none(),
+            "base Left Click is never unconditionally claimed");
+        assert!(can_claim_trigger(&left_trigger, true),
+            "HyperShift Left Click supports swallow/pass_through");
+        assert!(!can_claim_trigger(&left_trigger, false));
+
+        let engine = Engine::from_rules(vec![
+            Rule::on_layer("hypershift", hold_trigger, Action::Noop),
+            Rule::on_layer("hypershift", left_trigger.clone(), Action::Echo),
+        ]);
+        let remaps = compose_remaps(&engine, None);
+        assert!(
+            remaps.iter().any(|r| r.from == mouse_physkey(1) && r.pid == naga() && matches!(r.to, KeyOut::SwallowWhileHeld(_))),
+            "HyperShift layer claims Left Click conditionally"
+        );
+
+        let mut i = Interceptor::new();
+        i.set_held_query(|c| c == fn_ref() && FN_DOWN.with(std::cell::Cell::get));
+        i.set_remaps(remaps);
+
+        // Hold not down: passes through cleanly.
+        assert_eq!(i.on_edge(mouse_physkey(1), true), None);
+
+        // Hold down on bound mouse: swallows press + evicts any stale taken on missed release.
+        FN_DOWN.with(|f| f.set(true));
+        i.observe(mouse_physkey(1), naga(), 10);
+        assert_eq!(
+            i.on_edge(mouse_physkey(1), true),
+            Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true })
+        );
+        // Simulate missed Up (e.g. UAC prompt), hold still down: next click still re-evaluates freshly.
+        assert_eq!(
+            i.on_edge(mouse_physkey(1), true),
+            Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true })
+        );
+        assert_eq!(
+            i.on_edge(mouse_physkey(1), false),
+            Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true })
+        );
+
+        // Another mouse active while HyperShift is held: never swallow the other mouse's Left Click.
+        i.observe(mouse_physkey(1), other_mouse, 20);
+        assert_eq!(i.on_edge(mouse_physkey(1), true), None);
     }
 }

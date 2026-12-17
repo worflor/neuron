@@ -373,6 +373,9 @@ pub fn control_label(page: u16, usage: u16) -> String {
         RAZER_MACRO_PAGE => match usage {
             0x01 => "Macro FN".to_string(),
             0x20..=0x4F => format!("Macro M{}", usage - 0x1F),
+            0x50 => "Profile Button".to_string(),
+            0x52 => "DPI Button".to_string(),
+            0x57 => "Scroll Mode".to_string(),
             _ => format!("Macro 0x{usage:02X}"),
         },
         _ => match (crate::analog::control_label(page, usage).or_else(|| crate::pad::control_label(page, usage)), usage_name(page, usage)) {
@@ -390,16 +393,96 @@ pub fn control_label(page: u16, usage: u16) -> String {
 /// handled separately; an empty page just decodes to nothing, so a comprehensive list is free.)
 pub const PROBE_PAGES: [u16; 5] = [0x01, 0x07, 0x09, 0x0B, 0x0C];
 
+/// Decode a Razer deferred-button HID report (`0x04 ...`) into bindable
+/// `(RAZER_MACRO_PAGE, code)` controls. Returns `None` for non-`0x04` reports and `Some(vec![])`
+/// when all deferred buttons are released (`0x04 0x00 ...`).
+#[must_use]
+pub fn decode_razer_deferred(buf: &[u8]) -> Option<Vec<(u16, u16)>> {
+    if buf.first() != Some(&0x04) || buf.len() < 2 {
+        return None;
+    }
+    let mut hits: Vec<(u16, u16)> = buf[1..]
+        .iter()
+        .copied()
+        .filter(|&c| c == 0x01 || (0x20..=0x5F).contains(&c))
+        .map(|c| (RAZER_MACRO_PAGE, u16::from(c)))
+        .collect();
+    normalize_hits(&mut hits);
+    Some(hits)
+}
+
+/// Spawn read-only readers for Razer vendor event collections (`0x0001/0x0000` and `>= 0xFF00`)
+/// so `0x04` deferred controls (HyperShift/FN, M-keys, DPI button `0x52`, etc.) feed
+/// [`inject_event`] during standalone CLI `watch` / `control capture` sessions.
+#[must_use]
+pub fn spawn_razer_deferred_watchers(
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Vec<std::thread::JoinHandle<()>> {
+    let Ok(infos) = crate::transport::enumerate() else {
+        return Vec::new();
+    };
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut handles = Vec::new();
+    for info in infos {
+        if info.vid != crate::synth::RAZER_VID {
+            continue;
+        }
+        let event_carrying =
+            (info.usage_page == 0x0001 && info.usage == 0x0000) || info.usage_page >= 0xFF00;
+        if !event_carrying || !seen_paths.insert(info.path.clone()) {
+            continue;
+        }
+        let stop = stop.clone();
+        if let Ok(h) = crate::worker::spawn_named("neuron-razer-watch", move || {
+            let Ok(reader) = crate::transport::open_reader(&info.path) else {
+                return;
+            };
+            let pid = Some(crate::registry::CanonicalPid::of(info.pid));
+            let mut any_held = false;
+            let mut buf = [0u8; 64];
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                match crate::transport::classify_read(reader.read(&mut buf)) {
+                    crate::transport::ReadStep::Data(n) if n > 0 => {
+                        if let Some(hits) = decode_razer_deferred(&buf[..n]) {
+                            any_held = !hits.is_empty();
+                            inject_event(ControlEvent {
+                                pid,
+                                stream: Stream::Deferred,
+                                hits,
+                                raw: buf[..n].to_vec(),
+                            });
+                        }
+                    }
+                    crate::transport::ReadStep::Data(_) | crate::transport::ReadStep::Idle => {}
+                    crate::transport::ReadStep::Gone => break,
+                }
+            }
+            if any_held {
+                inject_event(ControlEvent {
+                    pid,
+                    stream: Stream::Deferred,
+                    hits: Vec::new(),
+                    raw: Vec::new(),
+                });
+            }
+        }) {
+            handles.push(h);
+        }
+    }
+    handles
+}
+
 #[cfg(windows)]
 pub fn watch(seconds: u64) {
     let mut count = 0u32;
     println!("Watching headset knob / mute / consumer controls for {seconds}s (ESC to stop).");
     println!("Turn the knob, press the mute toggle, tap the mic - events print below:\n");
-    static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watchers = spawn_razer_deferred_watchers(stop.clone());
     crate::pad::start_platform_sources();
     win::listen(
         Some(seconds),
-        &NEVER,
+        &stop,
         true, // interactive terminal tool — ESC stops the watch, as printed above
         |ev| {
             if !ev.is_press() {
@@ -427,6 +510,10 @@ pub fn watch(seconds: u64) {
         // hint (max wait before the next tick); a short one here keeps the printout responsive.
         || std::time::Duration::from_millis(5),
     );
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for h in watchers {
+        let _ = h.join();
+    }
     println!("\ncaptured {count} Razer control event(s).");
 }
 
@@ -1219,6 +1306,124 @@ pub(crate) fn source_pid(pid_hex: &str) -> Option<crate::registry::CanonicalPid>
 /// callers degrade to their legacy VK poll.
 pub fn held_registry_live() -> bool {
     !INJECT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
+}
+
+/// Request any surviving Raw Input pump to re-register its device classes and wake up.
+/// Used when a standalone Raw Input listener tears down.
+pub(crate) fn rearm_raw_input() {
+    #[cfg(windows)]
+    win::rearm_and_wake();
+}
+
+/// A single Raw-Input mouse packet forwarded from the resident listener so auxiliary consumers
+/// (`glyph` stroke capture) never register a competing `(0x01, 0x02)` Raw Input target.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RawMouseSample {
+    pub dx: i32,
+    pub dy: i32,
+    pub button_flags: u16,
+    pub button_data: u16,
+    pub time_ms: u32,
+}
+
+#[cfg(windows)]
+const RAW_MOUSE_QUEUE_CAP: usize = 4096;
+
+#[cfg(windows)]
+type RawMouseQueue = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<RawMouseSample>>>;
+
+#[cfg(windows)]
+static RAW_MOUSE_TAP_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static RAW_MOUSE_SUB_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+#[cfg(windows)]
+static RAW_MOUSE_SUBS: std::sync::Mutex<Vec<(u64, RawMouseQueue, isize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Active tap receiving `RIM_TYPEMOUSE` samples from [`win::listen`] without stealing the
+/// process-wide `(0x01, 0x02)` Raw Input registration.
+#[cfg(windows)]
+pub(crate) struct RawMouseSubscription {
+    id: u64,
+    queue: RawMouseQueue,
+    wake: isize,
+}
+
+#[cfg(windows)]
+impl RawMouseSubscription {
+    #[must_use]
+    pub fn wake_handle(&self) -> Option<windows_sys::Win32::Foundation::HANDLE> {
+        (self.wake != 0).then_some(self.wake as windows_sys::Win32::Foundation::HANDLE)
+    }
+
+    /// Drain up to `limit` queued samples into `out`, returning whether more samples remain.
+    pub fn drain_into(&self, limit: usize, out: &mut Vec<RawMouseSample>) -> bool {
+        let mut q = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let take = q.len().min(limit);
+        out.extend(q.drain(..take));
+        !q.is_empty()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RawMouseSubscription {
+    fn drop(&mut self) {
+        let mut subs = RAW_MOUSE_SUBS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        subs.retain(|(id, _, _)| *id != self.id);
+        RAW_MOUSE_TAP_ACTIVE.store(!subs.is_empty(), std::sync::atomic::Ordering::Release);
+        drop(subs);
+        close_wake_event(self.wake);
+    }
+}
+
+#[cfg(windows)]
+#[must_use]
+pub(crate) fn subscribe_raw_mouse() -> RawMouseSubscription {
+    let id = RAW_MOUSE_SUB_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let queue = std::sync::Arc::new(std::sync::Mutex::new(
+        std::collections::VecDeque::with_capacity(64),
+    ));
+    let wake = create_wake_event();
+    let mut subs = RAW_MOUSE_SUBS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    subs.push((id, queue.clone(), wake));
+    RAW_MOUSE_TAP_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+    RawMouseSubscription { id, queue, wake }
+}
+
+#[cfg(windows)]
+#[inline]
+fn raw_mouse_tap_active() -> bool {
+    RAW_MOUSE_TAP_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(windows)]
+fn publish_raw_mouse(sample: RawMouseSample) {
+    let subs = RAW_MOUSE_SUBS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (_, queue, wake) in subs.iter() {
+        {
+            let mut q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if q.len() >= RAW_MOUSE_QUEUE_CAP {
+                q.pop_front();
+            }
+            q.push_back(sample);
+        }
+        if *wake != 0 {
+            // SAFETY: `wake` is owned by its live `RawMouseSubscription` under `RAW_MOUSE_SUBS`.
+            unsafe {
+                windows_sys::Win32::System::Threading::SetEvent(
+                    *wake as windows_sys::Win32::Foundation::HANDLE,
+                );
+            }
+        }
+    }
 }
 
 /// Whether `(page, usage)` is currently held — device-aware. The reserved generic modifier
@@ -2208,7 +2413,49 @@ mod spine_tests {
         assert_eq!(control_label(0x09, 4), "Button 4");
         assert_eq!(control_label(0x0C, 0xE9), "Volume Up");
         assert_eq!(control_label(0xFF07, 0x42), "Scancode 0x042");
+        assert_eq!(control_label(RAZER_MACRO_PAGE, 0x50), "Profile Button");
+        assert_eq!(control_label(RAZER_MACRO_PAGE, 0x52), "DPI Button");
+        assert_eq!(control_label(RAZER_MACRO_PAGE, 0x57), "Scroll Mode");
         assert_eq!(control_label(0x42, 0x99), "0x42/0x99"); // unknown page → exact hex
+    }
+
+    #[test]
+    fn razer_deferred_decode_surfaces_dpi_profile_scroll_and_release() {
+        assert_eq!(decode_razer_deferred(&[0x05, 0x52]), None);
+        assert_eq!(decode_razer_deferred(&[0x04, 0x00]), Some(vec![]));
+        assert_eq!(
+            decode_razer_deferred(&[0x04, 0x52, 0x20, 0x01, 0x00]),
+            Some(vec![
+                (RAZER_MACRO_PAGE, 0x01),
+                (RAZER_MACRO_PAGE, 0x20),
+                (RAZER_MACRO_PAGE, 0x52),
+            ])
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn raw_mouse_tap_queues_wakes_and_clears_active_flag_on_drop() {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        let sub = super::subscribe_raw_mouse();
+        assert!(super::raw_mouse_tap_active());
+        let sample = super::RawMouseSample {
+            dx: 7,
+            dy: -4,
+            button_flags: 0x0001,
+            button_data: 0,
+            time_ms: 99,
+        };
+        super::publish_raw_mouse(sample);
+        if let Some(h) = sub.wake_handle() {
+            assert_eq!(unsafe { WaitForSingleObject(h, 0) }, WAIT_OBJECT_0);
+        }
+        let mut drained = Vec::new();
+        assert!(!sub.drain_into(16, &mut drained));
+        assert_eq!(drained, vec![sample]);
+        drop(sub);
+        assert!(!super::raw_mouse_tap_active());
     }
 
     #[cfg(windows)]
@@ -3851,6 +4098,17 @@ pub(crate) mod win {
                                     RIM_TYPEMOUSE => {
                                         let flags =
                                             ri.data.mouse.Anonymous.Anonymous.usButtonFlags;
+                                        let button_data =
+                                            ri.data.mouse.Anonymous.Anonymous.usButtonData;
+                                        if super::raw_mouse_tap_active() {
+                                            super::publish_raw_mouse(super::RawMouseSample {
+                                                dx: ri.data.mouse.lLastX,
+                                                dy: ri.data.mouse.lLastY,
+                                                button_flags: flags,
+                                                button_data,
+                                                time_ms: msg.time,
+                                            });
+                                        }
                                         // Any movement, click or scroll that reached the desktop
                                         // marks its mouse active, so a scroll the hook must
                                         // attribute goes to the mouse in hand. Plain motion
@@ -3888,7 +4146,7 @@ pub(crate) mod win {
                                                 )
                                                 .unwrap_or(0);
                                                 for &(d, u, n) in &BTN {
-                                                    if (3..=5).contains(&n) {
+                                                    if n == 1 || (3..=5).contains(&n) {
                                                         if flags & d != 0 {
                                                             crate::intercept::on_raw_mouse(
                                                                 n, true, pid,

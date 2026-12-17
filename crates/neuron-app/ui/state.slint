@@ -52,6 +52,7 @@ export global State {
 
     // ── press-to-bind capture (shared overlay) ───────────────────────────
     in-out property <bool> capture-active: false;     // a press-to-bind capture is in flight
+    in-out property <bool> capture-allows-left-click: false;
     in-out property <string> capture-prompt: "";      // "press the control you want…"
     callback cancel-capture();
 

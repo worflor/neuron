@@ -946,32 +946,20 @@ fn decode(
         }
         return;
     }
-    // 04-FAMILY: the DRIVER-MODE deferred-button vocabulary (see module header). The firmware, having
-    // handed us its onboard DPI/scroll/profile buttons, emits a bare event per press; we ARE the
-    // implementer. Map the code to a cycle intent and hand it to the serial worker — the mode gate and
-    // the actual device write live THERE, off this reader thread. buf[1]==0x00 is a release and any
-    // other code is an unseen deferred button: both map to None (release silently, unknown under
-    // verbose). Sits BEFORE the 05-family gate; the 05 path below is unchanged.
+    // 04-FAMILY: the DRIVER-MODE deferred-button vocabulary (see module header). Always inject the
+    // held button array so `0x50`/`0x52`/`0x57` (Profile/DPI/Scroll Mode) can be captured and bound
+    // alongside side-plate/M keys, and `04 00` releases cleanly. Fall back to the hardware cycle
+    // intent only when capture is inactive and no exclusive custom bind claims that button.
     if buf[0] == 0x04 {
-        match button_intent(buf[1]) {
-            Some(intent) => {
-                // The other candidate explanation for a DPI that moved on its own: the firmware
-                // handing us a deferred button we then faithfully act on. `DpiCycle` writes the
-                // volatile plane only and records no feel intent, so a spurious one is
-                // indistinguishable from a wake-restore afterwards — but distinguishable HERE.
+        inject_deferred_buttons(buf, pid);
+        if let Some(intent) = button_intent(buf[1]) {
+            let capturing = crate::capture::CAPTURE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+            let claim = crate::dispatch::deferred_button_claim(pid, buf[1]);
+            if !capturing && claim != crate::dispatch::DeferredClaim::BoundExclusive {
                 crate::flight::trace("dpi", "deferred button intent", u64::from(buf[1]));
                 if let Some(tx) = button_worker() {
                     let _ = tx.send((pid, path.clone(), intent));
                 }
-            }
-            None => {
-                // Every OTHER 04-family code is a deferred BUTTON the firmware handed us — on
-                // the Naga family, the side-plate keys in driver mode. They are bindable
-                // CONTROLS, not intents: inject the currently-held array exactly like the
-                // keyboard macro-key reader, so they capture + dispatch as
-                // `(RAZER_MACRO_PAGE, code)` controls carrying the device's canonical identity.
-                // buf[1]==0x00 (all released) injects the empty set — the Up edges.
-                inject_deferred_buttons(buf, pid);
             }
         }
         return;
@@ -1140,21 +1128,10 @@ fn inject_deferred_buttons(buf: &[u8], pid: u16) {
     });
 }
 
-/// The pure half of [`inject_deferred_buttons`]: which held codes in a `04` report are bindable
-/// controls. Only codes in the OBSERVED deferred-button region qualify — FN (0x01) and the
-/// button block 0x20..=0x5F (M-keys, side-plate keys, and the cycle buttons live here; captured
-/// live from the `BlackWidow` + Naga and matching `OpenRazer`'s `razer_raw_event` vocabulary). Cycle-
-/// intent codes stay with the intent path, and anything OUTSIDE the region is a status byte some
-/// future firmware may put on the 04 report — never a phantom bindable press.
+/// The pure half of [`inject_deferred_buttons`]: all observed deferred-button codes in a `04`
+/// report (`0x01` FN/HyperShift, `0x20..=0x5F` side-plate/M keys and DPI/Scroll/Profile buttons).
 fn deferred_hits(buf: &[u8]) -> Vec<(u16, u16)> {
-    buf[1..]
-        .iter()
-        .copied()
-        .filter(|&c| {
-            (c == 0x01 || (0x20..=0x5F).contains(&c)) && button_intent(c).is_none()
-        })
-        .map(|c| (neuron::controls::RAZER_MACRO_PAGE, u16::from(c)))
-        .collect()
+    neuron::controls::decode_razer_deferred(buf).unwrap_or_default()
 }
 
 /// Map a 04-family deferred-button code to the cycle [`Intent`] it REQUESTS. Pure + table-testable so
@@ -2056,7 +2033,7 @@ mod tests {
     /// (the Up edges). This is the seam that turned "unknown 04-family code — dropped" into
     /// first-class side-plate binds.
     #[test]
-    fn deferred_hits_bind_plate_keys_and_leave_intents_alone() {
+    fn deferred_hits_bind_plate_and_cycle_buttons_and_release_cleanly() {
         // held plate keys 1+3 (codes 0x20/0x22) + padding
         assert_eq!(
             deferred_hits(&[0x04, 0x20, 0x22, 0x00, 0x00, 0x00]),
@@ -2065,8 +2042,18 @@ mod tests {
                 (neuron::controls::RAZER_MACRO_PAGE, 0x22)
             ]
         );
-        // a cycle code (DPI up, 0x52) is the intent path's — never a bindable hit
-        assert_eq!(deferred_hits(&[0x04, 0x52, 0x00, 0x00, 0x00, 0x00]), vec![]);
+        // cycle buttons (0x50 Profile, 0x52 DPI, 0x57 Scroll Mode) are also bindable hits
+        assert_eq!(
+            deferred_hits(&[0x04, 0x52, 0x00, 0x00, 0x00, 0x00]),
+            vec![(neuron::controls::RAZER_MACRO_PAGE, 0x52)]
+        );
+        assert_eq!(
+            deferred_hits(&[0x04, 0x50, 0x57, 0x00, 0x00, 0x00]),
+            vec![
+                (neuron::controls::RAZER_MACRO_PAGE, 0x50),
+                (neuron::controls::RAZER_MACRO_PAGE, 0x57)
+            ]
+        );
         // all released → empty set → the edge detector raises the Ups
         assert_eq!(deferred_hits(&[0x04, 0x00, 0x00, 0x00, 0x00, 0x00]), vec![]);
         // a byte OUTSIDE the deferred-button region (a status/firmware byte) is never a press

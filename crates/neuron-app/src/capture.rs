@@ -89,6 +89,11 @@ pub fn cancel() {
     CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
     neuron::intercept::set_paused(false);
     crate::buttonfw::capture_ended();
+    CAP_WINDOW.with(|c| {
+        if let Some(app) = c.borrow().as_ref().and_then(|w| w.upgrade()) {
+            app.global::<State>().set_capture_allows_left_click(false);
+        }
+    });
     CANCEL.with(|c| {
         if let Some(flag) = c.borrow().as_ref() {
             flag.store(true, Ordering::Relaxed);
@@ -191,6 +196,16 @@ pub fn begin_control(
     app: &AppWindow,
     on_done: impl Fn(&AppWindow, Option<CapturedControl>) + 'static,
 ) {
+    begin_control_with(app, false, on_done);
+}
+
+/// Like [`begin_control`], optionally allowing Left Click (`0x09/0x01`) on a pointer stream when
+/// binding onto the HyperShift layer.
+pub fn begin_control_with(
+    app: &AppWindow,
+    allow_pointer_left: bool,
+    on_done: impl Fn(&AppWindow, Option<CapturedControl>) + 'static,
+) {
     cancel();
     let gen = GENERATION.with(|g| {
         let v = g.get() + 1;
@@ -203,19 +218,25 @@ pub fn begin_control(
     CAP_WINDOW.with(|c| *c.borrow_mut() = Some(app.as_weak()));
 
     let st = app.global::<State>();
+    st.set_capture_allows_left_click(allow_pointer_left);
     st.set_capture_active(true);
     CAPTURE_ACTIVE.store(true, Ordering::Relaxed);
     neuron::intercept::set_paused(true);
     crate::buttonfw::capture_started();
     st.set_capture_prompt(
-        "press the control: a key, a mouse or pad button, a stick direction, a knob — ESC to cancel".into(),
+        if allow_pointer_left {
+            "click or press the control (Left Click allowed on HyperShift) — ESC to cancel"
+        } else {
+            "press the control: a key, a mouse or pad button, a stick direction, a knob — ESC to cancel"
+        }
+        .into(),
     );
 
     // Same "done clears the latch on every path" contract as `begin` above.
     crate::worker::spawn_notify(
         "neuron-control-capture",
         move || {
-            let captured = capture_control_until(&stop);
+            let captured = capture_control_until(&stop, allow_pointer_left);
             captured.map(|c| (c.page, c.usage, c.pid))
         },
         move |pkt| {
@@ -235,6 +256,7 @@ fn finish_ctl(gen: u64, pkt: Option<(u16, u16, Option<neuron::registry::Canonica
         return;
     };
     let st = app.global::<State>();
+    st.set_capture_allows_left_click(false);
     st.set_capture_active(false);
     CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
     neuron::intercept::set_paused(false);
@@ -250,6 +272,10 @@ fn finish_ctl(gen: u64, pkt: Option<(u16, u16, Option<neuron::registry::Canonica
 /// How long a macro-page candidate waits for its possible keyboard twin.
 #[cfg(windows)]
 const TWIN_SETTLE: std::time::Duration = std::time::Duration::from_millis(80);
+/// Brief grace after opening HyperShift Left-Click capture so the click that opened capture
+/// cannot immediately capture itself.
+#[cfg(windows)]
+const LEFT_CLICK_GRACE: std::time::Duration = std::time::Duration::from_millis(180);
 
 /// Pure selection state shared by resident-stream capture and the no-resident fallback below.
 /// One physical Naga press can emit TWO events: its fixed keyboard usage plus the receiver's vendor
@@ -258,6 +284,8 @@ const TWIN_SETTLE: std::time::Duration = std::time::Duration::from_millis(80);
 #[derive(Default)]
 struct ControlCaptureState {
     macro_candidate: Option<(CapturedControl, std::time::Instant)>,
+    allow_pointer_left: bool,
+    armed_at: Option<std::time::Instant>,
     /// Each source's last snapshot, so the capture takes the control just pressed, not one that
     /// was already held. Keyed per stream: one dongle reports pointer, keyboard and vendor
     /// collections under one pid, and comparing one stream's snapshot with another's makes a
@@ -267,12 +295,24 @@ struct ControlCaptureState {
 
 #[cfg(windows)]
 impl ControlCaptureState {
+    fn with_left_click(allow_pointer_left: bool) -> Self {
+        Self {
+            allow_pointer_left,
+            armed_at: allow_pointer_left.then(std::time::Instant::now),
+            ..Self::default()
+        }
+    }
+
     fn observe(&mut self, ev: &neuron::controls::ControlEvent) -> Option<CapturedControl> {
         let before = self.seen.insert(ev.bucket(), ev.hits.clone()).unwrap_or_default();
-        // Left mouse operates the capture dialog itself. Only the pointer's: a pad's Button 1 stays
-        // bindable, as do side buttons (2-5), keyboard, consumer, telephony and macro controls.
+        // Left mouse operates the capture dialog itself outside HyperShift; on HyperShift it
+        // unlocks after the opening-click grace window. A pad's Button 1 stays bindable either way.
         // Dropped before the pick, so a held left button can't hide a side button pressed with it.
-        let pointer_left = |h: &(u16, u16)| *h == (0x09, 1) && ev.stream == neuron::controls::Stream::Pointer;
+        let left_ready = self.allow_pointer_left
+            && self.armed_at.is_none_or(|at| at.elapsed() >= LEFT_CLICK_GRACE);
+        let pointer_left = |h: &(u16, u16)| {
+            !left_ready && *h == (0x09, 1) && ev.stream == neuron::controls::Stream::Pointer
+        };
         let fresh: Vec<(u16, u16)> =
             ev.hits.iter().filter(|h| !before.contains(h) && !pointer_left(h)).copied().collect();
         // A button pressed while a stick sits past its threshold is the button the user means.
@@ -314,22 +354,22 @@ impl ControlCaptureState {
 /// then left the live dispatcher deaf after a rebind. A standalone listener remains only as the
 /// honest fallback when no resident pump exists.
 #[cfg(windows)]
-fn capture_control_until(stop: &AtomicBool) -> Option<CapturedControl> {
+fn capture_control_until(stop: &AtomicBool, allow_pointer_left: bool) -> Option<CapturedControl> {
     if neuron::controls::held_registry_live() {
-        capture_control_from_resident(stop)
+        capture_control_from_resident(stop, allow_pointer_left)
     } else {
-        capture_control_standalone(stop)
+        capture_control_standalone(stop, allow_pointer_left)
     }
 }
 
 #[cfg(windows)]
-fn capture_control_from_resident(stop: &AtomicBool) -> Option<CapturedControl> {
+fn capture_control_from_resident(stop: &AtomicBool, allow_pointer_left: bool) -> Option<CapturedControl> {
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::{Duration, Instant};
 
     let observer = neuron::controls::observe_controls();
     let started = Instant::now();
-    let mut state = ControlCaptureState::default();
+    let mut state = ControlCaptureState::with_left_click(allow_pointer_left);
     while started.elapsed() < Duration::from_secs(30) && !stop.load(Ordering::Relaxed) {
         if neuron::capture::key_down(neuron::capture::VK_ESCAPE) {
             return None;
@@ -353,11 +393,11 @@ fn capture_control_from_resident(stop: &AtomicBool) -> Option<CapturedControl> {
 /// CLI/headless fallback for the rare case where the GUI resident pump is not alive. With no
 /// resident owner there is nothing to steal, so a temporary Raw-Input listener is correct here.
 #[cfg(windows)]
-fn capture_control_standalone(stop: &AtomicBool) -> Option<CapturedControl> {
+fn capture_control_standalone(stop: &AtomicBool, allow_pointer_left: bool) -> Option<CapturedControl> {
     use std::cell::{Cell, RefCell};
 
     let found: Cell<Option<CapturedControl>> = Cell::new(None);
-    let state = RefCell::new(ControlCaptureState::default());
+    let state = RefCell::new(ControlCaptureState::with_left_click(allow_pointer_left));
     neuron::controls::listen_until(
         Some(30),
         stop,
@@ -380,7 +420,7 @@ fn capture_control_standalone(stop: &AtomicBool) -> Option<CapturedControl> {
 }
 
 #[cfg(not(windows))]
-fn capture_control_until(_stop: &AtomicBool) -> Option<CapturedControl> {
+fn capture_control_until(_stop: &AtomicBool, _allow_pointer_left: bool) -> Option<CapturedControl> {
     None
 }
 
@@ -743,7 +783,7 @@ mod tests {
                 },
                 neuron::timing::ago(TWIN_SETTLE),
             )),
-            seen: std::collections::HashMap::default(),
+            ..ControlCaptureState::default()
         };
         let control = state.settled().expect("expired candidate commits");
         assert_eq!(
@@ -843,5 +883,27 @@ mod tests {
         );
         CAPTURE_ACTIVE.store(false, Ordering::Relaxed); // leave the global clean for other tests
         neuron::intercept::set_paused(false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pointer_left_click_captures_only_after_grace_when_enabled() {
+        use neuron::controls::{ControlEvent, Stream};
+        let pid = Some(neuron::registry::CanonicalPid::of(0x00b9));
+        let click = ControlEvent {
+            pid,
+            stream: Stream::Pointer,
+            hits: vec![(0x09, 1)],
+            raw: Vec::new(),
+        };
+        let mut base = ControlCaptureState::with_left_click(false);
+        assert!(base.observe(&click).is_none());
+
+        let mut hyper = ControlCaptureState::with_left_click(true);
+        assert!(hyper.observe(&click).is_none(), "opening click during grace is ignored");
+        let _ = hyper.observe(&ControlEvent { pid, stream: Stream::Pointer, hits: Vec::new(), raw: Vec::new() });
+        hyper.armed_at = Some(neuron::timing::ago(LEFT_CLICK_GRACE));
+        let got = hyper.observe(&click).expect("pointer Left Click captures after grace on HyperShift");
+        assert_eq!((got.page, got.usage, got.pid), (0x09, 1, pid));
     }
 }
