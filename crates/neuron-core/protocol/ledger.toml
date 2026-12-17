@@ -313,7 +313,7 @@ evidence = [
 key = "razer/frame/header"
 dialect = "razer"
 kind = "frame"
-layout = "buf[0]=0x00 id; [1] status; [2] tx; [3..=4] remaining_packets; [5] protocol_type 0; [6] data_size; [7] class; [8] id; [9..=88] 80 args; [89] crc; [90] reserved 0"
+layout = "buf[0]=0x00 id; [1] status; [2] tx; [3..=4] remaining_packets; [5] protocol_type 0; [6] data_size; [7] class; [8] id; [9..=88] 80 args; [89] crc; [90] reserved (un-CRC'd, ignored on reply)"
 meaning = "Header byte positions (report[n] = buf[n+1])."
 devices = ["00a7", "00a8", "0221"]
 grade = "live"

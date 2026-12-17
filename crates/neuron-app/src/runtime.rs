@@ -2754,10 +2754,34 @@ fn fmt_stages(stages: &[neuron::writes::DpiStage]) -> String {
 
 fn icon_for(def: &DeviceDef) -> &'static str {
     let n = def.name.to_lowercase();
-    if n.contains("naga") || n.contains("mouse") || n.contains("deathadder") || n.contains("viper")
+    let in_mouse_atlas = def
+        .modes
+        .iter()
+        .any(|m| neuron::atlas::lookup_mouse(def.vendor_id, m.product_id).is_some());
+    let in_kbd_atlas = def
+        .modes
+        .iter()
+        .any(|m| neuron::atlas::lookup(def.vendor_id, m.product_id).is_some());
+    if def.commands.contains_key("dpi")
+        || in_mouse_atlas
+        || [
+            "naga", "mouse", "deathadder", "viper", "basilisk", "cobra", "mamba", "orochi",
+            "lancehead", "abyssus", "atheris", "pro click", "taipan", "krait", "diamondback",
+            "g502", "g pro", "superlight", "mx master", "mx anywhere", "mx vertical",
+        ]
+        .iter()
+        .any(|k| n.contains(k))
     {
         "mouse"
-    } else if n.contains("blackwidow") || n.contains("keyboard") || n.contains("huntsman") {
+    } else if in_kbd_atlas
+        || def.lighting.as_ref().is_some_and(|l| l.rows >= 4)
+        || [
+            "blackwidow", "keyboard", "huntsman", "deathstalker", "ornata", "cynosa", "tartarus",
+            "orbweaver", "nostromo",
+        ]
+        .iter()
+        .any(|k| n.contains(k))
+    {
         "keyboard"
     } else {
         "device"

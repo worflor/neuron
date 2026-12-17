@@ -247,6 +247,8 @@ fn timed_exec(
     let wire = t.wire_lock();
     let _wire = wire.as_ref().map(|w| w.acquire());
 
+    let mut stale = [0u8; BUF_LEN];
+    let stale_len = t.get_feature(&mut stale).unwrap_or(0);
     let mut req = Report::command(tx, class, id, size);
     for (i, b) in args.iter().enumerate() {
         if i < req.args.len() {
@@ -256,19 +258,28 @@ fn timed_exec(
     let out = req.to_buf();
     let start = Instant::now();
     t.set_feature(&out).ok()?;
+    let mut foreign = false;
     for i in 0..max_polls {
         std::thread::sleep(Duration::from_millis(2));
         let mut b = [0u8; BUF_LEN];
         if t.get_feature(&mut b).ok() == Some(BUF_LEN) {
+            if stale_len == BUF_LEN
+                && b == stale
+                && razer_reply_status(&b, tx, class, id) != Some(Status::Success)
+            {
+                continue;
+            }
             if let Some(status) = razer_reply_status(&b, tx, class, id) {
                 match status {
                     Status::Success => return Some((Report::from_buf(&b).args, start.elapsed())),
                     Status::Fail | Status::Unsupported => return None,
                     _ => {}
                 }
+            } else if b[1] != 0x00 && (b[7], b[8]) != (0, 0) && (b[7], b[8]) != (class, id) {
+                foreign = true;
             }
         }
-        if i % 48 == 47 {
+        if (foreign && i % 8 == 7) || i % 48 == 47 {
             let _ = t.set_feature(&out); // re-arm a busy/slow/waking wireless link
         }
     }
@@ -403,12 +414,22 @@ fn cmd_tx(class: u8, id: u8, size: u8, args: &[u8], tx: u8) -> CommandSpec {
 /// there — REACTIVE on the Naga — and using it as the display id painted-then-un-painted every
 /// streamed frame).
 fn matrix_lighting(rows: u8, cols: u8, led: u8, brightness_proven: bool) -> LightingDef {
+    matrix_lighting_with_leds(rows, cols, led, led, brightness_proven)
+}
+
+fn matrix_lighting_with_leds(
+    rows: u8,
+    cols: u8,
+    effect_led: u8,
+    brightness_led: u8,
+    brightness_proven: bool,
+) -> LightingDef {
     LightingDef {
         protocol: Protocol::Matrix,
         rows,
         cols,
         varstore: 0x00,
-        led_id: led,
+        led_id: effect_led,
         effects: [
             ("off", 0x00u8),
             ("static", 0x01),
@@ -421,15 +442,15 @@ fn matrix_lighting(rows: u8, cols: u8, led: u8, brightness_proven: bool) -> Ligh
         .map(|(k, v)| (k.to_string(), v))
         .collect(),
         custom_id: 0x08,
-        effect: cmd(0x0F, 0x02, 0x0C, &[0x00, led]),
-        custom_frame: Some(cmd(0x0F, 0x03, 0x40, &[0x00, led])),
+        effect: cmd(0x0F, 0x02, 0x0C, &[0x00, effect_led]),
+        custom_frame: Some(cmd(0x0F, 0x03, 0x40, &[0x00, effect_led])),
         // The matrix dialect HAS a brightness getter (0x0F/0x84 — the same probe that gates the
         // top-level `set_brightness` command), so the block's brightness rides that SAME evidence:
         // emit it only when the getter answered. `lighting.brightness` is now a WRITE path
         // (`DeviceDef::supports(SetBrightness)` reads it), so an unanswered getter must mean NO
         // brightness write anywhere in the def — leave it `None` and `supports(SetBrightness)`
         // honestly reads false rather than promising an unproven write.
-        brightness: brightness_proven.then(|| cmd(0x0F, 0x04, 0x03, &[0x00, led])),
+        brightness: brightness_proven.then(|| cmd(0x0F, 0x04, 0x03, &[0x00, brightness_led])),
         framing: crate::lighting::Framing::Compact,
         display_args: None,
         channel: None,
@@ -755,7 +776,21 @@ pub fn synthesize_explained(t: &dyn Transport, ctx: &SynthCtx) -> Result<Synthes
                 }
             }
         }
-        Some(matrix_lighting(rows, cols, led, brightness_proven))
+        // Multi-zone mice (Basilisk V3 1x11, Basilisk V3 Pro 1x13, etc.) may answer brightness
+        // only on the logo region 0x04 while whole-device effects and custom frames address 0x00
+        // (wheel + logo + underglow strip). Keep brightness on the proven answering LED so
+        // read-back stays valid, while targeting effects/frames at 0x00.
+        let multizone_all = has_dpi
+            && led == 0x04
+            && u16::from(rows) * u16::from(cols) > 2
+            && mouse_atlas.and_then(|m| m.led().preferred()) == Some(0x00);
+        let effect_led = if multizone_all {
+            provenance.push("#   - [lighting] led 0x00: multi-zone mouse atlas LED for effects/frames; brightness kept on proven 0x04.".into());
+            0x00
+        } else {
+            led
+        };
+        Some(matrix_lighting_with_leds(rows, cols, effect_led, led, brightness_proven))
     } else if legacy {
         let brightness_proven = commands.get("brightness").is_some_and(|c| {
             c.class == 0x03 && c.id == 0x83 && c.size == 0x03 && c.args == [0x01, 0x05]
@@ -1082,7 +1117,10 @@ fn emit(d: &DeviceDef, notes: &EmitNotes) -> String {
         let pid = d.modes.first().map_or(0, |m| m.product_id);
         let dims_note = match crate::atlas::lookup(d.vendor_id, pid).map(crate::atlas::Keyboard::dims) {
             Some(dims) if dims.preferred() == Some((l.rows, l.cols)) => format!("keyboard atlas: {}", dims.grade()),
-            _ => "HEURISTIC guess — refine for full custom-frame coverage".to_string(),
+            _ => match crate::atlas::lookup_mouse(d.vendor_id, pid).map(crate::atlas::Mouse::dims) {
+                Some(dims) if dims.preferred() == Some((l.rows, l.cols)) => format!("mouse atlas: {}", dims.grade()),
+                _ => "HEURISTIC guess — refine for full custom-frame coverage".to_string(),
+            },
         };
         out.push_str(&format!(
             "[lighting]\nprotocol = \"{proto}\"\nrows = {}\ncols = {}   # {dims_note}\nvarstore = 0x{:02X}\nled_id = 0x{:02X}\ncustom_id = 0x{:02X}\n",
@@ -1390,14 +1428,18 @@ fn settle_refusals(out: &mut Adoption) {
 /// cohorts, effects on the backlight LED at openrazer's sizes, atlas matrix sizes. 4: mice take
 /// their matrix size and reply wait from the mouse atlas. 5: VIA and HID++ devices learn colour
 /// lighting, and VIA reads tell an answer from an echo. 6: a mouse whose logo-region read went
-/// unanswered takes the mouse atlas's LED.
-pub const SYNTH_VERSION: u32 = 6;
+/// 6: a mouse whose logo-region read went unanswered takes the mouse atlas's LED.
+/// 7: a multi-zone mouse (rows * cols > 2) whose atlas specifies whole-device LED 0x00 uses 0x00
+/// for effects and custom frames even when logo brightness 0x04 answered.
+pub const SYNTH_VERSION: u32 = 7;
 /// Razer files from before this version are checked for the razer changes above.
 const RAZER_RETIRE_BELOW: u32 = 4;
 /// VIA and HID++ files from before this version are checked for the version-5 colour change.
 const FAMILY_LIGHTING_RETIRE_BELOW: u32 = 5;
 /// Razer mouse files from before this version are checked for the version-6 LED change.
 const MOUSE_LED_RETIRE_BELOW: u32 = 6;
+/// Multi-zone Razer mouse files from before this version are rebuilt when stuck on logo LED 0x04.
+const MULTIZONE_MOUSE_LED_RETIRE_BELOW: u32 = 7;
 
 /// The emitted header line carrying [`SYNTH_VERSION`].
 const VERSION_MARK: &str = "# synth-version: ";
@@ -1431,6 +1473,9 @@ pub(crate) fn is_stale_auto_def(path: &Path, text: &str, def: &DeviceDef) -> boo
         return version < FAMILY_LIGHTING_RETIRE_BELOW && def.lighting.is_none();
     }
     if def.dialect == "razer" && version < MOUSE_LED_RETIRE_BELOW && is_unanswered_logo_mouse(def) {
+        return true;
+    }
+    if def.dialect == "razer" && version < MULTIZONE_MOUSE_LED_RETIRE_BELOW && is_logo_multizone_mouse(def) {
         return true;
     }
     if version >= RAZER_RETIRE_BELOW || def.dialect != "razer" {
@@ -1469,6 +1514,28 @@ fn is_unanswered_logo_mouse(def: &DeviceDef) -> bool {
     generated
         && def.modes.iter().filter_map(|md| crate::atlas::lookup_mouse(def.vendor_id, md.product_id)).any(|m| {
             m.led().preferred().is_some_and(|led| led != 0x04)
+        })
+}
+
+/// A generated multi-zone mouse block stuck on logo LED 0x04 when the mouse atlas targets whole
+/// device LED 0x00: version 7 separates effects/frames (0x00) from proven brightness (0x04).
+fn is_logo_multizone_mouse(def: &DeviceDef) -> bool {
+    if !def.commands.contains_key("dpi") {
+        return false;
+    }
+    let Some(l) = def.lighting.as_ref() else {
+        return false;
+    };
+    let generated = l.protocol == Protocol::Matrix
+        && l.framing == crate::lighting::Framing::Compact
+        && l.led_id == 0x04
+        && l.effect.args == [0x00, 0x04]
+        && l.display_args.is_none()
+        && u16::from(l.rows) * u16::from(l.cols) > 2;
+    generated
+        && def.modes.iter().filter_map(|md| crate::atlas::lookup_mouse(def.vendor_id, md.product_id)).any(|m| {
+            m.led().preferred() == Some(0x00)
+                && m.dims().preferred().is_none_or(|d| d == (l.rows, l.cols))
         })
 }
 
@@ -1707,15 +1774,27 @@ fn adopt_filtered(reg: &Registry, only: Option<&[AdoptKey]>) -> Result<Adoption>
 /// repeats on another interface, the def pins its interface so the device opens the same one.
 fn razer_best_pipe(infos: &[HidDeviceInfo], first: &HidDeviceInfo) -> Result<Synthesis, Refusal> {
     let d = crate::dialect::by_id("razer").ok_or(Refusal::Silent)?;
+    let has_group = transport::physical_group(first).is_some();
     let unit = transport::unit_key(first);
-    let siblings: Vec<&HidDeviceInfo> =
-        infos.iter().filter(|i| i.pid == first.pid && transport::unit_key(i) == unit).collect();
+    let siblings: Vec<&HidDeviceInfo> = infos
+        .iter()
+        .filter(|i| {
+            i.vid == first.vid
+                && i.pid == first.pid
+                && (!has_group || transport::unit_key(i) == unit)
+        })
+        .collect();
     // The unit enumerates a boot-keyboard collection: a keyboard, not a mat, dock or stand.
     let keyboard = siblings.iter().any(|i| (i.usage_page, i.usage) == (0x0001, 0x0006));
     let mut pipes: Vec<&HidDeviceInfo> = siblings.into_iter().filter(|i| d.claims(i)).collect();
-    if let Some(k) = crate::atlas::lookup(first.vid, first.pid) {
-        let shapes = k.collections();
-        let iface = k.interface().preferred();
+    let (shapes, iface) = if let Some(k) = crate::atlas::lookup(first.vid, first.pid) {
+        (k.collections(), k.interface().preferred())
+    } else if let Some(m) = crate::atlas::lookup_mouse(first.vid, first.pid) {
+        (m.collections(), m.interface().preferred())
+    } else {
+        (Vec::new(), None)
+    };
+    if !shapes.is_empty() || iface.is_some() {
         pipes.sort_by_key(|i| {
             let rank = shapes
                 .iter()
@@ -1979,6 +2058,12 @@ mod tests {
         report.args[..2].copy_from_slice(&[1, 2]);
         let good = report.to_buf();
         assert!(timed_exec(&Reply { bytes: good, reported: BUF_LEN }, PROBE_TX, 0x00, 0x81, 2, &[], 1).is_some());
+        let mut with_reserved = good;
+        with_reserved[90] = 0x5A;
+        assert!(
+            timed_exec(&Reply { bytes: with_reserved, reported: BUF_LEN }, PROBE_TX, 0x00, 0x81, 2, &[], 1).is_some(),
+            "trailing un-CRC'd reserved byte must not hide a valid reply"
+        );
         // Synthetic variable-length reply: request capacity is not a reply-length contract.
         report.class = 0x04;
         report.id = 0x86;
@@ -1990,7 +2075,6 @@ mod tests {
             ("wrong transaction", { let mut b = good; b[2] ^= 1; b }, BUF_LEN),
             ("bad checksum", { let mut b = good; b[9] ^= 1; b }, BUF_LEN),
             ("nonzero report id", { let mut b = good; b[0] = 1; b }, BUF_LEN),
-            ("nonzero reserved byte", { let mut b = good; b[90] = 1; b }, BUF_LEN),
             ("invalid payload size", { let mut b = good; b[6] = 81; b[89] = crate::protocol::crc(&b); b }, BUF_LEN),
         ] {
             assert!(timed_exec(&Reply { bytes, reported }, PROBE_TX, 0x00, 0x81, 2, &[], 1).is_none(), "{name}");
@@ -2056,13 +2140,77 @@ mod tests {
         let s = synthesize(&mock_matrix_mouse(), &ctx(0x0099, "Razer Basilisk V3")).unwrap();
         let l = s.def.lighting.as_ref().unwrap();
         assert_eq!((l.rows, l.cols), (1, 11));
+        assert_eq!(l.led_id, 0x00, "multi-zone Basilisk V3 routes effects/frames to all zones");
+        assert_eq!(l.effect.args, [0x00, 0x00]);
+        assert_eq!(l.custom_frame.as_ref().unwrap().args, [0x00, 0x00]);
+        assert_eq!(l.brightness.as_ref().unwrap().args, [0x00, 0x04], "brightness stays on proven 0x04");
+        assert!(s.def.commands.contains_key("set_brightness"));
         // the atlas adds no wait; only the measured round trip can, and a busy test host can be slow
         assert_eq!(s.def.stream_wait_us, stream_wait_for(s.roundtrip_ms.unwrap_or(0), false, None));
         assert!(s.provenance.iter().any(|p| p.contains("1x11: mouse atlas")), "{:?}", s.provenance);
+        let text = emit_toml(&s);
+        assert!(text.contains("mouse atlas:"), "{text}");
         // Viper Ultimate on its receiver: openrazer waits 59.9 ms there.
         let s = synthesize(&mock_matrix_mouse(), &ctx(0x007A, "Razer Viper Ultimate")).unwrap();
         assert_eq!(s.def.stream_wait_us, 59_900);
         assert_eq!(s.def.lighting.as_ref().map(|l| (l.rows, l.cols)), Some((1, 1)));
+    }
+
+    #[test]
+    fn basilisk_v3_0099_prefers_if3_000c_0001_and_retires_v6_logo_only() {
+        use crate::transport::mock::{MockBackend, MockDevice as BusDevice};
+        let _serial = crate::transport::mock::test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut backend = MockBackend::new();
+        let decoy = backend.with(BusDevice::new(HidDeviceInfo {
+            vid: RAZER_VID,
+            pid: 0x0099,
+            usage_page: 0x0001,
+            usage: 0x0002,
+            feature_len: BUF_LEN as u16,
+            input_len: 0,
+            output_len: 0,
+            path: crate::transport::DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_0099&mi_00#7&decoy&0&0000"),
+            product: "Razer Basilisk V3".into(),
+        }));
+        backend.with(
+            BusDevice::new(HidDeviceInfo {
+                vid: RAZER_VID,
+                pid: 0x0099,
+                usage_page: 0x000C,
+                usage: 0x0001,
+                feature_len: BUF_LEN as u16,
+                input_len: 0,
+                output_len: 0,
+                path: crate::transport::DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_0099&mi_03#8&ctrl&0&0000"),
+                product: "Razer Basilisk V3".into(),
+            })
+            .answering(0x00, 0x81, &[0x01, 0x00])
+            .answering(0x00, 0x84, &[0x00, 0x00])
+            .answering(0x04, 0x85, &[0x00, 0x03, 0x20, 0x03, 0x20])
+            .answering(0x0F, 0x84, &[0x00, 0x04, 0xFF])
+            .answering(0x0F, 0x82, &[0x00, 0x01, 0x08]),
+        );
+        let _bus = crate::transport::install_backend(std::sync::Arc::new(backend));
+        let infos = crate::transport::enumerate().unwrap();
+        let first = infos.iter().find(|i| i.pid == 0x0099).unwrap();
+        let s = razer_best_pipe(&infos, first).expect("if3 000C/0001 adopted over mute if0");
+        assert_eq!(s.def.control_interface.usage_page, 0x000C);
+        assert_eq!(s.def.control_interface.usage, 0x0001);
+        // Atlas put if3 first, so the mute if0 decoy was not even needed once if3 succeeded.
+        assert!(decoy.asked().is_empty(), "mouse atlas sorted if3 000C/0001 first");
+        let l = s.def.lighting.as_ref().unwrap();
+        assert_eq!((l.rows, l.cols, l.led_id), (1, 11, 0x00));
+        assert_eq!(l.brightness.as_ref().unwrap().args, [0x00, 0x04]);
+
+        let mut old_v6 = s.def.clone();
+        let ol = old_v6.lighting.as_mut().unwrap();
+        ol.led_id = 0x04;
+        ol.effect.args = vec![0x00, 0x04];
+        let v6_text = emit_toml(&s).replace(&format!("{VERSION_MARK}{SYNTH_VERSION}"), &format!("{VERSION_MARK}6"));
+        let path = std::env::temp_dir().join("neuron-v6-multizone-0099.toml");
+        assert!(is_stale_auto_def(&path, &v6_text, &old_v6), "v6 logo-only 0099 rebuilds as v7 whole-mouse");
+        old_v6.lighting.as_mut().unwrap().cols = 5;
+        assert!(!is_stale_auto_def(&path, &v6_text, &old_v6), "hand-edited dims stay intact");
     }
 
     #[test]
@@ -2769,12 +2917,23 @@ mod tests {
                                 prop_assert_eq!((st.class, st.id), (0x0F, 0x82), "landing check in another dialect");
                             }
                         } else {
-                            prop_assert_eq!(l.led_id, 0x04);
-                            let mouse_dims = crate::atlas::lookup_mouse(RAZER_VID, pid)
-                                .filter(|_| atlas.is_none())
+                            let mouse_atlas = crate::atlas::lookup_mouse(RAZER_VID, pid).filter(|_| atlas.is_none());
+                            let mouse_dims = mouse_atlas
                                 .and_then(|m| m.dims().preferred())
                                 .filter(|&(r, c)| r > 0 && c > 0);
-                            prop_assert_eq!((l.rows, l.cols), if mouse { mouse_dims.unwrap_or((1, 2)) } else { (6, 22) });
+                            let expected_dims = if mouse { mouse_dims.unwrap_or((1, 2)) } else { (6, 22) };
+                            prop_assert_eq!((l.rows, l.cols), expected_dims);
+                            if mouse && !d.commands.contains_key("set_brightness") {
+                                let atlas_leds = mouse_atlas.map(|m| m.led().candidates()).unwrap_or_default();
+                                prop_assert!(atlas_leds.contains(&l.led_id) || l.led_id == 0x04);
+                            } else if mouse
+                                && u16::from(expected_dims.0) * u16::from(expected_dims.1) > 2
+                                && mouse_atlas.and_then(|m| m.led().preferred()) == Some(0x00)
+                            {
+                                prop_assert_eq!(l.led_id, 0x00);
+                            } else {
+                                prop_assert_eq!(l.led_id, 0x04);
+                            }
                         }
                     }
                 }

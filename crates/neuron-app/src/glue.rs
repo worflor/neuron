@@ -8970,6 +8970,25 @@ fn open_check(st: &State) -> Option<(String, u16, neuron::devcheck::DeviceCheck)
     })
 }
 
+fn check_looks_reachable(dialect: &str, c: &neuron::devcheck::DeviceCheck) -> bool {
+    if c.lines
+        .iter()
+        .any(|l| l.cells.iter().any(|&(_, s)| s == neuron::devcheck::TxState::Answered))
+    {
+        return true;
+    }
+    dialect != "razer"
+        && !c.notes.is_empty()
+        && !c.notes.iter().any(|n| {
+            n.contains("not connected")
+                || n.contains("couldn't be opened")
+                || n.contains("no HID++")
+                || n.contains("no VIA")
+                || n.contains("no LampArray")
+                || n.contains("nothing neuron")
+        })
+}
+
 fn show_check(st: &State, c: &neuron::devcheck::DeviceCheck) {
     use neuron::devcheck::TxState;
     let lines: Vec<CheckLine> = c
@@ -9044,8 +9063,19 @@ fn start_device_check(app: &AppWindow, id: &str, dialect: &str, pid_hex: &str, n
             }
             let Some(app) = w.upgrade() else { return };
             show_check(&app.global::<State>(), &c);
+            let answered = check_looks_reachable(&dialect, &c);
             if let Ok(mut last) = LAST_CHECK.lock() {
-                *last = Some((row, dialect, pid, c));
+                *last = Some((row.clone(), dialect.clone(), pid, c));
+            }
+            if answered {
+                let st = app.global::<State>();
+                let is_unrecognized = (0..st.get_devices().row_count())
+                    .filter_map(|i| st.get_devices().row_data(i))
+                    .any(|r| r.id == row.as_str() && r.codename == "unrecognized");
+                if is_unrecognized {
+                    with_shared(|sh| sh.borrow_mut().rt.retry_adoption(&dialect, pid));
+                    request_device_scan();
+                }
             }
         });
     });

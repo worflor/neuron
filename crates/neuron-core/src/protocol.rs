@@ -137,7 +137,7 @@ pub fn reply_status(b: &[u8], class: u8, id: u8) -> Option<Status> {
 /// Audio uses a different envelope and continues to use [`reply_status`].
 #[must_use]
 pub fn razer_reply_status(b: &[u8; BUF_LEN], transaction_id: u8, class: u8, id: u8) -> Option<Status> {
-    if b[0] != 0 || b[2] != transaction_id || b[6] > 80 || b[90] != 0 || b[89] != crc(b) {
+    if b[0] != 0 || b[2] != transaction_id || b[6] > 80 || b[89] != crc(b) {
         return None;
     }
     reply_status(b, class, id)
@@ -192,7 +192,13 @@ mod tests {
         assert_eq!(razer_reply_status(&b, 0x1F, 0x04, 0x85), None, "bad payload CRC");
         b[89] = crc(&b);
         b[90] = 1;
-        assert_eq!(razer_reply_status(&b, 0x1F, 0x04, 0x85), None, "reserved byte");
+        assert_eq!(razer_reply_status(&b, 0x1F, 0x04, 0x85), Some(Status::Success), "trailing reserved byte is outside CRC");
+        b[0] = 1;
+        assert_eq!(razer_reply_status(&b, 0x1F, 0x04, 0x85), None, "report id");
+        b[0] = 0;
+        b[6] = 81;
+        b[89] = crc(&b);
+        assert_eq!(razer_reply_status(&b, 0x1F, 0x04, 0x85), None, "payload size > 80");
     }
 
     /// `to_buf`/`from_buf` must round-trip EVERY field losslessly — not just `class/id/data_size`

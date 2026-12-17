@@ -142,6 +142,22 @@ impl Mouse {
     pub fn reply_wait_us(&self) -> Option<u32> {
         self.openrazer.as_ref()?.wait_us
     }
+
+    /// USB interface of the control collection.
+    #[must_use]
+    pub fn interface(&self) -> Sourced<u8> {
+        Sourced::of([
+            (self.openrazer.as_ref().map(|o| o.interface), Origin::OpenRazer),
+            (self.openrgb.as_ref().and_then(|o| o.interface), Origin::OpenRgb),
+        ])
+    }
+
+    /// The collections OpenRGB opens, in its detector order.
+    #[must_use]
+    pub fn collections(&self) -> Vec<Collection> {
+        let Some(o) = &self.openrgb else { return Vec::new() };
+        openrgb_collections(o)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -387,15 +403,7 @@ impl Keyboard {
     #[must_use]
     pub fn collections(&self) -> Vec<Collection> {
         let Some(o) = &self.openrgb else { return Vec::new() };
-        let first = o
-            .usage_page
-            .zip(o.usage)
-            .map(|(usage_page, usage)| Collection { interface: o.interface, usage_page, usage });
-        let also = o
-            .also
-            .iter()
-            .map(|&[i, usage_page, usage]| Collection { interface: u8::try_from(i).ok(), usage_page, usage });
-        first.into_iter().chain(also).collect()
+        openrgb_collections(o)
     }
 
     /// openrazer's reply wait for this PID, in µs. Razer keyboards enumerate a separate PID per
@@ -409,6 +417,18 @@ impl Keyboard {
     pub fn is_laptop(&self) -> bool {
         self.form.as_deref() == Some("laptop")
     }
+}
+
+fn openrgb_collections(o: &OpenRgb) -> Vec<Collection> {
+    let first = o
+        .usage_page
+        .zip(o.usage)
+        .map(|(usage_page, usage)| Collection { interface: o.interface, usage_page, usage });
+    let also = o
+        .also
+        .iter()
+        .map(|&[i, usage_page, usage]| Collection { interface: u8::try_from(i).ok(), usage_page, usage });
+    first.into_iter().chain(also).collect()
 }
 
 fn file() -> Option<&'static File> {

@@ -250,16 +250,28 @@ pub fn probe_pipe(t: &dyn Transport, window: Duration) -> Vec<Cell> {
 }
 
 fn atlas_summary(pid: u16) -> Option<AtlasSummary> {
-    let k = crate::atlas::lookup(crate::dialect::RAZER_VID, pid)?;
+    if let Some(k) = crate::atlas::lookup(crate::dialect::RAZER_VID, pid) {
+        return Some(AtlasSummary {
+            name: k.name.clone(),
+            class: k.class().preferred().map(|c| format!("{c:?}").to_lowercase()),
+            lighting_tx: k.tx_candidates(),
+            tx_grade: k.lighting_tx().grade(),
+            interface: k.interface().preferred(),
+            collection: k.collections().first().map(|c| (c.usage_page, c.usage)),
+            led: k.led().candidates(),
+            dims: k.dims().preferred(),
+        });
+    }
+    let m = crate::atlas::lookup_mouse(crate::dialect::RAZER_VID, pid)?;
     Some(AtlasSummary {
-        name: k.name.clone(),
-        class: k.class().preferred().map(|c| format!("{c:?}").to_lowercase()),
-        lighting_tx: k.tx_candidates(),
-        tx_grade: k.lighting_tx().grade(),
-        interface: k.interface().preferred(),
-        collection: k.collections().first().map(|c| (c.usage_page, c.usage)),
-        led: k.led().candidates(),
-        dims: k.dims().preferred(),
+        name: m.name.clone(),
+        class: m.openrgb.as_ref().map(|o| format!("{:?}", o.class).to_lowercase()),
+        lighting_tx: m.tx().candidates(),
+        tx_grade: m.tx().grade(),
+        interface: m.interface().preferred(),
+        collection: m.collections().first().map(|c| (c.usage_page, c.usage)),
+        led: m.led().candidates(),
+        dims: m.dims().preferred(),
     })
 }
 
