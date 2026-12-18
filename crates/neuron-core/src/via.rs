@@ -161,11 +161,17 @@ pub fn is_adopted_command(c: &crate::registry::CommandSpec) -> bool {
 pub fn set_brightness(dev: &crate::device::Device, level: u8) -> Result<()> {
     let read = || dev.run("brightness").map(|a| a[2]);
     let before = read()?;
-    let channelled = dev.def.command("set_brightness").is_some_and(|c| LIGHTING_CHANNELS.contains(&c.id));
-    if channelled {
-        dev.run_args("set_brightness", &[RESHAPE_NONE, VALUE_BRIGHTNESS, level])?;
+    let channel_id = dev.def.command("set_brightness").map(|c| c.id);
+    let channelled = channel_id.is_some_and(|id| LIGHTING_CHANNELS.contains(&id));
+    let wire_level = if channel_id == Some(CHANNEL_RGB_MATRIX) {
+        Rgb3 { channel: CHANNEL_RGB_MATRIX }.brightness_wire(level)
     } else {
-        dev.run_args("set_brightness", &[RESHAPE_NONE, level])?;
+        level
+    };
+    if channelled {
+        dev.run_args("set_brightness", &[RESHAPE_NONE, VALUE_BRIGHTNESS, wire_level])?;
+    } else {
+        dev.run_args("set_brightness", &[RESHAPE_NONE, wire_level])?;
     }
     let after = read()?;
     let off = |v: u8| v.abs_diff(level);
@@ -423,9 +429,17 @@ fn vial_keyboard_id(t: &dyn Transport) -> Option<(u32, bool)> {
     let _wire = wire.as_ref().map(|w| w.acquire());
     t.write_output(&request(CMD_VIAL, &[VIAL_GET_KEYBOARD_ID])).ok()?;
     let mut buf = [0u8; WIRE_LEN];
-    for _ in 0..MAX_SILENT_WINDOWS {
-        let Ok(n) = t.read_input(&mut buf, READ_WINDOW_MS) else { continue };
-        let data = data_of(&buf[..n.min(WIRE_LEN)])?;
+    let mut silent = 0;
+    let mut foreign = 0;
+    while silent < MAX_SILENT_WINDOWS && foreign < MAX_FOREIGN_FRAMES {
+        let Ok(n) = t.read_input(&mut buf, READ_WINDOW_MS) else {
+            silent += 1;
+            continue;
+        };
+        let Some(data) = data_of(&buf[..n.min(WIRE_LEN)]) else {
+            foreign += 1;
+            continue;
+        };
         if data[0] == UNHANDLED || data[..2] == [CMD_VIAL, VIAL_GET_KEYBOARD_ID] {
             return None;
         }
@@ -1095,6 +1109,33 @@ mod tests {
             vec![wire(&stray), wire(&reply)]
         });
         assert_eq!(protocol_version(&board), Some(0x000C));
+    }
+
+    #[test]
+    fn vial_keyboard_id_skips_short_foreign_frames() {
+        let board = Board::new(|req| {
+            assert_eq!(req[0], CMD_VIAL);
+            let short = vec![0xAAu8; 4]; // too short for a 32-byte VIA/Vial report
+            let mut valid = vec![0u8; DATA_LEN];
+            valid[..4].copy_from_slice(&6u32.to_le_bytes());
+            valid[12] = 1; // VialRGB flag set
+            vec![short, wire(&valid)]
+        });
+        assert_eq!(vial_keyboard_id(&board), Some((6, true)));
+    }
+
+    #[test]
+    fn rgb_matrix_set_brightness_uses_ceiling_wire_compensation() {
+        let (dev, lit) = lit_device(Lit::new(40, 255, false));
+        // QMK RGB Matrix stores scale8(w, 255); level=204 compensates up to 205 on the wire.
+        set_brightness(&dev, 204).unwrap();
+        let sent = lit.sent.lock().unwrap();
+        let set_cmd = sent
+            .iter()
+            .find(|r| r[0] == CMD_CUSTOM_SET_VALUE && r[1] == CHANNEL_RGB_MATRIX && r[2] == VALUE_BRIGHTNESS)
+            .expect("set_brightness packet sent");
+        assert_eq!(set_cmd[3], Rgb3 { channel: CHANNEL_RGB_MATRIX }.brightness_wire(204));
+        assert_eq!(set_cmd[3], 205);
     }
 }
 

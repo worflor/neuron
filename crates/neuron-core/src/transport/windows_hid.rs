@@ -308,6 +308,9 @@ pub struct WinHid {
     /// `FILE_ANY_ACCESS` and works at access 0 either way; only `write_output` (a real `WriteFile`)
     /// needs write access, so this lets it error HONESTLY when we only got the access-0 fallback.
     can_write: bool,
+    /// Collection `OutputReportByteLength` from `HidP_GetCaps` (`0` if unknown). Short output reports
+    /// are zero-padded up to this length before `WriteFile`, as Windows requires on padded collections.
+    output_len: usize,
     /// Kept so `read_input` can lazily open its OWN overlapped read handle on first use (the trait
     /// method takes `&self`). The proven feature-report handle can't do a timed read.
     path: DevicePath,
@@ -361,9 +364,19 @@ impl WinHid {
             if h == INVALID_HANDLE_VALUE {
                 bail!("CreateFile on control interface failed");
             }
+            let mut output_len = 0usize;
+            let mut pp = 0isize;
+            if HidD_GetPreparsedData(h, &raw mut pp) != 0 {
+                let mut caps: HIDP_CAPS = std::mem::zeroed();
+                if HidP_GetCaps(pp, &raw mut caps) == HIDP_OK {
+                    output_len = usize::from(caps.OutputReportByteLength);
+                }
+                HidD_FreePreparsedData(pp);
+            }
             Ok(WinHid {
                 handle: h,
                 can_write,
+                output_len,
                 path: path.clone(),
                 read_handle: Mutex::new(None),
                 read_preopened: std::sync::atomic::AtomicBool::new(false),
@@ -640,12 +653,14 @@ impl Transport for WinHid {
                 return Err(e);
             }
         }
+        let mut scratch = Vec::new();
+        let wire = pad_output_report(buf, self.output_len, &mut scratch);
         unsafe {
             let mut written: u32 = 0;
             if WriteFile(
                 self.handle,
-                buf.as_ptr().cast::<c_void>(),
-                buf.len() as u32,
+                wire.as_ptr().cast::<c_void>(),
+                wire.len() as u32,
                 &raw mut written,
                 ptr::null_mut(),
             ) == 0
@@ -671,6 +686,16 @@ impl Transport for WinHid {
             None => bail!("read_input timed out after {timeout_ms} ms"),
         }
     }
+}
+
+fn pad_output_report<'a>(buf: &'a [u8], output_len: usize, scratch: &'a mut Vec<u8>) -> &'a [u8] {
+    if output_len <= buf.len() {
+        return buf;
+    }
+    scratch.clear();
+    scratch.resize(output_len, 0);
+    scratch[..buf.len()].copy_from_slice(buf);
+    scratch.as_slice()
 }
 
 /// Where Windows' HID parser puts each feature value field. Windows hands out no descriptor bytes,
@@ -769,6 +794,21 @@ unsafe fn place_feature_fields(pp: isize) -> Result<super::FeatureLayout> {
 #[cfg(test)]
 mod tests {
     use crate::transport::parity::{Capture, Collection};
+
+    #[test]
+    fn pad_output_report_pads_short_buffers_and_keeps_exact_or_longer() {
+        let mut scratch = Vec::new();
+        let short = [0x11, 0xFF, 0x00, 0x0A];
+        let padded = super::pad_output_report(&short, 64, &mut scratch);
+        assert_eq!(padded.len(), 64);
+        assert_eq!(&padded[..4], &short);
+        assert!(padded[4..].iter().all(|&b| b == 0));
+
+        let unchanged = super::pad_output_report(&short, 0, &mut scratch);
+        assert_eq!(unchanged, &short);
+        let exact = super::pad_output_report(&short, 4, &mut scratch);
+        assert_eq!(exact, &short);
+    }
 
     /// Place the feature fields of every attached collection that has feature reports through
     /// Windows' parser, and check the placement against itself and the OS metadata: each field

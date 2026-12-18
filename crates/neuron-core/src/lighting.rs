@@ -920,6 +920,7 @@ pub fn hid_usage_key(usage: u16) -> Option<&'static str> {
         0x2F => "LEFTBRACKET",
         0x30 => "RIGHTBRACKET",
         0x31 => "BACKSLASH",
+        0x32 => "BACKSLASH",
         0x33 => "SEMICOLON",
         0x34 => "QUOTE",
         0x35 => "BACKTICK",
@@ -948,6 +949,7 @@ pub fn hid_usage_key(usage: u16) -> Option<&'static str> {
         0x57 => "NUMADD",
         0x58 => "NUMENTER",
         0x59..=0x63 => NUMPAD[u - 0x59],
+        0x64 => "BACKSLASH",
         0x65 => "MENU",
         0xE0 => "LCTRL",
         0xE1 => "LSHIFT",
@@ -956,6 +958,7 @@ pub fn hid_usage_key(usage: u16) -> Option<&'static str> {
         0xE4 => "RCTRL",
         0xE5 => "RSHIFT",
         0xE6 => "RALT",
+        0xE7 => "WIN",
         _ => return None,
     })
 }
@@ -2498,5 +2501,13 @@ mod tests {
             0.0
         )
         .is_empty());
+    }
+
+    #[test]
+    fn hid_usage_iso_and_right_gui_map_to_known_key_cells() {
+        for usage in [0x32u16, 0x64u16, 0xE7u16] {
+            let name = hid_usage_key(usage).expect("usage mapped");
+            assert!(razer_key_cell(name).is_some(), "usage {usage:#04x} -> {name} must resolve");
+        }
     }
 }
