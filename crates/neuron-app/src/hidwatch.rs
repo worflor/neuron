@@ -384,6 +384,9 @@ fn schedule_resume_reassert() {
             std::thread::sleep(Duration::from_millis(1500));
             neuron::hid_haptics::hid_topology_changed();
             notify_hotplug();
+            if let Some(_mutation) = begin_device_mutation() {
+                basilisk::recover_all_on_resume();
+            }
             startup_reassert();
         },
     );
@@ -400,11 +403,13 @@ fn spawn_hotplug_notifier() -> Option<std::sync::mpsc::Receiver<()>> {
 #[cfg(windows)]
 unsafe fn notifier_pump() {
     use windows_sys::Win32::Devices::HumanInterfaceDevice::GUID_DEVINTERFACE_HID;
+    use windows_sys::Win32::System::Power::RegisterSuspendResumeNotification;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
         RegisterDeviceNotificationW, TranslateMessage, DBT_DEVICEARRIVAL,
         DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_WINDOW_HANDLE,
-        DEV_BROADCAST_DEVICEINTERFACE_W, HWND_MESSAGE, MSG, WM_DEVICECHANGE, WNDCLASSW,
+        DEV_BROADCAST_DEVICEINTERFACE_W, MSG, WM_DEVICECHANGE, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     unsafe extern "system" fn wndproc(
@@ -441,16 +446,18 @@ unsafe fn notifier_pump() {
     // CreateWindowExW below still resolves it by name.
     RegisterClassW(&raw const wc);
 
+    // Hidden unowned top-level window (never HWND_MESSAGE) so both WM_DEVICECHANGE and
+    // RegisterSuspendResumeNotification deliver S0ix + S3 power-resume transitions reliably.
     let hwnd = CreateWindowExW(
-        0,
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         class.as_ptr(),
         class.as_ptr(),
+        WS_POPUP,
         0,
         0,
         0,
         0,
-        0,
-        HWND_MESSAGE, // message-only: no taskbar entry, no paint, no input
+        std::ptr::null_mut(),
         std::ptr::null_mut(),
         std::ptr::null_mut(),
         std::ptr::null(),
@@ -460,6 +467,11 @@ unsafe fn notifier_pump() {
             eprintln!("[hidwatch] hotplug window failed — falling back to the poll backstop");
         }
         return;
+    }
+
+    let power_handle = RegisterSuspendResumeNotification(hwnd.cast(), DEVICE_NOTIFY_WINDOW_HANDLE);
+    if power_handle == 0 && verbose() {
+        eprintln!("[hidwatch] suspend/resume notification refused — relying on WM_POWERBROADCAST");
     }
 
     let mut filter: DEV_BROADCAST_DEVICEINTERFACE_W = std::mem::zeroed();
@@ -1055,10 +1067,20 @@ fn decode(
             }
         }
         0x09 if basilisk::is_wake_report(pid, buf) => {
+            let unit = neuron::transport::path_instance(&path.as_os_str().to_string_lossy());
             if let Some(container) = basilisk_container {
-                let unit = neuron::transport::path_instance(&path.as_os_str().to_string_lossy());
                 note_wake(pid, &unit);
                 basilisk::queue_recovery(container);
+            } else if neuron::action::input_armed()
+                && !neuron::writes::writes_paused()
+                && reassert_due(pid, &unit)
+            {
+                let pid_w = pid;
+                let unit_w = unit;
+                crate::worker::spawn_detached("neuron-hidwatch-wake-fallback", move || {
+                    let Some(_mutation) = begin_device_mutation() else { return };
+                    maybe_reassert(pid_w, &unit_w);
+                });
             }
         }
         // Power/charge poke — STATELESS. Settle the charge state (poll until it latches) then observe
@@ -1685,7 +1707,7 @@ pub fn startup_reassert() {
             }
             // only devices the user configured through neuron, and only the razer custody family
             // (the varstore getters the reassert reads are razer-framed).
-            if neuron::feel_intent::get(i.pid).is_none() {
+            if neuron::feel_intent::get_unit(i.pid, &unit).is_none() {
                 continue;
             }
             let is_razer = reg
@@ -1698,6 +1720,7 @@ pub fn startup_reassert() {
             if !reassert_due(i.pid, &unit) {
                 continue; // a wake burst already armed one for this unit
             }
+            let _gate = crate::host::io_gate(i.pid);
             if let Some(d) = open_device_for_unit(i.pid, &unit) {
                 reconcile_now(i.pid, &d);
             }
@@ -1814,15 +1837,10 @@ fn reassert_release(pid: u16, unit: &str) {
 /// `NEURON_HIDWATCH`; the read/verify inside the write is the safety net so a failure is honest, never a
 /// silent corruption).
 fn maybe_reassert(pid: u16, unit: &str) {
+    let _gate = crate::host::io_gate(pid);
     let Some(d) = open_device_for_unit(pid, unit) else {
         return;
     };
-    // FAMILY GATE (still correct): the wake-reconcile duty is part of RAZER's custody contract — the
-    // varstore getters it reads are razer-framed (DPI class 0x04). A non-razer def would send those
-    // getters as a validly-framed HID++ message with garbage meaning at that hardware. Bail before
-    // any read on anything that isn't razer. (The old
-    // driver-mode gate that sat here is GONE — the trap proved a normal-mode wake corrupts volatile
-    // state too, so the reconcile runs mode-independently and leans on its own disagreement gate.)
     if d.def.dialect != "razer" {
         return;
     }
@@ -1863,6 +1881,7 @@ fn maybe_reconcile_announced(pid: u16, unit: &str, announced: u16) {
         }
         return;
     }
+    let _gate = crate::host::io_gate(pid);
     let Some(d) = open_device_for_unit(pid, unit) else {
         reassert_release(pid, unit);
         return;
@@ -1927,7 +1946,7 @@ fn maybe_reconcile_announced(pid: u16, unit: &str, announced: u16) {
 /// Records only the active DPI, never the stage table: the table is the user's configuration and a
 /// press does not edit it.
 fn adopt_unattributable(pid: u16, unit: &str, announced: u16) {
-    let Some(intent) = neuron::feel_intent::get(pid) else {
+    let Some(intent) = neuron::feel_intent::get_unit(pid, unit) else {
         return; // nothing configured, so nothing to keep coherent
     };
     if !intent.stages.contains(&announced) {
@@ -1937,7 +1956,7 @@ fn adopt_unattributable(pid: u16, unit: &str, announced: u16) {
         crate::flight::trace("dpi", "not adopted: arrived with a wake", u64::from(announced));
         return;
     }
-    match neuron::feel_intent::record_dpi(pid, announced, announced) {
+    match neuron::feel_intent::record_dpi_unit(pid, unit, announced, announced) {
         Ok(()) => {
             crate::flight::trace("dpi", "adopted the user's onboard choice", u64::from(announced));
             if verbose() {
@@ -1952,19 +1971,23 @@ fn adopt_unattributable(pid: u16, unit: &str, announced: u16) {
     }
 }
 
+fn unit_reconcile_lock(pid: u16, unit: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<(u16, String), Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    map.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry((pid, unit.to_owned()))
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
 /// Run the disagreement-gated reconcile against an already-opened, already-family-checked device and
-/// log the outcome. SHARED by both wake triggers — the `05 0c` power poke ([`maybe_reassert`], which
-/// reaches here unconditionally) and the `05 02` DPI-announce ([`maybe_reconcile_announced`], which
-/// reaches here only for a DPI no writer and no record accounts for) — so the "a rare device-integrity
-/// event earns a line even without `NEURON_HIDWATCH`; the read/verify inside the write is the safety
-/// net" logging is identical on both paths.
+/// log the outcome. Serialized per `(pid, unit)` and re-reads `feel_intent` inside the unit lock so
+/// concurrent applies never race wake replay.
 pub(super) fn reconcile_now(pid: u16, d: &neuron::device::Device) {
-    // HOST INTENT FIRST (2026-07-23): the device's own persisted plane is corruptible — the
-    // Naga's onboard-profile flash restored the FACTORY table into BOTH varstore planes, so the
-    // plane-vs-plane reconcile below faithfully re-enforced factory DPI against the user. When a
-    // recorded feel intent exists it is the authority; the plane reconcile is only the fallback
-    // for a device the user never configured through neuron.
-    if let Some(intent) = neuron::feel_intent::get(pid) {
+    let unit_lock = unit_reconcile_lock(pid, &d.dpi_unit);
+    let _unit_guard = unit_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(intent) = neuron::feel_intent::get_unit(pid, &d.dpi_unit) {
         match neuron::writes::reassert_feel(d, &intent) {
             Ok(items) if !items.is_empty() => {
                 eprintln!("[hidwatch] pid={pid:04x}: intent-reassert -> {}", items.join(", "));

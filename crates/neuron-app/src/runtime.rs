@@ -2168,6 +2168,7 @@ pub struct PerfSnapshot {
     pub dpi_active: Option<u8>,
     pub lod_async: Option<(u8, u8)>,
     pub lod_level: Option<u8>,
+    pub lod_async_capable: bool,
     /// The keyboard's FIRMWARE game mode (the FN+F10 Win-key kill), best-effort. `None` on a device
     /// with no `game_mode` getter (every mouse) or an unreadable/asleep board — the KEY GUARD card's
     /// firmware sibling row seeds its toggle from this.
@@ -2214,7 +2215,12 @@ pub fn read_perf_snapshot(pid: u16, unit: &str, dialect: &str) -> PerfSnapshot {
         snap.dpi_active = neuron::writes::decode_dpi_active(&s);
     }
     // Asymmetric LOD first (device reports split mode); else symmetric level.
-    snap.lod_async = neuron::writes::lift_off_async(&d);
+    snap.lod_async_capable = neuron::writes::supports_lod_async(&d);
+    snap.lod_async = if snap.lod_async_capable {
+        neuron::writes::lift_off_async(&d)
+    } else {
+        None
+    };
     if snap.lod_async.is_none() {
         snap.lod_level = neuron::writes::lift_off_distance(&d).ok().map(|l| l.min(2));
     }

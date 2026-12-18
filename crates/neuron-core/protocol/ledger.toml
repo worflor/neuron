@@ -2109,9 +2109,10 @@ kind = "set"
 class = 0x0B
 id = 0x0B
 layout = "size 0x04, [0x00, 0x04, 0x01, level 0..2]"
-meaning = "Symmetric lift-off distance (low/med/high); verified via 0B/85."
+meaning = "Symmetric lift-off distance (low/med/high); Focus Pro PIDs verified live via 0B/85, non-Focus-Pro PIDs gated behind NEURON_LOD_WRITE until read-back verified."
 devices = ["00a8"]
 grade = "live"
+gate = "NEURON_LOD_WRITE"
 evidence = [
   { kind = "live", date = "2026-06-27", what = "low and high written and echoed (HARDWARE-CONFIRMED 2026-06, recorded in commit 5d8e5d8)" },
   { kind = "source", src = "razerqdhid", at = "docs/cmd_sensor-en.md#L46-L66", what = "0x0B0B [0x0004, u16]: 0x0100/0x0101/0x0102 = symmetric 1/2/3 mm" },
@@ -2125,9 +2126,10 @@ kind = "set"
 class = 0x0B
 id = 0x0B
 layout = "size 0x04, [0x00, 0x04, 0x04, 0x00]"
-meaning = "Asymmetric lift-off, step 2 of 0B/03 -> 0B/0B -> 0B/05."
+meaning = "Asymmetric lift-off, step 2 of 0B/03 -> 0B/0B -> 0B/05 (unlocked on Focus Pro 00a7/00a8/00a9; other PIDs require NEURON_LOD_ASYNC_WRITE + 0B/85 [0x00, 0x04] verification)."
 devices = ["00a8"]
 grade = "live"
+gate = "NEURON_LOD_ASYNC_WRITE"
 evidence = [
   { kind = "live", date = "2026-07-04", what = "lift 12 / landing 3 set, getter echoed async mode and the pair, felt on the pad" },
   { kind = "source", src = "razerqdhid", at = "docs/cmd_sensor-en.md#L46-L66", what = "0x0400 = asymmetric Razer calibration" },
@@ -2140,9 +2142,10 @@ kind = "set"
 class = 0x0B
 id = 0x03
 layout = "size 0x03, [0x00, 0x04, 0x01]"
-meaning = "Asymmetric lift-off step 1 (neuron: enable)."
+meaning = "Asymmetric lift-off step 1 (unlocked on Focus Pro 00a7/00a8/00a9; other PIDs require NEURON_LOD_ASYNC_WRITE)."
 devices = ["00a8"]
 grade = "live"
+gate = "NEURON_LOD_ASYNC_WRITE"
 evidence = [
   { kind = "live", date = "2026-07-04", what = "part of the verified async handshake" },
   { kind = "source", src = "razerqdhid", at = "docs/cmd_sensor-en.md#L12-L19", what = "0x0B03 [0x0004, state]: 0 fixed lift-off, 1 use pad calibration" },
@@ -2159,9 +2162,10 @@ kind = "set"
 class = 0x0B
 id = 0x05
 layout = "size 0x04, [0x00, 0x04, lift-1, landing-1]; lift 2..26, landing 1..25"
-meaning = "Asymmetric lift/landing levels."
+meaning = "Asymmetric lift/landing levels (Focus Pro 00a7/00a8/00a9 only; other PIDs require NEURON_LOD_ASYNC_WRITE + 0B/85 [0x00, 0x04] verification to avoid Basilisk calibration overload)."
 devices = ["00a8"]
 grade = "live"
+gate = "NEURON_LOD_ASYNC_WRITE"
 evidence = [
   { kind = "live", date = "2026-07-04", what = "read back via 0B/85 bytes [4],[5]" },
 ]
@@ -2175,8 +2179,8 @@ dialect = "razer"
 kind = "get"
 class = 0x0B
 id = 0x85
-layout = "size 0x01 -> a[2] mode (0x01 symmetric, 0x04 async), a[3] level, a[4] lift-1, a[5] landing-1"
-meaning = "Lift-off read for both modes."
+layout = "size 0x01 -> a[0..2]=[0x00, 0x04], a[2] mode (0x01 symmetric, 0x04 async), a[3] level, a[4] lift-1, a[5] landing-1"
+meaning = "Lift-off read for both modes; requires [0x00, 0x04] selector prefix and valid bounds."
 devices = ["00a8"]
 grade = "live"
 evidence = [
@@ -2184,7 +2188,7 @@ evidence = [
   { kind = "source", src = "razerqdhid", at = "docs/cmd_sensor-en.md#L68-L76", what = "on the Basilisk V3 the read returns raw calibration data" },
 ]
 conflicts = [
-  "On the Basilisk V3 (and Basilisk V3 X HyperSpeed 00b9 per #38) 0B/85 returns 00 00 rather than a valid mode, so neuron falls back to 0B/8B; the Naga folds mode into 0B/85 and answers 0B/8B Unsupported.",
+  "On the Basilisk V3 (and Basilisk V3 X HyperSpeed 00b9 per #38) 0B/85 returns 00 00 or raw calibration bytes without the [0x00, 0x04] selector, so neuron falls back to 0B/8B; the Naga folds mode into 0B/85 and answers 0B/8B Unsupported.",
 ]
 
 [[fact]]

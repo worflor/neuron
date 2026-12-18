@@ -1973,17 +1973,17 @@ export component DevicePanel inherits VerticalLayout {
                             spacing: 9px;
                             CapHead { term: "SENSOR TIMING"; gated: true; }
                             // LIFT-OFF DISTANCE — even (symmetric low/med/high) OR split (separate LIFT vs
-                            // LANDING, the Focus-Pro-30K flex). Both are real verify-gated writes.
+                            // LANDING, shown only on Focus Pro / verified 0x0B/0x85 hardware).
                             CapHead { term: "LIFT-OFF DISTANCE"; readout: State.lod-readout; gated: true; }
                             // even / split mode picker — flipping it doesn't write; the controls below do.
-                            SplitToggle {
+                            if State.sel-can-lod-async : SplitToggle {
                                 options: ["even", "split"];
                                 index: State.lod-async ? 1 : 0;
                                 picked(i) => { State.lod-async = i == 1; }
                             }
                             // EVEN (symmetric) — an index pick over low/medium/high, so it's the real
                             // SplitToggle bank (gated with the shared enabled seam), not three loose pills.
-                            if !State.lod-async : SplitToggle {
+                            if !State.sel-can-lod-async || !State.lod-async : SplitToggle {
                                 options: ["low", "medium", "high"];
                                 index: State.lod-level;
                                 enabled: !State.writes-paused;
@@ -1991,7 +1991,7 @@ export component DevicePanel inherits VerticalLayout {
                             }
                             // SPLIT (asymmetric) — two compact faders (LIFT 2..26 / LANDING 1..25), each with
                             // a readout, applying the PAIR on release (one write per gesture, like sniper).
-                            if State.lod-async : VerticalLayout {
+                            if State.sel-can-lod-async && State.lod-async : VerticalLayout {
                                 spacing: 6px;
                                 HorizontalLayout {
                                     spacing: 8px;

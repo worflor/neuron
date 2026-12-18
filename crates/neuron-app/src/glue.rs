@@ -7213,25 +7213,9 @@ pub fn install(app: &AppWindow) -> SharedRt {
     st.set_launch_mode(launch_mode_now());
     st.set_writes_paused(neuron::writes::writes_paused());
     st.set_input_armed(neuron::action::input_armed());
-    // APPEARANCE — paint the saved accents into the live theme + the customiser controls at startup,
-    // so a relaunch comes up in the user's colours (the UI accent recolours the whole instrument).
-    {
-        let ui = crate::prefs::ui_accent();
-        let weave = crate::prefs::weave_accent();
-        app.global::<Theme>().set_accent(accent_color(&ui));
-        app.global::<Theme>().set_typeface(crate::prefs::typeface().into());
-        sync_ui_accent_contrast(&st, &ui);
-        st.set_ui_accent(ui.into());
-        st.set_pad_haptics_connected(!neuron::haptics::devices().is_empty());
-        refresh_undo_state(app);
-        apply_weave_accent(&weave); // fold the saved weave colour into the live cast material at boot
-        st.set_weave_accent_col(accent_color(&weave));
-        st.set_weave_accent(weave.into());
-        // the saved spellweaving material → drive the live cast surface (keeps the accent applied above)
-        let surface = crate::weave::Surface::from_slug(&crate::prefs::weave_material());
-        crate::weave::set_weave_surface(surface);
-        st.set_weave_material(surface.slug().into());
-    }
+    refresh_app_prefs(app);
+    st.set_pad_haptics_connected(!neuron::haptics::devices().is_empty());
+    refresh_undo_state(app);
     refresh_weave_knobs(app);
     render_material_cards(app, 0.0);
     // seed the DIAGNOSTICS bench with its pending stations so the "prove it works" panel always shows
@@ -7248,8 +7232,6 @@ pub fn install(app: &AppWindow) -> SharedRt {
         st.set_diagnostics(ModelRc::new(VecModel::from(rows)));
         st.set_diag_summary("9 stations idle — run to fire every capability live".into());
     }
-    // RELIABILITY — seed the phoenix switch from prefs + paint the first flight snapshot.
-    st.set_phoenix(crate::prefs::phoenix());
     refresh_reliability(app);
 
     // CONNECTIONS — seed the host card from prefs + the live port truth.
@@ -7261,9 +7243,33 @@ pub fn install(app: &AppWindow) -> SharedRt {
     if st.get_host_obs_password().is_empty() && !crate::prefs::host_obs_password_saved().is_empty() {
         st.set_host_obs_password(crate::prefs::host_obs_password_saved().into());
     }
-    st.set_host_openrgb_client_addr(crate::prefs::host_openrgb_client_addr().into());
 
-    // NOTIFICATIONS — seed every control from the saved prefs.
+    // LAST, after the device is selected + every lighting control seeded: restore the selected board's
+    // persisted effect/layer stack + fps and RE-APPLY it (start the stream) so it resumes its effect on
+    // launch instead of holding its stale last frame. Also flips the save gate on for user edits.
+    restore_lighting(app, &shared);
+
+    shared
+}
+
+/// Sync all `app.toml`-backed appearance, reliability, notification, DPI-flash, and client
+/// address settings into the live UI `State`. Called on startup and live CLI reload.
+pub fn refresh_app_prefs(app: &AppWindow) {
+    let st = app.global::<State>();
+    let ui = crate::prefs::ui_accent();
+    let weave = crate::prefs::weave_accent();
+    app.global::<Theme>().set_accent(accent_color(&ui));
+    app.global::<Theme>().set_typeface(crate::prefs::typeface().into());
+    sync_ui_accent_contrast(&st, &ui);
+    st.set_ui_accent(ui.into());
+    apply_weave_accent(&weave);
+    st.set_weave_accent_col(accent_color(&weave));
+    st.set_weave_accent(weave.into());
+    let surface = crate::weave::Surface::from_slug(&crate::prefs::weave_material());
+    crate::weave::set_weave_surface(surface);
+    st.set_weave_material(surface.slug().into());
+    st.set_phoenix(crate::prefs::phoenix());
+    st.set_host_openrgb_client_addr(crate::prefs::host_openrgb_client_addr().into());
     st.set_notif_enabled(crate::prefs::notif_enabled());
     st.set_notif_placement(crate::prefs::notif_placement().into());
     {
@@ -7275,10 +7281,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
     st.set_notif_volume(crate::prefs::notif_volume());
     st.set_notif_sound(crate::prefs::notif_sound().into());
     st.set_notif_panel(crate::prefs::notif_panel());
-    refresh_ping_kinds(app); // the WHAT-EARNS-A-PING cards, one model off Kind::ALL
+    refresh_ping_kinds(app);
     st.set_notif_stack(crate::prefs::notif_stack().into());
-
-    // DPI FLASH COLOUR — seed controls from saved prefs.
     st.set_dpi_flash_enabled(crate::prefs::dpi_flash_enabled());
     st.set_dpi_flash_mode(crate::prefs::dpi_flash_mode().into());
     {
@@ -7288,13 +7292,6 @@ pub fn install(app: &AppWindow) -> SharedRt {
     }
     st.set_dpi_flash_ms(crate::prefs::dpi_flash_ms() as f32);
     st.set_dpi_flash_scope(crate::prefs::dpi_flash_scope().into());
-
-    // LAST, after the device is selected + every lighting control seeded: restore the selected board's
-    // persisted effect/layer stack + fps and RE-APPLY it (start the stream) so it resumes its effect on
-    // launch instead of holding its stale last frame. Also flips the save gate on for user edits.
-    restore_lighting(app, &shared);
-
-    shared
 }
 
 /// Seed the surfaced perf-control readouts from PERSISTED + DEVICE truth: the idle read-back, the
@@ -7329,7 +7326,10 @@ fn init_perf_controls(app: &AppWindow) {
 /// The lighting resume rides the COMPLETION on purpose: starting the stream first would race
 /// the getters on the device's one feature-report channel (the known second-handle clobber).
 /// A guard drops the result if the user has already switched to a different unit.
+static PERF_SCAN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
+    let gen = PERF_SCAN_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     let st = app.global::<State>();
     // pending state — never show the PREVIOUS board's numbers against the new board's name.
     st.set_idle_readout("…".into());
@@ -7358,8 +7358,10 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
         let _ = slint::invoke_from_event_loop(move || {
             let Some(app) = w.upgrade() else { return };
             with_shared(|sh| {
-                // stale sweep (user already picked another unit) — that pick spawned its own.
-                if sh.borrow().rt.selected_unit != unit {
+                // Drop stale sweeps (either user switched units or a newer sweep started on the same unit).
+                if PERF_SCAN_GEN.load(std::sync::atomic::Ordering::Acquire) != gen
+                    || sh.borrow().rt.selected_unit != unit
+                {
                     return;
                 }
                 let st = app.global::<State>();
@@ -7402,7 +7404,8 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
                     }
                 }
                 sync_stage_nums(&st);
-                if let Some((lift, land)) = snap.lod_async {
+                st.set_sel_can_lod_async(snap.lod_async_capable);
+                if let Some((lift, land)) = snap.lod_async.filter(|_| snap.lod_async_capable) {
                     st.set_lod_async(true);
                     st.set_lod_lift(i32::from(lift));
                     st.set_lod_land(i32::from(land));
@@ -7412,6 +7415,7 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
                     st.set_lod_level(i32::from(lvl));
                     st.set_lod_readout(lod_level_label(i32::from(lvl)).into());
                 } else {
+                    st.set_lod_async(false);
                     st.set_lod_readout("\u{2014}".into());
                 }
                 // FIRMWARE GAME MODE (the KEY GUARD's device-side sibling) — seed the toggle from the
@@ -8280,10 +8284,6 @@ pub fn refresh_profile_view(app: &AppWindow, sh: &SharedRt) {
     spawn_background_scan(&app.as_weak());
 }
 
-pub fn note_live_profile(app: &AppWindow, name: &str) {
-    note_live_profile_gen(app, name, 0);
-}
-
 pub fn note_live_profile_gen(app: &AppWindow, name: &str, switch_gen: u64) {
     std::thread_local! {
         static LAST_SWITCH_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -8564,6 +8564,8 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
         st.set_sel_can_store(false);
         st.set_sel_can_idle(false);
         st.set_sel_can_hyperpoll(false);
+        st.set_sel_can_lod_async(false);
+        st.set_lod_async(false);
         st.set_sel_can_plate(false);
         // the KEY GUARD firmware sibling gate + its live state — unset with every other row gate
         // (the round-8 rule) so a cleared panel can't keep showing the previous keyboard's row.
@@ -8628,6 +8630,10 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
     // HyperPolling Wireless Dongle + Viper-8K-class. The Naga's stock dongle (0x00A8) is legacy-capped
     // at 1000Hz, so its card shows an honest "use REPORT RATE" note instead of fake 2000–8000Hz chips.
     st.set_sel_can_hyperpoll(pid_supports_hyperpoll(pid));
+    st.set_sel_can_lod_async(neuron::writes::lod_async_write_enabled(pid));
+    if !neuron::writes::lod_async_write_enabled(pid) {
+        st.set_lod_async(false);
+    }
     // The 0x00/0xC0 getter is graded below `capture` in the ledger, so the readout shows only a rate
     // this device confirmed after a write; 0 reads as unknown in the UI.
     st.set_ingame_wired_hz(neuron::writes::verified_in_game_polling(pid).unwrap_or(0) as f32);

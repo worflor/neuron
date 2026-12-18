@@ -1191,18 +1191,24 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
                         s.last_trigger = format!("profile {name}");
                         s.last_action.clone_from(&applied.summary);
                         s.active_profile.clone_from(&name);
+                        s.profile_switch_gen = profile_switch_gen();
                     }
                     post_status(&ctx.weak, &ctx.status);
                 }
                 let _ = reply.send(result);
             }
             LiveCommand::UndoLatest => {
+                let prev_active = neuron::profile::active();
                 let msg = undo_latest(&mut ctx.devices.borrow_mut());
                 let active_profile = neuron::profile::active();
+                if active_profile != prev_active {
+                    bump_profile_switch_gen();
+                }
                 {
                     let mut s = ctx.status.lock();
                     s.last_action.clone_from(&msg);
                     s.active_profile.clone_from(&active_profile);
+                    s.profile_switch_gen = profile_switch_gen();
                 }
                 let weak = ctx.weak.clone();
                 let status = ctx.status.clone();
@@ -1587,6 +1593,11 @@ pub fn note_profile_applied() {
 #[must_use]
 pub fn profile_switch_gen() -> u64 {
     PROFILE_SWITCH_GEN.load(Ordering::Acquire)
+}
+
+/// Bump the live profile-switch generation counter so external reloads force a UI refresh.
+pub fn bump_profile_switch_gen() -> u64 {
+    PROFILE_SWITCH_GEN.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 /// Re-seed the confirmation baseline for `pid` after a sniper release whose restore was dropped.
@@ -3572,19 +3583,65 @@ mod tests {
             .unwrap();
         let before = profile_switch_gen();
         let reg = neuron::registry::shared();
-        let mut devices = neuron::device::DeviceSession::new(&reg);
-        let _ = run_intent(&mut devices, &neuron::action::Intent::ProfileSwitch(name.into()));
+        let (tx, rx) = channel();
+        let mut ctx = LiveCtx::for_tests(&reg, rx);
+
+        // Drive LiveCommand::ApplyProfile through live_tick and verify the live StatusChannel carries the bumped generation.
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        tx.send(LiveCommand::ApplyProfile {
+            name: name.into(),
+            persist: false,
+            reply: reply_tx,
+            abandoned: Arc::new(AtomicBool::new(false)),
+        })
+        .unwrap();
+        live_tick(&mut ctx);
+        let applied = reply_rx.recv().unwrap();
+        assert!(applied.is_ok());
         let first = profile_switch_gen();
-        assert!(first > before, "initial switch must bump profile_switch_gen");
-        let _ = run_intent(&mut devices, &neuron::action::Intent::ProfileSwitch(name.into()));
+        assert!(first > before, "initial ApplyProfile must bump profile_switch_gen");
+        assert_eq!(ctx.status.lock().profile_switch_gen, first);
+        assert_eq!(ctx.status.lock().active_profile, name);
+
+        // Re-applying the already-active profile via ProfileSwitch must also bump StatusChannel.profile_switch_gen.
+        let _ = fire_trigger(
+            &mut ctx.devices.borrow_mut(),
+            &mut ctx.rt.borrow_mut(),
+            &mut ctx.exec.borrow_mut(),
+            &Trigger::AppFocus { app: "gen-focus".into() },
+            &ctx.status,
+            &ctx.weak,
+            ctx.worker_callback.clone(),
+        );
+        let mut devices = neuron::device::DeviceSession::new(&reg);
+        let _ = run_intent_recording(&mut devices, &neuron::action::Intent::ProfileSwitch(name.into()), false);
         let second = profile_switch_gen();
-        assert!(second > first, "re-applying the active profile must still bump profile_switch_gen");
-        let snap = LiveStatus {
-            last_action: "applied".into(),
-            profile_switch_gen: second,
-            ..Default::default()
-        };
-        assert_eq!(snap.profile_switch_gen, second);
+        assert!(second > first, "re-applying the active profile must bump profile_switch_gen");
+
+        // Route a live ProfileSwitch through execute -> fire_trigger and verify StatusChannel updates directly.
+        let rule_trigger = Trigger::AppFocus { app: "status-propagate".into() };
+        crate::editor::add_gui_rule(
+            rule_trigger.clone(),
+            neuron::action::Action::ProfileSwitch { name: name.into() },
+            false,
+        )
+        .unwrap();
+        tx.send(LiveCommand::Reload).unwrap();
+        live_tick(&mut ctx);
+        assert!(fire_trigger(
+            &mut ctx.devices.borrow_mut(),
+            &mut ctx.rt.borrow_mut(),
+            &mut ctx.exec.borrow_mut(),
+            &rule_trigger,
+            &ctx.status,
+            &ctx.weak,
+            ctx.worker_callback.clone(),
+        )
+        .is_some());
+        let third = profile_switch_gen();
+        assert!(third > second);
+        assert_eq!(ctx.status.lock().profile_switch_gen, third);
+
         let _ = neuron::profile::Profile::delete(name);
         neuron::profile::set_active(&prev_active);
     }

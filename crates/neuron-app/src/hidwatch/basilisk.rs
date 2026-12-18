@@ -5,7 +5,7 @@
 use neuron::device::Device;
 use neuron::registry::{Custody, DeviceDef, Registry};
 use neuron::transport::{self, research::Grouping, HidDeviceInfo};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -40,8 +40,31 @@ fn take_wake_slot(stamps: &mut HashMap<String, Instant>, container: &str, now: I
     !stamps.contains_key(container)
 }
 
+fn in_flight() -> &'static Mutex<HashSet<String>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct InFlightGuard(String);
+
+impl InFlightGuard {
+    fn acquire(unit: &str) -> Option<Self> {
+        let mut set = in_flight().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        set.insert(unit.to_owned()).then(|| Self(unit.to_owned()))
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        in_flight().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0);
+    }
+}
+
 pub(super) fn queue_recovery(container: &str) {
     if !neuron::action::input_armed() || neuron::writes::writes_paused() {
+        return;
+    }
+    if in_flight().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(container) {
         return;
     }
     static STAMPS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
@@ -66,6 +89,24 @@ pub(super) fn queue_recovery(container: &str) {
     }) {
         Ok(()) => { stamps.insert(container.to_owned(), now); }
         Err(error) => eprintln!("[custody] Basilisk wake recovery: {error}"),
+    }
+}
+
+pub(super) fn recover_all_on_resume() {
+    if !recover_allowed() {
+        return;
+    }
+    let Ok(infos) = transport::enumerate() else { return };
+    let containers: BTreeSet<String> = infos.iter().filter_map(container).collect();
+    for unit in containers {
+        match recover(&unit) {
+            Ok(true) => crate::flight::trace("custody", "Basilisk host-resume Driver Mode verified", u64::from(PID)),
+            Ok(false) => {}
+            Err(error) => {
+                crate::flight::trace("custody", "Basilisk host-resume recovery failed", u64::from(PID));
+                eprintln!("[custody] Basilisk host-resume recovery: {error:#}");
+            }
+        }
     }
 }
 
@@ -123,6 +164,9 @@ fn recover(unit: &str) -> anyhow::Result<bool> {
     if !recover_allowed() {
         return Ok(false);
     }
+    let Some(_flight) = InFlightGuard::acquire(unit) else {
+        return Ok(false);
+    };
     let registry = neuron::registry::shared();
     let infos = transport::enumerate()?;
     let (def, info) = control(&registry, &infos, unit)
@@ -137,36 +181,54 @@ fn recover(unit: &str) -> anyhow::Result<bool> {
     };
     let device = Device::open_path(def.clone(), info.pid, &info.path)?;
     let Some(_input) = neuron::safety::while_input_armed() else { return Ok(false) };
-    let recovered = recover_mode_with(&device, recover_allowed)?;
-    if recovered {
+    let outcome = recover_mode_with(&device, recover_allowed)?;
+    if outcome.should_reconcile() {
+        // Reconcile even when wake retained Driver Mode (0x03), because firmware often reverts volatile tables across sleep.
         super::reconcile_now(info.pid, &device);
     }
-    Ok(recovered)
+    Ok(outcome.was_restored())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModeRecovery {
+    PausedOrDisarmed,
+    Restored,
+    AlreadyDriver,
+}
+
+impl ModeRecovery {
+    fn should_reconcile(self) -> bool {
+        !matches!(self, Self::PausedOrDisarmed)
+    }
+
+    fn was_restored(self) -> bool {
+        matches!(self, Self::Restored)
+    }
 }
 
 #[cfg(test)]
 fn recover_mode(device: &Device) -> anyhow::Result<bool> {
-    recover_mode_with(device, || !neuron::writes::writes_paused())
+    recover_mode_with(device, || !neuron::writes::writes_paused()).map(ModeRecovery::was_restored)
 }
 
-fn recover_mode_with(device: &Device, allow_write: impl Fn() -> bool) -> anyhow::Result<bool> {
+fn recover_mode_with(device: &Device, allow_write: impl Fn() -> bool) -> anyhow::Result<ModeRecovery> {
     if !allow_write() {
-        return Ok(false);
+        return Ok(ModeRecovery::PausedOrDisarmed);
     }
     match neuron::capability::device_mode(device)? {
-        DRIVER_MODE => return Ok(false),
+        DRIVER_MODE => return Ok(ModeRecovery::AlreadyDriver),
         0x00 => {}
         mode => anyhow::bail!("unexpected device mode {mode:#04x} after wake"),
     }
     if !allow_write() {
-        return Ok(false);
+        return Ok(ModeRecovery::PausedOrDisarmed);
     }
     neuron::writes::set_device_mode(device, DRIVER_MODE)?;
     anyhow::ensure!(
         neuron::capability::device_mode(device)? == DRIVER_MODE,
         "Driver Mode read-back mismatch"
     );
-    Ok(true)
+    Ok(ModeRecovery::Restored)
 }
 
 #[cfg(test)]
@@ -382,7 +444,7 @@ mod tests {
         let checks = std::sync::atomic::AtomicUsize::new(0);
         let result = recover_mode_with(&device, || {
             checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
-        });
+        }).map(ModeRecovery::was_restored);
 
         assert!(!result.unwrap());
         assert_eq!(board.device_mode(), 0);
@@ -481,5 +543,24 @@ mod tests {
         assert!(result.is_err());
         assert!(board.log().iter().all(|seen| seen.id == 0x84));
         assert!(!board.log().is_empty());
+    }
+
+    #[test]
+    fn already_driver_mode_after_wake_still_requests_reconcile() {
+        let _cwd = crate::testsupport::cwd_guard("basilisk-already-driver");
+        let board = Arc::new(Board::new(PID, Behaviour::extended(&[0x1F, 0x3F], 1, 1)));
+        let device = Device::with_transport(definition(), PID, firmware::control(&board));
+        let _pause = PauseGuard::set(false);
+        assert_eq!(recover_mode_with(&device, || true).unwrap(), ModeRecovery::Restored);
+        assert_eq!(recover_mode_with(&device, || true).unwrap(), ModeRecovery::AlreadyDriver);
+        assert!(ModeRecovery::Restored.should_reconcile());
+        assert!(ModeRecovery::AlreadyDriver.should_reconcile());
+        assert!(!ModeRecovery::PausedOrDisarmed.should_reconcile());
+
+        // In-flight guard deduplicates concurrent wake recoveries per container.
+        let g = InFlightGuard::acquire("unit-dedup").expect("first claim succeeds");
+        assert!(InFlightGuard::acquire("unit-dedup").is_none(), "concurrent claim must deduplicate");
+        drop(g);
+        assert!(InFlightGuard::acquire("unit-dedup").is_some());
     }
 }

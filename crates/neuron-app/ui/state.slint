@@ -133,6 +133,9 @@ export global State {
     // HyperPolling Wireless Dongle + Viper-8K-class). The Naga's stock dongle is legacy-capped at
     // 1000Hz, so this is false for it and the HYPERPOLLING card shows an honest "use REPORT RATE" note.
     in-out property <bool> sel-can-hyperpoll: false;
+    // ASYMMETRIC LOD (split lift/landing via 0x0B/0x03..0x0B/0x05) — proven Focus Pro PIDs or opted-in
+    // verified 0x0B/0x85 selector. Keeps Basilisk V3/V3 X mice safely on even (low/med/high) LOD.
+    in-out property <bool> sel-can-lod-async: false;
     // the selected KEYBOARD exposes the FIRMWARE game mode (the FN+F10 Win-key kill / GAME_LED). When
     // true, the KEY GUARD card shows its device-side sibling row beside the host-chord rail.
     in-out property <bool> sel-can-game-mode: false;

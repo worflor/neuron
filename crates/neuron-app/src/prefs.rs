@@ -1594,8 +1594,10 @@ pub fn refresh_lighting_snapshot() {
     PREFS_DIRTY.store(false, Ordering::Release);
 }
 
-#[cfg(test)]
-pub fn invalidate_cache() { PREFS_DIRTY.store(true, Ordering::Release); }
+/// Mark the in-memory prefs cache stale so the next cached read reloads `app.toml` from disk.
+pub fn invalidate_cache() {
+    PREFS_DIRTY.store(true, Ordering::Release);
+}
 
 /// Persist a device's lighting state (upsert by pid), preserving every sibling pref. Pid `0` is a
 /// no-op (nothing selected). Cheap by design — call it on user lighting changes, NEVER per animation

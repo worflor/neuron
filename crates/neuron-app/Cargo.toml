@@ -88,6 +88,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_NetworkManagement_WiFi",    # WlanOpenHandle/QueryInterface — the connected SSID
     "Win32_Devices_Bluetooth",         # BluetoothFindFirstRadio — is a BT radio present
     "Win32_Devices_HumanInterfaceDevice", # GUID_DEVINTERFACE_HID — scope the hotplug notification to HID
+    "Win32_System_Power",              # RegisterSuspendResumeNotification — Modern Standby (S0ix) + S3 wake recovery
     # crash recovery:
     "Win32_System_Threading",          # GetCurrentThreadId for flight-event attribution
     "Win32_System_StationsAndDesktops", # OpenInputDesktop identity check for safe wheel delivery

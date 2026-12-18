@@ -1338,25 +1338,36 @@ fn apply_live_commands(
         match (cmd, window, shared) {
             (Command::Reload, Some(app), Some(sh)) => {
                 let st = app.global::<State>();
-                let active = neuron::profile::active();
-                if !active.is_empty() {
-                    glue::note_live_profile(app, &active);
-                }
+                let active = neuron::profile::restore_active();
+                crate::prefs::invalidate_cache();
+                sh.borrow_mut().rt.reload_profiles();
                 st.invoke_reload_bindings();
-                glue::refresh_profile_view(app, sh);
+                glue::refresh_app_prefs(app);
+                let feel = neuron::feel::FeelConfig::load();
+                st.set_feel_hold_ms(feel.hold_ms as i32);
+                st.set_feel_gap_ms(feel.gap_ms as i32);
+                st.set_feel_coyote_ms(feel.coyote_ms as i32);
+                st.set_hypershift_mode(feel.hypershift.describe().into());
+                if !active.is_empty() {
+                    glue::note_live_profile_gen(app, &active, dispatch::bump_profile_switch_gen());
+                } else {
+                    st.set_active_profile("\u{2014}".into());
+                    sh.borrow_mut().rt.active_profile.clear();
+                    glue::refresh_profile_view(app, sh);
+                    dispatch::request_reload();
+                }
                 glue::refresh_app_rules(app, sh);
                 glue::refresh_gestures(app, sh);
                 glue::refresh_rhythms(app, sh);
                 glue::refresh_badges(app, sh);
                 glue::refresh_macro_catalog(app);
                 glue::library::refresh_palettes(app);
-                let feel = neuron::feel::FeelConfig::load();
-                st.set_feel_hold_ms(feel.hold_ms as i32);
-                st.set_feel_gap_ms(feel.gap_ms as i32);
-                st.set_feel_coyote_ms(feel.coyote_ms as i32);
-                st.set_hypershift_mode(feel.hypershift.describe().into());
             }
-            (Command::Reload, _, _) => dispatch::request_reload(),
+            (Command::Reload, _, _) => {
+                neuron::profile::restore_active();
+                crate::prefs::invalidate_cache();
+                dispatch::request_reload();
+            }
             (Command::ApplyProfile { name }, Some(app), _) => {
                 app.global::<State>().invoke_apply_profile(name.into());
             }

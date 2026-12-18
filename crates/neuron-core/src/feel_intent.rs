@@ -3,23 +3,20 @@
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
 //! Host-side FEEL INTENT — the durable record of what the user last APPLIED to a device
-//! (active DPI + the DPI stage cycle), keyed by pid.
+//! (active DPI + the DPI stage cycle + LOD), keyed per physical unit with legacy pid fallback.
 //!
 //! Why this exists: the wake-reconcile used to treat the DEVICE'S persisted varstore plane as
 //! "the user's intent". Live incident 2026-07-23 disproved that: the Naga's unmapped
 //! onboard-PROFILE flash (class 0x05) restored the FACTORY stage table into BOTH varstore
 //! planes, so the reconcile faithfully re-enforced 400/800/1600/3200/6400 against the user —
 //! the device can corrupt its own "persisted truth", so the device can never be the sole
-//! authority on what the user wanted. This file is the authority: it is written the moment a
-//! feel apply round-trips (verify-gated, so only proven-landed state is recorded) and read by
-//! every reassert path (wake, DPI-announce, startup). Devices WITHOUT onboard storage get the
-//! same durability for free — the intent lives on the host and is re-asserted volatile.
-//!
-//! One file, `feel-intent.toml` in the run root, a table per pid (hex). Loads are
-//! failure-tolerant (a corrupt file reads as empty — reasserts then simply do nothing until the
-//! next apply re-records; never a crash, never a clobber of the user's device from bad data).
+//! authority on what the user wanted. This file is the authority: written atomically under an OS
+//! advisory file lock (`feel-intent.toml` + `.feel-intent.lock` in the run root) and read by every
+//! reassert path (wake, DPI-announce, startup). Loads are failure-tolerant (one malformed record is
+//! salvaged rather than costing sibling devices).
 
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
@@ -62,9 +59,12 @@ impl FeelIntent {
 
 #[derive(Default, Serialize, Deserialize)]
 struct FileShape {
-    /// pid (lowercase hex, e.g. "00a8") -> intent.
+    /// pid (lowercase hex, e.g. "00a8") -> intent (legacy / single-unit fallback).
     #[serde(default)]
     devices: BTreeMap<String, FeelIntent>,
+    /// Physical unit key ("{pid:04x}:{unit}") -> intent, keeping twin devices independent.
+    #[serde(default)]
+    units: BTreeMap<String, FeelIntent>,
 }
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -73,12 +73,56 @@ fn path() -> PathBuf {
     crate::runroot::run_root().join("feel-intent.toml")
 }
 
+fn lock_path() -> PathBuf {
+    crate::runroot::run_root().join(".feel-intent.lock")
+}
+
+fn with_lock<R>(f: impl FnOnce() -> R) -> R {
+    let _in_proc = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let lp = lock_path();
+    if let Some(parent) = lp.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file_guard = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lp)
+        .ok()
+        .and_then(|file| file.lock().ok().map(|()| file));
+    let out = f();
+    if let Some(file) = file_guard {
+        let _ = file.unlock();
+    }
+    out
+}
+
 fn pid_key(pid: u16) -> String {
     format!("{pid:04x}")
 }
 
-/// The recorded intents. Salvaged device by device: one malformed record is dropped (its bytes
-/// backed up first) instead of the whole file, which the next record would then overwrite.
+fn unit_key(pid: u16, unit: &str) -> Option<String> {
+    let trimmed = unit.trim();
+    if trimmed.is_empty() || trimmed == format!("pid:{pid:04x}") {
+        None
+    } else {
+        Some(format!("{pid:04x}:{trimmed}"))
+    }
+}
+
+fn pid_has_any_unit(f: &FileShape, pid: u16) -> bool {
+    let prefix = format!("{pid:04x}:");
+    f.units.keys().any(|k| k.starts_with(&prefix))
+}
+
+fn pid_has_other_unit(f: &FileShape, pid: u16, uk: &str) -> bool {
+    let prefix = format!("{pid:04x}:");
+    f.units.keys().any(|k| k.starts_with(&prefix) && k != uk)
+}
+
+/// The recorded intents. Salvaged record-by-record across both `devices` and `units`: one
+/// malformed entry is dropped (after backing up raw bytes) instead of wiping sibling records.
 fn load_file() -> FileShape {
     let p = path();
     let Ok(raw) = std::fs::read_to_string(&p) else { return FileShape::default() };
@@ -87,14 +131,28 @@ fn load_file() -> FileShape {
     }
     crate::salvage::backup_degraded_bytes(&p, raw.as_bytes());
     let mut f = FileShape::default();
-    if let Some(devices) = toml::from_str::<toml::Table>(&raw).ok().and_then(|t| t.get("devices").and_then(|d| d.as_table()).cloned()) {
-        for (pid, intent) in devices {
-            if let Ok(i) = intent.try_into::<FeelIntent>() {
-                f.devices.insert(pid, i);
+    if let Ok(table) = toml::from_str::<toml::Table>(&raw) {
+        if let Some(devices) = table.get("devices").and_then(|d| d.as_table()) {
+            for (pid, intent) in devices {
+                if let Ok(i) = intent.clone().try_into::<FeelIntent>() {
+                    f.devices.insert(pid.clone(), i);
+                }
+            }
+        }
+        if let Some(units) = table.get("units").and_then(|d| d.as_table()) {
+            for (uk, intent) in units {
+                if let Ok(i) = intent.clone().try_into::<FeelIntent>() {
+                    f.units.insert(uk.clone(), i);
+                }
             }
         }
     }
-    eprintln!("neuron: {} had unreadable entries; kept {} device record(s)", p.display(), f.devices.len());
+    eprintln!(
+        "neuron: {} had unreadable entries; kept {} device + {} unit record(s)",
+        p.display(),
+        f.devices.len(),
+        f.units.len(),
+    );
     f
 }
 
@@ -104,90 +162,317 @@ fn save_file(f: &FileShape) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The recorded intent for `pid`, if any non-empty one exists.
+fn apply_dpi_fields(e: &mut FeelIntent, x: u16, y: u16) {
+    e.dpi = Some((x, y));
+    if let Some(i) = e.stages.iter().position(|&s| s == x) {
+        if let Ok(i) = u8::try_from(i) {
+            e.active = i;
+        }
+    }
+}
+
+fn apply_stages_fields(e: &mut FeelIntent, stages: &[u16], active: u8) {
+    e.stages = stages.to_vec();
+    e.active = usize::from(active).min(stages.len().saturating_sub(1)) as u8;
+    if let Some(&x) = stages.get(e.active as usize) {
+        e.dpi = Some((x, x));
+    }
+}
+
+/// The recorded intent for `pid` (device-level fallback), if any non-empty one exists.
 #[must_use]
 pub fn get(pid: u16) -> Option<FeelIntent> {
-    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let f = load_file();
-    f.devices.get(&pid_key(pid)).filter(|i| !i.is_empty()).cloned()
+    with_lock(|| {
+        let f = load_file();
+        f.devices.get(&pid_key(pid)).filter(|i| !i.is_empty()).cloned()
+    })
+}
+
+/// The recorded intent for `(pid, unit)`. Checks `units` first; only falls back to the legacy
+/// `devices[pid]` record when no `units` entry exists for `pid` yet (so configured twins never
+/// bleed into unconfigured siblings).
+#[must_use]
+pub fn get_unit(pid: u16, unit: &str) -> Option<FeelIntent> {
+    with_lock(|| {
+        let f = load_file();
+        if let Some(uk) = unit_key(pid, unit) {
+            if let Some(u) = f.units.get(&uk) {
+                return (!u.is_empty()).then(|| u.clone());
+            }
+            if pid_has_any_unit(&f, pid) {
+                return None;
+            }
+        }
+        f.devices.get(&pid_key(pid)).filter(|i| !i.is_empty()).cloned()
+    })
+}
+
+/// Field-scoped CAS token returned by [`begin_dpi_write`], ensuring a confirmed failure restores
+/// ONLY the DPI/active fields written here if nobody else updated DPI concurrently, leaving
+/// concurrent `lod` or `stages` edits intact.
+#[derive(Clone, Debug)]
+pub struct DpiWriteClaim {
+    pid: u16,
+    uk: Option<String>,
+    written_dpi: (u16, u16),
+    prev_unit_existed: bool,
+    prev_unit_dpi: Option<(u16, u16)>,
+    prev_unit_active: u8,
+    updated_device: bool,
+    prev_device_existed: bool,
+    prev_device_dpi: Option<(u16, u16)>,
+    prev_device_active: u8,
+}
+
+/// Record a DPI write claim for `(pid, unit)` before wire execution so cross-process `05 02`
+/// attribution succeeds even if the announce races ahead of return; pair with [`rollback_dpi`] on
+/// confirmed hardware refusal.
+pub fn begin_dpi_write(pid: u16, unit: &str, x: u16, y: u16) -> anyhow::Result<DpiWriteClaim> {
+    with_lock(|| {
+        let mut f = load_file();
+        let pk = pid_key(pid);
+        let uk = unit_key(pid, unit);
+        let mut claim = DpiWriteClaim {
+            pid,
+            uk: uk.clone(),
+            written_dpi: (x, y),
+            prev_unit_existed: false,
+            prev_unit_dpi: None,
+            prev_unit_active: 0,
+            updated_device: false,
+            prev_device_existed: f.devices.contains_key(&pk),
+            prev_device_dpi: None,
+            prev_device_active: 0,
+        };
+        if let Some(ref uk) = uk {
+            let migrate = !f.units.contains_key(uk) && !pid_has_any_unit(&f, pid);
+            let legacy_seed = if migrate { f.devices.get(&pk).cloned() } else { None };
+            claim.prev_unit_existed = f.units.contains_key(uk);
+            let e = f.units.entry(uk.clone()).or_insert_with(|| legacy_seed.unwrap_or_default());
+            claim.prev_unit_dpi = e.dpi;
+            claim.prev_unit_active = e.active;
+            apply_dpi_fields(e, x, y);
+            if !pid_has_other_unit(&f, pid, uk) {
+                claim.updated_device = true;
+                let de = f.devices.entry(pk).or_default();
+                claim.prev_device_dpi = de.dpi;
+                claim.prev_device_active = de.active;
+                apply_dpi_fields(de, x, y);
+            }
+        } else {
+            claim.updated_device = true;
+            let de = f.devices.entry(pk).or_default();
+            claim.prev_device_dpi = de.dpi;
+            claim.prev_device_active = de.active;
+            apply_dpi_fields(de, x, y);
+        }
+        save_file(&f)?;
+        Ok(claim)
+    })
+}
+
+/// Undo a [`begin_dpi_write`] claim strictly on DPI/active fields when unchanged since claim.
+pub fn rollback_dpi(claim: DpiWriteClaim) -> anyhow::Result<()> {
+    with_lock(|| {
+        let mut f = load_file();
+        if let Some(uk) = claim.uk {
+            if let Some(e) = f.units.get_mut(&uk) {
+                if e.dpi == Some(claim.written_dpi) {
+                    e.dpi = claim.prev_unit_dpi;
+                    e.active = claim.prev_unit_active;
+                    if !claim.prev_unit_existed && e.is_empty() {
+                        f.units.remove(&uk);
+                    }
+                }
+            }
+        }
+        if claim.updated_device {
+            let pk = pid_key(claim.pid);
+            if let Some(de) = f.devices.get_mut(&pk) {
+                if de.dpi == Some(claim.written_dpi) {
+                    de.dpi = claim.prev_device_dpi;
+                    de.active = claim.prev_device_active;
+                    if !claim.prev_device_existed && de.is_empty() {
+                        f.devices.remove(&pk);
+                    }
+                }
+            }
+        }
+        save_file(&f)
+    })
+}
+
+/// Field-scoped CAS token returned by [`begin_stages_write`].
+#[derive(Clone, Debug)]
+pub struct StagesWriteClaim {
+    pid: u16,
+    uk: Option<String>,
+    written_stages: Vec<u16>,
+    written_active: u8,
+    prev_unit_existed: bool,
+    prev_unit_stages: Vec<u16>,
+    prev_unit_active: u8,
+    prev_unit_dpi: Option<(u16, u16)>,
+    updated_device: bool,
+    prev_device_existed: bool,
+    prev_device_stages: Vec<u16>,
+    prev_device_active: u8,
+    prev_device_dpi: Option<(u16, u16)>,
+}
+
+/// Record a stage-table write claim before wire execution; pair with [`rollback_stages`] on
+/// confirmed hardware refusal.
+pub fn begin_stages_write(
+    pid: u16,
+    unit: &str,
+    stages: &[u16],
+    active: u8,
+) -> anyhow::Result<StagesWriteClaim> {
+    with_lock(|| {
+        let mut f = load_file();
+        let pk = pid_key(pid);
+        let uk = unit_key(pid, unit);
+        let clamped_active = usize::from(active).min(stages.len().saturating_sub(1)) as u8;
+        let mut claim = StagesWriteClaim {
+            pid,
+            uk: uk.clone(),
+            written_stages: stages.to_vec(),
+            written_active: clamped_active,
+            prev_unit_existed: false,
+            prev_unit_stages: Vec::new(),
+            prev_unit_active: 0,
+            prev_unit_dpi: None,
+            updated_device: false,
+            prev_device_existed: f.devices.contains_key(&pk),
+            prev_device_stages: Vec::new(),
+            prev_device_active: 0,
+            prev_device_dpi: None,
+        };
+        if let Some(ref uk) = uk {
+            let migrate = !f.units.contains_key(uk) && !pid_has_any_unit(&f, pid);
+            let legacy_seed = if migrate { f.devices.get(&pk).cloned() } else { None };
+            claim.prev_unit_existed = f.units.contains_key(uk);
+            let e = f.units.entry(uk.clone()).or_insert_with(|| legacy_seed.unwrap_or_default());
+            claim.prev_unit_stages = e.stages.clone();
+            claim.prev_unit_active = e.active;
+            claim.prev_unit_dpi = e.dpi;
+            apply_stages_fields(e, stages, clamped_active);
+            if !pid_has_other_unit(&f, pid, uk) {
+                claim.updated_device = true;
+                let de = f.devices.entry(pk).or_default();
+                claim.prev_device_stages = de.stages.clone();
+                claim.prev_device_active = de.active;
+                claim.prev_device_dpi = de.dpi;
+                apply_stages_fields(de, stages, clamped_active);
+            }
+        } else {
+            claim.updated_device = true;
+            let de = f.devices.entry(pk).or_default();
+            claim.prev_device_stages = de.stages.clone();
+            claim.prev_device_active = de.active;
+            claim.prev_device_dpi = de.dpi;
+            apply_stages_fields(de, stages, clamped_active);
+        }
+        save_file(&f)?;
+        Ok(claim)
+    })
+}
+
+/// Undo a [`begin_stages_write`] claim strictly on stages/active/dpi fields when unchanged.
+pub fn rollback_stages(claim: StagesWriteClaim) -> anyhow::Result<()> {
+    with_lock(|| {
+        let mut f = load_file();
+        if let Some(uk) = claim.uk {
+            if let Some(e) = f.units.get_mut(&uk) {
+                if e.stages == claim.written_stages && e.active == claim.written_active {
+                    e.stages = claim.prev_unit_stages;
+                    e.active = claim.prev_unit_active;
+                    e.dpi = claim.prev_unit_dpi;
+                    if !claim.prev_unit_existed && e.is_empty() {
+                        f.units.remove(&uk);
+                    }
+                }
+            }
+        }
+        if claim.updated_device {
+            let pk = pid_key(claim.pid);
+            if let Some(de) = f.devices.get_mut(&pk) {
+                if de.stages == claim.written_stages && de.active == claim.written_active {
+                    de.stages = claim.prev_device_stages;
+                    de.active = claim.prev_device_active;
+                    de.dpi = claim.prev_device_dpi;
+                    if !claim.prev_device_existed && de.is_empty() {
+                        f.devices.remove(&pk);
+                    }
+                }
+            }
+        }
+        save_file(&f)
+    })
+}
+
+/// Record a proven-landed active-DPI apply for `(pid, unit)`.
+pub fn record_dpi_unit(pid: u16, unit: &str, x: u16, y: u16) -> anyhow::Result<()> {
+    begin_dpi_write(pid, unit, x, y).map(|_| ())
 }
 
 /// Record a proven-landed active-DPI apply. Merges into the pid's record (stage list is kept).
 /// Best-effort persistence: a failed disk write is returned but callers treat it as a log-line,
 /// never as a failed device apply (the device write already succeeded).
 pub fn record_dpi(pid: u16, x: u16, y: u16) -> anyhow::Result<()> {
-    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut f = load_file();
-    let e = f.devices.entry(pid_key(pid)).or_default();
-    e.dpi = Some((x, y));
-    // an applied absolute DPI that IS a stage makes that stage active — keep the cycle coherent
-    if let Some(i) = e.stages.iter().position(|&s| s == x) {
-        // `active` is a wire-sized index. A synthetic/edited table may be longer; never wrap a
-        // matching stage at 256 back to stage zero.
-        if let Ok(i) = u8::try_from(i) {
-            e.active = i;
-        }
-    }
-    save_file(&f)
+    record_dpi_unit(pid, "", x, y)
+}
+
+/// Record a proven-landed stage-table apply for `(pid, unit)`.
+pub fn record_stages_unit(pid: u16, unit: &str, stages: &[u16], active: u8) -> anyhow::Result<()> {
+    begin_stages_write(pid, unit, stages, active).map(|_| ())
 }
 
 /// Record a proven-landed stage-table apply (the cycle + active index, 0-based).
 pub fn record_stages(pid: u16, stages: &[u16], active: u8) -> anyhow::Result<()> {
-    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut f = load_file();
-    let e = f.devices.entry(pid_key(pid)).or_default();
-    e.stages = stages.to_vec();
-    // `active` is already u8, so the clamped index cannot exceed 255 even for longer tables.
-    e.active = usize::from(active).min(stages.len().saturating_sub(1)) as u8;
-    // the active stage IS the active DPI once the table lands (firmware behavior) — mirror it
-    if let Some(&x) = stages.get(e.active as usize) {
-        e.dpi = Some((x, x));
-    }
-    save_file(&f)
+    record_stages_unit(pid, "", stages, active)
+}
+
+/// Record a proven-landed sensor lift-off distance setting for `(pid, unit)`.
+pub fn record_lod_unit(pid: u16, unit: &str, lod: LodIntent) -> anyhow::Result<()> {
+    with_lock(|| {
+        let mut f = load_file();
+        let pk = pid_key(pid);
+        if let Some(uk) = unit_key(pid, unit) {
+            let migrate = !f.units.contains_key(&uk) && !pid_has_any_unit(&f, pid);
+            let legacy_seed = if migrate { f.devices.get(&pk).cloned() } else { None };
+            let e = f.units.entry(uk.clone()).or_insert_with(|| legacy_seed.unwrap_or_default());
+            e.lod = Some(lod);
+            if !pid_has_other_unit(&f, pid, &uk) {
+                f.devices.entry(pk).or_default().lod = Some(lod);
+            }
+        } else {
+            f.devices.entry(pk).or_default().lod = Some(lod);
+        }
+        save_file(&f)
+    })
 }
 
 /// Record a proven-landed sensor lift-off distance setting.
 pub fn record_lod(pid: u16, lod: LodIntent) -> anyhow::Result<()> {
-    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut f = load_file();
-    let e = f.devices.entry(pid_key(pid)).or_default();
-    e.lod = Some(lod);
-    save_file(&f)
+    record_lod_unit(pid, "", lod)
 }
 
-/// This pid's record exactly as stored, empty or not — the counterpart to [`restore`], for a caller
-/// that must be able to put things back the way they were.
+/// This pid's record exactly as stored, empty or not — kept for unit tests and inspection.
 #[must_use]
 pub fn snapshot(pid: u16) -> Option<FeelIntent> {
-    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    load_file().devices.get(&pid_key(pid)).cloned()
+    with_lock(|| load_file().devices.get(&pid_key(pid)).cloned())
 }
 
-/// Put `prev` back, as taken by [`snapshot`]. `None` removes the entry.
-///
-/// Intent is recorded BEFORE the device write that fulfils it (see [`crate::capability::set_dpi`]),
-/// so a refused write has to be able to undo the claim — otherwise the record would assert a
-/// sensitivity the hardware never took, and the next reassert would enforce it.
-pub fn restore(pid: u16, prev: Option<FeelIntent>) -> anyhow::Result<()> {
-    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut f = load_file();
-    match prev {
-        Some(i) => {
-            f.devices.insert(pid_key(pid), i);
-        }
-        None => {
-            f.devices.remove(&pid_key(pid));
-        }
-    }
-    save_file(&f)
-}
-
-/// Forget a device's record (e.g. the user explicitly resets to hardware defaults).
+/// Forget a device's record (including any unit entries for `pid`).
 pub fn clear(pid: u16) -> anyhow::Result<()> {
-    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut f = load_file();
-    f.devices.remove(&pid_key(pid));
-    save_file(&f)
+    with_lock(|| {
+        let mut f = load_file();
+        f.devices.remove(&pid_key(pid));
+        let prefix = format!("{pid:04x}:");
+        f.units.retain(|k, _| !k.starts_with(&prefix));
+        save_file(&f)
+    })
 }
 
 #[cfg(test)]
@@ -247,5 +532,36 @@ mod tests {
     fn empty_intent_is_reported_empty() {
         assert!(FeelIntent::default().is_empty());
         assert!(!FeelIntent { dpi: Some((800, 800)), ..Default::default() }.is_empty());
+    }
+
+    #[test]
+    fn unit_records_isolate_twins_and_cas_rollback_preserves_concurrent_lod() {
+        let _r = crate::authoring::test_run_root();
+        const PID: u16 = 0xFE11;
+        let _ = clear(PID);
+
+        record_dpi_unit(PID, "unit-a", 800, 800).unwrap();
+        record_lod_unit(PID, "unit-a", LodIntent::Symmetric { level: 2 }).unwrap();
+        record_dpi_unit(PID, "unit-b", 3200, 3200).unwrap();
+
+        assert_eq!(get_unit(PID, "unit-a").and_then(|i| i.dpi), Some((800, 800)));
+        assert_eq!(get_unit(PID, "unit-b").and_then(|i| i.dpi), Some((3200, 3200)));
+        assert_eq!(get_unit(PID, "unit-c"), None, "configured units must not bleed into a third unconfigured twin");
+
+        // Concurrent LOD write lands while a DPI claim is in flight; CAS rollback restores DPI without erasing LOD.
+        let claim = begin_dpi_write(PID, "unit-a", 1600, 1600).unwrap();
+        record_lod_unit(PID, "unit-a", LodIntent::Asymmetric { lift: 12, landing: 4 }).unwrap();
+        rollback_dpi(claim).unwrap();
+        let after = get_unit(PID, "unit-a").unwrap();
+        assert_eq!(after.dpi, Some((800, 800)));
+        assert_eq!(after.lod, Some(LodIntent::Asymmetric { lift: 12, landing: 4 }));
+
+        // If another DPI write overtook our claim, stale rollback must not overwrite the newer DPI.
+        let stale = begin_dpi_write(PID, "unit-a", 2400, 2400).unwrap();
+        record_dpi_unit(PID, "unit-a", 4000, 4000).unwrap();
+        rollback_dpi(stale).unwrap();
+        assert_eq!(get_unit(PID, "unit-a").and_then(|i| i.dpi), Some((4000, 4000)));
+
+        let _ = clear(PID);
     }
 }

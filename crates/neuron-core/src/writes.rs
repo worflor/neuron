@@ -537,12 +537,18 @@ pub fn set_dpi_stages(
     // land, exactly as in `capability::set_dpi`.
     let landing = stages.get(active_index(stages.len(), active_idx));
     let prev_stamp = landing.map(|a| crate::dpi_origin::expect(d.pid, &d.dpi_unit, a.x, cause));
-    let prev_intent = (cause.is_durable() && landing.is_some()).then(|| {
-        let snap = crate::feel_intent::snapshot(d.pid);
+    let intent_claim = if cause.is_durable() && landing.is_some() {
         let xs: Vec<u16> = stages.iter().map(|s| s.x).collect();
-        let _ = crate::feel_intent::record_stages(d.pid, &xs, active_index(stages.len(), active_idx) as u8);
-        snap
-    });
+        crate::feel_intent::begin_stages_write(
+            d.pid,
+            &d.dpi_unit,
+            &xs,
+            active_index(stages.len(), active_idx) as u8,
+        )
+        .ok()
+    } else {
+        None
+    };
 
     let landed = (|| -> Result<()> {
         ensure_custody(d);
@@ -573,8 +579,8 @@ pub fn set_dpi_stages(
             crate::dpi_origin::rollback(d.pid, &d.dpi_unit, prev);
         }
         // As in `capability::set_dpi`: a table a sleeping device never answered stays intended.
-        if let Some(snap) = prev_intent.filter(|_| !crate::dialect::is_no_reply(e)) {
-            let _ = crate::feel_intent::restore(d.pid, snap);
+        if let Some(claim) = intent_claim.filter(|_| !crate::dialect::is_no_reply(e)) {
+            let _ = crate::feel_intent::rollback_stages(claim);
         }
     }
     landed
@@ -651,7 +657,7 @@ pub fn reassert_feel(d: &Device, intent: &crate::feel_intent::FeelIntent) -> Res
         }
     }
 
-    // 3) LIFT-OFF DISTANCE — disagreement-gated; unreadable/unsupported sensors skip cleanly.
+    // 3) LIFT-OFF DISTANCE — disagreement-gated; unreadable/unsupported/gated sensors skip cleanly.
     if let Some(lod) = intent.lod {
         match lod {
             crate::feel_intent::LodIntent::Symmetric { level } => {
@@ -659,22 +665,23 @@ pub fn reassert_feel(d: &Device, intent: &crate::feel_intent::FeelIntent) -> Res
                 let cur = lift_off_distance(d);
                 let matches = matches!(cur, Ok(v) if v == want);
                 let supported = cur.is_ok() || lift_off_async(d).is_some();
-                if !matches && supported {
+                if !matches && supported && lod_write_enabled(d.pid) {
                     set_lift_off_distance_inner(d, want, false)
                         .map_err(|e| anyhow::anyhow!("lod reassert failed: {e}"))?;
                     done.push(format!("lod {want}"));
                 }
             }
             crate::feel_intent::LodIntent::Asymmetric { lift, landing } => {
-                let want = (
-                    lift.clamp(LOD_LIFT_MIN, LOD_LIFT_MAX),
-                    landing.clamp(LOD_LAND_MIN, LOD_LAND_MAX),
-                );
-                let cur = lift_off_async(d);
-                if cur != Some(want) && (cur.is_some() || lift_off_distance(d).is_ok()) {
-                    set_lift_off_asymmetric_inner(d, want.0, want.1, false)
-                        .map_err(|e| anyhow::anyhow!("async lod reassert failed: {e}"))?;
-                    done.push(format!("lod async {}/{}", want.0, want.1));
+                if supports_lod_async(d) {
+                    let want = (
+                        lift.clamp(LOD_LIFT_MIN, LOD_LIFT_MAX),
+                        landing.clamp(LOD_LAND_MIN, LOD_LAND_MAX),
+                    );
+                    if lift_off_async(d) != Some(want) {
+                        set_lift_off_asymmetric_inner(d, want.0, want.1, false)
+                            .map_err(|e| anyhow::anyhow!("async lod reassert failed: {e}"))?;
+                        done.push(format!("lod async {}/{}", want.0, want.1));
+                    }
                 }
             }
         }
@@ -1202,22 +1209,59 @@ const LOD_LIFT_MAX: u8 = 26;
 const LOD_LAND_MIN: u8 = 1;
 const LOD_LAND_MAX: u8 = 25;
 
+/// Hardware-confirmed Focus Pro PIDs whose `0x0B/0x0B` + `0x0B/0x03 -> 0x0B/0x0B -> 0x0B/0x05`
+/// handshake is live-verified on silicon. Non-Focus-Pro mice (e.g. Basilisk V3 where `0x0B/0x05`
+/// writes an 8-byte surface calibration blob) remain env-gated until captured/verified.
+const FOCUS_PRO_LOD_PIDS: &[u16] = &[0x00A7, 0x00A8, 0x00A9];
+
+fn env_flag_set(name: &str) -> bool {
+    std::env::var_os(name)
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+}
+
+fn is_focus_pro_lod_pid(pid: u16) -> bool {
+    FOCUS_PRO_LOD_PIDS.contains(&pid)
+}
+
+/// Symmetric LOD write gate (`0x0B/0x0B`): unlocked for proven Focus Pro PIDs (`00a7`/`00a8`/`00a9`);
+/// other PIDs require explicit opt-in via `NEURON_LOD_WRITE=1`.
+#[must_use]
+pub fn lod_write_enabled(pid: u16) -> bool {
+    is_focus_pro_lod_pid(pid) || env_flag_set("NEURON_LOD_WRITE")
+}
+
+/// Asymmetric LOD write gate (`0x0B/0x03 -> 0x0B/0x0B -> 0x0B/0x05`): unlocked for proven Focus Pro
+/// PIDs; other PIDs require explicit `NEURON_LOD_ASYNC_WRITE=1` plus a verified `0x0B/0x85` `[0x00, 0x04]` reply.
+#[must_use]
+pub fn lod_async_write_enabled(pid: u16) -> bool {
+    is_focus_pro_lod_pid(pid) || env_flag_set("NEURON_LOD_ASYNC_WRITE")
+}
+
+fn has_lod_selector(args: &[u8]) -> bool {
+    args.len() >= 4 && args[0] == 0x00 && args[1] == 0x04
+}
+
+fn lod_async_getter_ready(d: &Device) -> bool {
+    d.exec_dynamic(CLASS_SENSOR, ID_LOD_GET, LOD_GET_SIZE, &[])
+        .ok()
+        .is_some_and(|args| args.len() >= 6 && has_lod_selector(&args) && args[2] != 0x00)
+}
+
+/// Whether `d` supports asymmetric LOD writes cleanly (proven Focus Pro PID, or env-opted with
+/// live `0x0B/0x85` `[0x00, 0x04]` non-zero mode verification).
+#[must_use]
+pub fn supports_lod_async(d: &Device) -> bool {
+    is_focus_pro_lod_pid(d.pid) || (env_flag_set("NEURON_LOD_ASYNC_WRITE") && lod_async_getter_ready(d))
+}
+
 /// Set the sensor LIFT-OFF DISTANCE (how high the mouse can be raised before it stops tracking) to a
-/// symmetric `level`: 0 = low, 1 = medium, 2 = high. Verify-gated (no env gate).
-///
-/// CONFIDENCE: HARDWARE-CONFIRMED on the Naga V2 Pro (2026-06 — `low` and `high` both written and the
-/// 0x0B/0x85 read-back echoed each). razerctl-derived, cross-checked vs `OpenRazer`. The getter
-/// read-back is the safety net: a wrong write (or a device lacking the sensor class) returns an error,
-/// never a false success — so this needs no env flag (same trust tier as `set_dpi_stages`).
+/// symmetric `level`: 0 = low, 1 = medium, 2 = high. Proven Focus Pro PIDs run verify-gated; other
+/// devices require `NEURON_LOD_WRITE=1` until hardware-verified.
 ///
 /// PROTOCOL (symmetric LOD — args[2] = 0x01 is the "even" mode):
 /// * SET: `class=0x0B, id=0x0B, data_size=0x04, args=[0x00, 0x04, 0x01, level]`, `level ∈ {0,1,2}`.
-/// * GET: `class=0x0B, id=0x85, data_size=0x01`; reply `args[2]` = mode (0x01 = symmetric),
-///   `args[3]` = level. So we verify the getter echoes `[0x01, level]` at byte 2.
-///
-/// This is the SYMMETRIC ("even") path; the SPLIT (separate lift vs landing) path is
-/// [`set_lift_off_asymmetric`] — writing symmetric here also flips the device back OUT of async mode
-/// (args[2] returns to 0x01), so this doubles as the "back to even" setter.
+/// * GET: `class=0x0B, id=0x85, data_size=0x01`; reply `[0x00, 0x04, mode, level, ..]`.
+/// * Fallback GET: `class=0x0B, id=0x8B, data_size=0x04, args=[0x00, 0x04]`.
 pub fn set_lift_off_distance(d: &Device, level: u8) -> Result<()> {
     set_lift_off_distance_inner(d, level, true)
 }
@@ -1226,79 +1270,86 @@ fn set_lift_off_distance_inner(d: &Device, level: u8, record_intent: bool) -> Re
     if writes_paused() {
         bail!("[writes paused]");
     }
+    if !lod_write_enabled(d.pid) {
+        bail!(
+            "lift-off-distance write on non-Focus-Pro hardware ({:#06x}) is gated until verified; \
+             set NEURON_LOD_WRITE=1 to test",
+            d.pid
+        );
+    }
     let lvl = level.min(2);
-    let prev_intent = record_intent.then(|| {
-        let snap = crate::feel_intent::snapshot(d.pid);
-        let _ = crate::feel_intent::record_lod(d.pid, crate::feel_intent::LodIntent::Symmetric { level: lvl });
-        snap
-    });
-    let landed = (|| -> Result<()> {
-        ensure_custody(d);
-        d.exec_dynamic(CLASS_SENSOR, ID_LOD_SET, LOD_SET_SIZE, &[0x00, 0x04, 0x01, lvl])
-            .map_err(|e| anyhow::anyhow!("lift-off-distance write (0x0B/0x0B) was not accepted: {e}"))?;
-        match d.exec_dynamic(CLASS_SENSOR, ID_LOD_GET, LOD_GET_SIZE, &[]) {
-            Ok(got) if got[2] == LOD_MODE_SYMMETRIC && got[3] == lvl => Ok(()),
-            Ok(got) if got[2] != 0x00 => bail!(
-                "VERIFY FAILED on {CLASS_SENSOR:#04x}/{ID_LOD_GET:#04x}: wrote {} but device reports {} (at byte 2) — write NOT trusted",
-                hex_slice(&[LOD_MODE_SYMMETRIC, lvl]),
-                hex_slice(&got[2..4]),
-            ),
-            primary => {
-                match verify_getter_args(
-                    d,
-                    CLASS_SENSOR,
-                    ID_LOD_GET_ALT,
-                    LOD_GET_ALT_SIZE,
-                    &[0x00, 0x04],
-                    2,
-                    &[LOD_MODE_SYMMETRIC, lvl],
-                ) {
-                    Ok(_) => Ok(()),
-                    Err(alt_err) => match primary {
-                        Ok(got) => bail!(
-                            "VERIFY FAILED on {CLASS_SENSOR:#04x}/{ID_LOD_GET:#04x}: wrote {} but device reports {} (fallback 0x0B/0x8B failed: {alt_err}) — write NOT trusted",
-                            hex_slice(&[LOD_MODE_SYMMETRIC, lvl]),
-                            hex_slice(&got[2..4]),
-                        ),
-                        Err(prim_err) => Err(anyhow::anyhow!(
+    ensure_custody(d);
+    d.exec_dynamic(CLASS_SENSOR, ID_LOD_SET, LOD_SET_SIZE, &[0x00, 0x04, 0x01, lvl])
+        .map_err(|e| anyhow::anyhow!("lift-off-distance write (0x0B/0x0B) was not accepted: {e}"))?;
+    match d.exec_dynamic(CLASS_SENSOR, ID_LOD_GET, LOD_GET_SIZE, &[]) {
+        Ok(got) if has_lod_selector(&got) && got[2] == LOD_MODE_SYMMETRIC && got[3] == lvl => {}
+        Ok(got) if has_lod_selector(&got) && got[2] != 0x00 => bail!(
+            "VERIFY FAILED on {CLASS_SENSOR:#04x}/{ID_LOD_GET:#04x}: wrote {} but device reports {} (at byte 2) — write NOT trusted",
+            hex_slice(&[LOD_MODE_SYMMETRIC, lvl]),
+            hex_slice(&got[2..4]),
+        ),
+        primary => {
+            match verify_getter_args(
+                d,
+                CLASS_SENSOR,
+                ID_LOD_GET_ALT,
+                LOD_GET_ALT_SIZE,
+                &[0x00, 0x04],
+                0,
+                &[0x00, 0x04, LOD_MODE_SYMMETRIC, lvl],
+            ) {
+                Ok(_) => {}
+                Err(alt_err) => match primary {
+                    Ok(got) => bail!(
+                        "VERIFY FAILED on {CLASS_SENSOR:#04x}/{ID_LOD_GET:#04x}: wrote {} but device reports {} (fallback 0x0B/0x8B failed: {alt_err}) — write NOT trusted",
+                        hex_slice(&[0x00, 0x04, LOD_MODE_SYMMETRIC, lvl]),
+                        hex_slice(&got[..4]),
+                    ),
+                    Err(prim_err) => {
+                        return Err(anyhow::anyhow!(
                             "read-back of 0x0B/0x85 ({prim_err}) and fallback 0x0B/0x8B ({alt_err}) failed"
-                        )),
-                    },
-                }
+                        ));
+                    }
+                },
             }
         }
-    })();
-    if let Err(e) = &landed {
-        if let Some(snap) = prev_intent.filter(|_| !crate::dialect::is_no_reply(e)) {
-            let _ = crate::feel_intent::restore(d.pid, snap);
-        }
     }
-    landed
+    if record_intent {
+        let _ = crate::feel_intent::record_lod_unit(
+            d.pid,
+            &d.dpi_unit,
+            crate::feel_intent::LodIntent::Symmetric { level: lvl },
+        );
+    }
+    Ok(())
 }
 
 /// Read the device's current symmetric LIFT-OFF DISTANCE level (0 = low / 1 = medium / 2 = high),
-/// trying `0x0B/0x85` first and falling back to `0x0B/0x8B [0x00, 0x04]` when `0x0B/0x85` is
-/// unsupported or reports zero mode (as observed on Basilisk V3 / V3 X HyperSpeed). Never returns a
-/// fabricated `Ok(0)` on failure.
+/// validating the `[0x00, 0x04]` selector and level bounds (`<= 2`) so raw calibration payloads
+/// on `0x0B/0x85` fall through cleanly to `0x0B/0x8B [0x00, 0x04]`.
 pub fn lift_off_distance(d: &Device) -> Result<u8> {
     let primary = d.exec_dynamic(CLASS_SENSOR, ID_LOD_GET, LOD_GET_SIZE, &[]);
     if let Ok(args) = primary {
-        if args[2] == LOD_MODE_SYMMETRIC {
-            return Ok(args[3]);
-        }
-        if args[2] != 0x00 {
-            bail!("device is not in symmetric lift-off mode (mode {:#04x})", args[2]);
+        if has_lod_selector(&args) {
+            if args[2] == LOD_MODE_SYMMETRIC && args[3] <= 2 {
+                return Ok(args[3]);
+            }
+            if args[2] != 0x00 {
+                bail!("device is not in symmetric lift-off mode (mode {:#04x}, level {:#04x})", args[2], args[3]);
+            }
         }
     }
     match d.exec_dynamic(CLASS_SENSOR, ID_LOD_GET_ALT, LOD_GET_ALT_SIZE, &[0x00, 0x04]) {
-        Ok(args) if args[2] == LOD_MODE_SYMMETRIC => Ok(args[3]),
+        Ok(args) if has_lod_selector(&args) && args[2] == LOD_MODE_SYMMETRIC && args[3] <= 2 => {
+            Ok(args[3])
+        }
         Ok(args) => bail!(
-            "lift-off-distance fallback (0x0B/0x8B) reported non-symmetric mode {:#04x}",
-            args[2]
+            "lift-off-distance fallback (0x0B/0x8B) reported unusable response ({:02X?})",
+            &args[..4]
         ),
         Err(alt_err) => match primary {
             Ok(args) => bail!(
-                "0x0B/0x85 reported zero mode ({:02X?}) and 0x0B/0x8B failed: {alt_err}",
+                "0x0B/0x85 reported unparseable/zero response ({:02X?}) and 0x0B/0x8B failed: {alt_err}",
                 &args[..4]
             ),
             Err(prim_err) => Err(prim_err),
@@ -1306,41 +1357,24 @@ pub fn lift_off_distance(d: &Device) -> Result<u8> {
     }
 }
 
-/// Read the device's ASYMMETRIC lift-off pair `(lift, landing)` when it is in async (split) mode, via
-/// the SHARED 0x0B/0x85 getter. Returns `Some((lift, landing))` only when the getter reports the
-/// asymmetric mode (`args[2] == 0x04`); `None` when symmetric / unreadable / asleep. Reads are never
-/// gated. The wire stores `value-1`, so we add 1 back to recover the user-facing level (lift 2..=26,
-/// landing 1..=25). The companion to [`lift_off_distance`] (which reads the symmetric level).
+/// Read the device's ASYMMETRIC lift-off pair `(lift, landing)` when in split mode, via
+/// `0x0B/0x85`. Requires the `[0x00, 0x04]` selector, `args[2] == 0x04`, and valid level bounds
+/// (`lift 2..=26`, `landing 1..=25`) so unrelated sensor calibration bytes return `None`.
 #[must_use]
 pub fn lift_off_async(d: &Device) -> Option<(u8, u8)> {
     let args = d.exec_dynamic(CLASS_SENSOR, ID_LOD_GET, LOD_GET_SIZE, &[]).ok()?;
-    if args[2] == LOD_MODE_ASYMMETRIC {
-        Some((args[4].saturating_add(1), args[5].saturating_add(1)))
-    } else {
-        None
+    if args.len() < 6 || !has_lod_selector(&args) || args[2] != LOD_MODE_ASYMMETRIC {
+        return None;
     }
+    let lift = args[4].saturating_add(1);
+    let landing = args[5].saturating_add(1);
+    ((LOD_LIFT_MIN..=LOD_LIFT_MAX).contains(&lift) && (LOD_LAND_MIN..=LOD_LAND_MAX).contains(&landing))
+        .then_some((lift, landing))
 }
 
-/// Set the sensor lift-off distance ASYMMETRICALLY — separate LIFT (lift-off) and LANDING distances,
-/// the Focus-Pro-30K-class flex. Verify-gated (no env gate); `writes_paused`-guarded.
-///
-/// CONFIDENCE: HARDWARE-CONFIRMED on the Naga V2 Pro (2026-07 — an async lift/landing pair was
-/// written and the 0x0B/0x85 getter echoed `mode=async, lift, landing`; the physical split verified
-/// by feel — tracking cut out high, re-acquired low). razerctl-derived, cross-checked vs `OpenRazer`.
-/// The shared 0x0B/0x85 read-back is the safety net: if the device doesn't echo the pair, this
-/// returns an error rather than a false success (same trust tier as `set_dpi_stages` /
-/// `set_lift_off_distance`).
-///
-/// PROTOCOL (all class 0x0B, tx 0x1f via `exec_dynamic`):
-/// 1. ENABLE async:  `id=0x03, size=3, args=[0x00, 0x04, 0x01]`
-/// 2. STEP2:         `id=0x0B, size=4, args=[0x00, 0x04, 0x04, 0x00]`
-/// 3. SET lift+land: `id=0x05, size=4, args=[0x00, 0x04, lift-1, landing-1]`
-///    (LIFT range 2..=26, LANDING range 1..=25 — abstract level indices, NOT mm; written as value-1.)
-///
-/// Then VERIFY by reading the shared getter `0x0B/0x85 size 1` once and confirming
-/// `args[2]==0x04 && args[4]==lift-1 && args[5]==landing-1`. (To go BACK to even/symmetric, call
-/// [`set_lift_off_distance`], which writes args[2]=0x01 — or send the documented disable-async
-/// `id=0x03, size=3, args=[0x00, 0x04, 0x40]` first; a symmetric SET already flips the mode back.)
+/// Set the sensor lift-off distance ASYMMETRICALLY — separate LIFT (lift-off) and LANDING distances.
+/// Proven on Focus Pro (`00a7`/`00a8`/`00a9`); all other devices require `NEURON_LOD_ASYNC_WRITE=1`
+/// AND a verified `[0x00, 0x04]` non-zero `0x0B/0x85` reply before any command leaves the wire.
 pub fn set_lift_off_asymmetric(d: &Device, lift: u8, landing: u8) -> Result<()> {
     set_lift_off_asymmetric_inner(d, lift, landing, true)
 }
@@ -1354,70 +1388,75 @@ fn set_lift_off_asymmetric_inner(
     if writes_paused() {
         bail!("[writes paused]");
     }
+    if !lod_async_write_enabled(d.pid) {
+        bail!(
+            "asymmetric lift-off write on non-Focus-Pro hardware ({:#06x}) is gated; \
+             set NEURON_LOD_ASYNC_WRITE=1 on confirmed 0x0B/0x85 hardware to enable",
+            d.pid
+        );
+    }
+    if !is_focus_pro_lod_pid(d.pid) && !lod_async_getter_ready(d) {
+        bail!(
+            "asymmetric lift-off write refused on {:#06x}: 0x0B/0x85 did not report a valid [0x00, 0x04] selector",
+            d.pid
+        );
+    }
     let lift = lift.clamp(LOD_LIFT_MIN, LOD_LIFT_MAX);
     let landing = landing.clamp(LOD_LAND_MIN, LOD_LAND_MAX);
-    let prev_intent = record_intent.then(|| {
-        let snap = crate::feel_intent::snapshot(d.pid);
-        let _ = crate::feel_intent::record_lod(
+    ensure_custody(d);
+
+    // 1) enable async.
+    d.exec_dynamic(
+        CLASS_SENSOR,
+        ID_LOD_ASYNC_ENABLE,
+        LOD_ASYNC_ENABLE_SIZE,
+        &[0x00, 0x04, 0x01],
+    )
+    .map_err(|e| anyhow::anyhow!("async-LOD enable (0x0B/0x03) was not accepted: {e}"))?;
+    // 2) step2.
+    d.exec_dynamic(
+        CLASS_SENSOR,
+        ID_LOD_ASYNC_STEP2,
+        LOD_ASYNC_SET_SIZE,
+        &[0x00, 0x04, 0x04, 0x00],
+    )
+    .map_err(|e| anyhow::anyhow!("async-LOD step2 (0x0B/0x0B) was not accepted: {e}"))?;
+    // 3) set lift + landing (each level written as value-1).
+    d.exec_dynamic(
+        CLASS_SENSOR,
+        ID_LOD_ASYNC_SET,
+        LOD_ASYNC_SET_SIZE,
+        &[0x00, 0x04, lift - 1, landing - 1],
+    )
+    .map_err(|e| anyhow::anyhow!("async-LOD set (0x0B/0x05) was not accepted: {e}"))?;
+
+    let got = d
+        .exec_dynamic(CLASS_SENSOR, ID_LOD_GET, LOD_GET_SIZE, &[])
+        .map_err(|e| anyhow::anyhow!("read-back of 0x0B/0x85 (async LOD) failed: {e}"))?;
+    let (want_lift, want_land) = (lift - 1, landing - 1);
+    if !has_lod_selector(&got)
+        || got[2] != LOD_MODE_ASYMMETRIC
+        || got[4] != want_lift
+        || got[5] != want_land
+    {
+        bail!(
+            "VERIFY FAILED on async LOD (0x0B/0x85): wrote [00, 04] mode=04 lift={want_lift:02X} landing={want_land:02X} but \
+             device reports [{:02X}, {:02X}] mode={:02X} lift={:02X} landing={:02X} — write NOT trusted",
+            got[0],
+            got[1],
+            got[2],
+            got[4],
+            got[5],
+        );
+    }
+    if record_intent {
+        let _ = crate::feel_intent::record_lod_unit(
             d.pid,
+            &d.dpi_unit,
             crate::feel_intent::LodIntent::Asymmetric { lift, landing },
         );
-        snap
-    });
-    let landed = (|| -> Result<()> {
-        ensure_custody(d);
-
-        // 1) enable async.
-        d.exec_dynamic(
-            CLASS_SENSOR,
-            ID_LOD_ASYNC_ENABLE,
-            LOD_ASYNC_ENABLE_SIZE,
-            &[0x00, 0x04, 0x01],
-        )
-        .map_err(|e| anyhow::anyhow!("async-LOD enable (0x0B/0x03) was not accepted: {e}"))?;
-        // 2) step2.
-        d.exec_dynamic(
-            CLASS_SENSOR,
-            ID_LOD_ASYNC_STEP2,
-            LOD_ASYNC_SET_SIZE,
-            &[0x00, 0x04, 0x04, 0x00],
-        )
-        .map_err(|e| anyhow::anyhow!("async-LOD step2 (0x0B/0x0B) was not accepted: {e}"))?;
-        // 3) set lift + landing (each level written as value-1).
-        d.exec_dynamic(
-            CLASS_SENSOR,
-            ID_LOD_ASYNC_SET,
-            LOD_ASYNC_SET_SIZE,
-            &[0x00, 0x04, lift - 1, landing - 1],
-        )
-        .map_err(|e| anyhow::anyhow!("async-LOD set (0x0B/0x05) was not accepted: {e}"))?;
-
-        // VERIFY via the shared getter. `verify_getter` only checks a CONTIGUOUS slice, but the mode
-        // (args[2]) and the lift/landing pair (args[4], args[5]) are non-contiguous, so do a manual read
-        // + explicit checks and error clearly on any mismatch — the write is never silently trusted.
-        let got = d
-            .exec_dynamic(CLASS_SENSOR, ID_LOD_GET, LOD_GET_SIZE, &[])
-            .map_err(|e| anyhow::anyhow!("read-back of 0x0B/0x85 (async LOD) failed: {e}"))?;
-        let (want_lift, want_land) = (lift - 1, landing - 1);
-        if got[2] != LOD_MODE_ASYMMETRIC || got[4] != want_lift || got[5] != want_land {
-            bail!(
-                "VERIFY FAILED on async LOD (0x0B/0x85): wrote mode=04 lift={:02X} landing={:02X} but \
-                 device reports mode={:02X} lift={:02X} landing={:02X} — write NOT trusted",
-                want_lift,
-                want_land,
-                got[2],
-                got[4],
-                got[5],
-            );
-        }
-        Ok(())
-    })();
-    if let Err(e) = &landed {
-        if let Some(snap) = prev_intent.filter(|_| !crate::dialect::is_no_reply(e)) {
-            let _ = crate::feel_intent::restore(d.pid, snap);
-        }
     }
-    landed
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2418,12 +2457,19 @@ mod tests {
 
     #[test]
     fn lod_getter_and_verify_fall_back_from_zero_0b85_to_0b8b() {
+        struct EnvReset(&'static str);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                std::env::remove_var(self.0);
+            }
+        }
         let _gate = crate::safety::GATE_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _root = crate::authoring::test_run_root();
         const BASILISK_LOD_PID: u16 = 0xFE07;
         let _ = crate::feel_intent::clear(BASILISK_LOD_PID);
+
         let phantom = Arc::new(
             MockDevice::razer(BASILISK_LOD_PID, "phantom basilisk")
                 .answering(CLASS_DEVICE_MODE, ID_DEVICE_MODE_GET, &[NORMAL_MODE])
@@ -2432,9 +2478,41 @@ mod tests {
                 .answering(CLASS_SENSOR, ID_LOD_GET_ALT, &[0x00, 0x04, LOD_MODE_SYMMETRIC, 2]),
         );
         let dev = dpi_device(&phantom, BASILISK_LOD_PID);
-        set_lift_off_distance(&dev, 2).expect("0x0B/0x8B fallback must verify Basilisk LOD");
-        assert_eq!(lift_off_distance(&dev).unwrap(), 2);
-        assert!(phantom.asked().contains(&(CLASS_SENSOR, ID_LOD_GET_ALT)));
+        std::env::remove_var("NEURON_LOD_WRITE");
+        std::env::remove_var("NEURON_LOD_ASYNC_WRITE");
+        assert!(set_lift_off_distance(&dev, 2).is_err(), "non-Focus-Pro LOD write stays gated by default");
+        assert!(phantom.asked().is_empty(), "gated LOD write must emit zero reports");
+        assert!(set_lift_off_asymmetric(&dev, 10, 4).is_err(), "non-Focus-Pro async LOD write stays gated");
+
+        // Calibration bytes on 0x0B/0x85 without `[0x00, 0x04]` selector must not impersonate LOD or async LOD.
+        let calib_noise = Arc::new(
+            MockDevice::razer(BASILISK_LOD_PID, "phantom basilisk calib")
+                .answering(CLASS_SENSOR, ID_LOD_GET, &[0x12, 0x34, LOD_MODE_ASYMMETRIC, 0x09, 0x05, 0x02])
+                .answering(CLASS_SENSOR, ID_LOD_GET_ALT, &[0x00, 0x04, LOD_MODE_SYMMETRIC, 1]),
+        );
+        let calib_dev = dpi_device(&calib_noise, BASILISK_LOD_PID);
+        assert_eq!(lift_off_async(&calib_dev), None);
+        assert_eq!(lift_off_distance(&calib_dev).unwrap(), 1);
+        assert!(!supports_lod_async(&calib_dev));
+
+        {
+            std::env::set_var("NEURON_LOD_WRITE", "1");
+            let _reset = EnvReset("NEURON_LOD_WRITE");
+            set_lift_off_distance(&dev, 2).expect("0x0B/0x8B fallback verifies when NEURON_LOD_WRITE=1");
+            assert_eq!(lift_off_distance(&dev).unwrap(), 2);
+            assert!(phantom.asked().contains(&(CLASS_SENSOR, ID_LOD_GET_ALT)));
+            assert_eq!(
+                crate::feel_intent::get(BASILISK_LOD_PID).and_then(|i| i.lod),
+                Some(crate::feel_intent::LodIntent::Symmetric { level: 2 })
+            );
+        }
+
+        // Async opt-in on a device whose 0x0B/0x85 lacks `[0x00, 0x04]` selector must STILL refuse 0x0B/0x05 writes.
+        {
+            std::env::set_var("NEURON_LOD_ASYNC_WRITE", "1");
+            let _reset = EnvReset("NEURON_LOD_ASYNC_WRITE");
+            assert!(set_lift_off_asymmetric(&calib_dev, 10, 4).is_err());
+        }
 
         let both_zero = Arc::new(
             MockDevice::razer(BASILISK_LOD_PID, "phantom dead sensor")
@@ -2455,8 +2533,10 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _root = crate::authoring::test_run_root();
-        const LOD_REASSERT_PID: u16 = 0xFE08;
+        const LOD_REASSERT_PID: u16 = 0x00A8;
+        const UNPROVEN_PID: u16 = 0xFE09;
         let _ = crate::feel_intent::clear(LOD_REASSERT_PID);
+        let _ = crate::feel_intent::clear(UNPROVEN_PID);
 
         let matching = Arc::new(
             MockDevice::razer(LOD_REASSERT_PID, "phantom naga")
@@ -2470,6 +2550,30 @@ mod tests {
         let healed = reassert_feel(&dpi_device(&matching, LOD_REASSERT_PID), &intent).unwrap();
         assert!(healed.is_empty(), "matching LOD skips SET write");
         assert!(!matching.asked().contains(&(CLASS_SENSOR, ID_LOD_SET)));
+
+        // Asymmetric reassert must NEVER trigger 0x0B/0x05 writes on a non-Focus-Pro PID just because 0x0B/0x8B answered.
+        let unproven_basilisk = Arc::new(
+            MockDevice::razer(UNPROVEN_PID, "phantom basilisk")
+                .answering(CLASS_SENSOR, ID_LOD_GET, &[0x00, 0x00, 0x00, 0x00])
+                .answering(CLASS_SENSOR, ID_LOD_GET_ALT, &[0x00, 0x04, LOD_MODE_SYMMETRIC, 1]),
+        );
+        let async_intent = crate::feel_intent::FeelIntent {
+            lod: Some(crate::feel_intent::LodIntent::Asymmetric { lift: 10, landing: 4 }),
+            ..Default::default()
+        };
+        let healed_async = reassert_feel(&dpi_device(&unproven_basilisk, UNPROVEN_PID), &async_intent).unwrap();
+        assert!(healed_async.is_empty());
+        assert!(!unproven_basilisk.asked().iter().any(|(_, id)| *id == ID_LOD_ASYNC_SET || *id == ID_LOD_ASYNC_ENABLE));
+
+        // A failed LOD write must not record any intent (post-verify recording).
+        let fail_lod = Arc::new(
+            MockDevice::razer(LOD_REASSERT_PID, "phantom fail lod")
+                .answering(CLASS_DEVICE_MODE, ID_DEVICE_MODE_GET, &[NORMAL_MODE])
+                .answering(CLASS_SENSOR, ID_LOD_SET, &[])
+                .answering(CLASS_SENSOR, ID_LOD_GET, &[0x00, 0x04, LOD_MODE_SYMMETRIC, 0]),
+        );
+        assert!(set_lift_off_distance(&dpi_device(&fail_lod, LOD_REASSERT_PID), 2).is_err());
+        assert!(crate::feel_intent::get(LOD_REASSERT_PID).is_none());
 
         struct StatefulLodTransport {
             inner: Box<dyn crate::transport::Transport>,
