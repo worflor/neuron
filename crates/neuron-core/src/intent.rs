@@ -75,7 +75,7 @@ pub fn run_shared_intent_observe(
     cause: crate::dpi_origin::Cause,
     on_profile_applied: impl FnMut(&crate::profile::ApplyReport),
 ) -> Option<String> {
-    run_intent(devices, cursor, intent, cause, None, on_profile_applied)
+    run_intent(devices, cursor, intent, cause, None, on_profile_applied, |_, _, _| {})
 }
 
 /// Run a firmware button's shared intent. Single-device intents use the open device that
@@ -86,7 +86,27 @@ pub fn run_deferred_button_intent(
     intent: &Intent,
     source: &Device,
 ) -> Option<String> {
-    run_intent(devices, cursor, intent, crate::dpi_origin::Cause::UserCycled, Some(source), |_| {})
+    run_deferred_button_intent_observe_dpi(devices, cursor, intent, source, |_, _, _| {})
+}
+
+/// Like [`run_deferred_button_intent`], and reports a verified DPI change to the caller.
+/// The observer runs only after a successful write/read-back and only when the DPI changed.
+pub fn run_deferred_button_intent_observe_dpi(
+    devices: &mut DeviceSession<'_>,
+    cursor: &mut impl ProfileCursor,
+    intent: &Intent,
+    source: &Device,
+    on_dpi_applied: impl FnMut(u16, String, u16),
+) -> Option<String> {
+    run_intent(
+        devices,
+        cursor,
+        intent,
+        crate::dpi_origin::Cause::UserCycled,
+        Some(source),
+        |_| {},
+        on_dpi_applied,
+    )
 }
 
 fn with_target_device<T>(
@@ -111,6 +131,7 @@ fn run_intent(
     cause: crate::dpi_origin::Cause,
     source: Option<&Device>,
     mut on_profile_applied: impl FnMut(&crate::profile::ApplyReport),
+    mut on_dpi_applied: impl FnMut(u16, String, u16),
 ) -> Option<String> {
     use Intent::{Teleport, Whiteboard, Knockback, Glance, Summon, Banish, Pin, Kill, Tether, Dial, Control, Echo, DpiSet, DpiCycle, ScrollStageCycle, GameMode, ProfileSwitch, ProfileCycle, LightingLayer, Undo};
 
@@ -142,6 +163,7 @@ fn run_intent(
                     // confirmation fires ONLY past the committed write (set is absolute — no prior
                     // read, so no old→new).
                     crate::confirm::dpi_unit(pid, &unit, u32::from(dpi), None);
+                    on_dpi_applied(pid, unit, dpi);
                     format!("DPI -> {dpi}")
                 }
                 Err(e) => format!("DPI set failed: {e}"),
@@ -174,6 +196,9 @@ fn run_intent(
                 Ok((pid, unit, cur, next)) => {
                     // the read-back gave us the prior DPI too — a true old→new confirmation.
                     crate::confirm::dpi_unit(pid, &unit, u32::from(next), Some(u32::from(cur)));
+                    if cur != next {
+                        on_dpi_applied(pid, unit, next);
+                    }
                     format!("DPI cycle {} -> {next}", dir.label())
                 }
                 Err(e) => format!("DPI cycle skipped ({e})"),

@@ -1395,6 +1395,79 @@ export component LightingPanel inherits VerticalLayout {
         caption: "paint it · or hand it to your games";
     }
     Divider {}
+    if root.has-target && State.selected-basilisk-dpi-feedback : VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout {
+            SectionTitle { text: "DPI FLASH"; }
+            Rectangle {}
+            Mono {
+                text: "Basilisk V3 X · saved profile stage colors · blank means no flash";
+                color: Theme.text-faint;
+                font-size: Theme.fs-small;
+                vertical-alignment: center;
+            }
+            Button {
+                text: State.dpi-feedback-colors-open ? "hide colors" : "set colors";
+                enabled: State.active-profile != "—";
+                clicked => { State.dpi-feedback-colors-open = !State.dpi-feedback-colors-open; }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            SubLabel { text: "DURATION"; width: 86px; }
+            Slider {
+                horizontal-stretch: 1; compact: true; minimum: 100; maximum: 5000;
+                value: State.dpi-feedback-duration-ms; step: 100; wheel: false;
+                changed(v) => { State.dpi-feedback-duration-ms = v; }
+                released(v) => { State.set-dpi-feedback-settings(v, State.dpi-feedback-brightness, State.dpi-feedback-saturation); }
+            }
+            Mono { text: round(State.dpi-feedback-duration-ms) + " ms"; width: 54px; color: Theme.text-mid; horizontal-alignment: right; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            SubLabel { text: "BRIGHTNESS"; width: 86px; }
+            Slider {
+                horizontal-stretch: 1; compact: true; minimum: 0; maximum: 100;
+                value: State.dpi-feedback-brightness; step: 5; wheel: false;
+                changed(v) => { State.dpi-feedback-brightness = v; }
+                released(v) => { State.set-dpi-feedback-settings(State.dpi-feedback-duration-ms, v, State.dpi-feedback-saturation); }
+            }
+            Mono { text: round(State.dpi-feedback-brightness) + "%"; width: 54px; color: Theme.text-mid; horizontal-alignment: right; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            SubLabel { text: "SATURATION"; width: 86px; }
+            Slider {
+                horizontal-stretch: 1; compact: true; minimum: 0; maximum: 200;
+                value: State.dpi-feedback-saturation; step: 5; wheel: false;
+                changed(v) => { State.dpi-feedback-saturation = v; }
+                released(v) => { State.set-dpi-feedback-settings(State.dpi-feedback-duration-ms, State.dpi-feedback-brightness, v); }
+            }
+            Mono { text: round(State.dpi-feedback-saturation) + "%"; width: 54px; color: Theme.text-mid; horizontal-alignment: right; }
+        }
+        if State.dpi-feedback-colors-open : VerticalLayout {
+            spacing: 8px;
+            if State.active-profile == "—" : Mono {
+                text: "activate a profile to save stage colors";
+                color: Theme.text-faint;
+            }
+            for stage in State.dpi-feedback-stages : HorizontalLayout {
+                spacing: 10px;
+                Mono { text: stage.label; width: 76px; color: Theme.text-dim; vertical-alignment: center; }
+                ColorPicker {
+                    horizontal-stretch: 1; label: "";
+                    hint: stage.color == "" ? "pick a color" : "";
+                    current: stage.swatch; value: stage.color; swatches: Palette.accent;
+                    pick(hex) => { State.set-dpi-feedback-stage(stage.dpi, hex); }
+                }
+            }
+            HorizontalLayout {
+                SubLabel { text: "PROFILE COLORS"; }
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "clear profile colors"; clicked => { State.reset-dpi-feedback-stages(); } }
+            }
+        }
+    }
     Rectangle { height: Theme.lead-in; }
 
     // Visitor ownership stays beside the subject; its frame follows the same arbiter claim.

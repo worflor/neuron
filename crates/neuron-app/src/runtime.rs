@@ -111,7 +111,77 @@ pub struct AnimStream {
     pub stop: Arc<AtomicBool>,
     pub fps: Arc<AtomicU32>,
     pub scene: Arc<Mutex<LocalSceneControl>>,
+    dpi_feedback: Arc<Mutex<Option<DpiFeedback>>>,
     pub finished: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy)]
+struct DpiFeedback {
+    color: Rgb,
+    duration: std::time::Duration,
+    brightness: u8,
+    saturation: u8,
+    started: Option<std::time::Instant>,
+}
+
+pub(crate) fn dpi_feedback_color(
+    dpi: u16,
+    profile_colors: &[neuron::profile::DpiFeedbackStage],
+) -> Option<Rgb> {
+    profile_colors.iter().find(|stage| stage.dpi == dpi)
+        .and_then(|stage| parse_dpi_feedback_rgb(&stage.color))
+}
+
+pub(crate) fn parse_dpi_feedback_rgb(hex: &str) -> Option<Rgb> {
+    let hex = hex.strip_prefix('#').unwrap_or(hex);
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) { return None; }
+    Some(Rgb::new(
+        u8::from_str_radix(&hex[0..2], 16).ok()?,
+        u8::from_str_radix(&hex[2..4], 16).ok()?,
+        u8::from_str_radix(&hex[4..6], 16).ok()?,
+    ))
+}
+
+fn blend_dpi_feedback(pixels: &mut [Rgb], feedback: &mut Option<DpiFeedback>, now: std::time::Instant) {
+    let Some(mut active) = *feedback else { return };
+    let started = *active.started.get_or_insert(now);
+    *feedback = Some(active);
+    let elapsed = now.saturating_duration_since(started);
+    if elapsed >= active.duration {
+        *feedback = None;
+        return;
+    }
+    let alpha = f32::from(active.brightness) / 100.0
+        * (1.0 - elapsed.as_secs_f32() / active.duration.as_secs_f32());
+    for pixel in pixels {
+        pixel.r = (f32::from(pixel.r) * (1.0 - alpha) + f32::from(active.color.r) * alpha).round() as u8;
+        pixel.g = (f32::from(pixel.g) * (1.0 - alpha) + f32::from(active.color.g) * alpha).round() as u8;
+        pixel.b = (f32::from(pixel.b) * (1.0 - alpha) + f32::from(active.color.b) * alpha).round() as u8;
+        *pixel = scale_dpi_saturation(*pixel, active.saturation);
+    }
+}
+
+fn scale_dpi_saturation(color: Rgb, saturation: u8) -> Rgb {
+    if saturation == 100 { return color; }
+    let [r, g, b] = [color.r, color.g, color.b].map(|channel| f32::from(channel) / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    if delta == 0.0 { return color; }
+    let hue = if max == r { ((g - b) / delta).rem_euclid(6.0) }
+        else if max == g { (b - r) / delta + 2.0 }
+        else { (r - g) / delta + 4.0 };
+    let scaled_saturation = (delta / max * f32::from(saturation.min(200)) / 100.0).clamp(0.0, 1.0);
+    let chroma = max * scaled_saturation;
+    let secondary = chroma * (1.0 - (hue.rem_euclid(2.0) - 1.0).abs());
+    let offset = max - chroma;
+    let (r, g, b) = match hue as u8 {
+        0 => (chroma, secondary, 0.0), 1 => (secondary, chroma, 0.0),
+        2 => (0.0, chroma, secondary), 3 => (0.0, secondary, chroma),
+        4 => (secondary, 0.0, chroma), _ => (chroma, 0.0, secondary),
+    };
+    let channel = |value: f32| ((value + offset) * 255.0).round() as u8;
+    Rgb::new(channel(r), channel(g), channel(b))
 }
 
 #[derive(Default)]
@@ -1136,6 +1206,7 @@ impl AppRuntime {
         // another board can never change THIS stream's speed.
         let fps_src = Arc::new(AtomicU32::new(self.light_fps.load(Ordering::Relaxed)));
         let scene = Arc::new(Mutex::new(LocalSceneControl::default()));
+        let dpi_feedback = Arc::new(Mutex::new(None));
         let finished = Arc::new(AtomicBool::new(false));
         self.anim.insert(
             unit.to_string(),
@@ -1144,11 +1215,13 @@ impl AppRuntime {
                 stop: stop.clone(),
                 fps: fps_src.clone(),
                 scene: scene.clone(),
+                dpi_feedback: dpi_feedback.clone(),
                 finished: finished.clone(),
             },
         );
         let unit = unit.to_string();
         let scene_control = scene;
+        let frame_dpi_feedback = dpi_feedback;
         // `on_done` (glue) is the SOLE cleanup authority: it removes this board's `anim` entry and
         // clears the "compositing" indicator. The worker returns its outcome and `done` calls
         // `on_done` exactly once — with the real error, a synthesized error on spawn refusal, or
@@ -1204,7 +1277,13 @@ impl AppRuntime {
                                     || fps_src.load(Ordering::Relaxed),
                                     |now, fps| {
                                         let cycle = neuron::pattern::quantized_time(now, fps);
-                                        live.render_cycle(cycle, now, cycle).map(|frame| frame.pixels.clone()).map_err(anyhow::Error::msg)
+                                        let mut pixels = live.render_cycle(cycle, now, cycle)
+                                            .map(|frame| frame.pixels.as_ref().to_vec())
+                                            .map_err(anyhow::Error::msg)?;
+                                        let mut feedback = frame_dpi_feedback.lock()
+                                            .map_err(|_| anyhow::anyhow!("DPI feedback control unavailable"))?;
+                                        blend_dpi_feedback(&mut pixels, &mut feedback, std::time::Instant::now());
+                                        Ok(pixels.into())
                                     },
                                     86_400,
                                     || {
@@ -1252,6 +1331,31 @@ impl AppRuntime {
         "compositing".into()
     }
 
+    pub(crate) fn flash_dpi_feedback(
+        &self,
+        pid: u16,
+        unit: &str,
+        color: Rgb,
+        duration_ms: u32,
+        brightness: u8,
+        saturation: u8,
+    ) -> Result<bool, String> {
+        if self.writes_paused() || crate::host::owns_surface(pid, unit) { return Ok(false); }
+        let Some(stream) = self.anim.get(unit) else { return Ok(false) };
+        if stream.target_pid != pid || stream.stop.load(Ordering::SeqCst)
+            || stream.finished.load(Ordering::Acquire) { return Ok(false); }
+        let mut feedback = stream.dpi_feedback.lock()
+            .map_err(|_| "DPI feedback control unavailable".to_string())?;
+        *feedback = Some(DpiFeedback {
+            color,
+            duration: std::time::Duration::from_millis(u64::from(duration_ms.clamp(100, 5_000))),
+            brightness: brightness.min(100),
+            saturation: saturation.min(200),
+            started: None,
+        });
+        Ok(true)
+    }
+
     /// Stop ONE board's lighting stream (the board the GUI is acting on). Others keep streaming —
     /// including an identical twin on the same pid (`unit` addresses the one physical board).
     pub fn stop_animation(&mut self, pid: u16, unit: &str) {
@@ -1286,6 +1390,7 @@ impl AppRuntime {
             target_pid: handle.target().pid,
             stop: Arc::new(AtomicBool::new(false)), fps: Arc::new(AtomicU32::new(30)),
             scene: Arc::new(Mutex::new(LocalSceneControl { handle: Some(handle), pending: None })),
+            dpi_feedback: Arc::new(Mutex::new(None)),
             finished: Arc::new(AtomicBool::new(true)),
         });
     }
@@ -2592,6 +2697,19 @@ pub fn save_profile_from_devices_target(
         );
         (profile, None)
     };
+    // Capturing over an existing profile must retain its per-stage DPI flash colours. Device
+    // capture cannot read these software-only settings back from the mouse.
+    match std::fs::symlink_metadata(neuron::profile::Profile::path(name)) {
+        Ok(_) => match neuron::profile::Profile::load(name) {
+            Ok(existing) if existing.name == name => {
+                p.dpi_feedback = existing.dpi_feedback;
+            }
+            Ok(_) => return (false, format!("save failed: existing profile name does not match '{name}'")),
+            Err(error) => return (false, format!("save failed: existing profile could not be loaded: {error}")),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return (false, format!("save failed: existing profile could not be inspected: {error}")),
+    }
     use neuron::registry::Capability;
     let selected_has = |cap: Capability| {
         selected_def.as_ref().map_or_else(
@@ -2892,7 +3010,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let fps = Arc::new(AtomicU32::new(30));
         let scene = Arc::new(Mutex::new(LocalSceneControl { handle: Some(handle), pending: None }));
-        rt.anim.insert("fixture-unit".into(), AnimStream { target_pid: 0x0226, stop: stop.clone(), fps: fps.clone(), scene: scene.clone(), finished: Arc::new(AtomicBool::new(false)) });
+        rt.anim.insert("fixture-unit".into(), AnimStream { target_pid: 0x0226, stop: stop.clone(), fps: fps.clone(), scene: scene.clone(), dpi_feedback: Arc::new(Mutex::new(None)), finished: Arc::new(AtomicBool::new(false)) });
         for blue in 1..100 {
             let defs = vec![neuron::pattern::LayerDef { spectrum: neuron::spectrum::Spectrum::solid(Rgb::new(0, 0, blue)), ..Default::default() }];
             assert_eq!(rt.start_layers(defs, 0x0226, "fixture-unit", neuron::pattern::TransitionHint::Edit, |_, _| panic!("ordinary update started a worker")), "compositing");

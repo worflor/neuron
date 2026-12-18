@@ -81,6 +81,15 @@ pub struct Prefs {
     /// Default is the stock phosphor `4af2b0`.
     #[serde(default = "default_accent")]
     pub ui_accent: String,
+    /// Duration of the DPI-stage feedback overlay in milliseconds (100..=5000).
+    #[serde(default = "default_dpi_feedback_duration_ms")]
+    pub dpi_feedback_duration_ms: u32,
+    /// Maximum DPI-stage feedback overlay strength as a percent (0..=100).
+    #[serde(default = "default_dpi_feedback_brightness")]
+    pub dpi_feedback_brightness: u8,
+    /// DPI-stage feedback colour saturation as a percent (0..=200).
+    #[serde(default = "default_dpi_feedback_saturation")]
+    pub dpi_feedback_saturation: u8,
     /// The weave accent (hex RRGGBB, no '#') — the colour the spellweaving cast filament, glyph ink
     /// and radial sigils paint with. Kept separate from the UI accent so the cast can read as its own
     /// instrument. Default matches the UI phosphor (`4af2b0`).
@@ -332,6 +341,10 @@ fn default_accent() -> String {
     "4af2b0".to_string()
 }
 
+fn default_dpi_feedback_duration_ms() -> u32 { 650 }
+fn default_dpi_feedback_brightness() -> u8 { 100 }
+fn default_dpi_feedback_saturation() -> u8 { 100 }
+
 /// The house spellweaving material — Directed Intent.
 fn default_material() -> String {
     "directed-intent".to_string()
@@ -404,6 +417,9 @@ impl Default for Prefs {
         Prefs {
             start_minimized: true,
             ui_accent: default_accent(),
+            dpi_feedback_duration_ms: default_dpi_feedback_duration_ms(),
+            dpi_feedback_brightness: default_dpi_feedback_brightness(),
+            dpi_feedback_saturation: default_dpi_feedback_saturation(),
             weave_accent: default_accent(),
             weave_material: default_material(),
             typeface: default_typeface(),
@@ -504,6 +520,9 @@ impl Prefs {
         }
         salvage!("start_minimized", start_minimized);
         salvage!("ui_accent", ui_accent);
+        salvage!("dpi_feedback_duration_ms", dpi_feedback_duration_ms);
+        salvage!("dpi_feedback_brightness", dpi_feedback_brightness);
+        salvage!("dpi_feedback_saturation", dpi_feedback_saturation);
         salvage!("weave_accent", weave_accent);
         salvage!("weave_material", weave_material);
         salvage!("typeface", typeface);
@@ -747,6 +766,32 @@ pub fn normalize_hex(s: &str) -> String {
         t.to_ascii_lowercase()
     } else {
         default_accent()
+    }
+}
+
+/// Saved DPI-stage feedback settings: duration in milliseconds, brightness, and saturation.
+pub fn dpi_feedback_settings() -> (u32, u8, u8) {
+    let prefs = Prefs::load();
+    (
+        prefs.dpi_feedback_duration_ms.clamp(100, 5_000),
+        prefs.dpi_feedback_brightness.min(100),
+        prefs.dpi_feedback_saturation.min(200),
+    )
+}
+
+/// Persist DPI-stage feedback settings, clamped to the supported UI ranges.
+pub fn set_dpi_feedback_settings(duration_ms: u32, brightness: u8, saturation: u8) -> String {
+    let duration_ms = duration_ms.clamp(100, 5_000);
+    let brightness = brightness.min(100);
+    let saturation = saturation.min(200);
+    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut prefs = Prefs::load();
+    prefs.dpi_feedback_duration_ms = duration_ms;
+    prefs.dpi_feedback_brightness = brightness;
+    prefs.dpi_feedback_saturation = saturation;
+    match prefs.save() {
+        Ok(()) => format!("DPI feedback saved · {duration_ms} ms · {brightness}% brightness · {saturation}% saturation"),
+        Err(error) => format!("DPI feedback settings not saved: {error}"),
     }
 }
 
@@ -1629,6 +1674,9 @@ mod tests {
         let want = Prefs {
             start_minimized: !d.start_minimized,
             ui_accent: "ff0000".into(),
+            dpi_feedback_duration_ms: 1_250,
+            dpi_feedback_brightness: 75,
+            dpi_feedback_saturation: 150,
             weave_accent: "00ff00".into(),
             weave_material: "test-mat".into(),
             typeface: "classic".into(),

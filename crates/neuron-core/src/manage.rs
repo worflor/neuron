@@ -389,6 +389,9 @@ pub fn apply_feel_set(cfg: &mut crate::feel::FeelConfig, set: FeelSet) -> Result
 pub const APP_PREF_KINDS: &[(&str, &str)] = &[
     ("start_minimized", "bool"),
     ("ui_accent", "string"),
+    ("dpi_feedback_duration_ms", "int"),
+    ("dpi_feedback_brightness", "int"),
+    ("dpi_feedback_saturation", "int"),
     ("weave_accent", "string"),
     ("weave_material", "string"),
     ("typeface", "string"),

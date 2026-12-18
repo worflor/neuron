@@ -21,7 +21,7 @@ use crate::mic;
 use crate::migrate;
 use crate::runtime::{self, AppRuntime};
 use crate::ui::{
-    AppRuleRow, AppWindow, BadgeView, BeaconMacro, ChromaDeviceRow, ChromaStreamRow, CheckCell, CheckLine, ClipboardOperationRow, ClipboardVariable, DeviceRow, DiagRow, EffectParam,
+    AppRuleRow, AppWindow, BadgeView, BeaconMacro, ChromaDeviceRow, ChromaStreamRow, CheckCell, CheckLine, ClipboardOperationRow, ClipboardVariable, DeviceRow, DiagRow, DpiFeedbackStageRow, EffectParam,
     EffectRow, EffectTileMeta, GlyphChip, ImportLine, KnobRow, LightingLayerChoice, LightingPresetChoice, MacroBlock, MacroCard, MaterialCard, OrganRow,
     PingKind, PocketCard, ProfileRow, RadialSector, RhythmBindRow, RuleRow, SpectrumFrame, GradientPreset, PairChip,
     SpectrumStop, LightingStackRow,
@@ -2293,12 +2293,74 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_apply_dpi(move |v| {
+            let requested = v as u16;
+            let feedback_target = w.upgrade().and_then(|app| selected_basilisk_dpi_feedback_target(&app.global::<State>()));
             submit_status_io(
                 &w,
                 &sh,
-                move |t| runtime::apply_dpi_target(&t, v as u16),
-                |_app, _sh, _target, msg| msg,
+                move |t| runtime::apply_dpi_target(&t, requested),
+                move |app, sh, target, msg| {
+                    let feedback_target = feedback_target.filter(|(pid, unit, _)| *pid == target.pid && unit == &target.unit);
+                    flash_dpi_feedback_after_apply(app, &app.global::<State>(), sh, feedback_target, requested, msg.starts_with("DPI -> "));
+                    msg
+                },
             );
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_dpi_feedback_settings(move |duration_ms, brightness, saturation| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_dpi_feedback_settings(
+                    duration_ms.round().clamp(100.0, 5_000.0) as u32,
+                    brightness.round().clamp(0.0, 100.0) as u8,
+                    saturation.round().clamp(0.0, 200.0) as u8,
+                );
+                let (duration_ms, brightness, saturation) = crate::prefs::dpi_feedback_settings();
+                let st = app.global::<State>();
+                st.set_dpi_feedback_duration_ms(duration_ms as f32);
+                st.set_dpi_feedback_brightness(f32::from(brightness));
+                st.set_dpi_feedback_saturation(f32::from(saturation));
+                st.set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_dpi_feedback_stage(move |dpi, color| {
+            if let Some(app) = w.upgrade() {
+                let st = app.global::<State>();
+                let name = st.get_active_profile().to_string();
+                let result = if name.is_empty() || name == "—" {
+                    Err("activate a profile before saving DPI stage colors".to_string())
+                } else {
+                    u16::try_from(dpi).map_err(|_| "invalid DPI stage".to_string()).and_then(|stage| {
+                        neuron::profile::Profile::set_dpi_feedback_stage(&name, stage, Some(color.as_str()))
+                            .map(|_| format!("saved {stage} DPI flash color in '{name}'"))
+                    })
+                };
+                match result {
+                    Ok(message) => { sync_dpi_feedback_stage_rows(&st); st.set_status_line(message.into()); }
+                    Err(error) => st.set_status_line(error.into()),
+                }
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_reset_dpi_feedback_stages(move || {
+            if let Some(app) = w.upgrade() {
+                let st = app.global::<State>();
+                let name = st.get_active_profile().to_string();
+                if name.is_empty() || name == "—" {
+                    st.set_status_line("activate a profile before clearing DPI stage colors".into());
+                } else {
+                    match neuron::profile::Profile::clear_dpi_feedback(&name) {
+                        Ok(_) => { sync_dpi_feedback_stage_rows(&st); st.set_status_line(format!("cleared DPI stage colors in '{name}'").into()); }
+                        Err(error) => st.set_status_line(format!("DPI feedback colors not cleared: {error}").into()),
+                    }
+                }
+            }
         });
     });
     // polling gets its own handler: the device returns the SNAPPED rate, and the control settles
@@ -2389,6 +2451,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 s.rt.persist = persist;
                 s.rt.target()
             };
+            let feedback_target = selected_basilisk_dpi_feedback_target(&st);
+            let requested_dpi = req.dpi;
             let applied = target.clone();
             let w2 = w.clone();
             if let Err(e) = runtime::submit_device_io(
@@ -2405,6 +2469,14 @@ pub fn install(app: &AppWindow) -> SharedRt {
                                 .as_ref().is_some_and(|sh| applied.is_selected_in(&sh.borrow().rt)))
                         }) {
                             st.set_polling_hz(a as f32);
+                        }
+                        if let Some(dpi) = requested_dpi {
+                            let feedback_target = feedback_target.filter(|(pid, unit, _)| *pid == applied.pid && unit == &applied.unit);
+                            if let Some(sh) = UI_SHARED.with(|s| s.borrow().clone()) {
+                                flash_dpi_feedback_after_apply(
+                                    &app, &st, &sh, feedback_target, dpi, res.summary.contains("DPI -> "),
+                                );
+                            }
                         }
                         st.set_status_line(res.summary.into());
                         // re-seed the rows from the device so the readouts match what was just committed.
@@ -4762,6 +4834,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                                     let loaded_lighting =
                                         if let Ok(p) = neuron::profile::Profile::load(&applied.name) {
                                             st.set_active_profile(applied.name.clone().into());
+                                            sync_dpi_feedback_stage_rows(&st);
                                             // the profile's binds sidecar is only in scope
                                             // while it is active — re-read the spine.
                                             crate::dispatch::request_reload();
@@ -4769,6 +4842,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                                         } else {
                                             neuron::profile::set_active("");
                                             st.set_active_profile("\u{2014}".into());
+                                            sync_dpi_feedback_stage_rows(&st);
                                             crate::dispatch::request_reload();
                                             None
                                         };
@@ -4931,6 +5005,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 // a deleted ACTIVE profile must drop the header pill to none.
                 let active = sh.borrow().rt.active_profile.clone();
                 st.set_active_profile(active.into());
+                sync_dpi_feedback_stage_rows(&st);
                 // its binds sidecar went with it (Profile::delete owns both files) — re-read.
                 crate::dispatch::request_reload();
                 st.set_status_line(msg.into());
@@ -4986,6 +5061,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 let st = app.global::<State>();
                 let active = sh.borrow().rt.active_profile.clone();
                 st.set_active_profile(active.into());
+                sync_dpi_feedback_stage_rows(&st);
                 st.set_status_line(msg.into());
             }
         });
@@ -7176,6 +7252,10 @@ pub fn install(app: &AppWindow) -> SharedRt {
     {
         let ui = crate::prefs::ui_accent();
         let weave = crate::prefs::weave_accent();
+        let (duration_ms, brightness, saturation) = crate::prefs::dpi_feedback_settings();
+        st.set_dpi_feedback_duration_ms(duration_ms as f32);
+        st.set_dpi_feedback_brightness(f32::from(brightness));
+        st.set_dpi_feedback_saturation(f32::from(saturation));
         app.global::<Theme>().set_accent(accent_color(&ui));
         app.global::<Theme>().set_typeface(crate::prefs::typeface().into());
         sync_ui_accent_contrast(&st, &ui);
@@ -7495,6 +7575,39 @@ fn sync_stage_nums(st: &State) {
     st.set_dpi_stages_valid(parsed.valid);
     st.set_dpi_stages_note(parsed.note.into());
     st.set_dpi_stage_nums(ModelRc::new(VecModel::from(nums)));
+    sync_dpi_feedback_stage_rows(st);
+}
+
+fn active_dpi_feedback_colors(st: &State) -> Vec<neuron::profile::DpiFeedbackStage> {
+    let name = st.get_active_profile().to_string();
+    if name.is_empty() || name == "—" { return Vec::new(); }
+    match neuron::profile::Profile::load(&name) {
+        Ok(profile) if profile.name == name => profile.dpi_feedback,
+        Ok(_) => { st.set_status_line(format!("DPI feedback profile name mismatch: {name}").into()); Vec::new() }
+        Err(error) => { st.set_status_line(format!("DPI feedback profile unavailable: {error}").into()); Vec::new() }
+    }
+}
+
+fn dpi_feedback_color_for_state(st: &State, dpi: u16) -> Option<Rgb> {
+    crate::runtime::dpi_feedback_color(dpi, &active_dpi_feedback_colors(st))
+}
+
+fn sync_dpi_feedback_stage_rows(st: &State) {
+    let stages = parse_dpi_stage_editor(st.get_dpi_stages().as_str()).nums
+        .into_iter().filter_map(|stage| u16::try_from(stage).ok()).collect::<Vec<_>>();
+    let profile_colors = active_dpi_feedback_colors(st);
+    let rows = stages.iter().map(|&dpi| {
+        let hex = profile_colors.iter().find(|stage| stage.dpi == dpi)
+            .and_then(|stage| crate::runtime::parse_dpi_feedback_rgb(&stage.color))
+            .map(|color| format!("{:02x}{:02x}{:02x}", color.r, color.g, color.b)).unwrap_or_default();
+        DpiFeedbackStageRow {
+            dpi: i32::from(dpi),
+            label: format!("{dpi} DPI{}", if hex.is_empty() { " · off" } else { "" }).into(),
+            color: hex.clone().into(),
+            swatch: if hex.is_empty() { slint::Color::from_rgb_u8(0, 0, 0) } else { accent_color(&hex) },
+        }
+    }).collect::<Vec<_>>();
+    update_value_model(st.get_dpi_feedback_stages(), rows, |model| st.set_dpi_feedback_stages(model));
 }
 
 /// Stamp the FEEL deck's dirty-tracking baselines to the CURRENT draft values. Called on every seed
@@ -7977,6 +8090,83 @@ fn bind(app: &AppWindow, shared: &SharedRt, f: impl FnOnce(&AppWindow, &SharedRt
     f(app, shared);
 }
 
+fn selected_basilisk_dpi_feedback_target(st: &State) -> Option<(u16, String, Option<u16>)> {
+    let idx = st.get_selected_device();
+    if idx < 0 { return None; }
+    st.get_devices().row_data(idx as usize).and_then(|row| {
+        let pid = u16::from_str_radix(row.pid.as_str(), 16).ok()?;
+        (pid == 0x00b9 && row.cap_light
+            && row.name.to_lowercase().contains("basilisk v3 x hyperspeed"))
+            .then(|| (pid, row.id.to_string(), row.dpi.trim().parse::<u16>().ok()))
+    })
+}
+
+fn flash_dpi_feedback_on_scene(
+    app: &AppWindow,
+    st: &State,
+    sh: &SharedRt,
+    pid: u16,
+    unit: &str,
+    color: Rgb,
+) {
+    if st.get_writes_paused() || neuron::writes::writes_paused() {
+        st.set_status_line("DPI feedback unavailable: writes are paused".into());
+        return;
+    }
+    if HOST_SWITCH_PENDING.load(std::sync::atomic::Ordering::Acquire) {
+        st.set_status_line("DPI feedback unavailable: lighting ownership handoff pending".into());
+        return;
+    }
+    if crate::host::owns_surface(pid, unit) {
+        st.set_status_line("DPI feedback unavailable: lighting is owned by a host".into());
+        return;
+    }
+    let (selected, has_scene) = {
+        let s = sh.borrow();
+        (s.rt.selected_pid == pid && s.rt.selected_unit == unit,
+         s.light_scene_set || !s.light_layers.is_empty())
+    };
+    if !selected {
+        st.set_status_line("DPI feedback unavailable: Basilisk is no longer selected".into());
+        return;
+    }
+    let (duration_ms, brightness, saturation) = crate::prefs::dpi_feedback_settings();
+    match sh.borrow().rt.flash_dpi_feedback(pid, unit, color, duration_ms, brightness, saturation) {
+        Ok(true) => return,
+        Err(error) => { st.set_status_line(format!("DPI feedback unavailable: {error}").into()); return; }
+        Ok(false) if !has_scene => {
+            st.set_status_line("DPI feedback unavailable: no lighting scene to resume".into());
+            return;
+        }
+        Ok(false) => {}
+    }
+    let status = apply_current_lighting(app, sh);
+    if status != "compositing" {
+        st.set_status_line(format!("DPI feedback unavailable: {status}").into());
+        return;
+    }
+    match sh.borrow().rt.flash_dpi_feedback(pid, unit, color, duration_ms, brightness, saturation) {
+        Ok(true) => {}
+        Ok(false) => st.set_status_line("DPI feedback unavailable: local lighting stream did not start".into()),
+        Err(error) => st.set_status_line(format!("DPI feedback unavailable: {error}").into()),
+    }
+}
+
+fn flash_dpi_feedback_after_apply(
+    app: &AppWindow,
+    st: &State,
+    sh: &SharedRt,
+    target: Option<(u16, String, Option<u16>)>,
+    requested: u16,
+    applied: bool,
+) {
+    let Some((pid, unit, previous)) = target else { return };
+    if !applied || previous == Some(requested) { return; }
+    if let Some(color) = dpi_feedback_color_for_state(st, requested) {
+        flash_dpi_feedback_on_scene(app, st, sh, pid, &unit, color);
+    }
+}
+
 /// Run a device write off the UI thread, surface its status line, and refresh device rows.
 fn submit_status_io<T: Send + 'static>(
     w: &slint::Weak<AppWindow>,
@@ -8120,6 +8310,7 @@ pub fn note_live_profile(app: &AppWindow, name: &str) {
     let changed = st.get_active_profile() != name;
     if changed {
         st.set_active_profile(name.into());
+        sync_dpi_feedback_stage_rows(&st);
         // a live bound ProfileSwitch/Cycle changed the active profile — same reason as the manual
         // apply path: the rules behind an open inline editor may no longer line up, so close it.
         // Guarded by the actual-change check so a per-tick status repost never closes the editor.
@@ -8146,6 +8337,7 @@ pub fn note_live_profile(app: &AppWindow, name: &str) {
     let Ok(loaded) = neuron::profile::Profile::load(name) else {
         neuron::profile::set_active("");
         st.set_active_profile("\u{2014}".into());
+        sync_dpi_feedback_stage_rows(&st);
         st.set_disable_alt_tab(false);
         st.set_disable_win(false);
         st.set_disable_alt_f4(false);
@@ -8375,6 +8567,7 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
         st.set_sel_can_dpi(false);
         st.set_sel_can_poll(false);
         st.set_sel_can_light(false); // nothing selected → LIGHTING shows its "no device" empty state
+        st.set_selected_basilisk_dpi_feedback(false);
         st.set_sel_can_bright_set(false); // and the FEEL brightness fader (the WRITE gate) goes too
         st.set_sel_can_scroll(false);
         st.set_sel_can_store(false);
@@ -8424,6 +8617,9 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
     // per-device plate readout and the hyperpoll gate. Audio endpoints have an empty pid → 0, and
     // they're never plate/hyperpoll-capable anyway.
     let pid = u16::from_str_radix(row.pid.as_str(), 16).unwrap_or(0);
+    st.set_selected_basilisk_dpi_feedback(
+        pid == 0x00b9 && row.cap_light && row.name.to_lowercase().contains("basilisk v3 x hyperspeed"),
+    );
     // MECHANICAL ADVANTAGES gate: Snap Tap belongs to a capable keyboard and the DEVICE panel tunes
     // one device at a time — so the section shows ONLY when THIS selected device can do it. A capable
     // board connected but not selected must never surface Snap Tap under a mouse (or any other device).
@@ -8818,6 +9014,9 @@ fn load_macro_into_editor(app: &AppWindow, id: &str) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Observed {
     Dpi(u32),
+    DpiOnUnit { dpi: u32, unit: String },
+    /// A DPI value verified by a local write; still flash if a scan already updated the row.
+    DpiAppliedOnUnit { dpi: u32, unit: String },
     /// The swappable side plate's resolved label ("12-button", "detached", …).
     Plate(String),
 }
@@ -8856,24 +9055,41 @@ pub fn apply_observation(app: &AppWindow, pid: u16, obs: Observed) {
     use slint::Model;
     let st = app.global::<State>();
     let rows = st.get_devices();
+    let target_unit = match &obs {
+        Observed::DpiOnUnit { unit, .. } | Observed::DpiAppliedOnUnit { unit, .. } => Some(unit.as_str()),
+        _ => None,
+    };
     for i in 0..rows.row_count() {
         let Some(mut row) = rows.row_data(i) else { continue };
-        if u16::from_str_radix(row.pid.as_str(), 16).ok() != Some(pid) {
+        if u16::from_str_radix(row.pid.as_str(), 16).ok() != Some(pid)
+            || target_unit.is_some_and(|unit| row.id != unit)
+        {
             continue;
         }
         let selected = st.get_selected_device() == i as i32;
         match &obs {
-            Observed::Dpi(dpi) => {
+            Observed::Dpi(dpi) | Observed::DpiOnUnit { dpi, .. } | Observed::DpiAppliedOnUnit { dpi, .. } => {
                 let text: slint::SharedString = format!("{dpi}").into();
-                if !row.cap_dpi || row.dpi == text {
+                let locally_applied = matches!(&obs, Observed::DpiAppliedOnUnit { .. });
+                if !row.cap_dpi || (row.dpi == text && !locally_applied) {
                     continue; // not this row's business, or already current — no repaint
                 }
                 let was = row.dpi.clone();
-                row.dpi = text;
-                rows.set_row_data(i, row);
+                let feedback_target = selected && target_unit.is_some() && pid == 0x00b9
+                    && row.cap_light && row.name.to_lowercase().contains("basilisk v3 x hyperspeed");
+                let row_unit = row.id.to_string();
+                if row.dpi != text {
+                    row.dpi = text;
+                    rows.set_row_data(i, row);
+                }
                 // Only the SELECTED row owns the editable fader, and only an untouched draft follows.
                 if selected && was.trim().parse::<f32>().ok() == Some(st.get_dpi()) {
                     st.set_dpi(*dpi as f32);
+                }
+                if feedback_target {
+                    if let Some(color) = dpi_feedback_color_for_state(&st, (*dpi).min(u32::from(DPI_MAX)) as u16) {
+                        with_shared(|sh| flash_dpi_feedback_on_scene(app, &st, sh, pid, &row_unit, color));
+                    }
                 }
             }
             Observed::Plate(label) => {
@@ -9781,6 +9997,8 @@ pub fn refresh_profiles(app: &AppWindow, sh: &SharedRt) {
     st.set_profile_names(ModelRc::new(VecModel::from(names)));
     refresh_active_apply(&st);
     drop(s);
+    st.set_active_profile(active.into());
+    sync_dpi_feedback_stage_rows(&st);
     // seed the low-friction save name (a device page write already told us what we're tuning —
     // never make the user re-type it) from the focused app, else a value descriptor.
     let focused = st.get_focused_app().to_string();

@@ -1231,7 +1231,21 @@ fn fulfill_button(pid: u16, path: &DevicePath, intent: neuron::action::Intent) {
     }
     let mut devices = neuron::device::DeviceSession::new(&reg);
     let mut cursor = neuron::intent::ProcessProfileCursor;
-    if let Some(msg) = neuron::intent::run_deferred_button_intent(&mut devices, &mut cursor, &intent, &d) {
+    if let Some(msg) = neuron::intent::run_deferred_button_intent_observe_dpi(
+        &mut devices,
+        &mut cursor,
+        &intent,
+        &d,
+        |dpi_pid, unit, dpi| {
+            crate::glue::post_observation(
+                dpi_pid,
+                crate::glue::Observed::DpiAppliedOnUnit {
+                    dpi: u32::from(dpi),
+                    unit,
+                },
+            );
+        },
+    ) {
         let failed = msg.contains("skipped") || msg.contains("failed");
         crate::flight::trace(
             "button",
@@ -1430,7 +1444,12 @@ fn flush_batch(pid: u16, unit: &str, b: Batch) {
             }
             // A wake sync is silent as a NOTIFICATION, never as a fact: the view must still show
             // what the device came back holding.
-            crate::glue::post_observation(pid, crate::glue::Observed::Dpi(v));
+            let observation = if unit.is_empty() {
+                crate::glue::Observed::Dpi(v)
+            } else {
+                crate::glue::Observed::DpiOnUnit { dpi: v, unit: unit.to_string() }
+            };
+            crate::glue::post_observation(pid, observation);
         }
         if let Some((_, v)) = b.scroll {
             neuron::confirm::prime_scroll(pid, v);
@@ -1451,7 +1470,12 @@ fn flush_batch(pid: u16, unit: &str, b: Batch) {
             } else {
                 neuron::confirm::observe_dpi_unit(pid, unit, v);
             }
-            crate::glue::post_observation(pid, crate::glue::Observed::Dpi(v));
+            let observation = if unit.is_empty() {
+                crate::glue::Observed::Dpi(v)
+            } else {
+                crate::glue::Observed::DpiOnUnit { dpi: v, unit: unit.to_string() }
+            };
+            crate::glue::post_observation(pid, observation);
         }
         if let Some((_, v)) = b.scroll {
             // An unreadable count (asleep link) still cards the stage, on a track that ends at it.

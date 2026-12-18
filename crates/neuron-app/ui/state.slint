@@ -19,7 +19,7 @@ import {
     PocketCard, ClipboardVariable, ClipboardOperationRow, BeaconMacro, RhythmBindRow, MacroBlock, MacroCard, EffectTileMeta, EffectParam,
     SpectrumStop, SpectrumFrame, GradientPreset, PairChip, AssistOffer, StopDoubt, PaletteChip,
     ChromaLabCell, ChromaLabSwatch, ChromaLabStrip, ChromaLabTemplate, ChromaLabMark, ChromaLabScene,
-    LightingLayerChoice, LightingPresetChoice, NoteRow, NoteMedia
+    LightingLayerChoice, LightingPresetChoice, NoteRow, NoteMedia, DpiFeedbackStageRow
 } from "models.slint";
 
 export global State {
@@ -117,6 +117,7 @@ export global State {
     in-out property <bool> sel-can-dpi: false;
     in-out property <bool> sel-can-poll: false;
     in-out property <bool> sel-can-light: false;
+    in-out property <bool> selected-basilisk-dpi-feedback: false;
     in-out property <bool> sel-can-bright-set: false;
     in-out property <bool> sel-can-scroll: false;
     in-out property <bool> sel-can-store: false;
@@ -336,6 +337,14 @@ export global State {
     in-out property <string> effect-renaming;        // tile slug of the saved effect being renamed
     callback rename-user-effect(string, string);     // (tile slug, new name)
     in-out property <[EffectTileMeta]> light-user-tiles; // YOUR-EFFECTS shelf — saved by the user
+    in-out property <float> dpi-feedback-duration-ms: 650;
+    in-out property <float> dpi-feedback-brightness: 100;
+    in-out property <float> dpi-feedback-saturation: 100;
+    in-out property <[DpiFeedbackStageRow]> dpi-feedback-stages;
+    in-out property <bool> dpi-feedback-colors-open: false;
+    callback set-dpi-feedback-settings(float, float, float);
+    callback set-dpi-feedback-stage(int, string);
+    callback reset-dpi-feedback-stages();
 
     // ── Lighting UNIFIED SURFACE — the render-first, tile-driven page ─────
     // ONE grid of live-preview tiles (effects AND data modes together); picking one plays it on the

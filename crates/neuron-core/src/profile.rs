@@ -28,6 +28,9 @@ pub struct Profile {
     /// the full DPI stage list (e.g. [800, 16000]) — what you cycle through, not just active.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dpi_stages: Vec<u16>,
+    /// Optional per-stage feedback colours (bare RRGGBB), used by the app's DPI-change flash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dpi_feedback: Vec<DpiFeedbackStage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polling_hz: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,6 +69,12 @@ pub struct Profile {
     /// profile field — the Key Guard's fourth toggle, captured and applied like the rest.
     #[serde(default, skip_serializing_if = "is_false")]
     pub disable_alt_esc: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DpiFeedbackStage {
+    pub dpi: u16,
+    pub color: String,
 }
 
 /// serde `skip_serializing_if` helper: omit a `false` bool so a profile that doesn't set a
@@ -443,6 +452,56 @@ impl Profile {
         self.save_unlocked()
     }
 
+    /// Replace or clear one profile's DPI-stage feedback colour without disturbing its other data.
+    pub fn set_dpi_feedback_stage(
+        name: &str,
+        dpi: u16,
+        color: Option<&str>,
+    ) -> Result<Profile, String> {
+        if let Some(why) = name_conflict(name) {
+            return Err(why);
+        }
+        if dpi == 0 {
+            return Err("DPI feedback stage must be greater than zero".into());
+        }
+        if let Some(value) = color {
+            let value = value.strip_prefix('#').unwrap_or(value);
+            if value.len() != 6 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("DPI feedback colour must be six hexadecimal digits".into());
+            }
+        }
+        let _lifecycle = lock_and_recover().map_err(|e| format!("profile recovery: {e}"))?;
+        let mut profile = Self::load(name).map_err(|error| error.to_string())?;
+        if profile.name != name {
+            return Err(format!("profile '{name}' does not match its saved name"));
+        }
+        profile.dpi_feedback.retain(|stage| stage.dpi != dpi);
+        if let Some(color) = color {
+            profile.dpi_feedback.push(DpiFeedbackStage {
+                dpi,
+                color: color.trim_start_matches('#').to_ascii_lowercase(),
+            });
+        }
+        profile.dpi_feedback.sort_by_key(|stage| stage.dpi);
+        profile.save_unlocked()?;
+        Ok(profile)
+    }
+
+    /// Clear the per-stage feedback colours while preserving all other profile settings.
+    pub fn clear_dpi_feedback(name: &str) -> Result<Profile, String> {
+        if let Some(why) = name_conflict(name) {
+            return Err(why);
+        }
+        let _lifecycle = lock_and_recover().map_err(|e| format!("profile recovery: {e}"))?;
+        let mut profile = Self::load(name).map_err(|error| error.to_string())?;
+        if profile.name != name {
+            return Err(format!("profile '{name}' does not match its saved name"));
+        }
+        profile.dpi_feedback.clear();
+        profile.save_unlocked()?;
+        Ok(profile)
+    }
+
     fn save_unlocked(&self) -> Result<(), String> {
         std::fs::create_dir_all(profiles_dir()).map_err(|e| e.to_string())?;
         let s = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
@@ -464,6 +523,7 @@ impl Profile {
     pub fn is_empty(&self) -> bool {
         self.dpi.is_none()
             && self.dpi_stages.is_empty()
+            && self.dpi_feedback.is_empty()
             && self.polling_hz.is_none()
             && self.brightness.is_none()
             && self.lighting.is_empty()
@@ -524,6 +584,9 @@ impl Profile {
             parts.push(format!("dpi[{}]", s.join("/")));
         } else if let Some(d) = self.dpi {
             parts.push(format!("dpi {d}"));
+        }
+        if !self.dpi_feedback.is_empty() {
+            parts.push(format!("dpi-flash {} colors", self.dpi_feedback.len()));
         }
         if let Some(p) = self.polling_hz {
             parts.push(format!("{p}Hz"));
