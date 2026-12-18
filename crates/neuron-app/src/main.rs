@@ -76,6 +76,7 @@ mod undo;
 mod updater;
 mod shutdown;
 mod teleport;
+mod tour;
 mod tray;
 // Slint expands this module from generated Rust outside our source lint policy.
 #[allow(warnings, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)]
@@ -192,6 +193,41 @@ fn status_kind(text: &str) -> &'static str {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn should_raise_priority_class(class: u32) -> bool {
+    // Windows BELOW_NORMAL_PRIORITY_CLASS (0x4000) and IDLE_PRIORITY_CLASS (0x0040)
+    matches!(class, 0x0000_4000 | 0x0000_0040)
+}
+
+#[cfg(windows)]
+fn normalize_process_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetPriorityClass, ProcessMemoryPriority, SetPriorityClass,
+        SetProcessInformation, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL,
+        NORMAL_PRIORITY_CLASS,
+    };
+    // SAFETY: `GetCurrentProcess` returns the current process pseudo-handle and the
+    // priority-class/memory-priority APIs copy plain scalar arguments by value/reference.
+    unsafe {
+        let proc = GetCurrentProcess();
+        let class = GetPriorityClass(proc);
+        if should_raise_priority_class(class)
+            && SetPriorityClass(proc, NORMAL_PRIORITY_CLASS) != 0
+        {
+            flight::trace("life", "raised process priority from below-normal to normal", 0);
+        }
+        let mem = MEMORY_PRIORITY_INFORMATION {
+            MemoryPriority: MEMORY_PRIORITY_NORMAL,
+        };
+        let _ = SetProcessInformation(
+            proc,
+            ProcessMemoryPriority,
+            (&raw const mem).cast::<core::ffi::c_void>(),
+            std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+        );
+    }
+}
+
 fn arm_live_dispatch(safe: bool, input_supported: bool) -> bool {
     input_supported && !safe
 }
@@ -216,12 +252,15 @@ fn post_shares_from_args() {
         let posted = if neuron::share::holds_share(&arg) {
             neuron::share::post_to_inbox(&arg)
         } else if std::path::Path::new(&arg).extension().is_some_and(|x| x.eq_ignore_ascii_case(neuron::share::FILE_EXTENSION)) {
-            use std::io::Read as _;
-            let mut text = String::new();
-            if let Err(e) = std::fs::File::open(&arg).and_then(|f| f.take(4 << 20).read_to_string(&mut text)) {
-                eprintln!("neuron-app: couldn't open {arg}: {e}");
-                continue;
-            }
+            let text = match std::fs::File::open(&arg).map_err(|e| e.to_string())
+                .and_then(|file| neuron::share::read_text(file).map_err(|e| e.to_string()))
+            {
+                Ok(text) => text,
+                Err(e) => {
+                    eprintln!("neuron-app: couldn't open {arg}: {e}");
+                    continue;
+                }
+            };
             // opened as a share, so even one that won't read goes through, for the app to say why
             neuron::share::post_file_to_inbox(&text)
         } else {
@@ -469,11 +508,13 @@ fn main() {
     }
     // A just-installed version that keeps failing to start hands off to restoring the previous one,
     // before anything here touches a device.
-    if !one_shot && updater::launch_guard() {
-        return;
+    if !one_shot {
+        // Publish the instance before checking recovery so the CLI can defer to this owner.
+        neuron::livesync::publish_app_root();
+        if updater::launch_guard() {
+            return;
+        }
     }
-    // Tells `neuron status` / live signalling which run root this app serves.
-    neuron::livesync::publish_app_root();
 
     // PROFILER (inert unless NEURON_PROFILE is set): 1 Hz hot-path counters + per-thread/sidecar
     // CPU to neuron_profile.log, so a "never stops" spin localizes to a counter or a thread.
@@ -625,8 +666,10 @@ fn main() {
     // must never elevate this user-writable app and its RAW macros.
     #[cfg(windows)]
     {
+        normalize_process_priority();
         autostart::migrate_legacy_task();
         autostart::migrate_legacy_run_key();
+        autostart::repair_task_priority();
     }
 
     // ── POWER-THROTTLING OPT-OUT (Win11 background QoS) ───────────────────
@@ -744,6 +787,7 @@ fn main() {
     // Seed lighting restore before any Slint callbacks can run.
     prefs::refresh_lighting_snapshot();
     let start_hidden = flag("--tray") && prefs::start_minimized();
+    beacon::audio_cache::set_window_shown(!start_hidden);
     // An OS-relaunch after a crash announces itself honestly (and lands in the flight record).
     if respawned {
         flight::trace("life", "respawned after a crash", 0);
@@ -765,24 +809,7 @@ fn main() {
         };
         let st = app.global::<State>();
         st.set_input_armed(armed);
-        st.set_status_line(
-            if !input_supported {
-                if cfg!(target_os = "linux") {
-                    "live input unavailable: grant access to /dev/input and /dev/uinput"
-                } else {
-                    "device settings and lighting are available; live remaps need a Linux input backend"
-                }
-            } else if respawned {
-                "recovered from a crash — live dispatch restored"
-            } else if safe {
-                "SAFE MODE — input disarmed and device writes paused"
-            } else if armed {
-                dispatch::ARMING_LINE
-            } else {
-                "device mode — lighting and settings live; input safe until armed"
-            }
-            .into(),
-        );
+        st.set_status_line(startup_status_line(safe, respawned, input_supported).into());
         app.as_weak()
     };
     // LiveRuntime holds both input gates disarmed while it verifies the stock-button baseline, then
@@ -804,14 +831,15 @@ fn main() {
         // notifies, AND the beacon's ask announcement (only the answer wheel stays a separate
         // surface). `confirm::set_sink` stays PURE — it still speaks `Confirmation`; a tiny forwarder
         // thread maps each into a `Note::Confirm`, so the core never learns the engine's enum.
-        let (note_tx, note_rx) = std::sync::mpsc::channel::<notifs::Note>();
+        let (note_tx, note_rx) = std::sync::mpsc::sync_channel::<notifs::Note>(notifs::NOTE_QUEUE_CAP);
         notifs::set_note_sink(note_tx.clone()); // backs post_macro / post_ask / clear_ask
         let (conf_tx, conf_rx) = std::sync::mpsc::channel::<neuron::confirm::Confirmation>();
         neuron::confirm::set_sink(Some(conf_tx));
         crate::worker::spawn_detached("neuron-notif-fwd", move || {
             while let Ok(c) = conf_rx.recv() {
-                if note_tx.send(notifs::Note::Confirm(c)).is_err() {
-                    break; // the engine went away
+                match note_tx.try_send(notifs::Note::Confirm(c)) {
+                    Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break, // the engine went away
                 }
             }
         });
@@ -939,11 +967,8 @@ fn main() {
                 let (Some(app), Some(shared)) = (r.window.as_ref(), r.shared.as_ref()) else {
                     return;
                 };
-                if inbox_due.replace(false) {
-                    // the newest wins: the strip shows one share at a time
-                    if let Some(text) = neuron::share::take_inbox().pop() {
-                        glue::open_share_text(app, &text);
-                    }
+                if inbox_due.get() && glue::open_share_inbox(app) {
+                    inbox_due.set(false);
                 }
                 let st = app.global::<State>();
                 if st.get_window_shown() {
@@ -1177,34 +1202,49 @@ fn main() {
     // and-suspenders, making the no-tick-during-flush invariant structural rather than incidental.
     drop(timer);
     drop(resident.borrow_mut().ui_profile.take());
+    neuron::safety::prohibit_input_on_exit();
+    let device_io = runtime::close_device_io();
+    hidwatch::close_device_mutations();
+    host::begin_shutdown();
+    buttonfw::begin_shutdown();
+    let input_finished = run_shutdown_step("input disarm", || {
+        neuron::macros::macro_host().set_armed(false);
+        neuron::action::arm_input(false);
+        Ok(())
+    });
     // Stop live dispatch first, while its worker thread still exists, so no action runs during
     // the teardown below. Left in `resident`, the runtime is reachable from the tray wake
     // thread-local and is dropped during process teardown, after ExitProcess has already killed
     // the pump, where its join panics. The join is bounded so a wedged device call cannot hang quit.
     let live = resident.borrow_mut().live.take();
-    if let Some(mut live) = live {
-        live.stop_within(Some(Duration::from_secs(2)));
-    }
+    let dispatch_finished = live.is_none_or(|mut live| live.stop_within(Some(Duration::from_secs(2))));
+    let lighting_stops = resident.borrow().shared.as_ref().map_or_else(Vec::new, |shared| {
+        let mut state = shared.borrow_mut();
+        state.rt.stop_all_animation();
+        state.rt.lighting_stop_tokens()
+    });
+    neuron::haptics::stop_all();
     // Flush any still-debounced lighting save before teardown — a quit must never strand the last
-    // edit. Structural edits (stack/remove/tile-pick) already persist immediately; this catches a
-    // knob (speed/stop/timing) tweaked within the 400ms debounce window right before quitting.
+    // edit. Bounded joins keep a wedged UI render or disk task from blocking hardware restore.
     glue::flush_lighting_save();
     light_render::shutdown();
     light_metadata::shutdown();
-    // ── DEVICE-MODE RESTORE (the DPI-16000 trap) ──────────────────────────
-    // Driver mode is a scoped LEASE (streams/writes), never a permanent state: while a device is held
-    // in it, its onboard buttons/FN defer to software and it wakes with a stale factory volatile plane
-    // unless something re-asserts config. On exit neuron is that "something" no longer, so hand every
-    // device back to firmware ownership. Stop the live streams FIRST (each board's own teardown
-    // releases its lease), then enumerate every recognized connected unit and set NORMAL mode as the
-    // authoritative last word — all best-effort; this is exit, a few control round-trips are fine.
-    if let Some(shared) = resident.borrow().shared.as_ref() {
-        shared.borrow_mut().rt.stop_all_animation();
+    let device_io_finished = device_io.is_none_or(|worker| {
+        neuron_host::worker::join_bounded(worker, Duration::from_secs(2), "device I/O").is_some()
+    });
+    let lighting_finished = wait_for_lighting_stop(&lighting_stops, Duration::from_secs(2));
+    let hotplug_finished = hidwatch::wait_for_device_mutations(Duration::from_secs(2));
+    let host_finished = run_shutdown_step("host writer shutdown", host::stop_writers_for_shutdown);
+    let restored = restore_hardware_on_exit(
+        input_finished && device_io_finished && dispatch_finished && lighting_finished
+            && hotplug_finished && host_finished,
+        || run_shutdown_step("button restore", buttonfw::restore_all),
+        || run_shutdown_step("custody restore", restore_devices_to_firmware),
+    );
+    if !restored {
+        flight::trace("life", "device shutdown incomplete", 0);
+        eprintln!("neuron: device shutdown incomplete");
     }
-    // Before custody goes back: a button left on a private F13..F24 key would outlive neuron.
-    buttonfw::restore_all();
-    neuron::haptics::stop_all();
-    restore_devices_to_firmware();
     updater::clean_exit();
     // The tray wake thread-local holds `resident`; release it while worker threads are alive.
     tray.uninstall_wake();
@@ -1212,39 +1252,67 @@ fn main() {
     drop(tray);
 }
 
-/// Best-effort: release every recognized, connected device's CUSTODY back to firmware on app exit.
-/// Custody is a per-FAMILY concept routed through the def's dialect (`Device::release_custody`): a
-/// razer board returns its driver-mode lease (`device_mode` -> NORMAL), a never-in-custody family
-/// no-ops rather than being handed a razer-framed mode packet. Driver mode is a lease held for the
-/// duration of streams/writes; leaving a razer device in it orphans its onboard buttons/FN and the
-/// wake-restore duty (the trap where the Naga woke announcing a stale DPI 16000). One release per
-/// (physical UNIT, FAMILY); every step is `let _ =` — this runs during teardown and must never fail
-/// the exit.
-fn restore_devices_to_firmware() {
-    let reg = neuron::registry::shared();
-    let Ok(infos) = neuron::transport::enumerate() else {
-        return;
+fn restore_hardware_on_exit(
+    writers_finished: bool,
+    restore_buttons: impl FnOnce() -> bool,
+    restore_custody: impl FnOnce() -> bool,
+) -> bool {
+    writers_finished && restore_buttons() && restore_custody()
+}
+
+fn wait_for_lighting_stop(tokens: &[std::sync::Arc<std::sync::atomic::AtomicBool>], timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while tokens.iter().any(|done| !done.load(std::sync::atomic::Ordering::Acquire)) {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+fn run_shutdown_step(name: &'static str, work: impl FnOnce() -> Result<(), String> + Send + 'static) -> bool {
+    let worker = match worker::spawn_named(name, work) {
+        Ok(worker) => worker,
+        Err(e) => {
+            eprintln!("neuron: could not start {name}: {e}");
+            return false;
+        }
     };
-    let mut done: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    match neuron_host::worker::join_bounded(worker, Duration::from_secs(2), name) {
+        Some(Ok(())) => true,
+        Some(Err(e)) => {
+            eprintln!("neuron: {name} failed: {e}");
+            false
+        }
+        None => false,
+    }
+}
+
+/// Return each connected control plane to firmware custody after its writers have stopped.
+fn restore_devices_to_firmware() -> Result<(), String> {
+    let reg = neuron::registry::shared();
+    let infos = neuron::transport::enumerate().map_err(|e| format!("HID enumeration failed: {e}"))?;
+    let mut done = std::collections::HashSet::new();
+    let mut failures = Vec::new();
     for i in &infos {
-        // find_for_pipe: the family-aware control-pipe def, so a two-family unit restores through the
-        // family that can frame the mode switch.
         let Some(def) = reg.find_for_pipe(i) else {
             continue;
         };
-        // Dedupe per (unit, FAMILY), seeded only AFTER a def resolves. A device's several HID
-        // collections collapse via `instance()`, but a MULTI-FAMILY unit must release each family's
-        // custody once. The review's failure shape: keying on `instance()` ALONE let whichever
-        // family's pipe enumerated first claim the unit, so a sibling family's NO-OP release could
-        // shadow razer's real mode restore — leaving the board stuck in driver mode. Keying on the
-        // dialect too gives each family its own single release.
-        if !done.insert((i.instance(), def.dialect.clone())) {
+        if reg.preferred_link_for(i, &infos).is_some()
+            || !done.insert((i.pid, i.instance(), def.dialect.clone()))
+        {
             continue;
         }
-        if let Ok(d) = neuron::device::Device::open_path(def.clone(), i.pid, &i.path) {
-            let _ = d.release_custody();
+        let release = || -> anyhow::Result<()> {
+            let _gate = host::require_io_gate(i.pid)?;
+            neuron::device::Device::open_path(def.clone(), i.pid, &i.path)?.release_custody()
+        };
+        if let Err(e) = release() {
+            failures.push(format!("pid={:04x} unit={}: {e}", i.pid, i.instance()));
         }
     }
+    if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
 }
 
 /// Choose the Slint UI renderer before creating a window. The default prefers OpenGL;
@@ -1324,6 +1392,7 @@ fn build_window(resident: &Rc<RefCell<Resident>>) -> bool {
         if let Some(a) = close_w.upgrade() {
             a.global::<State>().set_window_shown(false);
         }
+        beacon::audio_cache::set_window_shown(false);
         slint::CloseRequestResponse::HideWindow
     });
 
@@ -1343,6 +1412,7 @@ fn show_window(resident: &Rc<RefCell<Resident>>) {
         let _ = app.show();
         app.window().set_minimized(false);
         app.global::<State>().set_window_shown(true); // on screen now → page animation timers may run
+        beacon::audio_cache::set_window_shown(true);
     }
     updater::window_opened();
     // RAISE over whatever owns the foreground. A bare `show()` lands BEHIND a borderless-fullscreen
@@ -1542,9 +1612,47 @@ fn set_dpi(resident: &Rc<RefCell<Resident>>, v: f32) {
     }
 }
 
+/// Honest one-line startup status text combining safe-mode, crash-recovery, and platform backend state.
+fn startup_status_line(safe: bool, respawned: bool, input_supported: bool) -> &'static str {
+    if !input_supported {
+        // On Linux a backend EXISTS (evdev/uinput) — unsupported there means access, and
+        // the status line must say that, not that remaps need a backend that is compiled in.
+        if cfg!(target_os = "linux") {
+            if safe {
+                "SAFE MODE \u{2014} input disarmed and device writes paused (live input unavailable: grant access to /dev/input and /dev/uinput)"
+            } else {
+                "live input unavailable: grant access to /dev/input and /dev/uinput"
+            }
+        } else if safe {
+            "SAFE MODE \u{2014} device writes paused; live remaps need a Linux input backend"
+        } else {
+            "device settings and lighting are available; live remaps need a Linux input backend"
+        }
+    } else if safe && respawned {
+        "recovered from a crash in SAFE MODE \u{2014} input disarmed and device writes paused"
+    } else if safe {
+        "SAFE MODE \u{2014} input disarmed and device writes paused"
+    } else if respawned {
+        dispatch::RECOVERY_ARMING_LINE
+    } else {
+        dispatch::ARMING_LINE
+    }
+}
+
 #[cfg(test)]
 mod startup_policy_tests {
     use super::*;
+
+    #[test]
+    fn hardware_shutdown_requires_each_prior_stage_to_finish() {
+        assert!(!restore_hardware_on_exit(false,
+            || panic!("button restore would race device I/O"),
+            || panic!("custody restore would race device I/O"),
+        ));
+        assert!(!restore_hardware_on_exit(true, || false, || panic!("button restore still running")));
+        assert!(!restore_hardware_on_exit(true, || true, || false));
+        assert!(restore_hardware_on_exit(true, || true, || true));
+    }
 
     #[test]
     fn startup_waits_for_live_dispatch_and_safe_pauses_writes() {
@@ -1555,6 +1663,48 @@ mod startup_policy_tests {
         assert!(!arm_live_dispatch(true, true), "safe mode disarms input");
         assert!(arm_live_dispatch(false, true), "crash recovery restores normal live dispatch");
         assert!(!arm_live_dispatch(false, false), "unsupported input cannot arm");
+    }
+
+    #[test]
+    fn process_priority_only_raises_below_normal_or_idle() {
+        assert!(should_raise_priority_class(0x0000_4000));
+        assert!(should_raise_priority_class(0x0000_0040));
+        assert!(!should_raise_priority_class(0x0000_0020)); // Normal
+        assert!(!should_raise_priority_class(0x0000_8000)); // Above normal
+        assert!(!should_raise_priority_class(0x0000_0080)); // High
+        assert!(!should_raise_priority_class(0)); // GetPriorityClass error
+    }
+
+    #[test]
+    fn startup_status_line_covers_all_mode_combinations_honestly() {
+        assert_eq!(startup_status_line(false, false, true), dispatch::ARMING_LINE);
+        assert_eq!(
+            startup_status_line(false, true, true),
+            dispatch::RECOVERY_ARMING_LINE
+        );
+        assert_eq!(
+            startup_status_line(true, false, true),
+            "SAFE MODE \u{2014} input disarmed and device writes paused"
+        );
+        assert_eq!(
+            startup_status_line(true, true, true),
+            "recovered from a crash in SAFE MODE \u{2014} input disarmed and device writes paused"
+        );
+        // Unsupported-input wording is platform-specific: Linux names the missing access.
+        let unsupported = if cfg!(target_os = "linux") {
+            "live input unavailable: grant access to /dev/input and /dev/uinput"
+        } else {
+            "device settings and lighting are available; live remaps need a Linux input backend"
+        };
+        let unsupported_safe = if cfg!(target_os = "linux") {
+            "SAFE MODE \u{2014} input disarmed and device writes paused (live input unavailable: grant access to /dev/input and /dev/uinput)"
+        } else {
+            "SAFE MODE \u{2014} device writes paused; live remaps need a Linux input backend"
+        };
+        assert_eq!(startup_status_line(false, false, false), unsupported);
+        assert_eq!(startup_status_line(false, true, false), unsupported);
+        assert_eq!(startup_status_line(true, false, false), unsupported_safe);
+        assert_eq!(startup_status_line(true, true, false), unsupported_safe);
     }
 
     #[test]

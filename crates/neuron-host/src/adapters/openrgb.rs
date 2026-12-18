@@ -57,6 +57,9 @@ pub const PROTOCOL_VERSION: u32 = 5;
 /// Sanity cap on a single packet payload; a corrupt/hostile length field
 /// drops the buffer instead of allocating gigabytes.
 const MAX_PAYLOAD: usize = 1 << 20;
+const MAX_BUFFER_BYTES: usize = MAX_PAYLOAD + 64;
+const MAX_FRAMES_PER_FEED: usize = 512;
+const MAX_REPLY_BYTES_PER_FEED: usize = 1 << 20;
 
 pub mod ids {
     pub const REQUEST_CONTROLLER_COUNT: u32 = 0;
@@ -281,38 +284,55 @@ impl OrgbConn {
     /// partial packets (buffers) and garbage (hunts for the magic, as the
     /// reference client/server both do).
     pub fn feed(&mut self, bytes: &[u8], host: &mut dyn HostApi, now: Instant) -> Vec<u8> {
-        self.buf.extend_from_slice(bytes);
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.extend_from_slice(bytes);
         let mut out = Vec::new();
-        loop {
+        let mut pos = 0usize;
+        let mut frames = 0usize;
+        let mut surfaces_cache: Option<Vec<SurfaceInfo>> = None;
+        while pos < buf.len() {
             // Resync to magic if needed.
-            if self.buf.len() >= 4 && &self.buf[..4] != MAGIC {
-                if let Some(pos) = self.buf.windows(4).position(|w| w == MAGIC) {
-                    self.buf.drain(..pos);
+            if buf.len() - pos >= 4 && &buf[pos..pos + 4] != MAGIC {
+                if let Some(offset) = buf[pos..].windows(4).position(|w| w == MAGIC) {
+                    pos += offset;
                 } else {
-                    // Keep the last 3 bytes — they may be a magic prefix.
-                    let keep = self.buf.len().saturating_sub(3);
-                    self.buf.drain(..keep);
+                    // Keep at most the last 3 bytes — they may be a magic prefix.
+                    pos = buf.len().saturating_sub(3);
                     break;
                 }
             }
-            if self.buf.len() < 16 {
+            if buf.len() - pos < 16 {
                 break;
             }
-            let dev_idx = u32le(&self.buf[4..8]);
-            let pkt_id = u32le(&self.buf[8..12]);
-            let size = u32le(&self.buf[12..16]) as usize;
+            let dev_idx = u32le(&buf[pos + 4..pos + 8]);
+            let pkt_id = u32le(&buf[pos + 8..pos + 12]);
+            let size = u32le(&buf[pos + 12..pos + 16]) as usize;
             if size > MAX_PAYLOAD {
                 // Corrupt or hostile length: drop the buffer, force resync.
-                self.buf.clear();
+                pos = buf.len();
                 break;
             }
-            if self.buf.len() < 16 + size {
+            if buf.len() - pos < 16 + size {
                 break;
             }
-            let payload: Vec<u8> = self.buf[16..16 + size].to_vec();
-            self.buf.drain(..16 + size);
-            self.dispatch(dev_idx, pkt_id, &payload, host, now, &mut out);
+            frames += 1;
+            if frames > MAX_FRAMES_PER_FEED || out.len() >= MAX_REPLY_BYTES_PER_FEED {
+                pos = buf.len();
+                break;
+            }
+            let payload = &buf[pos + 16..pos + 16 + size];
+            pos += 16 + size;
+            self.dispatch(dev_idx, pkt_id, payload, &mut surfaces_cache, host, now, &mut out);
         }
+        if pos >= buf.len() {
+            buf.clear();
+        } else {
+            buf.drain(..pos);
+            if buf.len() > MAX_BUFFER_BYTES {
+                buf.clear();
+            }
+        }
+        self.buf = buf;
         out
     }
 
@@ -430,6 +450,7 @@ impl OrgbConn {
         dev_idx: u32,
         pkt_id: u32,
         payload: &[u8],
+        surfaces_cache: &mut Option<Vec<SurfaceInfo>>,
         host: &mut dyn HostApi,
         now: Instant,
         out: &mut Vec<u8>,
@@ -441,8 +462,9 @@ impl OrgbConn {
                 // diffs against THIS. A baseline seeded lazily on the first idle tick would
                 // swallow any hotplug that lands between enumeration and that tick, leaving
                 // the client on stale controller indices.
+                let infos = surfaces_cache.get_or_insert_with(|| host.surfaces());
                 let fp: Vec<(String, usize)> =
-                    host.surfaces().into_iter().map(|s| (s.name, s.leds)).collect();
+                    infos.iter().map(|s| (s.name.clone(), s.leds)).collect();
                 out.extend_from_slice(&packet(0, pkt_id, &(fp.len() as u32).to_le_bytes()));
                 self.surfaces_seen = Some(fp);
             }
@@ -454,7 +476,7 @@ impl OrgbConn {
                 } else {
                     0
                 };
-                let infos = host.surfaces();
+                let infos = surfaces_cache.get_or_insert_with(|| host.surfaces());
                 if let Some(info) = infos.get(dev_idx as usize) {
                     let colors = current_colors(info, host, now);
                     let block = serialize_controller(info, &colors, ver);
@@ -483,8 +505,8 @@ impl OrgbConn {
                 // u32 data_size, u16 num_colors, colors.
                 if payload.len() >= 6 {
                     let n = u16le(&payload[4..6]) as usize;
-                    let colors = parse_colors(&payload[6..], n);
-                    self.apply_full(dev_idx, colors, host, now);
+                    let infos = surfaces_cache.get_or_insert_with(|| host.surfaces());
+                    self.apply_full(dev_idx, &payload[6..], n, infos, host, now);
                 }
             }
             ids::UPDATEZONELEDS => {
@@ -494,8 +516,8 @@ impl OrgbConn {
                     if zone == 0 {
                         // We expose exactly one zone spanning the surface.
                         let n = u16le(&payload[8..10]) as usize;
-                        let colors = parse_colors(&payload[10..], n);
-                        self.apply_full(dev_idx, colors, host, now);
+                        let infos = surfaces_cache.get_or_insert_with(|| host.surfaces());
+                        self.apply_full(dev_idx, &payload[10..], n, infos, host, now);
                     }
                 }
             }
@@ -504,7 +526,8 @@ impl OrgbConn {
                 if payload.len() >= 8 {
                     let idx = u32le(&payload[..4]) as usize;
                     let color = read_color(&payload[4..8]);
-                    self.apply_single(dev_idx, idx, color, host, now);
+                    let infos = surfaces_cache.get_or_insert_with(|| host.surfaces());
+                    self.apply_single(dev_idx, idx, color, infos, host, now);
                 }
             }
             ids::REQUEST_PROFILE_LIST | ids::REQUEST_PLUGIN_LIST => {
@@ -532,18 +555,17 @@ impl OrgbConn {
     fn apply_full(
         &mut self,
         dev_idx: u32,
-        colors: Vec<Rgb>,
+        color_bytes: &[u8],
+        n: usize,
+        infos: &[SurfaceInfo],
         host: &mut dyn HostApi,
         now: Instant,
     ) {
-        let infos = host.surfaces();
         let Some(info) = infos.get(dev_idx as usize) else { return };
+        let colors = parse_colors(color_bytes, n.min(info.leds));
         let mut cells: Vec<Option<Rgb>> = colors.into_iter().map(Some).collect();
-        cells.truncate(info.leds);
         cells.resize(info.leds, None); // short update: leave the rest unclaimed
-        let key = info.key.clone();
-        let leds = info.leds;
-        self.paint(dev_idx, &key, leds, cells, host, now);
+        self.paint(dev_idx, &info.key, info.leds, cells, host, now);
     }
 
     fn apply_single(
@@ -551,23 +573,29 @@ impl OrgbConn {
         dev_idx: u32,
         idx: usize,
         color: Rgb,
+        infos: &[SurfaceInfo],
         host: &mut dyn HostApi,
         now: Instant,
     ) {
-        let infos = host.surfaces();
         let Some(info) = infos.get(dev_idx as usize) else { return };
         if idx >= info.leds {
             return;
         }
-        let mut cells = match self.shadows.get(&dev_idx) {
-            Some(s) => s.snapshot(),
-            None => vec![None; info.leds],
+        let mut cells = if let Some(shadow) = self.shadows.get(&dev_idx) {
+            if host.refresh(shadow.layer, now) {
+                let mut guard = shadow.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.resize(info.leds, None);
+                guard[idx] = Some(color);
+                return;
+            }
+            let mut prev = shadow.snapshot();
+            prev.resize(info.leds, None);
+            prev
+        } else {
+            vec![None; info.leds]
         };
-        cells.resize(info.leds, None);
         cells[idx] = Some(color);
-        let key = info.key.clone();
-        let leds = info.leds;
-        self.paint(dev_idx, &key, leds, cells, host, now);
+        self.paint(dev_idx, &info.key, info.leds, cells, host, now);
     }
 
     /// Update-or-claim: the connection's layer for this device gets the new
@@ -1180,5 +1208,24 @@ mod tests {
             prop_assert_eq!(&reply[..4], MAGIC);
             prop_assert_eq!(u32le(&reply[16..20]), 1, "resynced past garbage and served the request");
         }
+    }
+
+    #[test]
+    fn pipelined_packet_flood_is_capped_and_connection_recovers() {
+        let mut k = kernel_with_kbd();
+        let mut c = conn(&mut k);
+        let t = now();
+        let query = packet(0, ids::REQUEST_CONTROLLER_DATA, &0u32.to_le_bytes());
+        let flood_count = MAX_FRAMES_PER_FEED + 500;
+        let mut stream = Vec::with_capacity(flood_count * query.len());
+        for _ in 0..flood_count {
+            stream.extend_from_slice(&query);
+        }
+        let reply = c.feed(&stream, &mut k, t);
+        assert!(reply.len() <= MAX_REPLY_BYTES_PER_FEED + query.len() * 128);
+        // After dropping an over-limit flood, the connection remains clean for normal traffic.
+        let ok_reply = c.feed(&packet(0, ids::REQUEST_CONTROLLER_COUNT, &[]), &mut k, t);
+        assert_eq!(&ok_reply[..4], MAGIC);
+        assert_eq!(u32le(&ok_reply[16..20]), 1);
     }
 }

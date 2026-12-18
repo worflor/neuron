@@ -50,7 +50,11 @@ impl Service {
 
     fn drain(self) {
         drop(self.sender);
-        if self.worker.join().is_err() { eprintln!("neuron: lighting metadata worker panicked"); }
+        let _ = neuron_host::worker::join_bounded(
+            self.worker,
+            std::time::Duration::from_secs(2),
+            "neuron-light-metadata",
+        );
     }
 }
 

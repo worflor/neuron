@@ -845,6 +845,7 @@ pub fn synthesize_explained(t: &dyn Transport, ctx: &SynthCtx) -> Result<Synthes
         // Button functions are a write surface; synthesis never adopts writes it hasn't proven.
         buttons: Vec::new(),
         custody: None,
+        lit_by_lamparray: false,
     };
     // A wireless device that dozed off partway through answered only the getters before it, and a
     // file written from that sweep would lack the rest for good (a mouse without `dpi` never gets
@@ -1117,6 +1118,7 @@ fn family_lighting_toml(l: &crate::lighting::LightingDef) -> String {
     let proto = match l.protocol {
         Protocol::Via => "via",
         Protocol::Vialrgb => "vialrgb",
+        Protocol::Lamparray => "lamparray",
         _ => "hidpp",
     };
     let mut out = format!("[lighting]\nprotocol = \"{proto}\"\nrows = {}\ncols = {}\n", l.rows, l.cols);
@@ -1226,6 +1228,7 @@ fn kept_provenance(text: &str) -> Vec<String> {
 /// it is left alone (`Err`), so a person's change and comments are never overwritten. The serial
 /// and measured round-trip were probe facts, not stored fields, so the header omits them.
 pub fn rewrite_auto(dialect_id: &str, pid: u16, def: &DeviceDef, verified: &[String]) -> Result<()> {
+    anyhow::ensure!(!def.lit_by_lamparray, "its lighting is borrowed from its LampArray and never written into its file");
     let file = auto_def_path(dialect_id, pid);
     let existing = std::fs::read_to_string(&file).unwrap_or_default();
     if hand_edited(&existing) == Some(true) {
@@ -1519,12 +1522,13 @@ pub fn auto_def_path(dialect_id: &str, pid: u16) -> PathBuf {
         .join(format!("{dialect_id}-{pid:04x}.toml"))
 }
 
-/// Where a pipe's learned file goes. VIA claims every vendor and QMK boards reuse default pids,
-/// so its files carry the vendor id too; the single-vendor dialects keep [`auto_def_path`].
+/// Where a pipe's learned file goes. VIA and LampArray claim every vendor, and QMK boards reuse
+/// default pids, so their files carry the vendor id too; the single-vendor dialects keep
+/// [`auto_def_path`].
 #[must_use]
 pub fn auto_def_path_for(dialect_id: &str, vid: u16, pid: u16) -> PathBuf {
-    if dialect_id == "via" {
-        auto_def_path(dialect_id, pid).with_file_name(format!("via-{vid:04x}-{pid:04x}.toml"))
+    if matches!(dialect_id, "via" | "lamparray") {
+        auto_def_path(dialect_id, pid).with_file_name(format!("{dialect_id}-{vid:04x}-{pid:04x}.toml"))
     } else {
         auto_def_path(dialect_id, pid)
     }

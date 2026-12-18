@@ -74,7 +74,7 @@ export component SensePicker inherits VerticalLayout {
             animate background { duration: Theme.quick; }
         }
         fld := Field {
-            fits: "ffffff";
+            fits: "dddddd";
             placeholder: "4af2b0";
             text: root.value;
             invalid: self.has-focus && State.hex-preview-bad;
@@ -577,7 +577,7 @@ export component RollButton inherits Rectangle {
             color: rta.has-hover ? Theme.text : Theme.text-mid;
             font-size: Theme.fs-small;
             font-weight: 500;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             letter-spacing: Theme.track-1;
         }
         rta := TouchArea {
@@ -610,7 +610,7 @@ export component RollButton inherits Rectangle {
             vertical-alignment: center;
             color: root.open ? Theme.accent : mta.has-hover ? Theme.text : Theme.text-dim;
             font-size: Theme.fs-small;
-            font-family: Theme.mono;
+            font-family: Theme.face;
         }
         mta := TouchArea {
             mouse-cursor: MouseCursor.pointer;
@@ -727,7 +727,7 @@ component RollBank inherits Rectangle {
                 text: opt;
                 vertical-alignment: center; horizontal-alignment: center;
                 color: seg.on ? Theme.accent : (sta.has-hover ? Theme.text-mid : Theme.text-dim);
-                font-size: Theme.fs-small; font-weight: 700; font-family: Theme.mono;
+                font-size: Theme.fs-small; font-weight: 700; font-family: Theme.face;
                 letter-spacing: Theme.track-2;
             }
             RollGlyph {

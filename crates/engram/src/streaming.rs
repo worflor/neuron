@@ -60,12 +60,18 @@ impl StreamEncoder {
     /// Number of buffered samples.
     #[must_use]
     pub fn buffered(&self) -> usize {
-        self.buf.len() / self.dim
+        self.buf.len().checked_div(self.dim).unwrap_or(0)
     }
 
     /// Push a single sample \[dim\]. Returns a Block if one was emitted.
+    ///
+    /// Zero or odd dimensions, incorrectly sized samples, and non-finite samples are ignored.
     pub fn push(&mut self, sample: &[f32]) -> Option<Block> {
-        debug_assert_eq!(sample.len(), self.dim);
+        if self.dim == 0 || !self.dim.is_multiple_of(2) || sample.len() != self.dim
+            || sample.iter().any(|v| !v.is_finite())
+        {
+            return None;
+        }
         self.buf.extend_from_slice(sample);
         let t = self.buffered();
         let dim = self.dim;
@@ -234,6 +240,25 @@ mod tests {
     fn streaming_flush_empty() {
         let mut enc = StreamEncoder::new(4);
         assert!(enc.flush().is_none());
+    }
+
+    #[test]
+    fn streaming_ignores_invalid_dimensions_and_rows() {
+        for dim in [0, 3] {
+            let mut stream = StreamEncoder::new(dim);
+            assert!(stream.push(&vec![0.0; dim]).is_none());
+            assert_eq!(stream.buffered(), 0);
+            assert!(stream.flush().is_none());
+        }
+        let mut stream = StreamEncoder::new(2);
+        stream.push(&[0.0, 1.0]);
+        for invalid in [&[0.0][..], &[0.0, 1.0, 2.0], &[f32::NAN, 0.0]] {
+            assert!(stream.push(invalid).is_none());
+            assert_eq!(stream.buffered(), 1);
+        }
+        stream.push(&[2.0, 3.0]);
+        stream.push(&[4.0, 5.0]);
+        assert_eq!(stream.flush().unwrap().residuals, [4.0, 5.0]);
     }
 
     #[test]

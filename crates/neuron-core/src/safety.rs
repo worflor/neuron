@@ -8,10 +8,12 @@
 //! input/process side-effects and device writes. Platform helpers, the GUI, the CLI daemon, and the
 //! Macro Host mirror should route through this module instead of each owning a separate flag.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-static INPUT_ARMED: AtomicBool = AtomicBool::new(false);
+// The low bit is armed. A disarm expires every token from the preceding armed interval.
+static INPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
+static INPUT_STOPPING: AtomicBool = AtomicBool::new(false);
 static INPUT_GATE_TRANSITION: Mutex<()> = Mutex::new(());
 static WRITES_PAUSED: AtomicBool = AtomicBool::new(false);
 
@@ -67,15 +69,45 @@ pub fn set_input_armed(on: bool) {
     #[cfg(test)]
     assert!(!on, "unit tests may never arm real input");
     let _transition = INPUT_GATE_TRANSITION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if on {
-        INPUT_ARMED.store(true, Ordering::SeqCst);
+    if on && !INPUT_STOPPING.load(Ordering::SeqCst) {
+        INPUT_EPOCH.fetch_or(1, Ordering::SeqCst);
     } else {
-        crate::intercept::disarm_input_with(|| INPUT_ARMED.store(false, Ordering::SeqCst));
+        crate::intercept::disarm_input_with(|| {
+            let old = INPUT_EPOCH.load(Ordering::SeqCst);
+            INPUT_EPOCH.store(disarmed_epoch(old), Ordering::SeqCst);
+        });
     }
 }
 
 pub fn input_armed() -> bool {
-    INPUT_ARMED.load(Ordering::SeqCst)
+    INPUT_EPOCH.load(Ordering::SeqCst) & 1 != 0 && !INPUT_STOPPING.load(Ordering::SeqCst)
+}
+
+/// Close admission for the rest of this process lifetime without waiting for a driver call.
+/// A bounded shutdown worker still performs the ordinary disarm and releases owed input.
+pub fn prohibit_input_on_exit() {
+    INPUT_STOPPING.store(true, Ordering::SeqCst);
+}
+
+fn disarmed_epoch(old: u64) -> u64 {
+    old.wrapping_add(old & 1)
+}
+
+/// Captures input authority for one operation. Re-arming never renews an old operation.
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(Clone, Copy)]
+pub(crate) struct InputEpoch(u64);
+
+#[cfg(any(windows, target_os = "linux"))]
+impl InputEpoch {
+    pub(crate) fn capture() -> Option<Self> {
+        let epoch = INPUT_EPOCH.load(Ordering::SeqCst);
+        (epoch & 1 != 0 && !INPUT_STOPPING.load(Ordering::SeqCst)).then_some(Self(epoch))
+    }
+
+    pub(crate) fn is_current(self) -> bool {
+        self.0 == INPUT_EPOCH.load(Ordering::SeqCst) && !INPUT_STOPPING.load(Ordering::SeqCst)
+    }
 }
 
 /// Hold the arm transition lock across one live input-authorized device operation.
@@ -115,18 +147,26 @@ pub fn set_mode(mode: RuntimeMode) {
     set_state(mode.state());
 }
 
+/// `INPUT_ARMED` and `WRITES_PAUSED` are process-global, so every test that sets either one, or
+/// that drives a device write and needs writes unpaused, holds this lock.
+#[cfg(test)]
+pub(crate) static GATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    /// `INPUT_ARMED`/`WRITES_PAUSED` are process-global — EVERY test in this binary that touches
-    /// safety state (this module, plus `writes.rs`/`intent.rs`/`action.rs`'s own save/restore-style
-    /// tests) shares them. `TEST_LOCK` serializes the tests IN THIS MODULE against each other so two
-    /// don't interleave their sets; it can't serialize against tests in other files (out of scope for
-    /// this change — those files own their own tests), so this module additionally never assumes a
-    /// clean starting state: every test snapshots on entry and restores on exit via [`Restore`].
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    #[test]
+    fn rearming_does_not_renew_an_earlier_epoch() {
+        let old = 1;
+        let disarmed = disarmed_epoch(old);
+        assert_eq!(disarmed & 1, 0);
+        assert_ne!(old, disarmed | 1);
+        assert_eq!(disarmed_epoch(disarmed), disarmed);
+    }
+    /// Every test in this module also snapshots on entry and restores on exit via [`Restore`], so
+    /// none assumes a clean starting state.
+    use super::GATE_TEST_LOCK as TEST_LOCK;
 
     /// RAII restore: snapshot `state()` when acquired, replay the snapshot in `Drop` — so a panicking
     /// `assert!` mid-test still restores the prior globals instead of leaking an armed/paused state
@@ -136,14 +176,21 @@ mod tests {
     /// "resting" state), but input always ends disarmed.
     struct Restore {
         _lock: std::sync::MutexGuard<'static, ()>,
+        _serial: std::sync::MutexGuard<'static, ()>,
         prior_writes_paused: bool,
     }
 
     impl Restore {
         fn acquire() -> Self {
+            // Device-write tests hold the transport lock; taking it first keeps a paused gate out
+            // of their way and keeps one lock order (transport, then gate) across the crate.
+            let serial = crate::transport::mock::test_lock()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let lock = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             Restore {
                 _lock: lock,
+                _serial: serial,
                 prior_writes_paused: writes_paused(),
             }
         }

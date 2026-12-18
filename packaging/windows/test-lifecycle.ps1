@@ -45,7 +45,7 @@ function New-Copy($relative, $version, $kind) {
     return $dir
 }
 
-function Get-InnoCommand($name) {
+function Read-InnoCommand($name) {
     $start = $setup.IndexOf("function $name(")
     if ($start -lt 0) { throw "missing Inno function $name" }
     $body = $setup.Substring($start)
@@ -56,13 +56,20 @@ function Get-InnoCommand($name) {
     $expression = $body.Substring($paramsStart, $paramsEnd - $paramsStart)
     $targetLiteral = "'" + (Join-Path $fixtureRoot 'installed/neuron-app.exe').Replace("'", "''") + "'"
     $expression = $expression.Replace("PowerShellLiteral(ExpandConstant('{app}\neuron-app.exe'))", "'" + $targetLiteral.Replace("'", "''") + "'")
+    $dirLiteral = "'" + (Join-Path $fixtureRoot 'installed').Replace("'", "''") + "'"
+    $expression = $expression.Replace('PowerShellLiteral(AppExe)', "'" + $targetLiteral.Replace("'", "''") + "'")
+    $expression = $expression.Replace('PowerShellLiteral(AppDir)', "'" + $dirLiteral.Replace("'", "''") + "'")
     $transactionLiteral = "'" + (Join-Path $fixtureRoot 'programfiles').Replace("'", "''") + "'"
     $expression = $expression.Replace("PowerShellLiteral(ExpandConstant('{commonpf64}'))", "'" + $transactionLiteral.Replace("'", "''") + "'")
     $parts = [regex]::Matches($expression, "'(?:[^']|'')*'")
     $command = ($parts | ForEach-Object { $_.Value.Substring(1, $_.Value.Length - 2).Replace("''", "'") }) -join ''
     $prefix = '-NoProfile -NonInteractive -Command "'
     if (-not $command.StartsWith($prefix) -or -not $command.EndsWith('"')) { throw "could not decode command $name" }
-    $command = $command.Substring($prefix.Length, $command.Length - $prefix.Length - 1)
+    return $command.Substring($prefix.Length, $command.Length - $prefix.Length - 1)
+}
+
+function Get-InnoCommand($name) {
+    $command = Read-InnoCommand $name
     $errors = $null
     $ast = [Management.Automation.Language.Parser]::ParseInput($command, [ref]$null, [ref]$errors)
     if ($errors) { throw ($errors.Message -join '; ') }
@@ -78,6 +85,73 @@ function Get-InnoCommand($name) {
         }
     }
     return $command
+}
+
+function Assert-StartupRegistration($command, $exe, $description) {
+    $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseInput($command, [ref]$null, [ref]$errors)
+    if ($errors) { throw ($errors.Message -join '; ') }
+    foreach ($node in $ast.FindAll({ param($n)
+        $n -is [Management.Automation.Language.CommandAst] -or
+        $n -is [Management.Automation.Language.InvokeMemberExpressionAst] -or
+        $n -is [Management.Automation.Language.TypeExpressionAst]
+    }, $true)) {
+        if ($node -is [Management.Automation.Language.CommandAst] -and
+            $node.GetCommandName() -in @('Split-Path','New-TimeSpan','Out-Null','New-ScheduledTaskAction',
+                'New-ScheduledTaskTrigger','New-ScheduledTaskPrincipal','New-ScheduledTaskSettingsSet','Register-ScheduledTask')) {
+            continue
+        }
+        if (($node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+            $node.Extent.Text -eq '[Security.Principal.WindowsIdentity]::GetCurrent()') -or
+            ($node -is [Management.Automation.Language.TypeExpressionAst] -and
+             $node.TypeName.FullName -in @('Security.Principal.WindowsIdentity','TimeSpan'))) {
+            continue
+        }
+        throw "$description contains an unmocked command or invocation"
+    }
+    & {
+        $previousExe = $env:NEURON_TASK_EXE
+        $previousDir = $env:NEURON_TASK_DIR
+        $env:NEURON_TASK_EXE = $exe
+        $env:NEURON_TASK_DIR = Split-Path -Parent $exe
+        $registered = [System.Collections.Generic.List[object]]::new()
+        function New-ScheduledTaskAction {
+            param($Execute, $Argument, $WorkingDirectory)
+            [pscustomobject]@{Execute=$Execute; Arguments=$Argument; WorkingDirectory=$WorkingDirectory}
+        }
+        function New-ScheduledTaskTrigger {
+            param([switch]$AtLogOn, $User)
+            [pscustomobject]@{AtLogOn=[bool]$AtLogOn; User=$User; Delay=$null}
+        }
+        function New-ScheduledTaskPrincipal {
+            param($UserId, $LogonType, $RunLevel)
+            [pscustomobject]@{UserId=$UserId; LogonType=$LogonType; RunLevel=$RunLevel}
+        }
+        function New-ScheduledTaskSettingsSet {
+            param([int]$Priority=7, [TimeSpan]$ExecutionTimeLimit, $MultipleInstances,
+                [switch]$StartWhenAvailable, [switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries)
+            [pscustomobject]@{Priority=$Priority; ExecutionTimeLimit=$ExecutionTimeLimit; MultipleInstances=$MultipleInstances}
+        }
+        function Register-ScheduledTask {
+            [CmdletBinding()]param($TaskName, $Action, $Trigger, $Principal, $Settings, [switch]$Force)
+            $registered.Add([pscustomobject]$PSBoundParameters)
+        }
+        try {
+            & ([scriptblock]::Create($command)) 'Neuron' $exe
+            Assert ($registered.Count -eq 1) "$description must register exactly one task"
+            $task = $registered[0]
+            Assert ($task.TaskName -eq 'Neuron' -and $task.Action.Execute -eq $exe -and
+                $task.Action.Arguments -eq '--tray' -and $task.Action.WorkingDirectory -eq (Split-Path -Parent $exe)) "$description must launch the intended tray executable"
+            Assert ($task.Principal.RunLevel -eq 'Limited' -and $task.Principal.LogonType -eq 'Interactive' -and
+                $task.Principal.UserId -eq $task.Trigger.User -and $task.Trigger.AtLogOn -and
+                $task.Trigger.Delay -eq 'PT15S') "$description must register a limited delayed logon for the intended user"
+            Assert ($task.Settings.Priority -eq 4 -and $task.Settings.ExecutionTimeLimit -eq [TimeSpan]::Zero -and
+                $task.Settings.MultipleInstances -eq 'IgnoreNew') "$description must register normal priority with no execution limit"
+        } finally {
+            $env:NEURON_TASK_EXE = $previousExe
+            $env:NEURON_TASK_DIR = $previousDir
+        }
+    }
 }
 
 function Invoke-InnoFixture($command, $processes, $tasks, $failQuery = $false, $failProcess = $false, $transactions = @(), $failTransactions = $false) {
@@ -125,7 +199,7 @@ try { & ([scriptblock]::Create($fixture.Command)) } finally {
     return [pscustomobject]@{Code=$code; Tasks=@($result.Tasks); Removed=@($result.Removed)}
 }
 
-function Invoke-UpdaterFixture($target, $action, $extraArgs = @(), $startupTaskDirs = @()) {
+function Invoke-UpdaterFixture($target, $action, $extraArgs = @(), $startupTaskDirs = @(), $allowBrokerNoop = $false) {
     $runnerPath = Join-Path $fixtureRoot 'updater-case.ps1'
     $scratch = Join-Path $fixtureRoot 'updater-scratch'
     $taskDirsPath = Join-Path $fixtureRoot 'updater-task-dirs.json'
@@ -133,7 +207,7 @@ function Invoke-UpdaterFixture($target, $action, $extraArgs = @(), $startupTaskD
     New-Item -ItemType Directory -Path $scratch -Force | Out-Null
     [IO.File]::WriteAllText($taskDirsPath, (ConvertTo-Json -InputObject @{Dirs=@($startupTaskDirs)}), $utf8)
     $runner = @'
-param($Updater, $FixtureRoot, $Target, $Action, $TaskDirsPath)
+param($Updater, $FixtureRoot, $Target, $Action, $TaskDirsPath, $AllowBrokerNoop)
 $ErrorActionPreference = 'Stop'
 $env:LOCALAPPDATA = $FixtureRoot
 $env:ProgramW6432 = Join-Path $FixtureRoot 'machine'
@@ -172,6 +246,8 @@ foreach ($definition in $ast.FindAll({param($node)
 }, $false)) {
     $replacement = if ($definition.Name -eq 'Stop-Neuron') {
         'function Stop-Neuron { return ''not-running'' }'
+    } elseif ($definition.Name -eq 'Ensure-ChromaBroker' -and $AllowBrokerNoop -eq '1') {
+        'function Ensure-ChromaBroker { }'
     } else { 'function ' + $definition.Name + ' { throw ''fixture forbids live lifecycle actions'' }' }
     $text = $text.Replace($definition.Extent.Text, $replacement)
 }
@@ -197,7 +273,8 @@ for ($i = 0; $i -lt $args.Count; $i++) {
 exit $LASTEXITCODE
 '@
     [IO.File]::WriteAllText($runnerPath, $runner, $utf8)
-    $output = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $runnerPath $updater $fixtureRoot $targetArgument $action $taskDirsPath @extraArgs
+    $brokerFlag = if ($allowBrokerNoop) { '1' } else { '0' }
+    $output = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $runnerPath $updater $fixtureRoot $targetArgument $action $taskDirsPath $brokerFlag @extraArgs
     $code = $LASTEXITCODE
     return [pscustomobject]@{Code=$code; Output=($output -join "`n"); Scratch=@(Get-ChildItem -LiteralPath $scratch -Force)}
 }
@@ -325,6 +402,62 @@ try {
     Assert ($result.Code -eq 0 -and $result.Output -match 'installed_version: v0.1.3' -and $result.Output -match 'RESULT: rolled-back') ('rollback must restore the saved payload: ' + $result.Output)
     Assert ([IO.File]::ReadAllText((Join-Path $profileDir 'keep.toml')) -eq 'keep my profile') 'rollback must retain current user configuration'
 
+    $stagePayload = Join-Path $fixtureRoot 'payload-v015'
+    New-Item -ItemType Directory -Path (Join-Path $stagePayload 'extra') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $stagePayload 'neuron-app.exe'), 'v015-app', $utf8)
+    [IO.File]::WriteAllText((Join-Path $stagePayload 'SOURCE.txt'), 'Neuron v0.1.5 - fixture', $utf8)
+    [IO.File]::WriteAllText((Join-Path $stagePayload 'neuron-chroma-broker.exe'), 'broker', $utf8)
+    [IO.File]::WriteAllText((Join-Path $stagePayload 'install-chroma-broker.ps1'), '# broker', $utf8)
+    [IO.File]::WriteAllText((Join-Path $stagePayload 'extra/new-asset.txt'), 'fresh payload asset', $utf8)
+    $goodZip = Join-Path $fixtureRoot 'neuron-v0.1.5-windows-x86_64.zip'
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::CreateFromDirectory($stagePayload, $goodZip)
+    $zipHash = (Get-FileHash -Algorithm SHA256 -Path $goodZip).Hash.ToLower()
+    [IO.File]::WriteAllText([IO.Path]::ChangeExtension($goodZip, 'SHA256SUMS.txt'), "$zipHash  neuron-v0.1.5-windows-x86_64.zip`n", $utf8)
+
+    $rollbackNew = New-Copy 'rollback-new' 'v0.1.4' 'portable'
+    $result = Invoke-UpdaterFixture $rollbackNew 'apply' @('-ZipPath', $goodZip, '-NoRelaunch') @() $true
+    Assert ($result.Code -eq 0 -and $result.Output -match 'RESULT: updated') ('fixture zip apply must succeed: ' + $result.Output)
+    Assert ((Get-InstalledVersion $rollbackNew) -eq 'v0.1.5') 'apply must update SOURCE.txt'
+    Assert (Test-Path -LiteralPath (Join-Path $rollbackNew 'extra/new-asset.txt')) 'apply must copy newly introduced files'
+    $result = Invoke-UpdaterFixture $rollbackNew 'rollback' @('-NoRelaunch')
+    Assert ($result.Code -eq 0 -and $result.Output -match 'RESULT: rolled-back') ('rollback after apply must succeed: ' + $result.Output)
+    Assert ((Get-InstalledVersion $rollbackNew) -eq 'v0.1.4') 'rollback must restore previous SOURCE.txt'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $rollbackNew 'extra/new-asset.txt'))) 'rollback must delete unmodified files created by the update'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $rollbackNew 'extra'))) 'rollback must prune empty directories created by the update'
+
+    $rollbackModified = New-Copy 'rollback-modified' 'v0.1.4' 'portable'
+    $result = Invoke-UpdaterFixture $rollbackModified 'apply' @('-ZipPath', $goodZip, '-NoRelaunch') @() $true
+    Assert ($result.Code -eq 0 -and $result.Output -match 'RESULT: updated') 'second fixture zip apply must succeed'
+    [IO.File]::WriteAllText((Join-Path $rollbackModified 'extra/new-asset.txt'), 'user customized', $utf8)
+    $result = Invoke-UpdaterFixture $rollbackModified 'rollback' @('-NoRelaunch')
+    Assert ($result.Code -eq 0 -and $result.Output -match 'ROLLBACK_PRESERVED_MODIFIED' -and $result.Output -match 'RESULT: rolled-back') ('rollback must flag and keep modified created files: ' + $result.Output)
+    Assert ([IO.File]::ReadAllText((Join-Path $rollbackModified 'extra/new-asset.txt')) -eq 'user customized') 'rollback must keep user-modified created file content'
+
+    $lockedTarget = New-Copy 'locked-target' 'v0.1.4' 'portable'
+    $lockHandle = [IO.File]::Open((Join-Path $lockedTarget '.neuron-update.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    try {
+        $busy = Invoke-UpdaterFixture $lockedTarget 'apply' @('-ZipPath', $goodZip, '-NoRelaunch')
+        Assert ($busy.Code -ne 0 -and $busy.Output -match 'UPDATE_BUSY' -and $busy.Output -match 'RESULT: blocked') ('concurrent apply must report UPDATE_BUSY: ' + $busy.Output)
+        $busyRb = Invoke-UpdaterFixture $lockedTarget 'rollback' @('-NoRelaunch')
+        Assert ($busyRb.Code -ne 0 -and $busyRb.Output -match 'UPDATE_BUSY' -and $busyRb.Output -match 'RESULT: blocked') ('concurrent rollback must report UPDATE_BUSY: ' + $busyRb.Output)
+    } finally {
+        $lockHandle.Close()
+        $lockHandle.Dispose()
+    }
+
+    $inflightCopy = New-Copy 'inflight-recovery' 'v0.1.5' 'portable'
+    $inflightBackup = Join-Path $inflightCopy '.neuron-update-backup/v0.1.4-20261001-010203'
+    New-Item -ItemType Directory -Path $inflightBackup -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $inflightBackup 'SOURCE.txt'), 'Neuron v0.1.4 - fixture', $utf8)
+    [IO.File]::WriteAllText((Join-Path $inflightCopy 'orphan.txt'), 'partial write', $utf8)
+    [IO.File]::WriteAllText("$inflightBackup.created", (('a' * 64) + '  orphan.txt'), $utf8)
+    [IO.File]::WriteAllText("$inflightBackup.inflight", 'inflight', $utf8)
+    $recovered = Invoke-UpdaterFixture $inflightCopy 'apply' @('-ZipPath', $goodZip, '-NoRelaunch') @() $true
+    Assert ($recovered.Code -eq 0 -and $recovered.Output -match 'RECOVERED_INTERRUPTED_UPDATE' -and $recovered.Output -match 'RESULT: updated') ('apply must recover interrupted update first: ' + $recovered.Output)
+    Assert (-not (Test-Path -LiteralPath (Join-Path $inflightCopy 'orphan.txt'))) 'interrupted update recovery must remove orphaned created files'
+    Assert (-not (Test-Path -LiteralPath "$inflightBackup.inflight")) 'interrupted recovery must clear inflight marker'
+
     $startupA = New-Copy 'startup-a' 'v0.1.4' 'portable'
     $startupB = New-Copy 'startup-b' 'v0.1.5' 'installer'
     $status = Invoke-UpdaterFixture $null 'status' @('-Json') @($startupA, $startupB)
@@ -351,10 +484,62 @@ try {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $ownTask = [pscustomobject]@{
         TaskName='Neuron'
-        Settings=[pscustomobject]@{Enabled=$true;ExecutionTimeLimit='PT0S'}
+        Settings=[pscustomobject]@{Enabled=$true;ExecutionTimeLimit='PT0S';Priority=4}
         Triggers=@([pscustomobject]@{CimClass=[pscustomobject]@{CimClassName='MSFT_TaskLogonTrigger'};Enabled=$true})
         Actions=@([pscustomobject]@{Execute=(Join-Path $sourceDir 'neuron-app.exe');Arguments='--tray';WorkingDirectory=$sourceDir})
         Principal=[pscustomobject]@{UserId=$sid;RunLevel='Limited';LogonType='Interactive'}
+    }
+    $belowNormalTask = [pscustomobject]@{
+        TaskName='Neuron'
+        Settings=[pscustomobject]@{Enabled=$true;ExecutionTimeLimit='PT0S';Priority=7}
+        Triggers=@([pscustomobject]@{CimClass=[pscustomobject]@{CimClassName='MSFT_TaskLogonTrigger'};Enabled=$true})
+        Actions=@([pscustomobject]@{Execute=(Join-Path $sourceDir 'neuron-app.exe');Arguments='--tray';WorkingDirectory=$sourceDir})
+        Principal=[pscustomobject]@{UserId=$sid;RunLevel='Limited';LogonType='Interactive'}
+    }
+    Assert (-not (Test-LimitedStartupTask $belowNormalTask (Join-Path $sourceDir 'neuron-app.exe'))) 'below-normal startup tasks must fail health check'
+    Assert ((Get-ReleaseLaunchMode $belowNormalTask (Join-Path $sourceDir 'neuron-app.exe') $false) -eq 'direct') 'release launch must not reuse a below-normal task without repairing it'
+    $releaseAst = [Management.Automation.Language.Parser]::ParseFile($release, [ref]$null, [ref]$null)
+    $registerRelease = $releaseAst.Find({ param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Register-LimitedStartupTask'
+    }, $false)
+    $registerArgs = ($registerRelease.Parameters | ForEach-Object { $_.Extent.Text }) -join ', '
+    $command = "param($registerArgs)" + $registerRelease.Body.Extent.Text.TrimStart('{').TrimEnd('}')
+    Assert-StartupRegistration $command (Join-Path $sourceDir 'neuron-app.exe') 'release launcher'
+    Assert-StartupRegistration (Read-InnoCommand 'RegisterLimitedAutostartTask') (Join-Path $DefaultDir 'neuron-app.exe') 'installer'
+    $autostart = [IO.File]::ReadAllText((Join-Path $repoRoot 'crates/neuron-app/src/autostart.rs'))
+    $registerSource = [regex]::Match($autostart, '(?s)fn register_task\(\).*?const SCRIPT: &str = r"(.*?)";')
+    Assert-StartupRegistration $registerSource.Groups[1].Value (Join-Path $sourceDir 'neuron-app.exe') 'tray app'
+    $repairSource = [regex]::Match($autostart, '(?s)pub fn repair_task_priority\(\) \{\s*const SCRIPT: &str = r"(.*?)";')
+    Assert $repairSource.Success 'the autostart migration script must be present'
+    $repair = [scriptblock]::Create($repairSource.Groups[1].Value)
+    & {
+        $previousTaskExe = $env:NEURON_TASK_EXE
+        $env:NEURON_TASK_EXE = Join-Path $sourceDir 'neuron-app.exe'
+        try {
+            function Get-ScheduledTask {
+                param($TaskName, $TaskPath)
+                Assert ($TaskName -eq 'Neuron' -and $TaskPath -eq '\') 'repair must query the root Neuron task'
+                [pscustomobject]$belowNormalTask
+            }
+            function Set-ScheduledTask {
+                param($TaskName, $TaskPath, $Settings)
+                Assert ($TaskName -eq 'Neuron' -and $TaskPath -eq '\') 'repair must update the root Neuron task'
+                Assert ([object]::ReferenceEquals($Settings, $belowNormalTask.Settings)) 'repair must preserve task settings'
+                [pscustomobject]@{Settings=$Settings}
+            }
+            $belowNormalTask.Settings.Enabled = $false
+            & $repair
+            Assert ($belowNormalTask.Settings.Priority -eq 7) 'repair must leave a disabled task alone'
+            $belowNormalTask.Settings.Enabled = $true
+            $belowNormalTask.Actions[0].Arguments = '--safe'
+            & $repair
+            Assert ($belowNormalTask.Settings.Priority -eq 7) 'repair must leave a custom action alone'
+            $belowNormalTask.Actions[0].Arguments = '--tray'
+            & $repair
+            Assert ($belowNormalTask.Settings.Priority -eq 4) 'repair must raise a legacy task to priority 4'
+        } finally {
+            $env:NEURON_TASK_EXE = $previousTaskExe
+        }
     }
     Assert ((Get-ReleaseLaunchMode $ownTask (Join-Path $sourceDir 'neuron-app.exe') $false) -eq 'task') 'a healthy task for this build may be reused'
     Assert ((Get-ReleaseLaunchMode $ownTask (Join-Path $DefaultDir 'neuron-app.exe') $false) -eq 'direct') 'a developer launch must preserve another copy startup'
@@ -368,12 +553,27 @@ try {
     Assert (@(Get-ReleaseProcesses).Count -eq 1) 'build-only must leave unrelated installed processes running'
     $releaseTrays = @(Get-ReleaseTrayProcesses)
     Assert ($releaseTrays.Count -eq 1 -and $releaseTrays[0].Id -eq 123) 'shutdown selection must include only the selected tray PID'
-    $releaseAst = [Management.Automation.Language.Parser]::ParseFile($release, [ref]$null, [ref]$null)
-    $releaseSignal = $releaseAst.Find({ param($node)
-        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Signal-ReleaseTrayProcesses'
-    }, $false)
-    Assert ($releaseSignal.Extent.Text -match 'Shutdown\.\x27\s*\+\s*\$process\.Id') 'release shutdown events must be PID-scoped'
-    Assert ($releaseSignal.Extent.Text -match 'Get-Process\s+-Id\s+\$process\.Id') 'release must recheck the selected PID before signaling'
+    & {
+        $expectedExe = Join-Path $sourceDir 'neuron-app.exe'
+        $unrelatedExe = Join-Path $DefaultDir 'neuron-app.exe'
+        $event = [Threading.EventWaitHandle]::new($false, 'ManualReset', "Local\WofloLabs.Neuron.Shutdown.$PID")
+        try {
+            $processFixture = [pscustomobject]@{Id=$PID; Path=$expectedExe}
+            $currentFixture = $unrelatedExe
+            function Get-Process {
+                param($Id, $ErrorAction)
+                Assert ($Id -eq $PID) 'release must look up the selected PID'
+                [pscustomobject]@{Id=$Id; Path=$currentFixture}
+            }
+            Signal-ReleaseTrayProcesses @($processFixture)
+            Assert (-not $event.WaitOne(0)) 'a recycled PID with a different image must receive no shutdown signal'
+            $currentFixture = $expectedExe
+            Signal-ReleaseTrayProcesses @($processFixture)
+            Assert ($event.WaitOne(0)) 'the selected build must get a shutdown signal scoped to its PID'
+        } finally {
+            $event.Dispose()
+        }
+    }
 
     $probe = Get-InnoCommand 'OtherNeuronCopyInUse'
     $target = Join-Path $DefaultDir 'neuron-app.exe'

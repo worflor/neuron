@@ -74,7 +74,7 @@ component FixText inherits Text {
     changed settled => { if (fta.has-hover && !root.stale) { root.hovered(true); } }
     // going stale under the pointer lets go of the preview it was showing
     changed stale => { if (root.stale && fta.has-hover) { root.hovered(false); } }
-    font-family: Theme.mono;
+    font-family: Theme.face;
     font-size: Theme.fs-small;
     vertical-alignment: center;
     animate color { duration: fta.has-hover ? Theme.hover-in : Theme.hover-out; }
@@ -138,7 +138,7 @@ component StackRow inherits Rectangle {
             Text {
                 text: root.layer.name;
                 color: root.selected ? Theme.accent : (root.lifted ? Theme.text : Theme.text-mid);
-                font-family: Theme.mono; font-size: Theme.fs-body; font-weight: 600;
+                font-family: Theme.face; font-size: Theme.fs-body; font-weight: 600;
                 vertical-alignment: center; overflow: elide;
                 animate color { duration: Theme.quick; }
             }
@@ -266,7 +266,7 @@ component EffectTileCard inherits Rectangle {
         if !root.renaming && !root.noting : Text {
             text: root.tile.name;
             color: root.selected ? Theme.accent : (root.card-hovered && !root.dimmed ? Theme.text-mid : Theme.text-dim);
-            font-family: Theme.mono; font-size: Theme.fs-small; font-weight: 700;
+            font-family: Theme.face; font-size: Theme.fs-small; font-weight: 700;
             letter-spacing: Theme.track-1;
             overflow: elide;
             animate color { duration: Theme.quick; }
@@ -287,11 +287,13 @@ component EffectTileCard inherits Rectangle {
             changed has-focus => { if (!self.has-focus) { root.note-cancelled(); } }
         }
         // the one plain-words line — what this look IS. Always visible (a catalog you can read,
-        // not a guessing wall); two lines of quiet ink, clipped by the card's fixed height.
+        // not a guessing wall); quiet ink in whatever the card's fixed height leaves, elided there
         Text {
+            min-height: 0px;
+            vertical-stretch: 1;
             text: root.tile.blurb;
             color: root.card-hovered && !root.dimmed ? Theme.text-dim : Theme.text-faint;
-            font-family: Theme.mono; font-size: Theme.fs-small;
+            font-family: Theme.face; font-size: Theme.fs-small;
             wrap: word-wrap;
             overflow: elide;
             animate color { duration: Theme.quick; }

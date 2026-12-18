@@ -501,6 +501,14 @@ pub(crate) fn rect_of(window: &slint::Window, name: &str) -> Option<(f32, f32, f
     scan(window).into_iter().find(|n| n.path.ends_with(name) && shown(n)).map(|n| (n.rect.x, n.rect.y, n.rect.w, n.rect.h))
 }
 
+/// [`rect_of`], only among elements drawn inside the one named `within`.
+pub(crate) fn rect_within(window: &slint::Window, within: &str, name: &str) -> Option<(f32, f32, f32, f32)> {
+    scan(window)
+        .into_iter()
+        .find(|n| n.path.contains(within) && n.path.ends_with(name) && shown(n))
+        .map(|n| (n.rect.x, n.rect.y, n.rect.w, n.rect.h))
+}
+
 /// Where every element whose path ends with `name` is laid out (cut off or not), in drawing order.
 pub(crate) fn rects_of(window: &slint::Window, name: &str) -> Vec<(f32, f32, f32, f32)> {
     scan(window).into_iter().filter(|n| n.path.ends_with(name)).map(|n| (n.rect.x, n.rect.y, n.rect.w, n.rect.h)).collect()

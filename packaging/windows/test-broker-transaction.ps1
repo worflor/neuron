@@ -394,6 +394,7 @@ function Assert-PendingRepairSucceeded([string]$Description) {
         $lines[1] -eq 'SYSTEM startup' -and $lines[2] -eq 'task-acl-v1' -and
         $lines[3] -eq $Script:OwnerSid) "$Description receipt does not authenticate the installed executable"
     Assert ($Script:BrokerTask.Present -and $Script:BrokerTask.Enabled -and $Script:BrokerTask.Running) "$Description task is not installed, enabled, and running"
+    Assert ($null -ne $Script:BrokerTask.Settings -and $Script:BrokerTask.Settings.Priority -eq 4) "$Description task priority is not Normal (4)"
     Assert ($Script:BrokerTask.Actions[0].Execute -ieq $Script:Executable -and
         $Script:BrokerTask.Actions[0].WorkingDirectory -ieq $Script:Directory) "$Description task points outside the protected install path"
     Assert ((Get-StagingDirectories).Count -eq 0) "$Description left a staging directory"
@@ -641,6 +642,7 @@ function script:Register-ScheduledTask {
     $Script:BrokerTask.Xml = '<Task><Settings></Settings></Task>'
     $Script:BrokerTask.Enabled = [bool]$Settings.Enabled
     if ($Settings.Disabled) { $Script:BrokerTask.Enabled = $false }
+    $Script:BrokerTask.Settings = $Settings
     $Script:BrokerTask.Running = $false
     $Script:BrokerTask.Principal = $Principal
     $Script:BrokerTask.Actions = @($Action)
@@ -672,10 +674,10 @@ function script:New-ScheduledTaskPrincipal {
 
 function script:New-ScheduledTaskSettingsSet {
     [CmdletBinding(PositionalBinding=$false)]
-    param([switch]$Disable, [object]$ExecutionTimeLimit, [string]$MultipleInstances,
+    param([int]$Priority = 7, [switch]$Disable, [object]$ExecutionTimeLimit, [string]$MultipleInstances,
         [switch]$StartWhenAvailable, [switch]$AllowStartIfOnBatteries,
         [switch]$DontStopIfGoingOnBatteries, [int]$RestartCount, [object]$RestartInterval)
-    return [pscustomobject]@{ Enabled=(-not $Disable); Disabled=[bool]$Disable }
+    return [pscustomobject]@{ Priority=$Priority; Enabled=(-not $Disable); Disabled=[bool]$Disable }
 }
 
 function script:Start-Sleep {

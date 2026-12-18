@@ -97,6 +97,7 @@ are the same typed value the config files hold.
 
 ```text
 --trigger mouse:4                     --action key:ctrl+shift+s
+--trigger mouse:tilt-left@00ab        --action key:alt+left
 --trigger key:f13@00a8                --action dpi:1600
 --trigger macro:M1                    --action macro:my_macro
 --trigger input:0x09/0x04@00a8        --action '{"type":"run","cmd":"start \"\" \"https://example.com\""}'
@@ -107,6 +108,10 @@ are the same typed value the config files hold.
 --trigger mic-tap  hold:LAYER  cast:2  game-light:APP/EFFECT
 --trigger '{"kind":"input","page":9,"usage":4}'
 ```
+
+`mouse:` takes a button (`left`, `right`, `middle`, `back`, `forward`, `1`..`32`) or a wheel direction
+(`wheel-up`, `wheel-down`, `tilt-left`, `tilt-right`); each wheel notch or tilt is one press. A wheel bind
+scoped to a mouse with `@pid` stops that mouse's scroll in that direction from reaching the app.
 
 `neuron action list` prints the shorthand ids with a short description of what each does, its parameter
 grammar, and a JSON example of every action variant (`does` in `--json`); `neuron trigger list` does the same for triggers. `neuron action check SPEC` and
@@ -152,8 +157,8 @@ keeps the entry for retry. Its session journal clears when the resident session 
 |---|---|
 | `bind list [--layer L \| --base] [--profile P]` | binds with their indexes |
 | `bind show INDEX` | one bind |
-| `bind add --trigger T --action A [--layer L \| --hypershift] [--profile P] [--allow-missing-refs]` | add; the same trigger on the same layer is replaced. `--capture` presses a control instead of naming one |
-| `bind set INDEX [--trigger T] [--action A] [--layer L \| --base]` | edit in place |
+| `bind add --trigger T --action A [--layer L \| --hypershift] [--pass-through] [--profile P] [--allow-missing-refs]` | add; the same trigger on the same layer is replaced. `--capture` presses a control instead of naming one. A bind on one device's key, middle/side button or wheel blocks it from the app; `--pass-through` lets it through too |
+| `bind set INDEX [--trigger T] [--action A] [--layer L \| --base] [--pass-through true\|false]` | edit in place |
 | `bind rm INDEX` / `bind rm --trigger T [--layer L]` | remove |
 | `bind mv FROM TO` | reorder |
 | `bind clear (--base \| --layer L) --yes` | remove a whole layer |
@@ -195,7 +200,8 @@ app applies this plan whenever input is armed.
 `macro list`, `macro show NAME`, `macro add NAME (FILE \| - \| --source TEXT) [--mode raw\|bound]
 [--no-check]`, `macro rm NAME` (reports binds still naming it), `macro mode NAME raw\|bound`, `macro check
 (FILE \| - \| --name N)`, `macro run (NAME \| --file F) [--arm]` (input helpers are traced, not fired,
-unless `--arm`; `macro run --file F` is the GUI's test button, a candidate run once and never stored), `macro options NAME [--set JSON]`, `macro prelude`. A macro runs from a trigger with
+unless `--arm`; `macro run --file F` runs a candidate once in a disposable Python process and gives
+it up to 10 minutes to finish), `macro options NAME [--set JSON]`, `macro prelude`. A macro runs from a trigger with
 `--action macro:NAME`. `add` checks the source with the bundled Python and registers it warm;
 `--no-check` writes the file without a runtime.
 

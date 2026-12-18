@@ -528,6 +528,7 @@ impl Dialect for HidppDialect {
             events: None,
             buttons: Vec::new(),
             custody: None,
+            lit_by_lamparray: false,
         };
 
         // Mint through the cross-dialect seam: tx/dims/stream_wait are all Heuristic/None (HID++ has

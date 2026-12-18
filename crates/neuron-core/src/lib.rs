@@ -96,6 +96,7 @@ pub mod glyph;
 pub mod haptics;
 pub mod gwyph;
 pub mod hidpp;
+pub mod lamparray;
 pub mod via;
 pub mod honesty;
 pub mod hook;

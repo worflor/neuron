@@ -68,6 +68,7 @@ var
   InstallOwnerSid: String;
   NeedsTaskCleanup: Boolean;
   PreparedInstall: Boolean;
+  MutatedFiles: Boolean;
   CompletedInstall: Boolean;
   PreserveOtherCopy: Boolean;
   CustomExitCode: Integer;
@@ -297,7 +298,7 @@ begin
     ' -Argument ''--tray'' -WorkingDirectory ' + PowerShellLiteral(AppDir) + ';' +
     '$trigger=New-ScheduledTaskTrigger -AtLogOn -User $user;$trigger.Delay=''PT15S'';' +
     '$principal=New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited;' +
-    '$settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) ' +
+    '$settings=New-ScheduledTaskSettingsSet -Priority 4 -ExecutionTimeLimit ([TimeSpan]::Zero) ' +
     '-MultipleInstances IgnoreNew -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries;' +
     'Register-ScheduledTask -TaskName ''Neuron'' -Action $action -Trigger $trigger ' +
     '-Principal $principal -Settings $settings -Force|Out-Null"';
@@ -463,11 +464,26 @@ begin
     Log('Neuron tray relaunch failed with exit code ' + IntToStr(ResultCode));
 end;
 
+procedure WriteUpdaterOutcome(Code: Integer);
+var
+  Outcome: String;
+begin
+  Outcome := ExpandConstant('{param:NEURONOUTCOME|}');
+  if (Outcome <> '') and (not SaveStringToFile(Outcome, IntToStr(Code), False)) then
+    Log('Could not record the updater outcome');
+end;
+
 procedure RestoreFailedSetupState();
 begin
   if (not PreserveOtherCopy) and RestoreAutostart and (not RegisterLimitedAutostartTask()) then
     Log('Could not restore the limited startup task after setup stopped');
-  RestartInstalledTray();
+  if MutatedFiles then
+    WriteUpdaterOutcome(10)
+  else
+    WriteUpdaterOutcome(1);
+  { The updater wrapper restarts after giving up the installer lease. }
+  if ExpandConstant('{param:NEURONOUTCOME|}') = '' then
+    RestartInstalledTray();
 end;
 
 function EnsureProtectedChromaBroker(): String;
@@ -602,6 +618,11 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if CurStep = ssInstall then begin
+    MutatedFiles := True;
+    WriteUpdaterOutcome(10);
+    Exit;
+  end;
   if CurStep <> ssPostInstall then Exit;
   if PreserveOtherCopy then begin
     Log('Preserving the other Neuron copy and its startup target');
@@ -616,6 +637,7 @@ begin
     RaiseException('Neuron setup could not remove its disabled startup task.');
   end;
   CompletedInstall := True;
+  WriteUpdaterOutcome(0);
   RestartInstalledTray();
 end;
 

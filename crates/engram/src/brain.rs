@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use crate::encode::encode;
 use crate::fit::fit_all;
 use crate::predict::{energy, to_complex};
-use crate::segment::derive_pairing;
+use crate::segment::{derive_pairing, is_permutation};
 use crate::types::{Block, DRIFT_WEIGHT, MACHINE_EPS, MIN_BLOCK, Mode, Packet, TEXTURE_WEIGHT};
 
 /// Minimum blocks before a well is considered "established" for threshold calibration.
@@ -56,11 +56,23 @@ impl Well {
     }
 
     /// Absorb a K vector into this well.
+    ///
+    /// Panics if the vector length differs from the well size or the count overflows.
     pub fn absorb(&mut self, k: &[Complex64]) {
+        self.try_absorb(k).expect("invalid well observation");
+    }
+
+    /// Absorb a matching K vector, or return `None` without updating the well.
+    pub fn try_absorb(&mut self, k: &[Complex64]) -> Option<()> {
+        if k.len() != self.sum_k.len() {
+            return None;
+        }
+        let count = self.count.checked_add(1)?;
         for (s, &kv) in self.sum_k.iter_mut().zip(k.iter()) {
             *s += kv;
         }
-        self.count += 1;
+        self.count = count;
+        Some(())
     }
 }
 
@@ -127,7 +139,27 @@ impl Brain {
     /// Dream buffer capacity.
     #[must_use]
     pub fn dream_capacity(&self) -> usize {
-        500_usize.max(self.dim * DREAM_CAP_PER_DIM)
+        500_usize.max(self.dim.saturating_mul(DREAM_CAP_PER_DIM))
+    }
+
+    fn valid_dimensions(&self) -> bool {
+        self.dim > 0 && self.dim.is_multiple_of(2) && self.pairs == self.dim / 2
+    }
+
+    fn valid_trajectory(&self, data: &[f32], t: usize) -> bool {
+        self.valid_dimensions()
+            && self.alpha.is_finite()
+            && t.checked_mul(self.dim)
+                .and_then(|len| data.get(..len))
+                .is_some_and(|slice| slice.iter().all(|v| v.is_finite()))
+            && self.reference_pairing.as_deref().is_none_or(|p| is_permutation(p, self.dim))
+    }
+
+    fn valid_well_shapes(&self) -> bool {
+        self.wells.values().all(|well| well.sum_k.len() == self.pairs)
+            && self.centroid_cache.as_ref().is_none_or(|cache| {
+                cache.values().all(|centroid| centroid.len() == self.pairs)
+            })
     }
 
     /// Invalidate all caches (must be called after any absorb).
@@ -145,12 +177,12 @@ impl Brain {
 
     /// Global centroid: mean across all well centroids.
     pub fn global_centroid(&mut self) -> Option<Vec<Complex64>> {
-        if self.global_centroid_cache.is_some() {
-            return self.global_centroid_cache.clone();
+        if let Some(centroid) = &self.global_centroid_cache {
+            return (centroid.len() == self.pairs).then(|| centroid.clone());
         }
 
         let centroids = self.well_centroids().clone();
-        if centroids.is_empty() {
+        if centroids.is_empty() || centroids.values().any(|c| c.len() != self.pairs) {
             return None;
         }
 
@@ -171,10 +203,12 @@ impl Brain {
     }
 
     /// Find the nearest well to an observation centroid.
-    /// Returns (`well_name`, `rms_distance`).
+    /// Returns (`well_name`, `rms_distance`), or the unknown result if no compatible well exists.
     pub fn nearest_well(&mut self, obs_centroid: &[Complex64]) -> (String, f64) {
         let centroids = self.well_centroids().clone();
-        if centroids.is_empty() {
+        if obs_centroid.len() != self.pairs || centroids.is_empty()
+            || centroids.values().any(|c| c.len() != self.pairs)
+        {
             return ("unknown".into(), 50.0);
         }
 
@@ -199,14 +233,17 @@ impl Brain {
     }
 
     /// Distance from an observation centroid to every established well.
-    /// Returns `HashMap`<`well_name`, distance> for wells with count >= `MIN_WELL_BLOCKS`.
+    /// Returns distances for compatible wells with count >= `MIN_WELL_BLOCKS`.
     pub fn well_profile(&mut self, obs_centroid: &[Complex64]) -> HashMap<String, f64> {
-        let centroids = self.well_centroids().clone();
         let p = self.pairs;
         let mut profile = HashMap::new();
+        if obs_centroid.len() != p {
+            return profile;
+        }
+        let centroids = self.well_centroids().clone();
 
         for (name, centroid) in &centroids {
-            if self
+            if centroid.len() == p && self
                 .wells
                 .get(name)
                 .is_some_and(|w| w.count >= MIN_WELL_BLOCKS)
@@ -225,70 +262,105 @@ impl Brain {
 
     /// Absorb a packet into the brain.
     ///
-    /// Routes to the nearest well, or creates a new well if the observation
-    /// is far enough from all established wells (2x median NN gap).
+    /// Panics if the packet or destination well has an incompatible shape or a counter overflows.
+    /// Use [`Self::try_absorb`] to handle invalid observations.
     pub fn absorb(&mut self, packet: &Packet, source: Option<&str>) -> String {
-        let p = self.pairs;
+        self.try_absorb(packet, source).expect("invalid brain observation")
+    }
 
-        // Collect per-block K values
-        let obs_ks: Vec<&Vec<Complex64>> = packet
+    /// Absorb compatible oscillator statistics or return `None` without recording the observation.
+    pub fn try_absorb(&mut self, packet: &Packet, source: Option<&str>) -> Option<String> {
+        let p = self.pairs;
+        if !self.alpha.is_finite()
+            || !self.valid_dimensions()
+            || packet.dim != self.dim
+            || packet.pairs != p
+            || !is_permutation(&packet.pairing, self.dim)
+            || !packet.alpha.is_finite()
+            || self.reference_pairing.as_ref().is_some_and(|r| *r != packet.pairing)
+            || packet.blocks.iter().any(|b| {
+                b.pair_rms.as_ref().is_some_and(|rms| {
+                    rms.len() != p || rms.iter().any(|v| !v.is_finite())
+                })
+            })
+        {
+            return None;
+        }
+        let total_absorbed = self.total_absorbed.checked_add(1)?;
+
+        let observations: Vec<_> = packet
             .blocks
             .iter()
             .filter(|b| b.mode == Mode::Cascaded || b.mode == Mode::Linear)
-            .map(|b| &b.macro_k)
             .collect();
 
-        if obs_ks.is_empty() {
-            self.total_absorbed += 1;
-            return "skipped".into();
+        if observations.is_empty() {
+            if self.reference_pairing.is_none() {
+                self.reference_pairing = Some(packet.pairing.clone());
+            }
+            self.total_absorbed = total_absorbed;
+            return Some("skipped".into());
+        }
+        if observations.iter().any(|b| {
+            b.macro_k.len() != p
+                || b.macro_g.len() != p
+                || b.macro_k.iter().chain(&b.macro_g).any(|c| !c.is_finite())
+        })
+            || (source.is_none() && !self.valid_well_shapes())
+        {
+            return None;
         }
 
         // Observation centroid: mean of block K values
         let mut obs_centroid = vec![Complex64::ZERO; p];
-        for k in &obs_ks {
-            for j in 0..p {
-                obs_centroid[j] += k[j];
+        for block in &observations {
+            for (dst, &src) in obs_centroid.iter_mut().zip(&block.macro_k) {
+                *dst += src;
             }
         }
-        let inv = 1.0 / obs_ks.len() as f64;
+        let inv = 1.0 / observations.len() as f64;
         for c in &mut obs_centroid {
             *c *= inv;
         }
+        if obs_centroid.iter().any(|c| !c.is_finite()) {
+            return None;
+        }
 
         // Route to well
-        let well_name = if let Some(src) = source {
-            src.to_string()
+        let (well_name, assign_id) = if let Some(src) = source {
+            (src.to_string(), false)
         } else {
             self.route_unsupervised(&obs_centroid)
         };
-
-        // Absorb all block K values into the well
-        let well = self.wells.entry(well_name.clone()).or_insert_with(|| Well::new(p));
-        for k in &obs_ks {
-            well.absorb(k);
+        let next_well_id = self.next_well_id.checked_add(usize::from(assign_id))?;
+        let mut projected_sum = if let Some(well) = self.wells.get(&well_name) {
+            if well.sum_k.len() != p {
+                return None;
+            }
+            well.count.checked_add(observations.len())?;
+            well.sum_k.clone()
+        } else {
+            vec![Complex64::ZERO; p]
+        };
+        for block in &observations {
+            for (acc, &k) in projected_sum.iter_mut().zip(&block.macro_k) {
+                *acc += k;
+                if !acc.is_finite() {
+                    return None;
+                }
+            }
         }
 
-        // Dream buffer: add per-article mean K, G, S
-        let obs_gs: Vec<&Vec<Complex64>> = packet
-            .blocks
-            .iter()
-            .filter(|b| b.mode == Mode::Cascaded || b.mode == Mode::Linear)
-            .map(|b| &b.macro_g)
-            .collect();
-
+        // Dream buffer: add per-article mean K, G, S before mutating state
         let mut mean_k = vec![Complex64::ZERO; p];
         let mut mean_g = vec![Complex64::ZERO; p];
         let mut mean_s = vec![0.0_f32; p];
-        let n = obs_ks.len() as f64;
+        let n = observations.len() as f64;
 
-        for k in &obs_ks {
+        for block in &observations {
             for j in 0..p {
-                mean_k[j] += k[j];
-            }
-        }
-        for g in &obs_gs {
-            for j in 0..p {
-                mean_g[j] += g[j];
+                mean_k[j] += block.macro_k[j];
+                mean_g[j] += block.macro_g[j];
             }
         }
         for b in &packet.blocks {
@@ -302,6 +374,15 @@ impl Brain {
             mean_k[j] /= n;
             mean_g[j] /= n;
             mean_s[j] /= n as f32;
+            if !mean_k[j].is_finite() || !mean_g[j].is_finite() || !mean_s[j].is_finite() {
+                return None;
+            }
+        }
+
+        // Absorb all block K values into the well
+        let well = self.wells.entry(well_name.clone()).or_insert_with(|| Well::new(p));
+        for block in &observations {
+            well.absorb(&block.macro_k);
         }
 
         self.dream.push(DreamEntry {
@@ -317,24 +398,20 @@ impl Brain {
             self.dream.drain(..excess);
         }
 
-        self.total_absorbed += 1;
+        if self.reference_pairing.is_none() {
+            self.reference_pairing = Some(packet.pairing.clone());
+        }
+        self.total_absorbed = total_absorbed;
+        self.next_well_id = next_well_id;
         self.invalidate_caches();
 
-        well_name
+        Some(well_name)
     }
 
     /// Unsupervised well routing: nearest well or new well if 2x median NN gap.
-    fn route_unsupervised(&mut self, obs_centroid: &[Complex64]) -> String {
-        if self.wells.is_empty() {
-            let name = format!("well_{}", self.next_well_id);
-            self.next_well_id += 1;
-            return name;
-        }
-
+    fn route_unsupervised(&mut self, obs_centroid: &[Complex64]) -> (String, bool) {
         if self.wells.len() < 2 {
-            let name = format!("well_{}", self.next_well_id);
-            self.next_well_id += 1;
-            return name;
+            return (format!("well_{}", self.next_well_id), true);
         }
 
         let (nearest, dist) = self.nearest_well(obs_centroid);
@@ -353,7 +430,7 @@ impl Brain {
         };
 
         if established.len() < 2 {
-            return nearest;
+            return (nearest, false);
         }
 
         // Median nearest-neighbor gap among established wells
@@ -386,29 +463,34 @@ impl Brain {
         };
 
         if dist > typical_gap * 2.0 {
-            let name = format!("well_{}", self.next_well_id);
-            self.next_well_id += 1;
-            name
+            (format!("well_{}", self.next_well_id), true)
         } else {
-            nearest
+            (nearest, false)
         }
     }
 
     /// Fast absorb: fit K on entire trajectory, skip segmentation/micro/residuals.
-    /// ~15x faster than full encode + absorb.
+    ///
+    /// Panics on incompatible shapes or counter overflow. Use [`Self::try_fast_absorb`] to check
+    /// caller-provided observations.
     pub fn fast_absorb(&mut self, trajectory: &[f32], t: usize, source: Option<&str>) -> String {
+        self.try_fast_absorb(trajectory, t, source).expect("invalid trajectory for brain absorption")
+    }
+
+    /// Fit and absorb a trajectory or return `None` for incompatible shapes or counter overflow.
+    pub fn try_fast_absorb(&mut self, trajectory: &[f32], t: usize, source: Option<&str>) -> Option<String> {
         let dim = self.dim;
         let p = self.pairs;
 
+        if !self.valid_trajectory(trajectory, t) {
+            return None;
+        }
         if t < MIN_BLOCK || dim < 2 {
-            self.total_absorbed += 1;
-            return "skipped".into();
+            self.total_absorbed = self.total_absorbed.checked_add(1)?;
+            return Some("skipped".into());
         }
 
-        // Derive reference pairing on first trajectory
-        let pairing = self.reference_pairing
-            .get_or_insert_with(|| derive_pairing(trajectory, t, dim))
-            .clone();
+        let pairing = self.reference_pairing.clone().unwrap_or_else(|| derive_pairing(trajectory, t, dim));
 
         let wp = crate::segment::apply_pairing(
             trajectory,
@@ -451,18 +533,30 @@ impl Brain {
             blocks: vec![blk],
         };
 
-        self.absorb(&pkt, source)
+        let name = self.try_absorb(&pkt, source)?;
+        if self.reference_pairing.is_none() {
+            self.reference_pairing = Some(pkt.pairing);
+        }
+        Some(name)
     }
 
     /// Measure an observation against the brain's wells.
     ///
-    /// Returns (drift, texture, combined, `nearest_well`, `well_distance`, capture).
+    /// Panics on incompatible shapes. Use [`Self::try_measure`] to check caller-provided observations.
     pub fn measure(&mut self, observation: &[f32], t: usize) -> MeasureResult {
+        self.try_measure(observation, t).expect("invalid trajectory for brain measurement")
+    }
+
+    /// Measure an observation or return `None` for incompatible trajectory, pairing, or well shapes.
+    pub fn try_measure(&mut self, observation: &[f32], t: usize) -> Option<MeasureResult> {
         let dim = self.dim;
         let p = self.pairs;
 
+        if !self.valid_trajectory(observation, t) || !self.valid_well_shapes() {
+            return None;
+        }
         if t < MIN_BLOCK || dim < 2 {
-            return MeasureResult::default();
+            return Some(MeasureResult::default());
         }
 
         // Derive reference pairing on first use
@@ -487,7 +581,7 @@ impl Brain {
             .collect();
 
         if obs_ks.is_empty() {
-            return MeasureResult {
+            return Some(MeasureResult {
                 drift: 50.0,
                 texture,
                 combined: DRIFT_WEIGHT * 50.0 + TEXTURE_WEIGHT * texture,
@@ -496,7 +590,7 @@ impl Brain {
                 capture,
                 energy: sig_energy,
                 well_profile: HashMap::new(),
-            };
+            });
         }
 
         let mut obs_centroid = vec![Complex64::ZERO; p];
@@ -525,7 +619,7 @@ impl Brain {
 
         let combined = DRIFT_WEIGHT * drift + TEXTURE_WEIGHT * texture;
 
-        MeasureResult {
+        Some(MeasureResult {
             drift,
             texture,
             combined,
@@ -534,7 +628,7 @@ impl Brain {
             capture,
             energy: sig_energy,
             well_profile: profile,
-        }
+        })
     }
 
     /// Number of established wells (count >= `MIN_WELL_BLOCKS`).
@@ -586,6 +680,42 @@ impl Default for MeasureResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_brain_operations_reject_incompatible_shapes_without_recording_them() {
+        let mut brain = Brain::new(4, 0.005);
+        let mut packet = encode(&[0.0, 1.0, 2.0, 3.0], 1, 4, None);
+        packet.blocks[0].mode = Mode::Linear;
+        let _ = packet.blocks[0].macro_g.pop();
+        assert!(brain.try_absorb(&packet, Some("bad")).is_none());
+
+        assert!(brain.try_fast_absorb(&[0.0; 15], 4, None).is_none());
+        assert!(brain.try_measure(&[0.0; 15], 4).is_none());
+        brain.reference_pairing = Some(vec![0, 1, 2, 2]);
+        assert!(brain.try_fast_absorb(&[0.0; 16], 4, None).is_none());
+        assert_eq!(brain.total_absorbed, 0);
+        assert!(brain.wells.is_empty());
+        assert!(brain.dream.is_empty());
+    }
+
+    #[test]
+    fn incompatible_wells_and_counters_do_not_partially_absorb() {
+        let mut brain = Brain::new(2, 0.005);
+        let mut packet = encode(&[1.0, 2.0], 1, 2, None);
+        packet.blocks[0].mode = Mode::Linear;
+        brain.wells.insert("wrong width".into(), Well::new(0));
+        assert!(brain.try_absorb(&packet, None).is_none());
+        assert!(brain.global_centroid().is_none());
+        assert_eq!(brain.nearest_well(&[Complex64::ZERO]).0, "unknown");
+        assert!(brain.try_measure(&[0.0; 8], 4).is_none());
+        let mut well = Well::new(1);
+        well.count = usize::MAX;
+        brain.wells.insert("full".into(), well);
+        assert!(brain.try_absorb(&packet, Some("full")).is_none());
+        assert_eq!(brain.wells["full"].count, usize::MAX);
+        assert_eq!(brain.total_absorbed, 0);
+        assert!(brain.dream.is_empty());
+    }
     fn make_trajectory(t: usize, dim: usize, freq_scale: f64) -> Vec<f32> {
         (0..t * dim)
             .map(|i| {
@@ -711,5 +841,30 @@ mod tests {
         let obs = vec![Complex64::new(1.5, 0.0); p];
         let (name, _dist) = brain.nearest_well(&obs);
         assert_eq!(name, "near");
+    }
+
+    #[test]
+    fn try_absorb_enforces_reference_pairing_and_finite_inputs() {
+        let mut brain = Brain::new(4, 0.005);
+        let traj = make_trajectory(20, 4, 0.2);
+        let packet_a = encode(&traj, 20, 4, Some(&[0, 1, 2, 3]));
+        assert!(brain.try_absorb(&packet_a, Some("a")).is_some());
+        assert_eq!(brain.reference_pairing.as_deref(), Some(&[0, 1, 2, 3][..]));
+
+        let packet_b = encode(&traj, 20, 4, Some(&[0, 2, 1, 3]));
+        assert!(brain.try_absorb(&packet_b, Some("b")).is_none());
+
+        let mut bad_perm = packet_a.clone();
+        bad_perm.pairing = vec![0, 0, 1, 2];
+        assert!(Brain::new(4, 0.005).try_absorb(&bad_perm, Some("c")).is_none());
+
+        let mut bad_nan = packet_a;
+        bad_nan.blocks[0].macro_k[0] = Complex64::new(f64::NAN, 0.0);
+        assert!(brain.try_absorb(&bad_nan, Some("a")).is_none());
+
+        let mut nan_traj = traj.clone();
+        nan_traj[3] = f32::NAN;
+        assert!(brain.try_fast_absorb(&nan_traj, 20, Some("n")).is_none());
+        assert!(brain.try_measure(&nan_traj, 20).is_none());
     }
 }

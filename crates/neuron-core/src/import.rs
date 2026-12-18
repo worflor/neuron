@@ -124,7 +124,9 @@ pub struct Imported {
 
 impl Imported {
     fn note(&mut self, msg: impl Into<String>) {
-        self.notes.push(msg.into());
+        if self.notes.len() < MAX_IMPORT_NOTES {
+            self.notes.push(msg.into());
+        }
     }
 }
 
@@ -134,8 +136,10 @@ impl Imported {
 /// [`Imported`] bundle. Detects the format by content (it's a ZIP regardless of extension),
 /// unzips it, parses the plaintext XML, and normalizes.
 pub fn import_export(path: &Path) -> Result<Imported> {
-    let bytes = std::fs::read(path)
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(MAX_EXPORT_BYTES + 1).read_to_end(&mut bytes)
         .with_context(|| format!("reading Synapse export {}", path.display()))?;
+    check_export_size(&bytes)?;
     if let Some(text) = mapping_log_text(&bytes) {
         return Ok(import_mapping_log(&text));
     }
@@ -168,11 +172,17 @@ fn mapping_log_text(bytes: &[u8]) -> Option<String> {
 /// log does not resolve, so they are reported rather than guessed at.
 #[must_use]
 pub fn import_mapping_log(text: &str) -> Imported {
+    use std::collections::HashMap;
     const PID_AT: &str = "Mapping (ModulePid=0x";
     let mut out = Imported::default();
-    let mut rows: Vec<(String, Rule)> = Vec::new();
+    let mut rows: Vec<Option<Rule>> = Vec::new();
+    let mut row_index: HashMap<String, usize> = HashMap::new();
+    let mut active_rules = 0usize;
     let (mut pid, mut other_layers, mut dkm, mut unhandled) = (None, 0usize, 0usize, 0usize);
-    for line in text.lines() {
+    // the log appends and the last write wins, so an oversized log keeps its newest lines
+    let skip = text.lines().count().saturating_sub(MAX_MAPPING_LOG_LINES);
+    let mut truncated = skip > 0;
+    for line in text.lines().skip(skip) {
         let Some(at) = line.find(PID_AT) else { continue };
         let Some(input_at) = line.find("INPUT: ") else { continue };
         let row_pid = line[at + PID_AT.len()..].get(..4).and_then(|h| u16::from_str_radix(h, 16).ok());
@@ -203,20 +213,36 @@ pub fn import_mapping_log(text: &str) -> Imported {
         };
         let map = map.trim_start_matches("MAP: ");
         if map.starts_with("<Clear Map>") || map.starts_with("MAPPING_DEFAULT") {
-            rows.retain(|(k, _)| k != input);
+            if let Some(prev) = row_index.remove(*input) {
+                rows[prev] = None;
+                active_rules = active_rules.saturating_sub(1);
+            }
             continue;
         }
         let Some(action) = log_action(map) else {
             unhandled += 1;
             continue;
         };
-        rows.retain(|(k, _)| k != input);
+        if let Some(prev) = row_index.remove(*input) {
+            rows[prev] = None;
+            active_rules = active_rules.saturating_sub(1);
+        }
         if !is_factory(&trigger, &action) {
-            rows.push(((*input).to_string(), Rule::new(trigger, action)));
+            if active_rules >= MAX_IMPORT_RULES {
+                truncated = true;
+                break;
+            }
+            let idx = rows.len();
+            rows.push(Some(Rule::new(trigger, action)));
+            row_index.insert((*input).to_string(), idx);
+            active_rules += 1;
         }
     }
-    out.rules = rows.into_iter().map(|(_, r)| r).collect();
+    out.rules = rows.into_iter().flatten().collect();
     out.profile.name = pid.map_or_else(|| "synapse3".to_string(), |p| format!("synapse3-{p:04x}"));
+    if truncated {
+        out.note("mapping log exceeded the import limit and was truncated");
+    }
     if out.rules.is_empty() {
         out.note("no base-layer remaps in this log, only factory mappings");
     }
@@ -334,26 +360,28 @@ fn key_name_for_usage(usage: u8) -> Option<String> {
 /// Content-detecting import over raw bytes (so the GUI can hand us an in-memory upload). Both
 /// export kinds are ZIPs; we route by which member files are present.
 pub fn import_export_bytes(bytes: &[u8]) -> Result<Imported> {
-    let zip = zip::ZipArchive::new(Cursor::new(bytes))
-        .context("export is not a ZIP (Synapse exports are ZIPs with a fake extension)")?;
-    let names: Vec<String> = zip.file_names().map(std::string::ToString::to_string).collect();
-    let has_device_info = names.iter().any(|n| n.ends_with("DeviceInfo.xml"));
+    let archive = ImportArchive::open(bytes)?;
+    let has_device_info = archive.zip.file_names().any(|n| n.ends_with("DeviceInfo.xml"));
     if has_device_info {
-        import_synapse3(bytes)
+        parse_synapse3(archive)
     } else {
         // A `.ChromaEffects` export is a bare lighting XML (one or more, no DeviceInfo.xml).
-        import_chroma_effects(bytes)
+        parse_chroma_effects(archive)
     }
 }
 
 /// Parse a `*.synapse3` device-profile ZIP into an [`Imported`] bundle (`DeviceInfo` + Features +
 /// Mappings).
 pub fn import_synapse3(zip_bytes: &[u8]) -> Result<Imported> {
-    let mut zip = zip::ZipArchive::new(Cursor::new(zip_bytes)).context("opening .synapse3 ZIP")?;
+    parse_synapse3(ImportArchive::open(zip_bytes)?)
+}
+
+fn parse_synapse3(mut archive: ImportArchive<'_>) -> Result<Imported> {
     let mut out = Imported::default();
 
     // ── identity: DeviceInfo.xml + the profile name ──────────────────────────────────────────
-    if let Some(info) = read_member_ending(&mut zip, "DeviceInfo.xml") {
+    let device_info = archive.zip.file_names().find(|n| n.ends_with("DeviceInfo.xml")).map(str::to_owned);
+    if let Some(info) = archive.read_optional(device_info.as_deref())? {
         let name = scalar(&info, "Name");
         let pid = scalar(&info, "Product_ID");
         if let Some(n) = &name {
@@ -364,24 +392,25 @@ pub fn import_synapse3(zip_bytes: &[u8]) -> Result<Imported> {
         }
     }
     // The profile name lives in Profiles/<guid>.xml; use it for the Neuron profile name.
-    let profile_member = zip
+    let profile_member = archive.zip
         .file_names()
         .find(|n| n.contains("Profiles/") && n.ends_with(".xml"))
         .map(std::string::ToString::to_string);
-    let profile_name = profile_member
-        .and_then(|n| read_member(&mut zip, &n))
+    let profile_name = archive.read_optional(profile_member.as_deref())?
         .and_then(|xml| scalar(&xml, "Name"));
     out.profile.name = profile_name
         
         .unwrap_or_else(|| "synapse-import".to_string());
 
     // ── features: dispatch each Features/<profile>/<guid>.xml on its stable GUID ──────────────
-    let feature_members: Vec<String> = zip
+    let feature_members: Vec<String> = archive.zip
         .file_names()
         .filter(|n| n.contains("Features/") && n.ends_with(".xml"))
         .map(std::string::ToString::to_string)
         .collect();
 
+    let mut total_mapping_blocks = 0usize;
+    let mut total_lighting_layers = 0usize;
     for member in feature_members {
         // The GUID is the file stem.
         let stem = member
@@ -389,12 +418,30 @@ pub fn import_synapse3(zip_bytes: &[u8]) -> Result<Imported> {
             .next()
             .and_then(|f| f.strip_suffix(".xml"))
             .unwrap_or("");
-        let Some(xml) = read_member(&mut zip, &member) else {
-            continue;
-        };
         match FeatureGuid::from_guid(stem) {
-            Some(FeatureGuid::Mappings) => ingest_mappings(&xml, &mut out),
-            Some(feat) => ingest_feature(feat, &xml, &mut out),
+            Some(feat) => {
+                if let Some(xml) = archive.read_member(&member)? {
+                    match feat {
+                        FeatureGuid::Mappings => {
+                            let scanned = ingest_mappings(&xml, &mut out)?;
+                            total_mapping_blocks += scanned;
+                            anyhow::ensure!(
+                                total_mapping_blocks <= MAX_IMPORT_MAPPING_BLOCKS,
+                                "Synapse export exceeds the mapping limit"
+                            );
+                        }
+                        FeatureGuid::LightingEffects => {
+                            let layers = ingest_lighting(&xml, &mut out)?;
+                            total_lighting_layers += layers;
+                            anyhow::ensure!(
+                                total_lighting_layers <= MAX_IMPORT_TOTAL_LAYERS,
+                                "Synapse export exceeds the lighting layer limit"
+                            );
+                        }
+                        _ => ingest_feature(feat, &xml, &mut out)?,
+                    }
+                }
+            }
             None => out.note(format!(
                 "unknown feature GUID {stem} — skipped (forward-compatible)"
             )),
@@ -408,14 +455,16 @@ pub fn import_synapse3(zip_bytes: &[u8]) -> Result<Imported> {
 /// reactive/audiometer/colorwheel layers (keeping only a basic named effect or a resolvable
 /// static frame).
 pub fn import_chroma_effects(zip_bytes: &[u8]) -> Result<Imported> {
-    let mut zip =
-        zip::ZipArchive::new(Cursor::new(zip_bytes)).context("opening .ChromaEffects ZIP")?;
+    parse_chroma_effects(ImportArchive::open(zip_bytes)?)
+}
+
+fn parse_chroma_effects(mut archive: ImportArchive<'_>) -> Result<Imported> {
     let mut out = Imported::default();
     out.profile.name = "chroma-import".to_string();
 
     // One or more lighting XMLs (named by GUID). Ingest each into the profile's lighting fields;
     // the last static frame wins (these exports are typically one effect file).
-    let members: Vec<String> = zip
+    let members: Vec<String> = archive.zip
         .file_names()
         .filter(|n| n.ends_with(".xml"))
         .map(std::string::ToString::to_string)
@@ -423,9 +472,14 @@ pub fn import_chroma_effects(zip_bytes: &[u8]) -> Result<Imported> {
     if members.is_empty() {
         anyhow::bail!("no XML inside .ChromaEffects archive");
     }
+    let mut total_layers = 0usize;
     for member in members {
-        if let Some(xml) = read_member(&mut zip, &member) {
-            ingest_lighting(&xml, &mut out);
+        if let Some(xml) = archive.read_member(&member)? {
+            total_layers += ingest_lighting(&xml, &mut out)?;
+            anyhow::ensure!(
+                total_layers <= MAX_IMPORT_TOTAL_LAYERS,
+                "Synapse export exceeds the lighting layer limit"
+            );
         }
     }
     Ok(out)
@@ -435,7 +489,7 @@ pub fn import_chroma_effects(zip_bytes: &[u8]) -> Result<Imported> {
 
 /// Normalize one non-Mappings feature file into the [`Profile`] (or a note for things Neuron's
 /// Profile struct can't yet carry).
-fn ingest_feature(feat: FeatureGuid, xml: &str, out: &mut Imported) {
+fn ingest_feature(feat: FeatureGuid, xml: &str, out: &mut Imported) -> Result<()> {
     match feat {
         FeatureGuid::LedBrightness => {
             if let Some(b) = scalar(xml, "Brightness").and_then(|s| s.parse::<u32>().ok()) {
@@ -453,7 +507,7 @@ fn ingest_feature(feat: FeatureGuid, xml: &str, out: &mut Imported) {
             // slots (Synapse keeps 5 slots, only the first N enabled). Keep the enabled stages
             // in order; the TOP-LEVEL <Active>index</Active> (sibling of <Stages>, NOT the
             // per-stage <Active>false</Active>) selects the live one.
-            let stages = parse_dpi_stages(xml);
+            let stages = parse_dpi_stages(xml)?;
             if !stages.is_empty() {
                 out.profile.dpi_stages = stages.iter().map(|s| s.dpi).collect();
                 // Active index -> the live DPI (if the plain DPI file didn't already set it).
@@ -545,16 +599,19 @@ fn ingest_feature(feat: FeatureGuid, xml: &str, out: &mut Imported) {
                 active.map(|m| format!(" (active {m})")).unwrap_or_default()
             ));
         }
-        FeatureGuid::LightingEffects => ingest_lighting(xml, out),
+        FeatureGuid::LightingEffects => {
+            ingest_lighting(xml, out)?;
+        }
         FeatureGuid::Mappings => unreachable!("Mappings routed to ingest_mappings"),
     }
+    Ok(())
 }
 
 /// The `<Mode>` of the active `HyperScroll` stage — read from inside the `<ActiveScrollStage>`
 /// block (the authoritative active marker), not the first `<Mode>` in the document. Returns the
 /// mode name (e.g. "`FreeScroll`") or `None` if the block/mode is absent.
 fn active_scroll_mode(xml: &str) -> Option<String> {
-    let block = split_blocks(xml, "ActiveScrollStage").into_iter().next()?;
+    let block = first_block(xml, "ActiveScrollStage")?;
     scalar(&block, "Mode")
 }
 
@@ -588,12 +645,12 @@ fn top_level_dpi_active(xml: &str) -> Option<usize> {
 
 /// Parse `<Stages><DPIStage><X>..</X>...<Active>false</Active></DPIStage>...` into enabled
 /// stages (those NOT tagged `<Active>false</Active>`, in document order).
-fn parse_dpi_stages(xml: &str) -> Vec<DpiStage> {
+fn parse_dpi_stages(xml: &str) -> Result<Vec<DpiStage>> {
     let mut stages = Vec::new();
-    for block in split_blocks(xml, "DPIStage") {
-        let dpi = scalar(&block, "X").and_then(|s| s.parse::<u16>().ok());
+    let stop = visit_blocks(xml, "DPIStage", MAX_IMPORT_DPI_STAGES, MAX_IMPORT_BLOCK_BYTES, |block| {
+        let dpi = scalar(block, "X").and_then(|s| s.parse::<u16>().ok());
         // A per-stage <Active>false</Active> marks a DISABLED slot.
-        let disabled = scalar(&block, "Active")
+        let disabled = scalar(block, "Active")
             .is_some_and(|s| s.eq_ignore_ascii_case("false"));
         if let Some(dpi) = dpi {
             stages.push(DpiStage {
@@ -601,12 +658,17 @@ fn parse_dpi_stages(xml: &str) -> Vec<DpiStage> {
                 active_flag_false: disabled,
             });
         }
-    }
+        Ok(true)
+    })?;
+    anyhow::ensure!(
+        stop == ScanStop::Done,
+        "Synapse export exceeds the DPI stage limit"
+    );
     // Keep only enabled stages (Synapse fills 5 slots; the user's real list = the enabled ones).
-    stages
+    Ok(stages
         .into_iter()
         .filter(|s| !s.active_flag_false)
-        .collect()
+        .collect())
 }
 
 // ─────────────────────────────────────── lighting ingestion ──────────────────────────────────
@@ -617,7 +679,9 @@ fn parse_dpi_stages(xml: &str) -> Vec<DpiStage> {
 /// Neuron compositor layer (fire→heat, colorwheel→radial, reactive→ignite, audiometer→meter, …) AND
 /// capture any static layer losslessly as a `custom` per-LED frame layer — nothing is dropped now that
 /// every Synapse effect has a host generator (or a custom frame).
-fn ingest_lighting(xml: &str, out: &mut Imported) {
+///
+/// Returns the number of `<EffectLayer>` blocks inspected (1 for `basic`).
+fn ingest_lighting(xml: &str, out: &mut Imported) -> Result<usize> {
     let mode = scalar(xml, "Mode").unwrap_or_default().to_lowercase();
     if mode == "basic" {
         // BASIC named effect -> ONE LayerDef. We reuse the existing effect→preset path
@@ -642,7 +706,7 @@ fn ingest_lighting(xml: &str, out: &mut Imported) {
                 l
             });
         out.profile.lighting = vec![layer];
-        return;
+        return Ok(1);
     }
 
     // ADVANCED: a layered composite. Synapse advanced stacks ARE Neuron's compositor — so we map
@@ -652,14 +716,18 @@ fn ingest_lighting(xml: &str, out: &mut Imported) {
     // genuinely don't generate is NOTED — never silently discarded.
     let mut layers: Vec<crate::pattern::LayerDef> = Vec::new();
     let mut unsupported: Vec<String> = Vec::new();
-    let mut static_name: Option<String> = None;
-    for block in split_blocks(xml, "EffectLayer") {
-        let Some(eff) = scalar(&block, "Effect") else {
-            continue;
+    let mut static_block: Option<String> = None;
+    let mut seen_layers = 0usize;
+    let stop = visit_blocks(xml, "EffectLayer", MAX_IMPORT_LAYERS, MAX_IMPORT_BLOCK_BYTES, |block| {
+        seen_layers += 1;
+        let Some(eff) = scalar(block, "Effect") else {
+            return Ok(true);
         };
-        if eff.to_lowercase() == "static" {
-            static_name = Some(eff); // handled below as a lossless `custom` frame layer
-            continue;
+        if eff.eq_ignore_ascii_case("static") {
+            if static_block.is_none() {
+                static_block = Some(block.to_owned()); // handled below as a lossless `custom` frame layer
+            }
+            return Ok(true);
         }
         match map_synapse_effect(&eff) {
             Some(slug) => {
@@ -669,7 +737,7 @@ fn ingest_lighting(xml: &str, out: &mut Imported) {
                 // spectrum (breathing → Breathe) keeps animating instead of flattening to a static colour.
                 let mut layer = crate::pattern::preset_layer(slug).unwrap_or_default();
                 if synapse_effect_is_colored(&eff) {
-                    if let Some(c) = first_rzcolor(&block) {
+                    if let Some(c) = first_rzcolor(block) {
                         layer.spectrum = layer.spectrum.recolored(c);
                     }
                 }
@@ -677,9 +745,17 @@ fn ingest_lighting(xml: &str, out: &mut Imported) {
                 layer.blend = crate::effects::Blend::Screen;
                 layers.push(layer);
             }
-            None => unsupported.push(eff),
+            None => {
+                let summary: String = eff.chars().take(64).collect();
+                unsupported.push(summary);
+            }
         }
-    }
+        Ok(true)
+    })?;
+    anyhow::ensure!(
+        stop == ScanStop::Done,
+        "Synapse export exceeds the lighting layer limit"
+    );
     let had_layers = !layers.is_empty();
     if had_layers {
         out.note(format!(
@@ -696,8 +772,8 @@ fn ingest_lighting(xml: &str, out: &mut Imported) {
     }
     // a static layer survives LOSSLESS as a `custom` frame layer in the stack (the unified representation)
     let mut had_frame = false;
-    if let Some(name) = static_name {
-        let frame = static_layer_frame(xml, &name);
+    if let Some(block) = static_block {
+        let frame = extract_rzcolor_frame(&block)?;
         if !frame.is_empty() {
             let n = frame.len();
             layers.push(crate::pattern::LayerDef {
@@ -718,6 +794,7 @@ fn ingest_lighting(xml: &str, out: &mut Imported) {
                 .to_string(),
         );
     }
+    Ok(seen_layers)
 }
 
 /// Map a Synapse advanced-layer effect name to a Neuron PRESET slug (a Pattern × Spectrum look — see
@@ -749,35 +826,30 @@ fn synapse_effect_is_colored(name: &str) -> bool {
     )
 }
 
-/// Extract a lossless per-LED colour frame from a static `advanced` [`EffectLayer`]. Finds the
-/// first layer whose `<Effect>` equals `effect_name`, then reads every `<RzColor>` under it in
-/// document order (one per painted cell). Missing channels default to 0 (Synapse omits a 0
-/// channel). Returns an empty vec if the layer/colours are absent.
-fn static_layer_frame(xml: &str, effect_name: &str) -> Vec<[u8; 3]> {
-    let target = effect_name.to_lowercase();
-    let layer = split_blocks(xml, "EffectLayer")
-        .into_iter()
-        .find(|b| scalar(b, "Effect").map(|e| e.to_lowercase()) == Some(target.clone()));
-    let Some(layer) = layer else {
-        return Vec::new();
-    };
-    split_blocks(&layer, "RzColor")
-        .into_iter()
-        .map(|c| {
-            let ch = |tag: &str| {
-                scalar(&c, tag)
-                    .and_then(|s| s.parse::<u8>().ok())
-                    .unwrap_or(0)
-            };
-            [ch("Red"), ch("Green"), ch("Blue")]
-        })
-        .collect()
+/// Extract a bounded per-LED colour frame from `<RzColor>` elements inside one layer block.
+/// Missing channels default to 0 (Synapse omits a 0 channel).
+fn extract_rzcolor_frame(layer: &str) -> Result<Vec<[u8; 3]>> {
+    let mut frame = Vec::new();
+    let stop = visit_blocks(layer, "RzColor", MAX_IMPORT_STATIC_CELLS, MAX_IMPORT_CELL_BYTES, |c| {
+        let ch = |tag: &str| {
+            scalar(c, tag)
+                .and_then(|s| s.parse::<u8>().ok())
+                .unwrap_or(0)
+        };
+        frame.push([ch("Red"), ch("Green"), ch("Blue")]);
+        Ok(true)
+    })?;
+    anyhow::ensure!(
+        stop == ScanStop::Done,
+        "Synapse static lighting layer exceeds the LED cell limit"
+    );
+    Ok(frame)
 }
 
 /// The first `<RzColor>` in the document, defaulting missing channels to 0 (Synapse omits a
 /// channel whose value is 0, e.g. pure green is just `<Green>255</Green>`).
 fn first_rzcolor(xml: &str) -> Option<Rgb> {
-    let block = split_blocks(xml, "RzColor").into_iter().next()?;
+    let block = first_block(xml, "RzColor")?;
     let ch = |tag: &str| {
         scalar(&block, tag)
             .and_then(|s| s.parse::<u8>().ok())
@@ -791,45 +863,53 @@ fn first_rzcolor(xml: &str) -> Option<Rgb> {
 /// Parse the Mappings file into spine [`Rule`]s. Each `<Mapping>` is a physical input -> a typed
 /// assignment group; we drop identity/default binds (a key -> its own default scancode, or a
 /// `HyperShift` slot left as identity/Disable) and split base vs `HyperShift`.
-fn ingest_mappings(xml: &str, out: &mut Imported) {
+///
+/// Returns the number of `<Mapping>` blocks inspected.
+fn ingest_mappings(xml: &str, out: &mut Imported) -> Result<usize> {
     let mut base = 0usize;
     let mut hyper = 0usize;
     let mut dropped_identity = 0usize;
     let mut dropped_unhandled = 0usize;
+    let mut scanned = 0usize;
 
-    for block in split_blocks(xml, "Mapping") {
-        let is_hyper = scalar(&block, "IsHyperShift")
+    let stop = visit_blocks(xml, "Mapping", MAX_IMPORT_MAPPING_BLOCKS, MAX_IMPORT_BLOCK_BYTES, |block| {
+        scanned += 1;
+        let is_hyper = scalar(block, "IsHyperShift")
             .is_some_and(|s| s == "true");
 
-        let Some((trigger, input_default_scancode)) = mapping_trigger(&block, is_hyper) else {
+        let Some((trigger, input_default_scancode)) = mapping_trigger(block, is_hyper) else {
             dropped_unhandled += 1;
-            continue;
+            return Ok(true);
         };
 
-        let group = scalar(&block, "MappingGroup").unwrap_or_default();
-        let action = match mapping_action(&block, &group) {
+        let group = scalar(block, "MappingGroup").unwrap_or_default();
+        let action = match mapping_action(block, &group) {
             ActionOutcome::Action(a) => a,
             ActionOutcome::Identity(scancode) => {
                 // A keyboard key mapped to a scancode == its own default = Synapse's default fill.
                 // For KeyInput we know the default (HID usage -> scancode); drop only true matches.
                 if input_default_scancode == Some(scancode) {
                     dropped_identity += 1;
-                    continue;
+                    return Ok(true);
                 }
                 // Non-identity remap to a scancode we can't name as a VK -> note + drop.
                 dropped_unhandled += 1;
-                continue;
+                return Ok(true);
             }
             ActionOutcome::Drop => {
                 dropped_identity += 1;
-                continue;
+                return Ok(true);
             }
             ActionOutcome::Unhandled => {
                 dropped_unhandled += 1;
-                continue;
+                return Ok(true);
             }
         };
 
+        anyhow::ensure!(
+            out.rules.len() < MAX_IMPORT_RULES,
+            "Synapse export exceeds the mapping rule limit"
+        );
         if is_hyper {
             hyper += 1;
             // Tag HyperShift binds onto the "hypershift" layer so base vs held-layer is preserved
@@ -840,11 +920,17 @@ fn ingest_mappings(xml: &str, out: &mut Imported) {
             base += 1;
             out.rules.push(Rule::new(trigger, action));
         }
-    }
+        Ok(true)
+    })?;
+    anyhow::ensure!(
+        stop == ScanStop::Done,
+        "Synapse export exceeds the mapping limit"
+    );
 
     out.note(format!(
         "mappings: {base} base + {hyper} hypershift bind(s) imported; dropped {dropped_identity} identity/default + {dropped_unhandled} unhandled"
     ));
+    Ok(scanned)
 }
 
 /// Build the [`Trigger`] for a `<Mapping>` block. Returns the trigger plus, for `KeyInput`, the
@@ -1015,7 +1101,7 @@ fn profile_nav_action(block: &str) -> ActionOutcome {
 /// `<ProfileGroup><Name>launcher</Name>...`. -> [`Action::ProfileSwitch`] to that named profile,
 /// so the keyboard's HID101->"launcher" and DKM_M_02->"other" binds migrate instead of vanishing.
 fn profile_switch_action(block: &str) -> ActionOutcome {
-    let group = split_blocks(block, "ProfileGroup").into_iter().next();
+    let group = first_block(block, "ProfileGroup");
     match group.as_deref().and_then(|g| scalar(g, "Name")) {
         Some(name) if !name.is_empty() => ActionOutcome::Action(Action::ProfileSwitch { name }),
         _ => ActionOutcome::Unhandled,
@@ -1306,32 +1392,62 @@ fn vk_name(vk: u16) -> Option<String> {
 /// exports' XML members are tens of KB, so 16 MiB is orders of magnitude of headroom while keeping
 /// a hostile file from exhausting memory.
 const MAX_MEMBER_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_EXPORT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ARCHIVE_MEMBERS: usize = 1024;
+const MAX_INFLATED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_IMPORT_LAYERS: usize = 64;
+const MAX_IMPORT_TOTAL_LAYERS: usize = 256;
+const MAX_IMPORT_STATIC_CELLS: usize = 4096;
+const MAX_IMPORT_MAPPING_BLOCKS: usize = 4096;
+const MAX_IMPORT_RULES: usize = 2048;
+const MAX_IMPORT_DPI_STAGES: usize = 32;
+const MAX_IMPORT_NOTES: usize = 128;
+const MAX_IMPORT_BLOCK_BYTES: usize = 1024 * 1024;
+const MAX_IMPORT_CELL_BYTES: usize = 4096;
+const MAX_MAPPING_LOG_LINES: usize = 65_536;
 
-/// Read a ZIP member by exact name to a UTF-8 string (lossy). `None` if absent/unreadable — or if
-/// it inflates past [`MAX_MEMBER_BYTES`] (a bomb is "unreadable", never a partial parse: truncating
-/// mid-document would hand the XML layer a corrupted record and call it the file's content).
-fn read_member(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str) -> Option<String> {
-    let f = zip.by_name(name).ok()?;
-    // Reject on the DECLARED size first (cheap), then cap the actual read too — the declared size
-    // is attacker-controlled metadata and may lie small.
-    if f.size() > MAX_MEMBER_BYTES {
-        return None;
-    }
-    let mut buf = Vec::new();
-    // +1 so a stream that lies about its size and runs past the cap is detected (the extra byte
-    // arrives) instead of silently truncated at exactly the cap.
-    f.take(MAX_MEMBER_BYTES + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > MAX_MEMBER_BYTES {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&buf).into_owned())
+fn check_export_size(bytes: &[u8]) -> Result<()> {
+    anyhow::ensure!(bytes.len() as u64 <= MAX_EXPORT_BYTES, "Synapse export exceeds the input size limit");
+    Ok(())
 }
 
-/// Read the first member whose name ends with `suffix` (e.g. "DeviceInfo.xml", which may be at a
-/// nested path).
-fn read_member_ending(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, suffix: &str) -> Option<String> {
-    let name = zip.file_names().find(|n| n.ends_with(suffix))?.to_string();
-    read_member(zip, &name)
+struct ImportArchive<'a> {
+    zip: zip::ZipArchive<Cursor<&'a [u8]>>,
+    remaining: u64,
+}
+
+impl<'a> ImportArchive<'a> {
+    fn open(bytes: &'a [u8]) -> Result<Self> {
+        check_export_size(bytes)?;
+        let zip = zip::ZipArchive::new(Cursor::new(bytes)).context("opening the Synapse export ZIP")?;
+        anyhow::ensure!(zip.len() <= MAX_ARCHIVE_MEMBERS, "Synapse export has too many ZIP members");
+        Ok(Self { zip, remaining: MAX_INFLATED_BYTES })
+    }
+
+    fn read_optional(&mut self, name: Option<&str>) -> Result<Option<String>> {
+        match name {
+            Some(name) => self.read_member(name),
+            None => Ok(None),
+        }
+    }
+
+    fn read_member(&mut self, name: &str) -> Result<Option<String>> {
+        let Ok(file) = self.zip.by_name(name) else { return Ok(None) };
+        if file.size() > MAX_MEMBER_BYTES {
+            return Ok(None);
+        }
+        anyhow::ensure!(file.size() <= self.remaining, "Synapse export exceeds the decompression budget");
+        let mut bytes = Vec::new();
+        let read = file.take(MAX_MEMBER_BYTES.min(self.remaining) + 1).read_to_end(&mut bytes);
+        let size = bytes.len() as u64;
+        // Charge even a partial or CRC-invalid read against the shared budget.
+        anyhow::ensure!(size <= self.remaining, "Synapse export exceeds the decompression budget");
+        self.remaining -= size;
+        if read.is_err() || size > MAX_MEMBER_BYTES {
+            return Ok(None);
+        }
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    }
 }
 
 /// Extract the trimmed text of the FIRST `<tag>...</tag>` in `xml`. Lightweight pull-parse — the
@@ -1367,20 +1483,51 @@ fn scalar(xml: &str, tag: &str) -> Option<String> {
     }
 }
 
-/// Slice `xml` into the inner-text of each top-level `<tag>...</tag>` occurrence (depth-aware, so
-/// nested `<tag>` inside a `<tag>` doesn't split early). Returns each block's INNER XML (between
-/// the matched open and its paired close), so callers can run [`scalar`] within one record.
-fn split_blocks(xml: &str, tag: &str) -> Vec<String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanStop {
+    Done,
+    BlockLimit,
+    BlockTooLarge,
+}
+
+fn push_captured(current: &mut String, piece: &str, max_block_bytes: usize) -> bool {
+    if current.len().saturating_add(piece.len()) > max_block_bytes {
+        return false;
+    }
+    current.push_str(piece);
+    true
+}
+
+fn push_tag(
+    current: &mut String,
+    open: &str,
+    raw_name: &[u8],
+    close: &str,
+    max_block_bytes: usize,
+) -> bool {
+    let name = String::from_utf8_lossy(raw_name);
+    push_captured(current, open, max_block_bytes)
+        && push_captured(current, &name, max_block_bytes)
+        && push_captured(current, close, max_block_bytes)
+}
+
+/// Stream each top-level `<tag>...</tag>` occurrence in `xml` into `on_block` using a single
+/// reusable block buffer and early-stopping when `max_blocks` or `max_block_bytes` is exceeded.
+fn visit_blocks(
+    xml: &str,
+    tag: &str,
+    max_blocks: usize,
+    max_block_bytes: usize,
+    mut on_block: impl FnMut(&str) -> Result<bool>,
+) -> Result<ScanStop> {
     use quick_xml::events::Event;
     use quick_xml::Reader;
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
-    let mut blocks = Vec::new();
-    // Stack of (depth-at-open) for active captures; we only capture the OUTERMOST matching tag to
-    // avoid duplicating nested same-name records (e.g. CenterPoint inside CenterPoint).
     let mut capture_depth: Option<usize> = None;
     let mut depth = 0usize;
+    let mut seen = 0usize;
     let mut current = String::new();
     let target = tag.as_bytes();
 
@@ -1388,13 +1535,16 @@ fn split_blocks(xml: &str, tag: &str) -> Vec<String> {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let is_target = e.name().as_ref() == target;
-                if capture_depth.is_some() {
-                    // Re-emit nested markup verbatim into the current block.
-                    current.push('<');
-                    current.push_str(&String::from_utf8_lossy(e.name().as_ref()));
-                    current.push('>');
+                if capture_depth.is_some()
+                    && !push_tag(&mut current, "<", e.name().as_ref(), ">", max_block_bytes)
+                {
+                    return Ok(ScanStop::BlockTooLarge);
                 }
                 if is_target && capture_depth.is_none() {
+                    if seen >= max_blocks {
+                        return Ok(ScanStop::BlockLimit);
+                    }
+                    seen += 1;
                     capture_depth = Some(depth);
                     current.clear();
                 }
@@ -1407,25 +1557,29 @@ fn split_blocks(xml: &str, tag: &str) -> Vec<String> {
                 depth = depth.saturating_sub(1);
                 if let Some(cd) = capture_depth {
                     if e.name().as_ref() == target && depth == cd {
-                        blocks.push(std::mem::take(&mut current));
+                        let keep_going = on_block(&current)?;
+                        current.clear();
                         capture_depth = None;
-                    } else {
-                        current.push_str("</");
-                        current.push_str(&String::from_utf8_lossy(e.name().as_ref()));
-                        current.push('>');
+                        if !keep_going {
+                            return Ok(ScanStop::Done);
+                        }
+                    } else if !push_tag(&mut current, "</", e.name().as_ref(), ">", max_block_bytes) {
+                        return Ok(ScanStop::BlockTooLarge);
                     }
                 }
             }
             Ok(Event::Empty(e)) => {
-                if capture_depth.is_some() {
-                    current.push('<');
-                    current.push_str(&String::from_utf8_lossy(e.name().as_ref()));
-                    current.push_str("/>");
+                if capture_depth.is_some()
+                    && !push_tag(&mut current, "<", e.name().as_ref(), "/>", max_block_bytes)
+                {
+                    return Ok(ScanStop::BlockTooLarge);
                 }
             }
             Ok(Event::Text(t)) => {
-                if capture_depth.is_some() {
-                    current.push_str(&String::from_utf8_lossy(t.as_ref()));
+                if capture_depth.is_some()
+                    && !push_captured(&mut current, &String::from_utf8_lossy(t.as_ref()), max_block_bytes)
+                {
+                    return Ok(ScanStop::BlockTooLarge);
                 }
             }
             Ok(Event::Eof) => break,
@@ -1434,6 +1588,27 @@ fn split_blocks(xml: &str, tag: &str) -> Vec<String> {
         }
         buf.clear();
     }
+    Ok(ScanStop::Done)
+}
+
+fn first_block(xml: &str, tag: &str) -> Option<String> {
+    let mut found = None;
+    let _ = visit_blocks(xml, tag, 1, MAX_IMPORT_BLOCK_BYTES, |block| {
+        found = Some(block.to_owned());
+        Ok(false)
+    });
+    found
+}
+
+/// Slice `xml` into the inner-text of each top-level `<tag>...</tag>` occurrence up to the import
+/// block limit (depth-aware, so nested `<tag>` inside a `<tag>` doesn't split early).
+#[cfg(test)]
+fn split_blocks(xml: &str, tag: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let _ = visit_blocks(xml, tag, MAX_IMPORT_MAPPING_BLOCKS, MAX_IMPORT_BLOCK_BYTES, |block| {
+        blocks.push(block.to_owned());
+        Ok(true)
+    });
     blocks
 }
 
@@ -1455,6 +1630,18 @@ mod tests {
 [20260703 16:40:21.100] [ProcID7564:TID24324] CRSy3_MappingV2Feature::TConvertMapping (ModulePid=0x00a8, Feat=MappingV2): INFO: INPUT: SC 0x0d EX 0x00\tMOD: 0x00000000\tMAP: MAPPING_SINGLEKEY Key: MC=0x10, EX=0x00, Mods=0x00000000 (pIRzCtl = 0x00000000)
 [20260703 16:40:21.100] [ProcID7564:TID24324] CRSy3_MappingV2Feature::TConvertMapping (ModulePid=0x00a8, Feat=MappingV2): INFO: INPUT: SC 0x0d EX 0x00\tMOD: 0x00000000\tMAP: <Clear Map> (pIRzCtl = 0x00000000)
 ";
+
+    #[test]
+    fn an_oversized_mapping_log_keeps_its_newest_writes() {
+        let row = |mc: &str| format!("CRSy3_Mapping::TSetMapping (ModulePid=0x0221, Feat=Mapping): INFO: INPUT: SC 0x1e EX 0x00\tMOD: 0x00000000\tMAP: MAPPING_SINGLEKEY Key: MC={mc}, EX=0x00, Mods=0x00000000\n");
+        let mut log = row("0x30");
+        log.push_str(&"filler\n".repeat(MAX_MAPPING_LOG_LINES));
+        log.push_str(&row("0x2e"));
+        let got = import_mapping_log(&log);
+        let pid = Some(crate::registry::CanonicalPid::of(0x0221));
+        assert_eq!(got.rules, vec![Rule::new(Trigger::Input { page: 0x07, usage: 0x04, pid }, Action::Key { key: "c".into() })]);
+        assert!(got.notes.iter().any(|n| n.contains("truncated")));
+    }
 
     #[test]
     fn a_keyboard_mapping_log_reads_the_same_way() {
@@ -1570,7 +1757,7 @@ mod tests {
             eprintln!("skip: mouse export not present");
             return;
         };
-        let stages = parse_dpi_stages(&xml);
+        let stages = parse_dpi_stages(&xml).unwrap();
         let dpis: Vec<u16> = stages.iter().map(|s| s.dpi).collect();
         // Two enabled stages: 800 and 30000 (the three Active=false slots dropped).
         assert_eq!(
@@ -1689,7 +1876,7 @@ mod tests {
             <EffectLayer><Effect>colorwheel</Effect></EffectLayer>
         </EffectLayers></LightingEffects>";
         let mut out = Imported::default();
-        ingest_lighting(xml, &mut out);
+        ingest_lighting(xml, &mut out).unwrap();
         // each Synapse effect maps onto its preset's PATTERN: fire→heat, reactive→ignite,
         // audiometer→meter, colorwheel→radial — landing directly in the profile's layer stack.
         let pats: Vec<&str> = out
@@ -1759,7 +1946,7 @@ mod tests {
         let xml = r"<LightingEffects><Mode>basic</Mode><Effect>static</Effect>
             <Colors><RzColor><Green>255</Green></RzColor></Colors></LightingEffects>";
         let mut out = Imported::default();
-        ingest_lighting(xml, &mut out);
+        ingest_lighting(xml, &mut out).unwrap();
         // a basic "static" effect has no preset -> one solid `uniform` layer in the imported colour.
         assert_eq!(out.profile.lighting.len(), 1);
         assert_eq!(out.profile.lighting[0].pattern, "uniform");
@@ -1789,7 +1976,7 @@ mod tests {
             "top-level index, not per-stage false"
         );
         let mut out = Imported::default();
-        ingest_feature(FeatureGuid::DpiStages, xml, &mut out);
+        ingest_feature(FeatureGuid::DpiStages, xml, &mut out).unwrap();
         assert_eq!(out.profile.dpi_stages, vec![800, 1600], "enabled stages");
         assert_eq!(
             out.profile.dpi,
@@ -1807,7 +1994,7 @@ mod tests {
                 "real file top-level Active=0"
             );
             let mut o = Imported::default();
-            ingest_feature(FeatureGuid::DpiStages, &real, &mut o);
+            ingest_feature(FeatureGuid::DpiStages, &real, &mut o).unwrap();
             assert_eq!(
                 o.profile.dpi,
                 Some(800),
@@ -1832,7 +2019,7 @@ mod tests {
             "active = ActiveScrollStage Mode"
         );
         let mut out = Imported::default();
-        ingest_feature(FeatureGuid::ScrollWheelStages, &xml, &mut out);
+        ingest_feature(FeatureGuid::ScrollWheelStages, &xml, &mut out).unwrap();
         let note = out
             .notes
             .iter()
@@ -2009,7 +2196,7 @@ mod tests {
             return;
         };
         let mut out = Imported::default();
-        ingest_feature(FeatureGuid::LedPowerSettings, &xml, &mut out);
+        ingest_feature(FeatureGuid::LedPowerSettings, &xml, &mut out).unwrap();
         assert_eq!(out.profile.idle_secs, Some(60), "idle-off after 60s");
     }
 
@@ -2023,14 +2210,14 @@ mod tests {
             return;
         };
         let mut out = Imported::default();
-        ingest_feature(FeatureGuid::GamingMode, &xml, &mut out);
+        ingest_feature(FeatureGuid::GamingMode, &xml, &mut out).unwrap();
         assert!(
             out.profile.disable_alt_tab,
             "DisableAltTabState=1 -> disable_alt_tab"
         );
         // The empty <GamingMode/> mouse file sets nothing.
         let mut empty = Imported::default();
-        ingest_feature(FeatureGuid::GamingMode, "<GamingMode />", &mut empty);
+        ingest_feature(FeatureGuid::GamingMode, "<GamingMode />", &mut empty).unwrap();
         assert!(
             !empty.profile.disable_alt_tab,
             "empty gaming mode = no override"
@@ -2047,7 +2234,7 @@ mod tests {
             return;
         };
         let mut out = Imported::default();
-        ingest_feature(FeatureGuid::InGamePollingRate, &xml, &mut out);
+        ingest_feature(FeatureGuid::InGamePollingRate, &xml, &mut out).unwrap();
         assert_eq!(
             out.profile.in_game_polling,
             Some((1000, 1000)),
@@ -2072,7 +2259,7 @@ mod tests {
             </Colors></EffectRegion></Regions></EffectLayer>
         </EffectLayers></LightingEffects>";
         let mut out = Imported::default();
-        ingest_lighting(xml, &mut out);
+        ingest_lighting(xml, &mut out).unwrap();
         // one custom layer whose frame is the per-LED cells, verbatim.
         let custom = out
             .profile
@@ -2099,7 +2286,7 @@ mod tests {
             return;
         };
         let mut out = Imported::default();
-        ingest_lighting(&xml, &mut out);
+        ingest_lighting(&xml, &mut out).unwrap();
         assert!(
             !out.profile.lighting.is_empty(),
             "advanced stack mapped to compositor layers"
@@ -2266,6 +2453,32 @@ mod tests {
     }
 
     #[test]
+    fn import_limits_member_count_and_total_inflated_work() {
+        use std::io::Write as _;
+
+        let archive_with = |count, body: &[u8]| {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default();
+            for i in 0..count {
+                zip.start_file(format!("{i}.xml"), options).unwrap();
+                zip.write_all(body).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        let excessive_entries = archive_with(MAX_ARCHIVE_MEMBERS + 1, b"");
+        assert!(import_export_bytes(&excessive_entries).unwrap_err().to_string().contains("too many ZIP members"));
+
+        let bytes = archive_with(2, b"<Effects/>");
+        let mut archive = ImportArchive::open(&bytes).unwrap();
+        archive.remaining = 19;
+        assert!(parse_chroma_effects(archive).unwrap_err().to_string().contains("decompression budget"));
+
+        let mut archive = ImportArchive::open(&bytes).unwrap();
+        archive.remaining = 20;
+        assert!(parse_chroma_effects(archive).is_ok(), "an exact budget is accepted");
+    }
+
+    #[test]
     fn non_zip_and_truncated_zip_fail_loudly_never_panic() {
         // plain garbage
         assert!(import_chroma_effects(b"this is not a zip archive").is_err());
@@ -2318,6 +2531,75 @@ mod tests {
             deep.push_str("</S>");
         }
         let _ = split_blocks(&deep, "S");
+    }
+
+    #[test]
+    fn compact_xml_amplification_archives_are_stopped_early() {
+        use std::io::Write as _;
+
+        let zip_one = |name: &str, body: &str| {
+            let mut cur = Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut cur);
+                let opts: zip::write::FileOptions<()> = zip::write::FileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(body.as_bytes()).unwrap();
+                zw.finish().unwrap();
+            }
+            cur.into_inner()
+        };
+
+        // 200k repeated EffectLayer tags deflate cleanly inside the ZIP byte budget but must stop
+        // cleanly at MAX_IMPORT_LAYERS instead of allocating or evaluating 200k layers.
+        let mut layers_xml = String::from("<LightingEffects><Mode>advanced</Mode><EffectLayers>");
+        for _ in 0..200_000 {
+            layers_xml.push_str("<EffectLayer><Effect>wave</Effect></EffectLayer>");
+        }
+        layers_xml.push_str("</EffectLayers></LightingEffects>");
+        let chroma_zip = zip_one("flood.xml", &layers_xml);
+        assert!(chroma_zip.len() < 128 * 1024);
+        assert!(import_chroma_effects(&chroma_zip)
+            .unwrap_err()
+            .to_string()
+            .contains("lighting layer limit"));
+
+        // Repeated static RzColor cells inside one layer are bounded as well.
+        let mut cells_xml = String::from(
+            "<LightingEffects><Mode>advanced</Mode><EffectLayers><EffectLayer><Effect>static</Effect>",
+        );
+        for _ in 0..(MAX_IMPORT_STATIC_CELLS + 64) {
+            cells_xml.push_str("<RzColor><Red>1</Red></RzColor>");
+        }
+        cells_xml.push_str("</EffectLayer></EffectLayers></LightingEffects>");
+        let cell_zip = zip_one("cells.xml", &cells_xml);
+        assert!(import_chroma_effects(&cell_zip)
+            .unwrap_err()
+            .to_string()
+            .contains("LED cell limit"));
+
+        // 200k repeated Mapping tags in a .synapse3 archive must fail cleanly on the mapping cap.
+        let mut cur = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur);
+            let opts: zip::write::FileOptions<()> = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("DeviceInfo.xml", opts).unwrap();
+            zw.write_all(b"<Device><Name>FloodMouse</Name></Device>").unwrap();
+            zw.start_file("Features/prof/762555eb-0000-0000-0000-000000000000.xml", opts).unwrap();
+            let mut map_xml = String::from("<Mappings>");
+            for _ in 0..200_000 {
+                map_xml.push_str("<Mapping><IsHyperShift>false</IsHyperShift></Mapping>");
+            }
+            map_xml.push_str("</Mappings>");
+            zw.write_all(map_xml.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        let synapse_zip = cur.into_inner();
+        assert!(import_synapse3(&synapse_zip)
+            .unwrap_err()
+            .to_string()
+            .contains("mapping limit"));
     }
 
     proptest::proptest! {

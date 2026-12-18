@@ -6,12 +6,13 @@
 //
 // Reference: Teenage Engineering × Dieter Rams × a dark oscilloscope / modular-synth panel — high-end
 // studio gear, not a media player. The drama left; the void stayed. The machine IS the design: raw
-// values (HID bytes / DPI / hex / Hz) set beautifully in monospace, hairline structure, live readouts
-// everywhere. Transparency made aesthetic.
+// values (HID bytes / DPI / hex / Hz) set in one face with fixed-width figures, hairline structure,
+// live readouts everywhere. Transparency made aesthetic.
 //
 // Rules this file encodes:
 //   * TRUE VOID black but QUIET — no graphite gray, no giant kinetic headers. Content sits on void.
-//   * MONOSPACE-FORWARD — data is the hero. The default font is the mono; prose is the exception.
+//   * ONE FACE — data is the hero. Common Sans, whose figures are all one width so a changing
+//     number never shifts; "classic" is the original Consolas, kept as a choice.
 //   * FOUR SIGNAL LAMPS, each answering one question about the thing it sits on; everything else is
 //     monochrome ink on black. See `Signal` below. Never decoration.
 //     A Lamp draws the shape; pills and the status bar draw no lamp and ink their text in the hue.
@@ -30,6 +31,10 @@
 // weight (lamp → outlined key → filled), never by adding a hue. Data colours (LEDs, swatches, weave
 // ink) are never signals.
 export enum Signal { idle, live, listening, provisional, consequence }
+
+// Common Sans (OFL-1.1, see fonts/OFL.txt), embedded in the binary.
+import "fonts/CommonSans-SemiBold.ttf";
+import "fonts/CommonSans-Bold.ttf";
 
 export global Theme {
     // ── ground / void ────────────────────────────────────────────────────
@@ -87,7 +92,7 @@ export global Theme {
     // a LIGHTER scrim — focuses a dropdown / popover (catches outside clicks) without a full blackout
     out property <color> scrim-soft:  #0000006e;
 
-    // ── type — monospace is the default; data is the hero ────────────────
+    // ── type — one face; data is the hero ────────────────────────────────
     // Headers are SMALL and quiet (a panel label, not a swooshy display word). No 72px hero.
     out property <length> fs-panel:  15px;  // the panel's own label (small, mono, tracked-out)
     out property <length> fs-readout: 26px; // the single big number a panel is "about" (e.g. DPI)
@@ -97,9 +102,15 @@ export global Theme {
     out property <length> fs-small:  10px;  // units / pills / ticks
     out property <length> fs-nav:    12px;  // the section selector entries
     out property <length> fs-mono:   12px;  // alias kept for the status strip + dense readouts
-    // The whole UI is monospace-forward. `sans` exists only for the rare paragraph of guidance.
-    out property <string> mono: "Consolas";
-    out property <string> sans: "Segoe UI";
+    // The saved typeface ("common" or "classic"), set from app.toml before the window shows.
+    // Common Sans ships as SemiBold and Bold only: its Regular is too light on the void at 10-12px,
+    // so text that asks for no weight is drawn SemiBold (`body-weight`) and 700 is Bold.
+    in-out property <string> typeface: "common";
+    out property <bool> classic: root.typeface == "classic";
+    out property <string> face: root.classic ? "Consolas" : "Common Sans";
+    // `sans` exists only for the rare paragraph of guidance; in Common Sans it is the same face.
+    out property <string> sans: root.classic ? "Segoe UI" : "Common Sans";
+    out property <int> body-weight: root.classic ? 400 : 600;
     // letter-spacing scale — the tracked-out-caps texture, named (was 8 raw values across the panels)
     out property <length> track-1: 0.4px;  // tightest — 13–14px mono headers / names
     out property <length> track-2: 0.8px;  // pills / segment chips / probe names

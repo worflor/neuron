@@ -110,6 +110,7 @@ fn refresh(input: &Arc<Mutex<MacroInput>>, armed: &Arc<Mutex<HashSet<DevicePath>
 /// macro keys emit the `0x04` report. Idempotent — already-on is a harmless no-op. Boards lacking
 /// the command (or not connected) are skipped; a failure never aborts.
 fn ensure_driver_mode(reg: &neuron::registry::Registry, pids: &BTreeSet<u16>) {
+    let Some(_mutation) = crate::hidwatch::begin_device_mutation() else { return };
     if neuron::writes::writes_paused() { return }
     for def in &reg.devices {
         if def.vendor_id != neuron::synth::RAZER_VID || def.dialect != "razer"

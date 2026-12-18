@@ -75,6 +75,27 @@ pub fn mouse_physkey(button: u16) -> u16 {
     MOUSE_PHYSKEY_BASE | button
 }
 
+/// Wheel controls sit above the buttons in the mouse namespace: `mouse_physkey(WHEEL_BUTTON_BASE +
+/// usage)` for a [`crate::controls::WHEEL_PAGE`] usage.
+const WHEEL_BUTTON_BASE: u16 = 0x10;
+
+/// The mouse physkey of a wheel control.
+#[must_use]
+pub fn wheel_physkey(usage: u16) -> u16 {
+    mouse_physkey(WHEEL_BUTTON_BASE + usage)
+}
+
+/// The mouse-namespace physkey a claimable pointer control hooks as: middle/X buttons and the wheel.
+/// Left and right are never claimed: swallowing the primary buttons on a bad config would leave
+/// the desktop unusable.
+fn pointer_physkey(page: u16, usage: u16) -> Option<u16> {
+    match page {
+        0x09 if (3..=5).contains(&usage) => Some(mouse_physkey(usage)),
+        crate::controls::WHEEL_PAGE if usage <= crate::controls::WHEEL_RIGHT => Some(wheel_physkey(usage)),
+        _ => None,
+    }
+}
+
 /// A keystroke to synthesize (the live layer turns this into a `SendInput`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Inject {
@@ -192,6 +213,13 @@ impl Interceptor {
         if let Some(&(pid, to)) = self.taken.get(&physkey) {
             return Some(Taken { pid, to, first: false });
         }
+        let (pid, to) = self.claim(physkey)?;
+        self.taken.insert(physkey, (pid, to));
+        Some(Taken { pid, to, first: true })
+    }
+
+    /// The device that would take a press of `physkey` now, and what it becomes; `None` passes it.
+    fn claim(&self, physkey: u16) -> Option<(crate::registry::CanonicalPid, KeyOut)> {
         let remaps = self.by_scancode.get(&physkey)?;
         let shifted = self.held.and_then(|held| {
             remaps.iter().find_map(|r| match r.to {
@@ -199,19 +227,17 @@ impl Interceptor {
                 _ => None,
             })
         });
-        let (pid, to) = match shifted {
-            Some(pid) => (pid, KeyOut::Swallow),
+        match shifted {
+            Some(pid) => Some((pid, KeyOut::Swallow)),
             None => {
                 let pid = self.attribute(physkey)?;
                 let to = remaps
                     .iter()
                     .find(|r| r.pid == pid && !matches!(r.to, KeyOut::SwallowWhileHeld(_)))?
                     .to;
-                (pid, to)
+                Some((pid, to))
             }
-        };
-        self.taken.insert(physkey, (pid, to));
-        Some(Taken { pid, to, first: true })
+        }
     }
 
     /// Stand down: release every taken key, as `(physkey, taken)`.
@@ -477,7 +503,7 @@ pub fn configure(remaps: Vec<Remap>) {
 pub fn claim_for_rule(rule: &crate::engine::Rule) -> Option<Remap> {
     use crate::action::Action;
     use crate::engine::Trigger;
-    if rule.layer.is_some() {
+    if rule.layer.is_some() || rule.pass_through {
         return None; // hold-layer bindings keep their host-side semantics
     }
     let (page, usage, pid) = match &rule.trigger {
@@ -497,10 +523,7 @@ pub fn claim_for_rule(rule: &crate::engine::Rule) -> Option<Remap> {
     let from = match page {
         0x07 => sys::physkey_for_usage(usage)?,
         0xFF07 => usage, // unmapped key: the usage IS already a raw platform key-id (make | E0 flag)
-        // Mouse middle/X buttons (3..=5): the mouse-hook namespace. Left/right are NEVER claimed
-        // — swallowing the primary buttons on a bad config would unusable the desktop.
-        0x09 if (3..=5).contains(&usage) => mouse_physkey(usage),
-        _ => return None, // consumer/macro/etc. have no OS emission to suppress — engine-only
+        _ => pointer_physkey(page, usage)?, // consumer/macro/etc. have no OS emission to suppress — engine-only
     };
     // THE OWNERSHIP PRINCIPLE, device-agnostic: a pid-scoped BOUND control owns its input.
     //   * a plain `Key` remap on a keyboard key REPLACES the keystroke (Scancode target);
@@ -510,7 +533,7 @@ pub fn claim_for_rule(rule: &crate::engine::Rule) -> Option<Remap> {
     // macro, and a bound mouse side button still clicked into the app underneath — the exact
     // "additive, not a rebind" feel this shim exists to kill.
     let to = match &rule.action {
-        Action::Key { key } if page != 0x09 => {
+        Action::Key { key } if from & MOUSE_PHYSKEY_BASE == 0 => {
             KeyOut::Scancode(sys::physkey_for_usage(u16::from(crate::action::hid_usage_for_key(key)?))?)
         }
         _ => KeyOut::Swallow,
@@ -588,7 +611,7 @@ fn layer_claims(engine: &crate::engine::Engine) -> impl Iterator<Item = Remap> +
                 .collect();
             rules
                 .iter()
-                .filter(|r| !crate::engine::is_hold_key(r) && !firmware_managed(r))
+                .filter(|r| !crate::engine::is_hold_key(r) && !firmware_managed(r) && !r.pass_through)
                 .filter_map(|r| claim_for_rule(&crate::engine::Rule::new(r.trigger.clone(), crate::action::Action::Noop)))
                 .flat_map(move |base| {
                     holds.clone().into_iter().map(move |c| Remap { to: KeyOut::SwallowWhileHeld(c), ..base })
@@ -626,9 +649,7 @@ pub fn swallow_for_control(ctl: crate::controls::ControlRef) -> Option<Remap> {
     let from = match ctl.page {
         0x07 => sys::physkey_for_usage(ctl.usage)?,
         0xFF07 => ctl.usage,
-        // mouse middle/X buttons ride the mouse-hook namespace; left/right are never claimed.
-        0x09 if (3..=5).contains(&ctl.usage) => mouse_physkey(ctl.usage),
-        _ => return None, // consumer/macro controls have no OS emission to suppress
+        _ => pointer_physkey(ctl.page, ctl.usage)?, // consumer/macro controls have no OS emission to suppress
     };
     Some(Remap {
         pid,
@@ -804,7 +825,10 @@ static TAKEN_HELD: Mutex<Vec<TakenSet>> = Mutex::new(Vec::new());
 /// from Raw Input.
 fn deliver_taken(pid: crate::registry::CanonicalPid, physkey: u16, down: bool) {
     let key = if physkey & MOUSE_PHYSKEY_BASE != 0 {
-        (0x09, physkey & !MOUSE_PHYSKEY_BASE)
+        match physkey & !MOUSE_PHYSKEY_BASE {
+            b if b >= WHEEL_BUTTON_BASE => (crate::controls::WHEEL_PAGE, b - WHEEL_BUTTON_BASE),
+            b => (0x09, b),
+        }
     } else if let Some(usage) = sys::usage_for_physkey(physkey) {
         (0x07, usage)
     } else {
@@ -853,6 +877,45 @@ pub fn on_raw_mouse(button: u16, down: bool, pid: u16) {
     on_raw_keyboard(mouse_physkey(button), down, pid);
 }
 
+/// The Raw-Input reader's call for any mouse movement, click or scroll that reached the desktop:
+/// `pid` becomes the active mouse that a hooked scroll or click is attributed to.
+pub fn on_raw_pointer(pid: u16) {
+    on_raw_keyboard(MOUSE_PHYSKEY_BASE, true, pid);
+}
+
+/// The scroll the hook has claimed so far, per axis (`[vertical, horizontal]`).
+#[cfg_attr(not(windows), allow(dead_code))]
+static HOOK_WHEEL: Mutex<[crate::controls::WheelAccum; 2]> =
+    Mutex::new([crate::controls::WheelAccum::new(); 2]);
+
+/// The HOOK's decision for one wheel event. A claimed direction takes every event, so no part of
+/// a notch scrolls the app underneath; its bind gets a press and release per whole notch.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn hook_wheel(vertical: bool, delta: i16, injected: bool) -> bool {
+    let Some(usage) = crate::controls::wheel_usage(vertical, i32::from(delta)) else { return false };
+    let physkey = wheel_physkey(usage);
+    {
+        let state = EDGE_TRANSITION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if injected || state.disarming || standing_down() || !crate::action::input_armed() {
+            return false;
+        }
+        let claimed = CORE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|c| c.claim(physkey).is_some());
+        if !claimed {
+            return false;
+        }
+    }
+    let notches = HOOK_WHEEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[usize::from(!vertical)].add(delta);
+    for _ in 0..notches.unsigned_abs() {
+        hook_edge(physkey, true, false);
+        hook_edge(physkey, false, false);
+    }
+    true
+}
+
 // ── the platform boundary: everything OS-specific lives in ONE place, `mod sys` ────────────────
 // Both `sys` impls expose the SAME four verbs, so the shared code above/below is fully portable:
 //   install()  / uninstall()        — begin / end intercepting
@@ -886,9 +949,10 @@ mod sys {
         CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
         UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
         WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT,
-        WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+        WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
 
+    const LLMHF_INJECTED: u32 = 0x01;
     const LLKHF_EXTENDED: u32 = 0x01;
     const LLKHF_INJECTED: u32 = 0x10;
     const XBUTTON1: u16 = 0x0001;
@@ -992,6 +1056,17 @@ mod sys {
                 if let Some((button, down)) = button_edge {
                     if hook_edge(super::mouse_physkey(button), down, false) {
                         return 1; // swallow: the click never reaches the app underneath.
+                    }
+                }
+                let vertical = match wparam as u32 {
+                    WM_MOUSEWHEEL => Some(true),
+                    WM_MOUSEHWHEEL => Some(false),
+                    _ => None,
+                };
+                if let Some(vertical) = vertical {
+                    let delta = (ms.mouseData >> 16) as i16;
+                    if super::hook_wheel(vertical, delta, ms.flags & LLMHF_INJECTED != 0) {
+                        return 1; // swallow: the scroll never reaches the app underneath.
                     }
                 }
             }
@@ -1314,6 +1389,74 @@ mod tests {
             Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true }),
             "keyboard activity says nothing about which mouse clicked"
         );
+    }
+
+    /// A wheel bind claims its notch on its mouse only, as a swallow even when the action is a key
+    /// (the dispatcher taps the key from the delivered edge), and a notch is taken and released at
+    /// once (#36).
+    #[test]
+    fn a_bound_wheel_notch_is_claimed_on_its_mouse_only() {
+        use crate::controls::{WHEEL_DOWN, WHEEL_PAGE, WHEEL_UP};
+        let rule = |usage, action| crate::engine::Rule::new(
+            crate::engine::Trigger::Input { page: WHEEL_PAGE, usage, pid: Some(naga()) },
+            action,
+        );
+        let claim = claim_for_rule(&rule(WHEEL_UP, crate::action::Action::Key { key: "f13".into() })).expect("a wheel bind claims");
+        assert_eq!(claim, Remap { pid: naga(), from: wheel_physkey(WHEEL_UP), to: KeyOut::Swallow });
+        assert!(claim_for_rule(&crate::engine::Rule::new(
+            crate::engine::Trigger::Input { page: WHEEL_PAGE, usage: WHEEL_UP, pid: None },
+            crate::action::Action::Noop,
+        )).is_none(), "a device-any wheel bind would eat every mouse's scroll");
+        assert_eq!(
+            swallow_for_control(crate::controls::ControlRef { page: WHEEL_PAGE, usage: WHEEL_DOWN, pid: Some(naga()) }).map(|r| r.from),
+            Some(wheel_physkey(WHEEL_DOWN)),
+        );
+
+        let mut i = Interceptor::new();
+        i.set_remaps([claim]);
+        i.observe(wheel_physkey(WHEEL_DOWN), naga(), 10);
+        assert_eq!(i.on_edge(wheel_physkey(WHEEL_UP), true), Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true }));
+        assert_eq!(i.on_edge(wheel_physkey(WHEEL_UP), false), Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true }));
+        assert_eq!(i.on_edge(wheel_physkey(WHEEL_DOWN), true), None, "the unbound direction scrolls");
+        assert_ne!(wheel_physkey(WHEEL_UP), mouse_physkey(4), "wheel and buttons never share a physkey");
+    }
+
+    /// With two mice, a scroll goes to the mouse that moved last: moving the other mouse hands
+    /// its scroll back to the app, and a pure claim check takes nothing (#36).
+    #[test]
+    fn a_scroll_follows_the_mouse_that_moved_last() {
+        use crate::controls::WHEEL_UP;
+        let other = crate::registry::CanonicalPid::of(0x0099);
+        let mut i = Interceptor::new();
+        i.set_remaps([Remap { pid: naga(), from: wheel_physkey(WHEEL_UP), to: KeyOut::Swallow }]);
+        i.observe(MOUSE_PHYSKEY_BASE, naga(), 10);
+        assert_eq!(i.claim(wheel_physkey(WHEEL_UP)), Some((naga(), KeyOut::Swallow)));
+        assert!(i.taken.is_empty(), "checking a claim takes nothing");
+        i.observe(MOUSE_PHYSKEY_BASE, other, 20);
+        assert_eq!(i.claim(wheel_physkey(WHEEL_UP)), None, "the other mouse's scroll passes");
+        i.observe(MOUSE_PHYSKEY_BASE, naga(), 30);
+        assert_eq!(i.claim(wheel_physkey(WHEEL_UP)), Some((naga(), KeyOut::Swallow)));
+    }
+
+    /// A pass-through bind claims nothing, on the base map or a shifted layer: its scroll, click or
+    /// key reaches the app, and the bind fires from the device-identified Raw Input event.
+    #[test]
+    fn a_pass_through_bind_claims_nothing() {
+        use crate::controls::{WHEEL_PAGE, WHEEL_UP};
+        let trigger = crate::engine::Trigger::Input { page: WHEEL_PAGE, usage: WHEEL_UP, pid: Some(naga()) };
+        let mut rule = crate::engine::Rule::new(trigger.clone(), crate::action::Action::Noop);
+        assert!(claim_for_rule(&rule).is_some());
+        rule.pass_through = true;
+        assert!(claim_for_rule(&rule).is_none());
+
+        let hold = crate::engine::Trigger::Input { page: 0x09, usage: 4, pid: Some(naga()) };
+        let mut shifted = crate::engine::Rule::on_layer("hypershift", trigger, crate::action::Action::Echo);
+        shifted.pass_through = true;
+        let engine = crate::engine::Engine::from_rules(vec![
+            crate::engine::Rule::on_layer("hypershift", hold, crate::action::Action::Noop),
+            shifted,
+        ]);
+        assert_eq!(layer_claims(&engine).count(), 0);
     }
 
     #[test]

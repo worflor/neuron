@@ -21,7 +21,7 @@ use crate::sound::SoundEngine;
 use neuron::confirm::{Confirmation, Kind, Shape};
 use neuron::tone::{pentatonic_hz, Timbre};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -54,10 +54,27 @@ pub enum Note {
 /// The notification engine's own sender, stored so a macro's `neuron.notify()` ([`post_macro`]) and
 /// the beacon's ask ([`post_ask`]/[`clear_ask`]) can post onto the SAME surface confirmations use.
 /// Set once at startup (in `main`, beside `confirm::set_sink` + the forwarder).
-static NOTE_SINK: OnceLock<Sender<Note>> = OnceLock::new();
+static NOTE_SINK: OnceLock<SyncSender<Note>> = OnceLock::new();
+
+/// Maximum buffered notifications waiting for the engine thread.
+pub const NOTE_QUEUE_CAP: usize = 256;
+/// Maximum retained non-ask card slots so bursts stay O(1) per ingest.
+const MAX_SLOTS: usize = 32;
+const MAX_MACRO_NOTIF_TEXT_BYTES: usize = 512;
+
+fn truncate_str(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes.saturating_sub(3).min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
+}
 
 /// Hand the engine's `Note` sender to the macro-notify + ask paths. Called once at startup.
-pub fn set_note_sink(tx: Sender<Note>) {
+pub fn set_note_sink(tx: SyncSender<Note>) {
     let _ = NOTE_SINK.set(tx);
 }
 
@@ -71,11 +88,11 @@ pub fn post_ask(pid: u64, macro_id: &str, question: &str, grammar: &str) {
     let Some(tx) = NOTE_SINK.get() else {
         return;
     };
-    let _ = tx.send(Note::Ask {
+    let _ = tx.try_send(Note::Ask {
         pid,
-        macro_id: macro_id.to_string(),
-        question: question.to_string(),
-        grammar: grammar.to_string(),
+        macro_id: truncate_str(macro_id, 128),
+        question: truncate_str(question, MAX_MACRO_NOTIF_TEXT_BYTES),
+        grammar: truncate_str(grammar, 128),
     });
 }
 
@@ -83,7 +100,7 @@ pub fn post_ask(pid: u64, macro_id: &str, question: &str, grammar: &str) {
 /// (answered / passed / timeout / retire / stop / superseded), so an ask card never strands.
 pub fn clear_ask(pid: u64) {
     if let Some(tx) = NOTE_SINK.get() {
-        let _ = tx.send(Note::ClearAsk { pid });
+        let _ = tx.try_send(Note::ClearAsk { pid });
     }
 }
 
@@ -107,16 +124,16 @@ pub fn post_macro(id: &str, text: &str) {
     let title = if id.is_empty() || id == "?" {
         "Macro".to_string()
     } else {
-        id.to_string()
+        truncate_str(id, 128)
     };
     let seq = MACRO_SEQ.fetch_add(1, Ordering::Relaxed);
-    let _ = tx.send(Note::Confirm(Confirmation {
+    let _ = tx.try_send(Note::Confirm(Confirmation {
         kind: Kind::Macro,
         shape: Shape::Discrete {
-            label: text.to_string(),
+            label: truncate_str(text, MAX_MACRO_NOTIF_TEXT_BYTES),
         },
         title,
-        ident: format!("macro:{id}:{seq}"),
+        ident: format!("macro:{}:{seq}", truncate_str(id, 128)),
         prev: None,
     }));
 }
@@ -206,11 +223,24 @@ struct Slot {
 /// while any note is alive, advancing phases + easing each slot's animation, and pushes the whole
 /// slot list to the overlay each tick (which renders it). The AUDIO cue fires per note exactly as
 /// before (a coalesce still plays its tone).
+const OVERLAY_IDLE_DROP: Duration = Duration::from_secs(12);
+
+/// How long [`run`] may stay blocked before dropping an idle [`SpellOverlay`], if any.
+fn overlay_idle_wait(has_overlay: bool, empty_since: Option<Instant>, now: Instant) -> Option<Duration> {
+    if !has_overlay {
+        return None;
+    }
+    let Some(since) = empty_since else {
+        return Some(OVERLAY_IDLE_DROP);
+    };
+    Some(OVERLAY_IDLE_DROP.saturating_sub(now.saturating_duration_since(since)))
+}
+
 pub fn run(rx: Receiver<Note>) {
-    // The card overlay is created lazily; the audio engine opens its output stream once up front
-    // (silent until struck). Either may be absent — no audio device, or notifications off — and both
-    // paths then degrade to no-ops.
+    // The card overlay is created lazily and dropped after OVERLAY_IDLE_DROP idle; the audio
+    // engine opens its output stream once up front (silent until struck).
     let mut overlay: Option<crate::overlay::SpellOverlay> = None;
+    let mut empty_since: Option<Instant> = None;
     let mut sound = SoundEngine::new(crate::prefs::notif_volume());
     let mut music = Music::new();
     let mut slots: Vec<Slot> = Vec::new();
@@ -218,16 +248,24 @@ pub fn run(rx: Receiver<Note>) {
     let mut last_tick: Option<Instant> = None; // the reflow spring's dt anchor (reset while idle)
 
     loop {
-        // No live cards → BLOCK until the next note (zero idle cost). With cards alive, wait only a
-        // tick so the animation advances even between notes.
+        // No live cards → wait at most until the idle overlay should be dropped, then block on
+        // `rx.recv()` with zero wakeups.
         let recv = if slots.is_empty() {
-            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            match overlay_idle_wait(overlay.is_some(), empty_since, Instant::now()) {
+                Some(d) if d.is_zero() => {
+                    overlay = None;
+                    empty_since = None;
+                    rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                }
+                Some(rem) => rx.recv_timeout(rem),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            }
         } else {
             rx.recv_timeout(TICK)
         };
         match recv {
             Ok(n) => handle_note(&mut slots, &mut sound, &mut music, n),
-            Err(RecvTimeoutError::Timeout) => {} // just tick
+            Err(RecvTimeoutError::Timeout) => {} // just tick or drop idle overlay
             Err(RecvTimeoutError::Disconnected) => return,
         }
         // drain any other notes already queued (a burst) before we tick/animate, so a flood
@@ -244,13 +282,21 @@ pub fn run(rx: Receiver<Note>) {
             if !pushed_empty {
                 if let Some(ov) = overlay.as_ref() {
                     ov.end(); // the stack emptied — fade the overlay out.
+                    empty_since = Some(Instant::now());
                 }
                 pushed_empty = true;
+            }
+            if overlay_idle_wait(overlay.is_some(), empty_since, Instant::now())
+                .is_some_and(|d| d.is_zero())
+            {
+                overlay = None;
+                empty_since = None;
             }
             last_tick = None; // start the spring fresh on the next card (no catapult from idle)
             continue;
         }
         pushed_empty = false;
+        empty_since = None;
         // THE REAL ANCHOR — pass the user's ACTUAL (nx, ny) fractions to the overlay (NOT a snapped
         // corner). The overlay centres the column block on `nx` (clamped on-screen) and grows it from
         // `ny` (top half → down, bottom half → up), so a centre placement renders centred and a corner
@@ -332,6 +378,12 @@ fn ingest(slots: &mut Vec<Slot>, card: CardData) {
         return;
     }
     // MISS — a new card, entering. Insert at the FRONT (newest nearest the corner).
+    let non_ask = slots.iter().filter(|s| !s.is_ask).count();
+    if non_ask >= MAX_SLOTS {
+        if let Some(oldest) = slots.iter().rposition(|s| !s.is_ask) {
+            slots.remove(oldest);
+        }
+    }
     slots.insert(
         0,
         Slot {
@@ -1515,5 +1567,24 @@ mod tests {
         let crit_floor = crit.iter().map(|n| n.1).fold(f32::INFINITY, f32::min);
         assert!(crit_floor >= low_floor, "critical is at least as hard as low");
         assert!(crit.len() >= low.len(), "critical is at least as insistent as low");
+    }
+
+    #[test]
+    fn idle_overlay_drops_only_after_idle_duration() {
+        let now = Instant::now();
+        assert_eq!(overlay_idle_wait(false, None, now), None);
+        assert_eq!(
+            overlay_idle_wait(false, Some(now), now + OVERLAY_IDLE_DROP),
+            None
+        );
+        assert_eq!(overlay_idle_wait(true, None, now), Some(OVERLAY_IDLE_DROP));
+        assert_eq!(
+            overlay_idle_wait(true, Some(now), now + Duration::from_secs(5)),
+            Some(OVERLAY_IDLE_DROP.saturating_sub(Duration::from_secs(5)))
+        );
+        assert_eq!(
+            overlay_idle_wait(true, Some(now), now + OVERLAY_IDLE_DROP),
+            Some(Duration::ZERO)
+        );
     }
 }

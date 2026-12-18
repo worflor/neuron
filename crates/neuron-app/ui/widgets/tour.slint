@@ -1,0 +1,80 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+// "show me": a release note walks to the thing it is about (src/tour.rs). The thing wears a
+// TourMark with the note's target id, and the card under the header says which note this is and
+// steps on to the next.
+
+import { Theme } from "../theme.slint";
+import { State } from "../state.slint";
+import { Button, IconButton, Mono } from "controls.slint";
+
+// Wraps what a note points at. While the walk is on it, a ring closes in around it once and
+// stays; it takes no room either way.
+export component TourMark inherits Rectangle {
+    in property <string> target;
+    property <bool> on: State.tour-at != "" && State.tour-at == root.target;
+    property <length> gap: root.on ? 4px : 10px;
+    animate gap { duration: 360ms; easing: ease-out; }
+    HorizontalLayout { @children }
+    // ui-lint: allow(bleed) a ring drawn just outside what it marks; it takes no room
+    Rectangle {
+        x: -root.gap;
+        y: -root.gap;
+        width: root.width + root.gap * 2;
+        height: root.height + root.gap * 2;
+        border-radius: Theme.radius + root.gap / 2;
+        border-width: Theme.hair-2;
+        border-color: Theme.accent;
+        background: Theme.accent-glow;
+        opacity: root.on ? 1 : 0;
+        animate opacity { duration: 360ms; easing: ease-out; }
+    }
+}
+
+// Which note the walk is on, and the way on.
+export component TourCard inherits Rectangle {
+    in property <bool> open;
+    background: Theme.bg-2;
+    border-radius: Theme.radius;
+    border-width: Theme.hair;
+    border-color: Theme.accent-line;
+    clip: true;
+    TouchArea { enabled: root.open; }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 6px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 10px;
+        if State.tour-steps > 1 : Mono {
+            text: (State.tour-step + 1) + " of " + State.tour-steps;
+            color: Theme.text-faint;
+            font-size: Theme.fs-small;
+            vertical-alignment: center;
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: State.tour-title;
+            color: Theme.text;
+            font-size: Theme.fs-small;
+            font-weight: 700;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+        if State.tour-step + 1 < State.tour-steps : Button {
+            text: "next";
+            enabled: root.open;
+            clicked => { State.tour-next(); }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                enabled: root.open;
+                glyph: "\u{00d7}";
+                clicked => { State.tour-end(); }
+            }
+        }
+    }
+}

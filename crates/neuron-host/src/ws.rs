@@ -19,7 +19,7 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const MAX_FRAME: usize = 16 << 20; // 16 MiB — obs frames are tiny; this is a hostile-length guard.
 
@@ -128,42 +128,62 @@ impl WsStream {
         self.sock.write_all(&frame)
     }
 
-    /// Read the next text message, waiting at most `idle` for the FIRST byte.
-    /// Answers ping frames internally (pong) and keeps reading; returns
-    /// [`WsIn::Idle`] only at a frame boundary so sends can be interleaved.
+    /// Read the next text message, waiting at most `idle` for the FIRST byte and bounding
+    /// partial-frame completion so a stalled peer cannot hold the owning thread indefinitely.
+    /// Answers ping frames internally (pong) and keeps reading; returns [`WsIn::Idle`] only at a
+    /// clean frame boundary so sends can be interleaved.
     pub fn poll(&mut self, idle: Duration) -> io::Result<WsIn> {
+        // Each frame must complete within `frame_budget` of its first byte; a fragmented message
+        // gets a longer whole-message budget. Control frames at a boundary arm neither.
+        let frame_budget = idle.max(Duration::from_millis(50));
+        let mut msg_deadline: Option<Instant> = None;
         loop {
-            self.sock.set_read_timeout(Some(idle))?;
+            let wait = match msg_deadline {
+                Some(deadline) => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        self.partial.clear();
+                        return Err(io::Error::new(ErrorKind::TimedOut, "incomplete websocket message"));
+                    }
+                    rem
+                }
+                None => idle,
+            };
+            self.sock.set_read_timeout(Some(wait))?;
             let mut b0 = [0u8; 1];
             match self.sock.read(&mut b0) {
                 Ok(0) => return Ok(WsIn::Closed),
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    if msg_deadline.is_some() || !self.partial.is_empty() {
+                        self.partial.clear();
+                        return Err(io::Error::new(ErrorKind::TimedOut, "incomplete websocket message"));
+                    }
                     return Ok(WsIn::Idle);
                 }
                 Err(e) => return Err(e),
                 Ok(_) => {}
             }
-            // A frame has started — read the rest blocking so a slow network
-            // can't split it across an idle timeout.
-            self.sock.set_read_timeout(None)?;
+            // A frame has started — bound completion so a stalled or trickling peer fails with
+            // TimedOut instead of hanging poll() indefinitely.
+            let frame_deadline = Instant::now() + frame_budget;
             let fin_op = b0[0];
             let opcode = fin_op & 0x0f;
             let mut b1 = [0u8; 1];
-            self.sock.read_exact(&mut b1)?;
+            self.read_exact_until(&mut b1, frame_deadline)?;
             let masked = b1[0] & 0x80 != 0;
-            let len = self.read_len((b1[0] & 0x7f) as usize)?;
+            let len = self.read_len((b1[0] & 0x7f) as usize, frame_deadline)?;
             if len > MAX_FRAME {
                 return Err(io::Error::new(ErrorKind::InvalidData, "frame too large"));
             }
             let mask = if masked {
                 let mut m = [0u8; 4];
-                self.sock.read_exact(&mut m)?;
+                self.read_exact_until(&mut m, frame_deadline)?;
                 Some(m)
             } else {
                 None
             };
             let mut payload = vec![0u8; len];
-            self.sock.read_exact(&mut payload)?;
+            self.read_exact_until(&mut payload, frame_deadline)?;
             if let Some(m) = mask {
                 for (i, byte) in payload.iter_mut().enumerate() {
                     *byte ^= m[i & 3];
@@ -209,7 +229,8 @@ impl WsStream {
                         self.partial.clear();
                         return Ok(WsIn::Text(msg));
                     }
-                    // more fragments to come — keep reading.
+                    // more fragments to come — keep reading, within the message budget.
+                    msg_deadline.get_or_insert_with(|| Instant::now() + frame_budget * 10);
                 }
                 0x2 => {
                     // A BINARY data frame is a data frame: opening one while a text message is
@@ -249,16 +270,38 @@ impl WsStream {
         }
     }
 
-    fn read_len(&mut self, first: usize) -> io::Result<usize> {
+    fn read_exact_until(&mut self, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+        while !buf.is_empty() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                self.partial.clear();
+                return Err(io::Error::new(ErrorKind::TimedOut, "incomplete websocket frame"));
+            }
+            self.sock.set_read_timeout(Some(rem))?;
+            match self.sock.read(buf) {
+                Ok(0) => return Err(io::Error::new(ErrorKind::UnexpectedEof, "eof mid-frame")),
+                Ok(n) => buf = &mut buf[n..],
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    self.partial.clear();
+                    return Err(io::Error::new(ErrorKind::TimedOut, "incomplete websocket frame"));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_len(&mut self, first: usize, deadline: Instant) -> io::Result<usize> {
         match first {
             126 => {
                 let mut b = [0u8; 2];
-                self.sock.read_exact(&mut b)?;
+                self.read_exact_until(&mut b, deadline)?;
                 Ok(u16::from_be_bytes(b) as usize)
             }
             127 => {
                 let mut b = [0u8; 8];
-                self.sock.read_exact(&mut b)?;
+                self.read_exact_until(&mut b, deadline)?;
                 Ok(u64::from_be_bytes(b) as usize)
             }
             n => Ok(n),
@@ -521,5 +564,26 @@ mod tests {
             ws.poll(IDLE).is_err(),
             "a binary frame may not interrupt a fragmented text message"
         );
+    }
+
+    /// A ping at a frame boundary followed by silence is an idle link, not a broken one.
+    #[test]
+    fn a_ping_then_silence_is_idle_not_an_error() {
+        let (mut ws, mut srv) = ws_pair();
+        srv.write_all(&server_frame(true, 0x9, b"hb")).unwrap();
+        assert!(matches!(ws.poll(Duration::from_millis(50)).unwrap(), WsIn::Idle));
+        srv.write_all(&server_frame(true, 0x1, b"still-here")).unwrap();
+        assert!(matches!(ws.poll(IDLE).unwrap(), WsIn::Text(t) if t == "still-here"));
+    }
+
+    #[test]
+    fn a_stalled_partial_frame_honors_the_poll_deadline() {
+        let (mut ws, mut srv) = ws_pair();
+        srv.write_all(&[0x81]).unwrap();
+        let start = Instant::now();
+        let err = ws.poll(Duration::from_millis(50)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_millis(500), "stalled frame hung poll: {:?}", start.elapsed());
+        drop(srv);
     }
 }

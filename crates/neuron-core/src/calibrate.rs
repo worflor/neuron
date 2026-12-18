@@ -119,11 +119,13 @@ pub enum LightingTrust {
     FixWaiting,
     /// Learned, and no lighting write was seen to land.
     Unconfirmed,
+    /// Lit through the unit's HID LampArray, because its own lighting is missing or never landed.
+    LampArray,
 }
 
 impl LightingTrust {
     /// The lamp a device row draws: 0 none (curated, or not yet settled), 1 checked, 2 a fix
-    /// waits, 3 unconfirmed.
+    /// waits, 3 unconfirmed, 4 lit through its LampArray.
     #[must_use]
     pub fn lamp(self) -> i32 {
         match self {
@@ -131,6 +133,7 @@ impl LightingTrust {
             LightingTrust::Checked => 1,
             LightingTrust::FixWaiting => 2,
             LightingTrust::Unconfirmed => 3,
+            LightingTrust::LampArray => 4,
         }
     }
 }
@@ -140,6 +143,9 @@ impl LightingTrust {
 #[must_use]
 pub fn lighting_trust(def: &DeviceDef) -> Option<LightingTrust> {
     def.lighting.as_ref()?;
+    if def.lit_by_lamparray {
+        return Some(LightingTrust::LampArray);
+    }
     if def.origin != DefOrigin::Auto {
         return Some(LightingTrust::Curated);
     }
@@ -320,7 +326,12 @@ pub fn with_calibration(def: &DeviceDef, cal: &Calibration, twin_shapes: bool) -
 /// settle (not a generated Razer definition, no lighting, writes paused, the board unreachable),
 /// or when the record already covers this firmware and file.
 pub fn settle(def: &DeviceDef, pid: u16, unit: &str) -> Result<Option<Settled>> {
-    if crate::writes::writes_paused() || def.origin != DefOrigin::Auto || def.lighting.is_none() || def.dialect != "razer" {
+    if crate::writes::writes_paused()
+        || def.origin != DefOrigin::Auto
+        || def.lighting.is_none()
+        || def.lit_by_lamparray
+        || def.dialect != "razer"
+    {
         return Ok(None);
     }
     let infos = transport::enumerate()?;

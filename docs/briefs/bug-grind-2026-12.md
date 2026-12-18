@@ -292,3 +292,56 @@ targets (the knob sweep flags the old Fire curve; the lint finds its two allowed
   (KEYBOARD-LIGHTING-COMPAT.md, Open).
 - `macro_host`: a cold or dead lane's 20 s warm-wait runs under the global `inner` lock, so
   every invoke/fire blocks behind it. Python-bridge work; flagged `risky`.
+
+## 0.2.1 pass (2026-12-08)
+
+Picked from #36, #37 and a read-only sweep of the 0.2.x share and release-notes code.
+
+### Addressed
+- #37 device check: **report** handed a ~6 KB issue link to `explorer.exe`, which opens Documents
+  instead. `glue::open_external` goes through `ShellExecuteW`; the bug report reuses it, and its
+  zip reveal quotes only the path after `/select,` (a whole quoted argument also opens Documents).
+- Trying a received look flushed it to the device's saved lighting, and put-back lived only in
+  memory, so a quit or crash mid-try kept it. Saves during an untouched try write the replaced
+  stack (`library::persisted_layers`); keep saves the tried one.
+- Release notes: a publish racing the greeted request reopened the greeting; a UI-side flag stops
+  a stale view raising it again. The greeting stays `updated`-only: once a newer release is
+  offered, the drawer holds that release's notes.
+- Notes parser: comments across lines showed as text, a comment-only line under thanks added an
+  empty entry, and an image line with a trailing comment was dropped.
+- The show-me card stayed over other pages; leaving the target's page ends the walk.
+- Share plan: a shortened palette name read "(the name is taken)"; `palettes::plan_add` ignored
+  the 512-palette cap, so keep was promised and then failed.
+
+- OBS WebSocket: a ping at a frame boundary armed the message deadline, so silence after it read
+  as an incomplete message and dropped the link. Each frame has its own budget now; only an open
+  fragmented message gets the longer whole-message one.
+- Synapse mapping-log import cut oversized logs at the first 65,536 lines; the log appends and the
+  last write wins, so it keeps the newest lines.
+- `open_external` falls back to `url.dll,FileProtocolHandler` when `ShellExecuteW` fails.
+- Update guard: a blocked launch (kept copy gone, installer live) quit with only a console line; the
+  GUI shows a message box with the reason and the releases link. The restore helper retries a
+  briefly locked file. The Setup wrapper turns a stale `10` outcome into `0` when Setup exits 0, so
+  a failed final outcome write cannot roll back a good install. `neuron-update.ps1` leaves the
+  backup live when created files could not be removed, so rollback can be retried.
+- #37 GUI binds fired on every profile: the bind editor wrote `gui.rules.toml` whatever profile
+  was active. New binds go to the active profile's sidecar (`authoring::BindStore`), the add panel
+  can choose every profile, every-profile rows wear ALL, and each verb edits its row's own store.
+- #36 wheel and tilt: Raw Input `RI_MOUSE_WHEEL`/`RI_MOUSE_HWHEEL` decode into `WHEEL_PAGE`
+  controls (one press and release per notch), and the mouse hook takes `WM_MOUSEWHEEL` /
+  `WM_MOUSEHWHEEL` for a pid-scoped wheel bind, attributed like the middle and X buttons.
+  Unverified on hardware.
+- Update helpers spawned from a PowerShell 7 session inherited its `PSModulePath`, and the restore
+  lost `Get-FileHash`; they hash with .NET and spawn without that variable.
+
+### Leads, not fixed
+- Red-team, left as designed: a launch whose kept copy is missing stays blocked (with the message
+  now) instead of running the failed version; Chroma refuses browser-origin clients; the OpenRGB
+  per-read frame cap drops the rest of a flood; macro state files over 2 MiB are refused.
+- `settle_launch` can retire an update whose PowerShell wrapper has not taken its lease yet, if a
+  second launch lands in that window (unverified ordering).
+- #37 capture and CLI mouse binds on the Basilisk V3 X HyperSpeed: its check reads device mode 03
+  (driver mode). No code-level cause found; needs the reporter's flight recorder or hardware.
+- Share, not changed: `lost_fields` refuses a hand-written share that spells out a default
+  (`"ease":"linear"`); the palette library's lock is per process, so a CLI and the app writing at
+  the same moment can lose one edit; the clipboard watch reacts to a damaged code.

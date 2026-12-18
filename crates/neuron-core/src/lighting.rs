@@ -251,6 +251,8 @@ pub enum Protocol {
     Vialrgb,
     /// Logitech HID++ 2.0: zone colour (0x8070) or per-key (0x8081) ([`crate::hidpp`]).
     Hidpp,
+    /// HID LampArray, any vendor: per-lamp colour the device lays out itself ([`crate::lamparray`]).
+    Lamparray,
 }
 
 impl Protocol {
@@ -349,7 +351,7 @@ impl LightingDef {
             Protocol::Legacy => (vec![self.custom_id, self.varstore], Some(0x02u8)),
             // The families never display a Razer custom frame; `Lights` routes them to their own
             // protocol, so their arm only has to be total.
-            Protocol::Matrix | Protocol::Via | Protocol::Vialrgb | Protocol::Hidpp => {
+            Protocol::Matrix | Protocol::Via | Protocol::Vialrgb | Protocol::Hidpp | Protocol::Lamparray => {
                 let a = self.display_args.clone().unwrap_or_else(|| {
                     let mut a = self.effect.args.clone();
                     a.push(self.custom_id);
@@ -399,7 +401,7 @@ impl LightingDef {
     pub fn native_effect_report(&self, e: Effect, color: Option<Rgb>, persist: bool) -> Option<Report> {
         let id = *self.effects.get(e.name())?;
         match self.protocol {
-            Protocol::Via | Protocol::Vialrgb | Protocol::Hidpp => None,
+            Protocol::Via | Protocol::Vialrgb | Protocol::Hidpp | Protocol::Lamparray => None,
             Protocol::Matrix => {
                 let mut args = self.effect.args.clone(); // [varstore, led]
                 args.push(id);
@@ -528,7 +530,7 @@ impl LightingDef {
         }
         let size = match self.protocol {
             Protocol::Legacy => Some(cf.size),
-            Protocol::Matrix | Protocol::Via | Protocol::Vialrgb | Protocol::Hidpp => None,
+            Protocol::Matrix | Protocol::Via | Protocol::Vialrgb | Protocol::Hidpp | Protocol::Lamparray => None,
         };
         Some(Report {
             class: cf.class,

@@ -27,14 +27,20 @@ import struct
 import threading
 import traceback
 import builtins as _builtins
+from collections import deque
 
 _HOST_MODE = os.environ.get("NEURON_MACRO_MODE", "raw").strip().lower()
 _BOUND = _HOST_MODE == "bound"
+_SOURCE_WORKER = sys.argv[1:] == ["--source-worker"]
 
 # ── isolate the protocol channel from macro output (must happen first) ──────────────────────────
 _PROTO = os.fdopen(os.dup(1), "wb", buffering=0)   # our private copy of the real stdout = protocol
 _IN = os.fdopen(os.dup(0), "rb", buffering=0)       # the real stdin = host -> sidecar control
 os.dup2(2, 1)                                        # fd 1 now points at the LOG pipe (stderr)
+if _SOURCE_WORKER:
+    # A RAW macro's children may outlive the test. None of their standard handles holds its pipes.
+    with open(os.devnull, "rb") as empty:
+        os.dup2(empty.fileno(), 0)
 try:
     sys.stdout = os.fdopen(1, "w", buffering=1, closefd=False)  # python-level prints -> log pipe
 except Exception:
@@ -43,13 +49,22 @@ except Exception:
 _send_lock = threading.Lock()
 
 
+_MAX_FRAME_BYTES = 16 << 20
+
+
 def _send(obj):
     """Frame one JSON object onto the private protocol channel. The ONLY writer of _PROTO."""
     data = json.dumps(obj, ensure_ascii=False).encode("utf-8", "replace")
+    if len(data) > _MAX_FRAME_BYTES:
+        if obj.get("t") not in ("result", "checked", "registered", "prepared", "committed", "parsed"):
+            return False
+        data = json.dumps({"t": "result", "rid": obj.get("rid"), "ok": False,
+                           "error": "macro IPC frame exceeds 16 MiB"}).encode("utf-8")
     with _send_lock:
         _PROTO.write(struct.pack("<I", len(data)))
         _PROTO.write(data)
         _PROTO.flush()
+    return True
 
 
 def _readn(n):
@@ -68,7 +83,7 @@ def _read_frame():
     if hdr is None:
         return None
     (n,) = struct.unpack("<I", hdr)
-    if n > (16 << 20):  # 16 MB sanity cap so a desync can't allocate the world
+    if n > _MAX_FRAME_BYTES:
         return None
     body = _readn(n)
     if body is None:
@@ -83,6 +98,19 @@ def _read_frame():
 import neuron as _nh  # noqa: E402  (after the fd dance, intentionally)
 
 _nh._set_host_send(_send)  # give the beacon layer (ask/notify) the framed protocol writer
+if _SOURCE_WORKER:
+    _nh._ASK_PREFIX |= (1 << 62) | (os.getpid() << 30)
+
+
+class _SourceLog(io.TextIOBase):
+    def write(self, text):
+        for line in text[-8192:].splitlines():
+            if line:
+                _send({"t": "source_log", "text": line})
+        return len(text)
+
+    def writable(self):
+        return True
 
 # BOUND is policy containment, not a claim that CPython can execute hostile code safely. Its purpose
 # is to make ordinary and agent-authored macros capability-first while RAW remains one source line
@@ -826,8 +854,18 @@ class _ThreadStdout(io.TextIOBase):
         return True
 
 
-_stdout_mux = _ThreadStdout(sys.stdout)
+if _SOURCE_WORKER:
+    sys.stderr = _SourceLog()
+_stdout_mux = _ThreadStdout(sys.stderr if _SOURCE_WORKER else sys.stdout)
 sys.stdout = _stdout_mux
+
+if _SOURCE_WORKER and hasattr(os, "register_at_fork"):
+    def _detach_source_fork():
+        _IN.close()
+        _PROTO.close()
+        sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__
+
+    os.register_at_fork(after_in_child=_detach_source_fork)
 
 _fire_queues = {}   # mid -> queue.Queue of fire msgs (one serial worker each)
 _fire_lock = threading.Lock()
@@ -843,14 +881,31 @@ _FIRE_TOTAL_MAX = 1024
 _FIRE_WORKER_MAX = 128
 _fire_slots = threading.BoundedSemaphore(_FIRE_TOTAL_MAX)
 _fire_worker_slots = threading.BoundedSemaphore(_FIRE_WORKER_MAX)
-# Editor/CLI source tests run outside the registry so they can never persist or replace a live macro.
-# Bound their concurrency: a candidate can deliberately loop forever, but it can consume at most this
-# many daemon workers before further tests are refused instead of growing threads without limit.
-_EPHEMERAL_MAX = 4
-_ephemeral_slots = threading.BoundedSemaphore(_EPHEMERAL_MAX)
-
-
 _RETURN_CAP = 1024 * 1024  # same limit as the clipboard contract
+_OUTPUT_TAIL_CHARS = 4096
+
+
+class _OutputTail(io.TextIOBase):
+    def __init__(self):
+        self._chunks = deque()
+        self._size = 0
+
+    def write(self, text):
+        if not text:
+            return 0
+        tail = text[-_OUTPUT_TAIL_CHARS:]
+        self._chunks.append(tail)
+        self._size += len(tail)
+        while self._size > _OUTPUT_TAIL_CHARS:
+            excess = self._size - _OUTPUT_TAIL_CHARS
+            first = self._chunks.popleft()
+            if len(first) > excess:
+                self._chunks.appendleft(first[excess:])
+            self._size -= min(excess, len(first))
+        return len(text)
+
+    def getvalue(self):
+        return "".join(self._chunks)
 
 
 def _fire_callable(mid, fn, ctx, opts, mock=False, authorized=False, arm_generation=0, contract=None):
@@ -861,12 +916,11 @@ def _fire_callable(mid, fn, ctx, opts, mock=False, authorized=False, arm_generat
     _nh._set_authority(authorized, arm_generation)
     if contract == "clipboard-text-v1" and not authorized and not mock:
         return False, None, "clipboard transform [disarmed]"
-    cap = io.StringIO()
+    cap = _OutputTail()
     _stdout_mux._local.target = cap
     try:
         rv = fn(_nh._get_ctx())
-        out = cap.getvalue()
-        tail = out[-4096:] if out else None
+        tail = cap.getvalue() or None
         if contract == "clipboard-text-v1":
             if type(rv) is not str:
                 return False, None, "clipboard transform macro must return a string"
@@ -980,43 +1034,25 @@ def _retire_fire_worker(mid):
 
 
 def _fire_source(msg):
-    """Compile + run one non-persistent source candidate on a bounded disposable worker."""
+    """Compile and run the one source candidate assigned to this process."""
+    mid = msg.get("id") or "__source__"
     try:
-        mid = msg.get("id") or "__source__"
-        try:
-            fn, _ = _compile_candidate(mid, msg.get("source") or "")
-            ok, val, log = _fire_callable(
-                mid,
-                fn,
-                msg.get("ctx") or {},
-                msg.get("options") or {},
-                bool(msg.get("mock")),
-                bool(msg.get("authorized")),
-                int(msg.get("arm_generation") or 0),
-            )
-        except BaseException:
-            ok, val, log = False, None, traceback.format_exc()
-        _send({"t": "result", "rid": msg.get("rid"), "ok": ok,
-               "value": val, "error": (None if ok else log), "log": (log if ok else None)})
-    finally:
-        _ephemeral_slots.release()
-
-
-def _dispatch_source(msg):
-    if not _ephemeral_slots.acquire(blocking=False):
-        _send({"t": "result", "rid": msg.get("rid"), "ok": False, "value": None,
-               "error": "too many source tests are still running", "log": None})
-        return
-    try:
-        threading.Thread(
-            target=_fire_source,
-            args=(msg,),
-            name="source-%s" % (msg.get("id") or "test"),
-            daemon=True,
-        ).start()
+        if msg.get("mock") and not _BOUND:
+            raise ValueError("beacon previews require BOUND source")
+        fn, _ = _compile_candidate(mid, msg.get("source") or "")
+        ok, val, log = _fire_callable(
+            mid,
+            fn,
+            msg.get("ctx") or {},
+            msg.get("options") or {},
+            bool(msg.get("mock")),
+            bool(msg.get("authorized")),
+            int(msg.get("arm_generation") or 0),
+        )
     except BaseException:
-        _ephemeral_slots.release()
-        raise
+        ok, val, log = False, None, traceback.format_exc()
+    _send({"t": "result", "rid": msg.get("rid"), "ok": ok,
+           "value": val, "error": (None if ok else log), "log": (log if ok else None)})
 
 
 # give the helper layer its two cross-macro hooks, now that the registry + dispatcher both exist:
@@ -1029,6 +1065,7 @@ def main():
         _seal_bound_process()
     _send({"t": "ready", "py": sys.version.split()[0], "platform": sys.platform,
            "mode": _HOST_MODE})
+    source_started = False
     while True:
         try:
             msg = _read_frame()
@@ -1039,11 +1076,15 @@ def main():
         t = msg.get("t")
         if t == "fire":
             _dispatch_fire(msg)
-        elif t == "fire_source":
-            _dispatch_source(msg)
+        elif t == "fire_source" and _SOURCE_WORKER and not source_started:
+            source_started = True
+            threading.Thread(target=_fire_source, args=(msg,), name="source", daemon=True).start()
         elif t == "answer":
             # the user's (or host's) pick on an open prompt — wake the waiting macro.
-            _nh._deliver_answer(msg.get("pid"), msg.get("choice"))
+            pid = msg.get("pid")
+            _nh._deliver_answer(pid, msg.get("choice"))
+            if _SOURCE_WORKER and isinstance(pid, int) and (pid >> 30) == (_nh._ASK_PREFIX >> 30):
+                _send({"t": "prompt_done", "pid": pid})
         elif t == "act_result":
             # a device verb (neuron.dpi/profile/…) finished on the host — wake the waiting helper.
             _nh._deliver_act(msg.get("rid"), msg.get("ok"), msg.get("msg"))
@@ -1108,3 +1149,6 @@ if __name__ == "__main__":
             sys.stderr.write(traceback.format_exc())
         except Exception:
             pass
+    finally:
+        if _SOURCE_WORKER:
+            os._exit(0)

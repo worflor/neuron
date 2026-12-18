@@ -1,11 +1,49 @@
 # changelog
 
-## unreleased
+## 0.2.3 · 2026-12-13
+waking back up. the Basilisk V3 X HyperSpeed keeps its binds after it sleeps now, from neuron's first outside pull request.
 
 ### added
 - **Linux is a full runtime now.** the Linux build carries the same engine as Windows — hidraw device transport, evdev/uinput live input with per-device grabs, GTK overlays, pactl audio, the GNOME Desktop Bridge (`neuron seams` reports every seam honestly), the crash-respawn phoenix, and the headless daemon — integrated on current main and gated by the full validate suite on Linux.
 
 ### fixed
+- **Basilisk V3 X HyperSpeed after idle.** when the mouse slept and woke back up on Windows, it dropped out of driver mode, so binds and HyperShift stopped working until the next write. neuron catches its wake event and puts it back in driver mode now. (#38, #39)
+
+### thanks
+thanks to @bettmitkasten-cell (#38, #39) for neuron's first pull request, tracking down the Basilisk V3 X HyperSpeed wake bug and testing the fix on their mouse.
+
+## 0.2.2 · 2026-12-09
+wheel fixes. smooth-scrolling wheels and two-mouse setups bind properly now, and a bind can let its control through.
+
+### new
+- **let it through.** a bind on a key, button or wheel can let the original reach the app too: **original** in the bind editor, or `--pass-through` in the CLI. a wheel that steps DPI or volume keeps scrolling. (#36)
+
+### fixed
+- **wheel binds.** on a smooth-scrolling wheel a bind fired several times a notch. it fires once per notch now. with two mice, a scroll goes to the one in your hand, so binding one mouse's wheel leaves the other's alone. (#36)
+
+## 0.2.1 · 2026-12-08
+lots more hardening. i went over the edges of neuron again: updates, imports, links, macros and the servers games talk to. it also has a new typeface, and notes that can show you where things are.
+
+### new
+- **Common Sans.** neuron is set in Common Sans now, SemiBold for words and Bold where it leans. every figure is the same width, so a live number holds still while it changes. Consolas is one click away, right here or in SYSTEM. <!-- control: typeface --> <!-- show: settings.typeface -->
+- **show me.** a note about something you can try takes you to it and rings it.
+- **the scroll wheel.** wheel up, wheel down and tilt left and right bind like buttons now, on any mouse or keypad with a wheel. press-to-bind picks them up, and a bind on one mouse keeps that scroll from reaching the app. (#36)
+- **Dynamic Lighting devices.** neuron learns any keyboard, mouse or light strip that speaks HID LampArray, the standard behind Windows Dynamic Lighting, whoever made it. the device says where each lamp sits and which key it lights, so effects land on the right keys. while Dynamic Lighting is on in Windows, neuron leaves those devices to it. not yet run on a real one; i don't own one.
+  - **dark boards.** a keyboard whose own lighting never answers or never lands, like the BlackWidow V4 X, lights through its Dynamic Lighting side instead, in the same row. (#23)
+
+### better
+- **what's new.** after an update it opens by itself, once, the first time you see the window. a click elsewhere closes it until you use something in it; then it stays until you close it.
+- **hardening.** a long pass over the parts that face the outside.
+  - **updates.** a rollback removes the files the failed version added, keeps your own edits, and two copies of neuron sharing one config folder no longer act on each other's update. if neuron can't start after an update, it tells you why.
+  - **imports.** a Synapse export, a shared link or a saved gesture that is damaged or built to be huge is refused cleanly, never half-read.
+  - **Chroma and OpenRGB.** a web page can't drive your lights through the Chroma server, and a client that stalls mid-request is let go.
+  - **macros.** test runs from the Workshop are capped and time out, and a macro can't flood the app with messages or a huge clipboard.
+  - **devices.** two connections are only treated as one device when Windows says they are, and button actions and settings stay on the device you picked.
+
+### fixed
+- **binds on a profile.** a bind added in the app went on every profile, so it fired on all of them. it belongs to the profile you're on now. the add panel can still put one on every profile, and those wear ALL in the list. (#37)
+- **device reports.** **report** on a device check opened File Explorer instead of the issue. it opens your browser now. (#37)
+- **trying a look.** quitting while you tried a friend's look left it as your saved one. your own comes back now unless you keep theirs.
 - **a sleeping mouse at startup.** neuron checked your wireless mouse's buttons before it opened, so a mouse asleep behind its receiver held the window back several seconds. the check runs alongside now, and binds still wait for it.
 - **started by another program.** if a tool or terminal started neuron and then closed, neuron crashed on its next message, once while handing your mouse buttons back. that can't happen now.
 - **the crash log.** it never shrank, and on one machine reached 293 MB, slowing the SYSTEM page. it keeps its newest 4 MB.

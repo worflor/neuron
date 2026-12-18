@@ -73,6 +73,23 @@ pub struct Packet {
 }
 
 impl Packet {
+    pub(crate) fn has_block_coverage(&self) -> bool {
+        let mut end = self.blocks.first().map_or(0, |block| block.start);
+        if end != 0 && end != SEED_COUNT {
+            return false;
+        }
+        for block in &self.blocks {
+            if block.start != end || block.length == 0 {
+                return false;
+            }
+            let Some(next) = end.checked_add(block.length) else {
+                return false;
+            };
+            end = next;
+        }
+        end == self.length
+    }
+
     /// Total signal energy across all blocks.
     #[must_use]
     pub fn total_energy(&self) -> f64 {

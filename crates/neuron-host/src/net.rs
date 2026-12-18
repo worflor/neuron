@@ -457,7 +457,8 @@ fn serve_chroma_conn(
     let _ = stream.set_nodelay(true);
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
-    let mut last_byte = Instant::now();
+    let mut idle_since = Instant::now();
+    let mut partial_since = None;
     // Keep-alive loop: serve requests until EOF/error/stop/idle. Session lifecycle
     // is the lease, not this socket.
     'conn: loop {
@@ -466,47 +467,30 @@ fn serve_chroma_conn(
             if stop.load(Ordering::Relaxed) {
                 return;
             }
+            let now = Instant::now();
+            if chroma_request_expired(idle_since, partial_since, now) {
+                return;
+            }
             match parse_http_request(&buf) {
                 Ok(Some(parsed)) => break parsed,
                 Ok(None) => {}
-                Err(()) => {
-                    let resp = HttpResponse { status: 400, body: "{\"result\":400}".into() };
+                Err(status) => {
+                    let resp = HttpResponse { status, body: format!("{{\"result\":{status}}}") };
                     let _ = write_http_response(&mut stream, &resp);
                     return;
                 }
-            }
-            if buf.len() > (1 << 20) {
-                return; // hostile/corrupt request — drop the connection
-            }
-            // A connection that stopped talking gives its client slot back: half a request
-            // after a short wait, an idle keep-alive socket after a longer one.
-            let idle = if buf.is_empty() { CHROMA_KEEPALIVE_IDLE } else { CHROMA_PARTIAL_IDLE };
-            if last_byte.elapsed() > idle {
-                return;
             }
             match stream.read(&mut chunk) {
                 Ok(0) => return, // EOF between requests: normal
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
-                    last_byte = Instant::now();
+                    partial_since.get_or_insert_with(Instant::now);
                 }
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
                 Err(_) => return,
             }
         };
         buf.drain(..consumed);
-
-        // A page that DNS-rebinds its own name onto 127.0.0.1 becomes same-origin with this server
-        // and could drive and read every session; its requests still carry that foreign Host.
-        if !host_is_loopback(req.host.as_deref()) {
-            handle.publish(
-                "host.chroma.http",
-                Value::Text(format!("{} {} -> 403 foreign host", req.method, req.path)),
-            );
-            let resp = HttpResponse { status: 403, body: "{\"result\":403}".into() };
-            let _ = write_http_response(&mut stream, &resp);
-            return;
-        }
 
         let resp = {
             let mut srv = server.lock().unwrap_or_else(PoisonError::into_inner);
@@ -524,40 +508,73 @@ fn serve_chroma_conn(
         if write_http_response(&mut stream, &resp).is_err() {
             break 'conn;
         }
+        idle_since = Instant::now();
+        partial_since = (!buf.is_empty()).then_some(idle_since);
+    }
+}
+
+fn chroma_request_expired(idle_since: Instant, partial_since: Option<Instant>, now: Instant) -> bool {
+    match partial_since {
+        Some(started) => now.saturating_duration_since(started) >= CHROMA_PARTIAL_IDLE,
+        None => now.saturating_duration_since(idle_since) >= CHROMA_KEEPALIVE_IDLE,
     }
 }
 
 /// Parse one HTTP/1.1 request from the front of `buf`. Returns the request and how many bytes it
 /// consumed, `Ok(None)` while incomplete, or `Err` for a head that can never become a request
-/// (non-UTF-8, no request line, a Content-Length that isn't a number or is over the cap, or a
-/// chunked body this server doesn't frame). Minimal by design: request line + headers (only
-/// Content-Length and Host matter) + exact-length body.
-fn parse_http_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, ()> {
-    let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4) else {
-        return Ok(None);
+/// or the HTTP status for rejected syntax, framing, or browser-origin headers.
+fn parse_http_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, u16> {
+    const BAD_REQUEST: u16 = 400;
+    const MAX_HEADER: usize = 16 * 1024;
+    let Some(header_end) = buf[..buf.len().min(MAX_HEADER)].windows(4)
+        .position(|w| w == b"\r\n\r\n").map(|i| i + 4) else {
+        return if buf.len() >= MAX_HEADER { Err(431) } else { Ok(None) };
     };
-    let head = std::str::from_utf8(&buf[..header_end]).map_err(|_| ())?;
+    let head = std::str::from_utf8(&buf[..header_end]).map_err(|_| BAD_REQUEST)?;
     let mut lines = head.split("\r\n");
-    let mut request_line = lines.next().ok_or(())?.split_whitespace();
-    let method = request_line.next().ok_or(())?.to_uppercase();
+    let mut request_line = lines.next().ok_or(BAD_REQUEST)?.split_whitespace();
+    let method = request_line.next().ok_or(BAD_REQUEST)?.to_uppercase();
     // Strip any query string; the Chroma routes are path-only.
-    let path = request_line.next().ok_or(())?.split('?').next().unwrap_or("").to_string();
-    let mut content_length = 0usize;
+    let path = request_line.next().ok_or(BAD_REQUEST)?.split('?').next().unwrap_or("").to_string();
+    let mut content_length = None;
     let mut host = None;
+    let mut content_type = None;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             let name = name.trim();
             if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().map_err(|_| ())?;
+                if content_length.is_some() {
+                    return Err(BAD_REQUEST);
+                }
+                content_length = Some(value.trim().parse::<usize>().map_err(|_| BAD_REQUEST)?);
             } else if name.eq_ignore_ascii_case("host") {
+                if host.is_some() {
+                    return Err(BAD_REQUEST);
+                }
                 host = Some(value.trim().to_string());
+            } else if name.eq_ignore_ascii_case("origin") || name.eq_ignore_ascii_case("sec-fetch-site") {
+                return Err(403);
+            } else if name.eq_ignore_ascii_case("content-type") {
+                if content_type.replace(value.trim()).is_some() {
+                    return Err(BAD_REQUEST);
+                }
             } else if name.eq_ignore_ascii_case("transfer-encoding") && !value.trim().eq_ignore_ascii_case("identity") {
-                return Err(());
+                return Err(BAD_REQUEST);
             }
         }
     }
+    // A DNS-rebound browser still sends the foreign name as Host.
+    if !host_is_loopback(host.as_deref()) {
+        return Err(403);
+    }
+    if method == "POST" && content_type.is_some_and(|value| {
+        !value.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/json")
+    }) {
+        return Err(415);
+    }
+    let content_length = content_length.unwrap_or(0);
     if content_length > (1 << 20) {
-        return Err(()); // over the sanity cap
+        return Err(BAD_REQUEST);
     }
     let total = header_end + content_length;
     if buf.len() < total {
@@ -589,6 +606,8 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        415 => "Unsupported Media Type",
+        431 => "Request Header Fields Too Large",
         _ => "OK",
     };
     let head = format!(
@@ -895,6 +914,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chroma_gives_each_partial_request_a_fixed_budget() {
+        let idle = Instant::now();
+        let started = idle + Duration::from_secs(1);
+        let deadline = started + CHROMA_PARTIAL_IDLE;
+        let before_deadline = started + CHROMA_PARTIAL_IDLE.saturating_sub(Duration::from_millis(1));
+        assert!(!chroma_request_expired(idle, Some(started), before_deadline));
+        assert!(chroma_request_expired(idle, Some(started), deadline));
+        assert!(!chroma_request_expired(deadline, None, deadline));
+        assert!(chroma_request_expired(deadline, None, deadline + CHROMA_KEEPALIVE_IDLE));
+    }
+
+    #[test]
     fn a_request_head_that_can_never_complete_is_refused() {
         let ok = b"PUT /chromasdk HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}";
         let (req, used) = parse_http_request(ok).unwrap().unwrap();
@@ -1099,7 +1130,7 @@ mod tests {
         s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let body = r#"{"title":"Rebound page"}"#;
         let req = format!(
-            "POST /razer/chromasdk HTTP/1.1\r\nHost: evil.example:54235\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /razer/chromasdk HTTP/1.1\r\nHost: evil.example:54235\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
             body
         );
@@ -1107,6 +1138,23 @@ mod tests {
         let (status, _) = read_http(&mut s);
         assert_eq!(status, 403);
         assert!(server.sessions().is_empty(), "a foreign Host opened a session");
+    }
+
+    #[test]
+    fn chroma_checks_browser_provenance_and_media_type_before_reading_a_body() {
+        for (header, status) in [
+            ("Origin: null", 403),
+            ("Sec-Fetch-Site: cross-site", 403),
+            ("Content-Type: text/plain", 415),
+            ("Content-Type: multipart/form-data; boundary=test", 415),
+        ] {
+            let head = format!("POST /razer/chromasdk HTTP/1.1\r\nHost: localhost\r\n{header}\r\nContent-Length: 2\r\n\r\n");
+            assert_eq!(parse_http_request(head.as_bytes()).err(), Some(status));
+        }
+        for header in ["", "Content-Type: application/json; charset=utf-8\r\n"] {
+            let request = format!("POST /razer/chromasdk HTTP/1.1\r\nHost: localhost\r\n{header}Content-Length: 2\r\n\r\n{{}}");
+            assert!(parse_http_request(request.as_bytes()).unwrap().is_some());
+        }
     }
 
     #[test]

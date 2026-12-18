@@ -40,7 +40,7 @@ pub(crate) fn start(app: &AppWindow, what: String, for_agent: bool) {
                             format!("report written to {} · the clipboard was busy, so point your agent at that folder", report.dir.display()).into()
                         });
                     } else {
-                        open(&report.issue_url);
+                        crate::glue::open_external(&report.issue_url);
                         st.set_status_line("report written · drag its zip into the issue that just opened".into());
                     }
                 }
@@ -53,27 +53,6 @@ pub(crate) fn start(app: &AppWindow, what: String, for_agent: bool) {
     }
 }
 
-/// Open a web page in the default browser. Tests never open anything.
-fn open(url: &str) {
-    if cfg!(test) {
-        return;
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-        let (verb, file) = (wide("open"), wide(url));
-        // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call; a null window and
-        // null parameters/directory are permitted by ShellExecuteW.
-        unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    }
-}
-
 /// Show a file in the file browser, selected. Tests never open anything.
 fn reveal(path: &std::path::Path) {
     if cfg!(test) {
@@ -81,7 +60,10 @@ fn reveal(path: &std::path::Path) {
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
+        // Explorer parses `/select,` itself: quoting the whole argument (what `arg` does for a
+        // path with a space) makes it open Documents, so only the path is quoted.
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
     }
     #[cfg(not(windows))]
     {

@@ -647,7 +647,7 @@ function Install-BrokerTask($context) {
     $action = New-ScheduledTaskAction -Execute $context.Executable -WorkingDirectory $context.Directory
     $trigger = New-ScheduledTaskTrigger -AtStartup
     $brokerPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -Disable -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    $settings = New-ScheduledTaskSettingsSet -Priority 4 -Disable -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
     Register-ScheduledTask -TaskName $context.TaskName -Action $action -Trigger $trigger -Principal $brokerPrincipal -Settings $settings -Force -ErrorAction Stop | Out-Null
 
     # Task Scheduler otherwise adds ACEs that could let a limited user edit the elevated action.

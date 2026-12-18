@@ -24,6 +24,7 @@ static WANT: Mutex<Option<Want>> = Mutex::new(None);
 /// firmware table describe one process-wide transaction, so two passes must never clear or write
 /// through each other.
 static OPERATIONS: Mutex<()> = Mutex::new(());
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// Why an armed stance is waiting: a device's button functions could not be verified, so input
 /// stays disarmed until a retry restores every device to stock. `None` = not waiting.
@@ -90,42 +91,67 @@ pub fn capture_ended() {
     kick();
 }
 
-/// Restore every device's factory button functions, synchronously (app teardown): a volatile
-/// function outliving neuron would leave a button emitting a private F13..F24 key.
-pub fn restore_all() {
+/// Stop scheduling button work. The shutdown owner restores stock after other device I/O stops.
+pub fn begin_shutdown() {
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
     neuron::buttons::begin_private_pool_quarantine();
-    neuron::action::arm_input(false);
     *want() = None;
-    if let Err(e) = restore_stock_now() { eprintln!("[buttons] restore failed: {e}"); }
+}
+
+/// Restore every device's factory functions after active device I/O has stopped.
+pub fn restore_all() -> Result<(), String> {
+    let _operation = OPERATIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    restore_stock_now(true)
 }
 
 /// Move the app's input and write gates with firmware button custody ordered around them.
 pub fn set_stance(armed: bool, paused: bool) -> Result<(), String> {
+    let _operation = OPERATIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return Err("button firmware is shutting down".into());
+    }
     set_hold(None);
     neuron::buttons::begin_private_pool_quarantine();
     neuron::action::arm_input(false);
     neuron::writes::set_writes_paused(paused);
-    if let Err(e) = restore_stock_now() {
+    if let Err(e) = restore_stock_now(false) {
         if armed {
             set_hold(Some(e.clone()));
             kick();
         }
         return Err(e);
     }
-    if armed {
-        neuron::action::arm_input(true);
+    if armed && arm_if_running() {
         reapply();
     }
     Ok(())
 }
 
-fn restore_stock_now() -> Result<(), String> {
-    let _operation = OPERATIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+fn arm_if_running() -> bool {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return false;
+    }
+    neuron::action::arm_input(true);
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        neuron::action::arm_input(false);
+        return false;
+    }
+    true
+}
+
+fn restore_stock_now(exiting: bool) -> Result<(), String> {
     neuron::buttons::begin_private_pool_quarantine();
     let mut failures = Vec::new();
     let devices = devices()?;
     for d in devices {
-        if let Err(e) = neuron::buttons::restore_stock_safety(&d) {
+        if !exiting && SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return Err("button firmware is shutting down".into());
+        }
+        let restore = || -> anyhow::Result<()> {
+            let _gate = if exiting { crate::host::require_io_gate(d.pid)? } else { None };
+            neuron::buttons::restore_stock_safety(&d)
+        };
+        if let Err(e) = restore() {
             failures.push(format!("pid={:04x} unit={}: {e}", d.pid, d.dpi_unit));
         }
     }
@@ -143,6 +169,9 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 
 fn kick() {
     static TX: crate::worker::Service<()> = crate::worker::Service::new();
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return;
+    }
     if QUEUED.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -160,6 +189,9 @@ fn kick() {
 
 /// Live dispatch stopped: binds are off, so every button goes back to its factory function.
 pub fn stop() {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return;
+    }
     if let Err(e) = set_stance(false, neuron::writes::writes_paused()) {
         eprintln!("[buttons] stop restore failed: {e}");
     }
@@ -189,6 +221,9 @@ pub fn tick() {
 /// are only planned while input is armed and no capture is listening; otherwise factory.
 fn sync() {
     let _operation = OPERATIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return;
+    }
     let target = want().as_ref().map(|w| (w.rules.clone(), w.held, w.capturing));
     let Some((rules, held, capturing)) = target else {
         return;
@@ -218,6 +253,9 @@ fn sync() {
     for group in groups.values() {
         let mut inconsistent = false;
         for (d, plan) in group {
+            if SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return;
+            }
             // A firmware-custody device only runs its button functions in normal mode.
             neuron::writes::ensure_custody(d);
             let expected = plan.iter().filter(|p| p.role != neuron::buttons::Role::Stock).count();
@@ -253,6 +291,9 @@ fn sync() {
             }
             let mut restore_failures = Vec::new();
             for (d, _) in group {
+                if SHUTTING_DOWN.load(Ordering::SeqCst) {
+                    return;
+                }
                 if let Err(e) = neuron::buttons::restore_stock_safety(d) {
                     restore_failures.push(format!("pid={:04x} unit={}: {e}", d.pid, d.dpi_unit));
                 }
@@ -268,12 +309,11 @@ fn sync() {
         }
         if live && !neuron::action::input_armed() { break; }
     }
-    if whole_stock_verified {
+    if whole_stock_verified && !SHUTTING_DOWN.load(Ordering::SeqCst) {
         neuron::buttons::clear_private_pool_quarantine();
         // Every device verified stock: a stance that was waiting on custody arms now.
-        if arm_hold().is_some() && !neuron::action::input_armed() {
+        if arm_hold().is_some() && !neuron::action::input_armed() && arm_if_running() {
             set_hold(None);
-            neuron::action::arm_input(true);
             crate::flight::trace("buttons", "held stance armed after stock verified", 0);
         }
     }

@@ -181,6 +181,9 @@ fn catalog(page: &str) -> Result<()> {
         for u in 1..=5u16 {
             push("mouse", 0x09, u);
         }
+        for u in neuron::controls::WHEEL_UP..=neuron::controls::WHEEL_RIGHT {
+            push("mouse", neuron::controls::WHEEL_PAGE, u);
+        }
     }
     if want("consumer") {
         for p in [0x0Cu16, 0x0B, 0x01] {

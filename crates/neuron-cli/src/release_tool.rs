@@ -121,6 +121,17 @@ fn build_manifest(args: &[String]) -> Result<(), String> {
     if assets.is_empty() {
         return Err(format!("no {tag} packages in {}", dist.display()));
     }
+    let mut setup_payload = std::collections::BTreeMap::new();
+    if assets.iter().any(|a| a.platform == manifest::Platform::WindowsSetup.id()) {
+        let zip = assets.iter().find(|a| a.platform == manifest::Platform::WindowsPortable.id())
+            .ok_or("Setup signing requires the Windows portable package from the same staging directory")?;
+        setup_payload = neuron::update::guard::package_payload(manifest::Platform::WindowsPortable, &dist.join(&zip.name))
+            .map_err(|e| format!("{}: {e}", zip.name))?;
+        setup_payload.remove("portable.flag");
+        if !setup_payload.contains_key("neuron-app.exe") {
+            return Err("the Setup payload list is missing neuron-app.exe".into());
+        }
+    }
 
     let md = std::fs::read_to_string(&changelog).map_err(|e| format!("{}: {e}", changelog.display()))?;
     let release = notes::find(&md, &version);
@@ -139,10 +150,12 @@ fn build_manifest(args: &[String]) -> Result<(), String> {
         schema: manifest::SCHEMA,
         version: version.to_string(),
         tag: version.tag(),
-        notes: release.map(|r| r.raw).unwrap_or_default(),
+        // an older copy reads these notes as an offer; the directives are only for the build that has the features
+        notes: release.map(|r| notes::strip_directives(&r.raw)).unwrap_or_default(),
         notes_url: format!("https://github.com/{}/releases/tag/{}", neuron::update::REPO, version.tag()),
         media,
         assets,
+        setup_payload,
     };
     doc.validate().map_err(|e| format!("{e:?}"))?;
     let body = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;

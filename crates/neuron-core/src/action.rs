@@ -1353,9 +1353,21 @@ fn hold_mouse(_button: MouseButtonKind, hold_ms: u32) -> String {
 /// pace never blocks the dispatch tick). Arm-gated like every synthesis. Returns immediately.
 #[cfg(any(windows, target_os = "linux"))]
 fn ghost_paste(speed: GhostSpeed) -> String {
-    if !input_armed() {
+    let Some(epoch) = crate::safety::InputEpoch::capture() else {
         return "ghost-paste [disarmed]".into();
+    };
+    static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering;
+    if ACTIVE.swap(true, Ordering::AcqRel) {
+        return "ghost-paste: already typing".into();
     }
+    struct PasteSlot;
+    impl Drop for PasteSlot {
+        fn drop(&mut self) {
+            ACTIVE.store(false, Ordering::Release);
+        }
+    }
+    let slot = PasteSlot;
     let text = match clipboard_text() {
         ClipText::Text(t) if !t.is_empty() => t,
         // Tell a genuinely empty clipboard apart from one another process is holding RIGHT NOW — the
@@ -1363,6 +1375,7 @@ fn ghost_paste(speed: GhostSpeed) -> String {
         ClipText::Text(_) | ClipText::Empty => return "ghost-paste: clipboard is empty".into(),
         #[cfg(windows)]
         ClipText::Busy => return "ghost-paste: clipboard busy \u{2014} try again".into(),
+        ClipText::TooLarge => return format!("ghost-paste: clipboard exceeds {MAX_GHOST_PASTE_UNITS} UTF-16 units"),
     };
     #[cfg(target_os = "linux")]
     let n = ghost_typable_len(&text);
@@ -1374,8 +1387,9 @@ fn ghost_paste(speed: GhostSpeed) -> String {
     // Report the TRUTH: if the OS refuses the typing thread (resource exhaustion), no keystrokes
     // go out, so don't claim typing started — same honesty the sequence path keeps.
     if !crate::worker::spawn_detached("neuron-ghost-paste", move || {
-            ghost_type(&text, speed);
-        }) {
+        let _slot = slot;
+        ghost_type(&text, speed, || epoch.is_current());
+    }) {
         return "ghost-paste: couldn't start typing (system busy)".into();
     }
     format!(
@@ -1469,10 +1483,16 @@ fn sleep_system() -> String {
 }
 
 /// Type a string as real keystrokes with jittered, organic per-key timing. The engine below owns
-/// the cadence and the arm-gate re-check before EVERY key (so a `--safe` flip mid-paste stops it
-/// dead); each platform supplies the single-char emitter.
+/// the cadence and re-checks `authorized` before EVERY key (the epoch gate main added: a disarm
+/// or generation bump mid-paste stops it dead); each platform supplies the single-char emitter
+/// and reads the typed count back.
 #[cfg(any(windows, target_os = "linux"))]
-fn ghost_engine(text: &str, speed: GhostSpeed, mut type_char: impl FnMut(char) -> bool) -> usize {
+fn ghost_engine(
+    text: &str,
+    speed: GhostSpeed,
+    authorized: impl Fn() -> bool,
+    mut type_char: impl FnMut(char) -> bool,
+) -> usize {
     use std::time::Duration;
     let (base, jit) = speed.timing();
     // a cheap xorshift seeded with wall-clock entropy so the cadence VARIES between pastes (the old
@@ -1503,7 +1523,7 @@ fn ghost_engine(text: &str, speed: GhostSpeed, mut type_char: impl FnMut(char) -
     let mut i = 0;
     let mut typed = 0usize;
     while i < chars.len() {
-        if !input_armed() {
+        if !authorized() {
             break;
         }
         let c = chars[i];
@@ -1548,8 +1568,8 @@ fn ghost_engine(text: &str, speed: GhostSpeed, mut type_char: impl FnMut(char) -
 /// The Windows emitter: Unicode scan-codes for printables (layout-independent, types anything),
 /// real Enter/Tab for newlines/tabs. Never refuses a char.
 #[cfg(windows)]
-fn ghost_type(text: &str, speed: GhostSpeed) {
-    ghost_engine(text, speed, |c| {
+fn ghost_type(text: &str, speed: GhostSpeed, authorized: impl Fn() -> bool) -> bool {
+    let typed = ghost_engine(text, speed, authorized, |c| {
         match c {
             '\n' => unsafe { win_key::tap(0x0D) },
             '\t' => unsafe { win_key::tap(0x09) },
@@ -1557,6 +1577,7 @@ fn ghost_type(text: &str, speed: GhostSpeed) {
         }
         true
     });
+    typed == ghost_typable_len(text)
 }
 
 /// The Linux emitter: evdev keys with a real Shift for the shifted half of ASCII — the same
@@ -1564,8 +1585,8 @@ fn ghost_type(text: &str, speed: GhostSpeed) {
 /// it. Non-ASCII stops the run honestly: uinput cannot inject arbitrary Unicode without an
 /// input-method protocol the compositors do not grant to third parties.
 #[cfg(target_os = "linux")]
-fn ghost_type(text: &str, speed: GhostSpeed) -> usize {
-    ghost_engine(text, speed, |c| {
+fn ghost_type(text: &str, speed: GhostSpeed, authorized: impl Fn() -> bool) -> usize {
+    ghost_engine(text, speed, authorized, |c| {
         let tap = |code: Option<u16>| -> bool {
             let Some(code) = code else { return false };
             crate::linux_input::emit_key(code, true) && crate::linux_input::emit_key(code, false)
@@ -1601,10 +1622,10 @@ fn ghost_precheck(_text: &str) -> Option<String> {
     None
 }
 
-/// How many keystrokes the Linux ghost engine emits for `text`: a CRLF pair is ONE Enter
+/// How many keystrokes the ghost engine emits for `text`: a CRLF pair is ONE Enter
 /// (the engine folds it), a lone CR is an Enter too. The macro arms compare the engine's
 /// typed count against this, not the raw char count.
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 fn ghost_typable_len(text: &str) -> usize {
     text.replace("\r\n", "\n").chars().count()
 }
@@ -1677,11 +1698,17 @@ enum ClipText {
     /// such signal — a wedged provider times out inside the call instead of reporting contention.
     #[cfg(windows)]
     Busy,
+    TooLarge,
 }
+
+#[cfg(any(windows, target_os = "linux"))]
+const MAX_GHOST_PASTE_UNITS: usize = 4096;
 
 #[cfg(target_os = "linux")]
 fn clipboard_text() -> ClipText {
     match crate::clipboard_linux::read_text() {
+        // Same cap as Windows: a paste that cannot fit never starts typing.
+        Some(text) if text.encode_utf16().count() > MAX_GHOST_PASTE_UNITS => ClipText::TooLarge,
         Some(text) => ClipText::Text(text),
         // Linux selections don't expose Win32-style contention: an absent or empty clipboard
         // both read as empty here, and a wedged X server times out inside the provider rather
@@ -1693,47 +1720,14 @@ fn clipboard_text() -> ClipText {
 /// contention reads as [`ClipText::Busy`] rather than a false [`ClipText::Empty`].
 #[cfg(windows)]
 fn clipboard_text() -> ClipText {
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, OpenClipboard,
-    };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-    const CF_UNICODETEXT: u32 = 13;
-    // Serialize this process's clipboard window against every other clipboard user — see
-    // `crate::clipboard` for why there is exactly one process-wide lock.
-    let _guard = crate::clipboard::clipboard_guard();
-    unsafe {
-        // A clipboard manager / RDP / a browser can hold the clipboard for a few ms — retry before
-        // giving up so we don't misreport contention as "empty".
-        let mut opened = false;
-        for _ in 0..10 {
-            if OpenClipboard(std::ptr::null_mut()) != 0 {
-                opened = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+    match crate::clipboard::read_unicodetext(9, Some(2 * (MAX_GHOST_PASTE_UNITS + 1)), None) {
+        crate::clipboard::ClipboardText::Text(s) if s.encode_utf16().count() > MAX_GHOST_PASTE_UNITS => {
+            ClipText::TooLarge
         }
-        if !opened {
-            return ClipText::Busy;
-        }
-        let h = GetClipboardData(CF_UNICODETEXT);
-        let out = if h.is_null() {
-            ClipText::Empty
-        } else {
-            let p = GlobalLock(h.cast()) as *const u16;
-            if p.is_null() {
-                ClipText::Empty
-            } else {
-                let mut len = 0;
-                while *p.add(len) != 0 {
-                    len += 1;
-                }
-                let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
-                GlobalUnlock(h.cast());
-                ClipText::Text(s)
-            }
-        };
-        CloseClipboard();
-        out
+        crate::clipboard::ClipboardText::Text(s) => ClipText::Text(s),
+        crate::clipboard::ClipboardText::Busy => ClipText::Busy,
+        crate::clipboard::ClipboardText::Empty => ClipText::Empty,
+        crate::clipboard::ClipboardText::TooLarge => ClipText::TooLarge,
     }
 }
 
@@ -2418,7 +2412,8 @@ pub(crate) fn macro_type_text(text: &str) -> String {
         if let Some(refusal) = ghost_precheck(text) {
             return refusal;
         }
-        let typed = ghost_type(text, GhostSpeed::Instant);
+        let Some(epoch) = crate::safety::InputEpoch::capture() else { return "[disarmed]".into() };
+        let typed = ghost_type(text, GhostSpeed::Instant, || epoch.is_current());
         let total = ghost_typable_len(text);
         if typed == total { "ok".into() } else { format!("[typed {typed} of {total} chars]") }
     }
@@ -2429,27 +2424,32 @@ pub(crate) fn macro_type_text(text: &str) -> String {
     }
 }
 
-pub(crate) fn macro_type_ghost(text: &str, speed: &str) -> String {
+pub(crate) fn macro_type_ghost(text: &str, speed: &str, authorized: impl Fn() -> bool) -> String {
     if !input_armed() {
         return "[disarmed]".into();
     }
     #[cfg(windows)]
     {
-        ghost_type(text, GhostSpeed::parse(speed));
-        "ok".into()
+        let Some(epoch) = crate::safety::InputEpoch::capture() else { return "[disarmed]".into() };
+        if ghost_type(text, GhostSpeed::parse(speed), || epoch.is_current() && authorized()) {
+            "ok".into()
+        } else {
+            "[disarmed]".into()
+        }
     }
     #[cfg(target_os = "linux")]
     {
         if let Some(refusal) = ghost_precheck(text) {
             return refusal;
         }
-        let typed = ghost_type(text, GhostSpeed::parse(speed));
+        let Some(epoch) = crate::safety::InputEpoch::capture() else { return "[disarmed]".into() };
+        let typed = ghost_type(text, GhostSpeed::parse(speed), || epoch.is_current() && authorized());
         let total = ghost_typable_len(text);
         if typed == total { "ok".into() } else { format!("[typed {typed} of {total} chars]") }
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = (text, speed);
+        let _ = (text, speed, authorized);
         "[unsupported]".into()
     }
 }

@@ -79,7 +79,7 @@ export component Divider inherits Rectangle {
 export component SectionTitle inherits Text {
     color: Theme.text-dim;
     font-size: Theme.fs-title;
-    font-family: Theme.mono;
+    font-family: Theme.face;
     font-weight: 700;
     letter-spacing: Theme.track-4;
     vertical-alignment: center;   // it shares header rows with a count Mono / a Pill — centre it like Mono
@@ -129,7 +129,7 @@ export component LumaInk inherits HorizontalLayout {
         property <color> lit: self.hue.mix(#ffffff, 1 - self.flare);
         text: ch;
         color: root.ink.mix(self.lit, 1 - self.fill);
-        font-family: Theme.mono;
+        font-family: Theme.face;
         font-weight: root.weight;
         font-size: root.size;
         letter-spacing: root.track;
@@ -150,7 +150,7 @@ export component Label inherits Text {
 // (a button / pill), and an HBox does NOT centre its children — so a bare Mono rode high without this.
 export component Mono inherits Text {
     color: Theme.text-dim;
-    font-family: Theme.mono;
+    font-family: Theme.face;
     font-size: Theme.fs-body;
     vertical-alignment: center;
 }
@@ -196,7 +196,7 @@ export component Contact inherits Rectangle {
                     : root.active ? root.tint
                     : (cta.has-hover ? Theme.text-mid : Theme.text-dim);
                 font-size: Theme.fs-small;
-                font-family: Theme.mono;
+                font-family: Theme.face;
                 font-weight: root.active ? 700 : 500;
                 letter-spacing: Theme.track-4;
                 vertical-alignment: center;
@@ -206,7 +206,7 @@ export component Contact inherits Rectangle {
                 text: root.desc;
                 color: Theme.text-faint;
                 font-size: Theme.fs-small;
-                font-family: Theme.mono;
+                font-family: Theme.face;
                 vertical-alignment: center;
                 overflow: elide;
             }
@@ -268,7 +268,7 @@ export component Pill inherits Rectangle {
             overflow: elide;
             color: !root.enabled ? Theme.text-faint : (root.lit ? root.live-tint : root.tint);
             font-size: Theme.fs-small;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             font-weight: 700;
             letter-spacing: Theme.track-2;
             vertical-alignment: center;
@@ -388,7 +388,7 @@ export component Button inherits Rectangle {
             vertical-alignment: center;
             horizontal-alignment: center;
             font-size: Theme.fs-body;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             font-weight: root.signal == Signal.live ? 700 : 500;
             letter-spacing: Theme.track-1;
             color: root.busy ? Theme.accent-dim
@@ -431,7 +431,7 @@ export component ValueReadout inherits Rectangle {
         text: root.shown;
         opacity: root.editing ? 0 : 1;
         color: root.ink;
-        font-family: Theme.mono; font-size: root.font-size; font-weight: root.font-weight;
+        font-family: Theme.face; font-size: root.font-size; font-weight: root.font-weight;
         horizontal-alignment: root.align; vertical-alignment: center;
     }
     TouchArea {
@@ -449,7 +449,7 @@ export component ValueReadout inherits Rectangle {
             text: root.shown;
             single-line: true;
             color: Theme.text;
-            font-family: Theme.mono; font-size: root.font-size; font-weight: root.font-weight;
+            font-family: Theme.face; font-size: root.font-size; font-weight: root.font-weight;
             horizontal-alignment: root.align; vertical-alignment: center;
             init => { self.focus(); self.select-all(); }
             accepted => {
@@ -546,7 +546,7 @@ export component Slider inherits Rectangle {
                     text: root.caption;
                     color: Theme.text-dim;
                     font-size: Theme.fs-small;
-                    font-family: Theme.mono;
+                    font-family: Theme.face;
                     letter-spacing: Theme.track-3;
                     vertical-alignment: center;
                 }
@@ -581,7 +581,7 @@ export component Slider inherits Rectangle {
                     text: root.unit;
                     color: Theme.text-faint;
                     font-size: Theme.fs-small;
-                    font-family: Theme.mono;
+                    font-family: Theme.face;
                     vertical-alignment: center;
                 }
             }
@@ -885,7 +885,7 @@ export component ContactRow inherits Rectangle {
                 color: cell.on ? Theme.accent : (cta.has-hover && root.enabled ? Theme.text-mid : Theme.text-dim);
                 font-size: Theme.fs-small;
                 font-weight: 700;
-                font-family: Theme.mono;
+                font-family: Theme.face;
                 animate color { duration: Theme.quick; }
             }
             cta := TouchArea {
@@ -927,7 +927,7 @@ export component Toggle inherits Rectangle {
             color: !root.enabled ? Theme.text-faint
                 : row-ta.has-hover ? Theme.text : Theme.text-mid;
             font-size: Theme.fs-body;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             vertical-alignment: center;
             animate color { duration: Theme.quick; }
         }
@@ -961,8 +961,8 @@ export component Field inherits Rectangle {
     in property <bool> enabled: true;
     in property <string> placeholder;
     in-out property <string> text;
-    // the longest value this field can ever hold, when that is known (a hex colour: "ffffff"): the
-    // field then sizes itself to it instead of to a guessed width
+    // the widest value this field can ever hold, when that is known (a hex colour: "dddddd", d being
+    // the widest hex digit in Common Sans): the field then sizes itself to it instead of to a guess
     in property <string> fits;
     in property <length> field-width: root.fits != "" ? fit.preferred-width + 24px : 160px;
     in property <bool> invalid: false;
@@ -1009,7 +1009,7 @@ export component Field inherits Rectangle {
             text <=> root.text;
             color: Theme.text;
             font-size: Theme.fs-body;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             vertical-alignment: center;
             single-line: true;
             input-type: root.secret ? InputType.password : InputType.text;
@@ -1024,7 +1024,7 @@ export component Field inherits Rectangle {
         width: self.preferred-width;
         text: root.fits;
         font-size: Theme.fs-body;
-        font-family: Theme.mono;
+        font-family: Theme.face;
         opacity: 0;
     }
     if root.text == "" : Text {
@@ -1036,7 +1036,7 @@ export component Field inherits Rectangle {
         text: root.placeholder;
         color: Theme.text-faint;
         font-size: Theme.fs-body;
-        font-family: Theme.mono;
+        font-family: Theme.face;
         vertical-alignment: center;
     }
 }
@@ -1061,7 +1061,7 @@ export component CodeArea inherits Rectangle {
                 text <=> root.text;
                 color: Theme.text;
                 font-size: Theme.fs-data;
-                font-family: Theme.mono;
+                font-family: Theme.face;
                 single-line: false;
                 wrap: no-wrap;
                 edited => { root.edited(self.text); }
@@ -1092,7 +1092,7 @@ export component CodeArea inherits Rectangle {
         text: root.placeholder;
         color: Theme.text-faint;
         font-size: Theme.fs-data;
-        font-family: Theme.mono;
+        font-family: Theme.face;
     }
 }
 
@@ -1107,7 +1107,7 @@ export component Readout inherits VerticalLayout {
         text: root.key;
         color: Theme.text-faint;
         font-size: Theme.fs-small;
-        font-family: Theme.mono;
+        font-family: Theme.face;
         letter-spacing: Theme.track-3;
     }
     Text {
@@ -1117,7 +1117,7 @@ export component Readout inherits VerticalLayout {
         color: root.value == "—" ? Theme.text-faint : root.value-color;
         font-size: Theme.fs-data;
         font-weight: root.value == "—" ? 400 : 600;
-        font-family: Theme.mono;
+        font-family: Theme.face;
         overflow: elide;   // a long firmware/effect/value string truncates, never overruns its cell
     }
 }
@@ -1232,7 +1232,7 @@ export component Picker inherits Rectangle {
                         Text {
                             text: i == root.index ? "›" : " ";
                             color: Theme.accent;
-                            font-family: Theme.mono;
+                            font-family: Theme.face;
                             font-size: Theme.fs-body;
                             vertical-alignment: center;
                         }
@@ -1240,7 +1240,7 @@ export component Picker inherits Rectangle {
                             text: opt;
                             color: i == root.index ? Theme.text : (root.suggesting && i == root.suggest) ? Theme.accent : Theme.text-mid;
                             font-size: Theme.fs-body;
-                            font-family: Theme.mono;
+                            font-family: Theme.face;
                             vertical-alignment: center;
                         }
                     }
@@ -1277,7 +1277,7 @@ export component Picker inherits Rectangle {
             text: (root.index >= 0 && root.index < root.options.length) ? root.options[root.index] : "—";
             color: root.enabled ? Theme.text : Theme.text-faint;
             font-size: Theme.fs-body;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             vertical-alignment: center;
             horizontal-alignment: left;
             overflow: elide;
@@ -1331,7 +1331,7 @@ export component IconButton inherits Rectangle {
             : root.armed ? Theme.danger.darker(0.9)
             : ta.has-hover ? (root.danger ? Theme.danger : Theme.text)
             : root.ink;
-        font-family: Theme.mono;
+        font-family: Theme.face;
         font-size: Theme.fs-data;
         width: 100%; height: 100%;
         horizontal-alignment: center;
@@ -1363,17 +1363,17 @@ export component ClipboardTransformEditor inherits VerticalLayout {
         Picker { options: root.operation-labels; index: root.selected-operation; changed(index) => { root.selected-operation = index; } }
         if root.selected-operation-id != "regex" && root.selected-operation-id != "macro" : Button { text: "+ add"; clicked => { State.append-clipboard-operation(root.selected-operation-id, "", ""); } }
         if root.selected-operation-id == "macro" : Button { text: "+ add macro"; enabled: State.clipboard-macros.length > 0; clicked => { State.append-clipboard-operation("macro", State.clipboard-macros[State.clipboard-macro-index], ""); } }
-        Text { text: "ordered · max 32"; color: Theme.text-faint; font-family: Theme.mono; font-size: Theme.fs-small; vertical-alignment: center; horizontal-stretch: 1; }
+        Text { text: "ordered · max 32"; color: Theme.text-faint; font-family: Theme.face; font-size: Theme.fs-small; vertical-alignment: center; horizontal-stretch: 1; }
     }
     if root.selected-operation-id == "macro" : HorizontalLayout {
         spacing: 5px;
         if State.clipboard-macros.length > 0 : Picker { options: State.clipboard-macros; index: State.clipboard-macro-index; changed(index) => { State.clipboard-macro-index = index; } }
-        if State.clipboard-macros.length == 0 : Text { text: "no saved macros"; color: Theme.text-faint; font-family: Theme.mono; font-size: Theme.fs-small; vertical-alignment: center; }
-        Text { text: "ctx.clipboard → return text"; color: Theme.text-faint; font-family: Theme.mono; font-size: Theme.fs-small; vertical-alignment: center; }
+        if State.clipboard-macros.length == 0 : Text { text: "no saved macros"; color: Theme.text-faint; font-family: Theme.face; font-size: Theme.fs-small; vertical-alignment: center; }
+        Text { text: "ctx.clipboard → return text"; color: Theme.text-faint; font-family: Theme.face; font-size: Theme.fs-small; vertical-alignment: center; }
     }
     for operation[index] in State.clipboard-operations : HorizontalLayout {
         spacing: 4px;
-        Text { text: (index + 1) + ". " + operation; color: Theme.text-mid; font-family: Theme.mono; font-size: Theme.fs-small; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+        Text { text: (index + 1) + ". " + operation; color: Theme.text-mid; font-family: Theme.face; font-size: Theme.fs-small; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
         if State.clipboard-operation-rows[index].editable : Button { text: State.clipboard-editing-index == index ? "editing" : "edit"; clicked => { State.edit-clipboard-operation(index); } }
         Button { text: "↑"; enabled: index > 0; clicked => { State.move-clipboard-operation(index, -1); } }
         Button { text: "↓"; enabled: index < State.clipboard-operations.length - 1; clicked => { State.move-clipboard-operation(index, 1); } }
@@ -1381,20 +1381,20 @@ export component ClipboardTransformEditor inherits VerticalLayout {
     }
     if State.clipboard-operations.length > 0 : HorizontalLayout {
         spacing: 6px;
-        Text { text: State.clipboard-pipeline-status; color: Theme.accent; font-family: Theme.mono; font-size: Theme.fs-small; vertical-alignment: center; }
-        Text { text: State.clipboard-pipeline-preview; color: Theme.text-faint; font-family: Theme.mono; font-size: Theme.fs-small; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+        Text { text: State.clipboard-pipeline-status; color: Theme.accent; font-family: Theme.face; font-size: Theme.fs-small; vertical-alignment: center; }
+        Text { text: State.clipboard-pipeline-preview; color: Theme.text-faint; font-family: Theme.face; font-size: Theme.fs-small; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
         if root.selected-operation-id != "regex" && State.clipboard-editing-index < 0 : Button { text: "clip"; clicked => { State.paste-clipboard-sample(); } }
     }
     if root.selected-operation-id == "regex" || State.clipboard-editing-index >= 0 : VerticalLayout {
     HorizontalLayout {
         spacing: 5px;
-        Text { text: "sample"; color: Theme.text-faint; font-family: Theme.mono; font-size: Theme.fs-small; vertical-alignment: center; }
+        Text { text: "sample"; color: Theme.text-faint; font-family: Theme.face; font-size: Theme.fs-small; vertical-alignment: center; }
         Rectangle {
             min-width: 120px; horizontal-stretch: 1; height: Theme.row-h; clip: true;
             border-radius: Theme.radius-sm; background: Theme.well; border-width: Theme.hair;
             border-color: sample-input.has-focus ? Theme.accent.with-alpha(0.7) : Theme.line;
             HorizontalLayout { padding-left: 10px; padding-right: 10px;
-                sample-input := TextInput { text <=> State.clipboard-sample; color: Theme.text; font-family: Theme.mono; font-size: Theme.fs-small; single-line: true;
+                sample-input := TextInput { text <=> State.clipboard-sample; color: Theme.text; font-family: Theme.face; font-size: Theme.fs-small; single-line: true;
                     edited => { State.preview-clipboard-example(State.clipboard-sample, State.clipboard-pattern-input, State.clipboard-replacement-input, State.clipboard-raw-mode); }
                 }
             }
@@ -1411,9 +1411,9 @@ export component ClipboardTransformEditor inherits VerticalLayout {
     }
     for variable[index] in State.clipboard-variables : HorizontalLayout {
         spacing: 4px;
-        Text { text: "${" + variable.name + "}"; color: Theme.accent; font-family: Theme.mono; font-size: Theme.fs-small; vertical-alignment: center; }
-        Text { text: variable.kind; color: Theme.text-mid; font-family: Theme.mono; font-size: Theme.fs-small; vertical-alignment: center; }
-        if variable.kind == "until-delimiter" : Text { text: "before " + variable.delimiter; color: Theme.text-faint; font-family: Theme.mono; font-size: Theme.fs-small; vertical-alignment: center; }
+        Text { text: "${" + variable.name + "}"; color: Theme.accent; font-family: Theme.face; font-size: Theme.fs-small; vertical-alignment: center; }
+        Text { text: variable.kind; color: Theme.text-mid; font-family: Theme.face; font-size: Theme.fs-small; vertical-alignment: center; }
+        if variable.kind == "until-delimiter" : Text { text: "before " + variable.delimiter; color: Theme.text-faint; font-family: Theme.face; font-size: Theme.fs-small; vertical-alignment: center; }
         Button { text: "${" + variable.name + "}"; clicked => { State.clipboard-replacement-input += "${" + variable.name + "}"; State.preview-clipboard-example(State.clipboard-sample, State.clipboard-pattern-input, State.clipboard-replacement-input, State.clipboard-raw-mode); } }
         VerticalLayout { alignment: center; IconButton { glyph: "×"; danger: true; clicked => { State.remove-clipboard-variable(index, State.clipboard-sample, State.clipboard-pattern-input, State.clipboard-replacement-input, State.clipboard-raw-mode); } } }
         Rectangle { height: 1px; horizontal-stretch: 1; background: Theme.line; }
@@ -1430,12 +1430,12 @@ export component ClipboardTransformEditor inherits VerticalLayout {
         if State.clipboard-raw-mode : Field { text <=> State.clipboard-pattern-input; placeholder: "Rust regex"; field-width: 260px; edited(value) => { State.preview-clipboard-example(State.clipboard-sample, value, State.clipboard-replacement-input, State.clipboard-raw-mode); } }
         Button { text: "preview"; clicked => { State.preview-clipboard-example(State.clipboard-sample, State.clipboard-pattern-input, State.clipboard-replacement-input, State.clipboard-raw-mode); } }
         Button { text: State.clipboard-editing-index >= 0 ? "save regex" : "add regex"; primary: true; clicked => { State.save-clipboard-operation(State.clipboard-editing-index, State.clipboard-pattern, State.clipboard-replacement-input); } }
-        Text { text: State.clipboard-pattern; color: Theme.text-mid; font-family: Theme.mono; font-size: Theme.fs-small; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+        Text { text: State.clipboard-pattern; color: Theme.text-mid; font-family: Theme.face; font-size: Theme.fs-small; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
     }
     HorizontalLayout {
         spacing: 6px;
-        Text { text: State.clipboard-preview-status; color: Theme.accent; font-family: Theme.mono; font-size: Theme.fs-small; }
-        Text { text: State.clipboard-preview; color: Theme.text-faint; font-family: Theme.mono; font-size: Theme.fs-small; overflow: elide; horizontal-stretch: 1; }
+        Text { text: State.clipboard-preview-status; color: Theme.accent; font-family: Theme.face; font-size: Theme.fs-small; }
+        Text { text: State.clipboard-preview; color: Theme.text-faint; font-family: Theme.face; font-size: Theme.fs-small; overflow: elide; horizontal-stretch: 1; }
     }
     }
 }
@@ -1621,7 +1621,7 @@ export component ActionPicker inherits VerticalLayout {
             Text {
                 text: root.cur-label;
                 color: root.enabled ? Theme.text : Theme.text-faint;
-                font-family: Theme.mono; font-size: Theme.fs-body;
+                font-family: Theme.face; font-size: Theme.fs-body;
                 vertical-alignment: center;
             }
             Rectangle {}
@@ -1725,7 +1725,7 @@ export component ActionPicker inherits VerticalLayout {
                                 Text {
                                     text: c.label;
                                     color: Theme.text-dim;
-                                    font-family: Theme.mono;
+                                    font-family: Theme.face;
                                     font-size: Theme.fs-small;
                                     font-weight: 700;
                                     letter-spacing: Theme.track-4;
@@ -1734,7 +1734,7 @@ export component ActionPicker inherits VerticalLayout {
                                 Text {
                                     text: "· " + c.count;
                                     color: Theme.text-faint;
-                                    font-family: Theme.mono;
+                                    font-family: Theme.face;
                                     font-size: Theme.fs-small;
                                     vertical-alignment: center;
                                 }
@@ -1748,7 +1748,7 @@ export component ActionPicker inherits VerticalLayout {
                         Text {
                             text: i == State.action-choice ? "›" : " ";
                             color: Theme.accent;
-                            font-family: Theme.mono;
+                            font-family: Theme.face;
                             font-size: Theme.fs-body;
                             vertical-alignment: center;
                         }
@@ -1762,7 +1762,7 @@ export component ActionPicker inherits VerticalLayout {
                                 : c.tier >= 3 ? Theme.warn
                                 : c.tier >= 1 ? Theme.caution
                                 : Theme.danger;
-                            font-family: Theme.mono;
+                            font-family: Theme.face;
                             font-size: Theme.fs-small;
                             font-weight: 700;
                             vertical-alignment: center;
@@ -1777,7 +1777,7 @@ export component ActionPicker inherits VerticalLayout {
                                 text: c.label;
                                 overflow: elide;
                                 color: i == State.action-choice ? Theme.text : Theme.text-mid;
-                                font-family: Theme.mono;
+                                font-family: Theme.face;
                                 font-size: Theme.fs-body;
                                 horizontal-alignment: left;
                             }
@@ -1787,7 +1787,7 @@ export component ActionPicker inherits VerticalLayout {
                                 text: (cta.has-hover && c.param-hint != "") ? c.param-hint : c.blurb;
                                 overflow: elide;
                                 color: Theme.text-faint;
-                                font-family: Theme.mono;
+                                font-family: Theme.face;
                                 font-size: Theme.fs-small;
                                 horizontal-alignment: left;
                             }
@@ -1830,7 +1830,7 @@ export component ActionPicker inherits VerticalLayout {
                         Text {
                             text: root.group-mark(c.group);
                             color: root.mark-ink(i, c.group, rta.has-hover);
-                            font-family: Theme.mono;
+                            font-family: Theme.face;
                             font-size: Theme.fs-small;
                             font-weight: 700;
                             // hover answers at once and lets go slowly, so sweeping the rail leaves a
@@ -1859,7 +1859,7 @@ export component ActionPicker inherits VerticalLayout {
                             horizontal-alignment: center;
                             vertical-alignment: center;
                             color: Theme.text-mid;
-                            font-family: Theme.mono;
+                            font-family: Theme.face;
                             font-size: Theme.fs-small;
                         }
                     }
@@ -1909,7 +1909,7 @@ export component ActionPicker inherits VerticalLayout {
                         Text {
                             text: s;
                             color: chip.has-hover ? Theme.text : Theme.text-mid;
-                            font-family: Theme.mono;
+                            font-family: Theme.face;
                             font-size: Theme.fs-small;
                             vertical-alignment: center;
                         }
@@ -2034,14 +2034,14 @@ export component CaptureOverlay inherits Rectangle {
                 alignment: center;
                 Text {
                     text: "PRESS-TO-BIND";
-                    color: Theme.listen; font-family: Theme.mono; font-weight: 700;
+                    color: Theme.listen; font-family: Theme.face; font-weight: 700;
                     font-size: Theme.fs-panel; letter-spacing: 2px;
                     vertical-alignment: center;
                 }
             }
             Text {
                 text: State.capture-prompt;
-                color: Theme.text-mid; font-family: Theme.mono; font-size: Theme.fs-body;
+                color: Theme.text-mid; font-family: Theme.face; font-size: Theme.fs-body;
                 horizontal-alignment: center; wrap: word-wrap;
             }
             HorizontalLayout {
@@ -2077,7 +2077,7 @@ export component PanelHead inherits HorizontalLayout {
                 text: root.label;
                 color: Theme.text;
                 font-size: Theme.fs-panel;
-                font-family: Theme.mono;
+                font-family: Theme.face;
                 font-weight: 700;
                 letter-spacing: Theme.track-5;
             }
@@ -2087,7 +2087,7 @@ export component PanelHead inherits HorizontalLayout {
             text: root.caption;
             color: Theme.text-faint;
             font-size: Theme.fs-small;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             letter-spacing: 0.5px;
             overflow: elide;   // a long subtitle truncates rather than overrunning the head
         }
@@ -2119,6 +2119,8 @@ export component SplitToggle inherits Rectangle {
     // the TouchAreas stop reporting; mirrors the disabled key so a gated pick reads dead, not broken.
     in property <bool> enabled: true;
     in property <length> min-cell: 0px;
+    // a face per option, so a choice of typeface shows itself; the rest are in Theme.face
+    in property <[string]> faces;
     callback picked(int);
     height: Theme.row-h-sm;
     border-radius: Theme.radius-sm;
@@ -2153,7 +2155,8 @@ export component SplitToggle inherits Rectangle {
                 vertical-alignment: center; horizontal-alignment: center;
                 color: !root.enabled ? Theme.text-faint
                     : seg.on ? Theme.accent : (sta.has-hover ? Theme.text-mid : Theme.text-dim);
-                font-size: Theme.fs-small; font-weight: 700; font-family: Theme.mono;
+                font-size: Theme.fs-small; font-weight: 700;
+                font-family: i < root.faces.length ? root.faces[i] : Theme.face;
                 letter-spacing: Theme.track-2;
             }
             sta := TouchArea {
@@ -2246,7 +2249,7 @@ export component SplitButton inherits Rectangle {
                         : root.left-ready ? root.left-ready-ink
                         : (lta.has-hover && root.left-hover-tinted) ? root.left-hover-ink
                         : lta.has-hover ? Theme.text : Theme.text-mid;
-                    font-size: Theme.fs-small; font-weight: 500; font-family: Theme.mono;
+                    font-size: Theme.fs-small; font-weight: 500; font-family: Theme.face;
                     letter-spacing: Theme.track-1;
                     animate color { duration: lta.has-hover ? Theme.hover-in : (root.left-ready ? 260ms : Theme.hover-out); }
                 }
@@ -2290,7 +2293,7 @@ export component SplitButton inherits Rectangle {
                         : root.right-danger ? Theme.danger
                         : (rta.has-hover && root.right-hover-tinted) ? root.right-hover-ink
                         : (rta.has-hover ? Theme.text : Theme.text-mid);
-                    font-size: Theme.fs-small; font-weight: root.right-primary ? 700 : 500; font-family: Theme.mono;
+                    font-size: Theme.fs-small; font-weight: root.right-primary ? 700 : 500; font-family: Theme.face;
                     letter-spacing: Theme.track-1;
                     animate color { duration: rta.has-hover ? Theme.hover-in : Theme.hover-out; }
                 }
@@ -2324,7 +2327,7 @@ export component InputHead inherits HorizontalLayout {
                 text: "INPUT";
                 color: Theme.text;
                 font-size: Theme.fs-panel;
-                font-family: Theme.mono;
+                font-family: Theme.face;
                 font-weight: 700;
                 letter-spacing: Theme.track-5;
             }
@@ -2431,7 +2434,7 @@ export component StarKey inherits Rectangle {
             text: root.text;
             color: root.hot ? Theme.text : Theme.text-mid;
             font-size: Theme.fs-small;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             vertical-alignment: center;
             animate color { duration: Theme.settle; }
         }
@@ -2483,7 +2486,7 @@ export component GuideButton inherits Rectangle {
     Text {
         text: "?";
         color: root.ink;
-        font-family: Theme.mono;
+        font-family: Theme.face;
         font-size: Theme.fs-small;
         font-weight: 700;
         width: 100%;
@@ -2606,7 +2609,7 @@ export component ColorPicker inherits VerticalLayout {
             alignment: center;
             Text {
                 text: root.label;
-                color: Theme.text-dim; font-family: Theme.mono; font-size: Theme.fs-small;
+                color: Theme.text-dim; font-family: Theme.face; font-size: Theme.fs-small;
                 font-weight: 700; letter-spacing: Theme.track-3;
             }
         }
@@ -2616,7 +2619,7 @@ export component ColorPicker inherits VerticalLayout {
         // field-far-right void that made the spectrum row feel broken.
         if root.label != "" : Rectangle {}
         fld := Field {
-            fits: "ffffff";
+            fits: "dddddd";
             placeholder: "4af2b0";
             text: root.value;
             // danger hairline ONLY when it's genuinely wrong (bad char / overlong) — a half-typed value stays neutral
@@ -2674,7 +2677,7 @@ export component ColorPicker inherits VerticalLayout {
     if root.hint != "" : Text {
         text: root.hint;
         color: Theme.text-faint;
-        font-family: Theme.mono;
+        font-family: Theme.face;
         font-size: Theme.fs-small;
         wrap: word-wrap;
     }
@@ -2732,7 +2735,7 @@ export component LampRail inherits Rectangle {
                     color: !root.enabled ? Theme.text-faint
                         : cell.lit ? cell.hue
                         : (cta.has-hover ? Theme.text-mid : Theme.text-dim);
-                    font-size: Theme.fs-small; font-weight: 700; font-family: Theme.mono;
+                    font-size: Theme.fs-small; font-weight: 700; font-family: Theme.face;
                     letter-spacing: Theme.track-2;
                     animate color { duration: Theme.quick; }
                 }
@@ -2750,7 +2753,7 @@ export component LampRail inherits Rectangle {
 // cluster ("GATES", "FEEL", "VOICE"…), hand-written ~15× before this. Dim by default; overridable at
 // the call site like Mono (set `text`, restyle a property if a site truly needs to).
 export component SubLabel inherits Text {
-    font-family: Theme.mono;
+    font-family: Theme.face;
     font-size: Theme.fs-small;
     font-weight: 700;
     letter-spacing: Theme.track-2;
@@ -2779,7 +2782,7 @@ export component StatusLamp inherits Rectangle {
                 : (root.clickable && lta.pressed) ? Theme.text
                 : (root.clickable && lta.has-hover) ? Theme.text-mid
                 : root.ink;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             font-size: Theme.fs-mono;
             vertical-alignment: center;
             animate color { duration: Theme.quick; }
@@ -2863,7 +2866,7 @@ export component ConfirmButton inherits Rectangle {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 horizontal-alignment: center; vertical-alignment: center;
-                font-size: Theme.fs-body; font-family: Theme.mono;
+                font-size: Theme.fs-body; font-family: Theme.face;
                 font-weight: 500; letter-spacing: Theme.track-1;
                 color: !root.enabled ? Theme.text-faint
                     : (root.glyph-only && !touch.has-hover) ? Theme.text-dim
@@ -2877,7 +2880,7 @@ export component ConfirmButton inherits Rectangle {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 horizontal-alignment: center; vertical-alignment: center;
-                font-size: Theme.fs-body; font-family: Theme.mono;
+                font-size: Theme.fs-body; font-family: Theme.face;
                 font-weight: 700; letter-spacing: Theme.track-1;   // bolder = the committed rung
                 // near-black ink on the danger fill (mirrors accent-ink on an accent fill)
                 color: Theme.danger.darker(0.9);
@@ -2912,7 +2915,7 @@ export component Disclosure inherits Rectangle {
         Text {
             text: root.open ? "▾" : "▸";
             color: dta.has-hover ? Theme.text-mid : Theme.text-faint;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             font-size: Theme.fs-small;
             vertical-alignment: center;
             animate color { duration: Theme.quick; }
@@ -3014,7 +3017,7 @@ export component SelectableRow inherits Rectangle {
             Text {
                 text: root.lead;
                 color: !root.enabled ? Theme.text-faint : (root.selected ? root.tint : Theme.text-mid);
-                font-family: Theme.mono; font-size: Theme.fs-data; font-weight: 700;
+                font-family: Theme.face; font-size: Theme.fs-data; font-weight: 700;
                 letter-spacing: Theme.track-2; vertical-alignment: center;
                 animate color { duration: Theme.quick; }
             }
@@ -3026,14 +3029,14 @@ export component SelectableRow inherits Rectangle {
                 text: root.label;
                 color: !root.enabled ? Theme.text-faint
                     : root.selected ? root.tint : (sr-ta.has-hover ? Theme.text : Theme.text-mid);
-                font-family: Theme.mono; font-size: Theme.fs-body; font-weight: 600;
+                font-family: Theme.face; font-size: Theme.fs-body; font-weight: 600;
                 vertical-alignment: center; overflow: elide;
                 animate color { duration: Theme.quick; }
             }
             if root.desc != "" : Text {
                 text: root.desc;
                 color: Theme.text-faint;
-                font-family: Theme.mono; font-size: Theme.fs-small;
+                font-family: Theme.face; font-size: Theme.fs-small;
                 vertical-alignment: center; overflow: elide;
             }
         }
@@ -3207,14 +3210,14 @@ export component TriggerWell inherits Rectangle {
             text: root.live ? root.text : root.prompt;
             color: root.live ? Theme.accent
                 : (root.clickable && wta.has-hover) ? Theme.text-mid : Theme.text-faint;
-            font-family: Theme.mono; font-size: Theme.fs-body;
+            font-family: Theme.face; font-size: Theme.fs-body;
             vertical-alignment: center; overflow: elide;
         }
         // the "you can change it" hint once a trigger is present (bindings well only)
         if root.live && root.hint != "" : Text {
             text: root.hint;
             color: (root.clickable && wta.has-hover) ? Theme.text-mid : Theme.text-faint;
-            font-family: Theme.mono; font-size: Theme.fs-small;
+            font-family: Theme.face; font-size: Theme.fs-small;
             font-weight: 700; letter-spacing: Theme.track-4;
             vertical-alignment: center;
         }
@@ -3336,7 +3339,7 @@ export component SheenText inherits Rectangle {
         color: root.rest-ink;
         font-size: root.size;
         font-weight: root.weight;
-        font-family: Theme.mono;
+        font-family: Theme.face;
         letter-spacing: root.tracking;
         vertical-alignment: center;
         overflow: elide;
@@ -3361,7 +3364,7 @@ export component SheenText inherits Rectangle {
             color: Theme.accent;
             font-size: root.size;
             font-weight: root.weight;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             letter-spacing: root.tracking;
             vertical-alignment: center;
             overflow: elide;
@@ -3384,7 +3387,7 @@ export component SheenText inherits Rectangle {
             color: Theme.text;
             font-size: root.size;
             font-weight: root.weight;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             letter-spacing: root.tracking;
             vertical-alignment: center;
             overflow: elide;
@@ -3435,7 +3438,7 @@ export component ContextMenu {
                         height: parent.height;
                         text: root.title;
                         color: Theme.text-faint;
-                        font-family: Theme.mono;
+                        font-family: Theme.face;
                         font-size: Theme.fs-small;
                         vertical-alignment: center;
                         overflow: elide;

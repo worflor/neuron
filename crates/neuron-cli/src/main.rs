@@ -1136,6 +1136,33 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+fn cli_launch_guard() -> Result<()> {
+    let run_root = neuron::runroot::run_root();
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        .unwrap_or_default();
+    let crash_log = run_root.join("neuron-crash.log");
+    match neuron::update::guard::on_cli_launch(
+        &run_root,
+        &neuron::update::version::Version::current(),
+        &install_dir,
+        std::process::id(),
+        &crash_log,
+    ) {
+        neuron::update::guard::Verdict::Continue | neuron::update::guard::Verdict::Probation => Ok(()),
+        neuron::update::guard::Verdict::RollBack(handoff) => {
+            if let Err(e) = neuron::update::install::spawn(&handoff) {
+                bail!("this version failed probation and restore could not start: {e}");
+            }
+            bail!("this version failed probation; restoring the previous version")
+        }
+        neuron::update::guard::Verdict::Blocked(reason) => {
+            bail!("update recovery is in progress: {reason}")
+        }
+    }
+}
+
 fn run() -> Result<()> {
     let cli = {
         use clap::FromArgMatches as _;
@@ -1153,6 +1180,7 @@ fn run() -> Result<()> {
         Cmd::Update { action } => return update_cmd::run(action),
         command => command,
     };
+    cli_launch_guard()?;
     neuron::screenshot::install_completion_sink(|message| eprintln!("[screenshot] {message}"));
     // Before ANY config read: carry a build-tree config universe forward (see
     // `runroot::adopt_legacy_run_root`). Both binaries do this because either one can be the first
@@ -2072,6 +2100,7 @@ fn lighting_show(reg: &Registry) -> Result<()> {
                 lighting::Protocol::Via => "QMK VIA, one colour",
                 lighting::Protocol::Vialrgb => "VialRGB, per LED",
                 lighting::Protocol::Hidpp => "HID++ 2.0",
+                lighting::Protocol::Lamparray => "HID LampArray, per lamp",
             },
             l.rows,
             l.cols,
@@ -2335,7 +2364,7 @@ fn lighting_effect(
                         "     ACK-confirmed (no read-back: this board exposes no reliable lighting getter)."
                     );
                 }
-                lighting::Protocol::Via | lighting::Protocol::Vialrgb | lighting::Protocol::Hidpp => {}
+                lighting::Protocol::Via | lighting::Protocol::Vialrgb | lighting::Protocol::Hidpp | lighting::Protocol::Lamparray => {}
             }
         }
         println!();

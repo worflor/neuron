@@ -33,10 +33,10 @@ use crate::macros::policy::{mode_from_source, MacroMode};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -56,10 +56,8 @@ const DETACHED_PROCESS: u32 = 0x0000_0008;
 /// dead session before the GUI could read it.)
 type LogRing = Arc<Mutex<VecDeque<String>>>;
 
-/// The beacon channel slot — where a UI (the GUI's beacon service, the CLI's terminal prompt)
-/// installs its [`Sender`]. MacroHost-level like the log ring, so it survives sidecar respawns.
-/// `None` (or a dropped receiver) means "no UI attached": prompts are auto-dismissed honestly.
-type BeaconSlot = Arc<Mutex<Option<Sender<BeaconEvent>>>>;
+/// Beacon event stream slot (bounded so a flooding macro cannot grow memory without limit).
+type BeaconSlot = Arc<Mutex<Option<SyncSender<BeaconEvent>>>>;
 
 /// An event from a macro's BEACON layer — the two-part "prime then activate" surface. A running
 /// macro calls `neuron.ask("…")` and blocks (its own worker thread only) until the user answers
@@ -137,6 +135,11 @@ const TRANSFORM_TEXT_BUDGET: Duration = Duration::from_secs(300);
 const WARM_TIMEOUT: Duration = Duration::from_secs(20);
 /// Bounded macro-log ring (last N lines kept; old dropped — a flood can't grow memory).
 const LOG_RING: usize = 400;
+const MAX_LOG_LINE_BYTES: usize = 8192;
+const MAX_LOG_RING_BYTES: usize = 512 * 1024;
+const MAX_NOTIFY_BYTES: usize = 1024;
+const MAX_BEACON_EVENTS: usize = 512;
+const SESSION_DROP_JOIN_BUDGET: Duration = Duration::from_millis(250);
 /// Circuit breaker: more than this many sidecar crashes inside the window trips a cooldown.
 const BREAKER_MAX: u32 = 4;
 const BREAKER_WINDOW: Duration = Duration::from_secs(30);
@@ -144,6 +147,8 @@ const BREAKER_COOLDOWN: Duration = Duration::from_secs(20);
 /// Cold/control dispatches wait here while one service worker starts the Python lane. This bound
 /// matches the sidecar's own fire queue: an input storm cannot turn a slow spawn into unbounded RAM.
 const COLD_FIRE_QUEUE: usize = 256;
+const SOURCE_LIMIT: usize = 4;
+const WORKSHOP_SOURCE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The process-global `MacroHost`. Lazily created; the sidecar starts on first Python operation
 /// or explicit [`MacroHost::ensure_warm`].
@@ -151,6 +156,26 @@ static MACRO_HOST: OnceLock<MacroHost> = OnceLock::new();
 static MACRO_FIRE_SERVICE: crate::worker::Service<QueuedFire> = crate::worker::Service::new();
 static ARM_SYNC_SERVICE: crate::worker::Service<()> = crate::worker::Service::new();
 static PENDING_MACRO_FIRES: AtomicUsize = AtomicUsize::new(0);
+static SOURCE_JOBS: AtomicUsize = AtomicUsize::new(0);
+
+struct SourcePermit;
+
+impl SourcePermit {
+    fn claim() -> Option<Self> {
+        SOURCE_JOBS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < SOURCE_LIMIT).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for SourcePermit {
+    fn drop(&mut self) {
+        SOURCE_JOBS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 struct QueueSlot;
 
@@ -217,15 +242,6 @@ enum QueuedFireKind {
         armed: bool,
         arm_generation: u64,
     },
-    Source {
-        id: String,
-        source: String,
-        ctx: crate::macros::context::Context,
-        mock: bool,
-        armed: bool,
-        arm_generation: u64,
-        mode: MacroMode,
-    },
 }
 
 fn queued_definition_is_current(
@@ -262,11 +278,29 @@ struct LinkState {
     arm_ack_generation: Option<u64>,
 }
 
+fn truncate_utf8(mut s: String, max_bytes: usize, suffix: &str) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let keep = max_bytes.saturating_sub(suffix.len());
+    let mut end = keep.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s.push_str(suffix);
+    s
+}
+
 impl Shared {
     fn push_log(&self, line: String) {
+        let line = truncate_utf8(line, MAX_LOG_LINE_BYTES, "...");
         let mut l = self.log.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if l.len() >= LOG_RING {
-            l.pop_front();
+        let mut total_bytes: usize = l.iter().map(String::len).sum();
+        while !l.is_empty() && (l.len() >= LOG_RING || total_bytes.saturating_add(line.len()) > MAX_LOG_RING_BYTES) {
+            if let Some(dropped) = l.pop_front() {
+                total_bytes = total_bytes.saturating_sub(dropped.len());
+            }
         }
         l.push_back(line);
     }
@@ -510,8 +544,7 @@ fn pipe_writer_loop(
             // An arm change can race the frame enqueue. Recheck immediately before the ordered
             // write so the generation accepted by the Rust gate is physically ahead of the fire.
             if write_pending_arm(&mut stdin, &state, &mut last_written_arm).is_err()
-                || !send_frame(&mut stdin, &frame)
-            {
+                || !send_queued_frame(&mut stdin, &state, &frame) {
                 state.fail();
                 return;
             }
@@ -544,6 +577,7 @@ struct ArmLink {
 struct ArmLinks {
     raw: Option<ArmLink>,
     bound: Option<ArmLink>,
+    sources: Vec<ArmLink>,
 }
 
 impl ArmLinks {
@@ -555,18 +589,72 @@ impl ArmLinks {
     }
 
     fn snapshot(&self) -> Vec<ArmLink> {
-        [self.raw.clone(), self.bound.clone()].into_iter().flatten().collect()
+        [self.raw.clone(), self.bound.clone()].into_iter().flatten()
+            .chain(self.sources.iter().cloned())
+            .collect()
     }
 }
 
-/// Frame one JSON request onto a sidecar pipe. Returns false if the pipe is broken (sidecar gone).
-fn send_frame(w: &mut impl Write, v: &Value) -> bool {
-    let body = match serde_json::to_vec(v) {
-        Ok(b) => b,
-        Err(_) => return false,
-    };
+struct SourceLink<'a> {
+    links: &'a Mutex<ArmLinks>,
+    process: Weak<ProcessControl>,
+}
+
+impl Drop for SourceLink<'_> {
+    fn drop(&mut self) {
+        self.links.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sources.retain(|link| !link.process.ptr_eq(&self.process));
+    }
+}
+
+const MAX_PIPE_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+fn encode_bounded(v: &impl serde::Serialize, limit: usize) -> Option<Vec<u8>> {
+    struct Bounded(Vec<u8>, usize);
+    impl Write for Bounded {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.1 - self.0.len() {
+                return Err(std::io::Error::other("JSON budget exceeded"));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let mut body = Bounded(Vec::new(), limit);
+    serde_json::to_writer(&mut body, v).ok()?;
+    Some(body.0)
+}
+
+fn write_frame(w: &mut impl Write, body: &[u8]) -> bool {
     let len = (body.len() as u32).to_le_bytes();
-    w.write_all(&len).is_ok() && w.write_all(&body).is_ok() && w.flush().is_ok()
+    w.write_all(&len).is_ok() && w.write_all(body).is_ok() && w.flush().is_ok()
+}
+
+fn send_frame(w: &mut impl Write, v: &Value) -> bool {
+    encode_bounded(v, MAX_PIPE_FRAME_BYTES).is_some_and(|body| write_frame(w, &body))
+}
+
+fn send_queued_frame(w: &mut impl Write, state: &PipeWriterState, frame: &Value) -> bool {
+    if let Some(body) = encode_bounded(frame, MAX_PIPE_FRAME_BYTES) {
+        return write_frame(w, &body);
+    }
+    let error = "macro IPC frame exceeds 16 MiB";
+    let rid = frame.get("rid").and_then(Value::as_u64);
+    if frame.get("t").and_then(Value::as_str) == Some("act_result") {
+        return send_frame(w, &json!({"t":"act_result", "rid":rid, "ok":false, "msg":error}));
+    }
+    if let Some(shared) = state.shared.upgrade() {
+        let waiter = rid.and_then(|rid| {
+            shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&rid)
+        });
+        if let Some(tx) = waiter {
+            let _ = tx.send(json!({"t":"result", "rid":rid, "ok":false, "error":error}));
+        } else {
+            shared.push_log(error.into());
+        }
+    }
+    true
 }
 
 /// Carry an arm transition to one live sidecar. Disarming waits for the acknowledgement and kills a
@@ -623,6 +711,17 @@ impl Session {
     }
 }
 
+fn join_within<T>(handle: JoinHandle<T>, deadline: Instant, name: &str) {
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            eprintln!("[macro] {name}: pipe thread did not exit before teardown deadline; detaching");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = handle.join();
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         // best-effort graceful shutdown, then make sure the process is gone (no orphan sidecars).
@@ -645,16 +744,16 @@ impl Drop for Session {
         // Closing the final sender lets an idle writer exit. If it was inside write_all, child
         // termination above closes the far end and releases it.
         drop(self.writer.take());
+        // Bound pipe-thread joins: a RAW grandchild holding stderr open must not stall teardown.
+        let join_deadline = Instant::now() + SESSION_DROP_JOIN_BUDGET;
         if let Some(h) = self.writer_thread.take() {
-            let _ = h.join();
+            join_within(h, join_deadline, "macro-host-writer");
         }
-        // The child's pipe write-ends are now closed, so the reader/logger threads hit EOF and
-        // exit; join them so teardown is deterministic (no thread/handle pile-up across respawns).
         if let Some(h) = self.reader.take() {
-            let _ = h.join();
+            join_within(h, join_deadline, "macro-host-reader");
         }
         if let Some(h) = self.logger.take() {
-            let _ = h.join();
+            join_within(h, join_deadline, "macro-host-logger");
         }
     }
 }
@@ -714,6 +813,8 @@ struct Inner {
     /// id -> the macro's DECLARED option manifest (its `NEURON_OPTIONS`, re-derived on register).
     /// The GUI renders controls from this; the user's chosen VALUES live on disk (`options_path`).
     options: BTreeMap<String, Value>,
+    /// id -> source that timed out during startup registration; skipped until edited or removed.
+    failed_startup: HashMap<String, String>,
     breaker: Breaker,
     bound_breaker: Breaker,
 }
@@ -828,6 +929,7 @@ impl MacroHost {
                 modes,
                 generations,
                 options: BTreeMap::new(),
+                failed_startup: HashMap::new(),
                 breaker: Breaker::default(),
                 bound_breaker: Breaker::default(),
             }),
@@ -847,7 +949,7 @@ impl MacroHost {
     /// With no listener installed, a macro's `ask` is auto-dismissed (returns its `default`) and
     /// the fact is logged — a beacon never strands a macro just because no UI is watching.
     pub fn beacon_events(&self) -> Receiver<BeaconEvent> {
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(MAX_BEACON_EVENTS);
         *self.beacon.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
         rx
     }
@@ -856,11 +958,18 @@ impl MacroHost {
     /// macro's prompt returns its `default`). An unknown/expired pid is ignored by the sidecar —
     /// answering late is always safe.
     pub fn answer(&self, pid: u64, choice: Option<usize>) {
-        let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        for mode in [MacroMode::Raw, MacroMode::Bound] {
-            if let Some(s) = lane_session_mut(&mut g, mode) {
-                let _ = s.send(&json!({"t": "answer", "pid": pid, "choice": choice}));
-            }
+        let frame = json!({"t": "answer", "pid": pid, "choice": choice});
+        let writers = {
+            let links = self.arm_links.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let source = pid & (1 << 62) != 0;
+            let lanes = [links.raw.as_ref(), links.bound.as_ref()];
+            links.sources.iter().filter(|_| source)
+                .chain(lanes.into_iter().flatten().filter(|_| !source))
+                .filter_map(|link| link.writer.upgrade())
+                .collect::<Vec<_>>()
+        };
+        for writer in writers {
+            let _ = writer.send(&frame);
         }
     }
 
@@ -974,7 +1083,7 @@ impl MacroHost {
     pub fn register(&self, id: &str, source: &str) -> Result<(), String> {
         validate_macro_id(id)?;
         let mode = mode_from_source(source)?;
-        self.check(source)?;
+        self.check_for(source, Some(id))?;
         let _mutation = self
             .mutations
             .lock()
@@ -1018,6 +1127,7 @@ impl MacroHost {
 
         {
             let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.failed_startup.remove(id);
             g.manifest.insert(id.to_string(), source.to_string());
             g.modes.insert(id.to_string(), mode);
             g.generations.insert(id.to_string(), generation);
@@ -1051,7 +1161,7 @@ impl MacroHost {
     ) -> Result<(u64, Value, Arc<Shared>), String> {
         let (rx, shared, rid, sent) = {
             let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.ensure_lane_locked(&mut g, mode)?;
+            self.ensure_lane_locked_for(&mut g, mode, Some(id))?;
             let s = lane_session_mut(&mut g, mode).unwrap();
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
@@ -1199,6 +1309,7 @@ impl MacroHost {
 
     fn forget_live(&self, id: &str) {
         let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.failed_startup.remove(id);
         g.manifest.remove(id);
         g.modes.remove(id);
         g.generations.remove(id);
@@ -1217,6 +1328,10 @@ impl MacroHost {
     /// Syntax-check + list top-level defs WITHOUT executing (the honest "dry-run" — Python is
     /// full-power, so we never claim a behavioural trace). Returns the def names on success.
     pub fn check(&self, source: &str) -> Result<Vec<String>, String> {
+        self.check_for(source, None)
+    }
+
+    fn check_for(&self, source: &str, replacing_id: Option<&str>) -> Result<Vec<String>, String> {
         let mode = mode_from_source(source)?;
         let mode_name = match mode {
             MacroMode::Bound => "bound",
@@ -1224,7 +1339,7 @@ impl MacroHost {
         };
         let (rx, shared, rid, rid_send) = {
             let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.ensure_lane_locked(&mut g, MacroMode::Raw)?;
+            self.ensure_lane_locked_for(&mut g, MacroMode::Raw, replacing_id)?;
             let s = lane_session_mut(&mut g, MacroMode::Raw).unwrap();
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
@@ -1317,180 +1432,167 @@ impl MacroHost {
         self.parse_document(source).map(|doc| doc.body)
     }
 
-    /// Run source once without registering or persisting it. This is the editor/CLI candidate path:
-    /// module top-level code and the macro body execute on a bounded disposable Python worker, while
-    /// the live registry and on-disk script remain untouched.
+    /// Run Workshop source once in a disposable sidecar, returning its result or deadline error.
     pub fn invoke_source(
-        &self,
+        &'static self,
         id: &str,
         source: &str,
         ctx: &crate::macros::context::Context,
     ) -> String {
-        self.invoke_source_with_budget(id, source, ctx, FIRE_BUDGET)
+        self.invoke_source_with_budget(id, source, ctx, WORKSHOP_SOURCE_TIMEOUT)
     }
 
-    /// invoke_source with an explicit human-scale wait budget.
+    /// Run CLI source once, allowing the execution budget plus the sidecar startup time.
     pub fn invoke_source_with_budget(
-        &self,
+        &'static self,
         id: &str,
         source: &str,
         ctx: &crate::macros::context::Context,
         budget: Duration,
     ) -> String {
-        let mode = match mode_from_source(source) {
-            Ok(mode) => mode,
-            Err(e) => return format!("[macro policy error: {e}]"),
+        self.wait_for_source(id, source, ctx, false, budget)
+    }
+
+    /// Run a Workshop beacon preview and return its completion status.
+    pub fn invoke_source_mock(
+        &'static self,
+        id: &str,
+        source: &str,
+        ctx: &crate::macros::context::Context,
+    ) -> String {
+        self.wait_for_source(id, source, ctx, true, WORKSHOP_SOURCE_TIMEOUT)
+    }
+
+    fn wait_for_source(
+        &'static self,
+        id: &str,
+        source: &str,
+        ctx: &crate::macros::context::Context,
+        mock: bool,
+        budget: Duration,
+    ) -> String {
+        let wait = budget.saturating_add(WARM_TIMEOUT).saturating_add(Duration::from_secs(1));
+        let result = match self.start_source(id, source, ctx, mock, budget) {
+            Ok(result) => result,
+            Err(error) => return format!("[{error}]"),
         };
-        let (rx, shared, rid, sent) = {
-            let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Err(e) = self.ensure_lane_locked(&mut g, mode) {
-                return format!("[{e}]");
-            }
-            let (armed, arm_generation) = self.arm_snapshot(false);
-            let s = lane_session_mut(&mut g, mode).unwrap();
-            let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
-            let (tx, rx) = channel();
-            let shared = Arc::clone(&s.shared);
-            shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(rid, tx);
-            let options = if validate_macro_id(id).is_ok() {
-                load_option_values(id)
-            } else {
-                json!({})
-            };
-            let sent = self.send_fire(s, &json!({
-                "t": "fire_source",
-                "rid": rid,
-                "id": id,
-                "source": source,
-                "ctx": ctx_json(ctx, armed),
-                "options": options,
-                "mock": false,
-                "authorized": armed,
-                "arm_generation": arm_generation,
-            }));
-            (rx, shared, rid, sent)
-        };
-        match sent {
-            FireSend::Sent => {}
-            FireSend::Full => {
-                shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&rid);
-                return "[sidecar fire queue full]".into();
-            }
-            FireSend::Dead => {
-                shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&rid);
-                self.retire_control_session(&shared);
-                return "[sidecar pipe broken]".into();
-            }
-        }
-        match rx.recv_timeout(budget) {
-            Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => v
-                .get("value")
-                .and_then(Value::as_str)
-                .map(|s| format!("macro '{id}': {s}"))
-                .unwrap_or_else(|| format!("macro '{id}' ran")),
-            Ok(v) => format!(
-                "macro '{id}' error: {}",
-                v.get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("(no detail)")
+        match result.recv_timeout(wait) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => format!(
+                "macro '{id}' still running. The result will appear in the macro log."
             ),
-            Err(_) => {
-                shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&rid);
-                format!(
-                    "macro '{id}' still running (waiting on a beacon or a slow call?) — \
-                     result will land in the macro log"
-                )
-            }
+            Err(RecvTimeoutError::Disconnected) => format!("macro '{id}' error: source worker disconnected"),
         }
     }
 
     /// Mock-fire unsaved source without entering the registry.
     pub fn fire_source_mock(
-        &self,
+        &'static self,
         id: &str,
         source: &str,
         ctx: &crate::macros::context::Context,
     ) -> String {
-        self.fire_source_dispatch(id, source, ctx, true)
+        match self.start_source(id, source, ctx, true, WORKSHOP_SOURCE_TIMEOUT) {
+            Ok(_) => format!("macro '{id}' source dispatched"),
+            Err(error) => format!("macro '{id}' error: {error}"),
+        }
     }
 
-    fn fire_source_dispatch(
-        &self,
+    fn start_source(
+        &'static self,
         id: &str,
         source: &str,
         ctx: &crate::macros::context::Context,
         mock: bool,
-    ) -> String {
+        deadline: Duration,
+    ) -> Result<Receiver<String>, String> {
         crate::prof::bump(&crate::prof::MACRO_FIRE);
-        let mode = match mode_from_source(source) {
-            Ok(mode) => mode,
-            Err(e) => return format!("[macro policy error: {e}]"),
-        };
-        let (armed, arm_generation) = self.arm_snapshot(mock);
-        if PENDING_MACRO_FIRES.load(Ordering::Acquire) > 0 {
-            return if self.enqueue_queued_fire(QueuedFireKind::Source {
-                id: id.to_string(),
-                source: source.to_string(),
-                ctx: ctx.clone(),
-                mock,
-                armed,
-                arm_generation,
-                mode,
-            }) {
-                format!("macro '{id}' source queued")
-            } else {
-                format!("macro '{id}' source queue full")
-            };
+        let mode = mode_from_source(source).map_err(|e| format!("macro policy error: {e}"))?;
+        if mock && mode == MacroMode::Raw {
+            return Err("beacon previews require BOUND source".into());
         }
-        if let Ok(mut g) = self.inner.try_lock() {
-            let warm = lane_session(&g, mode)
-                .map(|s| {
-                    let st = s.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    st.warm && !st.dead
-                })
-                .unwrap_or(false);
-            if warm {
-                let s = lane_session_mut(&mut g, mode).unwrap();
-                let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
-                let options = if validate_macro_id(id).is_ok() {
-                    load_option_values(id)
+        let permit = SourcePermit::claim().ok_or("too many source tests are still running")?;
+        let (armed, arm_generation) = self.arm_snapshot(mock);
+        let id = id.to_string();
+        let job_id = id.clone();
+        let ctx = ctx_json(ctx, armed);
+        let source = source.to_string();
+        let (tx, rx) = sync_channel(0);
+        let started = crate::worker::spawn_notify(
+            "macro-source",
+            move || {
+                let _permit = permit;
+                let options = if validate_macro_id(&job_id).is_ok() {
+                    load_option_values(&job_id)
                 } else {
                     json!({})
                 };
-                match self.send_fire(s, &json!({
+                self.run_source(mode, json!({
                     "t": "fire_source",
-                    "rid": rid,
-                    "id": id,
+                    "rid": 1,
+                    "id": job_id,
                     "source": source,
-                    "ctx": ctx_json(ctx, armed),
+                    "ctx": ctx,
                     "options": options,
                     "mock": mock,
                     "authorized": armed,
                     "arm_generation": arm_generation,
-                })) {
-                    FireSend::Sent => return format!("macro '{id}' source dispatched"),
-                    FireSend::Full => return format!("macro '{id}' source queue full"),
-                    FireSend::Dead => {}
+                }), deadline)
+            },
+            move |result| {
+                let text = match result {
+                    Some(Ok(value)) => value.get("value").and_then(Value::as_str)
+                        .map(|s| format!("macro '{id}': {s}"))
+                        .unwrap_or_else(|| format!("macro '{id}' ran")),
+                    Some(Err(error)) => format!("macro '{id}' error: {error}"),
+                    None => {
+                        self.push_log_line(format!("macro '{id}' error: source worker could not run"));
+                        return;
+                    }
+                };
+                let Err(undelivered) = tx.send(text) else { return };
+                for line in undelivered.0.lines() {
+                    self.push_log_line(line.to_string());
                 }
-                let doomed = lane_take(&mut g, mode);
-                drop(g);
-                drop(doomed);
-                return format!("macro '{id}' source dropped (sidecar died)");
-            }
-            drop(g);
-        }
-        if self.enqueue_queued_fire(QueuedFireKind::Source {
-            id: id.to_string(),
-            source: source.to_string(),
-            ctx: ctx.clone(),
-            mock,
-            armed,
-            arm_generation,
-            mode,
-        }) {
-            format!("macro '{id}' source queued")
+            },
+        );
+        if started { Ok(rx) } else { Err("source worker could not start".into()) }
+    }
+
+    fn run_source(&self, mode: MacroMode, frame: Value, timeout: Duration) -> Result<Value, String> {
+        let mut session = spawn_session(mode, self.log.clone(), self.beacon.clone(), true)?;
+        let process = Arc::downgrade(&session.process);
+        let _link = SourceLink { links: &self.arm_links, process: process.clone() };
+        self.arm_links.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sources.push(ArmLink {
+                writer: Arc::downgrade(session.writer.as_ref().expect("live writer")),
+                shared: Arc::downgrade(&session.shared),
+                process,
+            });
+        let (tx, rx) = channel();
+        session.shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(1, tx);
+        let result = if self.send_fire(&mut session, &frame) == FireSend::Sent {
+            rx.recv_timeout(timeout)
         } else {
-            format!("macro '{id}' source queue full")
+            Err(RecvTimeoutError::Disconnected)
+        };
+        // Kill even on success: RAW source may have left Python threads running.
+        session.process.terminate();
+        drop(session);
+        match result {
+            Ok(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => {
+                if let Some(log) = value.get("log").and_then(Value::as_str) {
+                    for line in log.lines() {
+                        self.push_log_line(line.to_string());
+                    }
+                }
+                Ok(value)
+            }
+            Ok(value) => Err(value.get("error").and_then(Value::as_str)
+                .unwrap_or("(no detail)").to_string()),
+            Err(RecvTimeoutError::Timeout) => Err(format!("source test timed out after {}s", timeout.as_secs_f64())),
+            Err(RecvTimeoutError::Disconnected) => Err("source test process exited before returning a result".into()),
         }
     }
 
@@ -1724,33 +1826,6 @@ impl MacroHost {
                 });
                 (id, mode, frame, "discovered fire")
             }
-            QueuedFireKind::Source {
-                id,
-                source,
-                ctx,
-                mock,
-                armed,
-                arm_generation,
-                mode,
-            } => {
-                let authorized = self.fire_authorized(armed, arm_generation);
-                let options = if validate_macro_id(&id).is_ok() {
-                    load_option_values(&id)
-                } else {
-                    json!({})
-                };
-                let frame = json!({
-                    "t": "fire_source",
-                    "id": id,
-                    "source": source,
-                    "ctx": ctx_json(&ctx, authorized),
-                    "options": options,
-                    "mock": mock,
-                    "authorized": authorized,
-                    "arm_generation": arm_generation,
-                });
-                (id, mode, frame, "queued source fire")
-            }
         };
 
         let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1898,6 +1973,9 @@ impl MacroHost {
             if let Err(e) = self.ensure_lane_locked(&mut g, mode) {
                 return format!("[{e}]");
             }
+            if g.failed_startup.contains_key(id) {
+                return format!("macro '{id}' error: macro '{id}' did not load (registration timed out)");
+            }
             let (armed, arm_generation) = self.arm_snapshot(false);
             let generation = g.generations.get(id).copied().unwrap_or(0);
             let s = lane_session_mut(&mut g, mode).unwrap();
@@ -2037,6 +2115,15 @@ impl MacroHost {
                 g.modes.insert(id.clone(), mode);
                 g.generations.insert(id, generation);
             } else {
+                if g.failed_startup.get(&id).is_some_and(|failed| failed != &src) {
+                    g.failed_startup.remove(&id);
+                    g.manifest.insert(id.clone(), src);
+                    if let Ok(mode) = mode_from_source(&g.manifest[&id]) {
+                        g.modes.insert(id.clone(), mode);
+                    }
+                    let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+                    g.generations.insert(id.clone(), generation);
+                }
                 if !g.generations.contains_key(&id) {
                     let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
                     g.generations.insert(id.clone(), generation);
@@ -2119,112 +2206,144 @@ impl MacroHost {
 
     /// Ensure one execution domain is warm. RAW and BOUND never share a Python process.
     fn ensure_lane_locked(&self, g: &mut Inner, mode: MacroMode) -> Result<(), String> {
-        self.sync_manifest(g);
-        let dead = lane_session(g, mode)
-            .map(|s| s.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).dead)
-            .unwrap_or(true);
-        if !dead {
-            return Ok(());
-        }
-        if lane_session(g, mode).is_some() {
-            lane_breaker_mut(g, mode).record_crash();
-            let old = lane_take(g, mode);
-            drop(old);
-        }
-        if lane_breaker_mut(g, mode).tripped() {
-            return Err(format!(
-                "{} macro sidecar disabled (crashed repeatedly — re-enable in Settings)",
-                mode.label()
-            ));
-        }
-        let session = match spawn_session(mode, self.log.clone(), self.beacon.clone()) {
-            Ok(s) => s,
-            Err(e) => {
-                lane_breaker_mut(g, mode).record_crash();
-                return Err(e);
-            }
-        };
-        lane_breaker_mut(g, mode).reset();
+        self.ensure_lane_locked_for(g, mode, None)
+    }
 
-        let mut sess = session;
-        {
-            let mut links = self.arm_links
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *links.slot_mut(mode) = Some(ArmLink {
-                writer: Arc::downgrade(sess.writer.as_ref().expect("live writer")),
-                shared: Arc::downgrade(&sess.shared),
-                process: Arc::downgrade(&sess.process),
-            });
-        }
-        let (armed, generation) = self.arm_snapshot(false);
-        // A fresh sidecar starts disarmed, so a disarmed state needs only to be queued; an armed
-        // one is confirmed before the sidecar takes fires.
-        let synced = if armed {
-            synchronize_arm(
-                sess.writer.as_ref().expect("live writer"),
-                &sess.shared,
-                armed,
-                generation,
-                SPAWN_ARM_ACK_TIMEOUT,
-                || sess.process.terminate(),
-            )
-        } else {
-            sess.writer.as_ref().expect("live writer").send_arm(armed, generation)
-        };
-        if !synced {
-            return Err(format!("{} macro sidecar arm sync failed", mode.label()));
-        }
-        let registrations: Vec<_> = g.manifest
-            .iter()
-            .filter(|(id, _)| g.modes.get(*id).copied() == Some(mode))
-            .map(|(id, src)| {
-                (id.clone(), src.clone(), g.generations.get(id).copied().unwrap_or(0))
-            })
-            .collect();
-        for (id, src, generation) in registrations {
-            let rid = sess.shared.next_rid.fetch_add(1, Ordering::Relaxed);
-            let (tx, rx) = channel();
-            sess.shared.pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(rid, tx);
-            if !sess.send(&json!({
-                "t": "register", "rid": rid, "id": id, "source": src, "generation": generation,
-            })) {
+    fn ensure_lane_locked_for(
+        &self,
+        g: &mut Inner,
+        mode: MacroMode,
+        skip_id: Option<&str>,
+    ) -> Result<(), String> {
+        self.sync_manifest(g);
+        loop {
+            let dead = lane_session(g, mode)
+                .map(|s| s.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).dead)
+                .unwrap_or(true);
+            if !dead {
+                return Ok(());
+            }
+            if lane_session(g, mode).is_some() {
+                lane_breaker_mut(g, mode).record_crash();
+                let old = lane_take(g, mode);
+                drop(old);
+            }
+            if lane_breaker_mut(g, mode).tripped() {
+                return Err(format!(
+                    "{} macro sidecar disabled (crashed repeatedly — re-enable in Settings)",
+                    mode.label()
+                ));
+            }
+            let mut sess = match spawn_session(mode, self.log.clone(), self.beacon.clone(), false) {
+                Ok(s) => s,
+                Err(e) => {
+                    lane_breaker_mut(g, mode).record_crash();
+                    return Err(e);
+                }
+            };
+            {
+                let mut links = self.arm_links
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *links.slot_mut(mode) = Some(ArmLink {
+                    writer: Arc::downgrade(sess.writer.as_ref().expect("live writer")),
+                    shared: Arc::downgrade(&sess.shared),
+                    process: Arc::downgrade(&sess.process),
+                });
+            }
+            let (armed, generation) = self.arm_snapshot(false);
+            // A fresh sidecar starts disarmed, so a disarmed state needs only to be queued; an armed
+            // one is confirmed before the sidecar takes fires.
+            let synced = if armed {
+                synchronize_arm(
+                    sess.writer.as_ref().expect("live writer"),
+                    &sess.shared,
+                    armed,
+                    generation,
+                    SPAWN_ARM_ACK_TIMEOUT,
+                    || sess.process.terminate(),
+                )
+            } else {
+                sess.writer.as_ref().expect("live writer").send_arm(armed, generation)
+            };
+            if !synced {
+                lane_breaker_mut(g, mode).record_crash();
+                sess.process.terminate();
+                sess.shared.mark_dead();
+                return Err(format!("{} macro sidecar arm sync failed", mode.label()));
+            }
+            let registrations: Vec<_> = g.manifest
+                .iter()
+                .filter(|(id, src)| {
+                    g.modes.get(*id).copied() == Some(mode)
+                        && skip_id != Some(id.as_str())
+                        && g.failed_startup.get(*id) != Some(*src)
+                })
+                .map(|(id, src)| {
+                    (id.clone(), src.clone(), g.generations.get(id).copied().unwrap_or(0))
+                })
+                .collect();
+            let mut quarantined = false;
+            for (id, src, generation) in registrations {
+                let rid = sess.shared.next_rid.fetch_add(1, Ordering::Relaxed);
+                let (tx, rx) = channel();
                 sess.shared.pending
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&rid);
-                return Err(format!("{} macro sidecar registration pipe failed", mode.label()));
-            }
-            match rx.recv_timeout(FIRE_BUDGET) {
-                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
-                    let options = reply.get("options").cloned().unwrap_or_else(|| json!({}));
-                    g.options.insert(id.clone(), options.clone());
-                    seed_option_defaults(&id, &options);
-                }
-                Ok(reply) => {
-                    g.options.remove(&id);
-                    self.push_log_line(format!(
-                        "[macro] '{id}' did not load: {}",
-                        reply.get("error").and_then(Value::as_str).unwrap_or("unknown error")
-                    ));
-                }
-                Err(_) => {
+                    .insert(rid, tx);
+                if !sess.send(&json!({
+                    "t": "register", "rid": rid, "id": id, "source": src, "generation": generation,
+                })) {
                     sess.shared.pending
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(&rid);
+                    lane_breaker_mut(g, mode).record_crash();
                     sess.process.terminate();
                     sess.shared.mark_dead();
-                    return Err(format!("{} macro sidecar registration timed out", mode.label()));
+                    return Err(format!("{} macro sidecar registration pipe failed", mode.label()));
+                }
+                match rx.recv_timeout(FIRE_BUDGET) {
+                    Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                        let options = reply.get("options").cloned().unwrap_or_else(|| json!({}));
+                        g.options.insert(id.clone(), options.clone());
+                        seed_option_defaults(&id, &options);
+                    }
+                    Ok(reply) => {
+                        g.options.remove(&id);
+                        self.push_log_line(format!(
+                            "[macro] '{id}' did not load: {}",
+                            reply.get("error").and_then(Value::as_str).unwrap_or("unknown error")
+                        ));
+                    }
+                    Err(_) => {
+                        sess.shared.pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&rid);
+                        g.options.remove(&id);
+                        g.failed_startup.insert(id.clone(), src);
+                        lane_breaker_mut(g, mode).record_crash();
+                        self.push_log_line(format!(
+                            "[macro] '{id}' did not load: registration timed out (skipped until edited)"
+                        ));
+                        sess.process.terminate();
+                        sess.shared.mark_dead();
+                        quarantined = true;
+                        break;
+                    }
                 }
             }
+            if quarantined {
+                // Retry once per hanging macro (bounded by the lane breaker) so healthy macros and
+                // repair saves remain available on a clean interpreter.
+                continue;
+            }
+            lane_breaker_mut(g, mode).reset();
+            crate::failpoint!("macro_host.ensure_locked.before_replace");
+            lane_set(g, mode, sess);
+            return Ok(());
         }
-        crate::failpoint!("macro_host.ensure_locked.before_replace");
-        lane_set(g, mode, sess);
-        Ok(())
     }
 
 }
@@ -2236,6 +2355,7 @@ fn spawn_session(
     mode: MacroMode,
     log: LogRing,
     beacon: BeaconSlot,
+    source_worker: bool,
 ) -> Result<Session, String> {
     let rt = resolve_runtime()?;
 
@@ -2246,7 +2366,11 @@ fn spawn_session(
     if mode == MacroMode::Bound {
         cmd.args(["-E", "-s"]);
     }
-    cmd.arg(&rt.host_script)
+    cmd.arg(&rt.host_script);
+    if source_worker {
+        cmd.arg("--source-worker");
+    }
+    cmd
         .env("NEURON_MACRO_MODE", match mode {
             MacroMode::Raw => "raw",
             MacroMode::Bound => "bound",
@@ -2254,7 +2378,7 @@ fn spawn_session(
         .current_dir(&rt.host_dir) // so `import neuron` finds the co-located host/neuron.py
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(if source_worker { Stdio::null() } else { Stdio::piped() });
     #[cfg(windows)]
     cmd.creation_flags(DETACHED_PROCESS);
 
@@ -2263,13 +2387,13 @@ fn spawn_session(
         .map_err(|e| format!("spawn python sidecar: {e}"))?;
 
     // Keep the legacy profiler slot pointed at RAW. BOUND has independent process lifetime.
-    if mode == MacroMode::Raw {
+    if mode == MacroMode::Raw && !source_worker {
         crate::prof::SIDECAR_PID.store(child.id(), std::sync::atomic::Ordering::Relaxed);
     }
 
     let stdin = child.stdin.take().ok_or("no child stdin")?;
     let stdout = child.stdout.take().ok_or("no child stdout")?;
-    let stderr = child.stderr.take().ok_or("no child stderr")?;
+    let stderr = child.stderr.take();
 
     let shared = Arc::new(Shared {
         pending: Mutex::new(HashMap::new()),
@@ -2305,6 +2429,7 @@ fn spawn_session(
     };
     if writer_thread.is_none() {
         process.terminate();
+        let _ = process.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wait();
         return Err("python sidecar writer thread could not start".into());
     }
 
@@ -2320,12 +2445,12 @@ fn spawn_session(
             MacroMode::Bound => "macro-host-reader-bound",
         };
         crate::worker::spawn_named(name, move || {
-            reader_loop(stdout, shared, beacon, writer_weak, mode)
+            reader_loop(stdout, shared, beacon, writer_weak, mode, source_worker)
         })
         .ok()
     };
     // logger thread: macro output off child STDERR -> bounded ring.
-    let logger = {
+    let logger = stderr.and_then(|stderr| {
         let shared = shared.clone();
         let name = match mode {
             MacroMode::Raw => "macro-host-logger-raw",
@@ -2353,7 +2478,7 @@ fn spawn_session(
                 }
             })
             .ok()
-    };
+    });
 
     let sess = Session {
         process,
@@ -2404,11 +2529,14 @@ fn spawn_session(
 fn beacon_deliver(beacon: &BeaconSlot, ev: BeaconEvent) -> bool {
     let mut slot = beacon.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     match slot.as_ref() {
-        Some(tx) if tx.send(ev).is_ok() => true,
-        Some(_) => {
-            *slot = None;
-            false
-        }
+        Some(tx) => match tx.try_send(ev) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => false,
+            Err(TrySendError::Disconnected(_)) => {
+                *slot = None;
+                false
+            }
+        },
         None => false,
     }
 }
@@ -2450,35 +2578,48 @@ fn macro_state_path(id: &str) -> PathBuf {
     macro_state_dir().join(format!("{id}.json"))
 }
 
-fn macro_state_lock(id: &str) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
-    let locks = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    locks
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(id.to_string())
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
+const MAX_MACRO_STATE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MACRO_STATE_KEY_BYTES: usize = 1024;
+
+fn macro_state_lock(id: &str) -> &'static Mutex<()> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    static LOCKS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+    let mut hash = DefaultHasher::new();
+    // Windows resolves differently cased file names to the same file.
+    id.bytes().map(|b| b.to_ascii_lowercase()).for_each(|b| b.hash(&mut hash));
+    &LOCKS[hash.finish() as usize % LOCKS.len()]
 }
 
 /// A macro's stored values. Each store writes the whole map back, so a file that won't parse is
 /// kept beside it before it's started over.
-fn macro_state_read(id: &str) -> serde_json::Map<String, Value> {
-    crate::salvage::read_preserving(&macro_state_path(id), |s| {
-        serde_json::from_str::<Value>(s).ok().and_then(|v| v.as_object().cloned())
-    })
-    .unwrap_or_default()
+fn macro_state_read(path: &Path) -> Result<serde_json::Map<String, Value>, String> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_MACRO_STATE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_MACRO_STATE_BYTES {
+        return Err("stored state exceeds 2 MiB".into());
+    }
+    match serde_json::from_slice(&bytes) {
+        Ok(map) => Ok(map),
+        Err(_) => {
+            crate::salvage::backup_degraded_bytes(path, &bytes);
+            Ok(Default::default())
+        }
+    }
 }
 
-fn macro_state_write(id: &str, map: &serde_json::Map<String, Value>) -> Result<(), String> {
-    let path = macro_state_path(id);
+fn macro_state_write(path: &Path, map: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let body = encode_bounded(map, MAX_MACRO_STATE_BYTES).ok_or("state exceeds 2 MiB")?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let body = serde_json::to_vec(map).map_err(|e| e.to_string())?;
     let mut last = None;
     for attempt in 0..40 {
-        match crate::salvage::atomic_write(&path, &body) {
+        match crate::salvage::atomic_write(path, &body) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 let transient = cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32));
@@ -2493,24 +2634,45 @@ fn macro_state_write(id: &str, map: &serde_json::Map<String, Value>) -> Result<(
     Err(last.map(|e| e.to_string()).unwrap_or_else(|| "state write failed".into()))
 }
 
-fn run_state_act(id: &str, verb: &str, arg: &Value) -> Option<(bool, String)> {
+fn run_state_act(id: &str, verb: &str, arg: &Value, mock: bool) -> Option<(bool, String)> {
     if !verb.starts_with("state_") {
         return None;
     }
     if validate_macro_id(id).is_err() {
         return Some((false, "invalid macro id for state".into()));
     }
+    if mock && matches!(verb, "state_store" | "state_forget") {
+        return Some((false, "[mock]".into()));
+    }
     let lock = macro_state_lock(id);
     let _guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let path = macro_state_path(id);
+    if verb == "state_forget" && arg.is_null() {
+        let ok = match std::fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        return Some((ok, if ok { "true" } else { "false" }.into()));
+    }
+    let mut map = match macro_state_read(&path) {
+        Ok(map) => map,
+        Err(error) => return Some((false, error)),
+    };
     match verb {
         "state_store" => {
             let Some(key) = arg.get("key").and_then(Value::as_str) else {
                 return Some((false, "state_store: missing key".into()));
             };
+            if key.len() > MAX_MACRO_STATE_KEY_BYTES {
+                return Some((false, "state key exceeds 1 KiB".into()));
+            }
             let value = arg.get("value").cloned().unwrap_or(Value::Null);
-            let mut map = macro_state_read(id);
+            if map.get(key) == Some(&value) {
+                return Some((true, "true".into()));
+            }
             map.insert(key.to_string(), value);
-            Some(match macro_state_write(id, &map) {
+            Some(match macro_state_write(&path, &map) {
                 Ok(()) => (true, "true".into()),
                 Err(e) => (false, format!("state write failed: {e}")),
             })
@@ -2519,7 +2681,6 @@ fn run_state_act(id: &str, verb: &str, arg: &Value) -> Option<(bool, String)> {
             let Some(key) = arg.get("key").and_then(Value::as_str) else {
                 return Some((false, "state_load: missing key".into()));
             };
-            let map = macro_state_read(id);
             let payload = match map.get(key) {
                 Some(v) => json!({"found": true, "value": v}),
                 None => json!({"found": false}),
@@ -2527,26 +2688,18 @@ fn run_state_act(id: &str, verb: &str, arg: &Value) -> Option<(bool, String)> {
             Some((true, payload.to_string()))
         }
         "state_forget" => {
-            if arg.is_null() {
-                let ok = match std::fs::remove_file(macro_state_path(id)) {
-                    Ok(()) => true,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-                    Err(_) => false,
-                };
-                return Some((ok, if ok { "true" } else { "false" }.into()));
-            }
             let Some(key) = arg.as_str() else {
                 return Some((false, "state_forget: key must be a string or null".into()));
             };
-            let mut map = macro_state_read(id);
-            map.remove(key);
-            Some(match macro_state_write(id, &map) {
+            if map.remove(key).is_none() {
+                return Some((true, "true".into()));
+            }
+            Some(match macro_state_write(&path, &map) {
                 Ok(()) => (true, "true".into()),
                 Err(e) => (false, format!("state write failed: {e}")),
             })
         }
         "state_stored" => {
-            let map = macro_state_read(id);
             Some((true, Value::Object(map).to_string()))
         }
         _ => Some((false, format!("unknown state verb '{verb}'"))),
@@ -2735,7 +2888,7 @@ fn run_act(
         _ => {}
     }
 
-    if let Some(result) = run_state_act(_macro_id, verb, arg) {
+    if let Some(result) = run_state_act(_macro_id, verb, arg, mock) {
         return result;
     }
     if verb == "invoke" {
@@ -2777,7 +2930,9 @@ fn run_act(
         "type_ghost" => {
             let text = arg.get("text").and_then(Value::as_str);
             let speed = arg.get("speed").and_then(Value::as_str).unwrap_or("borderline");
-            text.map(|text| crate::action::macro_type_ghost(text, speed))
+            text.map(|text| crate::action::macro_type_ghost(text, speed, || {
+                macro_host().fire_authorized(accepted_authority, arm_generation)
+            }))
         }
         "click" => arg.as_str().map(crate::action::macro_click),
         "scroll" => arg.as_i64().map(|n| crate::action::macro_scroll(n.clamp(i32::MIN as i64, i32::MAX as i64) as i32)),
@@ -2946,15 +3101,17 @@ fn reader_loop(
     beacon: BeaconSlot,
     writer: Weak<PipeWriter>,
     mode: MacroMode,
+    source_worker: bool,
 ) {
     let mut r = BufReader::new(stdout);
+    let mut source_prompts = BTreeSet::new();
     loop {
         let mut len = [0u8; 4];
         if r.read_exact(&mut len).is_err() {
             break;
         }
         let n = u32::from_le_bytes(len) as usize;
-        if n > (16 << 20) {
+        if n > MAX_PIPE_FRAME_BYTES {
             break; // desync guard
         }
         let mut body = vec![0u8; n];
@@ -3074,6 +3231,9 @@ fn reader_loop(
                         timeout_ms,
                     },
                 );
+                if taken && source_worker {
+                    source_prompts.insert(pid);
+                }
                 if !taken {
                     // no UI listening: dismiss NOW so the macro's ask returns its default instead
                     // of hanging until timeout. The auto-answer goes straight down the pipe.
@@ -3090,21 +3250,25 @@ fn reader_loop(
             Some("prompt_done") => {
                 // sidecar-side timeout — withdraw the prompt from any UI still showing it.
                 if let Some(pid) = v.get("pid").and_then(Value::as_u64) {
+                    source_prompts.remove(&pid);
                     beacon_deliver(&beacon, BeaconEvent::Retire { pid });
                 }
             }
+            Some("source_log") if source_worker => {
+                if let Some(log) = v.get("text").and_then(Value::as_str) {
+                    shared.push_log(log.to_string());
+                }
+            }
             Some("notify") => {
-                let macro_id = v
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("?")
-                    .to_string();
-                let text = v
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                shared.push_log(format!("[{macro_id}] {text}"));
+                let macro_id = truncate_utf8(
+                    v.get("id").and_then(Value::as_str).unwrap_or("?").to_string(),
+                    128,
+                    "...",
+                );
+                let raw_text = v.get("text").and_then(Value::as_str).unwrap_or("");
+                let log_text = truncate_utf8(raw_text.to_string(), MAX_LOG_LINE_BYTES, "...");
+                shared.push_log(format!("[{macro_id}] {log_text}"));
+                let text = truncate_utf8(raw_text.to_string(), MAX_NOTIFY_BYTES, "...");
                 beacon_deliver(&beacon, BeaconEvent::Notify { macro_id, text });
             }
             Some("act") => {
@@ -3160,8 +3324,13 @@ fn reader_loop(
             _ => {}
         }
     }
-    // Only prompts owned by THIS sidecar died. The other execution domain may still be healthy.
-    beacon_deliver(&beacon, BeaconEvent::RetireDomain { mode });
+    if source_worker {
+        for pid in source_prompts {
+            beacon_deliver(&beacon, BeaconEvent::Retire { pid });
+        }
+    } else {
+        beacon_deliver(&beacon, BeaconEvent::RetireDomain { mode });
+    }
     shared.mark_dead();
 }
 
@@ -3624,6 +3793,105 @@ pub(crate) static SIDECAR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::ne
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_effect_reply_is_replaced_and_the_pipe_remains_usable() {
+        let state = PipeWriterState {
+            arm_state: AtomicU64::new(0),
+            arm_requested: AtomicBool::new(false),
+            alive: AtomicBool::new(true),
+            shared: Weak::new(),
+            process: Weak::new(),
+        };
+        let mut wire = Vec::new();
+        let text = "\0".repeat(MAX_PIPE_FRAME_BYTES / 6);
+        assert!(send_queued_frame(&mut wire, &state, &json!({
+            "t": "act_result", "rid": 7, "ok": true, "msg": text,
+        })));
+        let body: Value = serde_json::from_slice(&wire[4..]).unwrap();
+        assert_eq!(body["rid"], 7);
+        assert_eq!(body["ok"], false);
+        assert!(send_queued_frame(&mut wire, &state, &json!({"t":"ping", "rid":8})));
+        assert!(state.alive.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn state_budget_preserves_the_previous_file_and_refuses_large_legacy_reads() {
+        let _root = crate::authoring::test_run_root();
+        let path = crate::runroot::run_root().join("state-budget.json");
+        let mut map = serde_json::Map::new();
+        map.insert("key".into(), json!("saved"));
+        macro_state_write(&path, &map).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        map.insert("large".into(), json!("x".repeat(MAX_MACRO_STATE_BYTES)));
+        assert!(macro_state_write(&path, &map).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::write(&path, vec![b' '; MAX_MACRO_STATE_BYTES + 1]).unwrap();
+        assert!(macro_state_read(&path).is_err());
+        assert_eq!(std::fs::metadata(path).unwrap().len(), MAX_MACRO_STATE_BYTES as u64 + 1);
+    }
+
+    #[test]
+    fn a_beacon_answer_does_not_wait_behind_a_cold_lane() {
+        let host = Arc::new(MacroHost::new());
+        let cold_lane = host.inner.lock().unwrap();
+        let (done, answer) = channel();
+        let answering = host.clone();
+        let worker = std::thread::spawn(move || {
+            answering.answer(42, None);
+            let _ = done.send(());
+        });
+        let result = answer.recv_timeout(Duration::from_secs(2));
+        drop(cold_lane);
+        worker.join().unwrap();
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn source_worker_deadline_and_process_exit_restore_capacity() {
+        let _sidecar = SIDECAR_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = crate::runroot::ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!("neuron_source_worker_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let pin = crate::runroot::RunDirPin::to(&root);
+        let host = macro_host();
+        let ctx = crate::macros::context::Context::synthetic(None, None, None, None, None);
+        let timeout = Duration::from_secs(2);
+        let looping = "def macro(ctx):\n    while True:\n        pass\n";
+        let workers: Vec<_> = (0..SOURCE_LIMIT).map(|n| {
+            host.start_source(&format!("loop_{n}"), looping, &ctx, n == 0, timeout).unwrap()
+        }).collect();
+        assert_eq!(
+            host.start_source("extra", looping, &ctx, false, timeout).unwrap_err(),
+            "too many source tests are still running",
+        );
+        for (n, worker) in workers.into_iter().enumerate() {
+            assert_eq!(
+                worker.recv_timeout(WARM_TIMEOUT + timeout).unwrap(),
+                format!("macro 'loop_{n}' error: source test timed out after 2s"),
+            );
+        }
+        let crashed = host.start_source(
+            "crash",
+            "# neuron: raw\nimport os\ndef macro(ctx):\n    os._exit(17)\n",
+            &ctx, false, timeout,
+        ).unwrap();
+        assert_eq!(
+            crashed.recv_timeout(WARM_TIMEOUT + timeout).unwrap(),
+            "macro 'crash' error: source test process exited before returning a result",
+        );
+        let recovered = host.start_source(
+            "recovered", "def macro(ctx):\n    return 'ready'\n", &ctx, false, timeout,
+        ).unwrap();
+        assert_eq!(
+            recovered.recv_timeout(WARM_TIMEOUT + timeout).unwrap(),
+            "macro 'recovered': ready",
+        );
+        assert_eq!(SOURCE_JOBS.load(Ordering::Acquire), 0);
+        assert!(host.arm_links.lock().unwrap().sources.is_empty());
+        drop(pin);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn clipboard_text_contract_accepts_only_bounded_strings() {

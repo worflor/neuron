@@ -163,6 +163,7 @@ fn fixture(tag: &str) -> Fixture {
         notes_url: String::new(),
         media: vec![MediaFile { path: "docs/media/pill.png".into(), size: media.len() as u64, sha256: client::sha256_bytes(&media) }],
         assets: vec![Asset { platform: "windows-x86_64-portable".into(), name: PACKAGE.into(), size: 4096, sha256: client::sha256_bytes(&package) }],
+        setup_payload: Default::default(),
     };
     let body = serde_json::to_vec_pretty(&m).unwrap();
     let sig = manifest::signing::sign(&body, &key).unwrap();

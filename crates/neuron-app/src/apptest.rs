@@ -19,8 +19,16 @@ use crate::ui::{AppWindow, State};
 use slint::ComponentHandle;
 
 /// Draw a frame, then hold the laid-out tree to `uifit`'s rules: every GUI test's states are
-/// checked for layout that does not fit its space.
+/// checked for layout that does not fit its space. The frame is drawn in the typeface
+/// `gui_tests_in_fresh_processes` names in `NEURON_TEST_TYPEFACE`, since each face lays text out
+/// at its own widths and heights.
 fn snap(app: &AppWindow) -> Result<slint::SharedPixelBuffer<slint::Rgba8Pixel>, slint::PlatformError> {
+    if let Ok(face) = std::env::var("NEURON_TEST_TYPEFACE") {
+        let theme = app.global::<crate::ui::Theme>();
+        if theme.get_typeface() != face.as_str() {
+            theme.set_typeface(face.into());
+        }
+    }
     let frame = app.window().take_snapshot();
     let test = std::thread::current().name().unwrap_or("a GUI test").to_string();
     crate::uifit::check(app.window(), &test, frame.as_ref().ok());
@@ -97,15 +105,16 @@ fn gui_tests_in_fresh_processes() {
         .collect();
     assert!(names.len() >= 25, "only {} GUI tests found", names.len());
     let mut failures = Vec::new();
-    for name in names {
+    for (name, face) in names.iter().flat_map(|n| crate::prefs::TYPEFACES.map(|f| (n, f))) {
         let output = Command::new(&exe)
-            .args(["--ignored", "--exact", &name])
+            .args(["--ignored", "--exact", name])
             .env("NEURON_REQUIRE_GUI", "1")
+            .env("NEURON_TEST_TYPEFACE", face)
             .output() // subprocess-exempt: this launches this test binary and must wait for it to finish — the harness IS the wait
             .expect("launch isolated GUI test");
         if !output.status.success() || !String::from_utf8_lossy(&output.stdout).contains("running 1 test") {
             failures.push(format!(
-                "{name}: {}\n{}",
+                "{name} ({face}): {}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr),
             ));
@@ -849,6 +858,109 @@ fn hypershift_rule_remove_targets_its_own_tier() {
     );
 }
 
+/// A bind authored while a profile is active is that profile's (#37). The add flow writes to the
+/// active profile unless "every profile" is picked; every-profile binds wear ALL on the list and
+/// stay editable; each verb edits the file its row came from; another profile doesn't show them.
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn binds_authored_on_a_profile_stay_on_it() {
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _cwd = crate::testsupport::cwd_guard("apptest_profile_binds");
+    use crate::editor::BindStore;
+    use neuron::engine::Trigger;
+    use slint::Model;
+    let name = "a profile with quite a long name";
+    for n in [name, "other"] {
+        neuron::profile::Profile { name: n.into(), ..Default::default() }.save().unwrap();
+    }
+    neuron::profile::set_active(name);
+    let shared = glue::install(&app);
+    let st = app.global::<State>();
+    st.set_active_profile(name.into());
+    let pid = Some(neuron::registry::CanonicalPid::of(0x00B9));
+    let button = |usage| Trigger::Input { page: 0x09, usage, pid };
+    crate::editor::add_gui_rule(button(5), crate::editor::build_action("key", "e"), false).unwrap();
+
+    let key = (0..st.get_action_choices().row_count())
+        .find(|&i| st.get_action_choices().row_data(i).is_some_and(|c| c.id == "key"))
+        .expect("the key action is in the palette");
+    let add = |usage: u16, every: bool| {
+        glue::set_captured_control(crate::capture::CapturedControl { page: 0x09, usage, pid });
+        st.set_action_choice(key as i32);
+        st.set_action_param("d".into());
+        st.set_bind_hypershift(false);
+        st.set_bind_every_profile(every);
+        st.invoke_add_binding();
+    };
+    add(2, false);
+    add(4, true);
+    let profile = BindStore::Profile(name.into());
+    assert_eq!(crate::editor::load_rules_in(&profile).into_iter().map(|r| r.trigger).collect::<Vec<_>>(), vec![button(2)]);
+    assert_eq!(crate::editor::load_gui_rules().into_iter().map(|r| r.trigger).collect::<Vec<_>>(), vec![button(5), button(4)]);
+
+    let rows = st.get_rules();
+    let n = rows.row_count();
+    assert_eq!(st.get_editable_count(), 3);
+    let tail: Vec<_> = (n - 3..n).map(|i| rows.row_data(i).unwrap()).collect();
+    assert_eq!(tail.iter().map(|r| r.every).collect::<Vec<_>>(), vec![false, true, true], "the profile's own first, then every profile's");
+
+    st.set_page(2);
+    st.set_window_shown(true);
+    st.set_bind_add_open(true);
+    st.set_bind_trigger_ready(true);
+    st.set_bind_can_pass(true);
+    for width in [900.0, 1240.0] {
+        app.window().set_size(slint::LogicalSize::new(width, 1400.0));
+        app.show().expect("show the window");
+        let frame = snap(&app).expect("the bind page draws");
+        if let Some(dir) = std::env::var_os("NEURON_INSPECTOR_SHOTS") {
+            let path = std::path::Path::new(&dir).join(format!("profile-binds-{width}.png"));
+            image::save_buffer(&path, frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8).unwrap();
+        }
+    }
+    st.set_bind_add_open(false);
+    st.set_bind_trigger_ready(false);
+
+    // editing the first every-profile row edits gui.rules, not the profile
+    st.invoke_begin_edit_rule((n - 2) as i32, false);
+    st.set_action_param("q".into());
+    st.invoke_commit_edit_rule();
+    assert_eq!(crate::editor::load_gui_rules()[0].action, crate::editor::build_action("key", "q"));
+    assert_eq!(crate::editor::load_rules_in(&profile)[0].action, crate::editor::build_action("key", "d"));
+    // removing the profile's row leaves every profile's binds alone
+    st.invoke_remove_rule((n - 3) as i32);
+    assert!(crate::editor::load_rules_in(&profile).is_empty());
+    assert_eq!(crate::editor::load_gui_rules().len(), 2);
+
+    // on another profile the list carries only every profile's binds
+    add(2, false);
+    neuron::profile::set_active("other");
+    glue::refresh_rules(&app, &shared);
+    let rows = st.get_rules();
+    let shown: Vec<_> = (0..rows.row_count()).map(|i| rows.row_data(i).unwrap().trigger.to_string()).collect();
+    assert_eq!(st.get_editable_count(), 2, "{shown:?}");
+
+    // a bind told to let its control through stores that, says so on its row, and the choice
+    // resets for the next bind; editing it keeps the choice unless changed
+    st.set_bind_pass_through(true);
+    add(3, false);
+    assert!(!st.get_bind_pass_through(), "the choice resets after adding");
+    let other = BindStore::Profile("other".into());
+    assert!(crate::editor::load_rules_in(&other).iter().any(|r| r.trigger == button(3) && r.pass_through));
+    let rows = st.get_rules();
+    let row = (0..rows.row_count()).map(|i| rows.row_data(i).unwrap()).find(|r| r.removable && !r.every).expect("the new row");
+    assert!(row.action.ends_with("· passes through"), "{}", row.action);
+    let at = (0..rows.row_count()).position(|i| rows.row_data(i).unwrap().removable && !rows.row_data(i).unwrap().every).unwrap();
+    st.invoke_begin_edit_rule(at as i32, false);
+    assert!(st.get_bind_pass_through() && st.get_bind_can_pass(), "editing shows the stored choice");
+    st.set_bind_pass_through(false);
+    st.invoke_commit_edit_rule();
+    assert!(!crate::editor::load_rules_in(&other)[0].pass_through, "editing can block it again");
+    neuron::profile::set_active("");
+}
+
 // ── DEVICE PUSH -> VIEW ────────────────────────────────────────────────────────────────────────
 // The device announces every onboard change over HID within milliseconds. `apply_observation` is
 // where that lands on the view, and it takes an `&AppWindow` precisely so this can drive it
@@ -1567,7 +1679,7 @@ fn a_share_goes_out_and_a_friends_comes_in() {
     shot("link-copied");
     st.set_share_copied("".into());
 
-    // in: a friend's look, sent with a note, read from a link the way the clipboard watch reads it
+    // in: a friend's link arrives through the launch inbox while the window is already open
     let theirs = neuron::share::Share {
         creation: neuron::share::Creation::Effect(neuron::user_effects::UserEffect {
             origin: None,
@@ -1580,12 +1692,17 @@ fn a_share_goes_out_and_a_friends_comes_in() {
         note: Some("the one from the stream. try it with the lights off".into()),
     };
     let link = neuron::share::to_link(&theirs).expect("a link");
-    let theirs = neuron::share::decode(&link).expect("the link reads");
     st.set_share_on_clipboard(true);
     pump(200);
     shot("paste-ready");
-    glue::show_received_share(&app, theirs);
-    st.set_share_received_wake(true);
+    neuron::share::post_to_inbox(&link).expect("post the link");
+    assert!(glue::open_share_inbox(&app), "the worker accepts the inbox read");
+    for _ in 0..30 {
+        pump(100);
+        if st.get_share_received() { break; }
+    }
+    assert_eq!(st.get_share_received_name().as_str(), "neon diner");
+    assert!(st.get_share_received_words().contains("from Mira"));
     pump(900);
     shot("a-friends-look-arrives");
     assert!(neuron::user_effects::list().unwrap().len() == 1, "opening it saves nothing");
@@ -2983,6 +3100,87 @@ fn update_pill_drawer_and_system_notes_draw_and_fit() {
     save("system-bottom", &bottom);
 }
 
+/// A version that just landed: its notes open by themselves once the window is seen, a click away
+/// closes them until something in them is used, the typeface control restyles the app, and
+/// "show me" walks to the setting, scrolled into view and ringed, until Escape ends the walk.
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn landed_notes_greet_pin_and_show_me() {
+    use slint::platform::{Key, WindowEvent};
+    use slint::LogicalPosition;
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _shared = glue::install(&app);
+    let st = app.global::<State>();
+    let md = "## 0.3.0 · 2026-12-04\na new face.\n### new\n- **Common Sans.** neuron is set in Common Sans now. <!-- control: typeface --> <!-- show: settings.typeface -->\n- **other.** words.\n";
+    let release = neuron::update::notes::parse_section(md).expect("the notes parse");
+    st.set_update_notes(crate::updater::note_rows(&crate::updater::rows(&release)));
+    st.set_update_version("0.3.0".into());
+    st.set_update_phase("updated".into());
+    app.window().set_size(slint::LogicalSize::new(1240.0, 800.0));
+    app.show().expect("show the window");
+    let settle = |app: &AppWindow| {
+        for _ in 0..6 {
+            std::thread::sleep(std::time::Duration::from_millis(70));
+            slint::platform::update_timers_and_animations();
+        }
+        snap(app).expect("a frame is drawn")
+    };
+    let shots = std::env::var_os("NEURON_INSPECTOR_SHOTS").map(std::path::PathBuf::from);
+    let save = |name: &str, f: &slint::SharedPixelBuffer<slint::Rgba8Pixel>| {
+        if let Some(dir) = &shots {
+            std::fs::create_dir_all(dir).unwrap();
+            image::save_buffer(dir.join(format!("landed-{name}.png")), f.as_bytes(), f.width(), f.height(), image::ColorType::Rgba8).unwrap();
+        }
+    };
+    let click = |x: f32, y: f32| {
+        let position = LogicalPosition::new(x, y);
+        app.window().dispatch_event(WindowEvent::PointerMoved { position });
+        app.window().dispatch_event(WindowEvent::PointerPressed { position, button: slint::platform::PointerEventButton::Left });
+        app.window().dispatch_event(WindowEvent::PointerReleased { position, button: slint::platform::PointerEventButton::Left });
+    };
+
+    st.set_update_greet(true);
+    settle(&app);
+    assert!(!st.get_update_notes_open(), "the notes wait for the window to be seen");
+    st.set_window_shown(true);
+    let greeted = settle(&app);
+    save("greeted", &greeted);
+    assert!(st.get_update_notes_open() && !st.get_update_greet(), "the notes open by themselves, once");
+
+    click(200.0, 500.0);
+    settle(&app);
+    assert!(!st.get_update_notes_open(), "untouched, a click away closes them");
+    st.set_update_notes_open(true);
+    settle(&app);
+    let (dx, dy, dw, _) = crate::uifit::rect_of(app.window(), "upd-drawer").expect("the drawer is drawn");
+    click(dx + dw / 2.0, dy + 30.0);
+    click(200.0, 500.0);
+    settle(&app);
+    assert!(st.get_update_notes_open() && st.get_update_notes_pinned(), "touched, they stay");
+
+    st.invoke_set_typeface("classic".into());
+    assert_eq!(app.global::<crate::ui::Theme>().get_typeface(), "classic");
+    assert_eq!(crate::prefs::typeface(), "classic", "the choice is saved");
+    st.invoke_set_typeface("common".into());
+    assert_eq!(app.global::<crate::ui::Theme>().get_typeface(), "common");
+
+    st.invoke_tour_show("settings.typeface".into());
+    let walked = settle(&app);
+    save("show-me", &walked);
+    assert_eq!((st.get_page(), st.get_tour_at().as_str(), st.get_tour_steps()), (3, "settings.typeface", 1));
+    assert!(!st.get_update_notes_open(), "the drawer gives way to the walk");
+    let (_, my, _, mh) = crate::uifit::rect_of(app.window(), "TourMark").expect("the setting is marked");
+    assert!(my > 40.0 && my + mh < 800.0, "the marked setting is scrolled into view: y {my}");
+    crate::uifit::rect_of(app.window(), "tour-card").expect("the walk's card is shown");
+
+    app.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+    app.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Escape.into() });
+    settle(&app);
+    assert_eq!(st.get_tour_at(), "", "Escape ends the walk");
+}
+
 /// The what's-new drawer with this release's real notes and images, as an offer of it would show
 /// them: every image and every line has to be reachable, by the wheel when they overflow.
 #[test]
@@ -3025,6 +3223,21 @@ fn the_real_release_notes_draw_in_the_update_drawer() {
     // a short window: the notes give way before the footer does, and the wheel reaches the rest
     app.window().set_size(slint::LogicalSize::new(1240.0, 520.0));
     let top = frame("update-real-notes-short");
+    let (_, _, _, view) = crate::uifit::rect_within(app.window(), "upd-drawer", "UpdateDrawer::scroll").expect("the notes' viewport is drawn");
+    let (_, _, _, notes) = crate::uifit::rect_within(app.window(), "upd-drawer", "UpdateDrawer::notes").expect("the notes are drawn");
+    // a short release fits whole; the wheel is then checked on the longest recent one
+    let top = if notes > view + 1.0 {
+        top
+    } else {
+        let long = neuron::update::notes::parse(changelog)
+            .into_iter()
+            .take(4)
+            .max_by_key(|r| crate::updater::rows(r).len())
+            .expect("the changelog has a release");
+        st.set_update_notes(crate::updater::note_rows(&crate::updater::rows(&long)));
+        st.set_update_media(crate::updater::note_media(&crate::updater::local_media(&long, &repo)));
+        frame("update-long-notes-short")
+    };
     // the drawer hangs under the pill at the window's right
     let at = slint::LogicalPosition::new(1000.0, 300.0);
     for _ in 0..40 {
@@ -3101,7 +3314,7 @@ fn learned_device_ask_and_star_key_draw_and_fit() {
         }
         app.window().dispatch_event(WindowEvent::PointerExited);
         // each lamp settling can draw beside the ask
-        for trust in 1..=3 {
+        for trust in 1..=4 {
             let lamped = DeviceRow { lighting_trust: trust, ..base.clone() };
             st.set_devices(slint::ModelRc::new(slint::VecModel::from(vec![lamped])));
             settle(&app, &format!("learned-row-lamp{trust}-{width}"));

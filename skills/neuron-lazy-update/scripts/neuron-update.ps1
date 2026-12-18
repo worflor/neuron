@@ -40,10 +40,28 @@ $DefaultDir = Join-Path $env:LOCALAPPDATA 'Programs\neuron'
 $ReleaseViaGh = $false
 $CurrentUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $script:UpdateWork = $null
+$script:LockStream = $null
+$script:LockPath = $null
 
 function Say($k, $v) { Write-Output ("{0}: {1}" -f $k, $v) }
 function Flag($code, $text) { Write-Output ("FLAG: {0} - {1}" -f $code, $text) }
+function Release-UpdateLock {
+    if ($script:LockStream) {
+        try { $script:LockStream.Close() } catch { }
+        try { $script:LockStream.Dispose() } catch { }
+        $script:LockStream = $null
+    }
+    if ($script:LockPath) {
+        try {
+            if (Test-Path -LiteralPath $script:LockPath -PathType Leaf) {
+                Remove-Item -LiteralPath $script:LockPath -Force -ErrorAction SilentlyContinue
+            }
+        } catch { }
+        $script:LockPath = $null
+    }
+}
 function Finish($code) {
+    Release-UpdateLock
     if ($script:UpdateWork) {
         try {
             $scratch = [IO.Path]::GetFullPath($script:UpdateWork)
@@ -190,21 +208,146 @@ function Copy-Tree($from, $to) {
     }
 }
 
-# Undoes a failed apply: drops every path this run created (a half-copied one included), then
-# restores the overwritten files from the backup and marks it consumed for rollback.
-# Returns $true when the backup was restored.
-function Restore-FailedApply($backup, $dir, $createdRel) {
+function Acquire-UpdateLock($dir, [ref]$Acquired) {
+    $Acquired.Value = $false
+    $dirFull = [IO.Path]::GetFullPath($dir).TrimEnd('\')
+    $lockPath = Join-Path $dirFull '.neuron-update.lock'
+    try {
+        $item = Get-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Flag 'UPDATE_BUSY' "update lock path $lockPath is a reparse point"
+            return
+        }
+        $script:LockStream = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+        $script:LockPath = $lockPath
+        $Acquired.Value = $true
+    } catch {
+        Flag 'UPDATE_BUSY' "another neuron update or rollback is already running for $dirFull"
+    }
+}
+
+function Get-FileSha256Hex($path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($path)
+    try {
+        return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLower()
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+}
+
+function Get-SafeInstallChildPath($dir, $rel) {
+    if (-not $rel) { return $null }
+    $normalized = $rel.Replace('/', '\').TrimStart('\')
+    if (-not $normalized -or [IO.Path]::IsPathRooted($normalized)) { return $null }
+    foreach ($seg in ($normalized -split '\\')) {
+        if ($seg -eq '..' -or $seg -eq '.') { return $null }
+    }
+    $base = [IO.Path]::GetFullPath($dir).TrimEnd('\')
+    $full = [IO.Path]::GetFullPath((Join-Path $base $normalized))
+    if (-not $full.StartsWith($base + '\', [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    return $full
+}
+
+function Write-CreatedManifest($backup, $payloadDir, $createdRel) {
+    if (-not $createdRel -or @($createdRel).Count -eq 0) { return }
+    $lines = foreach ($rel in $createdRel) {
+        $src = Join-Path $payloadDir $rel
+        if (Test-Path -LiteralPath $src -PathType Leaf) {
+            "{0}  {1}" -f (Get-FileSha256Hex $src), $rel.Replace('\', '/')
+        }
+    }
+    if (@($lines).Count -gt 0) {
+        [IO.File]::WriteAllLines("$backup.created", @($lines), [Text.UTF8Encoding]::new($false))
+    }
+}
+
+function Remove-EmptyParentDirs($dir, $childPath) {
+    $base = [IO.Path]::GetFullPath($dir).TrimEnd('\')
+    $parent = Split-Path -Parent $childPath
+    while ($parent -and ($parent -ine $base)) {
+        if (-not $parent.StartsWith($base + '\', [StringComparison]::OrdinalIgnoreCase)) { break }
+        $entries = @(Get-ChildItem -LiteralPath $parent -Force -ErrorAction SilentlyContinue)
+        if ($entries.Count -gt 0) { break }
+        Remove-Item -LiteralPath $parent -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $parent -PathType Container) { break }
+        $parent = Split-Path -Parent $parent
+    }
+}
+
+function Remove-CreatedFiles($backup, $dir, [bool]$strictHashMatch, [ref]$Ok) {
+    $Ok.Value = $true
+    $manifest = "$backup.created"
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { return }
+    foreach ($line in ([IO.File]::ReadAllLines($manifest))) {
+        if (-not $line) { continue }
+        if ($line -notmatch '^\s*([0-9a-fA-F]{64})\s{2}(.+)$') {
+            Flag 'ROLLBACK_FAILED' "malformed created-files manifest entry in $manifest"
+            $Ok.Value = $false
+            continue
+        }
+        $expectedHash = $Matches[1].ToLower()
+        $rel = $Matches[2]
+        $target = Get-SafeInstallChildPath $dir $rel
+        if (-not $target) {
+            Flag 'ROLLBACK_FAILED' "unsafe created-files path $rel"
+            $Ok.Value = $false
+            continue
+        }
+        $item = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+        if (-not $item) { continue }
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            Flag 'ROLLBACK_PRESERVED_MODIFIED' "kept $rel because it is a link or junction"
+            continue
+        }
+        if ($strictHashMatch) {
+            try {
+                $actualHash = Get-FileSha256Hex $target
+            } catch {
+                Flag 'ROLLBACK_FAILED' "could not verify hash of $rel`: $($_.Exception.Message)"
+                $Ok.Value = $false
+                continue
+            }
+            if ($actualHash -ine $expectedHash) {
+                Flag 'ROLLBACK_PRESERVED_MODIFIED' "kept $rel because it was modified after the update"
+                continue
+            }
+        }
+        Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $target -PathType Leaf) {
+            Flag 'ROLLBACK_FAILED' "could not remove $rel, created by the update"
+            $Ok.Value = $false
+        } else {
+            Remove-EmptyParentDirs $dir $target
+        }
+    }
+}
+
+# Undoes a failed or rolled-back update: drops unmodified newly created files listed in
+# <backup>.created, restores the backed-up files, and marks the backup consumed.
+function Restore-FailedApply($backup, $dir, $createdRel, [bool]$strictHashMatch, [ref]$Restored) {
+    $Restored.Value = $false
     if (-not $backup -or -not (Test-Path -LiteralPath $backup -PathType Container)) {
         Flag 'ROLLBACK_FAILED' 'the backup directory is missing, so the previous files could not be restored'
-        return $false
+        return
     }
     $ErrorActionPreference = 'Continue'
-    foreach ($rel in @($createdRel)) {
-        $path = Join-Path $dir $rel
-        if (Test-Path -LiteralPath $path -PathType Leaf) {
-            Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    $removedOk = $true
+    if (Test-Path -LiteralPath "$backup.created" -PathType Leaf) {
+        Remove-CreatedFiles $backup $dir $strictHashMatch ([ref]$removedOk)
+    } else {
+        foreach ($rel in @($createdRel)) {
+            $path = Get-SafeInstallChildPath $dir $rel
+            if (-not $path) { continue }
             if (Test-Path -LiteralPath $path -PathType Leaf) {
-                Flag 'ROLLBACK_FAILED' "could not remove $rel, created by the failed update"
+                Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+                if (Test-Path -LiteralPath $path -PathType Leaf) {
+                    Flag 'ROLLBACK_FAILED' "could not remove $rel, created by the failed update"
+                    $removedOk = $false
+                } else {
+                    Remove-EmptyParentDirs $dir $path
+                }
             }
         }
     }
@@ -212,10 +355,38 @@ function Restore-FailedApply($backup, $dir, $createdRel) {
         Copy-Tree $backup $dir
     } catch {
         Flag 'ROLLBACK_FAILED' "could not fully restore $backup`: $($_.Exception.Message)"
-        return $false
+        return
+    }
+    # a leftover new-version file keeps the backup live, so a later rollback can retry
+    if (-not $removedOk) { return }
+    if (Test-Path -LiteralPath "$backup.inflight" -PathType Leaf) {
+        Remove-Item -LiteralPath "$backup.inflight" -Force -ErrorAction SilentlyContinue
     }
     Set-Content -LiteralPath "$backup.restored" -Value 'restored' -ErrorAction SilentlyContinue
-    return $true
+    $Restored.Value = $true
+}
+
+function Recover-InterruptedUpdate($dir, $taskDirs, [ref]$Ok) {
+    $Ok.Value = $true
+    $bdir = Join-Path $dir $BackupRoot
+    if (-not (Test-Path -LiteralPath $bdir -PathType Container)) { return }
+    $markers = @(Get-ChildItem -LiteralPath $bdir -Filter '*.inflight' -File -Force -ErrorAction SilentlyContinue)
+    if ($markers.Count -eq 0) { return }
+    $stop = Stop-Neuron $dir $taskDirs
+    if ($stop -eq 'needs-admin') { Flag 'CANNOT_STOP' 'neuron is running elevated and could not be stopped to recover an interrupted update'; $Ok.Value = $false; return }
+    if ($stop -eq 'unknown') { Flag 'STOP_UNCONFIRMED' 'a neuron process is still running and its location cannot be read'; $Ok.Value = $false; return }
+    foreach ($marker in $markers) {
+        $backupPath = $marker.FullName -replace '\.inflight$', ''
+        if (-not (Test-Path -LiteralPath $backupPath -PathType Container)) {
+            Flag 'ROLLBACK_FAILED' "interrupted update backup $backupPath is missing"
+            $Ok.Value = $false
+            return
+        }
+        $restoredOk = $false
+        Restore-FailedApply $backupPath $dir @() $false ([ref]$restoredOk)
+        if (-not $restoredOk) { $Ok.Value = $false; return }
+        Flag 'RECOVERED_INTERRUPTED_UPDATE' "restored backup from $backupPath after an interrupted update"
+    }
 }
 
 function Get-ZipEntrySha256($zipPath, $leafName) {
@@ -679,6 +850,10 @@ if ($Action -eq 'rollback') {
         Flag 'INSTALLER_ROLLBACK_REQUIRED' 'this copy is managed by Windows Setup; reinstall the wanted setup version so its uninstall and broker lifecycle stay consistent'
         Finish 'blocked'
     }
+    if (-not (Test-Writable $InstallDir)) { Flag 'NOT_WRITABLE' 'cannot write to the install folder'; Finish 'needs-admin' }
+    $lockOk = $false
+    Acquire-UpdateLock $InstallDir ([ref]$lockOk)
+    if (-not $lockOk) { Finish 'blocked' }
     $bdir = Join-Path $InstallDir $BackupRoot
     $backups = @(Get-ChildItem -LiteralPath $bdir -Directory -Force -ErrorAction SilentlyContinue)
     $consumed = 0
@@ -707,13 +882,14 @@ if ($Action -eq 'rollback') {
     }
     $latest = $latest[0]
     Say 'restoring' $latest.Path
-    if (-not (Test-Writable $InstallDir)) { Flag 'NOT_WRITABLE' 'cannot write to the install folder'; Finish 'needs-admin' }
     $wasRunning = Test-Running $InstallDir
     $stop = Stop-Neuron $InstallDir $taskDirs
     if ($stop -eq 'needs-admin') { Flag 'CANNOT_STOP' 'neuron is running and could not be stopped from this shell'; Finish 'needs-admin' }
     if ($stop -eq 'unknown') { Flag 'STOP_UNCONFIRMED' 'a neuron process is still running and its location cannot be read. Ask the user to quit neuron from the tray, then rerun.'; Finish 'blocked' }
-    Copy-Tree $latest.Path $InstallDir
-    Set-Content -LiteralPath ($latest.Path + '.restored') -Value 'restored'
+    $isInflight = Test-Path -LiteralPath ($latest.Path + '.inflight') -PathType Leaf
+    $restoredOk = $false
+    Restore-FailedApply $latest.Path $InstallDir @() (-not $isInflight) ([ref]$restoredOk)
+    if (-not $restoredOk) { Finish 'error' }
     Say 'installed_version' (Get-InstalledVersion $InstallDir)
     if ($wasRunning -and -not $NoRelaunch) { Start-Neuron $InstallDir $taskDirs }
     Finish 'rolled-back'
@@ -925,6 +1101,12 @@ if (-not (Test-Writable $InstallDir)) {
     Flag 'NOT_WRITABLE' "cannot write to $InstallDir. Use a per-user folder such as $DefaultDir."
     Finish 'needs-admin'
 }
+$lockOk = $false
+Acquire-UpdateLock $InstallDir ([ref]$lockOk)
+if (-not $lockOk) { Finish 'blocked' }
+$recoveredOk = $false
+Recover-InterruptedUpdate $InstallDir $taskDirs ([ref]$recoveredOk)
+if (-not $recoveredOk) { Finish 'error' }
 
 $wasRunning = $false
 $backup = $null
@@ -952,6 +1134,8 @@ if ($installed) {
             $createdRel += $rel
         }
     }
+    Write-CreatedManifest $backup $payloadDir $createdRel
+    [IO.File]::WriteAllText("$backup.inflight", 'inflight', [Text.UTF8Encoding]::new($false))
     Say 'backup' $backup
     $n = @(Get-ChildItem -Path (Join-Path $InstallDir $BackupRoot) -Directory).Count
     if ($n -gt 3) { Flag 'OLD_BACKUPS' "$n update backups are kept in $BackupRoot. Older ones can be deleted if the user wants the space." }
@@ -961,7 +1145,11 @@ try {
     Copy-Tree $payloadDir $InstallDir
 } catch {
     Flag 'COPY_FAILED' $_.Exception.Message
-    if ($backup -and (Restore-FailedApply $backup $InstallDir $createdRel)) { Say 'restored_from' $backup }
+    if ($backup) {
+        $restoredOk = $false
+        Restore-FailedApply $backup $InstallDir $createdRel $false ([ref]$restoredOk)
+        if ($restoredOk) { Say 'restored_from' $backup }
+    }
     Finish 'error'
 }
 
@@ -970,13 +1158,24 @@ $after = Get-InstalledVersion $InstallDir
 Say 'installed_version' $after
 if ($newVersion -and $after -ne $newVersion) {
     Flag 'VERIFY_FAILED' "expected $newVersion after install, found $after"
-    if ($backup -and (Restore-FailedApply $backup $InstallDir $createdRel)) { Say 'restored_from' $backup }
+    if ($backup) {
+        $restoredOk = $false
+        Restore-FailedApply $backup $InstallDir $createdRel $false ([ref]$restoredOk)
+        if ($restoredOk) { Say 'restored_from' $backup }
+    }
     Finish 'error'
 }
+if ($backup -and (Test-Path -LiteralPath "$backup.inflight" -PathType Leaf)) {
+    Remove-Item -LiteralPath "$backup.inflight" -Force -ErrorAction SilentlyContinue
+}
 $ErrorActionPreference = 'Continue'
-$cliOut = & (Join-Path $InstallDir 'neuron.exe') --version 2>$null | Out-String
+$cliExe = Join-Path $InstallDir 'neuron.exe'
+$cliOut = ''
+if (Test-Path -LiteralPath $cliExe -PathType Leaf) {
+    try { $cliOut = & $cliExe --version 2>$null | Out-String } catch { $cliOut = '' }
+}
 Say 'cli_reports' $cliOut.Trim()
-if ($newVersion -and (Parse-Version $cliOut) -ne (Parse-Version $newVersion)) {
+if ($cliOut.Trim() -and $newVersion -and (Parse-Version $cliOut) -ne (Parse-Version $newVersion)) {
     Flag 'CLI_VERSION_MISMATCH' "neuron.exe reports '$($cliOut.Trim())' but SOURCE.txt says $newVersion"
 }
 

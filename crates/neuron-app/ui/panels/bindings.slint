@@ -52,7 +52,7 @@ component PocketCardEl inherits Rectangle {
             if !p.filled : Text {
                 text: "empty";
                 color: Theme.text-faint;
-                font-family: Theme.mono;
+                font-family: Theme.face;
                 font-size: Theme.fs-small;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -63,7 +63,7 @@ component PocketCardEl inherits Rectangle {
             Text {
                 text: p.name == "" ? "(default)" : p.name;
                 color: Theme.text;
-                font-family: Theme.mono;
+                font-family: Theme.face;
                 font-size: Theme.fs-small;
                 font-weight: 700;
                 overflow: elide;
@@ -73,7 +73,7 @@ component PocketCardEl inherits Rectangle {
                 width: 36px; height: 18px; border-radius: Theme.radius-sm;
                 background: root.forget-armed ? Theme.danger : forget-hit.has-hover ? Theme.well : transparent;
                 border-width: Theme.hair; border-color: root.forget-armed ? Theme.danger : Theme.line;
-                Text { text: root.forget-armed ? "sure?" : "×"; color: root.forget-armed ? Theme.danger.darker(0.9) : forget-hit.has-hover ? Theme.danger : Theme.text-faint; font-family: Theme.mono; font-size: Theme.fs-small; horizontal-alignment: center; vertical-alignment: center; }
+                Text { text: root.forget-armed ? "sure?" : "×"; color: root.forget-armed ? Theme.danger.darker(0.9) : forget-hit.has-hover ? Theme.danger : Theme.text-faint; font-family: Theme.face; font-size: Theme.fs-small; horizontal-alignment: center; vertical-alignment: center; }
                 forget-hit := TouchArea {
                     mouse-cursor: MouseCursor.pointer;
                     clicked => {
@@ -96,7 +96,7 @@ component PocketCardEl inherits Rectangle {
         Text {
             text: p.summary;
             color: Theme.text-faint;
-            font-family: Theme.mono;
+            font-family: Theme.face;
             font-size: Theme.fs-small;
             overflow: elide;
         }
@@ -141,7 +141,7 @@ component MacroCardEl inherits Rectangle {
             Text {
                 text: root.c.name;
                 color: root.current ? Theme.accent : Theme.text;
-                font-family: Theme.mono;
+                font-family: Theme.face;
                 font-weight: 700;
                 font-size: Theme.fs-body;
                 horizontal-stretch: 1;
@@ -212,7 +212,7 @@ component MacroCardEl inherits Rectangle {
                     // font (renders blank). Matches the guide-popup X.
                     text: "\u{00d7}";
                     color: root.armed ? Theme.danger.darker(0.9) : (xta.has-hover ? Theme.danger : Theme.text-faint);
-                    font-family: Theme.mono;
+                    font-family: Theme.face;
                     font-size: Theme.fs-data;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -341,7 +341,7 @@ component WireEditor inherits Card {
                         // 16px is a DELIBERATE exception to the type scale — the wire arrow is sized as a
                         // circuit glyph (the visible JOIN between the two ends), not body text, so it reads
                         // one notch bigger than any fs- token would set it.
-                        font-family: Theme.mono; font-size: 16px; font-weight: 700;
+                        font-family: Theme.face; font-size: 16px; font-weight: 700;
                         horizontal-alignment: center; vertical-alignment: center;
                         animate color { duration: Theme.settle; }
                     }
@@ -356,6 +356,37 @@ component WireEditor inherits Card {
                 picker := ActionPicker {}
             }
         }
+        // where a new bind lives while a profile is active: that profile, or every profile
+        if !root.editing && State.active-profile != "—" && State.active-profile != "" : HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout { alignment: center; width: 64px; Mono { text: "LIVES ON"; color: Theme.text-dim; } }
+            VerticalLayout {
+                alignment: center;
+                SplitToggle {
+                    options: [State.active-profile, "every profile"];
+                    index: State.bind-every-profile ? 1 : 0;
+                    min-cell: 96px;
+                    picked(i) => { State.bind-every-profile = (i == 1); }
+                }
+            }
+            Rectangle {}
+        }
+        // whether the bound key, click or scroll still reaches the app; letting it through also
+        // names the device exactly, where a blocked one is matched to the mouse in use
+        if State.bind-trigger-ready && State.bind-can-pass : HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout { alignment: center; width: 64px; Mono { text: "ORIGINAL"; color: Theme.text-dim; } }
+            VerticalLayout {
+                alignment: center;
+                SplitToggle {
+                    options: ["blocked", "passes through"];
+                    index: State.bind-pass-through ? 1 : 0;
+                    min-cell: 96px;
+                    picked(i) => { State.bind-pass-through = (i == 1); }
+                }
+            }
+            Rectangle {}
+        }
         // commit — a live readout of the wire (lit when both ends connect) + the key that lays it
         HorizontalLayout {
             spacing: 10px;
@@ -367,7 +398,7 @@ component WireEditor inherits Card {
                         + "  →  " + picker.action-label
                         + (State.action-param != "" ? "  ·  " + State.action-param : "");
                     color: (State.bind-trigger-ready && picker.param-ok) ? Theme.accent-dim : Theme.text-faint;
-                    font-family: Theme.mono; font-size: Theme.fs-small;
+                    font-family: Theme.face; font-size: Theme.fs-small;
                     overflow: elide;
                     animate color { duration: Theme.settle; }
                 }
@@ -409,7 +440,7 @@ component RowGlyph inherits Rectangle {
         color: !root.enabled ? Theme.text-faint
             : root.danger ? (g-ta.has-hover ? Theme.danger : Theme.text-faint)
             : (g-ta.has-hover ? Theme.text : Theme.text-faint);
-        font-family: Theme.mono;
+        font-family: Theme.face;
         font-size: Theme.fs-body;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -470,7 +501,7 @@ component RuleLine inherits Rectangle {
                         : "IN";
                     color: Theme.text-faint;
                     font-size: Theme.fs-small;
-                    font-family: Theme.mono;
+                    font-family: Theme.face;
                     font-weight: 700;
                     horizontal-alignment: center;
                 }
@@ -491,7 +522,7 @@ component RuleLine inherits Rectangle {
                 if root.r.emblem == "" : Text {
                     text: root.r.trigger;
                     color: Theme.text;
-                    font-size: Theme.fs-body; font-family: Theme.mono; font-weight: 600;
+                    font-size: Theme.fs-body; font-family: Theme.face; font-weight: 600;
                     vertical-alignment: center;
                     overflow: elide;
                 }
@@ -502,7 +533,7 @@ component RuleLine inherits Rectangle {
                     Text {
                         text: root.r.control;
                         color: Theme.text;
-                        font-size: Theme.fs-body; font-family: Theme.mono; font-weight: 600;
+                        font-size: Theme.fs-body; font-family: Theme.face; font-weight: 600;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -552,7 +583,7 @@ component RuleLine inherits Rectangle {
                 Text {
                     text: root.r.action;
                     color: Theme.text;
-                    font-size: Theme.fs-body; font-family: Theme.mono;
+                    font-size: Theme.fs-body; font-family: Theme.face;
                     vertical-alignment: center;
                     overflow: elide;
                 }
@@ -563,10 +594,12 @@ component RuleLine inherits Rectangle {
         // at rest, brighten on hover) + a delete; toml rows say where they live instead. Sized for the
         // WIDER (removable) state so the right edge never goes ragged between the two.
         Rectangle {
-            width: 100px;
+            width: 132px;
             if root.r.removable : HorizontalLayout {
                 alignment: end;
                 spacing: 2px;
+                // live on every profile, not only the active one
+                if root.r.every : VerticalLayout { alignment: center; Pill { text: "ALL"; tint: Theme.text-faint; } }
                 // ↑ dead on the first editable row, ↓ dead on the last — a boundary move reads gated.
                 VerticalLayout { alignment: center; RowGlyph { glyph: "\u{2191}"; enabled: root.can-up; clicked => { root.reorder(-1); } } }   // ↑
                 VerticalLayout { alignment: center; RowGlyph { glyph: "\u{2193}"; enabled: root.can-down; clicked => { root.reorder(1); } } }    // ↓
@@ -646,8 +679,9 @@ component RuleList inherits VerticalLayout {
     for source in root.indices : VerticalLayout {
         if !(State.editing-rule == source && State.editing-rule-hyper == root.hyper) : RuleLine {
             r: root.rules[source];
-            can-up: root.query == "" && source > root.first-removable;
-            can-down: root.query == "" && source < root.rules.length - 1;
+            // a row moves only among the binds of its own store (this profile, or every profile)
+            can-up: root.query == "" && source > root.first-removable && root.rules[source - 1].every == root.rules[source].every;
+            can-down: root.query == "" && source < root.rules.length - 1 && root.rules[source + 1].every == root.rules[source].every;
             remove => { root.remove(source); }
             edit => { State.begin-edit-rule(source, root.hyper); }
             reorder(dir) => { root.reorder(source, dir); }
@@ -675,7 +709,7 @@ component KindIcon inherits Text {
         : root.kind == "raw" ? "\u{2039}/\u{203a}" // ‹/›
         : "";
     color: root.accent ? Theme.accent : Theme.text-dim;
-    font-family: Theme.mono;
+    font-family: Theme.face;
     font-size: Theme.fs-data;
     font-weight: 700;
     horizontal-alignment: center;
@@ -699,7 +733,7 @@ component AddChip inherits Rectangle {
     chip-lbl := Text {
         text: root.label;
         color: chip-ta.has-hover ? Theme.text : Theme.text-mid;
-        font-family: Theme.mono;
+        font-family: Theme.face;
         font-size: Theme.fs-small;
         font-weight: 700;
         letter-spacing: Theme.track-1;
@@ -858,7 +892,7 @@ component MacroBlockEl inherits Rectangle {
                     Text {
                         text: root.b.verb;
                         color: root.is-ask ? Theme.accent : Theme.text-mid;
-                        font-family: Theme.mono;
+                        font-family: Theme.face;
                         font-size: Theme.fs-body;
                         font-weight: 700;
                         letter-spacing: Theme.track-1;
@@ -891,7 +925,7 @@ component MacroBlockEl inherits Rectangle {
                     Text {
                         text: root.b.value == "" ? "(empty)" : root.b.value;
                         color: Theme.text-mid;
-                        font-family: Theme.mono;
+                        font-family: Theme.face;
                         font-size: Theme.fs-data;
                         wrap: word-wrap;
                     }
@@ -901,7 +935,7 @@ component MacroBlockEl inherits Rectangle {
                     Text {
                         text: "edit in code view";
                         color: Theme.text-faint;
-                        font-family: Theme.mono;
+                        font-family: Theme.face;
                         font-size: Theme.fs-small;
                         vertical-alignment: center;
                     }
@@ -933,7 +967,7 @@ component MacroBlockEl inherits Rectangle {
                     Text {
                         text: root.is-yes ? "if yes" : "if no";
                         color: root.is-yes ? Theme.accent : Theme.text-dim;
-                        font-family: Theme.mono;
+                        font-family: Theme.face;
                         font-size: Theme.fs-small;
                         font-weight: 700;
                         letter-spacing: Theme.track-2;
@@ -973,7 +1007,7 @@ component MacroBlockEl inherits Rectangle {
                         text: "+";
                         color: root.empty-cta ? Theme.text
                             : (add-ta.has-hover ? Theme.text-mid : Theme.text-faint);
-                        font-family: Theme.mono;
+                        font-family: Theme.face;
                         font-size: root.empty-cta ? Theme.fs-data : Theme.fs-body;
                         font-weight: 700;
                         vertical-alignment: center;
@@ -982,7 +1016,7 @@ component MacroBlockEl inherits Rectangle {
                         text: root.empty-cta ? "add your first step" : "add a step";
                         color: root.empty-cta ? Theme.text
                             : (add-ta.has-hover ? Theme.text-mid : Theme.text-faint);
-                        font-family: Theme.mono;
+                        font-family: Theme.face;
                         font-size: root.empty-cta ? Theme.fs-body : Theme.fs-small;
                         font-weight: root.empty-cta ? 700 : 400;
                         letter-spacing: Theme.track-1;
@@ -1056,7 +1090,7 @@ export component BindingsPanel inherits VerticalLayout {
         : State.hypershift-mode == "smart" ? 2 : 3;
     // THE LAYER FLIP — author one layer at a time (0 = base, 1 = hypershift), WEAVE-style.
     property <int> view-layer: 0;
-    property <bool> add-open: false;     // the inline "+ bind a control" expander
+    property <bool> add-open <=> State.bind-add-open;   // the inline "+ bind a control" expander
     property <bool> feel-open: false;    // the tucked-away feel/forgiveness sliders
     // HYPERSHIFT, the WEAVE-lean way — opt-in, config tucked.
     property <bool> hyper-open: false;    // the user explicitly opened the HyperShift editor
@@ -1112,8 +1146,8 @@ export component BindingsPanel inherits VerticalLayout {
                     animate border-color, background { duration: Theme.quick; }
                     HorizontalLayout {
                         padding-left: 13px; padding-right: 13px; spacing: 8px;
-                        VerticalLayout { alignment: center; Text { text: "HyperShift \u{00b7} a second layer, held"; color: ctata.has-hover ? Theme.text : Theme.text-mid; font-family: Theme.mono; font-size: Theme.fs-small; font-weight: 700; letter-spacing: Theme.track-3; vertical-alignment: center; animate color { duration: Theme.quick; } } }
-                        VerticalLayout { alignment: center; Text { text: "set up \u{25b8}"; color: ctata.has-hover ? Theme.text-mid : Theme.text-faint; font-family: Theme.mono; font-size: Theme.fs-small; vertical-alignment: center; animate color { duration: Theme.quick; } } }
+                        VerticalLayout { alignment: center; Text { text: "HyperShift \u{00b7} a second layer, held"; color: ctata.has-hover ? Theme.text : Theme.text-mid; font-family: Theme.face; font-size: Theme.fs-small; font-weight: 700; letter-spacing: Theme.track-3; vertical-alignment: center; animate color { duration: Theme.quick; } } }
+                        VerticalLayout { alignment: center; Text { text: "set up \u{25b8}"; color: ctata.has-hover ? Theme.text-mid : Theme.text-faint; font-family: Theme.face; font-size: Theme.fs-small; vertical-alignment: center; animate color { duration: Theme.quick; } } }
                     }
                     // opening the editor also drops the config open — a fresh user lands straight on
                     // the hold-key row (the one thing they MUST set for the layer to ever trigger).
@@ -1142,7 +1176,7 @@ export component BindingsPanel inherits VerticalLayout {
                         Rectangle {
                             HorizontalLayout {
                                 padding-left: 13px; padding-right: 12px; spacing: 7px;
-                                VerticalLayout { alignment: center; Text { text: "HyperShift"; color: Theme.text-mid; font-family: Theme.mono; font-size: Theme.fs-small; font-weight: 700; letter-spacing: Theme.track-3; vertical-alignment: center; } }
+                                VerticalLayout { alignment: center; Text { text: "HyperShift"; color: Theme.text-mid; font-family: Theme.face; font-size: Theme.fs-small; font-weight: 700; letter-spacing: Theme.track-3; vertical-alignment: center; } }
                             }
                         }
                         Rectangle { width: Theme.hair; background: Theme.line; }
@@ -1155,7 +1189,7 @@ export component BindingsPanel inherits VerticalLayout {
                                 Text {
                                     text: "base";
                                     color: root.view-layer == 0 ? Theme.accent : (bflip.has-hover ? Theme.text-mid : Theme.text-dim);
-                                    font-family: Theme.mono; font-size: Theme.fs-small;
+                                    font-family: Theme.face; font-size: Theme.fs-small;
                                     font-weight: root.view-layer == 0 ? 700 : 500;
                                     letter-spacing: Theme.track-4; vertical-alignment: center;
                                 }
@@ -1171,7 +1205,7 @@ export component BindingsPanel inherits VerticalLayout {
                                 Text {
                                     text: "HYPER";
                                     color: root.view-layer == 1 ? Theme.accent : (hflip.has-hover ? Theme.text-mid : Theme.text-dim);
-                                    font-family: Theme.mono; font-size: Theme.fs-small;
+                                    font-family: Theme.face; font-size: Theme.fs-small;
                                     font-weight: root.view-layer == 1 ? 700 : 500;
                                     letter-spacing: Theme.track-4; vertical-alignment: center;
                                 }
@@ -1196,7 +1230,7 @@ export component BindingsPanel inherits VerticalLayout {
                                         color: cog.needs-key ? Theme.warn
                                             : root.config-open ? Theme.accent
                                             : (cogta.has-hover ? Theme.text-mid : Theme.text-dim);
-                                        font-family: Theme.mono; font-size: Theme.fs-small; vertical-alignment: center;
+                                        font-family: Theme.face; font-size: Theme.fs-small; vertical-alignment: center;
                                         animate color { duration: Theme.quick; }
                                     }
                                 }
@@ -1210,7 +1244,7 @@ export component BindingsPanel inherits VerticalLayout {
                             animate background { duration: Theme.quick; }
                             HorizontalLayout {
                                 padding-left: 10px; padding-right: 11px;
-                                VerticalLayout { alignment: center; Text { text: "\u{00d7}"; color: xta.has-hover ? Theme.text : Theme.text-faint; font-family: Theme.mono; font-size: Theme.fs-body; vertical-alignment: center; animate color { duration: Theme.quick; } } }
+                                VerticalLayout { alignment: center; Text { text: "\u{00d7}"; color: xta.has-hover ? Theme.text : Theme.text-faint; font-family: Theme.face; font-size: Theme.fs-body; vertical-alignment: center; animate color { duration: Theme.quick; } } }
                             }
                             xta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.hyper-open = false; root.config-open = false; root.view-layer = 0; root.add-open = false; State.editing-rule = -1; State.reset-rule-view(false); } }
                         }
@@ -1297,7 +1331,7 @@ export component BindingsPanel inherits VerticalLayout {
                                     ftl := Text {
                                         text: (root.feel-open ? "▾ " : "▸ ") + "timing · hold, tap gap, grace";
                                         color: ftog.has-hover ? Theme.text-mid : Theme.text-faint;
-                                        font-family: Theme.mono; font-size: Theme.fs-small; vertical-alignment: center;
+                                        font-family: Theme.face; font-size: Theme.fs-small; vertical-alignment: center;
                                     }
                                 }
                             }
@@ -1376,6 +1410,9 @@ export component BindingsPanel inherits VerticalLayout {
                             // action can never leak into the next fresh bind.
                             clicked => {
                                 State.bind-hypershift = (root.view-layer == 1);
+                                State.bind-every-profile = false;
+                                State.bind-pass-through = false;
+                                State.bind-can-pass = false;
                                 State.bind-trigger-ready = false;
                                 State.bind-trigger-label = "—";
                                 State.bind-trigger-badge.pid = "";
@@ -1388,8 +1425,8 @@ export component BindingsPanel inherits VerticalLayout {
                         }
                         HorizontalLayout {
                             padding-left: 12px; padding-right: 12px; spacing: 8px;
-                            VerticalLayout { alignment: center; Text { text: "+"; color: addta.has-hover ? Theme.text : Theme.text-mid; font-family: Theme.mono; font-size: Theme.fs-body; font-weight: 700; } }
-                            VerticalLayout { alignment: center; Text { text: root.view-layer == 1 ? "bind a control to the HyperShift layer" : "bind a control"; color: addta.has-hover ? Theme.text-mid : Theme.text-faint; font-family: Theme.mono; font-size: Theme.fs-body; } }
+                            VerticalLayout { alignment: center; Text { text: "+"; color: addta.has-hover ? Theme.text : Theme.text-mid; font-family: Theme.face; font-size: Theme.fs-body; font-weight: 700; } }
+                            VerticalLayout { alignment: center; Text { text: root.view-layer == 1 ? "bind a control to the HyperShift layer" : "bind a control"; color: addta.has-hover ? Theme.text-mid : Theme.text-faint; font-family: Theme.face; font-size: Theme.fs-body; } }
                             Rectangle {}
                         }
                     }

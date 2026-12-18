@@ -141,6 +141,12 @@ fn io_error(e: &std::io::Error) -> Error {
     }
 }
 
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        io_error(&e)
+    }
+}
+
 fn net_error(e: &ureq::Error) -> Error {
     match e {
         ureq::Error::StatusCode(code) => Error::Http(*code),
@@ -286,7 +292,10 @@ pub fn asset_for<'a>(ep: &Endpoints, release: &'a LatestRelease, asset: &manifes
 
 /// SHA-256 of a file, lowercase hex.
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
-    let mut f = std::fs::File::open(path)?;
+    sha256_reader(std::fs::File::open(path)?)
+}
+
+pub(super) fn sha256_reader(mut f: impl std::io::Read) -> std::io::Result<String> {
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {

@@ -39,6 +39,11 @@ but code that bypasses them (`subprocess`, `ctypes`, sockets) is not gated. A BO
 invoke a RAW one. `neuron macro mode NAME raw|bound` changes the mode, and so does the Workshop's
 RAW toggle; both edit that header line.
 
+The Workshop allows 30 seconds for an editor-source test, including module code and beacon waits.
+The deadline stops the test's Python process. RAW programs started outside that process can
+continue independently.
+Beacon previews require BOUND source and mock Neuron actions other than the beacon itself.
+
 ## Return values and the arm gate
 
 Helpers marked **gated** do nothing while input is disarmed (SAFE mode, or a Workshop test run).
@@ -105,7 +110,7 @@ All gated. Key names are names like `"f"`, `"enter"`, `"f5"`, `"ctrl"`, `"shift"
 | `scroll(notches)` | positive scrolls up, away from you |
 | `focus(title)` | bring the window with exactly this title to the front |
 | `clipboard_set(s)` | put text on the clipboard |
-| `clipboard_get()` | read clipboard text, or `None`; not gated |
+| `clipboard_get()` | read clipboard text up to a 1 MiB allocation, or `None`; not gated |
 | `sleep(ms)` | wait; not gated |
 | `run(cmd, wait=False)` | RAW only: a BOUND macro that calls it is refused when it is registered. Runs a shell command; with `wait=True` returns `(exit_code, stdout)` |
 
@@ -184,9 +189,9 @@ None of these raise or need input to be armed.
 | `forget(key=None)` | delete one key, or with no key, this macro's whole store |
 | `stored()` | a copy of the whole store as a dict |
 
-RAW keeps it in `%LOCALAPPDATA%\neuron\macro_state\<macro id>.json` (override with
-`NEURON_MACRO_STATE`). BOUND's store is owned by the host but uses the same files, so switching modes
-keeps the data.
+The host stores both modes' values in `%LOCALAPPDATA%\neuron\macro_state\<macro id>.json` on Windows
+(override with `NEURON_MACRO_STATE`). Keys may use up to 1 KiB of UTF-8 and each JSON file up to 2 MiB.
+A rejected write preserves the old file. Mock previews can read the store and leave its contents intact.
 
 ```python
 import neuron
@@ -202,8 +207,9 @@ def macro(ctx):
 `invoke(name, wait=True, **options)` runs another registered macro by its id. The keyword arguments
 become the callee's option values, and it sees the caller's `ctx`.
 
-- With `wait=True` it returns the callee's return value. A call between macros in the same mode
-  returns the Python value itself; a RAW macro calling a BOUND one gets the value back as a string.
+- With `wait=True` it returns the callee's return value. Calls within one warm interpreter return
+  the Python value itself. Calls across interpreters, including calls from editor source tests,
+  receive the value as a string.
 - With `wait=False` it queues the callee on its own worker and returns `None` straight away.
 - It returns `None` when the macro does not exist, raises (the traceback goes to the log), or the
   call chain is more than 16 deep.

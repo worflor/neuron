@@ -115,6 +115,59 @@ pub const MIC_TAP: (u16, u16) = (0xF000, 0x01);
 /// what the hardware reports. Decoded by the keyboard macro reader, labelled by [`control_label`].
 pub const RAZER_MACRO_PAGE: u16 = 0xFF1A;
 
+/// Synthetic page for a mouse's wheel: each notch or tilt is a press and release of one usage, so
+/// a wheel binds like a button. Decoded from Raw Input's `RI_MOUSE_WHEEL` / `RI_MOUSE_HWHEEL`.
+pub const WHEEL_PAGE: u16 = 0xFE3A;
+pub const WHEEL_UP: u16 = 0;
+pub const WHEEL_DOWN: u16 = 1;
+pub const WHEEL_LEFT: u16 = 2;
+pub const WHEEL_RIGHT: u16 = 3;
+
+/// One wheel notch in the units Windows reports (`WHEEL_DELTA`).
+pub const WHEEL_NOTCH: i32 = 120;
+
+/// One wheel axis's travel in whole notches. A high-resolution wheel reports a notch as several
+/// smaller deltas: the remainder carries until it makes a notch, and a change of direction drops it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WheelAccum {
+    rest: i32,
+}
+
+impl WheelAccum {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { rest: 0 }
+    }
+
+    /// Add one event's `delta`; returns the signed number of notches it completes.
+    pub fn add(&mut self, delta: i16) -> i32 {
+        let d = i32::from(delta);
+        if d == 0 {
+            return 0;
+        }
+        if self.rest.signum() == -d.signum() {
+            self.rest = 0;
+        }
+        self.rest += d;
+        let notches = self.rest / WHEEL_NOTCH;
+        self.rest -= notches * WHEEL_NOTCH;
+        notches
+    }
+}
+
+/// The wheel control a movement names: `vertical` for the scroll axis, `delta` its signed amount
+/// (positive is up, or right for a tilt). `None` for zero.
+#[must_use]
+pub fn wheel_usage(vertical: bool, delta: i32) -> Option<u16> {
+    match (vertical, delta.signum()) {
+        (_, 0) => None,
+        (true, 1) => Some(WHEEL_UP),
+        (true, _) => Some(WHEEL_DOWN),
+        (false, 1) => Some(WHEEL_RIGHT),
+        (false, _) => Some(WHEEL_LEFT),
+    }
+}
+
 /// Reserved Keyboard/Keypad identities for legacy generic modifier keys. They are not HID usages;
 /// held-state lookup treats each as a query matching the corresponding left or right usage.
 pub const CONTROL_ANY_SHIFT: u16 = 0xE8;
@@ -324,6 +377,13 @@ pub fn control_label(page: u16, usage: u16) -> String {
         0x07 => kbd_usage_name(usage).map_or_else(|| format!("Key 0x{usage:02X}"), str::to_string),
         0xFF07 => format!("Scancode 0x{usage:03X}"),
         0x09 => format!("Button {usage}"),
+        WHEEL_PAGE => match usage {
+            WHEEL_UP => "Wheel up".to_string(),
+            WHEEL_DOWN => "Wheel down".to_string(),
+            WHEEL_LEFT => "Tilt left".to_string(),
+            WHEEL_RIGHT => "Tilt right".to_string(),
+            _ => format!("Wheel 0x{usage:02X}"),
+        },
         // Razer macro keys: the protocol code → a stable name. M1=0x20.. (EMERGENT: any code the
         // board reports labels itself), FN=0x01, and an unknown code stays bindable as raw hex.
         RAZER_MACRO_PAGE => match usage {
@@ -2215,11 +2275,15 @@ pub fn load_rule_sidecars() -> Vec<Rule> {
     load_rule_sidecars_with(|name| sidecar_is_live(name, &crate::profile::active()))
 }
 
+/// The live sidecars minus the ones the bind page lists as its own editable rows: `gui.rules.toml`
+/// and the active profile's sidecar.
 #[must_use]
-pub fn load_rule_sidecars_except(excluded_file_name: &str) -> Vec<Rule> {
+pub fn load_provenance_sidecars() -> Vec<Rule> {
     let active = crate::profile::active();
+    let own = crate::authoring::BindStore::active_profile()
+        .and_then(|s| s.path().file_name().map(|n| n.to_string_lossy().into_owned()));
     load_rule_sidecars_with(move |name| {
-        name != excluded_file_name && sidecar_is_live(name, &active)
+        name != GUI_RULES_FILE && own.as_deref() != Some(name) && sidecar_is_live(name, &active)
     })
 }
 
@@ -4489,6 +4553,10 @@ pub(crate) mod win {
             let mut hid_paths: std::collections::HashMap<isize, String> = std::collections::HashMap::new();
             // The same for keyboards and mice, whose held state lives in `down_sets`.
             let mut kbm_paths: std::collections::HashMap<isize, String> = std::collections::HashMap::new();
+            let mut wheel_rest: std::collections::HashMap<(String, bool), super::WheelAccum> =
+                std::collections::HashMap::new();
+            // The mouse last reported to the interceptor as active, and when.
+            let mut pointer_seen: (isize, Option<Instant>) = (0, None);
             let analog_epoch = Instant::now();
             let mut down_sets: std::collections::HashMap<String, (super::Stream, Vec<(u16, u16)>)> =
                 std::collections::HashMap::new();
@@ -4830,6 +4898,20 @@ pub(crate) mod win {
                                     RIM_TYPEMOUSE => {
                                         let flags =
                                             ri.data.mouse.Anonymous.Anonymous.usButtonFlags;
+                                        // Any movement, click or scroll that reached the desktop
+                                        // marks its mouse active, so a scroll the hook must
+                                        // attribute goes to the mouse in hand. Plain motion
+                                        // reports on a change of mouse or every 10 ms.
+                                        let now = Instant::now();
+                                        if flags != 0
+                                            || pointer_seen.0 != hdev
+                                            || pointer_seen.1.is_none_or(|at| now.duration_since(at) >= Duration::from_millis(10))
+                                        {
+                                            let path = kbm_paths.get(&hdev).cloned().unwrap_or_else(|| device_path(hdev));
+                                            let raw_pid = u16::from_str_radix(&pid_from_path(&path), 16).unwrap_or(0);
+                                            crate::intercept::on_raw_pointer(raw_pid);
+                                            pointer_seen = (hdev, Some(now));
+                                        }
                                         if flags != 0 {
                                             // (down-bit, up-bit, button number) for buttons 1..=5
                                             const BTN: [(u16, u16, u16); 5] = [
@@ -4890,6 +4972,40 @@ pub(crate) mod win {
                                                     }
                                                 }
                                                 if changed {
+                                                    super::note_held(&path, pid, super::Stream::Pointer, set);
+                                                    on_event(&ControlEvent {
+                                                        pid,
+                                                        stream: super::Stream::Pointer,
+                                                        hits: set.clone(),
+                                                        raw: Vec::new(),
+                                                    });
+                                                }
+                                            }
+                                            // A wheel notch or tilt: one press and release of its
+                                            // wheel control per whole notch. usButtonData is the
+                                            // signed delta.
+                                            const RI_MOUSE_WHEEL: u16 = 0x0400;
+                                            const RI_MOUSE_HWHEEL: u16 = 0x0800;
+                                            let delta = ri.data.mouse.Anonymous.Anonymous.usButtonData as i16;
+                                            let axis = if flags & RI_MOUSE_WHEEL != 0 {
+                                                Some(true)
+                                            } else if flags & RI_MOUSE_HWHEEL != 0 {
+                                                Some(false)
+                                            } else {
+                                                None
+                                            };
+                                            let notches = axis.map_or(0, |vertical| {
+                                                wheel_rest.entry((path.clone(), vertical)).or_default().add(delta)
+                                            });
+                                            let wheel = axis.and_then(|vertical| super::wheel_usage(vertical, notches));
+                                            for usage in std::iter::repeat_n(wheel, notches.unsigned_abs() as usize).flatten() {
+                                                let key = (super::WHEEL_PAGE, usage);
+                                                for down in [true, false] {
+                                                    if down {
+                                                        set.push(key);
+                                                    } else {
+                                                        set.retain(|&k| k != key);
+                                                    }
                                                     super::note_held(&path, pid, super::Stream::Pointer, set);
                                                     on_event(&ControlEvent {
                                                         pid,

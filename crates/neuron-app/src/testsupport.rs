@@ -948,9 +948,8 @@ mod conventions {
         // The ONLY files permitted to open the clipboard directly. Each must ALSO reference the
         // shared guard (checked below) — this is a pure allowlist, no per-site exemption.
         let allowlisted = [
-            crates_dir.join("neuron-core").join("src").join("macros").join("context.rs"),
+            crates_dir.join("neuron-core").join("src").join("clipboard.rs"),
             crates_dir.join("neuron-core").join("src").join("pocket.rs"),
-            crates_dir.join("neuron-core").join("src").join("action.rs"),
         ];
 
         let mut offenders = Vec::new();
@@ -989,6 +988,51 @@ mod conventions {
         );
     }
 
+    #[test]
+    fn every_global_lock_is_bounded_by_global_size() {
+        let root = workspace_root();
+        let crates_dir = root.join("crates");
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&crates_dir).expect("workspace crates directory") {
+            let src = entry.expect("crate entry").path().join("src");
+            if src.is_dir() {
+                collect_rs_files(&src, &mut files);
+            }
+        }
+        let allowlisted = [
+            crates_dir.join("neuron-core").join("src").join("clipboard.rs"),
+            crates_dir.join("neuron-core").join("src").join("pocket.rs"),
+        ];
+        let mut offenders = Vec::new();
+        for file in &files {
+            let Ok(content) = std::fs::read_to_string(file) else {
+                continue;
+            };
+            let production = strip_test_region(&content);
+            if !production.contains("GlobalLock(") {
+                continue;
+            }
+            if !allowlisted.contains(file) {
+                offenders.push(format!(
+                    "{} calls GlobalLock( outside the clipboard/pocket allowlist",
+                    file.display()
+                ));
+                continue;
+            }
+            if !production.contains("GlobalSize(") {
+                offenders.push(format!(
+                    "{} calls GlobalLock( without referencing GlobalSize( to bound the read",
+                    file.display()
+                ));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "every GlobalLock critical section must bound memory reads with GlobalSize:\n{}",
+            offenders.join("\n")
+        );
+    }
+
     // ── convention regression: every synthesized input call is arm-gated ────────────────────────
     //
     // All Windows synthesis, including intercept replay and teleport's foreground whisper,
@@ -1002,7 +1046,7 @@ mod conventions {
     #[test]
     fn no_file_parse_falls_back_to_a_default_unseen() {
         const READ_ONLY: &[(&str, &str)] = &[
-            ("authoring.rs", "fn load_gui_rules"), // display only; every mutator uses try_load_gui_rules
+            ("authoring.rs", "fn load_rules_in"), // display only; every mutator uses try_load_rules_in
             ("setup.rs", "fn badges_table"),        // dump only; nothing saves from it
         ];
         let root = workspace_root();

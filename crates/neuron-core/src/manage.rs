@@ -391,6 +391,7 @@ pub const APP_PREF_KINDS: &[(&str, &str)] = &[
     ("ui_accent", "string"),
     ("weave_accent", "string"),
     ("weave_material", "string"),
+    ("typeface", "string"),
     ("picker_v2", "bool"),
     ("picker_journal", "bool"),
     ("roll_mode", "string"),
@@ -522,6 +523,7 @@ pub fn parse_pref_value(key: &str, raw: &str) -> Result<toml::Value, String> {
             one_of(key, s, &["off", "top-left", "top-right", "bottom-left", "bottom-right", "inline", "custom"])?;
         }
         ("notif_stack", toml::Value::String(s)) => one_of(key, s, &["stack", "latest", "digest"])?,
+        ("typeface", toml::Value::String(s)) => one_of(key, s, &["common", "classic"])?,
         ("notif_sound", toml::Value::String(s)) => one_of(key, s, &["pulse", "warm", "glass"])?,
         ("host_chroma_paint_mode" | "host_openrgb_paint_mode", toml::Value::String(s)) => {
             one_of(key, s, &["replace", "merge", "boost", "tint"])?;
