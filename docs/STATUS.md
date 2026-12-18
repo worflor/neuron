@@ -8,7 +8,7 @@
 - **Linux:** the app and CLI build from source and haven't run on Razer hardware yet. **macOS:** no backend.
 - **Got different hardware?** press **check** on its row, then **report**, or [collect evidence yourself](reference/COMPATIBILITY-LAB.md#try-it-yourself).
 
-The current downloadable release is [v0.2.3](https://github.com/worflor/neuron/releases/tag/v0.2.3), published 2026-12-13 (Windows and Linux CI passed, and both packages passed checksum, signed-manifest and provenance checks). This page tracks v0.2.3 alongside current `main` ([`CHANGELOG.md`](../CHANGELOG.md)).
+The current downloadable release is [v0.2.4](https://github.com/worflor/neuron/releases/tag/v0.2.4), published 2026-12-18 (Windows and Linux CI passed, and both packages passed checksum, signed-manifest and provenance checks). This page tracks v0.2.4 alongside current `main` ([`CHANGELOG.md`](../CHANGELOG.md)).
 
 The Compatibility Lab inventories a machine's HID collections into a report you can read before sharing; it was checked against 30 collections across six Windows device groups. [How the Lab works](reference/COMPATIBILITY-LAB.md).
 
@@ -77,6 +77,15 @@ got one of these, or something else? press **check** on its row for a read-only 
 For device-write evidence and feature gates, see the [README ledger](../README.md#honesty-proven-gated-absent). Something marked solid breaks? [file it](https://github.com/worflor/neuron/issues) with the device and the steps.
 
 ## Current engineering checks
+
+v0.2.4 (2026-12-18): `./validate.ps1 -Mode full -Locked` passed locally, the Windows release workflow
+passed `validate (full)`, and Windows and Linux CI passed on the tagged commit. Both the installer
+and portable ZIP matched `SHA256SUMS.txt`, `neuron-release verify` accepted the signed manifest,
+and `gh attestation verify` accepted both packages. Local `.\release.ps1` built 0.2.4 and relaunched
+`neuron-app`, and `neuron --version` reported `0.2.4`. Unverified: OpenRGB client mode against a live
+external OpenRGB server, the wired Basilisk V3 (#40) and Logitech HID++ / QMK/VIA (#2) on real hardware,
+the #38 lift-off and capture fixes on a Basilisk V3 X HyperSpeed, and installing the published package
+through Setup or the updater.
 
 v0.2.3 (2026-12-13): `./validate.ps1 -Mode full -Locked` passed locally, the Windows release workflow
 passed `validate (full)`, and Windows and Linux CI passed on the tagged commit. Both the installer
