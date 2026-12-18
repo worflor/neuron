@@ -7251,6 +7251,17 @@ pub fn install(app: &AppWindow) -> SharedRt {
     refresh_ping_kinds(app); // the WHAT-EARNS-A-PING cards, one model off Kind::ALL
     st.set_notif_stack(crate::prefs::notif_stack().into());
 
+    // DPI FLASH COLOUR — seed controls from saved prefs.
+    st.set_dpi_flash_enabled(crate::prefs::dpi_flash_enabled());
+    st.set_dpi_flash_mode(crate::prefs::dpi_flash_mode().into());
+    {
+        let hex = crate::prefs::dpi_flash_color();
+        st.set_dpi_flash_swatch(accent_color(&hex));
+        st.set_dpi_flash_color(hex.into());
+    }
+    st.set_dpi_flash_ms(crate::prefs::dpi_flash_ms() as f32);
+    st.set_dpi_flash_scope(crate::prefs::dpi_flash_scope().into());
+
     // LAST, after the device is selected + every lighting control seeded: restore the selected board's
     // persisted effect/layer stack + fps and RE-APPLY it (start the stream) so it resumes its effect on
     // launch instead of holding its stale last frame. Also flips the save gate on for user edits.
@@ -7966,6 +7977,111 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
                     ),
                     Err(e) => st.set_perf_status(format!("sniper DPI failed: {e}").into()),
                 }
+            }
+        });
+    });
+    bind(app, shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_dpi_flash_enabled(move |v| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_dpi_flash_enabled(v);
+                let st = app.global::<State>();
+                st.set_dpi_flash_enabled(crate::prefs::dpi_flash_enabled());
+                st.set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_dpi_flash_mode(move |mode| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_dpi_flash_mode(mode.as_str());
+                let st = app.global::<State>();
+                st.set_dpi_flash_mode(crate::prefs::dpi_flash_mode().into());
+                st.set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_dpi_flash_color(move |hex| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_dpi_flash_color(hex.as_str());
+                let saved = crate::prefs::dpi_flash_color();
+                let st = app.global::<State>();
+                st.set_dpi_flash_swatch(accent_color(&saved));
+                st.set_dpi_flash_color(saved.into());
+                st.set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_dpi_flash_ms(move |ms| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_dpi_flash_ms(ms.round().max(0.0) as u32);
+                let st = app.global::<State>();
+                st.set_dpi_flash_ms(crate::prefs::dpi_flash_ms() as f32);
+                st.set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_dpi_flash_scope(move |scope| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_dpi_flash_scope(scope.as_str());
+                let st = app.global::<State>();
+                st.set_dpi_flash_scope(crate::prefs::dpi_flash_scope().into());
+                st.set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, shared, |app, sh| {
+        let w = app.as_weak();
+        let sh = sh.clone();
+        app.global::<State>().on_test_dpi_flash(move || {
+            if let Some(app) = w.upgrade() {
+                let st = app.global::<State>();
+                if st.get_writes_paused() || neuron::writes::writes_paused() {
+                    st.set_status_line("writes paused".into());
+                    return;
+                }
+                let target = sh.borrow().rt.target();
+                let dpi = st.get_dpi().round().clamp(100.0, 30_000.0) as u16;
+                let mut stages: Vec<u16> = neuron::feel_intent::get(target.pid)
+                    .map(|i| i.stages)
+                    .unwrap_or_default();
+                if stages.is_empty() {
+                    let nums = st.get_dpi_stage_nums();
+                    use slint::Model;
+                    stages = (0..nums.row_count())
+                        .filter_map(|i| nums.row_data(i))
+                        .map(|v| v.clamp(100, 30_000) as u16)
+                        .collect();
+                }
+                let rgb = crate::prefs::dpi_flash_rgb(
+                    &crate::prefs::dpi_flash_mode(),
+                    &crate::prefs::dpi_flash_color(),
+                    dpi,
+                    &stages,
+                );
+                let ms = crate::prefs::dpi_flash_ms();
+                let dur = std::time::Duration::from_millis(u64::from(ms));
+                let all = crate::prefs::dpi_flash_scope() == "all";
+                let handled = crate::host::flash_dpi_cue(
+                    target.pid,
+                    &target.unit,
+                    (rgb.r, rgb.g, rgb.b),
+                    dur,
+                    all,
+                );
+                if !handled && (!crate::host::active() || !crate::host::owns_surface(target.pid, &target.unit)) {
+                    crate::runtime::flash_dpi_cue_local(target.pid, &target.unit, rgb, dur, all);
+                }
+                st.set_status_line(
+                    format!("DPI flash → #{:02x}{:02x}{:02x} ({ms} ms)", rgb.r, rgb.g, rgb.b).into(),
+                );
             }
         });
     });

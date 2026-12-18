@@ -316,12 +316,41 @@ pub fn run(rx: Receiver<Note>) {
     }
 }
 
+fn trigger_dpi_flash(c: &Confirmation) {
+    if !crate::prefs::dpi_flash_enabled() {
+        return;
+    }
+    let dpi = match c.shape {
+        Shape::Ranged { value, .. } => value.round().clamp(100.0, 30_000.0) as u16,
+        Shape::Discrete { .. } => return,
+    };
+    let (pid, unit) = neuron::confirm::last_dpi_target().unwrap_or((0, String::new()));
+    let stages: Vec<u16> = neuron::feel_intent::get(pid)
+        .map(|i| i.stages)
+        .unwrap_or_default();
+    let rgb = crate::prefs::dpi_flash_rgb(
+        &crate::prefs::dpi_flash_mode(),
+        &crate::prefs::dpi_flash_color(),
+        dpi,
+        &stages,
+    );
+    let dur = Duration::from_millis(u64::from(crate::prefs::dpi_flash_ms()));
+    let all = crate::prefs::dpi_flash_scope() == "all";
+    let handled = crate::host::flash_dpi_cue(pid, &unit, (rgb.r, rgb.g, rgb.b), dur, all);
+    if !handled && (!crate::host::active() || !crate::host::owns_surface(pid, &unit)) {
+        crate::runtime::flash_dpi_cue_local(pid, &unit, rgb, dur, all);
+    }
+}
+
 /// Apply one [`Note`] to the live set: gate + audio + ingest a confirmation, post/coalesce a
 /// persistent ask card, or push an ask to Leave on a clear. (The audio cue fires per confirmation
 /// exactly as before; asks are silent here — the beacon owns the ask's own feedback.)
 fn handle_note(slots: &mut Vec<Slot>, sound: &mut Option<SoundEngine>, music: &mut Music, n: Note) {
     match n {
         Note::Confirm(c) => {
+            if c.kind == Kind::Dpi {
+                trigger_dpi_flash(&c);
+            }
             if let Some(act) = decide(&c) {
                 if act.audio {
                     music.play(&c, sound, act.vol, act.tid);

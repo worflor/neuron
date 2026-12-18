@@ -260,6 +260,20 @@ export global State {
     in-out property <int> lod-lift: 8;                 // lift-off level 2..26 (async mode)
     in-out property <int> lod-land: 8;                 // landing level 1..25 (async mode)
     callback apply-lod-async(int, int);
+    // DPI FLASH COLOUR — brief LED feedback when DPI changes.
+    in-out property <bool> dpi-flash-open: false;
+    in-out property <bool> dpi-flash-enabled: false;
+    in-out property <string> dpi-flash-mode: "stage";  // "stage" | "custom" | "rainbow"
+    in-out property <string> dpi-flash-color: "4af2b0";
+    in-out property <color> dpi-flash-swatch: #4af2b0;
+    in-out property <float> dpi-flash-ms: 450;
+    in-out property <string> dpi-flash-scope: "mouse"; // "mouse" | "all"
+    callback set-dpi-flash-enabled(bool);
+    callback set-dpi-flash-mode(string);
+    callback set-dpi-flash-color(string);
+    callback set-dpi-flash-ms(float);
+    callback set-dpi-flash-scope(string);
+    callback test-dpi-flash();
     in-out property <string> perf-status: "";          // last perf-control result line
 
     // ── Lighting ─────────────────────────────────────────────────────────

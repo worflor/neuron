@@ -50,6 +50,8 @@ pub mod band {
     pub const SESSION: i32 = 10_000;
     /// Explicit user overrides ("hold this color while I hold the key").
     pub const OVERRIDE: i32 = 100_000;
+    /// Short transient cues rendered by Neuron itself (e.g. DPI stage flash).
+    pub const CUE: i32 = 1_000_000;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

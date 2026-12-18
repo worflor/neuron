@@ -1589,6 +1589,112 @@ export component DevicePanel inherits VerticalLayout {
                                     Rectangle { horizontal-stretch: 1; }
                                 }
                             }
+                            if State.sel-can-dpi : VerticalLayout {
+                                spacing: 6px;
+                                Disclosure {
+                                    label: "dpi flash";
+                                    open: State.dpi-flash-open;
+                                    toggled => { State.dpi-flash-open = !State.dpi-flash-open; }
+                                }
+                                Rectangle {
+                                    property <bool> shown: State.dpi-flash-open;
+                                    property <length> target: self.shown ? dpi-flash-body.preferred-height : 0px;
+                                    clip: true;
+                                    min-height: self.target;
+                                    max-height: self.target;
+                                    opacity: self.shown ? 1.0 : 0.0;
+                                    animate min-height, max-height, opacity { duration: Theme.settle; easing: ease-in-out; }
+                                    dpi-flash-body := Card {
+                                        y: 0;
+                                        width: parent.width;
+                                        height: self.preferred-height;
+                                        VerticalLayout {
+                                            padding: 12px;
+                                            spacing: 10px;
+                                            Toggle {
+                                                caption: "flash LEDs on DPI change";
+                                                checked: State.dpi-flash-enabled;
+                                                toggled(v) => { State.set-dpi-flash-enabled(v); }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Mono { text: "colour"; color: Theme.text-faint; }
+                                                SplitToggle {
+                                                    options: ["stage", "custom", "rainbow"];
+                                                    min-cell: 54px;
+                                                    index: State.dpi-flash-mode == "custom" ? 1 : State.dpi-flash-mode == "rainbow" ? 2 : 0;
+                                                    picked(i) => {
+                                                        State.set-dpi-flash-mode(i == 1 ? "custom" : i == 2 ? "rainbow" : "stage");
+                                                    }
+                                                }
+                                                Rectangle { horizontal-stretch: 1; min-width: 0px; }
+                                            }
+                                            if State.dpi-flash-mode == "custom" : HorizontalLayout {
+                                                spacing: 8px;
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    Rectangle {
+                                                        width: 20px; height: 20px;
+                                                        border-radius: Theme.radius-sm;
+                                                        border-width: Theme.hair;
+                                                        border-color: Theme.line;
+                                                        background: State.dpi-flash-swatch;
+                                                    }
+                                                }
+                                                Field {
+                                                    fits: "dddddd";
+                                                    placeholder: "4af2b0";
+                                                    text <=> State.dpi-flash-color;
+                                                    accepted(t) => { State.set-dpi-flash-color(t); }
+                                                }
+                                                Button {
+                                                    text: "apply";
+                                                    clicked => { State.set-dpi-flash-color(State.dpi-flash-color); }
+                                                }
+                                                Rectangle { horizontal-stretch: 1; min-width: 0px; }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Mono { text: "hold"; color: Theme.text-faint; }
+                                                Slider {
+                                                    compact: true;
+                                                    minimum: 100;
+                                                    maximum: 2000;
+                                                    step: 50;
+                                                    value: State.dpi-flash-ms;
+                                                    horizontal-stretch: 1;
+                                                    min-width: 60px;
+                                                    changed(v) => { State.dpi-flash-ms = v; }
+                                                    released(v) => { State.set-dpi-flash-ms(v); }
+                                                }
+                                                Mono {
+                                                    text: round(State.dpi-flash-ms) + " ms";
+                                                    color: Theme.text-mid;
+                                                    min-width: 52px;
+                                                    horizontal-alignment: right;
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Mono { text: "scope"; color: Theme.text-faint; }
+                                                SplitToggle {
+                                                    options: ["mouse", "all"];
+                                                    min-cell: 54px;
+                                                    index: State.dpi-flash-scope == "all" ? 1 : 0;
+                                                    picked(i) => {
+                                                        State.set-dpi-flash-scope(i == 1 ? "all" : "mouse");
+                                                    }
+                                                }
+                                                Rectangle { horizontal-stretch: 1; min-width: 0px; }
+                                                Button {
+                                                    text: "test";
+                                                    clicked => { State.test-dpi-flash(); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             // PERSIST — the onboard-memory toggle, full-width + slim. An IMMEDIATE write
                             // (set-persist), NOT part of the global apply.
                             if State.sel-can-store : FeelTile {

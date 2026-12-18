@@ -74,7 +74,10 @@ struct HostState {
     /// surface key → the app's live base layer + the priority band it's pinned
     /// at (which follows the "who wins" policy; tracked so a live policy flip
     /// re-pins rather than silently keeping the old band).
+    /// Priority band + base layer map.
     base: HashMap<String, BaseLayer>,
+    /// Transient cue layers (band::CUE, owned by `base_owner`) cleared on replace/teardown.
+    cue_layers: Vec<LayerId>,
     /// External-paint policy for the CHROMA faces (REST + native SHM), fed by the "chroma games"
     /// settings lane. Separate from `openrgb_policy` so games and tools can blend differently.
     chroma_policy: Arc<PaintPolicy>,
@@ -1225,6 +1228,7 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
         bridge,
         base_owner,
         base: HashMap::new(),
+        cue_layers: Vec::new(),
         chroma_policy,
         openrgb_policy,
         chroma_native_error,
@@ -1779,6 +1783,108 @@ pub fn clear_all_lighting() {
     for (_key, b) in s.base.drain() {
         if let Some(layer) = b.layer { h.release(layer); }
     }
+    for layer in s.cue_layers.drain(..) {
+        h.release(layer);
+    }
+}
+
+#[derive(Clone)]
+struct FadeCue {
+    rgb: neuron_host::arbiter::Rgb,
+    leds: usize,
+    started: Instant,
+    duration: Duration,
+    alpha_now: f32,
+}
+
+impl FadeCue {
+    fn new(rgb: neuron_host::arbiter::Rgb, leds: usize, started: Instant, duration: Duration) -> Self {
+        Self {
+            rgb,
+            leds,
+            started,
+            duration: duration.max(Duration::from_millis(1)),
+            alpha_now: 1.0,
+        }
+    }
+
+    fn eval_alpha(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started).as_secs_f32();
+        let total = self.duration.as_secs_f32().max(0.001);
+        let t = (elapsed / total).clamp(0.0, 1.0);
+        if t <= 0.55 {
+            1.0
+        } else {
+            (1.0 - (t - 0.55) / 0.45).clamp(0.0, 1.0)
+        }
+    }
+}
+
+impl neuron_host::arbiter::LiveContent for FadeCue {
+    fn render(&mut self, now: Instant) -> Vec<Option<neuron_host::arbiter::Rgb>> {
+        self.alpha_now = self.eval_alpha(now);
+        vec![Some(self.rgb); self.leds]
+    }
+
+    fn boxed_clone(&self) -> Box<dyn neuron_host::arbiter::LiveContent> {
+        Box::new(self.clone())
+    }
+
+    fn alpha(&self) -> f32 {
+        self.alpha_now
+    }
+}
+
+/// Briefly pulse target host surfaces with `rgb` at `band::CUE` under `base_owner` (never flagged
+/// as a foreign app in `board_owner`). Returns `true` when the host is active and claimed at
+/// least one surface.
+pub fn flash_dpi_cue(
+    pid: u16,
+    unit: &str,
+    rgb: (u8, u8, u8),
+    duration: Duration,
+    all_surfaces: bool,
+) -> bool {
+    if neuron::writes::writes_paused() {
+        return false;
+    }
+    let mut g = guard();
+    let Some(s) = g.as_mut() else { return false };
+    let mut h = s.handle.clone();
+    for old in s.cue_layers.drain(..) {
+        h.release(old);
+    }
+    let all = h.surfaces();
+    let target_keys: Vec<String> = if all_surfaces {
+        all.iter().map(|i| i.key.clone()).collect()
+    } else if pid != 0 || !unit.is_empty() {
+        surface_keys(&s.bridge, pid, unit)
+    } else {
+        Vec::new()
+    };
+    if target_keys.is_empty() {
+        return false;
+    }
+    let now = Instant::now();
+    let duration = duration.clamp(Duration::from_millis(100), Duration::from_secs(3));
+    let color = neuron_host::arbiter::Rgb(rgb.0, rgb.1, rgb.2);
+    for key in target_keys {
+        let Some(leds) = all.iter().find(|i| i.key == key).map(|i| i.leds).filter(|n| *n > 0) else {
+            continue;
+        };
+        let content = Content::Live(Box::new(FadeCue::new(color, leds, now, duration)));
+        if let Some(id) = h.claim(
+            &key,
+            s.base_owner,
+            band::CUE,
+            LeaseSpec::Ttl(duration),
+            content,
+            now,
+        ) {
+            s.cue_layers.push(id);
+        }
+    }
+    !s.cue_layers.is_empty()
 }
 
 /// Includes pending base claims so a safety stop also cancels their recovery intent.
@@ -1946,5 +2052,21 @@ mod tests {
         assert!(!shm_game_activated(Some(42), Some(42)));
         assert!(!shm_game_activated(Some(42), None));
         assert!(!shm_game_activated(None, None));
+    }
+
+    #[test]
+    fn fade_cue_outranks_override_and_fades_out() {
+        use neuron_host::arbiter::LiveContent;
+        const { assert!(band::CUE > band::OVERRIDE) };
+        let t0 = Instant::now();
+        let dur = Duration::from_millis(1000);
+        let mut cue = FadeCue::new(neuron_host::arbiter::Rgb(10, 20, 30), 2, t0, dur);
+        let px = cue.render(t0 + Duration::from_millis(400));
+        assert_eq!(px.len(), 2);
+        assert!((cue.alpha() - 1.0).abs() < 1e-4, "holds opaque during initial window");
+        cue.render(t0 + Duration::from_millis(775));
+        assert!(cue.alpha() > 0.3 && cue.alpha() < 0.7, "fades smoothly after hold: {}", cue.alpha());
+        cue.render(t0 + Duration::from_millis(1000));
+        assert!(cue.alpha().abs() < 1e-4, "reaches zero at duration end");
     }
 }

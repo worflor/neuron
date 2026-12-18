@@ -265,6 +265,21 @@ pub struct Prefs {
     /// env var, when set, overrides this (a dev/headless escape hatch).
     #[serde(default)]
     pub host_obs_password: String,
+    /// Briefly flash LEDs with a colour cue when DPI changes (default OFF).
+    #[serde(default)]
+    pub dpi_flash_enabled: bool,
+    /// DPI flash colour source: "stage" (stage palette / log-DPI), "custom" (fixed hex), or "rainbow".
+    #[serde(default = "default_dpi_flash_mode")]
+    pub dpi_flash_mode: String,
+    /// Custom DPI flash hex colour (bare RRGGBB, no '#').
+    #[serde(default = "default_accent")]
+    pub dpi_flash_color: String,
+    /// DPI flash duration in milliseconds (clamped 100..=3000).
+    #[serde(default = "default_dpi_flash_ms")]
+    pub dpi_flash_ms: u32,
+    /// DPI flash target scope: "mouse" (changed mouse only) or "all" (every lit device/surface).
+    #[serde(default = "default_dpi_flash_scope")]
+    pub dpi_flash_scope: String,
     /// LIGHTING — the persisted applied effect/layer stack + chosen fps, keyed by device pid (4-digit
     /// hex). Lets each lit board resume its effect across a relaunch. Empty by default; ONLY the
     /// lighting page writes it. Declared LAST: it serialises as `[lighting.<pid>]` sub-tables, and TOML
@@ -312,6 +327,18 @@ fn default_chroma_paint_fade_ms() -> u32 {
 
 fn default_lens_percent() -> u8 {
     100
+}
+
+fn default_dpi_flash_mode() -> String {
+    "stage".to_string()
+}
+
+fn default_dpi_flash_ms() -> u32 {
+    450
+}
+
+fn default_dpi_flash_scope() -> String {
+    "mouse".to_string()
 }
 
 /// Default audio-cue volume — comfortable, not loud.
@@ -450,6 +477,11 @@ impl Default for Prefs {
             host_paint_disabled_devices: Vec::new(),
             host_base_always_wins: false,
             host_obs_password: String::new(),
+            dpi_flash_enabled: false,
+            dpi_flash_mode: default_dpi_flash_mode(),
+            dpi_flash_color: default_accent(),
+            dpi_flash_ms: default_dpi_flash_ms(),
+            dpi_flash_scope: default_dpi_flash_scope(),
             lighting: BTreeMap::new(),
         }
     }
@@ -550,6 +582,11 @@ impl Prefs {
         salvage!("host_paint_disabled_devices", host_paint_disabled_devices);
         salvage!("host_base_always_wins", host_base_always_wins);
         salvage!("host_obs_password", host_obs_password);
+        salvage!("dpi_flash_enabled", dpi_flash_enabled);
+        salvage!("dpi_flash_mode", dpi_flash_mode);
+        salvage!("dpi_flash_color", dpi_flash_color);
+        salvage!("dpi_flash_ms", dpi_flash_ms);
+        salvage!("dpi_flash_scope", dpi_flash_scope);
         // `lighting` is a per-device map — salvage it board-by-board so one corrupt record drops only
         // itself, not every other saved stack.
         if let Some(v) = table.get("lighting") {
@@ -1325,6 +1362,152 @@ pub fn set_host_base_always_wins(v: bool) -> String {
     }
 }
 
+// ── DPI flash colour cue ──────────────────────────────────────────────────
+
+fn normalize_dpi_flash_mode(mode: &str) -> &'static str {
+    match mode.trim() {
+        "custom" => "custom",
+        "rainbow" => "rainbow",
+        _ => "stage",
+    }
+}
+
+fn normalize_dpi_flash_scope(scope: &str) -> &'static str {
+    match scope.trim() {
+        "all" => "all",
+        _ => "mouse",
+    }
+}
+
+pub fn dpi_flash_enabled() -> bool {
+    Prefs::load_cached().dpi_flash_enabled
+}
+
+pub fn set_dpi_flash_enabled(v: bool) -> String {
+    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut p = Prefs::load();
+    p.dpi_flash_enabled = v;
+    match p.save() {
+        Ok(()) => format!("DPI flash {}", if v { "on" } else { "off" }),
+        Err(e) => format!("save failed: {e}"),
+    }
+}
+
+pub fn dpi_flash_mode() -> String {
+    normalize_dpi_flash_mode(&Prefs::load_cached().dpi_flash_mode).to_string()
+}
+
+pub fn set_dpi_flash_mode(v: &str) -> String {
+    let mode = normalize_dpi_flash_mode(v);
+    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut p = Prefs::load();
+    p.dpi_flash_mode = mode.to_string();
+    match p.save() {
+        Ok(()) => format!("DPI flash colour: {mode}"),
+        Err(e) => format!("save failed: {e}"),
+    }
+}
+
+pub fn dpi_flash_color() -> String {
+    normalize_hex(&Prefs::load_cached().dpi_flash_color)
+}
+
+pub fn set_dpi_flash_color(hex: &str) -> String {
+    let clean = normalize_hex(hex);
+    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut p = Prefs::load();
+    p.dpi_flash_color.clone_from(&clean);
+    match p.save() {
+        Ok(()) => format!("DPI flash colour → #{clean}"),
+        Err(e) => format!("save failed: {e}"),
+    }
+}
+
+pub fn dpi_flash_ms() -> u32 {
+    Prefs::load_cached().dpi_flash_ms.clamp(100, 3000)
+}
+
+pub fn set_dpi_flash_ms(ms: u32) -> String {
+    let clamped = ms.clamp(100, 3000);
+    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut p = Prefs::load();
+    p.dpi_flash_ms = clamped;
+    match p.save() {
+        Ok(()) => format!("DPI flash duration: {clamped} ms"),
+        Err(e) => format!("save failed: {e}"),
+    }
+}
+
+pub fn dpi_flash_scope() -> String {
+    normalize_dpi_flash_scope(&Prefs::load_cached().dpi_flash_scope).to_string()
+}
+
+pub fn set_dpi_flash_scope(v: &str) -> String {
+    let scope = normalize_dpi_flash_scope(v);
+    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut p = Prefs::load();
+    p.dpi_flash_scope = scope.to_string();
+    match p.save() {
+        Ok(()) => format!(
+            "DPI flash scope: {}",
+            if scope == "all" { "all lit devices" } else { "changed mouse" }
+        ),
+        Err(e) => format!("save failed: {e}"),
+    }
+}
+
+/// HSV hue (0..360) with full saturation & value to RGB.
+fn hsv_hue_rgb(deg: f32) -> neuron::lighting::Rgb {
+    let h = deg.rem_euclid(360.0) / 60.0;
+    let x = ((1.0 - (h.rem_euclid(2.0) - 1.0).abs()) * 255.0).round() as u8;
+    match h as u8 {
+        0 => neuron::lighting::Rgb::new(255, x, 0),
+        1 => neuron::lighting::Rgb::new(x, 255, 0),
+        2 => neuron::lighting::Rgb::new(0, 255, x),
+        3 => neuron::lighting::Rgb::new(0, x, 255),
+        4 => neuron::lighting::Rgb::new(x, 0, 255),
+        _ => neuron::lighting::Rgb::new(255, 0, x),
+    }
+}
+
+/// Map `dpi` onto a smooth log-scaled hue in 0..=300° (warm red at low DPI through magenta at high DPI).
+fn log_dpi_rainbow_rgb(dpi: u16) -> neuron::lighting::Rgb {
+    let d = f32::from(dpi.clamp(100, 30_000));
+    let t = ((d / 100.0).ln() / (30_000.0f32 / 100.0).ln()).clamp(0.0, 1.0);
+    hsv_hue_rgb(t * 300.0)
+}
+
+/// Resolve the LED flash colour for a DPI change from mode, custom hex, live DPI, and device stage list.
+#[must_use]
+pub fn dpi_flash_rgb(mode: &str, custom_hex: &str, dpi: u16, stages: &[u16]) -> neuron::lighting::Rgb {
+    const STAGE_PALETTE: [neuron::lighting::Rgb; 5] = [
+        neuron::lighting::Rgb::new(0x2E, 0xF2, 0xD6), // stage 1: cyan
+        neuron::lighting::Rgb::new(0x4A, 0xF2, 0x6B), // stage 2: green
+        neuron::lighting::Rgb::new(0xF5, 0xC5, 0x42), // stage 3: amber
+        neuron::lighting::Rgb::new(0xFF, 0x7A, 0x33), // stage 4: orange
+        neuron::lighting::Rgb::new(0xF0, 0x48, 0xB8), // stage 5: magenta
+    ];
+    match normalize_dpi_flash_mode(mode) {
+        "custom" => {
+            let clean = normalize_hex(custom_hex);
+            neuron::lighting::Rgb::parse(&clean)
+                .unwrap_or_else(|| neuron::lighting::Rgb::new(0x4A, 0xF2, 0xB0))
+        }
+        "rainbow" => log_dpi_rainbow_rgb(dpi),
+        _ => {
+            if let Some((idx, _)) = stages
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, s)| s.abs_diff(dpi))
+            {
+                STAGE_PALETTE[idx % STAGE_PALETTE.len()]
+            } else {
+                log_dpi_rainbow_rgb(dpi)
+            }
+        }
+    }
+}
+
 /// The map key for a device's lighting state — its pid as 4-digit lowercase hex (the same handle the
 /// runtime keys the selected device by). `0` (no device) has no key.
 pub fn light_key(pid: u16) -> String {
@@ -1675,6 +1858,11 @@ mod tests {
             host_paint_disabled_devices: vec!["unit-a".into(), "unit-b".into()],
             host_base_always_wins: !d.host_base_always_wins,
             host_obs_password: "test-pw".into(),
+            dpi_flash_enabled: !d.dpi_flash_enabled,
+            dpi_flash_mode: "custom".into(),
+            dpi_flash_color: "ff5500".into(),
+            dpi_flash_ms: 900,
+            dpi_flash_scope: "all".into(),
             lighting: d.lighting.clone(),
         };
         let body = toml::to_string_pretty(&want).unwrap();
@@ -1930,5 +2118,24 @@ mod tests {
             !start_minimized(),
             "sibling pref must survive the accent write"
         );
+    }
+
+    #[test]
+    fn dpi_flash_rgb_maps_stage_custom_and_rainbow() {
+        use neuron::lighting::Rgb;
+        let stages = [400, 800, 1600, 3200, 6400];
+        let s0 = dpi_flash_rgb("stage", "ffffff", 410, &stages);
+        let s2 = dpi_flash_rgb("stage", "ffffff", 1600, &stages);
+        let s4 = dpi_flash_rgb("stage", "ffffff", 6400, &stages);
+        assert_ne!(s0, s2);
+        assert_ne!(s2, s4);
+
+        assert_eq!(dpi_flash_rgb("custom", "#ff5500", 800, &stages), Rgb::new(0xFF, 0x55, 0x00));
+        assert_eq!(dpi_flash_rgb("custom", "not-hex", 800, &stages), Rgb::new(0x4A, 0xF2, 0xB0));
+
+        let r_low = dpi_flash_rgb("rainbow", "ffffff", 100, &[]);
+        let r_high = dpi_flash_rgb("rainbow", "ffffff", 30_000, &[]);
+        assert_ne!(r_low, r_high);
+        assert_eq!(dpi_flash_rgb("stage", "ffffff", 100, &[]), r_low);
     }
 }

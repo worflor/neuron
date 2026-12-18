@@ -2418,6 +2418,9 @@ mod tests {
 
     #[test]
     fn lod_getter_and_verify_fall_back_from_zero_0b85_to_0b8b() {
+        let _gate = crate::safety::GATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _root = crate::authoring::test_run_root();
         const BASILISK_LOD_PID: u16 = 0xFE07;
         let _ = crate::feel_intent::clear(BASILISK_LOD_PID);
@@ -2448,6 +2451,9 @@ mod tests {
 
     #[test]
     fn reassert_feel_restores_lod_only_when_it_disagrees() {
+        let _gate = crate::safety::GATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _root = crate::authoring::test_run_root();
         const LOD_REASSERT_PID: u16 = 0xFE08;
         let _ = crate::feel_intent::clear(LOD_REASSERT_PID);
@@ -2581,6 +2587,9 @@ mod tests {
         use crate::dpi_origin::Cause;
         const ASLEEP_PID: u16 = 0xFE05;
         const YANKED_PID: u16 = 0xFE06;
+        let _gate = crate::safety::GATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // feel-intent.toml lives in the run root, which other tests repoint while they run.
         let _root = crate::authoring::test_run_root();
         let _ = crate::feel_intent::clear(ASLEEP_PID);

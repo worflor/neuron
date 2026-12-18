@@ -117,6 +117,16 @@ pub struct Confirmation {
 }
 
 static SINK: OnceLock<Mutex<Option<Sender<Confirmation>>>> = OnceLock::new();
+static LAST_DPI_TARGET: Mutex<Option<(u16, String)>> = Mutex::new(None);
+
+/// The most recent device target `(pid, unit)` passed to [`dpi`] or [`dpi_unit`].
+#[must_use]
+pub fn last_dpi_target() -> Option<(u16, String)> {
+    LAST_DPI_TARGET
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
 
 // De-dup baselines for OBSERVED changes (the events a device PUSHES — e.g. an onboard DPI button),
 // kept PER PHYSICAL DEVICE (keyed by USB pid plus stable HID path identity when available). A device double-sends each event AND may echo a
@@ -253,6 +263,9 @@ pub fn emit(c: Confirmation) {
 /// DPI committed to `value` (was `prev`) on device `pid`, on the 100..30000 track.
 pub fn dpi(pid: u16, value: u32, prev: Option<u32>) {
     with_baseline_observed(pid, |b| b.dpi = value); // baseline for THIS device's event de-dup
+    *LAST_DPI_TARGET
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((pid, String::new()));
     emit(Confirmation {
         kind: Kind::Dpi,
         shape: Shape::Ranged {
@@ -271,6 +284,9 @@ pub fn dpi(pid: u16, value: u32, prev: Option<u32>) {
 /// available; that legacy path remains isolated from unit-scoped baselines.
 pub fn dpi_unit(pid: u16, unit: &str, value: u32, prev: Option<u32>) {
     with_baseline_observed_unit(pid, unit, |b| b.dpi = value);
+    *LAST_DPI_TARGET
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((pid, unit.to_string()));
     emit(Confirmation {
         kind: Kind::Dpi,
         shape: Shape::Ranged { value: f64::from(value), min: 100.0, max: 30_000.0, unit: "DPI" },
@@ -774,5 +790,14 @@ mod tests {
         assert_eq!(cards, 2, "each device's real plate cards independently");
         assert_eq!(last_plate(PID_A).as_deref(), Some("12-button"), "A keeps its own readout");
         assert_eq!(last_plate(PID_B).as_deref(), Some("6-button"), "B keeps its own readout");
+    }
+
+    #[test]
+    fn dpi_and_dpi_unit_update_last_dpi_target() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        dpi(0x00B9, 800, None);
+        assert_eq!(last_dpi_target(), Some((0x00B9, String::new())));
+        dpi_unit(0x00B9, "unit-right", 1600, Some(800));
+        assert_eq!(last_dpi_target(), Some((0x00B9, "unit-right".into())));
     }
 }

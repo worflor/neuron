@@ -449,6 +449,11 @@ pub const APP_PREF_KINDS: &[(&str, &str)] = &[
     ("host_paint_disabled_devices", "list"),
     ("host_base_always_wins", "bool"),
     ("host_obs_password", "string"),
+    ("dpi_flash_enabled", "bool"),
+    ("dpi_flash_mode", "string"),
+    ("dpi_flash_color", "string"),
+    ("dpi_flash_ms", "int"),
+    ("dpi_flash_scope", "string"),
     ("lighting", "table"),
 ];
 
@@ -526,12 +531,21 @@ pub fn parse_pref_value(key: &str, raw: &str) -> Result<toml::Value, String> {
         _ => toml::Value::String(raw.to_string()),
     };
     match (key, &value) {
-        ("ui_accent" | "weave_accent", toml::Value::String(s)) => {
+        ("ui_accent" | "weave_accent" | "dpi_flash_color", toml::Value::String(s)) => {
             let hex = s.trim_start_matches('#');
             if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(format!("{key} must be a 6-digit hex colour like 4af2b0"));
             }
             return Ok(toml::Value::String(hex.to_ascii_lowercase()));
+        }
+        ("dpi_flash_mode", toml::Value::String(s)) => {
+            one_of(key, s, &["stage", "custom", "rainbow"])?;
+        }
+        ("dpi_flash_scope", toml::Value::String(s)) => {
+            one_of(key, s, &["mouse", "all"])?;
+        }
+        ("dpi_flash_ms", toml::Value::Integer(i)) if !(100..=3000).contains(i) => {
+            return Err(format!("{key} must be 100-3000"));
         }
         ("notif_placement", toml::Value::String(s)) => {
             one_of(key, s, &["off", "top-left", "top-right", "bottom-left", "bottom-right", "inline", "custom"])?;
