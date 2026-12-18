@@ -454,6 +454,8 @@ pub const APP_PREF_KINDS: &[(&str, &str)] = &[
     ("dpi_flash_color", "string"),
     ("dpi_flash_ms", "int"),
     ("dpi_flash_scope", "string"),
+    ("dpi_flash_brightness", "int"),
+    ("dpi_flash_saturation", "int"),
     ("host_openrgb_client", "bool"),
     ("host_openrgb_client_addr", "string"),
     ("lighting", "table"),
@@ -551,6 +553,12 @@ pub fn parse_pref_value(key: &str, raw: &str) -> Result<toml::Value, String> {
         }
         ("dpi_flash_ms", toml::Value::Integer(i)) if !(100..=3000).contains(i) => {
             return Err(format!("{key} must be 100-3000"));
+        }
+        ("dpi_flash_brightness", toml::Value::Integer(i)) if !(10..=100).contains(i) => {
+            return Err(format!("{key} must be 10-100"));
+        }
+        ("dpi_flash_saturation", toml::Value::Integer(i)) if !(0..=100).contains(i) => {
+            return Err(format!("{key} must be 0-100"));
         }
         ("notif_placement", toml::Value::String(s)) => {
             one_of(key, s, &["off", "top-left", "top-right", "bottom-left", "bottom-right", "inline", "custom"])?;

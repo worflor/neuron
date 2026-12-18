@@ -7292,6 +7292,8 @@ pub fn refresh_app_prefs(app: &AppWindow) {
     }
     st.set_dpi_flash_ms(crate::prefs::dpi_flash_ms() as f32);
     st.set_dpi_flash_scope(crate::prefs::dpi_flash_scope().into());
+    st.set_dpi_flash_brightness(f32::from(crate::prefs::dpi_flash_brightness()));
+    st.set_dpi_flash_saturation(f32::from(crate::prefs::dpi_flash_saturation()));
 }
 
 /// Seed the surfaced perf-control readouts from PERSISTED + DEVICE truth: the idle read-back, the
@@ -8068,6 +8070,28 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
             }
         });
     });
+    bind(app, shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_dpi_flash_brightness(move |pct| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_dpi_flash_brightness(pct.round().clamp(0.0, 255.0) as u8);
+                let st = app.global::<State>();
+                st.set_dpi_flash_brightness(f32::from(crate::prefs::dpi_flash_brightness()));
+                st.set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_dpi_flash_saturation(move |pct| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_dpi_flash_saturation(pct.round().clamp(0.0, 255.0) as u8);
+                let st = app.global::<State>();
+                st.set_dpi_flash_saturation(f32::from(crate::prefs::dpi_flash_saturation()));
+                st.set_status_line(msg.into());
+            }
+        });
+    });
     bind(app, shared, |app, sh| {
         let w = app.as_weak();
         let sh = sh.clone();
@@ -8080,7 +8104,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
                 }
                 let target = sh.borrow().rt.target();
                 let dpi = st.get_dpi().round().clamp(100.0, 30_000.0) as u16;
-                let mut stages: Vec<u16> = neuron::feel_intent::get(target.pid)
+                let mut stages: Vec<u16> = neuron::feel_intent::get_unit(target.pid, &target.unit)
                     .map(|i| i.stages)
                     .unwrap_or_default();
                 if stages.is_empty() {
@@ -8091,28 +8115,19 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
                         .map(|v| v.clamp(100, 30_000) as u16)
                         .collect();
                 }
-                let rgb = crate::prefs::dpi_flash_rgb(
-                    &crate::prefs::dpi_flash_mode(),
-                    &crate::prefs::dpi_flash_color(),
-                    dpi,
-                    &stages,
-                );
-                let ms = crate::prefs::dpi_flash_ms();
-                let dur = std::time::Duration::from_millis(u64::from(ms));
-                let all = crate::prefs::dpi_flash_scope() == "all";
-                let handled = crate::host::flash_dpi_cue(
+                let msg = match crate::notifs::dispatch_dpi_flash(
                     target.pid,
                     &target.unit,
-                    (rgb.r, rgb.g, rgb.b),
-                    dur,
-                    all,
-                );
-                if !handled && (!crate::host::active() || !crate::host::owns_surface(target.pid, &target.unit)) {
-                    crate::runtime::flash_dpi_cue_local(target.pid, &target.unit, rgb, dur, all);
-                }
-                st.set_status_line(
-                    format!("DPI flash → #{:02x}{:02x}{:02x} ({ms} ms)", rgb.r, rgb.g, rgb.b).into(),
-                );
+                    dpi,
+                    &stages,
+                ) {
+                    Some((rgb, ms)) => format!(
+                        "DPI flash → #{:02x}{:02x}{:02x} ({ms} ms)",
+                        rgb.r, rgb.g, rgb.b
+                    ),
+                    None => "DPI flash: no active lit surface".to_string(),
+                };
+                st.set_status_line(msg.into());
             }
         });
     });

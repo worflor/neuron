@@ -135,6 +135,8 @@ pub fn post_macro(id: &str, text: &str) {
         title,
         ident: format!("macro:{}:{seq}", truncate_str(id, 128)),
         prev: None,
+        target: None,
+        dpi_stages: Vec::new(),
     }));
 }
 
@@ -316,30 +318,62 @@ pub fn run(rx: Receiver<Note>) {
     }
 }
 
+pub(crate) fn dispatch_dpi_flash(
+    pid: u16,
+    unit: &str,
+    dpi: u16,
+    stages: &[u16],
+) -> Option<(neuron::lighting::Rgb, u32)> {
+    if neuron::writes::writes_paused() {
+        return None;
+    }
+    let base_rgb = crate::prefs::dpi_flash_rgb(
+        &crate::prefs::dpi_flash_mode(),
+        &crate::prefs::dpi_flash_color(),
+        dpi,
+        stages,
+    );
+    let rgb = crate::prefs::scale_dpi_flash_rgb(
+        base_rgb,
+        crate::prefs::dpi_flash_brightness(),
+        crate::prefs::dpi_flash_saturation(),
+    );
+    let ms = crate::prefs::dpi_flash_ms();
+    let dur = Duration::from_millis(u64::from(ms));
+    let all = crate::prefs::dpi_flash_scope() == "all";
+    let host_handled = crate::host::flash_dpi_cue(pid, unit, (rgb.r, rgb.g, rgb.b), dur, all);
+    let local_handled = if all || (!host_handled && !crate::host::owns_surface(pid, unit)) {
+        crate::runtime::flash_dpi_cue_local(pid, unit, rgb, dur, all)
+    } else {
+        false
+    };
+    (host_handled || local_handled).then_some((rgb, ms))
+}
+
+fn dpi_flash_request(c: &Confirmation) -> Option<(u16, String, u16, Vec<u16>)> {
+    let dpi = match c.shape {
+        Shape::Ranged { value, .. } => value.round().clamp(100.0, 30_000.0) as u16,
+        Shape::Discrete { .. } => return None,
+    };
+    let (pid, unit) = c.target.clone()?;
+    let stages = if !c.dpi_stages.is_empty() {
+        c.dpi_stages.clone()
+    } else {
+        neuron::feel_intent::get_unit(pid, &unit)
+            .map(|i| i.stages)
+            .unwrap_or_default()
+    };
+    Some((pid, unit, dpi, stages))
+}
+
 fn trigger_dpi_flash(c: &Confirmation) {
     if !crate::prefs::dpi_flash_enabled() {
         return;
     }
-    let dpi = match c.shape {
-        Shape::Ranged { value, .. } => value.round().clamp(100.0, 30_000.0) as u16,
-        Shape::Discrete { .. } => return,
+    let Some((pid, unit, dpi, stages)) = dpi_flash_request(c) else {
+        return;
     };
-    let (pid, unit) = neuron::confirm::last_dpi_target().unwrap_or((0, String::new()));
-    let stages: Vec<u16> = neuron::feel_intent::get(pid)
-        .map(|i| i.stages)
-        .unwrap_or_default();
-    let rgb = crate::prefs::dpi_flash_rgb(
-        &crate::prefs::dpi_flash_mode(),
-        &crate::prefs::dpi_flash_color(),
-        dpi,
-        &stages,
-    );
-    let dur = Duration::from_millis(u64::from(crate::prefs::dpi_flash_ms()));
-    let all = crate::prefs::dpi_flash_scope() == "all";
-    let handled = crate::host::flash_dpi_cue(pid, &unit, (rgb.r, rgb.g, rgb.b), dur, all);
-    if !handled && (!crate::host::active() || !crate::host::owns_surface(pid, &unit)) {
-        crate::runtime::flash_dpi_cue_local(pid, &unit, rgb, dur, all);
-    }
+    let _ = dispatch_dpi_flash(pid, &unit, dpi, &stages);
 }
 
 /// Apply one [`Note`] to the live set: gate + audio + ingest a confirmation, post/coalesce a
@@ -1377,6 +1411,8 @@ pub fn write_proof_frames() {
             title: title.into(),
             ident: ident.into(),
             prev: prev.map(str::to_string),
+            target: None,
+            dpi_stages: Vec::new(),
         })
     };
     let ranged = |v: f32, unit: &'static str| Shape::Ranged {
@@ -1409,6 +1445,8 @@ pub fn write_proof_frames() {
                 title: "Profile".into(),
                 ident: "proof:profile".into(),
                 prev: Some("desk".into()),
+                target: None,
+                dpi_stages: Vec::new(),
             }),
         ),
         // +500ms: RE-post the first ident — a coalesce, which plays the bump on the live card.
@@ -1450,6 +1488,8 @@ mod tests {
             title: title.into(),
             ident: "battery".into(),
             prev: Some("80".into()),
+            target: None,
+            dpi_stages: Vec::new(),
         }
     }
 
@@ -1615,5 +1655,34 @@ mod tests {
             overlay_idle_wait(true, Some(now), now + OVERLAY_IDLE_DROP),
             Some(Duration::ZERO)
         );
+    }
+
+    #[test]
+    fn dpi_flash_request_reads_target_and_stages_from_confirmation() {
+        let with_target = Confirmation {
+            kind: Kind::Dpi,
+            shape: Shape::Ranged {
+                value: 1600.0,
+                min: 100.0,
+                max: 30_000.0,
+                unit: "DPI",
+            },
+            title: "DPI".into(),
+            ident: "dpi".into(),
+            prev: Some("800".into()),
+            target: Some((0x00B9, "unit-a".into())),
+            dpi_stages: vec![400, 800, 1600],
+        };
+        assert_eq!(
+            dpi_flash_request(&with_target),
+            Some((0x00B9, "unit-a".into(), 1600, vec![400, 800, 1600]))
+        );
+
+        let untargeted = Confirmation {
+            target: None,
+            dpi_stages: Vec::new(),
+            ..with_target
+        };
+        assert_eq!(dpi_flash_request(&untargeted), None);
     }
 }

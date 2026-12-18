@@ -130,18 +130,88 @@ pub(crate) struct LocalDpiCue {
     until: std::time::Instant,
 }
 
-static LOCAL_DPI_CUE: std::sync::OnceLock<Mutex<Option<LocalDpiCue>>> = std::sync::OnceLock::new();
-#[cfg(not(test))]
-static LOCAL_DPI_CUE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static ACTIVE_LOCAL_UNITS: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
-    std::sync::OnceLock::new();
-
-fn local_dpi_cue_cell() -> &'static Mutex<Option<LocalDpiCue>> {
-    LOCAL_DPI_CUE.get_or_init(|| Mutex::new(None))
+#[derive(Default)]
+struct LocalDpiCueBook {
+    by_unit: std::collections::HashMap<String, LocalDpiCue>,
+    by_pid: std::collections::HashMap<u16, LocalDpiCue>,
+    all: Option<LocalDpiCue>,
 }
 
-fn active_local_units() -> &'static Mutex<std::collections::HashSet<String>> {
-    ACTIVE_LOCAL_UNITS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+impl LocalDpiCueBook {
+    fn prune_expired(&mut self, now: std::time::Instant) {
+        self.by_unit.retain(|_, c| now < c.until);
+        self.by_pid.retain(|_, c| now < c.until);
+        if self.all.as_ref().is_some_and(|c| now >= c.until) {
+            self.all = None;
+        }
+    }
+
+    fn record(&mut self, cue: LocalDpiCue, now: std::time::Instant) {
+        self.prune_expired(now);
+        if cue.all_surfaces {
+            self.all = Some(cue);
+        } else if !cue.unit.is_empty() {
+            self.by_unit.insert(cue.unit.clone(), cue);
+        } else if cue.pid != 0 {
+            self.by_pid.insert(cue.pid, cue);
+        }
+    }
+
+    fn active_for(&mut self, pid: u16, unit: &str, now: std::time::Instant) -> Option<LocalDpiCue> {
+        self.prune_expired(now);
+        let unit_cue = (!unit.is_empty())
+            .then(|| self.by_unit.get(unit))
+            .flatten()
+            .filter(|c| c.pid == 0 || pid == 0 || c.pid == pid);
+        let pid_cue = (pid != 0).then(|| self.by_pid.get(&pid)).flatten();
+        [unit_cue, pid_cue, self.all.as_ref()]
+            .into_iter()
+            .flatten()
+            .max_by_key(|c| c.started)
+            .cloned()
+    }
+}
+
+static LOCAL_DPI_CUE: std::sync::OnceLock<Mutex<LocalDpiCueBook>> = std::sync::OnceLock::new();
+#[cfg(not(test))]
+static NEXT_STATIC_DPI_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STATIC_DPI_CUE_GENS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, u64>>> =
+    std::sync::OnceLock::new();
+#[cfg(not(test))]
+static STATIC_FLASH_IO_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+static ACTIVE_LOCAL_UNITS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, u16>>> =
+    std::sync::OnceLock::new();
+
+fn local_dpi_cue_cell() -> &'static Mutex<LocalDpiCueBook> {
+    LOCAL_DPI_CUE.get_or_init(|| Mutex::new(LocalDpiCueBook::default()))
+}
+
+fn static_cue_gens() -> &'static Mutex<std::collections::HashMap<String, u64>> {
+    STATIC_DPI_CUE_GENS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(not(test))]
+fn static_flash_io_lock() -> &'static Mutex<()> {
+    STATIC_FLASH_IO_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn static_unit_gen_matches(unit: &str, gen: u64) -> bool {
+    static_cue_gens()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(unit)
+        .copied()
+        == Some(gen)
+}
+
+fn restorable_static_scene(pid: u16) -> Option<crate::prefs::DeviceLight> {
+    crate::prefs::device_light_snapshot(pid)
+        .map(crate::prefs::DeviceLight::migrated)
+        .filter(crate::prefs::DeviceLight::has_managed_scene)
+}
+
+fn active_local_units() -> &'static Mutex<std::collections::HashMap<String, u16>> {
+    ACTIVE_LOCAL_UNITS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
 pub(crate) fn blend_local_dpi_cue(
@@ -184,64 +254,96 @@ fn apply_local_dpi_cue(pid: u16, unit: &str, now: std::time::Instant, px: &mut [
     let snapshot = local_dpi_cue_cell()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+        .active_for(pid, unit, now);
     let Some(cue) = snapshot else { return false };
     blend_local_dpi_cue(&cue, pid, unit, now, px)
 }
 
 /// Overlay a temporary DPI flash cue onto local streams (or paint a one-shot flash + restore on
-/// lit devices without an active stream).
+/// lit devices holding a restorable managed static scene). Returns `true` when at least one local
+/// lit surface was targeted.
 pub fn flash_dpi_cue_local(
     pid: u16,
     unit: &str,
     rgb: Rgb,
     duration: std::time::Duration,
     all_surfaces: bool,
-) {
+) -> bool {
     if neuron::writes::writes_paused() {
-        return;
+        return false;
     }
     let dur = duration.clamp(
         std::time::Duration::from_millis(100),
         std::time::Duration::from_secs(3),
     );
     let now = std::time::Instant::now();
-    *local_dpi_cue_cell()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(LocalDpiCue {
-        pid,
-        unit: unit.to_string(),
-        all_surfaces,
-        rgb,
-        started: now,
-        until: now + dur,
-    });
-    #[cfg(not(test))]
-    {
-        let generation = LOCAL_DPI_CUE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-        let unit_owned = unit.to_string();
-        let _ = crate::worker::spawn_detached("neuron-dpi-flash", move || {
-            flash_static_targets(pid, &unit_owned, all_surfaces, rgb, dur, generation);
-        });
+    let stream_matched = {
+        let units = active_local_units()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        units.iter().any(|(u, u_pid)| {
+            if all_surfaces {
+                true
+            } else if !unit.is_empty() {
+                u == unit && (pid == 0 || *u_pid == pid)
+            } else {
+                pid == 0 || *u_pid == pid
+            }
+        })
+    };
+    if stream_matched {
+        local_dpi_cue_cell()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(
+                LocalDpiCue {
+                    pid,
+                    unit: unit.to_string(),
+                    all_surfaces,
+                    rgb,
+                    started: now,
+                    until: now + dur,
+                },
+                now,
+            );
     }
+
+    #[cfg(not(test))]
+    let static_matched = schedule_static_dpi_flash(pid, unit, all_surfaces, rgb, dur);
+    #[cfg(test)]
+    let static_matched = false;
+
+    stream_matched || static_matched
 }
 
 #[cfg(not(test))]
-fn flash_static_targets(
+fn schedule_static_dpi_flash(
     pid: u16,
     unit: &str,
     all_surfaces: bool,
     rgb: Rgb,
     dur: std::time::Duration,
-    generation: u64,
-) {
-    let Ok(infos) = transport::enumerate() else { return };
+) -> bool {
+    let any_managed = if all_surfaces {
+        crate::prefs::Prefs::load_cached()
+            .lighting
+            .values()
+            .any(|s| s.clone().migrated().has_managed_scene())
+    } else if pid != 0 {
+        restorable_static_scene(pid).is_some()
+    } else {
+        false
+    };
+    if !any_managed {
+        return false;
+    }
+    let Ok(infos) = transport::enumerate() else { return false };
     let reg = neuron::registry::shared();
     let active_units = active_local_units()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let mut painted: Vec<(Device, neuron::lighting::LightingDef)> = Vec::new();
+    let mut candidates = Vec::new();
     for info in &infos {
         let info_unit = info.instance();
         if !all_surfaces {
@@ -252,7 +354,7 @@ fn flash_static_targets(
                 continue;
             }
         }
-        if crate::host::owns_surface(info.pid, &info_unit) || active_units.contains(&info_unit) {
+        if crate::host::owns_surface(info.pid, &info_unit) || active_units.contains_key(&info_unit) {
             continue;
         }
         let Some(def) = reg.find_for_pipe(info) else { continue };
@@ -260,10 +362,57 @@ fn flash_static_targets(
         if !ldef.protocol.is_razer() {
             continue;
         }
-        let Ok(dev) = Device::open_path(def.clone(), info.pid, &info.path) else { continue };
-        let count = usize::from(ldef.rows.max(1)) * usize::from(ldef.cols.max(1));
-        if Lights::new(&dev, ldef.clone()).paint_frame(&vec![rgb; count]).is_ok() {
-            painted.push((dev, ldef));
+        let Some(scene) = restorable_static_scene(info.pid) else { continue };
+        candidates.push((info.clone(), def, ldef, scene, info_unit));
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+    let mut gens = Vec::with_capacity(candidates.len());
+    {
+        let mut map = static_cue_gens()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, _, _, _, ref info_unit) in &candidates {
+            let gen = NEXT_STATIC_DPI_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+            map.insert(info_unit.clone(), gen);
+            gens.push(gen);
+        }
+    }
+    let _ = crate::worker::spawn_detached("neuron-dpi-flash", move || {
+        flash_static_targets(candidates, gens, rgb, dur);
+    });
+    true
+}
+
+#[cfg(not(test))]
+fn flash_static_targets(
+    candidates: Vec<(
+        transport::HidDeviceInfo,
+        neuron::registry::DeviceDef,
+        neuron::lighting::LightingDef,
+        crate::prefs::DeviceLight,
+        String,
+    )>,
+    gens: Vec<u64>,
+    rgb: Rgb,
+    dur: std::time::Duration,
+) {
+    let mut painted = Vec::new();
+    {
+        let _io_lock = static_flash_io_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(_mut_guard) = crate::hidwatch::begin_device_mutation() else { return };
+        for ((info, def, ldef, scene, unit), gen) in candidates.into_iter().zip(gens) {
+            if neuron::writes::writes_paused() || !static_unit_gen_matches(&unit, gen) {
+                continue;
+            }
+            let Ok(dev) = Device::open_path(def, info.pid, &info.path) else { continue };
+            let count = usize::from(ldef.rows.max(1)) * usize::from(ldef.cols.max(1));
+            if Lights::new(&dev, ldef.clone()).paint_frame(&vec![rgb; count]).is_ok() {
+                painted.push((dev, ldef, scene, unit, gen));
+            }
         }
     }
     if painted.is_empty() {
@@ -272,7 +421,9 @@ fn flash_static_targets(
     let deadline = std::time::Instant::now() + dur;
     loop {
         if neuron::writes::writes_paused()
-            || LOCAL_DPI_CUE_GEN.load(Ordering::Acquire) != generation
+            || !painted
+                .iter()
+                .any(|(_, _, _, u, g)| static_unit_gen_matches(u, *g))
         {
             break;
         }
@@ -282,31 +433,34 @@ fn flash_static_targets(
         }
         std::thread::sleep(rem.min(std::time::Duration::from_millis(25)));
     }
-    if LOCAL_DPI_CUE_GEN.load(Ordering::Acquire) != generation || neuron::writes::writes_paused() {
+    if neuron::writes::writes_paused() {
         return;
     }
-    for (dev, ldef) in painted {
-        let restored = crate::prefs::device_light_snapshot(dev.pid)
-            .map(crate::prefs::DeviceLight::migrated)
-            .filter(crate::prefs::DeviceLight::has_managed_scene)
-            .and_then(|s| {
-                let target = neuron::pattern::SurfaceIdentity {
-                    pid: dev.pid,
-                    unit: dev.dpi_unit.clone(),
-                    plane: "base".into(),
-                    dimensions: (ldef.rows, ldef.cols),
-                };
-                let mut comp = neuron::pattern::LiveComposite::new(target, s.layers).ok()?;
-                let frame = comp.render_cycle(
-                    std::time::Duration::ZERO,
-                    std::time::Duration::ZERO,
-                    std::time::Duration::ZERO,
-                ).ok()?;
-                Some(Lights::new(&dev, ldef).paint_frame(&frame.pixels).is_ok())
-            })
-            .unwrap_or(false);
-        if !restored {
-            let _ = dev.release_custody();
+    let _io_lock = static_flash_io_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(_mut_guard) = crate::hidwatch::begin_device_mutation() else { return };
+    for (dev, ldef, fallback_scene, unit, gen) in painted {
+        // Only the latest cue for this physical unit restores it; another unit's cue never
+        // suppresses this restore.
+        if !static_unit_gen_matches(&unit, gen) {
+            continue;
+        }
+        let scene = restorable_static_scene(dev.pid).unwrap_or(fallback_scene);
+        let target = neuron::pattern::SurfaceIdentity {
+            pid: dev.pid,
+            unit: dev.dpi_unit.clone(),
+            plane: "base".into(),
+            dimensions: (ldef.rows, ldef.cols),
+        };
+        if let Ok(mut comp) = neuron::pattern::LiveComposite::new(target, scene.layers) {
+            if let Ok(frame) = comp.render_cycle(
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            ) {
+                let _ = Lights::new(&dev, ldef).paint_frame(&frame.pixels);
+            }
         }
     }
 }
@@ -1395,7 +1549,7 @@ impl AppRuntime {
                             active_local_units()
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .insert(lit_unit.clone());
+                                .insert(lit_unit.clone(), i.pid);
                             let _clear_lamp = ClearLamp(lit_unit.clone());
                             let stream_pid = i.pid;
                             let lights = Lights::new(&d, ldef).with_health(health);
@@ -2485,7 +2639,14 @@ fn write_dpi_stages_on(d: &Device, stages: &[neuron::writes::DpiStage], active: 
     match neuron::writes::set_dpi_stages(d, stages, active, cap::Store::Volatile, neuron::dpi_origin::Cause::UserApplied) {
         Ok(()) => {
             if let Some(stage) = stages.get(usize::from(active)) {
-                neuron::confirm::dpi_unit(d.pid, &d.dpi_unit, u32::from(stage.x), None);
+                let stage_xs: Vec<u16> = stages.iter().map(|s| s.x).collect();
+                neuron::confirm::dpi_unit_with_stages(
+                    d.pid,
+                    &d.dpi_unit,
+                    u32::from(stage.x),
+                    None,
+                    stage_xs,
+                );
             }
             let onboard = neuron::writes::set_dpi_stages(
                 d,
@@ -3556,6 +3717,54 @@ mod tests {
         let mut expired = [Rgb::new(10, 20, 30); 1];
         assert!(!blend_local_dpi_cue(&cue, 0x00B9, "mouse-a", t0 + std::time::Duration::from_millis(1001), &mut expired));
         assert_eq!(expired, [Rgb::new(10, 20, 30)]);
+    }
+
+    #[test]
+    fn local_dpi_cue_book_isolates_twins_and_reports_static_managed_eligibility() {
+        let mut book = LocalDpiCueBook::default();
+        let t0 = std::time::Instant::now();
+        let dur = std::time::Duration::from_secs(1);
+        book.record(
+            LocalDpiCue {
+                pid: 0x00B9,
+                unit: "unit-a".into(),
+                all_surfaces: false,
+                rgb: Rgb::new(255, 0, 0),
+                started: t0,
+                until: t0 + dur,
+            },
+            t0,
+        );
+        book.record(
+            LocalDpiCue {
+                pid: 0x00B9,
+                unit: "unit-b".into(),
+                all_surfaces: false,
+                rgb: Rgb::new(0, 255, 0),
+                started: t0 + std::time::Duration::from_millis(50),
+                until: t0 + dur + std::time::Duration::from_millis(50),
+            },
+            t0 + std::time::Duration::from_millis(50),
+        );
+        let a = book.active_for(0x00B9, "unit-a", t0 + std::time::Duration::from_millis(100)).unwrap();
+        let b = book.active_for(0x00B9, "unit-b", t0 + std::time::Duration::from_millis(100)).unwrap();
+        assert_eq!(a.rgb, Rgb::new(255, 0, 0));
+        assert_eq!(b.rgb, Rgb::new(0, 255, 0));
+
+        // Per-unit static flash generation isolation: advancing unit-b leaves unit-a intact.
+        {
+            let mut map = static_cue_gens().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.insert("unit-a".into(), 101);
+            map.insert("unit-b".into(), 102);
+        }
+        assert!(static_unit_gen_matches("unit-a", 101));
+        assert!(static_unit_gen_matches("unit-b", 102));
+
+        // No restorable scene saved in isolated test cwd → flash_dpi_cue_local declines instead of
+        // claiming success on unlit devices.
+        let _cwd = crate::testsupport::cwd_guard("runtime_dpi_flash_unlit");
+        assert!(restorable_static_scene(0x00B9).is_none());
+        assert!(!flash_dpi_cue_local(0x00B9, "unit-a", Rgb::new(255, 0, 0), dur, false));
     }
 
     #[test]

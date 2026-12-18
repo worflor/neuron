@@ -598,6 +598,13 @@ impl Bridge {
         }
     }
 
+    /// Wake a sleeping writer and boost slow frame cadences while a transient cue is animating.
+    pub fn wake_surface(&self, key: &str, dur: std::time::Duration) {
+        if let Some(p) = self.pausers.get(key) {
+            p.wake_and_boost(dur);
+        }
+    }
+
     /// The device's LED matrix shape (rows, cols) — what `CompositorContent`
     /// needs to render the app's `LayerDefs` onto this surface.
     #[must_use]

@@ -3894,7 +3894,9 @@ fn device_dpi_flash_drawer_fits_at_min_width() {
     st.set_dpi_flash_enabled(true);
     st.set_dpi_flash_mode("custom".into());
     st.set_dpi_flash_color("ff5500".into());
-    st.set_dpi_flash_ms(650.0);
+    st.set_dpi_flash_ms(2600.0);
+    st.set_dpi_flash_brightness(80.0);
+    st.set_dpi_flash_saturation(65.0);
     st.set_dpi_flash_scope("all".into());
     st.set_page(0);
     st.set_window_shown(true);
@@ -3907,6 +3909,9 @@ fn device_dpi_flash_drawer_fits_at_min_width() {
     snap(&app).expect("DPI flash drawer fits at 900px width");
     st.invoke_test_dpi_flash();
     assert!(st.get_status_line().contains("paused"));
+    st.set_writes_paused(false);
+    st.invoke_test_dpi_flash();
+    assert_eq!(st.get_status_line().as_str(), "DPI flash: no active lit surface");
 }
 
 #[test]

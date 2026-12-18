@@ -272,11 +272,15 @@ export global State {
     in-out property <color> dpi-flash-swatch: #4af2b0;
     in-out property <float> dpi-flash-ms: 450;
     in-out property <string> dpi-flash-scope: "mouse"; // "mouse" | "all"
+    in-out property <float> dpi-flash-brightness: 100;
+    in-out property <float> dpi-flash-saturation: 100;
     callback set-dpi-flash-enabled(bool);
     callback set-dpi-flash-mode(string);
     callback set-dpi-flash-color(string);
     callback set-dpi-flash-ms(float);
     callback set-dpi-flash-scope(string);
+    callback set-dpi-flash-brightness(float);
+    callback set-dpi-flash-saturation(float);
     callback test-dpi-flash();
     in-out property <string> perf-status: "";          // last perf-control result line
 

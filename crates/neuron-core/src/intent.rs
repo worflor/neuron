@@ -168,12 +168,18 @@ fn run_intent(
                 let cur = cap::dpi(d).map(|(x, _)| x)?;
                 let next = next_dpi(cur, dir.step(), &stages);
                 cap::set_dpi(d, next, next, cap::Store::Volatile, cause)?;
-                Ok((d.pid, d.dpi_unit.clone(), cur, next))
+                Ok((d.pid, d.dpi_unit.clone(), cur, next, stages))
             });
             match result {
-                Ok((pid, unit, cur, next)) => {
+                Ok((pid, unit, cur, next, stages)) => {
                     // the read-back gave us the prior DPI too — a true old→new confirmation.
-                    crate::confirm::dpi_unit(pid, &unit, u32::from(next), Some(u32::from(cur)));
+                    crate::confirm::dpi_unit_with_stages(
+                        pid,
+                        &unit,
+                        u32::from(next),
+                        Some(u32::from(cur)),
+                        stages,
+                    );
                     format!("DPI cycle {} -> {next}", dir.label())
                 }
                 Err(e) => format!("DPI cycle skipped ({e})"),

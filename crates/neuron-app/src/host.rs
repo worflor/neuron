@@ -79,8 +79,8 @@ struct HostState {
     base: HashMap<String, BaseLayer>,
     /// Most recent scene handed to `set_lighting`, mirrored to `openrgb-remote:*` surfaces.
     last_base_scene: Option<(Vec<LayerDef>, u32, neuron::pattern::TransitionHint)>,
-    /// Transient cue layers (band::CUE, owned by `base_owner`) cleared on replace/teardown.
-    cue_layers: Vec<LayerId>,
+    /// Transient cue layers (`surface key` → `band::CUE`, owned by `base_owner`) cleared per target key or teardown.
+    cue_layers: HashMap<String, LayerId>,
     /// External-paint policy for the CHROMA faces (REST + native SHM), fed by the "chroma games"
     /// settings lane. Separate from `openrgb_policy` so games and tools can blend differently.
     chroma_policy: Arc<PaintPolicy>,
@@ -1288,7 +1288,7 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
         base_owner,
         base: HashMap::new(),
         last_base_scene: None,
-        cue_layers: Vec::new(),
+        cue_layers: HashMap::new(),
         chroma_policy,
         openrgb_policy,
         chroma_native_error,
@@ -1607,6 +1607,31 @@ pub enum BoardOwner {
     Suppressed(String),
 }
 
+fn board_owner_from_claims(claims: &[neuron_host::shell::Claim], base_owner: SourceId) -> BoardOwner {
+    let name = |c: &neuron_host::shell::Claim| {
+        c.label
+            .clone()
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| "another app".into())
+    };
+    // Transient DPI/confirmation cues run at `band::CUE` under `base_owner`; exclude them so a
+    // brief flash never makes an actively painting foreign client appear suppressed.
+    let visible: Vec<&neuron_host::shell::Claim> =
+        claims.iter().filter(|c| c.priority != band::CUE).collect();
+    // The FIRST foreign claim in `visible`. Claims are sorted winner-first (priority, seq desc),
+    // so everything ABOVE it in the list is necessarily OURS (the base owner). Its POSITION is the
+    // truth, read from the LIVE arbiter, never from a remembered band.
+    let Some(idx) = visible.iter().position(|c| c.owner != base_owner) else {
+        return BoardOwner::Yours; // no foreign claim → your lighting owns this surface
+    };
+    let top = visible[idx];
+    if idx == 0 {
+        BoardOwner::Painting(name(top))
+    } else {
+        BoardOwner::Suppressed(name(top))
+    }
+}
+
 /// The LIGHTING page's truth, in one call. Walks the arbiter's claims for the
 /// selected board (topmost-first) and reports whether the winner is yours or a
 /// foreign client — and, distinctly, whether a foreign client is present but
@@ -1619,12 +1644,6 @@ pub fn board_owner(pid: u16, unit: &str) -> BoardOwner {
     let Some(s) = g.as_ref() else {
         return BoardOwner::Yours;
     };
-    let name = |c: &neuron_host::shell::Claim| {
-        c.label
-            .clone()
-            .filter(|l| !l.is_empty())
-            .unwrap_or_else(|| "another app".into())
-    };
     let now = Instant::now();
 
     // A named unit reads ITS OWN surface's truth — the selected board's strip must not report
@@ -1634,25 +1653,7 @@ pub fn board_owner(pid: u16, unit: &str) -> BoardOwner {
     let mut best = BoardOwner::Yours;
     for key in surface_keys(&s.bridge, pid, unit) {
         let claims = s.handle.claims(&key, now);
-        // The FIRST foreign claim. Claims are sorted winner-first (priority, seq desc),
-        // so everything ABOVE it in the list is necessarily OURS (the base owner) — that
-        // is what "first foreign" means. Its POSITION is the truth, read from the LIVE
-        // arbiter, never from a remembered band: after a kernel rebirth the base lease is
-        // swept while `s.base` still holds its old band, so trusting that band would call
-        // a foreign claim "suppressed" when nothing of ours is actually live above it.
-        let Some(idx) = claims.iter().position(|c| c.owner != s.base_owner) else {
-            continue; // no foreign claim → your lighting owns this surface
-        };
-        let top = &claims[idx];
-        // idx == 0: the foreign claim is the overall winner — no live base sits above it
-        // (this is exactly the rebirth gap, before `heartbeat` re-claims the base), so it
-        // IS painting. idx > 0: a live base claim is above it → suppressed by the "my
-        // lighting wins" policy.
-        let status = if idx == 0 {
-            BoardOwner::Painting(name(top))
-        } else {
-            BoardOwner::Suppressed(name(top))
-        };
+        let status = board_owner_from_claims(&claims, s.base_owner);
         if matches!(status, BoardOwner::Painting(_)) {
             return status; // nothing else can outrank this
         }
@@ -1864,7 +1865,7 @@ pub fn clear_all_lighting() {
     for (_key, b) in s.base.drain() {
         if let Some(layer) = b.layer { h.release(layer); }
     }
-    for layer in s.cue_layers.drain(..) {
+    for (_key, layer) in s.cue_layers.drain() {
         h.release(layer);
     }
 }
@@ -1916,9 +1917,55 @@ impl neuron_host::arbiter::LiveContent for FadeCue {
     }
 }
 
+fn flash_dpi_cue_on(
+    h: &mut HostHandle,
+    base_owner: SourceId,
+    cue_layers: &mut HashMap<String, LayerId>,
+    target_keys: &[String],
+    rgb: (u8, u8, u8),
+    duration: Duration,
+    mut on_claimed: impl FnMut(&str),
+) -> bool {
+    if target_keys.is_empty() {
+        return false;
+    }
+    let all = h.surfaces();
+    let now = Instant::now();
+    let duration = duration.clamp(Duration::from_millis(100), Duration::from_secs(3));
+    let color = neuron_host::arbiter::Rgb(rgb.0, rgb.1, rgb.2);
+    let mut claimed_any = false;
+    for key in target_keys {
+        // Release only the replaced target surface so concurrent cues on twin/other boards stay alive.
+        if let Some(old) = cue_layers.remove(key) {
+            h.release(old);
+        }
+        let has_lower_claim = h.claims(key, now).iter().any(|c| c.priority != band::CUE);
+        if !has_lower_claim {
+            continue;
+        }
+        let Some(leds) = all.iter().find(|i| i.key == *key).map(|i| i.leds).filter(|n| *n > 0) else {
+            continue;
+        };
+        let content = Content::Live(Box::new(FadeCue::new(color, leds, now, duration)));
+        if let Some(id) = h.claim(
+            key,
+            base_owner,
+            band::CUE,
+            LeaseSpec::Ttl(duration),
+            content,
+            now,
+        ) {
+            cue_layers.insert(key.clone(), id);
+            on_claimed(key);
+            claimed_any = true;
+        }
+    }
+    claimed_any
+}
+
 /// Briefly pulse target host surfaces with `rgb` at `band::CUE` under `base_owner` (never flagged
-/// as a foreign app in `board_owner`). Returns `true` when the host is active and claimed at
-/// least one surface.
+/// as a foreign app in `board_owner`). Returns `true` when this call claimed at least one
+/// actively lit surface.
 pub fn flash_dpi_cue(
     pid: u16,
     unit: &str,
@@ -1932,40 +1979,21 @@ pub fn flash_dpi_cue(
     let mut g = guard();
     let Some(s) = g.as_mut() else { return false };
     let mut h = s.handle.clone();
-    for old in s.cue_layers.drain(..) {
-        h.release(old);
-    }
-    let all = h.surfaces();
     let target_keys: Vec<String> = if all_surfaces {
-        all.iter().map(|i| i.key.clone()).collect()
+        h.surfaces().into_iter().map(|i| i.key).collect()
     } else if pid != 0 || !unit.is_empty() {
         surface_keys(&s.bridge, pid, unit)
     } else {
         Vec::new()
     };
-    if target_keys.is_empty() {
-        return false;
-    }
-    let now = Instant::now();
-    let duration = duration.clamp(Duration::from_millis(100), Duration::from_secs(3));
-    let color = neuron_host::arbiter::Rgb(rgb.0, rgb.1, rgb.2);
-    for key in target_keys {
-        let Some(leds) = all.iter().find(|i| i.key == key).map(|i| i.leds).filter(|n| *n > 0) else {
-            continue;
-        };
-        let content = Content::Live(Box::new(FadeCue::new(color, leds, now, duration)));
-        if let Some(id) = h.claim(
-            &key,
-            s.base_owner,
-            band::CUE,
-            LeaseSpec::Ttl(duration),
-            content,
-            now,
-        ) {
-            s.cue_layers.push(id);
-        }
-    }
-    !s.cue_layers.is_empty()
+    let wake_for = duration.clamp(Duration::from_millis(100), Duration::from_secs(3))
+        + Duration::from_millis(100);
+    let bridge = &s.bridge;
+    let base_owner = s.base_owner;
+    let cue_layers = &mut s.cue_layers;
+    flash_dpi_cue_on(&mut h, base_owner, cue_layers, &target_keys, rgb, duration, |key| {
+        bridge.wake_surface(key, wake_for);
+    })
 }
 
 /// Includes pending base claims so a safety stop also cancels their recovery intent.
@@ -2257,5 +2285,109 @@ mod tests {
         assert!(cue.alpha() > 0.3 && cue.alpha() < 0.7, "fades smoothly after hold: {}", cue.alpha());
         cue.render(t0 + Duration::from_secs(1));
         assert!(cue.alpha().abs() < 1e-4, "reaches zero at duration end");
+    }
+
+    #[test]
+    fn board_owner_ignores_cue_band_claims_under_base_owner() {
+        use neuron_host::shell::Claim;
+        let (base, game) = (SourceId(1), SourceId(2));
+        let claims = vec![
+            Claim { owner: base, priority: band::CUE, label: None },
+            Claim { owner: game, priority: band::SESSION, label: Some("Overwatch".into()) },
+            Claim { owner: base, priority: band::BASE, label: None },
+        ];
+        assert_eq!(
+            board_owner_from_claims(&claims, base),
+            BoardOwner::Painting("Overwatch".into())
+        );
+
+        let suppressed = vec![
+            Claim { owner: base, priority: band::CUE, label: None },
+            Claim { owner: base, priority: band::OVERRIDE, label: None },
+            Claim { owner: game, priority: band::SESSION, label: Some("Aurora".into()) },
+        ];
+        assert_eq!(
+            board_owner_from_claims(&suppressed, base),
+            BoardOwner::Suppressed("Aurora".into())
+        );
+    }
+
+    #[test]
+    fn flash_dpi_cue_skips_unlit_surfaces_and_isolates_per_surface_cues() {
+        use neuron_host::api::{SurfaceInfo, SurfaceKind};
+        use neuron_host::arbiter::Rgb as ArbRgb;
+        use neuron_host::shell::Host;
+
+        let host = Host::spawn().expect("host spawns");
+        let mut h = host.handle();
+        let now = Instant::now();
+        h.declare(SurfaceInfo::grid("mouse-a", "Mouse A", SurfaceKind::Mouse, 1, 2));
+        h.declare(SurfaceInfo::grid("mouse-b", "Mouse B", SurfaceKind::Mouse, 1, 2));
+        h.declare(SurfaceInfo::grid("unlit-c", "Unlit C", SurfaceKind::Mouse, 1, 2));
+
+        let base_owner = h.next_source();
+        let mut cue_layers = HashMap::new();
+        // Neither surface has an active base claim yet → cue must not claim unlit boards.
+        assert!(!flash_dpi_cue_on(
+            &mut h,
+            base_owner,
+            &mut cue_layers,
+            &["unlit-c".into()],
+            (255, 0, 0),
+            Duration::from_millis(500),
+            |_| {},
+        ));
+        assert!(h.claims("unlit-c", now).is_empty());
+
+        let _ = h.claim(
+            "mouse-a",
+            base_owner,
+            band::BASE,
+            LeaseSpec::Pinned,
+            Content::Fill(ArbRgb(1, 2, 3)),
+            now,
+        );
+        let _ = h.claim(
+            "mouse-b",
+            base_owner,
+            band::BASE,
+            LeaseSpec::Pinned,
+            Content::Fill(ArbRgb(4, 5, 6)),
+            now,
+        );
+
+        assert!(flash_dpi_cue_on(
+            &mut h,
+            base_owner,
+            &mut cue_layers,
+            &["mouse-a".into()],
+            (255, 10, 20),
+            Duration::from_millis(500),
+            |_| {},
+        ));
+        assert!(flash_dpi_cue_on(
+            &mut h,
+            base_owner,
+            &mut cue_layers,
+            &["mouse-b".into()],
+            (10, 255, 20),
+            Duration::from_millis(500),
+            |_| {},
+        ));
+        assert_eq!(cue_layers.len(), 2, "flashing mouse-b keeps mouse-a cue alive");
+        assert!(h.claims("mouse-a", now).iter().any(|c| c.priority == band::CUE));
+        assert!(h.claims("mouse-b", now).iter().any(|c| c.priority == band::CUE));
+
+        // Flashing an unlit surface after lit ones still returns false for that call.
+        assert!(!flash_dpi_cue_on(
+            &mut h,
+            base_owner,
+            &mut cue_layers,
+            &["unlit-c".into()],
+            (255, 0, 0),
+            Duration::from_millis(500),
+            |_| {},
+        ));
+        assert_eq!(cue_layers.len(), 2);
     }
 }

@@ -1659,7 +1659,7 @@ export component DevicePanel inherits VerticalLayout {
                                                 Slider {
                                                     compact: true;
                                                     minimum: 100;
-                                                    maximum: 2000;
+                                                    maximum: 3000;
                                                     step: 50;
                                                     value: State.dpi-flash-ms;
                                                     horizontal-stretch: 1;
@@ -1671,6 +1671,48 @@ export component DevicePanel inherits VerticalLayout {
                                                     text: round(State.dpi-flash-ms) + " ms";
                                                     color: Theme.text-mid;
                                                     min-width: 52px;
+                                                    horizontal-alignment: right;
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Mono { text: "brightness"; color: Theme.text-faint; }
+                                                Slider {
+                                                    compact: true;
+                                                    minimum: 10;
+                                                    maximum: 100;
+                                                    step: 5;
+                                                    value: State.dpi-flash-brightness;
+                                                    horizontal-stretch: 1;
+                                                    min-width: 60px;
+                                                    changed(v) => { State.dpi-flash-brightness = v; }
+                                                    released(v) => { State.set-dpi-flash-brightness(v); }
+                                                }
+                                                Mono {
+                                                    text: round(State.dpi-flash-brightness) + "%";
+                                                    color: Theme.text-mid;
+                                                    min-width: 44px;
+                                                    horizontal-alignment: right;
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Mono { text: "saturation"; color: Theme.text-faint; }
+                                                Slider {
+                                                    compact: true;
+                                                    minimum: 0;
+                                                    maximum: 100;
+                                                    step: 5;
+                                                    value: State.dpi-flash-saturation;
+                                                    horizontal-stretch: 1;
+                                                    min-width: 60px;
+                                                    changed(v) => { State.dpi-flash-saturation = v; }
+                                                    released(v) => { State.set-dpi-flash-saturation(v); }
+                                                }
+                                                Mono {
+                                                    text: round(State.dpi-flash-saturation) + "%";
+                                                    color: Theme.text-mid;
+                                                    min-width: 44px;
                                                     horizontal-alignment: right;
                                                 }
                                             }

@@ -280,6 +280,12 @@ pub struct Prefs {
     /// DPI flash target scope: "mouse" (changed mouse only) or "all" (every lit device/surface).
     #[serde(default = "default_dpi_flash_scope")]
     pub dpi_flash_scope: String,
+    /// DPI flash brightness scale in percent (clamped 10..=100).
+    #[serde(default = "default_dpi_flash_percent")]
+    pub dpi_flash_brightness: u8,
+    /// DPI flash saturation scale in percent (clamped 0..=100).
+    #[serde(default = "default_dpi_flash_percent")]
+    pub dpi_flash_saturation: u8,
     #[serde(default)]
     pub host_openrgb_client: bool,
     #[serde(default = "default_host_openrgb_client_addr")]
@@ -343,6 +349,10 @@ fn default_dpi_flash_ms() -> u32 {
 
 fn default_dpi_flash_scope() -> String {
     "mouse".to_string()
+}
+
+fn default_dpi_flash_percent() -> u8 {
+    100
 }
 
 fn default_host_openrgb_client_addr() -> String {
@@ -490,6 +500,8 @@ impl Default for Prefs {
             dpi_flash_color: default_accent(),
             dpi_flash_ms: default_dpi_flash_ms(),
             dpi_flash_scope: default_dpi_flash_scope(),
+            dpi_flash_brightness: default_dpi_flash_percent(),
+            dpi_flash_saturation: default_dpi_flash_percent(),
             host_openrgb_client: false,
             host_openrgb_client_addr: default_host_openrgb_client_addr(),
             lighting: BTreeMap::new(),
@@ -597,6 +609,8 @@ impl Prefs {
         salvage!("dpi_flash_color", dpi_flash_color);
         salvage!("dpi_flash_ms", dpi_flash_ms);
         salvage!("dpi_flash_scope", dpi_flash_scope);
+        salvage!("dpi_flash_brightness", dpi_flash_brightness);
+        salvage!("dpi_flash_saturation", dpi_flash_saturation);
         salvage!("host_openrgb_client", host_openrgb_client);
         salvage!("host_openrgb_client_addr", host_openrgb_client_addr);
         // `lighting` is a per-device map — salvage it board-by-board so one corrupt record drops only
@@ -1467,7 +1481,11 @@ pub fn dpi_flash_color() -> String {
 }
 
 pub fn set_dpi_flash_color(hex: &str) -> String {
-    let clean = normalize_hex(hex);
+    let trimmed = hex.trim().trim_start_matches('#');
+    if trimmed.len() != 6 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return "DPI flash colour must be 6 hex digits (e.g. 4af2b0)".to_string();
+    }
+    let clean = trimmed.to_ascii_lowercase();
     let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut p = Prefs::load();
     p.dpi_flash_color.clone_from(&clean);
@@ -1508,6 +1526,54 @@ pub fn set_dpi_flash_scope(v: &str) -> String {
         ),
         Err(e) => format!("save failed: {e}"),
     }
+}
+
+pub fn dpi_flash_brightness() -> u8 {
+    Prefs::load_cached().dpi_flash_brightness.clamp(10, 100)
+}
+
+pub fn set_dpi_flash_brightness(pct: u8) -> String {
+    let clamped = pct.clamp(10, 100);
+    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut p = Prefs::load();
+    p.dpi_flash_brightness = clamped;
+    match p.save() {
+        Ok(()) => format!("DPI flash brightness: {clamped}%"),
+        Err(e) => format!("save failed: {e}"),
+    }
+}
+
+pub fn dpi_flash_saturation() -> u8 {
+    Prefs::load_cached().dpi_flash_saturation.clamp(0, 100)
+}
+
+pub fn set_dpi_flash_saturation(pct: u8) -> String {
+    let clamped = pct.clamp(0, 100);
+    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut p = Prefs::load();
+    p.dpi_flash_saturation = clamped;
+    match p.save() {
+        Ok(()) => format!("DPI flash saturation: {clamped}%"),
+        Err(e) => format!("save failed: {e}"),
+    }
+}
+
+/// Apply saturation (`0..=100`, desaturating toward the HSV value channel `max(r,g,b)`) and
+/// brightness (`10..=100`) scaling to a resolved DPI flash colour.
+#[must_use]
+pub fn scale_dpi_flash_rgb(
+    rgb: neuron::lighting::Rgb,
+    brightness_pct: u8,
+    saturation_pct: u8,
+) -> neuron::lighting::Rgb {
+    let sat = f32::from(saturation_pct.clamp(0, 100)) / 100.0;
+    let bri = f32::from(brightness_pct.clamp(10, 100)) / 100.0;
+    let peak = f32::from(rgb.r.max(rgb.g).max(rgb.b));
+    let scale = |ch: u8| -> u8 {
+        let desat = peak + (f32::from(ch) - peak) * sat;
+        (desat * bri).round().clamp(0.0, 255.0) as u8
+    };
+    neuron::lighting::Rgb::new(scale(rgb.r), scale(rgb.g), scale(rgb.b))
 }
 
 /// HSV hue (0..360) with full saturation & value to RGB.
@@ -1919,6 +1985,8 @@ mod tests {
             dpi_flash_color: "ff5500".into(),
             dpi_flash_ms: 900,
             dpi_flash_scope: "all".into(),
+            dpi_flash_brightness: 70,
+            dpi_flash_saturation: 45,
             host_openrgb_client: !d.host_openrgb_client,
             host_openrgb_client_addr: "192.168.1.50:6742".into(),
             lighting: d.lighting.clone(),
@@ -2195,5 +2263,30 @@ mod tests {
         let r_high = dpi_flash_rgb("rainbow", "ffffff", 30_000, &[]);
         assert_ne!(r_low, r_high);
         assert_eq!(dpi_flash_rgb("stage", "ffffff", 100, &[]), r_low);
+
+        assert_eq!(
+            scale_dpi_flash_rgb(Rgb::new(200, 100, 0), 50, 100),
+            Rgb::new(100, 50, 0)
+        );
+        assert_eq!(
+            scale_dpi_flash_rgb(Rgb::new(200, 100, 0), 100, 0),
+            Rgb::new(200, 200, 200)
+        );
+        assert_eq!(
+            scale_dpi_flash_rgb(Rgb::new(200, 100, 0), 50, 0),
+            Rgb::new(100, 100, 100)
+        );
+    }
+
+    #[test]
+    fn set_dpi_flash_color_rejects_invalid_hex_without_overwriting_saved_value() {
+        let _cwd = crate::testsupport::cwd_guard("prefs_dpi_flash_invalid_hex");
+        let ok = set_dpi_flash_color("#12ab34");
+        assert!(ok.contains("#12ab34"), "{ok}");
+        assert_eq!(dpi_flash_color(), "12ab34");
+
+        let err = set_dpi_flash_color("not-hex");
+        assert!(err.contains("6 hex digits"), "{err}");
+        assert_eq!(dpi_flash_color(), "12ab34");
     }
 }
