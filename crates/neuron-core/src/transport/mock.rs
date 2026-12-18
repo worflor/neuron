@@ -119,8 +119,8 @@ impl MockDevice {
             feature_len: BUF_LEN as u16,
             input_len: 0,
             output_len: 0,
-            input_reports: Default::default(),
-            output_reports: Default::default(),
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: DevicePath::from_str_for_tests(&format!(
                 "\\\\?\\hid#vid_1532&pid_{pid:04x}&mi_02#phantom"
             )),

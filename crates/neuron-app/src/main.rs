@@ -1351,13 +1351,13 @@ fn apply_live_commands(
                 st.set_feel_gap_ms(feel.gap_ms as i32);
                 st.set_feel_coyote_ms(feel.coyote_ms as i32);
                 st.set_hypershift_mode(feel.hypershift.describe().into());
-                if !active.is_empty() {
-                    glue::note_live_profile_gen(app, &active, dispatch::bump_profile_switch_gen());
-                } else {
+                if active.is_empty() {
                     st.set_active_profile("\u{2014}".into());
                     sh.borrow_mut().rt.active_profile.clear();
                     glue::refresh_profile_view(app, sh);
                     dispatch::request_reload();
+                } else {
+                    glue::note_live_profile_gen(app, &active, dispatch::bump_profile_switch_gen());
                 }
                 glue::refresh_app_rules(app, sh);
                 glue::refresh_gestures(app, sh);

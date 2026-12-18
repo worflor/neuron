@@ -2557,8 +2557,8 @@ mod tests {
             feature_len: 64,
             input_len: 0,
             output_len: 0,
-            input_reports: Default::default(),
-            output_reports: Default::default(),
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: neuron::transport::DevicePath::from_str_for_tests("test-pipe"),
             product: "Razer Seiren V3 Mini".into(),
         };

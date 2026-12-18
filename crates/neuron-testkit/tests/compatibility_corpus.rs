@@ -104,7 +104,7 @@ fn info(def: &DeviceDef, pid: u16, path: &str) -> HidDeviceInfo {
         usage_page: def.control_interface.usage_page, usage: def.control_interface.usage,
         feature_len: def.control_interface.feature_report_len,
         input_len: if def.dialect == "hidpp" { 20 } else { 0 }, output_len: if def.dialect == "hidpp" { 20 } else { 0 },
-        input_reports: Default::default(), output_reports: Default::default() }
+        input_reports: std::collections::BTreeMap::new(), output_reports: std::collections::BTreeMap::new() }
 }
 
 fn corpus_root() -> PathBuf {

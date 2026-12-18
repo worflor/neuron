@@ -618,16 +618,18 @@ pub struct CaptureOptions {
     pub only_pid: Option<crate::registry::CanonicalPid>,
 }
 
+type SeenButtons = std::collections::HashMap<
+    (Option<crate::registry::CanonicalPid>, crate::controls::Stream),
+    Vec<(u16, u16)>,
+>;
+
 /// Shared press-to-bind selector used identically by GUI (`neuron-app`) and CLI (`neuron control capture`).
 #[derive(Debug)]
 pub struct ControlCaptureSelector {
     macro_candidate: Option<(crate::controls::ControlRef, crate::controls::Stream, std::time::Instant)>,
     options: CaptureOptions,
     armed_at: std::time::Instant,
-    seen: std::collections::HashMap<
-        (Option<crate::registry::CanonicalPid>, crate::controls::Stream),
-        Vec<(u16, u16)>,
-    >,
+    seen: SeenButtons,
 }
 
 impl ControlCaptureSelector {

@@ -62,8 +62,8 @@ fn direct_interface() -> HidDeviceInfo {
         feature_len: 0,
         input_len: 20,
         output_len: 20,
-        input_reports: Default::default(),
-        output_reports: Default::default(),
+        input_reports: std::collections::BTreeMap::new(),
+        output_reports: std::collections::BTreeMap::new(),
         path: DevicePath::from_str_for_tests("compat-adoption-direct"),
         product: "Source-derived HID++ direct device".into(),
     }
@@ -207,8 +207,8 @@ fn via_interface() -> HidDeviceInfo {
         feature_len: 0,
         input_len: 33,
         output_len: 33,
-        input_reports: Default::default(),
-        output_reports: Default::default(),
+        input_reports: std::collections::BTreeMap::new(),
+        output_reports: std::collections::BTreeMap::new(),
         path: DevicePath::from_str_for_tests(r"\\?\hid#vid_3434&pid_0281&mi_01#7&via&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"),
         product: "Source-derived QMK VIA keyboard".into(),
     }

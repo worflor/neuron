@@ -293,7 +293,7 @@ fn run(rx: Receiver<Cmd>) {
         let mut kernel = Kernel::new();
         kernel.next_source = next_source;
         kernel.arbiter.next_layer = next_layer;
-        kernel.revoked_surface_owners = revoked_owners.clone();
+        kernel.revoked_surface_owners.clone_from(&revoked_owners);
         for (owner, info) in seed.clone() {
             if let Some(o) = owner {
                 let _ = kernel.declare_owned(o, info);

@@ -1309,8 +1309,8 @@ leds = [[0, 0, 0], [1, 0, 1]]
             feature_len: 91,
             input_len: 0,
             output_len: 0,
-            input_reports: Default::default(),
-            output_reports: Default::default(),
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: crate::transport::DevicePath::from_str_for_tests(path),
             product: String::new(),
         }
@@ -1557,8 +1557,8 @@ leds = [[0, 0, 0], [1, 0, 1]]
             feature_len: 91,
             input_len: 0,
             output_len: 0,
-            input_reports: Default::default(),
-            output_reports: Default::default(),
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: crate::transport::DevicePath::from_str_for_tests("x"),
             product: String::new(),
         };
@@ -1736,8 +1736,8 @@ leds = [[0, 0, 0], [1, 0, 1]]
             feature_len: 91,
             input_len: 0,
             output_len: 0,
-            input_reports: Default::default(),
-            output_reports: Default::default(),
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: crate::transport::DevicePath::from_str_for_tests("razer"),
             product: String::new(),
         };
@@ -1757,8 +1757,8 @@ leds = [[0, 0, 0], [1, 0, 1]]
             feature_len: 0,
             input_len: 20,
             output_len: 20,
-            input_reports: Default::default(),
-            output_reports: Default::default(),
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: crate::transport::DevicePath::from_str_for_tests("hidpp"),
             product: String::new(),
         };

@@ -317,6 +317,15 @@ pub fn flash_dpi_cue_local(
 }
 
 #[cfg(not(test))]
+struct StaticFlashTarget {
+    info: transport::HidDeviceInfo,
+    def: neuron::registry::DeviceDef,
+    ldef: neuron::lighting::LightingDef,
+    scene: crate::prefs::DeviceLight,
+    unit: String,
+}
+
+#[cfg(not(test))]
 fn schedule_static_dpi_flash(
     pid: u16,
     unit: &str,
@@ -344,7 +353,7 @@ fn schedule_static_dpi_flash(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let mut candidates = Vec::new();
-    for info in &infos {
+    for info in infos {
         let info_unit = info.instance();
         if !all_surfaces {
             if pid != 0 && info.pid != pid {
@@ -357,13 +366,19 @@ fn schedule_static_dpi_flash(
         if crate::host::owns_surface(info.pid, &info_unit) || active_units.contains_key(&info_unit) {
             continue;
         }
-        let Some(def) = reg.find_for_pipe(info) else { continue };
+        let Some(def) = reg.find_for_pipe(&info).cloned() else { continue };
         let Some(ldef) = def.lighting.clone() else { continue };
         if !ldef.protocol.is_razer() {
             continue;
         }
         let Some(scene) = restorable_static_scene(info.pid) else { continue };
-        candidates.push((info.clone(), def, ldef, scene, info_unit));
+        candidates.push(StaticFlashTarget {
+            info,
+            def,
+            ldef,
+            scene,
+            unit: info_unit,
+        });
     }
     if candidates.is_empty() {
         return false;
@@ -373,9 +388,9 @@ fn schedule_static_dpi_flash(
         let mut map = static_cue_gens()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (_, _, _, _, ref info_unit) in &candidates {
+        for candidate in &candidates {
             let gen = NEXT_STATIC_DPI_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-            map.insert(info_unit.clone(), gen);
+            map.insert(candidate.unit.clone(), gen);
             gens.push(gen);
         }
     }
@@ -387,13 +402,7 @@ fn schedule_static_dpi_flash(
 
 #[cfg(not(test))]
 fn flash_static_targets(
-    candidates: Vec<(
-        transport::HidDeviceInfo,
-        neuron::registry::DeviceDef,
-        neuron::lighting::LightingDef,
-        crate::prefs::DeviceLight,
-        String,
-    )>,
+    candidates: Vec<StaticFlashTarget>,
     gens: Vec<u64>,
     rgb: Rgb,
     dur: std::time::Duration,
@@ -404,7 +413,7 @@ fn flash_static_targets(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(_mut_guard) = crate::hidwatch::begin_device_mutation() else { return };
-        for ((info, def, ldef, scene, unit), gen) in candidates.into_iter().zip(gens) {
+        for (StaticFlashTarget { info, def, ldef, scene, unit }, gen) in candidates.into_iter().zip(gens) {
             if neuron::writes::writes_paused() || !static_unit_gen_matches(&unit, gen) {
                 continue;
             }
@@ -1433,6 +1442,7 @@ impl AppRuntime {
     /// `unit` is the physical unit's `path_instance` — the stream targets exactly that board.
     /// Empty = "any board with this pid" (only legitimate for pre-scan callers; the GUI always
     /// has a unit in hand).
+    #[cfg(test)]
     pub fn start_layers(
         &mut self,
         defs: Vec<neuron::pattern::LayerDef>,

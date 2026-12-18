@@ -411,12 +411,15 @@ pub fn decode_razer_deferred(buf: &[u8]) -> Option<Vec<(u16, u16)>> {
     Some(hits)
 }
 
+/// Per-path held controls state stored by [`DeferredAggregator`]: `(unit_id, canon, hits)`.
+pub type DeferredPathState = (u32, crate::registry::CanonicalPid, Vec<(u16, u16)>);
+
 /// Per-physical-unit aggregator for Razer `0x04` deferred-button reports across sibling/alias
 /// pipes, ensuring one device's unplug or empty report never releases another unit's held controls
 /// and mirrored receiver pipes merge into one edge stream per physical unit.
 #[derive(Default)]
 pub struct DeferredAggregator {
-    by_path: std::collections::HashMap<String, (u32, crate::registry::CanonicalPid, Vec<(u16, u16)>)>,
+    by_path: std::collections::HashMap<String, DeferredPathState>,
 }
 
 impl DeferredAggregator {
@@ -452,7 +455,7 @@ impl DeferredAggregator {
 
     /// Drop `path` on reader exit/unplug, returning `(unit_id, canon, remaining_hits)` when `path`
     /// held at least one button (or was registered with non-empty union change).
-    pub fn release(&mut self, path: &str) -> Option<(u32, crate::registry::CanonicalPid, Vec<(u16, u16)>)> {
+    pub fn release(&mut self, path: &str) -> Option<DeferredPathState> {
         let (unit_id, canon, removed) = self.by_path.remove(path)?;
         if removed.is_empty() {
             return None;

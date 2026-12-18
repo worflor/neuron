@@ -185,8 +185,8 @@ mod tests {
             feature_len: 91,
             input_len: 0,
             output_len: 0,
-            input_reports: Default::default(),
-            output_reports: Default::default(),
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: DevicePath::from_str_for_tests(path),
             product: format!("recorded {pid:04x}"),
         }

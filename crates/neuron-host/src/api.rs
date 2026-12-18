@@ -185,7 +185,8 @@ impl HostApi for crate::Kernel {
         let owned: Vec<String> = self
             .surface_owners
             .iter()
-            .filter_map(|(k, &o)| (o == owner).then(|| k.clone()))
+            .filter(|&(_, &o)| o == owner)
+            .map(|(k, _)| k.clone())
             .collect();
         for key in owned {
             self.undeclare(&key);

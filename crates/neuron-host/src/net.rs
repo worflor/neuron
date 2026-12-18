@@ -1624,10 +1624,10 @@ fn enumerate_and_reconcile(
                 .map(|m| (d_idx as i32, Some(m.clone())))
         });
         let prior_mode = if let Ok(p) = usize::try_from(ctrl.active_mode) {
-            if Some(p) != d_idx_opt {
-                ctrl.modes.get(p).cloned().map(|m| (ctrl.active_mode, m))
-            } else {
+            if Some(p) == d_idx_opt {
                 None
+            } else {
+                ctrl.modes.get(p).cloned().map(|m| (ctrl.active_mode, m))
             }
         } else {
             None

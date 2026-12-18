@@ -356,12 +356,12 @@ fn dpi_flash_request(c: &Confirmation) -> Option<(u16, String, u16, Vec<u16>)> {
         Shape::Discrete { .. } => return None,
     };
     let (pid, unit) = c.target.clone()?;
-    let stages = if !c.dpi_stages.is_empty() {
-        c.dpi_stages.clone()
-    } else {
+    let stages = if c.dpi_stages.is_empty() {
         neuron::feel_intent::get_unit(pid, &unit)
             .map(|i| i.stages)
             .unwrap_or_default()
+    } else {
+        c.dpi_stages.clone()
     };
     Some((pid, unit, dpi, stages))
 }

@@ -2250,12 +2250,12 @@ impl neuron_host::arbiter::LiveContent for MappedRemoteContent {
                     }
                 }
             }
-            if count > 0 {
-                let mean = neuron_host::arbiter::Rgb(
-                    (sum_r / count) as u8,
-                    (sum_g / count) as u8,
-                    (sum_b / count) as u8,
-                );
+            if let (Some(r), Some(g), Some(b)) = (
+                sum_r.checked_div(count),
+                sum_g.checked_div(count),
+                sum_b.checked_div(count),
+            ) {
+                let mean = neuron_host::arbiter::Rgb(r as u8, g as u8, b as u8);
                 for (slot, was_mapped) in out.iter_mut().zip(touched) {
                     if !was_mapped {
                         *slot = Some(mean);
@@ -2263,7 +2263,7 @@ impl neuron_host::arbiter::LiveContent for MappedRemoteContent {
                 }
             }
         } else {
-            for (dst, src) in out.iter_mut().zip(rendered.into_iter()) {
+            for (dst, src) in out.iter_mut().zip(rendered) {
                 *dst = src;
             }
         }
@@ -2736,7 +2736,7 @@ mod tests {
             &mut s,
             0x00A7,
             "mouse",
-            scene_b.clone(),
+            scene_b,
             30,
             neuron::pattern::TransitionHint::Switch,
             false,

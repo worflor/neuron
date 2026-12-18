@@ -990,8 +990,8 @@ mod tests {
             // Wave-3 output/input surface (HID++): irrelevant to these razer_report bridge tests.
             input_len: 0,
             output_len: 0,
-            input_reports: Default::default(),
-            output_reports: Default::default(),
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: neuron::transport::DevicePath::from_str_for_tests(path),
             product: String::new(),
         }

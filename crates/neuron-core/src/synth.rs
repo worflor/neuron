@@ -1865,7 +1865,8 @@ fn razer_best_pipe(infos: &[HidDeviceInfo], first: &HidDeviceInfo) -> Result<Syn
     let has_group = transport::physical_group(first).is_some();
     let unit = transport::unit_key(first);
     let duplicate_ungrouped_shape = !has_group && {
-        let mut seen: Vec<((u16, u16, Option<u8>), String)> = Vec::new();
+        type SeenShapeUnit = ((u16, u16, Option<u8>), String);
+        let mut seen: Vec<SeenShapeUnit> = Vec::new();
         infos
             .iter()
             .filter(|i| i.vid == first.vid && i.pid == first.pid && transport::physical_group(i).is_none())
@@ -2289,8 +2290,8 @@ mod tests {
             feature_len: BUF_LEN as u16,
             input_len: 0,
             output_len: 0,
-            input_reports: Default::default(),
-            output_reports: Default::default(),
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: crate::transport::DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_0099&mi_00#7&decoy&0&0000"),
             product: "Razer Basilisk V3".into(),
         }));
@@ -2303,8 +2304,8 @@ mod tests {
                 feature_len: BUF_LEN as u16,
                 input_len: 0,
                 output_len: 0,
-                input_reports: Default::default(),
-                output_reports: Default::default(),
+                input_reports: std::collections::BTreeMap::new(),
+                output_reports: std::collections::BTreeMap::new(),
                 path: crate::transport::DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_0099&mi_03#8&ctrl&0&0000"),
                 product: "Razer Basilisk V3".into(),
             })
@@ -2993,8 +2994,8 @@ mod tests {
             feature_len: BUF_LEN as u16,
             input_len: 0,
             output_len: 0,
-            input_reports: Default::default(),
-            output_reports: Default::default(),
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: crate::transport::DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_024e#7&silent&0&0000"),
             product: "Razer BlackWidow V3".into(),
         }));
@@ -3017,8 +3018,8 @@ mod tests {
                 feature_len: BUF_LEN as u16,
                 input_len: 0,
                 output_len: 0,
-                input_reports: Default::default(),
-                output_reports: Default::default(),
+                input_reports: std::collections::BTreeMap::new(),
+                output_reports: std::collections::BTreeMap::new(),
                 path: crate::transport::DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_024e#7&awake&0&0000"),
                 product: "Razer BlackWidow V3".into(),
             })

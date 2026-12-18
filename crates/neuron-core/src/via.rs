@@ -964,7 +964,7 @@ mod tests {
     fn claims_only_the_raw_hid_collection() {
         let info = |page, usage, out, inp| HidDeviceInfo {
             vid: 0x3434, pid: 1, usage_page: page, usage, feature_len: 0, input_len: inp, output_len: out,
-            input_reports: Default::default(), output_reports: Default::default(),
+            input_reports: std::collections::BTreeMap::new(), output_reports: std::collections::BTreeMap::new(),
             path: DevicePath::from_str_for_tests("x"), product: String::new(),
         };
         assert!(ViaDialect.claims(&info(0xFF60, 0x61, 33, 33)));

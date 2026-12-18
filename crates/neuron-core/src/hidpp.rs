@@ -1345,8 +1345,8 @@ mod tests {
             feature_len: 0,
             input_len,
             output_len,
-            input_reports: Default::default(),
-            output_reports: Default::default(),
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: DevicePath::from_str_for_tests("x"),
             product: String::new(),
         }
@@ -1753,8 +1753,8 @@ mod tests {
             feature_len: 0,
             input_len: inp,
             output_len: out,
-            input_reports: Default::default(),
-            output_reports: Default::default(),
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: DevicePath::from_str_for_tests("x"),
             product: String::new(),
         };

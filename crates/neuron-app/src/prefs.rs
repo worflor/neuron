@@ -2320,7 +2320,7 @@ mod tests {
             layers: vec![neuron::pattern::LayerDef::default()],
             ..Default::default()
         };
-        set_remote_light(saved.clone()).expect("save remote light");
+        set_remote_light(saved).expect("save remote light");
         assert!(device_light_snapshot(0).is_none());
         let got = remote_light_snapshot().expect("remote light snapshot present");
         assert_eq!(got.fps, 24);
