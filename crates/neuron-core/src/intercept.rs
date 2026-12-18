@@ -726,6 +726,20 @@ pub fn linux_wants_grab(pid: crate::registry::CanonicalPid) -> bool {
         .is_some_and(|core| core.by_scancode.values().flat_map(|v| v.iter()).any(|claim| claim.pid == pid))
 }
 
+/// Whether a wheel direction is claimed on Linux (the Windows hook-wheels twin): a claimed
+/// direction's scroll is swallowed at the grab and its bind fires per whole notch instead.
+#[cfg(target_os = "linux")]
+pub fn linux_wheel_claimed(usage: u16) -> bool {
+    if standing_down() || !crate::action::input_armed() {
+        return false;
+    }
+    let physkey = wheel_physkey(usage);
+    CORE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|core| core.claim(physkey).is_some())
+}
+
 /// Resolve one key from an already-grabbed, device-identified evdev stream. The original event
 /// passes through whenever the shim is paused or disarmed; only an active device claim can eat it.
 #[cfg(target_os = "linux")]

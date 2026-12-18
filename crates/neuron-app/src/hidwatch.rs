@@ -667,6 +667,7 @@ fn spawn_reader(
                         // lazy battery freshness — piggyback on activity (the device is awake; it's
                         // sending reports), throttled, off-thread so a slow open never stalls reads.
                         if neuron::vitals::due(pid, false) {
+                            let unit = neuron::transport::path_instance(&path.as_os_str().to_string_lossy());
                             // `due` already advanced the throttle (claimed the read slot). If the
                             // read never runs — thread refused OR the worker panicked — the slot
                             // must be released to the SHORT stale-retry, not left claimed for the
@@ -674,7 +675,7 @@ fn spawn_reader(
                             // its own success/failure inside the worker.
                             crate::worker::spawn_notify(
                                 "neuron-hidwatch-batt",
-                                move || if let Some((b, c)) = read_battery(pid) {
+                                move || if let Some((b, c)) = read_battery(pid, &unit) {
                                     neuron::vitals::observe(pid, b, c, false);
                                     true
                                 } else {
@@ -1492,8 +1493,10 @@ fn latch_plate_layer(id: u8, label: &str) {
 /// Open `pid`'s control interface (registry cached) and read battery % + charging. On a charge-read
 /// error, fall back to the LAST-KNOWN charging state — never a phantom "unplugged" false — so a blip
 /// can't fire a spurious charge card, yet the known-good battery % still feeds the edge logic.
-fn read_battery(pid: u16) -> Option<(u8, bool)> {
-    let d = open_device(pid)?;
+fn read_battery(pid: u16, unit: &str) -> Option<(u8, bool)> {
+    // Unit-scoped like settle_charge/scroll_stage_count: with two same-model mice the
+    // freshness read must land on the unit that just reported, not the first enumerated.
+    let d = open_device_for_unit(pid, unit)?;
     let b = neuron::capability::battery_percent(&d).ok()?;
     let c = neuron::capability::charging(&d)
         .ok()

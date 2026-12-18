@@ -3421,6 +3421,9 @@ mod linux {
         /// released as a 6, because A's HID page is 0x07). This is the mapping every uinput tool keeps
         /// for release-on-teardown, and it is the one the mirror's own packet must round-trip through.
         held_targets: HashMap<u16, u16>,
+        /// Per-axis wheel travel remainder, for whole-notch wheel binds (the Windows
+        /// reader's twin): hi-res wheels report a notch as many small deltas.
+        wheel: [super::WheelAccum; 2],
     }
 
     impl Drop for Source {
@@ -3483,6 +3486,7 @@ mod linux {
                 device, pid, hits: Vec::new(), replay: None,
                 packet: Vec::new(), retry_after: Instant::now(),
                 alt_down: false, swallowed: HashSet::new(), held_targets: HashMap::new(),
+                wheel: [super::WheelAccum::new(); 2],
             });
         }
     }
@@ -3578,6 +3582,28 @@ mod linux {
         }
     }
 
+    /// One relative wheel event -> (vertical, whole notches completed), or None if not wheel.
+    /// REL_WHEEL/REL_HWHEEL report ±1 per detent (scaled to the 120/notch accumulator);
+    /// the HI_RES codes report in 120ths directly. Pure, so the accumulation is testable
+    /// without a device.
+    fn wheel_notches(wheel: &mut [super::WheelAccum; 2], code: u16, value: i32) -> Option<(bool, i32)> {
+        let (vertical, delta) = match code {
+            c if c == evdev::RelativeAxisCode::REL_WHEEL.0 => (true, value.saturating_mul(super::WHEEL_NOTCH)),
+            c if c == evdev::RelativeAxisCode::REL_WHEEL_HI_RES.0 => (true, value),
+            c if c == evdev::RelativeAxisCode::REL_HWHEEL.0 => (false, value.saturating_mul(super::WHEEL_NOTCH)),
+            c if c == evdev::RelativeAxisCode::REL_HWHEEL_HI_RES.0 => (false, value),
+            _ => return None,
+        };
+        let mut notches = 0;
+        let mut remaining = delta;
+        while remaining != 0 {
+            let step = remaining.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+            notches += wheel[usize::from(!vertical)].add(step as i16);
+            remaining -= step;
+        }
+        Some((vertical, notches))
+    }
+
     fn process(
         path: &Path,
         source: &mut Source,
@@ -3598,6 +3624,40 @@ mod linux {
         if event.event_type() != EventType::KEY {
             if event.event_type() == EventType::RELATIVE {
                 crate::linux_input::note_relative(event.code(), event.value());
+                if let Some((vertical, notches)) = wheel_notches(&mut source.wheel, event.code(), event.value()) {
+                    if notches != 0 {
+                        let Some(usage) = super::wheel_usage(vertical, notches) else { return false };
+                        // One press+release per whole notch, the Windows reader's shape: wheel
+                        // binds fire from these hits on this device's own stream.
+                        for _ in 0..notches.unsigned_abs() {
+                            let key = (super::WHEEL_PAGE, usage);
+                            super::note_held(&path.to_string_lossy(), Some(source.pid), source.stream, &[key]);
+                            on_event(&ControlEvent {
+                                pid: Some(source.pid),
+                                stream: source.stream,
+                                hits: vec![key],
+                                raw: Vec::new(),
+                            });
+                            super::note_held(&path.to_string_lossy(), Some(source.pid), source.stream, &[]);
+                            on_event(&ControlEvent {
+                                pid: Some(source.pid),
+                                stream: source.stream,
+                                hits: Vec::new(),
+                                raw: Vec::new(),
+                            });
+                        }
+                        // A claimed direction takes every event (the hook-wheel contract):
+                        // no part of a claimed notch scrolls the app underneath, even the
+                        // hi-res remainder that completed no notch.
+                        if source.replay.is_some() && crate::intercept::linux_wheel_claimed(usage) {
+                            return false;
+                        }
+                    } else if source.replay.is_some()
+                        && super::wheel_usage(vertical, event.value()).is_some_and(crate::intercept::linux_wheel_claimed)
+                    {
+                        return false;
+                    }
+                }
                 // Mid-glyph-capture, a GRABBED device's motion feeds the weave but must not move
                 // the desktop cursor — the Linux ClipCursor. Un-grabbed devices pass through (the
                 // capture never claimed them), so only the drawing hand freezes.
@@ -4132,6 +4192,29 @@ mod grab_boundary_tests {
     /// the compositor's record of the physical one is what is stuck. So the pump does not take the grab
     /// until the device is quiet, and lets go immediately when a grab is no longer wanted (a held key
     /// must not keep a grab alive, or those keys strand on the mirror instead).
+    #[test]
+    fn wheel_notches_count_whole_detents_on_both_scales() {
+        use super::super::WheelAccum;
+        use super::wheel_notches;
+        let mut wheel = [WheelAccum::new(); 2];
+        let up = evdev::RelativeAxisCode::REL_WHEEL_HI_RES.0;
+        let detent = evdev::RelativeAxisCode::REL_WHEEL.0;
+        // Hi-res partials accumulate: 40 + 40 completes nothing, +40 more is one notch up.
+        assert_eq!(wheel_notches(&mut wheel, up, 40), Some((true, 0)));
+        assert_eq!(wheel_notches(&mut wheel, up, 40), Some((true, 0)));
+        assert_eq!(wheel_notches(&mut wheel, up, 40), Some((true, 1)));
+        // A coarse detent is a whole notch immediately, either direction.
+        assert_eq!(wheel_notches(&mut wheel, detent, -1), Some((true, -1)));
+        assert_eq!(wheel_notches(&mut wheel, detent, 2), Some((true, 2)));
+        // Direction change drops the remainder (the accumulator's contract).
+        assert_eq!(wheel_notches(&mut wheel, up, 60), Some((true, 0)));
+        assert_eq!(wheel_notches(&mut wheel, up, -60), Some((true, 0)));
+        // Tilt is the other axis; non-wheel codes are not wheel at all.
+        let tilt = evdev::RelativeAxisCode::REL_HWHEEL.0;
+        assert_eq!(wheel_notches(&mut wheel, tilt, 1), Some((false, 1)));
+        assert_eq!(wheel_notches(&mut wheel, evdev::RelativeAxisCode::REL_X.0, 5), None);
+    }
+
     #[test]
     fn a_grab_defers_while_a_key_is_down_and_always_lets_go() {
         // The normal case: wanted, quiet, not yet grabbed → take it.
