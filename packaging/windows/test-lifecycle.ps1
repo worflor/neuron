@@ -212,6 +212,7 @@ $ErrorActionPreference = 'Stop'
 $env:LOCALAPPDATA = $FixtureRoot
 $env:ProgramW6432 = Join-Path $FixtureRoot 'machine'
 $env:TEMP = Join-Path $FixtureRoot 'updater-scratch'
+$env:NEURON_START_MENU_DIR = Join-Path $FixtureRoot 'start-menu'
 $taskData = Get-Content -LiteralPath $TaskDirsPath -Raw | ConvertFrom-Json
 $global:NEURON_LIFECYCLE_TASK_DIRS = @($taskData.Dirs)
 function Get-Process { param($Name, $ErrorAction) }
@@ -280,7 +281,7 @@ exit $LASTEXITCODE
 }
 
 try {
-    Import-Functions $updater @('Parse-Version', 'Same-Dir', 'Test-SourceBuild', 'Get-InstalledVersion', 'Get-InstallKind', 'Get-InstallInventory', 'Compare-ReleaseVersion', 'Get-TaskExeDirs', 'Get-NeuronProcesses', 'Get-TargetNeuronAppProcesses', 'Test-TargetNeuronProcessPath', 'Request-NeuronShutdown', 'Request-TargetNeuronShutdown', 'Get-OptionalScheduledTask', 'Get-TargetNeuronTaskNames')
+    Import-Functions $updater @('Parse-Version', 'Same-Dir', 'Test-SourceBuild', 'Get-InstalledVersion', 'Get-InstallKind', 'Get-InstallInventory', 'Compare-ReleaseVersion', 'Get-TaskExeDirs', 'Get-NeuronProcesses', 'Get-TargetNeuronAppProcesses', 'Test-TargetNeuronProcessPath', 'Request-NeuronShutdown', 'Request-TargetNeuronShutdown', 'Get-OptionalScheduledTask', 'Get-TargetNeuronTaskNames', 'Ensure-StartMenuShortcut')
     Import-Functions $release @('Test-EnabledLogonTask', 'Test-LimitedStartupTask', 'Get-ReleaseLaunchMode', 'Get-ReleaseProcesses', 'Get-ReleaseTrayProcesses', 'Signal-ReleaseTrayProcesses')
     $DefaultDir = New-Copy 'installed' 'v0.1.4' 'installer'
     $sourceDir = New-Copy 'checkout/target/release' 'v0.1.5' 'source-build'
@@ -599,6 +600,18 @@ try {
     $stop = $stop.Substring(0, $stop.IndexOf("`nend;"))
     Assert ($stop.IndexOf('if($own.Count -eq 0){exit 0}') -lt $stop.IndexOf('EventWaitHandle')) 'uninstall must check its own process before signaling a shutdown event'
     Assert ($stop.Contains("Shutdown.''+`$p.Id")) 'uninstall shutdown events must include the selected process id'
+    Assert ($setup.Contains('Name: "{autoprograms}\Neuron"')) 'installer must register the Neuron Start Menu shortcut'
+    Assert ($setup.Contains('AppUserModelID: "WofloLabs.Neuron"')) 'installer Start Menu shortcut must declare its AppUserModelID'
+    Assert ($setup.Contains('PrivilegesRequired=lowest')) 'installer must keep lowest privilege level for broker elevation flow'
+    $shortcutFixtureDir = Join-Path $fixtureRoot 'isolated-start-menu'
+    Ensure-StartMenuShortcut $DefaultDir $shortcutFixtureDir | Out-Null
+    $lnkPath = Join-Path $shortcutFixtureDir 'Neuron.lnk'
+    Assert (Test-Path -LiteralPath $lnkPath -PathType Leaf) 'updater shortcut helper must create Neuron.lnk in target directory'
+    $shellVerify = New-Object -ComObject WScript.Shell
+    $scVerify = $shellVerify.CreateShortcut($lnkPath)
+    Assert ($scVerify.TargetPath -ieq (Join-Path $DefaultDir 'neuron-app.exe')) 'shortcut target must point to installed neuron-app.exe'
+    Ensure-StartMenuShortcut $DefaultDir $shortcutFixtureDir | Out-Null
+    Assert (Test-Path -LiteralPath $lnkPath -PathType Leaf) 'updater shortcut helper must remain idempotent on re-run'
     Assert (-not $stop.Contains("OpenExisting(''Local\WofloLabs.Neuron.Shutdown'')")) 'uninstall must not signal the global legacy event'
     $prepare = $setup.Substring($setup.IndexOf('function PrepareToInstall('))
     $prepare = $prepare.Substring(0, $prepare.IndexOf("`nend;"))

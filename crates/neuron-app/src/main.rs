@@ -1338,8 +1338,12 @@ fn apply_live_commands(
         match (cmd, window, shared) {
             (Command::Reload, Some(app), Some(sh)) => {
                 let st = app.global::<State>();
+                let active = neuron::profile::active();
+                if !active.is_empty() {
+                    glue::note_live_profile(app, &active);
+                }
                 st.invoke_reload_bindings();
-                glue::refresh_profiles(app, sh);
+                glue::refresh_profile_view(app, sh);
                 glue::refresh_app_rules(app, sh);
                 glue::refresh_gestures(app, sh);
                 glue::refresh_rhythms(app, sh);

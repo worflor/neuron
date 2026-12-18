@@ -24,6 +24,15 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// Durable sensor lift-off distance intent captured on verified writes and restored after
+/// sleep/battery swap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum LodIntent {
+    Symmetric { level: u8 },
+    Asymmetric { lift: u8, landing: u8 },
+}
+
 /// The recorded feel intent for one device (pid).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeelIntent {
@@ -36,6 +45,9 @@ pub struct FeelIntent {
     /// Active stage index, 0-based, meaningful only when `stages` is non-empty.
     #[serde(default)]
     pub active: u8,
+    /// Sensor lift-off distance intent (symmetric level 0..=2 or asymmetric lift/landing pair).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lod: Option<LodIntent>,
 }
 
 impl FeelIntent {
@@ -43,7 +55,7 @@ impl FeelIntent {
     /// device-derived truth (or do nothing), never invent values.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.dpi.is_none() && self.stages.is_empty()
+        self.dpi.is_none() && self.stages.is_empty() && self.lod.is_none()
     }
 }
 
@@ -128,6 +140,14 @@ pub fn record_stages(pid: u16, stages: &[u16], active: u8) -> anyhow::Result<()>
     save_file(&f)
 }
 
+/// Record a proven-landed sensor lift-off distance setting.
+pub fn record_lod(pid: u16, lod: LodIntent) -> anyhow::Result<()> {
+    let mut f = load_file();
+    let e = f.devices.entry(pid_key(pid)).or_default();
+    e.lod = Some(lod);
+    save_file(&f)
+}
+
 /// This pid's record exactly as stored, empty or not — the counterpart to [`restore`], for a caller
 /// that must be able to put things back the way they were.
 #[must_use]
@@ -169,12 +189,29 @@ mod tests {
         let mut f = FileShape::default();
         f.devices.insert(
             "00a8".into(),
-            FeelIntent { dpi: Some((800, 800)), stages: vec![800, 30000], active: 0 },
+            FeelIntent { dpi: Some((800, 800)), stages: vec![800, 30000], active: 0, lod: Some(LodIntent::Symmetric { level: 2 }) },
         );
         let s = toml::to_string_pretty(&f).unwrap();
         let back: FileShape = toml::from_str(&s).unwrap();
         assert_eq!(back.devices["00a8"].stages, vec![800, 30000]);
         assert_eq!(back.devices["00a8"].dpi, Some((800, 800)));
+        assert_eq!(back.devices["00a8"].lod, Some(LodIntent::Symmetric { level: 2 }));
+    }
+
+    #[test]
+    fn lod_intent_roundtrips_and_counts_as_non_empty() {
+        let _r = crate::authoring::test_run_root();
+        let _ = clear(0x00B9);
+        record_lod(0x00B9, LodIntent::Symmetric { level: 1 }).unwrap();
+        let loaded = get(0x00B9).unwrap();
+        assert!(!loaded.is_empty());
+        assert_eq!(loaded.lod, Some(LodIntent::Symmetric { level: 1 }));
+        record_lod(0x00B9, LodIntent::Asymmetric { lift: 10, landing: 4 }).unwrap();
+        assert_eq!(
+            get(0x00B9).unwrap().lod,
+            Some(LodIntent::Asymmetric { lift: 10, landing: 4 })
+        );
+        let _ = clear(0x00B9);
     }
 
     #[test]

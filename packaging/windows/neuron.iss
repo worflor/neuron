@@ -44,8 +44,12 @@ Source: "{#StageDir}\neuron-chroma-broker.exe"; Flags: dontcopy
 [InstallDelete]
 Type: files; Name: "{app}\portable.flag"
 
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
 [Icons]
-Name: "{autoprograms}\Neuron"; Filename: "{app}\neuron-app.exe"; WorkingDir: "{app}"
+Name: "{autoprograms}\Neuron"; Filename: "{app}\neuron-app.exe"; WorkingDir: "{app}"; AppUserModelID: "WofloLabs.Neuron"
+Name: "{autodesktop}\Neuron"; Filename: "{app}\neuron-app.exe"; WorkingDir: "{app}"; AppUserModelID: "WofloLabs.Neuron"; Tasks: desktopicon
 
 ; neuron:// opens a share link in neuron: the link carries the whole code, and the app only shows it
 ; (nothing is kept or applied until the user says). A link launch reads no other flags. Per user,

@@ -4800,8 +4800,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                                             };
                                             s.rt.gaming_mode = policy;
                                         }
-                                        refresh_profiles(&app, sh);
-                                        spawn_background_scan(&app.as_weak());
+                                        refresh_profile_view(&app, sh);
                                         // Restart lighting on the now-freed SELECTED device: the profile's
                                         // stack if it sets one, else the look that was streaming before
                                         // apply — so an empty-lighting profile keeps the current look (not
@@ -4942,6 +4941,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
             if let Some(app) = w.upgrade() {
                 let msg = sh.borrow_mut().rt.delete_profile(name.as_str());
                 refresh_profiles(&app, &sh);
+                refresh_rules(&app, &sh);
                 refresh_app_rules(&app, &sh); // a rule pointing at it just went dangling
                 let st = app.global::<State>();
                 // a deleted ACTIVE profile must drop the header pill to none.
@@ -8130,10 +8130,33 @@ fn apply_lod_readout(app: &AppWindow, readout: runtime::LodReadout) {
 /// the linked game applied the device settings and left the previous look running. Lighting is a
 /// profile's most visible content — that split was the biggest gap against what a Synapse user
 /// expects a profile to be.
+pub fn refresh_profile_view(app: &AppWindow, sh: &SharedRt) {
+    refresh_profiles(app, sh);
+    refresh_rules(app, sh);
+    seed_perf_async(app, sh, false);
+    spawn_background_scan(&app.as_weak());
+}
+
 pub fn note_live_profile(app: &AppWindow, name: &str) {
+    note_live_profile_gen(app, name, 0);
+}
+
+pub fn note_live_profile_gen(app: &AppWindow, name: &str, switch_gen: u64) {
+    std::thread_local! {
+        static LAST_SWITCH_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
     let st = app.global::<State>();
     refresh_active_apply(&st);
     let changed = st.get_active_profile() != name;
+    let gen_advanced = switch_gen != 0 && LAST_SWITCH_GEN.with(|c| {
+        let prev = c.get();
+        if prev == switch_gen {
+            false
+        } else {
+            c.set(switch_gen);
+            true
+        }
+    });
     if changed {
         st.set_active_profile(name.into());
         // a live bound ProfileSwitch/Cycle changed the active profile — same reason as the manual
@@ -8144,14 +8167,16 @@ pub fn note_live_profile(app: &AppWindow, name: &str) {
     with_shared(|sh| {
         if sh.borrow().rt.active_profile != name {
             sh.borrow_mut().rt.active_profile = name.to_string();
-            refresh_profiles(app, sh);
         }
     });
-    if !changed {
+    if !changed && !gen_advanced {
         return;
     }
     // the binds sidecar in scope changed with the profile — re-read the spine.
     crate::dispatch::request_reload();
+    with_shared(|sh| {
+        refresh_profile_view(app, sh);
+    });
     // and stream the profile's own lighting, exactly as the manual apply does. An empty stack means
     // "this profile doesn't set lighting", so the current look stays (a profile only touches what
     // it sets); the gaming policy rides along because a live switch carries one too.

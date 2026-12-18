@@ -2184,7 +2184,7 @@ evidence = [
   { kind = "source", src = "razerqdhid", at = "docs/cmd_sensor-en.md#L68-L76", what = "on the Basilisk V3 the read returns raw calibration data" },
 ]
 conflicts = [
-  "On the Basilisk V3 the lift mode is read from 0B/8B, which the Naga answers Unsupported; the Naga folds mode into 0B/85.",
+  "On the Basilisk V3 (and Basilisk V3 X HyperSpeed 00b9 per #38) 0B/85 returns 00 00 rather than a valid mode, so neuron falls back to 0B/8B; the Naga folds mode into 0B/85 and answers 0B/8B Unsupported.",
 ]
 
 [[fact]]
@@ -2227,10 +2227,9 @@ kind = "get"
 class = 0x0B
 id = 0x8B
 layout = "[0x0004] -> u16 lift mode"
-meaning = "Basilisk V3 lift-off mode read; absent on the Naga."
+meaning = "Basilisk V3 lift-off mode read (fallback when 0B/85 returns zero mode); absent on the Naga."
 devices = ["00a8"]
 grade = "single"
-unused = true
 evidence = [
   { kind = "source", src = "razerqdhid", at = "docs/cmd_sensor-en.md#L46-L66", what = "get_sensor_lift" },
   { kind = "live", date = "2026-06-30", what = "month-only date (2026-06), month end used: answered not supported on 00a8" },

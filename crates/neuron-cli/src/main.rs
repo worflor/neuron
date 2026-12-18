@@ -1507,6 +1507,8 @@ fn profile_apply(reg: &Registry, name: &str) -> Result<()> {
     if refused || (report.applied.is_empty() && !report.skipped.is_empty()) {
         bail!("profile '{name}' did not apply: {}", report.skipped.join("; "));
     }
+    neuron::profile::set_active(name);
+    let _ = live::reload();
     Ok(())
 }
 

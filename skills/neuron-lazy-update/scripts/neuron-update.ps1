@@ -576,6 +576,34 @@ function Assert-ChromaBrokerOwner {
     }
 }
 
+function Ensure-StartMenuShortcut([string]$dir, [string]$ShortcutDir = '') {
+    $exe = Join-Path $dir 'neuron-app.exe'
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return }
+    $programsDir = if ($ShortcutDir) {
+        $ShortcutDir
+    } elseif ($env:NEURON_START_MENU_DIR) {
+        $env:NEURON_START_MENU_DIR
+    } else {
+        [Environment]::GetFolderPath('Programs')
+    }
+    if (-not $programsDir) { return }
+    try {
+        if (-not (Test-Path -LiteralPath $programsDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $programsDir -Force | Out-Null
+        }
+        $lnk = Join-Path $programsDir 'Neuron.lnk'
+        $shell = New-Object -ComObject WScript.Shell
+        $sc = $shell.CreateShortcut($lnk)
+        $sc.TargetPath = $exe
+        $sc.WorkingDirectory = $dir
+        $sc.Description = 'Neuron'
+        $sc.Save()
+        if (Get-Command Say -ErrorAction SilentlyContinue) { Say 'start_menu_shortcut' $lnk }
+    } catch {
+        if (Get-Command Flag -ErrorAction SilentlyContinue) { Flag 'START_MENU_SHORTCUT_FAILED' $_.Exception.Message }
+    }
+}
+
 function Ensure-ChromaBroker($packageDir, $expectedSourceHash, $expectedScriptHash) {
     $source = Join-Path $packageDir 'neuron-chroma-broker.exe'
     $script = Join-Path $packageDir 'install-chroma-broker.ps1'
@@ -1180,6 +1208,7 @@ if ($cliOut.Trim() -and $newVersion -and (Parse-Version $cliOut) -ne (Parse-Vers
 }
 
 Ensure-ChromaBroker $payloadDir $packageBrokerHash $packageInstallerHash
+Ensure-StartMenuShortcut $InstallDir
 if ($wasRunning -and -not $NoRelaunch) { Start-Neuron $InstallDir $taskDirs }
 Finish $(if ($installed) { 'updated' } else { 'installed' })
 } catch {

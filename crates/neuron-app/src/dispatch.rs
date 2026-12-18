@@ -430,6 +430,8 @@ pub struct LiveStatus {
     /// The process-wide active-profile cursor at the last dispatch (live ProfileSwitch/Cycle
     /// intents update it; the UI mirrors it so a bound-button switch shows in the header).
     pub active_profile: String,
+    /// Monotonic generation bumped on every live profile switch/apply, even onto the same name.
+    pub profile_switch_gen: u64,
 }
 
 /// Latest-wins channel for UI status snapshots: at most one Slint closure sits in flight at a
@@ -1601,10 +1603,19 @@ struct SniperHold {
 /// Bumped only when a profile's DPI write lands on live hardware. A verified newer DPI write makes
 /// a held sniper's snapshotted base stale; a rejected or DPI-free profile leaves it valid.
 static PROFILE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Monotonic counter bumped whenever any live profile switch/cycle or profile apply completes, so
+/// the UI refreshes rules/readouts even when re-applying the currently active profile.
+static PROFILE_SWITCH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Record that a profile just applied — see [`PROFILE_GEN`].
 pub fn note_profile_applied() {
     PROFILE_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Current live profile-switch generation counter.
+#[must_use]
+pub fn profile_switch_gen() -> u64 {
+    PROFILE_SWITCH_GEN.load(Ordering::Acquire)
 }
 
 /// Re-seed the confirmation baseline for `pid` after a sniper release whose restore was dropped.
@@ -1867,6 +1878,7 @@ fn fire_trigger(
         s.fired += 1;
         // carry the cursor so a live ProfileSwitch/Cycle shows in the header within this post.
         s.active_profile = neuron::profile::active();
+        s.profile_switch_gen = profile_switch_gen();
     }
     post_status(weak, status);
     Some(outcome)
@@ -1978,6 +1990,10 @@ fn run_intent_recording(
     )
         .unwrap_or_else(|| "instrument routed".into());
     let after = neuron::profile::active();
+    let is_profile_intent = matches!(intent, Intent::ProfileSwitch(_) | Intent::ProfileCycle(_));
+    if is_profile_intent && (after != before || apply_issues.is_some()) {
+        PROFILE_SWITCH_GEN.fetch_add(1, Ordering::AcqRel);
+    }
     if after != before {
         if record_undo {
             if let Some((skipped, gated)) = apply_issues {
@@ -2059,6 +2075,7 @@ fn route_focus_to_profile(ctx: &LiveCtx, app: &str) {
         let mut s = ctx.status.lock();
         s.last_action = line;
         s.active_profile = neuron::profile::active();
+        s.profile_switch_gen = profile_switch_gen();
     }
     post_status(&ctx.weak, &ctx.status);
 }
@@ -2093,6 +2110,7 @@ fn apply_profile_live(
     }
     neuron::profile::set_active(name);
     neuron::profile::note_apply_report(name, &report);
+    PROFILE_SWITCH_GEN.fetch_add(1, Ordering::AcqRel);
     // The gaming guards are HOST-side policy, not a device write, so applying the profile does not
     // install them. The shared intent path (a bound key, an auto-switch) sets the policy; this —
     // the sheet and the tray — did not, so applying an FPS profile by hand left Alt+Tab live for
@@ -2177,8 +2195,10 @@ fn post_status(weak: &slint::Weak<AppWindow>, status: &Arc<StatusChannel>) {
                     st.set_focused_app(snap.focused_app.clone().into());
                     crate::glue::note_focused_app(&app, &snap.focused_app);
                 }
-                if !snap.last_trigger.is_empty() {
-                    st.set_live_last_trigger(snap.last_trigger.clone().into());
+                if !snap.last_trigger.is_empty() || !snap.last_action.is_empty() {
+                    if !snap.last_trigger.is_empty() {
+                        st.set_live_last_trigger(snap.last_trigger.clone().into());
+                    }
                     st.set_live_last_action(snap.last_action.clone().into());
                     st.set_live_fired(snap.fired as i32);
                     // NO status-line write: live telemetry has its own dedicated strip slot, and
@@ -2193,7 +2213,7 @@ fn post_status(weak: &slint::Weak<AppWindow>, status: &Arc<StatusChannel>) {
                 // The cell is the ONE cursor; display time reads display truth.
                 let live_cursor = neuron::profile::active();
                 if !live_cursor.is_empty() {
-                    crate::glue::note_live_profile(&app, &live_cursor);
+                    crate::glue::note_live_profile_gen(&app, &live_cursor, snap.profile_switch_gen);
                 }
                 st.set_live_held(snap.held_layers.into());
             }
@@ -3500,5 +3520,32 @@ mod tests {
                 EPISODES
             );
         }
+    }
+
+    #[test]
+    fn profile_switch_generation_advances_and_propagates_to_live_status() {
+        let _r = crate::testsupport::cwd_guard("profile_switch_gen");
+        let name = "gen-test";
+        let prev_active = neuron::profile::active();
+        neuron::profile::Profile { name: name.into(), disable_alt_tab: true, ..Default::default() }
+            .save()
+            .unwrap();
+        let before = profile_switch_gen();
+        let reg = neuron::registry::shared();
+        let mut devices = neuron::device::DeviceSession::new(&reg);
+        let _ = run_intent(&mut devices, &neuron::action::Intent::ProfileSwitch(name.into()));
+        let first = profile_switch_gen();
+        assert!(first > before, "initial switch must bump profile_switch_gen");
+        let _ = run_intent(&mut devices, &neuron::action::Intent::ProfileSwitch(name.into()));
+        let second = profile_switch_gen();
+        assert!(second > first, "re-applying the active profile must still bump profile_switch_gen");
+        let snap = LiveStatus {
+            last_action: "applied".into(),
+            profile_switch_gen: second,
+            ..Default::default()
+        };
+        assert_eq!(snap.profile_switch_gen, second);
+        let _ = neuron::profile::Profile::delete(name);
+        neuron::profile::set_active(&prev_active);
     }
 }

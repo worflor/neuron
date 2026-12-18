@@ -368,6 +368,27 @@ fn spawn_hotplug_notifier() -> Option<std::sync::mpsc::Receiver<()>> {
     Some(rx)
 }
 
+#[cfg(windows)]
+fn schedule_resume_reassert() {
+    static RESUME_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if RESUME_PENDING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    crate::worker::spawn_guarded(
+        "neuron-resume-reassert",
+        || RESUME_PENDING.store(false, Ordering::Release),
+        || {
+            std::thread::sleep(Duration::from_millis(1500));
+            neuron::hid_haptics::hid_topology_changed();
+            notify_hotplug();
+            startup_reassert();
+        },
+    );
+}
+
 #[cfg(not(windows))]
 fn spawn_hotplug_notifier() -> Option<std::sync::mpsc::Receiver<()>> {
     // No backend yet — the monitor's poll is the whole mechanism on this platform.
@@ -392,6 +413,10 @@ unsafe fn notifier_pump() {
         wparam: windows_sys::Win32::Foundation::WPARAM,
         lparam: windows_sys::Win32::Foundation::LPARAM,
     ) -> windows_sys::Win32::Foundation::LRESULT {
+        const WM_POWERBROADCAST: u32 = 0x0218;
+        const PBT_APMRESUMESUSPEND: u32 = 0x0007;
+        const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
+
         // ARRIVAL and REMOVE-COMPLETE both matter: an arrival is a pipe to arm, and a completed
         // removal is the first half of a replug (and the moment a stale reader's path frees up),
         // so re-enumerating on it keeps `armed` honest without waiting for the backstop.
@@ -400,6 +425,10 @@ unsafe fn notifier_pump() {
         {
             neuron::hid_haptics::hid_topology_changed();
             notify_hotplug();
+        } else if msg == WM_POWERBROADCAST
+            && (wparam as u32 == PBT_APMRESUMESUSPEND || wparam as u32 == PBT_APMRESUMEAUTOMATIC)
+        {
+            schedule_resume_reassert();
         }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
@@ -1802,7 +1831,7 @@ fn adopt_unattributable(pid: u16, unit: &str, announced: u16) {
 /// reaches here only for a DPI no writer and no record accounts for) — so the "a rare device-integrity
 /// event earns a line even without `NEURON_HIDWATCH`; the read/verify inside the write is the safety
 /// net" logging is identical on both paths.
-fn reconcile_now(pid: u16, d: &neuron::device::Device) {
+pub(super) fn reconcile_now(pid: u16, d: &neuron::device::Device) {
     // HOST INTENT FIRST (2026-07-23): the device's own persisted plane is corruptible — the
     // Naga's onboard-profile flash restored the FACTORY table into BOTH varstore planes, so the
     // plane-vs-plane reconcile below faithfully re-enforced factory DPI against the user. When a

@@ -137,7 +137,11 @@ fn recover(unit: &str) -> anyhow::Result<bool> {
     };
     let device = Device::open_path(def.clone(), info.pid, &info.path)?;
     let Some(_input) = neuron::safety::while_input_armed() else { return Ok(false) };
-    recover_mode_with(&device, recover_allowed)
+    let recovered = recover_mode_with(&device, recover_allowed)?;
+    if recovered {
+        super::reconcile_now(info.pid, &device);
+    }
+    Ok(recovered)
 }
 
 #[cfg(test)]
