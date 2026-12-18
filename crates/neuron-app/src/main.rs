@@ -586,6 +586,9 @@ fn main() {
     // later MTA requests return RPC_E_CHANGED_MODE (ignored by those crates) yet still function.
     #[cfg(windows)]
     unsafe {
+        // Unify live windows, toast notifications, and Start Menu shortcuts under one AUMID.
+        let aumid: Vec<u16> = "WofloLabs.Neuron\0".encode_utf16().collect();
+        let _ = windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(aumid.as_ptr());
         windows_sys::Win32::System::Ole::OleInitialize(std::ptr::null_mut());
     }
 

@@ -287,7 +287,7 @@ A profile is settings, a lighting stack and its own binds.
 
 `profile list|show NAME|active`; `profile new NAME`; `profile set NAME KEY=VALUE...` (fields: dpi,
 dpi-stages, polling, brightness, lod, idle-secs, in-game-polling, disable-alt-tab, disable-win,
-disable-alt-f4, disable-alt-esc, persist; `unset` clears an optional one); `profile save NAME --dpi ...`; `profile apply
+disable-alt-f4, disable-alt-esc, persist; `unset` clears an optional one); `profile save NAME [--dpi ...] [--lod 0|1|2]`; `profile apply
 NAME [--live]` (`--live` has the running app apply it through its own device session); `profile rename
 FROM TO` (binds and routes follow); `profile delete NAME --yes`; `profile capture NAME` (reads the
 hardware); `profile export NAME [--out F]`; `profile import FILE [--replace] [--allow-code]`.

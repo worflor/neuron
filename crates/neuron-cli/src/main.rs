@@ -4888,12 +4888,36 @@ mod tests {
 
     #[test]
     fn parses_profile_save_flags() {
-        match parse(&["neuron", "profile", "save", "fps", "--dpi", "1600"]) {
+        match parse(&["neuron", "profile", "save", "fps", "--dpi", "1600", "--lod", "2"]) {
             Cmd::Profile {
-                action: ProfileCmd::Save { name, dpi, .. },
+                action: ProfileCmd::Save { name, dpi, lod, .. },
             } => {
                 assert_eq!(name, "fps");
                 assert_eq!(dpi, Some(1600));
+                assert_eq!(lod, Some(2));
+            }
+            _ => panic!("expected Profile Save"),
+        }
+    }
+
+    #[test]
+    fn profile_save_lod_is_non_empty_and_range_validated() {
+        match parse(&["neuron", "profile", "save", "only-lod", "--lod", "1"]) {
+            Cmd::Profile {
+                action: ProfileCmd::Save { lod, .. },
+            } => {
+                let p = neuron::profile::Profile { name: "only-lod".into(), lod, ..Default::default() };
+                assert!(!p.is_empty());
+                assert!(neuron::manage::check_profile_fields(&p).is_ok());
+            }
+            _ => panic!("expected Profile Save"),
+        }
+        match parse(&["neuron", "profile", "save", "bad-lod", "--lod", "3"]) {
+            Cmd::Profile {
+                action: ProfileCmd::Save { lod, .. },
+            } => {
+                let p = neuron::profile::Profile { name: "bad-lod".into(), lod, ..Default::default() };
+                assert!(neuron::manage::check_profile_fields(&p).is_err());
             }
             _ => panic!("expected Profile Save"),
         }
