@@ -726,10 +726,13 @@ pub fn linux_wants_grab(pid: crate::registry::CanonicalPid) -> bool {
         .is_some_and(|core| core.by_scancode.values().flat_map(|v| v.iter()).any(|claim| claim.pid == pid))
 }
 
-/// Whether a wheel direction is claimed on Linux (the Windows hook-wheels twin): a claimed
-/// direction's scroll is swallowed at the grab and its bind fires per whole notch instead.
+/// Whether THIS device's wheel direction is claimed on Linux (the Windows hook-wheel
+/// twin): a claimed direction's scroll is swallowed at the grab and its bind fires per
+/// whole notch instead. Pid-scoped via `resolve_claim` (the unit is known at read time
+/// here): the activity-attributing `claim()` is the hook's path, and its activity feed
+/// is Windows-only, so it would never attribute on Linux.
 #[cfg(target_os = "linux")]
-pub fn linux_wheel_claimed(usage: u16) -> bool {
+pub fn linux_wheel_claimed(pid: crate::registry::CanonicalPid, usage: u16) -> bool {
     if standing_down() || !crate::action::input_armed() {
         return false;
     }
@@ -737,7 +740,11 @@ pub fn linux_wheel_claimed(usage: u16) -> bool {
     CORE.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
-        .is_some_and(|core| core.claim(physkey).is_some())
+        .is_some_and(|core| {
+            core.by_scancode
+                .get(&physkey)
+                .is_some_and(|remaps| core.resolve_claim(remaps, pid).is_some())
+        })
 }
 
 /// Resolve one key from an already-grabbed, device-identified evdev stream. The original event

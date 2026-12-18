@@ -3424,6 +3424,9 @@ mod linux {
         /// Per-axis wheel travel remainder, for whole-notch wheel binds (the Windows
         /// reader's twin): hi-res wheels report a notch as many small deltas.
         wheel: [super::WheelAccum; 2],
+        /// This device publishes HI_RES wheel codes: the coarse REL_WHEEL/REL_HWHEEL
+        /// detents then describe the same rotation and must not double-count.
+        wheel_hires: bool,
     }
 
     impl Drop for Source {
@@ -3479,6 +3482,12 @@ mod linux {
                 continue;
             }
             let pid = CanonicalPid::of(device.input_id().product());
+            let wheel_hires = device.supported_relative_axes().is_some_and(|set| {
+                set.iter().any(|code| {
+                    code == evdev::RelativeAxisCode::REL_WHEEL_HI_RES
+                        || code == evdev::RelativeAxisCode::REL_HWHEEL_HI_RES
+                })
+            });
             let stream = Stream::Evdev(stream_for(&path));
             sources.insert(path.clone(), Source {
                 path,
@@ -3487,6 +3496,7 @@ mod linux {
                 packet: Vec::new(), retry_after: Instant::now(),
                 alt_down: false, swallowed: HashSet::new(), held_targets: HashMap::new(),
                 wheel: [super::WheelAccum::new(); 2],
+                wheel_hires,
             });
         }
     }
@@ -3586,6 +3596,15 @@ mod linux {
     /// REL_WHEEL/REL_HWHEEL report ±1 per detent (scaled to the 120/notch accumulator);
     /// the HI_RES codes report in 120ths directly. Pure, so the accumulation is testable
     /// without a device.
+    /// Whether a wheel code counts on a device with `hires` published: coarse detent
+    /// codes describe the same rotation as the HI_RES ones on such a device (duplex
+    /// detents would double-fire), so coarse counts only when no hi-res exists.
+    fn wheel_code_counts(code: u16, hires: bool) -> bool {
+        let coarse = code == evdev::RelativeAxisCode::REL_WHEEL.0
+            || code == evdev::RelativeAxisCode::REL_HWHEEL.0;
+        !coarse || !hires
+    }
+
     fn wheel_notches(wheel: &mut [super::WheelAccum; 2], code: u16, value: i32) -> Option<(bool, i32)> {
         let (vertical, delta) = match code {
             c if c == evdev::RelativeAxisCode::REL_WHEEL.0 => (true, value.saturating_mul(super::WHEEL_NOTCH)),
@@ -3624,38 +3643,47 @@ mod linux {
         if event.event_type() != EventType::KEY {
             if event.event_type() == EventType::RELATIVE {
                 crate::linux_input::note_relative(event.code(), event.value());
-                if let Some((vertical, notches)) = wheel_notches(&mut source.wheel, event.code(), event.value()) {
-                    if notches != 0 {
-                        let Some(usage) = super::wheel_usage(vertical, notches) else { return false };
-                        // One press+release per whole notch, the Windows reader's shape: wheel
-                        // binds fire from these hits on this device's own stream.
-                        for _ in 0..notches.unsigned_abs() {
-                            let key = (super::WHEEL_PAGE, usage);
-                            super::note_held(&path.to_string_lossy(), Some(source.pid), source.stream, &[key]);
-                            on_event(&ControlEvent {
-                                pid: Some(source.pid),
-                                stream: source.stream,
-                                hits: vec![key],
-                                raw: Vec::new(),
-                            });
-                            super::note_held(&path.to_string_lossy(), Some(source.pid), source.stream, &[]);
-                            on_event(&ControlEvent {
-                                pid: Some(source.pid),
-                                stream: source.stream,
-                                hits: Vec::new(),
-                                raw: Vec::new(),
-                            });
-                        }
-                        // A claimed direction takes every event (the hook-wheel contract):
-                        // no part of a claimed notch scrolls the app underneath, even the
-                        // hi-res remainder that completed no notch.
-                        if source.replay.is_some() && crate::intercept::linux_wheel_claimed(usage) {
+                if wheel_code_counts(event.code(), source.wheel_hires) {
+                    if let Some((vertical, notches)) = wheel_notches(&mut source.wheel, event.code(), event.value()) {
+                        if notches != 0 {
+                            let Some(usage) = super::wheel_usage(vertical, notches) else { return false };
+                            // One press+release per whole notch, the Windows reader's shape.
+                            // The held set is preserved around the tap (source.hits ± the wheel
+                            // key): emitting [wheel] then [] on this stream would read as every
+                            // held button released mid-scroll, then pressed again.
+                            for _ in 0..notches.unsigned_abs() {
+                                let key = (super::WHEEL_PAGE, usage);
+                                let mut held = source.hits.clone();
+                                if !held.contains(&key) {
+                                    held.push(key);
+                                }
+                                super::note_held(&path.to_string_lossy(), Some(source.pid), source.stream, &held);
+                                on_event(&ControlEvent {
+                                    pid: Some(source.pid),
+                                    stream: source.stream,
+                                    hits: held,
+                                    raw: Vec::new(),
+                                });
+                                super::note_held(&path.to_string_lossy(), Some(source.pid), source.stream, &source.hits);
+                                on_event(&ControlEvent {
+                                    pid: Some(source.pid),
+                                    stream: source.stream,
+                                    hits: source.hits.clone(),
+                                    raw: Vec::new(),
+                                });
+                            }
+                            // A claimed direction takes every event (the hook-wheel contract):
+                            // no part of a claimed notch scrolls the app underneath, even the
+                            // hi-res remainder that completed no notch.
+                            if source.replay.is_some() && crate::intercept::linux_wheel_claimed(source.pid, usage) {
+                                return false;
+                            }
+                        } else if source.replay.is_some()
+                            && super::wheel_usage(vertical, event.value())
+                                .is_some_and(|usage| crate::intercept::linux_wheel_claimed(source.pid, usage))
+                        {
                             return false;
                         }
-                    } else if source.replay.is_some()
-                        && super::wheel_usage(vertical, event.value()).is_some_and(crate::intercept::linux_wheel_claimed)
-                    {
-                        return false;
                     }
                 }
                 // Mid-glyph-capture, a GRABBED device's motion feeds the weave but must not move
@@ -4213,6 +4241,11 @@ mod grab_boundary_tests {
         let tilt = evdev::RelativeAxisCode::REL_HWHEEL.0;
         assert_eq!(wheel_notches(&mut wheel, tilt, 1), Some((false, 1)));
         assert_eq!(wheel_notches(&mut wheel, evdev::RelativeAxisCode::REL_X.0, 5), None);
+        // Hi-res preference: coarse codes count only when no hi-res exists.
+        assert!(super::wheel_code_counts(detent, false));
+        assert!(!super::wheel_code_counts(detent, true));
+        assert!(super::wheel_code_counts(up, true));
+        assert!(super::wheel_code_counts(up, false));
     }
 
     #[test]

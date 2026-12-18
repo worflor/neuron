@@ -4,7 +4,7 @@
 
 use neuron::device::Device;
 use neuron::registry::{Custody, DeviceDef, Registry};
-use neuron::transport::{self, research::Grouping, HidDeviceInfo};
+use neuron::transport::{self, HidDeviceInfo};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -19,16 +19,14 @@ fn is_basilisk(info: &HidDeviceInfo) -> bool {
     info.vid == neuron::dialect::RAZER_VID && info.pid == PID
 }
 
-/// The Windows Container ID can join collections whose HID instance paths differ.
+/// The physical-unit key joining this collection to its siblings: the Windows Container
+/// ID there, the Linux USB ancestor here — collections of one device split instance paths
+/// on both, and wake recovery must key by the unit either way.
 pub(super) fn container(info: &HidDeviceInfo) -> Option<String> {
     if !is_basilisk(info) {
         return None;
     }
-    let metadata = transport::research_metadata(&info.path).ok()?;
-    (metadata.grouping == Grouping::WindowsContainer)
-        .then_some(metadata.group_key)
-        .flatten()
-        .filter(|key| !key.trim().is_empty())
+    transport::physical_group(info).map(|(_, key)| key)
 }
 
 pub(super) fn is_wake_report(pid: u16, buf: &[u8]) -> bool {

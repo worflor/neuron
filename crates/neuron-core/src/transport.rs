@@ -131,7 +131,10 @@ pub fn unit_key(info: &HidDeviceInfo) -> String {
 }
 
 /// OS-provided physical grouping, with no fallback to a path-derived key.
-pub(crate) fn physical_group(info: &HidDeviceInfo) -> Option<(research::Grouping, String)> {
+/// The physical unit `info` belongs to, when its metadata groups it (Windows Container ID
+/// or Linux USB ancestor): the grouping a wake/recovery path keys its work by.
+#[must_use]
+pub fn physical_group(info: &HidDeviceInfo) -> Option<(research::Grouping, String)> {
     use research::Grouping;
     let metadata = research_metadata(&info.path).ok()?;
     if matches!(metadata.grouping, Grouping::WindowsContainer | Grouping::LinuxUsbAncestor) {

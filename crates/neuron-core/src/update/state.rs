@@ -242,13 +242,16 @@ pub(super) fn try_lock_file(path: &Path) -> io::Result<std::fs::File> {
         use std::os::windows::fs::OpenOptionsExt;
         options.share_mode(0);
     }
-    let file = options.open(path).map_err(|e| {
-        #[cfg(windows)]
-        if e.raw_os_error() == Some(32) {
-            return io::Error::new(io::ErrorKind::WouldBlock, e);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) => {
+            #[cfg(windows)]
+            if error.raw_os_error() == Some(32) {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, error));
+            }
+            return Err(error);
         }
-        e
-    })?;
+    };
     #[cfg(not(windows))]
     file.try_lock().map_err(io::Error::from)?;
     Ok(file)
