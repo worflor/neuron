@@ -364,10 +364,10 @@ impl FrameSink for HidSink {
     }
 
     fn quiet_sweep_ticks(&self) -> u64 {
-        if !self.light.protocol.is_razer() {
-            0
-        } else {
+        if self.light.protocol.is_razer() {
             u64::from(self.light.rows.max(1))
+        } else {
+            0
         }
     }
 

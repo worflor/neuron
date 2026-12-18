@@ -287,8 +287,8 @@ fn flash_static_targets(
     }
     for (dev, ldef) in painted {
         let restored = crate::prefs::device_light_snapshot(dev.pid)
-            .map(|s| s.migrated())
-            .filter(|s| s.has_managed_scene())
+            .map(crate::prefs::DeviceLight::migrated)
+            .filter(crate::prefs::DeviceLight::has_managed_scene)
             .and_then(|s| {
                 let target = neuron::pattern::SurfaceIdentity {
                     pid: dev.pid,
@@ -3520,7 +3520,7 @@ mod tests {
             all_surfaces: false,
             rgb: Rgb::new(200, 100, 50),
             started: t0,
-            until: t0 + std::time::Duration::from_millis(1000),
+            until: t0 + std::time::Duration::from_secs(1),
         };
         let mut wrong_pid = [Rgb::new(10, 20, 30); 2];
         assert!(!blend_local_dpi_cue(&cue, 0x0221, "kbd-a", t0 + std::time::Duration::from_millis(200), &mut wrong_pid));

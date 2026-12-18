@@ -90,7 +90,7 @@ pub fn cancel() {
     neuron::intercept::set_paused(false);
     crate::buttonfw::capture_ended();
     CAP_WINDOW.with(|c| {
-        if let Some(app) = c.borrow().as_ref().and_then(|w| w.upgrade()) {
+        if let Some(app) = c.borrow().as_ref().and_then(slint::Weak::upgrade) {
             app.global::<State>().set_capture_allows_left_click(false);
         }
     });

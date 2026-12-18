@@ -13185,10 +13185,10 @@ pub fn refresh_host_status(app: &AppWindow) {
                 format!("connected · {n} {noun}")
             }
             (true, true, false) => {
-                if !s.openrgb_client_error.is_empty() {
-                    s.openrgb_client_error.clone()
-                } else {
+                if s.openrgb_client_error.is_empty() {
                     format!("looking for OpenRGB on {}", crate::prefs::host_openrgb_client_addr())
+                } else {
+                    s.openrgb_client_error.clone()
                 }
             }
         }

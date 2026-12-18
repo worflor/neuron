@@ -2248,14 +2248,14 @@ mod tests {
         use neuron_host::arbiter::LiveContent;
         const { assert!(band::CUE > band::OVERRIDE) };
         let t0 = Instant::now();
-        let dur = Duration::from_millis(1000);
+        let dur = Duration::from_secs(1);
         let mut cue = FadeCue::new(neuron_host::arbiter::Rgb(10, 20, 30), 2, t0, dur);
         let px = cue.render(t0 + Duration::from_millis(400));
         assert_eq!(px.len(), 2);
         assert!((cue.alpha() - 1.0).abs() < 1e-4, "holds opaque during initial window");
         cue.render(t0 + Duration::from_millis(775));
         assert!(cue.alpha() > 0.3 && cue.alpha() < 0.7, "fades smoothly after hold: {}", cue.alpha());
-        cue.render(t0 + Duration::from_millis(1000));
+        cue.render(t0 + Duration::from_secs(1));
         assert!(cue.alpha().abs() < 1e-4, "reaches zero at duration end");
     }
 }

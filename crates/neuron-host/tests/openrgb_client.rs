@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 //! End-to-end integration tests for OpenRGB client mode and loop avoidance (`#9`).
 
 use std::io::{Read, Write};
@@ -158,7 +160,7 @@ fn parse_controller_rejects_truncated_and_corrupt_payloads_without_panic() {
         );
     }
 
-    let mut bad_size = wire.clone();
+    let mut bad_size = wire;
     bad_size[0..4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
     assert!(parse_controller(&bad_size, 5).is_none());
 
@@ -320,31 +322,27 @@ fn spawn_mock_orgb_server(
                                         ));
                                     }
                                 }
-                                ids::UPDATEMODE => {
-                                    if payload.len() >= 8 {
-                                        let m_idx = i32::from_le_bytes(payload[4..8].try_into().unwrap());
-                                        st.update_modes.push((dev, m_idx));
-                                    }
+                                ids::UPDATEMODE if payload.len() >= 8 => {
+                                    let m_idx = i32::from_le_bytes(payload[4..8].try_into().unwrap());
+                                    st.update_modes.push((dev, m_idx));
                                 }
                                 ids::SETCUSTOMMODE => {
                                     st.set_custom_modes.push(dev);
                                 }
-                                ids::UPDATELEDS => {
-                                    if payload.len() >= 6 {
-                                        let n = u16::from_le_bytes([payload[4], payload[5]]) as usize;
-                                        let mut cols = Vec::with_capacity(n);
-                                        for i in 0..n {
-                                            let off = 6 + i * 4;
-                                            if off + 3 <= payload.len() {
-                                                cols.push(Rgb(
-                                                    payload[off],
-                                                    payload[off + 1],
-                                                    payload[off + 2],
-                                                ));
-                                            }
+                                ids::UPDATELEDS if payload.len() >= 6 => {
+                                    let n = u16::from_le_bytes([payload[4], payload[5]]) as usize;
+                                    let mut cols = Vec::with_capacity(n);
+                                    for i in 0..n {
+                                        let off = 6 + i * 4;
+                                        if off + 3 <= payload.len() {
+                                            cols.push(Rgb(
+                                                payload[off],
+                                                payload[off + 1],
+                                                payload[off + 2],
+                                            ));
                                         }
-                                        st.received_leds.push((dev, cols));
                                     }
+                                    st.received_leds.push((dev, cols));
                                 }
                                 _ => {}
                             }

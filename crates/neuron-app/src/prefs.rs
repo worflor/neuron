@@ -1177,7 +1177,7 @@ pub fn set_host_openrgb_client_addr(v: &str) -> String {
     };
     let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut p = Prefs::load();
-    p.host_openrgb_client_addr = addr.clone();
+    p.host_openrgb_client_addr.clone_from(&addr);
     match p.save() {
         Ok(()) => format!("openrgb client address → {addr}"),
         Err(e) => format!("save failed: {e}"),

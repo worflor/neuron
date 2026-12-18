@@ -695,6 +695,9 @@ struct LiveCtx<'a> {
     /// `GamingMode` suppression hook handle. `None` in every `#[cfg(test)]`-built `LiveCtx` (see
     /// [`LiveCtx::for_tests`]) — a test must never touch the real Win32 LL hook.
     hook: Option<neuron::hook::Hook>,
+    /// Whether `live_tick` drives the process-global `buttonfw` background worker (`false` in
+    /// `LiveCtx::for_tests` so unit tests never push rules or race parallel mock-transport tests).
+    manage_buttonfw: bool,
 }
 
 #[cfg(test)]
@@ -741,6 +744,7 @@ impl<'a> LiveCtx<'a> {
             applied_hypershift_latch: false,
             gaming_policy_dirty: false,
             hook: None,
+            manage_buttonfw: false,
         }
     }
 }
@@ -933,6 +937,7 @@ fn run_worker(
         applied_hypershift_latch: false,
         gaming_policy_dirty: false,
         hook: None,
+        manage_buttonfw: true,
     });
 
     // GamingMode suppression hook (Alt+Tab / Win / Alt+F4). The hook SELF-HOSTS a dedicated
@@ -1285,7 +1290,9 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
             let rt = ctx.rt.borrow();
             neuron::intercept::configure_from_engine_with(&rt.engine, Some(rt.cast_trigger));
             sync_deferred_rules(&rt);
-            crate::buttonfw::set_rules(rt.engine.to_rules(), Some(rt.cast_trigger));
+            if ctx.manage_buttonfw {
+                crate::buttonfw::set_rules(rt.engine.to_rules(), Some(rt.cast_trigger));
+            }
         }
         ctx.exec.borrow_mut().clear();
         ctx.devices.borrow_mut().clear();
@@ -1298,9 +1305,11 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
     }
     // Firmware button functions landed or were lost: the interceptor's private-key claims and its
     // stand-down on firmware-performed buttons follow the table the devices actually hold.
-    crate::buttonfw::tick();
-    if neuron::buttons::take_drift() {
-        crate::buttonfw::reapply();
+    if ctx.manage_buttonfw {
+        crate::buttonfw::tick();
+        if neuron::buttons::take_drift() {
+            crate::buttonfw::reapply();
+        }
     }
     if neuron::buttons::take_changed() {
         let rt = ctx.rt.borrow();

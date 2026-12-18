@@ -1155,7 +1155,7 @@ fn read_packet_step(
                     }
                 }
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {},
             Err(e) => return Err(e),
         }
     }
@@ -1175,7 +1175,7 @@ fn wait_for_packet(
             Some((dev, pkt, payload)) if dev == expected_dev && pkt == expected_pkt => {
                 return Ok(payload);
             }
-            Some(_) => continue,
+            Some(_) => {},
             None => {
                 return Err(std::io::Error::new(
                     ErrorKind::TimedOut,
