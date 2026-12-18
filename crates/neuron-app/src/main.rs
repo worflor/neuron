@@ -1178,7 +1178,7 @@ fn restore_devices_to_firmware() -> Result<(), String> {
         }
         let release = || -> anyhow::Result<()> {
             let _gate = host::require_io_gate(i.pid)?;
-            neuron::device::Device::open_path(def.clone(), i.pid, &i.path)?.release_custody()
+            neuron::device::Device::open_path(def.clone(), i.pid, &i.path)?.release_unit_custody()
         };
         if let Err(e) = release() {
             failures.push(format!("pid={:04x} unit={}: {e}", i.pid, i.instance()));

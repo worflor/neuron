@@ -20,20 +20,21 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use std::sync::mpsc::{sync_channel, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 
 use crate::adapters::chroma::{ChromaServer, HttpRequest, HttpResponse};
 use crate::adapters::obs::{ObsClient, ObsEvent};
 use crate::adapters::openrgb::{
     decode_header, encode_client_name, encode_controller_count, encode_controller_data,
-    encode_protocol_version, encode_set_custom_mode, encode_update_leds, encode_update_mode,
-    ids as orgb_ids, parse_controller, OrgbConn, RemoteController,
+    encode_direct_mode_update, encode_protocol_version, encode_set_custom_mode,
+    encode_update_leds, encode_update_mode, ids as orgb_ids, parse_controller, OrgbConn,
+    RemoteController, RemoteMode, MODE_FLAG_HAS_PER_LED_COLOR,
 };
 use crate::api::HostApi;
 use crate::arbiter::Rgb;
@@ -127,6 +128,31 @@ impl Drop for ClientSlot {
     }
 }
 
+/// Shared bound-address slot populated by [`OrgbServer`] while listening and cleared on Drop,
+/// so [`OrgbClientConn`] blocks self-dial accurately across binds and drops.
+#[derive(Clone, Default)]
+pub struct SelfAddrSlot(Arc<Mutex<Option<SocketAddr>>>);
+
+impl SelfAddrSlot {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, addr: SocketAddr) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(addr);
+    }
+
+    pub fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    #[must_use]
+    pub fn get(&self) -> Option<SocketAddr> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// A running `OpenRGB` TCP server. Dropping it stops the accept loop, joins
 /// every connection thread, and thereby releases every client's claims.
 pub struct OrgbServer {
@@ -134,6 +160,7 @@ pub struct OrgbServer {
     accept: Option<thread::JoinHandle<()>>,
     addr: SocketAddr,
     roster: OrgbRoster,
+    self_slot: Option<SelfAddrSlot>,
 }
 
 impl OrgbServer {
@@ -154,21 +181,43 @@ impl OrgbServer {
         handle: HostHandle,
         policy: Arc<PaintPolicy>,
     ) -> std::io::Result<OrgbServer> {
+        Self::bind_with_policy_and_slot(addr, handle, policy, None)
+    }
+
+    /// Bind and serve while keeping `self_slot` synced with the bound address until Drop.
+    pub fn bind_with_policy_and_slot(
+        addr: &str,
+        handle: HostHandle,
+        policy: Arc<PaintPolicy>,
+        self_slot: Option<SelfAddrSlot>,
+    ) -> std::io::Result<OrgbServer> {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let local = listener.local_addr()?;
+        if let Some(slot) = &self_slot {
+            slot.set(local);
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let roster: OrgbRoster = Arc::new(Mutex::new(HashMap::new()));
         let shared = roster.clone();
-        let accept = crate::worker::spawn_named("neuron-orgb-accept", move || {
+        let accept = match crate::worker::spawn_named("neuron-orgb-accept", move || {
             accept_loop(listener, handle, stop_flag, shared, policy);
-        })?;
+        }) {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some(slot) = &self_slot {
+                    slot.clear();
+                }
+                return Err(e);
+            }
+        };
         Ok(OrgbServer {
             stop,
             accept: Some(accept),
             addr: local,
             roster,
+            self_slot,
         })
     }
 
@@ -194,6 +243,9 @@ impl Drop for OrgbServer {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.accept.take() {
             crate::worker::join_bounded(t, ORGB_SERVER_DROP_DEADLINE, "neuron-orgb-accept");
+        }
+        if let Some(slot) = &self.self_slot {
+            slot.clear();
         }
     }
 }
@@ -909,10 +961,25 @@ fn json_str_lit(s: &str) -> String {
 
 const ORGB_CLIENT_DROP_DEADLINE: Duration = Duration::from_millis(1500);
 const ORGB_CONNECT_TIMEOUT: Duration = Duration::from_millis(400);
+const ORGB_DNS_TIMEOUT: Duration = Duration::from_secs(2);
+const ORGB_MAX_DNS_CANDIDATES: usize = 8;
 const ORGB_VER_PROBE_TIMEOUT: Duration = Duration::from_millis(350);
 const ORGB_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(900);
-const ORGB_MAX_PACKET_LEN: usize = 4 * 1024 * 1024;
+const ORGB_ENUM_DEADLINE: Duration = Duration::from_secs(5);
+const ORGB_MAX_PACKET_LEN: usize = 1 << 20;
+const ORGB_RX_BUF_CAP: usize = ORGB_MAX_PACKET_LEN + 64;
+const ORGB_MAX_SKIPPED_PACKETS: usize = 256;
+const ORGB_MAX_PACKETS_PER_TICK: usize = 64;
+const ORGB_MAX_REMOTE_SURFACES: usize = 32;
+const ORGB_MAX_REMOTE_LEDS: usize = 16_384;
 const ORGB_FRAME_QUEUE_CAP: usize = 64;
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
 
 /// Loop Avoidance Layer 1: returns `true` when dialing `target` would loop back into
 /// Neuron's own listening OpenRGB server.
@@ -921,20 +988,37 @@ pub fn is_blocked_self_target(target: SocketAddr, self_addr: SocketAddr) -> bool
     if target.port() != self_addr.port() {
         return false;
     }
-    target.ip() == self_addr.ip()
-        || (self_addr.ip().is_unspecified() && target.ip().is_loopback())
+    let t = normalize_ip(target.ip());
+    let s = normalize_ip(self_addr.ip());
+    t == s
+        || (s.is_unspecified() && t.is_loopback())
+        || (t.is_unspecified() && s.is_loopback())
+        || (s.is_unspecified() && t.is_unspecified())
+}
+
+struct OrgbFrame {
+    gen: u64,
+    dev_idx: u32,
+    colors: Vec<Rgb>,
 }
 
 struct OrgbSink {
+    gen: u64,
     dev_idx: u32,
-    tx: SyncSender<(u32, Vec<Rgb>)>,
+    tx: SyncSender<OrgbFrame>,
     last: Option<Vec<Rgb>>,
     owed: bool,
+    writes_paused: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl OrgbSink {
-    fn new(dev_idx: u32, tx: SyncSender<(u32, Vec<Rgb>)>) -> Self {
-        OrgbSink { dev_idx, tx, last: None, owed: false }
+    fn new(
+        gen: u64,
+        dev_idx: u32,
+        tx: SyncSender<OrgbFrame>,
+        writes_paused: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        OrgbSink { gen, dev_idx, tx, last: None, owed: false, writes_paused }
     }
 }
 
@@ -949,6 +1033,11 @@ impl FrameSink for OrgbSink {
 
     fn write(&mut self, frame: &[Option<Rgb>]) {
         self.owed = true;
+        if (self.writes_paused)() {
+            // Clear `last` while paused so resuming re-offers the active frame.
+            self.last = None;
+            return;
+        }
         if frame.iter().all(Option::is_none) {
             self.owed = false;
             return;
@@ -958,7 +1047,11 @@ impl FrameSink for OrgbSink {
             self.owed = false;
             return;
         }
-        match self.tx.try_send((self.dev_idx, colors.clone())) {
+        match self.tx.try_send(OrgbFrame {
+            gen: self.gen,
+            dev_idx: self.dev_idx,
+            colors: colors.clone(),
+        }) {
             Ok(()) => {
                 self.last = Some(colors);
                 self.owed = false;
@@ -972,20 +1065,30 @@ impl FrameSink for OrgbSink {
 }
 
 struct ActiveRemote {
+    gen: u64,
     dev_idx: u32,
+    name: String,
     leds: usize,
     kind: crate::api::SurfaceKind,
     grid: Option<crate::api::Grid>,
+    matrix_map: Option<Vec<Option<usize>>>,
+    direct_mode: Option<(i32, Option<RemoteMode>)>,
+    prior_mode: Option<(i32, RemoteMode)>,
+    prior_colors: Vec<Rgb>,
+    mode_switched: bool,
     // Field order guarantees the writer stops BEFORE the surface is undeclared.
     _writer: Writer,
 }
 
-/// Persistent OpenRGB SDK client: connects to a remote OpenRGB server, switches its
-/// devices to Direct/Custom mode, declares them as `openrgb-remote:*` surfaces, and
-/// streams arbiter frames out via [`UPDATELEDS`](orgb_ids::UPDATELEDS).
+/// Persistent OpenRGB SDK client: connects to a remote OpenRGB server, lazily switches its
+/// devices to Direct/Custom mode on first paint, declares them as `openrgb-remote:*` surfaces,
+/// and streams arbiter frames out via [`UPDATELEDS`](orgb_ids::UPDATELEDS).
 pub struct OrgbClientConn {
     addr: String,
     stop: Arc<AtomicBool>,
+    session_owner: crate::arbiter::SourceId,
+    host: HostHandle,
+    active_stream: Arc<Mutex<Option<TcpStream>>>,
     thread: Option<thread::JoinHandle<()>>,
     connected: Arc<AtomicBool>,
     device_count: Arc<AtomicUsize>,
@@ -1000,8 +1103,26 @@ impl OrgbClientConn {
         blocked_self_addr: Option<SocketAddr>,
         host: HostHandle,
     ) -> std::io::Result<OrgbClientConn> {
+        let slot = SelfAddrSlot::new();
+        if let Some(a) = blocked_self_addr {
+            slot.set(a);
+        }
+        Self::start_with_options(addr, slot, host, Arc::new(|| false))
+    }
+
+    /// Start connecting with a live self-address guard and process-wide write-pause predicate.
+    pub fn start_with_options(
+        addr: &str,
+        self_addr: SelfAddrSlot,
+        mut host: HostHandle,
+        writes_paused: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> std::io::Result<OrgbClientConn> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let session_owner = host.next_source();
+        let host_thread = host.clone();
+        let active_stream: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
+        let stream_slot = Arc::clone(&active_stream);
         let connected = Arc::new(AtomicBool::new(false));
         let conn_flag = Arc::clone(&connected);
         let device_count = Arc::new(AtomicUsize::new(0));
@@ -1013,22 +1134,45 @@ impl OrgbClientConn {
         let thread = crate::worker::spawn_named("neuron-orgb-client", move || {
             orgb_client_run(
                 &addr_thread,
-                blocked_self_addr,
-                host,
+                self_addr,
+                host_thread,
+                session_owner,
                 &stop_flag,
+                &stream_slot,
                 &conn_flag,
                 &count_flag,
                 &err_flag,
+                &writes_paused,
             );
         })?;
         Ok(OrgbClientConn {
             addr: addr_owned,
             stop,
+            session_owner,
+            host,
+            active_stream,
             thread: Some(thread),
             connected,
             device_count,
             last_error,
         })
+    }
+
+    /// Begin non-blocking teardown: signal stop, wake any blocked socket reader, and revoke
+    /// this client's surface ownership immediately so removed surfaces disappear right away.
+    /// Keeps the write half open until the worker finishes `teardown_active`.
+    pub fn begin_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(stream) = self
+            .active_stream
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            let _ = stream.shutdown(Shutdown::Read);
+        }
+        let mut h = self.host.clone();
+        h.revoke_surface_owner(self.session_owner);
     }
 
     #[must_use]
@@ -1058,9 +1202,26 @@ impl OrgbClientConn {
 impl Drop for OrgbClientConn {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(stream) = self
+            .active_stream
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            let _ = stream.shutdown(Shutdown::Read);
+        }
         if let Some(t) = self.thread.take() {
             crate::worker::join_bounded(t, ORGB_CLIENT_DROP_DEADLINE, "neuron-orgb-client");
         }
+        if let Some(stream) = self
+            .active_stream
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        self.host.revoke_surface_owner(self.session_owner);
         self.connected.store(false, Ordering::Relaxed);
         self.device_count.store(0, Ordering::Relaxed);
     }
@@ -1070,34 +1231,92 @@ fn set_err(slot: &Arc<Mutex<String>>, msg: &str) {
     *slot.lock().unwrap_or_else(PoisonError::into_inner) = msg.to_string();
 }
 
-fn connect_nonblocking_self_guarded(
+fn resolve_addrs_interruptible(
     addr: &str,
-    blocked_self_addr: Option<SocketAddr>,
     stop: &AtomicBool,
-) -> std::result::Result<TcpStream, String> {
-    let addrs: Vec<SocketAddr> = addr
-        .to_socket_addrs()
-        .map_err(|e| format!("invalid address: {e}"))?
-        .collect();
-    if addrs.is_empty() {
-        return Err("address resolved to no targets".to_string());
+) -> std::result::Result<Vec<SocketAddr>, String> {
+    if let Ok(sa) = addr.parse::<SocketAddr>() {
+        return Ok(vec![sa]);
     }
-    if let Some(self_addr) = blocked_self_addr {
-        if addrs.iter().any(|&a| is_blocked_self_target(a, self_addr)) {
-            return Err("blocked: target is Neuron's own OpenRGB server".to_string());
-        }
-    }
-    let mut last_err = String::from("connection failed");
-    for sa in addrs {
+    let addr_owned = addr.to_string();
+    let (tx, rx) = channel();
+    let _ = crate::worker::spawn_named("neuron-orgb-dns", move || {
+        let res = addr_owned
+            .to_socket_addrs()
+            .map(|iter| iter.take(ORGB_MAX_DNS_CANDIDATES).collect::<Vec<_>>())
+            .map_err(|e| format!("invalid address: {e}"));
+        let _ = tx.send(res);
+    });
+    let deadline = Instant::now() + ORGB_DNS_TIMEOUT;
+    loop {
         if stop.load(Ordering::Relaxed) {
             return Err("stopped".to_string());
         }
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(res) => return res,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if Instant::now() >= deadline {
+                    return Err("DNS resolution timed out".to_string());
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("DNS resolution aborted".to_string());
+            }
+        }
+    }
+}
+
+fn connect_nonblocking_self_guarded(
+    addr: &str,
+    self_slot: &SelfAddrSlot,
+    stop: &AtomicBool,
+) -> std::result::Result<TcpStream, String> {
+    let addrs = resolve_addrs_interruptible(addr, stop)?;
+    if addrs.is_empty() {
+        return Err("address resolved to no targets".to_string());
+    }
+    let mut saw_blocked = false;
+    let mut last_err = String::from("connection failed");
+    for sa in addrs.into_iter().take(ORGB_MAX_DNS_CANDIDATES) {
+        if stop.load(Ordering::Relaxed) {
+            return Err("stopped".to_string());
+        }
+        if self_slot
+            .get()
+            .is_some_and(|self_addr| is_blocked_self_target(sa, self_addr))
+        {
+            saw_blocked = true;
+            continue;
+        }
         match TcpStream::connect_timeout(&sa, ORGB_CONNECT_TIMEOUT) {
-            Ok(s) => return Ok(s),
+            Ok(s) => {
+                if let Some(self_addr) = self_slot.get() {
+                    let peer_blocked = s
+                        .peer_addr()
+                        .is_ok_and(|p| is_blocked_self_target(p, self_addr));
+                    let self_loop = s
+                        .local_addr()
+                        .ok()
+                        .zip(s.peer_addr().ok())
+                        .is_some_and(|(l, p)| {
+                            p.port() == self_addr.port() && l == p
+                        });
+                    if peer_blocked || self_loop {
+                        let _ = s.shutdown(Shutdown::Both);
+                        saw_blocked = true;
+                        continue;
+                    }
+                }
+                return Ok(s);
+            }
             Err(e) => last_err = e.to_string(),
         }
     }
-    Err(last_err)
+    if saw_blocked {
+        Err("blocked: target is Neuron's own OpenRGB server".to_string())
+    } else {
+        Err(last_err)
+    }
 }
 
 fn read_packet_step(
@@ -1108,6 +1327,14 @@ fn read_packet_step(
 ) -> std::io::Result<Option<(u32, u32, Vec<u8>)>> {
     let mut tmp = [0u8; 4096];
     loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                return Ok(None);
+            }
+        }
         if rx_buf.len() >= 16 {
             let hdr: [u8; 16] = rx_buf[..16].try_into().unwrap_or([0; 16]);
             let Some((dev_idx, pkt_id, data_len)) = decode_header(&hdr) else {
@@ -1129,14 +1356,6 @@ fn read_packet_step(
                 return Ok(Some((dev_idx, pkt_id, payload)));
             }
         }
-        if stop.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
-        if let Some(dl) = deadline {
-            if Instant::now() >= dl {
-                return Ok(None);
-            }
-        }
         match stream.read(&mut tmp) {
             Ok(0) => {
                 return Err(std::io::Error::new(
@@ -1144,7 +1363,16 @@ fn read_packet_step(
                     "peer closed connection",
                 ));
             }
-            Ok(n) => rx_buf.extend_from_slice(&tmp[..n]),
+            Ok(n) => {
+                if rx_buf.len().saturating_add(n) > ORGB_RX_BUF_CAP {
+                    rx_buf.clear();
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "OpenRGB receive buffer exceeded cap",
+                    ));
+                }
+                rx_buf.extend_from_slice(&tmp[..n]);
+            }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 if deadline.is_none() || stop.load(Ordering::Relaxed) {
                     return Ok(None);
@@ -1168,14 +1396,27 @@ fn wait_for_packet(
     expected_pkt: u32,
     stop: &AtomicBool,
     timeout: Duration,
+    hotplug_pending: &mut bool,
 ) -> std::io::Result<Vec<u8>> {
     let deadline = Instant::now() + timeout;
+    let mut skipped = 0usize;
     loop {
         match read_packet_step(stream, rx_buf, stop, Some(deadline))? {
             Some((dev, pkt, payload)) if dev == expected_dev && pkt == expected_pkt => {
                 return Ok(payload);
             }
-            Some(_) => {},
+            Some((_dev, pkt, _payload)) => {
+                if pkt == orgb_ids::DEVICE_LIST_UPDATED {
+                    *hotplug_pending = true;
+                }
+                skipped += 1;
+                if skipped >= ORGB_MAX_SKIPPED_PACKETS {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "too many unexpected OpenRGB packets before reply",
+                    ));
+                }
+            }
             None => {
                 return Err(std::io::Error::new(
                     ErrorKind::TimedOut,
@@ -1186,10 +1427,49 @@ fn wait_for_packet(
     }
 }
 
-fn teardown_active(active: &mut HashMap<String, ActiveRemote>, host: &mut HostHandle) {
-    let keys: Vec<String> = active.drain().map(|(k, _w)| k).collect();
+fn teardown_active(
+    active: &mut HashMap<String, ActiveRemote>,
+    owner: crate::arbiter::SourceId,
+    host: &mut HostHandle,
+    stream: Option<&mut TcpStream>,
+    ver: u32,
+    writes_paused: &Arc<dyn Fn() -> bool + Send + Sync>,
+) {
+    let paused = (writes_paused)();
+    let mut to_restore: Vec<(u32, Option<(i32, RemoteMode)>, Vec<Rgb>, usize)> = Vec::new();
+    let mut keys: Vec<String> = Vec::with_capacity(active.len());
+    for (k, ar) in active.drain() {
+        keys.push(k);
+        if ar.mode_switched && !paused {
+            to_restore.push((ar.dev_idx, ar.prior_mode, ar.prior_colors, ar.leds));
+        }
+        // `ar` drops here, stopping its Writer BEFORE undeclaring.
+    }
+    if let Some(s) = stream {
+        for (dev_idx, prior_mode, prior_colors, leds) in to_restore {
+            let can_restore_colors = prior_colors.len() == leds
+                && !prior_colors.is_empty()
+                && prior_mode
+                    .as_ref()
+                    .is_none_or(|(_, m)| (m.flags & MODE_FLAG_HAS_PER_LED_COLOR) != 0);
+            if let Some((prior_idx, prior_mode)) = prior_mode {
+                if s.write_all(&encode_update_mode(dev_idx, prior_idx, &prior_mode, ver))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            if can_restore_colors
+                && s.write_all(&encode_update_leds(dev_idx, &prior_colors))
+                    .is_err()
+            {
+                break;
+            }
+        }
+        let _ = s.flush();
+    }
     for key in keys {
-        host.undeclare(&key);
+        host.undeclare_owned(owner, &key);
     }
 }
 
@@ -1199,110 +1479,189 @@ fn enumerate_and_reconcile(
     ver: u32,
     active: &mut HashMap<String, ActiveRemote>,
     host: &mut HostHandle,
-    frame_tx: &SyncSender<(u32, Vec<Rgb>)>,
+    owner: crate::arbiter::SourceId,
+    next_gen: &mut u64,
+    frame_tx: &SyncSender<OrgbFrame>,
     stop: &AtomicBool,
+    writes_paused: &Arc<dyn Fn() -> bool + Send + Sync>,
+    hotplug_pending: &mut bool,
 ) -> std::io::Result<usize> {
-    stream.write_all(&encode_controller_count())?;
-    stream.flush()?;
-    let count_payload = wait_for_packet(
-        stream,
-        rx_buf,
-        0,
-        orgb_ids::REQUEST_CONTROLLER_COUNT,
-        stop,
-        ORGB_HANDSHAKE_TIMEOUT,
-    )?;
-    if count_payload.len() < 4 {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidData,
-            "short controller count",
-        ));
-    }
-    let count = u32::from_le_bytes([
-        count_payload[0],
-        count_payload[1],
-        count_payload[2],
-        count_payload[3],
-    ])
-    .min(128);
+    let deadline = Instant::now() + ORGB_ENUM_DEADLINE;
+    let remaining = |dl: Instant| -> std::io::Result<Duration> {
+        let r = dl.saturating_duration_since(Instant::now());
+        if r.is_zero() {
+            Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "OpenRGB enumeration timed out",
+            ))
+        } else {
+            Ok(r.min(ORGB_HANDSHAKE_TIMEOUT))
+        }
+    };
 
     let mut desired: HashMap<String, RemoteController> = HashMap::new();
-    for idx in 0..count {
-        if stop.load(Ordering::Relaxed) {
-            return Err(std::io::Error::new(ErrorKind::Interrupted, "stopped"));
-        }
-        stream.write_all(&encode_controller_data(idx, ver))?;
+    for attempt in 0..4 {
+        *hotplug_pending = false;
+        desired.clear();
+        let mut total_leds: usize = 0;
+        stream.write_all(&encode_controller_count())?;
         stream.flush()?;
-        let data = wait_for_packet(
+        let count_payload = wait_for_packet(
             stream,
             rx_buf,
-            idx,
-            orgb_ids::REQUEST_CONTROLLER_DATA,
+            0,
+            orgb_ids::REQUEST_CONTROLLER_COUNT,
             stop,
-            ORGB_HANDSHAKE_TIMEOUT,
+            remaining(deadline)?,
+            hotplug_pending,
         )?;
-        let Some(ctrl) = parse_controller(&data, ver).map(|c| c.with_index(idx)) else {
-            continue;
-        };
-        if ctrl.is_neuron_echo() || ctrl.leds == 0 {
-            continue;
+        if count_payload.len() < 4 {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "short controller count",
+            ));
         }
-        desired.insert(ctrl.surface_key(), ctrl);
+        let count = u32::from_le_bytes([
+            count_payload[0],
+            count_payload[1],
+            count_payload[2],
+            count_payload[3],
+        ]);
+        if count > 128 {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "OpenRGB controller count exceeds session cap",
+            ));
+        }
+
+        let mut restart = *hotplug_pending;
+        for idx in 0..count {
+            if restart {
+                break;
+            }
+            if stop.load(Ordering::Relaxed) {
+                return Err(std::io::Error::new(ErrorKind::Interrupted, "stopped"));
+            }
+            stream.write_all(&encode_controller_data(idx, ver))?;
+            stream.flush()?;
+            let data = wait_for_packet(
+                stream,
+                rx_buf,
+                idx,
+                orgb_ids::REQUEST_CONTROLLER_DATA,
+                stop,
+                remaining(deadline)?,
+                hotplug_pending,
+            )?;
+            if *hotplug_pending {
+                restart = true;
+                break;
+            }
+            let Some(ctrl) = parse_controller(&data, ver).map(|c| c.with_index(idx)) else {
+                continue;
+            };
+            if ctrl.is_neuron_echo() || ctrl.leds == 0 {
+                continue;
+            }
+            if desired.len() >= ORGB_MAX_REMOTE_SURFACES
+                || total_leds.saturating_add(ctrl.leds) > ORGB_MAX_REMOTE_LEDS
+            {
+                continue;
+            }
+            let key = ctrl.surface_key();
+            if desired.contains_key(&key) {
+                continue;
+            }
+            total_leds += ctrl.leds;
+            desired.insert(key, ctrl);
+        }
+        if !restart {
+            break;
+        }
+        if attempt == 3 {
+            *hotplug_pending = false;
+        }
     }
 
-    // Remove surfaces that vanished or changed geometry/device index. Drop Writer before undeclare.
+    // Remove surfaces that vanished or changed geometry/device index/modes/name.
+    // Drop Writer before undeclare.
     let stale: Vec<String> = active
         .iter()
         .filter_map(|(k, cur)| {
             let keep = desired.get(k).is_some_and(|c| {
+                let d_idx = c.direct_mode_index().map(|i| i as i32);
+                let cur_d_idx = cur.direct_mode.as_ref().map(|(i, _)| *i);
                 c.index == cur.dev_idx
                     && c.leds == cur.leds
                     && c.kind == cur.kind
                     && c.grid == cur.grid
+                    && c.matrix_map == cur.matrix_map
+                    && c.name == cur.name
+                    && d_idx == cur_d_idx
             });
             if keep { None } else { Some(k.clone()) }
         })
         .collect();
     for k in stale {
-        active.remove(&k);
-        host.undeclare(&k);
+        let removed = active.remove(&k);
+        drop(removed);
+        host.undeclare_owned(owner, &k);
     }
 
-    // Declare newly discovered surfaces and switch them to per-LED Direct/Custom mode.
+    // Spawn Writers BEFORE declare_owned so claims have an immediate consumer; switch to Direct/Custom
+    // lazily on the first authorized UPDATELEDS when writes are not paused.
     for (key, ctrl) in &desired {
         if active.contains_key(key) {
             continue;
         }
-        if let Some(d_idx) = ctrl.direct_mode_index() {
-            if ctrl.active_mode != d_idx as i32 {
-                stream.write_all(&encode_update_mode(
-                    ctrl.index,
-                    d_idx as i32,
-                    &ctrl.modes[d_idx],
-                    ver,
-                ))?;
+        let gen = *next_gen;
+        *next_gen += 1;
+        let idx = ctrl.index;
+        let d_idx_opt = ctrl.direct_mode_index();
+        let direct_mode = d_idx_opt.and_then(|d_idx| {
+            ctrl.modes
+                .get(d_idx)
+                .map(|m| (d_idx as i32, Some(m.clone())))
+        });
+        let prior_mode = if let Ok(p) = usize::try_from(ctrl.active_mode) {
+            if Some(p) != d_idx_opt {
+                ctrl.modes.get(p).cloned().map(|m| (ctrl.active_mode, m))
+            } else {
+                None
             }
         } else {
-            stream.write_all(&encode_set_custom_mode(ctrl.index))?;
-        }
-        stream.flush()?;
-
+            None
+        };
         let info = ctrl.to_surface_info();
-        host.declare(info);
-        let idx = ctrl.index;
         let tx_clone = frame_tx.clone();
+        let paused_cb = Arc::clone(writes_paused);
         let writer = Writer::spawn(host.clone(), key, 30, move || {
-            OrgbSink::new(idx, tx_clone)
+            OrgbSink::new(gen, idx, tx_clone, paused_cb)
         })
         .map_err(|e| std::io::Error::other(format!("spawn writer: {e}")))?;
+
+        if !host.declare_owned(owner, info) {
+            drop(writer);
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "OpenRGB client owner was revoked",
+            ));
+        }
 
         active.insert(
             key.clone(),
             ActiveRemote {
+                gen,
                 dev_idx: ctrl.index,
+                name: ctrl.name.clone(),
                 leds: ctrl.leds,
                 kind: ctrl.kind,
                 grid: ctrl.grid,
+                matrix_map: ctrl.matrix_map.clone(),
+                direct_mode,
+                prior_mode,
+                prior_colors: ctrl.colors.clone(),
+                mode_switched: false,
                 _writer: writer,
             },
         );
@@ -1313,18 +1672,22 @@ fn enumerate_and_reconcile(
 
 fn orgb_client_run(
     addr: &str,
-    blocked_self_addr: Option<SocketAddr>,
+    self_addr: SelfAddrSlot,
     mut host: HostHandle,
+    session_owner: crate::arbiter::SourceId,
     stop: &AtomicBool,
+    stream_slot: &Arc<Mutex<Option<TcpStream>>>,
     connected: &Arc<AtomicBool>,
     device_count: &Arc<AtomicUsize>,
     last_error: &Arc<Mutex<String>>,
+    writes_paused: &Arc<dyn Fn() -> bool + Send + Sync>,
 ) {
     let mut backoff = Duration::from_millis(500);
-    let mut preferred_ver: u32 = 5;
+    let mut skip_ver_probe_once = false;
+    let mut next_gen: u64 = 1;
 
     while !stop.load(Ordering::Relaxed) {
-        let mut stream = match connect_nonblocking_self_guarded(addr, blocked_self_addr, stop) {
+        let mut stream = match connect_nonblocking_self_guarded(addr, &self_addr, stop) {
             Ok(s) => s,
             Err(reason) => {
                 set_err(last_error, &reason);
@@ -1347,10 +1710,18 @@ fn orgb_client_run(
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        if let Ok(cloned) = stream.try_clone() {
+            *stream_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(cloned);
+        }
         let mut rx_buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut hotplug_pending = false;
 
-        let eff_ver = if preferred_ver > 0 {
-            if let Err(e) = stream.write_all(&encode_protocol_version(preferred_ver)) {
+        let eff_ver = if skip_ver_probe_once {
+            skip_ver_probe_once = false;
+            0
+        } else {
+            if let Err(e) = stream.write_all(&encode_protocol_version(5)) {
+                *stream_slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 set_err(last_error, &e.to_string());
                 sleep_interruptible(backoff, stop);
                 backoff = (backoff * 2).min(Duration::from_secs(5));
@@ -1364,17 +1735,22 @@ fn orgb_client_run(
                 orgb_ids::REQUEST_PROTOCOL_VERSION,
                 stop,
                 ORGB_VER_PROBE_TIMEOUT,
+                &mut hotplug_pending,
             ) {
                 Ok(payload) if payload.len() >= 4 => {
                     u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]).min(5)
                 }
-                Ok(_) => 0,
-                Err(e) if e.kind() == ErrorKind::TimedOut => {
-                    preferred_ver = 0;
-                    0
+                Ok(_) => {
+                    *stream_slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                    set_err(last_error, "short OpenRGB protocol version reply");
+                    sleep_interruptible(backoff, stop);
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                    continue;
                 }
+                Err(e) if e.kind() == ErrorKind::TimedOut => 0,
                 Err(e) => {
-                    preferred_ver = 0;
+                    skip_ver_probe_once = true;
+                    *stream_slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
                     set_err(last_error, &e.to_string());
                     if stop.load(Ordering::Relaxed) {
                         break;
@@ -1383,19 +1759,22 @@ fn orgb_client_run(
                     continue;
                 }
             }
-        } else {
-            0
         };
 
-        if let Err(e) = stream.write_all(&encode_client_name("Neuron")) {
-            set_err(last_error, &e.to_string());
-            sleep_interruptible(backoff, stop);
-            backoff = (backoff * 2).min(Duration::from_secs(5));
-            continue;
+        let mut client_name_sent = false;
+        if !(writes_paused)() {
+            if let Err(e) = stream.write_all(&encode_client_name("Neuron")) {
+                *stream_slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                set_err(last_error, &e.to_string());
+                sleep_interruptible(backoff, stop);
+                backoff = (backoff * 2).min(Duration::from_secs(5));
+                continue;
+            }
+            let _ = stream.flush();
+            client_name_sent = true;
         }
-        let _ = stream.flush();
 
-        let (frame_tx, frame_rx) = sync_channel::<(u32, Vec<Rgb>)>(ORGB_FRAME_QUEUE_CAP);
+        let (frame_tx, frame_rx) = sync_channel::<OrgbFrame>(ORGB_FRAME_QUEUE_CAP);
         let mut active: HashMap<String, ActiveRemote> = HashMap::new();
 
         match enumerate_and_reconcile(
@@ -1404,8 +1783,12 @@ fn orgb_client_run(
             eff_ver,
             &mut active,
             &mut host,
+            session_owner,
+            &mut next_gen,
             &frame_tx,
             stop,
+            writes_paused,
+            &mut hotplug_pending,
         ) {
             Ok(n) => {
                 connected.store(true, Ordering::Relaxed);
@@ -1414,7 +1797,15 @@ fn orgb_client_run(
                 backoff = Duration::from_millis(500);
             }
             Err(e) => {
-                teardown_active(&mut active, &mut host);
+                teardown_active(
+                    &mut active,
+                    session_owner,
+                    &mut host,
+                    None,
+                    eff_ver,
+                    writes_paused,
+                );
+                *stream_slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 connected.store(false, Ordering::Relaxed);
                 device_count.store(0, Ordering::Relaxed);
                 set_err(last_error, &e.to_string());
@@ -1427,43 +1818,24 @@ fn orgb_client_run(
         }
 
         let _ = stream.set_read_timeout(Some(Duration::from_millis(12)));
+        let mut resync_needed = false;
+        let mut stream_failed = false;
         while !stop.load(Ordering::Relaxed) {
-            let mut batch: BTreeMap<u32, Vec<Rgb>> = BTreeMap::new();
-            match frame_rx.recv_timeout(Duration::from_millis(12)) {
-                Ok((idx, cols)) => {
-                    batch.insert(idx, cols);
-                    while let Ok((idx2, cols2)) = frame_rx.try_recv() {
-                        batch.insert(idx2, cols2);
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-
             let mut failed = false;
-            for (idx, cols) in batch {
-                if let Err(e) = stream.write_all(&encode_update_leds(idx, &cols)) {
-                    set_err(last_error, &e.to_string());
-                    failed = true;
-                    break;
-                }
-            }
-            if failed {
-                break;
-            }
-
-            let mut hotplug = false;
-            loop {
+            for _ in 0..ORGB_MAX_PACKETS_PER_TICK {
                 match read_packet_step(&mut stream, &mut rx_buf, stop, None) {
                     Ok(Some((_dev, pkt, _payload))) => {
                         if pkt == orgb_ids::DEVICE_LIST_UPDATED {
-                            hotplug = true;
+                            hotplug_pending = true;
                         }
                     }
                     Ok(None) => break,
                     Err(e) => {
                         set_err(last_error, &e.to_string());
                         failed = true;
+                        if !stop.load(Ordering::Relaxed) {
+                            stream_failed = true;
+                        }
                         break;
                     }
                 }
@@ -1471,7 +1843,9 @@ fn orgb_client_run(
             if failed || stop.load(Ordering::Relaxed) {
                 break;
             }
-            if hotplug {
+
+            if hotplug_pending {
+                hotplug_pending = false;
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
                 match enumerate_and_reconcile(
                     &mut stream,
@@ -1479,8 +1853,12 @@ fn orgb_client_run(
                     eff_ver,
                     &mut active,
                     &mut host,
+                    session_owner,
+                    &mut next_gen,
                     &frame_tx,
                     stop,
+                    writes_paused,
+                    &mut hotplug_pending,
                 ) {
                     Ok(n) => {
                         device_count.store(n, Ordering::Relaxed);
@@ -1488,14 +1866,113 @@ fn orgb_client_run(
                     }
                     Err(e) => {
                         set_err(last_error, &e.to_string());
+                        stream_failed = true;
                         break;
                     }
                 }
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(12)));
             }
+
+            if (writes_paused)() {
+                while frame_rx.try_recv().is_ok() {}
+                resync_needed = true;
+                sleep_interruptible(Duration::from_millis(12), stop);
+                continue;
+            }
+
+            if !client_name_sent {
+                if let Err(e) = stream.write_all(&encode_client_name("Neuron")) {
+                    set_err(last_error, &e.to_string());
+                    stream_failed = true;
+                    break;
+                }
+                client_name_sent = true;
+            }
+            if resync_needed {
+                resync_needed = false;
+                let now = Instant::now();
+                for (key, ar) in &active {
+                    if let Some(frame) = host.resolve(key, now) {
+                        if !frame.iter().all(Option::is_none) {
+                            let cols: Vec<Rgb> = frame
+                                .into_iter()
+                                .map(|c| c.unwrap_or(Rgb(0, 0, 0)))
+                                .collect();
+                            let _ = frame_tx.try_send(OrgbFrame {
+                                gen: ar.gen,
+                                dev_idx: ar.dev_idx,
+                                colors: cols,
+                            });
+                        }
+                    }
+                }
+            }
+
+            let mut batch: BTreeMap<u32, (u64, Vec<Rgb>)> = BTreeMap::new();
+            match frame_rx.recv_timeout(Duration::from_millis(12)) {
+                Ok(f) => {
+                    if active.values().any(|ar| ar.dev_idx == f.dev_idx && ar.gen == f.gen) {
+                        batch.insert(f.dev_idx, (f.gen, f.colors));
+                    }
+                    while let Ok(f2) = frame_rx.try_recv() {
+                        if active.values().any(|ar| ar.dev_idx == f2.dev_idx && ar.gen == f2.gen) {
+                            batch.insert(f2.dev_idx, (f2.gen, f2.colors));
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+
+            if (writes_paused)() {
+                resync_needed = true;
+                continue;
+            }
+
+            for (dev_idx, (gen, cols)) in batch {
+                if let Some(ar) = active
+                    .values_mut()
+                    .find(|ar| ar.dev_idx == dev_idx && ar.gen == gen)
+                {
+                    if !ar.mode_switched {
+                        let mode_pkt = match &ar.direct_mode {
+                            Some((d_idx, Some(m))) => {
+                                encode_direct_mode_update(dev_idx, *d_idx, m, eff_ver)
+                            }
+                            _ => encode_set_custom_mode(dev_idx),
+                        };
+                        if let Err(e) = stream.write_all(&mode_pkt) {
+                            set_err(last_error, &e.to_string());
+                            failed = true;
+                            stream_failed = true;
+                            break;
+                        }
+                        ar.mode_switched = true;
+                    }
+                } else {
+                    continue;
+                }
+                if let Err(e) = stream.write_all(&encode_update_leds(dev_idx, &cols)) {
+                    set_err(last_error, &e.to_string());
+                    failed = true;
+                    stream_failed = true;
+                    break;
+                }
+            }
+            if failed {
+                break;
+            }
         }
 
-        teardown_active(&mut active, &mut host);
+        teardown_active(
+            &mut active,
+            session_owner,
+            &mut host,
+            (!stream_failed).then_some(&mut stream),
+            eff_ver,
+            writes_paused,
+        );
+        *stream_slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
         connected.store(false, Ordering::Relaxed);
         device_count.store(0, Ordering::Relaxed);
         if stop.load(Ordering::Relaxed) {

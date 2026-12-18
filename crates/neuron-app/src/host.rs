@@ -50,7 +50,7 @@ use neuron_host::bus::Value;
 use neuron_host::adapters::openrgb::REMOTE_SURFACE_PREFIX;
 use neuron_host::net::{
     ChromaHttpServer, HostLock, ObsCmd, ObsConnection, ObsControl, OrgbClientConn, OrgbServer,
-    CHROMA_ADDR, OBS_ADDR, OPENRGB_ADDR,
+    SelfAddrSlot, CHROMA_ADDR, OBS_ADDR, OPENRGB_ADDR,
 };
 use neuron_host::shell::{Host, HostHandle};
 
@@ -62,6 +62,7 @@ struct BaseLayer {
     layer: Option<LayerId>,
     band: i32,
     content: CompositorContent,
+    pace: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl BaseLayer {
@@ -77,8 +78,10 @@ struct HostState {
     /// re-pins rather than silently keeping the old band).
     /// Priority band + base layer map.
     base: HashMap<String, BaseLayer>,
-    /// Most recent scene handed to `set_lighting`, mirrored to `openrgb-remote:*` surfaces.
+    /// Most recent scene handed to `set_lighting` or `set_remote_lighting`, mirrored to `openrgb-remote:*` surfaces.
     last_base_scene: Option<(Vec<LayerDef>, u32, neuron::pattern::TransitionHint)>,
+    /// True once a dedicated remote scene (`pid == 0` / `[lighting.remote]`) was configured, so subsequent local-board saves/applies do not overwrite it.
+    explicit_remote_scene: bool,
     /// Transient cue layers (`surface key` → `band::CUE`, owned by `base_owner`) cleared per target key or teardown.
     cue_layers: HashMap<String, LayerId>,
     /// External-paint policy for the CHROMA faces (REST + native SHM), fed by the "chroma games"
@@ -104,6 +107,7 @@ struct HostState {
     // and the teardown publish would land on a closed channel.
     orgb: Option<OrgbServer>,
     orgb_client: Option<OrgbClientConn>,
+    orgb_self_slot: SelfAddrSlot,
     chroma: Option<ChromaHttpServer>,
     /// The native Chroma SHM server (games that paint over shared memory) + the bookkeeping for
     /// its fading game layers (see [`ChromaShm`]). Owns the `Global\` objects the game paints; the
@@ -565,6 +569,11 @@ pub fn set_enabled(on: bool) -> String {
             // Boards keep their last latched frame until the app re-applies
             // its own stream; the OBS act-verbs go honestly-unavailable.
             neuron::obs_hook::clear_sink();
+            if let Some(s) = g.as_ref() {
+                if let Some(c) = s.orgb_client.as_ref() {
+                    c.begin_stop();
+                }
+            }
             *g = None;
             "connections closed".into()
         }
@@ -636,6 +645,7 @@ fn game_device_scope(bridge: &Bridge) -> Vec<GameDeviceScope> {
 /// drop a newly-disabled one, connect/disconnect OBS. No-op when connections
 /// are closed.
 pub fn apply_protocol_prefs() {
+    let mut retired_clients: Vec<OrgbClientConn> = Vec::new();
     let mut g = guard();
     let Some(s) = g.as_mut() else { return };
     refresh_paint_policies(&s.chroma_policy, &s.openrgb_policy, &s.bridge);
@@ -689,10 +699,11 @@ pub fn apply_protocol_prefs() {
     let was_orgb = s.orgb.is_some();
     match (want_orgb, was_orgb) {
         (true, false) => {
-            s.orgb = OrgbServer::bind_with_policy(
+            s.orgb = OrgbServer::bind_with_policy_and_slot(
                 OPENRGB_ADDR,
                 s.handle.clone(),
                 Arc::clone(&s.openrgb_policy),
+                Some(s.orgb_self_slot.clone()),
             )
             .ok();
         }
@@ -703,12 +714,18 @@ pub fn apply_protocol_prefs() {
     match (crate::prefs::host_openrgb_client(), s.orgb_client.is_some()) {
         (true, false) => connect_orgb_client(s),
         (true, true) if orgb_just_bound => {
-            s.orgb_client = None;
+            if let Some(old) = s.orgb_client.take() {
+                old.begin_stop();
+                retired_clients.push(old);
+            }
             prune_remote_base_layers(s);
             connect_orgb_client(s);
         }
         (false, true) => {
-            s.orgb_client = None;
+            if let Some(old) = s.orgb_client.take() {
+                old.begin_stop();
+                retired_clients.push(old);
+            }
             prune_remote_base_layers(s);
         }
         _ => {}
@@ -722,25 +739,41 @@ pub fn apply_protocol_prefs() {
         }
         _ => {}
     }
+    drop(g);
+    if !retired_clients.is_empty() {
+        let _ = crate::worker::spawn_detached("neuron-orgb-retire", move || drop(retired_clients));
+    }
 }
 
 /// Re-establish the OpenRGB client connection against the saved address.
 pub fn reconnect_openrgb_client() {
+    let mut retired: Option<OrgbClientConn> = None;
     let mut g = guard();
     let Some(s) = g.as_mut() else { return };
     if s.orgb_client.is_some() || crate::prefs::host_openrgb_client() {
-        s.orgb_client = None;
+        if let Some(old) = s.orgb_client.take() {
+            old.begin_stop();
+            retired = Some(old);
+        }
         prune_remote_base_layers(s);
         if crate::prefs::host_openrgb_client() {
             connect_orgb_client(s);
         }
     }
+    drop(g);
+    if let Some(old) = retired {
+        let _ = crate::worker::spawn_detached("neuron-orgb-retire", move || drop(old));
+    }
 }
 
 fn connect_orgb_client(s: &mut HostState) {
     let addr = crate::prefs::host_openrgb_client_addr();
-    let blocked = s.orgb.as_ref().map(OrgbServer::addr);
-    match OrgbClientConn::start(&addr, blocked, s.handle.clone()) {
+    match OrgbClientConn::start_with_options(
+        &addr,
+        s.orgb_self_slot.clone(),
+        s.handle.clone(),
+        Arc::new(neuron::writes::writes_paused),
+    ) {
         Ok(conn) => s.orgb_client = Some(conn),
         Err(err) => eprintln!("neuron-host: OpenRGB client failed to start: {err}"),
     }
@@ -1253,12 +1286,14 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
             .ok()
         })
         .flatten();
+    let orgb_self_slot = SelfAddrSlot::new();
     let orgb = crate::prefs::host_openrgb()
         .then(|| {
-            OrgbServer::bind_with_policy(
+            OrgbServer::bind_with_policy_and_slot(
                 OPENRGB_ADDR,
                 host.handle(),
                 Arc::clone(&openrgb_policy),
+                Some(orgb_self_slot.clone()),
             )
             .ok()
         })
@@ -1288,6 +1323,7 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
         base_owner,
         base: HashMap::new(),
         last_base_scene: None,
+        explicit_remote_scene: false,
         cue_layers: HashMap::new(),
         chroma_policy,
         openrgb_policy,
@@ -1297,6 +1333,7 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
         _host: host,
         orgb,
         orgb_client: None,
+        orgb_self_slot,
         chroma,
         chroma_shm,
         obs: None,
@@ -1588,6 +1625,9 @@ fn surface_keys(bridge: &neuron_host::bridge::Bridge, pid: u16, unit: &str) -> V
 pub fn has_lighting(pid: u16, unit: &str) -> bool {
     let g = guard();
     let Some(s) = g.as_ref() else { return false };
+    if pid == 0 && unit.is_empty() {
+        return s.base.iter().any(|(k, b)| k.starts_with(REMOTE_SURFACE_PREFIX) && b.has_claim());
+    }
     surface_keys(&s.bridge, pid, unit)
         .iter()
         .any(|key| s.base.get(key).is_some_and(BaseLayer::has_claim))
@@ -1749,6 +1789,22 @@ pub fn owns_surface(pid: u16, unit: &str) -> bool {
     guard().as_ref().is_some_and(|s| !surface_keys(&s.bridge, pid, unit).is_empty())
 }
 
+pub fn has_remote_surfaces() -> bool {
+    let mut g = guard();
+    let Some(s) = g.as_mut() else { return false };
+    s.handle
+        .surfaces()
+        .iter()
+        .any(|i| i.key.starts_with(REMOTE_SURFACE_PREFIX) && i.leds > 0)
+}
+
+/// True when the OpenRGB client adapter already owns at least one surface or is currently active
+/// and enabled (so initial scene seeding/restoration before TCP handshake completes can still land
+/// in `last_base_scene` and `[lighting.remote]`).
+pub fn remote_lighting_eligible() -> bool {
+    has_remote_surfaces() || (active() && crate::prefs::host_openrgb_client())
+}
+
 pub fn base_scene(pid: u16, unit: &str) -> Option<neuron::pattern::LiveSceneHandle> {
     let g = guard();
     let s = g.as_ref()?;
@@ -1758,15 +1814,58 @@ pub fn base_scene(pid: u16, unit: &str) -> Option<neuron::pattern::LiveSceneHand
     })
 }
 
-/// Route a scene per physical surface. A failed hosted claim never permits a local writer.
-pub fn set_lighting(pid: u16, unit: &str, defs: Vec<LayerDef>, fps: u32, hint: neuron::pattern::TransitionHint) -> LightingRoute {
+/// Set the dedicated remote (`[lighting.remote]`) scene for `openrgb-remote:*` surfaces.
+pub fn set_remote_lighting(defs: Vec<LayerDef>, fps: u32, hint: neuron::pattern::TransitionHint) -> LightingRoute {
+    set_lighting_board(0, "", defs, fps, hint, true)
+}
+
+/// Route a board scene per physical surface, optionally mirroring local board scenes onto remotes
+/// when no explicit remote scene is active.
+pub fn set_lighting_board(
+    pid: u16,
+    unit: &str,
+    defs: Vec<LayerDef>,
+    fps: u32,
+    hint: neuron::pattern::TransitionHint,
+    mirror_remotes: bool,
+) -> LightingRoute {
+    if neuron::writes::writes_paused() {
+        return LightingRoute::HostOwnedUnavailable;
+    }
     let mut g = guard();
     let Some(s) = g.as_mut() else { return LightingRoute::LocalEligible };
-    s.last_base_scene = Some((defs.clone(), fps, hint));
-    let remote_infos = s.handle.surfaces();
-    sync_remote_base_scenes(s, &remote_infos, true, Instant::now());
+    set_lighting_board_state(s, pid, unit, defs, fps, hint, mirror_remotes)
+}
+
+fn set_lighting_board_state(
+    s: &mut HostState,
+    pid: u16,
+    unit: &str,
+    defs: Vec<LayerDef>,
+    fps: u32,
+    hint: neuron::pattern::TransitionHint,
+    mirror_remotes: bool,
+) -> LightingRoute {
+    let remote_only = pid == 0 && unit.is_empty();
+    if remote_only || (mirror_remotes && !s.explicit_remote_scene) {
+        s.last_base_scene = Some((defs.clone(), fps, hint));
+        if remote_only {
+            s.explicit_remote_scene = true;
+        }
+        let remote_infos = s.handle.surfaces();
+        let remote_claimed = sync_remote_base_scenes(s, &remote_infos, true, Instant::now());
+        if remote_only {
+            return if remote_claimed > 0 || crate::prefs::host_openrgb_client() {
+                LightingRoute::Hosted
+            } else {
+                LightingRoute::LocalEligible
+            };
+        }
+    }
     let keys: Vec<String> = surface_keys(&s.bridge, pid, unit);
-    if keys.is_empty() { return LightingRoute::LocalEligible; }
+    if keys.is_empty() {
+        return LightingRoute::LocalEligible;
+    }
     let total = keys.len();
     // Normally the user's lighting is the BASE layer and games sit above it at SESSION. When
     // "my lighting always wins" is on, the base claims the OVERRIDE band instead, outranking every
@@ -1807,7 +1906,7 @@ pub fn set_lighting(pid: u16, unit: &str, defs: Vec<LayerDef>, fps: u32, hint: n
             }
         }
         let target = neuron::pattern::SurfaceIdentity { pid, unit: unit.to_string(), plane: key.clone(), dimensions: (rows, cols) };
-        let live = match CompositorContent::new_bound(defs.clone(), target, pace) {
+        let live = match CompositorContent::new_bound(defs.clone(), target, Arc::clone(&pace)) {
             Ok(live) => live,
             Err(error) => { eprintln!("neuron-host: invalid scene for {key}: {error:?}"); continue; }
         };
@@ -1822,7 +1921,7 @@ pub fn set_lighting(pid: u16, unit: &str, defs: Vec<LayerDef>, fps: u32, hint: n
             now,
         );
         if layer.is_some() { accepted += 1; }
-        s.base.insert(key, BaseLayer { layer, band: want_band, content: live });
+        s.base.insert(key, BaseLayer { layer, band: want_band, content: live, pace });
     }
     if accepted == total { LightingRoute::Hosted } else { LightingRoute::HostOwnedUnavailable }
 }
@@ -1832,6 +1931,15 @@ pub fn set_lighting(pid: u16, unit: &str, defs: Vec<LayerDef>, fps: u32, hint: n
 pub fn set_fps(pid: u16, unit: &str, fps: u32) {
     let g = guard();
     if let Some(s) = g.as_ref() {
+        if pid == 0 && unit.is_empty() {
+            let clamped = fps.clamp(1, neuron::lighting::MAX_STREAM_FPS);
+            for (k, b) in &s.base {
+                if k.starts_with(REMOTE_SURFACE_PREFIX) {
+                    b.pace.store(clamped, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            return;
+        }
         for key in surface_keys(&s.bridge, pid, unit) {
             if !s.bridge.set_fps(&key, fps) {
                 eprintln!("neuron-host: no writer for surface {key}");
@@ -1846,6 +1954,20 @@ pub fn set_fps(pid: u16, unit: &str, fps: u32) {
 pub fn clear_lighting(pid: u16, unit: &str) {
     let mut g = guard();
     let Some(s) = g.as_mut() else { return };
+    if pid == 0 && unit.is_empty() {
+        s.last_base_scene = None;
+        s.explicit_remote_scene = false;
+        let keys: Vec<String> = s
+            .base
+            .keys()
+            .filter(|k| k.starts_with(REMOTE_SURFACE_PREFIX))
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(layer) = s.base.remove(&key).and_then(|b| b.layer) { s.handle.clone().release(layer); }
+        }
+        return;
+    }
     let keys: Vec<String> = surface_keys(&s.bridge, pid, unit);
     for key in keys {
         if let Some(layer) = s.base.remove(&key).and_then(|b| b.layer) { s.handle.clone().release(layer); }
@@ -1861,6 +1983,7 @@ pub fn clear_all_lighting() {
     let mut g = guard();
     let Some(s) = g.as_mut() else { return };
     s.last_base_scene = None;
+    s.explicit_remote_scene = false;
     let mut h = s.handle.clone();
     for (_key, b) in s.base.drain() {
         if let Some(layer) = b.layer { h.release(layer); }
@@ -2037,7 +2160,10 @@ pub fn heartbeat() {
         }
     }
     let infos = s.handle.surfaces();
-    sync_remote_base_scenes(s, &infos, false, now);
+    let _ = sync_remote_base_scenes(s, &infos, false, now);
+    if neuron::writes::writes_paused() {
+        return;
+    }
     let mut h = s.handle.clone();
     // Base layers whose kernel claim no longer exists — swept by a rebirth.
     let dead: Vec<String> = s
@@ -2053,8 +2179,13 @@ pub fn heartbeat() {
         // the bridge, so pace carries across the rebirth untouched.
         let Some(mut old) = s.base.remove(&key) else { continue };
         if let Some(layer) = old.layer.take() { h.release(layer); }
-        let (rows, cols, pace) = if key.starts_with(REMOTE_SURFACE_PREFIX) {
+        let remote_info = if key.starts_with(REMOTE_SURFACE_PREFIX) {
             let Some(info) = infos.iter().find(|i| i.key == key) else { continue };
+            Some(info)
+        } else {
+            None
+        };
+        let (rows, cols, pace) = if let Some(info) = remote_info {
             let (r, c) = remote_dims(info);
             let fps = s
                 .last_base_scene
@@ -2070,19 +2201,88 @@ pub fn heartbeat() {
         let defs = old.content.handle().desired_definitions().to_vec();
         let mut target = old.content.handle().target().clone();
         target.dimensions = (rows, cols);
-        let live = match CompositorContent::new_bound(defs.clone(), target, pace) {
+        let live = match CompositorContent::new_bound(defs.clone(), target, Arc::clone(&pace)) {
             Ok(live) => live,
             Err(error) => { eprintln!("neuron-host: recovery scene failed: {error}"); s.base.insert(key, old); continue; }
         };
-        let content = Content::Live(Box::new(live.clone()));
+        let content = if let Some(info) = remote_info {
+            make_remote_content(info, live.clone())
+        } else {
+            Content::Live(Box::new(live.clone()))
+        };
         let layer = h.claim(&key, s.base_owner, old.band, LeaseSpec::Pinned, content, now);
-        s.base.insert(key, BaseLayer { layer, band: old.band, content: live });
+        s.base.insert(key, BaseLayer { layer, band: old.band, content: live, pace });
     }
     // The native-Chroma game layers ride the SAME tick: refresh their Heartbeat leases while a
     // game is live (or fading out), re-claim any a rebirth swept, and let them lapse — base back —
     // once no game remains. This is what keeps the SESSION-band game layer inside the arbiter's
     // "session-shaped ⇒ Heartbeat" invariant rather than pinned-forever.
     refresh_chroma_shm(s, now);
+}
+
+#[derive(Clone)]
+struct MappedRemoteContent {
+    live: CompositorContent,
+    info: neuron_host::api::SurfaceInfo,
+}
+
+impl neuron_host::arbiter::LiveContent for MappedRemoteContent {
+    fn render(&mut self, now: Instant) -> Vec<Option<neuron_host::arbiter::Rgb>> {
+        let rendered = self.live.render(now);
+        let mut out = vec![None; self.info.leds];
+        if let Some(g) = self.info.grid {
+            let mut touched = vec![false; self.info.leds];
+            let (mut sum_r, mut sum_g, mut sum_b, mut count) = (0u64, 0u64, 0u64, 0u64);
+            for r in 0..g.rows {
+                for c in 0..g.cols {
+                    let Some(cell) = rendered.get(r * g.cols + c).copied().flatten() else {
+                        continue;
+                    };
+                    sum_r += u64::from(cell.0);
+                    sum_g += u64::from(cell.1);
+                    sum_b += u64::from(cell.2);
+                    count += 1;
+                    if let Some(idx) = self.info.led_at(r, c) {
+                        if let Some(slot) = out.get_mut(idx) {
+                            *slot = Some(cell);
+                            touched[idx] = true;
+                        }
+                    }
+                }
+            }
+            if count > 0 {
+                let mean = neuron_host::arbiter::Rgb(
+                    (sum_r / count) as u8,
+                    (sum_g / count) as u8,
+                    (sum_b / count) as u8,
+                );
+                for (slot, was_mapped) in out.iter_mut().zip(touched) {
+                    if !was_mapped {
+                        *slot = Some(mean);
+                    }
+                }
+            }
+        } else {
+            for (dst, src) in out.iter_mut().zip(rendered.into_iter()) {
+                *dst = src;
+            }
+        }
+        out
+    }
+
+    fn boxed_clone(&self) -> Box<dyn neuron_host::arbiter::LiveContent> {
+        Box::new(self.clone())
+    }
+}
+
+fn make_remote_content(
+    info: &neuron_host::api::SurfaceInfo,
+    live: CompositorContent,
+) -> Content {
+    Content::Live(Box::new(MappedRemoteContent {
+        live,
+        info: info.clone(),
+    }))
 }
 
 fn remote_dims(info: &neuron_host::api::SurfaceInfo) -> (u8, u8) {
@@ -2102,7 +2302,7 @@ fn sync_remote_base_scenes(
     infos: &[neuron_host::api::SurfaceInfo],
     force_update: bool,
     now: Instant,
-) {
+) -> usize {
     let stale: Vec<String> = s
         .base
         .keys()
@@ -2114,8 +2314,11 @@ fn sync_remote_base_scenes(
             s.handle.clone().release(layer);
         }
     }
+    if neuron::writes::writes_paused() {
+        return 0;
+    }
     let Some((defs, fps, hint)) = s.last_base_scene.clone() else {
-        return;
+        return 0;
     };
     let want_band = if crate::prefs::host_base_always_wins() {
         band::OVERRIDE
@@ -2124,21 +2327,28 @@ fn sync_remote_base_scenes(
     };
     let pace_fps = fps.clamp(1, neuron::lighting::MAX_STREAM_FPS);
     let mut h = s.handle.clone();
+    let mut claimed = 0usize;
     for info in infos
         .iter()
         .filter(|i| i.key.starts_with(REMOTE_SURFACE_PREFIX) && i.leds > 0)
     {
+        let (rows, cols) = remote_dims(info);
         if let Some(existing) = s.base.get(&info.key) {
-            if existing.band == want_band && existing.content.healthy() {
+            if existing.band == want_band
+                && existing.has_claim()
+                && existing.content.handle().target().dimensions == (rows, cols)
+            {
                 if force_update {
+                    existing.pace.store(pace_fps, std::sync::atomic::Ordering::Relaxed);
                     if let Err(error) = existing.content.update_scene(defs.clone(), hint) {
                         eprintln!("neuron-host: remote scene rejected for {}: {error}", info.key);
+                        continue;
                     }
                 }
+                claimed += 1;
                 continue;
             }
         }
-        let (rows, cols) = remote_dims(info);
         let target = neuron::pattern::SurfaceIdentity {
             pid: 0,
             unit: info.key.clone(),
@@ -2146,7 +2356,7 @@ fn sync_remote_base_scenes(
             dimensions: (rows, cols),
         };
         let pace = Arc::new(std::sync::atomic::AtomicU32::new(pace_fps));
-        let live = match CompositorContent::new_bound(defs.clone(), target, pace) {
+        let live = match CompositorContent::new_bound(defs.clone(), target, Arc::clone(&pace)) {
             Ok(live) => live,
             Err(error) => {
                 eprintln!(
@@ -2159,7 +2369,7 @@ fn sync_remote_base_scenes(
         if let Some(layer) = s.base.remove(&info.key).and_then(|old| old.layer) {
             h.release(layer);
         }
-        let content = Content::Live(Box::new(live.clone()));
+        let content = make_remote_content(info, live.clone());
         let layer = h.claim(
             &info.key,
             s.base_owner,
@@ -2168,15 +2378,20 @@ fn sync_remote_base_scenes(
             content,
             now,
         );
+        if layer.is_some() {
+            claimed += 1;
+        }
         s.base.insert(
             info.key.clone(),
             BaseLayer {
                 layer,
                 band: want_band,
                 content: live,
+                pace,
             },
         );
     }
+    claimed
 }
 
 #[cfg(test)]
@@ -2185,9 +2400,10 @@ mod tests {
 
     #[test]
     fn pending_base_retains_desired_scene_without_claiming_live_output() {
+        let pace = Arc::new(std::sync::atomic::AtomicU32::new(30));
         let content = CompositorContent::new(vec![LayerDef::default()], 1, 2,
-            Arc::new(std::sync::atomic::AtomicU32::new(30))).unwrap();
-        let pending = BaseLayer { layer: None, band: band::BASE, content };
+            Arc::clone(&pace)).unwrap();
+        let pending = BaseLayer { layer: None, band: band::BASE, content, pace };
         let handle = pending.content.handle();
         assert!(!pending.has_claim());
         assert!(handle.latest().is_none());
@@ -2389,5 +2605,180 @@ mod tests {
             |_| {},
         ));
         assert_eq!(cue_layers.len(), 2);
+    }
+
+    #[test]
+    fn mapped_remote_content_projects_sparse_matrix_and_aux_mean_fill() {
+        use neuron_host::api::{Grid, SurfaceInfo, SurfaceKind};
+        use neuron_host::arbiter::{LiveContent, Rgb as ArbRgb};
+
+        let target = neuron::pattern::SurfaceIdentity {
+            pid: 0,
+            unit: "openrgb-remote:0:sparse".into(),
+            plane: "openrgb-remote:0:sparse".into(),
+            dimensions: (2, 2),
+        };
+        // Static solid cyan so every matrix cell produces predictable RGB (10, 200, 150).
+        let scene = vec![LayerDef {
+            spectrum: neuron::spectrum::Spectrum::solid(neuron::lighting::Rgb::new(10, 200, 150)),
+            ..Default::default()
+        }];
+        let live = CompositorContent::new_bound(
+            scene,
+            target,
+            Arc::new(std::sync::atomic::AtomicU32::new(30)),
+        )
+        .unwrap();
+        let info = SurfaceInfo {
+            key: "openrgb-remote:0:sparse".into(),
+            name: "Sparse Strip+Grid".into(),
+            kind: SurfaceKind::Keyboard,
+            leds: 4, // 3 mapped cells (0,1,2) + 1 auxiliary unmapped LED (index 3)
+            grid: Some(Grid { rows: 2, cols: 2 }),
+            matrix_map: Some(vec![Some(2), None, Some(0), Some(1)]),
+        };
+        let mut mapped = MappedRemoteContent { live, info };
+        let out = mapped.render(Instant::now());
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0], Some(ArbRgb(10, 200, 150)));
+        assert_eq!(out[1], Some(ArbRgb(10, 200, 150)));
+        assert_eq!(out[2], Some(ArbRgb(10, 200, 150)));
+        assert_eq!(
+            out[3],
+            Some(ArbRgb(10, 200, 150)),
+            "unmapped auxiliary LED receives scene mean fill"
+        );
+    }
+
+    #[test]
+    fn remote_scene_isolation_keeps_explicit_and_selected_scenes_across_local_mirror() {
+        use neuron_host::api::{SurfaceInfo, SurfaceKind};
+        use neuron_host::arbiter::Rgb as ArbRgb;
+        use neuron_host::paint::PaintPolicy;
+        use neuron_host::shell::Host;
+
+        let host = Host::spawn().expect("host spawns");
+        let mut h = host.handle();
+        let remote_key = format!("{REMOTE_SURFACE_PREFIX}0:lamp");
+        h.declare(SurfaceInfo::grid(
+            &remote_key,
+            "Remote Lamp",
+            SurfaceKind::Generic,
+            1,
+            2,
+        ));
+        let base_owner = h.next_source();
+        let bridge = neuron_host::bridge::attach(
+            &neuron::registry::Registry { devices: Vec::new() },
+            &h,
+            30,
+        )
+        .expect("empty bridge");
+        let host_events = HostEventsListener {
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            thread: None,
+        };
+        let mut s = HostState {
+            handle: h,
+            bridge,
+            base_owner,
+            base: HashMap::new(),
+            last_base_scene: None,
+            explicit_remote_scene: false,
+            cue_layers: HashMap::new(),
+            chroma_policy: PaintPolicy::opaque(),
+            openrgb_policy: PaintPolicy::opaque(),
+            chroma_native_error: None,
+            chroma_native_retry_at: Instant::now(),
+            _host_events: host_events,
+            orgb: None,
+            orgb_client: None,
+            orgb_self_slot: SelfAddrSlot::new(),
+            chroma: None,
+            chroma_shm: None,
+            obs: None,
+            obs_follow: None,
+            _lock: HostLock::acquire_at("127.0.0.1:0").expect("lock"),
+            _host: host,
+        };
+
+        let scene_a = vec![LayerDef {
+            spectrum: neuron::spectrum::Spectrum::solid(neuron::lighting::Rgb::new(200, 10, 10)),
+            ..Default::default()
+        }];
+        let scene_b = vec![LayerDef {
+            spectrum: neuron::spectrum::Spectrum::solid(neuron::lighting::Rgb::new(10, 10, 220)),
+            ..Default::default()
+        }];
+        let scene_c = vec![LayerDef {
+            spectrum: neuron::spectrum::Spectrum::solid(neuron::lighting::Rgb::new(10, 210, 10)),
+            ..Default::default()
+        }];
+
+        // 1. Selected local board mirrors to remotes when no explicit remote scene is active.
+        let _ = set_lighting_board_state(
+            &mut s,
+            0x0221,
+            "kbd",
+            scene_a.clone(),
+            30,
+            neuron::pattern::TransitionHint::Edit,
+            true,
+        );
+        assert!(!s.explicit_remote_scene);
+        assert_eq!(
+            s.handle.resolve(&remote_key, Instant::now()).unwrap(),
+            vec![Some(ArbRgb(200, 10, 10)), Some(ArbRgb(200, 10, 10))]
+        );
+
+        // 2. Secondary local board restore (`mirror_remotes = false`) must not clobber selected remote scene.
+        let _ = set_lighting_board_state(
+            &mut s,
+            0x00A7,
+            "mouse",
+            scene_b.clone(),
+            30,
+            neuron::pattern::TransitionHint::Switch,
+            false,
+        );
+        assert!(neuron::pattern::same_scene_contents(
+            &s.base[&remote_key].content.handle().desired_definitions(),
+            &scene_a,
+        ));
+        assert_eq!(
+            s.handle.resolve(&remote_key, Instant::now()).unwrap(),
+            vec![Some(ArbRgb(200, 10, 10)), Some(ArbRgb(200, 10, 10))]
+        );
+
+        // 3. Explicit remote scene (`pid = 0, unit = ""`) sets explicit_remote_scene and resists local mirror.
+        assert_eq!(
+            set_lighting_board_state(
+                &mut s,
+                0,
+                "",
+                scene_c.clone(),
+                24,
+                neuron::pattern::TransitionHint::Edit,
+                true,
+            ),
+            LightingRoute::Hosted
+        );
+        assert!(s.explicit_remote_scene);
+        let _ = set_lighting_board_state(
+            &mut s,
+            0x0221,
+            "kbd",
+            scene_a,
+            30,
+            neuron::pattern::TransitionHint::Edit,
+            true,
+        );
+        assert!(
+            neuron::pattern::same_scene_contents(
+                &s.base[&remote_key].content.handle().desired_definitions(),
+                &scene_c,
+            ),
+            "explicit remote scene must survive subsequent local board mirror updates"
+        );
     }
 }

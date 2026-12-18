@@ -215,8 +215,11 @@ pub fn serialize_controller(info: &SurfaceInfo, colors: &[Rgb], ver: u32) -> Vec
         w.u16((8 + 4 * g.rows * g.cols) as u16);
         w.u32(g.rows as u32);
         w.u32(g.cols as u32);
-        for i in 0..(g.rows * g.cols) {
-            w.u32(i as u32); // identity: cell (r,c) = LED r*cols+c
+        for r in 0..g.rows {
+            for c in 0..g.cols {
+                let cell = info.led_at(r, c).map_or(0xFFFF_FFFFu32, |idx| idx as u32);
+                w.u32(cell);
+            }
         }
     } else {
         w.i32(1); // ZONE_TYPE_LINEAR
@@ -686,8 +689,9 @@ const MAX_ZONES: usize = 256;
 const MAX_SEGMENTS: usize = 256;
 const MAX_LEDS: usize = 4096;
 const MAX_STR: usize = 4096;
-const MODE_FLAG_HAS_PER_LED_COLOR: u32 = 1 << 5;
-const MODE_COLORS_PER_LED: u32 = 1;
+pub const MODE_FLAG_HAS_PER_LED_COLOR: u32 = 1 << 5;
+const MODE_FLAG_AUTOMATIC_SAVE: u32 = 1 << 9;
+pub const MODE_COLORS_PER_LED: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteMode {
@@ -721,6 +725,7 @@ pub struct RemoteController {
     pub active_mode: i32,
     pub modes: Vec<RemoteMode>,
     pub grid: Option<crate::api::Grid>,
+    pub matrix_map: Option<Vec<Option<usize>>>,
     pub leds: usize,
     pub colors: Vec<Rgb>,
 }
@@ -781,28 +786,43 @@ impl RemoteController {
             kind: self.kind,
             leds: self.leds,
             grid: self.grid,
+            matrix_map: self.matrix_map.clone(),
         }
     }
 
     #[must_use]
     pub fn direct_mode_index(&self) -> Option<usize> {
-        self.modes
-            .iter()
-            .position(|m| {
-                m.name.eq_ignore_ascii_case("direct")
-                    && (m.flags & MODE_FLAG_HAS_PER_LED_COLOR) != 0
-            })
-            .or_else(|| {
-                self.modes.iter().position(|m| {
-                    m.name.eq_ignore_ascii_case("direct") || m.name.eq_ignore_ascii_case("custom")
+        let has_per_led = |m: &&RemoteMode| (m.flags & MODE_FLAG_HAS_PER_LED_COLOR) != 0;
+        let no_autosave = |m: &&RemoteMode| (m.flags & MODE_FLAG_AUTOMATIC_SAVE) == 0;
+        let find_tier = |avoid_autosave: bool| -> Option<usize> {
+            self.modes
+                .iter()
+                .position(|m| {
+                    has_per_led(&m)
+                        && (!avoid_autosave || no_autosave(&m))
+                        && m.name.eq_ignore_ascii_case("direct")
                 })
-            })
-            .or_else(|| {
-                self.modes.iter().position(|m| {
-                    (m.flags & MODE_FLAG_HAS_PER_LED_COLOR) != 0
-                        && m.color_mode == MODE_COLORS_PER_LED
+                .or_else(|| {
+                    self.modes.iter().position(|m| {
+                        has_per_led(&m)
+                            && (!avoid_autosave || no_autosave(&m))
+                            && m.name.eq_ignore_ascii_case("custom")
+                    })
                 })
-            })
+                .or_else(|| {
+                    self.modes.iter().position(|m| {
+                        has_per_led(&m)
+                            && (!avoid_autosave || no_autosave(&m))
+                            && m.color_mode == MODE_COLORS_PER_LED
+                    })
+                })
+                .or_else(|| {
+                    self.modes.iter().position(|m| {
+                        has_per_led(&m) && (!avoid_autosave || no_autosave(&m))
+                    })
+                })
+        };
+        find_tier(true).or_else(|| find_tier(false))
     }
 }
 
@@ -879,7 +899,7 @@ pub fn parse_controller(buf: &[u8], ver: u32) -> Option<RemoteController> {
         return None;
     }
     let active_mode = r.i32()?;
-    let mut modes = Vec::with_capacity(num_modes);
+    let mut modes = Vec::with_capacity(num_modes.min(r.0.len() / 32));
     for _ in 0..num_modes {
         let m_name = r.str()?;
         let value = r.i32()?;
@@ -901,7 +921,7 @@ pub fn parse_controller(buf: &[u8], ver: u32) -> Option<RemoteController> {
         if num_mode_colors > MAX_LEDS {
             return None;
         }
-        let mut m_colors = Vec::with_capacity(num_mode_colors);
+        let mut m_colors = Vec::with_capacity(num_mode_colors.min(r.0.len() / 4));
         for _ in 0..num_mode_colors {
             m_colors.push(r.color()?);
         }
@@ -927,22 +947,43 @@ pub fn parse_controller(buf: &[u8], ver: u32) -> Option<RemoteController> {
     if num_zones > MAX_ZONES {
         return None;
     }
-    let mut first_matrix: Option<(usize, usize)> = None;
-    for z in 0..num_zones {
+    let mut best_matrix: Option<(usize, usize, Vec<Option<usize>>)> = None;
+    let mut zone_led_offset: usize = 0;
+    for _ in 0..num_zones {
         let _z_name = r.str()?;
         let zone_type = r.i32()?;
         let _leds_min = r.u32()?;
         let _leds_max = r.u32()?;
-        let _leds_count = r.u32()?;
+        let zone_leds_count = r.u32()? as usize;
         let matrix_len = usize::from(r.u16()?);
         let matrix_bytes = r.take(matrix_len)?;
-        if z == 0 && zone_type == 2 && matrix_bytes.len() >= 8 {
+        if zone_type == 2 && matrix_bytes.len() >= 8 {
             let rows = u32le(&matrix_bytes[0..4]) as usize;
             let cols = u32le(&matrix_bytes[4..8]) as usize;
             if rows > 0 && cols > 0 && rows <= 256 && cols <= 256 {
-                first_matrix = Some((rows, cols));
+                if let Some(cell_count) = rows.checked_mul(cols) {
+                    if matrix_bytes.len() >= 8 + cell_count * 4 {
+                        let map: Vec<Option<usize>> = (0..cell_count)
+                            .map(|i| {
+                                let raw = u32le(&matrix_bytes[8 + i * 4..12 + i * 4]);
+                                if raw == 0xFFFF_FFFF {
+                                    None
+                                } else {
+                                    zone_led_offset.checked_add(raw as usize)
+                                }
+                            })
+                            .collect();
+                        let replace = best_matrix
+                            .as_ref()
+                            .is_none_or(|(br, bc, _)| rows * cols > br * bc);
+                        if replace {
+                            best_matrix = Some((rows, cols, map));
+                        }
+                    }
+                }
             }
         }
+        zone_led_offset = zone_led_offset.saturating_add(zone_leds_count);
         if ver >= 4 {
             let num_segments = usize::from(r.u16()?);
             if num_segments > MAX_SEGMENTS {
@@ -973,7 +1014,7 @@ pub fn parse_controller(buf: &[u8], ver: u32) -> Option<RemoteController> {
     if num_colors > MAX_LEDS {
         return None;
     }
-    let mut colors = Vec::with_capacity(num_colors);
+    let mut colors = Vec::with_capacity(num_colors.min(r.0.len() / 4));
     for _ in 0..num_colors {
         colors.push(r.color()?);
     }
@@ -989,16 +1030,15 @@ pub fn parse_controller(buf: &[u8], ver: u32) -> Option<RemoteController> {
         let _ctrl_flags = r.u32()?;
     }
 
-    let grid = if num_zones == 1 {
-        first_matrix.and_then(|(rows, cols)| {
-            if rows.checked_mul(cols) == Some(num_leds) {
-                Some(crate::api::Grid { rows, cols })
-            } else {
-                None
+    let (grid, matrix_map) = if let Some((rows, cols, mut map)) = best_matrix {
+        for slot in &mut map {
+            if slot.is_some_and(|idx| idx >= num_leds) {
+                *slot = None;
             }
-        })
+        }
+        (Some(crate::api::Grid { rows, cols }), Some(map))
     } else {
-        None
+        (None, None)
     };
 
     Some(RemoteController {
@@ -1014,6 +1054,7 @@ pub fn parse_controller(buf: &[u8], ver: u32) -> Option<RemoteController> {
         active_mode,
         modes,
         grid,
+        matrix_map,
         leds: num_leds,
         colors,
     })
@@ -1085,6 +1126,13 @@ pub fn encode_update_mode(dev_idx: u32, mode_idx: i32, mode: &RemoteMode, ver: u
     payload.extend_from_slice(&((w.0.len() + 4) as u32).to_le_bytes());
     payload.extend_from_slice(&w.0);
     packet(dev_idx, ids::UPDATEMODE, &payload)
+}
+
+#[must_use]
+pub fn encode_direct_mode_update(dev_idx: u32, mode_idx: i32, mode: &RemoteMode, ver: u32) -> Vec<u8> {
+    let mut direct = mode.clone();
+    direct.color_mode = MODE_COLORS_PER_LED;
+    encode_update_mode(dev_idx, mode_idx, &direct, ver)
 }
 
 #[must_use]
@@ -1671,5 +1719,113 @@ mod tests {
         let ok_reply = c.feed(&packet(0, ids::REQUEST_CONTROLLER_COUNT, &[]), &mut k, t);
         assert_eq!(&ok_reply[..4], MAGIC);
         assert_eq!(u32le(&ok_reply[16..20]), 1);
+    }
+
+    #[test]
+    fn direct_mode_selection_requires_per_led_flag_and_avoids_automatic_save() {
+        let mode = |name: &str, flags: u32, color_mode: u32| RemoteMode {
+            name: name.into(),
+            value: 0,
+            flags,
+            speed_min: 0,
+            speed_max: 0,
+            brightness_min: 0,
+            brightness_max: 0,
+            colors_min: 0,
+            colors_max: 0,
+            speed: 0,
+            brightness: 0,
+            direction: 0,
+            color_mode,
+            colors: Vec::new(),
+        };
+        let mut ctrl = RemoteController {
+            index: 0,
+            device_type: 5,
+            kind: SurfaceKind::Keyboard,
+            name: "Board".into(),
+            vendor: "Vendor".into(),
+            description: "Desc".into(),
+            version: "1".into(),
+            serial: "S".into(),
+            location: "L".into(),
+            active_mode: 0,
+            modes: vec![
+                mode("Custom", 0, MODE_COLORS_PER_LED),
+                mode("Direct", MODE_FLAG_HAS_PER_LED_COLOR | MODE_FLAG_AUTOMATIC_SAVE, MODE_COLORS_PER_LED),
+                mode("Direct", MODE_FLAG_HAS_PER_LED_COLOR, 2),
+            ],
+            grid: None,
+            matrix_map: None,
+            leds: 2,
+            colors: vec![Rgb(0, 0, 0); 2],
+        };
+        assert_eq!(ctrl.direct_mode_index(), Some(2), "avoids non-per-LED and AUTOMATIC_SAVE modes");
+
+        ctrl.modes = vec![mode("Direct", 0, 1)];
+        assert_eq!(ctrl.direct_mode_index(), None, "never selects mode without HAS_PER_LED_COLOR");
+    }
+
+    #[test]
+    fn parse_controller_decodes_multizone_sparse_matrix_with_holes() {
+        let mut b = W::new();
+        b.i32(5); // Keyboard
+        b.str("Sparse");
+        b.str("Corsair");
+        b.str("Desc");
+        b.str("1.0");
+        b.str("SN");
+        b.str("HID-1");
+        b.u16(0); // modes
+        b.i32(0); // active_mode
+        b.u16(2); // zones: 2-LED linear strip + 2x2 matrix with 1 hole (3 LEDs)
+        // Zone 0: linear 2 LEDs
+        b.str("Strip");
+        b.i32(1);
+        b.u32(2);
+        b.u32(2);
+        b.u32(2);
+        b.u16(0);
+        b.u16(0);
+        b.u32(0);
+        // Zone 1: matrix 2x2 holding 3 LEDs + hole at (0, 1)
+        b.str("Keys");
+        b.i32(2);
+        b.u32(3);
+        b.u32(3);
+        b.u32(3);
+        b.u16((8 + 4 * 4) as u16);
+        b.u32(2);
+        b.u32(2);
+        b.u32(0);
+        b.u32(0xFFFF_FFFF);
+        b.u32(1);
+        b.u32(2);
+        b.u16(0);
+        b.u32(0);
+        // LEDs: 5 total (2 strip + 3 keys)
+        b.u16(5);
+        for i in 0..5u32 {
+            b.str(&format!("LED {i}"));
+            b.u32(i);
+        }
+        b.u16(5);
+        for _ in 0..5 {
+            b.color(Rgb(0, 0, 0));
+        }
+        b.u16(0);
+        b.u32(1);
+
+        let mut payload = Vec::with_capacity(4 + b.0.len());
+        payload.extend_from_slice(&((b.0.len() + 4) as u32).to_le_bytes());
+        payload.extend_from_slice(&b.0);
+
+        let parsed = parse_controller(&payload, 5).expect("parse sparse multizone");
+        let info = parsed.to_surface_info();
+        assert_eq!(info.grid, Some(crate::api::Grid { rows: 2, cols: 2 }));
+        assert_eq!(info.led_at(0, 0), Some(2));
+        assert_eq!(info.led_at(0, 1), None);
+        assert_eq!(info.led_at(1, 0), Some(3));
+        assert_eq!(info.led_at(1, 1), Some(4));
     }
 }

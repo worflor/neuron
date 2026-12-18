@@ -1441,6 +1441,18 @@ impl AppRuntime {
         hint: neuron::pattern::TransitionHint,
         on_done: impl FnOnce(Option<String>, Arc<AtomicBool>) + Send + 'static,
     ) -> String {
+        self.start_layers_with_remote_mirror(defs, pid, unit, hint, true, on_done)
+    }
+
+    pub fn start_layers_with_remote_mirror(
+        &mut self,
+        defs: Vec<neuron::pattern::LayerDef>,
+        pid: u16,
+        unit: &str,
+        hint: neuron::pattern::TransitionHint,
+        mirror_remotes: bool,
+        on_done: impl FnOnce(Option<String>, Arc<AtomicBool>) + Send + 'static,
+    ) -> String {
         if self.writes_paused() {
             return "writes paused".into();
         }
@@ -1462,12 +1474,14 @@ impl AppRuntime {
             a.stop.store(true, Ordering::SeqCst);
             self.retiring_lighting.entry(unit.into()).or_default().push(a.finished);
         }
-        if crate::host::owns_surface(pid, unit) {
+        if crate::host::owns_surface(pid, unit)
+            || (pid == 0 && unit.is_empty() && crate::host::remote_lighting_eligible())
+        {
             // Starting a hosted writer is prohibited until the previous local owner has ceased.
             if self.retiring_lighting.get(unit).is_some_and(|tokens| tokens.iter().any(|done| !done.load(Ordering::Acquire))) {
                 return "lighting ownership handoff pending".into();
             }
-            return match crate::host::set_lighting(pid, unit, defs, self.light_fps.load(Ordering::Relaxed), hint) {
+            return match crate::host::set_lighting_board(pid, unit, defs, self.light_fps.load(Ordering::Relaxed), hint, mirror_remotes) {
                 crate::host::LightingRoute::Hosted => "compositing (host)".into(),
                 _ => "host-owned lighting unavailable".into(),
             };

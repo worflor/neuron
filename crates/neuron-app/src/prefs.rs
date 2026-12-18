@@ -1628,10 +1628,30 @@ pub fn dpi_flash_rgb(mode: &str, custom_hex: &str, dpi: u16, stages: &[u16]) -> 
     }
 }
 
+pub const REMOTE_LIGHT_KEY: &str = "remote";
+
 /// The map key for a device's lighting state — its pid as 4-digit lowercase hex (the same handle the
 /// runtime keys the selected device by). `0` (no device) has no key.
 pub fn light_key(pid: u16) -> String {
     format!("{pid:04x}")
+}
+
+/// Read the saved lighting state for remote-only `openrgb-remote:*` sessions.
+pub fn remote_light_snapshot() -> Option<DeviceLight> {
+    LIGHTING_SNAPSHOT
+        .get()?
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(REMOTE_LIGHT_KEY)
+        .cloned()
+}
+
+/// Persist the remote-only lighting state under `[lighting.remote]`.
+pub fn set_remote_light(state: DeviceLight) -> Result<(), String> {
+    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut p = Prefs::load();
+    p.lighting.insert(REMOTE_LIGHT_KEY.to_string(), state);
+    p.save()
 }
 
 /// Read the saved lighting state for a device pid, or `None` if nothing's persisted for it.
@@ -2288,5 +2308,22 @@ mod tests {
         let err = set_dpi_flash_color("not-hex");
         assert!(err.contains("6 hex digits"), "{err}");
         assert_eq!(dpi_flash_color(), "12ab34");
+    }
+
+    #[test]
+    fn remote_light_round_trips_independently_of_pid_zero() {
+        let _cwd = cwd_guard();
+        assert!(device_light_snapshot(0).is_none());
+        let saved = DeviceLight {
+            fps: 24,
+            scene_set: true,
+            layers: vec![neuron::pattern::LayerDef::default()],
+            ..Default::default()
+        };
+        set_remote_light(saved.clone()).expect("save remote light");
+        assert!(device_light_snapshot(0).is_none());
+        let got = remote_light_snapshot().expect("remote light snapshot present");
+        assert_eq!(got.fps, 24);
+        assert!(got.scene_set);
     }
 }

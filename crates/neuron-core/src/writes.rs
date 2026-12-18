@@ -2370,6 +2370,10 @@ mod tests {
     /// is what gives the fault runs below their teeth — same plumbing, only the fault differs.
     #[test]
     fn lod_write_verifies_against_an_honest_read_back() {
+        let _gate = crate::safety::GATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _root = crate::authoring::test_run_root();
         let phantom = honest_lod_phantom(2);
         set_lift_off_distance(&lod_device(&phantom), 2).expect("honest echo must verify");
         // the conversation actually happened: mode getter, LOD set, LOD read-back — in order.

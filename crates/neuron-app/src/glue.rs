@@ -10317,8 +10317,8 @@ fn save_lighting(sh: &SharedRt) {
             s.light_scene_set,
         )
     };
-    if pid == 0 {
-        return; // nothing selected → no per-device key to write under
+    if pid == 0 && !crate::host::remote_lighting_eligible() {
+        return; // nothing selected → no per-device or remote key to write under
     }
     if let Err(error) = neuron::pattern::validate_scene(&layers, None) {
         if let Some(app) = UI.get().and_then(slint::Weak::upgrade) { app.global::<State>().set_status_line(format!("lighting save rejected: {error}").into()); }
@@ -10354,8 +10354,26 @@ fn acknowledge_lighting_save(pid: u16, revision: u64) {
     });
 }
 
+fn load_lighting_snapshot(pid: u16) -> Option<crate::prefs::DeviceLight> {
+    if pid != 0 {
+        crate::prefs::device_light_snapshot(pid)
+    } else if crate::host::remote_lighting_eligible() {
+        crate::prefs::remote_light_snapshot()
+    } else {
+        None
+    }
+}
+
+fn save_lighting_snapshot(pid: u16, state: crate::prefs::DeviceLight) -> Result<(), String> {
+    if pid != 0 {
+        crate::prefs::set_device_light(pid, state)
+    } else {
+        crate::prefs::set_remote_light(state)
+    }
+}
+
 fn desired_lighting_snapshot(pid: u16) -> Option<crate::prefs::DeviceLight> {
-    let committed = crate::prefs::device_light_snapshot(pid);
+    let committed = load_lighting_snapshot(pid);
     LIGHT_DESIRED.with(|p| match p.borrow().get(&pid) {
         Some((_, fps, layers, scene_set)) => Some(crate::prefs::DeviceLight { fps: *fps, scene_set: *scene_set, layers: layers.to_vec(), ..committed.unwrap_or_default() }),
         None => committed,
@@ -10373,7 +10391,7 @@ pub fn flush_lighting_save() {
     for (pid, (revision, fps, layers, scene_set)) in pending {
         if let Err(e) = crate::light_metadata::submit(
             move || {
-                let result = crate::prefs::set_device_light(pid, crate::prefs::DeviceLight { fps, scene_set, layers: layers.to_vec(), ..Default::default() });
+                let result = save_lighting_snapshot(pid, crate::prefs::DeviceLight { fps, scene_set, layers: layers.to_vec(), ..Default::default() });
                 if let Err(e) = &result { eprintln!("neuron: lighting save failed ({e})"); }
                 result
             },
@@ -10464,11 +10482,11 @@ pub fn edit_selected_lighting(
             if before == after {
                 return Err("lighting edit made no change".into());
             }
-            let mut saved = crate::prefs::device_light_snapshot(pid).unwrap_or_default().migrated();
+            let mut saved = load_lighting_snapshot(pid).unwrap_or_default().migrated();
             saved.fps = fps;
             saved.layers.clone_from(&after);
             saved.scene_set = true;
-            crate::prefs::set_device_light(pid, saved)?;
+            save_lighting_snapshot(pid, saved)?;
             {
                 let mut s = shared.borrow_mut();
                 s.light_layers.clone_from(&after);
@@ -10509,11 +10527,11 @@ pub fn restore_selected_lighting(
             if selected != pid || selected_unit != unit || current != expected {
                 return Err("selected lighting target changed since the edit".into());
             }
-            let mut saved = crate::prefs::device_light_snapshot(pid).unwrap_or_default().migrated();
+            let mut saved = load_lighting_snapshot(pid).unwrap_or_default().migrated();
             saved.fps = fps;
             saved.layers.clone_from(&replacement);
             saved.scene_set = true;
-            crate::prefs::set_device_light(pid, saved)?;
+            save_lighting_snapshot(pid, saved)?;
             {
                 let mut s = shared.borrow_mut();
                 s.light_layers = replacement;
@@ -10591,7 +10609,7 @@ fn apply_current_lighting(app: &AppWindow, sh: &SharedRt) -> String {
             std::mem::take(&mut s.light_transition),
         )
     };
-    let msg = stream_board(app, sh, pid, unit.clone(), defs, hint);
+    let msg = stream_board(app, sh, pid, unit.clone(), defs, hint, true);
     let animating = sh.borrow().rt.animating(pid, &unit);
     st.set_compositing(animating);
     msg
@@ -10612,6 +10630,7 @@ fn stream_board(
     unit: String,
     defs: Vec<neuron::pattern::LayerDef>,
     hint: neuron::pattern::TransitionHint,
+    mirror_remotes: bool,
 ) -> String {
     if HOST_SWITCH_PENDING.load(std::sync::atomic::Ordering::Acquire) {
         return "lighting ownership handoff pending".into();
@@ -10619,7 +10638,7 @@ fn stream_board(
     let back = app.as_weak();
     let mut s = sh.borrow_mut();
     let unit_arg = unit.clone();
-    s.rt.start_layers(defs, pid, &unit_arg, hint, move |reason, token| {
+    s.rt.start_layers_with_remote_mirror(defs, pid, &unit_arg, hint, mirror_remotes, move |reason, token| {
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(app) = back.upgrade() {
                 with_shared(|sh| {
@@ -10678,6 +10697,18 @@ fn reapply_all_boards(app: &AppWindow, sh: &SharedRt) -> String {
     if app.global::<State>().get_writes_paused() {
         return "writes paused — composite not applied".into(); // mirrors apply_current_lighting's own gate
     }
+    if crate::host::remote_lighting_eligible() {
+        if let Some(remote_saved) = crate::prefs::remote_light_snapshot()
+            .map(crate::prefs::DeviceLight::migrated)
+            .filter(crate::prefs::DeviceLight::has_managed_scene)
+        {
+            let _ = crate::host::set_remote_lighting(
+                remote_saved.layers,
+                remote_saved.fps.clamp(1, 30),
+                neuron::pattern::TransitionHint::Switch,
+            );
+        }
+    }
     let selected_unit = sh.borrow().rt.selected_unit.clone();
     // The selected board first, from the live stack (this also sets the compositing indicator).
     let msg = apply_current_lighting(app, sh);
@@ -10701,7 +10732,7 @@ fn reapply_all_boards(app: &AppWindow, sh: &SharedRt) -> String {
                 .light_fps
                 .store(saved.fps.clamp(1, 30), std::sync::atomic::Ordering::Relaxed);
         }
-        let _ = stream_board(app, sh, pid, unit.clone(), saved.layers, neuron::pattern::TransitionHint::Switch);
+        let _ = stream_board(app, sh, pid, unit.clone(), saved.layers, neuron::pattern::TransitionHint::Switch, false);
         maybe_settle(sh, pid, &unit, false);
     }
     sh.borrow()

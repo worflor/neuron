@@ -1573,12 +1573,23 @@ impl<'a> Lights<'a> {
         self.paint_px(frame)
     }
 
+    /// Paint a raw frame onto a non-Razer family device (`HID++`, `VIA`, `LampArray`),
+    /// returning write confirmation fidelity (`Taken`, `Unconfirmed`, `Lost`).
+    pub fn paint_family_frame(&self, frame: &[Rgb]) -> anyhow::Result<crate::dialect::Sent> {
+        anyhow::ensure!(
+            !self.def.protocol.is_razer(),
+            "paint_family_frame requires a non-Razer lighting protocol"
+        );
+        self.ensure_control()?;
+        crate::family::paint(self.dev, &self.def, frame)
+    }
+
     fn paint_px(&self, px: &[Rgb]) -> anyhow::Result<()> {
         // Driver mode is a render-path guarantee, not caller homework (memoized — free after the
         // first call on this handle). Without it the firmware ACKs every row and paints nothing.
         self.ensure_control()?;
         if !self.def.protocol.is_razer() {
-            return match crate::family::paint(self.dev, &self.def, px)? {
+            return match self.paint_family_frame(px)? {
                 crate::dialect::Sent::Lost => anyhow::bail!("the device refused the colour"),
                 _ => Ok(()),
             };

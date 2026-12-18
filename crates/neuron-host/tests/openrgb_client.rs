@@ -18,7 +18,7 @@ use neuron_host::adapters::openrgb::{
 };
 use neuron_host::api::{Grid, HostApi, LeaseSpec, SurfaceInfo, SurfaceKind};
 use neuron_host::arbiter::{band, Content, Rgb};
-use neuron_host::net::{is_blocked_self_target, OrgbClientConn, OrgbServer};
+use neuron_host::net::{is_blocked_self_target, OrgbClientConn, OrgbServer, SelfAddrSlot};
 use neuron_host::paint::PaintPolicy;
 use neuron_host::shell::Host;
 use neuron_host::Kernel;
@@ -124,6 +124,7 @@ fn parse_controller_round_trips_all_protocol_versions_0_through_5() {
         kind: SurfaceKind::Mousepad,
         leds: 4,
         grid: None,
+        matrix_map: None,
     };
     let linear_colors = vec![Rgb(255, 0, 0), Rgb(0, 255, 0), Rgb(0, 0, 255), Rgb(9, 9, 9)];
 
@@ -243,6 +244,7 @@ struct MockState {
     set_custom_modes: Vec<u32>,
     received_leds: Vec<(u32, Vec<Rgb>)>,
     send_hotplug: bool,
+    mid_enum_hotplug: Option<Vec<Vec<u8>>>,
     answer_proto_ver: Option<u32>,
 }
 
@@ -312,6 +314,14 @@ fn spawn_mock_orgb_server(
                                         ids::REQUEST_CONTROLLER_COUNT,
                                         &n.to_le_bytes(),
                                     ));
+                                    if let Some(next_ctrls) = st.mid_enum_hotplug.take() {
+                                        st.controllers = next_ctrls;
+                                        let _ = stream.write_all(&packet(
+                                            0,
+                                            ids::DEVICE_LIST_UPDATED,
+                                            &[],
+                                        ));
+                                    }
                                 }
                                 ids::REQUEST_CONTROLLER_DATA => {
                                     if let Some(wire) = st.controllers.get(dev as usize) {
@@ -417,10 +427,19 @@ fn client_e2e_switches_direct_delivers_frames_and_tracks_hotplug() {
     assert_eq!(surfaces.len(), 1);
     let kbd_key = surfaces[0].key.clone();
     assert!(kbd_key.starts_with(REMOTE_SURFACE_PREFIX));
+    // M9 lazy custody: unclaimed remote controllers must NOT switch mode until first paint.
+    assert!(
+        state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .update_modes
+            .is_empty(),
+        "unclaimed remote surface must remain in its original mode"
+    );
 
-    // Paint via arbiter layer -> writer -> OrgbSink -> UPDATELEDS over TCP.
+    // Paint via arbiter layer -> writer -> OrgbSink -> UPDATEMODE(Direct) + UPDATELEDS over TCP.
     let owner = handle.next_source();
-    let _layer = handle
+    let layer1 = handle
         .claim(
             &kbd_key,
             owner,
@@ -451,9 +470,11 @@ fn client_e2e_switches_direct_delivers_frames_and_tracks_hotplug() {
         assert!(st.update_modes.contains(&(0, 1)), "expected UPDATEMODE Direct index 1");
     }
 
-    // Hotplug: replace controller list with [pad_custom_only] and notify DEVICE_LIST_UPDATED.
+    // Release layer1 before hotplug, and clear recorded packets to prove no stale 3-LED frame lands post-hotplug.
+    handle.release(layer1);
     {
         let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.received_leds.clear();
         st.controllers = vec![pad_custom_only];
         st.send_hotplug = true;
     }
@@ -470,13 +491,44 @@ fn client_e2e_switches_direct_delivers_frames_and_tracks_hotplug() {
     assert_eq!(after_hotplug.len(), 1);
     assert_eq!(after_hotplug[0].name, "HyperX Mat");
     assert_eq!(after_hotplug[0].leds, 2);
-    assert!(
-        state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .set_custom_modes
-            .contains(&0)
-    );
+    {
+        let st = state.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            st.set_custom_modes.is_empty(),
+            "post-hotplug unclaimed surface must not receive eager SETCUSTOMMODE"
+        );
+        assert!(
+            st.received_leds.iter().all(|(_, cols)| cols.len() != 3),
+            "no stale 3-LED frame may land after hotplug replaces index 0"
+        );
+    }
+
+    let mat_key = after_hotplug[0].key.clone();
+    let _layer2 = handle
+        .claim(
+            &mat_key,
+            owner,
+            band::SESSION,
+            LeaseSpec::Pinned,
+            Content::Cells(vec![Some(Rgb(1, 2, 3)), Some(Rgb(4, 5, 6))]),
+            Instant::now(),
+        )
+        .expect("claim post-hotplug remote surface");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        {
+            let st = state.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.received_leds.iter().any(|(dev, cols)| {
+                *dev == 0 && cols == &vec![Rgb(1, 2, 3), Rgb(4, 5, 6)]
+            }) && st.set_custom_modes.contains(&0)
+            {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "never received SETCUSTOMMODE + 2-LED UPDATELEDS after claim");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     // Dropping the client undeclares remote surfaces cleanly.
     drop(client);
@@ -553,4 +605,253 @@ fn client_drop_is_bounded_when_peer_accepts_and_never_speaks() {
         "OrgbClientConn drop took {elapsed:?} against a silent peer"
     );
     let _ = holder.join();
+}
+
+#[test]
+fn client_restores_prior_mode_and_colors_on_clean_drop() {
+    let prior_colors = vec![Rgb(9, 8, 7), Rgb(6, 5, 4), Rgb(3, 2, 1)];
+    let kbd_v5 = build_linear_controller(
+        "Prior Mode Board",
+        "Corsair",
+        "Keyboard",
+        "USB-RESTORE",
+        &[("StaticPerLed", 0, 1 << 5, 1), ("Direct", 1, 1 << 5, 1)],
+        0,
+        3,
+        &prior_colors,
+        5,
+    );
+    let state = Arc::new(Mutex::new(MockState {
+        controllers: vec![kbd_v5],
+        answer_proto_ver: Some(5),
+        ..Default::default()
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (addr, server_thread) = spawn_mock_orgb_server(Arc::clone(&state), Arc::clone(&stop));
+
+    let host = Host::spawn().expect("spawn host");
+    let mut handle = host.handle();
+    let client = OrgbClientConn::start(&addr.to_string(), None, host.handle()).expect("start client");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if client.is_connected() && handle.surfaces().len() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let key = handle.surfaces()[0].key.clone();
+    let owner = handle.next_source();
+    let _layer = handle
+        .claim(
+            &key,
+            owner,
+            band::SESSION,
+            LeaseSpec::Pinned,
+            Content::Cells(vec![Some(Rgb(100, 0, 0)), Some(Rgb(0, 100, 0)), Some(Rgb(0, 0, 100))]),
+            Instant::now(),
+        )
+        .expect("claim surface");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .update_modes
+            .contains(&(0, 1))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never switched to Direct mode");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    drop(client);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        {
+            let st = state.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.update_modes.contains(&(0, 0))
+                && st.received_leds.last().is_some_and(|(d, cols)| *d == 0 && cols == &prior_colors)
+            {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "prior mode + prior colors not restored on clean drop");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server_thread.join();
+}
+
+#[test]
+fn client_respects_writes_paused_and_resyncs_on_resume() {
+    let paused = Arc::new(AtomicBool::new(true));
+    let kbd_v5 = build_linear_controller(
+        "Paused Guard Board",
+        "Corsair",
+        "Keyboard",
+        "USB-PAUSE",
+        &[("Rainbow", 0, 0, 0), ("Direct", 1, 1 << 5, 1)],
+        0,
+        2,
+        &[Rgb(0, 0, 0); 2],
+        5,
+    );
+    let state = Arc::new(Mutex::new(MockState {
+        controllers: vec![kbd_v5],
+        answer_proto_ver: Some(5),
+        ..Default::default()
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (addr, server_thread) = spawn_mock_orgb_server(Arc::clone(&state), Arc::clone(&stop));
+
+    let host = Host::spawn().expect("spawn host");
+    let mut handle = host.handle();
+    let paused_flag = Arc::clone(&paused);
+    let client = OrgbClientConn::start_with_options(
+        &addr.to_string(),
+        SelfAddrSlot::new(),
+        host.handle(),
+        Arc::new(move || paused_flag.load(Ordering::Acquire)),
+    )
+    .expect("start client");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if client.is_connected() && handle.surfaces().len() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let key = handle.surfaces()[0].key.clone();
+    let owner = handle.next_source();
+    let _layer = handle
+        .claim(
+            &key,
+            owner,
+            band::SESSION,
+            LeaseSpec::Pinned,
+            Content::Cells(vec![Some(Rgb(12, 34, 56)), Some(Rgb(65, 43, 21))]),
+            Instant::now(),
+        )
+        .expect("claim surface");
+
+    std::thread::sleep(Duration::from_millis(120));
+    {
+        let st = state.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(st.received_names.is_empty(), "must not set client name while writes are paused");
+        assert!(st.update_modes.is_empty(), "must not switch modes while writes are paused");
+        assert!(st.received_leds.is_empty(), "must not send LEDs while writes are paused");
+    }
+
+    paused.store(false, Ordering::Release);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        {
+            let st = state.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.update_modes.contains(&(0, 1))
+                && st
+                    .received_leds
+                    .iter()
+                    .any(|(d, cols)| *d == 0 && cols == &vec![Rgb(12, 34, 56), Rgb(65, 43, 21)])
+            {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "static frame never resynced when writes resumed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    drop(client);
+    stop.store(true, Ordering::Relaxed);
+    let _ = server_thread.join();
+}
+
+#[test]
+fn client_self_target_slot_clears_on_server_drop_and_blocks_mapped_ipv6() {
+    let slot = SelfAddrSlot::new();
+    let host = Host::spawn().expect("spawn host");
+    let srv = OrgbServer::bind_with_policy_and_slot(
+        "127.0.0.1:0",
+        host.handle(),
+        PaintPolicy::opaque(),
+        Some(slot.clone()),
+    )
+    .expect("bind OpenRGB server with SelfAddrSlot");
+    let bound = srv.addr();
+    assert_eq!(slot.get(), Some(bound));
+
+    let mapped: SocketAddr = format!("[::ffff:127.0.0.1]:{}", bound.port()).parse().unwrap();
+    let unspec4: SocketAddr = format!("0.0.0.0:{}", bound.port()).parse().unwrap();
+    let unspec6: SocketAddr = format!("[::]:{}", bound.port()).parse().unwrap();
+    let v6_loop: SocketAddr = format!("[::1]:{}", bound.port()).parse().unwrap();
+    assert!(is_blocked_self_target(mapped, bound));
+    assert!(is_blocked_self_target(unspec4, bound));
+    assert!(is_blocked_self_target(unspec6, bound));
+    // IPv4 loopback listener only shares IPv4/mapped-IPv4, whereas a wildcard listener covers ::1 too.
+    assert!(!is_blocked_self_target(v6_loop, bound));
+    assert!(is_blocked_self_target(v6_loop, unspec6));
+    assert!(is_blocked_self_target(bound, unspec4));
+
+    drop(srv);
+    assert_eq!(slot.get(), None, "dropping OrgbServer must clear SelfAddrSlot");
+}
+
+#[test]
+fn client_handles_mid_enumeration_hotplug_without_stale_surfaces() {
+    let old_ctrl = build_linear_controller(
+        "Old MidEnum",
+        "Corsair",
+        "Keyboard",
+        "USB-MID-OLD",
+        &[("Direct", 0, 1 << 5, 1)],
+        0,
+        3,
+        &[Rgb(0, 0, 0); 3],
+        5,
+    );
+    let new_ctrl = build_linear_controller(
+        "New MidEnum",
+        "HyperX",
+        "Mouse",
+        "USB-MID-NEW",
+        &[("Direct", 0, 1 << 5, 1)],
+        0,
+        2,
+        &[Rgb(0, 0, 0); 2],
+        5,
+    );
+    let state = Arc::new(Mutex::new(MockState {
+        controllers: vec![old_ctrl],
+        mid_enum_hotplug: Some(vec![new_ctrl]),
+        answer_proto_ver: Some(5),
+        ..Default::default()
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (addr, server_thread) = spawn_mock_orgb_server(Arc::clone(&state), Arc::clone(&stop));
+
+    let host = Host::spawn().expect("spawn host");
+    let mut handle = host.handle();
+    let client = OrgbClientConn::start(&addr.to_string(), None, host.handle()).expect("start client");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let s = handle.surfaces();
+        if client.is_connected() && s.len() == 1 && s[0].name == "New MidEnum" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let final_surfaces = handle.surfaces();
+    assert_eq!(final_surfaces.len(), 1);
+    assert_eq!(final_surfaces[0].name, "New MidEnum");
+    assert_eq!(final_surfaces[0].leds, 2);
+
+    drop(client);
+    stop.store(true, Ordering::Relaxed);
+    let _ = server_thread.join();
 }
