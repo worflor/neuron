@@ -2008,13 +2008,20 @@ mod tests {
         let source = add("deferred-source");
         let _installed = install_backend(Arc::new(backend));
 
+        crate::buttonfw::clear_want_for_test();
+        let first_baseline = first.asked().len();
         let missing = DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_00a8&mi_02#gone");
         fulfill_button(NAGA_PID, &missing, button_intent(0x52).unwrap());
-        assert!(first.asked().is_empty());
+        assert_eq!(first.asked().len(), first_baseline);
         assert!(source.asked().is_empty());
 
         fulfill_button(NAGA_PID, &source.info.path, button_intent(0x52).unwrap());
-        assert!(first.asked().is_empty(), "the other unit was asked {:?}", first.asked());
+        assert_eq!(
+            first.asked().len(),
+            first_baseline,
+            "the other unit was asked {:?}",
+            &first.asked()[first_baseline..]
+        );
         let requests = source.asked();
         assert_eq!(requests.first(), Some(&(0x00, 0x84)));
         let write = requests.iter().position(|cmd| *cmd == (0x04, 0x05)).unwrap();
@@ -2047,10 +2054,18 @@ mod tests {
         let _installed = install_backend(Arc::new(backend));
 
         assert_eq!(scroll_stage_count(NAGA_PID, ""), None);
+        crate::buttonfw::clear_want_for_test();
+        let first_baseline = first.asked().len();
+
         let unit = neuron::transport::path_instance(&source.info.path.as_os_str().to_string_lossy());
         let _ = scroll_stage_count(NAGA_PID, &unit);
         let _ = settle_charge(NAGA_PID, &unit);
-        assert!(first.asked().is_empty(), "the other unit was asked {:?}", first.asked());
+        assert_eq!(
+            first.asked().len(),
+            first_baseline,
+            "the other unit was asked {:?}",
+            &first.asked()[first_baseline..]
+        );
         assert!(!source.asked().is_empty(), "the reporting unit is the one read");
     }
 

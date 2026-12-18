@@ -56,6 +56,14 @@ pub fn set_plate(layer: Option<String>) {
     }
 }
 
+/// Test handshake: forget any plan an earlier test posted, so its queued sync reads no
+/// devices during a later test's mock-backend window. The sync worker itself re-reads
+/// `want` when it runs, so clearing here neutralizes already-queued passes too.
+#[cfg(test)]
+pub(crate) fn clear_want_for_test() {
+    *want() = None;
+}
+
 fn want() -> std::sync::MutexGuard<'static, Option<Want>> {
     WANT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
