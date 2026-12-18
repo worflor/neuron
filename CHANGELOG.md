@@ -1,5 +1,21 @@
 # changelog
 
+## unreleased
+
+### new
+- **Razer Basilisk V3 (wired, `0x0099`).** curated definition with 11-zone underglow, scroll/logo lighting, and scroll-wheel tilt/mode controls (`mock-tested`; not yet verified on real hardware). (#40)
+- **DPI flash colour cue.** temporary colour flash when switching DPI stages (stage-mapped, custom colour, or rainbow cycle, scoped to the active mouse or all lit surfaces, configured inline under `DEVICE`). (#38)
+- **OpenRGB SDK client mode (`openrgb · drive devices`).** connects from `SYSTEM → CONNECTIONS` to an external OpenRGB SDK server (`127.0.0.1:6742` by default), switches devices to Direct/Custom mode, mirrors Neuron's lighting onto `openrgb-remote:*` surfaces with hotplug tracking and 3-layer loop avoidance (`mock-server` tested; unverified against live external OpenRGB hardware). (#9)
+- **profile lift-off distance (`lod`).** saved profiles and `feel-intent.toml` preserve sensor lift-off distance across `profile set`/`save`/`apply` and wake reasserts. (#38)
+
+### fixed
+- **press-to-bind capture, HyperShift Left Click, and Basilisk V3 X HyperSpeed buttons.** switched Windows capture to shared Raw Input fan-out so wireless/dongle mice don't miss presses, enabled HyperShift-only Left Click remaps, added `0x52`/`0x50`/`0x57` binds and HID watch reports, added `0x0B/0x8B` lift-off read/verify fallback when `0x0B/0x85` returns zero, refreshed device cards after profile switches, and hardened Windows Start Menu shortcut updates. (#38, #35)
+- **lighting host and feel-intent durability.** `HidSink` drops dead handles on Razer `Sent::Lost`, releases non-Razer custody on errors and drop, clears `heal_pending` on non-Razer paths, sizes `HealPolicy` quiet sweeps per device/transport, kernel `HostApi` supports surface `undeclare`, and `feel_intent` serializes concurrent `feel-intent.toml` updates. (#4, #11)
+- **Logitech HID++ and QMK/VIA hardening.** accepts 64-byte (`0x12`) HID++ pipes, zero-pads short Windows output reports to `OutputReportByteLength`, falls back from `0x1000` to `0x1004` coarse level bits and `0x1001` voltage curves, maps ISO/`RGUI` HID usages (`0x32`, `0x64`, `0xE7`), skips foreign short frames in `vial_keyboard_id`, and compensates `CHANNEL_RGB_MATRIX` brightness wire values (`mock/unit-tested`; unverified on Logitech/VIA hardware). (#2)
+
+### thanks
+thanks to @KaaaooS (#40) for reporting Razer Basilisk V3 compatibility and device details, and to @bettmitkasten-cell (#38) for follow-up Basilisk V3 X HyperSpeed feedback and wake verification.
+
 ## 0.2.3 · 2026-12-13
 waking back up. the Basilisk V3 X HyperSpeed keeps its binds after it sleeps now, from neuron's first outside pull request.
 
