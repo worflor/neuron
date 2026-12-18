@@ -938,13 +938,8 @@ impl Registry {
                                 if crate::dialect::by_id(&def.dialect).is_none() {
                                     continue;
                                 }
-                                // An outdated generated file stays unloaded; adoption moves it aside
-                                // and rebuilds it. Loading never writes.
-                                if origin == DefOrigin::Auto
-                                    && crate::synth::is_stale_auto_def(&p, &txt, &def)
-                                {
-                                    continue;
-                                }
+                                // Outdated generated files stay loaded until a live probe succeeds; adoption
+                                // moves the stale copy to `.bak` only after replacement succeeds.
                                 if !subsumed(&devices, &def) {
                                     devices.push(def);
                                 }
@@ -1058,6 +1053,25 @@ impl Registry {
     #[must_use]
     pub fn knows_family(&self, vid: u16, pid: u16, dialect_id: &str) -> bool {
         self.defs_for_pid(vid, pid).any(|d| d.dialect == dialect_id)
+    }
+
+    /// True when `(vid, pid, dialect_id)` either has no loaded def yet OR is backed only by an
+    /// outdated auto-generated file eligible for probe-first migration.
+    #[must_use]
+    pub fn needs_adoption(&self, vid: u16, pid: u16, dialect_id: &str) -> bool {
+        let mut defs = self.defs_for_pid(vid, pid).filter(|d| d.dialect == dialect_id).peekable();
+        if defs.peek().is_none() {
+            return true;
+        }
+        for def in defs {
+            if def.origin != DefOrigin::Auto {
+                return false;
+            }
+            if crate::synth::is_auto_def_stale_on_disk(def, vid, pid) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -1295,6 +1309,8 @@ leds = [[0, 0, 0], [1, 0, 1]]
             feature_len: 91,
             input_len: 0,
             output_len: 0,
+            input_reports: Default::default(),
+            output_reports: Default::default(),
             path: crate::transport::DevicePath::from_str_for_tests(path),
             product: String::new(),
         }
@@ -1541,6 +1557,8 @@ leds = [[0, 0, 0], [1, 0, 1]]
             feature_len: 91,
             input_len: 0,
             output_len: 0,
+            input_reports: Default::default(),
+            output_reports: Default::default(),
             path: crate::transport::DevicePath::from_str_for_tests("x"),
             product: String::new(),
         };
@@ -1718,6 +1736,8 @@ leds = [[0, 0, 0], [1, 0, 1]]
             feature_len: 91,
             input_len: 0,
             output_len: 0,
+            input_reports: Default::default(),
+            output_reports: Default::default(),
             path: crate::transport::DevicePath::from_str_for_tests("razer"),
             product: String::new(),
         };
@@ -1737,6 +1757,8 @@ leds = [[0, 0, 0], [1, 0, 1]]
             feature_len: 0,
             input_len: 20,
             output_len: 20,
+            input_reports: Default::default(),
+            output_reports: Default::default(),
             path: crate::transport::DevicePath::from_str_for_tests("hidpp"),
             product: String::new(),
         };

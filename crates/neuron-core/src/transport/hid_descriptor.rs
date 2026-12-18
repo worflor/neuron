@@ -15,19 +15,21 @@
 //! separate paths) is exactly why the Linux backend needs this parser at all — see
 //! `transport/hidraw.rs`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// One top-level Application collection's usage and per-kind report byte lengths, in
 /// `HIDP_CAPS` semantics: the maximum report size of that kind within the collection, including
 /// the one report-ID byte (present even when the collection doesn't use report IDs), or 0 if the
 /// collection has no report of that kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CollectionCaps {
     pub usage_page: u16,
     pub usage: u16,
     pub feature_len: u16,
     pub input_len: u16,
     pub output_len: u16,
+    pub input_reports: BTreeMap<u8, u16>,
+    pub output_reports: BTreeMap<u8, u16>,
 }
 
 // Main item tags (bType = 0b00).
@@ -228,18 +230,25 @@ pub fn parse(desc: &[u8]) -> Vec<CollectionCaps> {
 
     for (idx, kinds) in bits.into_iter().enumerate() {
         for (kind, per_report_id) in kinds.into_iter().enumerate() {
-            let len = if per_report_id.is_empty() {
-                0
-            } else {
-                let max_bits = per_report_id.values().copied().max().unwrap_or(0);
+            let mut map = BTreeMap::new();
+            let mut len = 0u16;
+            for (report_id, max_bits) in per_report_id {
                 let bytes = max_bits.div_ceil(8);
                 // +1 for the report-ID byte, always present in HIDP_CAPS semantics — see the
                 // module doc and `CollectionCaps`.
-                (bytes + 1).min(u64::from(u16::MAX)) as u16
-            };
+                let report_len = (bytes + 1).min(u64::from(u16::MAX)) as u16;
+                map.insert(report_id, report_len);
+                len = len.max(report_len);
+            }
             match kind {
-                KIND_INPUT => entries[idx].input_len = len,
-                KIND_OUTPUT => entries[idx].output_len = len,
+                KIND_INPUT => {
+                    entries[idx].input_len = len;
+                    entries[idx].input_reports = map;
+                }
+                KIND_OUTPUT => {
+                    entries[idx].output_len = len;
+                    entries[idx].output_reports = map;
+                }
                 _ => entries[idx].feature_len = len,
             }
         }

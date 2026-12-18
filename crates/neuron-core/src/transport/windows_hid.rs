@@ -8,6 +8,7 @@
 
 use super::{wire_lock_for, DevicePath, HidDeviceInfo, Transport, WireLock};
 use anyhow::{bail, Result};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -24,8 +25,9 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid,
-    HidD_GetPreparsedData, HidD_GetProductString, HidD_SetFeature, HidP_GetCaps,
-    HIDD_ATTRIBUTES, HIDP_CAPS,
+    HidD_GetPreparsedData, HidD_GetProductString, HidD_SetFeature, HidP_GetButtonCaps,
+    HidP_GetCaps, HidP_GetValueCaps, HidP_Input, HidP_Output, HIDD_ATTRIBUTES, HIDP_BUTTON_CAPS,
+    HIDP_CAPS, HIDP_VALUE_CAPS,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -184,6 +186,42 @@ unsafe fn wide_from_ptr(p: *const u16) -> Vec<u16> {
     v
 }
 
+unsafe fn collect_report_ids(pp: isize, caps: &HIDP_CAPS) -> (BTreeMap<u8, u16>, BTreeMap<u8, u16>) {
+    let mut input_reports = BTreeMap::new();
+    let mut output_reports = BTreeMap::new();
+    for (report_type, button_count, value_count, byte_len, dest) in [
+        (HidP_Input, caps.NumberInputButtonCaps, caps.NumberInputValueCaps, caps.InputReportByteLength, &mut input_reports),
+        (HidP_Output, caps.NumberOutputButtonCaps, caps.NumberOutputValueCaps, caps.OutputReportByteLength, &mut output_reports),
+    ] {
+        if byte_len == 0 {
+            continue;
+        }
+        let mut n = button_count;
+        if n > 0 {
+            let mut buttons: Vec<HIDP_BUTTON_CAPS> = vec![std::mem::zeroed(); usize::from(n)];
+            if HidP_GetButtonCaps(report_type, buttons.as_mut_ptr(), &raw mut n, pp) == HIDP_OK
+                && usize::from(n) <= buttons.len()
+            {
+                for b in &buttons[..usize::from(n)] {
+                    dest.entry(b.ReportID).or_insert(byte_len);
+                }
+            }
+        }
+        let mut n = value_count;
+        if n > 0 {
+            let mut values: Vec<HIDP_VALUE_CAPS> = vec![std::mem::zeroed(); usize::from(n)];
+            if HidP_GetValueCaps(report_type, values.as_mut_ptr(), &raw mut n, pp) == HIDP_OK
+                && usize::from(n) <= values.len()
+            {
+                for v in &values[..usize::from(n)] {
+                    dest.entry(v.ReportID).or_insert(byte_len);
+                }
+            }
+        }
+    }
+    (input_reports, output_reports)
+}
+
 unsafe fn query(path: &[u16]) -> Option<HidDeviceInfo> {
     let h = CreateFileW(
         path.as_ptr(),
@@ -219,6 +257,7 @@ unsafe fn query(path: &[u16]) -> Option<HidDeviceInfo> {
                 } else {
                     String::new()
                 };
+                let (input_reports, output_reports) = collect_report_ids(pp, &caps);
                 info = Some(HidDeviceInfo {
                     vid: attr.VendorID,
                     pid: attr.ProductID,
@@ -229,6 +268,8 @@ unsafe fn query(path: &[u16]) -> Option<HidDeviceInfo> {
                     // from — a HID++ family recognizes its 7/20-byte output/input reports by these.
                     input_len: caps.InputReportByteLength,
                     output_len: caps.OutputReportByteLength,
+                    input_reports,
+                    output_reports,
                     // `path` is the NUL-terminated wide buffer from `wide_from_ptr`; store it as the
                     // opaque key (NUL stripped) — `WinHid::open` re-adds it via `to_wide_nul`.
                     path: DevicePath::from_wide(path),
@@ -311,6 +352,9 @@ pub struct WinHid {
     /// Collection `OutputReportByteLength` from `HidP_GetCaps` (`0` if unknown). Short output reports
     /// are zero-padded up to this length before `WriteFile`, as Windows requires on padded collections.
     output_len: usize,
+    input_len: usize,
+    input_reports: BTreeMap<u8, u16>,
+    output_reports: BTreeMap<u8, u16>,
     /// Kept so `read_input` can lazily open its OWN overlapped read handle on first use (the trait
     /// method takes `&self`). The proven feature-report handle can't do a timed read.
     path: DevicePath,
@@ -365,11 +409,16 @@ impl WinHid {
                 bail!("CreateFile on control interface failed");
             }
             let mut output_len = 0usize;
+            let mut input_len = 0usize;
+            let mut input_reports = BTreeMap::new();
+            let mut output_reports = BTreeMap::new();
             let mut pp = 0isize;
             if HidD_GetPreparsedData(h, &raw mut pp) != 0 {
                 let mut caps: HIDP_CAPS = std::mem::zeroed();
                 if HidP_GetCaps(pp, &raw mut caps) == HIDP_OK {
                     output_len = usize::from(caps.OutputReportByteLength);
+                    input_len = usize::from(caps.InputReportByteLength);
+                    (input_reports, output_reports) = collect_report_ids(pp, &caps);
                 }
                 HidD_FreePreparsedData(pp);
             }
@@ -377,6 +426,9 @@ impl WinHid {
                 handle: h,
                 can_write,
                 output_len,
+                input_len,
+                input_reports,
+                output_reports,
                 path: path.clone(),
                 read_handle: Mutex::new(None),
                 read_preopened: std::sync::atomic::AtomicBool::new(false),
@@ -592,6 +644,16 @@ impl Drop for OsWireMutex {
 impl Transport for WinHid {
     fn padded_input_reports(&self) -> bool { true }
 
+    fn input_report_max_len(&self) -> usize { self.input_len }
+
+    fn input_report_len(&self, report_id: u8) -> Option<usize> {
+        self.input_reports.get(&report_id).copied().map(usize::from)
+    }
+
+    fn output_report_len(&self, report_id: u8) -> Option<usize> {
+        self.output_reports.get(&report_id).copied().map(usize::from)
+    }
+
     fn feature_layout(&self) -> Result<super::FeatureLayout> {
         // SAFETY: `self.handle` is this transport's open HID handle for its whole life; the
         // preparsed block is freed before returning. No device I/O happens.
@@ -654,7 +716,7 @@ impl Transport for WinHid {
             }
         }
         let mut scratch = Vec::new();
-        let wire = pad_output_report(buf, self.output_len, &mut scratch);
+        let wire = pad_output_report(buf, self.output_len, &mut scratch)?;
         unsafe {
             let mut written: u32 = 0;
             if WriteFile(
@@ -665,7 +727,11 @@ impl Transport for WinHid {
                 ptr::null_mut(),
             ) == 0
             {
-                bail!("WriteFile (output report) failed");
+                let err = GetLastError();
+                bail!("WriteFile (output report) failed: error {err}");
+            }
+            if written as usize != wire.len() {
+                bail!("WriteFile (output report) short write: sent {written} of {} bytes", wire.len());
             }
         }
         Ok(())
@@ -688,14 +754,23 @@ impl Transport for WinHid {
     }
 }
 
-fn pad_output_report<'a>(buf: &'a [u8], output_len: usize, scratch: &'a mut Vec<u8>) -> &'a [u8] {
-    if output_len <= buf.len() {
-        return buf;
+fn pad_output_report<'a>(buf: &'a [u8], output_len: usize, scratch: &'a mut Vec<u8>) -> Result<&'a [u8]> {
+    if buf.is_empty() {
+        bail!("output report cannot be empty");
+    }
+    if output_len == 0 {
+        bail!("collection advertises no output report (output_len = 0)");
+    }
+    if buf.len() > output_len {
+        bail!("output report length {} exceeds collection output_len {output_len}", buf.len());
+    }
+    if output_len == buf.len() {
+        return Ok(buf);
     }
     scratch.clear();
     scratch.resize(output_len, 0);
     scratch[..buf.len()].copy_from_slice(buf);
-    scratch.as_slice()
+    Ok(scratch.as_slice())
 }
 
 /// Where Windows' HID parser puts each feature value field. Windows hands out no descriptor bytes,
@@ -796,17 +871,18 @@ mod tests {
     use crate::transport::parity::{Capture, Collection};
 
     #[test]
-    fn pad_output_report_pads_short_buffers_and_keeps_exact_or_longer() {
+    fn pad_output_report_pads_short_buffers_and_rejects_invalid_sizes() {
         let mut scratch = Vec::new();
         let short = [0x11, 0xFF, 0x00, 0x0A];
-        let padded = super::pad_output_report(&short, 64, &mut scratch);
+        let padded = super::pad_output_report(&short, 64, &mut scratch).unwrap();
         assert_eq!(padded.len(), 64);
         assert_eq!(&padded[..4], &short);
         assert!(padded[4..].iter().all(|&b| b == 0));
 
-        let unchanged = super::pad_output_report(&short, 0, &mut scratch);
-        assert_eq!(unchanged, &short);
-        let exact = super::pad_output_report(&short, 4, &mut scratch);
+        assert!(super::pad_output_report(&short, 0, &mut scratch).is_err());
+        assert!(super::pad_output_report(&[], 64, &mut scratch).is_err());
+        assert!(super::pad_output_report(&short, 3, &mut scratch).is_err());
+        let exact = super::pad_output_report(&short, 4, &mut scratch).unwrap();
         assert_eq!(exact, &short);
     }
 

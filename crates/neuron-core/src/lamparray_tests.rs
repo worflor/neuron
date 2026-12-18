@@ -576,6 +576,8 @@ fn the_dialect_claims_lamp_arrays_of_any_vendor() {
         feature_len,
         input_len: 0,
         output_len: 0,
+        input_reports: Default::default(),
+        output_reports: Default::default(),
         path: DevicePath::from_str_for_tests("lamps"),
         product: String::new(),
     };

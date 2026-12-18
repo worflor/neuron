@@ -321,6 +321,8 @@ mod tests {
             feature_len: 0,
             input_len: 0,
             output_len: 0,
+            input_reports: Default::default(),
+            output_reports: Default::default(),
             path: crate::transport::DevicePath::from_str_for_tests(&format!("badge-test-{pid:04x}-{page:x}-{usage:x}")),
             product: product.into(),
         }

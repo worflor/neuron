@@ -62,6 +62,8 @@ fn direct_interface() -> HidDeviceInfo {
         feature_len: 0,
         input_len: 20,
         output_len: 20,
+        input_reports: Default::default(),
+        output_reports: Default::default(),
         path: DevicePath::from_str_for_tests("compat-adoption-direct"),
         product: "Source-derived HID++ direct device".into(),
     }
@@ -142,7 +144,9 @@ fn adoption_and_reloaded_hidpp_getters_use_the_recorded_bus() -> Result<()> {
                 Reply::Bytes(vec![0x10, 0xFF, 0x00, 0x1C, 0x02, 0x00, 0x5A]),
             ],
         ),
+        exchange(feature_index(0x1004), vec![Reply::Bytes(vec![0x10, 0xFF, 0x00, 0x0C, 0x00, 0x00, 0x00])]),
         exchange(BATTERY_INDEX, vec![Reply::Bytes(vec![0x10, 0xFF, 0x00, 0x0C, 0x06, 0x00, 0x00])]),
+        exchange(feature_index(0x2202), vec![Reply::Bytes(vec![0x10, 0xFF, 0x00, 0x0C, 0x00, 0x00, 0x00])]),
         exchange(DPI_INDEX, vec![Reply::Bytes(vec![0x10, 0xFF, 0x00, 0x0C, 0x07, 0x00, 0x00])]),
         exchange(NAME_INDEX, vec![Reply::Bytes(vec![0x10, 0xFF, 0x00, 0x0C, 0x00, 0x00, 0x00])]),
         // the lighting features 0x8081, 0x8071 and 0x8070: absent
@@ -203,6 +207,8 @@ fn via_interface() -> HidDeviceInfo {
         feature_len: 0,
         input_len: 33,
         output_len: 33,
+        input_reports: Default::default(),
+        output_reports: Default::default(),
         path: DevicePath::from_str_for_tests(r"\\?\hid#vid_3434&pid_0281&mi_01#7&via&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"),
         product: "Source-derived QMK VIA keyboard".into(),
     }

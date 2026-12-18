@@ -1102,11 +1102,9 @@ impl AppRuntime {
         }
         self.synth_attempted.retain(|key, _| {
             // Still-unknown is a FAMILY question (key.0 = the claiming dialect): a stale retry entry
-            // survives only while a pipe still maps to this exact key AND that family is unadopted.
-            // knows_family (not find_by_pid) so a sibling family's def on the same pid can't retire
-            // another family's retry state — the same family-scoping the loop below uses.
+            // survives only while a pipe still maps to this exact key AND that family needs adoption.
             infos.iter().any(|i| {
-                adopt_key(i) == Some(*key) && !reg.knows_family(i.vid, i.pid, key.0)
+                adopt_key(i) == Some(*key) && reg.needs_adoption(i.vid, i.pid, key.0)
             })
         });
         let now = std::time::Instant::now();
@@ -1134,7 +1132,7 @@ impl AppRuntime {
             // Already-known is family-scoped (key.0 = the claiming dialect): a razer def on this pid
             // must NOT suppress adopting the same unit's second-family pipe. knows_family, not
             // find_by_pid, is what keeps the second family adoptable on a shared pid.
-            if self.registry.knows_family(i.vid, i.pid, key.0)
+            if !self.registry.needs_adoption(i.vid, i.pid, key.0)
                 || unknown.contains(&key)
                 || running.contains(&key)
             {
@@ -1143,7 +1141,9 @@ impl AppRuntime {
             match self.synth_attempted.get(&key) {
                 None => {
                     unknown.push(key);
-                    first_try.push(key);
+                    if !self.registry.knows_family(i.vid, i.pid, key.0) {
+                        first_try.push(key);
+                    }
                 }
                 // A key that stayed silent retries on the slow cadence — WITHOUT the
                 // "learning…" row, so a never-answering pipe doesn't flash UI every minute.

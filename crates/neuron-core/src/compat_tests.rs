@@ -278,7 +278,8 @@ impl Backend for FakeBus {
     fn enumerate(&self) -> Result<Vec<HidDeviceInfo>> {
         Ok([("a", 0x1234), ("b", 0x1234), ("c", 0x1532)].into_iter().map(|(path, vid)| HidDeviceInfo {
             vid, pid: 0x9999, usage_page: 0xff00, usage: 2, feature_len: 91, input_len: 3,
-            output_len: 0, product: "private".into(), path: DevicePath::from_str_for_tests(path),
+            output_len: 0, input_reports: Default::default(), output_reports: Default::default(),
+            product: "private".into(), path: DevicePath::from_str_for_tests(path),
         }).collect())
     }
     fn open_path(&self, _: &DevicePath) -> Result<Box<dyn Transport>> { panic!("collector attempted command I/O"); }

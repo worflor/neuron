@@ -16,7 +16,7 @@
 //! a hung foreign process can never deadlock a user command.
 
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 // Only the backend-policy cell needs this, and that cell only exists in test/mock builds.
@@ -98,6 +98,10 @@ pub struct HidDeviceInfo {
     /// a `Dialect::claims` can test whichever surface it rides.
     pub input_len: u16,
     pub output_len: u16,
+    /// Declared input report byte lengths keyed by Report ID (empty when synthetic/unknown).
+    pub input_reports: BTreeMap<u8, u16>,
+    /// Declared output report byte lengths keyed by Report ID (empty when synthetic/unknown).
+    pub output_reports: BTreeMap<u8, u16>,
     pub path: DevicePath, // platform-opaque handle key
     /// The device's own USB product string (e.g. "Razer Naga V2 Pro"), empty when the
     /// OS/device doesn't offer one. Used to give auto-synthesized device defs an honest
@@ -457,6 +461,15 @@ pub trait Transport {
     /// Whether input reads use the collection's fixed maximum length, including OS padding.
     /// Dialects may remove that envelope only after identifying a complete logical report.
     fn padded_input_reports(&self) -> bool { false }
+
+    /// Maximum input report length advertised by the collection (`0` when unknown/synthetic).
+    fn input_report_max_len(&self) -> usize { 0 }
+
+    /// Expected wire length of a specific input `report_id` when known from the HID descriptor.
+    fn input_report_len(&self, _report_id: u8) -> Option<usize> { None }
+
+    /// Expected wire length of a specific output `report_id` when known from the HID descriptor.
+    fn output_report_len(&self, _report_id: u8) -> Option<usize> { None }
 
     /// The per-pipe WIRE LOCK shared by every transport opened on the same `DevicePath`, or None for
     /// a transport with no shared identity (test fakes). A `razer_report` conversation is a

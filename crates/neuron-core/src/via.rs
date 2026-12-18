@@ -175,10 +175,19 @@ pub fn set_brightness(dev: &crate::device::Device, level: u8) -> Result<()> {
     }
     let after = read()?;
     let off = |v: u8| v.abs_diff(level);
-    if after == level || off(after) < off(before) || off(after) <= 4 {
+    let quantized_ceiling = matches!(channel_id, Some(CHANNEL_RGB_MATRIX | CHANNEL_LED_MATRIX))
+        && level == u8::MAX
+        && after == 254;
+    let exact = after == level || quantized_ceiling || after == wire_level;
+    let moved_converged = after != before
+        && off(after) < off(before)
+        && (off(after) <= 4 || (off(before) - off(after)) >= (off(before) / 2).max(1));
+    if exact || moved_converged {
         Ok(())
+    } else if after == before {
+        bail!("VERIFY FAILED on brightness: asked {} for {level}, stayed at {before}", dev.def.name)
     } else {
-        bail!("VERIFY FAILED on brightness: asked {} for {level}, it stayed at {after}", dev.def.name)
+        bail!("VERIFY FAILED on brightness: asked {} for {level}, moved from {before} to {after}", dev.def.name)
     }
 }
 
@@ -195,6 +204,7 @@ const VALUE_EFFECT: u8 = 0x02;
 const VALUE_COLOUR: u8 = 0x04;
 const CHANNEL_RGBLIGHT: u8 = 0x02;
 const CHANNEL_RGB_MATRIX: u8 = 0x03;
+const CHANNEL_LED_MATRIX: u8 = 0x05;
 /// Flat ids (protocol ≤ 0x000A, every Vial build): RGB light and RGB matrix share them.
 const FLAT_RGB_BRIGHTNESS: u8 = 0x80;
 const FLAT_RGB_EFFECT: u8 = 0x81;
@@ -428,7 +438,7 @@ fn vial_keyboard_id(t: &dyn Transport) -> Option<(u32, bool)> {
     let wire = t.wire_lock();
     let _wire = wire.as_ref().map(|w| w.acquire());
     t.write_output(&request(CMD_VIAL, &[VIAL_GET_KEYBOARD_ID])).ok()?;
-    let mut buf = [0u8; WIRE_LEN];
+    let mut buf = [0u8; WIRE_LEN + 1];
     let mut silent = 0;
     let mut foreign = 0;
     while silent < MAX_SILENT_WINDOWS && foreign < MAX_FOREIGN_FRAMES {
@@ -436,14 +446,31 @@ fn vial_keyboard_id(t: &dyn Transport) -> Option<(u32, bool)> {
             silent += 1;
             continue;
         };
-        let Some(data) = data_of(&buf[..n.min(WIRE_LEN)]) else {
+        if n > WIRE_LEN {
+            foreign += 1;
+            continue;
+        }
+        let Some(data) = data_of(&buf[..n]) else {
             foreign += 1;
             continue;
         };
-        if data[0] == UNHANDLED || data[..2] == [CMD_VIAL, VIAL_GET_KEYBOARD_ID] {
+        if data[0] == UNHANDLED
+            && data[1] == VIAL_GET_KEYBOARD_ID
+            && data[2..].iter().all(|&b| b == 0)
+        {
             return None;
         }
-        return Some((u32::from_le_bytes([data[0], data[1], data[2], data[3]]), data[12] & 1 != 0));
+        if data[..2] == [CMD_VIAL, VIAL_GET_KEYBOARD_ID] && data[2..].iter().all(|&b| b == 0) {
+            return None;
+        }
+        let protocol = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        if (1..=0x7F).contains(&protocol)
+            && (data[12] & !0x01) == 0
+            && data[13..].iter().all(|&b| b == 0)
+        {
+            return Some((protocol, (data[12] & 0x01) != 0));
+        }
+        foreign += 1;
     }
     None
 }
@@ -469,7 +496,7 @@ fn vialrgb(t: &dyn Transport, version: u16) -> Option<crate::lighting::LightingD
         return None;
     }
     let info = vialrgb_get(t, VIALRGB_GET_INFO, &[])?;
-    if u16::from_le_bytes([info[2], info[3]]) != VIALRGB_PROTOCOL {
+    if u16::from_le_bytes([info[2], info[3]]) != VIALRGB_PROTOCOL || info[4] == 0 {
         return None;
     }
     let count = vialrgb_get(t, VIALRGB_GET_NUMBER_LEDS, &[]).map(|r| u16::from_le_bytes([r[2], r[3]]))?;
@@ -553,6 +580,10 @@ pub(crate) fn take_lighting(t: &dyn Transport, def: &crate::lighting::LightingDe
         Protocol::Vialrgb => {
             let mode = vialrgb_get(t, VIALRGB_MODE, &[]).ok_or_else(|| anyhow::anyhow!("VialRGB mode unanswered"))?;
             let info = vialrgb_get(t, VIALRGB_GET_INFO, &[]).ok_or_else(|| anyhow::anyhow!("VialRGB info unanswered"))?;
+            anyhow::ensure!(
+                u16::from_le_bytes([info[2], info[3]]) == VIALRGB_PROTOCOL && info[4] > 0,
+                "VialRGB reported unsupported protocol/brightness info"
+            );
             let saved = [mode[2], mode[3], mode[4], mode[5], mode[6], mode[7]];
             let direct = VIALRGB_DIRECT.to_le_bytes();
             write_value(t, &[VIALRGB_MODE], &[direct[0], direct[1], saved[2], saved[3], saved[4], saved[5]])?;
@@ -561,7 +592,7 @@ pub(crate) fn take_lighting(t: &dyn Transport, def: &crate::lighting::LightingDe
                 let _ = write_value(t, &[VIALRGB_MODE], &saved);
                 anyhow::bail!("the board didn't take VialRGB direct mode");
             }
-            Held::Vial { mode: saved, max: info[4].max(1), sent: vec![None; def.leds.len()] }
+            Held::Vial { mode: saved, max: info[4], sent: vec![None; def.leds.len()] }
         }
         _ => {
             let at = Rgb3 { channel: def.channel.ok_or_else(|| anyhow::anyhow!("no lighting channel"))? };
@@ -933,6 +964,7 @@ mod tests {
     fn claims_only_the_raw_hid_collection() {
         let info = |page, usage, out, inp| HidDeviceInfo {
             vid: 0x3434, pid: 1, usage_page: page, usage, feature_len: 0, input_len: inp, output_len: out,
+            input_reports: Default::default(), output_reports: Default::default(),
             path: DevicePath::from_str_for_tests("x"), product: String::new(),
         };
         assert!(ViaDialect.claims(&info(0xFF60, 0x61, 33, 33)));
@@ -1136,6 +1168,82 @@ mod tests {
             .expect("set_brightness packet sent");
         assert_eq!(set_cmd[3], Rgb3 { channel: CHANNEL_RGB_MATRIX }.brightness_wire(204));
         assert_eq!(set_cmd[3], 205);
+    }
+
+    #[test]
+    fn brightness_verification_rejects_ignored_close_writes_and_tiny_drift() {
+        // Ignored write within 4 of target must STILL fail when after == before.
+        let (ignored_close, _) = lit_device(Lit::new(40, 255, true));
+        assert!(set_brightness(&ignored_close, 42).is_err());
+
+        // Quantized ceiling: targeting 255 with readback 254 passes.
+        let (ceiling, _) = lit_device(Lit::new(254, 255, true));
+        assert!(set_brightness(&ceiling, 255).is_ok());
+
+        // Tiny drift 20 -> 21 when targeting 200 fails non-convergence check.
+        struct TinyDrift(Mutex<u8>, Mutex<VecDeque<Vec<u8>>>);
+        impl Transport for TinyDrift {
+            fn set_feature(&self, _: &[u8]) -> Result<()> { bail!("no feature") }
+            fn get_feature(&self, _: &mut [u8]) -> Result<usize> { bail!("no feature") }
+            fn write_output(&self, buf: &[u8]) -> Result<()> {
+                let req = &buf[1..];
+                let mut reply = req.to_vec();
+                match (req[0], req[2]) {
+                    (CMD_CUSTOM_SET_VALUE, VALUE_BRIGHTNESS) => *self.0.lock().unwrap() = 21,
+                    (CMD_CUSTOM_GET_VALUE, VALUE_BRIGHTNESS) => reply[3] = *self.0.lock().unwrap(),
+                    _ => reply[0] = UNHANDLED,
+                }
+                self.1.lock().unwrap().push_back(wire(&reply));
+                Ok(())
+            }
+            fn read_input(&self, buf: &mut [u8], _: u32) -> Result<usize> {
+                let f = self.1.lock().unwrap().pop_front().ok_or_else(|| anyhow::anyhow!("timeout"))?;
+                buf[..f.len()].copy_from_slice(&f);
+                Ok(f.len())
+            }
+        }
+        let def = ViaDialect.probe(&Board::new(rgb_matrix_board), &ctx()).unwrap().def;
+        let drift_dev = crate::device::Device::with_transport(
+            def,
+            0x0281,
+            Box::new(TinyDrift(Mutex::new(20), Mutex::default())),
+        );
+        assert!(set_brightness(&drift_dev, 200).is_err());
+    }
+
+    #[test]
+    fn vial_id_and_vialrgb_reject_foreign_32byte_frames_and_zero_max_brightness() {
+        let board = Board::new(|req| {
+            assert_eq!(req[0], CMD_VIAL);
+            let mut foreign = vec![0u8; DATA_LEN];
+            foreign[..4].copy_from_slice(&4u32.to_le_bytes());
+            foreign[20] = 0x99; // trailing garbage -> foreign 32-byte frame, not Vial ID
+            let mut valid = vec![0u8; DATA_LEN];
+            valid[..4].copy_from_slice(&6u32.to_le_bytes());
+            valid[12] = 1;
+            vec![wire(&foreign), wire(&valid)]
+        });
+        assert_eq!(vial_keyboard_id(&board), Some((6, true)));
+
+        let zero_max = Board::new(|req| match req[0] {
+            CMD_VIAL => {
+                let mut r = vec![0u8; DATA_LEN];
+                r[..4].copy_from_slice(&6u32.to_le_bytes());
+                r[12] = 1;
+                vec![wire(&r)]
+            }
+            CMD_CUSTOM_GET_VALUE if req[1] == VIALRGB_GET_INFO => {
+                let mut r = req.to_vec();
+                r[2..5].copy_from_slice(&[1, 0, 0]); // max_brightness = 0 (invalid)
+                vec![wire(&r)]
+            }
+            _ => {
+                let mut r = req.to_vec();
+                r[0] = UNHANDLED;
+                vec![wire(&r)]
+            }
+        });
+        assert!(vialrgb(&zero_max, 9).is_none());
     }
 }
 

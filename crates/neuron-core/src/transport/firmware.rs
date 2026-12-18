@@ -565,6 +565,8 @@ impl Unit {
                 feature_len,
                 input_len: 0,
                 output_len: 0,
+                input_reports: Default::default(),
+                output_reports: Default::default(),
                 path: DevicePath::from_str_for_tests(&path),
                 product: self.product.clone(),
             },
@@ -591,6 +593,8 @@ fn copy_info(i: &HidDeviceInfo) -> HidDeviceInfo {
         feature_len: i.feature_len,
         input_len: i.input_len,
         output_len: i.output_len,
+        input_reports: i.input_reports.clone(),
+        output_reports: i.output_reports.clone(),
         path: i.path.clone(),
         product: i.product.clone(),
     }
