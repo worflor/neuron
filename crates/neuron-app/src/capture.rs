@@ -70,8 +70,16 @@ pub static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// dispatcher swallowing every input edge — binds dead process-wide with no visible cause and no
 /// way back but a restart. The handler cells are dropped too: they hold a closure over the dead
 /// window and can never run.
+/// Whether the pointer is currently hovering the capture overlay's Cancel button.
+static CANCEL_HOVERED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_cancel_hovered(hovered: bool) {
+    CANCEL_HOVERED.store(hovered, Ordering::Relaxed);
+}
+
 fn end_capture_without_window() {
     CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
+    CANCEL_HOVERED.store(false, Ordering::Relaxed);
     neuron::intercept::set_paused(false);
     crate::buttonfw::capture_ended();
     RECORDING.store(0, Ordering::Relaxed);
@@ -87,8 +95,11 @@ fn end_capture_without_window() {
 /// Cancel any in-flight press-to-bind capture (the dialog closed / a new capture started).
 pub fn cancel() {
     CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
+    CANCEL_HOVERED.store(false, Ordering::Relaxed);
     neuron::intercept::set_paused(false);
     crate::buttonfw::capture_ended();
+    // Drop pending control handler so any already-posted worker completion cannot bind after cancel.
+    CTL_HANDLER.with(|h| *h.borrow_mut() = None);
     CAP_WINDOW.with(|c| {
         if let Some(app) = c.borrow().as_ref().and_then(slint::Weak::upgrade) {
             app.global::<State>().set_capture_allows_left_click(false);
@@ -218,6 +229,7 @@ pub fn begin_control_with(
     CAP_WINDOW.with(|c| *c.borrow_mut() = Some(app.as_weak()));
 
     let st = app.global::<State>();
+    CANCEL_HOVERED.store(false, Ordering::Relaxed);
     st.set_capture_allows_left_click(allow_pointer_left);
     st.set_capture_active(true);
     CAPTURE_ACTIVE.store(true, Ordering::Relaxed);
@@ -250,6 +262,11 @@ fn finish_ctl(gen: u64, pkt: Option<(u16, u16, Option<neuron::registry::Canonica
     if GENERATION.with(std::cell::Cell::get) != gen {
         return;
     }
+    CANCEL_HOVERED.store(false, Ordering::Relaxed);
+    let handler = CTL_HANDLER.with(|h| h.borrow_mut().take());
+    if handler.is_none() && pkt.is_some() {
+        return;
+    }
     let weak = CAP_WINDOW.with(|c| c.borrow().clone());
     let Some(app) = weak.and_then(|w| w.upgrade()) else {
         end_capture_without_window();
@@ -263,86 +280,57 @@ fn finish_ctl(gen: u64, pkt: Option<(u16, u16, Option<neuron::registry::Canonica
     crate::buttonfw::capture_ended();
     st.set_capture_prompt("".into());
     let captured = pkt.map(|(page, usage, pid)| CapturedControl { page, usage, pid });
-    let handler = CTL_HANDLER.with(|h| h.borrow_mut().take());
     if let Some(h) = handler {
         h(&app, captured);
     }
 }
 
-/// How long a macro-page candidate waits for its possible keyboard twin.
+/// Thin UI wrapper around [`neuron::capture::ControlCaptureSelector`].
 #[cfg(windows)]
-const TWIN_SETTLE: std::time::Duration = std::time::Duration::from_millis(80);
-/// Brief grace after opening HyperShift Left-Click capture so the click that opened capture
-/// cannot immediately capture itself.
-#[cfg(windows)]
-const LEFT_CLICK_GRACE: std::time::Duration = std::time::Duration::from_millis(180);
+struct ControlCaptureState(neuron::capture::ControlCaptureSelector);
 
-/// Pure selection state shared by resident-stream capture and the no-resident fallback below.
-/// One physical Naga press can emit TWO events: its fixed keyboard usage plus the receiver's vendor
-/// deferred-button code. Prefer the keyboard identity because the input interceptor can replace it.
 #[cfg(windows)]
-#[derive(Default)]
-struct ControlCaptureState {
-    macro_candidate: Option<(CapturedControl, std::time::Instant)>,
-    allow_pointer_left: bool,
-    armed_at: Option<std::time::Instant>,
-    /// Each source's last snapshot, so the capture takes the control just pressed, not one that
-    /// was already held. Keyed per stream: one dongle reports pointer, keyboard and vendor
-    /// collections under one pid, and comparing one stream's snapshot with another's makes a
-    /// held control look freshly pressed.
-    seen: std::collections::HashMap<(Option<neuron::registry::CanonicalPid>, neuron::controls::Stream), Vec<(u16, u16)>>,
+impl Default for ControlCaptureState {
+    fn default() -> Self {
+        Self::with_left_click(false)
+    }
 }
 
 #[cfg(windows)]
 impl ControlCaptureState {
     fn with_left_click(allow_pointer_left: bool) -> Self {
-        Self {
-            allow_pointer_left,
-            armed_at: allow_pointer_left.then(std::time::Instant::now),
-            ..Self::default()
-        }
+        Self(neuron::capture::ControlCaptureSelector::new(
+            neuron::capture::CaptureOptions {
+                allow_pointer_left,
+                only_pid: None,
+            },
+            std::time::Instant::now(),
+        ))
     }
 
     fn observe(&mut self, ev: &neuron::controls::ControlEvent) -> Option<CapturedControl> {
-        let before = self.seen.insert(ev.bucket(), ev.hits.clone()).unwrap_or_default();
-        // Left mouse operates the capture dialog itself outside HyperShift; on HyperShift it
-        // unlocks after the opening-click grace window. A pad's Button 1 stays bindable either way.
-        // Dropped before the pick, so a held left button can't hide a side button pressed with it.
-        let left_ready = self.allow_pointer_left
-            && self.armed_at.is_none_or(|at| at.elapsed() >= LEFT_CLICK_GRACE);
-        let pointer_left = |h: &(u16, u16)| {
-            !left_ready && *h == (0x09, 1) && ev.stream == neuron::controls::Stream::Pointer
-        };
-        let fresh: Vec<(u16, u16)> =
-            ev.hits.iter().filter(|h| !before.contains(h) && !pointer_left(h)).copied().collect();
-        // A button pressed while a stick sits past its threshold is the button the user means.
-        let analog = |p: u16| matches!(p, neuron::analog::AXIS_POS_PAGE | neuron::analog::AXIS_NEG_PAGE | neuron::analog::HAT_PAGE);
-        let &(page, usage) = fresh.iter().find(|h| !analog(h.0)).or_else(|| fresh.first())?;
-        // Every source — resident observer, injected deferred-button report, standalone fallback —
-        // hands over the canonical device identity directly now; the stream it arrived on is a
-        // separate field, so there is no bucket prefix left to unpack.
-        let pid = ev.pid;
-        let control = CapturedControl { page, usage, pid };
-        match self.macro_candidate {
-            None if page == neuron::controls::RAZER_MACRO_PAGE => {
-                self.macro_candidate = Some((control, std::time::Instant::now()));
-                None
-            }
-            Some((candidate, at)) if at.elapsed() >= TWIN_SETTLE => Some(candidate),
-            Some((candidate, _))
-                if page != neuron::controls::RAZER_MACRO_PAGE && pid == candidate.pid =>
-            {
-                Some(control)
-            }
-            Some(_) => None,
-            None => Some(control),
-        }
+        self.observe_at(
+            ev,
+            std::time::Instant::now(),
+            CANCEL_HOVERED.load(Ordering::Relaxed),
+        )
+    }
+
+    fn observe_at(
+        &mut self,
+        ev: &neuron::controls::ControlEvent,
+        now: std::time::Instant,
+        suppress_pointer_left: bool,
+    ) -> Option<CapturedControl> {
+        self.0
+            .observe(ev, now, suppress_pointer_left)
+            .map(|c| CapturedControl { page: c.page, usage: c.usage, pid: c.pid })
     }
 
     fn settled(&self) -> Option<CapturedControl> {
-        self.macro_candidate
-            .filter(|(_, at)| at.elapsed() >= TWIN_SETTLE)
-            .map(|(control, _)| control)
+        self.0
+            .settled(std::time::Instant::now())
+            .map(|c| CapturedControl { page: c.page, usage: c.usage, pid: c.pid })
     }
 }
 
@@ -441,7 +429,14 @@ pub fn recording() -> bool {
 
 /// Toggle-off for an in-flight recording: the worker notices and posts the take.
 pub fn stop_recording() {
-    cancel(); // the shared stop flag doubles as "take is done"
+    CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
+    neuron::intercept::set_paused(false);
+    CANCEL.with(|c| {
+        if let Some(flag) = c.borrow().as_ref() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        *c.borrow_mut() = None;
+    });
 }
 
 /// Begin recording a key sequence. `on_done(app, Some(grammar))` runs on the UI thread when the
@@ -683,7 +678,7 @@ mod tests {
             ),
         ) {
             use neuron::controls::Stream;
-            let streams = [Stream::Pointer, Stream::Keyboard, Stream::Pad, Stream::Collection(7), Stream::Deferred];
+            let streams = [Stream::Pointer, Stream::Keyboard, Stream::Pad, Stream::Collection(7), Stream::Deferred(0)];
             let pages = [0x09u16, 0x07, neuron::analog::AXIS_POS_PAGE];
             let mut state = ControlCaptureState::default();
             let mut last: std::collections::HashMap<(Option<neuron::registry::CanonicalPid>, Stream), Vec<(u16, u16)>> = std::collections::HashMap::default();
@@ -753,7 +748,7 @@ mod tests {
                     // back to 0x00A7 before it could recognise the twin; the stream is its own
                     // field now, so the two events already agree on the device.
                     pid: Some(neuron::registry::CanonicalPid::of(0x00a7)),
-                    stream: neuron::controls::Stream::Deferred,
+                    stream: neuron::controls::Stream::Deferred(0),
                     hits: vec![(neuron::controls::RAZER_MACRO_PAGE, 0x20)],
                     raw: Vec::new(),
                 })
@@ -774,24 +769,23 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn resident_capture_commits_a_lone_macro_key_after_settle() {
-        let state = ControlCaptureState {
-            macro_candidate: Some((
-                CapturedControl {
-                    page: neuron::controls::RAZER_MACRO_PAGE,
-                    usage: 0x22,
-                    pid: Some(neuron::registry::CanonicalPid::of(0x0221)),
-                },
-                neuron::timing::ago(TWIN_SETTLE),
-            )),
-            ..ControlCaptureState::default()
-        };
-        let control = state.settled().expect("expired candidate commits");
+        let t0 = std::time::Instant::now();
+        let mut state = ControlCaptureState::default();
+        assert!(state.observe_at(&neuron::controls::ControlEvent {
+            pid: Some(neuron::registry::CanonicalPid::of(0x0221)),
+            stream: neuron::controls::Stream::Deferred(0),
+            hits: vec![(neuron::controls::RAZER_MACRO_PAGE, 0x22)],
+            raw: Vec::new(),
+        }, t0, false).is_none());
+        assert!(state.0.settled(t0 + std::time::Duration::from_millis(40)).is_none());
+        let control = state
+            .0
+            .settled(t0 + neuron::capture::CONTROL_TWIN_SETTLE)
+            .expect("expired candidate commits");
         assert_eq!(
             (control.page, control.usage, control.pid),
             (neuron::controls::RAZER_MACRO_PAGE, 0x22, Some(neuron::registry::CanonicalPid::of(0x0221)))
         );
-        // Reading the settled value is side-effect free; the caller returns immediately.
-        assert!(state.settled().is_some());
     }
 
     /// Every capture flow shares one process-global latch, [`CAPTURE_ACTIVE`], which the live
@@ -889,6 +883,7 @@ mod tests {
     #[test]
     fn pointer_left_click_captures_only_after_grace_when_enabled() {
         use neuron::controls::{ControlEvent, Stream};
+        let t0 = std::time::Instant::now();
         let pid = Some(neuron::registry::CanonicalPid::of(0x00b9));
         let click = ControlEvent {
             pid,
@@ -897,13 +892,36 @@ mod tests {
             raw: Vec::new(),
         };
         let mut base = ControlCaptureState::with_left_click(false);
-        assert!(base.observe(&click).is_none());
+        assert!(base.observe_at(&click, t0, false).is_none());
 
-        let mut hyper = ControlCaptureState::with_left_click(true);
-        assert!(hyper.observe(&click).is_none(), "opening click during grace is ignored");
-        let _ = hyper.observe(&ControlEvent { pid, stream: Stream::Pointer, hits: Vec::new(), raw: Vec::new() });
-        hyper.armed_at = Some(neuron::timing::ago(LEFT_CLICK_GRACE));
-        let got = hyper.observe(&click).expect("pointer Left Click captures after grace on HyperShift");
+        let mut hyper = ControlCaptureState(neuron::capture::ControlCaptureSelector::new(
+            neuron::capture::CaptureOptions { allow_pointer_left: true, only_pid: None },
+            t0,
+        ));
+        assert!(hyper.observe_at(&click, t0, false).is_none(), "opening click during grace is ignored");
+        let _ = hyper.observe_at(&ControlEvent { pid, stream: Stream::Pointer, hits: Vec::new(), raw: Vec::new() }, t0 + std::time::Duration::from_millis(10), false);
+        let past_grace = t0 + neuron::capture::LEFT_CLICK_GRACE;
+        assert!(hyper.observe_at(&click, past_grace, true).is_none(), "hovering cancel suppresses left click");
+        let _ = hyper.observe_at(&ControlEvent { pid, stream: Stream::Pointer, hits: Vec::new(), raw: Vec::new() }, past_grace + std::time::Duration::from_millis(5), false);
+        let got = hyper.observe_at(&click, past_grace + std::time::Duration::from_millis(10), false).expect("pointer Left Click captures after grace on HyperShift");
         assert_eq!((got.page, got.usage, got.pid), (0x09, 1, pid));
+    }
+
+    #[test]
+    fn cancel_drops_ctl_handler_so_late_finish_ctl_cannot_bind() {
+        let _guard = CAPTURE_TEST_LOCK.lock().expect("capture test lock");
+        let called = Arc::new(AtomicBool::new(false));
+        let flag = called.clone();
+        let gen = GENERATION.with(|g| {
+            let v = g.get() + 1;
+            g.set(v);
+            v
+        });
+        CTL_HANDLER.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |_, _| flag.store(true, Ordering::SeqCst)));
+        });
+        cancel();
+        finish_ctl(gen, Some((0x09, 1, None)));
+        assert!(!called.load(Ordering::SeqCst), "cancelled session must reject late finish_ctl");
     }
 }

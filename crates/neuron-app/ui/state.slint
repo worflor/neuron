@@ -55,6 +55,7 @@ export global State {
     in-out property <bool> capture-allows-left-click: false;
     in-out property <string> capture-prompt: "";      // "press the control you want…"
     callback cancel-capture();
+    callback set-capture-cancel-hovered(bool);
 
     // ── BEACON (two-part macros: a python macro is asking yes/no) ────────
     in-out property <bool> beacon-active: false;      // a prompt is presented at the cursor

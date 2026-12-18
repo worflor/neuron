@@ -221,58 +221,34 @@ pub fn capture(
     only: Option<CanonicalPid>,
     allow_pointer_left: bool,
 ) -> Result<Option<ControlRef>> {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
-    const TWIN_SETTLE: Duration = Duration::from_millis(80);
-    const LEFT_GRACE: Duration = Duration::from_millis(180);
     let stop = std::sync::Arc::new(AtomicBool::new(false));
-    let watchers = neuron::controls::spawn_razer_deferred_watchers(stop.clone());
-    let started = Instant::now();
+    let watchers = neuron::controls::spawn_razer_deferred_watchers_for(stop.clone(), only);
+    let selector = RefCell::new(neuron::capture::ControlCaptureSelector::new(
+        neuron::capture::CaptureOptions {
+            allow_pointer_left,
+            only_pid: only,
+        },
+        Instant::now(),
+    ));
     let found: Cell<Option<ControlRef>> = Cell::new(None);
-    let parked: Cell<Option<(ControlRef, Instant)>> = Cell::new(None);
     out::note("press the control to capture (ESC cancels)...");
     neuron::controls::listen_until(
         Some(seconds),
         &stop,
         true,
         |ev| {
-            let allow_left_now = allow_pointer_left && started.elapsed() >= LEFT_GRACE;
-            let hit = ev.hits.iter().copied().find(|&(page, usage)| {
-                !(page == 0x09
-                    && usage == 1
-                    && ev.stream == neuron::controls::Stream::Pointer
-                    && !allow_left_now)
-            });
-            let Some((page, usage)) = hit else { return };
-            if only.is_some_and(|w| ev.pid != Some(w)) {
-                return;
-            }
-            let c = ControlRef { page, usage, pid: ev.pid };
-            match parked.get() {
-                None if page == RAZER_MACRO_PAGE => parked.set(Some((c, Instant::now()))),
-                Some((p, at)) => {
-                    if at.elapsed() >= TWIN_SETTLE {
-                        found.set(Some(p));
-                    } else if page != RAZER_MACRO_PAGE && c.pid == p.pid {
-                        found.set(Some(c));
-                    }
-                    if found.get().is_some() {
-                        stop.store(true, Ordering::Relaxed);
-                    }
-                }
-                None => {
-                    found.set(Some(c));
-                    stop.store(true, Ordering::Relaxed);
-                }
+            if let Some(c) = selector.borrow_mut().observe(ev, Instant::now(), false) {
+                found.set(Some(c));
+                stop.store(true, Ordering::Relaxed);
             }
         },
         || {
-            if let Some((p, at)) = parked.get() {
-                if at.elapsed() >= TWIN_SETTLE {
-                    found.set(Some(p));
-                    stop.store(true, Ordering::Relaxed);
-                }
+            if let Some(c) = selector.borrow().settled(Instant::now()) {
+                found.set(Some(c));
+                stop.store(true, Ordering::Relaxed);
             }
             Duration::from_millis(5)
         },

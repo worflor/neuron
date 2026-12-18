@@ -529,7 +529,8 @@ fn arm_new(
         //     000c/0001/64B), so a future non-Razer family with an events pipe arms here too, from
         //     SHAPE alone, with no def anywhere.
         // Skip the OS-protected mouse collection + plain media keys (0-length feature report).
-        let is_mouse_event = mouse_pids.contains(&info.pid)
+        let is_mouse_event = info.vid == neuron::dialect::RAZER_VID
+            && mouse_pids.contains(&info.pid)
             && ((info.usage_page == 0x0001 && info.usage == 0x0000) || info.usage_page >= 0xFF00);
         // Readers outlive this pass, so each owns a clone of its definition.
         let event_def = neuron::registry::shared().devices.iter().find(|d| {
@@ -557,10 +558,14 @@ fn arm_new(
     let spawned = to_spawn.len();
     for (info, event_def, event_dialect, will_seed) in to_spawn {
         let basilisk_container = basilisk::container(&info);
+        let unit_key = neuron::transport::unit_key(&info);
+        let has_group = neuron::transport::has_physical_group(&info);
         spawn_reader(
             info.pid,
             info.path.clone(),
             basilisk_container,
+            unit_key,
+            has_group,
             armed.clone(),
             event_def,
             event_dialect,
@@ -586,6 +591,8 @@ fn spawn_reader(
     pid: u16,
     path: DevicePath,
     basilisk_container: Option<String>,
+    unit_key: String,
+    has_group: bool,
     armed: Arc<Mutex<HashSet<DevicePath>>>,
     def: Option<neuron::registry::DeviceDef>,
     dialect: Option<&'static dyn neuron::dialect::Dialect>,
@@ -619,6 +626,18 @@ fn spawn_reader(
             // Drop the mute-edge baseline too, so a replug of this path re-seeds from a fresh
             // authoritative read instead of comparing against a stale pre-unplug value.
             forget_mute_baseline(&release_path);
+            if let Some((unit_id, canon, remaining)) = deferred_router()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .release(&release_path)
+            {
+                neuron::controls::inject_event(neuron::controls::ControlEvent {
+                    pid: Some(canon),
+                    stream: neuron::controls::Stream::Deferred(unit_id),
+                    hits: remaining,
+                    raw: Vec::new(),
+                });
+            }
         },
         move || {
             // Input posture, same as the macro-key reader: this thread is where a mouse's vendor
@@ -639,6 +658,10 @@ fn spawn_reader(
                     return; // release un-claims `path`; the monitor retries later
                 }
             };
+            deferred_router()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .register(pid, &path, &unit_key, has_group);
             if verbose() {
                 eprintln!("[hidwatch] LISTENING {tag}");
             }
@@ -946,7 +969,7 @@ fn decode(
     // set snapshot, and identical snapshots from two pipes produce one edge (HoldEdges diffs).
     if neuron::registry::is_event_alias_pid(pid) {
         if buf[0] == 0x04 {
-            inject_deferred_buttons(buf, pid);
+            inject_deferred_buttons(buf, pid, path);
         }
         return;
     }
@@ -975,22 +998,12 @@ fn decode(
         }
         return;
     }
-    // 04-FAMILY: the DRIVER-MODE deferred-button vocabulary (see module header). Always inject the
-    // held button array so `0x50`/`0x52`/`0x57` (Profile/DPI/Scroll Mode) can be captured and bound
-    // alongside side-plate/M keys, and `04 00` releases cleanly. Fall back to the hardware cycle
-    // intent only when capture is inactive and no exclusive custom bind claims that button.
+    // 04-FAMILY: the DRIVER-MODE deferred-button vocabulary (see module header). Inject the
+    // aggregated held-button snapshot per physical unit into the dispatch spine, which runs all
+    // HyperShift/plate/bind evaluation and falls back cleanly via `enqueue_deferred_stock` for
+    // unclaimed or pass-through cycle codes (`0x50`/`0x52`/`0x57`).
     if buf[0] == 0x04 {
-        inject_deferred_buttons(buf, pid);
-        if let Some(intent) = button_intent(buf[1]) {
-            let capturing = crate::capture::CAPTURE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
-            let claim = crate::dispatch::deferred_button_claim(pid, buf[1]);
-            if !capturing && claim != crate::dispatch::DeferredClaim::BoundExclusive {
-                crate::flight::trace("dpi", "deferred button intent", u64::from(buf[1]));
-                if let Some(tx) = button_worker() {
-                    let _ = tx.send((pid, path.clone(), intent));
-                }
-            }
-        }
+        inject_deferred_buttons(buf, pid, path);
         return;
     }
     if buf[0] != 0x05 {
@@ -1135,23 +1148,137 @@ fn mute_event_state(
     }
 }
 
-/// Inject a driver-mode deferred-button report as bindable `(RAZER_MACRO_PAGE, code)` controls —
-/// the mouse-side twin of `macrokeys::decode`, sharing its edge-bucket convention (`0xF000 |
-/// canonical pid`) so the spine sees ONE device identity whichever pipe carried the press.
-/// Cycle-intent codes stay out of the array (the cycle IS their meaning — the intent path owns
-/// them); every other held code becomes a control. An all-zero report injects the empty set.
-fn inject_deferred_buttons(buf: &[u8], pid: u16) {
-    let hits = deferred_hits(buf);
-    if verbose() {
-        eprintln!("[hidwatch] pid={pid:04x} deferred buttons hits={hits:02x?}");
+#[derive(Default)]
+struct DeferredRouter {
+    agg: neuron::controls::DeferredAggregator,
+    primary_units: HashMap<u32, Vec<(u16, DevicePath)>>,
+    by_path_unit: HashMap<String, (u32, neuron::registry::CanonicalPid, bool)>,
+}
+
+fn deferred_router() -> &'static Mutex<DeferredRouter> {
+    static ROUTER: OnceLock<Mutex<DeferredRouter>> = OnceLock::new();
+    ROUTER.get_or_init(|| Mutex::new(DeferredRouter::default()))
+}
+
+impl DeferredRouter {
+    fn register(&mut self, pid: u16, path: &DevicePath, unit_key: &str, has_group: bool) -> u32 {
+        self.register_with_role(
+            pid,
+            path,
+            unit_key,
+            has_group,
+            !neuron::registry::is_event_alias_pid(pid),
+        )
     }
-    // The stream is a FIELD, not a prefix packed into the pid. The old form
-    // (`0xF000 | canon & 0x0FFF`) silently truncated any pid >= 0x1000, so two devices sharing
-    // their low 12 bits collapsed onto one identity — guarded only by a `debug_assert`, which is
-    // compiled out of the builds people actually run. There is no mask here to get wrong.
+
+    fn register_with_role(
+        &mut self,
+        pid: u16,
+        path: &DevicePath,
+        unit_key: &str,
+        has_group: bool,
+        is_primary: bool,
+    ) -> u32 {
+        let path_key = path.as_os_str().to_string_lossy().into_owned();
+        let unit_id = if has_group {
+            neuron::controls::collection_id(unit_key)
+        } else {
+            neuron::controls::collection_id(&path_key)
+        };
+        let canon = neuron::registry::CanonicalPid::of(pid);
+        self.by_path_unit.insert(path_key, (unit_id, canon, is_primary));
+        if is_primary {
+            let paths = self.primary_units.entry(unit_id).or_default();
+            if !paths.iter().any(|(p, existing)| *p == pid && existing == path) {
+                paths.push((pid, path.clone()));
+            }
+        }
+        unit_id
+    }
+
+    fn resolve_unit(&self, pid: u16, path: &DevicePath) -> (u32, neuron::registry::CanonicalPid) {
+        let path_key = path.as_os_str().to_string_lossy().into_owned();
+        if let Some(&(unit_id, canon, _)) = self.by_path_unit.get(&path_key) {
+            return (unit_id, canon);
+        }
+        (
+            neuron::controls::collection_id(&path_key),
+            neuron::registry::CanonicalPid::of(pid),
+        )
+    }
+
+    fn update(
+        &mut self,
+        pid: u16,
+        path: &DevicePath,
+        hits: Vec<(u16, u16)>,
+    ) -> (u32, neuron::registry::CanonicalPid, Vec<(u16, u16)>) {
+        let path_key = path.as_os_str().to_string_lossy().into_owned();
+        let (unit_id, canon) = self.resolve_unit(pid, path);
+        let merged = self.agg.update(&path_key, unit_id, canon, hits);
+        (unit_id, canon, merged)
+    }
+
+    fn release(
+        &mut self,
+        path: &DevicePath,
+    ) -> Option<(u32, neuron::registry::CanonicalPid, Vec<(u16, u16)>)> {
+        let path_key = path.as_os_str().to_string_lossy().into_owned();
+        if let Some((unit_id, _canon, is_primary)) = self.by_path_unit.remove(&path_key) {
+            if is_primary {
+                if let Some(paths) = self.primary_units.get_mut(&unit_id) {
+                    paths.retain(|(_, existing)| existing != path);
+                    if paths.is_empty() {
+                        self.primary_units.remove(&unit_id);
+                    }
+                }
+            }
+        }
+        self.agg.release(&path_key)
+    }
+
+    fn primary_for_unit(&self, unit_id: u32) -> Option<(u16, DevicePath)> {
+        self.primary_units
+            .get(&unit_id)
+            .and_then(|paths| paths.first().cloned())
+    }
+}
+
+/// Queue a stock deferred-button cycle intent (`0x50`/`0x52`/`0x57`) onto `unit_id`'s serial
+/// button worker after the live dispatch spine has evaluated active/held layers and binds.
+pub(crate) fn enqueue_deferred_stock(unit_id: u32, code: u8) -> bool {
+    let Some(intent) = button_intent(code) else {
+        return false;
+    };
+    let target = deferred_router()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .primary_for_unit(unit_id);
+    let Some((pid, path)) = target else {
+        return false;
+    };
+    crate::flight::trace("dpi", "deferred button intent", u64::from(code));
+    let Some(tx) = button_worker() else {
+        return false;
+    };
+    tx.send((pid, path, intent)).is_ok()
+}
+
+/// Inject a driver-mode deferred-button report as bindable `(RAZER_MACRO_PAGE, code)` controls,
+/// aggregated per physical unit so sibling/alias collections never release each other's held keys
+/// and twin mice remain isolated.
+fn inject_deferred_buttons(buf: &[u8], pid: u16, path: &DevicePath) {
+    let raw_hits = deferred_hits(buf);
+    let (unit_id, canon, hits) = deferred_router()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .update(pid, path, raw_hits);
+    if verbose() {
+        eprintln!("[hidwatch] pid={pid:04x} unit={unit_id:08x} deferred buttons hits={hits:02x?}");
+    }
     neuron::controls::inject_event(neuron::controls::ControlEvent {
-        pid: Some(neuron::registry::CanonicalPid::of(pid)),
-        stream: neuron::controls::Stream::Deferred,
+        pid: Some(canon),
+        stream: neuron::controls::Stream::Deferred(unit_id),
         hits,
         raw: buf.to_vec(),
     });
@@ -1178,7 +1305,7 @@ fn deferred_hits(buf: &[u8]) -> Vec<(u16, u16)> {
 /// persisted cycle — which meant it also depended on the active profile's `dpi_stages` matching that
 /// cycle, and quietly stopped being true for anyone whose stage list had drifted. It no longer
 /// depends on either.
-fn button_intent(code: u8) -> Option<neuron::action::Intent> {
+pub(crate) fn button_intent(code: u8) -> Option<neuron::action::Intent> {
     use neuron::action::{Direction, Intent};
     match code {
         0x52 => Some(Intent::DpiCycle(Direction::Up)),
@@ -2647,5 +2774,66 @@ mod tests {
         reassert_stamps().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         mute_products_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         mute_writable_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+
+    #[test]
+    fn deferred_router_aggregates_unit_collections_resolves_alias_primary_and_isolates_twins() {
+        let mut r = DeferredRouter::default();
+        let p_a1 = DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_00a8&mi_01#unit-a");
+        let p_a_alias = DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_00a9&mi_02#unit-a");
+        let p_b = DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_00a8&mi_01#unit-b");
+        let p_nogrp_1 = DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_00a8&mi_01#raw1");
+        let p_nogrp_2 = DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_00a8&mi_02#raw2");
+
+        // (a) + (b) Shared physical group: alias collection attaches to the same `unit_id`, while
+        // `primary_for_unit` resolves strictly to the non-alias primary pipe even when registered
+        // after the alias collection.
+        let alias_unit = r.register_with_role(0x00A9, &p_a_alias, "unit:grp-a", true, false);
+        assert_eq!(r.primary_for_unit(alias_unit), None);
+        let primary_unit = r.register_with_role(0x00A8, &p_a1, "unit:grp-a", true, true);
+        assert_eq!(alias_unit, primary_unit);
+        assert_eq!(r.primary_for_unit(alias_unit), Some((0x00A8, p_a1.clone())));
+
+        let twin_b = r.register_with_role(0x00A8, &p_b, "unit:grp-b", true, true);
+        assert_ne!(twin_b, primary_unit);
+        assert_eq!(r.primary_for_unit(twin_b), Some((0x00A8, p_b.clone())));
+
+        // (d) Without OS grouping (`has_group = false`), different paths stay isolated even if
+        // `unit_key` fell back identically.
+        let ng1 = r.register_with_role(0x00A8, &p_nogrp_1, "shared-instance", false, true);
+        let ng2 = r.register_with_role(0x00A8, &p_nogrp_2, "shared-instance", false, true);
+        assert_ne!(ng1, ng2);
+
+        // Multi-collection union across primary and alias on unit A; twin B holds its own button.
+        let (_, _, hits_a1) = r.update(0x00A8, &p_a1, vec![(neuron::controls::RAZER_MACRO_PAGE, 0x01)]);
+        assert_eq!(hits_a1, vec![(neuron::controls::RAZER_MACRO_PAGE, 0x01)]);
+        let (u_alias, _, hits_both) =
+            r.update(0x00A9, &p_a_alias, vec![(neuron::controls::RAZER_MACRO_PAGE, 0x52)]);
+        assert_eq!(u_alias, primary_unit);
+        assert_eq!(
+            hits_both,
+            vec![
+                (neuron::controls::RAZER_MACRO_PAGE, 0x01),
+                (neuron::controls::RAZER_MACRO_PAGE, 0x52),
+            ]
+        );
+        let (_, _, hits_b) = r.update(0x00A8, &p_b, vec![(neuron::controls::RAZER_MACRO_PAGE, 0x20)]);
+        assert_eq!(hits_b, vec![(neuron::controls::RAZER_MACRO_PAGE, 0x20)]);
+
+        // (c) Releasing primary `p_a1` keeps alias `0x52` live and removes `p_a1` from `primary_units`;
+        // releasing `p_a_alias` drains unit A to empty while twin B stays untouched.
+        let rel_1 = r.release(&p_a1).expect("held hit on p_a1 must emit remaining union");
+        assert_eq!(rel_1.0, primary_unit);
+        assert_eq!(rel_1.2, vec![(neuron::controls::RAZER_MACRO_PAGE, 0x52)]);
+        assert_eq!(r.primary_for_unit(primary_unit), None);
+
+        let rel_2 = r.release(&p_a_alias).expect("held hit on alias must release to empty");
+        assert_eq!(rel_2.0, primary_unit);
+        assert!(rel_2.2.is_empty());
+
+        let rel_b = r.release(&p_b).expect("twin B remains independent until released");
+        assert_eq!(rel_b.0, twin_b);
+        assert!(rel_b.2.is_empty());
+        assert_eq!(r.primary_for_unit(twin_b), None);
     }
 }

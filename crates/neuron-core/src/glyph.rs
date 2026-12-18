@@ -1258,11 +1258,48 @@ mod raw_input {
     }
 
     fn open_mouse_source() -> Option<MouseSource> {
-        if crate::controls::held_registry_live() {
+        if crate::controls::raw_mouse_resident_live() {
             crate::prof::bump(&crate::prof::CAPTURE_ARM);
             Some(MouseSource::Resident(crate::controls::subscribe_raw_mouse()))
         } else {
             unsafe { setup() }.map(|h| MouseSource::Standalone(OwnedRawHwnd(h)))
+        }
+    }
+
+    impl MouseSource {
+        /// Reconcile standalone vs resident Raw Input ownership without losing pending samples.
+        fn reconcile(
+            &mut self,
+            acc: &mut (f64, f64),
+            pts: &mut Vec<C>,
+            stamps: &mut Vec<u32>,
+            want_stamps: bool,
+        ) {
+            match self {
+                Self::Standalone(hwnd) if crate::controls::raw_mouse_resident_live() => {
+                    // Drain any already-queued WM_INPUT samples before handing off registration.
+                    let _ = unsafe { drain(hwnd.0, acc, pts, stamps, want_stamps) };
+                    crate::prof::bump(&crate::prof::CAPTURE_ARM);
+                    *self = Self::Resident(crate::controls::subscribe_raw_mouse());
+                }
+                Self::Resident(sub) if !crate::controls::raw_mouse_resident_live() => {
+                    let mut batch = Vec::new();
+                    while sub.drain_into(256, &mut batch) {
+                        for sample in batch.drain(..) {
+                            if apply_mouse_sample(sample, acc, pts, stamps, want_stamps) {
+                                // samples already pushed into pts/acc
+                            }
+                        }
+                    }
+                    for sample in batch {
+                        let _ = apply_mouse_sample(sample, acc, pts, stamps, want_stamps);
+                    }
+                    if let Some(hwnd) = unsafe { setup() } {
+                        *self = Self::Standalone(OwnedRawHwnd(hwnd));
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1428,13 +1465,16 @@ mod raw_input {
     }
 
     fn drain_source(
-        source: &MouseSource,
+        source: &mut MouseSource,
         acc: &mut (f64, f64),
         pts: &mut Vec<C>,
         stamps: &mut Vec<u32>,
         want_stamps: bool,
     ) -> (bool, bool) {
-        match source {
+        let len_before = pts.len();
+        source.reconcile(acc, pts, stamps, want_stamps);
+        let reconciled_moved = pts.len() != len_before;
+        let (moved, more) = match source {
             MouseSource::Resident(sub) => {
                 crate::prof::bump(&crate::prof::CAPTURE_POLL);
                 let mut batch = Vec::new();
@@ -1449,7 +1489,8 @@ mod raw_input {
             }
             // SAFETY: `hwnd.0` is valid for the lifetime of `Standalone`.
             MouseSource::Standalone(hwnd) => unsafe { drain(hwnd.0, acc, pts, stamps, want_stamps) },
-        }
+        };
+        (reconciled_moved || moved, more)
     }
 
     #[cfg(test)]
@@ -1535,20 +1576,8 @@ mod raw_input {
             let mut pre: Vec<C> = Vec::new();
 
             let activated: (u32, Vec<C>) = 'wait: loop {
-                // If the resident listener went down or started while waiting, keep delivery seamless.
-                match &source {
-                    MouseSource::Standalone(_) if crate::controls::held_registry_live() => {
-                        source = MouseSource::Resident(crate::controls::subscribe_raw_mouse());
-                    }
-                    MouseSource::Resident(_) if !crate::controls::held_registry_live() => {
-                        if let Some(s) = open_mouse_source() {
-                            source = s;
-                        }
-                    }
-                    _ => {}
-                }
                 let (_, budget_exhausted) =
-                    drain_source(&source, &mut acc, &mut pre, &mut Vec::new(), false);
+                    drain_source(&mut source, &mut acc, &mut pre, &mut Vec::new(), false);
                 if pre.len() > 256 {
                     // bound the prebuffer (idle mouse noise between presses means nothing)
                     pre.drain(..pre.len() - 256);
@@ -1681,7 +1710,7 @@ mod raw_input {
                 if stop() || hold_start.elapsed() > Duration::from_secs(30) {
                     return None;
                 }
-                if drain_source(&source, &mut acc, &mut pts, &mut Vec::new(), false).0 {
+                if drain_source(&mut source, &mut acc, &mut pts, &mut Vec::new(), false).0 {
                     if pts.len() >= max_pts {
                         compact(&mut pts);
                     }
@@ -1694,7 +1723,7 @@ mod raw_input {
                 if super::control_down(ctl) {
                     break;
                 }
-                if drain_source(&source, &mut acc, &mut pts, &mut Vec::new(), false).0 {
+                if drain_source(&mut source, &mut acc, &mut pts, &mut Vec::new(), false).0 {
                     if pts.len() >= max_pts {
                         compact(&mut pts);
                     }
@@ -1719,7 +1748,7 @@ mod raw_input {
     ) -> Result<Vec<C>, ()> {
         use crate::feel::{PhraseWatcher, Watch};
         use std::time::Instant;
-        let source = open_mouse_source().ok_or(())?;
+        let mut source = open_mouse_source().ok_or(())?;
         let mut acc = (0.0, 0.0);
         let mut sink = Vec::new();
         let mut activation_pts = Vec::new();
@@ -1743,9 +1772,9 @@ mod raw_input {
                 activation_stamps.clear();
             }
             if down || was_down {
-                drain_source(&source, &mut activation_acc, &mut activation_pts, &mut activation_stamps, want_stamps);
+                drain_source(&mut source, &mut activation_acc, &mut activation_pts, &mut activation_stamps, want_stamps);
             } else {
-                drain_source(&source, &mut acc, &mut sink, &mut Vec::new(), false);
+                drain_source(&mut source, &mut acc, &mut sink, &mut Vec::new(), false);
                 sink.clear();
             }
             was_down = down;
@@ -1797,7 +1826,7 @@ mod raw_input {
                 if super::key_down(0x1B) || super::control_down(trigger) {
                     break;
                 }
-                if drain_source(&source, &mut acc, &mut pts, stamps_out, want_stamps).0 {
+                if drain_source(&mut source, &mut acc, &mut pts, stamps_out, want_stamps).0 {
                     last_motion = Instant::now();
                     if pts.len() >= max_pts {
                         compact(&mut pts);
@@ -1827,7 +1856,7 @@ mod raw_input {
                     }
                     return Ok(Vec::new());
                 }
-                if drain_source(&source, &mut acc, &mut pts, stamps_out, want_stamps).0 {
+                if drain_source(&mut source, &mut acc, &mut pts, stamps_out, want_stamps).0 {
                     last_motion = Instant::now();
                     if pts.len() >= max_pts {
                         compact(&mut pts);
@@ -1841,7 +1870,7 @@ mod raw_input {
                 if super::control_down(trigger) {
                     break;
                 }
-                if drain_source(&source, &mut acc, &mut pts, stamps_out, want_stamps).0 {
+                if drain_source(&mut source, &mut acc, &mut pts, stamps_out, want_stamps).0 {
                     if pts.len() >= max_pts {
                         compact(&mut pts);
                     }

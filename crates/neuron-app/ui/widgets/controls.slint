@@ -2049,7 +2049,11 @@ export component CaptureOverlay inherits Rectangle {
             }
             HorizontalLayout {
                 alignment: center;
-                Button { text: "cancel"; clicked => { State.cancel-capture(); } }
+                Button {
+                    text: "cancel";
+                    changed hovered => { State.set-capture-cancel-hovered(self.hovered); }
+                    clicked => { State.cancel-capture(); }
+                }
             }
         }
     }

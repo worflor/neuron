@@ -827,6 +827,43 @@ impl Registry {
             .flat_map(DeviceDef::owned_event_pids).filter(|pid| !mice.contains(pid)).collect()
     }
 
+    /// All Razer event PIDs eligible for `0x04` driver-mode deferred-button reports (Razer DPI mice
+    /// + driver-custody Razer macro-key boards, including receiver aliases).
+    #[must_use]
+    pub fn razer_deferred_event_pids(&self) -> BTreeSet<u16> {
+        let mut pids: BTreeSet<u16> = self
+            .devices
+            .iter()
+            .filter(|d| {
+                d.vendor_id == crate::dialect::RAZER_VID
+                    && d.dialect == "razer"
+                    && d.supports(Capability::Dpi)
+            })
+            .flat_map(DeviceDef::owned_event_pids)
+            .collect();
+        pids.extend(self.razer_macro_key_pids());
+        pids
+    }
+
+    /// Shared admission policy for Razer deferred-button HID collections (`0x0001/0x0000` or
+    /// vendor `>= 0xFF00`) used identically by both `hidwatch` and standalone CLI capture/watch.
+    #[must_use]
+    pub fn is_razer_deferred_collection(
+        &self,
+        info: &crate::transport::HidDeviceInfo,
+        only: Option<CanonicalPid>,
+    ) -> bool {
+        if info.vid != crate::dialect::RAZER_VID {
+            return false;
+        }
+        if only.is_some_and(|want| CanonicalPid::of(info.pid) != want) {
+            return false;
+        }
+        let event_carrying =
+            (info.usage_page == 0x0001 && info.usage == 0x0000) || info.usage_page >= 0xFF00;
+        event_carrying && self.razer_deferred_event_pids().contains(&info.pid)
+    }
+
     pub fn load() -> Result<Self> {
         let mut devices = Vec::new();
 

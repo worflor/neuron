@@ -2977,27 +2977,37 @@ fn icon_for(def: &DeviceDef) -> &'static str {
         .modes
         .iter()
         .any(|m| neuron::atlas::lookup(def.vendor_id, m.product_id).is_some());
-    if def.commands.contains_key("dpi")
-        || in_mouse_atlas
-        || [
-            "naga", "mouse", "deathadder", "viper", "basilisk", "cobra", "mamba", "orochi",
-            "lancehead", "abyssus", "atheris", "pro click", "taipan", "krait", "diamondback",
-            "g502", "g pro", "superlight", "mx master", "mx anywhere", "mx vertical",
-        ]
+    if def.commands.contains_key("dpi") || in_mouse_atlas {
+        return "mouse";
+    }
+    if in_kbd_atlas || def.lighting.as_ref().is_some_and(|l| l.rows >= 4) {
+        return "keyboard";
+    }
+    if [
+        "keyboard", "keypad", "tkl", "blackwidow", "huntsman", "deathstalker", "ornata",
+        "cynosa", "tartarus", "orbweaver", "nostromo",
+    ]
+    .iter()
+    .any(|k| n.contains(k))
+    {
+        return "keyboard";
+    }
+    if ["headset", "headphone", "microphone", "seiren", "blackshark", "kraken"]
         .iter()
         .any(|k| n.contains(k))
+    {
+        return "device";
+    }
+    if [
+        "naga", "mouse", "deathadder", "viper", "basilisk", "cobra", "mamba", "orochi",
+        "lancehead", "abyssus", "atheris", "pro click", "taipan", "krait", "diamondback",
+        "g502", "g pro wireless", "g pro mouse", "g pro hero", "g pro 2", "superlight",
+        "mx master", "mx anywhere", "mx vertical",
+    ]
+    .iter()
+    .any(|k| n.contains(k))
     {
         "mouse"
-    } else if in_kbd_atlas
-        || def.lighting.as_ref().is_some_and(|l| l.rows >= 4)
-        || [
-            "blackwidow", "keyboard", "huntsman", "deathstalker", "ornata", "cynosa", "tartarus",
-            "orbweaver", "nostromo",
-        ]
-        .iter()
-        .any(|k| n.contains(k))
-    {
-        "keyboard"
     } else {
         "device"
     }
@@ -3540,5 +3550,30 @@ mod tests {
         let mut expired = [Rgb::new(10, 20, 30); 1];
         assert!(!blend_local_dpi_cue(&cue, 0x00B9, "mouse-a", t0 + std::time::Duration::from_millis(1001), &mut expired));
         assert_eq!(expired, [Rgb::new(10, 20, 30)]);
+    }
+
+    #[test]
+    fn icon_for_uses_structure_and_avoids_bare_g_pro_mouse_bias() {
+        let parse_def = |body: &str| -> neuron::registry::DeviceDef {
+            toml::from_str(body).expect("test DeviceDef TOML")
+        };
+        let base = "codename = \"t\"\nvendor_id = 0x046d\ntransaction_id = 0\nmodes = []\ncontrol_interface = { usage_page = 0xff00, usage = 1, feature_report_len = 20 }\n[commands]\n";
+
+        let kbd = parse_def(&format!("name = \"Logitech G Pro Keyboard\"\n{base}"));
+        assert_eq!(icon_for(&kbd), "keyboard");
+
+        let headset = parse_def(&format!("name = \"Logitech G Pro X Headset\"\n{base}"));
+        assert_eq!(icon_for(&headset), "device");
+
+        let bare = parse_def(&format!("name = \"Logitech G Pro\"\n{base}"));
+        assert_eq!(icon_for(&bare), "device");
+
+        let mouse = parse_def(&format!("name = \"Logitech G Pro Wireless\"\n{base}"));
+        assert_eq!(icon_for(&mouse), "mouse");
+
+        let matrix = parse_def(&format!(
+            "name = \"Generic Pro Peripheral\"\n{base}[lighting]\nprotocol = \"matrix\"\nrows = 6\ncols = 22\n"
+        ));
+        assert_eq!(icon_for(&matrix), "keyboard");
     }
 }

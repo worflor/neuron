@@ -141,6 +141,12 @@ pub(crate) fn physical_group(info: &HidDeviceInfo) -> Option<(research::Grouping
     None
 }
 
+/// Whether the OS provided a physical grouping (`WindowsContainer` or `LinuxUsbAncestor`) for `info`.
+#[must_use]
+pub fn has_physical_group(info: &HidDeviceInfo) -> bool {
+    physical_group(info).is_some()
+}
+
 /// The USB interface number in a HID collection path: Windows `mi_XX` (hex), or the Linux sysfs
 /// interface node `<bus-port>:<config>.<interface>`. `None` when the path names no interface (a
 /// single-interface device, or a shape this does not recognise).

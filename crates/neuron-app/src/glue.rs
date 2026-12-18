@@ -6586,6 +6586,9 @@ pub fn install(app: &AppWindow) -> SharedRt {
     // ── cancel an in-flight press-to-bind capture ─────────────────────────
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
+        app.global::<State>().on_set_capture_cancel_hovered(|hovered| {
+            crate::capture::set_cancel_hovered(hovered);
+        });
         app.global::<State>().on_cancel_capture(move || {
             if let Some(app) = w.upgrade() {
                 crate::capture::cancel();
