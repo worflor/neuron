@@ -21,6 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +67,8 @@ struct FileShape {
     devices: BTreeMap<String, FeelIntent>,
 }
 
+static LOCK: Mutex<()> = Mutex::new(());
+
 fn path() -> PathBuf {
     crate::runroot::run_root().join("feel-intent.toml")
 }
@@ -104,6 +107,7 @@ fn save_file(f: &FileShape) -> anyhow::Result<()> {
 /// The recorded intent for `pid`, if any non-empty one exists.
 #[must_use]
 pub fn get(pid: u16) -> Option<FeelIntent> {
+    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let f = load_file();
     f.devices.get(&pid_key(pid)).filter(|i| !i.is_empty()).cloned()
 }
@@ -112,6 +116,7 @@ pub fn get(pid: u16) -> Option<FeelIntent> {
 /// Best-effort persistence: a failed disk write is returned but callers treat it as a log-line,
 /// never as a failed device apply (the device write already succeeded).
 pub fn record_dpi(pid: u16, x: u16, y: u16) -> anyhow::Result<()> {
+    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let mut f = load_file();
     let e = f.devices.entry(pid_key(pid)).or_default();
     e.dpi = Some((x, y));
@@ -128,6 +133,7 @@ pub fn record_dpi(pid: u16, x: u16, y: u16) -> anyhow::Result<()> {
 
 /// Record a proven-landed stage-table apply (the cycle + active index, 0-based).
 pub fn record_stages(pid: u16, stages: &[u16], active: u8) -> anyhow::Result<()> {
+    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let mut f = load_file();
     let e = f.devices.entry(pid_key(pid)).or_default();
     e.stages = stages.to_vec();
@@ -142,6 +148,7 @@ pub fn record_stages(pid: u16, stages: &[u16], active: u8) -> anyhow::Result<()>
 
 /// Record a proven-landed sensor lift-off distance setting.
 pub fn record_lod(pid: u16, lod: LodIntent) -> anyhow::Result<()> {
+    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let mut f = load_file();
     let e = f.devices.entry(pid_key(pid)).or_default();
     e.lod = Some(lod);
@@ -152,6 +159,7 @@ pub fn record_lod(pid: u16, lod: LodIntent) -> anyhow::Result<()> {
 /// that must be able to put things back the way they were.
 #[must_use]
 pub fn snapshot(pid: u16) -> Option<FeelIntent> {
+    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     load_file().devices.get(&pid_key(pid)).cloned()
 }
 
@@ -161,6 +169,7 @@ pub fn snapshot(pid: u16) -> Option<FeelIntent> {
 /// so a refused write has to be able to undo the claim — otherwise the record would assert a
 /// sensitivity the hardware never took, and the next reassert would enforce it.
 pub fn restore(pid: u16, prev: Option<FeelIntent>) -> anyhow::Result<()> {
+    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let mut f = load_file();
     match prev {
         Some(i) => {
@@ -175,6 +184,7 @@ pub fn restore(pid: u16, prev: Option<FeelIntent>) -> anyhow::Result<()> {
 
 /// Forget a device's record (e.g. the user explicitly resets to hardware defaults).
 pub fn clear(pid: u16) -> anyhow::Result<()> {
+    let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let mut f = load_file();
     f.devices.remove(&pid_key(pid));
     save_file(&f)

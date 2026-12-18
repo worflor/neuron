@@ -454,6 +454,8 @@ pub const APP_PREF_KINDS: &[(&str, &str)] = &[
     ("dpi_flash_color", "string"),
     ("dpi_flash_ms", "int"),
     ("dpi_flash_scope", "string"),
+    ("host_openrgb_client", "bool"),
+    ("host_openrgb_client_addr", "string"),
     ("lighting", "table"),
 ];
 
@@ -543,6 +545,9 @@ pub fn parse_pref_value(key: &str, raw: &str) -> Result<toml::Value, String> {
         }
         ("dpi_flash_scope", toml::Value::String(s)) => {
             one_of(key, s, &["mouse", "all"])?;
+        }
+        ("host_openrgb_client_addr", toml::Value::String(s)) if s.trim().is_empty() => {
+            return Err(format!("{key} cannot be empty"));
         }
         ("dpi_flash_ms", toml::Value::Integer(i)) if !(100..=3000).contains(i) => {
             return Err(format!("{key} must be 100-3000"));

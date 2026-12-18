@@ -3909,3 +3909,28 @@ fn device_dpi_flash_drawer_fits_at_min_width() {
     assert!(st.get_status_line().contains("paused"));
 }
 
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn settings_openrgb_client_fits_at_min_width() {
+    let _cwd = crate::testsupport::cwd_guard("apptest_openrgb_client_min_width");
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _shared = glue::install(&app);
+    let st = app.global::<State>();
+    st.set_host_enabled(true);
+    st.set_host_openrgb_client(true);
+    st.set_host_openrgb_client_live(true);
+    st.set_host_openrgb_client_addr("192.168.1.50:6742".into());
+    st.set_host_openrgb_client_status("connected · 2 devices".into());
+    st.set_page(3);
+    st.set_window_shown(true);
+    app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
+    app.show().expect("show the window");
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        slint::platform::update_timers_and_animations();
+    }
+    snap(&app).expect("OpenRGB client controls fit at 900px width");
+}
+

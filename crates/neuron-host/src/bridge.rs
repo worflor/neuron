@@ -334,6 +334,15 @@ impl HidSink {
     }
 }
 
+impl Drop for HidSink {
+    fn drop(&mut self) {
+        let Some(dev) = self.dev.take() else { return };
+        if !self.light.protocol.is_razer() {
+            let _ = dev.release_custody();
+        }
+    }
+}
+
 /// The board's honest maximum stream rate.
 ///
 /// Legacy boards were long capped at 6 fps on "frames drop above ~6" folklore — but a live wire
@@ -352,6 +361,14 @@ fn max_fps_for(def: &DeviceDef) -> u32 {
 impl FrameSink for HidSink {
     fn owes_frame(&self) -> bool {
         self.owed
+    }
+
+    fn quiet_sweep_ticks(&self) -> u64 {
+        if !self.light.protocol.is_razer() {
+            0
+        } else {
+            u64::from(self.light.rows.max(1))
+        }
     }
 
     fn write(&mut self, frame: &[Option<Rgb>]) {
@@ -404,6 +421,7 @@ impl FrameSink for HidSink {
                 // Unreachable mid-session (sleep/unplug): drop the handle
                 // so the next attempt reopens from scratch.
                 self.dev = None;
+                self.controlled = false;
                 self.skips = 32;
                 return;
             }
@@ -419,7 +437,8 @@ impl FrameSink for HidSink {
         // `neuron::family`, which skips colours already shown; a razer row report means nothing
         // to them. A refused paint drops the handle so the next frame re-takes the device.
         if !self.light.protocol.is_razer() {
-            if self.last.as_deref() == Some(&px[..]) {
+            let heal = std::mem::take(&mut self.heal_pending);
+            if !heal && self.last.as_deref() == Some(&px[..]) {
                 self.owed = false;
                 return;
             }
@@ -427,7 +446,10 @@ impl FrameSink for HidSink {
                 self.last = Some(px);
                 self.owed = false;
             } else {
+                let _ = dev.release_custody();
                 self.dev = None;
+                self.controlled = false;
+                self.last = None;
                 self.skips = 32;
             }
             return;
@@ -450,9 +472,13 @@ impl FrameSink for HidSink {
             }
         }
         let mut sent = false;
+        let mut lost = false;
         for &row in &self.changed {
             if let Some(rep) = self.light.row_report(&px, row) {
-                dev.send_lighting_fast(&rep);
+                if matches!(dev.send_lighting_fast(&rep), neuron::dialect::Sent::Lost) {
+                    lost = true;
+                    break;
+                }
                 sent = true;
                 // Legacy boards have slow HID: a tight burst of row writes can
                 // overrun them and rows get silently DROPPED (observed live:
@@ -463,8 +489,21 @@ impl FrameSink for HidSink {
                 }
             }
         }
-        if sent {
-            dev.send_lighting_fast(&self.light.custom_display_report());
+        if !lost
+            && sent
+            && matches!(
+                dev.send_lighting_fast(&self.light.custom_display_report()),
+                neuron::dialect::Sent::Lost
+            )
+        {
+            lost = true;
+        }
+        if lost {
+            self.dev = None;
+            self.controlled = false;
+            self.last = None;
+            self.skips = 32;
+            return;
         }
         let buf = self.last.get_or_insert_with(Vec::new);
         buf.clear();

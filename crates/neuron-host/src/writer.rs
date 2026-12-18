@@ -47,6 +47,10 @@ pub trait FrameSink {
     fn owes_frame(&self) -> bool {
         false
     }
+    /// Ticks to sweep silently after lighting goes still (`0` disables the quiet sweep).
+    fn quiet_sweep_ticks(&self) -> u64 {
+        QUIET_SWEEP_LEN
+    }
 }
 
 /// Self-heal cadence (writer ticks) while content is FLOWING. Dedup is an
@@ -84,14 +88,27 @@ const QUIET_SWEEP_LEN: u64 = 8;
 pub struct HealPolicy {
     since_change: u64,
     since_heal: u64,
+    quiet_sweep_len: u64,
 }
 
 impl HealPolicy {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_quiet_sweep(QUIET_SWEEP_LEN)
+    }
+
+    /// Quiet sweep sized to a specific device's LED row count (`0` disables it).
+    #[must_use]
+    pub fn for_rows(rows: usize) -> Self {
+        Self::with_quiet_sweep(rows as u64)
+    }
+
+    /// Explicitly choose how many ticks the quiet sweep runs after content stops (`0` = none).
+    #[must_use]
+    pub fn with_quiet_sweep(quiet_sweep_len: u64) -> Self {
         // Born idle: no heals until the first real frame lands (an unclaimed
         // or never-painted board has nothing to un-tear).
-        HealPolicy { since_change: u64::MAX / 2, since_heal: 0 }
+        HealPolicy { since_change: u64::MAX / 2, since_heal: 0, quiet_sweep_len }
     }
 
     /// Should THIS tick re-assert a row? Every heal is a SINGLE round-robin row
@@ -108,7 +125,7 @@ impl HealPolicy {
         if self.since_change < QUIET_SWEEP_AT {
             self.since_heal >= ACTIVE_HEAL_TICKS
         } else {
-            self.since_change < QUIET_SWEEP_AT + QUIET_SWEEP_LEN
+            self.since_change < QUIET_SWEEP_AT.saturating_add(self.quiet_sweep_len)
         }
     }
 
@@ -372,7 +389,7 @@ impl Writer {
                 let _exited = Exited(&worker_state);
                 let mut sink = make_sink();
                 let mut core = WriterCore::new();
-                let mut heal = HealPolicy::new();
+                let mut heal = HealPolicy::with_quiet_sweep(sink.quiet_sweep_ticks());
                 let mut next = Instant::now();
                 let mut faults: u64 = 0;
                 let (lock, cv) = &*worker_state;
@@ -517,6 +534,33 @@ impl FrameSink for MockSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heal_policy_with_zero_quiet_sweep_stays_quiescent_after_stop() {
+        let mut h = HealPolicy::with_quiet_sweep(0);
+        // Active change triggers change reset, then holding still skips quiet sweep altogether.
+        h.tick(false, true);
+        for _ in 0..(QUIET_SWEEP_AT + 16) {
+            assert!(!h.due(), "quiet sweep disabled at len=0");
+            h.tick(false, false);
+        }
+    }
+
+    #[test]
+    fn heal_policy_for_rows_sweeps_exact_row_count_then_goes_quiescent() {
+        let mut h = HealPolicy::for_rows(22);
+        h.tick(false, true);
+        // Advance through active hold window before quiet sweep starts.
+        for _ in 0..QUIET_SWEEP_AT {
+            assert!(!h.due());
+            h.tick(false, false);
+        }
+        for _ in 0..22 {
+            assert!(h.due(), "each row in 22-row quiet sweep triggers one heal");
+            h.tick(true, false);
+        }
+        assert!(!h.due(), "quiescent again once 22-row sweep finishes");
+    }
     use std::sync::Condvar;
 
     /// A sink whose `write` NEVER returns — parked on a condvar nobody ever notifies. Stands in

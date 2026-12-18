@@ -6211,6 +6211,29 @@ pub fn install(app: &AppWindow) -> SharedRt {
     });
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
+        app.global::<State>().on_set_host_openrgb_client(move |v| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_host_openrgb_client(v);
+                crate::host::apply_protocol_prefs();
+                refresh_host_status(&app);
+                app.global::<State>().set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_host_openrgb_client_addr(move |v| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_host_openrgb_client_addr(&v);
+                crate::host::reconnect_openrgb_client();
+                refresh_host_status(&app);
+                app.global::<State>().set_host_openrgb_client_addr(crate::prefs::host_openrgb_client_addr().into());
+                app.global::<State>().set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
         app.global::<State>().on_set_host_obs(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_obs(v);
@@ -7235,6 +7258,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
     if st.get_host_obs_password().is_empty() && !crate::prefs::host_obs_password_saved().is_empty() {
         st.set_host_obs_password(crate::prefs::host_obs_password_saved().into());
     }
+    st.set_host_openrgb_client_addr(crate::prefs::host_openrgb_client_addr().into());
 
     // NOTIFICATIONS — seed every control from the saved prefs.
     st.set_notif_enabled(crate::prefs::notif_enabled());
@@ -13007,6 +13031,7 @@ pub fn refresh_host_status(app: &AppWindow) {
     st.set_host_enabled(s.active);
     st.set_host_chroma(crate::prefs::host_chroma());
     st.set_host_openrgb(crate::prefs::host_openrgb());
+    st.set_host_openrgb_client(crate::prefs::host_openrgb_client());
     st.set_host_obs(crate::prefs::host_obs());
     st.set_host_chroma_mode(crate::prefs::host_chroma_paint_mode_index());
     st.set_host_chroma_strength(f32::from(crate::prefs::host_chroma_paint_strength()));
@@ -13149,6 +13174,26 @@ pub fn refresh_host_status(app: &AppWindow) {
         crate::prefs::host_chroma() && (s.chroma_serving || s.chroma_native_serving),
     );
     st.set_host_openrgb_live(crate::prefs::host_openrgb() && s.openrgb_serving);
+    st.set_host_openrgb_client_live(crate::prefs::host_openrgb_client() && s.openrgb_client_live);
+    st.set_host_openrgb_client_status(
+        match (crate::prefs::host_openrgb_client(), s.active, s.openrgb_client_live) {
+            (false, _, _) => "off".into(),
+            (true, false, _) => "waiting for connections to open".into(),
+            (true, true, true) => {
+                let n = s.openrgb_client_devices;
+                let noun = if n == 1 { "device" } else { "devices" };
+                format!("connected · {n} {noun}")
+            }
+            (true, true, false) => {
+                if !s.openrgb_client_error.is_empty() {
+                    s.openrgb_client_error.clone()
+                } else {
+                    format!("looking for OpenRGB on {}", crate::prefs::host_openrgb_client_addr())
+                }
+            }
+        }
+        .into(),
+    );
     st.set_host_obs_live(crate::prefs::host_obs() && s.obs_connected);
     // OBS is an OUTBOUND connection, so its truth is a real connected state: "connected to OBS"
     // once the websocket authenticates, "looking for OBS" while it retries (OBS closed, or its

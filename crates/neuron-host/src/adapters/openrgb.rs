@@ -61,6 +61,10 @@ const MAX_BUFFER_BYTES: usize = MAX_PAYLOAD + 64;
 const MAX_FRAMES_PER_FEED: usize = 512;
 const MAX_REPLY_BYTES_PER_FEED: usize = 1 << 20;
 
+/// Prefix distinguishing surfaces bridged IN from an external OpenRGB server.
+/// Never re-exported by Neuron's own OpenRGB server (loop avoidance Layer 3).
+pub const REMOTE_SURFACE_PREFIX: &str = "openrgb-remote:";
+
 pub mod ids {
     pub const REQUEST_CONTROLLER_COUNT: u32 = 0;
     pub const REQUEST_CONTROLLER_DATA: u32 = 1;
@@ -73,6 +77,7 @@ pub mod ids {
     pub const UPDATEZONELEDS: u32 = 1051;
     pub const UPDATESINGLELED: u32 = 1052;
     pub const SETCUSTOMMODE: u32 = 1100;
+    pub const UPDATEMODE: u32 = 1101;
 }
 
 /// `OpenRGB` `device_type` enum values (RGBController.h).
@@ -85,6 +90,25 @@ fn device_type(kind: SurfaceKind) -> i32 {
         SurfaceKind::Keypad => 18,
         SurfaceKind::Generic => 21, // UNKNOWN — honest, not a guess
     }
+}
+
+fn surface_kind_from_device_type(dev_type: i32) -> SurfaceKind {
+    match dev_type {
+        5 => SurfaceKind::Keyboard,
+        6 => SurfaceKind::Mouse,
+        7 => SurfaceKind::Mousepad,
+        8 => SurfaceKind::Headset,
+        14 | 18 => SurfaceKind::Keypad,
+        _ => SurfaceKind::Generic,
+    }
+}
+
+fn is_exportable(info: &SurfaceInfo) -> bool {
+    !info.key.starts_with(REMOTE_SURFACE_PREFIX)
+}
+
+fn exportable_surfaces(host: &mut dyn HostApi) -> Vec<SurfaceInfo> {
+    host.surfaces().into_iter().filter(is_exportable).collect()
 }
 
 /// Frame an `OpenRGB` packet (used for replies here, and by the socket pump,
@@ -143,7 +167,7 @@ impl W {
 /// Serialize one surface as an `OpenRGB` controller-data block at `ver`,
 /// with `colors` as the current per-LED state (the kernel's resolved truth —
 /// an `OpenRGB` client reading device state sees what is actually painted).
-fn serialize_controller(info: &SurfaceInfo, colors: &[Rgb], ver: u32) -> Vec<u8> {
+pub fn serialize_controller(info: &SurfaceInfo, colors: &[Rgb], ver: u32) -> Vec<u8> {
     let mut w = W::new();
     w.i32(device_type(info.kind));
     w.str(&info.name);
@@ -387,7 +411,7 @@ impl OrgbConn {
         if !self.client_name.is_empty() {
             host.label_source(self.owner, &self.client_name);
         }
-        let infos = host.surfaces();
+        let infos = exportable_surfaces(host);
         for dev_idx in dead {
             // The dead layer id is gone; drop the stale shadow and re-claim fresh
             // from its retained cells. The client is already on screen, so seed the
@@ -435,7 +459,7 @@ impl OrgbConn {
     /// client regardless of what protocol version that client negotiated.
     pub fn check_hotplug(&mut self, host: &mut dyn HostApi) -> Vec<u8> {
         let fp: Vec<(String, usize)> =
-            host.surfaces().into_iter().map(|s| (s.name, s.leds)).collect();
+            exportable_surfaces(host).into_iter().map(|s| (s.name, s.leds)).collect();
         let changed = self.surfaces_seen.as_ref().is_some_and(|prev| *prev != fp);
         self.surfaces_seen = Some(fp);
         if changed {
@@ -462,21 +486,21 @@ impl OrgbConn {
                 // diffs against THIS. A baseline seeded lazily on the first idle tick would
                 // swallow any hotplug that lands between enumeration and that tick, leaving
                 // the client on stale controller indices.
-                let infos = surfaces_cache.get_or_insert_with(|| host.surfaces());
+                let infos = surfaces_cache.get_or_insert_with(|| exportable_surfaces(host));
                 let fp: Vec<(String, usize)> =
                     infos.iter().map(|s| (s.name.clone(), s.leds)).collect();
                 out.extend_from_slice(&packet(0, pkt_id, &(fp.len() as u32).to_le_bytes()));
                 self.surfaces_seen = Some(fp);
             }
             ids::REQUEST_CONTROLLER_DATA => {
-                // Protocol ≥1 clients send the effective version to serialize
+                // Protocol >=1 clients send the effective version to serialize
                 // at; a protocol-0 client sends an empty payload.
                 let ver = if payload.len() >= 4 {
                     u32le(payload).min(PROTOCOL_VERSION)
                 } else {
                     0
                 };
-                let infos = surfaces_cache.get_or_insert_with(|| host.surfaces());
+                let infos = surfaces_cache.get_or_insert_with(|| exportable_surfaces(host));
                 if let Some(info) = infos.get(dev_idx as usize) {
                     let colors = current_colors(info, host, now);
                     let block = serialize_controller(info, &colors, ver);
@@ -505,7 +529,7 @@ impl OrgbConn {
                 // u32 data_size, u16 num_colors, colors.
                 if payload.len() >= 6 {
                     let n = u16le(&payload[4..6]) as usize;
-                    let infos = surfaces_cache.get_or_insert_with(|| host.surfaces());
+                    let infos = surfaces_cache.get_or_insert_with(|| exportable_surfaces(host));
                     self.apply_full(dev_idx, &payload[6..], n, infos, host, now);
                 }
             }
@@ -516,7 +540,7 @@ impl OrgbConn {
                     if zone == 0 {
                         // We expose exactly one zone spanning the surface.
                         let n = u16le(&payload[8..10]) as usize;
-                        let infos = surfaces_cache.get_or_insert_with(|| host.surfaces());
+                        let infos = surfaces_cache.get_or_insert_with(|| exportable_surfaces(host));
                         self.apply_full(dev_idx, &payload[10..], n, infos, host, now);
                     }
                 }
@@ -526,7 +550,7 @@ impl OrgbConn {
                 if payload.len() >= 8 {
                     let idx = u32le(&payload[..4]) as usize;
                     let color = read_color(&payload[4..8]);
-                    let infos = surfaces_cache.get_or_insert_with(|| host.surfaces());
+                    let infos = surfaces_cache.get_or_insert_with(|| exportable_surfaces(host));
                     self.apply_single(dev_idx, idx, color, infos, host, now);
                 }
             }
@@ -653,6 +677,426 @@ fn current_colors(info: &SurfaceInfo, host: &mut dyn HostApi, now: Instant) -> V
         Some(frame) => frame.into_iter().map(|c| c.unwrap_or(Rgb(0, 0, 0))).collect(),
         None => vec![Rgb(0, 0, 0); info.leds],
     }
+}
+
+// ── Client codec (OpenRGB v0..v5 controller data + mode/LED commands) ─────────
+
+const MAX_MODES: usize = 256;
+const MAX_ZONES: usize = 256;
+const MAX_SEGMENTS: usize = 256;
+const MAX_LEDS: usize = 4096;
+const MAX_STR: usize = 4096;
+const MODE_FLAG_HAS_PER_LED_COLOR: u32 = 1 << 5;
+const MODE_COLORS_PER_LED: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteMode {
+    pub name: String,
+    pub value: i32,
+    pub flags: u32,
+    pub speed_min: u32,
+    pub speed_max: u32,
+    pub brightness_min: u32,
+    pub brightness_max: u32,
+    pub colors_min: u32,
+    pub colors_max: u32,
+    pub speed: u32,
+    pub brightness: u32,
+    pub direction: u32,
+    pub color_mode: u32,
+    pub colors: Vec<Rgb>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteController {
+    pub index: u32,
+    pub device_type: i32,
+    pub kind: SurfaceKind,
+    pub name: String,
+    pub vendor: String,
+    pub description: String,
+    pub version: String,
+    pub serial: String,
+    pub location: String,
+    pub active_mode: i32,
+    pub modes: Vec<RemoteMode>,
+    pub grid: Option<crate::api::Grid>,
+    pub leds: usize,
+    pub colors: Vec<Rgb>,
+}
+
+impl RemoteController {
+    #[must_use]
+    pub fn with_index(mut self, index: u32) -> Self {
+        self.index = index;
+        self
+    }
+
+    /// Loop Avoidance Layer 2: recognise Neuron's own exported surfaces so a client
+    /// pointed at another hop (e.g. a downstream bridge) never re-imports them.
+    #[must_use]
+    pub fn is_neuron_echo(&self) -> bool {
+        self.vendor.eq_ignore_ascii_case("Neuron")
+            || self.description == "neuron-host surface"
+            || self.location.starts_with(REMOTE_SURFACE_PREFIX)
+    }
+
+    #[must_use]
+    pub fn surface_key(&self) -> String {
+        let raw = if !self.location.is_empty() {
+            &self.location
+        } else if !self.serial.is_empty() {
+            &self.serial
+        } else {
+            &self.name
+        };
+        let mut slug = String::new();
+        let mut last_dash = false;
+        for ch in raw.chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                last_dash = false;
+            } else if !last_dash && !slug.is_empty() {
+                slug.push('-');
+                last_dash = true;
+            }
+            if slug.len() >= 40 {
+                break;
+            }
+        }
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+        if slug.is_empty() {
+            slug.push_str("dev");
+        }
+        format!("{REMOTE_SURFACE_PREFIX}{}:{slug}", self.index)
+    }
+
+    #[must_use]
+    pub fn to_surface_info(&self) -> SurfaceInfo {
+        SurfaceInfo {
+            key: self.surface_key(),
+            name: self.name.clone(),
+            kind: self.kind,
+            leds: self.leds,
+            grid: self.grid,
+        }
+    }
+
+    #[must_use]
+    pub fn direct_mode_index(&self) -> Option<usize> {
+        self.modes
+            .iter()
+            .position(|m| {
+                m.name.eq_ignore_ascii_case("direct")
+                    && (m.flags & MODE_FLAG_HAS_PER_LED_COLOR) != 0
+            })
+            .or_else(|| {
+                self.modes.iter().position(|m| {
+                    m.name.eq_ignore_ascii_case("direct") || m.name.eq_ignore_ascii_case("custom")
+                })
+            })
+            .or_else(|| {
+                self.modes.iter().position(|m| {
+                    (m.flags & MODE_FLAG_HAS_PER_LED_COLOR) != 0
+                        && m.color_mode == MODE_COLORS_PER_LED
+                })
+            })
+    }
+}
+
+struct R<'a>(&'a [u8]);
+
+impl<'a> R<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (head, tail) = self.0.split_at(n);
+        self.0 = tail;
+        Some(head)
+    }
+    fn u16(&mut self) -> Option<u16> {
+        let b = self.take(2)?;
+        Some(u16::from_le_bytes([b[0], b[1]]))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        let b = self.take(4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn i32(&mut self) -> Option<i32> {
+        let b = self.take(4)?;
+        Some(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn color(&mut self) -> Option<Rgb> {
+        let b = self.take(4)?;
+        Some(Rgb(b[0], b[1], b[2]))
+    }
+    fn str(&mut self) -> Option<String> {
+        let len = usize::from(self.u16()?);
+        if len > MAX_STR {
+            return None;
+        }
+        let raw = self.take(len)?;
+        let trimmed = raw.strip_suffix(&[0]).unwrap_or(raw);
+        let end = trimmed.iter().position(|&b| b == 0).unwrap_or(trimmed.len());
+        Some(String::from_utf8_lossy(&trimmed[..end]).into_owned())
+    }
+}
+
+/// Decode a 16-byte OpenRGB packet header (`"ORGB"`, `dev_idx`, `pkt_id`, `data_len`).
+#[must_use]
+pub fn decode_header(hdr: &[u8; 16]) -> Option<(u32, u32, u32)> {
+    if &hdr[0..4] != MAGIC {
+        return None;
+    }
+    Some((u32le(&hdr[4..8]), u32le(&hdr[8..12]), u32le(&hdr[12..16])))
+}
+
+/// Bounds-checked parser for `REQUEST_CONTROLLER_DATA` payloads across protocol versions `0..=5`.
+#[must_use]
+pub fn parse_controller(buf: &[u8], ver: u32) -> Option<RemoteController> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let data_size = u32le(&buf[0..4]) as usize;
+    if data_size < 4 || data_size > buf.len() {
+        return None;
+    }
+    let mut r = R(&buf[4..data_size]);
+    let device_type = r.i32()?;
+    let kind = surface_kind_from_device_type(device_type);
+    let name = r.str()?;
+    let vendor = if ver >= 1 { r.str()? } else { String::new() };
+    let description = r.str()?;
+    let version = r.str()?;
+    let serial = r.str()?;
+    let location = r.str()?;
+
+    let num_modes = usize::from(r.u16()?);
+    if num_modes > MAX_MODES {
+        return None;
+    }
+    let active_mode = r.i32()?;
+    let mut modes = Vec::with_capacity(num_modes);
+    for _ in 0..num_modes {
+        let m_name = r.str()?;
+        let value = r.i32()?;
+        let flags = r.u32()?;
+        let speed_min = r.u32()?;
+        let speed_max = r.u32()?;
+        let (brightness_min, brightness_max) = if ver >= 3 {
+            (r.u32()?, r.u32()?)
+        } else {
+            (0, 0)
+        };
+        let colors_min = r.u32()?;
+        let colors_max = r.u32()?;
+        let speed = r.u32()?;
+        let brightness = if ver >= 3 { r.u32()? } else { 0 };
+        let direction = r.u32()?;
+        let color_mode = r.u32()?;
+        let num_mode_colors = usize::from(r.u16()?);
+        if num_mode_colors > MAX_LEDS {
+            return None;
+        }
+        let mut m_colors = Vec::with_capacity(num_mode_colors);
+        for _ in 0..num_mode_colors {
+            m_colors.push(r.color()?);
+        }
+        modes.push(RemoteMode {
+            name: m_name,
+            value,
+            flags,
+            speed_min,
+            speed_max,
+            brightness_min,
+            brightness_max,
+            colors_min,
+            colors_max,
+            speed,
+            brightness,
+            direction,
+            color_mode,
+            colors: m_colors,
+        });
+    }
+
+    let num_zones = usize::from(r.u16()?);
+    if num_zones > MAX_ZONES {
+        return None;
+    }
+    let mut first_matrix: Option<(usize, usize)> = None;
+    for z in 0..num_zones {
+        let _z_name = r.str()?;
+        let zone_type = r.i32()?;
+        let _leds_min = r.u32()?;
+        let _leds_max = r.u32()?;
+        let _leds_count = r.u32()?;
+        let matrix_len = usize::from(r.u16()?);
+        let matrix_bytes = r.take(matrix_len)?;
+        if z == 0 && zone_type == 2 && matrix_bytes.len() >= 8 {
+            let rows = u32le(&matrix_bytes[0..4]) as usize;
+            let cols = u32le(&matrix_bytes[4..8]) as usize;
+            if rows > 0 && cols > 0 && rows <= 256 && cols <= 256 {
+                first_matrix = Some((rows, cols));
+            }
+        }
+        if ver >= 4 {
+            let num_segments = usize::from(r.u16()?);
+            if num_segments > MAX_SEGMENTS {
+                return None;
+            }
+            for _ in 0..num_segments {
+                let _seg_name = r.str()?;
+                let _seg_type = r.i32()?;
+                let _start_idx = r.u32()?;
+                let _leds_count = r.u32()?;
+            }
+        }
+        if ver >= 5 {
+            let _zone_flags = r.u32()?;
+        }
+    }
+
+    let num_leds = usize::from(r.u16()?);
+    if num_leds > MAX_LEDS {
+        return None;
+    }
+    for _ in 0..num_leds {
+        let _led_name = r.str()?;
+        let _led_value = r.u32()?;
+    }
+
+    let num_colors = usize::from(r.u16()?);
+    if num_colors > MAX_LEDS {
+        return None;
+    }
+    let mut colors = Vec::with_capacity(num_colors);
+    for _ in 0..num_colors {
+        colors.push(r.color()?);
+    }
+
+    if ver >= 5 {
+        let num_alt_names = usize::from(r.u16()?);
+        if num_alt_names > MAX_LEDS {
+            return None;
+        }
+        for _ in 0..num_alt_names {
+            let _alt = r.str()?;
+        }
+        let _ctrl_flags = r.u32()?;
+    }
+
+    let grid = if num_zones == 1 {
+        first_matrix.and_then(|(rows, cols)| {
+            if rows.checked_mul(cols) == Some(num_leds) {
+                Some(crate::api::Grid { rows, cols })
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    Some(RemoteController {
+        index: 0,
+        device_type,
+        kind,
+        name,
+        vendor,
+        description,
+        version,
+        serial,
+        location,
+        active_mode,
+        modes,
+        grid,
+        leds: num_leds,
+        colors,
+    })
+}
+
+#[must_use]
+pub fn encode_packet(dev_idx: u32, pkt_id: u32, payload: &[u8]) -> Vec<u8> {
+    packet(dev_idx, pkt_id, payload)
+}
+
+#[must_use]
+pub fn encode_protocol_version(ver: u32) -> Vec<u8> {
+    packet(0, ids::REQUEST_PROTOCOL_VERSION, &ver.to_le_bytes())
+}
+
+#[must_use]
+pub fn encode_client_name(name: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(name.len() + 1);
+    payload.extend_from_slice(name.as_bytes());
+    payload.push(0);
+    packet(0, ids::SET_CLIENT_NAME, &payload)
+}
+
+#[must_use]
+pub fn encode_controller_count() -> Vec<u8> {
+    packet(0, ids::REQUEST_CONTROLLER_COUNT, &[])
+}
+
+#[must_use]
+pub fn encode_controller_data(dev_idx: u32, ver: u32) -> Vec<u8> {
+    if ver >= 1 {
+        packet(dev_idx, ids::REQUEST_CONTROLLER_DATA, &ver.to_le_bytes())
+    } else {
+        packet(dev_idx, ids::REQUEST_CONTROLLER_DATA, &[])
+    }
+}
+
+#[must_use]
+pub fn encode_set_custom_mode(dev_idx: u32) -> Vec<u8> {
+    packet(dev_idx, ids::SETCUSTOMMODE, &[])
+}
+
+#[must_use]
+pub fn encode_update_mode(dev_idx: u32, mode_idx: i32, mode: &RemoteMode, ver: u32) -> Vec<u8> {
+    let mut w = W::new();
+    w.i32(mode_idx);
+    w.str(&mode.name);
+    w.i32(mode.value);
+    w.u32(mode.flags);
+    w.u32(mode.speed_min);
+    w.u32(mode.speed_max);
+    if ver >= 3 {
+        w.u32(mode.brightness_min);
+        w.u32(mode.brightness_max);
+    }
+    w.u32(mode.colors_min);
+    w.u32(mode.colors_max);
+    w.u32(mode.speed);
+    if ver >= 3 {
+        w.u32(mode.brightness);
+    }
+    w.u32(mode.direction);
+    w.u32(mode.color_mode);
+    w.u16(mode.colors.len() as u16);
+    for c in &mode.colors {
+        w.color(*c);
+    }
+    let mut payload = Vec::with_capacity(4 + w.0.len());
+    payload.extend_from_slice(&((w.0.len() + 4) as u32).to_le_bytes());
+    payload.extend_from_slice(&w.0);
+    packet(dev_idx, ids::UPDATEMODE, &payload)
+}
+
+#[must_use]
+pub fn encode_update_leds(dev_idx: u32, colors: &[Rgb]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(6 + colors.len() * 4);
+    let data_size = (6 + colors.len() * 4) as u32;
+    payload.extend_from_slice(&data_size.to_le_bytes());
+    payload.extend_from_slice(&(colors.len() as u16).to_le_bytes());
+    for c in colors {
+        payload.extend_from_slice(&[c.0, c.1, c.2, 0]);
+    }
+    packet(dev_idx, ids::UPDATELEDS, &payload)
 }
 
 #[cfg(test)]

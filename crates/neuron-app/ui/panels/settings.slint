@@ -1225,6 +1225,30 @@ export component SettingsPanel inherits VerticalLayout {
                     toggled(v) => { State.set-host-openrgb(v); }
                 }
                 if State.host-enabled : SwitchRow {
+                    label: "openrgb · drive devices";
+                    desc: State.host-openrgb-client-status;
+                    lamp: true;
+                    lamp-lit: State.host-openrgb-client-live;
+                    checked: State.host-openrgb-client;
+                    toggled(v) => { State.set-host-openrgb-client(v); }
+                }
+                if State.host-enabled && State.host-openrgb-client : Block {
+                    label: "openrgb server address";
+                    desc: "external OpenRGB SDK server (default 127.0.0.1:6742)";
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Field {
+                            placeholder: "127.0.0.1:6742";
+                            field-width: 240px;
+                            text: State.host-openrgb-client-addr;
+                            edited(v) => { State.host-openrgb-client-addr = v; }
+                            accepted(v) => { State.set-host-openrgb-client-addr(v); }
+                        }
+                        Button { text: "connect"; primary: true; clicked => { State.set-host-openrgb-client-addr(State.host-openrgb-client-addr); } }
+                        Rectangle {}
+                    }
+                }
+                if State.host-enabled : SwitchRow {
                     label: "obs · scenes & stream";
                     desc: State.host-obs-status;
                     lamp: true;

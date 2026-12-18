@@ -917,6 +917,7 @@ export global State {
     in-out property <bool> host-enabled: false;            // master switch (default OFF — opt-in)
     in-out property <bool> host-chroma: true;              // serve Chroma (games) while enabled
     in-out property <bool> host-openrgb: true;             // serve OpenRGB (tools) while enabled
+    in-out property <bool> host-openrgb-client: false;     // connect OUT to an OpenRGB SDK server
     in-out property <bool> host-obs: false;                // connect OUT to OBS (macros drive scenes)
     // VISITORS — how external paint combines with your lighting (LIGHTING page). Two lanes:
     // CHROMA games + OPENRGB tools, each its own blend/strength/fade. 0 replace, 1 merge, 2 boost,
@@ -969,18 +970,23 @@ export global State {
     callback chroma-lab-forget();
     callback chroma-lab-set-lens(float, float, float);     // hue°, saturation %, brightness %
     in-out property <string> host-obs-password: "";        // obs-websocket Server Password (masked field)
+    in-out property <string> host-openrgb-client-addr: "127.0.0.1:6742";
     in-out property <string> host-chroma-status: "";       // honest per-protocol readout
     in-out property <string> host-openrgb-status: "";
+    in-out property <string> host-openrgb-client-status: "";
     in-out property <string> host-obs-status: "";
     // LIVE lamps — true when that protocol is actually up (port bound / OBS authenticated), so the
     // row lights phosphor the instant it connects. This is the visible "yes, it works" signal.
     in-out property <bool> host-chroma-live: false;
     in-out property <bool> host-openrgb-live: false;
+    in-out property <bool> host-openrgb-client-live: false;
     in-out property <bool> host-obs-live: false;
     in-out property <string> host-devices-line: "";        // "N device(s) on the arbiter"
     callback set-host-enabled(bool);
     callback set-host-chroma(bool);
     callback set-host-openrgb(bool);
+    callback set-host-openrgb-client(bool);
+    callback set-host-openrgb-client-addr(string);
     callback set-host-obs(bool);
     callback set-host-chroma-mode(int);
     callback set-host-chroma-strength(float);

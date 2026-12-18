@@ -280,6 +280,10 @@ pub struct Prefs {
     /// DPI flash target scope: "mouse" (changed mouse only) or "all" (every lit device/surface).
     #[serde(default = "default_dpi_flash_scope")]
     pub dpi_flash_scope: String,
+    #[serde(default)]
+    pub host_openrgb_client: bool,
+    #[serde(default = "default_host_openrgb_client_addr")]
+    pub host_openrgb_client_addr: String,
     /// LIGHTING — the persisted applied effect/layer stack + chosen fps, keyed by device pid (4-digit
     /// hex). Lets each lit board resume its effect across a relaunch. Empty by default; ONLY the
     /// lighting page writes it. Declared LAST: it serialises as `[lighting.<pid>]` sub-tables, and TOML
@@ -339,6 +343,10 @@ fn default_dpi_flash_ms() -> u32 {
 
 fn default_dpi_flash_scope() -> String {
     "mouse".to_string()
+}
+
+fn default_host_openrgb_client_addr() -> String {
+    "127.0.0.1:6742".to_string()
 }
 
 /// Default audio-cue volume — comfortable, not loud.
@@ -482,6 +490,8 @@ impl Default for Prefs {
             dpi_flash_color: default_accent(),
             dpi_flash_ms: default_dpi_flash_ms(),
             dpi_flash_scope: default_dpi_flash_scope(),
+            host_openrgb_client: false,
+            host_openrgb_client_addr: default_host_openrgb_client_addr(),
             lighting: BTreeMap::new(),
         }
     }
@@ -587,6 +597,8 @@ impl Prefs {
         salvage!("dpi_flash_color", dpi_flash_color);
         salvage!("dpi_flash_ms", dpi_flash_ms);
         salvage!("dpi_flash_scope", dpi_flash_scope);
+        salvage!("host_openrgb_client", host_openrgb_client);
+        salvage!("host_openrgb_client_addr", host_openrgb_client_addr);
         // `lighting` is a per-device map — salvage it board-by-board so one corrupt record drops only
         // itself, not every other saved stack.
         if let Some(v) = table.get("lighting") {
@@ -1126,6 +1138,48 @@ pub fn set_host_openrgb(v: bool) -> String {
     p.host_openrgb = v;
     match p.save() {
         Ok(()) => format!("openrgb (tools) {}", if v { "on" } else { "off" }),
+        Err(e) => format!("save failed: {e}"),
+    }
+}
+
+/// Read the `OpenRGB` client connect gate (default OFF; meaningful while connections are open).
+pub fn host_openrgb_client() -> bool {
+    Prefs::load().host_openrgb_client
+}
+
+/// Persist the `OpenRGB` client connect gate, returning a user-facing status line.
+pub fn set_host_openrgb_client(v: bool) -> String {
+    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut p = Prefs::load();
+    p.host_openrgb_client = v;
+    match p.save() {
+        Ok(()) => format!("openrgb client {}", if v { "on" } else { "off" }),
+        Err(e) => format!("save failed: {e}"),
+    }
+}
+
+/// Read the external `OpenRGB` server socket address (defaults to `127.0.0.1:6742`).
+pub fn host_openrgb_client_addr() -> String {
+    let raw = Prefs::load().host_openrgb_client_addr;
+    if raw.trim().is_empty() {
+        default_host_openrgb_client_addr()
+    } else {
+        raw.trim().to_string()
+    }
+}
+
+/// Persist the external `OpenRGB` server address, returning a user-facing status line.
+pub fn set_host_openrgb_client_addr(v: &str) -> String {
+    let addr = if v.trim().is_empty() {
+        default_host_openrgb_client_addr()
+    } else {
+        v.trim().to_string()
+    };
+    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut p = Prefs::load();
+    p.host_openrgb_client_addr = addr.clone();
+    match p.save() {
+        Ok(()) => format!("openrgb client address → {addr}"),
         Err(e) => format!("save failed: {e}"),
     }
 }
@@ -1863,6 +1917,8 @@ mod tests {
             dpi_flash_color: "ff5500".into(),
             dpi_flash_ms: 900,
             dpi_flash_scope: "all".into(),
+            host_openrgb_client: !d.host_openrgb_client,
+            host_openrgb_client_addr: "192.168.1.50:6742".into(),
             lighting: d.lighting.clone(),
         };
         let body = toml::to_string_pretty(&want).unwrap();

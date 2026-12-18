@@ -95,6 +95,7 @@ pub enum LeaseSpec {
 pub trait HostApi {
     /// Declare (or re-declare — idempotent, claims survive) a surface.
     fn declare(&mut self, info: SurfaceInfo);
+    fn undeclare(&mut self, key: &str);
     /// Enumerate declared surfaces, stable order (declaration order).
     fn surfaces(&mut self) -> Vec<SurfaceInfo>;
     /// Issue a fresh, process-unique source id for an adapter session.
@@ -130,6 +131,11 @@ impl HostApi for crate::Kernel {
         } else {
             self.infos.push(info);
         }
+    }
+
+    fn undeclare(&mut self, key: &str) {
+        self.arbiter.undeclare_surface(key);
+        self.infos.retain(|i| i.key != key);
     }
 
     fn surfaces(&mut self) -> Vec<SurfaceInfo> {
@@ -253,5 +259,40 @@ mod tests {
         .unwrap();
         assert!(k.resolve("kbd", now).unwrap()[0].is_some());
         assert!(k.resolve("kbd", now + Duration::from_secs(16)).unwrap()[0].is_none());
+    }
+
+    #[test]
+    fn undeclare_drops_surface_info_and_layers() {
+        use crate::arbiter::{Content, Rgb};
+        use std::time::Instant;
+        let mut k = Kernel::new();
+        let now = Instant::now();
+        k.declare(SurfaceInfo::grid("openrgb-remote:0:dev", "Remote", SurfaceKind::Keyboard, 2, 3));
+        let owner = k.next_source();
+        assert!(k
+            .claim(
+                "openrgb-remote:0:dev",
+                owner,
+                band::SESSION,
+                LeaseSpec::Pinned,
+                Content::Fill(Rgb(5, 6, 7)),
+                now,
+            )
+            .is_some());
+        assert_eq!(k.surfaces().len(), 1);
+
+        k.undeclare("openrgb-remote:0:dev");
+        assert!(k.surfaces().is_empty());
+        assert!(k.resolve("openrgb-remote:0:dev", now).is_none());
+        assert!(k
+            .claim(
+                "openrgb-remote:0:dev",
+                owner,
+                band::SESSION,
+                LeaseSpec::Pinned,
+                Content::Fill(Rgb(1, 2, 3)),
+                now,
+            )
+            .is_none());
     }
 }

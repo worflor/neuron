@@ -47,9 +47,10 @@ use neuron_host::api::{HostApi, LeaseSpec};
 use neuron_host::arbiter::{band, BlendMode, Content, LayerId, SourceId};
 use neuron_host::bridge::{self, Bridge, CompositorContent};
 use neuron_host::bus::Value;
+use neuron_host::adapters::openrgb::REMOTE_SURFACE_PREFIX;
 use neuron_host::net::{
-    ChromaHttpServer, HostLock, ObsCmd, ObsConnection, ObsControl, OrgbServer, CHROMA_ADDR,
-    OBS_ADDR, OPENRGB_ADDR,
+    ChromaHttpServer, HostLock, ObsCmd, ObsConnection, ObsControl, OrgbClientConn, OrgbServer,
+    CHROMA_ADDR, OBS_ADDR, OPENRGB_ADDR,
 };
 use neuron_host::shell::{Host, HostHandle};
 
@@ -76,6 +77,8 @@ struct HostState {
     /// re-pins rather than silently keeping the old band).
     /// Priority band + base layer map.
     base: HashMap<String, BaseLayer>,
+    /// Most recent scene handed to `set_lighting`, mirrored to `openrgb-remote:*` surfaces.
+    last_base_scene: Option<(Vec<LayerDef>, u32, neuron::pattern::TransitionHint)>,
     /// Transient cue layers (band::CUE, owned by `base_owner`) cleared on replace/teardown.
     cue_layers: Vec<LayerId>,
     /// External-paint policy for the CHROMA faces (REST + native SHM), fed by the "chroma games"
@@ -100,6 +103,7 @@ struct HostState {
     // `_host` (the kernel actor). Otherwise the kernel would already be joined
     // and the teardown publish would land on a closed channel.
     orgb: Option<OrgbServer>,
+    orgb_client: Option<OrgbClientConn>,
     chroma: Option<ChromaHttpServer>,
     /// The native Chroma SHM server (games that paint over shared memory) + the bookkeeping for
     /// its fading game layers (see [`ChromaShm`]). Owns the `Global\` objects the game paints; the
@@ -413,6 +417,9 @@ pub struct Status {
     /// when it IS serving, or the host is down. Drives the elevation-vs-generic status branch.
     pub chroma_native_error: Option<String>,
     pub openrgb_serving: bool,
+    pub openrgb_client_live: bool,
+    pub openrgb_client_devices: usize,
+    pub openrgb_client_error: String,
     /// OBS has actually authenticated (vs merely attempting). Drives the
     /// "connected to OBS" vs "connecting" copy.
     pub obs_connected: bool,
@@ -679,7 +686,8 @@ pub fn apply_protocol_prefs() {
         }
         _ => {} // (true, true): already serving — its error was cleared on spawn.
     }
-    match (want_orgb, s.orgb.is_some()) {
+    let was_orgb = s.orgb.is_some();
+    match (want_orgb, was_orgb) {
         (true, false) => {
             s.orgb = OrgbServer::bind_with_policy(
                 OPENRGB_ADDR,
@@ -691,6 +699,20 @@ pub fn apply_protocol_prefs() {
         (false, true) => s.orgb = None,
         _ => {}
     }
+    let orgb_just_bound = !was_orgb && s.orgb.is_some();
+    match (crate::prefs::host_openrgb_client(), s.orgb_client.is_some()) {
+        (true, false) => connect_orgb_client(s),
+        (true, true) if orgb_just_bound => {
+            s.orgb_client = None;
+            prune_remote_base_layers(s);
+            connect_orgb_client(s);
+        }
+        (false, true) => {
+            s.orgb_client = None;
+            prune_remote_base_layers(s);
+        }
+        _ => {}
+    }
     match (crate::prefs::host_obs(), s.obs.is_some()) {
         (true, false) => connect_obs(s),
         (false, true) => {
@@ -699,6 +721,43 @@ pub fn apply_protocol_prefs() {
             neuron::obs_hook::clear_sink();
         }
         _ => {}
+    }
+}
+
+/// Re-establish the OpenRGB client connection against the saved address.
+pub fn reconnect_openrgb_client() {
+    let mut g = guard();
+    let Some(s) = g.as_mut() else { return };
+    if s.orgb_client.is_some() || crate::prefs::host_openrgb_client() {
+        s.orgb_client = None;
+        prune_remote_base_layers(s);
+        if crate::prefs::host_openrgb_client() {
+            connect_orgb_client(s);
+        }
+    }
+}
+
+fn connect_orgb_client(s: &mut HostState) {
+    let addr = crate::prefs::host_openrgb_client_addr();
+    let blocked = s.orgb.as_ref().map(OrgbServer::addr);
+    match OrgbClientConn::start(&addr, blocked, s.handle.clone()) {
+        Ok(conn) => s.orgb_client = Some(conn),
+        Err(err) => eprintln!("neuron-host: OpenRGB client failed to start: {err}"),
+    }
+}
+
+fn prune_remote_base_layers(s: &mut HostState) {
+    let stale: Vec<String> = s
+        .base
+        .keys()
+        .filter(|k| k.starts_with(REMOTE_SURFACE_PREFIX))
+        .cloned()
+        .collect();
+    let mut h = s.handle.clone();
+    for key in stale {
+        if let Some(layer) = s.base.remove(&key).and_then(|old| old.layer) {
+            h.release(layer);
+        }
     }
 }
 
@@ -1228,6 +1287,7 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
         bridge,
         base_owner,
         base: HashMap::new(),
+        last_base_scene: None,
         cue_layers: Vec::new(),
         chroma_policy,
         openrgb_policy,
@@ -1236,12 +1296,16 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
         _host_events: host_events,
         _host: host,
         orgb,
+        orgb_client: None,
         chroma,
         chroma_shm,
         obs: None,
         obs_follow: None,
         _lock: lock,
     };
+    if crate::prefs::host_openrgb_client() {
+        connect_orgb_client(&mut state);
+    }
     if crate::prefs::host_obs() {
         connect_obs(&mut state);
     }
@@ -1415,6 +1479,19 @@ fn status_of(g: Option<&HostState>) -> Status {
                     s.chroma_native_error.clone()
                 },
                 openrgb_serving: s.orgb.is_some(),
+                openrgb_client_live: s
+                    .orgb_client
+                    .as_ref()
+                    .is_some_and(OrgbClientConn::is_connected),
+                openrgb_client_devices: s
+                    .orgb_client
+                    .as_ref()
+                    .map_or(0, OrgbClientConn::device_count),
+                openrgb_client_error: s
+                    .orgb_client
+                    .as_ref()
+                    .map(OrgbClientConn::last_error)
+                    .unwrap_or_default(),
                 obs_connected: s.obs.as_ref().is_some_and(neuron_host::net::ObsConnection::is_connected),
                 obs_scene: obs.scene,
                 obs_streaming: obs.streaming,
@@ -1684,6 +1761,9 @@ pub fn base_scene(pid: u16, unit: &str) -> Option<neuron::pattern::LiveSceneHand
 pub fn set_lighting(pid: u16, unit: &str, defs: Vec<LayerDef>, fps: u32, hint: neuron::pattern::TransitionHint) -> LightingRoute {
     let mut g = guard();
     let Some(s) = g.as_mut() else { return LightingRoute::LocalEligible };
+    s.last_base_scene = Some((defs.clone(), fps, hint));
+    let remote_infos = s.handle.surfaces();
+    sync_remote_base_scenes(s, &remote_infos, true, Instant::now());
     let keys: Vec<String> = surface_keys(&s.bridge, pid, unit);
     if keys.is_empty() { return LightingRoute::LocalEligible; }
     let total = keys.len();
@@ -1779,6 +1859,7 @@ pub fn clear_lighting(pid: u16, unit: &str) {
 pub fn clear_all_lighting() {
     let mut g = guard();
     let Some(s) = g.as_mut() else { return };
+    s.last_base_scene = None;
     let mut h = s.handle.clone();
     for (_key, b) in s.base.drain() {
         if let Some(layer) = b.layer { h.release(layer); }
@@ -1927,6 +2008,8 @@ pub fn heartbeat() {
             s.chroma_native_error = err;
         }
     }
+    let infos = s.handle.surfaces();
+    sync_remote_base_scenes(s, &infos, false, now);
     let mut h = s.handle.clone();
     // Base layers whose kernel claim no longer exists — swept by a rebirth.
     let dead: Vec<String> = s
@@ -1942,8 +2025,20 @@ pub fn heartbeat() {
         // the bridge, so pace carries across the rebirth untouched.
         let Some(mut old) = s.base.remove(&key) else { continue };
         if let Some(layer) = old.layer.take() { h.release(layer); }
-        let Some((rows, cols)) = s.bridge.grid_of(&key) else { s.base.insert(key, old); continue };
-        let Some(pace) = s.bridge.pace(&key) else { s.base.insert(key, old); continue };
+        let (rows, cols, pace) = if key.starts_with(REMOTE_SURFACE_PREFIX) {
+            let Some(info) = infos.iter().find(|i| i.key == key) else { continue };
+            let (r, c) = remote_dims(info);
+            let fps = s
+                .last_base_scene
+                .as_ref()
+                .map_or(30, |(_, f, _)| *f)
+                .clamp(1, neuron::lighting::MAX_STREAM_FPS);
+            (r, c, Arc::new(std::sync::atomic::AtomicU32::new(fps)))
+        } else {
+            let Some((rows, cols)) = s.bridge.grid_of(&key) else { s.base.insert(key, old); continue };
+            let Some(pace) = s.bridge.pace(&key) else { s.base.insert(key, old); continue };
+            (rows, cols, pace)
+        };
         let defs = old.content.handle().desired_definitions().to_vec();
         let mut target = old.content.handle().target().clone();
         target.dimensions = (rows, cols);
@@ -1960,6 +2055,100 @@ pub fn heartbeat() {
     // once no game remains. This is what keeps the SESSION-band game layer inside the arbiter's
     // "session-shaped ⇒ Heartbeat" invariant rather than pinned-forever.
     refresh_chroma_shm(s, now);
+}
+
+fn remote_dims(info: &neuron_host::api::SurfaceInfo) -> (u8, u8) {
+    if let Some(g) = info.grid {
+        return (
+            g.rows.clamp(1, usize::from(u8::MAX)) as u8,
+            g.cols.clamp(1, usize::from(u8::MAX)) as u8,
+        );
+    }
+    let rows = info.leds.div_ceil(usize::from(u8::MAX)).clamp(1, usize::from(u8::MAX));
+    let cols = info.leds.div_ceil(rows).clamp(1, usize::from(u8::MAX));
+    (rows as u8, cols as u8)
+}
+
+fn sync_remote_base_scenes(
+    s: &mut HostState,
+    infos: &[neuron_host::api::SurfaceInfo],
+    force_update: bool,
+    now: Instant,
+) {
+    let stale: Vec<String> = s
+        .base
+        .keys()
+        .filter(|k| k.starts_with(REMOTE_SURFACE_PREFIX) && !infos.iter().any(|i| &i.key == *k))
+        .cloned()
+        .collect();
+    for key in stale {
+        if let Some(layer) = s.base.remove(&key).and_then(|old| old.layer) {
+            s.handle.clone().release(layer);
+        }
+    }
+    let Some((defs, fps, hint)) = s.last_base_scene.clone() else {
+        return;
+    };
+    let want_band = if crate::prefs::host_base_always_wins() {
+        band::OVERRIDE
+    } else {
+        band::BASE
+    };
+    let pace_fps = fps.clamp(1, neuron::lighting::MAX_STREAM_FPS);
+    let mut h = s.handle.clone();
+    for info in infos
+        .iter()
+        .filter(|i| i.key.starts_with(REMOTE_SURFACE_PREFIX) && i.leds > 0)
+    {
+        if let Some(existing) = s.base.get(&info.key) {
+            if existing.band == want_band && existing.content.healthy() {
+                if force_update {
+                    if let Err(error) = existing.content.update_scene(defs.clone(), hint) {
+                        eprintln!("neuron-host: remote scene rejected for {}: {error}", info.key);
+                    }
+                }
+                continue;
+            }
+        }
+        let (rows, cols) = remote_dims(info);
+        let target = neuron::pattern::SurfaceIdentity {
+            pid: 0,
+            unit: info.key.clone(),
+            plane: info.key.clone(),
+            dimensions: (rows, cols),
+        };
+        let pace = Arc::new(std::sync::atomic::AtomicU32::new(pace_fps));
+        let live = match CompositorContent::new_bound(defs.clone(), target, pace) {
+            Ok(live) => live,
+            Err(error) => {
+                eprintln!(
+                    "neuron-host: invalid remote scene for {}: {error:?}",
+                    info.key
+                );
+                continue;
+            }
+        };
+        if let Some(layer) = s.base.remove(&info.key).and_then(|old| old.layer) {
+            h.release(layer);
+        }
+        let content = Content::Live(Box::new(live.clone()));
+        let layer = h.claim(
+            &info.key,
+            s.base_owner,
+            want_band,
+            LeaseSpec::Pinned,
+            content,
+            now,
+        );
+        s.base.insert(
+            info.key.clone(),
+            BaseLayer {
+                layer,
+                band: want_band,
+                content: live,
+            },
+        );
+    }
 }
 
 #[cfg(test)]

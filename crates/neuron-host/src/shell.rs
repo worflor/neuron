@@ -50,6 +50,7 @@ pub const SWEEP_PERIOD: Duration = Duration::from_millis(250);
 
 pub enum Cmd {
     Declare { info: SurfaceInfo },
+    Undeclare { key: String },
     Surfaces { reply: Sender<Vec<SurfaceInfo>> },
     NextSource { reply: Sender<SourceId> },
     Claim {
@@ -186,6 +187,9 @@ impl HostHandle {
 impl HostApi for HostHandle {
     fn declare(&mut self, info: SurfaceInfo) {
         let _ = self.tx.send(Cmd::Declare { info });
+    }
+    fn undeclare(&mut self, key: &str) {
+        let _ = self.tx.send(Cmd::Undeclare { key: key.to_string() });
     }
 
     fn surfaces(&mut self) -> Vec<SurfaceInfo> {
@@ -342,6 +346,10 @@ fn apply(kernel: &mut Kernel, seed: &mut Vec<SurfaceInfo>, cmd: Cmd) {
                 seed.push(info.clone());
             }
             kernel.declare(info);
+        }
+        Cmd::Undeclare { key } => {
+            seed.retain(|i| i.key != key);
+            kernel.undeclare(&key);
         }
         Cmd::Surfaces { reply } => {
             let _ = reply.send(kernel.surfaces());

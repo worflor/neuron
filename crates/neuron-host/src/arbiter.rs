@@ -686,6 +686,11 @@ impl Arbiter {
             .or_insert(Surface { leds, layers: Vec::new() });
     }
 
+    /// Remove a previously declared surface and drop all layers attached to it.
+    pub fn undeclare_surface(&mut self, key: &str) -> bool {
+        self.surfaces.remove(key).is_some()
+    }
+
     #[must_use]
     pub fn surface_leds(&self, key: &str) -> Option<usize> {
         self.surfaces.get(key).map(|s| s.leds)
