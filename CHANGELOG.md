@@ -1,20 +1,23 @@
 # changelog
 
-## unreleased
+## 0.2.4 · 2026-12-18
+plays nice with more. neuron can now drive an external OpenRGB server, flash a colour cue when your DPI changes, learn the wired Basilisk V3, and keep wireless mice, Logitech, and QMK/VIA boards behaving properly.
+![hand-drawn release art titled "Neuron wow!!" with an amazed stick figure labelled "You" next to a smug thumbs-up neuron cube](docs/media/release-v0.2.4-wow.jpg)
 
 ### new
-- **Razer Basilisk V3 (wired, `0x0099`) auto-synthesis.** mouse-atlas-backed synthesis produces `1x11` underglow on `if3` (`000C/0001`), aligns whole-device `0x00` lighting effects/frames (`spectrum = 0x03`, `wave = 0x04`) while preserving proven `0x04` brightness (`mock-tested`; unverified on real Basilisk V3 hardware). (#40)
-- **DPI flash colour cue.** temporary colour flash when switching DPI stages (stage-mapped, custom colour, or rainbow cycle, scoped to the active mouse or all lit surfaces, configured inline under `DEVICE`). (#38)
-- **OpenRGB SDK client mode (`openrgb · drive devices`).** connects from `SYSTEM → CONNECTIONS` to an external OpenRGB SDK server (`127.0.0.1:6742` by default), switches devices to Direct/Custom mode, mirrors Neuron's lighting onto `openrgb-remote:*` surfaces with hotplug tracking and 3-layer loop avoidance (`mock-server` tested; unverified against live external OpenRGB hardware). (#9)
-- **profile lift-off distance (`lod`).** saved profiles (including `neuron profile save --lod`) and `feel-intent.toml` preserve sensor lift-off distance across `profile set`/`save`/`apply` and wake reasserts. (#38)
+- **OpenRGB client mode.** connect from `SYSTEM → CONNECTIONS` to an external OpenRGB server to mirror neuron's lighting onto other brands' devices, with hotplug tracking and loop protection (not yet run against a live external OpenRGB server). (#9)
+- **DPI flash.** flash your mouse — or all lit devices — when you step DPI stages, using per-stage colours, a fixed colour, or a rainbow cycle under `DEVICE`. (#38)
+- **Razer Basilisk V3 (wired).** learned from the mouse atlas with 11-zone underglow, whole-device effects, and brightness (not yet run on a real one). (#40)
+- **lift-off distance in profiles.** save and restore mouse lift-off distance with your profiles (`profile set`, `profile save --lod`) and across sleep/wake. (#38)
 
 ### fixed
-- **press-to-bind capture, HyperShift Left Click, and Basilisk V3 X HyperSpeed buttons.** switched Windows capture to shared Raw Input fan-out so wireless/dongle mice don't miss presses, enabled HyperShift-only Left Click remaps, added `0x52`/`0x50`/`0x57` binds and HID watch reports, added `0x0B/0x8B` lift-off read/verify fallback when `0x0B/0x85` returns zero, refreshed device cards after profile switches, unified Windows `AppUserModelID` (`WofloLabs.Neuron`), and protected existing Start Menu shortcuts for portable and secondary copies. (#38, #35)
-- **lighting host and feel-intent durability.** `HidSink` drops dead handles on Razer `Sent::Lost`, releases non-Razer custody on errors and drop, clears `heal_pending` on non-Razer paths, sizes `HealPolicy` quiet sweeps per device/transport, kernel `HostApi` supports surface `undeclare`, and `feel_intent` serializes concurrent `feel-intent.toml` updates. (#4, #11)
-- **Logitech HID++, QMK/VIA, and Razer auto-adoption hardening.** keeps stale auto-defs loaded offline until a live replacement probe succeeds, validates Razer/HID++/VIA reply echoes and brightness convergence (`scale8` ceiling + drift rejection), qualifies HID++ pipes by descriptor report IDs (`0x11` output, `0x10`/`0x11`/`0x12` input up to 256 B), zero-pads short Windows output reports, probes battery as `0x1004` (single-bit coarse fallback) → `0x1000` → `0x1001` (Solaar voltage curve) and DPI as `0x2202` → `0x2201`, and maps ISO/`RGUI` HID usages (`0x32`, `0x64`, `0xE7`) (`mock/unit-tested`; unverified on Logitech/VIA/Basilisk V3 hardware). (#2, #40)
+- **wireless mice and capture.** press-to-bind now catches wireless/dongle mouse buttons reliably, HyperShift can remap Left Click without hijacking normal clicks, DPI and scroll buttons bind properly, Basilisk V3 X HyperSpeed recovers cleanly from modern standby, and device cards refresh on profile switches. (#38, #35)
+- **lighting reliability.** dropped devices recover cleanly instead of getting stuck, non-Razer devices restore their prior state when released, and concurrent feel settings no longer race each other. (#4, #11)
+- **Logitech, QMK/VIA, and auto-adoption.** sleeping devices keep their learned files instead of disappearing until they wake and re-probe, Logitech HID++ reads 64-byte and battery-voltage devices more accurately, VIA brightness checks handle QMK rounding cleanly, and ISO and Right Win keys map to the right cells (not yet run on real Logitech or VIA hardware). (#2, #40)
+- **Windows shortcuts.** the app, installer, and updater share one Windows app identity, and portable or secondary copies no longer overwrite an existing Start Menu shortcut. (#38)
 
 ### thanks
-thanks to @KaaaooS (#40) for reporting Razer Basilisk V3 compatibility and device details, and to @bettmitkasten-cell (#38) for follow-up Basilisk V3 X HyperSpeed feedback and wake verification.
+thanks to @KaaaooS (#40) for the Razer Basilisk V3 report and device details, and to @bettmitkasten-cell (#38, #35) for Basilisk V3 X HyperSpeed reports, captures, and wake confirmation.
 
 ## 0.2.3 · 2026-12-13
 waking back up. the Basilisk V3 X HyperSpeed keeps its binds after it sleeps now, from neuron's first outside pull request.
