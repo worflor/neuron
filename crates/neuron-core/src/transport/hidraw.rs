@@ -234,6 +234,20 @@ fn usb_product_string(canonical_hidraw_path: &Path) -> Option<String> {
     None
 }
 
+fn usb_serial_string(canonical_hidraw_path: &Path) -> Option<String> {
+    let mut dir = canonical_hidraw_path.to_path_buf();
+    for _ in 0..8 {
+        dir = dir.parent()?.to_path_buf();
+        if let Ok(s) = std::fs::read_to_string(dir.join("serial")) {
+            let s = s.trim();
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Enumerate every present `/dev/hidrawN` interface, emitting one [`HidDeviceInfo`] per top-level
 /// Application collection its report descriptor declares. `/sys/class/hidraw/*/device/uevent` and
 /// `report_descriptor` are both world-readable, so this needs no `/dev` permissions — only opening
@@ -297,6 +311,95 @@ fn enumerate_in(class_root: &Path) -> Result<Vec<HidDeviceInfo>> {
                 product: product.clone(),
             });
         }
+    }
+    Ok(out)
+}
+
+/// Enumerate live Linux `/sys/class/hidraw` endpoints enriched with `HID_ID` bus type,
+/// `HID_UNIQ` / USB `serial`, compiled USB HID 1.11 report maps, and `/sys/class/power_supply`
+/// battery correlation for direct consumption by [`crate::router::UniversalDeviceRouter`].
+pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
+    enumerate_candidates_in(Path::new("/sys/class/hidraw"), Path::new("/sys/class/power_supply"))
+}
+
+/// Testable sysfs walk backing [`enumerate_candidates`] over arbitrary hidraw and power_supply roots.
+pub fn enumerate_candidates_in(
+    hidraw_root: &Path,
+    power_supply_root: &Path,
+) -> Result<Vec<crate::router::CandidateEndpoint>> {
+    use crate::ble_hid::{
+        find_power_supply_battery_for_uniq, parse_hid_uevent, HidBusType, TransportLink,
+    };
+    use crate::router::CandidateEndpoint;
+    use crate::transport::hid_schema::CompiledReportMap;
+
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(hidraw_root) else {
+        return Ok(out);
+    };
+    for entry in entries.flatten() {
+        let device_dir = entry.path().join("device");
+        let Ok(uevent_raw) = std::fs::read_to_string(device_dir.join("uevent")) else {
+            continue;
+        };
+        let Some(uevent) = parse_hid_uevent(&uevent_raw) else {
+            continue;
+        };
+        if !matches!(uevent.bus, HidBusType::Usb | HidBusType::Bluetooth | HidBusType::I2c) {
+            continue;
+        }
+        let Ok(desc_bytes) = std::fs::read(device_dir.join("report_descriptor")) else {
+            continue;
+        };
+        let Ok(canonical) = std::fs::canonicalize(entry.path()) else {
+            continue;
+        };
+        let canonical_str = canonical.to_string_lossy().into_owned();
+        let name = if uevent.bus == HidBusType::Bluetooth {
+            (!uevent.name.is_empty()).then_some(uevent.name.clone())
+        } else {
+            usb_product_string(&canonical)
+                .or_else(|| (!uevent.name.is_empty()).then_some(uevent.name.clone()))
+        };
+        let (serial, bt_mac) = match uevent.bus {
+            HidBusType::Bluetooth => (
+                None,
+                (!uevent.uniq.is_empty()).then_some(uevent.uniq.clone()),
+            ),
+            HidBusType::Usb => (
+                usb_serial_string(&canonical)
+                    .or_else(|| (!uevent.uniq.is_empty()).then_some(uevent.uniq.clone())),
+                None,
+            ),
+            _ => ((!uevent.uniq.is_empty()).then_some(uevent.uniq.clone()), None),
+        };
+        let os_battery = if !uevent.uniq.is_empty() {
+            find_power_supply_battery_for_uniq(power_supply_root, &uevent.uniq)
+        } else {
+            None
+        };
+        let feature_len = hid_descriptor::parse(&desc_bytes)
+            .into_iter()
+            .map(|c| c.feature_len)
+            .max()
+            .unwrap_or(0);
+        let report_map = CompiledReportMap::from_descriptor(&desc_bytes);
+
+        out.push(CandidateEndpoint {
+            link: TransportLink {
+                kind: uevent.bus.to_transport_kind(),
+                os_unit_key: canonical_str,
+                vid: uevent.vid,
+                pid: uevent.pid,
+                serial,
+                bt_mac,
+                pnp_id: None,
+                os_battery,
+            },
+            name,
+            report_map: Some(report_map),
+            feature_len,
+        });
     }
     Ok(out)
 }

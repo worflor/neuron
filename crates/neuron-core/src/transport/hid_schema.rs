@@ -176,6 +176,22 @@ impl BitField {
             frac as f32
         }
     }
+
+    /// Convert a logical report value into physical units per USB HID 1.11 §6.2.2.7:
+    /// `physical = (physical_min + (v - logical_min) * (physical_max - physical_min) / (logical_max - logical_min)) * 10^unit_exponent`.
+    /// Returns `None` if `physical_min == physical_max` or `logical_max <= logical_min`.
+    #[must_use]
+    pub fn to_physical(&self, value: i32) -> Option<f64> {
+        if self.physical_min == self.physical_max || self.logical_max <= self.logical_min {
+            return None;
+        }
+        let v = if self.signed { i64::from(value) } else { i64::from(value as u32) };
+        let l_span = (self.logical_max - self.logical_min) as f64;
+        let p_span = (self.physical_max - self.physical_min) as f64;
+        let base = (self.physical_min as f64) + ((v - self.logical_min) as f64) * (p_span / l_span);
+        let scaled = base * 10.0_f64.powi(i32::from(self.unit_exponent));
+        scaled.is_finite().then_some(scaled)
+    }
 }
 
 /// Decoded live field emitted by [`CompiledReportMap::decode_input`].

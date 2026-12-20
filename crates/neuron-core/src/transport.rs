@@ -780,6 +780,9 @@ mod windows_hid;
 #[cfg(target_os = "linux")]
 mod hidraw;
 
+#[cfg(target_os = "linux")]
+pub use hidraw::{enumerate_candidates, enumerate_candidates_in};
+
 // Compiled on every platform — see the module doc for why (its tests should run in Windows CI
 // too, since the byte-level parsing logic has no OS dependency). Its only production caller is
 // `hidraw.rs`, so a non-Linux build has nothing that calls `parse` outside `#[cfg(test)]` — expected,

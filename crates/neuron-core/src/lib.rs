@@ -80,6 +80,7 @@ pub mod gwyph;
 pub mod ble_hid;
 pub mod facet;
 pub mod router;
+pub mod haptics_universal;
 pub mod hidpp;
 pub mod lamparray;
 pub mod via;

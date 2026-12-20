@@ -1354,3 +1354,174 @@ proptest! {
         prop_assert_eq!(buf[total_len - 1], before[total_len - 1]);
     }
 }
+
+// ── Layer 3: Cross-Platform HUTRR 63 Haptics, Physical Unit Scaling & Linux Sysfs Routing ───
+
+#[test]
+fn hutrr63_simple_haptics_controller_discovers_encodes_and_stops_without_vid_pid() {
+    use neuron::facet::CapabilityBackend;
+    use neuron::haptics_universal::{HapticsCommand, SimpleHapticsController};
+    use neuron::transport::hid_schema::CompiledReportMap;
+
+    const HAPTICS_DESC: &[u8] = &[
+        0x05, 0x0E, // Usage Page (Haptics)
+        0x09, 0x01, // Usage (Simple Haptic Controller)
+        0xA1, 0x01, // Collection (Application)
+        0x85, 0x04, //   Report ID (4)
+        0x15, 0x00, //   Logical Minimum (0)
+        0x26, 0xFF, 0x7F, // Logical Maximum (32767)
+        0x75, 0x10, //   Report Size (16)
+        0x95, 0x01, //   Report Count (1)
+        0x09, 0x21, //   Usage (Manual Trigger)
+        0x91, 0x02, //   Output (Data, Var, Abs)
+        0x25, 0x64, //   Logical Maximum (100)
+        0x75, 0x08, //   Report Size (8)
+        0x95, 0x02, //   Report Count (2)
+        0x09, 0x23, //   Usage (Intensity)
+        0x09, 0x24, //   Usage (Repeat Count)
+        0x91, 0x02, //   Output (Data, Var, Abs)
+        0x26, 0xFF, 0x7F, // Logical Maximum (32767)
+        0x75, 0x10, //   Report Size (16)
+        0x95, 0x02, //   Report Count (2)
+        0x09, 0x25, //   Usage (Retrigger Period)
+        0x09, 0x28, //   Usage (Waveform Cutoff Time)
+        0x91, 0x02, //   Output (Data, Var, Abs)
+        0xC0,
+    ];
+
+    struct RecordingTransport(Mutex<Vec<Vec<u8>>>);
+    impl Transport for RecordingTransport {
+        fn set_feature(&self, _: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        fn get_feature(&self, _: &mut [u8]) -> anyhow::Result<usize> { Ok(0) }
+        fn write_output(&self, data: &[u8]) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push(data.to_vec());
+            Ok(())
+        }
+        fn read_input(&self, _: &mut [u8], _: u32) -> anyhow::Result<usize> { Ok(0) }
+    }
+
+    let map = CompiledReportMap::from_descriptor(HAPTICS_DESC);
+    let ctrl = SimpleHapticsController::discover(&map, Some("Haptic Touchpad".into()))
+        .expect("must discover HUTRR 63 ManualTrigger");
+    assert_eq!(ctrl.report_id, 4);
+    assert!(ctrl.has_intensity && ctrl.has_repeat_group);
+    let desc = ctrl.describe();
+    assert_eq!(desc.dialect, "hid-haptics");
+    assert!(desc.capabilities.contains(&"haptics-repeat"));
+
+    let rec = RecordingTransport(Mutex::new(Vec::new()));
+    ctrl.send_trigger(
+        &rec,
+        HapticsCommand {
+            waveform_ordinal: 3, // Click
+            intensity_pct: 120,  // clamped to 100
+            repeat_count: 1,
+            retrigger_period_ms: 40,
+            cutoff_ms: 500,
+        },
+    )
+    .expect("send_trigger");
+    ctrl.stop(&rec).expect("stop");
+
+    let frames = rec.0.lock().unwrap().clone();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0], vec![0x04, 0x03, 0x00, 100, 1, 40, 0, 0xF4, 0x01]);
+    assert_eq!(frames[1], vec![0x04, 0x02, 0x00, 0, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn hid_physical_unit_conversion_scales_logical_to_si_with_signed_exponent() {
+    use neuron::transport::hid_schema::CompiledReportMap;
+
+    // 10-bit touchpad X axis: Logical 0..=1000, Physical 0..=10000, Unit Exponent -2 (10^-2 cm = 0.1 mm -> 0..=100 cm)
+    const TOUCHPAD_DESC: &[u8] = &[
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,
+        0x09, 0x30,
+        0x15, 0x00, 0x26, 0xE8, 0x03, // Logical 0..=1000
+        0x35, 0x00, 0x46, 0x10, 0x27, // Physical 0..=10000
+        0x55, 0x0E,                   // Unit Exponent = -2 (4-bit signed 0xE)
+        0x65, 0x11,                   // Unit = SI Linear (cm)
+        0x75, 0x10, 0x95, 0x01, 0x81, 0x02,
+        0xC0,
+    ];
+    let map = CompiledReportMap::from_descriptor(TOUCHPAD_DESC);
+    let field = &map.input_fields_for(0)[0];
+    assert_eq!(field.unit_exponent, -2);
+    assert!((field.to_physical(0).unwrap() - 0.0).abs() < 1e-9);
+    assert!((field.to_physical(500).unwrap() - 50.0).abs() < 1e-9);
+    assert!((field.to_physical(1000).unwrap() - 100.0).abs() < 1e-9);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_sysfs_enumerate_candidates_feeds_universal_router_end_to_end() {
+    use neuron::ble_hid::TransportLinkKind;
+    use neuron::router::{DescriptorProbeHint, UniversalDeviceRouter};
+    use neuron::transport::enumerate_candidates_in;
+
+    const HIDPP_DESC: &[u8] = &[
+        0x06, 0x00, 0xFF, 0x09, 0x02, 0xA1, 0x01,
+        0x85, 0x11, 0x75, 0x08, 0x95, 0x13, 0x81, 0x02, 0x91, 0x02,
+        0xC0,
+    ];
+
+    let root = std::env::temp_dir().join(format!("neuron_sysfs_router_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let hidraw_root = root.join("class/hidraw");
+    let ps_root = root.join("class/power_supply");
+
+    // USB interface with serial "SN-LOGI-99"
+    let usb_dev = root.join("devices/usb1/1-1");
+    let usb_hr = usb_dev.join("1-1:1.0/hidraw/hidraw0");
+    std::fs::create_dir_all(usb_hr.join("device")).unwrap();
+    std::fs::write(usb_dev.join("product"), "MX Master 3S\n").unwrap();
+    std::fs::write(usb_dev.join("serial"), "SN-LOGI-99\n").unwrap();
+    std::fs::write(
+        usb_hr.join("device/uevent"),
+        "HID_ID=0003:0000046D:0000C099\nHID_NAME=MX Master 3S\nHID_PHYS=usb-0000:00:14.0-1/input0\nHID_UNIQ=SN-LOGI-99\n",
+    )
+    .unwrap();
+    std::fs::write(usb_hr.join("device/report_descriptor"), HIDPP_DESC).unwrap();
+
+    // Bluetooth interface with BT MAC + matching /sys/class/power_supply battery
+    let bt_hr = root.join("devices/virtual/hidraw/hidraw1");
+    std::fs::create_dir_all(bt_hr.join("device")).unwrap();
+    std::fs::write(
+        bt_hr.join("device/uevent"),
+        "HID_ID=0005:0000046D:0000B034\nHID_NAME=MX Master 3S BT\nHID_PHYS=aa:bb\nHID_UNIQ=AA:BB:CC:DD:EE:99\n",
+    )
+    .unwrap();
+    std::fs::write(bt_hr.join("device/report_descriptor"), HIDPP_DESC).unwrap();
+
+    std::fs::create_dir_all(&hidraw_root).unwrap();
+    std::os::unix::fs::symlink(&usb_hr, hidraw_root.join("hidraw0")).unwrap();
+    std::os::unix::fs::symlink(&bt_hr, hidraw_root.join("hidraw1")).unwrap();
+
+    let ps_dir = ps_root.join("hid-aa:bb:cc:dd:ee:99-battery-0");
+    std::fs::create_dir_all(&ps_dir).unwrap();
+    std::fs::write(ps_dir.join("capacity"), "64\n").unwrap();
+    std::fs::write(ps_dir.join("status"), "Charging\n").unwrap();
+
+    let candidates = enumerate_candidates_in(&hidraw_root, &ps_root).expect("enumerate");
+    assert_eq!(candidates.len(), 2);
+
+    let routed = UniversalDeviceRouter::route(&candidates, |_, _| None);
+    assert_eq!(routed.len(), 2);
+    let bt = routed
+        .iter()
+        .find(|d| d.unit.active_link.kind == TransportLinkKind::Bluetooth)
+        .expect("bt device");
+    assert!(bt.hints.contains(&DescriptorProbeHint::Hidpp20));
+    let batt = bt.backend.read_battery().expect("sysfs battery fallback");
+    assert_eq!(batt.percent, 64);
+    assert!(batt.charging);
+
+    let usb = routed
+        .iter()
+        .find(|d| d.unit.active_link.kind == TransportLinkKind::WiredUsb)
+        .expect("usb device");
+    assert_eq!(usb.unit.canonical_key, "serial:sn-logi-99");
+    assert!(usb.hints.contains(&DescriptorProbeHint::Hidpp20));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
