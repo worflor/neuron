@@ -967,8 +967,8 @@ pub fn probe_vial(t: &dyn Transport) -> Option<VialInfo> {
 
     let def_size = ask_vial_raw(t, VIAL_GET_SIZE, &[])
         .map_or(0, |r| u32::from_le_bytes([r[0], r[1], r[2], r[3]]));
-    let (unlocked, unlock_in_progress) = match ask_vial_raw(t, VIAL_GET_UNLOCK_STATUS, &[]) {
-        Some(r) => (Some(r[0] != 0), Some(r[1] != 0)),
+    let (unlocked, unlock_in_progress) = match vial_get_unlock_status(t) {
+        Some(u) => (Some(u.unlocked), Some(u.in_progress)),
         None => (None, None),
     };
     let layer_count = match ask(t, CMD_GET_LAYER_COUNT, &[]) {
@@ -1013,6 +1013,71 @@ pub fn vial_get_encoder(t: &dyn Transport, layer: u8, idx: u8) -> Option<(u16, u
     let cw = u16::from_be_bytes([r[0], r[1]]);
     let ccw = u16::from_be_bytes([r[2], r[3]]);
     Some((cw, ccw))
+}
+
+
+/// Verified XZ container magic bytes (`FORMAT_XZ`) produced by `vial_generate_definition.py`.
+pub const VIAL_XZ_MAGIC: [u8; 6] = [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00];
+const VIAL_DYNAMIC_ENTRY_OP: u8 = 0x0D;
+const VIAL_DYNAMIC_GET_COUNTS: u8 = 0x00;
+
+/// Returns `true` if `bytes` begins with the standard XZ container header (`FD 37 7A 58 5A 00`).
+#[must_use]
+pub fn is_valid_xz_header(bytes: &[u8]) -> bool {
+    bytes.len() >= VIAL_XZ_MAGIC.len() && bytes[..VIAL_XZ_MAGIC.len()] == VIAL_XZ_MAGIC
+}
+
+/// Decoded `0xFE/0x05` (`vial_get_unlock_status`) reply including required `(row, col)` hold keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VialUnlockStatus {
+    pub unlocked: bool,
+    pub in_progress: bool,
+    pub keys: Vec<(u8, u8)>,
+}
+
+/// Query Vial unlock state and required matrix hold keys (`0xFE/0x05`).
+/// Rejects non-boolean status bytes (`> 1`, e.g. `0xFF` fill) fail-closed.
+pub fn vial_get_unlock_status(t: &dyn Transport) -> Option<VialUnlockStatus> {
+    let r = ask_vial_raw(t, VIAL_GET_UNLOCK_STATUS, &[])?;
+    if r[0] > 1 || r[1] > 1 {
+        return None;
+    }
+    let mut keys = Vec::new();
+    for pair in r[2..30].chunks_exact(2) {
+        if pair[0] == 0xFF && pair[1] == 0xFF {
+            break;
+        }
+        keys.push((pair[0], pair[1]));
+    }
+    Some(VialUnlockStatus {
+        unlocked: r[0] == 1,
+        in_progress: r[1] == 1,
+        keys,
+    })
+}
+
+/// Decoded `0xFE/0x0D/0x00` (`dynamic_vial_get_number_of_entries`) capability counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VialDynamicCounts {
+    pub tap_dance: u8,
+    pub combo: u8,
+    pub key_override: u8,
+    pub alt_repeat_key: u8,
+    pub caps_word: bool,
+    pub layer_lock: bool,
+}
+
+/// Query dynamic Vial feature entry counts (`0xFE/0x0D/0x00`).
+pub fn vial_get_dynamic_counts(t: &dyn Transport) -> Option<VialDynamicCounts> {
+    let r = ask_vial_raw(t, VIAL_DYNAMIC_ENTRY_OP, &[VIAL_DYNAMIC_GET_COUNTS])?;
+    Some(VialDynamicCounts {
+        tap_dance: r[0],
+        combo: r[1],
+        key_override: r[2],
+        alt_repeat_key: r[3],
+        caps_word: (r[31] & 0x01) != 0,
+        layer_lock: (r[31] & 0x02) != 0,
+    })
 }
 
 /// Protocol-agnostic [`crate::facet::CapabilityBackend`] adapter over a VIA / Vial keyboard.

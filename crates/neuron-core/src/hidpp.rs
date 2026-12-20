@@ -1290,6 +1290,8 @@ pub const FEATURE_PERSISTENT_REMAP: u16 = 0x1C00;
 pub const FEATURE_SUPERSTRIKE_TUNING: u16 = 0x1B0C;
 pub const FEATURE_WIRELESS_STATUS: u16 = 0x1D4B;
 pub const FEATURE_CHANGE_HOST: u16 = 0x1814;
+pub const FEATURE_HOSTS_INFO: u16 = 0x1815;
+pub const FEATURE_HIRES_WHEEL: u16 = 0x2121;
 
 const FN_FEATURE_SET_COUNT: u8 = 0x00;
 const FN_FEATURE_SET_ID: u8 = 0x01;
@@ -1657,6 +1659,596 @@ impl crate::facet::CapabilityBackend for HidppBackend<'_> {
 
     fn write_polling_hz(&self, hz: u16) -> Result<u16> {
         write_report_rate_hz(self.transport, self.index, &self.features, hz)
+    }
+}
+
+
+
+// ── Next-tier HID++ 2.0 Features (0x1B04, 0x2110/0x2111, 0x2121, 0x1814/0x1815) ─────────────
+
+/// `0x1B04` (`ReprogControlsV4`) Control ID descriptor returned by `getCidInfo` (`fn 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CidInfo {
+    pub cid: u16,
+    pub tid: u16,
+    pub flags1: u8,
+    pub pos: u8,
+    pub group: u8,
+    pub gmask: u8,
+    pub flags2: u8,
+}
+
+impl CidInfo {
+    pub fn can_reprogram(&self) -> bool { (self.flags1 & 0x10) != 0 }
+    pub fn can_divert(&self) -> bool { (self.flags1 & 0x20) != 0 }
+    pub fn can_persist(&self) -> bool { (self.flags1 & 0x40) != 0 }
+    pub fn is_virtual(&self) -> bool { (self.flags1 & 0x80) != 0 }
+    pub fn can_raw_xy(&self) -> bool { (self.flags2 & 0x01) != 0 }
+}
+
+/// Current reporting state for one CID from `0x1B04` `getCidReporting` (`fn 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CidReporting {
+    pub cid: u16,
+    pub divert: bool,
+    pub persist: bool,
+    pub raw_xy: bool,
+    pub force_raw_xy: bool,
+    pub remap: u16,
+}
+
+/// Partial update for `0x1B04` `setCidReporting` (`fn 3`). Only `Some(..)` fields set their
+/// corresponding `*valid` mask bit (`dvalid`/`pvalid`/`rvalid`); byte `[5]` is intentionally
+/// omitted for firmware compatibility with older Logitech receivers/mice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CidReportingPatch {
+    pub divert: Option<bool>,
+    pub persist: Option<bool>,
+    pub raw_xy: Option<bool>,
+    pub remap: Option<u16>,
+}
+
+pub fn read_cid_count(t: &dyn Transport, index: u8, table: &FeatureTable) -> Option<u8> {
+    let fidx = table.index_of(FEATURE_REPROG_CONTROLS_V4)?;
+    let r = call(t, index, fidx, 0x00, &[]).ok()?;
+    Some(r[0])
+}
+
+pub fn read_cid_info(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+    slot: u8,
+) -> Option<CidInfo> {
+    let fidx = table.index_of(FEATURE_REPROG_CONTROLS_V4)?;
+    let r = call(t, index, fidx, 0x01, &[slot]).ok()?;
+    if r.len() < 9 {
+        return None;
+    }
+    Some(CidInfo {
+        cid: u16::from_be_bytes([r[0], r[1]]),
+        tid: u16::from_be_bytes([r[2], r[3]]),
+        flags1: r[4],
+        pos: r[5],
+        group: r[6],
+        gmask: r[7],
+        flags2: r[8],
+    })
+}
+
+pub fn read_cid_reporting(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+    cid: u16,
+) -> Option<CidReporting> {
+    let fidx = table.index_of(FEATURE_REPROG_CONTROLS_V4)?;
+    let [hi, lo] = cid.to_be_bytes();
+    let r = call(t, index, fidx, 0x02, &[hi, lo]).ok()?;
+    if r.len() < 5 {
+        return None;
+    }
+    Some(CidReporting {
+        cid: u16::from_be_bytes([r[0], r[1]]),
+        divert: (r[2] & 0x01) != 0,
+        persist: (r[2] & 0x04) != 0,
+        raw_xy: (r[2] & 0x10) != 0,
+        force_raw_xy: (r[2] & 0x40) != 0,
+        remap: u16::from_be_bytes([r[3], r[4]]),
+    })
+}
+
+pub fn write_cid_reporting(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+    cid: u16,
+    patch: CidReportingPatch,
+) -> Result<()> {
+    let fidx = table
+        .index_of(FEATURE_REPROG_CONTROLS_V4)
+        .ok_or_else(|| anyhow::anyhow!("device does not expose ReprogControlsV4 (0x1B04)"))?;
+    let mut flags: u8 = 0;
+    if let Some(d) = patch.divert {
+        flags |= 0x02 | u8::from(d); // bit 1 = dvalid, bit 0 = divert
+    }
+    if let Some(p) = patch.persist {
+        flags |= 0x08 | (u8::from(p) << 2); // bit 3 = pvalid, bit 2 = persist
+    }
+    if let Some(rxy) = patch.raw_xy {
+        flags |= 0x20 | (u8::from(rxy) << 4); // bit 5 = rvalid, bit 4 = rawXY
+    }
+    let [cid_hi, cid_lo] = cid.to_be_bytes();
+    let [rm_hi, rm_lo] = patch.remap.unwrap_or(0).to_be_bytes();
+    call(t, index, fidx, 0x03, &[cid_hi, cid_lo, flags, rm_hi, rm_lo])
+        .map_err(|e| refused("setCidReporting(0x1B04)", e))?;
+    Ok(())
+}
+
+/// Parse `0x1B04` `ev 0` (`divertedButtonsEvent`): up to 4 pressed BE `u16` CIDs, zero-terminated.
+#[must_use]
+pub fn parse_diverted_buttons_event(payload: &[u8]) -> Vec<u16> {
+    let mut out = Vec::new();
+    for chunk in payload.chunks_exact(2).take(4) {
+        let cid = u16::from_be_bytes([chunk[0], chunk[1]]);
+        if cid == 0 {
+            break;
+        }
+        out.push(cid);
+    }
+    out
+}
+
+/// Parse `0x1B04` `ev 1` (`divertedRawMouseXYEvent`): signed BE `i16` `(dx, dy)`.
+#[must_use]
+pub fn parse_diverted_raw_xy_event(payload: &[u8]) -> Option<(i16, i16)> {
+    if payload.len() < 4 {
+        return None;
+    }
+    Some((
+        i16::from_be_bytes([payload[0], payload[1]]),
+        i16::from_be_bytes([payload[2], payload[3]]),
+    ))
+}
+
+/// Scroll wheel ratchet mode for `0x2110` (`SmartShift`) and `0x2111` (`SmartShiftEnhanced`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WheelMode {
+    Freespin = 1,
+    Ratchet = 2,
+}
+
+impl WheelMode {
+    pub fn from_wire(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::Freespin),
+            2 => Some(Self::Ratchet),
+            _ => None,
+        }
+    }
+}
+
+/// Capabilities reported by `0x2111` (`SmartShiftEnhanced`) `fn 0` (`getCapabilities`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmartShiftCapabilities {
+    pub tunable_torque: bool,
+    pub auto_disengage_default: u8,
+    pub default_tunable_torque: u8,
+    pub max_force_gf: u8,
+}
+
+/// Current wheel ratchet state for `0x2110` or `0x2111`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmartShiftState {
+    pub wheel_mode: WheelMode,
+    pub auto_disengage: u8,
+    pub tunable_torque: Option<u8>,
+    pub enhanced: bool,
+}
+
+pub fn read_smartshift_capabilities(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+) -> Option<SmartShiftCapabilities> {
+    let fidx = table.index_of(FEATURE_SMARTSHIFT_ENHANCED)?;
+    let r = call(t, index, fidx, 0x00, &[]).ok()?;
+    if r.len() < 4 {
+        return None;
+    }
+    Some(SmartShiftCapabilities {
+        tunable_torque: (r[0] & 0x01) != 0,
+        auto_disengage_default: r[1],
+        default_tunable_torque: r[2],
+        max_force_gf: r[3],
+    })
+}
+
+pub fn read_smartshift(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+) -> Option<SmartShiftState> {
+    if let Some(fidx) = table.index_of(FEATURE_SMARTSHIFT_ENHANCED) {
+        let r = call(t, index, fidx, 0x01, &[]).ok()?;
+        let wheel_mode = WheelMode::from_wire(r[0])?;
+        return Some(SmartShiftState {
+            wheel_mode,
+            auto_disengage: r[1],
+            tunable_torque: Some(r[2]),
+            enhanced: true,
+        });
+    }
+    if let Some(fidx) = table.index_of(FEATURE_SMARTSHIFT) {
+        let r = call(t, index, fidx, 0x00, &[]).ok()?;
+        let wheel_mode = WheelMode::from_wire(r[0])?;
+        return Some(SmartShiftState {
+            wheel_mode,
+            auto_disengage: r[1],
+            tunable_torque: None,
+            enhanced: false,
+        });
+    }
+    None
+}
+
+/// Write `SmartShift` (`0x2110` `fn 1`) or `SmartShiftEnhanced` (`0x2111` `fn 2`).
+/// When setting `tunable_torque` on `0x2111` without an explicit `wheel_mode`, reads the current
+/// `wheel_mode` first so MX Master 4-class firmware applies the torque update cleanly.
+pub fn write_smartshift(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+    wheel_mode: Option<WheelMode>,
+    auto_disengage: Option<u8>,
+    tunable_torque: Option<u8>,
+) -> Result<()> {
+    if let Some(fidx) = table.index_of(FEATURE_SMARTSHIFT_ENHANCED) {
+        let mode_byte = match wheel_mode {
+            Some(m) => m as u8,
+            None if tunable_torque.is_some() => read_smartshift(t, index, table)
+                .map_or(0, |s| s.wheel_mode as u8),
+            None => 0,
+        };
+        let torque = tunable_torque.map_or(0, |v| v.clamp(1, 100));
+        call(
+            t,
+            index,
+            fidx,
+            0x02,
+            &[mode_byte, auto_disengage.unwrap_or(0), torque],
+        )
+        .map_err(|e| refused("setRatchetControlMode(0x2111)", e))?;
+        return Ok(());
+    }
+    if let Some(fidx) = table.index_of(FEATURE_SMARTSHIFT) {
+        let mode_byte = wheel_mode.map_or(0, |m| m as u8);
+        call(
+            t,
+            index,
+            fidx,
+            0x01,
+            &[mode_byte, auto_disengage.unwrap_or(0), 0],
+        )
+        .map_err(|e| refused("setRatchetControlMode(0x2110)", e))?;
+        return Ok(());
+    }
+    bail!("device does not expose SmartShift (0x2110/0x2111)")
+}
+
+/// `0x2121` (`HiResWheel`) capability struct (`fn 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HiResWheelCapability {
+    pub multiplier: u8,
+    pub has_priority: bool,
+    pub has_rate: bool,
+    pub has_switch: bool,
+    pub has_invert: bool,
+    pub ratchets_per_rotation: u8,
+    pub diameter_mm: u8,
+}
+
+/// `0x2121` (`HiResWheel`) mode byte (`fn 1` / `fn 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HiResWheelMode {
+    pub target_hidpp: bool,
+    pub high_res: bool,
+    pub invert: bool,
+    pub analytics: bool,
+    pub priority: u8,
+    pub rate: u8,
+}
+
+/// `0x2121` `ev 0` (`wheelMovement`) decoded delta event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HiResWheelEvent {
+    pub high_res: bool,
+    pub periods: u8,
+    pub delta_v: i16,
+    pub delta_h: i16,
+}
+
+pub fn read_hires_wheel_capability(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+) -> Option<HiResWheelCapability> {
+    let fidx = table.index_of(FEATURE_HIRES_WHEEL)?;
+    let r = call(t, index, fidx, 0x00, &[]).ok()?;
+    if r.len() < 4 {
+        return None;
+    }
+    Some(HiResWheelCapability {
+        multiplier: r[0],
+        has_priority: (r[1] & 0x01) != 0,
+        has_rate: (r[1] & 0x02) != 0,
+        has_switch: (r[1] & 0x04) != 0,
+        has_invert: (r[1] & 0x08) != 0,
+        ratchets_per_rotation: r[2],
+        diameter_mm: r[3],
+    })
+}
+
+pub fn read_hires_wheel_mode(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+) -> Option<HiResWheelMode> {
+    let fidx = table.index_of(FEATURE_HIRES_WHEEL)?;
+    let r = call(t, index, fidx, 0x01, &[]).ok()?;
+    if r.len() < 3 {
+        return None;
+    }
+    Some(HiResWheelMode {
+        target_hidpp: (r[0] & 0x01) != 0,
+        high_res: (r[0] & 0x02) != 0,
+        invert: (r[0] & 0x04) != 0,
+        analytics: (r[0] & 0x08) != 0,
+        priority: r[1],
+        rate: r[2],
+    })
+}
+
+pub fn write_hires_wheel_mode(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+    mode: HiResWheelMode,
+) -> Result<()> {
+    let fidx = table
+        .index_of(FEATURE_HIRES_WHEEL)
+        .ok_or_else(|| anyhow::anyhow!("device does not expose HiResWheel (0x2121)"))?;
+    let b0 = u8::from(mode.target_hidpp)
+        | (u8::from(mode.high_res) << 1)
+        | (u8::from(mode.invert) << 2)
+        | (u8::from(mode.analytics) << 3);
+    call(t, index, fidx, 0x02, &[b0, mode.priority, mode.rate])
+        .map_err(|e| refused("setWheelMode(0x2121)", e))?;
+    Ok(())
+}
+
+#[must_use]
+pub fn parse_hires_wheel_event(payload: &[u8]) -> Option<HiResWheelEvent> {
+    if payload.len() < 5 {
+        return None;
+    }
+    Some(HiResWheelEvent {
+        high_res: (payload[0] & 0x10) != 0,
+        periods: payload[0] & 0x0F,
+        delta_v: i16::from_be_bytes([payload[1], payload[2]]),
+        delta_h: i16::from_be_bytes([payload[3], payload[4]]),
+    })
+}
+
+/// Easy-Switch host bus type from `0x1815` (`HostsInfo`) `fn 1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostBusType {
+    Unknown(u8),
+    Unifying,
+    Usb,
+    BluetoothClassic,
+    Ble,
+    LogiBolt,
+}
+
+impl HostBusType {
+    pub fn from_wire(b: u8) -> Self {
+        match b {
+            1 => Self::Unifying,
+            2 => Self::Usb,
+            3 => Self::BluetoothClassic,
+            4 => Self::Ble,
+            5 => Self::LogiBolt,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+/// Easy-Switch host OS type from `0x1815` (`HostsInfo`) `fn 7`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostOsType {
+    Unknown(u8),
+    Windows,
+    WinEmbedded,
+    Linux,
+    ChromeOs,
+    Android,
+    MacOs,
+    Ios,
+    WebOs,
+    Tizen,
+}
+
+impl HostOsType {
+    pub fn from_wire(b: u8) -> Self {
+        match b {
+            1 => Self::Windows,
+            2 => Self::WinEmbedded,
+            3 => Self::Linux,
+            4 => Self::ChromeOs,
+            5 => Self::Android,
+            6 => Self::MacOs,
+            7 => Self::Ios,
+            8 => Self::WebOs,
+            9 => Self::Tizen,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+/// One paired or empty Easy-Switch host slot from `0x1815` (`HostsInfo`) / `0x1814` (`ChangeHost`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostSlotInfo {
+    pub index: u8,
+    pub paired: bool,
+    pub bus: HostBusType,
+    pub name: Option<String>,
+    pub os: Option<HostOsType>,
+}
+
+/// Query Easy-Switch host slots via `0x1815` (`HostsInfo`), returning `(current_host, slots)`.
+pub fn read_hosts_info(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+) -> Option<(u8, Vec<HostSlotInfo>)> {
+    if let Some(fidx) = table.index_of(FEATURE_HOSTS_INFO) {
+        let info = call(t, index, fidx, 0x00, &[]).ok()?;
+        if info.len() < 4 {
+            return None;
+        }
+        let can_get_name = (info[0] & 0x01) != 0;
+        let host_count = info[2].min(16);
+        let current_host = info[3];
+        let mut slots = Vec::with_capacity(usize::from(host_count));
+        for h in 0..host_count {
+            let Ok(slot) = call(t, index, fidx, 0x01, &[h]) else {
+                continue;
+            };
+            if slot.len() < 6 {
+                continue;
+            }
+            let paired = slot[1] != 0;
+            let bus = HostBusType::from_wire(slot[2]);
+            let name_len = usize::from(slot[4]);
+            let name = if paired && can_get_name && name_len > 0 {
+                let mut raw = Vec::with_capacity(name_len);
+                let mut off = 0usize;
+                while off < name_len && off < 252 {
+                    let Ok(chunk) = call(t, index, fidx, 0x03, &[h, off as u8]) else {
+                        break;
+                    };
+                    if chunk.len() < 3 {
+                        break;
+                    }
+                    let take = (name_len - raw.len()).min(chunk.len() - 2).min(14);
+                    raw.extend_from_slice(&chunk[2..2 + take]);
+                    off += 14;
+                }
+                while raw.last() == Some(&0) {
+                    raw.pop();
+                }
+                let s = String::from_utf8_lossy(&raw).trim().to_string();
+                (!s.is_empty()).then_some(s)
+            } else {
+                None
+            };
+            let os = if paired {
+                call(t, index, fidx, 0x07, &[h])
+                    .ok()
+                    .filter(|r| r.len() >= 2)
+                    .map(|r| HostOsType::from_wire(r[1]))
+            } else {
+                None
+            };
+            slots.push(HostSlotInfo {
+                index: h,
+                paired,
+                bus,
+                name,
+                os,
+            });
+        }
+        return Some((current_host, slots));
+    }
+    if let Some(fidx) = table.index_of(FEATURE_CHANGE_HOST) {
+        let info = call(t, index, fidx, 0x00, &[]).ok()?;
+        if info.len() < 2 {
+            return None;
+        }
+        let host_count = info[0].min(16);
+        let current_host = info[1];
+        let slots = (0..host_count)
+            .map(|h| HostSlotInfo {
+                index: h,
+                paired: true,
+                bus: HostBusType::Unknown(0),
+                name: None,
+                os: None,
+            })
+            .collect();
+        return Some((current_host, slots));
+    }
+    None
+}
+
+/// Switch Easy-Switch active host via `0x1814` `fn 1` (`setCurrentHost`).
+/// Fire-and-forget: the device immediately switches radio link and sends no reply.
+pub fn change_host(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+    host: u8,
+) -> Result<()> {
+    let fidx = table
+        .index_of(FEATURE_CHANGE_HOST)
+        .ok_or_else(|| anyhow::anyhow!("device does not expose ChangeHost (0x1814)"))?;
+    let frame = [REPORT_ID_SHORT, index, fidx, (0x01 << 4) | SW_ID, host, 0, 0];
+    t.write_output(&frame)?;
+    Ok(())
+}
+
+/// Owned [`crate::facet::CapabilityBackend`] adapter over a boxed HID++ 2.0 transport so
+/// `UniversalDeviceRouter` can store it in `Box<dyn CapabilityBackend>`.
+pub struct OwnedHidppBackend {
+    pub transport: Box<dyn Transport>,
+    pub index: u8,
+    pub name: Option<String>,
+    pub features: FeatureTable,
+    pub sensor: u8,
+}
+
+impl OwnedHidppBackend {
+    pub fn as_borrowed(&self) -> HidppBackend<'_> {
+        HidppBackend {
+            transport: self.transport.as_ref(),
+            index: self.index,
+            name: self.name.clone(),
+            features: self.features.clone(),
+            sensor: self.sensor,
+        }
+    }
+}
+
+impl crate::facet::CapabilityBackend for OwnedHidppBackend {
+    fn describe(&self) -> crate::facet::HardwareDescriptor {
+        self.as_borrowed().describe()
+    }
+    fn read_battery(&self) -> Option<crate::facet::BatteryInfo> {
+        self.as_borrowed().read_battery()
+    }
+    fn read_dpi(&self) -> Option<crate::facet::DpiInfo> {
+        self.as_borrowed().read_dpi()
+    }
+    fn write_dpi(&self, x: u16, y: u16) -> Result<crate::facet::DpiInfo> {
+        self.as_borrowed().write_dpi(x, y)
+    }
+    fn read_polling_hz(&self) -> Option<u16> {
+        self.as_borrowed().read_polling_hz()
+    }
+    fn write_polling_hz(&self, hz: u16) -> Result<u16> {
+        self.as_borrowed().write_polling_hz(hz)
     }
 }
 
