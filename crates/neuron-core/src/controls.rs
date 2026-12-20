@@ -1381,7 +1381,6 @@ pub fn held_registry_live() -> bool {
 /// Used when a standalone Raw Input listener tears down.
 #[cfg(windows)]
 pub(crate) fn rearm_raw_input() {
-    #[cfg(windows)]
     win::rearm_and_wake();
 }
 

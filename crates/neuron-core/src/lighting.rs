@@ -101,15 +101,18 @@ impl Rgb {
     /// Convert sRGB 8-bit channels to linear light floats in 0.0..=1.0.
     #[must_use]
     pub fn to_linear(self) -> [f32; 3] {
-        let lin = |v: u8| {
-            let c = f32::from(v) / 255.0;
-            if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        [lin(self.r), lin(self.g), lin(self.b)]
+        static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+        let lut = LUT.get_or_init(|| {
+            std::array::from_fn(|i| {
+                let c = i as f32 / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            })
+        });
+        [lut[usize::from(self.r)], lut[usize::from(self.g)], lut[usize::from(self.b)]]
     }
 
     /// Convert linear light float channels [0.0..=1.0] back to sRGB 8-bit bytes.
