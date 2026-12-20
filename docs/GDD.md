@@ -112,7 +112,7 @@ The offers come from [Luma-T](https://huggingface.co/woflo/Luma-T), a learned co
 | `wave` / `cycle` | a hue rolling in the chosen direction, or a board-wide hue cycle |
 | `cascade` / `comet` | rain and shooting streaks with real head→tail gradients (type the key a comet's head sits on to *break* it); comet's light painting leaves a long fading trail |
 | `starlight` / `reactive` / `ripple` | stars twinkling and fading, the key you pressed lighting up, rings spreading from each strike |
-| `audio meter` / `pulse` | your live output *or mic* peak, or live CPU and RAM, painted low→high |
+| `audio meter` / `pulse` | 24-band live output *or mic* spectrum (`eq`, `mirror`, `bands`, `pulse`, `tint`, optional `peak caps`), or live CPU and RAM, painted low→high |
 | `ambient` | the whole board as an ambilight, mirroring your screen |
 | `static` / `breathing` / `colorwheel` | the classics: one colour, one colour rising and falling, a hue wheel turning around the centre |
 | `vitals` | your battery and charge level, drawn as a gauge |

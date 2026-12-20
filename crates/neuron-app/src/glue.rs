@@ -11480,6 +11480,37 @@ fn synthetic_param_layer_id(key: &str, option: usize) -> neuron::pattern::LayerI
     neuron::pattern::LayerInstanceId((1u64 << 63) | hash)
 }
 
+/// Transitive `only_when` visibility check (max depth 4 to guard against cycles):
+/// a parameter is visible only if its gate key's value is allowed AND that gate key itself is visible.
+fn param_visible(
+    p: &neuron::effects::Param,
+    all: &[neuron::effects::Param],
+    bag: &neuron::pattern::Params,
+) -> bool {
+    let mut cur = p;
+    for _ in 0..4 {
+        let Some((gate_key, allowed)) = cur.only_when else {
+            return true;
+        };
+        let gate_default = all
+            .iter()
+            .find(|q| q.key == gate_key)
+            .and_then(|q| match q.kind {
+                neuron::effects::ParamKind::Enum { default, .. } => Some(default),
+                _ => None,
+            })
+            .unwrap_or(0);
+        if !allowed.contains(&bag.u8(gate_key, gate_default)) {
+            return false;
+        }
+        let Some(parent) = all.iter().find(|q| q.key == gate_key) else {
+            return true;
+        };
+        cur = parent;
+    }
+    true
+}
+
 fn build_param_previews(
     active: Option<&neuron::pattern::LayerDef>,
     boosted: &std::collections::HashSet<String>,
@@ -11487,9 +11518,10 @@ fn build_param_previews(
     use neuron::effects::{Blend, ParamKind};
     let Some(layer) = active else { return Vec::new(); };
     let mut out = Vec::new();
-    for p in neuron::pattern::pattern_params(&layer.pattern) {
-        if let Some((gate_key, allowed)) = p.only_when {
-            if !allowed.contains(&layer.params.u8(gate_key, 0)) { continue; }
+    let all_params = neuron::pattern::pattern_params(&layer.pattern);
+    for p in &all_params {
+        if !param_visible(p, &all_params, &layer.params) {
+            continue;
         }
         let ParamKind::Enum { options, default } = p.kind else { continue; };
         let selected_idx = usize::from(layer.params.u8(p.key, default));
@@ -11896,14 +11928,13 @@ fn params_for(def: &neuron::pattern::LayerDef) -> Vec<EffectParam> {
     use neuron::effects::ParamKind;
     let mut out = Vec::new();
     let no_opts = ModelRc::default;
-    for p in neuron::pattern::pattern_params(&def.pattern) {
-        // conditional visibility (schema-driven): a knob gated on another knob's current value
-        // (e.g. the meter's audio `focus` while a CPU source is picked) is simply not rendered —
-        // no dead controls. The gate key's default is its schema default via the layer's bag.
-        if let Some((gate_key, allowed)) = p.only_when {
-            if !allowed.contains(&def.params.u8(gate_key, 0)) {
-                continue;
-            }
+    let all_params = neuron::pattern::pattern_params(&def.pattern);
+    for p in &all_params {
+        // conditional visibility (schema-driven, transitive): a knob gated on another knob
+        // (e.g. `peaks` on `mode` = eq/mirror, which is itself gated on `source` = speakers/mic)
+        // is simply not rendered when any ancestor gate fails.
+        if !param_visible(p, &all_params, &def.params) {
+            continue;
         }
         match p.kind {
             ParamKind::Color => {} // patterns never declare colour (it lives in the spectrum)

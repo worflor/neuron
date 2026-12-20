@@ -1072,11 +1072,6 @@ fn source_param() -> Param {
     }
 }
 
-/// Meter's `focus` — WHERE the audio meter listens (Synapse's tunable sensitivity, done honestly):
-/// `auto` weighs the whole mix and self-frames; `bass`/`mids`/`highs` drive the brightness from that
-/// register alone — `bass` is the classic "pumps with the kick" feel. Gated to the audio sources
-/// (`only_when` source = speakers/mic): the load meters have no registers, so the knob simply
-/// doesn't render there instead of sitting dead.
 /// Meter's audio `mode` — how the 24-band spectrum paints the surface: vertical `eq` bars
 /// (flagship default), center-out `mirror`, 3-zone `bands` (bass/mids/highs), beat-onset `pulse`,
 /// or the classic uniform `tint`. Gated to audio sources (`speakers`/`mic`).
@@ -1092,16 +1087,22 @@ fn audio_mode_param() -> Param {
     }
 }
 
-/// Floating peak-hold caps on Meter's `eq` and `mirror` sub-modes.
+/// Floating peak-hold caps on Meter's `eq` and `mirror` sub-modes (transitively gated on audio
+/// sources via `mode`'s own `only_when`).
 fn peaks_param() -> Param {
     Param {
         key: "peaks",
         label: "peak caps",
-        only_when: Some(("source", &[0, 1])),
+        only_when: Some(("mode", &[0, 1])),
         kind: ParamKind::Toggle { default: true },
     }
 }
 
+/// Meter's `focus` — WHERE the audio meter listens (Synapse's tunable sensitivity, done honestly):
+/// `auto` weighs the whole mix and self-frames; `bass`/`mids`/`highs` drive the brightness from that
+/// register alone — `bass` is the classic "pumps with the kick" feel. Gated to the audio sources
+/// (`only_when` source = speakers/mic): the load meters have no registers, so the knob simply
+/// doesn't render there instead of sitting dead.
 fn focus_param() -> Param {
     Param {
         key: "focus",
