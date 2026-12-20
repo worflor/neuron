@@ -23,7 +23,8 @@ details and current behavior.
 | [Device writer](../../crates/neuron-host/src/writer.rs) | Serializes resolved lighting frames per surface, with frame deduplication and refresh. | Real device behavior still depends on the connected hardware and its transport. |
 | [Chroma REST](../../crates/neuron-host/src/adapters/chroma.rs) | Serves local Chroma SDK requests on port 54235. | Live sessions pass on the final Windows build; richer interpretation and game-by-game compatibility need further checks. |
 | [Chroma shared memory](../../crates/neuron-host/src/adapters/chroma_shm.rs) | Accepts the native shared-memory path used by some games on Windows. | The packaged protected broker creates the fixed global sections; the limited tray adopts them. A live game passed on the final Windows build. The REST face remains available without the broker. |
-| [OpenRGB server](../../crates/neuron-host/src/adapters/openrgb.rs) | Accepts OpenRGB SDK clients on port 6742. | Neuron does not yet act as an OpenRGB client for other devices. |
+| [OpenRGB server](../../crates/neuron-host/src/adapters/openrgb.rs) | Accepts OpenRGB SDK clients on port 6742 (`exportable_surfaces` excludes `openrgb-remote:*`). | Local loopback server; tested against unit and TCP client tests. |
+| [OpenRGB client](../../crates/neuron-host/src/net.rs) | Connects out to an external OpenRGB SDK server (`v0`–`v5`, Direct/Custom switch, `DEVICE_LIST_UPDATED` hotplug), exposes non-echo devices as `openrgb-remote:*` surfaces, and enforces 3-layer loop avoidance. | Passes unit and mock-server integration tests; unverified against a live external OpenRGB server or third-party hardware. |
 | [OBS client](../../crates/neuron-host/src/adapters/obs.rs) | Connects to local obs-websocket v5, sends requests and publishes OBS events. | Requires OBS's websocket server and its configured credentials. |
 
 The app exposes connection status on the SYSTEM page. The CONNECTIONS control
@@ -149,8 +150,7 @@ before it can accept commands.
 
 - Check Chroma REST and shared-memory behavior against more real games, including
   complex effects, disconnects and dynamic device changes.
-- Add the OpenRGB client side if Neuron is to control devices served by another
-  OpenRGB process.
+- Exercise OpenRGB client mode (`OrgbClientConn`) against live external OpenRGB servers and real non-Razer hardware.
 - Specify and version a Neuron control protocol before external clients rely
   on one. Authenticate commands that can synthesize input or launch programs.
 - Evaluate telemetry and other adapters against a concrete use case, with

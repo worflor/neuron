@@ -361,7 +361,11 @@ pub fn settle(def: &DeviceDef, pid: u16, unit: &str) -> Result<Option<Settled>> 
     match &cal {
         Some(cal) => {
             let twins = pipes.iter().filter(|p| (p.usage_page, p.usage) == (cal.usage_page, cal.usage)).count() > 1;
-            let next = with_calibration(&current, cal, twins);
+            let same_pin = cal.interface.is_some()
+                && current.control_interface.usage_page == cal.usage_page
+                && current.control_interface.usage == cal.usage
+                && current.control_interface.interface == cal.interface;
+            let next = with_calibration(&current, cal, twins || same_pin);
             let line = format!(
                 "#   - brightness: HARDWARE-VERIFIED by calibration (a one-step write read back at tx 0x{:02X}, LED 0x{:02X}, collection {:04X}/{:04X}{}).",
                 cal.tx,

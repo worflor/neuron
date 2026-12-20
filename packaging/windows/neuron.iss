@@ -44,8 +44,13 @@ Source: "{#StageDir}\neuron-chroma-broker.exe"; Flags: dontcopy
 [InstallDelete]
 Type: files; Name: "{app}\portable.flag"
 
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
 [Icons]
-Name: "{autoprograms}\Neuron"; Filename: "{app}\neuron-app.exe"; WorkingDir: "{app}"
+Name: "{autoprograms}\Neuron"; Filename: "{app}\neuron-app.exe"; WorkingDir: "{app}"; AppUserModelID: "WofloLabs.Neuron"; Check: ShouldWritePrimaryShortcut
+Name: "{autoprograms}\Neuron (Installed)"; Filename: "{app}\neuron-app.exe"; WorkingDir: "{app}"; AppUserModelID: "WofloLabs.Neuron"; Check: not ShouldWritePrimaryShortcut
+Name: "{autodesktop}\Neuron"; Filename: "{app}\neuron-app.exe"; WorkingDir: "{app}"; AppUserModelID: "WofloLabs.Neuron"; Tasks: desktopicon
 
 ; neuron:// opens a share link in neuron: the link carries the whole code, and the app only shows it
 ; (nothing is kept or applied until the user says). A link launch reads no other flags. Per user,
@@ -71,6 +76,7 @@ var
   MutatedFiles: Boolean;
   CompletedInstall: Boolean;
   PreserveOtherCopy: Boolean;
+  PreservePrimaryShortcut: Boolean;
   CustomExitCode: Integer;
 
 function PowerShellLiteral(Value: String): String;
@@ -588,6 +594,38 @@ begin
   end;
 end;
 
+function PrimaryShortcutOwnedByOther(): Boolean;
+var
+  LnkPath: String;
+  TargetPath: String;
+  ExpectedPath: String;
+  Shell: Variant;
+  Shortcut: Variant;
+begin
+  Result := False;
+  LnkPath := ExpandConstant('{autoprograms}\Neuron.lnk');
+  if not FileExists(LnkPath) then
+    Exit;
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Shortcut := Shell.CreateShortcut(LnkPath);
+    TargetPath := Trim(String(Shortcut.TargetPath));
+    if TargetPath = '' then
+      Exit;
+    if not FileExists(TargetPath) then
+      Exit;
+    ExpectedPath := ExpandConstant('{app}\neuron-app.exe');
+    Result := CompareText(TargetPath, ExpectedPath) <> 0;
+  except
+    Result := False;
+  end;
+end;
+
+function ShouldWritePrimaryShortcut(): Boolean;
+begin
+  Result := not PreservePrimaryShortcut;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
@@ -598,6 +636,7 @@ begin
     Exit;
   end;
   PreserveOtherCopy := ResultCode = 1;
+  PreservePrimaryShortcut := PrimaryShortcutOwnedByOther();
   if PreserveOtherCopy and NeedsTaskCleanup then begin
     Result := 'Another Neuron copy owns startup and an old elevated task needs repair. Repair that task before installing this checkpoint.';
     Exit;

@@ -827,6 +827,43 @@ impl Registry {
             .flat_map(DeviceDef::owned_event_pids).filter(|pid| !mice.contains(pid)).collect()
     }
 
+    /// All Razer event PIDs eligible for `0x04` driver-mode deferred-button reports (Razer DPI mice
+    /// + driver-custody Razer macro-key boards, including receiver aliases).
+    #[must_use]
+    pub fn razer_deferred_event_pids(&self) -> BTreeSet<u16> {
+        let mut pids: BTreeSet<u16> = self
+            .devices
+            .iter()
+            .filter(|d| {
+                d.vendor_id == crate::dialect::RAZER_VID
+                    && d.dialect == "razer"
+                    && d.supports(Capability::Dpi)
+            })
+            .flat_map(DeviceDef::owned_event_pids)
+            .collect();
+        pids.extend(self.razer_macro_key_pids());
+        pids
+    }
+
+    /// Shared admission policy for Razer deferred-button HID collections (`0x0001/0x0000` or
+    /// vendor `>= 0xFF00`) used identically by both `hidwatch` and standalone CLI capture/watch.
+    #[must_use]
+    pub fn is_razer_deferred_collection(
+        &self,
+        info: &crate::transport::HidDeviceInfo,
+        only: Option<CanonicalPid>,
+    ) -> bool {
+        if info.vid != crate::dialect::RAZER_VID {
+            return false;
+        }
+        if only.is_some_and(|want| CanonicalPid::of(info.pid) != want) {
+            return false;
+        }
+        let event_carrying =
+            (info.usage_page == 0x0001 && info.usage == 0x0000) || info.usage_page >= 0xFF00;
+        event_carrying && self.razer_deferred_event_pids().contains(&info.pid)
+    }
+
     pub fn load() -> Result<Self> {
         let mut devices = Vec::new();
 
@@ -901,13 +938,8 @@ impl Registry {
                                 if crate::dialect::by_id(&def.dialect).is_none() {
                                     continue;
                                 }
-                                // An outdated generated file stays unloaded; adoption moves it aside
-                                // and rebuilds it. Loading never writes.
-                                if origin == DefOrigin::Auto
-                                    && crate::synth::is_stale_auto_def(&p, &txt, &def)
-                                {
-                                    continue;
-                                }
+                                // Outdated generated files stay loaded until a live probe succeeds; adoption
+                                // moves the stale copy to `.bak` only after replacement succeeds.
                                 if !subsumed(&devices, &def) {
                                     devices.push(def);
                                 }
@@ -1021,6 +1053,25 @@ impl Registry {
     #[must_use]
     pub fn knows_family(&self, vid: u16, pid: u16, dialect_id: &str) -> bool {
         self.defs_for_pid(vid, pid).any(|d| d.dialect == dialect_id)
+    }
+
+    /// True when `(vid, pid, dialect_id)` either has no loaded def yet OR is backed only by an
+    /// outdated auto-generated file eligible for probe-first migration.
+    #[must_use]
+    pub fn needs_adoption(&self, vid: u16, pid: u16, dialect_id: &str) -> bool {
+        let mut defs = self.defs_for_pid(vid, pid).filter(|d| d.dialect == dialect_id).peekable();
+        if defs.peek().is_none() {
+            return true;
+        }
+        for def in defs {
+            if def.origin != DefOrigin::Auto {
+                return false;
+            }
+            if crate::synth::is_auto_def_stale_on_disk(def, vid, pid) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -1258,6 +1309,8 @@ leds = [[0, 0, 0], [1, 0, 1]]
             feature_len: 91,
             input_len: 0,
             output_len: 0,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: crate::transport::DevicePath::from_str_for_tests(path),
             product: String::new(),
         }
@@ -1504,6 +1557,8 @@ leds = [[0, 0, 0], [1, 0, 1]]
             feature_len: 91,
             input_len: 0,
             output_len: 0,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: crate::transport::DevicePath::from_str_for_tests("x"),
             product: String::new(),
         };
@@ -1681,6 +1736,8 @@ leds = [[0, 0, 0], [1, 0, 1]]
             feature_len: 91,
             input_len: 0,
             output_len: 0,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: crate::transport::DevicePath::from_str_for_tests("razer"),
             product: String::new(),
         };
@@ -1700,6 +1757,8 @@ leds = [[0, 0, 0], [1, 0, 1]]
             feature_len: 0,
             input_len: 20,
             output_len: 20,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: crate::transport::DevicePath::from_str_for_tests("hidpp"),
             product: String::new(),
         };

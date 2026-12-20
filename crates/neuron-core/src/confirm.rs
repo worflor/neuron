@@ -114,9 +114,23 @@ pub struct Confirmation {
     pub ident: String,
     /// The prior value when known, for an old→new read.
     pub prev: Option<String>,
+    /// Target physical device `(pid, unit)` when the confirmation belongs to a specific unit.
+    pub target: Option<(u16, String)>,
+    /// Active DPI stage table associated with a DPI confirmation when known.
+    pub dpi_stages: Vec<u16>,
 }
 
 static SINK: OnceLock<Mutex<Option<Sender<Confirmation>>>> = OnceLock::new();
+static LAST_DPI_TARGET: Mutex<Option<(u16, String)>> = Mutex::new(None);
+
+/// The most recent device target `(pid, unit)` passed to [`dpi`] or [`dpi_unit`].
+#[must_use]
+pub fn last_dpi_target() -> Option<(u16, String)> {
+    LAST_DPI_TARGET
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
 
 // De-dup baselines for OBSERVED changes (the events a device PUSHES — e.g. an onboard DPI button),
 // kept PER PHYSICAL DEVICE (keyed by USB pid plus stable HID path identity when available). A device double-sends each event AND may echo a
@@ -253,6 +267,9 @@ pub fn emit(c: Confirmation) {
 /// DPI committed to `value` (was `prev`) on device `pid`, on the 100..30000 track.
 pub fn dpi(pid: u16, value: u32, prev: Option<u32>) {
     with_baseline_observed(pid, |b| b.dpi = value); // baseline for THIS device's event de-dup
+    *LAST_DPI_TARGET
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((pid, String::new()));
     emit(Confirmation {
         kind: Kind::Dpi,
         shape: Shape::Ranged {
@@ -264,20 +281,38 @@ pub fn dpi(pid: u16, value: u32, prev: Option<u32>) {
         title: "DPI".into(),
         ident: "dpi".into(),
         prev: prev.map(|p| p.to_string()),
+        target: Some((pid, String::new())),
+        dpi_stages: Vec::new(),
     });
 }
 
-/// DPI committed to `value` on the identified physical unit. Use `dpi` when no unit identity is
-/// available; that legacy path remains isolated from unit-scoped baselines.
-pub fn dpi_unit(pid: u16, unit: &str, value: u32, prev: Option<u32>) {
+/// DPI committed to `value` on the identified physical unit, carrying `stages` when known.
+pub fn dpi_unit_with_stages(
+    pid: u16,
+    unit: &str,
+    value: u32,
+    prev: Option<u32>,
+    stages: Vec<u16>,
+) {
     with_baseline_observed_unit(pid, unit, |b| b.dpi = value);
+    *LAST_DPI_TARGET
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((pid, unit.to_string()));
     emit(Confirmation {
         kind: Kind::Dpi,
         shape: Shape::Ranged { value: f64::from(value), min: 100.0, max: 30_000.0, unit: "DPI" },
         title: "DPI".into(),
         ident: "dpi".into(),
         prev: prev.map(|p| p.to_string()),
+        target: Some((pid, unit.to_string())),
+        dpi_stages: stages,
     });
+}
+
+/// DPI committed to `value` on the identified physical unit. Use `dpi` when no unit identity is
+/// available; that legacy path remains isolated from unit-scoped baselines.
+pub fn dpi_unit(pid: u16, unit: &str, value: u32, prev: Option<u32>) {
+    dpi_unit_with_stages(pid, unit, value, prev, Vec::new());
 }
 
 /// The sniper hold engaged (`engaged`, DPI dropped to `value`) or released (DPI restored to
@@ -299,6 +334,8 @@ pub fn sniper(pid: u16, value: u32, prev: Option<u32>, engaged: bool) {
         title: if engaged { "Sniper on" } else { "Sniper off" }.into(),
         ident: "sniper".into(),
         prev: prev.map(|p| p.to_string()),
+        target: None,
+        dpi_stages: Vec::new(),
     });
 }
 
@@ -315,6 +352,8 @@ pub fn polling(hz: u32, prev: Option<u32>) {
         title: "Polling".into(),
         ident: "polling".into(),
         prev: prev.map(|p| p.to_string()),
+        target: None,
+        dpi_stages: Vec::new(),
     });
 }
 
@@ -331,6 +370,8 @@ pub fn brightness(pct: u32, prev: Option<u32>) {
         title: "Brightness".into(),
         ident: "brightness".into(),
         prev: prev.map(|p| p.to_string()),
+        target: None,
+        dpi_stages: Vec::new(),
     });
 }
 
@@ -348,6 +389,8 @@ pub fn scroll(pid: u16, value: u32, max: u32, prev: Option<u32>) {
         title: "Sensitivity".into(),
         ident: "scroll".into(),
         prev: prev.map(|p| p.to_string()),
+        target: None,
+        dpi_stages: Vec::new(),
     });
 }
 
@@ -361,6 +404,8 @@ pub fn profile(name: &str, prev: Option<&str>) {
         title: "Profile".into(),
         ident: "profile".into(),
         prev: prev.map(std::string::ToString::to_string),
+        target: None,
+        dpi_stages: Vec::new(),
     });
 }
 
@@ -375,6 +420,8 @@ pub fn layer(name: &str, engaged: bool) {
         title: if engaged { "Layer on" } else { "Layer off" }.into(),
         ident: format!("layer:{name}"),
         prev: None,
+        target: None,
+        dpi_stages: Vec::new(),
     });
 }
 
@@ -389,6 +436,8 @@ pub fn macro_fired(desc: &str) {
         title: "Macro".into(),
         ident: format!("macro:{desc}"),
         prev: None,
+        target: None,
+        dpi_stages: Vec::new(),
     });
 }
 
@@ -408,6 +457,8 @@ pub fn battery(pct: u32, title: &str, prev: Option<u32>) {
         title: title.into(),
         ident: "battery".into(),
         prev: prev.map(|p| p.to_string()),
+        target: None,
+        dpi_stages: Vec::new(),
     });
 }
 
@@ -422,6 +473,8 @@ pub fn game_scene(game: &str, what: &str) {
         title: game.to_string(),
         ident: format!("game:{}", game.to_lowercase()),
         prev: None,
+        target: None,
+        dpi_stages: Vec::new(),
     });
 }
 
@@ -436,6 +489,8 @@ pub fn update_available(version: &str) {
         title: "Update".into(),
         ident: "update".into(),
         prev: None,
+        target: None,
+        dpi_stages: Vec::new(),
     });
 }
 
@@ -452,6 +507,8 @@ pub fn side_plate(label: &str) {
         title: "Side plate".into(),
         ident: "side_plate".into(),
         prev: None,
+        target: None,
+        dpi_stages: Vec::new(),
     });
 }
 
@@ -480,6 +537,8 @@ pub fn sniper_unit(pid: u16, unit: &str, value: u32, prev: Option<u32>, engaged:
         title: if engaged { "Sniper on" } else { "Sniper off" }.into(),
         ident: "sniper".into(),
         prev: prev.map(|p| p.to_string()),
+        target: Some((pid, unit.to_string())),
+        dpi_stages: Vec::new(),
     });
 }
 
@@ -774,5 +833,31 @@ mod tests {
         assert_eq!(cards, 2, "each device's real plate cards independently");
         assert_eq!(last_plate(PID_A).as_deref(), Some("12-button"), "A keeps its own readout");
         assert_eq!(last_plate(PID_B).as_deref(), Some("6-button"), "B keeps its own readout");
+    }
+
+    #[test]
+    fn dpi_and_dpi_unit_update_last_dpi_target() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        dpi(0x00B9, 800, None);
+        assert_eq!(last_dpi_target(), Some((0x00B9, String::new())));
+        dpi_unit(0x00B9, "unit-right", 1600, Some(800));
+        assert_eq!(last_dpi_target(), Some((0x00B9, "unit-right".into())));
+    }
+
+    #[test]
+    fn dpi_confirmations_preserve_distinct_targets_and_stages_under_back_to_back_fires() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (tx, rx) = mpsc::channel();
+        set_sink(Some(tx));
+        dpi_unit_with_stages(PID_A, "unit-a", 800, None, vec![400, 800, 1600]);
+        dpi_unit_with_stages(PID_B, "unit-b", 3200, Some(1600), vec![800, 1600, 3200]);
+        set_sink(None);
+
+        let got: Vec<_> = rx.try_iter().filter(|c| c.kind == Kind::Dpi).collect();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].target, Some((PID_A, "unit-a".into())));
+        assert_eq!(got[0].dpi_stages, vec![400, 800, 1600]);
+        assert_eq!(got[1].target, Some((PID_B, "unit-b".into())));
+        assert_eq!(got[1].dpi_stages, vec![800, 1600, 3200]);
     }
 }

@@ -247,6 +247,8 @@ fn timed_exec(
     let wire = t.wire_lock();
     let _wire = wire.as_ref().map(|w| w.acquire());
 
+    let mut stale = [0u8; BUF_LEN];
+    let stale_len = t.get_feature(&mut stale).unwrap_or(0);
     let mut req = Report::command(tx, class, id, size);
     for (i, b) in args.iter().enumerate() {
         if i < req.args.len() {
@@ -256,19 +258,29 @@ fn timed_exec(
     let out = req.to_buf();
     let start = Instant::now();
     t.set_feature(&out).ok()?;
+    let mut foreign = false;
     for i in 0..max_polls {
         std::thread::sleep(Duration::from_millis(2));
         let mut b = [0u8; BUF_LEN];
         if t.get_feature(&mut b).ok() == Some(BUF_LEN) {
+            if stale_len == BUF_LEN
+                && b == stale
+                && (razer_reply_status(&b, tx, class, id) != Some(Status::Success)
+                    || (!args.is_empty() && b[9..9 + args.len().min(80)] != args[..args.len().min(80)]))
+            {
+                continue;
+            }
             if let Some(status) = razer_reply_status(&b, tx, class, id) {
                 match status {
                     Status::Success => return Some((Report::from_buf(&b).args, start.elapsed())),
                     Status::Fail | Status::Unsupported => return None,
                     _ => {}
                 }
+            } else if b[1] != 0x00 && (b[7], b[8]) != (0, 0) && (b[7], b[8]) != (class, id) {
+                foreign = true;
             }
         }
-        if i % 48 == 47 {
+        if (foreign && i % 8 == 7) || i % 48 == 47 {
             let _ = t.set_feature(&out); // re-arm a busy/slow/waking wireless link
         }
     }
@@ -403,13 +415,27 @@ fn cmd_tx(class: u8, id: u8, size: u8, args: &[u8], tx: u8) -> CommandSpec {
 /// there — REACTIVE on the Naga — and using it as the display id painted-then-un-painted every
 /// streamed frame).
 fn matrix_lighting(rows: u8, cols: u8, led: u8, brightness_proven: bool) -> LightingDef {
-    LightingDef {
-        protocol: Protocol::Matrix,
-        rows,
-        cols,
-        varstore: 0x00,
-        led_id: led,
-        effects: [
+    matrix_lighting_with_leds(rows, cols, led, led, brightness_proven)
+}
+
+fn matrix_lighting_with_leds(
+    rows: u8,
+    cols: u8,
+    effect_led: u8,
+    brightness_led: u8,
+    brightness_proven: bool,
+) -> LightingDef {
+    let effect_pairs = if effect_led == 0x00 {
+        [
+            ("off", 0x00u8),
+            ("static", 0x01),
+            ("breathing", 0x02),
+            ("spectrum", 0x03),
+            ("wave", 0x04),
+            ("reactive", 0x05),
+        ]
+    } else {
+        [
             ("off", 0x00u8),
             ("static", 0x01),
             ("breathing", 0x02),
@@ -417,19 +443,27 @@ fn matrix_lighting(rows: u8, cols: u8, led: u8, brightness_proven: bool) -> Ligh
             ("spectrum", 0x04),
             ("reactive", 0x05),
         ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v))
-        .collect(),
+    };
+    LightingDef {
+        protocol: Protocol::Matrix,
+        rows,
+        cols,
+        varstore: 0x00,
+        led_id: effect_led,
+        effects: effect_pairs
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
         custom_id: 0x08,
-        effect: cmd(0x0F, 0x02, 0x0C, &[0x00, led]),
-        custom_frame: Some(cmd(0x0F, 0x03, 0x40, &[0x00, led])),
+        effect: cmd(0x0F, 0x02, 0x0C, &[0x00, effect_led]),
+        custom_frame: Some(cmd(0x0F, 0x03, 0x40, &[0x00, effect_led])),
         // The matrix dialect HAS a brightness getter (0x0F/0x84 — the same probe that gates the
         // top-level `set_brightness` command), so the block's brightness rides that SAME evidence:
         // emit it only when the getter answered. `lighting.brightness` is now a WRITE path
         // (`DeviceDef::supports(SetBrightness)` reads it), so an unanswered getter must mean NO
         // brightness write anywhere in the def — leave it `None` and `supports(SetBrightness)`
         // honestly reads false rather than promising an unproven write.
-        brightness: brightness_proven.then(|| cmd(0x0F, 0x04, 0x03, &[0x00, led])),
+        brightness: brightness_proven.then(|| cmd(0x0F, 0x04, 0x03, &[0x00, brightness_led])),
         framing: crate::lighting::Framing::Compact,
         display_args: None,
         channel: None,
@@ -588,6 +622,9 @@ pub fn synthesize_explained(t: &dyn Transport, ctx: &SynthCtx) -> Result<Synthes
         let Some((args, _)) = timed_exec(t, probe_tx, e.class, e.id, e.size, e.args, PROBE_POLLS) else {
             continue;
         };
+        if e.name == "brightness" && args.get(..e.args.len()) != Some(e.args) {
+            continue;
+        }
         if e.name == "serial" {
             serial = args
                 .iter()
@@ -643,7 +680,9 @@ pub fn synthesize_explained(t: &dyn Transport, ctx: &SynthCtx) -> Result<Synthes
         let mut refused = Vec::new();
         'probe: for tx in cohort_order(&[&atlas_tx[..], &[probe_tx]].concat()) {
             for &candidate in &leds {
-                if timed_exec(t, tx, 0x0F, 0x84, 0x03, &[0x00, candidate], PROBE_POLLS).is_some() {
+                if timed_exec(t, tx, 0x0F, 0x84, 0x03, &[0x00, candidate], PROBE_POLLS)
+                    .is_some_and(|(reply, _)| reply[..2] == [0x00, candidate])
+                {
                     keyboard_tx = Some(tx);
                     led = candidate;
                     backlight = true;
@@ -737,7 +776,10 @@ pub fn synthesize_explained(t: &dyn Transport, ctx: &SynthCtx) -> Result<Synthes
                 .iter()
                 .copied()
                 .filter(|&c| c != 0x04)
-                .find(|&c| timed_exec(t, probe_tx, 0x0F, 0x84, 0x03, &[0x00, c], PROBE_POLLS).is_some());
+                .find(|&c| {
+                    timed_exec(t, probe_tx, 0x0F, 0x84, 0x03, &[0x00, c], PROBE_POLLS)
+                        .is_some_and(|(reply, _)| reply[..2] == [0x00, c])
+                });
             led = answered.unwrap_or(atlas_leds[0]);
             if let Some(c) = answered {
                 brightness_proven = true;
@@ -755,7 +797,21 @@ pub fn synthesize_explained(t: &dyn Transport, ctx: &SynthCtx) -> Result<Synthes
                 }
             }
         }
-        Some(matrix_lighting(rows, cols, led, brightness_proven))
+        // Multi-zone mice (Basilisk V3 1x11, Basilisk V3 Pro 1x13, etc.) may answer brightness
+        // only on the logo region 0x04 while whole-device effects and custom frames address 0x00
+        // (wheel + logo + underglow strip). Keep brightness on the proven answering LED so
+        // read-back stays valid, while targeting effects/frames at 0x00.
+        let multizone_all = has_dpi
+            && led == 0x04
+            && u16::from(rows) * u16::from(cols) > 2
+            && mouse_atlas.and_then(|m| m.led().preferred()) == Some(0x00);
+        let effect_led = if multizone_all {
+            provenance.push("#   - [lighting] led 0x00: multi-zone mouse atlas LED for effects/frames; brightness kept on proven 0x04.".into());
+            0x00
+        } else {
+            led
+        };
+        Some(matrix_lighting_with_leds(rows, cols, effect_led, led, brightness_proven))
     } else if legacy {
         let brightness_proven = commands.get("brightness").is_some_and(|c| {
             c.class == 0x03 && c.id == 0x83 && c.size == 0x03 && c.args == [0x01, 0x05]
@@ -1082,7 +1138,10 @@ fn emit(d: &DeviceDef, notes: &EmitNotes) -> String {
         let pid = d.modes.first().map_or(0, |m| m.product_id);
         let dims_note = match crate::atlas::lookup(d.vendor_id, pid).map(crate::atlas::Keyboard::dims) {
             Some(dims) if dims.preferred() == Some((l.rows, l.cols)) => format!("keyboard atlas: {}", dims.grade()),
-            _ => "HEURISTIC guess — refine for full custom-frame coverage".to_string(),
+            _ => match crate::atlas::lookup_mouse(d.vendor_id, pid).map(crate::atlas::Mouse::dims) {
+                Some(dims) if dims.preferred() == Some((l.rows, l.cols)) => format!("mouse atlas: {}", dims.grade()),
+                _ => "HEURISTIC guess — refine for full custom-frame coverage".to_string(),
+            },
         };
         out.push_str(&format!(
             "[lighting]\nprotocol = \"{proto}\"\nrows = {}\ncols = {}   # {dims_note}\nvarstore = 0x{:02X}\nled_id = 0x{:02X}\ncustom_id = 0x{:02X}\n",
@@ -1390,14 +1449,23 @@ fn settle_refusals(out: &mut Adoption) {
 /// cohorts, effects on the backlight LED at openrazer's sizes, atlas matrix sizes. 4: mice take
 /// their matrix size and reply wait from the mouse atlas. 5: VIA and HID++ devices learn colour
 /// lighting, and VIA reads tell an answer from an echo. 6: a mouse whose logo-region read went
-/// unanswered takes the mouse atlas's LED.
-pub const SYNTH_VERSION: u32 = 6;
+/// 6: a mouse whose logo-region read went unanswered takes the mouse atlas's LED.
+/// 7: a multi-zone mouse (rows * cols > 2) whose atlas specifies whole-device LED 0x00 uses 0x00
+/// for effects and custom frames even when logo brightness 0x04 answered.
+/// 8: whole-device Razer matrix mice (`led_id = 0x00`) align extended effect ids (`spectrum = 0x03`,
+/// `wave = 0x04`); unedited HID++ defs rebuild for empirical battery curves and unified probes.
+pub const SYNTH_VERSION: u32 = 8;
 /// Razer files from before this version are checked for the razer changes above.
 const RAZER_RETIRE_BELOW: u32 = 4;
 /// VIA and HID++ files from before this version are checked for the version-5 colour change.
 const FAMILY_LIGHTING_RETIRE_BELOW: u32 = 5;
 /// Razer mouse files from before this version are checked for the version-6 LED change.
 const MOUSE_LED_RETIRE_BELOW: u32 = 6;
+/// Multi-zone Razer mouse files from before this version are rebuilt when stuck on logo LED 0x04.
+const MULTIZONE_MOUSE_LED_RETIRE_BELOW: u32 = 7;
+/// Whole-device Razer mouse & HID++ battery updates retire unedited files older than v8.
+const MULTIZONE_EFFECT_RETIRE_BELOW: u32 = 8;
+const HIDPP_BATTERY_RETIRE_BELOW: u32 = 8;
 
 /// The emitted header line carrying [`SYNTH_VERSION`].
 const VERSION_MARK: &str = "# synth-version: ";
@@ -1423,14 +1491,27 @@ fn stale_backup_path(path: &Path, version: u32) -> PathBuf {
 /// files whose backup already exists (a deliberately restored copy) are kept. Other edits are not
 /// detectable; they survive in the backup. Pure: touches nothing.
 pub(crate) fn is_stale_auto_def(path: &Path, text: &str, def: &DeviceDef) -> bool {
+    if hand_edited(text) == Some(true) {
+        return false;
+    }
     let version = synth_version(text);
     if stale_backup_path(path, version).exists() {
         return false;
     }
-    if matches!(def.dialect.as_str(), "via" | "hidpp") {
+    if def.dialect == "hidpp" {
+        return version < HIDPP_BATTERY_RETIRE_BELOW
+            || (version < FAMILY_LIGHTING_RETIRE_BELOW && def.lighting.is_none());
+    }
+    if def.dialect == "via" {
         return version < FAMILY_LIGHTING_RETIRE_BELOW && def.lighting.is_none();
     }
     if def.dialect == "razer" && version < MOUSE_LED_RETIRE_BELOW && is_unanswered_logo_mouse(def) {
+        return true;
+    }
+    if def.dialect == "razer" && version < MULTIZONE_MOUSE_LED_RETIRE_BELOW && is_logo_multizone_mouse(def) {
+        return true;
+    }
+    if def.dialect == "razer" && version < MULTIZONE_EFFECT_RETIRE_BELOW && is_swapped_whole_mouse_effects(def) {
         return true;
     }
     if version >= RAZER_RETIRE_BELOW || def.dialect != "razer" {
@@ -1472,6 +1553,63 @@ fn is_unanswered_logo_mouse(def: &DeviceDef) -> bool {
         })
 }
 
+/// A generated multi-zone mouse block stuck on logo LED 0x04 when the mouse atlas targets whole
+/// device LED 0x00: version 7 separates effects/frames (0x00) from proven brightness (0x04).
+fn is_logo_multizone_mouse(def: &DeviceDef) -> bool {
+    if !def.commands.contains_key("dpi") {
+        return false;
+    }
+    let Some(l) = def.lighting.as_ref() else {
+        return false;
+    };
+    let generated = l.protocol == Protocol::Matrix
+        && l.framing == crate::lighting::Framing::Compact
+        && l.led_id == 0x04
+        && l.effect.args == [0x00, 0x04]
+        && l.custom_frame.as_ref().is_some_and(|cf| cf.args == [0x00, 0x04])
+        && l.display_args.is_none()
+        && u16::from(l.rows) * u16::from(l.cols) > 2;
+    generated
+        && def.modes.iter().filter_map(|md| crate::atlas::lookup_mouse(def.vendor_id, md.product_id)).any(|m| {
+            m.led().preferred() == Some(0x00)
+                && m.dims().preferred().is_none_or(|d| d == (l.rows, l.cols))
+        })
+}
+
+fn is_swapped_whole_mouse_effects(def: &DeviceDef) -> bool {
+    if !def.commands.contains_key("dpi") {
+        return false;
+    }
+    let Some(l) = def.lighting.as_ref() else {
+        return false;
+    };
+    l.protocol == Protocol::Matrix
+        && l.framing == crate::lighting::Framing::Compact
+        && l.display_args.is_none()
+        && l.led_id == 0x00
+        && l.effect.args == [0x00, 0x00]
+        && l.effects.get("wave") == Some(&0x03)
+        && l.effects.get("spectrum") == Some(&0x04)
+}
+
+pub(crate) fn is_auto_def_stale_on_disk(def: &DeviceDef, vid: u16, pid: u16) -> bool {
+    let primary = auto_def_path_for(&def.dialect, vid, pid);
+    let path = if primary.exists() {
+        primary
+    } else if let Some(found) = find_auto_def(&def.dialect, pid) {
+        found
+    } else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(disk_def) = toml::from_str::<DeviceDef>(&text) else {
+        return false;
+    };
+    is_stale_auto_def(&path, &text, &disk_def)
+}
+
 fn is_stale_mouse(def: &DeviceDef) -> bool {
     let Some(m) = def.modes.iter().find_map(|md| crate::atlas::lookup_mouse(def.vendor_id, md.product_id)) else {
         return false;
@@ -1491,6 +1629,7 @@ fn is_stale_mouse(def: &DeviceDef) -> bool {
 
 /// Move a stale auto def (see [`is_stale_auto_def`]) to `<name>.toml.v<N>.bak` so adoption can
 /// rebuild it. Never replaces an existing backup. `Ok(None)` when the file is not stale.
+#[cfg(test)]
 fn retire_stale_auto_def(path: &Path) -> std::io::Result<Option<PathBuf>> {
     let text = std::fs::read_to_string(path)?;
     let Ok(def) = toml::from_str::<DeviceDef>(&text) else {
@@ -1601,37 +1740,34 @@ fn adopt_filtered(reg: &Registry, only: Option<&[AdoptKey]>) -> Result<Adoption>
         // claiming family (`d.id()` = key.0) already has a loaded def. A razer def on this pid must
         // NOT suppress adopting the same physical unit's second-family pipe (the review-blocking
         // suppression `find_by_pid(...).is_some()` caused). `knows_family` restores that.
-        if reg.knows_family(i.vid, i.pid, d.id()) || tried.contains(&key) {
+        if !reg.needs_adoption(i.vid, i.pid, d.id()) || tried.contains(&key) {
             continue;
         }
         let file = auto_def_path_for(d.id(), i.vid, i.pid);
-        if file.exists() {
-            match retire_stale_auto_def(&file) {
-                Ok(Some(backup)) => out.retired.push(backup),
-                Ok(None) => {}
-                Err(e) => {
+        let existing_path = if file.exists() { Some(file.clone()) } else { find_auto_def(d.id(), i.pid) };
+        let mut stale_existing: Option<(PathBuf, String, u32)> = None;
+        if let Some(ref existing) = existing_path {
+            match std::fs::read_to_string(existing).ok().and_then(|txt| {
+                toml::from_str::<DeviceDef>(&txt)
+                    .ok()
+                    .map(|def| (txt, def))
+            }) {
+                Some((old_text, old_def)) if is_stale_auto_def(existing, &old_text, &old_def) => {
+                    let old_ver = synth_version(&old_text);
+                    stale_existing = Some((existing.clone(), old_text, old_ver));
+                }
+                _ if reg.knows_family(i.vid, i.pid, d.id()) => continue,
+                _ => {
                     tried.push(key);
                     out.skipped.push(format!(
-                        "pid {:04x}: setting aside the outdated {} failed: {e}",
+                        "pid {:04x}: {} exists but the registry does not resolve it — fix or delete that file",
                         i.pid,
-                        file.display()
+                        existing.display()
                     ));
-                    out.refused.push((key, Refusal::WriteFailed(e.to_string())));
+                    out.refused.push((key, Refusal::BrokenFile(existing.clone())));
                     continue;
                 }
             }
-        }
-        if file.exists() {
-            // The registry didn't match it, yet its auto file exists — the file is broken or
-            // shadow-named. Never clobber user-owned config; report and move on.
-            tried.push(key);
-            out.skipped.push(format!(
-                "pid {:04x}: {} exists but the registry does not resolve it — fix or delete that file",
-                i.pid,
-                file.display()
-            ));
-            out.refused.push((key, Refusal::BrokenFile(file.clone())));
-            continue;
         }
         // Several collections share one pid; probe pipes until one talks. Only a talking
         // pipe marks the pid tried — a mute vendor collection must not veto its sibling.
@@ -1663,12 +1799,31 @@ fn adopt_filtered(reg: &Registry, only: Option<&[AdoptKey]>) -> Result<Adoption>
         };
         // Family identity is OWNED by this loop, not trusted from the probe: the file name and
         // the def's `dialect` field both derive from the claiming dialect's `d.id()`, so they
-        // can never disagree — in any build profile. (The old debug_assert only *checked* the
-        // probe's stamp, which a release build skipped; a future dialect that forgot to stamp
-        // would have written a file whose name and field routed the device's bytes through two
-        // different exec loops. Assignment makes the mismatch unrepresentable instead.)
+        // can never disagree — in any build profile.
         synth.def.dialect = d.id().to_string();
         tried.push(key);
+        if let Some((old_path, old_text, old_ver)) = stale_existing {
+            let backup = stale_backup_path(&old_path, old_ver);
+            let backup_res = (|| -> std::io::Result<()> {
+                use std::io::Write as _;
+                let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&backup)?;
+                f.write_all(old_text.as_bytes())?;
+                if old_path != file {
+                    let _ = std::fs::remove_file(&old_path);
+                }
+                Ok(())
+            })();
+            if let Err(e) = backup_res {
+                out.skipped.push(format!(
+                    "pid {:04x}: setting aside the outdated {} failed: {e}",
+                    i.pid,
+                    old_path.display()
+                ));
+                out.refused.push((key, Refusal::WriteFailed(e.to_string())));
+                continue;
+            }
+            out.retired.push(backup);
+        }
         let write = write_atomic(&file, &emit_toml(&synth));
         crate::registry::invalidate();
         if write.is_ok() && d.id() == "razer" && !synth.def.commands.contains_key("dpi") {
@@ -1707,22 +1862,59 @@ fn adopt_filtered(reg: &Registry, only: Option<&[AdoptKey]>) -> Result<Adoption>
 /// repeats on another interface, the def pins its interface so the device opens the same one.
 fn razer_best_pipe(infos: &[HidDeviceInfo], first: &HidDeviceInfo) -> Result<Synthesis, Refusal> {
     let d = crate::dialect::by_id("razer").ok_or(Refusal::Silent)?;
+    let has_group = transport::physical_group(first).is_some();
     let unit = transport::unit_key(first);
-    let siblings: Vec<&HidDeviceInfo> =
-        infos.iter().filter(|i| i.pid == first.pid && transport::unit_key(i) == unit).collect();
+    let duplicate_ungrouped_shape = !has_group && {
+        type SeenShapeUnit = ((u16, u16, Option<u8>), String);
+        let mut seen: Vec<SeenShapeUnit> = Vec::new();
+        infos
+            .iter()
+            .filter(|i| i.vid == first.vid && i.pid == first.pid && transport::physical_group(i).is_none())
+            .any(|i| {
+                let shape = (i.usage_page, i.usage, i.interface());
+                let uk = transport::unit_key(i);
+                if let Some((_, prev_unit)) = seen.iter().find(|(s, _)| *s == shape) {
+                    *prev_unit != uk
+                } else {
+                    seen.push((shape, uk));
+                    false
+                }
+            })
+    };
+    let restrict_unit = has_group || duplicate_ungrouped_shape;
+    let siblings: Vec<&HidDeviceInfo> = infos
+        .iter()
+        .filter(|i| {
+            i.vid == first.vid
+                && i.pid == first.pid
+                && (!restrict_unit || transport::unit_key(i) == unit)
+        })
+        .collect();
     // The unit enumerates a boot-keyboard collection: a keyboard, not a mat, dock or stand.
     let keyboard = siblings.iter().any(|i| (i.usage_page, i.usage) == (0x0001, 0x0006));
     let mut pipes: Vec<&HidDeviceInfo> = siblings.into_iter().filter(|i| d.claims(i)).collect();
-    if let Some(k) = crate::atlas::lookup(first.vid, first.pid) {
-        let shapes = k.collections();
-        let iface = k.interface().preferred();
+    let (shapes, iface) = if let Some(k) = crate::atlas::lookup(first.vid, first.pid) {
+        (k.collections(), k.interface().preferred())
+    } else if let Some(m) = crate::atlas::lookup_mouse(first.vid, first.pid) {
+        (m.collections(), m.interface().preferred())
+    } else {
+        (Vec::new(), None)
+    };
+    if !shapes.is_empty() || iface.is_some() {
         pipes.sort_by_key(|i| {
-            let rank = shapes
+            let best_shape = shapes
                 .iter()
-                .position(|c| (c.usage_page, c.usage) == (i.usage_page, i.usage) && c.interface.is_none_or(|x| i.interface() == Some(x)))
-                .unwrap_or(shapes.len());
+                .enumerate()
+                .filter(|(_, c)| (c.usage_page, c.usage) == (i.usage_page, i.usage))
+                .filter_map(|(pos, c)| match (c.interface, i.interface()) {
+                    (Some(ci), Some(ii)) if ci == ii => Some((0u8, pos)),
+                    (Some(_), Some(_)) => None,
+                    (None, _) | (_, None) => Some((1u8, pos)),
+                })
+                .min()
+                .unwrap_or((2u8, shapes.len()));
             let on_iface = iface.is_some() && i.interface() == iface;
-            (rank, !on_iface)
+            (best_shape, !on_iface)
         });
     }
     let mut fallback: Option<(Synthesis, &HidDeviceInfo)> = None;
@@ -1763,7 +1955,12 @@ fn razer_best_pipe(infos: &[HidDeviceInfo], first: &HidDeviceInfo) -> Result<Syn
     let twins = pipes.iter().filter(|p| {
         (p.usage_page, p.usage, p.feature_len) == (info.usage_page, info.usage, info.feature_len)
     });
-    if twins.count() > 1 {
+    let atlas_pinned = info.interface().is_some()
+        && (shapes
+            .iter()
+            .any(|c| (c.usage_page, c.usage) == (info.usage_page, info.usage) && c.interface == info.interface())
+            || iface == info.interface());
+    if twins.count() > 1 || atlas_pinned {
         s.def.control_interface.interface = info.interface();
     }
     Ok(s)
@@ -1785,7 +1982,7 @@ pub fn unknown_present(reg: &Registry) -> Vec<u16> {
         // Family-scoped (not `find_by_pid(...).is_none()`): a second family on an already-known pid
         // must still light up the "adoption worth spawning" signal, or it could never be adopted.
         .filter_map(|i| crate::dialect::claimed_by(i).map(|d| (i, d)))
-        .filter(|(i, d)| !reg.knows_family(i.vid, i.pid, d.id()))
+        .filter(|(i, d)| reg.needs_adoption(i.vid, i.pid, d.id()))
         .map(|(i, _)| i.pid)
         .collect();
     pids.sort_unstable();
@@ -1938,6 +2135,9 @@ mod tests {
                 Some((_, _, args)) => {
                     rep.status = 0x02; // SUCCESS
                     rep.args = *args;
+                    if matches!((class, id), (0x0F, 0x84) | (0x03, 0x83)) && args[..2] == [0, 0] {
+                        rep.args[..2].copy_from_slice(&head);
+                    }
                 }
                 None => rep.status = 0x05, // UNSUPPORTED
             }
@@ -1979,6 +2179,12 @@ mod tests {
         report.args[..2].copy_from_slice(&[1, 2]);
         let good = report.to_buf();
         assert!(timed_exec(&Reply { bytes: good, reported: BUF_LEN }, PROBE_TX, 0x00, 0x81, 2, &[], 1).is_some());
+        let mut with_reserved = good;
+        with_reserved[90] = 0x5A;
+        assert!(
+            timed_exec(&Reply { bytes: with_reserved, reported: BUF_LEN }, PROBE_TX, 0x00, 0x81, 2, &[], 1).is_some(),
+            "trailing un-CRC'd reserved byte must not hide a valid reply"
+        );
         // Synthetic variable-length reply: request capacity is not a reply-length contract.
         report.class = 0x04;
         report.id = 0x86;
@@ -1990,7 +2196,6 @@ mod tests {
             ("wrong transaction", { let mut b = good; b[2] ^= 1; b }, BUF_LEN),
             ("bad checksum", { let mut b = good; b[9] ^= 1; b }, BUF_LEN),
             ("nonzero report id", { let mut b = good; b[0] = 1; b }, BUF_LEN),
-            ("nonzero reserved byte", { let mut b = good; b[90] = 1; b }, BUF_LEN),
             ("invalid payload size", { let mut b = good; b[6] = 81; b[89] = crate::protocol::crc(&b); b }, BUF_LEN),
         ] {
             assert!(timed_exec(&Reply { bytes, reported }, PROBE_TX, 0x00, 0x81, 2, &[], 1).is_none(), "{name}");
@@ -2056,13 +2261,93 @@ mod tests {
         let s = synthesize(&mock_matrix_mouse(), &ctx(0x0099, "Razer Basilisk V3")).unwrap();
         let l = s.def.lighting.as_ref().unwrap();
         assert_eq!((l.rows, l.cols), (1, 11));
+        assert_eq!(l.led_id, 0x00, "multi-zone Basilisk V3 routes effects/frames to all zones");
+        assert_eq!(l.effect.args, [0x00, 0x00]);
+        assert_eq!(l.custom_frame.as_ref().unwrap().args, [0x00, 0x00]);
+        assert_eq!(l.brightness.as_ref().unwrap().args, [0x00, 0x04], "brightness stays on proven 0x04");
+        assert!(s.def.commands.contains_key("set_brightness"));
         // the atlas adds no wait; only the measured round trip can, and a busy test host can be slow
         assert_eq!(s.def.stream_wait_us, stream_wait_for(s.roundtrip_ms.unwrap_or(0), false, None));
         assert!(s.provenance.iter().any(|p| p.contains("1x11: mouse atlas")), "{:?}", s.provenance);
+        let text = emit_toml(&s);
+        assert!(text.contains("mouse atlas:"), "{text}");
         // Viper Ultimate on its receiver: openrazer waits 59.9 ms there.
         let s = synthesize(&mock_matrix_mouse(), &ctx(0x007A, "Razer Viper Ultimate")).unwrap();
         assert_eq!(s.def.stream_wait_us, 59_900);
         assert_eq!(s.def.lighting.as_ref().map(|l| (l.rows, l.cols)), Some((1, 1)));
+    }
+
+    #[test]
+    fn basilisk_v3_0099_prefers_if3_000c_0001_and_retires_v6_logo_only() {
+        use crate::transport::mock::{MockBackend, MockDevice as BusDevice};
+        let _serial = crate::transport::mock::test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut backend = MockBackend::new();
+        let decoy = backend.with(BusDevice::new(HidDeviceInfo {
+            vid: RAZER_VID,
+            pid: 0x0099,
+            usage_page: 0x0001,
+            usage: 0x0002,
+            feature_len: BUF_LEN as u16,
+            input_len: 0,
+            output_len: 0,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
+            path: crate::transport::DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_0099&mi_00#7&decoy&0&0000"),
+            product: "Razer Basilisk V3".into(),
+        }));
+        backend.with(
+            BusDevice::new(HidDeviceInfo {
+                vid: RAZER_VID,
+                pid: 0x0099,
+                usage_page: 0x000C,
+                usage: 0x0001,
+                feature_len: BUF_LEN as u16,
+                input_len: 0,
+                output_len: 0,
+                input_reports: std::collections::BTreeMap::new(),
+                output_reports: std::collections::BTreeMap::new(),
+                path: crate::transport::DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_0099&mi_03#8&ctrl&0&0000"),
+                product: "Razer Basilisk V3".into(),
+            })
+            .answering(0x00, 0x81, &[0x01, 0x00])
+            .answering(0x00, 0x84, &[0x00, 0x00])
+            .answering(0x04, 0x85, &[0x00, 0x03, 0x20, 0x03, 0x20])
+            .answering(0x0F, 0x84, &[0x00, 0x04, 0xFF])
+            .answering(0x0F, 0x82, &[0x00, 0x01, 0x08]),
+        );
+        let _bus = crate::transport::install_backend(std::sync::Arc::new(backend));
+        let infos = crate::transport::enumerate().unwrap();
+        let first = infos.iter().find(|i| i.pid == 0x0099).unwrap();
+        let s = razer_best_pipe(&infos, first).expect("if3 000C/0001 adopted over mute if0");
+        assert_eq!(s.def.control_interface.usage_page, 0x000C);
+        assert_eq!(s.def.control_interface.usage, 0x0001);
+        assert_eq!(s.def.control_interface.interface, Some(3), "pinned to atlas interface 3");
+        // Atlas put if3 first, so the mute if0 decoy was not even needed once if3 succeeded.
+        assert!(decoy.asked().is_empty(), "mouse atlas sorted if3 000C/0001 first");
+        let l = s.def.lighting.as_ref().unwrap();
+        assert_eq!((l.rows, l.cols, l.led_id), (1, 11, 0x00));
+        assert_eq!(l.effects.get("spectrum"), Some(&0x03));
+        assert_eq!(l.effects.get("wave"), Some(&0x04));
+        assert_eq!(l.brightness.as_ref().unwrap().args, [0x00, 0x04]);
+
+        let mut old_v6 = s.def.clone();
+        let ol = old_v6.lighting.as_mut().unwrap();
+        ol.led_id = 0x04;
+        ol.effect.args = vec![0x00, 0x04];
+        ol.custom_frame.as_mut().unwrap().args = vec![0x00, 0x04];
+        let v6_text = restamp_version(&emit_toml(&s), Some(6));
+        let path = std::env::temp_dir().join("neuron-v6-multizone-0099.toml");
+        assert!(is_stale_auto_def(&path, &v6_text, &old_v6), "v6 logo-only 0099 rebuilds as v8 whole-mouse");
+        let edited_v6_text = v6_text.replacen("cols = 11", "cols = 5", 1);
+        old_v6.lighting.as_mut().unwrap().cols = 5;
+        assert!(!is_stale_auto_def(&path, &edited_v6_text, &old_v6), "hand-edited dims stay intact");
+
+        let mut old_v7 = s.def.clone();
+        let ol7 = old_v7.lighting.as_mut().unwrap();
+        ol7.effects.insert("wave".into(), 0x03);
+        ol7.effects.insert("spectrum".into(), 0x04);
+        let v7_text = restamp_version(&emit_toml(&s), Some(7));
+        assert!(is_stale_auto_def(&path, &v7_text, &old_v7), "unedited v7 whole-mouse swapped effect ids rebuild to v8");
     }
 
     #[test]
@@ -2484,8 +2769,27 @@ mod tests {
         assert!(text.contains(&format!("{VERSION_MARK}{SYNTH_VERSION}")));
     }
 
+    fn restamp_version(text: &str, version: Option<u32>) -> String {
+        let stripped: String = text
+            .lines()
+            .filter(|l| !l.starts_with(DIGEST_MARK) && (version.is_some() || !l.starts_with(VERSION_MARK)))
+            .map(|l| {
+                if let Some(v) = version {
+                    if l.starts_with(VERSION_MARK) {
+                        return format!("{VERSION_MARK}{v}\n");
+                    }
+                }
+                format!("{l}\n")
+            })
+            .collect();
+        match version {
+            Some(_) => with_digest(&stripped),
+            None => stripped,
+        }
+    }
+
     /// A version-1 keyboard file: the old synthesis aimed every lighting write and the brightness
-    /// read at the Naga logo region and kept the top-level setter. No version line.
+    /// read at the Naga logo region and kept the top-level setter. No version line or digest.
     fn v1_keyboard_file() -> String {
         let kbd = MockDevice::new(&[(0x00, 0x81), (0x00, 0x84), (0x0F, 0x84), (0x0F, 0x82)]);
         let mut s = synthesize(&kbd, &ctx(0x024E, "Razer BlackWidow V3")).unwrap();
@@ -2495,7 +2799,7 @@ mod tests {
         *l = matrix_lighting(6, 22, 0x04, true);
         s.def.commands.get_mut("brightness").unwrap().args = vec![0x00, 0x04];
         s.def.commands.insert("set_brightness".into(), cmd(0x0F, 0x04, 0x03, &[]));
-        emit_toml(&s).lines().filter(|l| !l.starts_with(VERSION_MARK)).map(|l| format!("{l}\n")).collect()
+        restamp_version(&emit_toml(&s), None)
     }
 
     /// A version-2 keyboard file: matrix lighting on LED 0x00, compact framing, at tx 0x1F.
@@ -2510,7 +2814,7 @@ mod tests {
         def.commands.remove("set_brightness");
         def.commands.get_mut("brightness").unwrap().args = vec![0x00, 0x05];
         let s = Synthesis::from_probe(def.clone(), def.commands.keys().cloned().collect(), Heuristic(0x1F), None, Heuristic(0), String::new(), None);
-        emit_toml(&s).replace(&format!("{VERSION_MARK}{SYNTH_VERSION}"), &format!("{VERSION_MARK}2"))
+        restamp_version(&emit_toml(&s), Some(2))
     }
 
     /// Version 3 rebuilds version-2 keyboard files and keyboard files with no lighting at all
@@ -2561,7 +2865,7 @@ mod tests {
         edited.lighting.as_mut().unwrap().led_id = 0x05;
         assert!(!is_stale_auto_def(&path, &old, &edited), "lighting edited by hand");
         let mouse = emit_toml(&synthesize(&mock_matrix_mouse(), &ctx(0x00A8, "Razer Naga V2 Pro")).unwrap());
-        let mouse_v1: String = mouse.lines().filter(|l| !l.starts_with(VERSION_MARK)).collect::<Vec<_>>().join("\n");
+        let mouse_v1 = restamp_version(&mouse, None);
         assert!(!is_stale_auto_def(&path, &mouse_v1, &toml::from_str(&mouse_v1).unwrap()), "the atlas agrees with the Naga's file");
         let mut basilisk: DeviceDef = toml::from_str(&mouse_v1).unwrap();
         basilisk.modes[0].product_id = 0x0099;
@@ -2597,9 +2901,139 @@ mod tests {
         let l = old.def.lighting.as_mut().unwrap();
         l.led_id = 0x04;
         l.effect.args = vec![0x00, 0x04];
-        let v5 = |s: &Synthesis| emit_toml(s).replace(&format!("{VERSION_MARK}{SYNTH_VERSION}"), &format!("{VERSION_MARK}5"));
+        let v5 = |s: &Synthesis| restamp_version(&emit_toml(s), Some(5));
         assert!(is_stale_auto_def(&path, &v5(&old), &old.def));
         assert!(!is_stale_auto_def(&path, &v5(&naga), &naga.def));
+    }
+
+    #[test]
+    fn timed_exec_skips_stale_success_and_rejects_wrong_brightness_echo() {
+        // Simulated stale feature buffer: first get_feature returns 0x0F/0x84 [00, 04] Success,
+        // subsequent get_feature after set_feature returns 0x0F/0x84 [00, 00] Unsupported.
+        struct StaleSuccessPipe {
+            reads: std::sync::atomic::AtomicUsize,
+        }
+        impl Transport for StaleSuccessPipe {
+            fn set_feature(&self, _: &[u8]) -> anyhow::Result<()> { Ok(()) }
+            fn get_feature(&self, buf: &mut [u8]) -> anyhow::Result<usize> {
+                let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut rep = crate::protocol::Report::command(PROBE_TX, 0x0F, 0x84, 0x03);
+                if n <= 1 {
+                    rep.status = 0x02; // first post-set read still sees the stale [00, 04] Success!
+                    rep.args[..3].copy_from_slice(&[0x00, 0x04, 0xFF]);
+                } else {
+                    rep.status = 0x05; // UNSUPPORTED once firmware settles
+                    rep.args[..2].copy_from_slice(&[0x00, 0x00]);
+                }
+                let out = rep.to_buf();
+                buf[..out.len()].copy_from_slice(&out);
+                Ok(out.len())
+            }
+        }
+        assert!(
+            timed_exec(&StaleSuccessPipe { reads: 0.into() }, PROBE_TX, 0x0F, 0x84, 0x03, &[0x00, 0x00], 4).is_none(),
+            "stale Success carrying [00, 04] must be ignored when probing [00, 00]"
+        );
+
+        // Wrong echoed region ([00, 04] returned for [00, 00]) must NOT mark 0x00 brightness proven!
+        let spoofed = mock_matrix_mouse()
+            .refusing_args(0x0F, 0x84, [0x00, 0x04])
+            .with_args(0x0F, 0x84, &[0x00, 0x04, 0xFF]);
+        let s = synthesize(&spoofed, &ctx(0x00B9, "Razer Basilisk V3 X HyperSpeed")).unwrap();
+        let l = s.def.lighting.as_ref().unwrap();
+        assert!(l.brightness.is_none(), "spoofed [00, 04] echo must not authorize 0x00 brightness write");
+        assert!(s.def.command("brightness").is_none());
+    }
+
+    #[test]
+    fn mouse_synthesis_effects_and_multi_model_expectations_hold() {
+        for (pid, name, expected_dims, expected_led, spectrum, wave) in [
+            (0x0099u16, "Razer Basilisk V3", (1u8, 11u8), 0x00u8, 0x03u8, 0x04u8),
+            (0x00AA, "Razer Basilisk V3 Pro", (1, 13), 0x00, 0x03, 0x04),
+            (0x00AB, "Razer Basilisk V3 Pro Wireless", (1, 13), 0x00, 0x03, 0x04),
+            (0x00B9, "Razer Basilisk V3 X HyperSpeed", (1, 1), 0x04, 0x04, 0x03),
+            (0x00A8, "Razer Naga V2 Pro", (1, 2), 0x04, 0x04, 0x03),
+            (0x007A, "Razer Viper Ultimate", (1, 1), 0x04, 0x04, 0x03),
+            (0x005C, "Razer DeathAdder Elite", (1, 2), 0x04, 0x04, 0x03),
+        ] {
+            let s = synthesize(&mock_matrix_mouse(), &ctx(pid, name)).unwrap();
+            let l = s.def.lighting.as_ref().unwrap();
+            assert_eq!((l.rows, l.cols, l.led_id), (expected_dims.0, expected_dims.1, expected_led), "{name}");
+            assert_eq!(l.effects.get("spectrum").copied(), Some(spectrum), "{name}");
+            assert_eq!(l.effects.get("wave").copied(), Some(wave), "{name}");
+        }
+        // When 0x0F/0x84 [00, 04] goes unanswered, whole-device atlas mice fall back to LED 0x00
+        // and aligned whole-device effect IDs (spectrum = 0x03, wave = 0x04).
+        let da = synthesize(&mock_matrix_mouse().refusing_args(0x0F, 0x84, [0x00, 0x04]), &ctx(0x005C, "Razer DeathAdder Elite")).unwrap();
+        let dal = da.def.lighting.as_ref().unwrap();
+        assert_eq!((dal.led_id, dal.effects["spectrum"], dal.effects["wave"]), (0x00, 0x03, 0x04));
+    }
+
+    #[test]
+    fn stale_auto_def_stays_loaded_and_is_only_replaced_after_probe_succeeds() {
+        use crate::transport::mock::{MockBackend, MockDevice as BusDevice};
+        let _serial = crate::transport::mock::test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _root = crate::authoring::test_run_root();
+        let auto_file = auto_def_path_for("razer", RAZER_VID, 0x024E);
+        std::fs::create_dir_all(auto_file.parent().unwrap()).unwrap();
+        let stale = v2_keyboard_file();
+        std::fs::write(&auto_file, &stale).unwrap();
+
+        // 1. Offline / sleeping: Registry::load keeps the stale auto def loaded so the device never vanishes.
+        let reg_offline = crate::registry::Registry::load().unwrap();
+        assert!(reg_offline.find_by_pid(RAZER_VID, 0x024E).is_some(), "stale auto def remains loaded");
+        assert!(reg_offline.needs_adoption(RAZER_VID, 0x024E, "razer"), "needs upgrade when awake");
+
+        // 2. Device connected but silent/asleep: adopt_unknown refuses Silent WITHOUT deleting auto_file!
+        let mut backend_silent = MockBackend::new();
+        backend_silent.with(BusDevice::new(HidDeviceInfo {
+            vid: RAZER_VID,
+            pid: 0x024E,
+            usage_page: 0x0001,
+            usage: 0x0006,
+            feature_len: BUF_LEN as u16,
+            input_len: 0,
+            output_len: 0,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
+            path: crate::transport::DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_024e#7&silent&0&0000"),
+            product: "Razer BlackWidow V3".into(),
+        }));
+        {
+            let _bus = crate::transport::install_backend(std::sync::Arc::new(backend_silent));
+            let res = adopt_unknown(&reg_offline).unwrap();
+            assert!(res.adopted.is_empty());
+            assert!(auto_file.exists(), "failed probe must keep existing auto def on disk");
+            assert!(!stale_backup_path(&auto_file, 2).exists(), "no .bak created until replacement succeeds");
+        }
+
+        // 3. Device wakes and answers: probe succeeds, creates .v2.bak, atomically replaces with v8.
+        let mut backend_awake = MockBackend::new();
+        backend_awake.with(
+            BusDevice::new(HidDeviceInfo {
+                vid: RAZER_VID,
+                pid: 0x024E,
+                usage_page: 0x0001,
+                usage: 0x0006,
+                feature_len: BUF_LEN as u16,
+                input_len: 0,
+                output_len: 0,
+                input_reports: std::collections::BTreeMap::new(),
+                output_reports: std::collections::BTreeMap::new(),
+                path: crate::transport::DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_024e#7&awake&0&0000"),
+                product: "Razer BlackWidow V3".into(),
+            })
+            .answering(0x00, 0x81, &[0x01, 0x00])
+            .answering(0x0F, 0x84, &[0x00, 0x05, 0xFF])
+            .answering(0x0F, 0x82, &[0x00, 0x01, 0x08]),
+        );
+        let _bus = crate::transport::install_backend(std::sync::Arc::new(backend_awake));
+        let res = adopt_unknown(&reg_offline).unwrap();
+        assert_eq!(res.adopted.len(), 1);
+        assert_eq!(res.retired, vec![stale_backup_path(&auto_file, 2)]);
+        assert_eq!(std::fs::read_to_string(stale_backup_path(&auto_file, 2)).unwrap(), stale);
+        let reg_upgraded = crate::registry::Registry::load().unwrap();
+        assert!(!reg_upgraded.needs_adoption(RAZER_VID, 0x024E, "razer"));
     }
 
     /// Adoption moves a stale file aside once, never over an existing backup, and a restored copy
@@ -2671,6 +3105,8 @@ mod tests {
                 rep.status = if ok { 0x02 } else { 0x05 };
                 if (class, id) == (0x00, 0x82) {
                     rep.args = self.serial;
+                } else if matches!((class, id), (0x0F, 0x84) | (0x03, 0x83)) {
+                    rep.args[..2].copy_from_slice(&head);
                 }
                 let out = rep.to_buf();
                 let n = buf.len().min(BUF_LEN);
@@ -2769,12 +3205,23 @@ mod tests {
                                 prop_assert_eq!((st.class, st.id), (0x0F, 0x82), "landing check in another dialect");
                             }
                         } else {
-                            prop_assert_eq!(l.led_id, 0x04);
-                            let mouse_dims = crate::atlas::lookup_mouse(RAZER_VID, pid)
-                                .filter(|_| atlas.is_none())
+                            let mouse_atlas = crate::atlas::lookup_mouse(RAZER_VID, pid).filter(|_| atlas.is_none());
+                            let mouse_dims = mouse_atlas
                                 .and_then(|m| m.dims().preferred())
                                 .filter(|&(r, c)| r > 0 && c > 0);
-                            prop_assert_eq!((l.rows, l.cols), if mouse { mouse_dims.unwrap_or((1, 2)) } else { (6, 22) });
+                            let expected_dims = if mouse { mouse_dims.unwrap_or((1, 2)) } else { (6, 22) };
+                            prop_assert_eq!((l.rows, l.cols), expected_dims);
+                            if mouse && !d.commands.contains_key("set_brightness") {
+                                let atlas_leds = mouse_atlas.map(|m| m.led().candidates()).unwrap_or_default();
+                                prop_assert!(atlas_leds.contains(&l.led_id) || l.led_id == 0x04);
+                            } else if mouse
+                                && u16::from(expected_dims.0) * u16::from(expected_dims.1) > 2
+                                && mouse_atlas.and_then(|m| m.led().preferred()) == Some(0x00)
+                            {
+                                prop_assert_eq!(l.led_id, 0x00);
+                            } else {
+                                prop_assert_eq!(l.led_id, 0x04);
+                            }
                         }
                     }
                 }

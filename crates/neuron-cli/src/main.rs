@@ -1515,6 +1515,8 @@ fn profile_apply(reg: &Registry, name: &str) -> Result<()> {
     if refused || (report.applied.is_empty() && !report.skipped.is_empty()) {
         bail!("profile '{name}' did not apply: {}", report.skipped.join("; "));
     }
+    neuron::profile::set_active(name);
+    let _ = live::reload();
     Ok(())
 }
 
@@ -2675,7 +2677,13 @@ fn watch_device_cmd(reg: &Registry, seconds: u64) -> Result<()> {
                             }
                             (0x05, 0x02) if n >= 4 => format!("dpi {}", u16::from_be_bytes([b[2], b[3]])),
                             (0x04, 0x00) => "deferred buttons released".to_string(),
-                            (0x04, c) => format!("deferred button {c:#04x}"),
+                            (0x04, c) => format!(
+                                "{} ({c:#04x})",
+                                neuron::controls::control_label(
+                                    neuron::controls::RAZER_MACRO_PAGE,
+                                    u16::from(c),
+                                )
+                            ),
                             _ => String::new(),
                         };
                         let hex: Vec<String> = b.iter().take(8).map(|x| format!("{x:02x}")).collect();
@@ -4950,12 +4958,36 @@ mod tests {
 
     #[test]
     fn parses_profile_save_flags() {
-        match parse(&["neuron", "profile", "save", "fps", "--dpi", "1600"]) {
+        match parse(&["neuron", "profile", "save", "fps", "--dpi", "1600", "--lod", "2"]) {
             Cmd::Profile {
-                action: ProfileCmd::Save { name, dpi, .. },
+                action: ProfileCmd::Save { name, dpi, lod, .. },
             } => {
                 assert_eq!(name, "fps");
                 assert_eq!(dpi, Some(1600));
+                assert_eq!(lod, Some(2));
+            }
+            _ => panic!("expected Profile Save"),
+        }
+    }
+
+    #[test]
+    fn profile_save_lod_is_non_empty_and_range_validated() {
+        match parse(&["neuron", "profile", "save", "only-lod", "--lod", "1"]) {
+            Cmd::Profile {
+                action: ProfileCmd::Save { lod, .. },
+            } => {
+                let p = neuron::profile::Profile { name: "only-lod".into(), lod, ..Default::default() };
+                assert!(!p.is_empty());
+                assert!(neuron::manage::check_profile_fields(&p).is_ok());
+            }
+            _ => panic!("expected Profile Save"),
+        }
+        match parse(&["neuron", "profile", "save", "bad-lod", "--lod", "3"]) {
+            Cmd::Profile {
+                action: ProfileCmd::Save { lod, .. },
+            } => {
+                let p = neuron::profile::Profile { name: "bad-lod".into(), lod, ..Default::default() };
+                assert!(neuron::manage::check_profile_fields(&p).is_err());
             }
             _ => panic!("expected Profile Save"),
         }

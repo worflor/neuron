@@ -1417,6 +1417,41 @@ pub fn tier_len_in(store: &BindStore, hypershift: bool) -> usize {
     tier_indices(&load_rules_in(store), hypershift).len()
 }
 
+/// Rejects base-layer Left Click on pointer devices while allowing HyperShift Left Click and
+/// bare/gamepad Button 1 (`0x09/0x01`).
+fn is_pointer_left(trigger: &Trigger) -> bool {
+    match trigger {
+        Trigger::Input { page: 0x09, usage: 1, pid: Some(pid) } => {
+            if matches!(
+                crate::badge::of(*pid).emblem,
+                crate::badge::Emblem::Pad | crate::badge::Emblem::Stick
+            ) {
+                return false;
+            }
+            let is_dpi_mouse = crate::registry::shared()
+                .devices
+                .iter()
+                .any(|d| d.product_ids().any(|p| p == pid.get()) && d.supports(crate::registry::Capability::Dpi));
+            is_dpi_mouse
+                || crate::atlas::lookup_mouse(crate::dialect::RAZER_VID, pid.get()).is_some()
+                || crate::badge::of(*pid).emblem == crate::badge::Emblem::Mouse
+        }
+        _ => false,
+    }
+}
+
+fn is_disallowed_hypershift_hold(trigger: &Trigger) -> bool {
+    matches!(trigger, Trigger::Input { page: 0x09, usage: 1, pid: None })
+        || is_pointer_left(trigger)
+}
+
+fn reject_disallowed_left_click(trigger: &Trigger, layer: Option<&str>) -> Result<(), String> {
+    if layer != Some("hypershift") && is_pointer_left(trigger) {
+        return Err("Left Click can only be bound on the HyperShift layer".into());
+    }
+    Ok(())
+}
+
 /// Author one rule in `store`. Re-binding a trigger already bound in that store and tier replaces
 /// its action in place instead of stacking a duplicate.
 pub fn add_rule_in(
@@ -1426,6 +1461,8 @@ pub fn add_rule_in(
     hypershift: bool,
     pass_through: bool,
 ) -> Result<AddOutcome, String> {
+    let layer = hypershift.then_some("hypershift");
+    reject_disallowed_left_click(&trigger, layer)?;
     let mut rules = try_load_rules_in(store)?;
     if let Some(existing) = rules.iter_mut().find(|r| r.trigger == trigger && r.layer.is_some() == hypershift) {
         existing.action = action;
@@ -1483,6 +1520,7 @@ pub fn edit_rule_in(
     action: Action,
     pass_through: bool,
 ) -> Result<(), String> {
+    reject_disallowed_left_click(&trigger, hypershift.then_some("hypershift"))?;
     let mut rules = try_load_rules_in(store)?;
     let i = *tier_indices(&rules, hypershift).get(n).ok_or("no such binding in that tier")?;
     rules[i].trigger = trigger;
@@ -1495,7 +1533,14 @@ pub fn edit_rule_in(
 /// device-scoped key, middle/side button or wheel control.
 #[must_use]
 pub fn trigger_can_pass_through(trigger: &Trigger) -> bool {
-    crate::intercept::claim_for_rule(&Rule::new(trigger.clone(), Action::Noop)).is_some()
+    rule_can_pass_through(trigger, false)
+}
+
+/// Layer-aware companion to [`trigger_can_pass_through`]: includes HyperShift Left Click (`0x09/0x01`)
+/// when `hypershift` is true.
+#[must_use]
+pub fn rule_can_pass_through(trigger: &Trigger, hypershift: bool) -> bool {
+    crate::intercept::can_claim_trigger(trigger, hypershift)
 }
 
 /// How [`add_gui_rule`] landed: appended fresh, or replaced an existing rule for the same trigger.
@@ -1548,6 +1593,9 @@ pub fn edit_gui_rule_in_tier(n: usize, hypershift: bool, trigger: Trigger, actio
 /// rule is a pure activator (it holds the layer, does nothing itself). Exactly one hold key — setting
 /// a new one replaces the old.
 pub fn set_hypershift_hold(trigger: Trigger) -> Result<(), String> {
+    if is_disallowed_hypershift_hold(&trigger) {
+        return Err("Left Click cannot be used as the HyperShift hold key".into());
+    }
     let mut rules = try_load_gui_rules()?;
     rules.retain(|r| !(r.layer.as_deref() == Some("hypershift") && r.action == Action::Noop));
     let mut rule = Rule::new(trigger, Action::Noop);
@@ -2258,6 +2306,15 @@ pub fn check_rule(r: &Rule, refs: &Refs) -> Vec<Issue> {
             out.push(Issue::error("layer name is empty"));
         }
     }
+    if r.layer.as_deref() != Some("hypershift") && is_pointer_left(&r.trigger) {
+        out.push(Issue::error("Left Click can only be bound on the HyperShift layer"));
+    } else if r.layer.is_none()
+        && matches!(r.trigger, Trigger::Input { page: 0x09, usage: 1, pid: None })
+    {
+        out.push(Issue::warning(
+            "unscoped Button 1 (`@any`) also matches mouse Left Click — scope it to your pad with `@<pid>`",
+        ));
+    }
     out
 }
 
@@ -2342,6 +2399,7 @@ pub fn find_rule(rules: &[Rule], trigger: &Trigger, layer: Option<&str>) -> Opti
 /// Add a rule. A rule with the same trigger on the same layer has its action replaced in place, so
 /// re-binding never stacks a duplicate.
 pub fn store_add_rule(store: &RuleStore, trigger: Trigger, action: Action, layer: Option<String>) -> Result<AddOutcome, String> {
+    reject_disallowed_left_click(&trigger, layer.as_deref())?;
     let mut rules = store.load()?;
     if let Some(i) = find_rule(&rules, &trigger, layer.as_deref()) {
         rules[i].action = action;
@@ -2385,6 +2443,7 @@ pub fn store_edit_rule(
         r.layer = l;
     }
     let edited = r.clone();
+    reject_disallowed_left_click(&edited.trigger, edited.layer.as_deref())?;
     if let Some(dup) = rules
         .iter()
         .enumerate()
@@ -3827,6 +3886,24 @@ mod tests {
         assert_eq!(hypershift_hold(), Some(hold));
         clear_hypershift_hold().unwrap();
         assert_eq!(hypershift_hold(), None);
+        assert!(set_hypershift_hold(Trigger::Input { page: 0x09, usage: 1, pid: None }).is_err());
+    }
+
+    #[test]
+    fn pointer_left_click_is_hypershift_only_without_breaking_gamepad_button_1() {
+        let _g = cwd_guard();
+        let mouse_left = Trigger::Input { page: 0x09, usage: 1, pid: Some(crate::registry::CanonicalPid::of(0x00B9)) };
+        let any_left = Trigger::Input { page: 0x09, usage: 1, pid: None };
+        let pad_btn_1 = Trigger::Input { page: 0x09, usage: 1, pid: Some(crate::registry::CanonicalPid::of(0xBEEF)) };
+
+        assert!(add_rule_in(&BindStore::Every, mouse_left.clone(), Action::Echo, false, false).is_err());
+        assert!(add_rule_in(&BindStore::Every, any_left.clone(), Action::Echo, false, false).is_ok());
+        assert!(check_rule(&Rule::new(any_left, Action::Echo), &Refs::default()).iter().any(|i| i.severity == Severity::Warning));
+        assert!(add_rule_in(&BindStore::Every, mouse_left.clone(), Action::Echo, true, false).is_ok());
+        assert!(add_rule_in(&BindStore::Every, pad_btn_1, Action::Echo, false, false).is_ok());
+        #[cfg(windows)]
+        assert!(rule_can_pass_through(&mouse_left, true));
+        assert!(!rule_can_pass_through(&mouse_left, false));
     }
 
     #[test]

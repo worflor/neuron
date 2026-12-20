@@ -281,7 +281,7 @@ fn inject(hits: Vec<(u16, u16)>) {
         pid: u16::from_str_radix(MACRO_PID, 16)
             .ok()
             .map(neuron::registry::CanonicalPid::of),
-        stream: controls::Stream::Deferred,
+        stream: controls::Stream::Deferred(0),
         hits,
         raw,
     });

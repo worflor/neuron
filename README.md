@@ -238,7 +238,7 @@ on linux, [OpenRazer](https://github.com/openrazer/openrazer) is the mature opti
 | dpi · polling · lighting settings | **proven** on named hardware; setters read back and live lighting checks protocol replies |
 | brightness write | **proven**: matrix and legacy setters round-trip checked on the Naga V2 Pro and BlackWidow Chroma V2 |
 | dpi-stage table · scroll-stage select | **wire-confirmed** off synapse (USBPcap) + round-tripped |
-| symmetric & asymmetric lift-off distance | **proven**: set/read round-trip on the Naga (`0x0B/0x85` echoes split lift/landing; confirmed by feel) |
+| symmetric & asymmetric lift-off distance | **proven** on Focus Pro sensors (Naga V2 Pro `0x0B/0x85` read-back); other sensors gated behind `NEURON_LOD_WRITE` / `NEURON_LOD_ASYNC_WRITE` unless verified |
 | idle/sleep timer | **proven**: set/read round-trip on the Naga (enabled in shipped binaries via `idle-power-write`) |
 | Basilisk V3 X HyperSpeed wake recovery (`05 09 03` → driver mode) | **contributor-tested** on Windows 11 over the USB receiver ([#38](https://github.com/worflor/neuron/issues/38#issuecomment-7628113494)): mode restored and read back across wakes; neuron's wake handler is mock-tested and still needs a live run |
 | thumb-grid binds in firmware (`02/0C`) | **proven** on the Naga V2 Pro: volatile, **normal mode only**, read back via `02/8C` and re-applied on connect/wake |

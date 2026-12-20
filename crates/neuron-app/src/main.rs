@@ -712,6 +712,9 @@ fn main() {
     // later MTA requests return RPC_E_CHANGED_MODE (ignored by those crates) yet still function.
     #[cfg(windows)]
     unsafe {
+        // Unify live windows, toast notifications, and Start Menu shortcuts under one AUMID.
+        let aumid: Vec<u16> = "WofloLabs.Neuron\0".encode_utf16().collect();
+        let _ = windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(aumid.as_ptr());
         windows_sys::Win32::System::Ole::OleInitialize(std::ptr::null_mut());
     }
 
@@ -1306,7 +1309,7 @@ fn restore_devices_to_firmware() -> Result<(), String> {
         }
         let release = || -> anyhow::Result<()> {
             let _gate = host::require_io_gate(i.pid)?;
-            neuron::device::Device::open_path(def.clone(), i.pid, &i.path)?.release_custody()
+            neuron::device::Device::open_path(def.clone(), i.pid, &i.path)?.release_unit_custody()
         };
         if let Err(e) = release() {
             failures.push(format!("pid={:04x} unit={}: {e}", i.pid, i.instance()));
@@ -1466,21 +1469,36 @@ fn apply_live_commands(
         match (cmd, window, shared) {
             (Command::Reload, Some(app), Some(sh)) => {
                 let st = app.global::<State>();
+                let active = neuron::profile::restore_active();
+                crate::prefs::invalidate_cache();
+                sh.borrow_mut().rt.reload_profiles();
                 st.invoke_reload_bindings();
-                glue::refresh_profiles(app, sh);
+                glue::refresh_app_prefs(app);
+                let feel = neuron::feel::FeelConfig::load();
+                st.set_feel_hold_ms(feel.hold_ms as i32);
+                st.set_feel_gap_ms(feel.gap_ms as i32);
+                st.set_feel_coyote_ms(feel.coyote_ms as i32);
+                st.set_hypershift_mode(feel.hypershift.describe().into());
+                if active.is_empty() {
+                    st.set_active_profile("\u{2014}".into());
+                    sh.borrow_mut().rt.active_profile.clear();
+                    glue::refresh_profile_view(app, sh);
+                    dispatch::request_reload();
+                } else {
+                    glue::note_live_profile_gen(app, &active, dispatch::bump_profile_switch_gen());
+                }
                 glue::refresh_app_rules(app, sh);
                 glue::refresh_gestures(app, sh);
                 glue::refresh_rhythms(app, sh);
                 glue::refresh_badges(app, sh);
                 glue::refresh_macro_catalog(app);
                 glue::library::refresh_palettes(app);
-                let feel = neuron::feel::FeelConfig::load();
-                st.set_feel_hold_ms(feel.hold_ms as i32);
-                st.set_feel_gap_ms(feel.gap_ms as i32);
-                st.set_feel_coyote_ms(feel.coyote_ms as i32);
-                st.set_hypershift_mode(feel.hypershift.describe().into());
             }
-            (Command::Reload, _, _) => dispatch::request_reload(),
+            (Command::Reload, _, _) => {
+                neuron::profile::restore_active();
+                crate::prefs::invalidate_cache();
+                dispatch::request_reload();
+            }
             (Command::ApplyProfile { name }, Some(app), _) => {
                 app.global::<State>().invoke_apply_profile(name.into());
             }

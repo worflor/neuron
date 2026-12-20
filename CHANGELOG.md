@@ -1,5 +1,24 @@
 # changelog
 
+## 0.2.4 · 2026-12-18
+plays nice with more. neuron can now drive an external OpenRGB server, flash a colour cue when your DPI changes, learn the wired Basilisk V3, and keep wireless mice, Logitech, and QMK/VIA boards behaving properly.
+![hand-drawn release art titled "Neuron wow!!" with an amazed stick figure labelled "You" next to a smug thumbs-up neuron cube](docs/media/release-v0.2.4-wow.jpg)
+
+### new
+- **OpenRGB client mode.** connect from `SYSTEM → CONNECTIONS` to an external OpenRGB server to mirror neuron's lighting onto other brands' devices, with hotplug tracking and loop protection (not yet run against a live external OpenRGB server). (#9)
+- **DPI flash.** flash your mouse — or all lit devices — when you step DPI stages, using per-stage colours, a fixed colour, or a rainbow cycle under `DEVICE`. (#38)
+- **Razer Basilisk V3 (wired).** learned from the mouse atlas with 11-zone underglow, whole-device effects, and brightness (not yet run on a real one). (#40)
+- **lift-off distance in profiles.** save and restore mouse lift-off distance with your profiles (`profile set`, `profile save --lod`) and across sleep/wake. (#38)
+
+### fixed
+- **wireless mice and capture.** press-to-bind now catches wireless/dongle mouse buttons reliably, HyperShift can remap Left Click without hijacking normal clicks, DPI and scroll buttons bind properly, Basilisk V3 X HyperSpeed recovers cleanly from modern standby, and device cards refresh on profile switches. (#38, #35)
+- **lighting reliability.** dropped devices recover cleanly instead of getting stuck, non-Razer devices restore their prior state when released, and concurrent feel settings no longer race each other. (#4, #11)
+- **Logitech, QMK/VIA, and auto-adoption.** sleeping devices keep their learned files instead of disappearing until they wake and re-probe, Logitech HID++ reads 64-byte and battery-voltage devices more accurately, VIA brightness checks handle QMK rounding cleanly, and ISO and Right Win keys map to the right cells (not yet run on real Logitech or VIA hardware). (#2, #40)
+- **Windows shortcuts.** the app, installer, and updater share one Windows app identity, and portable or secondary copies no longer overwrite an existing Start Menu shortcut. (#38)
+
+### thanks
+thanks to @KaaaooS (#40) for the Razer Basilisk V3 report and device details, and to @bettmitkasten-cell (#38, #35) for Basilisk V3 X HyperSpeed reports, captures, and wake confirmation.
+
 ## 0.2.3 · 2026-12-13
 waking back up. the Basilisk V3 X HyperSpeed keeps its binds after it sleeps now, from neuron's first outside pull request.
 

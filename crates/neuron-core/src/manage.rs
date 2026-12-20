@@ -21,6 +21,7 @@ pub const PROFILE_FIELDS: &[(&str, &str)] = &[
     ("brightness", "0-100 | unset"),
     ("idle-secs", "seconds | unset"),
     ("in-game-polling", "WIRED,DONGLE hz | unset"),
+    ("lod", "0 | 1 | 2 | unset"),
     ("disable-alt-tab", "true | false"),
     ("disable-win", "true | false"),
     ("disable-alt-f4", "true | false"),
@@ -73,6 +74,9 @@ pub fn check_profile_fields(p: &Profile) -> Result<(), String> {
     if let Some(b) = p.brightness.filter(|&b| b > 100) {
         return Err(format!("brightness '{b}' must be 0-100"));
     }
+    if let Some(l) = p.lod.filter(|&l| l > 2) {
+        return Err(format!("lod '{l}' must be 0, 1 or 2"));
+    }
     Ok(())
 }
 
@@ -119,6 +123,16 @@ pub fn set_profile_field(p: &mut Profile, key: &str, value: &str) -> Result<(), 
                     .split_once(',')
                     .ok_or_else(|| "in-game-polling is WIRED,DONGLE, e.g. 1000,500".to_string())?;
                 Some((parse_polling(w)?, parse_polling(d)?))
+            };
+        }
+        "lod" => {
+            p.lod = if unset {
+                None
+            } else {
+                match value.trim().parse::<u8>() {
+                    Ok(l) if l <= 2 => Some(l),
+                    _ => return Err(format!("lod '{value}' must be 0 (low), 1 (medium), or 2 (high)")),
+                }
             };
         }
         "disable-alt-tab" => p.disable_alt_tab = parse_bool(value)?,
@@ -435,6 +449,15 @@ pub const APP_PREF_KINDS: &[(&str, &str)] = &[
     ("host_paint_disabled_devices", "list"),
     ("host_base_always_wins", "bool"),
     ("host_obs_password", "string"),
+    ("dpi_flash_enabled", "bool"),
+    ("dpi_flash_mode", "string"),
+    ("dpi_flash_color", "string"),
+    ("dpi_flash_ms", "int"),
+    ("dpi_flash_scope", "string"),
+    ("dpi_flash_brightness", "int"),
+    ("dpi_flash_saturation", "int"),
+    ("host_openrgb_client", "bool"),
+    ("host_openrgb_client_addr", "string"),
     ("lighting", "table"),
 ];
 
@@ -512,12 +535,30 @@ pub fn parse_pref_value(key: &str, raw: &str) -> Result<toml::Value, String> {
         _ => toml::Value::String(raw.to_string()),
     };
     match (key, &value) {
-        ("ui_accent" | "weave_accent", toml::Value::String(s)) => {
+        ("ui_accent" | "weave_accent" | "dpi_flash_color", toml::Value::String(s)) => {
             let hex = s.trim_start_matches('#');
             if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(format!("{key} must be a 6-digit hex colour like 4af2b0"));
             }
             return Ok(toml::Value::String(hex.to_ascii_lowercase()));
+        }
+        ("dpi_flash_mode", toml::Value::String(s)) => {
+            one_of(key, s, &["stage", "custom", "rainbow"])?;
+        }
+        ("dpi_flash_scope", toml::Value::String(s)) => {
+            one_of(key, s, &["mouse", "all"])?;
+        }
+        ("host_openrgb_client_addr", toml::Value::String(s)) if s.trim().is_empty() => {
+            return Err(format!("{key} cannot be empty"));
+        }
+        ("dpi_flash_ms", toml::Value::Integer(i)) if !(100..=3000).contains(i) => {
+            return Err(format!("{key} must be 100-3000"));
+        }
+        ("dpi_flash_brightness", toml::Value::Integer(i)) if !(10..=100).contains(i) => {
+            return Err(format!("{key} must be 10-100"));
+        }
+        ("dpi_flash_saturation", toml::Value::Integer(i)) if !(0..=100).contains(i) => {
+            return Err(format!("{key} must be 0-100"));
         }
         ("notif_placement", toml::Value::String(s)) => {
             one_of(key, s, &["off", "top-left", "top-right", "bottom-left", "bottom-right", "inline", "custom"])?;
@@ -598,7 +639,9 @@ mod tests {
         assert!(check_profile_fields(&p).is_err());
         let p = Profile { name: "x".into(), brightness: Some(250), ..Default::default() };
         assert!(check_profile_fields(&p).is_err());
-        let p = Profile { name: "x".into(), dpi: Some(1600), dpi_stages: vec![800, 1600], polling_hz: Some(1000), brightness: Some(80), ..Default::default() };
+        let p = Profile { name: "x".into(), lod: Some(4), ..Default::default() };
+        assert!(check_profile_fields(&p).is_err());
+        let p = Profile { name: "x".into(), dpi: Some(1600), dpi_stages: vec![800, 1600], polling_hz: Some(1000), brightness: Some(80), lod: Some(2), ..Default::default() };
         assert!(check_profile_fields(&p).is_ok());
     }
 
@@ -609,15 +652,20 @@ mod tests {
         set_profile_field(&mut p, "dpi-stages", "800,1600,3200").unwrap();
         set_profile_field(&mut p, "polling", "500").unwrap();
         set_profile_field(&mut p, "in-game-polling", "1000,500").unwrap();
+        set_profile_field(&mut p, "lod", "2").unwrap();
         set_profile_field(&mut p, "disable-win", "true").unwrap();
         assert_eq!(p.dpi, Some(1600));
         assert_eq!(p.dpi_stages, vec![800, 1600, 3200]);
         assert_eq!(p.in_game_polling, Some((1000, 500)));
+        assert_eq!(p.lod, Some(2));
         assert!(p.disable_win);
         assert!(set_profile_field(&mut p, "dpi", "99").is_err());
         assert!(set_profile_field(&mut p, "polling", "333").is_err());
         assert!(set_profile_field(&mut p, "brightness", "101").is_err());
+        assert!(set_profile_field(&mut p, "lod", "3").is_err());
         assert!(set_profile_field(&mut p, "bogus", "1").is_err());
+        set_profile_field(&mut p, "lod", "unset").unwrap();
+        assert_eq!(p.lod, None);
         set_profile_field(&mut p, "dpi", "unset").unwrap();
         assert_eq!(p.dpi, None);
     }

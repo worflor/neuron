@@ -50,6 +50,8 @@ pub mod band {
     pub const SESSION: i32 = 10_000;
     /// Explicit user overrides ("hold this color while I hold the key").
     pub const OVERRIDE: i32 = 100_000;
+    /// Short transient cues rendered by Neuron itself (e.g. DPI stage flash).
+    pub const CUE: i32 = 1_000_000;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -682,6 +684,11 @@ impl Arbiter {
             .entry(key.to_string())
             .and_modify(|s| s.leds = leds)
             .or_insert(Surface { leds, layers: Vec::new() });
+    }
+
+    /// Remove a previously declared surface and drop all layers attached to it.
+    pub fn undeclare_surface(&mut self, key: &str) -> bool {
+        self.surfaces.remove(key).is_some()
     }
 
     #[must_use]

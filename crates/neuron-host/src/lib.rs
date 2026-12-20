@@ -46,7 +46,7 @@ pub mod worker;
 pub mod writer;
 pub mod ws;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use api::SurfaceInfo;
 use arbiter::{Arbiter, SourceId};
@@ -77,6 +77,10 @@ pub struct Kernel {
     /// identity for the GUI's ownership truth, set by adapters the moment
     /// they learn who connected. Never authority; never required.
     pub(crate) labels: HashMap<SourceId, String>,
+    /// Tracks which `SourceId` declared each owned surface (prevents cross-session undeclare).
+    pub(crate) surface_owners: HashMap<String, SourceId>,
+    /// Owners whose surface declaration authority has been permanently revoked.
+    pub(crate) revoked_surface_owners: HashSet<SourceId>,
 }
 
 impl Kernel {
@@ -88,6 +92,8 @@ impl Kernel {
             infos: Vec::new(),
             next_source: 1,
             labels: HashMap::new(),
+            surface_owners: HashMap::new(),
+            revoked_surface_owners: HashSet::new(),
         }
     }
 

@@ -236,8 +236,14 @@ fn settle(issues: Vec<Issue>, allow_missing_refs: bool) -> Result<Vec<Issue>> {
 }
 
 pub fn trigger_from(spec: Option<&str>, capture: bool) -> Result<Trigger> {
+    trigger_from_layer(spec, capture, false)
+}
+
+pub fn trigger_from_layer(spec: Option<&str>, capture: bool, allow_pointer_left: bool) -> Result<Trigger> {
     if capture {
-        let Some(c) = crate::control::capture(30, None)? else { bail!("no control was pressed") };
+        let Some(c) = crate::control::capture(30, None, allow_pointer_left)? else {
+            bail!("no control was pressed");
+        };
         return Ok(c.to_trigger());
     }
     let Some(spec) = spec else { bail!("name the trigger: --trigger SPEC (or --capture to press it)") };
@@ -325,9 +331,13 @@ pub fn bind(cmd: BindCmd) -> Result<()> {
         }
         BindCmd::Add(a) => {
             let store = a.store.store();
-            let trigger = trigger_from(a.trigger.as_deref(), a.capture)?;
-            let action = authoring::parse_action(&read_spec(&a.action)?).map_err(anyhow::Error::msg)?;
             let layer = layer_arg(a.layer.as_ref(), a.hypershift);
+            let trigger = trigger_from_layer(
+                a.trigger.as_deref(),
+                a.capture,
+                layer.as_deref() == Some("hypershift"),
+            )?;
+            let action = authoring::parse_action(&read_spec(&a.action)?).map_err(anyhow::Error::msg)?;
             let rule = Rule { trigger: trigger.clone(), action: action.clone(), layer: layer.clone(), pass_through: a.pass_through };
             let issues = settle(authoring::check_rule(&rule, &Refs::default()), a.allow_missing_refs)?;
             warn_lines(&issues);

@@ -723,6 +723,7 @@ pub fn razer_key_cell(name: &str) -> Option<(u8, u8)> {
         "L" => (3, 10),
         "SEMICOLON" | ";" => (3, 11),
         "QUOTE" | "'" => (3, 12),
+        "ISO_HASH" => (3, 13),
         "ENTER" => (3, 14),
         "NUM4" => (3, 18),
         "NUM5" => (3, 19),
@@ -730,6 +731,7 @@ pub fn razer_key_cell(name: &str) -> Option<(u8, u8)> {
         // ── Row 4: macro M4, LSHIFT, bottom row, ,/./ , RSHIFT, UP, numpad 1-3 + enter ──
         "M4" => (4, 0),
         "LSHIFT" => (4, 1),
+        "ISO_BACKSLASH" => (4, 2),
         "Z" => (4, 3),
         "X" => (4, 4),
         "C" => (4, 5),
@@ -753,7 +755,7 @@ pub fn razer_key_cell(name: &str) -> Option<(u8, u8)> {
         "LALT" => (5, 3),
         "SPACE" => (5, 7),
         "RALT" => (5, 11),
-        "FN" => (5, 12),
+        "FN" | "RWIN" => (5, 12),
         "MENU" => (5, 13),
         "RCTRL" => (5, 14),
         "LEFT" => (5, 15),
@@ -920,6 +922,7 @@ pub fn hid_usage_key(usage: u16) -> Option<&'static str> {
         0x2F => "LEFTBRACKET",
         0x30 => "RIGHTBRACKET",
         0x31 => "BACKSLASH",
+        0x32 => "ISO_HASH",
         0x33 => "SEMICOLON",
         0x34 => "QUOTE",
         0x35 => "BACKTICK",
@@ -948,6 +951,7 @@ pub fn hid_usage_key(usage: u16) -> Option<&'static str> {
         0x57 => "NUMADD",
         0x58 => "NUMENTER",
         0x59..=0x63 => NUMPAD[u - 0x59],
+        0x64 => "ISO_BACKSLASH",
         0x65 => "MENU",
         0xE0 => "LCTRL",
         0xE1 => "LSHIFT",
@@ -956,6 +960,7 @@ pub fn hid_usage_key(usage: u16) -> Option<&'static str> {
         0xE4 => "RCTRL",
         0xE5 => "RSHIFT",
         0xE6 => "RALT",
+        0xE7 => "RWIN",
         _ => return None,
     })
 }
@@ -1570,12 +1575,23 @@ impl<'a> Lights<'a> {
         self.paint_px(frame)
     }
 
+    /// Paint a raw frame onto a non-Razer family device (`HID++`, `VIA`, `LampArray`),
+    /// returning write confirmation fidelity (`Taken`, `Unconfirmed`, `Lost`).
+    pub fn paint_family_frame(&self, frame: &[Rgb]) -> anyhow::Result<crate::dialect::Sent> {
+        anyhow::ensure!(
+            !self.def.protocol.is_razer(),
+            "paint_family_frame requires a non-Razer lighting protocol"
+        );
+        self.ensure_control()?;
+        crate::family::paint(self.dev, &self.def, frame)
+    }
+
     fn paint_px(&self, px: &[Rgb]) -> anyhow::Result<()> {
         // Driver mode is a render-path guarantee, not caller homework (memoized — free after the
         // first call on this handle). Without it the firmware ACKs every row and paints nothing.
         self.ensure_control()?;
         if !self.def.protocol.is_razer() {
-            return match crate::family::paint(self.dev, &self.def, px)? {
+            return match self.paint_family_frame(px)? {
                 crate::dialect::Sent::Lost => anyhow::bail!("the device refused the colour"),
                 _ => Ok(()),
             };
@@ -2498,5 +2514,18 @@ mod tests {
             0.0
         )
         .is_empty());
+    }
+
+    #[test]
+    fn hid_usage_iso_and_right_gui_map_to_known_key_cells() {
+        assert_eq!(hid_usage_key(0x32), Some("ISO_HASH"));
+        assert_eq!(razer_key_cell("ISO_HASH"), Some((3, 13)));
+        assert_eq!(hid_usage_key(0x64), Some("ISO_BACKSLASH"));
+        assert_eq!(razer_key_cell("ISO_BACKSLASH"), Some((4, 2)));
+        assert_eq!(hid_usage_key(0xE7), Some("RWIN"));
+        assert_eq!(razer_key_cell("RWIN"), Some((5, 12)));
+        assert_ne!(razer_key_cell("ISO_HASH"), razer_key_cell("BACKSLASH"));
+        assert_ne!(razer_key_cell("ISO_BACKSLASH"), razer_key_cell("BACKSLASH"));
+        assert_ne!(razer_key_cell("RWIN"), razer_key_cell("WIN"));
     }
 }

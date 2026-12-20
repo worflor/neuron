@@ -51,6 +51,9 @@ pub enum ProfileCmd {
         /// flash to onboard memory on apply (survives with no software running)
         #[arg(long)]
         persist: bool,
+        /// symmetric sensor lift-off distance: 0 (low), 1 (medium), or 2 (high)
+        #[arg(long)]
+        lod: Option<u8>,
     },
     /// Edit settings of an existing profile: `profile set NAME dpi=1600 polling=500 disable-win=true`
     /// (`unset` clears an optional one; fields: `neuron catalog`)
@@ -209,6 +212,7 @@ pub fn run(cmd: ProfileCmd, reg: &Registry) -> Result<()> {
             in_game_wired,
             in_game_dongle,
             persist,
+            lod,
         } => {
             if let Some(why) = neuron::profile::name_conflict(&name) {
                 bail!("{why}");
@@ -227,6 +231,7 @@ pub fn run(cmd: ProfileCmd, reg: &Registry) -> Result<()> {
                     (Some(w), Some(d)) => Some((w, d)),
                     _ => None,
                 },
+                lod,
                 persist,
                 ..Default::default()
             };

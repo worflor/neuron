@@ -2018,7 +2018,10 @@ export component ActionPicker inherits VerticalLayout {
 export component CaptureOverlay inherits Rectangle {
     background: Theme.scrim;
     visible: State.capture-active;
-    TouchArea { clicked => { State.cancel-capture(); } }  // scrim click = cancel
+    TouchArea {
+        enabled: !State.capture-allows-left-click;
+        clicked => { State.cancel-capture(); }
+    }  // scrim click = cancel (disabled when capturing Left Click on HyperShift)
     Rectangle {
         width: 460px; height: 150px;
         x: (parent.width - self.width) / 2;
@@ -2046,7 +2049,11 @@ export component CaptureOverlay inherits Rectangle {
             }
             HorizontalLayout {
                 alignment: center;
-                Button { text: "cancel"; clicked => { State.cancel-capture(); } }
+                Button {
+                    text: "cancel";
+                    changed hovered => { State.set-capture-cancel-hovered(self.hovered); }
+                    clicked => { State.cancel-capture(); }
+                }
             }
         }
     }

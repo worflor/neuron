@@ -313,7 +313,7 @@ evidence = [
 key = "razer/frame/header"
 dialect = "razer"
 kind = "frame"
-layout = "buf[0]=0x00 id; [1] status; [2] tx; [3..=4] remaining_packets; [5] protocol_type 0; [6] data_size; [7] class; [8] id; [9..=88] 80 args; [89] crc; [90] reserved 0"
+layout = "buf[0]=0x00 id; [1] status; [2] tx; [3..=4] remaining_packets; [5] protocol_type 0; [6] data_size; [7] class; [8] id; [9..=88] 80 args; [89] crc; [90] reserved (un-CRC'd, ignored on reply)"
 meaning = "Header byte positions (report[n] = buf[n+1])."
 devices = ["00a7", "00a8", "0221"]
 grade = "live"
@@ -2109,9 +2109,10 @@ kind = "set"
 class = 0x0B
 id = 0x0B
 layout = "size 0x04, [0x00, 0x04, 0x01, level 0..2]"
-meaning = "Symmetric lift-off distance (low/med/high); verified via 0B/85."
+meaning = "Symmetric lift-off distance (low/med/high); Focus Pro PIDs verified live via 0B/85, non-Focus-Pro PIDs gated behind NEURON_LOD_WRITE until read-back verified."
 devices = ["00a8"]
 grade = "live"
+gate = "NEURON_LOD_WRITE"
 evidence = [
   { kind = "live", date = "2026-06-27", what = "low and high written and echoed (HARDWARE-CONFIRMED 2026-06, recorded in commit 5d8e5d8)" },
   { kind = "source", src = "razerqdhid", at = "docs/cmd_sensor-en.md#L46-L66", what = "0x0B0B [0x0004, u16]: 0x0100/0x0101/0x0102 = symmetric 1/2/3 mm" },
@@ -2125,9 +2126,10 @@ kind = "set"
 class = 0x0B
 id = 0x0B
 layout = "size 0x04, [0x00, 0x04, 0x04, 0x00]"
-meaning = "Asymmetric lift-off, step 2 of 0B/03 -> 0B/0B -> 0B/05."
+meaning = "Asymmetric lift-off, step 2 of 0B/03 -> 0B/0B -> 0B/05 (unlocked on Focus Pro 00a7/00a8/00a9; other PIDs require NEURON_LOD_ASYNC_WRITE + 0B/85 [0x00, 0x04] verification)."
 devices = ["00a8"]
 grade = "live"
+gate = "NEURON_LOD_ASYNC_WRITE"
 evidence = [
   { kind = "live", date = "2026-07-04", what = "lift 12 / landing 3 set, getter echoed async mode and the pair, felt on the pad" },
   { kind = "source", src = "razerqdhid", at = "docs/cmd_sensor-en.md#L46-L66", what = "0x0400 = asymmetric Razer calibration" },
@@ -2140,9 +2142,10 @@ kind = "set"
 class = 0x0B
 id = 0x03
 layout = "size 0x03, [0x00, 0x04, 0x01]"
-meaning = "Asymmetric lift-off step 1 (neuron: enable)."
+meaning = "Asymmetric lift-off step 1 (unlocked on Focus Pro 00a7/00a8/00a9; other PIDs require NEURON_LOD_ASYNC_WRITE)."
 devices = ["00a8"]
 grade = "live"
+gate = "NEURON_LOD_ASYNC_WRITE"
 evidence = [
   { kind = "live", date = "2026-07-04", what = "part of the verified async handshake" },
   { kind = "source", src = "razerqdhid", at = "docs/cmd_sensor-en.md#L12-L19", what = "0x0B03 [0x0004, state]: 0 fixed lift-off, 1 use pad calibration" },
@@ -2159,9 +2162,10 @@ kind = "set"
 class = 0x0B
 id = 0x05
 layout = "size 0x04, [0x00, 0x04, lift-1, landing-1]; lift 2..26, landing 1..25"
-meaning = "Asymmetric lift/landing levels."
+meaning = "Asymmetric lift/landing levels (Focus Pro 00a7/00a8/00a9 only; other PIDs require NEURON_LOD_ASYNC_WRITE + 0B/85 [0x00, 0x04] verification to avoid Basilisk calibration overload)."
 devices = ["00a8"]
 grade = "live"
+gate = "NEURON_LOD_ASYNC_WRITE"
 evidence = [
   { kind = "live", date = "2026-07-04", what = "read back via 0B/85 bytes [4],[5]" },
 ]
@@ -2175,8 +2179,8 @@ dialect = "razer"
 kind = "get"
 class = 0x0B
 id = 0x85
-layout = "size 0x01 -> a[2] mode (0x01 symmetric, 0x04 async), a[3] level, a[4] lift-1, a[5] landing-1"
-meaning = "Lift-off read for both modes."
+layout = "size 0x01 -> a[0..2]=[0x00, 0x04], a[2] mode (0x01 symmetric, 0x04 async), a[3] level, a[4] lift-1, a[5] landing-1"
+meaning = "Lift-off read for both modes; requires [0x00, 0x04] selector prefix and valid bounds."
 devices = ["00a8"]
 grade = "live"
 evidence = [
@@ -2184,7 +2188,7 @@ evidence = [
   { kind = "source", src = "razerqdhid", at = "docs/cmd_sensor-en.md#L68-L76", what = "on the Basilisk V3 the read returns raw calibration data" },
 ]
 conflicts = [
-  "On the Basilisk V3 the lift mode is read from 0B/8B, which the Naga answers Unsupported; the Naga folds mode into 0B/85.",
+  "On the Basilisk V3 (and Basilisk V3 X HyperSpeed 00b9 per #38) 0B/85 returns 00 00 or raw calibration bytes without the [0x00, 0x04] selector, so neuron falls back to 0B/8B; the Naga folds mode into 0B/85 and answers 0B/8B Unsupported.",
 ]
 
 [[fact]]
@@ -2227,10 +2231,9 @@ kind = "get"
 class = 0x0B
 id = 0x8B
 layout = "[0x0004] -> u16 lift mode"
-meaning = "Basilisk V3 lift-off mode read; absent on the Naga."
+meaning = "Basilisk V3 lift-off mode read (fallback when 0B/85 returns zero mode); absent on the Naga."
 devices = ["00a8"]
 grade = "single"
-unused = true
 evidence = [
   { kind = "source", src = "razerqdhid", at = "docs/cmd_sensor-en.md#L46-L66", what = "get_sensor_lift" },
   { kind = "live", date = "2026-06-30", what = "month-only date (2026-06), month end used: answered not supported on 00a8" },
@@ -2651,11 +2654,11 @@ conflicts = [
 key = "razer/enum/synth-lighting-blocks"
 dialect = "razer"
 kind = "enum"
-layout = "matrix mouse (DPI answered): effect 0F/02 [0,led] + custom 0F/03 [0,led] + brightness 0F/04 [0,led], led 0x04 unless 0F/84 [0,4] goes unanswered on a mouse the mouse atlas drives at another LED, which is then asked 0F/84 [0,led] and used either way (brightness only if it answered), wave 0x03 / spectrum 0x04, compact sizes; matrix keyboard (no DPI, backlight read answered at some tx cohort, or atlas-extended with a matrix read): effect 0F/02 [0, led] at openrazer's fixed sizes (framing = fixed: off/spectrum/wave 6, static/breathing/reactive 9, wave [dir 1, speed 0x28], breathing type 1, reactive speed 1), rows 0F/03 [0,0], display [0,0,08] size 0x0C, brightness 0F/04 [0, led] read at 0F/84 [0, led] (no top-level set_brightness), lighting_state 0F/82 at the lighting tx, spectrum 0x03 / wave 0x04; led = 0x05 or the atlas LED that answered; custom_id 0x08 both; legacy: effect 03/0A size 8 + custom 03/0B size 0x46 [0xFF] at the atlas's lighting tx (0x3F on the Chroma family), custom_id 0x05. Matrix size from the keyboard atlas when it has one. The keyboard block is taken only by an atlas keyboard or a unit with a boot-keyboard collection. Emitted files carry '# synth-version: 3' and '# synth-digest:'; v1/v2 keyboard files in the shapes those versions emitted, and keyboard files with no lighting block, are left unloaded, moved to .toml.v<N>.bak and re-synthesized by adoption."
+layout = "matrix mouse (DPI answered): effect 0F/02 [0,led] + custom 0F/03 [0,led] + brightness 0F/04 [0,led], compact sizes; if the mouse atlas drives whole-device LED 0x00 and rows*cols > 2 (or 0F/84 [0,4] goes unanswered), effects/frames target led 0x00 with spectrum 0x03 / wave 0x04 while keeping proven 0x04 brightness; else led 0x04 (wave 0x03 / spectrum 0x04); matrix keyboard (no DPI, backlight read answered at some tx cohort, or atlas-extended with a matrix read): effect 0F/02 [0, led] at openrazer's fixed sizes (framing = fixed: off/spectrum/wave 6, static/breathing/reactive 9, wave [dir 1, speed 0x28], breathing type 1, reactive speed 1), rows 0F/03 [0,0], display [0,0,08] size 0x0C, brightness 0F/04 [0, led] read at 0F/84 [0, led] (no top-level set_brightness), lighting_state 0F/82 at the lighting tx, spectrum 0x03 / wave 0x04; led = 0x05 or the atlas LED that answered; custom_id 0x08 both; legacy: effect 03/0A size 8 + custom 03/0B size 0x46 [0xFF] at the atlas's lighting tx (0x3F on the Chroma family), custom_id 0x05. Matrix size from the keyboard atlas when it has one. The keyboard block is taken only by an atlas keyboard or a unit with a boot-keyboard collection. Emitted files carry '# synth-version: 8' and '# synth-digest:'; stale unedited auto defs stay loaded while offline/asleep and are backed up (.toml.v<N>.bak) and atomically replaced only after a live probe succeeds."
 meaning = "Lighting setters baked into auto defs from curated ones; only getter presence is probed."
 grade = "derived"
 evidence = [
-  { kind = "source", src = "neuron", at = "crates/neuron-core/src/synth.rs#L356-L427", what = "unprobed setters, corrected after the fact by first_light_heal" },
+  { kind = "source", src = "neuron", at = "crates/neuron-core/src/synth.rs", what = "unprobed setters, corrected after the fact by first_light_heal; probe-first stale auto-def replacement" },
   { kind = "source", src = "synapse3-modules", at = "RzCtl_024E.dll / RzCtl_0293.dll GetProductConfig + extended lighting class", what = "BlackWidow V3 and V4 X: 6x22 matrix, VARSTORE flag clear (NOSTORE); whole-device 0F/02 and 0F/03 carry LED 0x00; custom activation [00,00,08]; 0F/04 write LED 0x00; 0F/84 / 0F/82 reads default to LED 0x05; effect ids static 01 breathing 02 spectrum 03 wave 04 reactive 05; V3 device table lists logo zone 0x04" },
   { kind = "capture", what = "Synapse 3 streaming every Quick Option to a BlackWidow V3 (1532:024E), usbmon capture BWV3QuickOptionsEverySubOptionToggledInOrderTopToBottom.pcapng.tar.gz in github.com/justZaduma/upload at 230dfe6 (sha256 9976541c...), linked from openrazer#1319: 10,104 x 0F/03 at tx 0x1F, wIndex 3, data_size 0x47, args [00, 00, row 0-5, 00, 0x15, RGB x 22]" },
   { kind = "source", src = "openrazer-cd5c4243", at = "driver/razerchromacommon.c#L498-L706", what = "extended-matrix effect builders: fixed data_size per effect, wave direction + 0x28 speed, custom display [00,00,08] size 0x0C" },
@@ -2802,13 +2805,13 @@ evidence = [
 key = "hidpp/frame/reports"
 dialect = "hidpp"
 kind = "frame"
-layout = "0x10 SHORT (7 bytes) / 0x11 LONG (20 bytes): [report id, device index, feature index, (fn<<4)|swId, params]; neuron emits LONG only"
+layout = "0x10 SHORT (7 bytes) / 0x11 LONG (20 bytes) / 0x12 VERY_LONG (descriptor length up to 256 bytes, e.g. 64 bytes): [report id, device index, feature index, (fn<<4)|swId, params]; neuron emits LONG requests"
 meaning = "HID++ 2.0 framing."
 grade = "derived"
 evidence = [
   { kind = "source", src = "logitech-cpg-docs", at = "hidpp20/README.rst#L31-L36", what = "standard short 0x10 reports are 7 bytes; long 0x11 reports are 20" },
-  { kind = "source", src = "solaar", at = "lib/logitech_receiver/base.py#L90-L100", what = "standard short/long report IDs and lengths" },
-  { kind = "source", src = "neuron", at = "crates/neuron-core/src/hidpp.rs", what = "neuron emits standard LONG reports only" },
+  { kind = "source", src = "solaar", at = "lib/logitech_receiver/base.py#L90-L100", what = "standard short/long report IDs and lengths plus VERY_LONG 0x12" },
+  { kind = "source", src = "neuron", at = "crates/neuron-core/src/hidpp.rs", what = "neuron emits standard LONG requests and reads descriptor-defined 0x10/0x11/0x12 replies" },
 ]
 
 [[fact]]
@@ -2828,7 +2831,7 @@ evidence = [
 key = "hidpp/frame/reply-validation"
 dialect = "hidpp"
 kind = "frame"
-layout = "complete logical frame only (0x10/7 bytes or 0x11/20 bytes); an explicitly padded transport may deliver short reports in a 20-byte envelope; then match swId 0x0C, device index 0xFF (or 0x00), feature index and (fn<<4)|0x0C; no CRC. swId 0x0C avoids the ids other HID++ clients claim (0x07 OpenRGB, 0x0A LGSTrayEx, 0x0B Solaar, 0x0D G HUB, 0x0F firmware)"
+layout = "complete logical frame only (0x10/7 bytes, 0x11/20 bytes, or descriptor-defined 0x12 up to 256 bytes); an explicitly padded transport may deliver short reports in a larger envelope; then match swId 0x0C, device index 0xFF (or 0x00), feature index and (fn<<4)|0x0C; no CRC. swId 0x0C avoids the ids other HID++ clients claim (0x07 OpenRGB, 0x0A LGSTrayEx, 0x0B Solaar, 0x0D G HUB, 0x0F firmware)"
 meaning = "Reply matching and complete-frame validation."
 grade = "derived"
 evidence = [
@@ -2869,7 +2872,7 @@ evidence = [
 key = "hidpp/frame/transport"
 dialect = "hidpp"
 kind = "frame"
-layout = "OUTPUT report via WriteFile, INPUT replies via ReadFile; claim VID 0x046D, not a webcam pid (0x0800..0x09FF), output_len 20, input_len 7 or 20; larger input maxima remain unclaimed. A receiver pipe is claimed and adopted through the first pairing slot whose device answers the 2.0 ping"
+layout = "OUTPUT report via WriteFile (zero-padded to OutputReportByteLength with strict byte-count check), INPUT replies via ReadFile; claim VID 0x046D, not a webcam pid (0x0800..0x09FF), descriptor-qualified 0x11 output (>= 20) and 0x10/0x11/0x12 input (or length fallback when descriptor report map is absent), max 256 bytes. A receiver pipe is claimed and adopted through the first pairing slot whose device answers the 2.0 ping"
 meaning = "Control-pipe claim."
 grade = "derived"
 evidence = [
@@ -2926,30 +2929,41 @@ evidence = [
 key = "hidpp/enum/battery-1000"
 dialect = "hidpp"
 kind = "enum"
-layout = "0x1000 BatteryLevelStatus fn0 -> [level 0..100, ...]; reshaped to 0..255 at args[1]; level 0 means unknown and is an error, never 0%"
+layout = "0x1000 BatteryLevelStatus fn0 -> [level 0..=100, next_level, status <= 4, ...]; reshaped to 0..255 at args[1]; level 0 or status > 4 is an error, never 0%"
 meaning = "Battery."
 grade = "derived"
 evidence = [
-  { kind = "source", src = "neuron", at = "crates/neuron-core/src/hidpp.rs", what = "neuron transcription" },
+  { kind = "source", src = "neuron", at = "crates/neuron-core/src/hidpp.rs", what = "neuron transcription and status validation" },
 ]
 
 [[fact]]
 key = "hidpp/enum/battery-1004"
 dialect = "hidpp"
 kind = "enum"
-layout = "0x1004 UnifiedBattery fn1 getStatus -> [state of charge %, level bitmask, status, ...]; asked only when 0x1000 is absent; reshaped like 0x1000 (0 = unknown)"
+layout = "0x1004 UnifiedBattery fn1 getStatus -> [state of charge %, single-bit coarse level bitmask, status <= 3, ...]; probed first (0x1004 -> 0x1000 -> 0x1001), mapping coarse bitmask when SoC is 0; reshaped like 0x1000"
 meaning = "Battery on newer devices."
 grade = "single"
 evidence = [
   { kind = "source", src = "solaar", at = "lib/logitech_receiver/hidpp20.py#L1901-L1904", what = "getStatus is function 1 of UNIFIED_BATTERY" },
-  { kind = "source", src = "solaar", at = "lib/logitech_receiver/hidpp20.py#L2244-L2265", what = "reply bytes: discharge percentage, level, status" },
+  { kind = "source", src = "solaar", at = "lib/logitech_receiver/hidpp20.py#L2244-L2265", what = "reply bytes: discharge percentage, coarse level, status" },
+]
+
+[[fact]]
+key = "hidpp/enum/battery-1001"
+dialect = "hidpp"
+kind = "enum"
+layout = "0x1001 BatteryVoltage fn0 getBatteryVoltage -> [voltage mV u16 BE, flags]; probed when 0x1004 and 0x1000 are absent; charging/external flags checked and voltage interpolated via Solaar's 13-point Li-ion discharge table to 0..255 at args[1]"
+meaning = "Battery voltage fallback."
+grade = "single"
+evidence = [
+  { kind = "source", src = "solaar", at = "lib/logitech_receiver/hidpp20.py", what = "BATTERY_VOLTAGE fn0 mV + charging flags + 13-point Li-ion discharge curve" },
 ]
 
 [[fact]]
 key = "hidpp/enum/dpi-2202"
 dialect = "hidpp"
 kind = "enum"
-layout = "0x2202 ExtendedAdjustableDPI fn5 getSensorDpiParameters [sensor 0] -> [sensor, X hi, X lo, X default (2), Y hi, Y lo, Y default (2), ...]; asked only when 0x2201 is absent; a zero Y reads as X"
+layout = "0x2202 ExtendedAdjustableDPI fn5 getSensorDpiParameters [sensor 0] -> [sensor, X hi, X lo, X default (2), Y hi, Y lo, Y default (2), ...]; probed first before 0x2201 fallback; a zero Y reads as X"
 meaning = "Per-axis DPI on newer devices."
 grade = "single"
 evidence = [
@@ -2971,7 +2985,7 @@ evidence = [
 key = "hidpp/enum/reshape-tags"
 dialect = "hidpp"
 kind = "enum"
-layout = "spec args[0]: 0x00 NONE, 0x01 BATTERY, 0x02 DPI, 0x03 DPI_XY (stripped before the wire)"
+layout = "spec args[0]: 0x00 NONE, 0x01 BATTERY, 0x02 DPI, 0x03 DPI_XY, 0x04 UNIFIED_BATTERY, 0x05 BATTERY_VOLTAGE (stripped before the wire)"
 meaning = "Dialect-private reply reshaping."
 grade = "derived"
 evidence = [
@@ -3038,7 +3052,7 @@ dialect = "via"
 kind = "set"
 class = 0x07
 id = 0x03
-layout = "custom set 0x07 [channel, 0x01, level 0..255]; channel 0x03 RGB matrix shown, and 0x02 RGB light, 0x05 LED matrix and 0x01 backlight take the same shape; applied without saving; read back through 0x08 after every write"
+layout = "custom set 0x07 [channel, 0x01, level 0..255]; channel 0x03 RGB matrix compensates scale8 ceiling (brightness_wire), and 0x02 RGB light, 0x05 LED matrix and 0x01 backlight take the same shape; applied without saving; read back through 0x08 after every write and requires exact/ceiling match or meaningful convergence (unchanged read-backs and negligible drift fail)"
 meaning = "Unsaved lighting brightness on a VIA board."
 grade = "single"
 ungated_debt = "QMK's own handler applies it with the *_noeeprom calls and neuron never sends the 0x09 save, so a reboot restores the board's stored brightness; every write is read back and fails when the board stays put. No VIA board has been on neuron's wire."
@@ -3207,7 +3221,7 @@ evidence = [
 key = "via/enum/vialrgb"
 dialect = "via"
 kind = "enum"
-layout = "0xFE [0x00] keyboard id, not an echo: bytes 0-3 Vial protocol u32 LE (>= 4), byte 12 bit 0 VialRGB; then on the flat lighting get, subcommand at byte 1: 0x40 info [ver u16 LE == 1, max brightness], 0x41 mode [mode u16 LE, speed, h, s, v], 0x43 LED count u16 LE (<= 256), 0x44 [index, 0] LED info [x, y, flags, row, col] with 0xFF row/col for an LED that isn't a key"
+layout = "0xFE [0x00] keyboard id, skipping foreign short frames until echo match and validating non-UNHANDLED protocol 1..=0x7F, byte 12 VialRGB bit 0 (high bits 0), zero reserved tail; then on the flat lighting get, subcommand at byte 1: 0x40 info [ver u16 LE == 1, max brightness > 0], 0x41 mode [mode u16 LE, speed, h, s, v], 0x43 LED count u16 LE (<= 256), 0x44 [index, 0] LED info [x, y, flags, row, col] with 0xFF row/col for an LED that isn't a key"
 meaning = "VialRGB detection and the per-LED map."
 grade = "single"
 evidence = [

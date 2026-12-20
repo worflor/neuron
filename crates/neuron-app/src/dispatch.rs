@@ -222,6 +222,69 @@ pub fn last_action_desc() -> Option<String> {
         .clone()
 }
 
+/// Whether a Razer `04`-family cycle code (`0x50` Profile, `0x52` DPI, `0x57` Scroll Mode) is
+/// claimed by an active user rule or host trigger on `rt`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeferredClaim {
+    Unbound,
+    BoundExclusive,
+    BoundPassThrough,
+}
+
+/// Inspect whether the live engine claims a Razer deferred-button `trigger` (`0x50` / `0x52` / `0x57`).
+/// Called AFTER `hold_for_input(&trigger)`, so held layers (including the one just pressed or
+/// co-pressed in the same report), latched plate layers, hold-key activators, and `cast_trigger`
+/// are all evaluated directly from the single `Engine` source of truth.
+#[must_use]
+pub(crate) fn deferred_button_claim_for(
+    rt: &neuron::controls::Runtime,
+    trigger: &Trigger,
+) -> DeferredClaim {
+    let Trigger::Input {
+        page: neuron::controls::RAZER_MACRO_PAGE,
+        usage,
+        pid: _,
+    } = trigger
+    else {
+        return DeferredClaim::Unbound;
+    };
+    let cast = Trigger::Input {
+        page: rt.cast_trigger.page,
+        usage: rt.cast_trigger.usage,
+        pid: rt.cast_trigger.pid,
+    };
+    if matches!(u8::try_from(*usage), Ok(0x50 | 0x52 | 0x57))
+        && neuron::engine::Engine::matches(&cast, trigger)
+    {
+        return DeferredClaim::BoundExclusive;
+    }
+    let mut pass_through_match = false;
+    for r in rt.engine.resolve(trigger) {
+        if neuron::engine::is_hold_key(r) || !r.pass_through {
+            return DeferredClaim::BoundExclusive;
+        }
+        pass_through_match = true;
+    }
+    for layer in rt.engine.layers_activated_by(trigger) {
+        if let Some(rules) = rt.engine.layers.get(&layer) {
+            for r in rules
+                .iter()
+                .filter(|r| neuron::engine::Engine::matches(&r.trigger, trigger))
+            {
+                if neuron::engine::is_hold_key(r) || !r.pass_through {
+                    return DeferredClaim::BoundExclusive;
+                }
+                pass_through_match = true;
+            }
+        }
+    }
+    if pass_through_match {
+        DeferredClaim::BoundPassThrough
+    } else {
+        DeferredClaim::Unbound
+    }
+}
+
 /// Live mirror of "is the `HyperShift` layer currently held?" — updated every status tick from the
 /// engine's real held-layer set (source of truth). Read by the cast overlay (`beacon`) to swap the
 /// radial to its `HyperShift` set; an atomic so it crosses to the overlay loop without a lock.
@@ -315,6 +378,8 @@ pub struct LiveStatus {
     /// The process-wide active-profile cursor at the last dispatch (live ProfileSwitch/Cycle
     /// intents update it; the UI mirrors it so a bound-button switch shows in the header).
     pub active_profile: String,
+    /// Monotonic generation bumped on every live profile switch/apply, even onto the same name.
+    pub profile_switch_gen: u64,
 }
 
 /// Latest-wins channel for UI status snapshots: at most one Slint closure sits in flight at a
@@ -578,6 +643,9 @@ struct LiveCtx<'a> {
     /// `GamingMode` suppression hook handle. `None` in every `#[cfg(test)]`-built `LiveCtx` (see
     /// [`LiveCtx::for_tests`]) — a test must never touch the real Win32 LL hook.
     hook: Option<neuron::hook::Hook>,
+    /// Whether `live_tick` drives the process-global `buttonfw` background worker (`false` in
+    /// `LiveCtx::for_tests` so unit tests never push rules or race parallel mock-transport tests).
+    manage_buttonfw: bool,
 }
 
 #[cfg(test)]
@@ -624,6 +692,7 @@ impl<'a> LiveCtx<'a> {
             applied_hypershift_latch: false,
             gaming_policy_dirty: false,
             hook: None,
+            manage_buttonfw: false,
         }
     }
 }
@@ -815,6 +884,7 @@ fn run_worker(
         applied_hypershift_latch: false,
         gaming_policy_dirty: false,
         hook: None,
+        manage_buttonfw: true,
     });
 
     // GamingMode suppression hook (Alt+Tab / Win / Alt+F4). The hook SELF-HOSTS a dedicated
@@ -980,8 +1050,25 @@ fn live_edge(ctx: &mut LiveCtx, ev: &ControlEvent) {
         match edge {
             InputEdge::Down(trigger) => {
                 // Hold any HyperShift layer THIS input activates (tracked per-input so its
-                // release drops only its own layer), then dispatch the input's action.
+                // release drops only its own layer), then dispatch stock fallback + the bound action.
                 ctx.rt.borrow_mut().hold_for_input(&trigger);
+                if let neuron::controls::Stream::Deferred(unit_id) = ev.stream {
+                    if let Trigger::Input {
+                        page: neuron::controls::RAZER_MACRO_PAGE,
+                        usage,
+                        ..
+                    } = trigger
+                    {
+                        if let Ok(code) = u8::try_from(usage) {
+                            if crate::hidwatch::button_intent(code).is_some()
+                                && deferred_button_claim_for(&ctx.rt.borrow(), &trigger)
+                                    != DeferredClaim::BoundExclusive
+                            {
+                                let _ = crate::hidwatch::enqueue_deferred_stock(unit_id, code);
+                            }
+                        }
+                    }
+                }
                 // An input→key REMAP holds the output key while held (edge-driven, like
                 // the mic) so it behaves like the real key; every OTHER action fires once.
                 // Skip fire_trigger when we held a key — firing would ALSO tap it.
@@ -1103,18 +1190,24 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
                         s.last_trigger = format!("profile {name}");
                         s.last_action.clone_from(&applied.summary);
                         s.active_profile.clone_from(&name);
+                        s.profile_switch_gen = profile_switch_gen();
                     }
                     post_status(&ctx.weak, &ctx.status);
                 }
                 let _ = reply.send(result);
             }
             LiveCommand::UndoLatest => {
+                let prev_active = neuron::profile::active();
                 let msg = undo_latest(&mut ctx.devices.borrow_mut());
                 let active_profile = neuron::profile::active();
+                if active_profile != prev_active {
+                    bump_profile_switch_gen();
+                }
                 {
                     let mut s = ctx.status.lock();
                     s.last_action.clone_from(&msg);
                     s.active_profile.clone_from(&active_profile);
+                    s.profile_switch_gen = profile_switch_gen();
                 }
                 let weak = ctx.weak.clone();
                 let status = ctx.status.clone();
@@ -1163,8 +1256,10 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
         // here) — including the cast trigger's held-bind claim.
         {
             let rt = ctx.rt.borrow();
-            neuron::intercept::configure_from_engine_with(&rt.engine, Some(rt.cast_trigger));
-            crate::buttonfw::set_rules(rt.engine.to_rules(), Some(rt.cast_trigger));
+            if ctx.manage_buttonfw {
+                neuron::intercept::configure_from_engine_with(&rt.engine, Some(rt.cast_trigger));
+                crate::buttonfw::set_rules(rt.engine.to_rules(), Some(rt.cast_trigger));
+            }
         }
         ctx.exec.borrow_mut().clear();
         ctx.devices.borrow_mut().clear();
@@ -1177,13 +1272,15 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
     }
     // Firmware button functions landed or were lost: the interceptor's private-key claims and its
     // stand-down on firmware-performed buttons follow the table the devices actually hold.
-    crate::buttonfw::tick();
-    if neuron::buttons::take_drift() {
-        crate::buttonfw::reapply();
-    }
-    if neuron::buttons::take_changed() {
-        let rt = ctx.rt.borrow();
-        neuron::intercept::configure_from_engine_with(&rt.engine, Some(rt.cast_trigger));
+    if ctx.manage_buttonfw {
+        crate::buttonfw::tick();
+        if neuron::buttons::take_drift() {
+            crate::buttonfw::reapply();
+        }
+        if neuron::buttons::take_changed() {
+            let rt = ctx.rt.borrow();
+            neuron::intercept::configure_from_engine_with(&rt.engine, Some(rt.cast_trigger));
+        }
     }
     // Injected triggers (the weave watcher's resolved flicks/glyphs) — same Engine,
     // same fire path, so a cast composes with layers/intents/SAFE exactly like hardware.
@@ -1490,10 +1587,24 @@ struct SniperHold {
 /// Bumped only when a profile's DPI write lands on live hardware. A verified newer DPI write makes
 /// a held sniper's snapshotted base stale; a rejected or DPI-free profile leaves it valid.
 static PROFILE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Monotonic counter bumped whenever any live profile switch/cycle or profile apply completes, so
+/// the UI refreshes rules/readouts even when re-applying the currently active profile.
+static PROFILE_SWITCH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Record that a profile just applied — see [`PROFILE_GEN`].
 pub fn note_profile_applied() {
     PROFILE_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Current live profile-switch generation counter.
+#[must_use]
+pub fn profile_switch_gen() -> u64 {
+    PROFILE_SWITCH_GEN.load(Ordering::Acquire)
+}
+
+/// Bump the live profile-switch generation counter so external reloads force a UI refresh.
+pub fn bump_profile_switch_gen() -> u64 {
+    PROFILE_SWITCH_GEN.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 /// Re-seed the confirmation baseline for `pid` after a sniper release whose restore was dropped.
@@ -1756,6 +1867,7 @@ fn fire_trigger(
         s.fired += 1;
         // carry the cursor so a live ProfileSwitch/Cycle shows in the header within this post.
         s.active_profile = neuron::profile::active();
+        s.profile_switch_gen = profile_switch_gen();
     }
     post_status(weak, status);
     Some(outcome)
@@ -1882,6 +1994,10 @@ fn run_intent_recording(
     )
         .unwrap_or_else(|| "instrument routed".into());
     let after = neuron::profile::active();
+    let is_profile_intent = matches!(intent, Intent::ProfileSwitch(_) | Intent::ProfileCycle(_));
+    if is_profile_intent && (after != before || apply_issues.is_some()) {
+        PROFILE_SWITCH_GEN.fetch_add(1, Ordering::AcqRel);
+    }
     if after != before {
         if record_undo {
             if let Some((skipped, gated)) = apply_issues {
@@ -1963,6 +2079,7 @@ fn route_focus_to_profile(ctx: &LiveCtx, app: &str) {
         let mut s = ctx.status.lock();
         s.last_action = line;
         s.active_profile = neuron::profile::active();
+        s.profile_switch_gen = profile_switch_gen();
     }
     post_status(&ctx.weak, &ctx.status);
 }
@@ -1997,6 +2114,7 @@ fn apply_profile_live(
     }
     neuron::profile::set_active(name);
     neuron::profile::note_apply_report(name, &report);
+    PROFILE_SWITCH_GEN.fetch_add(1, Ordering::AcqRel);
     // The gaming guards are HOST-side policy, not a device write, so applying the profile does not
     // install them. The shared intent path (a bound key, an auto-switch) sets the policy; this —
     // the sheet and the tray — did not, so applying an FPS profile by hand left Alt+Tab live for
@@ -2086,8 +2204,10 @@ fn post_status(weak: &slint::Weak<AppWindow>, status: &Arc<StatusChannel>) {
                     st.set_focus_hint("".into());
                     crate::glue::note_focused_app(&app, &snap.focused_app);
                 }
-                if !snap.last_trigger.is_empty() {
-                    st.set_live_last_trigger(snap.last_trigger.clone().into());
+                if !snap.last_trigger.is_empty() || !snap.last_action.is_empty() {
+                    if !snap.last_trigger.is_empty() {
+                        st.set_live_last_trigger(snap.last_trigger.clone().into());
+                    }
                     st.set_live_last_action(snap.last_action.clone().into());
                     st.set_live_fired(snap.fired as i32);
                     // NO status-line write: live telemetry has its own dedicated strip slot, and
@@ -2102,7 +2222,7 @@ fn post_status(weak: &slint::Weak<AppWindow>, status: &Arc<StatusChannel>) {
                 // The cell is the ONE cursor; display time reads display truth.
                 let live_cursor = neuron::profile::active();
                 if !live_cursor.is_empty() {
-                    crate::glue::note_live_profile(&app, &live_cursor);
+                    crate::glue::note_live_profile_gen(&app, &live_cursor, snap.profile_switch_gen);
                 }
                 st.set_live_held(snap.held_layers.into());
             }
@@ -2126,6 +2246,121 @@ mod tests {
         let running = AtomicU8::new(TICKET_QUEUED);
         assert!(claim_host_intent(&running));
         assert!(!cancel_queued_host_intent(&running), "a running host intent is allowed to finish");
+    }
+
+    #[test]
+    fn deferred_button_claim_tracks_unbound_exclusive_passthrough_and_active_layer() {
+        let _g = crate::testsupport::cwd_guard("deferred_claim_test");
+        let basilisk = 0x00B9u16;
+        let canon = neuron::registry::CanonicalPid::of(basilisk);
+        let t_profile = Trigger::Input { page: neuron::controls::RAZER_MACRO_PAGE, usage: 0x50, pid: Some(canon) };
+        let t_dpi = Trigger::Input { page: neuron::controls::RAZER_MACRO_PAGE, usage: 0x52, pid: Some(canon) };
+        let t_scroll = Trigger::Input { page: neuron::controls::RAZER_MACRO_PAGE, usage: 0x57, pid: Some(canon) };
+        let t_shift = Trigger::Input { page: neuron::controls::RAZER_MACRO_PAGE, usage: 0x01, pid: Some(canon) };
+        let mut rt = neuron::controls::build_runtime_from(
+            &neuron::bindings::Bindings::default(),
+            &neuron::cast::CastConfig {
+                trigger: neuron::controls::ControlRef {
+                    page: neuron::controls::RAZER_MACRO_PAGE,
+                    usage: 0x50,
+                    pid: None,
+                },
+                ..neuron::cast::CastConfig::default()
+            },
+            &neuron::profile::AppRules::default(),
+            &[
+                neuron::engine::Rule {
+                    trigger: t_shift.clone(),
+                    action: neuron::action::Action::Noop,
+                    layer: Some("hypershift".into()),
+                    pass_through: false,
+                },
+                neuron::engine::Rule {
+                    trigger: t_dpi.clone(),
+                    action: neuron::action::Action::Echo,
+                    layer: Some("hypershift".into()),
+                    pass_through: false,
+                },
+                neuron::engine::Rule {
+                    trigger: t_scroll.clone(),
+                    action: neuron::action::Action::Echo,
+                    layer: None,
+                    pass_through: true,
+                },
+                neuron::engine::Rule {
+                    trigger: t_dpi.clone(),
+                    action: neuron::action::Action::Echo,
+                    layer: Some("plate:12-button".into()),
+                    pass_through: false,
+                },
+            ],
+        );
+        // Cast trigger on `0x50` claims exclusively even with no Rule on `0x50`.
+        assert_eq!(deferred_button_claim_for(&rt, &t_profile), DeferredClaim::BoundExclusive);
+        // Unheld `hypershift` / unlatched `plate:12-button` leave `0x52` unbound; base pass_through on `0x57` keeps stock cycle.
+        assert_eq!(deferred_button_claim_for(&rt, &t_dpi), DeferredClaim::Unbound);
+        assert_eq!(deferred_button_claim_for(&rt, &t_scroll), DeferredClaim::BoundPassThrough);
+
+        // Co-pressing `0x01` + `0x52` via HoldEdges drives `hold_for_input(&0x01)` BEFORE `Down(&0x52)` sees the claim!
+        let mut edges = HoldEdges::default();
+        let ev = ControlEvent {
+            pid: Some(canon),
+            stream: neuron::controls::Stream::Deferred(77),
+            hits: vec![(neuron::controls::RAZER_MACRO_PAGE, 0x01), (neuron::controls::RAZER_MACRO_PAGE, 0x52)],
+            raw: vec![0x04, 0x01, 0x52],
+        };
+        let mut saw_dpi_claim = None;
+        for edge in edges.edges(&ev) {
+            if let InputEdge::Down(tr) = edge {
+                rt.hold_for_input(&tr);
+                if tr == t_dpi {
+                    saw_dpi_claim = Some(deferred_button_claim_for(&rt, &tr));
+                }
+            }
+        }
+        assert_eq!(saw_dpi_claim, Some(DeferredClaim::BoundExclusive));
+        rt.release_for_input(&t_shift);
+        assert_eq!(deferred_button_claim_for(&rt, &t_dpi), DeferredClaim::Unbound);
+
+        // Multi-slot release of `0x01` emits `Up(t_shift)` only and keeps `0x52` held (no phantom Down re-fire).
+        assert_eq!(
+            edges.edges(&ControlEvent {
+                pid: Some(canon),
+                stream: neuron::controls::Stream::Deferred(77),
+                hits: vec![(neuron::controls::RAZER_MACRO_PAGE, 0x52)],
+                raw: vec![0x04, 0x52, 0x00],
+            }),
+            vec![InputEdge::Up(t_shift.clone())],
+        );
+
+        // Latched layer (`plate:12-button`) claims exclusively when latched.
+        rt.latch_layer("plate:12-button", true);
+        assert_eq!(deferred_button_claim_for(&rt, &t_dpi), DeferredClaim::BoundExclusive);
+        rt.latch_layer("plate:12-button", false);
+
+        // Hold-key-less layer (`holdless`) AND toggle-off of a hold-key layer both claim exclusively.
+        let mut rt_holdless = neuron::controls::build_runtime_from(
+            &neuron::bindings::Bindings::default(),
+            &neuron::cast::CastConfig::default(),
+            &neuron::profile::AppRules::default(),
+            &[neuron::engine::Rule {
+                trigger: t_scroll.clone(),
+                action: neuron::action::Action::Echo,
+                layer: Some("holdless".into()),
+                pass_through: false,
+            }],
+        );
+        rt_holdless.hold_for_input(&t_scroll);
+        assert_eq!(deferred_button_claim_for(&rt_holdless, &t_scroll), DeferredClaim::BoundExclusive);
+        rt_holdless.release_for_input(&t_scroll);
+
+        rt_holdless.set_feel(&neuron::feel::FeelConfig {
+            hypershift: neuron::feel::LayerMode::Latch,
+            ..Default::default()
+        });
+        rt_holdless.hold_for_input(&t_scroll); // latch on
+        rt_holdless.hold_for_input(&t_scroll); // unlatch off
+        assert_eq!(deferred_button_claim_for(&rt_holdless, &t_scroll), DeferredClaim::BoundExclusive);
     }
 
     // ── the mic-tap detector, END TO END ────────────────────────────────────────────────────────
@@ -3364,5 +3599,78 @@ mod tests {
                 EPISODES
             );
         }
+    }
+
+    #[test]
+    fn profile_switch_generation_advances_and_propagates_to_live_status() {
+        let _r = crate::testsupport::cwd_guard("profile_switch_gen");
+        let name = "gen-test";
+        let prev_active = neuron::profile::active();
+        neuron::profile::Profile { name: name.into(), disable_alt_tab: true, ..Default::default() }
+            .save()
+            .unwrap();
+        let before = profile_switch_gen();
+        let reg = neuron::registry::shared();
+        let (tx, rx) = channel();
+        let mut ctx = LiveCtx::for_tests(&reg, rx);
+
+        // Drive LiveCommand::ApplyProfile through live_tick and verify the live StatusChannel carries the bumped generation.
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        tx.send(LiveCommand::ApplyProfile {
+            name: name.into(),
+            persist: false,
+            reply: reply_tx,
+            abandoned: Arc::new(AtomicBool::new(false)),
+        })
+        .unwrap();
+        live_tick(&mut ctx);
+        let applied = reply_rx.recv().unwrap();
+        assert!(applied.is_ok());
+        let first = profile_switch_gen();
+        assert!(first > before, "initial ApplyProfile must bump profile_switch_gen");
+        assert_eq!(ctx.status.lock().profile_switch_gen, first);
+        assert_eq!(ctx.status.lock().active_profile, name);
+
+        // Re-applying the already-active profile via ProfileSwitch must also bump StatusChannel.profile_switch_gen.
+        let _ = fire_trigger(
+            &mut ctx.devices.borrow_mut(),
+            &mut ctx.rt.borrow_mut(),
+            &mut ctx.exec.borrow_mut(),
+            &Trigger::AppFocus { app: "gen-focus".into() },
+            &ctx.status,
+            &ctx.weak,
+            ctx.worker_callback.clone(),
+        );
+        let mut devices = neuron::device::DeviceSession::new(&reg);
+        let _ = run_intent_recording(&mut devices, &neuron::action::Intent::ProfileSwitch(name.into()), false);
+        let second = profile_switch_gen();
+        assert!(second > first, "re-applying the active profile must bump profile_switch_gen");
+
+        // Route a live ProfileSwitch through execute -> fire_trigger and verify StatusChannel updates directly.
+        let rule_trigger = Trigger::AppFocus { app: "status-propagate".into() };
+        crate::editor::add_gui_rule(
+            rule_trigger.clone(),
+            neuron::action::Action::ProfileSwitch { name: name.into() },
+            false,
+        )
+        .unwrap();
+        tx.send(LiveCommand::Reload).unwrap();
+        live_tick(&mut ctx);
+        assert!(fire_trigger(
+            &mut ctx.devices.borrow_mut(),
+            &mut ctx.rt.borrow_mut(),
+            &mut ctx.exec.borrow_mut(),
+            &rule_trigger,
+            &ctx.status,
+            &ctx.weak,
+            ctx.worker_callback.clone(),
+        )
+        .is_some());
+        let third = profile_switch_gen();
+        assert!(third > second);
+        assert_eq!(ctx.status.lock().profile_switch_gen, third);
+
+        let _ = neuron::profile::Profile::delete(name);
+        neuron::profile::set_active(&prev_active);
     }
 }

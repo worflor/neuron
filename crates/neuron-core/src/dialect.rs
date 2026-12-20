@@ -971,6 +971,8 @@ mod tests {
             feature_len,
             input_len: 0,
             output_len: 0,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: DevicePath::from_str_for_tests("x"),
             product: String::new(),
         };
@@ -1005,6 +1007,8 @@ mod tests {
             feature_len: flen,
             input_len: 0,
             output_len: 0,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: DevicePath::from_str_for_tests("x"),
             product: String::new(),
         };
@@ -1027,6 +1031,8 @@ mod tests {
             feature_len: 91,
             input_len: 0,
             output_len: 0,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: DevicePath::from_str_for_tests("x"),
             product: String::new(),
         };
@@ -1053,6 +1059,8 @@ mod tests {
             feature_len,
             input_len: 0,
             output_len: 0,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: DevicePath::from_str_for_tests("x"),
             product: String::new(),
         };
@@ -1079,6 +1087,8 @@ mod tests {
             feature_len,
             input_len: 0,
             output_len: 0,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: DevicePath::from_str_for_tests("x"),
             product: String::new(),
         };
@@ -1098,6 +1108,8 @@ mod tests {
             feature_len,
             input_len: 64,
             output_len: 0,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: DevicePath::from_str_for_tests("x"),
             product: String::new(),
         }

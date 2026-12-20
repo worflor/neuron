@@ -250,16 +250,28 @@ pub fn probe_pipe(t: &dyn Transport, window: Duration) -> Vec<Cell> {
 }
 
 fn atlas_summary(pid: u16) -> Option<AtlasSummary> {
-    let k = crate::atlas::lookup(crate::dialect::RAZER_VID, pid)?;
+    if let Some(k) = crate::atlas::lookup(crate::dialect::RAZER_VID, pid) {
+        return Some(AtlasSummary {
+            name: k.name.clone(),
+            class: k.class().preferred().map(|c| format!("{c:?}").to_lowercase()),
+            lighting_tx: k.tx_candidates(),
+            tx_grade: k.lighting_tx().grade(),
+            interface: k.interface().preferred(),
+            collection: k.collections().first().map(|c| (c.usage_page, c.usage)),
+            led: k.led().candidates(),
+            dims: k.dims().preferred(),
+        });
+    }
+    let m = crate::atlas::lookup_mouse(crate::dialect::RAZER_VID, pid)?;
     Some(AtlasSummary {
-        name: k.name.clone(),
-        class: k.class().preferred().map(|c| format!("{c:?}").to_lowercase()),
-        lighting_tx: k.tx_candidates(),
-        tx_grade: k.lighting_tx().grade(),
-        interface: k.interface().preferred(),
-        collection: k.collections().first().map(|c| (c.usage_page, c.usage)),
-        led: k.led().candidates(),
-        dims: k.dims().preferred(),
+        name: m.name.clone(),
+        class: m.openrgb.as_ref().map(|o| format!("{:?}", o.class).to_lowercase()),
+        lighting_tx: m.tx().candidates(),
+        tx_grade: m.tx().grade(),
+        interface: m.interface().preferred(),
+        collection: m.collections().first().map(|c| (c.usage_page, c.usage)),
+        led: m.led().candidates(),
+        dims: m.dims().preferred(),
     })
 }
 
@@ -281,6 +293,10 @@ pub fn sweep(pid: Option<u16>, window: Duration) -> Result<Vec<UnitReport>> {
     let mut out = Vec::new();
     for (unit_pid, key) in units {
         let atlas = atlas_summary(unit_pid);
+        let atlas_collections: Vec<crate::atlas::Collection> = crate::atlas::lookup(crate::dialect::RAZER_VID, unit_pid)
+            .map(crate::atlas::Keyboard::collections)
+            .or_else(|| crate::atlas::lookup_mouse(crate::dialect::RAZER_VID, unit_pid).map(crate::atlas::Mouse::collections))
+            .unwrap_or_default();
         let mine: Vec<&HidDeviceInfo> =
             infos.iter().zip(&keys).filter(|(i, k)| i.pid == unit_pid && **k == key).map(|(i, _)| i).collect();
         let lamparray = mine.iter().any(|i| i.usage_page == 0x0059);
@@ -294,12 +310,17 @@ pub fn sweep(pid: Option<u16>, window: Duration) -> Result<Vec<UnitReport>> {
                 Ok(t) => probe_pipe(&*t, window),
                 Err(e) => vec![Cell { getter: "open", tx: 0, outcome: Outcome::Error { message: e.to_string() } }],
             };
+            let matches_collection = atlas_collections.iter().any(|c| {
+                (c.usage_page, c.usage) == (i.usage_page, i.usage) && c.interface.is_none_or(|x| i.interface() == Some(x))
+            }) || atlas.as_ref().is_some_and(|a| {
+                a.collection == Some((i.usage_page, i.usage)) && a.interface.is_none_or(|x| i.interface() == Some(x))
+            });
             pipes.push(Pipe {
                 interface: i.interface(),
                 usage_page: i.usage_page,
                 usage: i.usage,
                 feature_len: i.feature_len,
-                atlas_collection: atlas.as_ref().is_some_and(|a| a.collection == Some((i.usage_page, i.usage))),
+                atlas_collection: matches_collection,
                 cells,
             });
         }

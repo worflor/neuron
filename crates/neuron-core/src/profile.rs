@@ -51,6 +51,9 @@ pub struct Profile {
     /// mouse's wired-vs-dongle rates round-trip losslessly instead of being collapsed to a note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_game_polling: Option<(u32, u32)>,
+    /// Symmetric sensor lift-off distance (0 = low, 1 = medium, 2 = high). `None` = leave untouched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lod: Option<u8>,
     /// Gaming-mode: disable Alt+Tab while this profile is active (Synapse `GamingMode`
     /// `DisableAltTabState`). Enforced host-side by the daemon.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -471,6 +474,7 @@ impl Profile {
             && self.lighting.is_empty()
             && self.idle_secs.is_none()
             && self.in_game_polling.is_none()
+            && self.lod.is_none()
             && !self.has_gaming()
     }
 
@@ -541,6 +545,9 @@ impl Profile {
         }
         if let Some((wired, dongle)) = self.in_game_polling {
             parts.push(format!("in-game {wired}/{dongle}Hz"));
+        }
+        if let Some(level) = self.lod {
+            parts.push(format!("lod {level}"));
         }
         // host-side gaming suppression is real content — without this a gaming-ONLY profile summarizes
         // as "(empty)" (a lie that mislabels it in the CLI list + the sheet row, inviting a wrong delete).
@@ -691,6 +698,20 @@ impl Profile {
                 }) {
                 Ok(()) => r.applied.push(format!("brightness {b}%")),
                 Err(e) => r.skipped.push(format!("brightness: {e}")),
+            }
+        }
+
+        // --- Sensor lift-off distance. --------------------------------------------------------
+        if !keep_going() { return r; }
+        if let Some(level) = self.lod {
+            match devices.with_command("dpi", |d| {
+                if d.def.dialect != "razer" {
+                    anyhow::bail!("lift-off distance only supported on Razer mice");
+                }
+                writes::set_lift_off_distance(d, level)
+            }) {
+                Ok(()) => r.applied.push(format!("lod {level}")),
+                Err(e) => r.skipped.push(format!("lod: {e}")),
             }
         }
 
@@ -903,6 +924,11 @@ pub fn capture_from_device(
         }
         if let Ok(secs) = crate::capability::idle_timeout_secs(d) {
             p.idle_secs = Some(u32::from(secs));
+        }
+        if d.def.dialect == "razer" {
+            if let Ok(lvl) = writes::lift_off_distance(d) {
+                p.lod = Some(lvl.min(2));
+            }
         }
     }
     // Lighting is NOT captured from raw device state: the profile's lighting is a `Vec<LayerDef>`
@@ -1688,6 +1714,11 @@ mod tests {
             Profile {
                 name: "ingame".into(),
                 in_game_polling: Some((1000, 500)),
+                ..Default::default()
+            },
+            Profile {
+                name: "lod".into(),
+                lod: Some(1),
                 ..Default::default()
             },
             Profile {

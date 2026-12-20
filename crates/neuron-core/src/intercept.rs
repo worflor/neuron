@@ -85,14 +85,22 @@ pub fn wheel_physkey(usage: u16) -> u16 {
     mouse_physkey(WHEEL_BUTTON_BASE + usage)
 }
 
-/// The mouse-namespace physkey a claimable pointer control hooks as: middle/X buttons and the wheel.
-/// Left and right are never claimed: swallowing the primary buttons on a bad config would leave
-/// the desktop unusable.
+/// Left and right are never claimed unconditionally: swallowing primary buttons on the base
+/// layer would leave the desktop unusable.
 fn pointer_physkey(page: u16, usage: u16) -> Option<u16> {
     match page {
         0x09 if (3..=5).contains(&usage) => Some(mouse_physkey(usage)),
         crate::controls::WHEEL_PAGE if usage <= crate::controls::WHEEL_RIGHT => Some(wheel_physkey(usage)),
         _ => None,
+    }
+}
+
+/// Layered (`SwallowWhileHeld`) pointer claims also admit Left Click (`0x09/0x01`), which is
+/// only ever swallowed while the physical hold key is down.
+fn pointer_physkey_layered(page: u16, usage: u16) -> Option<u16> {
+    match page {
+        0x09 if usage == 1 => Some(mouse_physkey(1)),
+        _ => pointer_physkey(page, usage),
     }
 }
 
@@ -127,6 +135,11 @@ pub struct Interceptor {
     taken: HashMap<u16, (crate::registry::CanonicalPid, KeyOut)>,
     /// Last Raw-Input press per (mouse namespace?, device), in microseconds.
     activity: HashMap<(bool, crate::registry::CanonicalPid), u64>,
+    /// Most recently active physical pointer (`None` = no physical mouse activity yet,
+    /// `Some((Some(pid), us))` = USB/BT mouse, `Some((None, us))` = non-PID pointer/touchpad).
+    last_mouse: Option<(Option<crate::registry::CanonicalPid>, u64)>,
+    /// Unswallowed desktop mouse holds seen via Raw Input (`physkey` -> held devices).
+    desktop_mouse_down: HashMap<u16, HashSet<Option<crate::registry::CanonicalPid>>>,
     /// Devices that can only send some keys (a definition's `[[buttons]]`), as physkeys. A
     /// device not listed can send any key.
     keysets: HashMap<crate::registry::CanonicalPid, HashSet<u16>>,
@@ -167,17 +180,57 @@ impl Interceptor {
 
     /// A Raw-Input press from `pid`: the key reached the desktop, so `pid` is active.
     pub fn observe(&mut self, physkey: u16, pid: crate::registry::CanonicalPid, now_us: u64) {
-        self.activity.insert((physkey & MOUSE_PHYSKEY_BASE != 0, pid), now_us);
+        let mouse = physkey & MOUSE_PHYSKEY_BASE != 0;
+        self.activity.insert((mouse, pid), now_us);
+        if mouse && self.last_mouse.is_none_or(|(_, at)| now_us >= at) {
+            self.last_mouse = Some((Some(pid), now_us));
+        }
+    }
+
+    /// Physical pointer activity without a USB/BT product ID (e.g. touchpad or PS/2 mouse):
+    /// clears stale USB mouse attribution so subsequent clicks pass untouched.
+    pub fn observe_pointer_unknown(&mut self, now_us: u64) {
+        if self.last_mouse.is_none_or(|(_, at)| now_us >= at) {
+            self.last_mouse = Some((None, now_us));
+        }
+    }
+
+    /// Record an unswallowed Raw-Input mouse button edge that reached the desktop.
+    pub fn observe_desktop_mouse_button(
+        &mut self,
+        physkey: u16,
+        down: bool,
+        pid: Option<crate::registry::CanonicalPid>,
+    ) {
+        if physkey & MOUSE_PHYSKEY_BASE == 0 {
+            return;
+        }
+        if down {
+            self.desktop_mouse_down.entry(physkey).or_default().insert(pid);
+        } else if let Some(set) = self.desktop_mouse_down.get_mut(&physkey) {
+            set.remove(&pid);
+            if set.is_empty() {
+                self.desktop_mouse_down.remove(&physkey);
+            }
+        }
+    }
+
+    /// Clear tracked unswallowed desktop mouse holds (on focus change / desktop switch).
+    pub fn clear_desktop_mouse_buttons(&mut self) {
+        self.desktop_mouse_down.clear();
     }
 
     /// The device most likely to have sent `physkey`: among the devices seen in its namespace
     /// that can send it, the one active most recently.
     fn attribute(&self, physkey: u16) -> Option<crate::registry::CanonicalPid> {
         let mouse = physkey & MOUSE_PHYSKEY_BASE != 0;
+        if mouse {
+            return self.last_mouse.and_then(|(pid, _)| pid);
+        }
         self.activity
             .iter()
             .filter(|((ns, pid), _)| {
-                *ns == mouse && (mouse || self.keysets.get(pid).is_none_or(|ks| ks.contains(&physkey)))
+                !*ns && self.keysets.get(pid).is_none_or(|ks| ks.contains(&physkey))
             })
             .max_by_key(|(_, at)| **at)
             .map(|((_, pid), _)| *pid)
@@ -202,28 +255,70 @@ impl Interceptor {
         fallback
     }
 
+    /// Hook edge with evicted-stale reporting: returns `(evicted_stale, current_taken)`.
+    pub fn on_edge_detail(&mut self, physkey: u16, down: bool) -> (Option<Taken>, Option<Taken>) {
+        if !down {
+            if physkey & MOUSE_PHYSKEY_BASE != 0 {
+                if let Some(&(taken_pid, _)) = self.taken.get(&physkey) {
+                    let other_desktop_hold = self
+                        .desktop_mouse_down
+                        .get(&physkey)
+                        .is_some_and(|set| set.iter().any(|p| *p != Some(taken_pid)));
+                    let last_is_owner = matches!(self.last_mouse, Some((Some(p), _)) if p == taken_pid);
+                    if other_desktop_hold && !last_is_owner {
+                        return (None, None);
+                    }
+                }
+            }
+            return (
+                None,
+                self.taken.remove(&physkey).map(|(pid, to)| Taken { pid, to, first: true }),
+            );
+        }
+        let evicted = if physkey & MOUSE_PHYSKEY_BASE != 0 {
+            // Mouse buttons never auto-repeat; evict any stale `taken` entry left by a missed
+            // release so the edge state stays paired and Left Click never stays stuck.
+            self.taken.remove(&physkey).map(|(pid, to)| Taken { pid, to, first: true })
+        } else {
+            if let Some(&(pid, to)) = self.taken.get(&physkey) {
+                return (None, Some(Taken { pid, to, first: false }));
+            }
+            None
+        };
+        let Some((pid, to)) = self.claim(physkey) else {
+            return (evicted, None);
+        };
+        self.taken.insert(physkey, (pid, to));
+        (evicted, Some(Taken { pid, to, first: true }))
+    }
+
     /// HOOK edge (device unknown): take it or leave it. A conditional claim whose hold key is
     /// down takes the key as its own device's. Otherwise the key is attributed to a device
     /// ([`Interceptor::observe`] feeds that) and taken when that device claims it. `None`: the key
     /// is not ours and passes untouched.
     pub fn on_edge(&mut self, physkey: u16, down: bool) -> Option<Taken> {
-        if !down {
-            return self.taken.remove(&physkey).map(|(pid, to)| Taken { pid, to, first: true });
-        }
-        if let Some(&(pid, to)) = self.taken.get(&physkey) {
-            return Some(Taken { pid, to, first: false });
-        }
-        let (pid, to) = self.claim(physkey)?;
-        self.taken.insert(physkey, (pid, to));
-        Some(Taken { pid, to, first: true })
+        self.on_edge_detail(physkey, down).1
     }
 
     /// The device that would take a press of `physkey` now, and what it becomes; `None` passes it.
     fn claim(&self, physkey: u16) -> Option<(crate::registry::CanonicalPid, KeyOut)> {
         let remaps = self.by_scancode.get(&physkey)?;
+        let is_mouse = physkey & MOUSE_PHYSKEY_BASE != 0;
         let shifted = self.held.and_then(|held| {
+            let active_mouse = if is_mouse {
+                match self.last_mouse {
+                    Some((Some(pid), _)) => Some(pid),
+                    Some((None, _)) | None => return None,
+                }
+            } else {
+                None
+            };
             remaps.iter().find_map(|r| match r.to {
-                KeyOut::SwallowWhileHeld(c) if held(c) => Some(r.pid),
+                KeyOut::SwallowWhileHeld(c)
+                    if held(c) && active_mouse.is_none_or(|active| active == r.pid) =>
+                {
+                    Some(r.pid)
+                }
                 _ => None,
             })
         });
@@ -337,6 +432,9 @@ fn reserve_emission(state: &mut EdgeState) -> Emission {
     Emission
 }
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// True while any active claim targets `mouse_physkey(1)` (`WM_LBUTTONDOWN`/`UP`), keeping
+/// ordinary primary clicks cold unless a HyperShift Left Click rule is configured.
+static HAS_LEFT_CLAIM: AtomicBool = AtomicBool::new(false);
 /// Temporarily suspend the shim WITHOUT tearing down the hook — set while a press-to-bind capture
 /// is in flight, so pressing a control to BIND it isn't swallowed/remapped (the user is binding it,
 /// not using it). Mirrors how the live dispatcher skips firing during capture.
@@ -439,6 +537,7 @@ pub fn configure(remaps: Vec<Remap>) {
     let any = !remaps.is_empty();
     let want_mouse = remaps.iter().any(|r| r.from & MOUSE_PHYSKEY_BASE != 0);
     let want_kbd = remaps.iter().any(|r| r.from & MOUSE_PHYSKEY_BASE == 0);
+    let has_left = remaps.iter().any(|r| r.from == mouse_physkey(1));
     let keysets = device_keysets(&crate::registry::shared());
     // A config swap stands down the old remaps and releases their held outputs before the new
     // rules can own an edge. No key already withheld from the desktop is discarded.
@@ -456,6 +555,7 @@ pub fn configure(remaps: Vec<Remap>) {
         let core = g.get_or_insert_with(Interceptor::live);
         core.set_remaps(remaps);
         core.set_keysets(keysets);
+        HAS_LEFT_CLAIM.store(has_left, Ordering::Release);
         (pending, emission)
     };
     for (physkey, taken) in pending { release(physkey, taken); }
@@ -499,6 +599,32 @@ pub fn configure(remaps: Vec<Remap>) {
 /// Cross-platform: the ONLY OS-specific step is [`sys::physkey_for_usage`] (HID usage → platform
 /// key-id — scancodes on Windows, evdev keycodes on Linux, …). A new platform gets this for free
 /// once its `sys` fills that one function.
+fn claim_physkey(page: u16, usage: u16, allow_left: bool) -> Option<u16> {
+    match page {
+        0x07 => sys::physkey_for_usage(usage),
+        0xFF07 => Some(usage),
+        _ if allow_left => pointer_physkey_layered(page, usage),
+        _ => pointer_physkey(page, usage),
+    }
+}
+
+/// Whether `trigger` can be swallowed by the hook (so `pass_through` toggles apply).
+#[must_use]
+pub fn can_claim_trigger(trigger: &crate::engine::Trigger, hypershift: bool) -> bool {
+    let crate::engine::Trigger::Input { page, usage, pid: Some(_) } = trigger else {
+        return false;
+    };
+    claim_physkey(*page, *usage, hypershift).is_some()
+}
+
+fn claim_for_layered_rule(rule: &crate::engine::Rule) -> Option<Remap> {
+    let crate::engine::Trigger::Input { page, usage, pid: Some(pid) } = &rule.trigger else {
+        return None;
+    };
+    let from = claim_physkey(*page, *usage, true)?;
+    Some(Remap { pid: *pid, from, to: KeyOut::Swallow })
+}
+
 #[must_use]
 pub fn claim_for_rule(rule: &crate::engine::Rule) -> Option<Remap> {
     use crate::action::Action;
@@ -520,11 +646,7 @@ pub fn claim_for_rule(rule: &crate::engine::Rule) -> Option<Remap> {
         ),
         _ => return None,
     };
-    let from = match page {
-        0x07 => sys::physkey_for_usage(usage)?,
-        0xFF07 => usage, // unmapped key: the usage IS already a raw platform key-id (make | E0 flag)
-        _ => pointer_physkey(page, usage)?, // consumer/macro/etc. have no OS emission to suppress — engine-only
-    };
+    let from = claim_physkey(page, usage, false)?;
     // THE OWNERSHIP PRINCIPLE, device-agnostic: a pid-scoped BOUND control owns its input.
     //   * a plain `Key` remap on a keyboard key REPLACES the keystroke (Scancode target);
     //   * every other action — and every mouse-button bind — SWALLOWS the original emission and
@@ -612,7 +734,7 @@ fn layer_claims(engine: &crate::engine::Engine) -> impl Iterator<Item = Remap> +
             rules
                 .iter()
                 .filter(|r| !crate::engine::is_hold_key(r) && !firmware_managed(r) && !r.pass_through)
-                .filter_map(|r| claim_for_rule(&crate::engine::Rule::new(r.trigger.clone(), crate::action::Action::Noop)))
+                .filter_map(claim_for_layered_rule)
                 .flat_map(move |base| {
                     holds.clone().into_iter().map(move |c| Remap { to: KeyOut::SwallowWhileHeld(c), ..base })
                 })
@@ -693,6 +815,7 @@ pub fn deactivate() {
     let (pending, _emission) = {
         let mut state = EDGE_TRANSITION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         ACTIVE.store(false, Ordering::SeqCst);
+        HAS_LEFT_CLAIM.store(false, Ordering::Relaxed);
         let pending = if !state.disarming { take_transition_edges() } else { Vec::new() };
         let emission = (!pending.is_empty()).then(|| reserve_emission(&mut state));
         if emission.is_some() {
@@ -791,16 +914,27 @@ fn hook_edge(physkey: u16, down: bool, injected: bool) -> bool {
         return false;
     }
     let mut state = state;
-    let taken = CORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut().and_then(|c| c.on_edge(physkey, down));
-    let Some(taken) = taken else { return false };
-    let emission = reserve_emission(&mut state);
+    let (evicted, taken) = CORE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+        .map_or((None, None), |c| c.on_edge_detail(physkey, down));
+    let stale_emission = evicted.is_some().then(|| reserve_emission(&mut state));
+    let cur_emission = taken.is_some().then(|| reserve_emission(&mut state));
     drop(state);
+    if let (Some(stale), Some(emission)) = (evicted, stale_emission) {
+        release_with_emission(physkey, stale, emission);
+    }
+    let (Some(taken), Some(emission)) = (taken, cur_emission) else {
+        return false;
+    };
     match taken.to {
         KeyOut::Scancode(scancode) => emit_later(Inject { scancode, down }, emission),
         KeyOut::Swallow | KeyOut::SwallowWhileHeld(_) => {
             if taken.first {
                 deliver_taken(taken.pid, physkey, down);
             }
+            drop(emission);
         }
     }
     true
@@ -811,6 +945,41 @@ fn release(physkey: u16, taken: Taken) {
     match taken.to {
         KeyOut::Scancode(scancode) => emit(Inject { scancode, down: false }),
         KeyOut::Swallow | KeyOut::SwallowWhileHeld(_) => deliver_taken(taken.pid, physkey, false),
+    }
+}
+
+/// Non-blocking release used from the hook proc itself when evicting a stale entry.
+fn release_with_emission(physkey: u16, taken: Taken, emission: Emission) {
+    match taken.to {
+        KeyOut::Scancode(scancode) => emit_later(Inject { scancode, down: false }, emission),
+        KeyOut::Swallow | KeyOut::SwallowWhileHeld(_) => {
+            deliver_taken(taken.pid, physkey, false);
+            drop(emission);
+        }
+    }
+}
+
+/// Flush any taken keys and tracked desktop mouse holds when foreground focus changes across apps/UAC.
+/// Windows-only caller (the Raw Input focus-loss flush); Linux has no taken-key tracking to flush.
+#[cfg(windows)]
+pub(crate) fn stand_down_taken() {
+    let _standdown = STANDDOWN_TRANSITION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (pending, _emission) = {
+        let mut state = EDGE_TRANSITION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pending = if !state.disarming { take_transition_edges() } else { Vec::new() };
+        if let Some(c) = CORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+            c.clear_desktop_mouse_buttons();
+        }
+        let emission = (!pending.is_empty()).then(|| reserve_emission(&mut state));
+        if emission.is_some() {
+            while state.in_flight > 1 {
+                state = EDGE_IDLE.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        (pending, emission)
+    };
+    for (physkey, taken) in pending {
+        release(physkey, taken);
     }
 }
 
@@ -892,16 +1061,40 @@ pub fn on_raw_keyboard(physkey: u16, down: bool, pid: u16) {
     }
 }
 
-/// The RAW-INPUT reader's per-edge call for MOUSE buttons (3=middle, 4=X1, 5=X2): the mouse-hook
-/// twin of [`on_raw_keyboard`], in the mouse physkey namespace.
+/// The RAW-INPUT reader's per-edge call for MOUSE buttons (1=left, 3=middle, 4=X1, 5=X2):
+/// tracks desktop holds and updates pointer attribution in the mouse physkey namespace.
 pub fn on_raw_mouse(button: u16, down: bool, pid: u16) {
-    on_raw_keyboard(mouse_physkey(button), down, pid);
+    let physkey = mouse_physkey(button);
+    let canon = (pid != 0).then(|| crate::registry::CanonicalPid::of(pid));
+    let now = now_us();
+    if let Some(c) = CORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+        c.observe_desktop_mouse_button(physkey, down, canon);
+        if down {
+            match canon {
+                Some(p) => c.observe(physkey, p, now),
+                None => c.observe_pointer_unknown(now),
+            }
+        }
+    }
+}
+
+/// The Raw-Input reader's call for any physical pointer movement, click or scroll that reached
+/// the desktop: `Some(pid)` marks that device active; `None` (a touchpad or PS/2 pointer with no
+/// USB product ID) clears stale USB mouse attribution so subsequent clicks pass untouched.
+pub(crate) fn on_raw_pointer_device(pid: Option<crate::registry::CanonicalPid>) {
+    let now = now_us();
+    if let Some(c) = CORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+        match pid {
+            Some(p) => c.observe(MOUSE_PHYSKEY_BASE, p, now),
+            None => c.observe_pointer_unknown(now),
+        }
+    }
 }
 
 /// The Raw-Input reader's call for any mouse movement, click or scroll that reached the desktop:
 /// `pid` becomes the active mouse that a hooked scroll or click is attributed to.
 pub fn on_raw_pointer(pid: u16) {
-    on_raw_keyboard(MOUSE_PHYSKEY_BASE, true, pid);
+    on_raw_pointer_device((pid != 0).then(|| crate::registry::CanonicalPid::of(pid)));
 }
 
 /// The scroll the hook has claimed so far, per axis (`[vertical, horizontal]`).
@@ -963,18 +1156,22 @@ mod sys {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_MIDDLEDOWN,
-        MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_XDOWN,
+        MOUSEEVENTF_XUP, MOUSEINPUT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
         UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
-        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT,
-        WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
 
     const LLMHF_INJECTED: u32 = 0x01;
+    const LLMHF_LOWER_IL_INJECTED: u32 = 0x02;
     const LLKHF_EXTENDED: u32 = 0x01;
+    const LLKHF_LOWER_IL_INJECTED: u32 = 0x02;
     const LLKHF_INJECTED: u32 = 0x10;
     const XBUTTON1: u16 = 0x0001;
     const XBUTTON2: u16 = 0x0002;
@@ -1047,7 +1244,7 @@ mod sys {
                 if down || up {
                     let extended = (kb.flags & LLKHF_EXTENDED) != 0;
                     let physkey = (kb.scanCode as u16 & 0xFF) | if extended { 0x100 } else { 0 };
-                    if hook_edge(physkey, down, kb.flags & LLKHF_INJECTED != 0) {
+                    if hook_edge(physkey, down, kb.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) != 0) {
                         return 1; // swallow: the legacy WM_KEYDOWN/CHAR path is suppressed.
                     }
                 }
@@ -1065,6 +1262,8 @@ mod sys {
             // Never touch our OWN injected replays — pass them straight through (no loop).
             if ms.dwExtraInfo != INJECT_SIG {
                 let button_edge = match wparam as u32 {
+                    WM_LBUTTONDOWN if super::HAS_LEFT_CLAIM.load(Ordering::Acquire) => Some((1u16, true)),
+                    WM_LBUTTONUP if super::HAS_LEFT_CLAIM.load(Ordering::Acquire) => Some((1u16, false)),
                     WM_MBUTTONDOWN => Some((3u16, true)),
                     WM_MBUTTONUP => Some((3u16, false)),
                     WM_XBUTTONDOWN | WM_XBUTTONUP => {
@@ -1074,8 +1273,9 @@ mod sys {
                     }
                     _ => None,
                 };
+                let injected = ms.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0;
                 if let Some((button, down)) = button_edge {
-                    if hook_edge(super::mouse_physkey(button), down, false) {
+                    if hook_edge(super::mouse_physkey(button), down, injected) {
                         return 1; // swallow: the click never reaches the app underneath.
                     }
                 }
@@ -1086,7 +1286,7 @@ mod sys {
                 };
                 if let Some(vertical) = vertical {
                     let delta = (ms.mouseData >> 16) as i16;
-                    if super::hook_wheel(vertical, delta, ms.flags & LLMHF_INJECTED != 0) {
+                    if super::hook_wheel(vertical, delta, injected) {
                         return 1; // swallow: the scroll never reaches the app underneath.
                     }
                 }
@@ -1207,7 +1407,9 @@ mod sys {
             return;
         }
         let (flags, data) = match (button, down) {
-            (3, true) => (MOUSEEVENTF_MIDDLEDOWN, 0u32),
+            (1, true) => (MOUSEEVENTF_LEFTDOWN, 0u32),
+            (1, false) => (MOUSEEVENTF_LEFTUP, 0),
+            (3, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
             (3, false) => (MOUSEEVENTF_MIDDLEUP, 0),
             (4, true) => (MOUSEEVENTF_XDOWN, u32::from(XBUTTON1)),
             (4, false) => (MOUSEEVENTF_XUP, u32::from(XBUTTON1)),
@@ -1744,5 +1946,105 @@ mod tests {
         *CORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = previous;
         ACTIVE.store(was_active, Ordering::SeqCst);
         PAUSED.store(was_paused, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn hypershift_left_click_is_claimed_only_while_hold_is_down_and_for_active_mouse() {
+        use crate::action::Action;
+        use crate::engine::{Engine, Rule, Trigger};
+
+        FN_DOWN.with(|f| f.set(false));
+        let other_mouse = crate::registry::CanonicalPid::of(0x0099);
+        let left_trigger = Trigger::Input { page: 0x09, usage: 1, pid: Some(naga()) };
+        let hold_trigger = Trigger::Input {
+            page: crate::controls::RAZER_MACRO_PAGE,
+            usage: 0x01,
+            pid: Some(kbd()),
+        };
+
+        assert!(claim_for_rule(&Rule::new(left_trigger.clone(), Action::Echo)).is_none(),
+            "base Left Click is never unconditionally claimed");
+        assert!(can_claim_trigger(&left_trigger, true),
+            "HyperShift Left Click supports swallow/pass_through");
+        assert!(!can_claim_trigger(&left_trigger, false));
+
+        let engine = Engine::from_rules(vec![
+            Rule::on_layer("hypershift", hold_trigger, Action::Noop),
+            Rule::on_layer("hypershift", left_trigger.clone(), Action::Echo),
+        ]);
+        let remaps = compose_remaps(&engine, None);
+        assert!(
+            remaps.iter().any(|r| r.from == mouse_physkey(1) && r.pid == naga() && matches!(r.to, KeyOut::SwallowWhileHeld(_))),
+            "HyperShift layer claims Left Click conditionally"
+        );
+
+        let mut i = Interceptor::new();
+        i.set_held_query(|c| c == fn_ref() && FN_DOWN.with(std::cell::Cell::get));
+        i.set_remaps(remaps);
+
+        // Hold not down: passes through cleanly.
+        assert_eq!(i.on_edge(mouse_physkey(1), true), None);
+
+        // Hold down on bound mouse: swallows press + evicts any stale taken on missed release.
+        FN_DOWN.with(|f| f.set(true));
+        i.observe(mouse_physkey(1), naga(), 10);
+        assert_eq!(
+            i.on_edge(mouse_physkey(1), true),
+            Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true })
+        );
+        // Simulate missed Up (e.g. UAC prompt), hold still down: next click still re-evaluates freshly.
+        assert_eq!(
+            i.on_edge(mouse_physkey(1), true),
+            Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true })
+        );
+        assert_eq!(
+            i.on_edge(mouse_physkey(1), false),
+            Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true })
+        );
+
+        // Another mouse active while HyperShift is held: never swallow the other mouse's Left Click.
+        i.observe(mouse_physkey(1), other_mouse, 20);
+        assert_eq!(i.on_edge(mouse_physkey(1), true), None);
+
+        // Unattributed or non-PID physical pointer (touchpad) must leave Left Click untouched too.
+        let mut fresh = Interceptor::new();
+        fresh.set_held_query(|c| c == fn_ref() && FN_DOWN.with(std::cell::Cell::get));
+        fresh.set_remaps(compose_remaps(&engine, None));
+        assert_eq!(fresh.on_edge(mouse_physkey(1), true), None, "unattributed primary click passes");
+
+        fresh.observe(mouse_physkey(1), naga(), 10);
+        fresh.observe_pointer_unknown(20);
+        assert_eq!(fresh.on_edge(mouse_physkey(1), true), None, "touchpad clears Razer attribution");
+
+        // Stale eviction surfaces a paired release before taking the next click.
+        fresh.observe(mouse_physkey(1), naga(), 30);
+        assert_eq!(
+            fresh.on_edge_detail(mouse_physkey(1), true),
+            (None, Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true }))
+        );
+        assert_eq!(
+            fresh.on_edge_detail(mouse_physkey(1), true),
+            (
+                Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true }),
+                Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true }),
+            )
+        );
+
+        // Two-mouse release disambiguation: unswallowed hold on `other_mouse` passes its release.
+        fresh.observe_desktop_mouse_button(mouse_physkey(1), true, Some(other_mouse));
+        fresh.observe_pointer_unknown(40);
+        assert_eq!(fresh.on_edge_detail(mouse_physkey(1), false), (None, None));
+        fresh.observe_desktop_mouse_button(mouse_physkey(1), false, Some(other_mouse));
+        fresh.observe(mouse_physkey(1), naga(), 50);
+        assert_eq!(
+            fresh.on_edge_detail(mouse_physkey(1), false),
+            (None, Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true }))
+        );
+    }
+
+    #[test]
+    fn injected_mouse_events_pass_through_hook_edge() {
+        assert!(!hook_edge(mouse_physkey(1), true, true));
+        assert!(!hook_edge(mouse_physkey(4), true, true));
     }
 }

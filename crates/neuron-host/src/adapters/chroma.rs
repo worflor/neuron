@@ -795,20 +795,17 @@ fn grid_cell(c: &serde_json::Value) -> Option<u32> {
 /// (leds < rows*cols) degrades instead of panicking.
 fn grid_to_cells(grid: &[Vec<u32>], surface: &SurfaceInfo) -> Vec<Option<Rgb>> {
     let mut cells = vec![None; surface.leds];
-    match surface.grid {
-        Some(g) => {
-            for (r, row) in grid.iter().enumerate().take(g.rows) {
-                for (c, v) in row.iter().enumerate().take(g.cols) {
-                    if let Some(cell) = cells.get_mut(r * g.cols + c) {
-                        *cell = Some(bgr(*v));
-                    }
+    if surface.grid.is_some() {
+        for (r, row) in grid.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                if let Some(idx) = surface.led_at(r, c) {
+                    cells[idx] = Some(bgr(*v));
                 }
             }
         }
-        None => {
-            for (i, v) in grid.iter().flatten().enumerate().take(surface.leds) {
-                cells[i] = Some(bgr(*v));
-            }
+    } else {
+        for (i, v) in grid.iter().flatten().enumerate().take(surface.leds) {
+            cells[i] = Some(bgr(*v));
         }
     }
     cells
@@ -1672,5 +1669,31 @@ mod tests {
             now,
         );
         assert_eq!(over.status, 400);
+    }
+
+    #[test]
+    fn grid_to_cells_uses_sparse_surface_matrix_map() {
+        let surface = SurfaceInfo {
+            key: "sparse".into(),
+            name: "Sparse Board".into(),
+            kind: SurfaceKind::Keyboard,
+            leds: 4,
+            grid: Some(crate::api::Grid { rows: 2, cols: 2 }),
+            matrix_map: Some(vec![Some(2), None, Some(0), Some(1)]),
+        };
+        let grid = vec![
+            vec![0x0003_0201, 0x0066_5544], // row 0: c0 -> led 2 (1,2,3), c1 -> hole None
+            vec![0x0009_0807, 0x000C_0B0A], // row 1: c0 -> led 0 (7,8,9), c1 -> led 1 (10,11,12)
+        ];
+        let cells = grid_to_cells(&grid, &surface);
+        assert_eq!(
+            cells,
+            vec![
+                Some(Rgb(7, 8, 9)),
+                Some(Rgb(10, 11, 12)),
+                Some(Rgb(1, 2, 3)),
+                None,
+            ]
+        );
     }
 }

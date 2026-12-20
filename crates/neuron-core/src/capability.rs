@@ -143,14 +143,11 @@ pub fn set_dpi(dev: &Device, x: u16, y: u16, store: Store, cause: crate::dpi_ori
     // as a device announce, and the record is the sole thing that tells the tray a human asked for
     // it. Recorded after the write instead, the tray could read the old value and undo the command.
     let prev_stamp = crate::dpi_origin::expect(dev.pid, &dev.dpi_unit, x, cause);
-    let prev_intent = cause.is_durable().then(|| {
-        let snap = crate::feel_intent::snapshot(dev.pid);
-        // A failed record is swallowed, never propagated as a failed write: the device half still
-        // stands, and the cost of a lost record is a reassert that does nothing, not a wrong
-        // sensitivity.
-        let _ = crate::feel_intent::record_dpi(dev.pid, x, y);
-        snap
-    });
+    let intent_claim = if cause.is_durable() {
+        crate::feel_intent::begin_dpi_write(dev.pid, &dev.dpi_unit, x, y).ok()
+    } else {
+        None
+    };
     let args = [
         store.byte(),
         (x >> 8) as u8,
@@ -189,8 +186,8 @@ pub fn set_dpi(dev: &Device, x: u16, y: u16, store: Store, cause: crate::dpi_ori
         crate::dpi_origin::rollback(dev.pid, &dev.dpi_unit, prev_stamp);
         // A device that never answered (asleep, out of range) refused nothing: the claim stays, so
         // its wake reassert lands the value the user asked for.
-        if let Some(snap) = prev_intent.filter(|_| !crate::dialect::is_no_reply(&e)) {
-            let _ = crate::feel_intent::restore(dev.pid, snap);
+        if let Some(claim) = intent_claim.filter(|_| !crate::dialect::is_no_reply(&e)) {
+            let _ = crate::feel_intent::rollback_dpi(claim);
         }
         return Err(e);
     }

@@ -153,7 +153,7 @@ pub fn classify(pid: u16, unit: &str, announced: u16) -> Origin {
         let map = ledger().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         map.get(&(pid, unit.to_owned())).copied()
     };
-    let intent_dpi = crate::feel_intent::get(pid).and_then(|i| i.dpi).map(|(x, _)| x);
+    let intent_dpi = crate::feel_intent::get_unit(pid, unit).and_then(|i| i.dpi).map(|(x, _)| x);
     decide(last_write, intent_dpi, announced)
 }
 

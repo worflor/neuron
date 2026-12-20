@@ -182,6 +182,7 @@ fn surface_info_with_key(def: &DeviceDef, key: String) -> Option<SurfaceInfo> {
             rows: l.rows as usize,
             cols: l.cols as usize,
         }),
+        matrix_map: None,
     })
 }
 
@@ -312,6 +313,8 @@ pub struct HidSink {
     heal_pending: bool,
     /// A painted frame was skipped (paused, unreachable) and is still owed to the board.
     owed: bool,
+    /// Bounded count of consecutive `Sent::Unconfirmed` family frame writes before backoff.
+    unconfirmed_retries: u8,
 }
 
 impl HidSink {
@@ -330,6 +333,16 @@ impl HidSink {
             heal_row: 0,
             heal_pending: false,
             owed: false,
+            unconfirmed_retries: 0,
+        }
+    }
+}
+
+impl Drop for HidSink {
+    fn drop(&mut self) {
+        let Some(dev) = self.dev.take() else { return };
+        if !self.light.protocol.is_razer() && self.controlled {
+            let _ = dev.release_custody();
         }
     }
 }
@@ -352,6 +365,14 @@ fn max_fps_for(def: &DeviceDef) -> u32 {
 impl FrameSink for HidSink {
     fn owes_frame(&self) -> bool {
         self.owed
+    }
+
+    fn quiet_sweep_ticks(&self) -> u64 {
+        if self.light.protocol.is_razer() {
+            u64::from(self.light.rows.max(1))
+        } else {
+            0
+        }
     }
 
     fn write(&mut self, frame: &[Option<Rgb>]) {
@@ -391,6 +412,7 @@ impl FrameSink for HidSink {
                 self.dev = Some(d);
                 self.controlled = false;
                 self.last = None; // fresh handle: never assume board state
+                self.unconfirmed_retries = 0;
             } else {
                 self.skips = 32;
                 return;
@@ -404,7 +426,9 @@ impl FrameSink for HidSink {
                 // Unreachable mid-session (sleep/unplug): drop the handle
                 // so the next attempt reopens from scratch.
                 self.dev = None;
+                self.controlled = false;
                 self.skips = 32;
+                self.unconfirmed_retries = 0;
                 return;
             }
         }
@@ -417,18 +441,39 @@ impl FrameSink for HidSink {
             .collect();
         // The families (HID++, VIA) take whole frames through their own framing in
         // `neuron::family`, which skips colours already shown; a razer row report means nothing
-        // to them. A refused paint drops the handle so the next frame re-takes the device.
+        // to them. Unconfirmed replies clear `last` for bounded retries; lost/errored writes drop
+        // the handle and back off.
         if !self.light.protocol.is_razer() {
-            if self.last.as_deref() == Some(&px[..]) {
+            let heal = std::mem::take(&mut self.heal_pending);
+            if !heal && self.last.as_deref() == Some(&px[..]) {
                 self.owed = false;
                 return;
             }
-            if Lights::new(dev, self.light.clone()).paint_frame(&px).is_ok() {
-                self.last = Some(px);
-                self.owed = false;
-            } else {
-                self.dev = None;
-                self.skips = 32;
+            match Lights::new(dev, self.light.clone()).paint_family_frame(&px) {
+                Ok(neuron::dialect::Sent::Taken) => {
+                    self.last = Some(px);
+                    self.owed = false;
+                    self.unconfirmed_retries = 0;
+                }
+                Ok(neuron::dialect::Sent::Unconfirmed) => {
+                    self.last = None;
+                    self.unconfirmed_retries = self.unconfirmed_retries.saturating_add(1);
+                    if self.unconfirmed_retries >= 3 {
+                        let _ = dev.release_custody();
+                        self.dev = None;
+                        self.controlled = false;
+                        self.skips = 32;
+                        self.unconfirmed_retries = 0;
+                    }
+                }
+                Ok(neuron::dialect::Sent::Lost) | Err(_) => {
+                    let _ = dev.release_custody();
+                    self.dev = None;
+                    self.controlled = false;
+                    self.last = None;
+                    self.skips = 32;
+                    self.unconfirmed_retries = 0;
+                }
             }
             return;
         }
@@ -450,9 +495,18 @@ impl FrameSink for HidSink {
             }
         }
         let mut sent = false;
+        let mut lost = false;
+        let mut unconfirmed = false;
         for &row in &self.changed {
             if let Some(rep) = self.light.row_report(&px, row) {
-                dev.send_lighting_fast(&rep);
+                match dev.send_lighting_fast(&rep) {
+                    neuron::dialect::Sent::Lost => {
+                        lost = true;
+                        break;
+                    }
+                    neuron::dialect::Sent::Unconfirmed => unconfirmed = true,
+                    neuron::dialect::Sent::Taken => {}
+                }
                 sent = true;
                 // Legacy boards have slow HID: a tight burst of row writes can
                 // overrun them and rows get silently DROPPED (observed live:
@@ -463,8 +517,34 @@ impl FrameSink for HidSink {
                 }
             }
         }
-        if sent {
-            dev.send_lighting_fast(&self.light.custom_display_report());
+        if !lost && sent {
+            match dev.send_lighting_fast(&self.light.custom_display_report()) {
+                neuron::dialect::Sent::Lost => lost = true,
+                neuron::dialect::Sent::Unconfirmed => unconfirmed = true,
+                neuron::dialect::Sent::Taken => {}
+            }
+        }
+        if lost {
+            self.dev = None;
+            self.controlled = false;
+            self.last = None;
+            self.skips = 32;
+            self.unconfirmed_retries = 0;
+            return;
+        }
+        if unconfirmed {
+            // An unconfirmed frame remains owed until a confirmed retry lands (or a
+            // fire-and-forget board reaches the retry cap so static writes stay bounded).
+            if self.last.as_deref() == Some(&px[..]) {
+                self.last = None;
+            }
+            self.unconfirmed_retries = self.unconfirmed_retries.saturating_add(1);
+            if self.unconfirmed_retries < 3 {
+                return;
+            }
+            self.unconfirmed_retries = 0;
+        } else {
+            self.unconfirmed_retries = 0;
         }
         let buf = self.last.get_or_insert_with(Vec::new);
         buf.clear();
@@ -556,6 +636,13 @@ impl Bridge {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Wake a sleeping writer and boost slow frame cadences while a transient cue is animating.
+    pub fn wake_surface(&self, key: &str, dur: std::time::Duration) {
+        if let Some(p) = self.pausers.get(key) {
+            p.wake_and_boost(dur);
         }
     }
 
@@ -903,6 +990,8 @@ mod tests {
             // Wave-3 output/input surface (HID++): irrelevant to these razer_report bridge tests.
             input_len: 0,
             output_len: 0,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: neuron::transport::DevicePath::from_str_for_tests(path),
             product: String::new(),
         }
@@ -1037,5 +1126,111 @@ mod tests {
             .find(|d| d.codename == codename)
             .expect("def present");
         surface_key(def, pid)
+    }
+
+    #[test]
+    fn hid_sink_razer_unconfirmed_keeps_frame_owed_until_confirmed_or_bounded() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex, PoisonError};
+        use neuron::protocol::{Status, BUF_LEN};
+        use neuron::transport::Transport;
+
+        struct ScriptedStatusTransport {
+            outcomes: Arc<Mutex<VecDeque<Status>>>,
+            last_req: Mutex<Option<[u8; BUF_LEN]>>,
+        }
+
+        impl Transport for ScriptedStatusTransport {
+            fn set_feature(&self, buf: &[u8]) -> anyhow::Result<()> {
+                let mut req = [0u8; BUF_LEN];
+                let n = buf.len().min(BUF_LEN);
+                req[..n].copy_from_slice(&buf[..n]);
+                *self.last_req.lock().unwrap_or_else(PoisonError::into_inner) = Some(req);
+                Ok(())
+            }
+
+            fn get_feature(&self, buf: &mut [u8]) -> anyhow::Result<usize> {
+                let status = self
+                    .outcomes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_front()
+                    .unwrap_or(Status::New);
+                let mut rep = self
+                    .last_req
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .unwrap_or([0u8; BUF_LEN]);
+                rep[1] = match status {
+                    Status::New => 0,
+                    Status::Busy => 1,
+                    Status::Success => 2,
+                    Status::Fail => 3,
+                    Status::Timeout => 4,
+                    Status::Unsupported => 5,
+                    Status::Other(v) => v,
+                };
+                rep[89] = neuron::protocol::crc(&rep);
+                let n = buf.len().min(BUF_LEN);
+                buf[..n].copy_from_slice(&rep[..n]);
+                Ok(n)
+            }
+        }
+
+        let reg = Registry::load().unwrap();
+        let def = reg
+            .devices
+            .iter()
+            .find(|d| d.codename == "Aria")
+            .expect("Aria def present")
+            .clone();
+        let light = def.lighting.clone().expect("Aria lighting present");
+        let n_cells = usize::from(light.rows) * usize::from(light.cols);
+        let outcomes = Arc::new(Mutex::new(VecDeque::new()));
+        let dev = Device::with_transport(
+            def.clone(),
+            def.product_ids().next().unwrap(),
+            Box::new(ScriptedStatusTransport {
+                outcomes: Arc::clone(&outcomes),
+                last_req: Mutex::new(None),
+            }),
+        );
+        let mut sink = HidSink::new(
+            def,
+            0x00A7,
+            DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_00a7&mi_02#sink-test"),
+            light,
+        );
+        sink.dev = Some(dev);
+        sink.controlled = true;
+
+        // Unconfirmed write keeps frame owed and leaves dedup cache unset until a Taken retry.
+        outcomes.lock().unwrap_or_else(PoisonError::into_inner).extend([
+            Status::New, Status::New, Status::New, Status::New,
+            Status::New, Status::New, Status::New, Status::New,
+        ]);
+        let frame_a = vec![Some(Rgb(10, 20, 30)); n_cells];
+        sink.write(&frame_a);
+        assert!(sink.owed, "unconfirmed Razer frame must remain owed");
+        assert!(sink.last.is_none(), "unconfirmed Razer frame must not advance dedup cache");
+        assert_eq!(sink.unconfirmed_retries, 1);
+
+        outcomes.lock().unwrap_or_else(PoisonError::into_inner).extend([
+            Status::Success,
+            Status::Success,
+        ]);
+        sink.write(&frame_a);
+        assert!(!sink.owed, "confirmed retry clears owed");
+        assert!(sink.last.is_some(), "confirmed retry updates dedup cache");
+        assert_eq!(sink.unconfirmed_retries, 0);
+
+        // Consecutive Unconfirmed retries saturate at 3 (fire-and-forget backstop) without dropping `dev`.
+        let frame_b = vec![Some(Rgb(40, 50, 60)); n_cells];
+        for _ in 0..3 {
+            outcomes.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            sink.write(&frame_b);
+        }
+        assert!(sink.dev.is_some(), "Razer sink stays open past fire-and-forget backstop");
+        assert!(!sink.owed, "backstop settles after 3 retries");
     }
 }

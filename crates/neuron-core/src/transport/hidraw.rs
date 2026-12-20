@@ -39,6 +39,7 @@
 use super::hid_descriptor;
 use super::{wire_lock_for, DevicePath, HidDeviceInfo, InputReader, Transport, WireLock};
 use anyhow::{bail, Result};
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
@@ -298,6 +299,8 @@ fn enumerate_in(class_root: &Path) -> Vec<HidDeviceInfo> {
                 feature_len: caps.feature_len,
                 input_len: caps.input_len,
                 output_len: caps.output_len,
+                input_reports: caps.input_reports,
+                output_reports: caps.output_reports,
                 path: encode_path(&canonical_str, (i + 1) as u32),
                 product: product.clone(),
             });
@@ -382,16 +385,29 @@ pub struct HidRaw {
     /// The collection this handle speaks to; its report layout comes from the interface's
     /// descriptor in sysfs.
     path: DevicePath,
+    input_len: usize,
+    input_reports: BTreeMap<u8, u16>,
+    output_reports: BTreeMap<u8, u16>,
 }
 
 impl HidRaw {
     pub fn open(path: &DevicePath) -> Result<Self> {
         let dev_node = current_dev_node(path)?;
         let fd = open_rdwr(&dev_node)?;
+        let (input_len, input_reports, output_reports) = decode_path(&path.as_os_str().to_string_lossy())
+            .and_then(|(sysfs_path, col)| {
+                let desc = std::fs::read(Path::new(sysfs_path).join("device").join("report_descriptor")).ok()?;
+                let caps = hid_descriptor::parse(&desc).into_iter().nth((col as usize).saturating_sub(1))?;
+                Some((usize::from(caps.input_len), caps.input_reports, caps.output_reports))
+            })
+            .unwrap_or_default();
         Ok(HidRaw {
             fd,
             wire: wire_lock_for(path),
             path: path.clone(),
+            input_len,
+            input_reports,
+            output_reports,
         })
     }
 }
@@ -405,6 +421,18 @@ impl Drop for HidRaw {
 }
 
 impl Transport for HidRaw {
+    fn input_report_max_len(&self) -> usize {
+        self.input_len
+    }
+
+    fn input_report_len(&self, report_id: u8) -> Option<usize> {
+        self.input_reports.get(&report_id).copied().map(usize::from)
+    }
+
+    fn output_report_len(&self, report_id: u8) -> Option<usize> {
+        self.output_reports.get(&report_id).copied().map(usize::from)
+    }
+
     fn wire_lock(&self) -> Option<Arc<WireLock>> {
         Some(self.wire.clone())
     }

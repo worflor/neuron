@@ -236,7 +236,7 @@ fn publish(update: MacroUpdate) {
     neuron::capture::set_macro_held(update.mask);
     neuron::controls::inject_event(neuron::controls::ControlEvent {
         pid: Some(update.pid),
-        stream: neuron::controls::Stream::Deferred,
+        stream: neuron::controls::Stream::Deferred(0),
         hits,
         raw: update.raw,
     });

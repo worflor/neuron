@@ -120,6 +120,360 @@ pub struct LocalSceneControl {
     pending: Option<(Vec<neuron::pattern::LayerDef>, neuron::pattern::TransitionHint)>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct LocalDpiCue {
+    pid: u16,
+    unit: String,
+    all_surfaces: bool,
+    rgb: Rgb,
+    started: std::time::Instant,
+    until: std::time::Instant,
+}
+
+#[derive(Default)]
+struct LocalDpiCueBook {
+    by_unit: std::collections::HashMap<String, LocalDpiCue>,
+    by_pid: std::collections::HashMap<u16, LocalDpiCue>,
+    all: Option<LocalDpiCue>,
+}
+
+impl LocalDpiCueBook {
+    fn prune_expired(&mut self, now: std::time::Instant) {
+        self.by_unit.retain(|_, c| now < c.until);
+        self.by_pid.retain(|_, c| now < c.until);
+        if self.all.as_ref().is_some_and(|c| now >= c.until) {
+            self.all = None;
+        }
+    }
+
+    fn record(&mut self, cue: LocalDpiCue, now: std::time::Instant) {
+        self.prune_expired(now);
+        if cue.all_surfaces {
+            self.all = Some(cue);
+        } else if !cue.unit.is_empty() {
+            self.by_unit.insert(cue.unit.clone(), cue);
+        } else if cue.pid != 0 {
+            self.by_pid.insert(cue.pid, cue);
+        }
+    }
+
+    fn active_for(&mut self, pid: u16, unit: &str, now: std::time::Instant) -> Option<LocalDpiCue> {
+        self.prune_expired(now);
+        let unit_cue = (!unit.is_empty())
+            .then(|| self.by_unit.get(unit))
+            .flatten()
+            .filter(|c| c.pid == 0 || pid == 0 || c.pid == pid);
+        let pid_cue = (pid != 0).then(|| self.by_pid.get(&pid)).flatten();
+        [unit_cue, pid_cue, self.all.as_ref()]
+            .into_iter()
+            .flatten()
+            .max_by_key(|c| c.started)
+            .cloned()
+    }
+}
+
+static LOCAL_DPI_CUE: std::sync::OnceLock<Mutex<LocalDpiCueBook>> = std::sync::OnceLock::new();
+#[cfg(not(test))]
+static NEXT_STATIC_DPI_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STATIC_DPI_CUE_GENS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, u64>>> =
+    std::sync::OnceLock::new();
+#[cfg(not(test))]
+static STATIC_FLASH_IO_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+static ACTIVE_LOCAL_UNITS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, u16>>> =
+    std::sync::OnceLock::new();
+
+fn local_dpi_cue_cell() -> &'static Mutex<LocalDpiCueBook> {
+    LOCAL_DPI_CUE.get_or_init(|| Mutex::new(LocalDpiCueBook::default()))
+}
+
+fn static_cue_gens() -> &'static Mutex<std::collections::HashMap<String, u64>> {
+    STATIC_DPI_CUE_GENS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(not(test))]
+fn static_flash_io_lock() -> &'static Mutex<()> {
+    STATIC_FLASH_IO_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn static_unit_gen_matches(unit: &str, gen: u64) -> bool {
+    static_cue_gens()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(unit)
+        .copied()
+        == Some(gen)
+}
+
+fn restorable_static_scene(pid: u16) -> Option<crate::prefs::DeviceLight> {
+    crate::prefs::device_light_snapshot(pid)
+        .map(crate::prefs::DeviceLight::migrated)
+        .filter(crate::prefs::DeviceLight::has_managed_scene)
+}
+
+fn active_local_units() -> &'static Mutex<std::collections::HashMap<String, u16>> {
+    ACTIVE_LOCAL_UNITS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+pub(crate) fn blend_local_dpi_cue(
+    cue: &LocalDpiCue,
+    pid: u16,
+    unit: &str,
+    now: std::time::Instant,
+    px: &mut [Rgb],
+) -> bool {
+    if now >= cue.until {
+        return false;
+    }
+    if !cue.all_surfaces {
+        if cue.pid != pid && cue.pid != 0 {
+            return false;
+        }
+        if !cue.unit.is_empty() && !unit.is_empty() && cue.unit != unit {
+            return false;
+        }
+    }
+    let total = cue.until.saturating_duration_since(cue.started).as_secs_f32().max(0.001);
+    let t = (now.saturating_duration_since(cue.started).as_secs_f32() / total).clamp(0.0, 1.0);
+    let alpha = if t <= 0.55 {
+        1.0
+    } else {
+        (1.0 - (t - 0.55) / 0.45).clamp(0.0, 1.0)
+    };
+    if alpha <= 0.001 {
+        return false;
+    }
+    for cell in px.iter_mut() {
+        cell.r = (f32::from(cell.r) * (1.0 - alpha) + f32::from(cue.rgb.r) * alpha).round() as u8;
+        cell.g = (f32::from(cell.g) * (1.0 - alpha) + f32::from(cue.rgb.g) * alpha).round() as u8;
+        cell.b = (f32::from(cell.b) * (1.0 - alpha) + f32::from(cue.rgb.b) * alpha).round() as u8;
+    }
+    true
+}
+
+fn apply_local_dpi_cue(pid: u16, unit: &str, now: std::time::Instant, px: &mut [Rgb]) -> bool {
+    let snapshot = local_dpi_cue_cell()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .active_for(pid, unit, now);
+    let Some(cue) = snapshot else { return false };
+    blend_local_dpi_cue(&cue, pid, unit, now, px)
+}
+
+/// Overlay a temporary DPI flash cue onto local streams (or paint a one-shot flash + restore on
+/// lit devices holding a restorable managed static scene). Returns `true` when at least one local
+/// lit surface was targeted.
+pub fn flash_dpi_cue_local(
+    pid: u16,
+    unit: &str,
+    rgb: Rgb,
+    duration: std::time::Duration,
+    all_surfaces: bool,
+) -> bool {
+    if neuron::writes::writes_paused() {
+        return false;
+    }
+    let dur = duration.clamp(
+        std::time::Duration::from_millis(100),
+        std::time::Duration::from_secs(3),
+    );
+    let now = std::time::Instant::now();
+    let stream_matched = {
+        let units = active_local_units()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        units.iter().any(|(u, u_pid)| {
+            if all_surfaces {
+                true
+            } else if !unit.is_empty() {
+                u == unit && (pid == 0 || *u_pid == pid)
+            } else {
+                pid == 0 || *u_pid == pid
+            }
+        })
+    };
+    if stream_matched {
+        local_dpi_cue_cell()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(
+                LocalDpiCue {
+                    pid,
+                    unit: unit.to_string(),
+                    all_surfaces,
+                    rgb,
+                    started: now,
+                    until: now + dur,
+                },
+                now,
+            );
+    }
+
+    #[cfg(not(test))]
+    let static_matched = schedule_static_dpi_flash(pid, unit, all_surfaces, rgb, dur);
+    #[cfg(test)]
+    let static_matched = false;
+
+    stream_matched || static_matched
+}
+
+#[cfg(not(test))]
+struct StaticFlashTarget {
+    info: transport::HidDeviceInfo,
+    def: neuron::registry::DeviceDef,
+    ldef: neuron::lighting::LightingDef,
+    scene: crate::prefs::DeviceLight,
+    unit: String,
+}
+
+#[cfg(not(test))]
+fn schedule_static_dpi_flash(
+    pid: u16,
+    unit: &str,
+    all_surfaces: bool,
+    rgb: Rgb,
+    dur: std::time::Duration,
+) -> bool {
+    let any_managed = if all_surfaces {
+        crate::prefs::Prefs::load_cached()
+            .lighting
+            .values()
+            .any(|s| s.clone().migrated().has_managed_scene())
+    } else if pid != 0 {
+        restorable_static_scene(pid).is_some()
+    } else {
+        false
+    };
+    if !any_managed {
+        return false;
+    }
+    let Ok(infos) = transport::enumerate() else { return false };
+    let reg = neuron::registry::shared();
+    let active_units = active_local_units()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let mut candidates = Vec::new();
+    for info in infos {
+        let info_unit = info.instance();
+        if !all_surfaces {
+            if pid != 0 && info.pid != pid {
+                continue;
+            }
+            if !unit.is_empty() && info_unit != unit {
+                continue;
+            }
+        }
+        if crate::host::owns_surface(info.pid, &info_unit) || active_units.contains_key(&info_unit) {
+            continue;
+        }
+        let Some(def) = reg.find_for_pipe(&info).cloned() else { continue };
+        let Some(ldef) = def.lighting.clone() else { continue };
+        if !ldef.protocol.is_razer() {
+            continue;
+        }
+        let Some(scene) = restorable_static_scene(info.pid) else { continue };
+        candidates.push(StaticFlashTarget {
+            info,
+            def,
+            ldef,
+            scene,
+            unit: info_unit,
+        });
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+    let mut gens = Vec::with_capacity(candidates.len());
+    {
+        let mut map = static_cue_gens()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for candidate in &candidates {
+            let gen = NEXT_STATIC_DPI_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+            map.insert(candidate.unit.clone(), gen);
+            gens.push(gen);
+        }
+    }
+    let _ = crate::worker::spawn_detached("neuron-dpi-flash", move || {
+        flash_static_targets(candidates, gens, rgb, dur);
+    });
+    true
+}
+
+#[cfg(not(test))]
+fn flash_static_targets(
+    candidates: Vec<StaticFlashTarget>,
+    gens: Vec<u64>,
+    rgb: Rgb,
+    dur: std::time::Duration,
+) {
+    let mut painted = Vec::new();
+    {
+        let _io_lock = static_flash_io_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(_mut_guard) = crate::hidwatch::begin_device_mutation() else { return };
+        for (StaticFlashTarget { info, def, ldef, scene, unit }, gen) in candidates.into_iter().zip(gens) {
+            if neuron::writes::writes_paused() || !static_unit_gen_matches(&unit, gen) {
+                continue;
+            }
+            let Ok(dev) = Device::open_path(def, info.pid, &info.path) else { continue };
+            let count = usize::from(ldef.rows.max(1)) * usize::from(ldef.cols.max(1));
+            if Lights::new(&dev, ldef.clone()).paint_frame(&vec![rgb; count]).is_ok() {
+                painted.push((dev, ldef, scene, unit, gen));
+            }
+        }
+    }
+    if painted.is_empty() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + dur;
+    loop {
+        if neuron::writes::writes_paused()
+            || !painted
+                .iter()
+                .any(|(_, _, _, u, g)| static_unit_gen_matches(u, *g))
+        {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        std::thread::sleep(rem.min(std::time::Duration::from_millis(25)));
+    }
+    if neuron::writes::writes_paused() {
+        return;
+    }
+    let _io_lock = static_flash_io_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(_mut_guard) = crate::hidwatch::begin_device_mutation() else { return };
+    for (dev, ldef, fallback_scene, unit, gen) in painted {
+        // Only the latest cue for this physical unit restores it; another unit's cue never
+        // suppresses this restore.
+        if !static_unit_gen_matches(&unit, gen) {
+            continue;
+        }
+        let scene = restorable_static_scene(dev.pid).unwrap_or(fallback_scene);
+        let target = neuron::pattern::SurfaceIdentity {
+            pid: dev.pid,
+            unit: dev.dpi_unit.clone(),
+            plane: "base".into(),
+            dimensions: (ldef.rows, ldef.cols),
+        };
+        if let Ok(mut comp) = neuron::pattern::LiveComposite::new(target, scene.layers) {
+            if let Ok(frame) = comp.render_cycle(
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            ) {
+                let _ = Lights::new(&dev, ldef).paint_frame(&frame.pixels);
+            }
+        }
+    }
+}
+
 /// Wait for device-owning workers to leave their device scopes before a new owner starts.
 pub fn await_lighting_stop(tokens: &[Arc<AtomicBool>]) -> Result<(), String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -757,11 +1111,9 @@ impl AppRuntime {
         }
         self.synth_attempted.retain(|key, _| {
             // Still-unknown is a FAMILY question (key.0 = the claiming dialect): a stale retry entry
-            // survives only while a pipe still maps to this exact key AND that family is unadopted.
-            // knows_family (not find_by_pid) so a sibling family's def on the same pid can't retire
-            // another family's retry state — the same family-scoping the loop below uses.
+            // survives only while a pipe still maps to this exact key AND that family needs adoption.
             infos.iter().any(|i| {
-                adopt_key(i) == Some(*key) && !reg.knows_family(i.vid, i.pid, key.0)
+                adopt_key(i) == Some(*key) && reg.needs_adoption(i.vid, i.pid, key.0)
             })
         });
         let now = std::time::Instant::now();
@@ -789,7 +1141,7 @@ impl AppRuntime {
             // Already-known is family-scoped (key.0 = the claiming dialect): a razer def on this pid
             // must NOT suppress adopting the same unit's second-family pipe. knows_family, not
             // find_by_pid, is what keeps the second family adoptable on a shared pid.
-            if self.registry.knows_family(i.vid, i.pid, key.0)
+            if !self.registry.needs_adoption(i.vid, i.pid, key.0)
                 || unknown.contains(&key)
                 || running.contains(&key)
             {
@@ -798,7 +1150,9 @@ impl AppRuntime {
             match self.synth_attempted.get(&key) {
                 None => {
                     unknown.push(key);
-                    first_try.push(key);
+                    if !self.registry.knows_family(i.vid, i.pid, key.0) {
+                        first_try.push(key);
+                    }
                 }
                 // A key that stayed silent retries on the slow cadence — WITHOUT the
                 // "learning…" row, so a never-answering pipe doesn't flash UI every minute.
@@ -1088,12 +1442,25 @@ impl AppRuntime {
     /// `unit` is the physical unit's `path_instance` — the stream targets exactly that board.
     /// Empty = "any board with this pid" (only legitimate for pre-scan callers; the GUI always
     /// has a unit in hand).
+    #[cfg(test)]
     pub fn start_layers(
         &mut self,
         defs: Vec<neuron::pattern::LayerDef>,
         pid: u16,
         unit: &str,
         hint: neuron::pattern::TransitionHint,
+        on_done: impl FnOnce(Option<String>, Arc<AtomicBool>) + Send + 'static,
+    ) -> String {
+        self.start_layers_with_remote_mirror(defs, pid, unit, hint, true, on_done)
+    }
+
+    pub fn start_layers_with_remote_mirror(
+        &mut self,
+        defs: Vec<neuron::pattern::LayerDef>,
+        pid: u16,
+        unit: &str,
+        hint: neuron::pattern::TransitionHint,
+        mirror_remotes: bool,
         on_done: impl FnOnce(Option<String>, Arc<AtomicBool>) + Send + 'static,
     ) -> String {
         if self.writes_paused() {
@@ -1117,12 +1484,14 @@ impl AppRuntime {
             a.stop.store(true, Ordering::SeqCst);
             self.retiring_lighting.entry(unit.into()).or_default().push(a.finished);
         }
-        if crate::host::owns_surface(pid, unit) {
+        if crate::host::owns_surface(pid, unit)
+            || (pid == 0 && unit.is_empty() && crate::host::remote_lighting_eligible())
+        {
             // Starting a hosted writer is prohibited until the previous local owner has ceased.
             if self.retiring_lighting.get(unit).is_some_and(|tokens| tokens.iter().any(|done| !done.load(Ordering::Acquire))) {
                 return "lighting ownership handoff pending".into();
             }
-            return match crate::host::set_lighting(pid, unit, defs, self.light_fps.load(Ordering::Relaxed), hint) {
+            return match crate::host::set_lighting_board(pid, unit, defs, self.light_fps.load(Ordering::Relaxed), hint, mirror_remotes) {
                 crate::host::LightingRoute::Hosted => "compositing (host)".into(),
                 _ => "host-owned lighting unavailable".into(),
             };
@@ -1195,16 +1564,37 @@ impl AppRuntime {
                             impl Drop for ClearLamp {
                                 fn drop(&mut self) {
                                     crate::glue::set_light_refused(&self.0, false);
+                                    active_local_units()
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .remove(&self.0);
                                 }
                             }
-                            let _clear_lamp = ClearLamp(lit_unit);
+                            active_local_units()
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(lit_unit.clone(), i.pid);
+                            let _clear_lamp = ClearLamp(lit_unit.clone());
+                            let stream_pid = i.pid;
                             let lights = Lights::new(&d, ldef).with_health(health);
                             let streamed = lights
                                 .animate_frames(
                                     || fps_src.load(Ordering::Relaxed),
                                     |now, fps| {
                                         let cycle = neuron::pattern::quantized_time(now, fps);
-                                        live.render_cycle(cycle, now, cycle).map(|frame| frame.pixels.clone()).map_err(anyhow::Error::msg)
+                                        let frame = live
+                                            .render_cycle(cycle, now, cycle)
+                                            .map_err(anyhow::Error::msg)?;
+                                        let mut px = frame.pixels.to_vec();
+                                        if apply_local_dpi_cue(
+                                            stream_pid,
+                                            &lit_unit,
+                                            std::time::Instant::now(),
+                                            &mut px,
+                                        ) {
+                                            return Ok(px.into());
+                                        }
+                                        Ok(frame.pixels.clone())
                                     },
                                     86_400,
                                     || {
@@ -1956,6 +2346,7 @@ pub struct PerfSnapshot {
     pub dpi_active: Option<u8>,
     pub lod_async: Option<(u8, u8)>,
     pub lod_level: Option<u8>,
+    pub lod_async_capable: bool,
     /// The keyboard's FIRMWARE game mode (the FN+F10 Win-key kill), best-effort. `None` on a device
     /// with no `game_mode` getter (every mouse) or an unreadable/asleep board — the KEY GUARD card's
     /// firmware sibling row seeds its toggle from this.
@@ -2002,7 +2393,12 @@ pub fn read_perf_snapshot(pid: u16, unit: &str, dialect: &str) -> PerfSnapshot {
         snap.dpi_active = neuron::writes::decode_dpi_active(&s);
     }
     // Asymmetric LOD first (device reports split mode); else symmetric level.
-    snap.lod_async = neuron::writes::lift_off_async(&d);
+    snap.lod_async_capable = neuron::writes::supports_lod_async(&d);
+    snap.lod_async = if snap.lod_async_capable {
+        neuron::writes::lift_off_async(&d)
+    } else {
+        None
+    };
     if snap.lod_async.is_none() {
         snap.lod_level = neuron::writes::lift_off_distance(&d).ok().map(|l| l.min(2));
     }
@@ -2266,6 +2662,16 @@ fn write_dpi_stages_on(d: &Device, stages: &[neuron::writes::DpiStage], active: 
     let _ = d.run("device_mode");
     match neuron::writes::set_dpi_stages(d, stages, active, cap::Store::Volatile, neuron::dpi_origin::Cause::UserApplied) {
         Ok(()) => {
+            if let Some(stage) = stages.get(usize::from(active)) {
+                let stage_xs: Vec<u16> = stages.iter().map(|s| s.x).collect();
+                neuron::confirm::dpi_unit_with_stages(
+                    d.pid,
+                    &d.dpi_unit,
+                    u32::from(stage.x),
+                    None,
+                    stage_xs,
+                );
+            }
             let onboard = neuron::writes::set_dpi_stages(
                 d,
                 stages,
@@ -2754,11 +3160,45 @@ fn fmt_stages(stages: &[neuron::writes::DpiStage]) -> String {
 
 fn icon_for(def: &DeviceDef) -> &'static str {
     let n = def.name.to_lowercase();
-    if n.contains("naga") || n.contains("mouse") || n.contains("deathadder") || n.contains("viper")
+    let in_mouse_atlas = def
+        .modes
+        .iter()
+        .any(|m| neuron::atlas::lookup_mouse(def.vendor_id, m.product_id).is_some());
+    let in_kbd_atlas = def
+        .modes
+        .iter()
+        .any(|m| neuron::atlas::lookup(def.vendor_id, m.product_id).is_some());
+    if def.commands.contains_key("dpi") || in_mouse_atlas {
+        return "mouse";
+    }
+    if in_kbd_atlas || def.lighting.as_ref().is_some_and(|l| l.rows >= 4) {
+        return "keyboard";
+    }
+    if [
+        "keyboard", "keypad", "tkl", "blackwidow", "huntsman", "deathstalker", "ornata",
+        "cynosa", "tartarus", "orbweaver", "nostromo",
+    ]
+    .iter()
+    .any(|k| n.contains(k))
+    {
+        return "keyboard";
+    }
+    if ["headset", "headphone", "microphone", "seiren", "blackshark", "kraken"]
+        .iter()
+        .any(|k| n.contains(k))
+    {
+        return "device";
+    }
+    if [
+        "naga", "mouse", "deathadder", "viper", "basilisk", "cobra", "mamba", "orochi",
+        "lancehead", "abyssus", "atheris", "pro click", "taipan", "krait", "diamondback",
+        "g502", "g pro wireless", "g pro mouse", "g pro hero", "g pro 2", "superlight",
+        "mx master", "mx anywhere", "mx vertical",
+    ]
+    .iter()
+    .any(|k| n.contains(k))
     {
         "mouse"
-    } else if n.contains("blackwidow") || n.contains("keyboard") || n.contains("huntsman") {
-        "keyboard"
     } else {
         "device"
     }
@@ -3271,5 +3711,109 @@ mod tests {
         );
         assert_eq!(rt.app_rules.rules.len(), 1);
         rt.delete_profile(&name);
+    }
+
+    #[test]
+    fn blend_local_dpi_cue_targets_device_and_fades_out() {
+        let t0 = std::time::Instant::now();
+        let cue = LocalDpiCue {
+            pid: 0x00B9,
+            unit: "mouse-a".into(),
+            all_surfaces: false,
+            rgb: Rgb::new(200, 100, 50),
+            started: t0,
+            until: t0 + std::time::Duration::from_secs(1),
+        };
+        let mut wrong_pid = [Rgb::new(10, 20, 30); 2];
+        assert!(!blend_local_dpi_cue(&cue, 0x0221, "kbd-a", t0 + std::time::Duration::from_millis(200), &mut wrong_pid));
+        assert_eq!(wrong_pid, [Rgb::new(10, 20, 30); 2]);
+
+        let mut wrong_unit = [Rgb::new(10, 20, 30); 2];
+        assert!(!blend_local_dpi_cue(&cue, 0x00B9, "mouse-b", t0 + std::time::Duration::from_millis(200), &mut wrong_unit));
+
+        let mut hold = [Rgb::new(10, 20, 30); 2];
+        assert!(blend_local_dpi_cue(&cue, 0x00B9, "mouse-a", t0 + std::time::Duration::from_millis(300), &mut hold));
+        assert_eq!(hold, [Rgb::new(200, 100, 50); 2]);
+
+        let mut fade = [Rgb::new(0, 0, 0); 1];
+        assert!(blend_local_dpi_cue(&cue, 0x00B9, "mouse-a", t0 + std::time::Duration::from_millis(775), &mut fade));
+        assert!(fade[0].r > 60 && fade[0].r < 140, "mid-fade pixel: {:?}", fade[0]);
+
+        let mut expired = [Rgb::new(10, 20, 30); 1];
+        assert!(!blend_local_dpi_cue(&cue, 0x00B9, "mouse-a", t0 + std::time::Duration::from_millis(1001), &mut expired));
+        assert_eq!(expired, [Rgb::new(10, 20, 30)]);
+    }
+
+    #[test]
+    fn local_dpi_cue_book_isolates_twins_and_reports_static_managed_eligibility() {
+        let mut book = LocalDpiCueBook::default();
+        let t0 = std::time::Instant::now();
+        let dur = std::time::Duration::from_secs(1);
+        book.record(
+            LocalDpiCue {
+                pid: 0x00B9,
+                unit: "unit-a".into(),
+                all_surfaces: false,
+                rgb: Rgb::new(255, 0, 0),
+                started: t0,
+                until: t0 + dur,
+            },
+            t0,
+        );
+        book.record(
+            LocalDpiCue {
+                pid: 0x00B9,
+                unit: "unit-b".into(),
+                all_surfaces: false,
+                rgb: Rgb::new(0, 255, 0),
+                started: t0 + std::time::Duration::from_millis(50),
+                until: t0 + dur + std::time::Duration::from_millis(50),
+            },
+            t0 + std::time::Duration::from_millis(50),
+        );
+        let a = book.active_for(0x00B9, "unit-a", t0 + std::time::Duration::from_millis(100)).unwrap();
+        let b = book.active_for(0x00B9, "unit-b", t0 + std::time::Duration::from_millis(100)).unwrap();
+        assert_eq!(a.rgb, Rgb::new(255, 0, 0));
+        assert_eq!(b.rgb, Rgb::new(0, 255, 0));
+
+        // Per-unit static flash generation isolation: advancing unit-b leaves unit-a intact.
+        {
+            let mut map = static_cue_gens().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.insert("unit-a".into(), 101);
+            map.insert("unit-b".into(), 102);
+        }
+        assert!(static_unit_gen_matches("unit-a", 101));
+        assert!(static_unit_gen_matches("unit-b", 102));
+
+        // No restorable scene saved in isolated test cwd → flash_dpi_cue_local declines instead of
+        // claiming success on unlit devices.
+        let _cwd = crate::testsupport::cwd_guard("runtime_dpi_flash_unlit");
+        assert!(restorable_static_scene(0x00B9).is_none());
+        assert!(!flash_dpi_cue_local(0x00B9, "unit-a", Rgb::new(255, 0, 0), dur, false));
+    }
+
+    #[test]
+    fn icon_for_uses_structure_and_avoids_bare_g_pro_mouse_bias() {
+        let parse_def = |body: &str| -> neuron::registry::DeviceDef {
+            toml::from_str(body).expect("test DeviceDef TOML")
+        };
+        let base = "codename = \"t\"\nvendor_id = 0x046d\ntransaction_id = 0\nmodes = []\ncontrol_interface = { usage_page = 0xff00, usage = 1, feature_report_len = 20 }\n[commands]\n";
+
+        let kbd = parse_def(&format!("name = \"Logitech G Pro Keyboard\"\n{base}"));
+        assert_eq!(icon_for(&kbd), "keyboard");
+
+        let headset = parse_def(&format!("name = \"Logitech G Pro X Headset\"\n{base}"));
+        assert_eq!(icon_for(&headset), "device");
+
+        let bare = parse_def(&format!("name = \"Logitech G Pro\"\n{base}"));
+        assert_eq!(icon_for(&bare), "device");
+
+        let mouse = parse_def(&format!("name = \"Logitech G Pro Wireless\"\n{base}"));
+        assert_eq!(icon_for(&mouse), "mouse");
+
+        let matrix = parse_def(&format!(
+            "name = \"Generic Pro Peripheral\"\n{base}[lighting]\nprotocol = \"matrix\"\nrows = 6\ncols = 22\n"
+        ));
+        assert_eq!(icon_for(&matrix), "keyboard");
     }
 }

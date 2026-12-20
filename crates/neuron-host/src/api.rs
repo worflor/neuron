@@ -62,6 +62,8 @@ pub struct SurfaceInfo {
     pub kind: SurfaceKind,
     pub leds: usize,
     pub grid: Option<Grid>,
+    /// Optional row-major `rows * cols` matrix cell -> linear LED index map (`None` cell = hole).
+    pub matrix_map: Option<Vec<Option<usize>>>,
 }
 
 impl SurfaceInfo {
@@ -74,7 +76,25 @@ impl SurfaceInfo {
             kind,
             leds: rows * cols,
             grid: Some(Grid { rows, cols }),
+            matrix_map: None,
         }
+    }
+
+    /// Resolve a `(row, col)` matrix coordinate to a linear LED index `< self.leds`, honouring
+    /// `matrix_map` when present and falling back to dense row-major indexing.
+    #[must_use]
+    pub fn led_at(&self, row: usize, col: usize) -> Option<usize> {
+        let g = self.grid?;
+        if row >= g.rows || col >= g.cols {
+            return None;
+        }
+        let cell_idx = row.checked_mul(g.cols)?.checked_add(col)?;
+        let idx = if let Some(map) = &self.matrix_map {
+            (*map.get(cell_idx)?)?
+        } else {
+            cell_idx
+        };
+        (idx < self.leds).then_some(idx)
     }
 }
 
@@ -95,6 +115,13 @@ pub enum LeaseSpec {
 pub trait HostApi {
     /// Declare (or re-declare — idempotent, claims survive) a surface.
     fn declare(&mut self, info: SurfaceInfo);
+    fn undeclare(&mut self, key: &str);
+    /// Declare a surface owned by `owner`. Returns `false` if `owner` has been revoked.
+    fn declare_owned(&mut self, owner: SourceId, info: SurfaceInfo) -> bool;
+    /// Undeclare `key` only if `owner` currently owns it.
+    fn undeclare_owned(&mut self, owner: SourceId, key: &str);
+    /// Permanently revoke `owner`'s surface-declaration authority and undeclare all its surfaces.
+    fn revoke_surface_owner(&mut self, owner: SourceId);
     /// Enumerate declared surfaces, stable order (declaration order).
     fn surfaces(&mut self) -> Vec<SurfaceInfo>;
     /// Issue a fresh, process-unique source id for an adapter session.
@@ -129,6 +156,40 @@ impl HostApi for crate::Kernel {
             *existing = info;
         } else {
             self.infos.push(info);
+        }
+    }
+
+    fn undeclare(&mut self, key: &str) {
+        self.arbiter.undeclare_surface(key);
+        self.infos.retain(|i| i.key != key);
+        self.surface_owners.remove(key);
+    }
+
+    fn declare_owned(&mut self, owner: SourceId, info: SurfaceInfo) -> bool {
+        if self.revoked_surface_owners.contains(&owner) {
+            return false;
+        }
+        self.surface_owners.insert(info.key.clone(), owner);
+        self.declare(info);
+        true
+    }
+
+    fn undeclare_owned(&mut self, owner: SourceId, key: &str) {
+        if self.surface_owners.get(key) == Some(&owner) {
+            self.undeclare(key);
+        }
+    }
+
+    fn revoke_surface_owner(&mut self, owner: SourceId) {
+        self.revoked_surface_owners.insert(owner);
+        let owned: Vec<String> = self
+            .surface_owners
+            .iter()
+            .filter(|&(_, &o)| o == owner)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in owned {
+            self.undeclare(&key);
         }
     }
 
@@ -253,5 +314,74 @@ mod tests {
         .unwrap();
         assert!(k.resolve("kbd", now).unwrap()[0].is_some());
         assert!(k.resolve("kbd", now + Duration::from_secs(16)).unwrap()[0].is_none());
+    }
+
+    #[test]
+    fn undeclare_drops_surface_info_and_layers() {
+        use crate::arbiter::{Content, Rgb};
+        use std::time::Instant;
+        let mut k = Kernel::new();
+        let now = Instant::now();
+        k.declare(SurfaceInfo::grid("openrgb-remote:0:dev", "Remote", SurfaceKind::Keyboard, 2, 3));
+        let owner = k.next_source();
+        assert!(k
+            .claim(
+                "openrgb-remote:0:dev",
+                owner,
+                band::SESSION,
+                LeaseSpec::Pinned,
+                Content::Fill(Rgb(5, 6, 7)),
+                now,
+            )
+            .is_some());
+        assert_eq!(k.surfaces().len(), 1);
+
+        k.undeclare("openrgb-remote:0:dev");
+        assert!(k.surfaces().is_empty());
+        assert!(k.resolve("openrgb-remote:0:dev", now).is_none());
+        assert!(k
+            .claim(
+                "openrgb-remote:0:dev",
+                owner,
+                band::SESSION,
+                LeaseSpec::Pinned,
+                Content::Fill(Rgb(1, 2, 3)),
+                now,
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn owned_surface_lifecycle_guards_cross_owner_undeclare_and_revocation() {
+        let mut k = Kernel::new();
+        let owner_a = k.next_source();
+        let owner_b = k.next_source();
+        let info = SurfaceInfo::grid("openrgb-remote:0:dev", "Remote", SurfaceKind::Keyboard, 2, 2);
+        assert!(k.declare_owned(owner_a, info.clone()));
+        // Wrong owner cannot undeclare owner_a's surface.
+        k.undeclare_owned(owner_b, "openrgb-remote:0:dev");
+        assert_eq!(k.surfaces().len(), 1);
+        // Revoking owner_a removes its surface and blocks late re-declarations.
+        k.revoke_surface_owner(owner_a);
+        assert!(k.surfaces().is_empty());
+        assert!(!k.declare_owned(owner_a, info));
+        assert!(k.surfaces().is_empty());
+    }
+
+    #[test]
+    fn surface_info_led_at_respects_sparse_matrix_map() {
+        let info = SurfaceInfo {
+            key: "sparse".into(),
+            name: "Sparse".into(),
+            kind: SurfaceKind::Keyboard,
+            leds: 3,
+            grid: Some(Grid { rows: 2, cols: 2 }),
+            matrix_map: Some(vec![Some(2), None, Some(0), Some(9)]),
+        };
+        assert_eq!(info.led_at(0, 0), Some(2));
+        assert_eq!(info.led_at(0, 1), None);
+        assert_eq!(info.led_at(1, 0), Some(0));
+        assert_eq!(info.led_at(1, 1), None, "out-of-range LED index filtered");
+        assert_eq!(info.led_at(2, 0), None);
     }
 }

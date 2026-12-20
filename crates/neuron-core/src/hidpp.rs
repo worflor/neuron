@@ -97,8 +97,11 @@ fn is_receiver_pid(pid: u16) -> bool {
 
 const REPORT_ID_SHORT: u8 = 0x10; // 7-byte short report
 const REPORT_ID_LONG: u8 = 0x11; // 20-byte long report
+const REPORT_ID_VERY_LONG: u8 = 0x12; // 64-byte very-long report
 const SHORT_LEN: u16 = 7;
 const LONG_LEN: usize = 20;
+const VERY_LONG_LEN: usize = 64;
+const MAX_HIDPP_RX_LEN: usize = 256;
 
 /// Device index of a direct-attached (corded or Bluetooth) HID++ 2.0 device (cpg-docs).
 const DEVICE_INDEX: u8 = 0xFF;
@@ -146,9 +149,12 @@ pub const RESHAPE_BATTERY: u8 = 0x01;
 pub const RESHAPE_DPI: u8 = 0x02;
 /// 0x2202 getSensorDpiParameters: X and Y read separately.
 pub const RESHAPE_DPI_XY: u8 = 0x03;
+pub const RESHAPE_UNIFIED_BATTERY: u8 = 0x04;
+pub const RESHAPE_BATTERY_VOLTAGE: u8 = 0x05;
 
 /// Feature ids the probe looks for (documented HID++ 2.0 feature numbers).
 pub const FEATURE_BATTERY: u16 = 0x1000; // BatteryLevelStatus
+pub const FEATURE_BATTERY_VOLTAGE: u16 = 0x1001; // BatteryVoltage
 pub const FEATURE_ADJUSTABLE_DPI: u16 = 0x2201; // AdjustableDPI
 /// UnifiedBattery, the battery feature on most Logitech devices since 0x1000; asked when 0x1000 is
 /// absent (Solaar `hidpp20.py` L1901-L1904 @e7304c4c).
@@ -166,6 +172,7 @@ const FN_NAME_FRAGMENT: u8 = 0x01;
 /// 0x2201 — matched to the [`reshape`]/`exec` golden tests' `func_swid(0x02)` DPI convention.
 const FN_GET_BATTERY_STATUS: u8 = 0x00; // 0x1000 getBatteryLevelStatus → discharge % at payload[0]
 const FN_GET_SENSOR_DPI: u8 = 0x02; // 0x2201 getSensorDpi → single big-endian resolution
+const FN_VOLTAGE_GET_STATUS: u8 = 0x00; // 0x1001 getBatteryVoltage → [voltage_hi, voltage_lo, flags, ..]
 const FN_UNIFIED_GET_STATUS: u8 = 0x01; // 0x1004 getStatus → [state of charge %, level, status, ..]
 const FN_EXTENDED_GET_SENSOR_DPI: u8 = 0x05; // 0x2202 getSensorDpiParameters(sensor) → [sensor, X, X default, Y, Y default, ..]
 
@@ -224,21 +231,36 @@ fn err_name(marker: u8, code: u8) -> &'static str {
     }
 }
 
-/// Standard HID++ report IDs carry fixed wire lengths; the caller's buffer capacity is not the read length.
-fn valid_report_shape(buf: &[u8]) -> bool {
+/// Standard HID++ report IDs carry fixed wire lengths; `0x12` very-long may declare its own length.
+fn valid_report_shape_for(buf: &[u8], very_long_len: Option<usize>) -> bool {
     match buf.first().copied() {
         Some(REPORT_ID_SHORT) => buf.len() == SHORT_LEN as usize,
         Some(REPORT_ID_LONG) => buf.len() == LONG_LEN,
+        Some(REPORT_ID_VERY_LONG) => buf.len() == very_long_len.unwrap_or(VERY_LONG_LEN),
         _ => false,
     }
 }
 
-fn logical_report<'a>(t: &dyn Transport, buf: &'a [u8]) -> Option<&'a [u8]> {
-    if valid_report_shape(buf) {
-        Some(buf)
-    } else if t.padded_input_reports() && buf.len() == LONG_LEN && buf.first() == Some(&REPORT_ID_SHORT) {
-        // Windows ReadFile returns the collection maximum, even for a short report.
-        Some(&buf[..SHORT_LEN as usize])
+#[cfg(test)]
+fn valid_report_shape(buf: &[u8]) -> bool {
+    valid_report_shape_for(buf, None)
+}
+
+fn logical_report_for<'a>(t: &dyn Transport, buf: &'a [u8], very_long_len: Option<usize>) -> Option<&'a [u8]> {
+    if valid_report_shape_for(buf, very_long_len) {
+        return Some(buf);
+    }
+    let max_len = t.input_report_max_len();
+    let padded_container = t.padded_input_reports()
+        && (matches!(buf.len(), LONG_LEN | VERY_LONG_LEN)
+            || ((LONG_LEN..=MAX_HIDPP_RX_LEN).contains(&max_len) && buf.len() == max_len));
+    if padded_container {
+        match buf.first().copied() {
+            Some(REPORT_ID_SHORT) if buf.len() >= SHORT_LEN as usize => Some(&buf[..SHORT_LEN as usize]),
+            Some(REPORT_ID_LONG) if buf.len() >= LONG_LEN => Some(&buf[..LONG_LEN]),
+            Some(REPORT_ID_VERY_LONG) => very_long_len.filter(|&vl| buf.len() >= vl).map(|vl| &buf[..vl]),
+            _ => None,
+        }
     } else {
         None
     }
@@ -250,11 +272,9 @@ fn is_our_device(want: u8, got: u8) -> bool {
     got == want || (want == DEVICE_INDEX && got == DEVICE_INDEX ^ 0xFF)
 }
 
-/// The `(marker, code)` of an error report for OUR request to `(feature_idx, fn_id)`. Both 1.0
-/// (0x8F) and 2.0 (0xFF) errors echo the request's feature index and function|swId at bytes 3-4;
-/// an error for another client's request (G HUB, Solaar) on the same device is not ours.
-fn error_for(buf: &[u8], index: u8, feature_idx: u8, fn_id: u8) -> Option<(u8, u8)> {
-    (valid_report_shape(buf)
+/// The `(marker, code)` of an error report for OUR request to `(feature_idx, fn_id)`.
+fn error_for_len(buf: &[u8], index: u8, feature_idx: u8, fn_id: u8, very_long_len: Option<usize>) -> Option<(u8, u8)> {
+    (valid_report_shape_for(buf, very_long_len)
         && is_our_device(index, buf[1])
         && (buf[2] == ERR_HIDPP10 || buf[2] == ERR_HIDPP20)
         && buf[3] == feature_idx
@@ -262,13 +282,22 @@ fn error_for(buf: &[u8], index: u8, feature_idx: u8, fn_id: u8) -> Option<(u8, u
     .then(|| (buf[2], buf[5]))
 }
 
-/// Does `buf` echo a normal reply to `(feature_idx, fn_id)` for us? (report id short/long, our
-/// device index, echoed feature index, echoed function|softwareId, and the complete report length.)
-fn matches_reply(buf: &[u8], index: u8, feature_idx: u8, fn_id: u8) -> bool {
-    valid_report_shape(buf)
+#[cfg(test)]
+fn error_for(buf: &[u8], index: u8, feature_idx: u8, fn_id: u8) -> Option<(u8, u8)> {
+    error_for_len(buf, index, feature_idx, fn_id, None)
+}
+
+/// Does `buf` echo a normal reply to `(feature_idx, fn_id)` for us?
+fn matches_reply_len(buf: &[u8], index: u8, feature_idx: u8, fn_id: u8, very_long_len: Option<usize>) -> bool {
+    valid_report_shape_for(buf, very_long_len)
         && is_our_device(index, buf[1])
         && buf[2] == feature_idx
         && buf[3] == func_swid(fn_id)
+}
+
+#[cfg(test)]
+fn matches_reply(buf: &[u8], index: u8, feature_idx: u8, fn_id: u8) -> bool {
+    matches_reply_len(buf, index, feature_idx, fn_id, None)
 }
 
 enum Answer {
@@ -282,14 +311,20 @@ enum Answer {
 /// [`MAX_SILENT_WINDOWS`] read windows.
 fn await_reply(t: &dyn Transport, index: u8, feature_idx: u8, fn_id: u8) -> Answer {
     let deadline = std::time::Instant::now() + REPLY_DEADLINE;
+    let max_len = t.input_report_max_len();
+    let rx_len = max_len.clamp(VERY_LONG_LEN, MAX_HIDPP_RX_LEN);
+    let very_long_len = t
+        .input_report_len(REPORT_ID_VERY_LONG)
+        .filter(|&l| (LONG_LEN..=MAX_HIDPP_RX_LEN).contains(&l))
+        .or_else(|| (max_len > LONG_LEN && max_len <= MAX_HIDPP_RX_LEN).then_some(max_len));
     let mut silent = 0;
+    let mut buf = vec![0u8; rx_len];
     while silent < MAX_SILENT_WINDOWS {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             break;
         }
         let window = (left.as_millis() as u32).clamp(1, READ_WINDOW_MS);
-        let mut buf = [0u8; LONG_LEN];
         let n = match t.read_input(&mut buf, window) {
             Ok(n) => n,
             Err(_) => {
@@ -300,13 +335,14 @@ fn await_reply(t: &dyn Transport, index: u8, feature_idx: u8, fn_id: u8) -> Answ
         if n > buf.len() {
             continue;
         }
-        let Some(got) = logical_report(t, &buf[..n]) else { continue; };
-        if let Some((marker, code)) = error_for(got, index, feature_idx, fn_id) {
+        let Some(got) = logical_report_for(t, &buf[..n], very_long_len) else { continue; };
+        if let Some((marker, code)) = error_for_len(got, index, feature_idx, fn_id, very_long_len) {
             return Answer::Error { marker, code };
         }
-        if matches_reply(got, index, feature_idx, fn_id) {
+        if matches_reply_len(got, index, feature_idx, fn_id, very_long_len) {
             let mut reply = [0u8; LONG_LEN];
-            reply[..got.len()].copy_from_slice(got);
+            let take = got.len().min(LONG_LEN);
+            reply[..take].copy_from_slice(&got[..take]);
             return Answer::Reply(reply);
         }
     }
@@ -330,15 +366,78 @@ fn is_webcam_pid(pid: u16) -> bool {
 
 /// Reshape a raw 16-byte function payload into the 80-byte arg layout the semantic decoders expect.
 /// See the module doc's "semantic reply contract". Pure — unit-tested against the documented offsets.
+/// Empirical Solaar / Linux `hid-logitech-hidpp.c` 13-point Li-ion discharge curve (mV → %).
+const BATTERY_VOLTAGE_TABLE: [(u16, u8); 13] = [
+    (4186, 100),
+    (4067, 90),
+    (3989, 80),
+    (3922, 70),
+    (3859, 60),
+    (3811, 50),
+    (3778, 40),
+    (3751, 30),
+    (3717, 20),
+    (3671, 10),
+    (3646, 5),
+    (3579, 2),
+    (3500, 0),
+];
+
+fn voltage_percent(mv: u16, flags: u8) -> u32 {
+    let full = (flags & 0x80) != 0 && (flags & 0x07) == 1;
+    if full || mv >= BATTERY_VOLTAGE_TABLE[0].0 {
+        return 100;
+    }
+    let last = BATTERY_VOLTAGE_TABLE[BATTERY_VOLTAGE_TABLE.len() - 1];
+    if mv <= last.0 {
+        return u32::from(last.1);
+    }
+    for win in BATTERY_VOLTAGE_TABLE.windows(2) {
+        let (v_hi, p_hi) = (u32::from(win[0].0), u32::from(win[0].1));
+        let (v_lo, p_lo) = (u32::from(win[1].0), u32::from(win[1].1));
+        let v = u32::from(mv);
+        if (v_lo..=v_hi).contains(&v) {
+            let span = (v_hi - v_lo).max(1);
+            return p_lo + ((v - v_lo) * (p_hi - p_lo) + span / 2) / span;
+        }
+    }
+    0
+}
+
 fn reshape(tag: u8, payload: &[u8]) -> [u8; 80] {
     let mut out = [0u8; 80];
     match tag {
         RESHAPE_BATTERY => {
             // 0x1000 getBatteryLevelStatus payload[0] = batteryDischargeLevel, a 0..100 PERCENTAGE
             // (cpg-docs / lekensteyn x1000; 0 = unknown). `capability::battery_percent` reads
-            // args[1] as a 0..255 raw level and computes (raw*100+127)/255, so scale the percentage
-            // UP into that 0..255 space and land it at args[1] (round-trips: 85% ↔ 217).
+            // args[1] as a 0..255 raw level and computes (raw*100+127)/255.
             let pct = u32::from(payload.first().copied().unwrap_or(0));
+            out[1] = ((pct * 255 + 50) / 100).min(255) as u8;
+        }
+        RESHAPE_UNIFIED_BATTERY => {
+            // 0x1004 UnifiedBattery getStatus: payload[0] = state_of_charge (1..=100, 0 = use coarse),
+            // payload[1] = one-hot coarse level flag (0x08=Full ~90%, 0x04=Good ~50%, 0x02=Low ~20%, 0x01=Crit ~5%).
+            let exact = payload.first().copied().unwrap_or(0);
+            let pct = if (1..=100).contains(&exact) {
+                u32::from(exact)
+            } else {
+                match payload.get(1).copied().unwrap_or(0) {
+                    0x08 => 90,
+                    0x04 => 50,
+                    0x02 => 20,
+                    0x01 => 5,
+                    _ => 0,
+                }
+            };
+            out[1] = ((pct * 255 + 50) / 100).min(255) as u8;
+        }
+        RESHAPE_BATTERY_VOLTAGE => {
+            // 0x1001 BatteryVoltage getBatteryVoltage: payload[0..2] = big-endian mV, payload[2] = flags.
+            let hi = payload.first().copied().unwrap_or(0);
+            let lo = payload.get(1).copied().unwrap_or(0);
+            let flags = payload.get(2).copied().unwrap_or(0);
+            let mv = u16::from_be_bytes([hi, lo]);
+            let pct = if (2500..=5000).contains(&mv) { voltage_percent(mv, flags) } else { 0 };
             out[1] = ((pct * 255 + 50) / 100).min(255) as u8;
         }
         RESHAPE_DPI => {
@@ -404,11 +503,28 @@ impl Dialect for HidppDialect {
     /// Receivers are excluded ([`RECEIVER_PIDS`]): they answer on HID++ 1.0 registers / pairing slots
     /// `1..=6`, not the corded [`DEVICE_INDEX`] `0xFF` this dialect addresses — see the `DEVICE_INDEX` note.
     fn claims(&self, info: &HidDeviceInfo) -> bool {
-        let output_supports_long_requests = info.output_len == LONG_LEN as u16;
-        let input_carries_reply = info.input_len == SHORT_LEN || info.input_len == LONG_LEN as u16;
+        let output_supports_long_requests = info.output_len == LONG_LEN as u16
+            || (VERY_LONG_LEN as u16..=MAX_HIDPP_RX_LEN as u16).contains(&info.output_len);
+        let output_reports_ok = info.output_reports.is_empty()
+            || info.output_reports.get(&REPORT_ID_LONG).copied().is_some_and(|len| {
+                len >= LONG_LEN as u16 && (len == LONG_LEN as u16 || len == info.output_len)
+            });
+        let input_carries_reply = if !info.input_reports.is_empty() {
+            let short_ok = info.input_reports.get(&REPORT_ID_SHORT).copied().is_some_and(|l| l >= SHORT_LEN);
+            let long_ok = info.input_reports.get(&REPORT_ID_LONG).copied().is_some_and(|l| l >= LONG_LEN as u16);
+            let vl_ok = info.input_reports.get(&REPORT_ID_VERY_LONG).copied().is_some_and(|l| {
+                (LONG_LEN as u16..=MAX_HIDPP_RX_LEN as u16).contains(&l)
+            });
+            short_ok || long_ok || vl_ok
+        } else {
+            info.input_len == SHORT_LEN
+                || info.input_len == LONG_LEN as u16
+                || info.input_len == VERY_LONG_LEN as u16
+        };
         info.vid == HIDPP_VID
             && !is_webcam_pid(info.pid)
             && output_supports_long_requests
+            && output_reports_ok
             && input_carries_reply
     }
 
@@ -463,17 +579,10 @@ impl Dialect for HidppDialect {
         let (index, _major, _minor) = find_device(t, is_receiver_pid(ctx.pid))?;
         let roundtrip_ms = start.elapsed().as_millis() as u64;
 
-        // Enumerate the features we can reshape. `get_feature_index` maps "index 0" (device lacks it)
-        // to `None`, so a mouse without a battery feature simply gets no battery command.
-        let battery = get_feature_index(t, index, FEATURE_BATTERY)
-            .map(|idx| (idx, FN_GET_BATTERY_STATUS))
-            .or_else(|| get_feature_index(t, index, FEATURE_UNIFIED_BATTERY).map(|idx| (idx, FN_UNIFIED_GET_STATUS)));
-        let dpi = get_feature_index(t, index, FEATURE_ADJUSTABLE_DPI)
-            .map(|idx| (idx, FN_GET_SENSOR_DPI, vec![RESHAPE_DPI]))
-            .or_else(|| {
-                get_feature_index(t, index, FEATURE_EXTENDED_DPI)
-                    .map(|idx| (idx, FN_EXTENDED_GET_SENSOR_DPI, vec![RESHAPE_DPI_XY, 0x00]))
-            });
+        // Enumerate features via the shared probe/diagnostic selection order (0x1004 -> 0x1000 ->
+        // 0x1001 for battery, 0x2202 -> 0x2201 for DPI).
+        let battery = select_battery_feature(t, index);
+        let dpi = select_dpi_feature(t, index);
         // A receiver's USB product string names the receiver; the device names itself.
         let name = device_name(t, index).unwrap_or_else(|| hidpp_name(&ctx.product, ctx.pid));
 
@@ -483,10 +592,10 @@ impl Dialect for HidppDialect {
         // to the reply). NO setters — writes without hardware to verify would break the no-unproven-
         // bytes rule (see the method doc); the reads are all this wave synthesizes.
         let mut commands: BTreeMap<String, CommandSpec> = BTreeMap::new();
-        if let Some((idx, func)) = battery {
+        if let Some((idx, func, tag)) = battery {
             commands.insert(
                 "battery_level".into(),
-                CommandSpec { class: idx, id: func, size: 0, args: vec![RESHAPE_BATTERY], transaction_id: None },
+                CommandSpec { class: idx, id: func, size: 0, args: vec![tag], transaction_id: None },
             );
         }
         if let Some((idx, func, args)) = dpi {
@@ -577,8 +686,29 @@ impl Dialect for HidppDialect {
             Answer::Reply(got) => {
                 // 0x1000 reports level 0 for "unknown" (cpg-docs x1000), which is not an empty battery.
                 // A level above 100 is not a percentage; clamping it would invent a reading.
-                if reshape_tag == RESHAPE_BATTERY && (got[4] == 0 || got[4] > 100) {
+                if reshape_tag == RESHAPE_BATTERY && (got[4] == 0 || got[4] > 100 || got[6] > 4) {
                     bail!("HID++ battery level unknown for feature {feature_idx:#06x}");
+                }
+                if reshape_tag == RESHAPE_UNIFIED_BATTERY {
+                    let valid_coarse = matches!(got[5], 0x01 | 0x02 | 0x04 | 0x08);
+                    if got[6] > 3 || got[4] > 100 || (got[4] == 0 && !valid_coarse) {
+                        bail!("HID++ unified battery status unknown for feature {feature_idx:#06x}");
+                    }
+                }
+                if reshape_tag == RESHAPE_BATTERY_VOLTAGE {
+                    let mv = u16::from_be_bytes([got[4], got[5]]);
+                    let flags = got[6];
+                    let full = (flags & 0x80) != 0 && (flags & 0x07) == 1;
+                    let charging_error = (flags & 0x80) != 0 && (flags & 0x07) == 7;
+                    let critical = (flags & 0x08) != 0;
+                    if charging_error {
+                        bail!("HID++ battery charging error flags {flags:#04x} for feature {feature_idx:#06x}");
+                    }
+                    if !((3300..=4500).contains(&mv)
+                        || (mv > 0 && ((full && mv >= 3000) || (critical && mv >= 2500))))
+                    {
+                        bail!("HID++ battery voltage {mv} mV out of range for feature {feature_idx:#06x}");
+                    }
                 }
                 let out = reshape(reshape_tag, &got[4..]);
                 // 0 is an echoing or empty reply and 0xFFFF the "no value" sentinel; neither is a DPI.
@@ -648,17 +778,35 @@ pub struct HidppProbe {
 /// is not a HID++ 2.0 pipe of ours). [`HidppDialect::probe`] now builds on this exact wire path to
 /// synthesize a real def; this stays as the standalone READ-ONLY diagnostic (protocol + feature
 /// indices, no def minted) that someone-with-hardware runs to confirm the spec against their device.
+fn select_battery_feature(t: &dyn Transport, index: u8) -> Option<(u8, u8, u8)> {
+    get_feature_index(t, index, FEATURE_UNIFIED_BATTERY)
+        .map(|idx| (idx, FN_UNIFIED_GET_STATUS, RESHAPE_UNIFIED_BATTERY))
+        .or_else(|| {
+            get_feature_index(t, index, FEATURE_BATTERY)
+                .map(|idx| (idx, FN_GET_BATTERY_STATUS, RESHAPE_BATTERY))
+        })
+        .or_else(|| {
+            get_feature_index(t, index, FEATURE_BATTERY_VOLTAGE)
+                .map(|idx| (idx, FN_VOLTAGE_GET_STATUS, RESHAPE_BATTERY_VOLTAGE))
+        })
+}
+
+fn select_dpi_feature(t: &dyn Transport, index: u8) -> Option<(u8, u8, Vec<u8>)> {
+    get_feature_index(t, index, FEATURE_EXTENDED_DPI)
+        .map(|idx| (idx, FN_EXTENDED_GET_SENSOR_DPI, vec![RESHAPE_DPI_XY, 0x00]))
+        .or_else(|| {
+            get_feature_index(t, index, FEATURE_ADJUSTABLE_DPI)
+                .map(|idx| (idx, FN_GET_SENSOR_DPI, vec![RESHAPE_DPI]))
+        })
+}
+
 pub fn probe_report(t: &dyn Transport) -> Option<HidppProbe> {
     let (index, major, minor) = find_device(t, false).or_else(|| find_device(t, true))?;
     Some(HidppProbe {
         protocol_major: major,
         protocol_minor: minor,
-        // the same features adoption reads, newer first falling back to older, so the check and
-        // the row agree on what the device has
-        battery_feature: get_feature_index(t, index, FEATURE_UNIFIED_BATTERY)
-            .or_else(|| get_feature_index(t, index, FEATURE_BATTERY)),
-        dpi_feature: get_feature_index(t, index, FEATURE_EXTENDED_DPI)
-            .or_else(|| get_feature_index(t, index, FEATURE_ADJUSTABLE_DPI)),
+        battery_feature: select_battery_feature(t, index).map(|(idx, _, _)| idx),
+        dpi_feature: select_dpi_feature(t, index).map(|(idx, _, _)| idx),
     })
 }
 
@@ -1197,6 +1345,8 @@ mod tests {
             feature_len: 0,
             input_len,
             output_len,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: DevicePath::from_str_for_tests("x"),
             product: String::new(),
         }
@@ -1220,11 +1370,13 @@ mod tests {
 
     #[test]
     fn probe_report_round_trips_protocol_and_features() {
-        // Scripted: ping reply (major 0x04 = HID++ 2.0, echo 0x5A), then getFeature replies giving
-        // battery feature index 0x06 and DPI feature index 0x07.
+        // Scripted: ping reply (major 0x04 = HID++ 2.0, echo 0x5A), then shared feature probes
+        // (0x1004 absent, 0x1000 -> 6; 0x2202 absent, 0x2201 -> 7).
         let mock = MockHidpp::with_replies(vec![
             frame(&[0x11, 0xFF, 0x00, 0x1C, 0x04, 0x02, PING_TOKEN]), // getProtocolVersion reply
+            frame(&[0x11, 0xFF, 0x00, 0x0C, 0x00]), // getFeature(0x1004) → absent
             frame(&[0x11, 0xFF, 0x00, 0x0C, 0x06]), // getFeature(0x1000) → index 6
+            frame(&[0x11, 0xFF, 0x00, 0x0C, 0x00]), // getFeature(0x2202) → absent
             frame(&[0x11, 0xFF, 0x00, 0x0C, 0x07]), // getFeature(0x2201) → index 7
         ]);
         let report = probe_report(&mock).expect("valid 2.0 ping");
@@ -1313,12 +1465,10 @@ mod tests {
 
     #[test]
     fn a_mouse_with_only_the_newer_features_still_gets_battery_and_dpi() {
-        // ping, 0x1000 absent, 0x1004 at index 8, 0x2201 absent, 0x2202 at index 9; then the reads.
+        // ping, 0x1004 at index 8, 0x2202 at index 9; then the reads.
         let mock = MockHidpp::with_replies(vec![
             frame(&[0x11, 0xFF, 0x00, func_swid(IROOT_FN_GET_PROTOCOL), 0x04, 0x02, PING_TOKEN]),
-            frame(&[0x11, 0xFF, 0x00, func_swid(IROOT_FN_GET_FEATURE), 0x00]),
             frame(&[0x11, 0xFF, 0x00, func_swid(IROOT_FN_GET_FEATURE), 0x08]),
-            frame(&[0x11, 0xFF, 0x00, func_swid(IROOT_FN_GET_FEATURE), 0x00]),
             frame(&[0x11, 0xFF, 0x00, func_swid(IROOT_FN_GET_FEATURE), 0x09]),
             frame(&[0x11, 0xFF, 0x00, func_swid(IROOT_FN_GET_FEATURE), 0x00]),
             // the lighting features 0x8081, 0x8071 and 0x8070: absent
@@ -1407,15 +1557,125 @@ mod tests {
         assert!(!HidppDialect.claims(&info(HIDPP_VID, 7, 20)), "short-only output is gated because this dialect writes long requests");
         assert!(!HidppDialect.claims(&info(HIDPP_VID, 7, 7)), "short-only bidirectional pipe is gated until short framing exists");
         assert!(HidppDialect.claims(&info(HIDPP_VID, 20, 7)), "a short input maximum carries standard replies");
-        assert!(!HidppDialect.claims(&info(HIDPP_VID, 20, 64)), "a 64-byte input maximum exceeds the read buffer");
+        assert!(HidppDialect.claims(&info(HIDPP_VID, 20, 64)), "a 64-byte padded input maximum carries standard replies");
         assert!(!HidppDialect.claims(&info(HIDPP_VID, 20, 8)), "nonstandard input maximum is not claimed");
         // One-direction collections can never complete write_output → read_input:
         assert!(!HidppDialect.claims(&info(HIDPP_VID, 20, 0)), "output-only (no input report) can't carry a reply");
         assert!(!HidppDialect.claims(&info(HIDPP_VID, 7, 0)), "output-only short pipe is unsupported and can't carry a reply");
         assert!(!HidppDialect.claims(&info(HIDPP_VID, 0, 20)), "input-only (no output report) can't send a request");
-        // Wrong report shape / wrong vendor:
-        assert!(!HidppDialect.claims(&info(HIDPP_VID, 64, 64)), "Logitech + 64-byte report ≠ HID++");
+        // 64-byte very-long HID++ 0x12 pipe is claimed; unrelated 32-byte shape / wrong vendor rejected:
+        assert!(HidppDialect.claims(&info(HIDPP_VID, 64, 64)), "64-byte very-long HID++ pipe is claimed");
+        assert!(!HidppDialect.claims(&info(HIDPP_VID, 32, 32)), "Logitech + 32-byte report ≠ HID++");
         assert!(!HidppDialect.claims(&info(0x1532, 91, 0)), "Razer VID ≠ HID++");
+    }
+
+    #[test]
+    fn very_long_64_byte_frames_and_battery_fallbacks_work() {
+        // 64-byte padded short/long input replies decode cleanly.
+        let mut padded = MockHidpp::with_replies(vec![{
+            let mut r = vec![0u8; VERY_LONG_LEN];
+            r[..7].copy_from_slice(&[REPORT_ID_LONG, DEVICE_INDEX, 0x07, func_swid(2), 0x00, 0x03, 0x20]);
+            r
+        }]);
+        padded.padded = true;
+        let dpi = HidppDialect.exec(&padded, 0, 7, 2, 0, &[RESHAPE_DPI]).unwrap();
+        assert_eq!(&dpi[1..5], &[0x03, 0x20, 0x03, 0x20]);
+
+        // Genuine 0x12 64-byte reply decodes cleanly.
+        let mut vl = vec![0u8; VERY_LONG_LEN];
+        vl[..5].copy_from_slice(&[REPORT_ID_VERY_LONG, DEVICE_INDEX, 0x06, func_swid(1), 75]);
+        let vl_mock = MockHidpp::with_replies(vec![vl]);
+        let bat_vl = HidppDialect
+            .exec(&vl_mock, 0, 6, 1, 0, &[RESHAPE_UNIFIED_BATTERY])
+            .unwrap();
+        assert_eq!((u32::from(bat_vl[1]) * 100 + 127) / 255, 75);
+
+        // 0x1004 coarse bitmask fallback when state_of_charge == 0.
+        let out_good = reshape(RESHAPE_UNIFIED_BATTERY, &[0x00, 0x04, 0x00]);
+        assert_eq!((u32::from(out_good[1]) * 100 + 127) / 255, 50);
+        let out_low = reshape(RESHAPE_UNIFIED_BATTERY, &[0x00, 0x02, 0x00]);
+        assert_eq!((u32::from(out_low[1]) * 100 + 127) / 255, 20);
+        let unknown_mock = MockHidpp::with_replies(vec![frame(&[
+            0x11,
+            0xFF,
+            0x06,
+            func_swid(FN_UNIFIED_GET_STATUS),
+            0x00,
+            0x00,
+            0x00,
+        ])]);
+        assert!(
+            HidppDialect
+                .exec(&unknown_mock, 0, 6, FN_UNIFIED_GET_STATUS, 0, &[RESHAPE_UNIFIED_BATTERY])
+                .is_err()
+        );
+
+        // 0x1001 Solaar Li-ion voltage curve: 3811 mV → 50%, 3859 mV → 60%, 4186 mV → 100%,
+        // 3500 mV → 0%; charging-error/invalid status and out-of-range voltages rejected.
+        let half = reshape(RESHAPE_BATTERY_VOLTAGE, &3811u16.to_be_bytes());
+        assert_eq!((u32::from(half[1]) * 100 + 127) / 255, 50);
+        let sixty = reshape(RESHAPE_BATTERY_VOLTAGE, &3859u16.to_be_bytes());
+        assert_eq!((u32::from(sixty[1]) * 100 + 127) / 255, 60);
+        let full = reshape(RESHAPE_BATTERY_VOLTAGE, &4186u16.to_be_bytes());
+        assert_eq!((u32::from(full[1]) * 100 + 127) / 255, 100);
+        let empty = reshape(RESHAPE_BATTERY_VOLTAGE, &3500u16.to_be_bytes());
+        assert_eq!((u32::from(empty[1]) * 100 + 127) / 255, 0);
+        let oob_mock = MockHidpp::with_replies(vec![frame(&[
+            0x11,
+            0xFF,
+            0x07,
+            func_swid(FN_VOLTAGE_GET_STATUS),
+            0x03,
+            0xE8, // 1000 mV: absurd/out-of-range
+        ])]);
+        assert!(
+            HidppDialect
+                .exec(&oob_mock, 0, 7, FN_VOLTAGE_GET_STATUS, 0, &[RESHAPE_BATTERY_VOLTAGE])
+                .is_err()
+        );
+
+        // 0x1004 rejects multi-bit coarse flags & error status; 0x1000 rejects error status >= 5.
+        let multi_bit_mock = MockHidpp::with_replies(vec![frame(&[
+            0x11, 0xFF, 0x08, func_swid(FN_UNIFIED_GET_STATUS), 0x00, 0x0C, 0x00,
+        ])]);
+        assert!(HidppDialect.exec(&multi_bit_mock, 0, 8, FN_UNIFIED_GET_STATUS, 0, &[RESHAPE_UNIFIED_BATTERY]).is_err());
+        let bad_1004_status = MockHidpp::with_replies(vec![frame(&[
+            0x11, 0xFF, 0x08, func_swid(FN_UNIFIED_GET_STATUS), 80, 0x04, 0x04,
+        ])]);
+        assert!(HidppDialect.exec(&bad_1004_status, 0, 8, FN_UNIFIED_GET_STATUS, 0, &[RESHAPE_UNIFIED_BATTERY]).is_err());
+        let bad_1000_status = MockHidpp::with_replies(vec![frame(&[
+            0x11, 0xFF, 0x06, func_swid(FN_GET_BATTERY_STATUS), 80, 0x00, 0x06,
+        ])]);
+        assert!(HidppDialect.exec(&bad_1000_status, 0, 6, FN_GET_BATTERY_STATUS, 0, &[RESHAPE_BATTERY]).is_err());
+        let volt_err_flag = MockHidpp::with_replies(vec![frame(&[
+            0x11, 0xFF, 0x0A, func_swid(FN_VOLTAGE_GET_STATUS), 0x0E, 0xE3, 0x87,
+        ])]);
+        assert!(HidppDialect.exec(&volt_err_flag, 0, 0x0A, FN_VOLTAGE_GET_STATUS, 0, &[RESHAPE_BATTERY_VOLTAGE]).is_err());
+        let volt_full_flag = MockHidpp::with_replies(vec![frame(&[
+            0x11, 0xFF, 0x0A, func_swid(FN_VOLTAGE_GET_STATUS), 0x0E, 0xE3, 0x81,
+        ])]);
+        let full_out = HidppDialect.exec(&volt_full_flag, 0, 0x0A, FN_VOLTAGE_GET_STATUS, 0, &[RESHAPE_BATTERY_VOLTAGE]).unwrap();
+        assert_eq!((u32::from(full_out[1]) * 100 + 127) / 255, 100);
+
+        // Probe adopts a device exposing only 0x1001 battery voltage after 0x1004 & 0x1000 miss.
+        let volt_probe = MockHidpp::with_replies(vec![
+            frame(&[0x11, 0xFF, 0x00, func_swid(IROOT_FN_GET_PROTOCOL), 0x04, 0x05, PING_TOKEN]),
+            frame(&[0x11, 0xFF, 0x00, func_swid(IROOT_FN_GET_FEATURE), 0x00]), // 0x1004 absent
+            frame(&[0x11, 0xFF, 0x00, func_swid(IROOT_FN_GET_FEATURE), 0x00]), // 0x1000 absent
+            frame(&[0x11, 0xFF, 0x00, func_swid(IROOT_FN_GET_FEATURE), 0x0A]), // 0x1001 at 0x0A
+            frame(&[0x11, 0xFF, 0x00, func_swid(IROOT_FN_GET_FEATURE), 0x00]), // 0x2202 absent
+            frame(&[0x11, 0xFF, 0x00, func_swid(IROOT_FN_GET_FEATURE), 0x00]), // 0x2201 absent
+            frame(&[0x11, 0xFF, 0x00, func_swid(IROOT_FN_GET_FEATURE), 0x00]), // 0x0005 name absent
+            frame(&[0x11, 0xFF, 0x00, func_swid(IROOT_FN_GET_FEATURE), 0x00]), // 0x8081 absent
+            frame(&[0x11, 0xFF, 0x00, func_swid(IROOT_FN_GET_FEATURE), 0x00]), // 0x8071 absent
+            frame(&[0x11, 0xFF, 0x00, func_swid(IROOT_FN_GET_FEATURE), 0x00]), // 0x8070 absent
+            frame(&[0x11, 0xFF, 0x0A, func_swid(FN_VOLTAGE_GET_STATUS), 0x0E, 0xE3]), // 3811 mV
+        ]);
+        let s = HidppDialect.probe(&volt_probe, &hidpp_ctx("Logitech M705")).expect("adopted");
+        let bat = s.def.command("battery_level").expect("battery from 0x1001");
+        assert_eq!((bat.class, bat.id), (0x0A, FN_VOLTAGE_GET_STATUS));
+        let out = HidppDialect.exec(&volt_probe, 0, bat.class, bat.id, 0, &bat.args).unwrap();
+        assert_eq!((u32::from(out[1]) * 100 + 127) / 255, 50);
     }
 
     #[test]
@@ -1431,7 +1691,9 @@ mod tests {
         let mock = MockHidpp::with_replies(vec![
             vec![0x10, 0x01, ERR_HIDPP10, IROOT_FEATURE, ping_fn, 0x08, 0x00],
             frame(&[0x11, 0x02, 0x00, ping_fn, 0x04, 0x02, PING_TOKEN]),
+            frame(&[0x11, 0x02, 0x00, feat_fn, 0x00]), // 0x1004 absent
             frame(&[0x11, 0x02, 0x00, feat_fn, 0x06]), // 0x1000
+            frame(&[0x11, 0x02, 0x00, feat_fn, 0x00]), // 0x2202 absent
             frame(&[0x11, 0x02, 0x00, feat_fn, 0x07]), // 0x2201
             frame(&[0x11, 0x02, 0x00, feat_fn, 0x05]), // 0x0005 DeviceName at index 5
             frame(&[0x11, 0x02, 0x05, func_swid(FN_NAME_COUNT), 17]),
@@ -1491,6 +1753,8 @@ mod tests {
             feature_len: 0,
             input_len: inp,
             output_len: out,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: DevicePath::from_str_for_tests("x"),
             product: String::new(),
         };
@@ -1535,7 +1799,9 @@ mod tests {
         // exec below (the mock inbox is FIFO — probe drains the first three, exec drains the fourth).
         let mock = MockHidpp::with_replies(vec![
             frame(&[0x11, 0xFF, 0x00, 0x1C, 0x04, 0x02, PING_TOKEN]), // getProtocolVersion → 4.2
+            frame(&[0x11, 0xFF, 0x00, 0x0C, 0x00]),                   // getFeature(0x1004) → absent
             frame(&[0x11, 0xFF, 0x00, 0x0C, 0x06]),                   // getFeature(0x1000) → idx 6
+            frame(&[0x11, 0xFF, 0x00, 0x0C, 0x00]),                   // getFeature(0x2202) → absent
             frame(&[0x11, 0xFF, 0x00, 0x0C, 0x07]),                   // getFeature(0x2201) → idx 7
             frame(&[0x11, 0xFF, 0x00, 0x0C, 0x00]),                   // getFeature(0x0005) → absent
             frame(&[0x11, 0xFF, 0x00, 0x0C, 0x00]),                   // getFeature(0x8081) → absent
@@ -1585,8 +1851,13 @@ mod tests {
         // Probe (no exec this time, so three replies suffice), emit, and parse the file back.
         let mock = MockHidpp::with_replies(vec![
             frame(&[0x11, 0xFF, 0x00, 0x1C, 0x04, 0x02, PING_TOKEN]),
+            frame(&[0x11, 0xFF, 0x00, 0x0C, 0x00]),
             frame(&[0x11, 0xFF, 0x00, 0x0C, 0x06]),
+            frame(&[0x11, 0xFF, 0x00, 0x0C, 0x00]),
             frame(&[0x11, 0xFF, 0x00, 0x0C, 0x07]),
+            frame(&[0x11, 0xFF, 0x00, 0x0C, 0x00]),
+            frame(&[0x11, 0xFF, 0x00, 0x0C, 0x00]),
+            frame(&[0x11, 0xFF, 0x00, 0x0C, 0x00]),
             frame(&[0x11, 0xFF, 0x00, 0x0C, 0x00]),
         ]);
         let s = HidppDialect.probe(&mock, &hidpp_ctx("Logitech G Pro")).unwrap();
@@ -1617,13 +1888,49 @@ mod tests {
 
         let mut probe = MockHidpp::with_replies(vec![
             frame(&[0x10, 0xFF, 0, 0x1C, 2, 0, PING_TOKEN]),
+            frame(&[0x10, 0xFF, 0, 0x0C, 0, 0, 0]),
             frame(&[0x10, 0xFF, 0, 0x0C, 6, 0, 0]),
+            frame(&[0x10, 0xFF, 0, 0x0C, 0, 0, 0]),
             frame(&[0x10, 0xFF, 0, 0x0C, 7, 0, 0]),
         ]);
         probe.padded = true;
         let report = probe_report(&probe).unwrap();
         assert_eq!(report.battery_feature, Some(6));
         assert_eq!(report.dpi_feature, Some(7));
+
+        // Non-HID++ report IDs are rejected even when output_len/input_len match 20 bytes.
+        let mut wrong_ids = info(HIDPP_VID, 20, 20);
+        wrong_ids.output_reports.insert(0x01, 20);
+        wrong_ids.input_reports.insert(0x01, 20);
+        assert!(!HidppDialect.claims(&wrong_ids), "non-0x11/0x10/0x12 report ids must not be claimed");
+
+        let mut custom_very_long = info(HIDPP_VID, 20, 48);
+        custom_very_long.output_reports.insert(REPORT_ID_LONG, 20);
+        custom_very_long.input_reports.insert(REPORT_ID_VERY_LONG, 48);
+        assert!(HidppDialect.claims(&custom_very_long), "descriptor-defined 0x12 48B report must be claimed");
+
+        // Descriptor-defined non-64B (e.g. 48B or 128B) 0x12 reply decodes cleanly.
+        struct CustomVeryLong(Mutex<VecDeque<Vec<u8>>>, usize);
+        impl Transport for CustomVeryLong {
+            fn set_feature(&self, _: &[u8]) -> Result<()> { bail!("no feature") }
+            fn get_feature(&self, _: &mut [u8]) -> Result<usize> { bail!("no feature") }
+            fn write_output(&self, _: &[u8]) -> Result<()> { Ok(()) }
+            fn read_input(&self, buf: &mut [u8], _: u32) -> Result<usize> {
+                let f = self.0.lock().unwrap().pop_front().ok_or_else(|| anyhow::anyhow!("empty"))?;
+                let n = f.len().min(buf.len());
+                buf[..n].copy_from_slice(&f[..n]);
+                Ok(n)
+            }
+            fn input_report_max_len(&self) -> usize { self.1 }
+            fn input_report_len(&self, id: u8) -> Option<usize> { (id == REPORT_ID_VERY_LONG).then_some(self.1) }
+        }
+        for len in [48usize, 128usize] {
+            let mut reply = vec![0u8; len];
+            reply[..5].copy_from_slice(&[REPORT_ID_VERY_LONG, DEVICE_INDEX, 0x06, func_swid(1), 72]);
+            let t = CustomVeryLong(Mutex::new(VecDeque::from([reply])), len);
+            let out = HidppDialect.exec(&t, 0, 6, 1, 0, &[RESHAPE_UNIFIED_BATTERY]).unwrap();
+            assert_eq!((u32::from(out[1]) * 100 + 127) / 255, 72);
+        }
     }
 
     #[test]
@@ -1716,7 +2023,17 @@ mod tests {
             /// and arbitrary unknown tags, since they share the same `_` arm.
             #[test]
             fn none_and_unknown_tag_reshape_copies_payload_left_aligned_and_zero_pads(
-                tag in any::<u8>().prop_filter("not a recognized tag", |t| ![RESHAPE_BATTERY, RESHAPE_DPI, RESHAPE_DPI_XY].contains(t)),
+                tag in any::<u8>().prop_filter(
+                    "not a recognized tag",
+                    |t| ![
+                        RESHAPE_BATTERY,
+                        RESHAPE_DPI,
+                        RESHAPE_DPI_XY,
+                        RESHAPE_UNIFIED_BATTERY,
+                        RESHAPE_BATTERY_VOLTAGE,
+                    ]
+                    .contains(t),
+                ),
                 payload in proptest::collection::vec(any::<u8>(), 0..64),
             ) {
                 let out = reshape(tag, &payload);

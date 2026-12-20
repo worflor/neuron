@@ -47,6 +47,10 @@ pub trait FrameSink {
     fn owes_frame(&self) -> bool {
         false
     }
+    /// Ticks to sweep silently after lighting goes still (`0` disables the quiet sweep).
+    fn quiet_sweep_ticks(&self) -> u64 {
+        QUIET_SWEEP_LEN
+    }
 }
 
 /// Self-heal cadence (writer ticks) while content is FLOWING. Dedup is an
@@ -84,14 +88,27 @@ const QUIET_SWEEP_LEN: u64 = 8;
 pub struct HealPolicy {
     since_change: u64,
     since_heal: u64,
+    quiet_sweep_len: u64,
 }
 
 impl HealPolicy {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_quiet_sweep(QUIET_SWEEP_LEN)
+    }
+
+    /// Quiet sweep sized to a specific device's LED row count (`0` disables it).
+    #[must_use]
+    pub fn for_rows(rows: usize) -> Self {
+        Self::with_quiet_sweep(rows as u64)
+    }
+
+    /// Explicitly choose how many ticks the quiet sweep runs after content stops (`0` = none).
+    #[must_use]
+    pub fn with_quiet_sweep(quiet_sweep_len: u64) -> Self {
         // Born idle: no heals until the first real frame lands (an unclaimed
         // or never-painted board has nothing to un-tear).
-        HealPolicy { since_change: u64::MAX / 2, since_heal: 0 }
+        HealPolicy { since_change: u64::MAX / 2, since_heal: 0, quiet_sweep_len }
     }
 
     /// Should THIS tick re-assert a row? Every heal is a SINGLE round-robin row
@@ -108,7 +125,7 @@ impl HealPolicy {
         if self.since_change < QUIET_SWEEP_AT {
             self.since_heal >= ACTIVE_HEAL_TICKS
         } else {
-            self.since_change < QUIET_SWEEP_AT + QUIET_SWEEP_LEN
+            self.since_change < QUIET_SWEEP_AT.saturating_add(self.quiet_sweep_len)
         }
     }
 
@@ -192,6 +209,8 @@ struct PauseState {
     pause: usize,
     parked: bool,
     exited: bool,
+    wake: bool,
+    boost_until: Option<Instant>,
 }
 
 /// A writer's PAUSE valve — the transient-I/O coordination seam. The device
@@ -303,6 +322,17 @@ impl WriterPauser {
         cv.notify_all();
     }
 
+    /// Wake a sleeping writer immediately and temporarily boost low-fps cadences up to
+    /// [`MAX_WRITER_FPS`] while a transient cue is animating.
+    pub fn wake_and_boost(&self, dur: Duration) {
+        let target = Instant::now() + dur;
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.wake = true;
+        guard.boost_until = Some(guard.boost_until.map_or(target, |prev| prev.max(target)));
+        cv.notify_all();
+    }
+
     #[cfg(test)]
     fn pause_depth(&self) -> usize {
         self.state.0.lock().unwrap_or_else(PoisonError::into_inner).pause
@@ -355,7 +385,14 @@ impl Writer {
     ) -> std::io::Result<Writer> {
         let surface = surface.into();
         let state = Arc::new((
-            Mutex::new(PauseState { stop: false, pause: 0, parked: false, exited: false }),
+            Mutex::new(PauseState {
+                stop: false,
+                pause: 0,
+                parked: false,
+                exited: false,
+                wake: false,
+                boost_until: None,
+            }),
             Condvar::new(),
         ));
         let worker_state = state.clone();
@@ -372,12 +409,12 @@ impl Writer {
                 let _exited = Exited(&worker_state);
                 let mut sink = make_sink();
                 let mut core = WriterCore::new();
-                let mut heal = HealPolicy::new();
+                let mut heal = HealPolicy::with_quiet_sweep(sink.quiet_sweep_ticks());
                 let mut next = Instant::now();
                 let mut faults: u64 = 0;
                 let (lock, cv) = &*worker_state;
                 loop {
-                    {
+                    let boosted = {
                         let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
                         // PARKED? A transient reader (getter sweep, read-back-verified
                         // setter) holds the pause valve: skip resolve/write entirely —
@@ -403,13 +440,23 @@ impl Writer {
                             break;
                         }
                         guard.parked = false;
-                    }
+                        guard.wake = false;
+                        if guard.boost_until.is_some_and(|u| Instant::now() >= u) {
+                            guard.boost_until = None;
+                        }
+                        guard.boost_until.is_some()
+                    };
                     // ONE clamp domain across the whole pipeline (MAX_WRITER_FPS ≡ core's
                     // MAX_STREAM_FPS, parity-tested): the writer must never tick faster than the
                     // content layer quantizes, or the extra ticks are pure kernel-resolve churn
                     // on frames that render identically.
-                    let dt =
+                    let base_dt =
                         Duration::from_secs(1) / fps.load(Ordering::Relaxed).clamp(1, MAX_WRITER_FPS);
+                    let dt = if boosted {
+                        base_dt.min(Duration::from_secs(1) / MAX_WRITER_FPS)
+                    } else {
+                        base_dt
+                    };
                     // Activity-aware row re-assert: drop the writer dedup cache
                     // so this tick re-offers, and tell the sink to fold in ONE
                     // round-robin heal row (never a full-board resend — that
@@ -456,9 +503,12 @@ impl Writer {
                     next = nd;
                     if !nap.is_zero() {
                         let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                        let _ = cv
-                            .wait_timeout_while(guard, nap, |s| !s.stop && s.pause == 0)
+                        let (guard, _) = cv
+                            .wait_timeout_while(guard, nap, |s| !s.stop && s.pause == 0 && !s.wake)
                             .unwrap_or_else(PoisonError::into_inner);
+                        if guard.wake {
+                            next = Instant::now();
+                        }
                     }
                 }
             })?;
@@ -517,6 +567,33 @@ impl FrameSink for MockSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heal_policy_with_zero_quiet_sweep_stays_quiescent_after_stop() {
+        let mut h = HealPolicy::with_quiet_sweep(0);
+        // Active change triggers change reset, then holding still skips quiet sweep altogether.
+        h.tick(false, true);
+        for _ in 0..(QUIET_SWEEP_AT + 16) {
+            assert!(!h.due(), "quiet sweep disabled at len=0");
+            h.tick(false, false);
+        }
+    }
+
+    #[test]
+    fn heal_policy_for_rows_sweeps_exact_row_count_then_goes_quiescent() {
+        let mut h = HealPolicy::for_rows(22);
+        h.tick(false, true);
+        // Advance through active hold window before quiet sweep starts.
+        for _ in 0..QUIET_SWEEP_AT {
+            assert!(!h.due());
+            h.tick(false, false);
+        }
+        for _ in 0..22 {
+            assert!(h.due(), "each row in 22-row quiet sweep triggers one heal");
+            h.tick(true, false);
+        }
+        assert!(!h.due(), "quiescent again once 22-row sweep finishes");
+    }
     use std::sync::Condvar;
 
     /// A sink whose `write` NEVER returns — parked on a condvar nobody ever notifies. Stands in
@@ -786,11 +863,25 @@ mod tests {
     #[test]
     fn strict_pause_rolls_back_every_claim_when_a_stopping_writer_is_still_live() {
         let paused = WriterPauser { state: Arc::new((
-            Mutex::new(PauseState { stop: false, pause: 1, parked: true, exited: false }),
+            Mutex::new(PauseState {
+                stop: false,
+                pause: 1,
+                parked: true,
+                exited: false,
+                wake: false,
+                boost_until: None,
+            }),
             Condvar::new(),
         )) };
         let stopping = WriterPauser { state: Arc::new((
-            Mutex::new(PauseState { stop: true, pause: 0, parked: false, exited: false }),
+            Mutex::new(PauseState {
+                stop: true,
+                pause: 0,
+                parked: false,
+                exited: false,
+                wake: false,
+                boost_until: None,
+            }),
             Condvar::new(),
         )) };
         let group = [paused.clone(), stopping.clone()];
@@ -807,7 +898,14 @@ mod tests {
     #[test]
     fn shutdown_requires_writer_exit_not_just_a_stop_request() {
         let pauser = WriterPauser { state: Arc::new((
-            Mutex::new(PauseState { stop: false, pause: 0, parked: false, exited: false }),
+            Mutex::new(PauseState {
+                stop: false,
+                pause: 0,
+                parked: false,
+                exited: false,
+                wake: false,
+                boost_until: None,
+            }),
             Condvar::new(),
         )) };
         assert!(!WriterPauser::stop_all_and_wait(std::slice::from_ref(&pauser), Duration::ZERO));
@@ -982,5 +1080,50 @@ mod tests {
             assert!(!h, "a quiescent policy must never re-fire no matter how many ticks pass");
             p.tick(h, false);
         }
+    }
+
+    #[test]
+    fn wake_and_boost_wakes_slow_writer_immediately() {
+        use crate::api::{LeaseSpec, SurfaceInfo, SurfaceKind};
+        use crate::arbiter::{band, Content, LiveContent};
+        use crate::shell::Host;
+
+        struct Counter(u8);
+        impl LiveContent for Counter {
+            fn render(&mut self, _now: Instant) -> Vec<Option<Rgb>> {
+                self.0 = self.0.wrapping_add(1);
+                vec![Some(Rgb(self.0, self.0, self.0))]
+            }
+            fn boxed_clone(&self) -> Box<dyn LiveContent> {
+                Box::new(Counter(self.0))
+            }
+        }
+
+        let host = Host::spawn().expect("spawn host");
+        let mut h = host.handle();
+        h.declare(SurfaceInfo::grid("kbd", "Board", SurfaceKind::Keyboard, 1, 1));
+        let owner = h.next_source();
+        h.claim(
+            "kbd",
+            owner,
+            band::BASE,
+            LeaseSpec::Pinned,
+            Content::Live(Box::new(Counter(0))),
+            Instant::now(),
+        )
+        .unwrap();
+
+        let sink = MockSink::new();
+        let writer_sink = sink.clone();
+        let writer = Writer::spawn(host.handle(), "kbd", 1, move || writer_sink).expect("spawn");
+        thread::sleep(Duration::from_millis(50));
+        let before = sink.frames().len();
+        writer.pauser().wake_and_boost(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(160));
+        let after = sink.frames().len();
+        assert!(
+            after >= before + 2,
+            "1fps writer should boost immediately on wake_and_boost (before={before}, after={after})"
+        );
     }
 }

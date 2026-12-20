@@ -50,6 +50,10 @@ pub const SWEEP_PERIOD: Duration = Duration::from_millis(250);
 
 pub enum Cmd {
     Declare { info: SurfaceInfo },
+    Undeclare { key: String },
+    DeclareOwned { owner: SourceId, info: SurfaceInfo, reply: Sender<bool> },
+    UndeclareOwned { owner: SourceId, key: String },
+    RevokeSurfaceOwner { owner: SourceId },
     Surfaces { reply: Sender<Vec<SurfaceInfo>> },
     NextSource { reply: Sender<SourceId> },
     Claim {
@@ -187,6 +191,18 @@ impl HostApi for HostHandle {
     fn declare(&mut self, info: SurfaceInfo) {
         let _ = self.tx.send(Cmd::Declare { info });
     }
+    fn undeclare(&mut self, key: &str) {
+        let _ = self.tx.send(Cmd::Undeclare { key: key.to_string() });
+    }
+    fn declare_owned(&mut self, owner: SourceId, info: SurfaceInfo) -> bool {
+        self.request(|reply| Cmd::DeclareOwned { owner, info, reply }).unwrap_or(false)
+    }
+    fn undeclare_owned(&mut self, owner: SourceId, key: &str) {
+        let _ = self.tx.send(Cmd::UndeclareOwned { owner, key: key.to_string() });
+    }
+    fn revoke_surface_owner(&mut self, owner: SourceId) {
+        let _ = self.tx.send(Cmd::RevokeSurfaceOwner { owner });
+    }
 
     fn surfaces(&mut self) -> Vec<SurfaceInfo> {
         self.request(|reply| Cmd::Surfaces { reply }).unwrap_or_default()
@@ -255,7 +271,8 @@ enum Flow {
 fn run(rx: Receiver<Cmd>) {
     // The rebirth seed: declared surfaces, deduped by key. Deliberately NOT
     // claims — see module docs.
-    let mut seed: Vec<SurfaceInfo> = Vec::new();
+    let mut seed: Vec<(Option<SourceId>, SurfaceInfo)> = Vec::new();
+    let mut revoked_owners: std::collections::HashSet<SourceId> = std::collections::HashSet::new();
     // Source IDs must be unique for the WHOLE life of the host, not per kernel
     // incarnation. OpenRGB/Chroma sessions live OUTSIDE the actor and keep using
     // their old owner id across a rebirth (the handle contract: queued commands
@@ -276,10 +293,17 @@ fn run(rx: Receiver<Cmd>) {
         let mut kernel = Kernel::new();
         kernel.next_source = next_source;
         kernel.arbiter.next_layer = next_layer;
-        for info in seed.clone() {
-            kernel.declare(info);
+        kernel.revoked_surface_owners.clone_from(&revoked_owners);
+        for (owner, info) in seed.clone() {
+            if let Some(o) = owner {
+                let _ = kernel.declare_owned(o, info);
+            } else {
+                kernel.declare(info);
+            }
         }
-        let outcome = catch_unwind(AssertUnwindSafe(|| serve(&mut kernel, &rx, &mut seed)));
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            serve(&mut kernel, &rx, &mut seed, &mut revoked_owners)
+        }));
         // Preserve the counter across rebirth. Readable even after a fault: the
         // borrow ends when `catch_unwind` returns, and a panic can't corrupt a
         // plain `u64` — worst case a fault mid-`next_source()` leaves it one short
@@ -309,12 +333,17 @@ fn run(rx: Receiver<Cmd>) {
     }
 }
 
-fn serve(kernel: &mut Kernel, rx: &Receiver<Cmd>, seed: &mut Vec<SurfaceInfo>) -> Flow {
+fn serve(
+    kernel: &mut Kernel,
+    rx: &Receiver<Cmd>,
+    seed: &mut Vec<(Option<SourceId>, SurfaceInfo)>,
+    revoked_owners: &mut std::collections::HashSet<SourceId>,
+) -> Flow {
     let mut last_sweep = Instant::now();
     loop {
         match rx.recv_timeout(SWEEP_PERIOD) {
             Ok(Cmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => return Flow::Stop,
-            Ok(cmd) => apply(kernel, seed, cmd),
+            Ok(cmd) => apply(kernel, seed, revoked_owners, cmd),
             Err(RecvTimeoutError::Timeout) => {}
         }
         let now = Instant::now();
@@ -330,18 +359,54 @@ fn serve(kernel: &mut Kernel, rx: &Receiver<Cmd>, seed: &mut Vec<SurfaceInfo>) -
     }
 }
 
-fn apply(kernel: &mut Kernel, seed: &mut Vec<SurfaceInfo>, cmd: Cmd) {
+fn upsert_seed(
+    seed: &mut Vec<(Option<SourceId>, SurfaceInfo)>,
+    owner: Option<SourceId>,
+    info: SurfaceInfo,
+) {
+    if let Some(existing) = seed.iter_mut().find(|(_, i)| i.key == info.key) {
+        *existing = (owner, info);
+    } else {
+        seed.push((owner, info));
+    }
+}
+
+fn apply(
+    kernel: &mut Kernel,
+    seed: &mut Vec<(Option<SourceId>, SurfaceInfo)>,
+    revoked_owners: &mut std::collections::HashSet<SourceId>,
+    cmd: Cmd,
+) {
     match cmd {
         Cmd::Declare { info } => {
             // Seed first, kernel second: if the declare itself faults, rebirth
             // retries it (and a poisoned declaration escalates via the
             // governor rather than being silently forgotten).
-            if let Some(existing) = seed.iter_mut().find(|i| i.key == info.key) {
-                *existing = info.clone();
-            } else {
-                seed.push(info.clone());
-            }
+            upsert_seed(seed, None, info.clone());
             kernel.declare(info);
+        }
+        Cmd::Undeclare { key } => {
+            seed.retain(|(_, i)| i.key != key);
+            kernel.undeclare(&key);
+        }
+        Cmd::DeclareOwned { owner, info, reply } => {
+            if revoked_owners.contains(&owner) || kernel.revoked_surface_owners.contains(&owner) {
+                let _ = reply.send(false);
+                return;
+            }
+            upsert_seed(seed, Some(owner), info.clone());
+            let _ = reply.send(kernel.declare_owned(owner, info));
+        }
+        Cmd::UndeclareOwned { owner, key } => {
+            if kernel.surface_owners.get(&key) == Some(&owner) {
+                seed.retain(|(_, i)| i.key != key);
+            }
+            kernel.undeclare_owned(owner, &key);
+        }
+        Cmd::RevokeSurfaceOwner { owner } => {
+            revoked_owners.insert(owner);
+            seed.retain(|(o, _)| *o != Some(owner));
+            kernel.revoke_surface_owner(owner);
         }
         Cmd::Surfaces { reply } => {
             let _ = reply.send(kernel.surfaces());

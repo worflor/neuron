@@ -619,3 +619,215 @@ mod scoped_key_read_tests {
         assert!(key_down(0x41));
     }
 }
+
+/// How long a Razer macro-page candidate waits for its possible keyboard twin.
+pub const CONTROL_TWIN_SETTLE: std::time::Duration = std::time::Duration::from_millis(80);
+/// Brief grace after opening HyperShift Left-Click capture so the opening click cannot bind itself.
+pub const LEFT_CLICK_GRACE: std::time::Duration = std::time::Duration::from_millis(180);
+
+/// Options governing which press events [`ControlCaptureSelector`] admits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureOptions {
+    pub allow_pointer_left: bool,
+    pub only_pid: Option<crate::registry::CanonicalPid>,
+}
+
+type SeenButtons = std::collections::HashMap<
+    (Option<crate::registry::CanonicalPid>, crate::controls::Stream),
+    Vec<(u16, u16)>,
+>;
+
+/// Shared press-to-bind selector used identically by GUI (`neuron-app`) and CLI (`neuron control capture`).
+#[derive(Debug)]
+pub struct ControlCaptureSelector {
+    macro_candidate: Option<(crate::controls::ControlRef, crate::controls::Stream, std::time::Instant)>,
+    options: CaptureOptions,
+    armed_at: std::time::Instant,
+    seen: SeenButtons,
+}
+
+impl ControlCaptureSelector {
+    #[must_use]
+    pub fn new(options: CaptureOptions, now: std::time::Instant) -> Self {
+        Self {
+            macro_candidate: None,
+            options,
+            armed_at: now,
+            seen: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Inspect one incoming [`ControlEvent`], returning the captured [`ControlRef`] once decided.
+    /// `suppress_pointer_left` drops Left Click edges (e.g. while hovering/clicking the Cancel UI control).
+    pub fn observe(
+        &mut self,
+        ev: &crate::controls::ControlEvent,
+        now: std::time::Instant,
+        suppress_pointer_left: bool,
+    ) -> Option<crate::controls::ControlRef> {
+        if let Some((candidate, cand_stream, at)) = self.macro_candidate {
+            if now.saturating_duration_since(at) >= CONTROL_TWIN_SETTLE {
+                return Some(candidate);
+            }
+            let same_source = ev.pid == candidate.pid
+                && !matches!(
+                    (ev.stream, cand_stream),
+                    (crate::controls::Stream::Deferred(a), crate::controls::Stream::Deferred(b)) if a != b
+                );
+            if !same_source && self.options.only_pid.is_some_and(|w| ev.pid != Some(w)) {
+                return None;
+            }
+        }
+        if self.options.only_pid.is_some_and(|w| ev.pid != Some(w)) {
+            return None;
+        }
+        let before = self.seen.insert(ev.bucket(), ev.hits.clone()).unwrap_or_default();
+        let left_ready = self.options.allow_pointer_left
+            && !suppress_pointer_left
+            && now.saturating_duration_since(self.armed_at) >= LEFT_CLICK_GRACE;
+        let pointer_left = |h: &(u16, u16)| {
+            !left_ready && *h == (0x09, 1) && ev.stream == crate::controls::Stream::Pointer
+        };
+        let fresh: Vec<(u16, u16)> = ev
+            .hits
+            .iter()
+            .filter(|h| !before.contains(h) && !pointer_left(h))
+            // ESC is the universal capture cancel and is never itself captured: the
+            // Windows pump checks it before dispatch, but a pump that delivers first
+            // (Linux) would otherwise bind it. Excluding it here covers every caller.
+            .filter(|h| !(h.0 == 0x07 && h.1 == 0x29))
+            .copied()
+            .collect();
+        let analog = |p: u16| {
+            matches!(
+                p,
+                crate::analog::AXIS_POS_PAGE
+                    | crate::analog::AXIS_NEG_PAGE
+                    | crate::analog::HAT_PAGE
+            )
+        };
+        let &(page, usage) = fresh.iter().find(|h| !analog(h.0)).or_else(|| fresh.first())?;
+        let control = crate::controls::ControlRef {
+            page,
+            usage,
+            pid: ev.pid,
+        };
+        match self.macro_candidate {
+            None if page == crate::controls::RAZER_MACRO_PAGE => {
+                self.macro_candidate = Some((control, ev.stream, now));
+                None
+            }
+            Some((candidate, _, at)) if now.saturating_duration_since(at) >= CONTROL_TWIN_SETTLE => {
+                Some(candidate)
+            }
+            Some((candidate, cand_stream, _))
+                if page != crate::controls::RAZER_MACRO_PAGE
+                    && control.pid == candidate.pid
+                    && (cand_stream == ev.stream
+                        || matches!(cand_stream, crate::controls::Stream::Deferred(_))) =>
+            {
+                Some(control)
+            }
+            Some(_) => None,
+            None => Some(control),
+        }
+    }
+
+    #[must_use]
+    pub fn settled(&self, now: std::time::Instant) -> Option<crate::controls::ControlRef> {
+        self.macro_candidate
+            .filter(|(_, _, at)| now.saturating_duration_since(*at) >= CONTROL_TWIN_SETTLE)
+            .map(|(control, _, _)| control)
+    }
+}
+
+#[cfg(test)]
+mod selector_tests {
+    use super::*;
+    use crate::controls::{ControlEvent, RAZER_MACRO_PAGE, Stream};
+    use crate::registry::CanonicalPid;
+
+    #[test]
+    fn selector_prefers_keyboard_twin_and_commits_lone_macro_after_settle() {
+        let t0 = std::time::Instant::now();
+        let pid = Some(CanonicalPid::of(0x00A7));
+        let mut sel = ControlCaptureSelector::new(CaptureOptions::default(), t0);
+        assert!(sel.observe(&ControlEvent {
+            pid,
+            stream: Stream::Deferred(1),
+            hits: vec![(RAZER_MACRO_PAGE, 0x20)],
+            raw: Vec::new(),
+        }, t0, false).is_none());
+        let twin = sel.observe(&ControlEvent {
+            pid,
+            stream: Stream::RawInput,
+            hits: vec![(0x07, 0x1E)],
+            raw: Vec::new(),
+        }, t0 + std::time::Duration::from_millis(10), false).expect("keyboard twin wins");
+        assert_eq!((twin.page, twin.usage, twin.pid), (0x07, 0x1E, pid));
+
+        let mut lone = ControlCaptureSelector::new(CaptureOptions::default(), t0);
+        assert!(lone.observe(&ControlEvent {
+            pid,
+            stream: Stream::Deferred(1),
+            hits: vec![(RAZER_MACRO_PAGE, 0x22)],
+            raw: Vec::new(),
+        }, t0, false).is_none());
+        assert!(lone.settled(t0 + std::time::Duration::from_millis(40)).is_none());
+        let committed = lone.settled(t0 + CONTROL_TWIN_SETTLE).expect("commits after settle");
+        assert_eq!((committed.page, committed.usage, committed.pid), (RAZER_MACRO_PAGE, 0x22, pid));
+    }
+
+    #[test]
+    fn selector_respects_left_grace_cancel_suppression_and_only_pid() {
+        let t0 = std::time::Instant::now();
+        let a = CanonicalPid::of(0x00B9);
+        let b = CanonicalPid::of(0x0099);
+        let mut sel = ControlCaptureSelector::new(
+            CaptureOptions { allow_pointer_left: true, only_pid: Some(a) },
+            t0,
+        );
+        // Wrong PID ignored.
+        assert!(sel.observe(&ControlEvent {
+            pid: Some(b),
+            stream: Stream::Pointer,
+            hits: vec![(0x09, 4)],
+            raw: Vec::new(),
+        }, t0 + std::time::Duration::from_secs(1), false).is_none());
+        // Already-held baseline ignored.
+        assert!(sel.observe(&ControlEvent {
+            pid: Some(a),
+            stream: Stream::Pointer,
+            hits: vec![(0x09, 1)],
+            raw: Vec::new(),
+        }, t0 + std::time::Duration::from_millis(10), false).is_none());
+        // Release baseline.
+        assert!(sel.observe(&ControlEvent {
+            pid: Some(a),
+            stream: Stream::Pointer,
+            hits: Vec::new(),
+            raw: Vec::new(),
+        }, t0 + std::time::Duration::from_millis(20), false).is_none());
+        // Left click while hovering/clicking Cancel suppressed even past grace.
+        assert!(sel.observe(&ControlEvent {
+            pid: Some(a),
+            stream: Stream::Pointer,
+            hits: vec![(0x09, 1)],
+            raw: Vec::new(),
+        }, t0 + LEFT_CLICK_GRACE, true).is_none());
+        // Release and click elsewhere after grace succeeds.
+        let _ = sel.observe(&ControlEvent {
+            pid: Some(a),
+            stream: Stream::Pointer,
+            hits: Vec::new(),
+            raw: Vec::new(),
+        }, t0 + LEFT_CLICK_GRACE + std::time::Duration::from_millis(5), false);
+        let got = sel.observe(&ControlEvent {
+            pid: Some(a),
+            stream: Stream::Pointer,
+            hits: vec![(0x09, 1)],
+            raw: Vec::new(),
+        }, t0 + LEFT_CLICK_GRACE + std::time::Duration::from_millis(10), false).expect("left captures after grace");
+        assert_eq!((got.page, got.usage, got.pid), (0x09, 1, Some(a)));
+    }
+}

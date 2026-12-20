@@ -576,6 +576,204 @@ function Assert-ChromaBrokerOwner {
     }
 }
 
+function Ensure-StartMenuShortcut([string]$dir, [string]$ShortcutDir = '') {
+    $exe = Join-Path $dir 'neuron-app.exe'
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return }
+    $programsDir = if ($ShortcutDir) {
+        $ShortcutDir
+    } elseif ($env:NEURON_START_MENU_DIR) {
+        $env:NEURON_START_MENU_DIR
+    } else {
+        [Environment]::GetFolderPath('Programs')
+    }
+    if (-not $programsDir) { return }
+    if (-not ('NeuronShortcutHelper' -as [type])) {
+        Add-Type -Language CSharp -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class NeuronShortcutHelper {
+    private static readonly Guid PropertySetAppUserModel = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+    private const uint PropertyIdAppUserModelId = 5;
+    private const ushort VtLpwstr = 31;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PropertyKey {
+        public Guid fmtid;
+        public uint pid;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PropVariant {
+        public ushort vt;
+        public ushort wReserved1;
+        public ushort wReserved2;
+        public ushort wReserved3;
+        public IntPtr val1;
+        public IntPtr val2;
+    }
+
+    [DllImport("ole32.dll")]
+    private static extern int PropVariantClear(ref PropVariant pvar);
+
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    private class CShellLink {}
+
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellLinkW {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cch, IntPtr pfd, uint fFlags);
+        void GetIDList(out IntPtr ppidl);
+        void SetIDList(IntPtr pidl);
+        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, int cch);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, int cch);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
+        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, int cch);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+        void GetHotkey(out short pwHotkey);
+        void SetHotkey(short wHotkey);
+        void GetShowCmd(out int piShowCmd);
+        void SetShowCmd(int iShowCmd);
+        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszIconPath, int cch, out int piIcon);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, uint dwReserved);
+        void Resolve(IntPtr hwnd, uint fFlags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+    }
+
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IPropertyStore {
+        void GetCount(out uint cProps);
+        void GetAt(uint iProp, out PropertyKey pkey);
+        void GetValue(ref PropertyKey key, out PropVariant pv);
+        void SetValue(ref PropertyKey key, ref PropVariant pv);
+        void Commit();
+    }
+
+    [ComImport, Guid("0000010B-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IPersistFile {
+        void GetClassID(out Guid pClassID);
+        [PreserveSig] int IsDirty();
+        void Load([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, uint dwMode);
+        void Save([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, [MarshalAs(UnmanagedType.Bool)] bool fRemember);
+        void SaveCompleted([MarshalAs(UnmanagedType.LPWStr)] string pszFileName);
+        void GetCurFile([MarshalAs(UnmanagedType.LPWStr)] out string ppszFileName);
+    }
+
+    private static PropertyKey AumidKey() {
+        PropertyKey pk = new PropertyKey();
+        pk.fmtid = PropertySetAppUserModel;
+        pk.pid = PropertyIdAppUserModelId;
+        return pk;
+    }
+
+    public static void WriteShortcut(string lnkPath, string targetPath, string workingDir, string description, string appUserModelId) {
+        IShellLinkW link = (IShellLinkW)new CShellLink();
+        try {
+            link.SetPath(targetPath);
+            link.SetWorkingDirectory(workingDir);
+            link.SetDescription(description);
+            if (!string.IsNullOrEmpty(appUserModelId)) {
+                IPropertyStore store = (IPropertyStore)link;
+                PropertyKey pk = AumidKey();
+                PropVariant pv = new PropVariant();
+                pv.vt = VtLpwstr;
+                pv.val1 = Marshal.StringToCoTaskMemUni(appUserModelId);
+                try {
+                    store.SetValue(ref pk, ref pv);
+                    store.Commit();
+                } finally {
+                    PropVariantClear(ref pv);
+                }
+            }
+            ((IPersistFile)link).Save(lnkPath, true);
+        } finally {
+            Marshal.FinalReleaseComObject(link);
+        }
+    }
+
+    public static string GetTargetPath(string lnkPath) {
+        if (string.IsNullOrEmpty(lnkPath) || !File.Exists(lnkPath)) return string.Empty;
+        IShellLinkW link = (IShellLinkW)new CShellLink();
+        try {
+            ((IPersistFile)link).Load(lnkPath, 0);
+            StringBuilder sb = new StringBuilder(1024);
+            link.GetPath(sb, sb.Capacity, IntPtr.Zero, 0);
+            return sb.ToString();
+        } catch {
+            return string.Empty;
+        } finally {
+            Marshal.FinalReleaseComObject(link);
+        }
+    }
+
+    public static string GetAppUserModelId(string lnkPath) {
+        if (string.IsNullOrEmpty(lnkPath) || !File.Exists(lnkPath)) return string.Empty;
+        IShellLinkW link = (IShellLinkW)new CShellLink();
+        try {
+            ((IPersistFile)link).Load(lnkPath, 0);
+            IPropertyStore store = (IPropertyStore)link;
+            PropertyKey pk = AumidKey();
+            PropVariant pv = new PropVariant();
+            try {
+                store.GetValue(ref pk, out pv);
+                if (pv.vt == VtLpwstr && pv.val1 != IntPtr.Zero) {
+                    return Marshal.PtrToStringUni(pv.val1) ?? string.Empty;
+                }
+                return string.Empty;
+            } finally {
+                PropVariantClear(ref pv);
+            }
+        } catch {
+            return string.Empty;
+        } finally {
+            Marshal.FinalReleaseComObject(link);
+        }
+    }
+}
+'@
+    }
+    try {
+        if (-not (Test-Path -LiteralPath $programsDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $programsDir -Force | Out-Null
+        }
+        $aumid = 'WofloLabs.Neuron'
+        $primaryLnk = Join-Path $programsDir 'Neuron.lnk'
+        $fullExe = [IO.Path]::GetFullPath($exe)
+        $kind = if (Get-Command Get-InstallKind -ErrorAction SilentlyContinue) { Get-InstallKind $dir } else { '' }
+        $lnk = $primaryLnk
+        if ($kind -eq 'portable') {
+            $lnk = Join-Path $programsDir 'Neuron (Portable).lnk'
+        } elseif (Test-Path -LiteralPath $primaryLnk -PathType Leaf) {
+            $existingTarget = [NeuronShortcutHelper]::GetTargetPath($primaryLnk)
+            $ownTarget = $false
+            $liveOther = $false
+            if ($existingTarget) {
+                try {
+                    $ownTarget = ([IO.Path]::GetFullPath($existingTarget) -ieq $fullExe)
+                } catch {
+                    $ownTarget = ($existingTarget -ieq $exe)
+                }
+                if (-not $ownTarget -and (Test-Path -LiteralPath $existingTarget -PathType Leaf)) {
+                    $liveOther = $true
+                }
+            }
+            if ($liveOther) {
+                $leaf = [IO.Path]::GetFileName([IO.Path]::GetFullPath($dir).TrimEnd('\', '/'))
+                $safeLeaf = [regex]::Replace($leaf, '[\\/:*?"<>|]+', '').Trim()
+                if (-not $safeLeaf -or $safeLeaf -ieq 'Neuron') { $safeLeaf = 'Secondary' }
+                $lnk = Join-Path $programsDir ("Neuron (" + $safeLeaf + ").lnk")
+            }
+        }
+        [NeuronShortcutHelper]::WriteShortcut($lnk, $fullExe, [IO.Path]::GetFullPath($dir), 'Neuron', $aumid)
+        if (Get-Command Say -ErrorAction SilentlyContinue) { Say 'start_menu_shortcut' $lnk }
+    } catch {
+        if (Get-Command Flag -ErrorAction SilentlyContinue) { Flag 'START_MENU_SHORTCUT_FAILED' $_.Exception.Message }
+    }
+}
+
 function Ensure-ChromaBroker($packageDir, $expectedSourceHash, $expectedScriptHash) {
     $source = Join-Path $packageDir 'neuron-chroma-broker.exe'
     $script = Join-Path $packageDir 'install-chroma-broker.ps1'
@@ -1180,6 +1378,7 @@ if ($cliOut.Trim() -and $newVersion -and (Parse-Version $cliOut) -ne (Parse-Vers
 }
 
 Ensure-ChromaBroker $payloadDir $packageBrokerHash $packageInstallerHash
+Ensure-StartMenuShortcut $InstallDir
 if ($wasRunning -and -not $NoRelaunch) { Start-Neuron $InstallDir $taskDirs }
 Finish $(if ($installed) { 'updated' } else { 'installed' })
 } catch {

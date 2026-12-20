@@ -4235,7 +4235,13 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_capture_trigger(move || {
             if let Some(app) = w.upgrade() {
                 let sh = sh.clone();
-                crate::capture::begin_control(&app, move |app, captured| {
+                let st = app.global::<State>();
+                let allow_left = if st.get_editing_rule() >= 0 {
+                    st.get_editing_rule_hyper()
+                } else {
+                    st.get_bind_hypershift()
+                };
+                crate::capture::begin_control_with(&app, allow_left, move |app, captured| {
                     let st = app.global::<State>();
                     if let Some(c) = captured {
                         // stash the captured (page,usage,pid) for add-binding, show its name.
@@ -4250,11 +4256,19 @@ pub fn install(app: &AppWindow) -> SharedRt {
                         });
                         st.set_bind_trigger_label(label.into());
                         st.set_bind_trigger_badge(badge_view(c.pid));
-                        st.set_bind_can_pass(crate::editor::trigger_can_pass_through(&neuron::engine::Trigger::Input {
-                            page: c.page,
-                            usage: c.usage,
-                            pid: c.pid,
-                        }));
+                        let hyper = if st.get_editing_rule() >= 0 {
+                            st.get_editing_rule_hyper()
+                        } else {
+                            st.get_bind_hypershift()
+                        };
+                        st.set_bind_can_pass(crate::editor::rule_can_pass_through(
+                            &neuron::engine::Trigger::Input {
+                                page: c.page,
+                                usage: c.usage,
+                                pid: c.pid,
+                            },
+                            hyper,
+                        ));
                         st.set_bind_trigger_ready(true);
                         // DUPLICATE-TRIGGER honesty: if another rule on the SAME target layer
                         // already claims this control, say so. The live executor RESOLVES + RUNS
@@ -4328,7 +4342,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 } else {
                     crate::editor::BindStore::for_new_binds()
                 };
-                let pass_through = st.get_bind_pass_through() && crate::editor::trigger_can_pass_through(&trigger);
+                let pass_through = st.get_bind_pass_through()
+                    && crate::editor::rule_can_pass_through(&trigger, hyper);
                 match crate::editor::add_rule_in(&store, trigger, action, hyper, pass_through) {
                     Ok(outcome) => {
                         st.set_bind_pass_through(false);
@@ -4414,7 +4429,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     }
                 };
                 st.set_bind_trigger_label(label.into());
-                st.set_bind_can_pass(crate::editor::trigger_can_pass_through(&rule.trigger));
+                st.set_bind_can_pass(crate::editor::rule_can_pass_through(&rule.trigger, hyper));
                 st.set_bind_pass_through(rule.pass_through);
                 st.set_bind_trigger_ready(true);
                 st.set_dup_trigger_note("".into()); // editing shows the rule's own wire — no clash note
@@ -4466,7 +4481,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
                         return;
                     },
                 };
-                let pass_through = st.get_bind_pass_through() && crate::editor::trigger_can_pass_through(&trigger);
+                let pass_through = st.get_bind_pass_through()
+                    && crate::editor::rule_can_pass_through(&trigger, hyper);
                 match crate::editor::edit_rule_in(&store, n, hyper, trigger, action, pass_through) {
                     Ok(()) => {
                         st.set_bind_pass_through(false);
@@ -4806,8 +4822,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                                             };
                                             s.rt.gaming_mode = policy;
                                         }
-                                        refresh_profiles(&app, sh);
-                                        spawn_background_scan(&app.as_weak());
+                                        refresh_profile_view(&app, sh);
                                         // Restart lighting on the now-freed SELECTED device: the profile's
                                         // stack if it sets one, else the look that was streaming before
                                         // apply — so an empty-lighting profile keeps the current look (not
@@ -4948,6 +4963,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
             if let Some(app) = w.upgrade() {
                 let msg = sh.borrow_mut().rt.delete_profile(name.as_str());
                 refresh_profiles(&app, &sh);
+                refresh_rules(&app, &sh);
                 refresh_app_rules(&app, &sh); // a rule pointing at it just went dangling
                 let st = app.global::<State>();
                 // a deleted ACTIVE profile must drop the header pill to none.
@@ -6231,6 +6247,29 @@ pub fn install(app: &AppWindow) -> SharedRt {
     });
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
+        app.global::<State>().on_set_host_openrgb_client(move |v| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_host_openrgb_client(v);
+                crate::host::apply_protocol_prefs();
+                refresh_host_status(&app);
+                app.global::<State>().set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_host_openrgb_client_addr(move |v| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_host_openrgb_client_addr(&v);
+                crate::host::reconnect_openrgb_client();
+                refresh_host_status(&app);
+                app.global::<State>().set_host_openrgb_client_addr(crate::prefs::host_openrgb_client_addr().into());
+                app.global::<State>().set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
         app.global::<State>().on_set_host_obs(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_obs(v);
@@ -6583,6 +6622,9 @@ pub fn install(app: &AppWindow) -> SharedRt {
     // ── cancel an in-flight press-to-bind capture ─────────────────────────
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
+        app.global::<State>().on_set_capture_cancel_hovered(|hovered| {
+            crate::capture::set_cancel_hovered(hovered);
+        });
         app.global::<State>().on_cancel_capture(move || {
             if let Some(app) = w.upgrade() {
                 crate::capture::cancel();
@@ -7207,25 +7249,9 @@ pub fn install(app: &AppWindow) -> SharedRt {
     st.set_launch_mode(launch_mode_now());
     st.set_writes_paused(neuron::writes::writes_paused());
     st.set_input_armed(neuron::action::input_armed());
-    // APPEARANCE — paint the saved accents into the live theme + the customiser controls at startup,
-    // so a relaunch comes up in the user's colours (the UI accent recolours the whole instrument).
-    {
-        let ui = crate::prefs::ui_accent();
-        let weave = crate::prefs::weave_accent();
-        app.global::<Theme>().set_accent(accent_color(&ui));
-        app.global::<Theme>().set_typeface(crate::prefs::typeface().into());
-        sync_ui_accent_contrast(&st, &ui);
-        st.set_ui_accent(ui.into());
-        st.set_pad_haptics_connected(!neuron::haptics::devices().is_empty());
-        refresh_undo_state(app);
-        apply_weave_accent(&weave); // fold the saved weave colour into the live cast material at boot
-        st.set_weave_accent_col(accent_color(&weave));
-        st.set_weave_accent(weave.into());
-        // the saved spellweaving material → drive the live cast surface (keeps the accent applied above)
-        let surface = crate::weave::Surface::from_slug(&crate::prefs::weave_material());
-        crate::weave::set_weave_surface(surface);
-        st.set_weave_material(surface.slug().into());
-    }
+    refresh_app_prefs(app);
+    st.set_pad_haptics_connected(!neuron::haptics::devices().is_empty());
+    refresh_undo_state(app);
     refresh_weave_knobs(app);
     render_material_cards(app, 0.0);
     // seed the DIAGNOSTICS bench with its pending stations so the "prove it works" panel always shows
@@ -7242,8 +7268,6 @@ pub fn install(app: &AppWindow) -> SharedRt {
         st.set_diagnostics(ModelRc::new(VecModel::from(rows)));
         st.set_diag_summary("9 stations idle — run to fire every capability live".into());
     }
-    // RELIABILITY — seed the phoenix switch from prefs + paint the first flight snapshot.
-    st.set_phoenix(crate::prefs::phoenix());
     refresh_reliability(app);
 
     // CONNECTIONS — seed the host card from prefs + the live port truth.
@@ -7256,7 +7280,32 @@ pub fn install(app: &AppWindow) -> SharedRt {
         st.set_host_obs_password(crate::prefs::host_obs_password_saved().into());
     }
 
-    // NOTIFICATIONS — seed every control from the saved prefs.
+    // LAST, after the device is selected + every lighting control seeded: restore the selected board's
+    // persisted effect/layer stack + fps and RE-APPLY it (start the stream) so it resumes its effect on
+    // launch instead of holding its stale last frame. Also flips the save gate on for user edits.
+    restore_lighting(app, &shared);
+
+    shared
+}
+
+/// Sync all `app.toml`-backed appearance, reliability, notification, DPI-flash, and client
+/// address settings into the live UI `State`. Called on startup and live CLI reload.
+pub fn refresh_app_prefs(app: &AppWindow) {
+    let st = app.global::<State>();
+    let ui = crate::prefs::ui_accent();
+    let weave = crate::prefs::weave_accent();
+    app.global::<Theme>().set_accent(accent_color(&ui));
+    app.global::<Theme>().set_typeface(crate::prefs::typeface().into());
+    sync_ui_accent_contrast(&st, &ui);
+    st.set_ui_accent(ui.into());
+    apply_weave_accent(&weave);
+    st.set_weave_accent_col(accent_color(&weave));
+    st.set_weave_accent(weave.into());
+    let surface = crate::weave::Surface::from_slug(&crate::prefs::weave_material());
+    crate::weave::set_weave_surface(surface);
+    st.set_weave_material(surface.slug().into());
+    st.set_phoenix(crate::prefs::phoenix());
+    st.set_host_openrgb_client_addr(crate::prefs::host_openrgb_client_addr().into());
     st.set_notif_enabled(crate::prefs::notif_enabled());
     st.set_notif_placement(crate::prefs::notif_placement().into());
     {
@@ -7268,15 +7317,19 @@ pub fn install(app: &AppWindow) -> SharedRt {
     st.set_notif_volume(crate::prefs::notif_volume());
     st.set_notif_sound(crate::prefs::notif_sound().into());
     st.set_notif_panel(crate::prefs::notif_panel());
-    refresh_ping_kinds(app); // the WHAT-EARNS-A-PING cards, one model off Kind::ALL
+    refresh_ping_kinds(app);
     st.set_notif_stack(crate::prefs::notif_stack().into());
-
-    // LAST, after the device is selected + every lighting control seeded: restore the selected board's
-    // persisted effect/layer stack + fps and RE-APPLY it (start the stream) so it resumes its effect on
-    // launch instead of holding its stale last frame. Also flips the save gate on for user edits.
-    restore_lighting(app, &shared);
-
-    shared
+    st.set_dpi_flash_enabled(crate::prefs::dpi_flash_enabled());
+    st.set_dpi_flash_mode(crate::prefs::dpi_flash_mode().into());
+    {
+        let hex = crate::prefs::dpi_flash_color();
+        st.set_dpi_flash_swatch(accent_color(&hex));
+        st.set_dpi_flash_color(hex.into());
+    }
+    st.set_dpi_flash_ms(crate::prefs::dpi_flash_ms() as f32);
+    st.set_dpi_flash_scope(crate::prefs::dpi_flash_scope().into());
+    st.set_dpi_flash_brightness(f32::from(crate::prefs::dpi_flash_brightness()));
+    st.set_dpi_flash_saturation(f32::from(crate::prefs::dpi_flash_saturation()));
 }
 
 /// Seed the surfaced perf-control readouts from PERSISTED + DEVICE truth: the idle read-back, the
@@ -7311,7 +7364,10 @@ fn init_perf_controls(app: &AppWindow) {
 /// The lighting resume rides the COMPLETION on purpose: starting the stream first would race
 /// the getters on the device's one feature-report channel (the known second-handle clobber).
 /// A guard drops the result if the user has already switched to a different unit.
+static PERF_SCAN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
+    let gen = PERF_SCAN_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     let st = app.global::<State>();
     // pending state — never show the PREVIOUS board's numbers against the new board's name.
     st.set_idle_readout("…".into());
@@ -7340,8 +7396,10 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
         let _ = slint::invoke_from_event_loop(move || {
             let Some(app) = w.upgrade() else { return };
             with_shared(|sh| {
-                // stale sweep (user already picked another unit) — that pick spawned its own.
-                if sh.borrow().rt.selected_unit != unit {
+                // Drop stale sweeps (either user switched units or a newer sweep started on the same unit).
+                if PERF_SCAN_GEN.load(std::sync::atomic::Ordering::Acquire) != gen
+                    || sh.borrow().rt.selected_unit != unit
+                {
                     return;
                 }
                 let st = app.global::<State>();
@@ -7384,7 +7442,8 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
                     }
                 }
                 sync_stage_nums(&st);
-                if let Some((lift, land)) = snap.lod_async {
+                st.set_sel_can_lod_async(snap.lod_async_capable);
+                if let Some((lift, land)) = snap.lod_async.filter(|_| snap.lod_async_capable) {
                     st.set_lod_async(true);
                     st.set_lod_lift(i32::from(lift));
                     st.set_lod_land(i32::from(land));
@@ -7394,6 +7453,7 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
                     st.set_lod_level(i32::from(lvl));
                     st.set_lod_readout(lod_level_label(i32::from(lvl)).into());
                 } else {
+                    st.set_lod_async(false);
                     st.set_lod_readout("\u{2014}".into());
                 }
                 // FIRMWARE GAME MODE (the KEY GUARD's device-side sibling) — seed the toggle from the
@@ -7989,6 +8049,124 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
             }
         });
     });
+    bind(app, shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_dpi_flash_enabled(move |v| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_dpi_flash_enabled(v);
+                let st = app.global::<State>();
+                st.set_dpi_flash_enabled(crate::prefs::dpi_flash_enabled());
+                st.set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_dpi_flash_mode(move |mode| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_dpi_flash_mode(mode.as_str());
+                let st = app.global::<State>();
+                st.set_dpi_flash_mode(crate::prefs::dpi_flash_mode().into());
+                st.set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_dpi_flash_color(move |hex| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_dpi_flash_color(hex.as_str());
+                let saved = crate::prefs::dpi_flash_color();
+                let st = app.global::<State>();
+                st.set_dpi_flash_swatch(accent_color(&saved));
+                st.set_dpi_flash_color(saved.into());
+                st.set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_dpi_flash_ms(move |ms| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_dpi_flash_ms(ms.round().max(0.0) as u32);
+                let st = app.global::<State>();
+                st.set_dpi_flash_ms(crate::prefs::dpi_flash_ms() as f32);
+                st.set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_dpi_flash_scope(move |scope| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_dpi_flash_scope(scope.as_str());
+                let st = app.global::<State>();
+                st.set_dpi_flash_scope(crate::prefs::dpi_flash_scope().into());
+                st.set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_dpi_flash_brightness(move |pct| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_dpi_flash_brightness(pct.round().clamp(0.0, 255.0) as u8);
+                let st = app.global::<State>();
+                st.set_dpi_flash_brightness(f32::from(crate::prefs::dpi_flash_brightness()));
+                st.set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_dpi_flash_saturation(move |pct| {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::prefs::set_dpi_flash_saturation(pct.round().clamp(0.0, 255.0) as u8);
+                let st = app.global::<State>();
+                st.set_dpi_flash_saturation(f32::from(crate::prefs::dpi_flash_saturation()));
+                st.set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, shared, |app, sh| {
+        let w = app.as_weak();
+        let sh = sh.clone();
+        app.global::<State>().on_test_dpi_flash(move || {
+            if let Some(app) = w.upgrade() {
+                let st = app.global::<State>();
+                if st.get_writes_paused() || neuron::writes::writes_paused() {
+                    st.set_status_line("writes paused".into());
+                    return;
+                }
+                let target = sh.borrow().rt.target();
+                let dpi = st.get_dpi().round().clamp(100.0, 30_000.0) as u16;
+                let mut stages: Vec<u16> = neuron::feel_intent::get_unit(target.pid, &target.unit)
+                    .map(|i| i.stages)
+                    .unwrap_or_default();
+                if stages.is_empty() {
+                    let nums = st.get_dpi_stage_nums();
+                    use slint::Model;
+                    stages = (0..nums.row_count())
+                        .filter_map(|i| nums.row_data(i))
+                        .map(|v| v.clamp(100, 30_000) as u16)
+                        .collect();
+                }
+                let msg = match crate::notifs::dispatch_dpi_flash(
+                    target.pid,
+                    &target.unit,
+                    dpi,
+                    &stages,
+                ) {
+                    Some((rgb, ms)) => format!(
+                        "DPI flash → #{:02x}{:02x}{:02x} ({ms} ms)",
+                        rgb.r, rgb.g, rgb.b
+                    ),
+                    None => "DPI flash: no active lit surface".to_string(),
+                };
+                st.set_status_line(msg.into());
+            }
+        });
+    });
 }
 
 /// Snapshot the active target and sync `rt.persist` from the UI toggle before off-thread device I/O.
@@ -8150,10 +8328,29 @@ fn apply_lod_readout(app: &AppWindow, readout: runtime::LodReadout) {
 /// the linked game applied the device settings and left the previous look running. Lighting is a
 /// profile's most visible content — that split was the biggest gap against what a Synapse user
 /// expects a profile to be.
-pub fn note_live_profile(app: &AppWindow, name: &str) {
+pub fn refresh_profile_view(app: &AppWindow, sh: &SharedRt) {
+    refresh_profiles(app, sh);
+    refresh_rules(app, sh);
+    seed_perf_async(app, sh, false);
+    spawn_background_scan(&app.as_weak());
+}
+
+pub fn note_live_profile_gen(app: &AppWindow, name: &str, switch_gen: u64) {
+    std::thread_local! {
+        static LAST_SWITCH_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
     let st = app.global::<State>();
     refresh_active_apply(&st);
     let changed = st.get_active_profile() != name;
+    let gen_advanced = switch_gen != 0 && LAST_SWITCH_GEN.with(|c| {
+        let prev = c.get();
+        if prev == switch_gen {
+            false
+        } else {
+            c.set(switch_gen);
+            true
+        }
+    });
     if changed {
         st.set_active_profile(name.into());
         // a live bound ProfileSwitch/Cycle changed the active profile — same reason as the manual
@@ -8164,14 +8361,16 @@ pub fn note_live_profile(app: &AppWindow, name: &str) {
     with_shared(|sh| {
         if sh.borrow().rt.active_profile != name {
             sh.borrow_mut().rt.active_profile = name.to_string();
-            refresh_profiles(app, sh);
         }
     });
-    if !changed {
+    if !changed && !gen_advanced {
         return;
     }
     // the binds sidecar in scope changed with the profile — re-read the spine.
     crate::dispatch::request_reload();
+    with_shared(|sh| {
+        refresh_profile_view(app, sh);
+    });
     // and stream the profile's own lighting, exactly as the manual apply does. An empty stack means
     // "this profile doesn't set lighting", so the current look stays (a profile only touches what
     // it sets); the gaming policy rides along because a live switch carries one too.
@@ -8416,6 +8615,8 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
         st.set_sel_can_store(false);
         st.set_sel_can_idle(false);
         st.set_sel_can_hyperpoll(false);
+        st.set_sel_can_lod_async(false);
+        st.set_lod_async(false);
         st.set_sel_can_plate(false);
         // the KEY GUARD firmware sibling gate + its live state — unset with every other row gate
         // (the round-8 rule) so a cleared panel can't keep showing the previous keyboard's row.
@@ -8480,6 +8681,10 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
     // HyperPolling Wireless Dongle + Viper-8K-class. The Naga's stock dongle (0x00A8) is legacy-capped
     // at 1000Hz, so its card shows an honest "use REPORT RATE" note instead of fake 2000–8000Hz chips.
     st.set_sel_can_hyperpoll(pid_supports_hyperpoll(pid));
+    st.set_sel_can_lod_async(neuron::writes::lod_async_write_enabled(pid));
+    if !neuron::writes::lod_async_write_enabled(pid) {
+        st.set_lod_async(false);
+    }
     // The 0x00/0xC0 getter is graded below `capture` in the ledger, so the readout shows only a rate
     // this device confirmed after a write; 0 reads as unknown in the UI.
     st.set_ingame_wired_hz(neuron::writes::verified_in_game_polling(pid).unwrap_or(0) as f32);
@@ -9006,6 +9211,25 @@ fn open_check(st: &State) -> Option<(String, u16, neuron::devcheck::DeviceCheck)
     })
 }
 
+fn check_looks_reachable(dialect: &str, c: &neuron::devcheck::DeviceCheck) -> bool {
+    if c.lines
+        .iter()
+        .any(|l| l.cells.iter().any(|&(_, s)| s == neuron::devcheck::TxState::Answered))
+    {
+        return true;
+    }
+    dialect != "razer"
+        && !c.notes.is_empty()
+        && !c.notes.iter().any(|n| {
+            n.contains("not connected")
+                || n.contains("couldn't be opened")
+                || n.contains("no HID++")
+                || n.contains("no VIA")
+                || n.contains("no LampArray")
+                || n.contains("nothing neuron")
+        })
+}
+
 fn show_check(st: &State, c: &neuron::devcheck::DeviceCheck) {
     use neuron::devcheck::TxState;
     let lines: Vec<CheckLine> = c
@@ -9080,8 +9304,19 @@ fn start_device_check(app: &AppWindow, id: &str, dialect: &str, pid_hex: &str, n
             }
             let Some(app) = w.upgrade() else { return };
             show_check(&app.global::<State>(), &c);
+            let answered = check_looks_reachable(&dialect, &c);
             if let Ok(mut last) = LAST_CHECK.lock() {
-                *last = Some((row, dialect, pid, c));
+                *last = Some((row.clone(), dialect.clone(), pid, c));
+            }
+            if answered {
+                let st = app.global::<State>();
+                let is_unrecognized = (0..st.get_devices().row_count())
+                    .filter_map(|i| st.get_devices().row_data(i))
+                    .any(|r| r.id == row.as_str() && r.codename == "unrecognized");
+                if is_unrecognized {
+                    with_shared(|sh| sh.borrow_mut().rt.retry_adoption(&dialect, pid));
+                    request_device_scan();
+                }
             }
         });
     });
@@ -10118,8 +10353,8 @@ fn save_lighting(sh: &SharedRt) {
             s.light_scene_set,
         )
     };
-    if pid == 0 {
-        return; // nothing selected → no per-device key to write under
+    if pid == 0 && !crate::host::remote_lighting_eligible() {
+        return; // nothing selected → no per-device or remote key to write under
     }
     if let Err(error) = neuron::pattern::validate_scene(&layers, None) {
         if let Some(app) = UI.get().and_then(slint::Weak::upgrade) { app.global::<State>().set_status_line(format!("lighting save rejected: {error}").into()); }
@@ -10155,8 +10390,26 @@ fn acknowledge_lighting_save(pid: u16, revision: u64) {
     });
 }
 
+fn load_lighting_snapshot(pid: u16) -> Option<crate::prefs::DeviceLight> {
+    if pid != 0 {
+        crate::prefs::device_light_snapshot(pid)
+    } else if crate::host::remote_lighting_eligible() {
+        crate::prefs::remote_light_snapshot()
+    } else {
+        None
+    }
+}
+
+fn save_lighting_snapshot(pid: u16, state: crate::prefs::DeviceLight) -> Result<(), String> {
+    if pid != 0 {
+        crate::prefs::set_device_light(pid, state)
+    } else {
+        crate::prefs::set_remote_light(state)
+    }
+}
+
 fn desired_lighting_snapshot(pid: u16) -> Option<crate::prefs::DeviceLight> {
-    let committed = crate::prefs::device_light_snapshot(pid);
+    let committed = load_lighting_snapshot(pid);
     LIGHT_DESIRED.with(|p| match p.borrow().get(&pid) {
         Some((_, fps, layers, scene_set)) => Some(crate::prefs::DeviceLight { fps: *fps, scene_set: *scene_set, layers: layers.to_vec(), ..committed.unwrap_or_default() }),
         None => committed,
@@ -10174,7 +10427,7 @@ pub fn flush_lighting_save() {
     for (pid, (revision, fps, layers, scene_set)) in pending {
         if let Err(e) = crate::light_metadata::submit(
             move || {
-                let result = crate::prefs::set_device_light(pid, crate::prefs::DeviceLight { fps, scene_set, layers: layers.to_vec(), ..Default::default() });
+                let result = save_lighting_snapshot(pid, crate::prefs::DeviceLight { fps, scene_set, layers: layers.to_vec(), ..Default::default() });
                 if let Err(e) = &result { eprintln!("neuron: lighting save failed ({e})"); }
                 result
             },
@@ -10265,11 +10518,11 @@ pub fn edit_selected_lighting(
             if before == after {
                 return Err("lighting edit made no change".into());
             }
-            let mut saved = crate::prefs::device_light_snapshot(pid).unwrap_or_default().migrated();
+            let mut saved = load_lighting_snapshot(pid).unwrap_or_default().migrated();
             saved.fps = fps;
             saved.layers.clone_from(&after);
             saved.scene_set = true;
-            crate::prefs::set_device_light(pid, saved)?;
+            save_lighting_snapshot(pid, saved)?;
             {
                 let mut s = shared.borrow_mut();
                 s.light_layers.clone_from(&after);
@@ -10310,11 +10563,11 @@ pub fn restore_selected_lighting(
             if selected != pid || selected_unit != unit || current != expected {
                 return Err("selected lighting target changed since the edit".into());
             }
-            let mut saved = crate::prefs::device_light_snapshot(pid).unwrap_or_default().migrated();
+            let mut saved = load_lighting_snapshot(pid).unwrap_or_default().migrated();
             saved.fps = fps;
             saved.layers.clone_from(&replacement);
             saved.scene_set = true;
-            crate::prefs::set_device_light(pid, saved)?;
+            save_lighting_snapshot(pid, saved)?;
             {
                 let mut s = shared.borrow_mut();
                 s.light_layers = replacement;
@@ -10392,7 +10645,7 @@ fn apply_current_lighting(app: &AppWindow, sh: &SharedRt) -> String {
             std::mem::take(&mut s.light_transition),
         )
     };
-    let msg = stream_board(app, sh, pid, unit.clone(), defs, hint);
+    let msg = stream_board(app, sh, pid, unit.clone(), defs, hint, true);
     let animating = sh.borrow().rt.animating(pid, &unit);
     st.set_compositing(animating);
     msg
@@ -10413,6 +10666,7 @@ fn stream_board(
     unit: String,
     defs: Vec<neuron::pattern::LayerDef>,
     hint: neuron::pattern::TransitionHint,
+    mirror_remotes: bool,
 ) -> String {
     if HOST_SWITCH_PENDING.load(std::sync::atomic::Ordering::Acquire) {
         return "lighting ownership handoff pending".into();
@@ -10420,7 +10674,7 @@ fn stream_board(
     let back = app.as_weak();
     let mut s = sh.borrow_mut();
     let unit_arg = unit.clone();
-    s.rt.start_layers(defs, pid, &unit_arg, hint, move |reason, token| {
+    s.rt.start_layers_with_remote_mirror(defs, pid, &unit_arg, hint, mirror_remotes, move |reason, token| {
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(app) = back.upgrade() {
                 with_shared(|sh| {
@@ -10479,6 +10733,18 @@ fn reapply_all_boards(app: &AppWindow, sh: &SharedRt) -> String {
     if app.global::<State>().get_writes_paused() {
         return "writes paused — composite not applied".into(); // mirrors apply_current_lighting's own gate
     }
+    if crate::host::remote_lighting_eligible() {
+        if let Some(remote_saved) = crate::prefs::remote_light_snapshot()
+            .map(crate::prefs::DeviceLight::migrated)
+            .filter(crate::prefs::DeviceLight::has_managed_scene)
+        {
+            let _ = crate::host::set_remote_lighting(
+                remote_saved.layers,
+                remote_saved.fps.clamp(1, 30),
+                neuron::pattern::TransitionHint::Switch,
+            );
+        }
+    }
     let selected_unit = sh.borrow().rt.selected_unit.clone();
     // The selected board first, from the live stack (this also sets the compositing indicator).
     let msg = apply_current_lighting(app, sh);
@@ -10502,7 +10768,7 @@ fn reapply_all_boards(app: &AppWindow, sh: &SharedRt) -> String {
                 .light_fps
                 .store(saved.fps.clamp(1, 30), std::sync::atomic::Ordering::Relaxed);
         }
-        let _ = stream_board(app, sh, pid, unit.clone(), saved.layers, neuron::pattern::TransitionHint::Switch);
+        let _ = stream_board(app, sh, pid, unit.clone(), saved.layers, neuron::pattern::TransitionHint::Switch, false);
         maybe_settle(sh, pid, &unit, false);
     }
     sh.borrow()
@@ -12856,6 +13122,7 @@ pub fn refresh_host_status(app: &AppWindow) {
     st.set_host_enabled(s.active);
     st.set_host_chroma(crate::prefs::host_chroma());
     st.set_host_openrgb(crate::prefs::host_openrgb());
+    st.set_host_openrgb_client(crate::prefs::host_openrgb_client());
     st.set_host_obs(crate::prefs::host_obs());
     st.set_host_chroma_mode(crate::prefs::host_chroma_paint_mode_index());
     st.set_host_chroma_strength(f32::from(crate::prefs::host_chroma_paint_strength()));
@@ -12998,6 +13265,26 @@ pub fn refresh_host_status(app: &AppWindow) {
         crate::prefs::host_chroma() && (s.chroma_serving || s.chroma_native_serving),
     );
     st.set_host_openrgb_live(crate::prefs::host_openrgb() && s.openrgb_serving);
+    st.set_host_openrgb_client_live(crate::prefs::host_openrgb_client() && s.openrgb_client_live);
+    st.set_host_openrgb_client_status(
+        match (crate::prefs::host_openrgb_client(), s.active, s.openrgb_client_live) {
+            (false, _, _) => "off".into(),
+            (true, false, _) => "waiting for connections to open".into(),
+            (true, true, true) => {
+                let n = s.openrgb_client_devices;
+                let noun = if n == 1 { "device" } else { "devices" };
+                format!("connected · {n} {noun}")
+            }
+            (true, true, false) => {
+                if s.openrgb_client_error.is_empty() {
+                    format!("looking for OpenRGB on {}", crate::prefs::host_openrgb_client_addr())
+                } else {
+                    s.openrgb_client_error.clone()
+                }
+            }
+        }
+        .into(),
+    );
     st.set_host_obs_live(crate::prefs::host_obs() && s.obs_connected);
     // OBS is an OUTBOUND connection, so its truth is a real connected state: "connected to OBS"
     // once the websocket authenticates, "looking for OBS" while it retries (OBS closed, or its

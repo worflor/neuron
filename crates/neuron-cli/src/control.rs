@@ -37,6 +37,9 @@ pub enum ControlCmd {
         /// only accept a control from this device (hex pid)
         #[arg(long)]
         pid: Option<String>,
+        /// allow capturing pointer Left Click (`0x09/0x01`, HyperShift-only)
+        #[arg(long)]
+        hypershift: bool,
     },
 }
 
@@ -74,9 +77,9 @@ pub fn run(cmd: ControlCmd, reg: &Registry) -> Result<()> {
             let v = control_json(c);
             out::emit(&v, || println!("{}", c.name()))
         }
-        ControlCmd::Capture { seconds, pid } => {
+        ControlCmd::Capture { seconds, pid, hypershift } => {
             let want = pid.as_deref().map(neuron::authoring::parse_pid).transpose().map_err(anyhow::Error::msg)?;
-            let Some(c) = capture(seconds, want)? else {
+            let Some(c) = capture(seconds, want, hypershift)? else {
                 bail!("no control was pressed within {seconds}s");
             };
             let v = control_json(c);
@@ -197,6 +200,9 @@ fn catalog(page: &str) -> Result<()> {
         for u in 0x20..=0x4Fu16 {
             push("macro", RAZER_MACRO_PAGE, u);
         }
+        for u in [0x50u16, 0x52, 0x57] {
+            push("macro", RAZER_MACRO_PAGE, u);
+        }
     }
     out::emit(&json!({ "controls": rows }), || {
         for r in &rows {
@@ -205,89 +211,91 @@ fn catalog(page: &str) -> Result<()> {
     })
 }
 
-/// Press-to-bind: wait for the first control event and return its identity. Left mouse is skipped
-/// so the click that started the command can't bind itself. A Razer macro press that is followed
-/// within 80 ms by its keyboard twin resolves to the twin, as the GUI does.
+/// Press-to-bind: wait for the first control event and return its identity. Pointer Left Click is
+/// skipped unless `allow_pointer_left` is true (HyperShift binds, after a brief grace window). A
+/// Razer macro press followed within 80 ms by its keyboard twin resolves to the twin, as the GUI does.
 ///
-/// The pump is the PASSIVE one (`listen_passive`): it never grabs, so it can run beside the
-/// resident app's pump and read the same broadcast events. (An in-process subscription like
-/// `observe_controls` cannot cross processes, and a second grabbing listener would fight the
-/// resident for every device.) If the resident holds an exclusive grab on the pressed device,
-/// this capture sees nothing on it and times out honestly. Bounded by `seconds`; ESC cancels.
+/// The selection state machine is the shared core selector both front ends use. The pump differs
+/// by platform ONLY in grab ownership: Windows runs the grabbing `listen_until` (plus deferred
+/// watchers); Linux runs `listen_passive`, which never grabs, so it works beside the resident
+/// app's pump instead of fighting it for every device (if the resident holds an exclusive grab
+/// on the pressed device, this capture sees nothing on it and times out honestly).
 #[cfg(any(windows, target_os = "linux"))]
 #[allow(clippy::unnecessary_wraps)] // one signature with the platform stub below, which fails with Err
-pub fn capture(seconds: u64, only: Option<CanonicalPid>) -> Result<Option<ControlRef>> {
-    use std::cell::Cell;
+pub fn capture(
+    seconds: u64,
+    only: Option<CanonicalPid>,
+    allow_pointer_left: bool,
+) -> Result<Option<ControlRef>> {
+    use std::cell::{Cell, RefCell};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
-    const TWIN_SETTLE: Duration = Duration::from_millis(80);
-    // The twin-settle state machine, shared by both sources below.
-    struct Cap {
-        found: Cell<Option<ControlRef>>,
-        parked: Cell<Option<(ControlRef, Instant)>>,
-        only: Option<CanonicalPid>,
-    }
-    impl Cap {
-        fn on_event(&self, ev: &neuron::controls::ControlEvent) {
-            let Some(&(page, usage)) = ev.hits.first() else { return };
-            // ESC cancels (the contract): the Windows pump checks it before dispatch, but
-            // the Linux pump delivers the event first — exclude it here or ESC binds itself.
-            if (page, usage) == (0x09, 1)
-                || (page, usage) == (0x07, 0x29)
-                || self.only.is_some_and(|w| ev.pid != Some(w))
-            {
-                return;
-            }
-            let c = ControlRef { page, usage, pid: ev.pid };
-            match self.parked.get() {
-                None if page == RAZER_MACRO_PAGE => self.parked.set(Some((c, Instant::now()))),
-                Some((p, at)) => {
-                    if at.elapsed() >= TWIN_SETTLE {
-                        self.found.set(Some(p));
-                    } else if page != RAZER_MACRO_PAGE && c.pid == p.pid {
-                        self.found.set(Some(c));
-                    }
-                }
-                None => self.found.set(Some(c)),
-            }
-        }
-        fn settle(&self) {
-            if let Some((p, at)) = self.parked.get() {
-                if at.elapsed() >= TWIN_SETTLE {
-                    self.found.set(Some(p));
-                    self.parked.set(None);
-                }
-            }
-        }
-    }
-    let cap = Cap { found: Cell::new(None), parked: Cell::new(None), only };
-    let stop = AtomicBool::new(false);
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    let watchers = neuron::controls::spawn_razer_deferred_watchers_for(stop.clone(), only);
+    let selector = RefCell::new(neuron::capture::ControlCaptureSelector::new(
+        neuron::capture::CaptureOptions {
+            allow_pointer_left,
+            only_pid: only,
+        },
+        Instant::now(),
+    ));
+    let found: Cell<Option<ControlRef>> = Cell::new(None);
     out::note("press the control to capture (ESC cancels)...");
+    #[cfg(windows)]
+    neuron::controls::listen_until(
+        Some(seconds),
+        &stop,
+        true,
+        |ev| {
+            if let Some(c) = selector.borrow_mut().observe(ev, Instant::now(), false) {
+                found.set(Some(c));
+                stop.store(true, Ordering::Relaxed);
+            }
+        },
+        || {
+            if let Some(c) = selector.borrow().settled(Instant::now()) {
+                found.set(Some(c));
+                stop.store(true, Ordering::Relaxed);
+            }
+            Duration::from_millis(5)
+        },
+    );
+    #[cfg(target_os = "linux")]
+    neuron::controls::listen_passive(
+        Some(seconds),
+        &stop,
+        true,
+        |ev| {
+            if let Some(c) = selector.borrow_mut().observe(ev, Instant::now(), false) {
+                found.set(Some(c));
+                stop.store(true, Ordering::Relaxed);
+            }
+        },
+        || {
+            if let Some(c) = selector.borrow().settled(Instant::now()) {
+                found.set(Some(c));
+                stop.store(true, Ordering::Relaxed);
+            }
+            Duration::from_millis(5)
+        },
+    );
+    #[cfg(windows)]
     {
-        neuron::controls::listen_passive(
-            Some(seconds),
-            &stop,
-            true,
-            |ev| {
-                cap.on_event(ev);
-                if cap.found.get().is_some() {
-                    stop.store(true, Ordering::Relaxed);
-                }
-            },
-            || {
-                cap.settle();
-                if cap.found.get().is_some() {
-                    stop.store(true, Ordering::Relaxed);
-                }
-                Duration::from_millis(5)
-            },
-        );
+        stop.store(true, Ordering::Relaxed);
+        for h in watchers {
+            let _ = h.join();
+        }
     }
-    Ok(cap.found.get())
+    Ok(found.get())
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn capture(_seconds: u64, _only: Option<CanonicalPid>) -> Result<Option<ControlRef>> {
+pub fn capture(
+    _seconds: u64,
+    _only: Option<CanonicalPid>,
+    _allow_pointer_left: bool,
+) -> Result<Option<ControlRef>> {
     bail!("press-to-capture needs a control listener this platform does not have; name the control instead (`neuron control catalog`)")
 }
 

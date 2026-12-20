@@ -53,8 +53,10 @@ export global State {
 
     // ── press-to-bind capture (shared overlay) ───────────────────────────
     in-out property <bool> capture-active: false;     // a press-to-bind capture is in flight
+    in-out property <bool> capture-allows-left-click: false;
     in-out property <string> capture-prompt: "";      // "press the control you want…"
     callback cancel-capture();
+    callback set-capture-cancel-hovered(bool);
 
     // ── BEACON (two-part macros: a python macro is asking yes/no) ────────
     in-out property <bool> beacon-active: false;      // a prompt is presented at the cursor
@@ -132,6 +134,9 @@ export global State {
     // HyperPolling Wireless Dongle + Viper-8K-class). The Naga's stock dongle is legacy-capped at
     // 1000Hz, so this is false for it and the HYPERPOLLING card shows an honest "use REPORT RATE" note.
     in-out property <bool> sel-can-hyperpoll: false;
+    // ASYMMETRIC LOD (split lift/landing via 0x0B/0x03..0x0B/0x05) — proven Focus Pro PIDs or opted-in
+    // verified 0x0B/0x85 selector. Keeps Basilisk V3/V3 X mice safely on even (low/med/high) LOD.
+    in-out property <bool> sel-can-lod-async: false;
     // the selected KEYBOARD exposes the FIRMWARE game mode (the FN+F10 Win-key kill / GAME_LED). When
     // true, the KEY GUARD card shows its device-side sibling row beside the host-chord rail.
     in-out property <bool> sel-can-game-mode: false;
@@ -260,6 +265,24 @@ export global State {
     in-out property <int> lod-lift: 8;                 // lift-off level 2..26 (async mode)
     in-out property <int> lod-land: 8;                 // landing level 1..25 (async mode)
     callback apply-lod-async(int, int);
+    // DPI FLASH COLOUR — brief LED feedback when DPI changes.
+    in-out property <bool> dpi-flash-open: false;
+    in-out property <bool> dpi-flash-enabled: false;
+    in-out property <string> dpi-flash-mode: "stage";  // "stage" | "custom" | "rainbow"
+    in-out property <string> dpi-flash-color: "4af2b0";
+    in-out property <color> dpi-flash-swatch: #4af2b0;
+    in-out property <float> dpi-flash-ms: 450;
+    in-out property <string> dpi-flash-scope: "mouse"; // "mouse" | "all"
+    in-out property <float> dpi-flash-brightness: 100;
+    in-out property <float> dpi-flash-saturation: 100;
+    callback set-dpi-flash-enabled(bool);
+    callback set-dpi-flash-mode(string);
+    callback set-dpi-flash-color(string);
+    callback set-dpi-flash-ms(float);
+    callback set-dpi-flash-scope(string);
+    callback set-dpi-flash-brightness(float);
+    callback set-dpi-flash-saturation(float);
+    callback test-dpi-flash();
     in-out property <string> perf-status: "";          // last perf-control result line
 
     // ── Lighting ─────────────────────────────────────────────────────────
@@ -903,6 +926,7 @@ export global State {
     in-out property <bool> host-enabled: false;            // master switch (default OFF — opt-in)
     in-out property <bool> host-chroma: true;              // serve Chroma (games) while enabled
     in-out property <bool> host-openrgb: true;             // serve OpenRGB (tools) while enabled
+    in-out property <bool> host-openrgb-client: false;     // connect OUT to an OpenRGB SDK server
     in-out property <bool> host-obs: false;                // connect OUT to OBS (macros drive scenes)
     // VISITORS — how external paint combines with your lighting (LIGHTING page). Two lanes:
     // CHROMA games + OPENRGB tools, each its own blend/strength/fade. 0 replace, 1 merge, 2 boost,
@@ -955,18 +979,23 @@ export global State {
     callback chroma-lab-forget();
     callback chroma-lab-set-lens(float, float, float);     // hue°, saturation %, brightness %
     in-out property <string> host-obs-password: "";        // obs-websocket Server Password (masked field)
+    in-out property <string> host-openrgb-client-addr: "127.0.0.1:6742";
     in-out property <string> host-chroma-status: "";       // honest per-protocol readout
     in-out property <string> host-openrgb-status: "";
+    in-out property <string> host-openrgb-client-status: "";
     in-out property <string> host-obs-status: "";
     // LIVE lamps — true when that protocol is actually up (port bound / OBS authenticated), so the
     // row lights phosphor the instant it connects. This is the visible "yes, it works" signal.
     in-out property <bool> host-chroma-live: false;
     in-out property <bool> host-openrgb-live: false;
+    in-out property <bool> host-openrgb-client-live: false;
     in-out property <bool> host-obs-live: false;
     in-out property <string> host-devices-line: "";        // "N device(s) on the arbiter"
     callback set-host-enabled(bool);
     callback set-host-chroma(bool);
     callback set-host-openrgb(bool);
+    callback set-host-openrgb-client(bool);
+    callback set-host-openrgb-client-addr(string);
     callback set-host-obs(bool);
     callback set-host-chroma-mode(int);
     callback set-host-chroma-strength(float);

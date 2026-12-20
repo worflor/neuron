@@ -3837,3 +3837,105 @@ fn lighting_enum_picker_simulates_options_collapsed_and_expanded() {
     st.invoke_boost_param_preview("mode".into(), false);
 }
 
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn device_dpi_flash_drawer_fits_at_min_width() {
+    use crate::ui::DeviceRow;
+    use slint::{ModelRc, VecModel};
+    let _cwd = crate::testsupport::cwd_guard("apptest_dpi_flash_drawer");
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _shared = glue::install(&app);
+    let st = app.global::<State>();
+    st.set_writes_paused(true);
+    st.set_devices(ModelRc::new(VecModel::from(vec![DeviceRow {
+        id: "unit-00b9".into(),
+        name: "Razer Basilisk V3 X HyperSpeed".into(),
+        codename: "Basilisk V3 X HyperSpeed".into(),
+        dialect: "razer".into(),
+        pid: "00B9".into(),
+        mode: "dongle".into(),
+        connected: true,
+        firmware: "1.0.0".into(),
+        dpi: "1600".into(),
+        polling: "1000 Hz".into(),
+        brightness: "75%".into(),
+        battery: "88%".into(),
+        charging: false,
+        battery_frac: 0.88,
+        storage: "volatile".into(),
+        icon: "mouse".into(),
+        kind: "mouse".into(),
+        cap_dpi: true,
+        cap_poll: true,
+        cap_light: true,
+        cap_bright: true,
+        cap_bright_set: true,
+        cap_scroll: false,
+        cap_store: false,
+        cap_idle: true,
+        cap_plate: false,
+        cap_game_mode: false,
+        adopting: false,
+        learned: false,
+        lighting_trust: 0,
+        lights_silent: false,
+        ..Default::default()
+    }])));
+    st.set_selected_device(0);
+    st.set_selected_device_name("Razer Basilisk V3 X HyperSpeed".into());
+    st.set_selected_device_kind("mouse".into());
+    st.set_sel_can_dpi(true);
+    st.set_sel_can_poll(true);
+    st.set_sel_can_light(true);
+    st.set_sel_can_bright_set(true);
+    st.set_dpi_flash_open(true);
+    st.set_dpi_flash_enabled(true);
+    st.set_dpi_flash_mode("custom".into());
+    st.set_dpi_flash_color("ff5500".into());
+    st.set_dpi_flash_ms(2600.0);
+    st.set_dpi_flash_brightness(80.0);
+    st.set_dpi_flash_saturation(65.0);
+    st.set_dpi_flash_scope("all".into());
+    st.set_page(0);
+    st.set_window_shown(true);
+    app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
+    app.show().expect("show the window");
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        slint::platform::update_timers_and_animations();
+    }
+    snap(&app).expect("DPI flash drawer fits at 900px width");
+    st.invoke_test_dpi_flash();
+    assert!(st.get_status_line().contains("paused"));
+    st.set_writes_paused(false);
+    st.invoke_test_dpi_flash();
+    assert_eq!(st.get_status_line().as_str(), "DPI flash: no active lit surface");
+}
+
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn settings_openrgb_client_fits_at_min_width() {
+    let _cwd = crate::testsupport::cwd_guard("apptest_openrgb_client_min_width");
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _shared = glue::install(&app);
+    let st = app.global::<State>();
+    st.set_host_enabled(true);
+    st.set_host_openrgb_client(true);
+    st.set_host_openrgb_client_live(true);
+    st.set_host_openrgb_client_addr("192.168.1.50:6742".into());
+    st.set_host_openrgb_client_status("connected · 2 devices".into());
+    st.set_page(3);
+    st.set_window_shown(true);
+    app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
+    app.show().expect("show the window");
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        slint::platform::update_timers_and_animations();
+    }
+    snap(&app).expect("OpenRGB client controls fit at 900px width");
+}
+

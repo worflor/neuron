@@ -18,6 +18,8 @@ pub struct Device {
     pub dpi_unit: String,
     transport: Box<dyn Transport>,
     lamps: LampPipe,
+    pub(crate) family_token: crate::family::CustodyToken,
+    pub(crate) family_released: std::sync::atomic::AtomicBool,
 }
 
 /// The unit's HID LampArray collection, for a def lit through it ([`DeviceDef::lit_by_lamparray`]):
@@ -65,6 +67,8 @@ impl Device {
             dpi_unit: format!("pid:{pid:04x}"),
             transport,
             lamps: LampPipe::default(),
+            family_token: crate::family::CustodyToken::next(),
+            family_released: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -86,6 +90,8 @@ impl Device {
             dpi_unit: crate::transport::path_instance(&path.as_os_str().to_string_lossy()),
             transport,
             lamps: LampPipe { control: Some(path.clone()), open: std::cell::OnceCell::new() },
+            family_token: crate::family::CustodyToken::next(),
+            family_released: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -288,7 +294,15 @@ impl Device {
     /// receiving a razer-framed mode packet it would misread. FAIL CLOSED on an unknown dialect,
     /// exactly like [`exec_dynamic_tx`](Self::exec_dynamic_tx) — a def we can't identify gets no bytes.
     pub fn release_custody(&self) -> Result<()> {
-        crate::family::release(self);
+        crate::family::release_owned(self);
+        self.dialect()?
+            .release_custody(self.transport.as_ref(), &self.def)
+    }
+
+    /// Shutdown counterpart to [`release_custody`](Self::release_custody): clears any remaining
+    /// family lighting lease held for this physical unit regardless of which handle opened it.
+    pub fn release_unit_custody(&self) -> Result<()> {
+        crate::family::release_unit(self);
         self.dialect()?
             .release_custody(self.transport.as_ref(), &self.def)
     }
@@ -578,6 +592,8 @@ mod tests {
             feature_len: 91,
             input_len: 0,
             output_len: 0,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
             path: DevicePath::from_str_for_tests(&format!(
                 r"\\?\hid#vid_1532&pid_00a8&mi_00&col01#{serial}#{{4d1e55b2-f16f-11cf-88cb-001111000030}}"
             )),
@@ -641,6 +657,8 @@ mod tests {
             dpi_unit: "test:0221".into(),
             transport: Box::new(PanicOnIo),
             lamps: LampPipe::default(),
+            family_token: crate::family::CustodyToken::next(),
+            family_released: std::sync::atomic::AtomicBool::new(false),
         };
         // ACK'd path: an Err that names the offending dialect, raised BEFORE any transport I/O.
         let err = dev
@@ -754,6 +772,8 @@ mod tests {
                         device_mode_sets: device_mode_sets.clone(),
                     }),
                     lamps: LampPipe::default(),
+                    family_token: crate::family::CustodyToken::next(),
+                    family_released: std::sync::atomic::AtomicBool::new(false),
                 })
             }
         };
@@ -817,6 +837,8 @@ mod tests {
                         device_mode_sets: device_mode_sets.clone(),
                     }),
                     lamps: LampPipe::default(),
+                    family_token: crate::family::CustodyToken::next(),
+                    family_released: std::sync::atomic::AtomicBool::new(false),
                 })
             }
         };
