@@ -14213,3 +14213,37 @@ mod lighting_persistence_tests {
         assert_eq!(crate::prefs::device_light_snapshot(0x0090).unwrap().fps, 30);
     }
 }
+
+#[cfg(test)]
+mod param_visibility_tests {
+    use super::*;
+
+    fn is_visible(key: &str, source: Option<u8>, mode: Option<u8>) -> bool {
+        let all = neuron::pattern::pattern_params("meter");
+        let p = all.iter().find(|p| p.key == key).expect("meter declares param");
+        let mut bag = neuron::pattern::Params::default();
+        if let Some(s) = source {
+            bag.set("source", f32::from(s));
+        }
+        if let Some(m) = mode {
+            bag.set("mode", f32::from(m));
+        }
+        param_visible(p, &all, &bag)
+    }
+
+    #[test]
+    fn meter_peaks_visibility_follows_mode_and_source_transitively() {
+        assert!(is_visible("mode", None, None));
+        assert!(is_visible("peaks", None, None));
+        assert!(is_visible("peaks", Some(0), None));
+        assert!(is_visible("peaks", Some(1), Some(1)));
+        assert!(!is_visible("peaks", Some(0), Some(2)));
+        assert!(!is_visible("peaks", Some(0), Some(3)));
+        assert!(!is_visible("peaks", Some(0), Some(4)));
+        assert!(!is_visible("mode", Some(2), Some(0)));
+        assert!(!is_visible("peaks", Some(2), Some(0)));
+        assert!(!is_visible("peaks", Some(3), None));
+        assert!(!is_visible("focus", Some(2), Some(0)));
+        assert!(is_visible("focus", Some(0), Some(4)));
+    }
+}

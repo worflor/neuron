@@ -7107,7 +7107,7 @@ mod render_facade_contract_tests {
         // Focus spotlight: switching focus to highs (3) attenuates bass columns vs focus=bass (1).
         let eq_bass = render_audio_meter(0, false, 1, &bands, &peaks, &regions, &idle_rings, 0.6, 0.2, 0.5, 6, 22);
         let eq_high = render_audio_meter(0, false, 3, &bands, &peaks, &regions, &idle_rings, 0.6, 0.2, 0.5, 6, 22);
-        assert!(eq_bass[1 * 22].intensity > eq_high[1 * 22].intensity, "focus=bass must lift bass bar over focus=highs");
+        assert!(eq_bass[22].intensity > eq_high[22].intensity, "focus=bass must lift bass bar over focus=highs");
 
         // Mirror mode puts bass at center columns.
         let mirror = render_audio_meter(1, true, 0, &bands, &peaks, &regions, &idle_rings, 0.6, 0.2, 0.5, 6, 22);

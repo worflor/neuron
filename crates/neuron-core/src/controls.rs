@@ -3607,7 +3607,7 @@ pub(crate) mod win {
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::Input::{
-        GetRawInputData, GetRawInputDeviceInfoW, RegisterRawInputDevices, HRAWINPUT, RAWINPUT,
+        GetRawInputData, GetRawInputDeviceInfoW, RegisterRawInputDevices, HRAWINPUT, RAWHID, RAWINPUT,
         RAWINPUTDEVICE, RAWINPUTHEADER, RAWKEYBOARD, RAWMOUSE, RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDI_DEVICENAME, RIDI_PREPARSEDDATA,
         RID_INPUT, RIM_TYPEHID, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
     };
@@ -4148,21 +4148,23 @@ pub(crate) mod win {
                                     RIM_TYPEHID => 'hid: {
                                         n_hid += 1;
                                         let path = hid_paths.entry(hdev).or_insert_with(|| device_path(hdev)).clone();
-                                        let raw_off = std::mem::size_of::<RAWINPUTHEADER>() + 8;
+                                        let size_off = data_off + std::mem::offset_of!(RAWHID, dwSizeHid);
+                                        let count_off = data_off + std::mem::offset_of!(RAWHID, dwCount);
+                                        let raw_off = data_off + std::mem::offset_of!(RAWHID, bRawData);
                                         if (got as usize) < raw_off {
                                             break 'hid;
                                         }
                                         let dw_size_hid = u32::from_ne_bytes([
-                                            buf[std::mem::size_of::<RAWINPUTHEADER>()],
-                                            buf[std::mem::size_of::<RAWINPUTHEADER>() + 1],
-                                            buf[std::mem::size_of::<RAWINPUTHEADER>() + 2],
-                                            buf[std::mem::size_of::<RAWINPUTHEADER>() + 3],
+                                            buf[size_off],
+                                            buf[size_off + 1],
+                                            buf[size_off + 2],
+                                            buf[size_off + 3],
                                         ]);
                                         let dw_count = u32::from_ne_bytes([
-                                            buf[std::mem::size_of::<RAWINPUTHEADER>() + 4],
-                                            buf[std::mem::size_of::<RAWINPUTHEADER>() + 5],
-                                            buf[std::mem::size_of::<RAWINPUTHEADER>() + 6],
-                                            buf[std::mem::size_of::<RAWINPUTHEADER>() + 7],
+                                            buf[count_off],
+                                            buf[count_off + 1],
+                                            buf[count_off + 2],
+                                            buf[count_off + 3],
                                         ]);
                                         let Some(n_u32) = dw_size_hid.checked_mul(dw_count) else {
                                             break 'hid;
@@ -4464,7 +4466,7 @@ pub(crate) mod win {
                                             // signed delta.
                                             const RI_MOUSE_WHEEL: u16 = 0x0400;
                                             const RI_MOUSE_HWHEEL: u16 = 0x0800;
-                                            let delta = ri.data.mouse.Anonymous.Anonymous.usButtonData as i16;
+                                            let delta = button_data as i16;
                                             let axis = if flags & RI_MOUSE_WHEEL != 0 {
                                                 Some(true)
                                             } else if flags & RI_MOUSE_HWHEEL != 0 {

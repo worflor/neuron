@@ -465,17 +465,17 @@ pub fn media(ep: &Endpoints, tag: &str, file: &MediaFile, cache: &Path) -> Resul
 
 /// Resolve a redirect `Location` strictly over HTTPS. Absolute `https://` URLs pass through;
 /// root-relative paths (`/foo`) resolve against the current HTTPS origin; scheme-relative (`//`),
-/// `http://`, or other schemes are rejected.
+/// backslash-prefixed (`/\`), `http://`, or other schemes are rejected.
 fn resolve_https_redirect(current: &str, location: &str) -> Option<String> {
     if location.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
         return Some(location.to_string());
     }
-    if location.starts_with('/') && !location.starts_with("//") {
+    if location.starts_with('/') && !location.starts_with("//") && !location.starts_with("/\\") {
         let rest = current.get(8..)?;
         if !current.get(..8)?.eq_ignore_ascii_case("https://") {
             return None;
         }
-        let authority = rest.split('/').next()?;
+        let authority = rest.split(['/', '?', '#']).next()?;
         if authority.is_empty() {
             return None;
         }
@@ -486,21 +486,34 @@ fn resolve_https_redirect(current: &str, location: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn redirect_allows_https_and_relative_rejects_downgrade() {
         assert_eq!(
-            super::resolve_https_redirect("https://github.com/a/b", "https://objects.githubusercontent.com/x").as_deref(),
+            resolve_https_redirect("https://github.com/a/b", "https://objects.githubusercontent.com/x").as_deref(),
             Some("https://objects.githubusercontent.com/x")
         );
         assert_eq!(
-            super::resolve_https_redirect("https://github.com/a/b", "/releases/download/v1").as_deref(),
+            resolve_https_redirect("https://github.com/a/b", "HTTPS://objects.githubusercontent.com/x").as_deref(),
+            Some("HTTPS://objects.githubusercontent.com/x")
+        );
+        assert_eq!(
+            resolve_https_redirect("https://github.com/a/b", "/releases/download/v1").as_deref(),
             Some("https://github.com/releases/download/v1")
         );
-        assert!(super::resolve_https_redirect("https://github.com/a/b", "http://github.com/a/b").is_none());
-        assert!(super::resolve_https_redirect("https://github.com/a/b", "//evil.example/x").is_none());
+        assert_eq!(
+            resolve_https_redirect("https://github.com?q=1", "/releases/download/v1").as_deref(),
+            Some("https://github.com/releases/download/v1")
+        );
+        assert_eq!(
+            resolve_https_redirect("https://github.com#frag", "/releases/download/v1").as_deref(),
+            Some("https://github.com/releases/download/v1")
+        );
+        assert!(resolve_https_redirect("https://github.com/a/b", "http://github.com/a/b").is_none());
+        assert!(resolve_https_redirect("https://github.com/a/b", "//evil.example/x").is_none());
+        assert!(resolve_https_redirect("https://github.com/a/b", "/\\evil.example/x").is_none());
     }
-
-    use super::*;
 
     #[test]
     fn tls_failures_are_not_offline() {
