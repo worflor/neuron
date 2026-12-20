@@ -310,6 +310,9 @@ impl WsStream {
 }
 
 fn decode_len64(raw: u64) -> io::Result<usize> {
+    if raw > i64::MAX as u64 {
+        return Err(io::Error::new(ErrorKind::InvalidData, "frame length MSB set"));
+    }
     usize::try_from(raw).map_err(|_| io::Error::new(ErrorKind::InvalidData, "frame too large"))
 }
 
@@ -397,11 +400,12 @@ mod tests {
     #[test]
     fn decode_len64_matches_usize_bounds() {
         assert_eq!(decode_len64(0).ok(), Some(0));
-        assert_eq!(decode_len64(usize::MAX as u64).ok(), Some(usize::MAX));
-        if let Some(over) = (usize::MAX as u64).checked_add(1) {
-            let err = decode_len64(over).expect_err("length exceeding usize must fail");
-            assert_eq!(err.kind(), ErrorKind::InvalidData);
-        }
+        assert_eq!(decode_len64(65536).ok(), Some(65536));
+        let msb_err = decode_len64((i64::MAX as u64) + 1)
+            .expect_err("RFC 6455 forbids MSB set in 64-bit length");
+        assert_eq!(msb_err.kind(), ErrorKind::InvalidData);
+        let max_err = decode_len64(u64::MAX).expect_err("u64::MAX must fail");
+        assert_eq!(max_err.kind(), ErrorKind::InvalidData);
     }
 
     #[test]

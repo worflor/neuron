@@ -649,7 +649,17 @@ fn parse_http_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, u16> {
 fn host_is_loopback(host: Option<&str>) -> bool {
     let Some(host) = host else { return true };
     let name = if let Some(rest) = host.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
+        let Some((inner, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty()
+            && !tail
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+        inner
     } else {
         host.rsplit_once(':').map_or(host, |(name, _)| name)
     };
@@ -1246,12 +1256,13 @@ fn set_err(slot: &Arc<Mutex<String>>, msg: &str) {
     *slot.lock().unwrap_or_else(PoisonError::into_inner) = msg.to_string();
 }
 
-static ORGB_DNS_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+const ORGB_MAX_IN_FLIGHT_DNS: usize = 4;
+static ORGB_DNS_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 struct DnsInFlightGuard;
 impl Drop for DnsInFlightGuard {
     fn drop(&mut self) {
-        ORGB_DNS_IN_FLIGHT.store(false, Ordering::Release);
+        ORGB_DNS_IN_FLIGHT.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -1263,10 +1274,12 @@ fn resolve_addrs_interruptible(
         return Ok(vec![sa]);
     }
     if ORGB_DNS_IN_FLIGHT
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < ORGB_MAX_IN_FLIGHT_DNS).then_some(n + 1)
+        })
         .is_err()
     {
-        return Err("DNS resolution already in flight".to_string());
+        return Err("DNS resolver concurrency limit reached".to_string());
     }
     let addr_owned = addr.to_string();
     let (tx, rx) = channel();
@@ -1280,7 +1293,7 @@ fn resolve_addrs_interruptible(
     })
     .is_err()
     {
-        ORGB_DNS_IN_FLIGHT.store(false, Ordering::Release);
+        ORGB_DNS_IN_FLIGHT.fetch_sub(1, Ordering::Release);
         return Err("DNS worker spawn failed".to_string());
     }
     let deadline = Instant::now() + ORGB_DNS_TIMEOUT;
@@ -2418,6 +2431,15 @@ mod tests {
         let addr = first.addr().to_string();
         // Same port again: refused — the single-instance signal.
         assert!(OrgbServer::bind(&addr, host.handle()).is_err());
+    }
+
+    #[test]
+    fn host_is_loopback_rejects_trailing_garbage_after_ipv6_bracket() {
+        assert!(host_is_loopback(Some("[::1]")));
+        assert!(host_is_loopback(Some("[::1]:54235")));
+        assert!(!host_is_loopback(Some("[::1]evil.com:80")));
+        assert!(!host_is_loopback(Some("[::1]:abc")));
+        assert!(!host_is_loopback(Some("[::1")));
     }
 
     #[test]
