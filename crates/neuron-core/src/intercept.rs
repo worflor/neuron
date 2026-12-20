@@ -908,6 +908,7 @@ fn release_with_emission(physkey: u16, taken: Taken, emission: Emission) {
 }
 
 /// Flush any taken keys and tracked desktop mouse holds when foreground focus changes across apps/UAC.
+#[cfg(windows)]
 pub(crate) fn stand_down_taken() {
     let _standdown = STANDDOWN_TRANSITION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (pending, _emission) = {

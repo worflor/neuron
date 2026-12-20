@@ -517,7 +517,7 @@ fn from_wire_inner(data: &[u8], compact: bool) -> Option<Packet> {
             _ => return None,
         };
         let blk_length = read_u16_le(data, &mut pos)? as usize;
-        let block_end = block_start + blk_length;
+        let block_end = block_start.checked_add(blk_length)?;
         if blk_length == 0 || block_end > length {
             return None;
         }
