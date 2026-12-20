@@ -4134,23 +4134,40 @@ pub(crate) mod win {
                                 &raw mut size,
                                 header,
                             );
-                            if got != u32::MAX && got > 0 {
+                            if got != u32::MAX && got >= header {
+                                // Use read_unaligned on the 1-byte-aligned Vec<u8> buffer before
+                                // checking subtype payload sizes.
+                                let ri_hdr = std::ptr::read_unaligned(
+                                    buf.as_ptr().cast::<RAWINPUTHEADER>(),
+                                );
+                                let hdev = ri_hdr.hDevice as isize;
                                 let ri = &*buf.as_ptr().cast::<RAWINPUT>();
-                                let hdev = ri.header.hDevice as isize;
-                                match ri.header.dwType {
+                                match ri_hdr.dwType {
                                     // ── ANY HID device: gamepad, multi-button mouse, the headset knob,
                                     // an oddball controller. No vendor filter, every probed page decoded.
                                     RIM_TYPEHID => 'hid: {
                                         n_hid += 1;
                                         let path = hid_paths.entry(hdev).or_insert_with(|| device_path(hdev)).clone();
-                                        let Some(n_u32) =
-                                            ri.data.hid.dwSizeHid.checked_mul(ri.data.hid.dwCount)
-                                        else {
+                                        let raw_off = std::mem::size_of::<RAWINPUTHEADER>() + 8;
+                                        if (got as usize) < raw_off {
+                                            break 'hid;
+                                        }
+                                        let dw_size_hid = u32::from_ne_bytes([
+                                            buf[std::mem::size_of::<RAWINPUTHEADER>()],
+                                            buf[std::mem::size_of::<RAWINPUTHEADER>() + 1],
+                                            buf[std::mem::size_of::<RAWINPUTHEADER>() + 2],
+                                            buf[std::mem::size_of::<RAWINPUTHEADER>() + 3],
+                                        ]);
+                                        let dw_count = u32::from_ne_bytes([
+                                            buf[std::mem::size_of::<RAWINPUTHEADER>() + 4],
+                                            buf[std::mem::size_of::<RAWINPUTHEADER>() + 5],
+                                            buf[std::mem::size_of::<RAWINPUTHEADER>() + 6],
+                                            buf[std::mem::size_of::<RAWINPUTHEADER>() + 7],
+                                        ]);
+                                        let Some(n_u32) = dw_size_hid.checked_mul(dw_count) else {
                                             break 'hid;
                                         };
                                         let n = n_u32 as usize;
-                                        let raw_off = (ri.data.hid.bRawData.as_ptr() as usize)
-                                            .saturating_sub(buf.as_ptr() as usize);
                                         if raw_off.checked_add(n).is_none_or(|end| end > got as usize) {
                                             break 'hid;
                                         }

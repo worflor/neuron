@@ -663,11 +663,11 @@ fn host_is_loopback(host: Option<&str>) -> bool {
     } else {
         host.rsplit_once(':').map_or(host, |(name, _)| name)
     };
-    let name = name.strip_suffix('.').unwrap_or(name);
-    name.eq_ignore_ascii_case("localhost")
-        || name.eq_ignore_ascii_case("chromasdk.io")
-        || name == "127.0.0.1"
-        || name == "::1"
+    if name == "127.0.0.1" || name == "::1" {
+        return true;
+    }
+    let dns_name = name.strip_suffix('.').unwrap_or(name);
+    dns_name.eq_ignore_ascii_case("localhost") || dns_name.eq_ignore_ascii_case("chromasdk.io")
 }
 
 fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Result<()> {
@@ -2440,6 +2440,9 @@ mod tests {
         assert!(!host_is_loopback(Some("[::1]evil.com:80")));
         assert!(!host_is_loopback(Some("[::1]:abc")));
         assert!(!host_is_loopback(Some("[::1")));
+        assert!(!host_is_loopback(Some("[::1.]")));
+        assert!(!host_is_loopback(Some("127.0.0.1.")));
+        assert!(host_is_loopback(Some("localhost.")));
     }
 
     #[test]

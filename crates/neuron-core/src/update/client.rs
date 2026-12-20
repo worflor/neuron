@@ -383,7 +383,7 @@ fn fetch_into(url: &str, part: &Path, have: u64, size: u64, progress: &mut dyn F
         let r = req.call().map_err(|e| net_error(&e))?;
         if r.status().is_redirection() {
             let Some(next) = header(&r, "location") else { return Err(Error::Http(r.status().as_u16())) };
-            if !next.starts_with("https://") {
+            if !next.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
                 return Err(Error::Foreign);
             }
             target = next.to_string();

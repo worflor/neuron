@@ -2608,6 +2608,9 @@ impl Pattern for Sparkle {
         }
 
         let mut cells = Vec::with_capacity(n);
+        if spawns == n {
+            self.acc = self.acc.min(1.0);
+        }
         for star in &mut self.stars {
             if !star.active {
                 cells.push(Cell::new(0.0, 0.0));
