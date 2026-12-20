@@ -4143,8 +4143,17 @@ pub(crate) mod win {
                                     RIM_TYPEHID => 'hid: {
                                         n_hid += 1;
                                         let path = hid_paths.entry(hdev).or_insert_with(|| device_path(hdev)).clone();
-                                        let n =
-                                            (ri.data.hid.dwSizeHid * ri.data.hid.dwCount) as usize;
+                                        let Some(n_u32) =
+                                            ri.data.hid.dwSizeHid.checked_mul(ri.data.hid.dwCount)
+                                        else {
+                                            break 'hid;
+                                        };
+                                        let n = n_u32 as usize;
+                                        let raw_off = (ri.data.hid.bRawData.as_ptr() as usize)
+                                            .saturating_sub(buf.as_ptr() as usize);
+                                        if raw_off.checked_add(n).is_none_or(|end| end > got as usize) {
+                                            break 'hid;
+                                        }
                                         if dbg {
                                             let bytes = std::slice::from_raw_parts(
                                                 ri.data.hid.bRawData.as_ptr(),
