@@ -375,32 +375,104 @@ struct BoardState {
     laser: bool,
 }
 
-/// A session is live (drives the toggle and keeps doubles impossible).
-static WB_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Set by anything that wants the session to END (toggle again, palette QUIT).
-static WB_CLOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Queues a clean re-open if `toggle()` arrives while the prior session is still unwinding.
-#[cfg(windows)]
-static WB_REOPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Single atomic lifecycle state for the whiteboard session (eliminates multi-flag races
+/// between `toggle()`, `ESC`/reload teardown, and rapid re-open requests).
+const WB_IDLE: u8 = 0;
+const WB_OPEN: u8 = 1;
+const WB_CLOSING: u8 = 2;
+const WB_REOPEN: u8 = 3;
+static WB_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(WB_IDLE);
 
 /// Upper bound on any single held gesture so a missed key-up event can never wedge the board.
 #[cfg(windows)]
 const MAX_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Transition `WB_OPEN | WB_REOPEN -> WB_CLOSING` atomically (leaving `WB_IDLE`/`WB_CLOSING` as-is).
+fn wb_mark_closing(state: &std::sync::atomic::AtomicU8) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut cur = state.load(SeqCst);
+    while cur == WB_OPEN || cur == WB_REOPEN {
+        match state.compare_exchange(cur, WB_CLOSING, SeqCst, SeqCst) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+/// Pure CAS transition for `toggle()`: returns `true` iff the caller claimed `WB_IDLE -> WB_OPEN`
+/// and must spawn the session worker.
+#[cfg(any(windows, test))]
+fn wb_toggle_transition(state: &std::sync::atomic::AtomicU8) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut cur = state.load(SeqCst);
+    loop {
+        let next = match cur {
+            WB_IDLE => WB_OPEN,
+            WB_OPEN => WB_CLOSING,
+            WB_CLOSING => WB_REOPEN,
+            _ => return false, // WB_REOPEN already queued; never double-spawn
+        };
+        match state.compare_exchange(cur, next, SeqCst, SeqCst) {
+            Ok(_) => return cur == WB_IDLE,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Pure CAS transition on session teardown: returns `true` iff `WB_REOPEN` was pending and has
+/// been atomically handed off to `WB_OPEN` (without ever dropping through `WB_IDLE`).
+#[cfg(any(windows, test))]
+fn wb_finish_transition(state: &std::sync::atomic::AtomicU8) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut cur = state.load(SeqCst);
+    loop {
+        let (next, reopen) = match cur {
+            WB_REOPEN => (WB_OPEN, true),
+            WB_OPEN | WB_CLOSING => (WB_IDLE, false),
+            _ => return false,
+        };
+        match state.compare_exchange(cur, next, SeqCst, SeqCst) {
+            Ok(_) => return reopen,
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 /// Is a whiteboard session live right now? (The weave service consults this: while the board
 /// is open it OWNS its use key — slots sharing that key stand down so a draw-hold inks instead
 /// of casting.)
 pub fn active() -> bool {
     // ...and only while the session is genuinely beating. A board thread that died or wedged
-    // without clearing WB_ACTIVE would dark its use-key forever (the "whiteboard end breaks the
+    // without clearing WB_STATE would dark its use-key forever (the "whiteboard end breaks the
     // weave service" freeze); organ_stalled heals it — the key returns to the weave on its own.
-    WB_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+    WB_STATE.load(std::sync::atomic::Ordering::SeqCst) != WB_IDLE
         && !crate::flight::organ_stalled(crate::flight::organ::WHITEBOARD)
 }
 
 /// Ask the live session to end (the palette's QUIT; the ink stays).
 pub(crate) fn request_close() {
-    WB_CLOSE.store(true, std::sync::atomic::Ordering::SeqCst);
+    wb_mark_closing(&WB_STATE);
+}
+
+#[cfg(windows)]
+fn spawn_session(weak: &slint::Weak<AppWindow>) {
+    let weak_body = weak.clone();
+    let weak_reopen = weak.clone();
+    // RELEASE covers completion, panic, AND spawn refusal alike — WB_STATE must never stay
+    // claimed with nothing running behind it (that's "the board's key is dead until restart").
+    crate::worker::spawn_guarded(
+        "neuron-board-session",
+        move || {
+            crate::flight::pulse_clear(crate::flight::organ::WHITEBOARD);
+            if wb_finish_transition(&WB_STATE) {
+                crate::flight::trace("wb", "session ended -> honoring queued reopen", 0);
+                spawn_session(&weak_reopen);
+            } else {
+                crate::flight::trace("wb", "session ended (key released to weave)", 0);
+            }
+        },
+        move || session_loop(&weak_body),
+    );
 }
 
 /// TOGGLE the whiteboard session — open it on its OWN thread, or close the one that's live.
@@ -409,34 +481,9 @@ pub(crate) fn request_close() {
 /// weave thread was the "whiteboard bricks the spell system" bug).
 #[cfg(windows)]
 pub fn toggle(weak: &slint::Weak<AppWindow>) {
-    use std::sync::atomic::Ordering::SeqCst;
-    if WB_ACTIVE.swap(true, SeqCst) {
-        // If a close is already unwinding, a second toggle queues a clean re-open instead of
-        // being silently dropped during teardown.
-        if WB_CLOSE.swap(true, SeqCst) {
-            WB_REOPEN.store(true, SeqCst);
-        }
-        return;
+    if wb_toggle_transition(&WB_STATE) {
+        spawn_session(weak);
     }
-    WB_CLOSE.store(false, SeqCst);
-    WB_REOPEN.store(false, SeqCst);
-    let weak_body = weak.clone();
-    let weak_reopen = weak.clone();
-    // RELEASE covers completion, panic, AND spawn refusal alike — WB_ACTIVE must never stay
-    // claimed with nothing running behind it (that's "the board's key is dead until restart").
-    crate::worker::spawn_guarded(
-        "neuron-board-session",
-        move || {
-            crate::flight::pulse_clear(crate::flight::organ::WHITEBOARD);
-            WB_CLOSE.store(false, SeqCst);
-            WB_ACTIVE.store(false, SeqCst);
-            crate::flight::trace("wb", "session ended (key released to weave)", 0);
-            if WB_REOPEN.swap(false, SeqCst) {
-                toggle(&weak_reopen);
-            }
-        },
-        move || session_loop(&weak_body),
-    );
 }
 
 #[cfg(not(windows))]
@@ -462,9 +509,14 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
         // "alive" and the weave's key-standdown deadman (organ_stalled) never false-heals mid-draw —
         // which was popping the radial up partway through a long stroke. The outer loop pulses too.
         crate::flight::pulse(crate::flight::organ::WHITEBOARD);
-        WB_CLOSE.load(std::sync::atomic::Ordering::SeqCst)
-            || neuron::glyph::key_down(0x1B)
-            || crate::dispatch::reload_generation() != gen
+        if WB_STATE.load(std::sync::atomic::Ordering::SeqCst) >= WB_CLOSING {
+            return true;
+        }
+        if neuron::glyph::key_down(0x1B) || crate::dispatch::reload_generation() != gen {
+            wb_mark_closing(&WB_STATE);
+            return true;
+        }
+        false
     };
     // No render worker (a refused spawn) → no session to run; the next open retries.
     let Some(tx) = canvas() else {
@@ -523,7 +575,7 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
     let click_window = feel.gap_ms.max(420);
     'session: loop {
         crate::flight::pulse(crate::flight::organ::WHITEBOARD);
-        if done() || neuron::glyph::key_down(0x1B) {
+        if done() {
             break;
         }
         // the trigger is on loan: while the editor records or a beacon presents, the session
@@ -634,6 +686,7 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
         }
         std::thread::sleep(std::time::Duration::from_millis(4));
     }
+    wb_mark_closing(&WB_STATE);
     // Clear active selection/overlays before leaving so canvas_thread drops out of its 30fps
     // animation loop and returns to blocking rx.recv() when idle.
     let _ = tx.send(Cmd::Deselect);
@@ -3964,9 +4017,10 @@ mod palette {
         fn paint(&self, its: &[(RECT, Item)], hover: Option<Item>, st: &BoardState, sca: u32) {
             use windows_sys::Win32::Foundation::SIZE;
             use windows_sys::Win32::Graphics::Gdi::{
-                CreateFontW, CreateSolidBrush, DeleteObject, Ellipse, FillRect, FrameRect,
-                SelectObject, SetBkMode, SetTextColor, TextOutW, CLEARTYPE_QUALITY, DEFAULT_CHARSET,
-                FW_BOLD, TRANSPARENT,
+                CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, FillRect,
+                FrameRect, SelectObject, SetBkMode, SetTextColor, TextOutW, CLEARTYPE_QUALITY,
+                DEFAULT_CHARSET, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_BOLD,
+                TRANSPARENT,
             };
             unsafe {
                 let dc = self.mem;
@@ -4130,7 +4184,7 @@ mod palette {
                             FrameRect(dc, r, if active { accent } else { line });
                             if let Some(p) = st.presets.get(*i) {
                                 let rad = ((p.width / 2.0).clamp(2.5, 9.0)) as i32;
-                                let (cx, cy) = (r.left + 16, i32::midpoint(r.top, r.bottom));
+                                let (cx, cy) = (r.left + 13, i32::midpoint(r.top, r.bottom));
                                 let dot = CreateSolidBrush(rgb(p.color));
                                 let old = SelectObject(dc, dot.cast());
                                 Ellipse(dc, cx - rad, cy - rad, cx + rad, cy + rad);
@@ -4146,12 +4200,18 @@ mod palette {
                                     super::Brush::DirectedIntent => "i",
                                 };
                                 let wide: Vec<u16> = init.encode_utf16().collect();
-                                TextOutW(
+                                let mut text_rc = RECT {
+                                    left: r.left + 24,
+                                    top: r.top + 1,
+                                    right: r.right - 2,
+                                    bottom: r.bottom - 1,
+                                };
+                                DrawTextW(
                                     dc,
-                                    r.left + 32,
-                                    r.top + 11,
                                     wide.as_ptr(),
                                     wide.len() as i32,
+                                    &raw mut text_rc,
+                                    DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
                                 );
                             }
                         }
@@ -4373,5 +4433,36 @@ mod palette {
     /// 0xRRGGBB -> COLORREF (GDI wants 0x00BBGGRR).
     fn rgb(c: u32) -> u32 {
         ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
+    }
+}
+
+#[cfg(test)]
+mod wb_state_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+
+    #[test]
+    fn toggle_during_esc_teardown_queues_reopen_without_dropping_to_idle() {
+        let s = AtomicU8::new(WB_IDLE);
+        // Open
+        assert!(wb_toggle_transition(&s));
+        assert_eq!(s.load(SeqCst), WB_OPEN);
+        // ESC triggers teardown via wb_mark_closing
+        wb_mark_closing(&s);
+        assert_eq!(s.load(SeqCst), WB_CLOSING);
+        // Rapid toggle during ESC teardown queues WB_REOPEN
+        assert!(!wb_toggle_transition(&s));
+        assert_eq!(s.load(SeqCst), WB_REOPEN);
+        // Repeated toggle while WB_REOPEN is idempotent (no double-spawn)
+        assert!(!wb_toggle_transition(&s));
+        assert_eq!(s.load(SeqCst), WB_REOPEN);
+        // Teardown finish atomically hands off WB_REOPEN -> WB_OPEN
+        assert!(wb_finish_transition(&s));
+        assert_eq!(s.load(SeqCst), WB_OPEN);
+        // Normal close via toggle -> finish drops to WB_IDLE
+        assert!(!wb_toggle_transition(&s));
+        assert_eq!(s.load(SeqCst), WB_CLOSING);
+        assert!(!wb_finish_transition(&s));
+        assert_eq!(s.load(SeqCst), WB_IDLE);
     }
 }
