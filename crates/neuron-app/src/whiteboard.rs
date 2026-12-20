@@ -385,7 +385,7 @@ static WB_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(
 
 /// Upper bound on any single held gesture so a missed key-up event can never wedge the board.
 #[cfg(windows)]
-const MAX_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_HOLD: std::time::Duration = std::time::Duration::from_mins(1);
 
 /// Transition `WB_OPEN | WB_REOPEN -> WB_CLOSING` atomically (leaving `WB_IDLE`/`WB_CLOSING` as-is).
 fn wb_mark_closing(state: &std::sync::atomic::AtomicU8) {

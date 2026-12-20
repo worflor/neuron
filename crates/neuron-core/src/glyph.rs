@@ -1075,12 +1075,12 @@ pub fn capture_phrase_until_stamped(
     (Vec::new(), Vec::new())
 }
 
-/// One activation slot the multi-instrument watcher listens for: `id` is returned on activation,
-/// `ctl` is the control (page/usage/pid — device-aware), `taps` is how many quick taps precede
-/// the final hold (0 = plain hold).
 /// Dedicated [`CaptureSlot::id`] for the whiteboard session toggle.
 pub const WHITEBOARD_CAPTURE_ID: u32 = 2;
 
+/// One activation slot the multi-instrument watcher listens for: `id` is returned on activation,
+/// `ctl` is the control (page/usage/pid — device-aware), `taps` is how many quick taps precede
+/// the final hold (0 = plain hold).
 #[derive(Clone, Copy, Debug)]
 pub struct CaptureSlot {
     pub id: u32,
@@ -1719,7 +1719,7 @@ mod raw_input {
                 }, |s| s.ctl);
             // cursor pinned for stroke-drawing weaves; whiteboard (id == 2) opens its own
             // session after release and must not pin/hide the cursor while waiting for key-up.
-            let _cursor = (id != WHITEBOARD_CAPTURE_ID).then(super::cursor_lock::CursorLock::engage);
+            let _cursor = (id != super::WHITEBOARD_CAPTURE_ID).then(super::cursor_lock::CursorLock::engage);
             on_activated(id);
             on_progress(&pts);
 
