@@ -408,6 +408,9 @@ fn parse_u_escape(b: &[u8], i: &mut usize) -> Option<char> {
 /// Four hex digits at `*i` → code unit; advances past them on success.
 fn hex4(b: &[u8], i: &mut usize) -> Option<u32> {
     let hex = b.get(*i..*i + 4)?;
+    if !hex.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
     let cp = u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
     *i += 4;
     Some(cp)
@@ -460,7 +463,14 @@ fn json_bool(v: &Json, key: &str) -> Option<bool> {
 
 fn json_u64(v: &Json, key: &str) -> Option<u64> {
     match json_get(v, key)? {
-        Json::Num(n) => Some(*n as u64),
+        Json::Num(n)
+            if n.is_finite()
+                && *n >= 0.0
+                && n.fract() == 0.0
+                && *n < 18_446_744_073_709_551_616.0 =>
+        {
+            Some(*n as u64)
+        }
         _ => None,
     }
 }

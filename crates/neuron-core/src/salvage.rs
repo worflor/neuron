@@ -309,10 +309,12 @@ pub(crate) fn backup_degraded_bytes(path: &Path, raw: &[u8]) {
     let base = bad_sibling(path);
     for i in 0..=8 {
         let slot = bad_slot_path(&base, i);
-        if let Ok(existing) = std::fs::read(&slot) {
-            if existing == raw {
-                return; // already safely backed up — skip the temp write entirely
-            }
+        if std::fs::metadata(&slot)
+            .ok()
+            .is_some_and(|m| m.len() == raw.len() as u64)
+            && std::fs::read(&slot).is_ok_and(|existing| existing == raw)
+        {
+            return; // already safely backed up — skip the temp write entirely
         }
     }
 
@@ -341,6 +343,12 @@ pub(crate) fn backup_degraded_bytes(path: &Path, raw: &[u8]) {
                 // RACE-SAFE dedupe: the pre-scan above is only a fast path (it can miss a backup
                 // published by another process concurrently, between the scan and here) — this
                 // check is the one that actually closes the never-clobber contract for that race.
+                if std::fs::metadata(&slot)
+                    .ok()
+                    .is_some_and(|m| m.len() != raw.len() as u64)
+                {
+                    continue; // occupied by a DIFFERENT-sized original — skip reading it
+                }
                 match std::fs::read(&slot) {
                     Ok(existing) if existing == raw => {
                         // dedupe: this exact original is already safely backed up here.

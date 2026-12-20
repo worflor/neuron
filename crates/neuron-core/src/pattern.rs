@@ -1602,6 +1602,9 @@ impl Pattern for Heat {
         for _ in 0..steps {
             self.step(r, c, self.weather_t);
         }
+        // Precompute the 4-octave column flicker mix once per column (depends only on col, t, spd)
+        // instead of re-evaluating 16 sin() calls per row.
+        let col_mix: Vec<f32> = (0..c).map(|col| fire_flicker_mix(col, t, spd)).collect();
         // emit (u = heat, intensity = per-column flicker × extinction envelope). The extinction
         // envelope smoothstep(0.02, 0.25, h) guarantees zero emission at zero heat.
         let cells = self
@@ -1619,7 +1622,8 @@ impl Pattern for Heat {
                     } else {
                         1.0
                     };
-                    let flicker = fire_flicker(i % c, t, spd, heat_val);
+                    let depth = 0.06 + 0.34 * heat_val;
+                    let flicker = (1.0 - depth + depth * col_mix[i % c]).clamp(0.0, 1.0);
                     Cell::new(heat_val, (flicker * env).clamp(0.0, 1.0))
                 }
             })
@@ -1655,7 +1659,7 @@ fn value_noise(sx: f32, sy: f32, seed: f32) -> f32 {
 /// two-sines' even wobble. Depth still ramps with heat (hot tips flicker more, cool embers barely
 /// waver). ≥0.5 even at the tips so a lick dims but never blinks fully out. A pure fn of column +
 /// time — stateless, so the flicker can't drift from the sim's own seeded row.
-fn fire_flicker(x: usize, t: f32, speed: f32, heat: f32) -> f32 {
+fn fire_flicker_mix(x: usize, t: f32, speed: f32) -> f32 {
     let xf = x as f32;
     let tt = t * speed;
     // spatial frequencies ≈ 0.25 / 0.6 / 1.4 / 3.1 columns, temporal ≈ 4 / 11 / 28 / 65 Hz at
@@ -1664,7 +1668,12 @@ fn fire_flicker(x: usize, t: f32, speed: f32, heat: f32) -> f32 {
     let dance = value_noise(xf * 0.60, tt * 11.0, 37.0);
     let shimmer = value_noise(xf * 1.40, tt * 28.0, 59.0);
     let grain = value_noise(xf * 3.10, tt * 65.0, 97.0);
-    let mix = (sway * 0.30 + dance * 0.34 + shimmer * 0.22 + grain * 0.14).clamp(0.0, 1.0);
+    (sway * 0.30 + dance * 0.34 + shimmer * 0.22 + grain * 0.14).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+fn fire_flicker(x: usize, t: f32, speed: f32, heat: f32) -> f32 {
+    let mix = fire_flicker_mix(x, t, speed);
     let depth = 0.06 + 0.34 * heat.clamp(0.0, 1.0);
     (1.0 - depth + depth * mix).clamp(0.0, 1.0)
 }

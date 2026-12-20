@@ -696,8 +696,8 @@ fn parse_effect(v: &serde_json::Value) -> Option<Action> {
     match effect {
         "CHROMA_NONE" => Some(Action::Clear),
         "CHROMA_STATIC" => {
-            let color = v.pointer("/param/color").and_then(serde_json::Value::as_u64)?;
-            Some(Action::Paint(Paint::Fill(bgr(color as u32))))
+            let color = v.pointer("/param/color").and_then(grid_cell)?;
+            Some(Action::Paint(Paint::Fill(bgr(color))))
         }
         "CHROMA_CUSTOM" | "CHROMA_CUSTOM2" | "CHROMA_CUSTOM_KEY" => {
             let grid = v
