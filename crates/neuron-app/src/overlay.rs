@@ -1252,19 +1252,32 @@ mod imp {
             y1: i32,
         ) {
             let breathe = 0.92 + 0.08 * neuron::effects::breathe_shape((frame as f32) * 0.045);
-            let r2 = radius * radius;
+            let inv_r2 = 1.0 / (radius * radius);
+            let sb = strength * breathe;
+            let tf = frame >> 5;
+            let xs = x0.max(0);
+            let xe = x1.min(W);
             for yy in y0.max(0)..y1.min(H) {
                 let dy = yy as f32 - CY;
-                for xx in x0.max(0)..x1.min(W) {
+                let dy2 = dy * dy;
+                let row = (yy * W) as usize;
+                let cy_blk = yy >> 4;
+                let mut last_blk = i32::MIN;
+                let mut n = 0.82;
+                for xx in xs..xe {
                     let dx = xx as f32 - CX;
-                    let q = (dx * dx + dy * dy) / r2;
+                    let q = (dx * dx + dy2) * inv_r2;
                     if q >= 1.0 {
                         continue;
                     }
                     let t = 1.0 - q;
-                    // smoke: low-frequency hash noise keeps the dusk organic
-                    let n = 0.82 + 0.18 * hnoise(xx >> 4, yy >> 4, frame >> 5);
-                    self.shade[(yy * W + xx) as usize] += strength * t * t * n * breathe;
+                    // smoke: low-frequency 16×16 block hash noise — evaluate once per block run
+                    let cx_blk = xx >> 4;
+                    if cx_blk != last_blk {
+                        last_blk = cx_blk;
+                        n = 0.82 + 0.18 * hnoise(cx_blk, cy_blk, tf);
+                    }
+                    self.shade[row + xx as usize] += sb * t * t * n;
                 }
             }
         }
@@ -3184,7 +3197,7 @@ mod imp {
                                 // the prism taps run along the FACET (the gradient quantized into
                                 // cut-glass planes) — light bands break into geometric segments,
                                 // and the facet's position picks the fire's hue.
-                                let (dr, db, fu) = if grad > 0.004 {
+                                let (dr, db, fu) = if grad > 0.004 && m.dispersion > 0.0 {
                                     let (ux, uy, fu) = crate::weave::facet(gx, gy, m.facets);
                                     let ox = (ux * m.dispersion).round() as i32;
                                     let oy = (uy * m.dispersion).round() as i32;
@@ -3269,9 +3282,9 @@ mod imp {
                                 // sRGB. Encode here (sqrt ≈ gamma 2.0) so mid-tones lift into luminous
                                 // light instead of the dim, harsh "cheap additive bloom" of un-encoded
                                 // linear shown straight. Cores still clip to white; text stays crisp.
-                                let r = r.min(1.0).sqrt();
-                                let gg = gg.min(1.0).sqrt();
-                                let b = b.min(1.0).sqrt();
+                                let r = r.clamp(0.0, 1.0).sqrt();
+                                let gg = gg.clamp(0.0, 1.0).sqrt();
+                                let b = b.clamp(0.0, 1.0).sqrt();
                                 // alpha < colour ⇒ additive-looking glow; a lum² knee drives the dense
                                 // white-hot CORES (and text) toward opaque so they read as emissive light,
                                 // not a translucent decal, while the diffuse halo keeps its screen-like ~0.8.
