@@ -619,6 +619,50 @@ fn whole_range(all: &[(u16, Rgb)]) -> Option<(u16, u16)> {
     (usize::from(hi - lo) + 1 == ids.len()).then_some((lo, hi))
 }
 
+
+/// Protocol-agnostic [`crate::facet::CapabilityBackend`] adapter over a surveyed HUTRR 84
+/// LampArray device, exposing exact 3D micrometre lamp coordinates via
+/// [`crate::facet::ZoneGeometry::Spatial3D`].
+pub struct LampArrayBackend {
+    pub name: Option<String>,
+    pub survey: Survey,
+}
+
+impl LampArrayBackend {
+    pub fn from_transport(t: &dyn Transport, name: Option<String>) -> Result<Self> {
+        let survey = survey(t)?;
+        Ok(Self { name, survey })
+    }
+}
+
+impl crate::facet::CapabilityBackend for LampArrayBackend {
+    fn describe(&self) -> crate::facet::HardwareDescriptor {
+        let positions_um = self
+            .survey
+            .lamps
+            .iter()
+            .map(|l| (l.position[0], l.position[1], l.position[2]))
+            .collect();
+        let b = self.survey.array.bounds;
+        let mut capabilities = vec!["lamparray", "spatial-3d"];
+        if self.survey.has_control {
+            capabilities.push("autonomous-control");
+        }
+        if self.survey.multi_slots > 0 {
+            capabilities.push("multi-update");
+        }
+        crate::facet::HardwareDescriptor {
+            dialect: "lamparray",
+            name: self.name.clone(),
+            capabilities,
+            zones: vec![crate::facet::ZoneGeometry::Spatial3D {
+                positions_um,
+                bounds_um: (b[0], b[1], b[2]),
+            }],
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "lamparray_tests.rs"]
 mod tests;

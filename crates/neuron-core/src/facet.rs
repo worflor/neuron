@@ -57,7 +57,10 @@ pub enum ZoneGeometry {
     Single,
     Linear { count: u16 },
     Matrix { rows: u16, cols: u16 },
-    Spatial3D { positions_mm: Vec<(i32, i32, i32)> },
+    Spatial3D {
+        positions_um: Vec<(i32, i32, i32)>,
+        bounds_um: (i32, i32, i32),
+    },
 }
 
 /// Self-discovered peripheral descriptor synthesized from live wire metadata (HID descriptors,

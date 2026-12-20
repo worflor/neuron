@@ -359,11 +359,13 @@ pub fn feature_fields(desc: &[u8]) -> (Vec<PlacedField>, HashMap<u8, u32>) {
                         let at = lengths.entry(globals.report_id).or_insert(0);
                         let size = globals.report_size.min(u32::from(u16::MAX));
                         let count = globals.report_count.min(MAX_ELEMENTS);
-                        let constant = data.first().is_some_and(|f| f & 0x01 != 0);
+                        // In USB HID (e.g. HUTRR 84 LampArrayAttributesReport `0xB1 0x03`),
+                        // read-only Feature fields are marked `Constant` WITH an explicit Usage,
+                        // whereas padding has `Constant` with NO Usage (`usages.is_empty()`).
                         for slot in 0..count.min(MAX_FIELDS.saturating_sub(out.len()) as u32) {
                             let bit = at.saturating_add(slot.saturating_mul(size));
                             let usage = usages.get(slot as usize).or(usages.last());
-                            if let (false, Some(&usage)) = (constant, usage) {
+                            if let Some(&usage) = usage {
                                 out.push(PlacedField {
                                     top,
                                     report_id: globals.report_id,
