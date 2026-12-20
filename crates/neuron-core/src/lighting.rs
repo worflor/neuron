@@ -1627,9 +1627,16 @@ impl<'a> Lights<'a> {
         secs: u64,
         stop: impl FnMut() -> bool,
     ) -> anyhow::Result<()> {
+        let mut scratch = crate::pattern::RenderScratch::default();
         self.animate_frames(fps, |now, rate| {
             update_comp(comp);
-            Ok(comp.render_at_time(self.def.rows, self.def.cols, crate::pattern::quantized_time(now, rate)).into())
+            comp.render_into(
+                self.def.rows,
+                self.def.cols,
+                crate::pattern::quantized_time(now, rate),
+                &mut scratch,
+            );
+            Ok(std::sync::Arc::from(scratch.output.as_slice()))
         }, secs, stop)
     }
 
