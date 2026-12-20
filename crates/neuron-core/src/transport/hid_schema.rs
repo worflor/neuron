@@ -76,6 +76,45 @@ impl BitField {
         }
     }
 
+    #[inline]
+    fn payload_mut<'a>(&self, report: &'a mut [u8]) -> Option<&'a mut [u8]> {
+        if self.report_id != 0 {
+            if *report.first()? != self.report_id {
+                return None;
+            }
+            Some(&mut report[1..])
+        } else {
+            Some(report)
+        }
+    }
+
+    /// Pack an unsigned little-endian value (`1..=32` bits) into `report` at this field's bit offset.
+    /// Returns `false` if the report buffer is too short, the Report ID does not match, or `bit_size` is invalid.
+    #[must_use]
+    pub fn write_u32(&self, report: &mut [u8], value: u32) -> bool {
+        let Some(payload) = self.payload_mut(report) else {
+            return false;
+        };
+        write_bits_le(payload, self.bit_offset as usize, self.bit_size, value)
+    }
+
+    /// Pack a signed or unsigned `i32` value into `report` using two's-complement bit representation.
+    #[must_use]
+    pub fn write_i32(&self, report: &mut [u8], value: i32) -> bool {
+        self.write_u32(report, value as u32)
+    }
+
+    /// Clamp `value` to `[logical_min, logical_max]` (when valid) and pack into `report`.
+    #[must_use]
+    pub fn write_clamped(&self, report: &mut [u8], value: i64) -> bool {
+        let v = if self.logical_max >= self.logical_min {
+            value.clamp(self.logical_min, self.logical_max)
+        } else {
+            value
+        };
+        self.write_u32(report, v as u32)
+    }
+
     /// Extract raw unsigned little-endian bits (`1..=32`) with no sign extension.
     /// Use this for unsigned 32-bit fields (e.g. vendor `LampArrayKind` / `LampPurposes`) that
     /// may exceed `i32::MAX`.
@@ -493,9 +532,19 @@ impl CompiledReportMap {
             .filter(move |f| f.parent_usage == parent_usage)
     }
 
-    /// Decode one raw HID input report directly into typed [`DecodedField`]s.
+    /// Exact wire length in bytes (including leading Report ID byte when numbered) for `(kind, report_id)`.
     #[must_use]
-    pub fn decode_input(&self, report: &[u8]) -> Vec<DecodedField> {
+    pub fn wire_report_len(&self, kind: ReportKind, report_id: u8) -> Option<usize> {
+        if self.uses_report_ids && report_id == 0 {
+            return None;
+        }
+        let payload = usize::from(*self.report_bytes.get(&(kind, report_id))?);
+        Some(payload + usize::from(report_id != 0))
+    }
+
+    /// Decode one raw HID report of any [`ReportKind`] into typed [`DecodedField`]s.
+    #[must_use]
+    pub fn decode_report(&self, kind: ReportKind, report: &[u8]) -> Vec<DecodedField> {
         let report_id = if self.uses_report_ids {
             match report.first() {
                 Some(&id) => id,
@@ -504,7 +553,7 @@ impl CompiledReportMap {
         } else {
             0
         };
-        let fields = self.input_fields_for(report_id);
+        let fields = self.fields_for(kind, report_id);
         let mut out = Vec::with_capacity(fields.len());
         for f in fields {
             if let Some(value) = f.extract(report) {
@@ -521,6 +570,90 @@ impl CompiledReportMap {
             }
         }
         out
+    }
+
+    /// Decode one raw HID input report directly into typed [`DecodedField`]s.
+    #[must_use]
+    pub fn decode_input(&self, report: &[u8]) -> Vec<DecodedField> {
+        self.decode_report(ReportKind::Input, report)
+    }
+
+    /// Encode a zero-initialized Output or Feature report for `(kind, report_id)` by packing
+    /// `(usage_page, usage) -> i32` values into their compiled bit positions.
+    ///
+    /// Constant padding fields are skipped. Returns `None` if `(kind, report_id)` is unknown.
+    #[must_use]
+    pub fn encode_report(
+        &self,
+        kind: ReportKind,
+        report_id: u8,
+        values: &[((u16, u16), i32)],
+    ) -> Option<Vec<u8>> {
+        let total_len = self.wire_report_len(kind, report_id)?;
+        let mut buf = vec![0u8; total_len];
+        if report_id != 0 {
+            buf[0] = report_id;
+        }
+        let fields = self.fields_for(kind, report_id);
+        for &((page, usage), val) in values {
+            if let Some(f) = fields
+                .iter()
+                .find(|f| !f.constant && f.usage_page == page && f.usage == usage)
+            {
+                let _ = f.write_i32(&mut buf, val);
+            }
+        }
+        Some(buf)
+    }
+
+    /// Encode a report using unsigned 32-bit values (for unsigned 32-bit usages exceeding `i32::MAX`).
+    #[must_use]
+    pub fn encode_report_u32(
+        &self,
+        kind: ReportKind,
+        report_id: u8,
+        values: &[((u16, u16), u32)],
+    ) -> Option<Vec<u8>> {
+        let total_len = self.wire_report_len(kind, report_id)?;
+        let mut buf = vec![0u8; total_len];
+        if report_id != 0 {
+            buf[0] = report_id;
+        }
+        let fields = self.fields_for(kind, report_id);
+        for &((page, usage), val) in values {
+            if let Some(f) = fields
+                .iter()
+                .find(|f| !f.constant && f.usage_page == page && f.usage == usage)
+            {
+                let _ = f.write_u32(&mut buf, val);
+            }
+        }
+        Some(buf)
+    }
+
+    /// Encode a report while clamping each `i64` value to its descriptor's `[logical_min, logical_max]`.
+    #[must_use]
+    pub fn encode_report_clamped(
+        &self,
+        kind: ReportKind,
+        report_id: u8,
+        values: &[((u16, u16), i64)],
+    ) -> Option<Vec<u8>> {
+        let total_len = self.wire_report_len(kind, report_id)?;
+        let mut buf = vec![0u8; total_len];
+        if report_id != 0 {
+            buf[0] = report_id;
+        }
+        let fields = self.fields_for(kind, report_id);
+        for &((page, usage), val) in values {
+            if let Some(f) = fields
+                .iter()
+                .find(|f| !f.constant && f.usage_page == page && f.usage == usage)
+            {
+                let _ = f.write_clamped(&mut buf, val);
+            }
+        }
+        Some(buf)
     }
 }
 
@@ -732,6 +865,29 @@ fn extract_bits_le(bytes: &[u8], bit_offset: usize, len: u8) -> Option<u32> {
     Some(out)
 }
 
+fn write_bits_le(bytes: &mut [u8], bit_offset: usize, len: u8, value: u32) -> bool {
+    if len == 0 || len > 32 {
+        return false;
+    }
+    let Some(end_bit) = bit_offset.checked_add(usize::from(len)) else {
+        return false;
+    };
+    if end_bit.div_ceil(8) > bytes.len() {
+        return false;
+    }
+    for i in 0..usize::from(len) {
+        let b = bit_offset + i;
+        let bit = ((value >> i) & 1) as u8;
+        let mask = 1u8 << (b % 8);
+        if bit != 0 {
+            bytes[b / 8] |= mask;
+        } else {
+            bytes[b / 8] &= !mask;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -888,4 +1044,107 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn encode_and_decode_haptics_manual_trigger_round_trip() {
+        // USB-IF HUTRR 63 (Page 0x0E) SimpleHapticController Manual Trigger Output report (ID 0x03)
+        // ManualTrigger (0x21, 16-bit), Intensity (0x23, 8-bit 0..=100), RepeatCount (0x24, 8-bit),
+        // RetriggerPeriod (0x25, 16-bit ms), WaveformCutoffTime (0x28, 16-bit ms).
+        let desc: &[u8] = &[
+            0x05, 0x0E, // Usage Page (Haptics)
+            0x09, 0x01, // Usage (Simple Haptic Controller)
+            0xA1, 0x01, // Collection (Application)
+            0x85, 0x03, //   Report ID (3)
+            0x15, 0x00, //   Logical Minimum (0)
+            0x26, 0xFF, 0x7F, // Logical Maximum (32767)
+            0x75, 0x10, //   Report Size (16)
+            0x95, 0x01, //   Report Count (1)
+            0x09, 0x21, //   Usage (Manual Trigger)
+            0x91, 0x02, //   Output (Data, Var, Abs)
+            0x25, 0x64, //   Logical Maximum (100)
+            0x75, 0x08, //   Report Size (8)
+            0x95, 0x02, //   Report Count (2)
+            0x09, 0x23, //   Usage (Intensity)
+            0x09, 0x24, //   Usage (Repeat Count)
+            0x91, 0x02, //   Output (Data, Var, Abs)
+            0x26, 0xFF, 0x7F, // Logical Maximum (32767)
+            0x75, 0x10, //   Report Size (16)
+            0x95, 0x02, //   Report Count (2)
+            0x09, 0x25, //   Usage (Retrigger Period)
+            0x09, 0x28, //   Usage (Waveform Cutoff Time)
+            0x91, 0x02, //   Output (Data, Var, Abs)
+            0xC0, // End Collection
+        ];
+        let map = CompiledReportMap::from_descriptor(desc);
+        assert_eq!(map.wire_report_len(ReportKind::Output, 3), Some(9)); // 1B ID + 8B payload
+        let encoded = map
+            .encode_report_clamped(
+                ReportKind::Output,
+                3,
+                &[
+                    ((0x0E, 0x21), 3),    // Ordinal 3 (Click)
+                    ((0x0E, 0x23), 150),  // Clamped to 100
+                    ((0x0E, 0x24), 2),    // 2 repeats
+                    ((0x0E, 0x25), 50),   // 50 ms
+                    ((0x0E, 0x28), 1000), // 1000 ms cutoff
+                ],
+            )
+            .expect("haptics report encoded");
+        assert_eq!(encoded, vec![0x03, 0x03, 0x00, 100, 2, 50, 0, 0xE8, 0x03]);
+        let decoded = map.decode_report(ReportKind::Output, &encoded);
+        assert_eq!(decoded.len(), 5);
+        assert_eq!(decoded[0].value, 3);
+        assert_eq!(decoded[1].value, 100);
+        assert_eq!(decoded[2].value, 2);
+        assert_eq!(decoded[3].value, 50);
+        assert_eq!(decoded[4].value, 1000);
+    }
+
+    #[test]
+    fn write_bits_le_unaligned_signed_and_unsigned_round_trip() {
+        // Non-byte-aligned 12-bit signed field at bit_offset 3 + 5-bit unsigned at bit_offset 15
+        let f_signed = BitField {
+            kind: ReportKind::Output,
+            report_id: 0,
+            bit_offset: 3,
+            bit_size: 12,
+            usage_page: 0x01,
+            usage: 0x30,
+            logical_min: -2048,
+            logical_max: 2047,
+            physical_min: 0,
+            physical_max: 0,
+            unit_exponent: 0,
+            unit: 0,
+            signed: true,
+            relative: false,
+            constant: false,
+            variable: true,
+            collection_type: 1,
+            null_state: false,
+            top_usage: (0x01, 0x05),
+            parent_usage: (0x01, 0x05),
+        };
+        let f_unsigned = BitField {
+            bit_offset: 15,
+            bit_size: 5,
+            usage: 0x31,
+            logical_min: 0,
+            logical_max: 31,
+            signed: false,
+            ..f_signed
+        };
+        let mut buf = [0u8; 3];
+        assert!(f_signed.write_i32(&mut buf, -1337));
+        assert!(f_unsigned.write_u32(&mut buf, 27));
+        assert_eq!(f_signed.extract(&buf), Some(-1337));
+        assert_eq!(f_unsigned.extract_u32(&buf), Some(27));
+        // Overwriting f_unsigned must not clobber f_signed
+        assert!(f_unsigned.write_u32(&mut buf, 0));
+        assert_eq!(f_signed.extract(&buf), Some(-1337));
+        assert_eq!(f_unsigned.extract_u32(&buf), Some(0));
+        // Truncated buffer must fail closed
+        let mut short = [0u8; 2];
+        assert!(!f_unsigned.write_u32(&mut short, 1));
+    }
 }
