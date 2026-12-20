@@ -224,7 +224,7 @@ pub fn signal() -> Option<Signal> {
     if crate::pattern::may_start_provider() {
         LAST_ACCESS_MS.store(now_ms(), Ordering::Relaxed);
     }
-    LIVE.load(Ordering::Relaxed).then(|| {
+    LIVE.load(Ordering::Acquire).then(|| {
         let mut levels = [0f32; REGIONS];
         for (l, bits) in levels.iter_mut().zip(LEVEL_BITS.iter()) {
             *l = f32::from_bits(bits.load(Ordering::Relaxed));
@@ -251,7 +251,7 @@ fn publish(sig: Signal, live: bool) {
     }
     TONE_BITS.store(sig.tone.to_bits(), Ordering::Relaxed);
     ONSET_BITS.store(sig.onset.to_bits(), Ordering::Relaxed);
-    LIVE.store(live, Ordering::Relaxed);
+    LIVE.store(live, Ordering::Release);
 }
 
 /// The analyser loop — PLATFORM-NEUTRAL. Drain PCM through the [`Sampler`] seam, decimate toward
@@ -616,7 +616,7 @@ fn analyze(ring: &[f32], rate: u32, dt: f32, st: &mut Loudness) -> Signal {
     let dbs = tilted_band_dbs(ring, rate, &mut st.scratch);
     let max_db = dbs.iter().copied().fold(f32::MIN, f32::max);
     let live_signal = max_db >= GATE_DB;
-    let dt = dt.max(0.0);
+    let dt = if dt.is_finite() { dt.clamp(0.0, 1.0) } else { 0.0 };
 
     let mut region_energy = [0f32; REGIONS];
     let mut inst_band_e = [0f32; BANDS];
@@ -659,15 +659,31 @@ fn analyze(ring: &[f32], rate: u32, dt: f32, st: &mut Loudness) -> Signal {
     // of its 8-band region's sum). Dead bands drain cleanly to 0 without amplifying noise.
     let kb = 1.0 - (-dt / BAND_INTEG_TAU_S).exp();
     let mix_ceil = st.chans[0].agc.ceil_db;
+    let c_bass = st.chans[1].agc.ceil_db;
+    let c_mids = st.chans[2].agc.ceil_db;
+    let c_high = st.chans[3].agc.ceil_db;
     let mut bands = [0f32; BANDS];
     for i in 0..BANDS {
         st.band_energy[i] += (inst_band_e[i] - st.band_energy[i]) * kb;
-        if st.band_energy[i] < 1e-11 {
+        if !st.band_energy[i].is_finite() || st.band_energy[i] < 1e-11 {
             st.band_energy[i] = 0.0;
             continue;
         }
-        let region_idx = if i < 8 { 1 } else if i < 16 { 2 } else { 3 };
-        let band_ceil = (st.chans[region_idx].agc.ceil_db.max(mix_ceil - 10.0) - 4.0).max(AGC_MIN_CEIL_DB);
+        // Smoothly interpolate parent region AGC ceilings across band centers (3.5, 11.5, 19.5)
+        // so there is no stepped visual ledge at the 7->8 or 15->16 boundaries.
+        let pos = i as f32;
+        let reg_ceil = if pos <= 3.5 {
+            c_bass
+        } else if pos <= 11.5 {
+            let t = (pos - 3.5) / 8.0;
+            c_bass + (c_mids - c_bass) * t
+        } else if pos <= 19.5 {
+            let t = (pos - 11.5) / 8.0;
+            c_mids + (c_high - c_mids) * t
+        } else {
+            c_high
+        };
+        let band_ceil = (reg_ceil.max(mix_ceil - 10.0) - 4.0).max(AGC_MIN_CEIL_DB);
         let db = 10.0 * st.band_energy[i].log10();
         bands[i] = ((db - (band_ceil - (RANGE_DB + 6.0))) / (RANGE_DB + 6.0)).clamp(0.0, 1.0);
     }
@@ -676,10 +692,13 @@ fn analyze(ring: &[f32], rate: u32, dt: f32, st: &mut Loudness) -> Signal {
     let avg_flux = flux / 16.0;
     let ke = 1.0 - (-dt / ONSET_EMA_TAU_S).exp();
     st.onset_ema += (avg_flux - st.onset_ema) * ke;
+    if !st.onset_ema.is_finite() || st.onset_ema < 1e-6 {
+        st.onset_ema = 0.0;
+    }
     let excess = (avg_flux - st.onset_ema * 1.35 - 1.5).max(0.0);
     let trig = (excess / 12.0).clamp(0.0, 1.0);
     st.onset = (st.onset * (-ONSET_DECAY_PER_S * dt).exp()).max(trig);
-    if !live_signal && st.onset < 1e-3 {
+    if !st.onset.is_finite() || st.onset < 1e-4 {
         st.onset = 0.0;
     }
 
