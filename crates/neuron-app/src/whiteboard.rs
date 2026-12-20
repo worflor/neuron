@@ -538,7 +538,11 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
             match taps {
                 // a single tap: PING here in laser mode (the presenter's "look"), else UNDO
                 1 if laser => {
-                    let pc = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pen.color;
+                    let pc = {
+                        let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        st.veiled = false; // Cmd::Ping forces visible = true on canvas_thread
+                        st.pen.color
+                    };
                     let _ = tx.send(Cmd::Ping(last_tap.0, last_tap.1, PingKind::Here, pc));
                 }
                 1 => {
@@ -1469,6 +1473,7 @@ mod imp {
                                     }
                                 }
                                 redo.clear(); // moving the selection is a fresh edit
+                                visible = true;
                                 full = true;
                             }
                         }
@@ -3668,6 +3673,7 @@ mod palette {
                     Some(PCmd::SessionEnded) => {
                         ShowWindow(hwnd, SW_HIDE);
                         visible = false;
+                        hover = None;
                         ctx = None;
                         continue;
                     }
@@ -3884,6 +3890,7 @@ mod palette {
                         ShowWindow(hwnd, SW_HIDE);
                         visible = false;
                         closing = false;
+                        hover = None;
                         sca = 255;
                         continue;
                     }
@@ -3894,6 +3901,7 @@ mod palette {
                     if sca == 0 {
                         ShowWindow(hwnd, SW_HIDE);
                         visible = false;
+                        hover = None;
                         sca = 255;
                         continue;
                     }
@@ -4082,6 +4090,8 @@ mod palette {
                         Item::Preset(i) => {
                             st.presets.get(*i).is_some_and(|p| *p == st.pen)
                         }
+                        Item::Veil => st.veiled,
+                        Item::Laser => st.laser,
                         Item::Pin => pinned,
                         _ => false,
                     };
@@ -4128,7 +4138,13 @@ mod palette {
                                 DeleteObject(dot.cast());
                                 SelectObject(dc, small.cast());
                                 SetTextColor(dc, rgb(0x9aa1ac));
-                                let init = &p.brush.name()[..1];
+                                let init = match p.brush {
+                                    super::Brush::Marker => "m",
+                                    super::Brush::Highlighter => "h",
+                                    super::Brush::Crayon => "cr",
+                                    super::Brush::Chalk => "ch",
+                                    super::Brush::DirectedIntent => "i",
+                                };
                                 let wide: Vec<u16> = init.encode_utf16().collect();
                                 TextOutW(
                                     dc,
@@ -4283,26 +4299,26 @@ mod palette {
                         let brush = BRUSHES[*i % BRUSHES.len()];
                         let cy = i32::midpoint(r.top, r.bottom);
                         let rad = 4.5f32;
+                        // ICHOR preview uses the REAL material (swatch = accent); analytic
+                        // surface normal from the preview spine. Built once per cell.
+                        let material_mat = if brush == super::Brush::DirectedIntent {
+                            let mut m = crate::weave::live_material();
+                            let pc = st.pen.color;
+                            m.accent = (
+                                ((pc >> 16) & 0xFF) as f32 / 255.0,
+                                ((pc >> 8) & 0xFF) as f32 / 255.0,
+                                (pc & 0xFF) as f32 / 255.0,
+                            );
+                            m.accent_hue = crate::weave::hue_u32(pc);
+                            Some(m)
+                        } else {
+                            None
+                        };
                         for xx in (r.left + 4)..(r.right - 4) {
                             let s = (xx - r.left - 4) as f32 * 3.0; // stretched longitude
                             let spine = cy as f32 + 3.0 * ((xx as f32) * 0.22).sin();
                             let y0 = (spine - 9.0) as i32;
                             let y1 = (spine + 9.0) as i32;
-                            // ICHOR preview uses the REAL material (swatch = accent); analytic
-                            // surface normal from the preview spine. Built once per cell.
-                            let material_mat = if brush == super::Brush::DirectedIntent {
-                                let mut m = crate::weave::live_material();
-                                let pc = st.pen.color;
-                                m.accent = (
-                                    ((pc >> 16) & 0xFF) as f32 / 255.0,
-                                    ((pc >> 8) & 0xFF) as f32 / 255.0,
-                                    (pc & 0xFF) as f32 / 255.0,
-                                );
-                                m.accent_hue = crate::weave::hue_u32(pc);
-                                Some(m)
-                            } else {
-                                None
-                            };
                             for yy in y0.max(0)..=y1.min(H - 1) {
                                 let d = (yy as f32 - spine).abs();
                                 let (c, a) = match &material_mat {

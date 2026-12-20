@@ -5995,10 +5995,17 @@ pub fn install(app: &AppWindow) -> SharedRt {
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
         app.global::<State>().on_try_whiteboard(move || {
+            let closing = crate::whiteboard::active();
             crate::beacon::request_instrument(2);
             if let Some(app) = w.upgrade() {
-                app.global::<State>()
-                    .set_status_line("whiteboard opening \u{2014} hold your trigger to ink \u{00b7} esc closes (ink stays)".into());
+                app.global::<State>().set_status_line(
+                    if closing {
+                        "whiteboard closing \u{2014} ink stays until you clear it"
+                    } else {
+                        "whiteboard opening \u{2014} hold your trigger to ink \u{00b7} esc closes (ink stays)"
+                    }
+                    .into(),
+                );
             }
         });
     });
