@@ -3608,7 +3608,7 @@ pub(crate) mod win {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, GetRawInputDeviceInfoW, RegisterRawInputDevices, HRAWINPUT, RAWINPUT,
-        RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDI_DEVICENAME, RIDI_PREPARSEDDATA,
+        RAWINPUTDEVICE, RAWINPUTHEADER, RAWKEYBOARD, RAWMOUSE, RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDI_DEVICENAME, RIDI_PREPARSEDDATA,
         RID_INPUT, RIM_TYPEHID, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -4135,13 +4135,13 @@ pub(crate) mod win {
                                 header,
                             );
                             if got != u32::MAX && got >= header {
-                                // Use read_unaligned on the 1-byte-aligned Vec<u8> buffer before
-                                // checking subtype payload sizes.
+                                // Use read_unaligned on the 1-byte-aligned Vec<u8> buffer and
+                                // never form a &RAWINPUT reference to unaligned bytes.
                                 let ri_hdr = std::ptr::read_unaligned(
                                     buf.as_ptr().cast::<RAWINPUTHEADER>(),
                                 );
                                 let hdev = ri_hdr.hDevice as isize;
-                                let ri = &*buf.as_ptr().cast::<RAWINPUT>();
+                                let data_off = std::mem::offset_of!(RAWINPUT, data);
                                 match ri_hdr.dwType {
                                     // ── ANY HID device: gamepad, multi-button mouse, the headset knob,
                                     // an oddball controller. No vendor filter, every probed page decoded.
@@ -4171,20 +4171,16 @@ pub(crate) mod win {
                                         if raw_off.checked_add(n).is_none_or(|end| end > got as usize) {
                                             break 'hid;
                                         }
+                                        let raw_slice = &buf[raw_off..raw_off + n];
                                         if dbg {
-                                            let bytes = std::slice::from_raw_parts(
-                                                ri.data.hid.bRawData.as_ptr(),
-                                                n.min(16),
-                                            );
-                                            let hex: String =
-                                                bytes.iter().map(|b| format!("{b:02X} ")).collect();
+                                            let hex: String = raw_slice
+                                                .iter()
+                                                .take(16)
+                                                .map(|b| format!("{b:02X} "))
+                                                .collect();
                                             eprintln!("    [dbg] HID ev {n}B  {hex}  dev={path}");
                                         }
-                                        let mut report = std::slice::from_raw_parts(
-                                            ri.data.hid.bRawData.as_ptr(),
-                                            n,
-                                        )
-                                        .to_vec();
+                                        let mut report = raw_slice.to_vec();
                                         // An XInput-compatible HID shadow ("IG_" in its path) is
                                         // withheld from background Raw Input, and GameInput serves
                                         // it; so does any pad GameInput already delivers.
@@ -4268,7 +4264,12 @@ pub(crate) mod win {
                                     // never the VKey) → a HID 0x07 usage, and emit the device's full
                                     // currently-down set (the edge detector diffs snapshots).
                                     RIM_TYPEKEYBOARD => {
-                                        let kb = &ri.data.keyboard;
+                                        if (got as usize) < data_off + std::mem::size_of::<RAWKEYBOARD>() {
+                                            continue;
+                                        }
+                                        let kb = std::ptr::read_unaligned(
+                                            buf.as_ptr().add(data_off).cast::<RAWKEYBOARD>(),
+                                        );
                                         // skip Windows' synthetic shim events (key-overrun / the fake
                                         // shift injected around the numpad) — no real key behind them —
                                         // and neuron's own action output, which is never a trigger.
@@ -4354,14 +4355,18 @@ pub(crate) mod win {
                                     // ── ANY mouse: the 5 standard buttons (L/R/M + 2 side) as Button-page
                                     // usages, same down-set snapshot model as the keyboard.
                                     RIM_TYPEMOUSE => {
-                                        let flags =
-                                            ri.data.mouse.Anonymous.Anonymous.usButtonFlags;
-                                        let button_data =
-                                            ri.data.mouse.Anonymous.Anonymous.usButtonData;
+                                        if (got as usize) < data_off + std::mem::size_of::<RAWMOUSE>() {
+                                            continue;
+                                        }
+                                        let mouse = std::ptr::read_unaligned(
+                                            buf.as_ptr().add(data_off).cast::<RAWMOUSE>(),
+                                        );
+                                        let flags = mouse.Anonymous.Anonymous.usButtonFlags;
+                                        let button_data = mouse.Anonymous.Anonymous.usButtonData;
                                         if super::raw_mouse_tap_active() {
                                             super::publish_raw_mouse(super::RawMouseSample {
-                                                dx: ri.data.mouse.lLastX,
-                                                dy: ri.data.mouse.lLastY,
+                                                dx: mouse.lLastX,
+                                                dy: mouse.lLastY,
                                                 button_flags: flags,
                                                 button_data,
                                                 time_ms: msg.time,
