@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: LicenseRef-WLCSL-1.0
+// See ../LICENSE.md.
+
 //! Numerically stable AR(2) root solving and Schur/reflection-coordinate blending.
 //!
 //! For the monic characteristic polynomial `λ² - k·λ + g = 0` of a complex AR(2)
