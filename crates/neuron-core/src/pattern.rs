@@ -3317,7 +3317,10 @@ pub struct Meter {
     region_bars: [f32; crate::audio_spectrum::REGIONS],
     peak_val: [f32; crate::audio_spectrum::BANDS],
     peak_hold: [f32; crate::audio_spectrum::BANDS],
+    peak_vel: [f32; crate::audio_spectrum::BANDS],
     onset_bar: f32,
+    prev_onset: f32,
+    pulse_rings: [(f32, f32); 2],
     last_t: f32,
     // load-meter breathe PHASE (integrated per-instance). The breathe rate rises with CPU, so the old
     // `t * rate` form rescaled the WHOLE accrued phase every time load moved — a strobe proportional to
@@ -3338,7 +3341,10 @@ impl Default for Meter {
             region_bars: [0.0; crate::audio_spectrum::REGIONS],
             peak_val: [0.0; crate::audio_spectrum::BANDS],
             peak_hold: [0.0; crate::audio_spectrum::BANDS],
+            peak_vel: [0.0; crate::audio_spectrum::BANDS],
             onset_bar: 0.0,
+            prev_onset: 0.0,
+            pulse_rings: [(0.0, 0.0); 2],
             last_t: 0.0,
             breath_phase: 0.0,
         }
@@ -3395,15 +3401,30 @@ impl Pattern for Meter {
                 for (cur, &tgt) in self.region_bars.iter_mut().zip(sig.levels.iter()) {
                     *cur = meter_step_bar(*cur, tgt.clamp(0.0, 1.0), dt, spd);
                 }
-                step_audio_bands(&mut self.band_bars, &mut self.peak_val, &mut self.peak_hold, &sig.bands, dt, spd);
-                self.onset_bar = (self.onset_bar * (-10.0 * spd * dt).exp()).max(sig.onset.clamp(0.0, 1.0));
+                let raw_onset = if sig.onset.is_finite() { sig.onset.clamp(0.0, 1.0) } else { 0.0 };
+                step_audio_bands(
+                    &mut self.band_bars,
+                    &mut self.peak_val,
+                    &mut self.peak_hold,
+                    &mut self.peak_vel,
+                    &sig.bands,
+                    dt,
+                    spd,
+                );
+                step_pulse_rings(&mut self.pulse_rings, &mut self.prev_onset, raw_onset, dt, spd);
+                self.onset_bar = (self.onset_bar * (-10.0 * spd * dt).exp()).max(raw_onset);
+                if self.onset_bar < 1e-3 {
+                    self.onset_bar = 0.0;
+                }
 
                 Field::Scalar(render_audio_meter(
                     self.mode,
                     self.peaks,
+                    self.focus,
                     &self.band_bars,
                     &self.peak_val,
                     &self.region_bars,
+                    &self.pulse_rings,
                     self.bar,
                     sig.tone,
                     self.onset_bar,
@@ -3424,8 +3445,10 @@ impl Pattern for Meter {
                 // breathe: the rate rises with CPU, so we INTEGRATE rate·dt into a wrapped phase (never
                 // `t * rate`, which would slew the whole accrued phase on every load change). dt from the
                 // shared render clock (0.25 cap absorbs pauses / a 6fps board's 167ms frame).
-                let dt = (t - self.last_t).clamp(0.0, 0.25);
-                self.last_t = t;
+                let dt = if t.is_finite() && self.last_t.is_finite() { (t - self.last_t).clamp(0.0, 0.25) } else { 0.0 };
+                if t.is_finite() {
+                    self.last_t = t;
+                }
                 let rate = (0.4 + 2.0 * cpu.clamp(0.0, 1.0)) * spd;
                 self.breath_phase = (self.breath_phase + rate * dt).rem_euclid(1.0);
                 let breath = (0.85 + 0.15 * crate::effects::breathe_shape(self.breath_phase * TAU)).clamp(0.0, 1.0);
@@ -3444,6 +3467,8 @@ const BAR_RELEASE: f32 = 5.0; // 1/s — sink rate toward a quieter level
 /// One ballistic step for the meter level: fast attack toward a louder target, slow release toward
 /// a quieter one, dt- and speed-scaled via an exponential approach (frame-rate-independent).
 fn meter_step_bar(h: f32, target: f32, dt: f32, speed: f32) -> f32 {
+    let target = if target.is_finite() { target.clamp(0.0, 1.0) } else { 0.0 };
+    let h = if h.is_finite() { h.clamp(0.0, 1.0) } else { 0.0 };
     let rate = if target > h { BAR_ATTACK } else { BAR_RELEASE };
     let a = 1.0 - (-rate * speed * dt.max(0.0)).exp();
     (h + (target - h) * a).clamp(0.0, 1.0)
@@ -3457,38 +3482,106 @@ fn paint_audio_tint(tone: f32, level: f32, n: usize) -> Vec<Cell> {
     vec![Cell::new(tone.clamp(0.0, 1.0), level.clamp(0.0, 1.0)); n]
 }
 
-const PEAK_HOLD_SECS: f32 = 0.45;
-const PEAK_FALL_PER_SEC: f32 = 1.45;
+const PEAK_HOLD_SECS: f32 = 0.38;
+const PEAK_GRAVITY: f32 = 3.2;
+const PEAK_MAX_VEL: f32 = 2.8;
 
-/// Advance per-band ballistics and floating peak-hold caps (dt- and speed-scaled).
+const PULSE_SPEED: f32 = 2.6;
+const PULSE_RING_W: f32 = 0.28;
+const PULSE_DECAY: f32 = 3.6;
+const PULSE_RETRIG: f32 = 0.20;
+
+/// Advance per-band ballistics and gravity-accelerated peak-hold caps (dt- and speed-scaled).
 fn step_audio_bands(
     bars: &mut [f32; crate::audio_spectrum::BANDS],
     peaks: &mut [f32; crate::audio_spectrum::BANDS],
     holds: &mut [f32; crate::audio_spectrum::BANDS],
+    vels: &mut [f32; crate::audio_spectrum::BANDS],
     targets: &[f32; crate::audio_spectrum::BANDS],
     dt: f32,
     speed: f32,
 ) {
     for i in 0..crate::audio_spectrum::BANDS {
-        let v = meter_step_bar(bars[i], targets[i].clamp(0.0, 1.0), dt, speed);
+        let v = meter_step_bar(bars[i], targets[i], dt, speed);
         bars[i] = v;
         if v >= peaks[i] {
             peaks[i] = v;
             holds[i] = PEAK_HOLD_SECS;
+            vels[i] = 0.0;
         } else if holds[i] >= dt {
             holds[i] -= dt;
+            vels[i] = 0.0;
         } else {
             let fall_dt = dt - holds[i];
             holds[i] = 0.0;
-            peaks[i] = (peaks[i] - PEAK_FALL_PER_SEC * speed * fall_dt).max(v);
+            vels[i] = (vels[i] + PEAK_GRAVITY * speed * fall_dt).min(PEAK_MAX_VEL);
+            let next = peaks[i] - vels[i] * speed * fall_dt;
+            if next <= v {
+                peaks[i] = v;
+                vels[i] = 0.0;
+            } else {
+                peaks[i] = next;
+            }
         }
     }
 }
 
+/// Advance the 2-slot outward-traveling ring wavefront pool triggered by onset rising edges.
+fn step_pulse_rings(
+    rings: &mut [(f32, f32); 2],
+    prev_onset: &mut f32,
+    onset: f32,
+    dt: f32,
+    speed: f32,
+) {
+    if onset > *prev_onset + PULSE_RETRIG && onset > 0.26 {
+        let slot = if rings[0].1 <= rings[1].1 { 0 } else { 1 };
+        rings[slot] = (0.0, onset);
+    }
+    *prev_onset = onset;
+    let decay = (-PULSE_DECAY * speed * dt).exp();
+    for ring in rings.iter_mut() {
+        if ring.1 <= 0.0 {
+            continue;
+        }
+        ring.0 += PULSE_SPEED * speed * dt;
+        ring.1 *= decay;
+        if ring.1 < 0.015 || ring.0 > 1.85 {
+            *ring = (0.0, 0.0);
+        }
+    }
+}
+
+/// Perceptual register spotlight for the `focus` knob (`auto`/`bass`/`mids`/`highs`) so `focus`
+/// meaningfully shapes `eq`, `mirror`, and `bands` rather than sitting idle outside `tint`.
+fn focus_gain(focus: u8, u: f32) -> f32 {
+    let center = match focus {
+        1 => 0.12, // bass
+        2 => 0.50, // mids
+        3 => 0.86, // highs
+        _ => return 1.0,
+    };
+    (0.42 + 0.78 * (-((u - center) / 0.28).powi(2)).exp()).min(1.18)
+}
+
+/// Light 3-tap lateral smoothing (`[0.12, 0.76, 0.12]`) to glue sparse low-Hz FFT bins without
+/// blurring crisp bar silhouettes on a 22-column keyboard.
+fn smooth_bands(src: &[f32; crate::audio_spectrum::BANDS]) -> [f32; crate::audio_spectrum::BANDS] {
+    let mut out = [0.0f32; crate::audio_spectrum::BANDS];
+    for i in 0..crate::audio_spectrum::BANDS {
+        let l = src[i.saturating_sub(1)];
+        let c = src[i];
+        let r = src[(i + 1).min(crate::audio_spectrum::BANDS - 1)];
+        out[i] = l * 0.12 + c * 0.76 + r * 0.12;
+    }
+    out
+}
+
 /// Linearly resample a 24-band array at normalized position `u` in `0.0..=1.0`.
 fn sample_band(arr: &[f32; crate::audio_spectrum::BANDS], u: f32) -> f32 {
+    let u = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.0 };
     let max_idx = (crate::audio_spectrum::BANDS - 1) as f32;
-    let pos = u.clamp(0.0, 1.0) * max_idx;
+    let pos = u * max_idx;
     let lo = (pos.floor() as usize).min(crate::audio_spectrum::BANDS - 1);
     let hi = (lo + 1).min(crate::audio_spectrum::BANDS - 1);
     let frac = pos - lo as f32;
@@ -3505,9 +3598,10 @@ fn synthetic_audio_preview(rt: f32, source: u8, focus: u8) -> crate::audio_spect
     let kick_env = (-beat_p * 8.5).exp();
     let snare_env = (-snare_p * 11.0).exp();
     let hat_env = (-hat_p * 16.0).exp();
+    let kick_pos = 0.10 + 0.04 * (rt * 0.9).sin();
     for (i, slot) in bands.iter_mut().enumerate() {
         let u = i as f32 / (crate::audio_spectrum::BANDS - 1) as f32;
-        let kick = kick_env * (-((u - 0.10) / 0.16).powi(2)).exp();
+        let kick = kick_env * (-((u - kick_pos) / 0.16).powi(2)).exp();
         let snare = snare_env * (-((u - 0.44) / 0.22).powi(2)).exp() * 0.85;
         let hat = hat_env * (-((u - 0.84) / 0.14).powi(2)).exp() * 0.78;
         let pad = (0.16 + 0.12 * (rt * 1.7 + u * 5.0).sin()) * (-((u - 0.5) / 0.36).powi(2)).exp();
@@ -3536,26 +3630,31 @@ fn synthetic_audio_preview(rt: f32, source: u8, focus: u8) -> crate::audio_spect
 }
 
 /// Pure audio-meter renderer supporting 5 sub-modes (`eq`, `mirror`, `bands`, `pulse`, `tint`)
-/// with graceful 1D strip and 1-zone mouse fallbacks. Empty cells above EQ bars emit `intensity = 0`
-/// so the pattern composites cleanly as a layered effect over any base layer.
+/// with graceful 1D strip and 1-zone mouse fallbacks. Empty cells above bars and between pulse
+/// wavefronts emit `intensity = 0.0` so every mode composites cleanly over a base layer.
 #[allow(clippy::too_many_arguments)]
 fn render_audio_meter(
     mode: u8,
     peaks: bool,
+    focus: u8,
     bands: &[f32; crate::audio_spectrum::BANDS],
     peak_val: &[f32; crate::audio_spectrum::BANDS],
     regions: &[f32; crate::audio_spectrum::REGIONS],
+    pulse_rings: &[(f32, f32); 2],
     bar: f32,
     tone: f32,
     onset: f32,
     r: usize,
     c: usize,
 ) -> Vec<Cell> {
+    if r == 0 || c == 0 {
+        return Vec::new();
+    }
     let n = r * c;
     // 1-zone mouse / logo: spatial modes degrade cleanly to onset-boosted tint.
-    if r <= 1 && c <= 1 {
+    if r == 1 && c == 1 {
         let boosted = if mode == 3 {
-            (bar * 0.65 + onset * 0.55).clamp(0.0, 1.0)
+            (bar * 0.55 + onset * 0.65).clamp(0.0, 1.0)
         } else {
             (bar * 0.85 + onset * 0.25).clamp(0.0, 1.0)
         };
@@ -3566,58 +3665,101 @@ fn render_audio_meter(
         // 0 = eq (left→right 45Hz..16kHz), 1 = mirror (center-out bass→highs)
         0 | 1 => {
             let mut cells = vec![Cell::new(0.0, 0.0); n];
+            let smoothed = smooth_bands(bands);
             let mirror = mode == 1;
-            let denom = (c - 1).max(1) as f32;
-            let mid = denom * 0.5;
+            let denom = c.saturating_sub(1).max(1) as f32;
+            let mid = c.saturating_sub(1) as f32 * 0.5;
+            let row_denom = r.saturating_sub(1).max(1) as f32;
             for x in 0..c {
-                let u = if mirror && mid > 0.0 {
-                    ((x as f32 - mid).abs() / mid).clamp(0.0, 1.0)
+                let u = if mirror {
+                    if mid > 0.0 {
+                        ((x as f32 - mid).abs() / mid).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
                 } else {
                     x as f32 / denom
                 };
-                let level = sample_band(bands, u).clamp(0.0, 1.0);
+                let gain = focus_gain(focus, u);
+                let raw_level = (sample_band(&smoothed, u) * gain).clamp(0.0, 1.0);
+                // Perceptual power lift makes quiet passages read cleanly on 6 rows while keeping 0.0 exact.
+                let level = if raw_level > 0.0 { raw_level.powf(0.82) } else { 0.0 };
                 if r == 1 {
-                    // 1D strip: horizontal band brightness.
                     cells[x] = Cell::new(u, level);
                     continue;
                 }
                 let bar_h = level * r as f32;
-                let pk = sample_band(peak_val, u).clamp(0.0, 1.0);
+                let pk_raw = (sample_band(peak_val, u) * gain).clamp(0.0, 1.0);
+                let pk = if pk_raw > 0.0 { pk_raw.powf(0.82) } else { 0.0 };
                 let peak_row = ((pk * r as f32).floor() as usize).min(r - 1);
+                let cap_fade = (((pk - level).max(0.0) - 0.03) / 0.14).clamp(0.0, 1.0);
+                let cap_u = (u * 0.55 + 0.45).clamp(0.0, 1.0);
                 for y in 0..r {
                     let from_bottom = (r - 1) - y;
                     let fill = (bar_h - from_bottom as f32).clamp(0.0, 1.0);
-                    if peaks && pk > 0.06 && from_bottom == peak_row && fill < 0.85 {
-                        cells[y * c + x] = Cell::new(1.0, 0.95);
-                    } else if fill > 0.0 {
-                        cells[y * c + x] = Cell::new(u, fill);
+                    let row_n = from_bottom as f32 / row_denom;
+                    // Grounded base, luminous crest + subtle hot-tip hue shift.
+                    let bar_int = fill * (0.82 + 0.18 * row_n);
+                    let cap_int = if peaks && pk > 0.06 && from_bottom == peak_row {
+                        cap_fade * 0.95
+                    } else {
+                        0.0
+                    };
+                    if cap_int > bar_int {
+                        cells[y * c + x] = Cell::new(cap_u, cap_int);
+                    } else if bar_int > 0.0 {
+                        let cell_u = (u + 0.14 * row_n * level).clamp(0.0, 1.0);
+                        cells[y * c + x] = Cell::new(cell_u, bar_int);
                     }
                 }
             }
             cells
         }
-        // 2 = bands: 3 horizontal zones (bass left, mids center, highs right)
+        // 2 = bands: feathered 3-zone crossfade (bass / mids / highs) + vertical energy sculpt
         2 => {
             let mut cells = vec![Cell::new(0.0, 0.0); n];
+            let (mut r1, mut r2, mut r3) = (
+                regions[1].clamp(0.0, 1.0),
+                regions[2].clamp(0.0, 1.0),
+                regions[3].clamp(0.0, 1.0),
+            );
+            match focus {
+                1 => { r1 = (r1 * 1.15).min(1.0); r2 *= 0.45; r3 *= 0.45; }
+                2 => { r1 *= 0.45; r2 = (r2 * 1.15).min(1.0); r3 *= 0.45; }
+                3 => { r1 *= 0.45; r2 *= 0.45; r3 = (r3 * 1.15).min(1.0); }
+                _ => {}
+            }
+            let x_denom = c.saturating_sub(1).max(1) as f32;
+            let y_denom = r.saturating_sub(1).max(1) as f32;
             for x in 0..c {
-                let zone = (x * 3) / c;
-                let (reg_idx, u) = match zone {
-                    0 => (1, 0.12),
-                    1 => (2, 0.50),
-                    _ => (3, 0.88),
-                };
-                let intensity = regions[reg_idx].clamp(0.0, 1.0);
+                let xn = x as f32 / x_denom;
+                let wb = (-((xn - 0.16) / 0.24).powi(2)).exp();
+                let wm = (-((xn - 0.50) / 0.24).powi(2)).exp();
+                let wh = (-((xn - 0.84) / 0.24).powi(2)).exp();
+                let wsum = (wb + wm + wh).max(1e-6);
+                let (wb, wm, wh) = (wb / wsum, wm / wsum, wh / wsum);
+                let zone_level = (wb * r1 + wm * r2 + wh * r3).clamp(0.0, 1.0);
+                let zone_u = (wb * 0.12 + wm * 0.50 + wh * 0.88).clamp(0.0, 1.0);
                 for y in 0..r {
-                    cells[y * c + x] = Cell::new(u, intensity);
+                    let yn = (r - 1 - y) as f32 / y_denom;
+                    let v_env = if r > 1 {
+                        ((zone_level * 1.25 - yn * 0.65) / 0.55).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let intensity = (zone_level * (0.45 + 0.55 * v_env)).clamp(0.0, 1.0);
+                    if intensity > 0.0 {
+                        cells[y * c + x] = Cell::new(zone_u, intensity);
+                    }
                 }
             }
             cells
         }
-        // 3 = pulse: center-out beat-onset punch + quiet ambient floor
+        // 3 = pulse: outward-traveling onset ring wavefronts + tight center kick punch; exact 0.0 at silence
         3 => {
             let mut cells = vec![Cell::new(0.0, 0.0); n];
-            let cx = (c - 1) as f32 * 0.5;
-            let cy = (r - 1) as f32 * 0.5;
+            let cx = c.saturating_sub(1) as f32 * 0.5;
+            let cy = r.saturating_sub(1) as f32 * 0.5;
             let rx = cx.max(1.0);
             let ry = cy.max(1.0);
             let col_u = (tone * 0.72 + onset * 0.28).clamp(0.0, 1.0);
@@ -3626,8 +3768,18 @@ fn render_audio_meter(
                     let dx = (x as f32 - cx) / rx;
                     let dy = (y as f32 - cy) / ry;
                     let dist = (dx * dx + dy * dy).sqrt();
-                    let wave = (onset * (1.15 - dist * 0.55) + bar * 0.45).clamp(0.0, 1.0);
-                    cells[y * c + x] = Cell::new(col_u, wave);
+                    let ring_sum = pulse_rings.iter().fold(0.0f32, |acc, &(rr, amp)| {
+                        if amp <= 0.0 {
+                            return acc;
+                        }
+                        let d = (dist - rr) / PULSE_RING_W;
+                        acc.max(amp * (-d * d).exp())
+                    });
+                    let core = onset * (-dist * dist * 2.2).exp() * 0.65;
+                    let wave = (ring_sum + core).clamp(0.0, 1.0);
+                    if wave > 0.0 {
+                        cells[y * c + x] = Cell::new(col_u, wave);
+                    }
                 }
             }
             cells
@@ -6888,47 +7040,65 @@ mod render_facade_contract_tests {
         bands[1] = 0.85;
         let peaks = bands;
         let regions = [0.6, 0.9, 0.2, 0.1];
+        let idle_rings = [(0.0, 0.0); 2];
+
+        // Zero-dimension defensive guard (must never panic).
+        assert!(render_audio_meter(0, true, 0, &bands, &peaks, &regions, &idle_rings, 0.5, 0.5, 0.5, 0, 22).is_empty());
+        assert!(render_audio_meter(3, true, 0, &bands, &peaks, &regions, &idle_rings, 0.5, 0.5, 0.5, 6, 0).is_empty());
 
         // EQ mode on 6x22 keyboard: bottom-left is lit, top-right is transparent (0.0) for layering.
-        let eq = render_audio_meter(0, true, &bands, &peaks, &regions, 0.6, 0.2, 0.5, 6, 22);
+        let eq = render_audio_meter(0, true, 0, &bands, &peaks, &regions, &idle_rings, 0.6, 0.2, 0.5, 6, 22);
         assert_eq!(eq.len(), 6 * 22);
-        assert!(eq[5 * 22].intensity > 0.8, "bottom-left bass cell must be brightly lit");
+        assert!(eq[5 * 22].intensity > 0.75, "bottom-left bass cell must be brightly lit");
         assert_eq!(eq[21].intensity, 0.0, "empty cell above silent treble column must stay transparent");
 
+        // Focus spotlight: switching focus to highs (3) attenuates bass columns vs focus=bass (1).
+        let eq_bass = render_audio_meter(0, false, 1, &bands, &peaks, &regions, &idle_rings, 0.6, 0.2, 0.5, 6, 22);
+        let eq_high = render_audio_meter(0, false, 3, &bands, &peaks, &regions, &idle_rings, 0.6, 0.2, 0.5, 6, 22);
+        assert!(eq_bass[1 * 22].intensity > eq_high[1 * 22].intensity, "focus=bass must lift bass bar over focus=highs");
+
         // Mirror mode puts bass at center columns.
-        let mirror = render_audio_meter(1, true, &bands, &peaks, &regions, 0.6, 0.2, 0.5, 6, 22);
-        assert!(mirror[5 * 22 + 11].intensity > 0.8, "mirror center column must carry bass");
+        let mirror = render_audio_meter(1, true, 0, &bands, &peaks, &regions, &idle_rings, 0.6, 0.2, 0.5, 6, 22);
+        assert!(mirror[5 * 22 + 11].intensity > 0.75, "mirror center column must carry bass");
         assert_eq!(mirror[5 * 22].intensity, 0.0, "mirror outer edge stays dark with no treble");
 
-        // Band-split mode drives left/mid/right thirds from regions[1..=3].
-        let split = render_audio_meter(2, false, &bands, &peaks, &regions, 0.6, 0.2, 0.5, 6, 22);
-        assert!((split[0].intensity - 0.9).abs() < 1e-4);
-        assert!((split[11].intensity - 0.2).abs() < 1e-4);
-        assert!((split[21].intensity - 0.1).abs() < 1e-4);
+        // Feathered band-split mode: left (bass) brighter than right (highs) and bottom brighter than top.
+        let split = render_audio_meter(2, false, 0, &bands, &peaks, &regions, &idle_rings, 0.6, 0.2, 0.5, 6, 22);
+        assert!(split[5 * 22].intensity > split[5 * 22 + 21].intensity);
+        assert!(split[5 * 22].intensity >= split[0].intensity);
 
-        // Pulse mode is brightest at center on onset.
-        let pulse = render_audio_meter(3, false, &bands, &peaks, &regions, 0.2, 0.4, 0.9, 6, 22);
-        assert!(pulse[3 * 22 + 11].intensity > pulse[0].intensity);
+        // Pulse mode: silent when onset == 0 and rings idle; wavefront travels outward on onset edge.
+        let pulse_quiet = render_audio_meter(3, false, 0, &bands, &peaks, &regions, &idle_rings, 0.8, 0.4, 0.0, 6, 22);
+        assert!(pulse_quiet.iter().all(|c| c.intensity == 0.0), "pulse must stay transparent between beats");
+        let mut rings = [(0.0, 0.0); 2];
+        let mut prev_on = 0.0;
+        step_pulse_rings(&mut rings, &mut prev_on, 0.9, 0.02, 1.0);
+        assert!(rings[0].1 > 0.5, "onset rising edge must spawn a ring");
+        step_pulse_rings(&mut rings, &mut prev_on, 0.0, 0.25, 1.0);
+        assert!(rings[0].0 > 0.5, "ring radius must expand outward");
+        let pulse_wave = render_audio_meter(3, false, 0, &bands, &peaks, &regions, &rings, 0.2, 0.4, 0.0, 6, 22);
+        assert!(pulse_wave.iter().any(|c| c.intensity > 0.1), "expanding ring must light the board");
 
         // 1-zone mouse fallback never goes blank on EQ mode.
-        let mouse = render_audio_meter(0, true, &bands, &peaks, &regions, 0.7, 0.35, 0.4, 1, 1);
+        let mouse = render_audio_meter(0, true, 0, &bands, &peaks, &regions, &idle_rings, 0.7, 0.35, 0.4, 1, 1);
         assert_eq!(mouse.len(), 1);
         assert!(mouse[0].intensity > 0.5);
         assert!((mouse[0].u - 0.35).abs() < 1e-4);
 
-        // Peak hold stays elevated during hold window, then falls.
+        // Gravity peak hold: holds during PEAK_HOLD_SECS, then accelerates downward.
         let mut b = [0.0f32; crate::audio_spectrum::BANDS];
         let mut p = [0.0f32; crate::audio_spectrum::BANDS];
         let mut h = [0.0f32; crate::audio_spectrum::BANDS];
+        let mut v = [0.0f32; crate::audio_spectrum::BANDS];
         let mut tgt = [0.0f32; crate::audio_spectrum::BANDS];
         tgt[0] = 1.0;
-        step_audio_bands(&mut b, &mut p, &mut h, &tgt, 0.1, 1.0);
+        step_audio_bands(&mut b, &mut p, &mut h, &mut v, &tgt, 0.1, 1.0);
         let peak_after_hit = p[0];
         assert!(peak_after_hit > 0.5);
         tgt[0] = 0.0;
-        step_audio_bands(&mut b, &mut p, &mut h, &tgt, 0.2, 1.0);
+        step_audio_bands(&mut b, &mut p, &mut h, &mut v, &tgt, 0.2, 1.0);
         assert!((p[0] - peak_after_hit).abs() < 1e-4, "peak must hold during PEAK_HOLD_SECS");
-        step_audio_bands(&mut b, &mut p, &mut h, &tgt, 0.5, 1.0);
-        assert!(p[0] < peak_after_hit, "peak must decay after hold expires");
+        step_audio_bands(&mut b, &mut p, &mut h, &mut v, &tgt, 0.35, 1.0);
+        assert!(p[0] < peak_after_hit && v[0] > 0.0, "peak must accelerate under gravity after hold expires");
     }
 }
