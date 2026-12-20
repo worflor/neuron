@@ -3184,7 +3184,7 @@ mod imp {
                                 // the prism taps run along the FACET (the gradient quantized into
                                 // cut-glass planes) — light bands break into geometric segments,
                                 // and the facet's position picks the fire's hue.
-                                let (dr, db, fu) = if grad > 0.004 {
+                                let (dr, db, fu) = if grad > 0.004 && m.dispersion > 0.0 {
                                     let (ux, uy, fu) = crate::weave::facet(gx, gy, m.facets);
                                     let ox = (ux * m.dispersion).round() as i32;
                                     let oy = (uy * m.dispersion).round() as i32;
@@ -3269,9 +3269,9 @@ mod imp {
                                 // sRGB. Encode here (sqrt ≈ gamma 2.0) so mid-tones lift into luminous
                                 // light instead of the dim, harsh "cheap additive bloom" of un-encoded
                                 // linear shown straight. Cores still clip to white; text stays crisp.
-                                let r = r.min(1.0).sqrt();
-                                let gg = gg.min(1.0).sqrt();
-                                let b = b.min(1.0).sqrt();
+                                let r = r.clamp(0.0, 1.0).sqrt();
+                                let gg = gg.clamp(0.0, 1.0).sqrt();
+                                let b = b.clamp(0.0, 1.0).sqrt();
                                 // alpha < colour ⇒ additive-looking glow; a lum² knee drives the dense
                                 // white-hot CORES (and text) toward opaque so they read as emissive light,
                                 // not a translucent decal, while the diffuse halo keeps its screen-like ~0.8.

@@ -185,9 +185,24 @@ pub fn fit(z: &[C]) -> Option<GlyphFit> {
 }
 
 fn finalize(z: &[C], k: C, g: C, kq: (i32, i32), gq: (i32, i32)) -> GlyphFit {
+    // Cancellation-free Vieta root pair: pick the sign aligned with `k` for the dominant root
+    // and compute the minor root as `g / lambda1` so small-|g| strokes don't lose precision.
     let disc = k.mul(k).sub(g.scale(4.0)).sqrt();
-    let lambda1 = k.add(disc).scale(0.5);
-    let lambda2 = k.sub(disc).scale(0.5);
+    let dot = k.re * disc.re + k.im * disc.im;
+    let lambda1 = if dot >= 0.0 {
+        k.add(disc).scale(0.5)
+    } else {
+        k.sub(disc).scale(0.5)
+    };
+    let n2 = lambda1.re * lambda1.re + lambda1.im * lambda1.im;
+    let lambda2 = if n2 > 0.0 {
+        C::new(
+            (g.re * lambda1.re + g.im * lambda1.im) / n2,
+            (g.im * lambda1.re - g.re * lambda1.im) / n2,
+        )
+    } else {
+        C::new(0.0, 0.0)
+    };
     let mut err = 0.0;
     let mut cnt = 0usize;
     for j in 2..z.len() {

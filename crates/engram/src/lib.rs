@@ -27,6 +27,7 @@ pub mod brain_io;
 pub mod decode;
 pub mod encode;
 pub mod fit;
+pub mod stability;
 pub mod histogram;
 pub mod predict;
 pub mod segment;
