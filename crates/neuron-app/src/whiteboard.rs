@@ -637,7 +637,7 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
     // Clear active selection/overlays before leaving so canvas_thread drops out of its 30fps
     // animation loop and returns to blocking rx.recv() when idle.
     let _ = tx.send(Cmd::Deselect);
-    let _ = tx.send(Cmd::Mark(None, Vec::new()));
+    let _ = tx.send(Cmd::Mark(Command::None, Vec::new()));
     let _ = tx.send(Cmd::PingWheel(None));
     let _ = tx.send(Cmd::LaserLift);
     palette::session_ended();
@@ -3759,7 +3759,7 @@ mod palette {
                 if lmb && !lmb_was && !closing {
                     if let Some(it) = now_hover {
                         last_use = std::time::Instant::now();
-                        let mut save_snapshot: Option<(Pen, Vec<Pen>)> = None;
+                        let mut save_snapshot: Option<(super::Pen, Vec<super::Pen>)> = None;
                         let mut status_msg: Option<String> = None;
                         {
                             let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4140,8 +4140,8 @@ mod palette {
                                 SetTextColor(dc, rgb(0x9aa1ac));
                                 let init = match p.brush {
                                     super::Brush::Marker => "m",
-                                    super::Brush::Highlighter => "h",
                                     super::Brush::Crayon => "cr",
+                                    super::Brush::Water => "w",
                                     super::Brush::Chalk => "ch",
                                     super::Brush::DirectedIntent => "i",
                                 };
