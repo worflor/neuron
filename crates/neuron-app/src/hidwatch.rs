@@ -241,6 +241,8 @@ pub fn start() {
 
     // The OS tells us the instant a device interface arrives; the poll below is only the backstop.
     let wake = spawn_hotplug_notifier();
+    #[cfg(target_os = "linux")]
+    spawn_resume_watcher();
     let mut topology = hid_topology_snapshot();
 
     let mon = armed;
@@ -368,7 +370,10 @@ fn spawn_hotplug_notifier() -> Option<std::sync::mpsc::Receiver<()>> {
     Some(rx)
 }
 
-#[cfg(windows)]
+/// The shared post-resume reassert, debounced: Windows reaches it from the power-broadcast
+/// pump, Linux from the logind watcher below. The settle sleep lets enumeration catch up
+/// before either path reads anything.
+#[cfg(any(windows, target_os = "linux"))]
 fn schedule_resume_reassert() {
     static RESUME_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if RESUME_PENDING
@@ -382,6 +387,7 @@ fn schedule_resume_reassert() {
         || RESUME_PENDING.store(false, Ordering::Release),
         || {
             std::thread::sleep(Duration::from_millis(1500));
+            #[cfg(windows)]
             neuron::hid_haptics::hid_topology_changed();
             notify_hotplug();
             if let Some(_mutation) = begin_device_mutation() {
@@ -396,6 +402,62 @@ fn schedule_resume_reassert() {
 fn spawn_hotplug_notifier() -> Option<std::sync::mpsc::Receiver<()>> {
     // No backend yet — the monitor's poll is the whole mechanism on this platform.
     None
+}
+
+/// Linux host-resume trigger: logind's `PrepareForSleep(false)` signal, watched through a
+/// long-lived `gdbus monitor` child. Modern standby (S0ix) can resume with the USB device
+/// never re-enumerating or re-announcing, so the device-wake reports alone cannot be
+/// trusted to fire the reassert — this is the host-side twin of Windows'
+/// `PBT_APMRESUMEAUTOMATIC`. Best-effort by design: no gdbus (or no logind) just means no
+/// watcher, and the device-wake paths still cover ordinary resumes.
+///
+/// The child is streamed, not request-response, so it cannot go through `neuron::ipc`
+/// (which owns deadlines for one-shot calls); it is tied to this process's life with
+/// `PR_SET_PDEATHSIG` so it never outlives the app as an orphan monitor.
+#[cfg(target_os = "linux")]
+fn spawn_resume_watcher() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    if !crate::worker::spawn_detached("neuron-resume-watch", move || {
+        let mut command = std::process::Command::new("gdbus");
+        command.args([
+            "monitor",
+            "--session",
+            "--dest",
+            "org.freedesktop.login1",
+            "--object-path",
+            "/org/freedesktop/login1",
+        ]);
+        command.stdin(std::process::Stdio::null());
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::null());
+        // SAFETY: `pre_exec` runs in the child between fork and exec; `prctl` is
+        // async-signal-safe and takes plain scalar arguments. Best-effort: a failed
+        // prctl just loses the death-signal tie, never the watcher.
+        unsafe {
+            command.pre_exec(move || {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+        // subprocess-exempt: long-lived logind signal monitor streamed for the process life;
+        // ipc::run is request-response with a deadline and cannot stream signals.
+        let Ok(mut child) = command.spawn() else { return };
+        let Some(stdout) = child.stdout.take() else { return };
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            // gdbus prints `path: interface.Signal: value` per signal; PrepareForSleep's
+            // boolean is the whole payload (true = suspending, false = resumed).
+            if line.contains("PrepareForSleep") && line.trim_end().ends_with("false") {
+                schedule_resume_reassert();
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }) {
+        eprintln!("[hidwatch] resume watcher could not start; host-resume reassert relies on device wake reports");
+    }
 }
 
 /// The notifier thread: a message-only window registered for HID device-interface changes, then a

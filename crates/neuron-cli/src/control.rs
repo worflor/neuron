@@ -231,7 +231,7 @@ pub fn capture(
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     let stop = std::sync::Arc::new(AtomicBool::new(false));
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let watchers = neuron::controls::spawn_razer_deferred_watchers_for(stop.clone(), only);
     let selector = RefCell::new(neuron::capture::ControlCaptureSelector::new(
         neuron::capture::CaptureOptions {
@@ -280,7 +280,7 @@ pub fn capture(
             Duration::from_millis(5)
         },
     );
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         stop.store(true, Ordering::Relaxed);
         for h in watchers {

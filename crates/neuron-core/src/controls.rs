@@ -733,12 +733,21 @@ pub fn pads(_seconds: u64, _rumble: bool) {
 
 #[cfg(target_os = "linux")]
 pub fn watch(seconds: u64) {
-    static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    linux::listen(Some(seconds), &NEVER, true, false, |ev| {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Deferred-button pipes are not evdev nodes the pump scans; the watchers read them
+    // and inject, exactly as the Windows arm does — without them watch is blind to
+    // deferred-only controls (FN, profile/DPI/scroll cycles) on Linux too.
+    let watchers = spawn_razer_deferred_watchers(stop.clone());
+    crate::pad::start_platform_sources();
+    linux::listen(Some(seconds), &stop, true, false, |ev| {
         if ev.is_press() {
             println!("[PID {}] {:?}", ev.pid_hex(), ev.hits);
         }
     }, || std::time::Duration::from_millis(50));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for h in watchers {
+        let _ = h.join();
+    }
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -3866,9 +3875,10 @@ mod linux {
         /// Per-axis wheel travel remainder, for whole-notch wheel binds (the Windows
         /// reader's twin): hi-res wheels report a notch as many small deltas.
         wheel: [super::WheelAccum; 2],
-        /// This device publishes HI_RES wheel codes: the coarse REL_WHEEL/REL_HWHEEL
-        /// detents then describe the same rotation and must not double-count.
-        wheel_hires: bool,
+        /// This device publishes HI_RES wheel codes, per axis [vertical, horizontal]:
+        /// the coarse REL_WHEEL/REL_HWHEEL detents then describe the same rotation
+        /// and must not double-count.
+        wheel_hires: [bool; 2],
     }
 
     impl Drop for Source {
@@ -3924,12 +3934,17 @@ mod linux {
                 continue;
             }
             let pid = CanonicalPid::of(device.input_id().product());
-            let wheel_hires = device.supported_relative_axes().is_some_and(|set| {
-                set.iter().any(|code| {
-                    code == evdev::RelativeAxisCode::REL_WHEEL_HI_RES
-                        || code == evdev::RelativeAxisCode::REL_HWHEEL_HI_RES
-                })
-            });
+            let wheel_hires = {
+                let has = |want: evdev::RelativeAxisCode| {
+                    device
+                        .supported_relative_axes()
+                        .is_some_and(|set| set.iter().any(|code| code == want))
+                };
+                [
+                    has(evdev::RelativeAxisCode::REL_WHEEL_HI_RES),
+                    has(evdev::RelativeAxisCode::REL_HWHEEL_HI_RES),
+                ]
+            };
             let stream = Stream::Evdev(stream_for(&path));
             sources.insert(path.clone(), Source {
                 path,
@@ -4038,13 +4053,23 @@ mod linux {
     /// REL_WHEEL/REL_HWHEEL report ±1 per detent (scaled to the 120/notch accumulator);
     /// the HI_RES codes report in 120ths directly. Pure, so the accumulation is testable
     /// without a device.
-    /// Whether a wheel code counts on a device with `hires` published: coarse detent
-    /// codes describe the same rotation as the HI_RES ones on such a device (duplex
-    /// detents would double-fire), so coarse counts only when no hi-res exists.
-    fn wheel_code_counts(code: u16, hires: bool) -> bool {
-        let coarse = code == evdev::RelativeAxisCode::REL_WHEEL.0
-            || code == evdev::RelativeAxisCode::REL_HWHEEL.0;
-        !coarse || !hires
+    /// Whether a wheel code counts given the device's per-axis `[vertical, horizontal]`
+    /// hi-res publication: coarse detent codes describe the same rotation as the HI_RES
+    /// ones on that axis (duplex detents would double-fire), so coarse counts only when
+    /// no hi-res exists on ITS axis.
+    fn wheel_code_counts(code: u16, hires: [bool; 2]) -> bool {
+        let (coarse, axis) = if code == evdev::RelativeAxisCode::REL_WHEEL.0
+            || code == evdev::RelativeAxisCode::REL_WHEEL_HI_RES.0
+        {
+            (code == evdev::RelativeAxisCode::REL_WHEEL.0, 0)
+        } else if code == evdev::RelativeAxisCode::REL_HWHEEL.0
+            || code == evdev::RelativeAxisCode::REL_HWHEEL_HI_RES.0
+        {
+            (code == evdev::RelativeAxisCode::REL_HWHEEL.0, 1)
+        } else {
+            return true; // not a wheel code: the question does not arise
+        };
+        !coarse || !hires[axis]
     }
 
     fn wheel_notches(wheel: &mut [super::WheelAccum; 2], code: u16, value: i32) -> Option<(bool, i32)> {
@@ -4684,10 +4709,10 @@ mod grab_boundary_tests {
         assert_eq!(wheel_notches(&mut wheel, tilt, 1), Some((false, 1)));
         assert_eq!(wheel_notches(&mut wheel, evdev::RelativeAxisCode::REL_X.0, 5), None);
         // Hi-res preference: coarse codes count only when no hi-res exists.
-        assert!(super::wheel_code_counts(detent, false));
-        assert!(!super::wheel_code_counts(detent, true));
-        assert!(super::wheel_code_counts(up, true));
-        assert!(super::wheel_code_counts(up, false));
+        assert!(super::wheel_code_counts(detent, [false, false]));
+        assert!(!super::wheel_code_counts(detent, [true, false]));
+        assert!(super::wheel_code_counts(detent, [false, true]), "hi-res on the other axis does not suppress this one");
+        assert!(super::wheel_code_counts(up, [true, true]));
     }
 
     #[test]
