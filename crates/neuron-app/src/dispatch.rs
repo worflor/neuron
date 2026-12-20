@@ -1905,8 +1905,13 @@ fn run_intent_recording(
             return "teleport primed \u{2014} hold the trigger and drag the ghost".into();
         }
         Intent::Whiteboard => {
+            let closing = crate::whiteboard::active();
             crate::beacon::request_instrument(2);
-            return "whiteboard opening".into();
+            return if closing {
+                "whiteboard closing \u{2014} ink stays until you clear it".into()
+            } else {
+                "whiteboard opening".into()
+            };
         }
         Intent::Knockback => {
             crate::beacon::request_instrument(5);
