@@ -857,3 +857,500 @@ fn raw_byte_fingerprint_classifier_identifies_six_peripheral_archetypes_without_
     assert_eq!(classify_raw_descriptor(HIDPP), Some(Archetype::HidppReceiver));
     assert_eq!(classify_raw_descriptor(LAMPARRAY_LIGHTBAR_DESC), Some(Archetype::LampArrayLightbar));
 }
+
+// ── Layer 2: Next-Tier HID++ 2.0, Vial Dynamic/Unlock, Router & Bit-Encoder Fuzzing ──────────
+
+#[test]
+fn virtual_hidpp_next_tier_reprog_smartshift_hires_and_hosts_info() {
+    use neuron::hidpp::{
+        change_host, parse_diverted_buttons_event, parse_diverted_raw_xy_event,
+        parse_hires_wheel_event, read_cid_count, read_cid_info, read_cid_reporting,
+        read_hires_wheel_capability, read_hires_wheel_mode, read_hosts_info, read_smartshift,
+        read_smartshift_capabilities, write_cid_reporting, write_hires_wheel_mode,
+        write_smartshift, CidReportingPatch, FeatureTable, HiResWheelMode, HostBusType,
+        HostOsType, OwnedHidppBackend, WheelMode, FEATURE_CHANGE_HOST, FEATURE_HIRES_WHEEL,
+        FEATURE_HOSTS_INFO, FEATURE_REPROG_CONTROLS_V4, FEATURE_SMARTSHIFT_ENHANCED,
+    };
+    use neuron::facet::CapabilityBackend;
+
+    struct NextTierMouse {
+        last_cid_write: Mutex<Vec<u8>>,
+        last_smartshift_write: Mutex<Vec<u8>>,
+        last_host_switch: Mutex<Option<u8>>,
+        wheel_mode: Mutex<u8>,
+        torque: Mutex<u8>,
+        hires_b0: Mutex<u8>,
+        reply: Mutex<VecDeque<Vec<u8>>>,
+    }
+
+    impl Transport for NextTierMouse {
+        fn set_feature(&self, _: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        fn get_feature(&self, _: &mut [u8]) -> anyhow::Result<usize> { Ok(0) }
+        fn write_output(&self, data: &[u8]) -> anyhow::Result<()> {
+            if data.len() < 4 { return Ok(()); }
+            let idx = data[1];
+            let fidx = data[2];
+            let fn_id = data[3] >> 4;
+            let sw = data[3] & 0x0F;
+            let args = &data[4..];
+            let mut out = vec![0x11, idx, fidx, (fn_id << 4) | sw];
+            match (fidx, fn_id) {
+                // 0x1B04 ReprogControlsV4 at feature index 1
+                (1, 0) => out.extend_from_slice(&[5u8]), // count = 5
+                (1, 1) => {
+                    // getCidInfo(slot) -> CID 0x00C3 (gesture button), TID 0x00A9, flags1=0x31, flags2=0x01
+                    out.extend_from_slice(&[0x00, 0xC3, 0x00, 0xA9, 0x31, 0, 1, 0x03, 0x01]);
+                }
+                (1, 2) => {
+                    // getCidReporting(0x00C3) -> divert=1, rawXY=1, remap=0
+                    out.extend_from_slice(&[0x00, 0xC3, 0x11, 0x00, 0x00]);
+                }
+                (1, 3) => {
+                    *self.last_cid_write.lock().unwrap() = args.to_vec();
+                    out.extend_from_slice(&args[..args.len().min(5)]);
+                }
+                // 0x2111 SmartShiftEnhanced at feature index 2
+                (2, 0) => out.extend_from_slice(&[0x01, 20, 50, 120]),
+                (2, 1) => {
+                    let m = *self.wheel_mode.lock().unwrap();
+                    let t = *self.torque.lock().unwrap();
+                    out.extend_from_slice(&[m, 20, t]);
+                }
+                (2, 2) => {
+                    *self.last_smartshift_write.lock().unwrap() = args.to_vec();
+                    if args[0] != 0 { *self.wheel_mode.lock().unwrap() = args[0]; }
+                    if args[2] != 0 { *self.torque.lock().unwrap() = args[2]; }
+                    out.extend_from_slice(&args[..args.len().min(3)]);
+                }
+                // 0x2121 HiResWheel at feature index 3
+                (3, 0) => out.extend_from_slice(&[8, 0x0F, 24, 22]),
+                (3, 1) => out.extend_from_slice(&[*self.hires_b0.lock().unwrap(), 1, 2]),
+                (3, 2) => {
+                    *self.hires_b0.lock().unwrap() = args[0];
+                    out.extend_from_slice(&args[..args.len().min(3)]);
+                }
+                // 0x1815 HostsInfo at feature index 4
+                (4, 0) => out.extend_from_slice(&[0x01, 0x00, 2, 0]), // can_get_name, 2 hosts, active=0
+                (4, 1) => {
+                    let h = args[0];
+                    if h == 0 {
+                        // paired, LogiBolt (5), name_len = 18 ("Workstation-Linux!")
+                        out.extend_from_slice(&[0, 1, 5, 1, 18, 24]);
+                    } else {
+                        // empty slot
+                        out.extend_from_slice(&[1, 0, 0, 0, 0, 24]);
+                    }
+                }
+                (4, 3) => {
+                    let h = args[0];
+                    let off = usize::from(args[1]);
+                    let full = b"Workstation-Linux!";
+                    out.push(h);
+                    out.push(args[1]);
+                    let end = (off + 14).min(full.len());
+                    if off < full.len() {
+                        out.extend_from_slice(&full[off..end]);
+                    }
+                }
+                (4, 7) => out.extend_from_slice(&[args[0], 3, 6, 0, 12, 0, 0]), // Linux 6.12.0
+                // 0x1814 ChangeHost at feature index 5 (no reply!)
+                (5, 1) => {
+                    *self.last_host_switch.lock().unwrap() = Some(args[0]);
+                    return Ok(());
+                }
+                _ => return Ok(()),
+            }
+            out.resize(20, 0);
+            self.reply.lock().unwrap().push_back(out);
+            Ok(())
+        }
+        fn read_input(&self, buf: &mut [u8], _: u32) -> anyhow::Result<usize> {
+            let Some(pkt) = self.reply.lock().unwrap().pop_front() else {
+                anyhow::bail!("empty");
+            };
+            let n = pkt.len().min(buf.len());
+            buf[..n].copy_from_slice(&pkt[..n]);
+            Ok(n)
+        }
+        fn input_report_len(&self, id: u8) -> Option<usize> {
+            match id { 0x10 => Some(7), 0x11 => Some(20), _ => None }
+        }
+        fn output_report_len(&self, id: u8) -> Option<usize> {
+            match id { 0x10 => Some(7), 0x11 => Some(20), _ => None }
+        }
+    }
+
+    let mouse = NextTierMouse {
+        last_cid_write: Mutex::new(Vec::new()),
+        last_smartshift_write: Mutex::new(Vec::new()),
+        last_host_switch: Mutex::new(None),
+        wheel_mode: Mutex::new(2), // Ratchet
+        torque: Mutex::new(50),
+        hires_b0: Mutex::new(0x02), // high_res=true
+        reply: Mutex::new(VecDeque::new()),
+    };
+
+    let table = FeatureTable {
+        entries: vec![
+            neuron::hidpp::FeatureEntry { id: FEATURE_REPROG_CONTROLS_V4, index: 1, flags: 0, version: 4 },
+            neuron::hidpp::FeatureEntry { id: FEATURE_SMARTSHIFT_ENHANCED, index: 2, flags: 0, version: 1 },
+            neuron::hidpp::FeatureEntry { id: FEATURE_HIRES_WHEEL, index: 3, flags: 0, version: 1 },
+            neuron::hidpp::FeatureEntry { id: FEATURE_HOSTS_INFO, index: 4, flags: 0, version: 1 },
+            neuron::hidpp::FeatureEntry { id: FEATURE_CHANGE_HOST, index: 5, flags: 0, version: 1 },
+        ],
+    };
+
+    // 0x1B04
+    assert_eq!(read_cid_count(&mouse, 0xFF, &table), Some(5));
+    let info = read_cid_info(&mouse, 0xFF, &table, 0).expect("cid info");
+    assert_eq!(info.cid, 0x00C3);
+    assert!(info.can_reprogram() && info.can_divert() && info.can_raw_xy());
+    let rep = read_cid_reporting(&mouse, 0xFF, &table, 0x00C3).expect("cid reporting");
+    assert!(rep.divert && rep.raw_xy && !rep.persist);
+    write_cid_reporting(
+        &mouse,
+        0xFF,
+        &table,
+        0x00C3,
+        CidReportingPatch {
+            divert: Some(true),
+            persist: None,
+            raw_xy: Some(true),
+            remap: None,
+        },
+    )
+    .expect("setCidReporting");
+    let raw_cid = mouse.last_cid_write.lock().unwrap().clone();
+    // Flags byte: dvalid(0x02)|divert(0x01)|rvalid(0x20)|rawXY(0x10) = 0x33; byte[5] must be 0/omitted
+    assert_eq!(&raw_cid[..5], &[0x00, 0xC3, 0x33, 0x00, 0x00]);
+    assert_eq!(parse_diverted_buttons_event(&[0x00, 0xC3, 0x00, 0x52, 0x00, 0x00]), vec![0x00C3, 0x0052]);
+    assert_eq!(parse_diverted_raw_xy_event(&[0xFF, 0xF6, 0x00, 0x14]), Some((-10, 20)));
+
+    // 0x2111 SmartShiftEnhanced + MX Master 4 wheel_mode pass-through when setting torque only
+    let caps = read_smartshift_capabilities(&mouse, 0xFF, &table).expect("caps");
+    assert!(caps.tunable_torque && caps.max_force_gf == 120);
+    write_smartshift(&mouse, 0xFF, &table, None, None, Some(85)).expect("torque write");
+    let ss_write = mouse.last_smartshift_write.lock().unwrap().clone();
+    assert_eq!(ss_write[0], 2, "must include current wheel_mode=Ratchet for MX Master 4 quirk");
+    assert_eq!(ss_write[2], 85);
+    let ss = read_smartshift(&mouse, 0xFF, &table).expect("smartshift");
+    assert_eq!(ss.wheel_mode, WheelMode::Ratchet);
+    assert_eq!(ss.tunable_torque, Some(85));
+
+    // 0x2121 HiResWheel
+    let wc = read_hires_wheel_capability(&mouse, 0xFF, &table).expect("wheel cap");
+    assert_eq!(wc.multiplier, 8);
+    assert!(wc.has_invert && wc.has_switch);
+    write_hires_wheel_mode(
+        &mouse,
+        0xFF,
+        &table,
+        HiResWheelMode {
+            target_hidpp: true,
+            high_res: true,
+            invert: true,
+            analytics: false,
+            priority: 1,
+            rate: 2,
+        },
+    )
+    .expect("setWheelMode");
+    let wm = read_hires_wheel_mode(&mouse, 0xFF, &table).expect("getWheelMode");
+    assert!(wm.target_hidpp && wm.high_res && wm.invert);
+    let we = parse_hires_wheel_event(&[0x13, 0xFF, 0xE8, 0x00, 0x04]).expect("wheel ev");
+    assert!(we.high_res && we.periods == 3 && we.delta_v == -24 && we.delta_h == 4);
+
+    // 0x1815 HostsInfo (14-byte chunked name) + 0x1814 ChangeHost (fire-and-forget)
+    let (cur, slots) = read_hosts_info(&mouse, 0xFF, &table).expect("hosts");
+    assert_eq!(cur, 0);
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0].bus, HostBusType::LogiBolt);
+    assert_eq!(slots[0].name.as_deref(), Some("Workstation-Linux!"));
+    assert_eq!(slots[0].os, Some(HostOsType::Linux));
+    assert!(!slots[1].paired);
+    change_host(&mouse, 0xFF, &table, 1).expect("change_host");
+    assert_eq!(*mouse.last_host_switch.lock().unwrap(), Some(1));
+
+    // OwnedHidppBackend lives in Box<dyn CapabilityBackend>
+    let owned: Box<dyn CapabilityBackend> = Box::new(OwnedHidppBackend {
+        transport: Box::new(mouse),
+        index: 0xFF,
+        name: Some("MX Master Virtual".into()),
+        features: table,
+        sensor: 0,
+    });
+    let desc = owned.describe();
+    assert!(desc.capabilities.contains(&"hosts-info"));
+    assert!(desc.capabilities.contains(&"hires-wheel"));
+}
+
+#[test]
+fn vial_unlock_status_fail_closed_and_dynamic_counts_and_xz_magic() {
+    use neuron::via::{
+        is_valid_xz_header, vial_get_dynamic_counts, vial_get_unlock_status, VIAL_XZ_MAGIC,
+    };
+
+    assert!(is_valid_xz_header(&VIAL_XZ_MAGIC));
+    assert!(!is_valid_xz_header(&[0xFF, 0x02, 0x00, 0x00, 0x00, 0x00]));
+
+    struct ScriptedVial(Mutex<VecDeque<Vec<u8>>>);
+    impl Transport for ScriptedVial {
+        fn set_feature(&self, _: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        fn get_feature(&self, _: &mut [u8]) -> anyhow::Result<usize> { Ok(0) }
+        fn write_output(&self, _: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        fn read_input(&self, buf: &mut [u8], _: u32) -> anyhow::Result<usize> {
+            let Some(pkt) = self.0.lock().unwrap().pop_front() else {
+                anyhow::bail!("empty");
+            };
+            let n = pkt.len().min(buf.len());
+            buf[..n].copy_from_slice(&pkt[..n]);
+            Ok(n)
+        }
+    }
+
+    // 1. Valid locked status with 2 unlock keys: (0,0) and (0,1), followed by 0xFF fill
+    let mut unlock_ok = vec![0xFFu8; 32];
+    unlock_ok[0] = 0; // locked
+    unlock_ok[1] = 0; // not in progress
+    unlock_ok[2] = 0;
+    unlock_ok[3] = 0;
+    unlock_ok[4] = 0;
+    unlock_ok[5] = 1;
+
+    // 2. Non-boolean garbage (0xFF in byte 0) must fail closed (None, NOT unlocked=true!)
+    let unlock_garbage = vec![0xFFu8; 32];
+
+    // 3. Dynamic counts: 8 tap-dance, 16 combos, 4 overrides, 2 alt-repeat, caps_word + layer_lock
+    let mut dyn_counts = vec![0u8; 32];
+    dyn_counts[0] = 8;
+    dyn_counts[1] = 16;
+    dyn_counts[2] = 4;
+    dyn_counts[3] = 2;
+    dyn_counts[31] = 0x03;
+
+    let t = ScriptedVial(Mutex::new(VecDeque::from([
+        unlock_ok,
+        unlock_garbage,
+        dyn_counts,
+    ])));
+
+    let st = vial_get_unlock_status(&t).expect("valid unlock status");
+    assert!(!st.unlocked && !st.in_progress);
+    assert_eq!(st.keys, vec![(0, 0), (0, 1)]);
+
+    assert!(
+        vial_get_unlock_status(&t).is_none(),
+        "0xFF status byte must fail closed rather than reporting unlocked=true"
+    );
+
+    let dc = vial_get_dynamic_counts(&t).expect("dynamic counts");
+    assert_eq!(dc.tap_dance, 8);
+    assert_eq!(dc.combo, 16);
+    assert_eq!(dc.key_override, 4);
+    assert_eq!(dc.alt_repeat_key, 2);
+    assert!(dc.caps_word && dc.layer_lock);
+}
+
+#[test]
+fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer_hidpp_leak() {
+    use neuron::ble_hid::{
+        find_power_supply_battery_for_uniq, parse_hid_uevent, parse_windows_bthle_instance_id,
+        HidBusType, TransportLink, TransportLinkKind,
+    };
+    use neuron::facet::BatteryInfo;
+    use neuron::router::{classify_descriptor, CandidateEndpoint, DescriptorProbeHint, UniversalDeviceRouter};
+    use neuron::transport::hid_schema::CompiledReportMap;
+
+    // 1. OS uevent + Windows BTHLEDEVICE + sysfs power_supply correlation
+    let uevent = parse_hid_uevent(
+        "DRIVER=hid-generic\nHID_ID=0005:0000046D:0000B034\nHID_NAME=MX Master 3S\nHID_PHYS=aa:bb\nHID_UNIQ=C4:23:60:11:22:33\n",
+    )
+    .expect("uevent");
+    assert_eq!(uevent.bus, HidBusType::Bluetooth);
+    assert_eq!(uevent.vid, 0x046D);
+    assert_eq!(uevent.pid, 0xB034);
+    assert_eq!(
+        parse_windows_bthle_instance_id(
+            r"BTHLEDEVICE\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&02046D_PID&B034\8&1234"
+        ),
+        Some((0x02, 0x046D, 0xB034))
+    );
+
+    let tmp_root = std::env::temp_dir().join(format!("neuron_ps_test_{}", std::process::id()));
+    let ps_dir = tmp_root.join("hid-c4:23:60:11:22:33-battery-0");
+    std::fs::create_dir_all(&ps_dir).unwrap();
+    std::fs::write(ps_dir.join("capacity"), "77\n").unwrap();
+    std::fs::write(ps_dir.join("status"), "Discharging\n").unwrap();
+    let ps_batt = find_power_supply_battery_for_uniq(&tmp_root, "C4:23:60:11:22:33").expect("ps batt");
+    assert_eq!(ps_batt.percent, 77);
+    let _ = std::fs::remove_dir_all(&tmp_root);
+
+    // 2. Cross-protocol safety: Razer 0xFF00 pipe MUST NEVER be classified as Hidpp20
+    const VENDOR_FF00_DESC: &[u8] = &[
+        0x06, 0x00, 0xFF, 0x09, 0x02, 0xA1, 0x01,
+        0x85, 0x11, 0x75, 0x08, 0x95, 0x13, 0x81, 0x02, 0x91, 0x02,
+        0xC0,
+    ];
+    let ff00_map = CompiledReportMap::from_descriptor(VENDOR_FF00_DESC);
+    let razer_hints = classify_descriptor(0x1532, Some(&ff00_map), 91);
+    assert!(razer_hints.contains(&DescriptorProbeHint::Razer));
+    assert!(!razer_hints.contains(&DescriptorProbeHint::Hidpp20));
+    let logi_hints = classify_descriptor(0x046D, Some(&ff00_map), 0);
+    assert!(logi_hints.contains(&DescriptorProbeHint::Hidpp20));
+
+    // 3. Multi-transport deduplication + standby OS battery fallback + identical BLE separation
+    let bt_batt = BatteryInfo {
+        percent: 82,
+        charging: false,
+        voltage_mv: None,
+        source: "bluez-battery1",
+    };
+    let candidates = vec![
+        CandidateEndpoint {
+            link: TransportLink {
+                kind: TransportLinkKind::Bluetooth,
+                os_unit_key: "bt-1".into(),
+                vid: 0x046D,
+                pid: 0xB034,
+                serial: Some("SN-UNIT-ALPHA".into()),
+                bt_mac: Some("aa:bb:cc:dd:ee:01".into()),
+                pnp_id: None,
+                os_battery: Some(bt_batt),
+            },
+            name: Some("Dual-Mode Mouse".into()),
+            report_map: None,
+            feature_len: 0,
+        },
+        CandidateEndpoint {
+            link: TransportLink {
+                kind: TransportLinkKind::WiredUsb,
+                os_unit_key: "usb-1".into(),
+                vid: 0x046D,
+                pid: 0xC099,
+                serial: Some("sn-unit-alpha".into()),
+                bt_mac: None,
+                pnp_id: None,
+                os_battery: None,
+            },
+            name: Some("Dual-Mode Mouse".into()),
+            report_map: Some(ff00_map),
+            feature_len: 0,
+        },
+        // Two identical BLE mice with placeholder serial "00000000" -> MUST stay separate
+        CandidateEndpoint {
+            link: TransportLink {
+                kind: TransportLinkKind::Bluetooth,
+                os_unit_key: "bt-a".into(),
+                vid: 0x046D,
+                pid: 0xB034,
+                serial: Some("00000000".into()),
+                bt_mac: Some("11:22:33:44:55:01".into()),
+                pnp_id: None,
+                os_battery: None,
+            },
+            name: Some("Clone A".into()),
+            report_map: None,
+            feature_len: 0,
+        },
+        CandidateEndpoint {
+            link: TransportLink {
+                kind: TransportLinkKind::Bluetooth,
+                os_unit_key: "bt-b".into(),
+                vid: 0x046D,
+                pid: 0xB034,
+                serial: Some("00000000".into()),
+                bt_mac: Some("11:22:33:44:55:02".into()),
+                pnp_id: None,
+                os_battery: None,
+            },
+            name: Some("Clone B".into()),
+            report_map: None,
+            feature_len: 0,
+        },
+    ];
+
+    let routed = UniversalDeviceRouter::route(&candidates, |_, _| None);
+    assert_eq!(routed.len(), 3, "dual-mode collapses to 1 + 2 distinct BLE clones = 3");
+    let alpha = routed
+        .iter()
+        .find(|d| d.unit.canonical_key == "serial:sn-unit-alpha")
+        .expect("alpha");
+    assert_eq!(alpha.unit.active_link.kind, TransportLinkKind::WiredUsb);
+    assert_eq!(alpha.unit.standby_links.len(), 1);
+    assert_eq!(
+        alpha.backend.read_battery().map(|b| (b.percent, b.source)),
+        Some((82, "bluez-battery1")),
+        "FallbackBatteryBackend must inherit standby BT battery when primary returns None"
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+    #[test]
+    fn differential_bit_encoder_decoder_round_trip_no_clobber(
+        report_id in 0u8..=4u8,
+        bit_offset in 0u16..24u16,
+        bit_size in 1u8..=32u8,
+        signed in any::<bool>(),
+        raw_val in any::<u32>(),
+        guard_bits in 0u8..=0xFFu8,
+    ) {
+        use neuron::transport::hid_schema::{BitField, ReportKind};
+
+        let f = BitField {
+            kind: ReportKind::Output,
+            report_id,
+            bit_offset: u32::from(bit_offset),
+            bit_size,
+            usage_page: 0x01,
+            usage: 0x30,
+            logical_min: if signed { -(1i64 << (bit_size - 1)) } else { 0 },
+            logical_max: if signed {
+                (1i64 << (bit_size - 1)) - 1
+            } else if bit_size == 32 {
+                i64::from(u32::MAX)
+            } else {
+                (1i64 << bit_size) - 1
+            },
+            physical_min: 0,
+            physical_max: 0,
+            unit_exponent: 0,
+            unit: 0,
+            signed,
+            relative: false,
+            constant: false,
+            variable: true,
+            null_state: false,
+            collection_type: 1,
+            top_usage: (0x01, 0x05),
+            parent_usage: (0x01, 0x05),
+        };
+        let payload_bytes = usize::from(bit_offset + u16::from(bit_size)).div_ceil(8) + 2;
+        let total_len = payload_bytes + usize::from(report_id != 0);
+        let mut buf = vec![guard_bits; total_len];
+        if report_id != 0 {
+            buf[0] = report_id;
+        }
+        let before = buf.clone();
+
+        let mask = if bit_size == 32 { u32::MAX } else { (1u32 << bit_size) - 1 };
+        let expected_u32 = raw_val & mask;
+        prop_assert!(f.write_u32(&mut buf, expected_u32));
+        prop_assert_eq!(f.extract_u32(&buf), Some(expected_u32));
+
+        // Verify signed sign-extension round-trip
+        if signed {
+            let expected_i32 = if bit_size < 32 && (expected_u32 & (1u32 << (bit_size - 1))) != 0 {
+                (expected_u32 | !mask) as i32
+            } else {
+                expected_u32 as i32
+            };
+            prop_assert_eq!(f.extract(&buf), Some(expected_i32));
+            prop_assert!(f.write_i32(&mut buf, expected_i32));
+            prop_assert_eq!(f.extract(&buf), Some(expected_i32));
+        }
+
+        // Verify trailing guard byte was NEVER clobbered
+        prop_assert_eq!(buf[total_len - 1], before[total_len - 1]);
+    }
+}

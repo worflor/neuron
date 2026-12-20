@@ -1350,6 +1350,8 @@ impl FeatureTable {
             (FEATURE_SUPERSTRIKE_TUNING, "superstrike-actuation"),
             (FEATURE_WIRELESS_STATUS, "wireless-status"),
             (FEATURE_CHANGE_HOST, "multi-host"),
+            (FEATURE_HOSTS_INFO, "hosts-info"),
+            (FEATURE_HIRES_WHEEL, "hires-wheel"),
         ] {
             if self.supports(id) {
                 out.push(label);
@@ -1711,7 +1713,7 @@ pub struct CidReportingPatch {
 pub fn read_cid_count(t: &dyn Transport, index: u8, table: &FeatureTable) -> Option<u8> {
     let fidx = table.index_of(FEATURE_REPROG_CONTROLS_V4)?;
     let r = call(t, index, fidx, 0x00, &[]).ok()?;
-    Some(r[0])
+    Some(r[4])
 }
 
 pub fn read_cid_info(
@@ -1722,17 +1724,15 @@ pub fn read_cid_info(
 ) -> Option<CidInfo> {
     let fidx = table.index_of(FEATURE_REPROG_CONTROLS_V4)?;
     let r = call(t, index, fidx, 0x01, &[slot]).ok()?;
-    if r.len() < 9 {
-        return None;
-    }
+    let p = &r[4..];
     Some(CidInfo {
-        cid: u16::from_be_bytes([r[0], r[1]]),
-        tid: u16::from_be_bytes([r[2], r[3]]),
-        flags1: r[4],
-        pos: r[5],
-        group: r[6],
-        gmask: r[7],
-        flags2: r[8],
+        cid: u16::from_be_bytes([p[0], p[1]]),
+        tid: u16::from_be_bytes([p[2], p[3]]),
+        flags1: p[4],
+        pos: p[5],
+        group: p[6],
+        gmask: p[7],
+        flags2: p[8],
     })
 }
 
@@ -1745,16 +1745,14 @@ pub fn read_cid_reporting(
     let fidx = table.index_of(FEATURE_REPROG_CONTROLS_V4)?;
     let [hi, lo] = cid.to_be_bytes();
     let r = call(t, index, fidx, 0x02, &[hi, lo]).ok()?;
-    if r.len() < 5 {
-        return None;
-    }
+    let p = &r[4..];
     Some(CidReporting {
-        cid: u16::from_be_bytes([r[0], r[1]]),
-        divert: (r[2] & 0x01) != 0,
-        persist: (r[2] & 0x04) != 0,
-        raw_xy: (r[2] & 0x10) != 0,
-        force_raw_xy: (r[2] & 0x40) != 0,
-        remap: u16::from_be_bytes([r[3], r[4]]),
+        cid: u16::from_be_bytes([p[0], p[1]]),
+        divert: (p[2] & 0x01) != 0,
+        persist: (p[2] & 0x04) != 0,
+        raw_xy: (p[2] & 0x10) != 0,
+        force_raw_xy: (p[2] & 0x40) != 0,
+        remap: u16::from_be_bytes([p[3], p[4]]),
     })
 }
 
@@ -1854,14 +1852,12 @@ pub fn read_smartshift_capabilities(
 ) -> Option<SmartShiftCapabilities> {
     let fidx = table.index_of(FEATURE_SMARTSHIFT_ENHANCED)?;
     let r = call(t, index, fidx, 0x00, &[]).ok()?;
-    if r.len() < 4 {
-        return None;
-    }
+    let p = &r[4..];
     Some(SmartShiftCapabilities {
-        tunable_torque: (r[0] & 0x01) != 0,
-        auto_disengage_default: r[1],
-        default_tunable_torque: r[2],
-        max_force_gf: r[3],
+        tunable_torque: (p[0] & 0x01) != 0,
+        auto_disengage_default: p[1],
+        default_tunable_torque: p[2],
+        max_force_gf: p[3],
     })
 }
 
@@ -1872,20 +1868,22 @@ pub fn read_smartshift(
 ) -> Option<SmartShiftState> {
     if let Some(fidx) = table.index_of(FEATURE_SMARTSHIFT_ENHANCED) {
         let r = call(t, index, fidx, 0x01, &[]).ok()?;
-        let wheel_mode = WheelMode::from_wire(r[0])?;
+        let p = &r[4..];
+        let wheel_mode = WheelMode::from_wire(p[0])?;
         return Some(SmartShiftState {
             wheel_mode,
-            auto_disengage: r[1],
-            tunable_torque: Some(r[2]),
+            auto_disengage: p[1],
+            tunable_torque: Some(p[2]),
             enhanced: true,
         });
     }
     if let Some(fidx) = table.index_of(FEATURE_SMARTSHIFT) {
         let r = call(t, index, fidx, 0x00, &[]).ok()?;
-        let wheel_mode = WheelMode::from_wire(r[0])?;
+        let p = &r[4..];
+        let wheel_mode = WheelMode::from_wire(p[0])?;
         return Some(SmartShiftState {
             wheel_mode,
-            auto_disengage: r[1],
+            auto_disengage: p[1],
             tunable_torque: None,
             enhanced: false,
         });
@@ -1976,17 +1974,15 @@ pub fn read_hires_wheel_capability(
 ) -> Option<HiResWheelCapability> {
     let fidx = table.index_of(FEATURE_HIRES_WHEEL)?;
     let r = call(t, index, fidx, 0x00, &[]).ok()?;
-    if r.len() < 4 {
-        return None;
-    }
+    let p = &r[4..];
     Some(HiResWheelCapability {
-        multiplier: r[0],
-        has_priority: (r[1] & 0x01) != 0,
-        has_rate: (r[1] & 0x02) != 0,
-        has_switch: (r[1] & 0x04) != 0,
-        has_invert: (r[1] & 0x08) != 0,
-        ratchets_per_rotation: r[2],
-        diameter_mm: r[3],
+        multiplier: p[0],
+        has_priority: (p[1] & 0x01) != 0,
+        has_rate: (p[1] & 0x02) != 0,
+        has_switch: (p[1] & 0x04) != 0,
+        has_invert: (p[1] & 0x08) != 0,
+        ratchets_per_rotation: p[2],
+        diameter_mm: p[3],
     })
 }
 
@@ -1997,16 +1993,14 @@ pub fn read_hires_wheel_mode(
 ) -> Option<HiResWheelMode> {
     let fidx = table.index_of(FEATURE_HIRES_WHEEL)?;
     let r = call(t, index, fidx, 0x01, &[]).ok()?;
-    if r.len() < 3 {
-        return None;
-    }
+    let p = &r[4..];
     Some(HiResWheelMode {
-        target_hidpp: (r[0] & 0x01) != 0,
-        high_res: (r[0] & 0x02) != 0,
-        invert: (r[0] & 0x04) != 0,
-        analytics: (r[0] & 0x08) != 0,
-        priority: r[1],
-        rate: r[2],
+        target_hidpp: (p[0] & 0x01) != 0,
+        high_res: (p[0] & 0x02) != 0,
+        invert: (p[0] & 0x04) != 0,
+        analytics: (p[0] & 0x08) != 0,
+        priority: p[1],
+        rate: p[2],
     })
 }
 
@@ -2114,21 +2108,17 @@ pub fn read_hosts_info(
     table: &FeatureTable,
 ) -> Option<(u8, Vec<HostSlotInfo>)> {
     if let Some(fidx) = table.index_of(FEATURE_HOSTS_INFO) {
-        let info = call(t, index, fidx, 0x00, &[]).ok()?;
-        if info.len() < 4 {
-            return None;
-        }
+        let info_frame = call(t, index, fidx, 0x00, &[]).ok()?;
+        let info = &info_frame[4..];
         let can_get_name = (info[0] & 0x01) != 0;
         let host_count = info[2].min(16);
         let current_host = info[3];
         let mut slots = Vec::with_capacity(usize::from(host_count));
         for h in 0..host_count {
-            let Ok(slot) = call(t, index, fidx, 0x01, &[h]) else {
+            let Ok(slot_frame) = call(t, index, fidx, 0x01, &[h]) else {
                 continue;
             };
-            if slot.len() < 6 {
-                continue;
-            }
+            let slot = &slot_frame[4..];
             let paired = slot[1] != 0;
             let bus = HostBusType::from_wire(slot[2]);
             let name_len = usize::from(slot[4]);
@@ -2136,12 +2126,10 @@ pub fn read_hosts_info(
                 let mut raw = Vec::with_capacity(name_len);
                 let mut off = 0usize;
                 while off < name_len && off < 252 {
-                    let Ok(chunk) = call(t, index, fidx, 0x03, &[h, off as u8]) else {
+                    let Ok(chunk_frame) = call(t, index, fidx, 0x03, &[h, off as u8]) else {
                         break;
                     };
-                    if chunk.len() < 3 {
-                        break;
-                    }
+                    let chunk = &chunk_frame[4..];
                     let take = (name_len - raw.len()).min(chunk.len() - 2).min(14);
                     raw.extend_from_slice(&chunk[2..2 + take]);
                     off += 14;
@@ -2157,8 +2145,7 @@ pub fn read_hosts_info(
             let os = if paired {
                 call(t, index, fidx, 0x07, &[h])
                     .ok()
-                    .filter(|r| r.len() >= 2)
-                    .map(|r| HostOsType::from_wire(r[1]))
+                    .map(|r| HostOsType::from_wire(r[5]))
             } else {
                 None
             };
@@ -2173,10 +2160,8 @@ pub fn read_hosts_info(
         return Some((current_host, slots));
     }
     if let Some(fidx) = table.index_of(FEATURE_CHANGE_HOST) {
-        let info = call(t, index, fidx, 0x00, &[]).ok()?;
-        if info.len() < 2 {
-            return None;
-        }
+        let info_frame = call(t, index, fidx, 0x00, &[]).ok()?;
+        let info = &info_frame[4..];
         let host_count = info[0].min(16);
         let current_host = info[1];
         let slots = (0..host_count)

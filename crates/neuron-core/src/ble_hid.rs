@@ -306,6 +306,142 @@ pub fn read_power_supply_battery(dir: &Path) -> Option<BatteryInfo> {
     })
 }
 
+
+// ── OS HID Bus / Uevent / Power-Supply / Windows BTHLE Correlation ──────────────────────────
+
+/// Linux `include/uapi/linux/input.h` bus type constants as exposed in `/sys/bus/hid/devices/*/uevent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HidBusType {
+    Usb,
+    Bluetooth,
+    Virtual,
+    I2c,
+    Other(u16),
+}
+
+impl HidBusType {
+    #[must_use]
+    pub fn from_u16(raw: u16) -> Self {
+        match raw {
+            0x0003 => Self::Usb,
+            0x0005 => Self::Bluetooth,
+            0x0006 => Self::Virtual,
+            0x0018 => Self::I2c,
+            other => Self::Other(other),
+        }
+    }
+
+    #[must_use]
+    pub fn to_transport_kind(self) -> TransportLinkKind {
+        match self {
+            Self::Usb => TransportLinkKind::WiredUsb,
+            Self::Bluetooth => TransportLinkKind::Bluetooth,
+            Self::Virtual | Self::I2c | Self::Other(_) => TransportLinkKind::Unknown,
+        }
+    }
+}
+
+/// Parsed `/sys/bus/hid/devices/<bus>:<vid>:<pid>.<id>/uevent` record (`drivers/hid/hid-core.c`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxHidUevent {
+    pub bus: HidBusType,
+    pub vid: u16,
+    pub pid: u16,
+    pub name: String,
+    pub phys: String,
+    pub uniq: String,
+}
+
+/// Parse Linux `hid_uevent()` text (`HID_ID=%04X:%08X:%08X`, `HID_NAME`, `HID_PHYS`, `HID_UNIQ`).
+#[must_use]
+pub fn parse_hid_uevent(text: &str) -> Option<LinuxHidUevent> {
+    let mut hid_id: Option<(HidBusType, u16, u16)> = None;
+    let mut name = String::new();
+    let mut phys = String::new();
+    let mut uniq = String::new();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "HID_ID" => {
+                let mut parts = v.trim().split(':');
+                let bus = u16::from_str_radix(parts.next()?, 16).ok()?;
+                let vid = u32::from_str_radix(parts.next()?, 16).ok()?;
+                let pid = u32::from_str_radix(parts.next()?, 16).ok()?;
+                hid_id = Some((HidBusType::from_u16(bus), vid as u16, pid as u16));
+            }
+            "HID_NAME" => name = v.trim().to_string(),
+            "HID_PHYS" => phys = v.trim().to_string(),
+            "HID_UNIQ" => uniq = v.trim().to_string(),
+            _ => {}
+        }
+    }
+    let (bus, vid, pid) = hid_id?;
+    Some(LinuxHidUevent {
+        bus,
+        vid,
+        pid,
+        name,
+        phys,
+        uniq,
+    })
+}
+
+/// Locate a matching Linux `/sys/class/power_supply/hid-<uniq>-battery*` directory for a
+/// normalized `HID_UNIQ` (Bluetooth MAC or serial) and read its [`BatteryInfo`].
+#[must_use]
+pub fn find_power_supply_battery_for_uniq(
+    power_supply_root: &std::path::Path,
+    uniq: &str,
+) -> Option<BatteryInfo> {
+    let needle = uniq.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let needle_nocolon = needle.replace(':', "");
+    let entries = std::fs::read_dir(power_supply_root).ok()?;
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with("hid-") || !lower.contains("-battery") {
+            continue;
+        }
+        let mid = lower
+            .strip_prefix("hid-")
+            .and_then(|s| s.split("-battery").next())
+            .unwrap_or("");
+        if mid == needle || mid.replace(':', "") == needle_nocolon {
+            if let Some(info) = read_power_supply_battery(&entry.path()) {
+                return Some(info);
+            }
+        }
+    }
+    None
+}
+
+/// Parse Windows BLE HOGP PnP instance ID:
+/// `BTHLEDEVICE\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&<2hex-src><4hex-vid>_PID&<4hex-pid>...`
+/// Returns `(vendor_id_source, vid, pid)`.
+#[must_use]
+pub fn parse_windows_bthle_instance_id(instance_id: &str) -> Option<(u8, u16, u16)> {
+    let upper = instance_id.to_ascii_uppercase();
+    if !upper.starts_with("BTHLEDEVICE\\") {
+        return None;
+    }
+    let vid_pos = upper.find("DEV_VID&")?;
+    let vid_hex = upper.get(vid_pos + 8..vid_pos + 14)?;
+    let source = u8::from_str_radix(&vid_hex[0..2], 16).ok()?;
+    let vid = u16::from_str_radix(&vid_hex[2..6], 16).ok()?;
+    let pid_pos = upper.find("_PID&")?;
+    let pid_hex = upper.get(pid_pos + 5..pid_pos + 9)?;
+    let pid = u16::from_str_radix(pid_hex, 16).ok()?;
+    Some((source, vid, pid))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
