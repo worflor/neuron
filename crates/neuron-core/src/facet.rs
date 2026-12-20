@@ -126,3 +126,32 @@ pub trait CapabilityBackend {
         Ok(readback)
     }
 }
+
+/// Decorator wrapping any [`CapabilityBackend`] with an OS/BLE battery fallback (e.g. Linux
+/// `/sys/class/power_supply` or BlueZ `org.bluez.Battery1`) when the protocol dialect cannot read
+/// battery natively over Bluetooth.
+pub struct FallbackBatteryBackend<B> {
+    pub inner: B,
+    pub fallback_battery: Option<BatteryInfo>,
+}
+
+impl<B: CapabilityBackend> CapabilityBackend for FallbackBatteryBackend<B> {
+    fn describe(&self) -> HardwareDescriptor {
+        self.inner.describe()
+    }
+    fn read_battery(&self) -> Option<BatteryInfo> {
+        self.inner.read_battery().or(self.fallback_battery)
+    }
+    fn read_dpi(&self) -> Option<DpiInfo> {
+        self.inner.read_dpi()
+    }
+    fn write_dpi(&self, x: u16, y: u16) -> Result<DpiInfo> {
+        self.inner.write_dpi(x, y)
+    }
+    fn read_polling_hz(&self) -> Option<u16> {
+        self.inner.read_polling_hz()
+    }
+    fn write_polling_hz(&self, hz: u16) -> Result<u16> {
+        self.inner.write_polling_hz(hz)
+    }
+}

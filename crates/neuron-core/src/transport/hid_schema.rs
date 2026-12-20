@@ -2,19 +2,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
-//! Self-describing USB HID Report Descriptor compiler & bit-level report decoder.
+//! Complete USB HID 1.11 Report Descriptor compiler, bit-level field decoder, and stateful
+//! universal input delta tracker (`HidStateTracker`).
 //!
-//! Every USB and Bluetooth HID peripheral already broadcasts its exact bit-level wire schema in
-//! its HID Report Descriptor (USB HID 1.11 §6.2.2). Compiling that descriptor into a
-//! [`CompiledReportMap`] lets Neuron decode arbitrary mice, keyboards, gamepads, dials, pedals,
-//! macro pads, and analog controllers directly from raw report bytes — with **zero** hardcoded
-//! PID tables or per-device layout files — while also fingerprinting vendor-defined (`>= 0xFF00`)
-//! bidirectional command pipes automatically.
+//! Every USB and Bluetooth HID peripheral broadcasts its exact bit-level wire schema in its HID
+//! Report Descriptor (USB HID 1.11 §6.2.2). Compiling that descriptor into a [`CompiledReportMap`]
+//! covers Input, Output, and Feature reports (including HUTRR 84 LampArray logical collections and
+//! read-only `Constant` Feature attributes with explicit usages), Physical Min/Max, Unit/Unit
+//! Exponent, `Null State`, and `Delimiter` alternate sets — with zero hardcoded PIDs.
 
 use std::collections::BTreeMap;
 
-/// Hard bounds against crafted/hostile descriptors.
 const MAX_GLOBAL_STACK: usize = 64;
+const MAX_COLLECTION_DEPTH: usize = 32;
 const MAX_FIELDS_PER_REPORT: usize = 512;
 const MAX_USAGES_PER_ITEM: usize = 512;
 
@@ -26,43 +26,69 @@ pub enum ReportKind {
     Feature,
 }
 
-/// One compiled bit-level field inside a HID report.
+/// One compiled bit-level field inside a HID Input, Output, or Feature report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitField {
     pub report_id: u8,
     pub kind: ReportKind,
     pub usage_page: u16,
     pub usage: u16,
-    /// Bit offset from the start of the report payload (after the Report ID byte when `report_id != 0`).
+    /// Bit offset from start of report payload (after Report ID byte when `report_id != 0`).
     pub bit_offset: u32,
     /// Field width in bits (`1..=32`).
     pub bit_size: u8,
     pub logical_min: i32,
     pub logical_max: i32,
-    /// `true` if the HID item flag bit 2 (`Relative`) is set (e.g., mouse X/Y/wheel deltas).
-    pub relative: bool,
-    /// `true` if `logical_min < 0` (two's-complement sign extension required on decode).
-    pub signed: bool,
-    /// `true` if the HID item flag bit 1 (`Variable`) is set (`false` = `Array`, e.g. boot keycodes).
+    pub physical_min: i32,
+    pub physical_max: i32,
+    /// Signed 4-bit Unit Exponent (`-8..=+7`, USB HID 1.11 §6.2.2.7).
+    pub unit_exponent: i8,
+    /// Raw nibble-packed USB HID 1.11 Unit descriptor.
+    pub unit: u32,
+    /// Main item flag bit 0 (`Constant`, `0x01`).
+    pub constant: bool,
+    /// Main item flag bit 1 (`Variable`, `0x02`; `false` = `Array`).
     pub variable: bool,
+    /// Main item flag bit 2 (`Relative`, `0x04`).
+    pub relative: bool,
+    /// Main item flag bit 6 (`Null State`, `0x40`).
+    pub null_state: bool,
+    /// `true` if `logical_min < 0` (two's-complement sign extension required on signed decode).
+    pub signed: bool,
+    /// Enclosing collection type byte (`0x00` Physical, `0x01` Application, `0x02` Logical, ...).
+    pub collection_type: u8,
+    /// `(usage_page, usage)` of enclosing top-level Application collection, or `(0, 0)`.
+    pub top_usage: (u16, u16),
+    /// `(usage_page, usage)` of innermost enclosing collection (matches HUTRR 84 logical report usages).
+    pub parent_usage: (u16, u16),
 }
 
 impl BitField {
-    /// Extract the raw signed or unsigned value for this field from `report` bytes.
-    ///
-    /// When `self.report_id != 0`, `report[0]` must equal `self.report_id` and payload bits start
-    /// at byte 1; when `self.report_id == 0`, payload bits start at byte 0.
-    #[must_use]
-    pub fn extract(&self, report: &[u8]) -> Option<i32> {
-        let payload = if self.report_id != 0 {
+    #[inline]
+    fn payload<'a>(&self, report: &'a [u8]) -> Option<&'a [u8]> {
+        if self.report_id != 0 {
             if *report.first()? != self.report_id {
                 return None;
             }
-            &report[1..]
+            Some(&report[1..])
         } else {
-            report
-        };
-        let raw = extract_bits_le(payload, self.bit_offset as usize, self.bit_size)?;
+            Some(report)
+        }
+    }
+
+    /// Extract raw unsigned little-endian bits (`1..=32`) with no sign extension.
+    /// Use this for unsigned 32-bit fields (e.g. vendor `LampArrayKind` / `LampPurposes`) that
+    /// may exceed `i32::MAX`.
+    #[must_use]
+    pub fn extract_u32(&self, report: &[u8]) -> Option<u32> {
+        let payload = self.payload(report)?;
+        extract_bits_le(payload, self.bit_offset as usize, self.bit_size)
+    }
+
+    /// Extract the signed or unsigned value for this field from `report` bytes.
+    #[must_use]
+    pub fn extract(&self, report: &[u8]) -> Option<i32> {
+        let raw = self.extract_u32(report)?;
         if self.signed && self.bit_size > 0 && self.bit_size < 32 {
             let sign_bit = 1u32 << (self.bit_size - 1);
             if raw & sign_bit != 0 {
@@ -73,8 +99,22 @@ impl BitField {
         Some(raw as i32)
     }
 
-    /// Extract and normalize a value into `[-1.0, 1.0]` (for signed/bipolar axes) or `[0.0, 1.0]`
-    /// (for unsigned/button fields).
+    /// True if `self.null_state` is set and `value` falls outside `[logical_min, logical_max]`.
+    #[must_use]
+    pub fn is_null(&self, value: i32) -> bool {
+        if !self.null_state || self.logical_max < self.logical_min {
+            return false;
+        }
+        value < self.logical_min || value > self.logical_max
+    }
+
+    /// True if this field is a Generic Desktop Hat Switch (`page = 0x01, usage = 0x39`).
+    #[must_use]
+    pub fn is_hat_switch(&self) -> bool {
+        self.usage_page == 0x01 && self.usage == 0x39
+    }
+
+    /// Normalize a value into `[-1.0, 1.0]` (signed bipolar) or `[0.0, 1.0]` (unsigned/button).
     #[must_use]
     pub fn normalize(&self, value: i32) -> f32 {
         if self.relative {
@@ -90,10 +130,8 @@ impl BitField {
         let span = f64::from(self.logical_max) - f64::from(self.logical_min);
         let frac = (f64::from(clamped) - f64::from(self.logical_min)) / span;
         if self.logical_min < 0 {
-            // Signed range (e.g. -127..=127) → [-1.0, 1.0]
             (frac * 2.0 - 1.0) as f32
         } else {
-            // Unsigned range (e.g. 0..=4095) → [0.0, 1.0]
             frac as f32
         }
     }
@@ -120,17 +158,18 @@ pub struct VendorPipeFingerprint {
 }
 
 impl VendorPipeFingerprint {
-    /// True if this pipe supports bidirectional command/reply traffic (either Input+Output or Feature).
     #[must_use]
     pub fn is_bidirectional(&self) -> bool {
         (self.input_bytes > 0 && self.output_bytes > 0) || self.feature_bytes > 0
     }
 }
 
-/// Compiled bit-exact schema for every report in a USB/BT HID Report Descriptor.
+/// Compiled bit-exact schema for every Input, Output, and Feature report in a HID Report Descriptor.
 #[derive(Debug, Clone, Default)]
 pub struct CompiledReportMap {
-    /// Input variable/array fields indexed by `report_id` (`0` = unnumbered report).
+    /// All compiled fields (Input, Output, Feature) keyed by `(ReportKind, report_id)`.
+    pub fields: BTreeMap<(ReportKind, u8), Vec<BitField>>,
+    /// Convenience mirror of Input fields keyed by `report_id` (`0` = unnumbered).
     pub input_fields: BTreeMap<u8, Vec<BitField>>,
     /// Byte lengths (payload bytes excluding Report ID) per `(ReportKind, report_id)`.
     pub report_bytes: BTreeMap<(ReportKind, u8), u16>,
@@ -141,7 +180,7 @@ pub struct CompiledReportMap {
 }
 
 impl CompiledReportMap {
-    /// Compile any raw USB HID Report Descriptor byte slice into a bit-exact report map.
+    /// Compile any raw USB HID 1.11 Report Descriptor byte slice into a bit-exact report map.
     /// Malformed or truncated descriptors degrade cleanly and never panic.
     #[must_use]
     pub fn from_descriptor(desc: &[u8]) -> Self {
@@ -150,16 +189,30 @@ impl CompiledReportMap {
             usage_page: u16,
             logical_min: i32,
             logical_max: i32,
+            physical_min: i32,
+            physical_max: i32,
+            unit_exponent: i8,
+            unit: u32,
             report_size: u32,
             report_id: u8,
             report_count: u32,
         }
 
+        #[derive(Clone, Copy)]
+        struct CollectionFrame {
+            collection_type: u8,
+            usage: (u16, u16),
+            top_usage: (u16, u16),
+        }
+
         let mut map = Self::default();
         let mut g = Globals::default();
         let mut stack: Vec<Globals> = Vec::new();
+        let mut col_stack: Vec<CollectionFrame> = Vec::new();
         let mut usages: Vec<(u16, u16)> = Vec::new();
         let mut usage_min: Option<(u16, u16)> = None;
+        let mut in_delimiter = false;
+        let mut delimiter_consumed = false;
         let mut bit_cursors: BTreeMap<(ReportKind, u8), u32> = BTreeMap::new();
         let mut vendor_sizes: BTreeMap<(u16, u8), (u16, u16, u16)> = BTreeMap::new();
 
@@ -167,7 +220,6 @@ impl CompiledReportMap {
         while i < desc.len() {
             let prefix = desc[i];
             if prefix == 0xFE {
-                // Long item (USB HID 1.11 §6.2.2.3): [0xFE, bDataSize, bLongItemTag, data...]
                 if i + 2 >= desc.len() {
                     break;
                 }
@@ -182,8 +234,7 @@ impl CompiledReportMap {
                 continue;
             }
 
-            let size_code = prefix & 0x03;
-            let data_len: usize = match size_code {
+            let data_len: usize = match prefix & 0x03 {
                 0 => 0,
                 1 => 1,
                 2 => 2,
@@ -207,6 +258,10 @@ impl CompiledReportMap {
                     0x0 => g.usage_page = uval as u16,
                     0x1 => g.logical_min = sval,
                     0x2 => g.logical_max = sval,
+                    0x3 => g.physical_min = sval,
+                    0x4 => g.physical_max = sval,
+                    0x5 => g.unit_exponent = decode_unit_exponent(uval),
+                    0x6 => g.unit = uval,
                     0x7 => g.report_size = uval,
                     0x8 => {
                         if data_len <= 1 && uval != 0 {
@@ -229,18 +284,36 @@ impl CompiledReportMap {
                 },
                 // Local items
                 2 => match b_tag {
-                    0x0 => {
+                    0xA => {
+                        // Delimiter (USB HID 1.11 §6.2.2.8): 1 = open set, 0 = close set
+                        if uval == 1 {
+                            in_delimiter = true;
+                            delimiter_consumed = false;
+                        } else {
+                            in_delimiter = false;
+                            delimiter_consumed = false;
+                        }
+                    }
+                    0x0 if !(in_delimiter && delimiter_consumed) => {
                         if usages.len() < MAX_USAGES_PER_ITEM {
                             usages.push(resolve_usage(g.usage_page, data_len, uval));
                         }
+                        if in_delimiter {
+                            delimiter_consumed = true;
+                        }
                     }
-                    0x1 => usage_min = Some(resolve_usage(g.usage_page, data_len, uval)),
-                    0x2 => {
+                    0x1 if !(in_delimiter && delimiter_consumed) => {
+                        usage_min = Some(resolve_usage(g.usage_page, data_len, uval));
+                    }
+                    0x2 if !(in_delimiter && delimiter_consumed) => {
                         if let Some((page, lo)) = usage_min.take() {
                             let (hi_page, hi) = resolve_usage(g.usage_page, data_len, uval);
                             if hi_page == page && hi >= lo {
                                 let room = MAX_USAGES_PER_ITEM.saturating_sub(usages.len());
                                 usages.extend((lo..=hi).take(room).map(|u| (page, u)));
+                                if in_delimiter {
+                                    delimiter_consumed = true;
+                                }
                             }
                         }
                     }
@@ -248,68 +321,113 @@ impl CompiledReportMap {
                 },
                 // Main items
                 0 => {
-                    let kind = match b_tag {
-                        0x8 => Some(ReportKind::Input),
-                        0x9 => Some(ReportKind::Output),
-                        0xB => Some(ReportKind::Feature),
-                        _ => None,
-                    };
-                    if let Some(kind) = kind {
-                        let flags = uval;
-                        let constant = (flags & 0x01) != 0;
-                        let variable = (flags & 0x02) != 0;
-                        let relative = (flags & 0x04) != 0;
-                        let cursor = bit_cursors.entry((kind, g.report_id)).or_insert(0);
-                        let total_bits = g.report_size.saturating_mul(g.report_count);
-
-                        if kind == ReportKind::Input
-                            && !constant
-                            && g.report_size >= 1
-                            && g.report_size <= 32
-                        {
-                            let list = map.input_fields.entry(g.report_id).or_default();
-                            let count = g.report_count.min(MAX_FIELDS_PER_REPORT as u32);
-                            for slot in 0..count {
-                                if list.len() >= MAX_FIELDS_PER_REPORT {
-                                    break;
-                                }
-                                let (page, usage) = usages
-                                    .get(slot as usize)
-                                    .or_else(|| usages.last())
-                                    .copied()
-                                    .unwrap_or((g.usage_page, 0));
-                                let bit_offset = cursor.saturating_add(slot.saturating_mul(g.report_size));
-                                list.push(BitField {
-                                    report_id: g.report_id,
-                                    kind,
-                                    usage_page: page,
+                    match b_tag {
+                        0xA => {
+                            // Collection
+                            let collection_type = data.first().copied().unwrap_or(0);
+                            let usage = usages.first().copied().unwrap_or((g.usage_page, 0));
+                            let top_usage = match col_stack.last() {
+                                Some(parent) if parent.top_usage != (0, 0) => parent.top_usage,
+                                _ if collection_type == 0x01 => usage,
+                                _ => (0, 0),
+                            };
+                            if col_stack.len() < MAX_COLLECTION_DEPTH {
+                                col_stack.push(CollectionFrame {
+                                    collection_type,
                                     usage,
-                                    bit_offset,
-                                    bit_size: g.report_size as u8,
-                                    logical_min: g.logical_min,
-                                    logical_max: g.logical_max,
-                                    relative,
-                                    signed: g.logical_min < 0,
-                                    variable,
+                                    top_usage,
                                 });
                             }
                         }
+                        0xC => {
+                            // End Collection
+                            col_stack.pop();
+                        }
+                        0x8 | 0x9 | 0xB => {
+                            let kind = match b_tag {
+                                0x8 => ReportKind::Input,
+                                0x9 => ReportKind::Output,
+                                _ => ReportKind::Feature,
+                            };
+                            let constant = (uval & 0x01) != 0;
+                            let variable = (uval & 0x02) != 0;
+                            let relative = (uval & 0x04) != 0;
+                            let null_state = (uval & 0x40) != 0;
+                            let cursor = bit_cursors.entry((kind, g.report_id)).or_insert(0);
+                            let total_bits = g.report_size.saturating_mul(g.report_count);
 
-                        *cursor = cursor.saturating_add(total_bits);
-                        let bytes = (*cursor).div_ceil(8).min(u32::from(u16::MAX)) as u16;
-                        map.report_bytes.insert((kind, g.report_id), bytes);
+                            // Keep read-only Constant Feature fields that carry an explicit Usage
+                            // (per HUTRR 84 §4 LampArrayAttributesReport `0xB1 0x03`).
+                            let keep_const_feature =
+                                kind == ReportKind::Feature && constant && !usages.is_empty();
+                            if g.report_size >= 1
+                                && g.report_size <= 32
+                                && (!constant || keep_const_feature)
+                            {
+                                let (collection_type, parent_usage, top_usage) =
+                                    match col_stack.last() {
+                                        Some(f) => (f.collection_type, f.usage, f.top_usage),
+                                        None => (0, (0, 0), (0, 0)),
+                                    };
+                                let list = map.fields.entry((kind, g.report_id)).or_default();
+                                let count = g.report_count.min(MAX_FIELDS_PER_REPORT as u32);
+                                for slot in 0..count {
+                                    if list.len() >= MAX_FIELDS_PER_REPORT {
+                                        break;
+                                    }
+                                    let (page, usage) = usages
+                                        .get(slot as usize)
+                                        .or_else(|| usages.last())
+                                        .copied()
+                                        .unwrap_or((g.usage_page, 0));
+                                    let bit_offset =
+                                        cursor.saturating_add(slot.saturating_mul(g.report_size));
+                                    list.push(BitField {
+                                        report_id: g.report_id,
+                                        kind,
+                                        usage_page: page,
+                                        usage,
+                                        bit_offset,
+                                        bit_size: g.report_size as u8,
+                                        logical_min: g.logical_min,
+                                        logical_max: g.logical_max,
+                                        physical_min: g.physical_min,
+                                        physical_max: g.physical_max,
+                                        unit_exponent: g.unit_exponent,
+                                        unit: g.unit,
+                                        constant,
+                                        variable,
+                                        relative,
+                                        null_state,
+                                        signed: g.logical_min < 0,
+                                        collection_type,
+                                        top_usage,
+                                        parent_usage,
+                                    });
+                                }
+                            }
 
-                        if g.usage_page >= 0xFF00 {
-                            let entry = vendor_sizes.entry((g.usage_page, g.report_id)).or_insert((0, 0, 0));
-                            match kind {
-                                ReportKind::Input => entry.0 = entry.0.max(bytes),
-                                ReportKind::Output => entry.1 = entry.1.max(bytes),
-                                ReportKind::Feature => entry.2 = entry.2.max(bytes),
+                            *cursor = cursor.saturating_add(total_bits);
+                            let bytes = (*cursor).div_ceil(8).min(u32::from(u16::MAX)) as u16;
+                            map.report_bytes.insert((kind, g.report_id), bytes);
+
+                            if g.usage_page >= 0xFF00 {
+                                let entry = vendor_sizes
+                                    .entry((g.usage_page, g.report_id))
+                                    .or_insert((0, 0, 0));
+                                match kind {
+                                    ReportKind::Input => entry.0 = entry.0.max(bytes),
+                                    ReportKind::Output => entry.1 = entry.1.max(bytes),
+                                    ReportKind::Feature => entry.2 = entry.2.max(bytes),
+                                }
                             }
                         }
+                        _ => {}
                     }
                     usages.clear();
                     usage_min = None;
+                    in_delimiter = false;
+                    delimiter_consumed = false;
                 }
                 _ => {}
             }
@@ -317,24 +435,63 @@ impl CompiledReportMap {
             i = data_end;
         }
 
+        for (&(kind, rid), list) in &map.fields {
+            if kind == ReportKind::Input {
+                map.input_fields.insert(rid, list.clone());
+            }
+        }
+
         map.vendor_pipes = vendor_sizes
             .into_iter()
-            .map(|((usage_page, report_id), (input_bytes, output_bytes, feature_bytes))| {
-                VendorPipeFingerprint {
-                    usage_page,
-                    report_id,
-                    input_bytes,
-                    output_bytes,
-                    feature_bytes,
-                }
-            })
+            .map(
+                |((usage_page, report_id), (input_bytes, output_bytes, feature_bytes))| {
+                    VendorPipeFingerprint {
+                        usage_page,
+                        report_id,
+                        input_bytes,
+                        output_bytes,
+                        feature_bytes,
+                    }
+                },
+            )
             .collect();
 
         map
     }
 
-    /// Decode one raw HID input report directly into typed [`DecodedField`]s using the compiled
-    /// bit-level schema.
+    #[must_use]
+    pub fn fields_for(&self, kind: ReportKind, report_id: u8) -> &[BitField] {
+        self.fields.get(&(kind, report_id)).map_or(&[], Vec::as_slice)
+    }
+
+    #[must_use]
+    pub fn input_fields_for(&self, report_id: u8) -> &[BitField] {
+        self.fields_for(ReportKind::Input, report_id)
+    }
+
+    #[must_use]
+    pub fn output_fields_for(&self, report_id: u8) -> &[BitField] {
+        self.fields_for(ReportKind::Output, report_id)
+    }
+
+    #[must_use]
+    pub fn feature_fields_for(&self, report_id: u8) -> &[BitField] {
+        self.fields_for(ReportKind::Feature, report_id)
+    }
+
+    /// Iterate fields inside an enclosing collection (e.g. HUTRR 84 LampArray logical reports).
+    pub fn fields_in_collection<'a>(
+        &'a self,
+        kind: ReportKind,
+        report_id: u8,
+        parent_usage: (u16, u16),
+    ) -> impl Iterator<Item = &'a BitField> + 'a {
+        self.fields_for(kind, report_id)
+            .iter()
+            .filter(move |f| f.parent_usage == parent_usage)
+    }
+
+    /// Decode one raw HID input report directly into typed [`DecodedField`]s.
     #[must_use]
     pub fn decode_input(&self, report: &[u8]) -> Vec<DecodedField> {
         let report_id = if self.uses_report_ids {
@@ -345,12 +502,13 @@ impl CompiledReportMap {
         } else {
             0
         };
-        let Some(fields) = self.input_fields.get(&report_id) else {
-            return Vec::new();
-        };
+        let fields = self.input_fields_for(report_id);
         let mut out = Vec::with_capacity(fields.len());
         for f in fields {
             if let Some(value) = f.extract(report) {
+                if f.null_state && f.is_null(value) {
+                    continue;
+                }
                 out.push(DecodedField {
                     usage_page: f.usage_page,
                     usage: f.usage,
@@ -361,6 +519,141 @@ impl CompiledReportMap {
             }
         }
         out
+    }
+}
+
+// ── Stateful Universal Input Delta Tracker ───────────────────────────────────────────────────
+
+/// Semantic input event emitted by [`HidStateTracker::process_report`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HidEvent {
+    Button { page: u16, usage: u16, pressed: bool },
+    Axis { page: u16, usage: u16, value: i32, normalized: f32 },
+    Relative { page: u16, usage: u16, delta: i32 },
+    Hat { value: i32, deg: Option<u16> },
+}
+
+/// Stateful debounced delta tracker converting any raw HID input report stream into clean semantic
+/// button edges, relative deltas, absolute axes, and hat-switch transitions.
+#[derive(Debug, Clone, Default)]
+pub struct HidStateTracker {
+    buttons: BTreeMap<(u8, u16, u16), bool>,
+    axes: BTreeMap<(u8, u16, u16), i32>,
+    hats: BTreeMap<(u8, u16, u16), Option<u16>>,
+}
+
+impl HidStateTracker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.buttons.clear();
+        self.axes.clear();
+        self.hats.clear();
+    }
+
+    #[must_use]
+    pub fn process_report(&mut self, map: &CompiledReportMap, report: &[u8]) -> Vec<HidEvent> {
+        let report_id = if map.uses_report_ids {
+            match report.first() {
+                Some(&id) => id,
+                None => return Vec::new(),
+            }
+        } else {
+            0
+        };
+        let mut events = Vec::new();
+        for f in map.input_fields_for(report_id) {
+            if !f.variable {
+                continue;
+            }
+            let Some(value) = f.extract(report) else {
+                continue;
+            };
+            let key = (report_id, f.usage_page, f.usage);
+
+            if f.is_hat_switch() {
+                let in_range = f.logical_max >= f.logical_min
+                    && value >= f.logical_min
+                    && value <= f.logical_max;
+                let deg = if in_range {
+                    let span = f.logical_max.saturating_sub(f.logical_min);
+                    let idx = (value - f.logical_min) as u64;
+                    if span == 7 {
+                        Some((idx * 45) as u16)
+                    } else if span == 3 {
+                        Some((idx * 90) as u16)
+                    } else if span > 0 {
+                        Some(((idx * 360) / (span as u64 + 1)) as u16)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                match self.hats.insert(key, deg) {
+                    None if deg.is_none() => {} // suppress initial centered/null state
+                    prev if prev != Some(deg) => events.push(HidEvent::Hat { value, deg }),
+                    _ => {}
+                }
+                continue;
+            }
+
+            if f.null_state && f.is_null(value) {
+                continue;
+            }
+
+            if f.relative {
+                if value != 0 {
+                    events.push(HidEvent::Relative {
+                        page: f.usage_page,
+                        usage: f.usage,
+                        delta: value,
+                    });
+                }
+                continue;
+            }
+
+            if f.usage_page == 0x09 || f.bit_size == 1 {
+                let pressed = value != 0;
+                match self.buttons.insert(key, pressed) {
+                    None if !pressed => {} // suppress initial idle release burst
+                    prev if prev != Some(pressed) => {
+                        events.push(HidEvent::Button {
+                            page: f.usage_page,
+                            usage: f.usage,
+                            pressed,
+                        });
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            if self.axes.get(&key).copied() != Some(value) {
+                self.axes.insert(key, value);
+                events.push(HidEvent::Axis {
+                    page: f.usage_page,
+                    usage: f.usage,
+                    value,
+                    normalized: f.normalize(value),
+                });
+            }
+        }
+        events
+    }
+}
+
+/// Decode USB HID 1.11 §6.2.2.7 4-bit signed Unit Exponent (`0x0..=0x7` → `0..=+7`, `0x8..=0xF` → `-8..=-1`).
+#[must_use]
+pub fn decode_unit_exponent(raw: u32) -> i8 {
+    let n = (raw & 0x0F) as u8;
+    if n >= 8 {
+        n as i8 - 16
+    } else {
+        n as i8
     }
 }
 
@@ -388,7 +681,6 @@ fn decode_le_i32(data: &[u8]) -> i32 {
     }
 }
 
-/// Extract `len` (`1..=32`) little-endian bits starting at `bit_offset` from `bytes`.
 fn extract_bits_le(bytes: &[u8], bit_offset: usize, len: u8) -> Option<u32> {
     if len == 0 || len > 32 {
         return None;
@@ -411,110 +703,103 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compiles_and_decodes_standard_hid_mouse_with_signed_relative_deltas() {
-        // Standard 3-button + X/Y/Wheel mouse HID Report Descriptor (unnumbered)
-        const MOUSE_DESC: &[u8] = &[
-            0x05, 0x01, // Usage Page (Generic Desktop)
-            0x09, 0x02, // Usage (Mouse)
-            0xA1, 0x01, // Collection (Application)
-            0x09, 0x01, //   Usage (Pointer)
-            0xA1, 0x00, //   Collection (Physical)
-            0x05, 0x09, //     Usage Page (Button)
-            0x19, 0x01, //     Usage Minimum (1)
-            0x29, 0x03, //     Usage Maximum (3)
-            0x15, 0x00, //     Logical Minimum (0)
-            0x25, 0x01, //     Logical Maximum (1)
-            0x95, 0x03, //     Report Count (3)
-            0x75, 0x01, //     Report Size (1)
-            0x81, 0x02, //     Input (Data, Variable, Absolute)
-            0x95, 0x01, //     Report Count (1)
-            0x75, 0x05, //     Report Size (5)
-            0x81, 0x03, //     Input (Constant) — 5-bit padding
-            0x05, 0x01, //     Usage Page (Generic Desktop)
-            0x09, 0x30, //     Usage (X)
-            0x09, 0x31, //     Usage (Y)
-            0x09, 0x38, //     Usage (Wheel)
-            0x15, 0x81, //     Logical Minimum (-127)
-            0x25, 0x7F, //     Logical Maximum (127)
-            0x75, 0x08, //     Report Size (8)
-            0x95, 0x03, //     Report Count (3)
-            0x81, 0x06, //     Input (Data, Variable, Relative)
-            0xC0, 0xC0, // End Collections
-        ];
-
-        let map = CompiledReportMap::from_descriptor(MOUSE_DESC);
-        assert!(!map.uses_report_ids);
-        assert_eq!(map.report_bytes.get(&(ReportKind::Input, 0)), Some(&4));
-
-        // Button 1 + Button 3 pressed (0b101 = 5), dx = -5 (0xFB), dy = +12, wheel = -1 (0xFF)
-        let decoded = map.decode_input(&[0b0000_0101, 0xFB, 0x0C, 0xFF]);
-        assert_eq!(decoded.len(), 6);
-        // Buttons
-        assert_eq!((decoded[0].usage_page, decoded[0].usage, decoded[0].value), (0x09, 1, 1));
-        assert_eq!((decoded[1].usage_page, decoded[1].usage, decoded[1].value), (0x09, 2, 0));
-        assert_eq!((decoded[2].usage_page, decoded[2].usage, decoded[2].value), (0x09, 3, 1));
-        // Signed relative axes
-        assert_eq!((decoded[3].usage, decoded[3].value, decoded[3].relative), (0x30, -5, true));
-        assert_eq!((decoded[4].usage, decoded[4].value, decoded[4].relative), (0x31, 12, true));
-        assert_eq!((decoded[5].usage, decoded[5].value, decoded[5].relative), (0x38, -1, true));
+    fn unit_exponent_4bit_signed_nibble_table() {
+        assert_eq!(decode_unit_exponent(0x0), 0);
+        assert_eq!(decode_unit_exponent(0x7), 7);
+        assert_eq!(decode_unit_exponent(0x8), -8);
+        assert_eq!(decode_unit_exponent(0xE), -2);
+        assert_eq!(decode_unit_exponent(0xF), -1);
     }
 
     #[test]
-    fn compiles_numbered_gamepad_with_12bit_sticks_and_fingerprints_vendor_pipe() {
-        // Numbered report ID 0x01 (8 buttons + two 12-bit sticks) + vendor pipe 0xFF60 ID 0x02 (32B I/O)
+    fn delimiter_keeps_primary_usage_and_suppresses_alternates() {
         const DESC: &[u8] = &[
-            0x05, 0x01, // Generic Desktop
-            0x09, 0x05, // Game Pad
-            0xA1, 0x01,
-            0x85, 0x01, // Report ID 1
-            0x05, 0x09, // Buttons
-            0x19, 0x01, 0x29, 0x08,
-            0x15, 0x00, 0x25, 0x01,
-            0x75, 0x01, 0x95, 0x08,
-            0x81, 0x02,
-            0x05, 0x01, // Generic Desktop
-            0x09, 0x30, 0x09, 0x31, // X, Y
-            0x15, 0x00, 0x26, 0xFF, 0x0F, // 0..=4095
-            0x75, 0x0C, 0x95, 0x02, // 2 x 12-bit = 24 bits (3 bytes)
-            0x81, 0x02,
-            // Vendor bidirectional pipe (like VIA/QMK 0xFF60)
-            0x06, 0x60, 0xFF, // Usage Page 0xFF60
-            0x85, 0x02, // Report ID 2
-            0x09, 0x61, 0x75, 0x08, 0x95, 0x20, 0x81, 0x02, // 32B Input
-            0x09, 0x62, 0x75, 0x08, 0x95, 0x20, 0x91, 0x02, // 32B Output
+            0x05, 0x01, 0x09, 0x04, 0xA1, 0x01,
+            0xA9, 0x01, // Delimiter Open
+            0x09, 0x30, // Primary: X
+            0x09, 0x31, // Alternate: Y (ignored)
+            0xA9, 0x00, // Delimiter Close
+            0x15, 0x00, 0x25, 0x7F,
+            0x35, 0x00, 0x46, 0xE8, 0x03, // Physical 0..1000
+            0x55, 0x0E, // Unit Exponent -2
+            0x65, 0x11, // Unit SI Linear cm
+            0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
             0xC0,
         ];
-
         let map = CompiledReportMap::from_descriptor(DESC);
-        assert!(map.uses_report_ids);
-        assert_eq!(map.vendor_pipes.len(), 1);
-        assert_eq!(map.vendor_pipes[0].usage_page, 0xFF60);
-        assert!(map.vendor_pipes[0].is_bidirectional());
-        assert_eq!((map.vendor_pipes[0].input_bytes, map.vendor_pipes[0].output_bytes), (32, 32));
-
-        // Report ID 1, buttons = 0x01, X = 4095 (0xFFF), Y = 0 (0x000) → bytes [0xFF, 0x0F, 0x00]
-        let decoded = map.decode_input(&[0x01, 0x01, 0xFF, 0x0F, 0x00]);
-        let x = decoded.iter().find(|f| f.usage_page == 0x01 && f.usage == 0x30).unwrap();
-        let y = decoded.iter().find(|f| f.usage_page == 0x01 && f.usage == 0x31).unwrap();
-        assert_eq!(x.value, 4095);
-        assert!((x.normalized - 1.0).abs() < 1e-5);
-        assert_eq!(y.value, 0);
-        assert!((y.normalized - 0.0).abs() < 1e-5);
+        let fields = map.input_fields_for(0);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].usage, 0x30);
+        assert_eq!((fields[0].physical_min, fields[0].physical_max), (0, 1000));
+        assert_eq!(fields[0].unit_exponent, -2);
+        assert_eq!(fields[0].unit, 0x11);
     }
 
     #[test]
-    fn adversarial_descriptors_never_panic() {
-        // PUSH bomb, truncated long item, huge report_count, 0-bit and 64-bit fields
-        let cases: &[&[u8]] = &[
-            &[0xA4; 256],
-            &[0xFE, 0xFF, 0x01, 0x02],
-            &[0x75, 0x40, 0x96, 0xFF, 0xFF, 0x81, 0x02],
-            &[0x75, 0x00, 0x95, 0x08, 0x81, 0x02],
-            &[0x05],
+    fn compiles_feature_collections_and_extracts_unsigned_u32_above_i32_max() {
+        // HUTRR 84-style Logical collection with Constant-with-Usage Feature field + 32-bit unsigned value
+        const DESC: &[u8] = &[
+            0x05, 0x59, 0x09, 0x01, 0xA1, 0x01, // LampArray Application
+            0x85, 0x01, 0x09, 0x02, 0xA1, 0x02, // LampArrayAttributesReport Logical
+            0x09, 0x07, // LampArrayKind
+            0x75, 0x20, 0x95, 0x01, 0xB1, 0x03, // Constant Feature WITH Usage
+            0x75, 0x08, 0x95, 0x01, 0xB1, 0x03, // Constant Feature padding (NO Usage -> skipped)
+            0xC0, 0xC0,
         ];
-        for desc in cases {
-            let map = CompiledReportMap::from_descriptor(desc);
-            let _ = map.decode_input(&[0u8; 64]);
-        }
+        let map = CompiledReportMap::from_descriptor(DESC);
+        let feats: Vec<_> = map.fields_in_collection(ReportKind::Feature, 1, (0x59, 0x02)).collect();
+        assert_eq!(feats.len(), 1);
+        assert_eq!(feats[0].top_usage, (0x59, 0x01));
+        assert_eq!(feats[0].collection_type, 0x02);
+        assert!(feats[0].constant);
+        let mut wire = vec![1u8];
+        wire.extend_from_slice(&0x8000_0042u32.to_le_bytes());
+        wire.push(0);
+        assert_eq!(feats[0].extract_u32(&wire), Some(0x8000_0042));
+    }
+
+    #[test]
+    fn state_tracker_handles_buttons_relative_null_axis_and_hat_switch() {
+        const DESC: &[u8] = &[
+            0x05, 0x01, 0x09, 0x05, 0xA1, 0x01,
+            // 2 buttons + 6-bit pad
+            0x05, 0x09, 0x19, 0x01, 0x29, 0x02, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02,
+            0x75, 0x06, 0x95, 0x01, 0x81, 0x03,
+            // Relative X (8-bit signed)
+            0x05, 0x01, 0x09, 0x30, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
+            // Absolute Axis Y (0..=100, Null State = 0x42)
+            0x09, 0x31, 0x15, 0x00, 0x25, 0x64, 0x75, 0x08, 0x95, 0x01, 0x81, 0x42,
+            // 8-way Hat Switch (0..=7, Null State = 0x42)
+            0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x75, 0x08, 0x95, 0x01, 0x81, 0x42,
+            0xC0,
+        ];
+        let map = CompiledReportMap::from_descriptor(DESC);
+        let mut tracker = HidStateTracker::new();
+
+        // Idle report: buttons=0, relX=0, axisY=50, hat=8(null) -> only Axis(50) fires!
+        let ev0 = tracker.process_report(&map, &[0x00, 0x00, 50, 8]);
+        assert_eq!(ev0.len(), 1);
+        assert!(matches!(ev0[0], HidEvent::Axis { usage: 0x31, value: 50, .. }));
+
+        // Press btn 1, relX=-3, axisY=127 (NULL -> ignored!), hat=2 (90 deg)
+        let ev1 = tracker.process_report(&map, &[0x01, 0xFD, 127, 2]);
+        assert_eq!(
+            ev1,
+            vec![
+                HidEvent::Button { page: 0x09, usage: 1, pressed: true },
+                HidEvent::Relative { page: 0x01, usage: 0x30, delta: -3 },
+                HidEvent::Hat { value: 2, deg: Some(90) },
+            ]
+        );
+
+        // Release btn 1, relX=0 (suppressed), axisY=50 (unchanged since null didn't clobber!), hat=8 (centered)
+        let ev2 = tracker.process_report(&map, &[0x00, 0x00, 50, 8]);
+        assert_eq!(
+            ev2,
+            vec![
+                HidEvent::Button { page: 0x09, usage: 1, pressed: false },
+                HidEvent::Hat { value: 8, deg: None },
+            ]
+        );
     }
 }

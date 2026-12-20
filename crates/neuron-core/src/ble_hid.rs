@@ -1,0 +1,342 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+//! Bluetooth HID / HOGP (HID over GATT) binary parsers, OS battery fallback, and multi-transport
+//! physical unit resolution (`WiredUsb > ProprietaryDongle > Bluetooth`).
+//!
+//! A modern peripheral (e.g. Razer Naga V2 Pro, Logitech G PRO X, Keychron Q1 Pro) can appear
+//! simultaneously or sequentially over USB wired, a 2.4 GHz proprietary receiver, and Bluetooth
+//! Classic/BLE HOGP. This module provides:
+//! 1. Exact little-endian parsers for BLE GATT Device Information PnP ID (`0x2A50`), HIDS Report
+//!    Reference (`0x2908`), and Battery Level (`0x2A19`).
+//! 2. [`PhysicalUnitResolver`]: collapses multiple active transport links for the same physical
+//!    device onto one canonical identity (`serial → bt_mac → pnp_id → os_unit_key`) and elects
+//!    the highest-priority control link (`WiredUsb > ProprietaryDongle > Bluetooth`) while keeping
+//!    secondary links on standby for seamless cable-unplug handoff.
+//! 3. Zero-GATT Linux `/sys/class/power_supply` battery fallback reader for Bluetooth HID devices.
+
+use crate::facet::BatteryInfo;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+// Standard Bluetooth SIG 16-bit GATT UUIDs (HOGP 1.0/1.2, HIDS 1.0/1.1, BAS 1.0/1.1, DIS 1.2).
+pub const UUID_HID_SERVICE: u16 = 0x1812;
+pub const UUID_HID_INFORMATION: u16 = 0x2A4A;
+pub const UUID_REPORT_MAP: u16 = 0x2A4B;
+pub const UUID_HID_CONTROL_POINT: u16 = 0x2A4C;
+pub const UUID_REPORT: u16 = 0x2A4D;
+pub const UUID_PROTOCOL_MODE: u16 = 0x2A4E;
+pub const UUID_BATTERY_SERVICE: u16 = 0x180F;
+pub const UUID_BATTERY_LEVEL: u16 = 0x2A19;
+pub const UUID_DEVICE_INFO_SERVICE: u16 = 0x180A;
+pub const UUID_PNP_ID: u16 = 0x2A50;
+pub const UUID_REPORT_REFERENCE: u16 = 0x2908;
+
+/// Vendor ID registry namespace encoded in byte 0 of DIS PnP ID (`0x2A50`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VendorIdSource {
+    BluetoothSig, // 0x01
+    UsbIf,        // 0x02
+    Unknown(u8),
+}
+
+/// Bluetooth DIS PnP ID characteristic (`0x2A50`), exact 7-byte little-endian layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PnpId {
+    pub vendor_id_source: VendorIdSource,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub product_version: u16,
+}
+
+impl PnpId {
+    pub const WIRE_LEN: usize = 7;
+
+    #[must_use]
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != Self::WIRE_LEN {
+            return None;
+        }
+        let vendor_id_source = match bytes[0] {
+            0x01 => VendorIdSource::BluetoothSig,
+            0x02 => VendorIdSource::UsbIf,
+            other => VendorIdSource::Unknown(other),
+        };
+        Some(Self {
+            vendor_id_source,
+            vendor_id: u16::from_le_bytes([bytes[1], bytes[2]]),
+            product_id: u16::from_le_bytes([bytes[3], bytes[4]]),
+            product_version: u16::from_le_bytes([bytes[5], bytes[6]]),
+        })
+    }
+}
+
+/// Report direction encoded in byte 1 of HIDS Report Reference Descriptor (`0x2908`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GattReportType {
+    Input,        // 0x01
+    Output,       // 0x02
+    Feature,      // 0x03
+    Reserved(u8),
+}
+
+/// HIDS Report Reference Descriptor (`0x2908`), exact 2-byte layout `[report_id, report_type]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReportReference {
+    pub report_id: u8,
+    pub report_type: GattReportType,
+}
+
+impl ReportReference {
+    pub const WIRE_LEN: usize = 2;
+
+    #[must_use]
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != Self::WIRE_LEN {
+            return None;
+        }
+        let report_type = match bytes[1] {
+            0x01 => GattReportType::Input,
+            0x02 => GattReportType::Output,
+            0x03 => GattReportType::Feature,
+            other => GattReportType::Reserved(other),
+        };
+        Some(Self {
+            report_id: bytes[0],
+            report_type,
+        })
+    }
+}
+
+/// Parse BLE Battery Level characteristic (`0x2A19`): 1 byte in `0..=100`.
+#[must_use]
+pub fn parse_battery_level(bytes: &[u8]) -> Option<u8> {
+    match bytes {
+        [pct] if *pct <= 100 => Some(*pct),
+        _ => None,
+    }
+}
+
+/// Link medium ranked by deterministic control-plane priority (lower = preferred).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TransportLinkKind {
+    WiredUsb = 0,
+    ProprietaryDongle = 1,
+    Bluetooth = 2,
+    Unknown = 3,
+}
+
+/// One active OS transport endpoint belonging to a physical peripheral.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransportLink {
+    pub kind: TransportLinkKind,
+    pub os_unit_key: String,
+    pub vid: u16,
+    pub pid: u16,
+    pub serial: Option<String>,
+    pub bt_mac: Option<String>,
+    pub pnp_id: Option<PnpId>,
+    pub os_battery: Option<BatteryInfo>,
+}
+
+/// One resolved physical peripheral with its elected active link and standby links.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedUnit {
+    pub canonical_key: String,
+    pub active_link: TransportLink,
+    pub standby_links: Vec<TransportLink>,
+}
+
+/// Multi-transport identity resolver: deduplicates Wired USB, 2.4 GHz Dongle, and Bluetooth links
+/// onto one logical peripheral and elects `WiredUsb > ProprietaryDongle > Bluetooth`.
+pub struct PhysicalUnitResolver;
+
+impl PhysicalUnitResolver {
+    /// Derive the strongest stable canonical key for `link`:
+    /// 1. Non-placeholder `serial` (`serial:<lower>`)
+    /// 2. Normalized Bluetooth MAC (`bt:<aa:bb:cc:dd:ee:ff>`)
+    /// 3. BLE DIS `pnp_id` (`pnp:<vid>:<pid>:<ver>`)
+    /// 4. Fallback `os_unit_key` (`os:<key>`)
+    #[must_use]
+    pub fn canonical_key(link: &TransportLink) -> String {
+        if let Some(serial) = link.serial.as_deref().and_then(normalize_serial) {
+            return format!("serial:{serial}");
+        }
+        if let Some(mac) = link.bt_mac.as_deref().and_then(normalize_mac) {
+            return format!("bt:{mac}");
+        }
+        if let Some(pnp) = link.pnp_id {
+            return format!(
+                "pnp:{:04x}:{:04x}:{:04x}",
+                pnp.vendor_id, pnp.product_id, pnp.product_version
+            );
+        }
+        format!("os:{}", link.os_unit_key)
+    }
+
+    /// Group all active `links` by canonical physical identity and elect the highest-priority
+    /// active control link per device (`WiredUsb > ProprietaryDongle > Bluetooth`).
+    #[must_use]
+    pub fn resolve(links: &[TransportLink]) -> Vec<ResolvedUnit> {
+        let mut groups: BTreeMap<String, Vec<TransportLink>> = BTreeMap::new();
+        for link in links {
+            groups
+                .entry(Self::canonical_key(link))
+                .or_default()
+                .push(link.clone());
+        }
+        let mut out = Vec::with_capacity(groups.len());
+        for (canonical_key, mut members) in groups {
+            members.sort_by(|a, b| {
+                a.kind
+                    .cmp(&b.kind)
+                    .then_with(|| a.os_unit_key.cmp(&b.os_unit_key))
+            });
+            let active_link = members.remove(0);
+            out.push(ResolvedUnit {
+                canonical_key,
+                active_link,
+                standby_links: members,
+            });
+        }
+        out
+    }
+}
+
+fn normalize_serial(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 4 || trimmed.bytes().all(|b| b == b'0' || b == b'f' || b == b'F') {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn normalize_mac(raw: &str) -> Option<String> {
+    let hex: String = raw
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if hex.len() != 12 {
+        return None;
+    }
+    Some(format!(
+        "{}:{}:{}:{}:{}:{}",
+        &hex[0..2],
+        &hex[2..4],
+        &hex[4..6],
+        &hex[6..8],
+        &hex[8..10],
+        &hex[10..12]
+    ))
+}
+
+/// Read a Linux kernel `power_supply` directory (e.g. `/sys/class/power_supply/hid-*-battery`)
+/// as a zero-GATT battery fallback for Bluetooth HID peripherals.
+#[must_use]
+pub fn read_power_supply_battery(dir: &Path) -> Option<BatteryInfo> {
+    let cap_str = std::fs::read_to_string(dir.join("capacity")).ok()?;
+    let pct: u8 = cap_str.trim().parse().ok()?;
+    if pct > 100 {
+        return None;
+    }
+    let charging = std::fs::read_to_string(dir.join("status"))
+        .ok()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("charging"));
+    let voltage_mv = std::fs::read_to_string(dir.join("voltage_now"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|uv| (uv / 1000).min(u32::from(u16::MAX)) as u16);
+    Some(BatteryInfo {
+        percent: pct,
+        charging,
+        voltage_mv,
+        source: "linux-power-supply",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pnp_id_report_reference_and_battery_level() {
+        let pnp = PnpId::parse(&[0x02, 0x32, 0x15, 0xA7, 0x00, 0x01, 0x02]).unwrap();
+        assert_eq!(pnp.vendor_id_source, VendorIdSource::UsbIf);
+        assert_eq!(pnp.vendor_id, 0x1532);
+        assert_eq!(pnp.product_id, 0x00A7);
+        assert_eq!(pnp.product_version, 0x0201);
+        assert!(PnpId::parse(&[0x02, 0x32]).is_none());
+
+        let rref = ReportReference::parse(&[0x11, 0x01]).unwrap();
+        assert_eq!(rref.report_id, 0x11);
+        assert_eq!(rref.report_type, GattReportType::Input);
+        assert!(ReportReference::parse(&[0x11]).is_none());
+
+        assert_eq!(parse_battery_level(&[78]), Some(78));
+        assert_eq!(parse_battery_level(&[101]), None);
+    }
+
+    #[test]
+    fn resolver_elects_wired_over_dongle_over_bluetooth_and_separates_identical_bt_models() {
+        let wired = TransportLink {
+            kind: TransportLinkKind::WiredUsb,
+            os_unit_key: "usb:1-2".into(),
+            vid: 0x1532,
+            pid: 0x00A7,
+            serial: Some("RZ-2026-ALPHA".into()),
+            bt_mac: None,
+            pnp_id: None,
+            os_battery: None,
+        };
+        let dongle = TransportLink {
+            kind: TransportLinkKind::ProprietaryDongle,
+            os_unit_key: "usb:1-4".into(),
+            vid: 0x1532,
+            pid: 0x00A8,
+            serial: Some("rz-2026-alpha".into()),
+            bt_mac: None,
+            pnp_id: None,
+            os_battery: None,
+        };
+        let bt = TransportLink {
+            kind: TransportLinkKind::Bluetooth,
+            os_unit_key: "uhid/0005:1532:00a7".into(),
+            vid: 0x1532,
+            pid: 0x00A7,
+            serial: Some("RZ-2026-ALPHA".into()),
+            bt_mac: Some("AA-BB-CC-DD-EE-01".into()),
+            pnp_id: None,
+            os_battery: Some(BatteryInfo {
+                percent: 73,
+                charging: false,
+                voltage_mv: None,
+                source: "bluez-battery1",
+            }),
+        };
+        // Second identical BT mouse on the same adapter (distinct MAC, no serial) -> must NOT collide!
+        let bt_second = TransportLink {
+            kind: TransportLinkKind::Bluetooth,
+            os_unit_key: "uhid/0005:1532:00a7".into(),
+            vid: 0x1532,
+            pid: 0x00A7,
+            serial: Some("00000000".into()), // placeholder serial ignored
+            bt_mac: Some("AA:BB:CC:DD:EE:02".into()),
+            pnp_id: None,
+            os_battery: None,
+        };
+
+        let units = PhysicalUnitResolver::resolve(&[bt.clone(), dongle.clone(), wired.clone(), bt_second]);
+        assert_eq!(units.len(), 2);
+        let alpha = units.iter().find(|u| u.canonical_key == "serial:rz-2026-alpha").unwrap();
+        assert_eq!(alpha.active_link.kind, TransportLinkKind::WiredUsb);
+        assert_eq!(alpha.standby_links.len(), 2);
+        assert_eq!(alpha.standby_links[0].kind, TransportLinkKind::ProprietaryDongle);
+        assert_eq!(alpha.standby_links[1].kind, TransportLinkKind::Bluetooth);
+
+        // Unplug Wired -> Dongle seamlessly becomes active!
+        let unplugged = PhysicalUnitResolver::resolve(&[bt, dongle]);
+        assert_eq!(unplugged[0].active_link.kind, TransportLinkKind::ProprietaryDongle);
+    }
+}
