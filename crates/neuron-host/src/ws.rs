@@ -302,11 +302,15 @@ impl WsStream {
             127 => {
                 let mut b = [0u8; 8];
                 self.read_exact_until(&mut b, deadline)?;
-                Ok(u64::from_be_bytes(b) as usize)
+                decode_len64(u64::from_be_bytes(b))
             }
             n => Ok(n),
         }
     }
+}
+
+fn decode_len64(raw: u64) -> io::Result<usize> {
+    usize::try_from(raw).map_err(|_| io::Error::new(ErrorKind::InvalidData, "frame too large"))
 }
 
 fn encode_text_frame(payload: &[u8], mask: u32) -> Vec<u8> {
@@ -387,6 +391,16 @@ mod tests {
             assert_eq!(op, 0x1);
             assert_eq!(payload.len(), n, "n={n}");
             assert!(payload.iter().all(|b| *b == b'x'), "n={n}");
+        }
+    }
+
+    #[test]
+    fn decode_len64_matches_usize_bounds() {
+        assert_eq!(decode_len64(0).ok(), Some(0));
+        assert_eq!(decode_len64(usize::MAX as u64).ok(), Some(usize::MAX));
+        if let Some(over) = (usize::MAX as u64).checked_add(1) {
+            let err = decode_len64(over).expect_err("length exceeding usize must fail");
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
         }
     }
 
