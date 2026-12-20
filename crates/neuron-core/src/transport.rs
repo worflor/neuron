@@ -786,6 +786,7 @@ mod hidraw;
 // not a bug.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod hid_descriptor;
+pub mod hid_schema;
 
 // Fixture format + the cross-check that re-parses captured descriptors against Windows' own caps.
 // Compiled everywhere for the same reason hid_descriptor is: the comparison is byte-level, and it

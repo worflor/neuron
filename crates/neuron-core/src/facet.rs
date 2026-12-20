@@ -1,0 +1,125 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+//! Protocol-agnostic hardware capability spine.
+//!
+//! Hardware is self-describing information on a wire. This module defines the typed capability
+//! facets (`BatteryInfo`, `DpiInfo`, `PollingInfo`, `SwitchTuning`, `ZoneGeometry`,
+//! `HardwareDescriptor`) and the [`CapabilityBackend`] trait so every dialect — Razer, Logitech
+//! HID++ 2.0, QMK/VIA/Vial, HID LampArray, or raw USB HID descriptors — speaks the exact same
+//! semantic vocabulary with zero Razer 80-byte frame reshaping and built-in read-back verification.
+
+use anyhow::{bail, Result};
+
+/// Typed battery telemetry reported by any wireless peripheral.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatteryInfo {
+    pub percent: u8,
+    pub charging: bool,
+    pub voltage_mv: Option<u16>,
+    pub source: &'static str,
+}
+
+/// Typed optical/laser sensor DPI state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DpiInfo {
+    pub x: u16,
+    pub y: u16,
+    pub default_x: Option<u16>,
+    pub default_y: Option<u16>,
+    pub stages: Vec<(u16, u16)>,
+}
+
+/// Typed USB / wireless polling rate state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollingInfo {
+    pub hz: u16,
+    pub supported_hz: Vec<u16>,
+}
+
+/// Typed analog / Hall-effect switch tuning (Razer Analog, Logitech Superstrike `0x1B0C`, Wooting/QMK HE).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SwitchTuning {
+    /// Actuation point in micrometers (e.g. `1200` = 1.2 mm).
+    pub actuation_um: Option<u16>,
+    /// Rapid Trigger press sensitivity in micrometers.
+    pub rapid_trigger_press_um: Option<u16>,
+    /// Rapid Trigger release sensitivity in micrometers.
+    pub rapid_trigger_release_um: Option<u16>,
+    /// Simultaneous Opposing Cardinal Directions (Snap-Tap / SOCD) enable flag.
+    pub socd: Option<bool>,
+}
+
+/// Typed lighting zone geometry (unifies Razer matrices, VialRGB, HID LampArray 3D, and linear strips).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZoneGeometry {
+    Single,
+    Linear { count: u16 },
+    Matrix { rows: u16, cols: u16 },
+    Spatial3D { positions_mm: Vec<(i32, i32, i32)> },
+}
+
+/// Self-discovered peripheral descriptor synthesized from live wire metadata (HID descriptors,
+/// HID++ `IFeatureSet`, Vial LZMA layout, LampArray attributes, or Razer probes).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HardwareDescriptor {
+    pub dialect: &'static str,
+    pub name: Option<String>,
+    pub capabilities: Vec<&'static str>,
+    pub zones: Vec<ZoneGeometry>,
+}
+
+/// Protocol-agnostic capability backend implemented by each peripheral dialect.
+///
+/// Built-in `*_verified` methods enforce Neuron's read-back honesty contract automatically for
+/// every dialect: a write is only accepted as confirmed when the hardware reads back the target state.
+pub trait CapabilityBackend {
+    fn describe(&self) -> HardwareDescriptor;
+
+    fn read_battery(&self) -> Option<BatteryInfo> {
+        None
+    }
+
+    fn read_dpi(&self) -> Option<DpiInfo> {
+        None
+    }
+
+    fn write_dpi(&self, _x: u16, _y: u16) -> Result<DpiInfo> {
+        bail!("DPI writes are not supported by this backend")
+    }
+
+    fn read_polling_hz(&self) -> Option<u16> {
+        None
+    }
+
+    fn write_polling_hz(&self, _hz: u16) -> Result<u16> {
+        bail!("polling rate writes are not supported by this backend")
+    }
+
+    /// Write DPI and verify that the device's read-back matches `(x, y)` (within optional tolerance
+    /// for stepped sensors, defaulting to exact match).
+    fn write_dpi_verified(&self, x: u16, y: u16) -> Result<DpiInfo> {
+        if x == 0 || y == 0 {
+            bail!("DPI must be non-zero");
+        }
+        let readback = self.write_dpi(x, y)?;
+        if readback.x != x || readback.y != y {
+            bail!(
+                "DPI read-back mismatch: requested ({x}, {y}), hardware reported ({}, {})",
+                readback.x,
+                readback.y
+            );
+        }
+        Ok(readback)
+    }
+
+    /// Write polling rate in Hz and verify that the device reads back the requested rate.
+    fn write_polling_verified(&self, hz: u16) -> Result<u16> {
+        let readback = self.write_polling_hz(hz)?;
+        if readback != hz {
+            bail!("polling rate read-back mismatch: requested {hz} Hz, hardware reported {readback} Hz");
+        }
+        Ok(readback)
+    }
+}

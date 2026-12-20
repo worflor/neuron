@@ -77,6 +77,7 @@ pub mod gesture;
 pub mod glyph;
 pub mod haptics;
 pub mod gwyph;
+pub mod facet;
 pub mod hidpp;
 pub mod lamparray;
 pub mod via;

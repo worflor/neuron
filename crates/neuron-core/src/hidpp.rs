@@ -1578,6 +1578,69 @@ pub fn write_report_rate_hz(
     Ok(verified)
 }
 
+
+/// Protocol-agnostic [`crate::facet::CapabilityBackend`] adapter over a live HID++ 2.0 transport
+/// and its dynamically discovered [`FeatureTable`] — zero `RESHAPE_*` tags, automatic read-back
+/// verification via the trait contract.
+pub struct HidppBackend<'a> {
+    pub transport: &'a dyn Transport,
+    pub index: u8,
+    pub name: Option<String>,
+    pub features: FeatureTable,
+    pub sensor: u8,
+}
+
+impl crate::facet::CapabilityBackend for HidppBackend<'_> {
+    fn describe(&self) -> crate::facet::HardwareDescriptor {
+        crate::facet::HardwareDescriptor {
+            dialect: "hidpp",
+            name: self.name.clone(),
+            capabilities: self.features.known_summary(),
+            zones: Vec::new(),
+        }
+    }
+
+    fn read_battery(&self) -> Option<crate::facet::BatteryInfo> {
+        let r = read_battery(self.transport, self.index, &self.features)?;
+        Some(crate::facet::BatteryInfo {
+            percent: r.percent,
+            charging: r.charging,
+            voltage_mv: r.voltage_mv,
+            source: "hidpp20",
+        })
+    }
+
+    fn read_dpi(&self) -> Option<crate::facet::DpiInfo> {
+        let r = read_dpi(self.transport, self.index, &self.features, self.sensor)?;
+        Some(crate::facet::DpiInfo {
+            x: r.x,
+            y: r.y,
+            default_x: r.default_x,
+            default_y: r.default_y,
+            stages: Vec::new(),
+        })
+    }
+
+    fn write_dpi(&self, x: u16, y: u16) -> Result<crate::facet::DpiInfo> {
+        let r = write_dpi(self.transport, self.index, &self.features, self.sensor, x, y)?;
+        Ok(crate::facet::DpiInfo {
+            x: r.x,
+            y: r.y,
+            default_x: r.default_x,
+            default_y: r.default_y,
+            stages: Vec::new(),
+        })
+    }
+
+    fn read_polling_hz(&self) -> Option<u16> {
+        read_report_rate_hz(self.transport, self.index, &self.features)
+    }
+
+    fn write_polling_hz(&self, hz: u16) -> Result<u16> {
+        write_report_rate_hz(self.transport, self.index, &self.features, hz)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2470,6 +2533,44 @@ mod tests {
         assert_eq!(paired[1].slot, 3);
         assert_eq!((paired[1].major, paired[1].minor), (4, 2));
     }
+    #[test]
+    fn hidpp_backend_drives_protocol_agnostic_capability_trait() {
+        use crate::facet::CapabilityBackend;
+        let replies = vec![
+            // UnifiedBattery getStatus -> 91%, not charging
+            build_long(DEVICE_INDEX, 2, FN_UNIFIED_GET_STATUS, &[91, 4, 0]).to_vec(),
+            // ExtendedAdjustableDPI setSensorDpi(0, 1200, 1600) ack + read-back
+            build_long(DEVICE_INDEX, 3, FN_EXTENDED_SET_SENSOR_DPI, &[0, 0x04, 0xB0, 0x06, 0x40]).to_vec(),
+            build_long(DEVICE_INDEX, 3, FN_EXTENDED_GET_SENSOR_DPI, &[0, 0x04, 0xB0, 0x03, 0x20, 0x06, 0x40, 0x03, 0x20]).to_vec(),
+            // ReportRate setReportRate(2ms = 500Hz) ack + read-back
+            build_long(DEVICE_INDEX, 4, FN_REPORT_RATE_SET, &[2]).to_vec(),
+            build_long(DEVICE_INDEX, 4, FN_REPORT_RATE_GET, &[2]).to_vec(),
+        ];
+        let mock = MockHidpp::with_replies(replies);
+        let backend = HidppBackend {
+            transport: &mock,
+            index: DEVICE_INDEX,
+            name: Some("Logitech G PRO X SUPERLIGHT".into()),
+            features: FeatureTable {
+                entries: vec![
+                    FeatureEntry { id: FEATURE_UNIFIED_BATTERY, index: 2, flags: 0, version: 1 },
+                    FeatureEntry { id: FEATURE_EXTENDED_DPI, index: 3, flags: 0, version: 0 },
+                    FeatureEntry { id: FEATURE_REPORT_RATE, index: 4, flags: 0, version: 0 },
+                ],
+            },
+            sensor: 0,
+        };
+        let dyn_dev: &dyn CapabilityBackend = &backend;
+        let desc = dyn_dev.describe();
+        assert_eq!(desc.dialect, "hidpp");
+        assert!(desc.capabilities.contains(&"extended-dpi-xy"));
+        let batt = dyn_dev.read_battery().expect("battery");
+        assert_eq!((batt.percent, batt.charging), (91, false));
+        let dpi = dyn_dev.write_dpi_verified(1200, 1600).expect("verified X/Y DPI");
+        assert_eq!((dpi.x, dpi.y), (1200, 1600));
+        assert_eq!(dyn_dev.write_polling_verified(500).expect("verified 500Hz"), 500);
+    }
+
 
 }
 
