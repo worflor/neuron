@@ -379,6 +379,13 @@ struct BoardState {
 static WB_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set by anything that wants the session to END (toggle again, palette QUIT).
 static WB_CLOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Queues a clean re-open if `toggle()` arrives while the prior session is still unwinding.
+#[cfg(windows)]
+static WB_REOPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Upper bound on any single held gesture so a missed key-up event can never wedge the board.
+#[cfg(windows)]
+const MAX_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Is a whiteboard session live right now? (The weave service consults this: while the board
 /// is open it OWNS its use key — slots sharing that key stand down so a draw-hold inks instead
@@ -404,22 +411,31 @@ pub(crate) fn request_close() {
 pub fn toggle(weak: &slint::Weak<AppWindow>) {
     use std::sync::atomic::Ordering::SeqCst;
     if WB_ACTIVE.swap(true, SeqCst) {
-        WB_CLOSE.store(true, SeqCst); // already open — this press closes it (ink stays)
+        // If a close is already unwinding, a second toggle queues a clean re-open instead of
+        // being silently dropped during teardown.
+        if WB_CLOSE.swap(true, SeqCst) {
+            WB_REOPEN.store(true, SeqCst);
+        }
         return;
     }
     WB_CLOSE.store(false, SeqCst);
-    let weak = weak.clone();
+    WB_REOPEN.store(false, SeqCst);
+    let weak_body = weak.clone();
+    let weak_reopen = weak.clone();
     // RELEASE covers completion, panic, AND spawn refusal alike — WB_ACTIVE must never stay
     // claimed with nothing running behind it (that's "the board's key is dead until restart").
     crate::worker::spawn_guarded(
         "neuron-board-session",
-        || {
+        move || {
             crate::flight::pulse_clear(crate::flight::organ::WHITEBOARD);
             WB_CLOSE.store(false, SeqCst);
             WB_ACTIVE.store(false, SeqCst);
             crate::flight::trace("wb", "session ended (key released to weave)", 0);
+            if WB_REOPEN.swap(false, SeqCst) {
+                toggle(&weak_reopen);
+            }
         },
-        move || session_loop(&weak),
+        move || session_loop(&weak_body),
     );
 }
 
@@ -447,6 +463,7 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
         // which was popping the radial up partway through a long stroke. The outer loop pulses too.
         crate::flight::pulse(crate::flight::organ::WHITEBOARD);
         WB_CLOSE.load(std::sync::atomic::Ordering::SeqCst)
+            || neuron::glyph::key_down(0x1B)
             || crate::dispatch::reload_generation() != gen
     };
     // No render worker (a refused spawn) → no session to run; the next open retries.
@@ -540,6 +557,9 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
             loop {
                 if done() {
                     break 'session;
+                }
+                if pressed.elapsed() > MAX_HOLD {
+                    break;
                 }
                 let now = cursor_pos();
                 let moved = (now.0 - start.0).pow(2) + (now.1 - start.1).pow(2) >= 9;
@@ -639,9 +659,10 @@ fn draw_stroke(
     // INK STABILIZATION — speed-adaptive EMA on the cursor. Slow, deliberate strokes get the
     // most settling (where hand tremor lives); fast strokes ride nearly raw so the line never
     // lags a flick. Tuned to read like a gentle ~4% tablet smoothing — felt, not seen.
+    let hold_start = std::time::Instant::now();
     let mut sx = f64::from(start.0);
     let mut sy = f64::from(start.1);
-    while neuron::glyph::control_down(vk) && !cancel() {
+    while neuron::glyph::control_down(vk) && !cancel() && hold_start.elapsed() < MAX_HOLD {
         let p = cursor_pos();
         let dx = f64::from(p.0) - sx;
         let dy = f64::from(p.1) - sy;
@@ -714,9 +735,10 @@ fn laser_trail(
     // the SAME speed-adaptive EMA the pen uses (draw_stroke): the laser followed the RAW cursor and
     // so beaded at every jitter while the pen blends — smoothing the path makes the trail one clean
     // ribbon, not a string of dots. Slow moves settle most (where tremor lives); flicks ride near-raw.
+    let hold_start = std::time::Instant::now();
     let mut sx = f64::from(start.0);
     let mut sy = f64::from(start.1);
-    while neuron::glyph::control_down(vk) && !cancel() {
+    while neuron::glyph::control_down(vk) && !cancel() && hold_start.elapsed() < MAX_HOLD {
         let p = cursor_pos();
         let dx = f64::from(p.0) - sx;
         let dy = f64::from(p.1) - sy;
@@ -761,8 +783,9 @@ fn ping_wheel(
         }
         Some(((rel / TAU * n as f32).round() as i32).rem_euclid(n))
     };
+    let hold_start = std::time::Instant::now();
     let mut sect = -1;
-    while neuron::glyph::control_down(vk) && !cancel() {
+    while neuron::glyph::control_down(vk) && !cancel() && hold_start.elapsed() < MAX_HOLD {
         let pick = aim(cursor_pos());
         let s = pick.unwrap_or(-1);
         if s != sect {
@@ -801,9 +824,10 @@ fn command_stroke(
     });
     let _ = tx.send(Cmd::Pt(start.0, start.1));
     let mut pts: Vec<(i32, i32)> = vec![start];
+    let hold_start = std::time::Instant::now();
     let mut marked = Command::None;
     let mut last_mark = std::time::Instant::now();
-    while neuron::glyph::control_down(vk) && !cancel() {
+    while neuron::glyph::control_down(vk) && !cancel() && hold_start.elapsed() < MAX_HOLD {
         let p = cursor_pos();
         let Some(&lp) = pts.last() else {
             break;
@@ -1016,8 +1040,9 @@ fn drag_selection(
     cancel: &(impl Fn() -> bool + ?Sized),
     start: (i32, i32),
 ) {
+    let hold_start = std::time::Instant::now();
     let mut last = start;
-    while neuron::glyph::control_down(vk) && !cancel() {
+    while neuron::glyph::control_down(vk) && !cancel() && hold_start.elapsed() < MAX_HOLD {
         let p = cursor_pos();
         if p != last {
             let _ = tx.send(Cmd::NudgeSelection(p.0 - last.0, p.1 - last.1));

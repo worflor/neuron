@@ -1699,15 +1699,16 @@ mod raw_input {
                     usage: 0,
                     pid: None,
                 }, |s| s.ctl);
-            // cursor pinned for the stroke, exactly like every other weave.
-            let _cursor = super::cursor_lock::CursorLock::engage();
+            // cursor pinned for stroke-drawing weaves; whiteboard (id == 2) opens its own
+            // session after release and must not pin/hide the cursor while waiting for key-up.
+            let _cursor = (id != 2).then(super::cursor_lock::CursorLock::engage);
             on_activated(id);
             on_progress(&pts);
 
-            // ── hold capture + coyote tail.
+            // ── hold capture + coyote tail (ESC always bails out immediately).
             let hold_start = Instant::now();
             while super::control_down(ctl) {
-                if stop() || hold_start.elapsed() > Duration::from_secs(30) {
+                if stop() || super::key_down(0x1B) || hold_start.elapsed() > Duration::from_secs(30) {
                     return None;
                 }
                 if drain_source(&mut source, &mut acc, &mut pts, &mut Vec::new(), false).0 {
@@ -1720,7 +1721,7 @@ mod raw_input {
             }
             let tail_end = Instant::now() + Duration::from_millis(cfg.coyote_ms);
             while Instant::now() < tail_end {
-                if super::control_down(ctl) {
+                if super::control_down(ctl) || super::key_down(0x1B) {
                     break;
                 }
                 if drain_source(&mut source, &mut acc, &mut pts, &mut Vec::new(), false).0 {
