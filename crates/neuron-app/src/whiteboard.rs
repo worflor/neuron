@@ -630,6 +630,12 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
         }
         std::thread::sleep(std::time::Duration::from_millis(4));
     }
+    // Clear active selection/overlays before leaving so canvas_thread drops out of its 30fps
+    // animation loop and returns to blocking rx.recv() when idle.
+    let _ = tx.send(Cmd::Deselect);
+    let _ = tx.send(Cmd::Mark(None, Vec::new()));
+    let _ = tx.send(Cmd::PingWheel(None));
+    let _ = tx.send(Cmd::LaserLift);
     palette::session_ended();
     post_status(
         weak,
@@ -1125,7 +1131,13 @@ mod imp {
             };
             let hwnd = surf.hwnd();
             let px = surf.bits();
-            let count = (w * h) as usize;
+            let Some(count) = usize::try_from(w)
+                .ok()
+                .and_then(|wu| usize::try_from(h).ok().and_then(|hu| wu.checked_mul(hu)))
+                .filter(|&n| n > 0)
+            else {
+                return;
+            };
             std::ptr::write_bytes(px, 0, count);
             // The raster primitives below all take a bounds-checked PixelBuf/FieldBuf instead of
             // a loose (pointer, w, h) triple — dimensions travel WITH the pointer, so a
@@ -1872,12 +1884,9 @@ mod imp {
                 // window-proc ABI aborts the process, so catch_unwind here would be dead code.
                 // pump so the window stays healthy
                 let mut msg: MSG = std::mem::zeroed();
-                while PeekMessageW(&raw mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                while PeekMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                     TranslateMessage(&raw const msg);
                     DispatchMessageW(&raw const msg);
-                }
-                if false {
-                    break 'run; // the channel closing ends the loop; the label documents intent
                 }
             }
             // surf's Drop restores the bitmap, deletes the DIB + mem DC, releases the screen DC,
@@ -3674,7 +3683,7 @@ mod palette {
 
                 // pump (HTCAPTION drags run their modal loop in here)
                 let mut msg: MSG = std::mem::zeroed();
-                while PeekMessageW(&raw mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                while PeekMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                     TranslateMessage(&raw const msg);
                     DispatchMessageW(&raw const msg);
                 }
@@ -3684,8 +3693,11 @@ mod palette {
                 if (wr.left, wr.top) != expected && !neuron::glyph::key_down(0x01) {
                     expected = (wr.left, wr.top);
                     PAL_POS.store(super::pack_pos(wr.left, wr.top), SeqCst);
-                    let st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    board_save(&st.pen, &st.presets);
+                    let (save_pen, save_presets) = {
+                        let st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        (st.pen, st.presets.clone())
+                    };
+                    board_save(&save_pen, &save_presets);
                     last_use = std::time::Instant::now();
                 }
 
@@ -3718,13 +3730,15 @@ mod palette {
                         // the pen every fresh session opens with — parking there sets your
                         // default.
                         last_use = std::time::Instant::now();
-                        let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let pen = st.pen;
-                        if let Some(slot) = st.presets.get_mut(i) {
-                            *slot = pen;
-                        }
-                        board_save(&st.pen, &st.presets);
-                        drop(st);
+                        let (save_pen, save_presets) = {
+                            let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let pen = st.pen;
+                            if let Some(slot) = st.presets.get_mut(i) {
+                                *slot = pen;
+                            }
+                            (st.pen, st.presets.clone())
+                        };
+                        board_save(&save_pen, &save_presets);
                         super::post_status(
                             weak,
                             if i == 0 {
@@ -3739,120 +3753,111 @@ mod palette {
                 if lmb && !lmb_was && !closing {
                     if let Some(it) = now_hover {
                         last_use = std::time::Instant::now();
-                        let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        match it {
-                            Item::BrushK(i) => {
-                                st.pen.brush = BRUSHES[i % BRUSHES.len()];
-                                // a pen change also re-skins whatever is selected — the palette
-                                // is the selection's action set too (a no-op with none selected).
-                                super::canvas_send(Cmd::RebrushSelection(st.pen.brush));
-                                board_save(&st.pen, &st.presets);
-                            }
-                            Item::Size(i) => {
-                                st.pen.width = SIZES[i % SIZES.len()];
-                                super::canvas_send(Cmd::ResizeSelection(st.pen.width));
-                                board_save(&st.pen, &st.presets);
-                            }
-                            Item::Swatch(i) => {
-                                st.pen.color = PALETTE[i % PALETTE.len()];
-                                // a swatch click also recolours whatever is selected — the
-                                // palette doubles as the selection action set.
-                                super::canvas_send(Cmd::RecolorSelection(st.pen.color));
-                                board_save(&st.pen, &st.presets);
-                            }
-                            Item::Preset(i) => {
-                                if let Some(slot) = st.presets.get(i).copied() {
-                                    st.pen = slot;
-                                    // a preset is the whole pen — selected ink takes all of it.
-                                    super::canvas_send(Cmd::RebrushSelection(slot.brush));
-                                    super::canvas_send(Cmd::ResizeSelection(slot.width));
-                                    super::canvas_send(Cmd::RecolorSelection(slot.color));
-                                    board_save(&st.pen, &st.presets);
-                                    let line = format!(
-                                        "preset {} \u{00b7} {} #{:06X} w{:.1}",
-                                        i + 1,
-                                        st.pen.brush.name(),
-                                        st.pen.color,
-                                        st.pen.width
-                                    );
-                                    drop(st);
-                                    super::post_status(weak, line);
-                                    st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut save_snapshot: Option<(Pen, Vec<Pen>)> = None;
+                        let mut status_msg: Option<String> = None;
+                        {
+                            let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            match it {
+                                Item::BrushK(i) => {
+                                    st.pen.brush = BRUSHES[i % BRUSHES.len()];
+                                    // a pen change also re-skins whatever is selected — the palette
+                                    // is the selection's action set too (a no-op with none selected).
+                                    super::canvas_send(Cmd::RebrushSelection(st.pen.brush));
+                                    save_snapshot = Some((st.pen, st.presets.clone()));
                                 }
-                            }
-                            Item::Undo => {
-                                super::canvas_send(Cmd::Undo);
-                            }
-                            Item::Redo => {
-                                super::canvas_send(Cmd::Redo);
-                            }
-                            Item::Clear => {
-                                super::canvas_send(Cmd::Clear);
-                            }
-                            Item::Veil => {
-                                st.veiled = !st.veiled;
-                                let veiled = st.veiled;
-                                super::canvas_send(Cmd::Visible(!veiled));
-                                drop(st);
-                                super::post_status(
-                                    weak,
-                                    if veiled {
+                                Item::Size(i) => {
+                                    st.pen.width = SIZES[i % SIZES.len()];
+                                    super::canvas_send(Cmd::ResizeSelection(st.pen.width));
+                                    save_snapshot = Some((st.pen, st.presets.clone()));
+                                }
+                                Item::Swatch(i) => {
+                                    st.pen.color = PALETTE[i % PALETTE.len()];
+                                    // a swatch click also recolours whatever is selected — the
+                                    // palette doubles as the selection action set.
+                                    super::canvas_send(Cmd::RecolorSelection(st.pen.color));
+                                    save_snapshot = Some((st.pen, st.presets.clone()));
+                                }
+                                Item::Preset(i) => {
+                                    if let Some(slot) = st.presets.get(i).copied() {
+                                        st.pen = slot;
+                                        // a preset is the whole pen — selected ink takes all of it.
+                                        super::canvas_send(Cmd::RebrushSelection(slot.brush));
+                                        super::canvas_send(Cmd::ResizeSelection(slot.width));
+                                        super::canvas_send(Cmd::RecolorSelection(slot.color));
+                                        save_snapshot = Some((st.pen, st.presets.clone()));
+                                        status_msg = Some(format!(
+                                            "preset {} \u{00b7} {} #{:06X} w{:.1}",
+                                            i + 1,
+                                            st.pen.brush.name(),
+                                            st.pen.color,
+                                            st.pen.width
+                                        ));
+                                    }
+                                }
+                                Item::Undo => {
+                                    super::canvas_send(Cmd::Undo);
+                                }
+                                Item::Redo => {
+                                    super::canvas_send(Cmd::Redo);
+                                }
+                                Item::Clear => {
+                                    super::canvas_send(Cmd::Clear);
+                                }
+                                Item::Veil => {
+                                    st.veiled = !st.veiled;
+                                    let veiled = st.veiled;
+                                    super::canvas_send(Cmd::Visible(!veiled));
+                                    status_msg = Some(if veiled {
                                         "ink veiled \u{2014} still there; unveil (or any stroke) brings it back".into()
                                     } else {
                                         "ink unveiled".into()
-                                    },
-                                );
-                                st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            }
-                            Item::Laser => {
-                                st.laser = !st.laser;
-                                let on = st.laser;
-                                if !on {
-                                    // leaving presentation mode: make sure no wheel is left up
-                                    super::canvas_send(Cmd::PingWheel(None));
-                                    super::canvas_send(Cmd::LaserLift);
+                                    });
                                 }
-                                drop(st);
-                                super::post_status(
-                                    weak,
-                                    if on {
+                                Item::Laser => {
+                                    st.laser = !st.laser;
+                                    let on = st.laser;
+                                    if !on {
+                                        // leaving presentation mode: make sure no wheel is left up
+                                        super::canvas_send(Cmd::PingWheel(None));
+                                        super::canvas_send(Cmd::LaserLift);
+                                    }
+                                    status_msg = Some(if on {
                                         "laser ON \u{2014} hold to point, tap to ping, hold-in-place for the ping wheel".into()
                                     } else {
                                         "laser off \u{2014} back to ink".into()
-                                    },
-                                );
-                                st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            }
-                            Item::Pin => {
-                                let pinned = !PAL_PIN.load(SeqCst);
-                                PAL_PIN.store(pinned, SeqCst);
-                                // pinning HERE parks it here
-                                PAL_POS.store(super::pack_pos(wr.left, wr.top), SeqCst);
-                                board_save(&st.pen, &st.presets);
-                                drop(st);
-                                super::post_status(
-                                    weak,
-                                    if pinned {
+                                    });
+                                }
+                                Item::Pin => {
+                                    let pinned = !PAL_PIN.load(SeqCst);
+                                    PAL_PIN.store(pinned, SeqCst);
+                                    // pinning HERE parks it here
+                                    PAL_POS.store(super::pack_pos(wr.left, wr.top), SeqCst);
+                                    save_snapshot = Some((st.pen, st.presets.clone()));
+                                    status_msg = Some(if pinned {
                                         "palette pinned \u{2014} it stays while you draw".into()
                                     } else {
                                         "palette unpinned".into()
-                                    },
-                                );
-                                st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            }
-                            Item::Quit => {
-                                drop(st);
-                                super::request_close(); // the session sees it and winds down
-                                closing = true; // pop the panel out as the session ends
-                                continue;
-                            }
-                            Item::Close => {
-                                drop(st);
-                                closing = true; // pop THIS panel out, nothing else
-                                continue;
+                                    });
+                                }
+                                Item::Quit => {
+                                    drop(st);
+                                    super::request_close(); // the session sees it and winds down
+                                    closing = true; // pop the panel out as the session ends
+                                    continue;
+                                }
+                                Item::Close => {
+                                    drop(st);
+                                    closing = true; // pop THIS panel out, nothing else
+                                    continue;
+                                }
                             }
                         }
-                        drop(st);
+                        if let Some((save_pen, save_presets)) = save_snapshot {
+                            board_save(&save_pen, &save_presets);
+                        }
+                        if let Some(msg) = status_msg {
+                            super::post_status(weak, msg);
+                        }
                         repaint = true;
                     } else if !over && !PAL_PIN.load(SeqCst) {
                         // a real click elsewhere = done with the palette (unless pinned) — pop out
