@@ -700,7 +700,7 @@ static REGISTRY: &[PatternDef] = &[
         key: "meter",
         label: "Meter",
         make: || Box::new(Meter::default()),
-        params: || vec![source_param(), focus_param(), speed_param()],
+        params: || vec![source_param(), audio_mode_param(), peaks_param(), focus_param(), speed_param()],
         default_spectrum: meter_spectrum,
         tile: TileMeta {
             live_input: true,
@@ -1077,6 +1077,31 @@ fn source_param() -> Param {
 /// register alone — `bass` is the classic "pumps with the kick" feel. Gated to the audio sources
 /// (`only_when` source = speakers/mic): the load meters have no registers, so the knob simply
 /// doesn't render there instead of sitting dead.
+/// Meter's audio `mode` — how the 24-band spectrum paints the surface: vertical `eq` bars
+/// (flagship default), center-out `mirror`, 3-zone `bands` (bass/mids/highs), beat-onset `pulse`,
+/// or the classic uniform `tint`. Gated to audio sources (`speakers`/`mic`).
+fn audio_mode_param() -> Param {
+    Param {
+        key: "mode",
+        label: "mode",
+        only_when: Some(("source", &[0, 1])),
+        kind: ParamKind::Enum {
+            options: &["eq", "mirror", "bands", "pulse", "tint"],
+            default: 0,
+        },
+    }
+}
+
+/// Floating peak-hold caps on Meter's `eq` and `mirror` sub-modes.
+fn peaks_param() -> Param {
+    Param {
+        key: "peaks",
+        label: "peak caps",
+        only_when: Some(("source", &[0, 1])),
+        kind: ParamKind::Toggle { default: true },
+    }
+}
+
 fn focus_param() -> Param {
     Param {
         key: "focus",
@@ -3279,19 +3304,45 @@ fn heat_shimmer(x: usize, y: usize, t: f32, temp: f32) -> f32 {
 /// scales the ballistics (brightness attack/release, breath rate) — the responsiveness knob,
 /// Synapse's requested-and-never-shipped "decay". dt-scaled, so a legacy ~6fps board and the 60fps
 /// preview trace the same envelope through the SAME shared providers.
-#[derive(Default)]
 pub struct Meter {
     source: u8,
+    mode: u8,
+    peaks: bool,
     speed: f32,
     focus: u8,
-    // audio-tint state (per instance — each surface keeps its own ballistics but reads the same
-    // shared provider, so the device and the preview agree)
+    // audio state (per instance — each surface keeps its own ballistics and peak caps while
+    // reading the same shared lock-free provider, so device and preview agree)
     bar: f32,
+    band_bars: [f32; crate::audio_spectrum::BANDS],
+    region_bars: [f32; crate::audio_spectrum::REGIONS],
+    peak_val: [f32; crate::audio_spectrum::BANDS],
+    peak_hold: [f32; crate::audio_spectrum::BANDS],
+    onset_bar: f32,
     last_t: f32,
     // load-meter breathe PHASE (integrated per-instance). The breathe rate rises with CPU, so the old
     // `t * rate` form rescaled the WHOLE accrued phase every time load moved — a strobe proportional to
     // uptime. We integrate rate·dt into this accumulator instead (Sparkle/Heat idiom), wrapping it.
     breath_phase: f32,
+}
+
+impl Default for Meter {
+    fn default() -> Self {
+        Self {
+            source: 0,
+            mode: 0,
+            peaks: true,
+            speed: 1.0,
+            focus: 0,
+            bar: 0.0,
+            band_bars: [0.0; crate::audio_spectrum::BANDS],
+            region_bars: [0.0; crate::audio_spectrum::REGIONS],
+            peak_val: [0.0; crate::audio_spectrum::BANDS],
+            peak_hold: [0.0; crate::audio_spectrum::BANDS],
+            onset_bar: 0.0,
+            last_t: 0.0,
+            breath_phase: 0.0,
+        }
+    }
 }
 
 impl Pattern for Meter {
@@ -3301,6 +3352,8 @@ impl Pattern for Meter {
     fn apply_reconfigure(&mut self, delta: &PatternReconfigure) { self.configure(delta.params); }
     fn configure(&mut self, p: &Params) {
         self.source = p.u8("source", 0);
+        self.mode = p.u8("mode", 0);
+        self.peaks = p.bool("peaks", true);
         self.speed = p.f32("speed", 1.0);
         self.focus = p.u8("focus", 0);
     }
@@ -3311,39 +3364,52 @@ impl Pattern for Meter {
         if n == 0 {
             return Field::Scalar(Vec::new());
         }
-        let spd = self.speed.clamp(0.1, 6.0);
+        let spd = if self.speed.is_finite() { self.speed.clamp(0.1, 6.0) } else { 1.0 };
         match self.source {
             0 | 1 => {
-                let (level, tone) = if let Some(rt) = representative_time() {
-                    let (mut beat, mut tone) = match self.focus {
-                        1 => ((rt * 2.2 * std::f32::consts::PI * 0.55).sin().abs().powf(2.2), 0.14 + 0.10 * (rt * 0.7).sin()), // bass
-                        2 => ((rt * 3.4 + 0.7).sin().abs().powf(1.3), 0.48 + 0.16 * (rt * 1.1).sin()),                        // mids
-                        3 => (0.28 + 0.72 * (rt * 7.8).sin().abs().powf(1.6), 0.82 + 0.12 * (rt * 1.6).sin()),               // highs
-                        _ => (0.18 + 0.82 * (rt * std::f32::consts::PI * 1.1).sin().abs().powf(1.4), 0.5 + 0.45 * (rt * 0.55).sin()),
-                    };
-                    if self.source == 1 {
-                        // mic: conversational cadence gating whichever register `focus` targets
-                        let gate = 0.25 + 0.75 * (rt * 2.3).sin().max(0.0);
-                        beat = (beat * gate).clamp(0.0, 1.0);
-                        tone = (tone * 0.8 + 0.1).clamp(0.0, 1.0);
-                    }
-                    (beat, tone)
+                let sig = if let Some(rt) = representative_time() {
+                    synthetic_audio_preview(rt, self.source, self.focus)
                 } else {
                     let src = if self.source == 1 { "mic" } else { "speakers" };
                     crate::audio_spectrum::ensure(src);
-                    let region = (self.focus as usize).min(crate::audio_spectrum::REGIONS - 1);
-                    crate::audio_spectrum::signal().map_or_else(|| {
+                    crate::audio_spectrum::signal().unwrap_or_else(|| {
                         // no PCM stream (off-platform / exotic endpoint) — the honest OS peak
                         // instead, with the colour parked mid-gradient (no tone data to hear).
                         crate::audio_level::ensure(src);
-                        (crate::audio_level::level(), 0.5)
-                    }, |s| (s.levels[region], s.tone))
+                        let lvl = crate::audio_level::level().clamp(0.0, 1.0);
+                        crate::audio_spectrum::Signal {
+                            levels: [lvl; crate::audio_spectrum::REGIONS],
+                            bands: [lvl; crate::audio_spectrum::BANDS],
+                            tone: 0.5,
+                            onset: 0.0,
+                        }
+                    })
                 };
                 // dt from the shared render clock (0.25 cap absorbs pauses; covers a 6fps board's 167ms)
-                let dt = (t - self.last_t).clamp(0.0, 0.25);
-                self.last_t = t;
-                self.bar = meter_step_bar(self.bar, level.clamp(0.0, 1.0), dt, spd);
-                Field::Scalar(paint_audio_tint(tone, self.bar, n))
+                let dt = if t.is_finite() && self.last_t.is_finite() { (t - self.last_t).clamp(0.0, 0.25) } else { 0.0 };
+                if t.is_finite() {
+                    self.last_t = t;
+                }
+                let region = (self.focus as usize).min(crate::audio_spectrum::REGIONS - 1);
+                self.bar = meter_step_bar(self.bar, sig.levels[region].clamp(0.0, 1.0), dt, spd);
+                for (cur, &tgt) in self.region_bars.iter_mut().zip(sig.levels.iter()) {
+                    *cur = meter_step_bar(*cur, tgt.clamp(0.0, 1.0), dt, spd);
+                }
+                step_audio_bands(&mut self.band_bars, &mut self.peak_val, &mut self.peak_hold, &sig.bands, dt, spd);
+                self.onset_bar = (self.onset_bar * (-10.0 * spd * dt).exp()).max(sig.onset.clamp(0.0, 1.0));
+
+                Field::Scalar(render_audio_meter(
+                    self.mode,
+                    self.peaks,
+                    &self.band_bars,
+                    &self.peak_val,
+                    &self.region_bars,
+                    self.bar,
+                    sig.tone,
+                    self.onset_bar,
+                    r,
+                    c,
+                ))
             }
             _ => {
                 let (cpu, ram) = if let Some(rt) = representative_time() {
@@ -3389,6 +3455,186 @@ fn meter_step_bar(h: f32, target: f32, dt: f32, speed: f32) -> f32 {
 /// exists, so nothing can flicker.
 fn paint_audio_tint(tone: f32, level: f32, n: usize) -> Vec<Cell> {
     vec![Cell::new(tone.clamp(0.0, 1.0), level.clamp(0.0, 1.0)); n]
+}
+
+const PEAK_HOLD_SECS: f32 = 0.45;
+const PEAK_FALL_PER_SEC: f32 = 1.45;
+
+/// Advance per-band ballistics and floating peak-hold caps (dt- and speed-scaled).
+fn step_audio_bands(
+    bars: &mut [f32; crate::audio_spectrum::BANDS],
+    peaks: &mut [f32; crate::audio_spectrum::BANDS],
+    holds: &mut [f32; crate::audio_spectrum::BANDS],
+    targets: &[f32; crate::audio_spectrum::BANDS],
+    dt: f32,
+    speed: f32,
+) {
+    for i in 0..crate::audio_spectrum::BANDS {
+        let v = meter_step_bar(bars[i], targets[i].clamp(0.0, 1.0), dt, speed);
+        bars[i] = v;
+        if v >= peaks[i] {
+            peaks[i] = v;
+            holds[i] = PEAK_HOLD_SECS;
+        } else if holds[i] >= dt {
+            holds[i] -= dt;
+        } else {
+            let fall_dt = dt - holds[i];
+            holds[i] = 0.0;
+            peaks[i] = (peaks[i] - PEAK_FALL_PER_SEC * speed * fall_dt).max(v);
+        }
+    }
+}
+
+/// Linearly resample a 24-band array at normalized position `u` in `0.0..=1.0`.
+fn sample_band(arr: &[f32; crate::audio_spectrum::BANDS], u: f32) -> f32 {
+    let max_idx = (crate::audio_spectrum::BANDS - 1) as f32;
+    let pos = u.clamp(0.0, 1.0) * max_idx;
+    let lo = (pos.floor() as usize).min(crate::audio_spectrum::BANDS - 1);
+    let hi = (lo + 1).min(crate::audio_spectrum::BANDS - 1);
+    let frac = pos - lo as f32;
+    arr[lo] * (1.0 - frac) + arr[hi] * frac
+}
+
+/// Synthetic musical 24-band signal for GUI preview tiles when no live audio stream is active.
+fn synthetic_audio_preview(rt: f32, source: u8, focus: u8) -> crate::audio_spectrum::Signal {
+    let mut bands = [0.0f32; crate::audio_spectrum::BANDS];
+    let gate = if source == 1 { (0.25 + 0.75 * (rt * 2.3).sin().max(0.0)).clamp(0.0, 1.0) } else { 1.0 };
+    let beat_p = (rt * 2.133).fract();
+    let snare_p = (rt * 1.066 + 0.5).fract();
+    let hat_p = (rt * 4.266 + 0.5).fract();
+    let kick_env = (-beat_p * 8.5).exp();
+    let snare_env = (-snare_p * 11.0).exp();
+    let hat_env = (-hat_p * 16.0).exp();
+    for (i, slot) in bands.iter_mut().enumerate() {
+        let u = i as f32 / (crate::audio_spectrum::BANDS - 1) as f32;
+        let kick = kick_env * (-((u - 0.10) / 0.16).powi(2)).exp();
+        let snare = snare_env * (-((u - 0.44) / 0.22).powi(2)).exp() * 0.85;
+        let hat = hat_env * (-((u - 0.84) / 0.14).powi(2)).exp() * 0.78;
+        let pad = (0.16 + 0.12 * (rt * 1.7 + u * 5.0).sin()) * (-((u - 0.5) / 0.36).powi(2)).exp();
+        *slot = ((kick + snare + hat + pad) * gate).clamp(0.0, 1.0);
+    }
+    let avg = |lo: usize, hi: usize| -> f32 {
+        let sum: f32 = bands[lo..hi].iter().copied().sum();
+        (sum / (hi - lo) as f32 * 1.6).clamp(0.0, 1.0)
+    };
+    let mut levels = [avg(0, 24), avg(0, 8), avg(8, 16), avg(16, 24)];
+    let tone = match focus {
+        1 => 0.15 + 0.08 * (rt * 0.7).sin(),
+        2 => 0.50 + 0.12 * (rt * 1.1).sin(),
+        3 => 0.84 + 0.08 * (rt * 1.6).sin(),
+        _ => (0.5 + 0.35 * (rt * 0.55).sin()).clamp(0.0, 1.0),
+    };
+    if focus == 0 {
+        levels[0] = (levels[0] + kick_env * 0.25).clamp(0.0, 1.0);
+    }
+    crate::audio_spectrum::Signal {
+        levels,
+        bands,
+        tone: tone.clamp(0.0, 1.0),
+        onset: (kick_env * gate).clamp(0.0, 1.0),
+    }
+}
+
+/// Pure audio-meter renderer supporting 5 sub-modes (`eq`, `mirror`, `bands`, `pulse`, `tint`)
+/// with graceful 1D strip and 1-zone mouse fallbacks. Empty cells above EQ bars emit `intensity = 0`
+/// so the pattern composites cleanly as a layered effect over any base layer.
+#[allow(clippy::too_many_arguments)]
+fn render_audio_meter(
+    mode: u8,
+    peaks: bool,
+    bands: &[f32; crate::audio_spectrum::BANDS],
+    peak_val: &[f32; crate::audio_spectrum::BANDS],
+    regions: &[f32; crate::audio_spectrum::REGIONS],
+    bar: f32,
+    tone: f32,
+    onset: f32,
+    r: usize,
+    c: usize,
+) -> Vec<Cell> {
+    let n = r * c;
+    // 1-zone mouse / logo: spatial modes degrade cleanly to onset-boosted tint.
+    if r <= 1 && c <= 1 {
+        let boosted = if mode == 3 {
+            (bar * 0.65 + onset * 0.55).clamp(0.0, 1.0)
+        } else {
+            (bar * 0.85 + onset * 0.25).clamp(0.0, 1.0)
+        };
+        return paint_audio_tint(tone, boosted, n);
+    }
+
+    match mode {
+        // 0 = eq (left→right 45Hz..16kHz), 1 = mirror (center-out bass→highs)
+        0 | 1 => {
+            let mut cells = vec![Cell::new(0.0, 0.0); n];
+            let mirror = mode == 1;
+            let denom = (c - 1).max(1) as f32;
+            let mid = denom * 0.5;
+            for x in 0..c {
+                let u = if mirror && mid > 0.0 {
+                    ((x as f32 - mid).abs() / mid).clamp(0.0, 1.0)
+                } else {
+                    x as f32 / denom
+                };
+                let level = sample_band(bands, u).clamp(0.0, 1.0);
+                if r == 1 {
+                    // 1D strip: horizontal band brightness.
+                    cells[x] = Cell::new(u, level);
+                    continue;
+                }
+                let bar_h = level * r as f32;
+                let pk = sample_band(peak_val, u).clamp(0.0, 1.0);
+                let peak_row = ((pk * r as f32).floor() as usize).min(r - 1);
+                for y in 0..r {
+                    let from_bottom = (r - 1) - y;
+                    let fill = (bar_h - from_bottom as f32).clamp(0.0, 1.0);
+                    if peaks && pk > 0.06 && from_bottom == peak_row && fill < 0.85 {
+                        cells[y * c + x] = Cell::new(1.0, 0.95);
+                    } else if fill > 0.0 {
+                        cells[y * c + x] = Cell::new(u, fill);
+                    }
+                }
+            }
+            cells
+        }
+        // 2 = bands: 3 horizontal zones (bass left, mids center, highs right)
+        2 => {
+            let mut cells = vec![Cell::new(0.0, 0.0); n];
+            for x in 0..c {
+                let zone = (x * 3) / c;
+                let (reg_idx, u) = match zone {
+                    0 => (1, 0.12),
+                    1 => (2, 0.50),
+                    _ => (3, 0.88),
+                };
+                let intensity = regions[reg_idx].clamp(0.0, 1.0);
+                for y in 0..r {
+                    cells[y * c + x] = Cell::new(u, intensity);
+                }
+            }
+            cells
+        }
+        // 3 = pulse: center-out beat-onset punch + quiet ambient floor
+        3 => {
+            let mut cells = vec![Cell::new(0.0, 0.0); n];
+            let cx = (c - 1) as f32 * 0.5;
+            let cy = (r - 1) as f32 * 0.5;
+            let rx = cx.max(1.0);
+            let ry = cy.max(1.0);
+            let col_u = (tone * 0.72 + onset * 0.28).clamp(0.0, 1.0);
+            for y in 0..r {
+                for x in 0..c {
+                    let dx = (x as f32 - cx) / rx;
+                    let dy = (y as f32 - cy) / ry;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let wave = (onset * (1.15 - dist * 0.55) + bar * 0.45).clamp(0.0, 1.0);
+                    cells[y * c + x] = Cell::new(col_u, wave);
+                }
+            }
+            cells
+        }
+        // 4 = tint (legacy uniform loudness + tone centroid)
+        _ => paint_audio_tint(tone, bar, n),
+    }
 }
 
 /// The pure load-meter renderer — horizontal bars filling left→right in proportion to load, the WHOLE
@@ -4138,7 +4384,7 @@ pub fn presets() -> Vec<Preset> {
         Preset { slug: "aurora", label: "Aurora", pattern: "flow", params: pp_none, spectrum: aurora_spectrum,
             blurb: "a slow aurora drifting over the board", source: "" },
         Preset { slug: "audiometer", label: "Audio Meter", pattern: "meter", params: pp_audio, spectrum: meter_spectrum,
-            blurb: "brightness tracks loudness, colour tracks tone", source: "audio" },
+            blurb: "24-band spectral EQ, mirror, bands, pulse, or loudness tint", source: "audio" },
         Preset { slug: "pulse", label: "Pulse", pattern: "meter", params: pp_load, spectrum: sp_pulse,
             blurb: "a gauge filling with your CPU + RAM load", source: "system" },
         Preset { slug: "ambient", label: "Ambient", pattern: "screen", params: pp_none, spectrum: sp_solid_accent,
@@ -5640,7 +5886,7 @@ mod tests {
             "focus is visible only for the speakers/mic sources"
         );
         // every other meter knob is unconditional.
-        for p in params.iter().filter(|p| p.key != "focus") {
+        for p in params.iter().filter(|p| !matches!(p.key, "mode" | "peaks" | "focus")) {
             assert!(p.only_when.is_none(), "{} is an always-on knob", p.key);
         }
     }
@@ -6633,5 +6879,56 @@ mod render_facade_contract_tests {
             assert_eq!(compositor.render_at_time(6, 22, elapsed).as_slice(), before.as_ref(), "{}", registered.key);
             assert_eq!(compositor.render_at_time(6, 22, elapsed).as_slice(), before.as_ref(), "{} repeated time", registered.key);
         }
+    }
+
+    #[test]
+    fn audio_meter_eq_mirror_bands_pulse_and_mouse_fallback() {
+        let mut bands = [0.0f32; crate::audio_spectrum::BANDS];
+        bands[0] = 0.95; // strong bass on left
+        bands[1] = 0.85;
+        let peaks = bands;
+        let regions = [0.6, 0.9, 0.2, 0.1];
+
+        // EQ mode on 6x22 keyboard: bottom-left is lit, top-right is transparent (0.0) for layering.
+        let eq = render_audio_meter(0, true, &bands, &peaks, &regions, 0.6, 0.2, 0.5, 6, 22);
+        assert_eq!(eq.len(), 6 * 22);
+        assert!(eq[5 * 22].intensity > 0.8, "bottom-left bass cell must be brightly lit");
+        assert_eq!(eq[21].intensity, 0.0, "empty cell above silent treble column must stay transparent");
+
+        // Mirror mode puts bass at center columns.
+        let mirror = render_audio_meter(1, true, &bands, &peaks, &regions, 0.6, 0.2, 0.5, 6, 22);
+        assert!(mirror[5 * 22 + 11].intensity > 0.8, "mirror center column must carry bass");
+        assert_eq!(mirror[5 * 22].intensity, 0.0, "mirror outer edge stays dark with no treble");
+
+        // Band-split mode drives left/mid/right thirds from regions[1..=3].
+        let split = render_audio_meter(2, false, &bands, &peaks, &regions, 0.6, 0.2, 0.5, 6, 22);
+        assert!((split[0].intensity - 0.9).abs() < 1e-4);
+        assert!((split[11].intensity - 0.2).abs() < 1e-4);
+        assert!((split[21].intensity - 0.1).abs() < 1e-4);
+
+        // Pulse mode is brightest at center on onset.
+        let pulse = render_audio_meter(3, false, &bands, &peaks, &regions, 0.2, 0.4, 0.9, 6, 22);
+        assert!(pulse[3 * 22 + 11].intensity > pulse[0].intensity);
+
+        // 1-zone mouse fallback never goes blank on EQ mode.
+        let mouse = render_audio_meter(0, true, &bands, &peaks, &regions, 0.7, 0.35, 0.4, 1, 1);
+        assert_eq!(mouse.len(), 1);
+        assert!(mouse[0].intensity > 0.5);
+        assert!((mouse[0].u - 0.35).abs() < 1e-4);
+
+        // Peak hold stays elevated during hold window, then falls.
+        let mut b = [0.0f32; crate::audio_spectrum::BANDS];
+        let mut p = [0.0f32; crate::audio_spectrum::BANDS];
+        let mut h = [0.0f32; crate::audio_spectrum::BANDS];
+        let mut tgt = [0.0f32; crate::audio_spectrum::BANDS];
+        tgt[0] = 1.0;
+        step_audio_bands(&mut b, &mut p, &mut h, &tgt, 0.1, 1.0);
+        let peak_after_hit = p[0];
+        assert!(peak_after_hit > 0.5);
+        tgt[0] = 0.0;
+        step_audio_bands(&mut b, &mut p, &mut h, &tgt, 0.2, 1.0);
+        assert!((p[0] - peak_after_hit).abs() < 1e-4, "peak must hold during PEAK_HOLD_SECS");
+        step_audio_bands(&mut b, &mut p, &mut h, &tgt, 0.5, 1.0);
+        assert!(p[0] < peak_after_hit, "peak must decay after hold expires");
     }
 }
