@@ -919,14 +919,38 @@ fn ask_vial_raw(t: &dyn Transport, subcmd: u8, args: &[u8]) -> Option<[u8; DATA_
     payload.extend_from_slice(args);
     t.write_output(&request(CMD_VIAL, &payload)).ok()?;
     let mut buf = [0u8; 256];
-    let n = t.read_input(&mut buf, READ_WINDOW_MS).ok()?;
-    let data = data_of(&buf[..n])?;
-    if data[0] == UNHANDLED && data[1] == subcmd {
-        return None;
+    let mut silent = 0u32;
+    let mut foreign = 0u32;
+    loop {
+        let Ok(n) = t.read_input(&mut buf, READ_WINDOW_MS) else {
+            silent += 1;
+            if silent >= MAX_SILENT_WINDOWS {
+                return None;
+            }
+            continue;
+        };
+        let Some(data) = data_of(&buf[..n]) else {
+            foreign += 1;
+            if foreign >= MAX_FOREIGN_FRAMES {
+                return None;
+            }
+            continue;
+        };
+        // Only treat as QMK `id_unhandled` when the entire echoed request shape matches
+        // `[0xFF, subcmd, args.., 0, 0, ...]` — prevents false rejection of legitimate 32B LZMA
+        // definition chunks whose payload happens to begin with `[0xFF, 0x02]`.
+        let arg_end = (2 + args.len()).min(DATA_LEN);
+        let is_unhandled_echo = data[0] == UNHANDLED
+            && data[1] == subcmd
+            && data[2..arg_end] == args[..arg_end - 2]
+            && data[arg_end..].iter().all(|&b| b == 0);
+        if is_unhandled_echo {
+            return None;
+        }
+        let mut out = [0u8; DATA_LEN];
+        out.copy_from_slice(data);
+        return Some(out);
     }
-    let mut out = [0u8; DATA_LEN];
-    out.copy_from_slice(data);
-    Some(out)
 }
 
 /// Read-only Vial probe: queries keyboard ID (`0xFE/0x00`), definition byte size (`0xFE/0x01`),
@@ -939,7 +963,7 @@ pub fn probe_vial(t: &dyn Transport) -> Option<VialInfo> {
     }
     let mut uid = [0u8; 8];
     uid.copy_from_slice(&id[4..12]);
-    let has_vialrgb = id[12] != 0;
+    let has_vialrgb = (id[12] & 0x01) != 0;
 
     let def_size = ask_vial_raw(t, VIAL_GET_SIZE, &[])
         .map_or(0, |r| u32::from_le_bytes([r[0], r[1], r[2], r[3]]));

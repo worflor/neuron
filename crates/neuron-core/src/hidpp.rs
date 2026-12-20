@@ -1431,7 +1431,18 @@ pub struct BatteryReading {
 pub fn read_battery(t: &dyn Transport, index: u8, table: &FeatureTable) -> Option<BatteryReading> {
     if let Some(fidx) = table.index_of(FEATURE_UNIFIED_BATTERY) {
         let rep = call(t, index, fidx, FN_UNIFIED_GET_STATUS, &[]).ok()?;
-        let pct = rep[4].min(100);
+        let pct = if rep[4] > 0 {
+            rep[4].min(100)
+        } else {
+            // Coarse-level fallback (Solaar UnifiedBattery: bit 3=full 90%, 2=good 50%, 1=low 20%, 0=critical 5%)
+            match rep[5] {
+                f if f & 0x08 != 0 => 90,
+                f if f & 0x04 != 0 => 50,
+                f if f & 0x02 != 0 => 20,
+                f if f & 0x01 != 0 => 5,
+                _ => return None,
+            }
+        };
         // UnifiedBattery charging_status (byte 6): 1=recharging, 2=almost full, 3=full, 4=slow
         let charging = matches!(rep[6], 1..=4);
         return Some(BatteryReading {
@@ -1453,8 +1464,12 @@ pub fn read_battery(t: &dyn Transport, index: u8, table: &FeatureTable) -> Optio
     if let Some(fidx) = table.index_of(FEATURE_BATTERY_VOLTAGE) {
         let rep = call(t, index, fidx, FN_VOLTAGE_GET_STATUS, &[]).ok()?;
         let mv = be16(rep[4], rep[5]);
+        if !(2500..=5000).contains(&mv) {
+            return None;
+        }
         let flags = rep[6];
-        let pct = (voltage_percent(mv, flags) * 100 / 255).min(100) as u8;
+        // voltage_percent already returns 0..=100 (never double-scale by 100/255).
+        let pct = voltage_percent(mv, flags).min(100) as u8;
         let charging = (flags & 0x80) != 0;
         return Some(BatteryReading {
             percent: pct,
@@ -1487,9 +1502,10 @@ pub fn read_dpi(
         let def_x = be16(rep[7], rep[8]);
         let y = be16(rep[9], rep[10]);
         let def_y = be16(rep[11], rep[12]);
-        if x == 0 || y == 0 {
+        if x == 0 {
             return None;
         }
+        let y = if y == 0 { x } else { y };
         return Some(DpiReading {
             x,
             y,
@@ -1532,6 +1548,9 @@ pub fn write_dpi(
         call(t, index, fidx, FN_EXTENDED_SET_SENSOR_DPI, &[sensor, xh, xl, yh, yl])
             .map_err(|e| refused("setSensorDpi(0x2202)", e))?;
     } else if let Some(fidx) = table.index_of(FEATURE_ADJUSTABLE_DPI) {
+        if dpi_x != dpi_y {
+            bail!("AdjustableDPI (0x2201) does not support independent X/Y DPI ({dpi_x} != {dpi_y})");
+        }
         let [xh, xl] = dpi_x.to_be_bytes();
         call(t, index, fidx, FN_SET_SENSOR_DPI, &[sensor, xh, xl])
             .map_err(|e| refused("setSensorDpi(0x2201)", e))?;

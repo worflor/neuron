@@ -37,10 +37,10 @@ pub struct BitField {
     pub bit_offset: u32,
     /// Field width in bits (`1..=32`).
     pub bit_size: u8,
-    pub logical_min: i32,
-    pub logical_max: i32,
-    pub physical_min: i32,
-    pub physical_max: i32,
+    pub logical_min: i64,
+    pub logical_max: i64,
+    pub physical_min: i64,
+    pub physical_max: i64,
     /// Signed 4-bit Unit Exponent (`-8..=+7`, USB HID 1.11 §6.2.2.7).
     pub unit_exponent: i8,
     /// Raw nibble-packed USB HID 1.11 Unit descriptor.
@@ -105,7 +105,8 @@ impl BitField {
         if !self.null_state || self.logical_max < self.logical_min {
             return false;
         }
-        value < self.logical_min || value > self.logical_max
+        let v = if self.signed { i64::from(value) } else { i64::from(value as u32) };
+        v < self.logical_min || v > self.logical_max
     }
 
     /// True if this field is a Generic Desktop Hat Switch (`page = 0x01, usage = 0x39`).
@@ -126,9 +127,10 @@ impl BitField {
         if self.logical_max <= self.logical_min {
             return 0.0;
         }
-        let clamped = value.clamp(self.logical_min, self.logical_max);
-        let span = f64::from(self.logical_max) - f64::from(self.logical_min);
-        let frac = (f64::from(clamped) - f64::from(self.logical_min)) / span;
+        let v = if self.signed { i64::from(value) } else { i64::from(value as u32) };
+        let clamped = v.clamp(self.logical_min, self.logical_max);
+        let span = (self.logical_max - self.logical_min) as f64;
+        let frac = (clamped - self.logical_min) as f64 / span;
         if self.logical_min < 0 {
             (frac * 2.0 - 1.0) as f32
         } else {
@@ -187,10 +189,10 @@ impl CompiledReportMap {
         #[derive(Clone, Copy, Default)]
         struct Globals {
             usage_page: u16,
-            logical_min: i32,
-            logical_max: i32,
-            physical_min: i32,
-            physical_max: i32,
+            logical_min: i64,
+            logical_max: i64,
+            physical_min: i64,
+            physical_max: i64,
             unit_exponent: i8,
             unit: u32,
             report_size: u32,
@@ -253,13 +255,13 @@ impl CompiledReportMap {
             let sval = decode_le_i32(data);
 
             match b_type {
-                // Global items
+                // Global items (Linux drivers/hid/hid-core.c rule: when min >= 0, max is unsigned)
                 1 => match b_tag {
                     0x0 => g.usage_page = uval as u16,
-                    0x1 => g.logical_min = sval,
-                    0x2 => g.logical_max = sval,
-                    0x3 => g.physical_min = sval,
-                    0x4 => g.physical_max = sval,
+                    0x1 => g.logical_min = i64::from(sval),
+                    0x2 => g.logical_max = if g.logical_min < 0 { i64::from(sval) } else { i64::from(uval) },
+                    0x3 => g.physical_min = i64::from(sval),
+                    0x4 => g.physical_max = if g.physical_min < 0 { i64::from(sval) } else { i64::from(uval) },
                     0x5 => g.unit_exponent = decode_unit_exponent(uval),
                     0x6 => g.unit = uval,
                     0x7 => g.report_size = uval,
@@ -537,9 +539,12 @@ pub enum HidEvent {
 /// button edges, relative deltas, absolute axes, and hat-switch transitions.
 #[derive(Debug, Clone, Default)]
 pub struct HidStateTracker {
-    buttons: BTreeMap<(u8, u16, u16), bool>,
-    axes: BTreeMap<(u8, u16, u16), i32>,
-    hats: BTreeMap<(u8, u16, u16), Option<u16>>,
+    /// Keyed by `(report_id, bit_offset)` to prevent aliasing when two fields share `(page, usage)`.
+    buttons: BTreeMap<(u8, u32), bool>,
+    axes: BTreeMap<(u8, u32), i32>,
+    hats: BTreeMap<(u8, u32), Option<u16>>,
+    /// Active usage set per `(report_id, usage_page)` for `Input (Data, Array)` fields (e.g. 6KRO keyboards).
+    arrays: BTreeMap<(u8, u16), std::collections::BTreeSet<u16>>,
 }
 
 impl HidStateTracker {
@@ -552,6 +557,7 @@ impl HidStateTracker {
         self.buttons.clear();
         self.axes.clear();
         self.hats.clear();
+        self.arrays.clear();
     }
 
     #[must_use]
@@ -565,22 +571,31 @@ impl HidStateTracker {
             0
         };
         let mut events = Vec::new();
+        let mut seen_arrays: BTreeMap<u16, std::collections::BTreeSet<u16>> = BTreeMap::new();
         for f in map.input_fields_for(report_id) {
             if !f.variable {
+                // Array field (e.g. USB boot keyboard 6-key rollover): non-zero values are active usages.
+                let set = seen_arrays.entry(f.usage_page).or_default();
+                if let Some(code) = f.extract_u32(report) {
+                    if code != 0 && code <= u32::from(u16::MAX) {
+                        set.insert(code as u16);
+                    }
+                }
                 continue;
             }
             let Some(value) = f.extract(report) else {
                 continue;
             };
-            let key = (report_id, f.usage_page, f.usage);
+            let key = (report_id, f.bit_offset);
 
             if f.is_hat_switch() {
+                let v = if f.signed { i64::from(value) } else { i64::from(value as u32) };
                 let in_range = f.logical_max >= f.logical_min
-                    && value >= f.logical_min
-                    && value <= f.logical_max;
+                    && v >= f.logical_min
+                    && v <= f.logical_max;
                 let deg = if in_range {
                     let span = f.logical_max.saturating_sub(f.logical_min);
-                    let idx = (value - f.logical_min) as u64;
+                    let idx = (v - f.logical_min) as u64;
                     if span == 7 {
                         Some((idx * 45) as u16)
                     } else if span == 3 {
@@ -641,6 +656,25 @@ impl HidStateTracker {
                     normalized: f.normalize(value),
                 });
             }
+        }
+        // Diff Array usage sets (e.g. 6KRO keyboard keycode press/release)
+        for (page, now_set) in seen_arrays {
+            let prev_set = self.arrays.entry((report_id, page)).or_default();
+            for &released in prev_set.difference(&now_set) {
+                events.push(HidEvent::Button {
+                    page,
+                    usage: released,
+                    pressed: false,
+                });
+            }
+            for &pressed in now_set.difference(prev_set) {
+                events.push(HidEvent::Button {
+                    page,
+                    usage: pressed,
+                    pressed: true,
+                });
+            }
+            *prev_set = now_set;
         }
         events
     }
@@ -802,4 +836,56 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn unsigned_32bit_logical_max_follows_linux_hid_core_rule() {
+        // Logical Min = 0, Logical Max = 0xFFFF_FFFF (4B unsigned!) -> must NOT become -1
+        const DESC: &[u8] = &[
+            0x05, 0x01, 0x09, 0x00, 0xA1, 0x01,
+            0x09, 0x30,
+            0x15, 0x00,
+            0x27, 0xFF, 0xFF, 0xFF, 0xFF,
+            0x75, 0x20, 0x95, 0x01, 0x81, 0x02,
+            0xC0,
+        ];
+        let map = CompiledReportMap::from_descriptor(DESC);
+        let f = &map.input_fields_for(0)[0];
+        assert_eq!(f.logical_min, 0);
+        assert_eq!(f.logical_max, i64::from(u32::MAX));
+        let half = f.normalize((u32::MAX / 2) as i32);
+        assert!((half - 0.5).abs() < 1e-4, "expected ~0.5, got {half}");
+    }
+
+    #[test]
+    fn state_tracker_diffs_6kro_keyboard_array_reports() {
+        const KBD_6KRO: &[u8] = &[
+            0x05, 0x01, 0x09, 0x06, 0xA1, 0x01,
+            0x05, 0x07, 0x19, 0x00, 0x29, 0x65,
+            0x15, 0x00, 0x25, 0x65,
+            0x75, 0x08, 0x95, 0x06,
+            0x81, 0x00, // Input (Data, Array)
+            0xC0,
+        ];
+        let map = CompiledReportMap::from_descriptor(KBD_6KRO);
+        let mut tracker = HidStateTracker::new();
+        // Idle
+        assert!(tracker.process_report(&map, &[0, 0, 0, 0, 0, 0]).is_empty());
+        // Press 'a' (0x04) + 'b' (0x05)
+        assert_eq!(
+            tracker.process_report(&map, &[0x04, 0x05, 0, 0, 0, 0]),
+            vec![
+                HidEvent::Button { page: 0x07, usage: 0x04, pressed: true },
+                HidEvent::Button { page: 0x07, usage: 0x05, pressed: true },
+            ]
+        );
+        // Release 'a', hold 'b', press 'c' (0x06)
+        assert_eq!(
+            tracker.process_report(&map, &[0x05, 0x06, 0, 0, 0, 0]),
+            vec![
+                HidEvent::Button { page: 0x07, usage: 0x04, pressed: false },
+                HidEvent::Button { page: 0x07, usage: 0x06, pressed: true },
+            ]
+        );
+    }
+
 }

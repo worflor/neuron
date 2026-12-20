@@ -109,6 +109,51 @@ impl ReportReference {
     }
 }
 
+/// Bluetooth HIDS HID Information characteristic (`0x2A4A`), exact 4-byte little-endian layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HidInformation {
+    pub bcd_hid: u16,
+    pub country_code: u8,
+    pub remote_wake: bool,
+    pub normally_connectable: bool,
+}
+
+impl HidInformation {
+    pub const WIRE_LEN: usize = 4;
+
+    #[must_use]
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != Self::WIRE_LEN {
+            return None;
+        }
+        let flags = bytes[3];
+        Some(Self {
+            bcd_hid: u16::from_le_bytes([bytes[0], bytes[1]]),
+            country_code: bytes[2],
+            remote_wake: (flags & 0x01) != 0,
+            normally_connectable: (flags & 0x02) != 0,
+        })
+    }
+}
+
+/// Bluetooth HIDS Protocol Mode characteristic (`0x2A4E`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProtocolMode {
+    Boot,   // 0x00
+    Report, // 0x01
+}
+
+impl ProtocolMode {
+    #[must_use]
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        match bytes {
+            [0x00] => Some(Self::Boot),
+            [0x01] => Some(Self::Report),
+            _ => None,
+        }
+    }
+}
+
 /// Parse BLE Battery Level characteristic (`0x2A19`): 1 byte in `0..=100`.
 #[must_use]
 pub fn parse_battery_level(bytes: &[u8]) -> Option<u8> {
@@ -166,12 +211,8 @@ impl PhysicalUnitResolver {
         if let Some(mac) = link.bt_mac.as_deref().and_then(normalize_mac) {
             return format!("bt:{mac}");
         }
-        if let Some(pnp) = link.pnp_id {
-            return format!(
-                "pnp:{:04x}:{:04x}:{:04x}",
-                pnp.vendor_id, pnp.product_id, pnp.product_version
-            );
-        }
+        // Do not collapse on bare `pnp_id` alone (identical models share the same PnP ID);
+        // fall back to `os_unit_key` so two identical serial-less devices stay distinct.
         format!("os:{}", link.os_unit_key)
     }
 
@@ -206,10 +247,19 @@ impl PhysicalUnitResolver {
 
 fn normalize_serial(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.len() < 4 || trimmed.bytes().all(|b| b == b'0' || b == b'f' || b == b'F') {
+    if trimmed.len() < 4 {
         return None;
     }
-    Some(trimmed.to_ascii_lowercase())
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.bytes().all(|b| b == b'0' || b == b'f')
+        || matches!(
+            lower.as_str(),
+            "none" | "null" | "unknown" | "default" | "n/a" | "12345678" | "0123456789" | "1234567890"
+        )
+    {
+        return None;
+    }
+    Some(lower)
 }
 
 fn normalize_mac(raw: &str) -> Option<String> {
@@ -218,7 +268,7 @@ fn normalize_mac(raw: &str) -> Option<String> {
         .filter(char::is_ascii_hexdigit)
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    if hex.len() != 12 {
+    if hex.len() != 12 || hex.bytes().all(|b| b == b'0') || hex.bytes().all(|b| b == b'f') {
         return None;
     }
     Some(format!(

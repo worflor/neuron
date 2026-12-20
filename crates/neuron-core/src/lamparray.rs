@@ -637,19 +637,25 @@ impl LampArrayBackend {
 
 impl crate::facet::CapabilityBackend for LampArrayBackend {
     fn describe(&self) -> crate::facet::HardwareDescriptor {
-        let positions_um = self
+        let positions_um: Vec<_> = self
             .survey
             .lamps
             .iter()
             .map(|l| (l.position[0], l.position[1], l.position[2]))
             .collect();
         let b = self.survey.array.bounds;
-        let mut capabilities = vec!["lamparray", "spatial-3d"];
+        let mut capabilities = vec!["lamparray"];
+        if !positions_um.is_empty() {
+            capabilities.push("spatial-3d");
+        }
         if self.survey.has_control {
             capabilities.push("autonomous-control");
         }
         if self.survey.multi_slots > 0 {
             capabilities.push("multi-update");
+        }
+        if self.survey.has_range {
+            capabilities.push("range-update");
         }
         crate::facet::HardwareDescriptor {
             dialect: "lamparray",
