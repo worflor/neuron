@@ -173,28 +173,31 @@ pub fn pace(deadline: Instant, now: Instant, dt: Duration) -> (Instant, Duration
 
 /// The dedup core — pure, so it's testable without threads or clocks.
 pub struct WriterCore {
-    last: Option<Vec<Option<Rgb>>>,
+    last: Vec<Option<Rgb>>,
+    has_last: bool,
 }
 
 impl WriterCore {
     #[must_use]
     pub fn new() -> Self {
-        WriterCore { last: None }
+        WriterCore { last: Vec::new(), has_last: false }
     }
 
     /// `true` iff this frame differs from the last accepted one (caller then
     /// writes it to the sink).
     pub fn offer(&mut self, frame: &[Option<Rgb>]) -> bool {
-        if self.last.as_deref() == Some(frame) {
+        if self.has_last && self.last.as_slice() == frame {
             return false;
         }
-        self.last = Some(frame.to_vec());
+        self.last.clear();
+        self.last.extend_from_slice(frame);
+        self.has_last = true;
         true
     }
 
     /// Forget the cache: the next offer is guaranteed to report "changed".
     pub fn reset(&mut self) {
-        self.last = None;
+        self.has_last = false;
     }
 }
 

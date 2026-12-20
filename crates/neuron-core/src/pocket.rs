@@ -1193,6 +1193,7 @@ fn fake_clip() -> &'static Mutex<Option<FakeClip>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClipboardWriteError { Changed, Busy, Disarmed, WriteFailed, RollbackFailed }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
 enum ImpWriteError { Changed, Busy, Disarmed, WriteFailed, RollbackFailed }
 
 fn read_clip_snapshot() -> (ClipState, u64) {
@@ -1306,6 +1307,7 @@ fn set_clipboard_if_sequence(p: &Pocket, expected: u64, rollback: &Pocket, requi
 }
 
 /// Replace the clipboard only if its system sequence still equals the captured version.
+#[cfg(windows)]
 pub(crate) fn replace_at_sequence(replacement: &Pocket, original: &Pocket, sequence: u64) -> Result<(), &'static str> {
     if pocket_size(replacement) > MAX_POCKET_BYTES || pocket_size(original) > MAX_POCKET_BYTES { return Err("payload exceeds 128 MiB"); }
     let require_armed = !FAKE_MOVE_AUTHORIZED.load(Ordering::SeqCst);
@@ -1321,6 +1323,7 @@ pub(crate) fn replace_at_sequence(replacement: &Pocket, original: &Pocket, seque
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn snapshot_for_action() -> Result<(Pocket, u64), &'static str> {
     match read_clip_snapshot() {
         (ClipState::Busy, _) => Err("busy"),
@@ -1330,6 +1333,7 @@ pub(crate) fn snapshot_for_action() -> Result<(Pocket, u64), &'static str> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn skip_clipboard_derivative(id: u32, present: &[u32]) -> Result<bool, ()> {
     // Metafile-pict blocks contain nested GDI handles, so copying their HGLOBAL bytes cannot carry them.
     match id {

@@ -1591,13 +1591,26 @@ impl Pattern for Heat {
         if new_grid { self.step(r, c, self.weather_t); }
         // Only elapsed simulation time buys steps; attachment seeds once.
         const BASE_STEPS_PER_SEC: f32 = 18.0;
-        let dt = (t - self.last_t).max(0.0);
-        self.last_t = t;
-        let spd = self.speed.clamp(0.1, 6.0);
-        self.weather_t += dt * 0.05 * spd.sqrt();
-        self.step_acc += dt * BASE_STEPS_PER_SEC * spd;
-        let mut steps = self.step_acc.floor() as u32;
-        self.step_acc -= self.step_acc.floor();
+        let dt = if t.is_finite() && self.last_t.is_finite() { (t - self.last_t).max(0.0) } else { 0.0 };
+        if t.is_finite() {
+            self.last_t = t;
+        }
+        let spd = if self.speed.is_finite() { self.speed.clamp(0.1, 6.0) } else { 1.0 };
+        if dt.is_finite() {
+            self.weather_t += dt * 0.05 * spd.sqrt();
+            if !self.weather_t.is_finite() {
+                self.weather_t = 0.0;
+            }
+            self.step_acc += dt * BASE_STEPS_PER_SEC * spd;
+        }
+        let mut steps = if self.step_acc.is_finite() {
+            let whole = self.step_acc.floor();
+            self.step_acc -= whole;
+            whole as u32
+        } else {
+            self.step_acc = 0.0;
+            0
+        };
         steps = steps.min(8);
         for _ in 0..steps {
             self.step(r, c, self.weather_t);
@@ -1700,17 +1713,25 @@ impl StepClock {
     }
 
     pub fn accrue(&mut self, dt: f32, base_per_sec: f32, speed: f32) -> u32 {
-        if dt <= 0.0 {
+        if !dt.is_finite() || dt <= 0.0 || !base_per_sec.is_finite() || base_per_sec <= 0.0 {
             return 0;
         }
-        self.acc += dt * base_per_sec * speed.clamp(0.1, 6.0);
-        let steps = self.acc.floor() as u32;
-        self.acc -= self.acc.floor();
-        steps
+        let spd = if speed.is_finite() { speed.clamp(0.1, 6.0) } else { 1.0 };
+        self.acc += dt * base_per_sec * spd;
+        if !self.acc.is_finite() {
+            self.acc = 0.0;
+            return 0;
+        }
+        let whole = self.acc.floor();
+        self.acc -= whole;
+        whole as u32
     }
 
     pub fn accrue_t(&mut self, t: f32, base_per_sec: f32, speed: f32) -> u32 {
-        let dt = (t - self.last_t).max(0.0);
+        if !t.is_finite() {
+            return 0;
+        }
+        let dt = if self.last_t.is_finite() { (t - self.last_t).max(0.0) } else { 0.0 };
         self.last_t = t;
         self.accrue(dt, base_per_sec, speed)
     }
@@ -2541,15 +2562,22 @@ impl Pattern for Sparkle {
         if n == 0 {
             return Field::Scalar(Vec::new());
         }
-        let dt = (t - self.last_t).clamp(0.0, 0.25);
-        self.last_t = t;
+        let dt = if t.is_finite() && self.last_t.is_finite() { (t - self.last_t).clamp(0.0, 0.25) } else { 0.0 };
+        if t.is_finite() {
+            self.last_t = t;
+        }
 
-        let spd = self.speed.clamp(0.1, 6.0);
-        let dens = self.density.clamp(0.1, 4.0);
-        let f_fade = self.fade.clamp(0.1, 4.0);
+        let spd = if self.speed.is_finite() { self.speed.clamp(0.1, 6.0) } else { 1.0 };
+        let dens = if self.density.is_finite() { self.density.clamp(0.1, 4.0) } else { 1.0 };
+        let f_fade = if self.fade.is_finite() { self.fade.clamp(0.1, 4.0) } else { 1.0 };
 
         self.acc += dt * n as f32 * 0.08 * spd * dens;
-        while self.acc >= 1.0 {
+        if !self.acc.is_finite() {
+            self.acc = 0.0;
+        }
+        let mut spawns = 0usize;
+        while self.acc >= 1.0 && spawns < n {
+            spawns += 1;
             self.acc -= 1.0;
             let start = (xorshift(&mut self.rng) * n as f32) as usize % n;
             let mut found = None;
@@ -2580,6 +2608,9 @@ impl Pattern for Sparkle {
         }
 
         let mut cells = Vec::with_capacity(n);
+        if spawns == n {
+            self.acc = self.acc.min(1.0);
+        }
         for star in &mut self.stars {
             if !star.active {
                 cells.push(Cell::new(0.0, 0.0));
@@ -6633,5 +6664,25 @@ mod render_facade_contract_tests {
             assert_eq!(compositor.render_at_time(6, 22, elapsed).as_slice(), before.as_ref(), "{}", registered.key);
             assert_eq!(compositor.render_at_time(6, 22, elapsed).as_slice(), before.as_ref(), "{} repeated time", registered.key);
         }
+    }
+
+    #[test]
+    fn step_clock_and_heat_recover_from_non_finite_time() {
+        let mut clock = StepClock::default();
+        assert_eq!(clock.accrue_t(0.0, 10.0, 1.0), 0);
+        assert_eq!(clock.accrue_t(f32::INFINITY, 10.0, 1.0), 0);
+        assert_eq!(clock.accrue_t(f32::NAN, 10.0, 1.0), 0);
+        assert_eq!(clock.accrue(f32::MAX, 10.0, 6.0), 0);
+        assert!(clock.accrue_t(1.0, 10.0, 1.0) >= 10);
+        assert_eq!(clock.accrue(0.5, -10.0, 1.0), 0);
+        assert!(clock.accrue(0.5, 10.0, f32::NAN) >= 5);
+
+        let mut heat = Heat::default();
+        let _ = heat.field(4, 6, 0.0);
+        let _ = heat.field(4, 6, f32::INFINITY);
+        let _ = heat.field(4, 6, f32::NAN);
+        let _ = heat.field(4, 6, 1.0);
+        assert!(heat.step_acc.is_finite(), "heat step_acc must remain finite");
+        assert!(heat.weather_t.is_finite(), "heat weather_t must remain finite");
     }
 }

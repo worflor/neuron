@@ -302,11 +302,18 @@ impl WsStream {
             127 => {
                 let mut b = [0u8; 8];
                 self.read_exact_until(&mut b, deadline)?;
-                Ok(u64::from_be_bytes(b) as usize)
+                decode_len64(u64::from_be_bytes(b))
             }
             n => Ok(n),
         }
     }
+}
+
+fn decode_len64(raw: u64) -> io::Result<usize> {
+    if raw > i64::MAX as u64 {
+        return Err(io::Error::new(ErrorKind::InvalidData, "frame length MSB set"));
+    }
+    usize::try_from(raw).map_err(|_| io::Error::new(ErrorKind::InvalidData, "frame too large"))
 }
 
 fn encode_text_frame(payload: &[u8], mask: u32) -> Vec<u8> {
@@ -388,6 +395,17 @@ mod tests {
             assert_eq!(payload.len(), n, "n={n}");
             assert!(payload.iter().all(|b| *b == b'x'), "n={n}");
         }
+    }
+
+    #[test]
+    fn decode_len64_matches_usize_bounds() {
+        assert_eq!(decode_len64(0).ok(), Some(0));
+        assert_eq!(decode_len64(65536).ok(), Some(65536));
+        let msb_err = decode_len64((i64::MAX as u64) + 1)
+            .expect_err("RFC 6455 forbids MSB set in 64-bit length");
+        assert_eq!(msb_err.kind(), ErrorKind::InvalidData);
+        let max_err = decode_len64(u64::MAX).expect_err("u64::MAX must fail");
+        assert_eq!(max_err.kind(), ErrorKind::InvalidData);
     }
 
     #[test]
