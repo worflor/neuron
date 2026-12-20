@@ -1276,6 +1276,308 @@ fn worst(a: crate::dialect::Sent, b: crate::dialect::Sent) -> crate::dialect::Se
     }
 }
 
+
+// ── Universal HID++ 2.0 Dynamic Feature Discovery & Typed Capability Facets ───────────────────
+
+/// IFeatureSet (0x0001): enumerates every HID++ 2.0 feature on a device dynamically with zero
+/// hardcoded PID tables (Solaar `hidpp20.py` / Logitech cpg-docs `0x0001-IFeatureSet.rst`).
+pub const FEATURE_SET: u16 = 0x0001;
+pub const FEATURE_REPORT_RATE: u16 = 0x8060;
+pub const FEATURE_SMARTSHIFT: u16 = 0x2110;
+pub const FEATURE_SMARTSHIFT_ENHANCED: u16 = 0x2111;
+pub const FEATURE_REPROG_CONTROLS_V4: u16 = 0x1B04;
+pub const FEATURE_PERSISTENT_REMAP: u16 = 0x1C00;
+pub const FEATURE_SUPERSTRIKE_TUNING: u16 = 0x1B0C;
+pub const FEATURE_WIRELESS_STATUS: u16 = 0x1D4B;
+pub const FEATURE_CHANGE_HOST: u16 = 0x1814;
+
+const FN_FEATURE_SET_COUNT: u8 = 0x00;
+const FN_FEATURE_SET_ID: u8 = 0x01;
+const FN_SET_SENSOR_DPI: u8 = 0x03; // 0x2201 setSensorDpi(sensor, dpi_hi, dpi_lo)
+const FN_EXTENDED_SET_SENSOR_DPI: u8 = 0x06; // 0x2202 setSensorDpi(sensor, x_hi, x_lo, y_hi, y_lo)
+const FN_REPORT_RATE_GET: u8 = 0x01; // 0x8060 getReportRate → [ms, ..]
+const FN_REPORT_RATE_SET: u8 = 0x02; // 0x8060 setReportRate(ms)
+
+/// One discovered entry in a device's dynamic HID++ 2.0 feature table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureEntry {
+    pub id: u16,
+    pub index: u8,
+    pub flags: u8,
+    pub version: u8,
+}
+
+/// Complete runtime feature table discovered via `IRoot` (0x0000) → `IFeatureSet` (0x0001).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FeatureTable {
+    pub entries: Vec<FeatureEntry>,
+}
+
+impl FeatureTable {
+    #[must_use]
+    pub fn entry(&self, id: u16) -> Option<&FeatureEntry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    #[must_use]
+    pub fn index_of(&self, id: u16) -> Option<u8> {
+        self.entry(id).map(|e| e.index)
+    }
+
+    #[must_use]
+    pub fn supports(&self, id: u16) -> bool {
+        self.index_of(id).is_some()
+    }
+
+    /// Human-readable capability summary for diagnostics and UI capability badges.
+    #[must_use]
+    pub fn known_summary(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for &(id, label) in &[
+            (FEATURE_UNIFIED_BATTERY, "unified-battery"),
+            (FEATURE_BATTERY, "battery-level"),
+            (FEATURE_BATTERY_VOLTAGE, "battery-voltage"),
+            (FEATURE_EXTENDED_DPI, "extended-dpi-xy"),
+            (FEATURE_ADJUSTABLE_DPI, "adjustable-dpi"),
+            (FEATURE_REPORT_RATE, "report-rate"),
+            (FEATURE_ONBOARD_PROFILES, "onboard-profiles"),
+            (FEATURE_SMARTSHIFT_ENHANCED, "smartshift-enhanced"),
+            (FEATURE_SMARTSHIFT, "smartshift"),
+            (FEATURE_REPROG_CONTROLS_V4, "reprog-controls-v4"),
+            (FEATURE_PERSISTENT_REMAP, "persistent-remap"),
+            (FEATURE_SUPERSTRIKE_TUNING, "superstrike-actuation"),
+            (FEATURE_WIRELESS_STATUS, "wireless-status"),
+            (FEATURE_CHANGE_HOST, "multi-host"),
+        ] {
+            if self.supports(id) {
+                out.push(label);
+            }
+        }
+        out
+    }
+}
+
+/// Enumerate every HID++ 2.0 feature exposed by the device at `index` using `IFeatureSet` (0x0001).
+pub fn enumerate_features(t: &dyn Transport, index: u8) -> Option<FeatureTable> {
+    let set_idx = get_feature_index(t, index, FEATURE_SET)?;
+    let count_reply = call(t, index, set_idx, FN_FEATURE_SET_COUNT, &[]).ok()?;
+    let count = count_reply[4];
+    let mut entries = Vec::with_capacity(usize::from(count) + 1);
+    entries.push(FeatureEntry {
+        id: 0x0000,
+        index: 0,
+        flags: 0,
+        version: 0,
+    });
+    for slot in 1..=count {
+        let Ok(rep) = call(t, index, set_idx, FN_FEATURE_SET_ID, &[slot]) else {
+            continue;
+        };
+        let id = be16(rep[4], rep[5]);
+        if id == 0 {
+            continue;
+        }
+        entries.push(FeatureEntry {
+            id,
+            index: slot,
+            flags: rep[6],
+            version: rep[7],
+        });
+    }
+    Some(FeatureTable { entries })
+}
+
+/// One live paired device discovered on a Logitech Unifying / Bolt / Lightspeed receiver.
+#[derive(Debug, Clone)]
+pub struct PairedSlot {
+    pub slot: u8,
+    pub major: u8,
+    pub minor: u8,
+    pub name: Option<String>,
+    pub features: Option<FeatureTable>,
+}
+
+/// Probe all 6 pairing slots (`1..=6`) on a Logitech receiver and return every responding HID++ 2.0
+/// device along with its name and dynamically enumerated feature table.
+pub fn enumerate_receiver_slots(t: &dyn Transport) -> Vec<PairedSlot> {
+    let mut out = Vec::new();
+    for slot in PAIRING_SLOTS {
+        let Some((major, minor)) = ping(t, slot) else {
+            continue;
+        };
+        let name = device_name(t, slot);
+        let features = enumerate_features(t, slot);
+        out.push(PairedSlot {
+            slot,
+            major,
+            minor,
+            name,
+            features,
+        });
+    }
+    out
+}
+
+/// Typed battery reading decoupled from Razer's 0..255 reply reshaping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatteryReading {
+    pub percent: u8,
+    pub charging: bool,
+    pub voltage_mv: Option<u16>,
+}
+
+/// Read battery natively using the highest-fidelity battery feature in `table`
+/// (`UnifiedBattery` 0x1004 → `BatteryLevelStatus` 0x1000 → `BatteryVoltage` 0x1001).
+pub fn read_battery(t: &dyn Transport, index: u8, table: &FeatureTable) -> Option<BatteryReading> {
+    if let Some(fidx) = table.index_of(FEATURE_UNIFIED_BATTERY) {
+        let rep = call(t, index, fidx, FN_UNIFIED_GET_STATUS, &[]).ok()?;
+        let pct = rep[4].min(100);
+        // UnifiedBattery charging_status (byte 6): 1=recharging, 2=almost full, 3=full, 4=slow
+        let charging = matches!(rep[6], 1..=4);
+        return Some(BatteryReading {
+            percent: pct,
+            charging,
+            voltage_mv: None,
+        });
+    }
+    if let Some(fidx) = table.index_of(FEATURE_BATTERY) {
+        let rep = call(t, index, fidx, FN_GET_BATTERY_STATUS, &[]).ok()?;
+        let pct = rep[4].min(100);
+        let charging = matches!(rep[6], 1..=4);
+        return Some(BatteryReading {
+            percent: pct,
+            charging,
+            voltage_mv: None,
+        });
+    }
+    if let Some(fidx) = table.index_of(FEATURE_BATTERY_VOLTAGE) {
+        let rep = call(t, index, fidx, FN_VOLTAGE_GET_STATUS, &[]).ok()?;
+        let mv = be16(rep[4], rep[5]);
+        let flags = rep[6];
+        let pct = (voltage_percent(mv, flags) * 100 / 255).min(100) as u8;
+        let charging = (flags & 0x80) != 0;
+        return Some(BatteryReading {
+            percent: pct,
+            charging,
+            voltage_mv: Some(mv),
+        });
+    }
+    None
+}
+
+/// Typed DPI reading decoupled from Razer's reply reshaping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DpiReading {
+    pub x: u16,
+    pub y: u16,
+    pub default_x: Option<u16>,
+    pub default_y: Option<u16>,
+}
+
+/// Read sensor DPI natively using `ExtendedAdjustableDPI` (0x2202) or `AdjustableDPI` (0x2201).
+pub fn read_dpi(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+    sensor: u8,
+) -> Option<DpiReading> {
+    if let Some(fidx) = table.index_of(FEATURE_EXTENDED_DPI) {
+        let rep = call(t, index, fidx, FN_EXTENDED_GET_SENSOR_DPI, &[sensor]).ok()?;
+        let x = be16(rep[5], rep[6]);
+        let def_x = be16(rep[7], rep[8]);
+        let y = be16(rep[9], rep[10]);
+        let def_y = be16(rep[11], rep[12]);
+        if x == 0 || y == 0 {
+            return None;
+        }
+        return Some(DpiReading {
+            x,
+            y,
+            default_x: (def_x > 0).then_some(def_x),
+            default_y: (def_y > 0).then_some(def_y),
+        });
+    }
+    if let Some(fidx) = table.index_of(FEATURE_ADJUSTABLE_DPI) {
+        let rep = call(t, index, fidx, FN_GET_SENSOR_DPI, &[sensor]).ok()?;
+        let dpi = be16(rep[5], rep[6]);
+        let def = be16(rep[7], rep[8]);
+        if dpi == 0 {
+            return None;
+        }
+        return Some(DpiReading {
+            x: dpi,
+            y: dpi,
+            default_x: (def > 0).then_some(def),
+            default_y: (def > 0).then_some(def),
+        });
+    }
+    None
+}
+
+/// Write sensor DPI natively (`0x2202` or `0x2201`) and read back to verify hardware acceptance.
+pub fn write_dpi(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+    sensor: u8,
+    dpi_x: u16,
+    dpi_y: u16,
+) -> Result<DpiReading> {
+    if dpi_x == 0 || dpi_y == 0 {
+        bail!("DPI must be non-zero");
+    }
+    if let Some(fidx) = table.index_of(FEATURE_EXTENDED_DPI) {
+        let [xh, xl] = dpi_x.to_be_bytes();
+        let [yh, yl] = dpi_y.to_be_bytes();
+        call(t, index, fidx, FN_EXTENDED_SET_SENSOR_DPI, &[sensor, xh, xl, yh, yl])
+            .map_err(|e| refused("setSensorDpi(0x2202)", e))?;
+    } else if let Some(fidx) = table.index_of(FEATURE_ADJUSTABLE_DPI) {
+        let [xh, xl] = dpi_x.to_be_bytes();
+        call(t, index, fidx, FN_SET_SENSOR_DPI, &[sensor, xh, xl])
+            .map_err(|e| refused("setSensorDpi(0x2201)", e))?;
+    } else {
+        bail!("device exposes neither 0x2201 nor 0x2202 DPI feature");
+    }
+    read_dpi(t, index, table, sensor)
+        .ok_or_else(|| anyhow::anyhow!("DPI write succeeded but read-back returned no valid value"))
+}
+
+/// Read USB/wireless report rate in Hz via `ReportRate` (0x8060).
+pub fn read_report_rate_hz(t: &dyn Transport, index: u8, table: &FeatureTable) -> Option<u16> {
+    let fidx = table.index_of(FEATURE_REPORT_RATE)?;
+    let rep = call(t, index, fidx, FN_REPORT_RATE_GET, &[]).ok()?;
+    let ms = rep[4];
+    (ms > 0).then(|| 1000u16 / u16::from(ms))
+}
+
+/// Write report rate in Hz (`125`, `250`, `500`, `1000`) via `ReportRate` (0x8060) and verify by
+/// reading back the active interval.
+pub fn write_report_rate_hz(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+    hz: u16,
+) -> Result<u16> {
+    let ms: u8 = match hz {
+        1000 => 1,
+        500 => 2,
+        250 => 4,
+        125 => 8,
+        _ => bail!("HID++ 0x8060 report rate must be 125, 250, 500, or 1000 Hz (got {hz})"),
+    };
+    let fidx = table
+        .index_of(FEATURE_REPORT_RATE)
+        .ok_or_else(|| anyhow::anyhow!("device does not expose ReportRate (0x8060)"))?;
+    call(t, index, fidx, FN_REPORT_RATE_SET, &[ms])
+        .map_err(|e| refused("setReportRate(0x8060)", e))?;
+    let verified = read_report_rate_hz(t, index, table)
+        .ok_or_else(|| anyhow::anyhow!("report rate write succeeded but read-back failed"))?;
+    if verified != hz {
+        bail!("report rate read-back mismatch: requested {hz} Hz, device reported {verified} Hz");
+    }
+    Ok(verified)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2087,6 +2389,88 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn enumerate_features_builds_complete_table_and_reads_typed_facets() {
+        let mut replies = Vec::new();
+        // 1. IRoot.getFeature(0x0001 FEATURE_SET) -> index 1
+        replies.push(build_long(DEVICE_INDEX, IROOT_FEATURE, IROOT_FN_GET_FEATURE, &[1, 0, 0]));
+        // 2. IFeatureSet.getCount() -> 4 features
+        replies.push(build_long(DEVICE_INDEX, 1, FN_FEATURE_SET_COUNT, &[4]));
+        // 3..6. IFeatureSet.getFeatureID(1..=4)
+        replies.push(build_long(DEVICE_INDEX, 1, FN_FEATURE_SET_ID, &[0x00, 0x01, 0x00, 0x01]));
+        replies.push(build_long(DEVICE_INDEX, 1, FN_FEATURE_SET_ID, &[0x10, 0x04, 0x00, 0x01]));
+        replies.push(build_long(DEVICE_INDEX, 1, FN_FEATURE_SET_ID, &[0x22, 0x01, 0x00, 0x02]));
+        replies.push(build_long(DEVICE_INDEX, 1, FN_FEATURE_SET_ID, &[0x80, 0x60, 0x00, 0x00]));
+        // 7. UnifiedBattery getStatus -> 82%, charging=1
+        replies.push(build_long(DEVICE_INDEX, 2, FN_UNIFIED_GET_STATUS, &[82, 4, 1]));
+        // 8. AdjustableDPI setSensorDpi(0, 1600) ack
+        replies.push(build_long(DEVICE_INDEX, 3, FN_SET_SENSOR_DPI, &[0, 0x06, 0x40]));
+        // 9. AdjustableDPI read-back getSensorDpi(0) -> 1600 (default 800)
+        replies.push(build_long(DEVICE_INDEX, 3, FN_GET_SENSOR_DPI, &[0, 0x06, 0x40, 0x03, 0x20]));
+        // 10. ReportRate setReportRate(1ms = 1000Hz) ack
+        replies.push(build_long(DEVICE_INDEX, 4, FN_REPORT_RATE_SET, &[1]));
+        // 11. ReportRate read-back getReportRate -> 1ms
+        replies.push(build_long(DEVICE_INDEX, 4, FN_REPORT_RATE_GET, &[1]));
+
+        let mock = MockHidpp { writes: Mutex::new(Vec::new()), inbox: Mutex::new(replies.into_iter().map(|r| r.to_vec()).collect()), padded: false };
+        let table = enumerate_features(&mock, DEVICE_INDEX).expect("feature table");
+        assert_eq!(table.index_of(FEATURE_UNIFIED_BATTERY), Some(2));
+        assert_eq!(table.index_of(FEATURE_ADJUSTABLE_DPI), Some(3));
+        assert_eq!(table.index_of(FEATURE_REPORT_RATE), Some(4));
+        assert!(table.known_summary().contains(&"unified-battery"));
+        assert!(table.known_summary().contains(&"report-rate"));
+
+        let batt = read_battery(&mock, DEVICE_INDEX, &table).expect("battery");
+        assert_eq!(batt, BatteryReading { percent: 82, charging: true, voltage_mv: None });
+
+        let dpi = write_dpi(&mock, DEVICE_INDEX, &table, 0, 1600, 1600).expect("write dpi");
+        assert_eq!(dpi, DpiReading { x: 1600, y: 1600, default_x: Some(800), default_y: Some(800) });
+
+        let hz = write_report_rate_hz(&mock, DEVICE_INDEX, &table, 1000).expect("write hz");
+        assert_eq!(hz, 1000);
+    }
+
+    #[test]
+    fn enumerate_receiver_slots_discovers_multiple_paired_devices() {
+        let err_for_slot = |slot: u8| {
+            let mut f = [0u8; LONG_LEN];
+            f[0] = REPORT_ID_LONG;
+            f[1] = slot;
+            f[2] = ERR_HIDPP10;
+            f[3] = IROOT_FEATURE;
+            f[4] = func_swid(IROOT_FN_GET_PROTOCOL);
+            f[5] = 0x09; // RESOURCE_ERROR (empty slot)
+            f.to_vec()
+        };
+        let mut replies: Vec<Vec<u8>> = Vec::new();
+        // Slot 1: live HID++ 4.5 device, no name feature, 1 feature (UnifiedBattery)
+        replies.push(build_long(1, IROOT_FEATURE, IROOT_FN_GET_PROTOCOL, &[4, 5, PING_TOKEN]).to_vec());
+        replies.push(build_long(1, IROOT_FEATURE, IROOT_FN_GET_FEATURE, &[0]).to_vec()); // no name
+        replies.push(build_long(1, IROOT_FEATURE, IROOT_FN_GET_FEATURE, &[1]).to_vec()); // FEATURE_SET at 1
+        replies.push(build_long(1, 1, FN_FEATURE_SET_COUNT, &[1]).to_vec());
+        replies.push(build_long(1, 1, FN_FEATURE_SET_ID, &[0x10, 0x04, 0, 1]).to_vec());
+        // Slot 2: empty
+        replies.push(err_for_slot(2));
+        // Slot 3: live HID++ 4.2 device, no name, no FEATURE_SET
+        replies.push(build_long(3, IROOT_FEATURE, IROOT_FN_GET_PROTOCOL, &[4, 2, PING_TOKEN]).to_vec());
+        replies.push(build_long(3, IROOT_FEATURE, IROOT_FN_GET_FEATURE, &[0]).to_vec());
+        replies.push(build_long(3, IROOT_FEATURE, IROOT_FN_GET_FEATURE, &[0]).to_vec());
+        // Slots 4, 5, 6: empty
+        replies.push(err_for_slot(4));
+        replies.push(err_for_slot(5));
+        replies.push(err_for_slot(6));
+
+        let mock = MockHidpp { writes: Mutex::new(Vec::new()), inbox: Mutex::new(replies.into()), padded: false };
+        let paired = enumerate_receiver_slots(&mock);
+        assert_eq!(paired.len(), 2);
+        assert_eq!(paired[0].slot, 1);
+        assert_eq!((paired[0].major, paired[0].minor), (4, 5));
+        assert!(paired[0].features.as_ref().is_some_and(|f| f.supports(FEATURE_UNIFIED_BATTERY)));
+        assert_eq!(paired[1].slot, 3);
+        assert_eq!((paired[1].major, paired[1].minor), (4, 2));
+    }
+
 }
 
 #[cfg(test)]
