@@ -261,6 +261,9 @@ impl ElgatoLightBackend {
     }
 
     pub fn put_light(&self, state: ElgatoLightState) -> Result<ElgatoLightsPayload> {
+        if !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting {
+            anyhow::bail!("workplace policy denied Elgato lighting write");
+        }
         let payload = ElgatoLightsPayload {
             number_of_lights: 1,
             lights: vec![state],
@@ -298,6 +301,9 @@ impl ElgatoLightBackend {
 
     /// Blink/flash the light for physical identification (`POST /elgato/identify`).
     pub fn identify(&self) -> Result<()> {
+        if !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting {
+            anyhow::bail!("workplace policy denied Elgato lighting identify");
+        }
         let (status, _) = http_request(self.addr, "POST", "/elgato/identify", None)?;
         ensure!(status == 200, "Elgato POST /elgato/identify returned HTTP {status}");
         Ok(())

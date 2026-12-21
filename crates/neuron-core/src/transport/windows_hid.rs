@@ -644,12 +644,12 @@ impl OsWireMutex {
                 CloseHandle(token);
                 return None;
             }
-            let mut token_buf = vec![0u32; (needed as usize).div_ceil(4)];
+            let mut token_buf = vec![0u64; (needed as usize).div_ceil(8)];
             let ok = GetTokenInformation(
                 token,
                 TokenUser,
                 token_buf.as_mut_ptr().cast::<c_void>(),
-                (token_buf.len() * 4) as u32,
+                (token_buf.len() * 8) as u32,
                 &raw mut needed,
             );
             CloseHandle(token);

@@ -71,6 +71,9 @@ impl AsyncElgatoSink {
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
                         if guard.stop {
+                            if let Some(rgb) = guard.pending_rgb.take() {
+                                break rgb;
+                            }
                             return;
                         }
                         if let Some(until) = backoff_until {
@@ -601,6 +604,9 @@ impl UniversalRuntime {
                     report.confirmed += 1;
                 }
                 Err(e) => {
+                    if let Some(cached) = slot.as_mut() {
+                        cached.razer_controlled = rc;
+                    }
                     report.failed.push((sink.label().to_string(), e.to_string()));
                 }
             }

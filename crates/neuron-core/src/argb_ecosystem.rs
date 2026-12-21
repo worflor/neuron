@@ -143,6 +143,8 @@ impl NzxtHue2Backend {
         if let Err(denial) = policy.enforce_lighting(VID_NZXT) {
             anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
         }
+        let wire = self.transport.wire_lock();
+        let _guard = wire.as_ref().map(|w| w.acquire());
         let mut frames = [[0u8; 64]; 3];
         let count = encode_nzxt_hue2_direct_frames_into(self.channel_idx, pixels, &mut frames);
         let needs_zero_prefix = crate::transport::hid_schema::prefix_zero_for_unnumbered_platform()
@@ -240,21 +242,17 @@ impl CapabilityBackend for HyperXWirelessBackend {
     }
 
     fn read_battery(&self) -> Option<BatteryInfo> {
+        let wire = self.transport.wire_lock();
+        let _guard = wire.as_ref().map(|w| w.acquire());
         let req = build_hyperx_haste2_battery_req();
-        #[cfg(windows)]
-        {
-            let needs_zero_prefix = self.transport.output_report_len(0x50).is_none()
-                && self.transport.output_report_len(0x00).is_none_or(|n| n >= 65);
-            if needs_zero_prefix {
-                let mut win_pkt = [0u8; 65];
-                win_pkt[1..65].copy_from_slice(&req);
-                self.transport.write_output(&win_pkt).ok()?;
-            } else {
-                self.transport.write_output(&req).ok()?;
-            }
-        }
-        #[cfg(not(windows))]
-        {
+        let needs_zero_prefix = crate::transport::hid_schema::prefix_zero_for_unnumbered_platform()
+            && self.transport.output_report_len(0x50).is_none()
+            && self.transport.output_report_len(0x00).is_none_or(|n| n >= 65);
+        if needs_zero_prefix {
+            let mut framed = [0u8; 65];
+            framed[1..65].copy_from_slice(&req);
+            self.transport.write_output(&framed).ok()?;
+        } else {
             self.transport.write_output(&req).ok()?;
         }
         let mut buf = [0u8; 65];
@@ -337,6 +335,8 @@ impl CapabilityBackend for AsusRogWirelessBackend {
     }
 
     fn read_battery(&self) -> Option<BatteryInfo> {
+        let wire = self.transport.wire_lock();
+        let _guard = wire.as_ref().map(|w| w.acquire());
         let req = build_asus_rog_mouse_battery_req(self.report_id);
         let wire_len = self
             .transport

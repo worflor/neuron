@@ -658,7 +658,7 @@ impl ColourLink {
                     }
                     let max_end = (i + FASTSET_LEDS).min(want.len());
                     let mut end = i + 1;
-                    while end < max_end && colours[end].0 == colours[end - 1].0.saturating_add(1) {
+                    while end < max_end && colours[end - 1].0.checked_add(1) == Some(colours[end].0) {
                         end += 1;
                     }
                     let count = end - i;

@@ -1600,8 +1600,17 @@ impl UniversalSession {
                 let same_active = existing.unit.active_link.kind == unit.active_link.kind
                     && existing.unit.active_link.os_unit_key == unit.active_link.os_unit_key;
                 if same_active && existing.hints == hints {
+                    let siblings_changed = existing.sibling_endpoints.len() != sibling_endpoints.len();
                     existing.unit = unit;
                     existing.sibling_endpoints = sibling_endpoints;
+                    if siblings_changed {
+                        existing.auxiliary_backends = collect_auxiliary_backends(
+                            existing.raw_backend.dialect(),
+                            existing.hints.first().copied(),
+                            &existing.sibling_endpoints,
+                            &open_backend,
+                        );
+                    }
                     continue;
                 }
                 if !same_active {

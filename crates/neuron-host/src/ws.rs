@@ -132,12 +132,12 @@ impl WsStream {
         let head = String::from_utf8_lossy(&head);
         let lower = head.to_ascii_lowercase();
         let expected_accept = crate::crypto::ws_accept_key(&key);
-        let accept_ok = match head.lines().find(|l| {
-            l.len() >= 21 && l[..21].eq_ignore_ascii_case("sec-websocket-accept:")
-        }) {
-            Some(line) => line[21..].trim() == expected_accept,
-            None => false,
-        };
+        let accept_ok = head.lines().any(|l| {
+            l.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("sec-websocket-accept")
+                    && v.trim() == expected_accept
+            })
+        });
         let ok = lower.starts_with("http/1.1 101")
             && lower.contains("upgrade: websocket")
             && accept_ok;
@@ -282,7 +282,7 @@ impl WsStream {
                 }
             }
             if len > MAX_FRAME {
-                return Err(io::Error::new(ErrorKind::InvalidData, "frame too large"));
+                self.partial.clear(); self.fragments_seen = 0; self.msg_deadline = None; return Err(io::Error::new(ErrorKind::InvalidData, "frame too large"));
             }
             // Incremental chunked allocation prevents a stalled peer from pinning MAX_FRAME upfront.
             let mut payload = Vec::with_capacity(len.min(64 * 1024));

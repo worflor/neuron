@@ -1565,7 +1565,7 @@ pub fn read_battery(t: &dyn Transport, index: u8, table: &FeatureTable) -> Optio
         let mv = be16(rep[4], rep[5]);
         let flags = rep[6];
         let charging_error = (flags & 0x80) != 0 && (flags & 0x07) == 7;
-        if charging_error || !(3300..=4500).contains(&mv) {
+        if charging_error || !(2500..=4500).contains(&mv) {
             return None;
         }
         // voltage_percent already returns 0..=100 (never double-scale by 100/255).

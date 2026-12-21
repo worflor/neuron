@@ -70,7 +70,7 @@ pub const fn decrypt_co2mini_packet(raw: [u8; 8], key: [u8; 8]) -> [u8; 8] {
     let mut out = [0u8; 8];
     i = 0;
     while i < 8 {
-        let ctmp = (CO2MINI_CSTATE[i] >> 4) | (CO2MINI_CSTATE[i] << 4);
+        let ctmp = CO2MINI_CSTATE[i].rotate_left(4);
         out[i] = p3[i].wrapping_sub(ctmp);
         i += 1;
     }

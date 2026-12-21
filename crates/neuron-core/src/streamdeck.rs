@@ -529,7 +529,9 @@ impl StreamDeckBackend {
                 self.model.key_count()
             );
         }
-        for pkt in build_key_image_packets(self.gen, key_index, image_bytes)? {
+        let packets = build_key_image_packets(self.gen, key_index, image_bytes)?;
+        let _lock = self.transport.wire_lock();
+        for pkt in packets {
             self.transport.write_output(&pkt)?;
         }
         Ok(())
