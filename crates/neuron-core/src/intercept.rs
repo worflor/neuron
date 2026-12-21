@@ -403,8 +403,7 @@ use std::time::Instant;
 
 /// Signature stamped into `dwExtraInfo` on every keystroke WE inject — the hook recognizes its own
 /// replays and passes them through. "nrn\0" — arbitrary but distinctive.
-#[cfg(windows)]
-const INJECT_SIG: usize = 0x006e_726e;
+pub(crate) const INJECT_SIG: usize = 0x006e_726e;
 
 static CORE: Mutex<Option<Interceptor>> = Mutex::new(None);
 struct EdgeState {

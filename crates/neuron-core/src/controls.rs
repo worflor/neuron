@@ -4272,13 +4272,16 @@ pub(crate) mod win {
                                         let kb = std::ptr::read_unaligned(
                                             buf.as_ptr().add(data_off).cast::<RAWKEYBOARD>(),
                                         );
-                                        // skip Windows' synthetic shim events (key-overrun / the fake
-                                        // shift injected around the numpad) — no real key behind them —
-                                        // and neuron's own action output, which is never a trigger.
-                                        if kb.VKey != 0xFF
-                                            && kb.MakeCode != 0
-                                            && kb.ExtraInformation as usize != crate::action::ACTION_SYNTH_SIG
-                                        {
+                                        // Skip synthetic SendInput events (`hdev == 0`), Windows'
+                                        // synthetic shim events (key-overrun / fake numpad shift),
+                                        // and neuron's own action/remap output so macros and remaps
+                                        // never loop back into dispatch or double-fire.
+                                        if super::accept_raw_keyboard(
+                                            hdev,
+                                            kb.VKey,
+                                            kb.MakeCode,
+                                            kb.ExtraInformation as usize,
+                                        ) {
                                             let e0 = (kb.Flags & RI_KEY_E0) != 0;
                                             let up = (kb.Flags & RI_KEY_BREAK) != 0;
                                             let key = match scancode_to_usage(kb.MakeCode, e0) {
@@ -4289,9 +4292,7 @@ pub(crate) mod win {
                                                 ),
                                             };
                                             let path = device_path(hdev);
-                                            if hdev != 0 {
-                                                kbm_paths.insert(hdev, path.clone());
-                                            }
+                                            kbm_paths.insert(hdev, path.clone());
                                             // DEVICE-SIDE REMAP SHIM: feed every raw keyboard edge
                                             // (with its source pid) to the interceptor so it can
                                             // attribute a hook-swallowed keystroke and inject the
@@ -4392,7 +4393,15 @@ pub(crate) mod win {
                                             crate::intercept::on_raw_pointer_device(source);
                                             pointer_seen = (hdev, Some(now));
                                         }
-                                        if flags != 0 {
+                                        // Guard on `hdev != 0` and synthetic signatures so
+                                        // SendInput clicks/scrolls never poison `last_mouse`
+                                        // attribution (which breaks HyperShift mouse/wheel
+                                        // swallowing) or re-enter dispatch as pointer events.
+                                        if super::accept_raw_mouse(
+                                            hdev,
+                                            flags,
+                                            mouse.ulExtraInformation as usize,
+                                        ) {
                                             // (down-bit, up-bit, button number) for buttons 1..=5
                                             const BTN: [(u16, u16, u16); 5] = [
                                                 (0x0001, 0x0002, 1),
@@ -4429,9 +4438,7 @@ pub(crate) mod win {
                                                     }
                                                 }
                                             }
-                                            if hdev != 0 {
-                                                kbm_paths.insert(hdev, path.clone());
-                                            }
+                                            kbm_paths.insert(hdev, path.clone());
                                             let (_, set) = down_sets.entry(path.clone()).or_insert((super::Stream::Pointer, Vec::new()));
                                             let pid = super::source_pid(&pid_from_path(&path));
                                             // Presses, then releases, each published on its own: a
@@ -4699,5 +4706,50 @@ mod sidecar_scope_tests {
         assert_eq!(rt.app_rules.rules.len(), 2, "the table rides on the Runtime");
         // and the poll stays alive even though no AppFocus RULE exists any more.
         assert!(rt.needs_periodic_poll(), "auto-switch still needs the foreground poll");
+    }
+}
+
+/// Whether a `RIM_TYPEKEYBOARD` packet represents a physical key edge (never `SendInput`
+/// `hdev == 0`, Windows' `0xFF`/zero-scancode shims, or neuron's own action/remap output).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn accept_raw_keyboard(hdev: isize, vkey: u16, make_code: u16, extra: usize) -> bool {
+    hdev != 0
+        && vkey != 0xFF
+        && make_code != 0
+        && extra != crate::action::ACTION_SYNTH_SIG
+        && extra != crate::intercept::INJECT_SIG
+}
+
+/// Whether a `RIM_TYPEMOUSE` button/wheel packet represents a physical device edge (never
+/// `SendInput` `hdev == 0` or neuron's own action/remap output).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn accept_raw_mouse(hdev: isize, flags: u16, extra: usize) -> bool {
+    hdev != 0
+        && flags != 0
+        && extra != crate::action::ACTION_SYNTH_SIG
+        && extra != crate::intercept::INJECT_SIG
+}
+
+#[cfg(test)]
+mod raw_input_filter_tests {
+    use super::{accept_raw_keyboard, accept_raw_mouse};
+
+    #[test]
+    fn raw_keyboard_rejects_synthetic_and_shim_events() {
+        assert!(accept_raw_keyboard(1, 0x39, 0x0A, 0));
+        assert!(!accept_raw_keyboard(0, 0x39, 0x0A, 0));
+        assert!(!accept_raw_keyboard(1, 0xFF, 0x0A, 0));
+        assert!(!accept_raw_keyboard(1, 0x39, 0, 0));
+        assert!(!accept_raw_keyboard(1, 0x39, 0x0A, crate::action::ACTION_SYNTH_SIG));
+        assert!(!accept_raw_keyboard(1, 0x39, 0x0A, crate::intercept::INJECT_SIG));
+    }
+
+    #[test]
+    fn raw_mouse_rejects_synthetic_and_empty_events() {
+        assert!(accept_raw_mouse(1, 0x0001, 0));
+        assert!(!accept_raw_mouse(0, 0x0001, 0));
+        assert!(!accept_raw_mouse(1, 0, 0));
+        assert!(!accept_raw_mouse(1, 0x0001, crate::action::ACTION_SYNTH_SIG));
+        assert!(!accept_raw_mouse(1, 0x0001, crate::intercept::INJECT_SIG));
     }
 }

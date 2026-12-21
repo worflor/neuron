@@ -745,7 +745,12 @@ if _IS_WIN:
     _MOUSEEVENTF_RIGHTUP = 0x0010
     _MOUSEEVENTF_MIDDLEDOWN = 0x0020
     _MOUSEEVENTF_MIDDLEUP = 0x0040
+    _MOUSEEVENTF_XDOWN = 0x0080
+    _MOUSEEVENTF_XUP = 0x0100
     _MOUSEEVENTF_WHEEL = 0x0800
+    _XBUTTON1 = 1
+    _XBUTTON2 = 2
+    _ACTION_SYNTH_SIG = 0x006E6163  # matches neuron_core::action::ACTION_SYNTH_SIG
     _SM_CXSCREEN = 0
     _SM_CYSCREEN = 1
     _CF_UNICODETEXT = 13
@@ -779,20 +784,20 @@ if _IS_WIN:
     def _mk_key(vk, up):
         i = _INPUT()
         i.type = _INPUT_KEYBOARD
-        i.u.ki = _KEYBDINPUT(vk, 0, _KEYEVENTF_KEYUP if up else 0, 0, 0)
+        i.u.ki = _KEYBDINPUT(vk, 0, _KEYEVENTF_KEYUP if up else 0, 0, _ACTION_SYNTH_SIG)
         return i
 
     def _mk_unicode(ch, up):
         i = _INPUT()
         i.type = _INPUT_KEYBOARD
         flags = _KEYEVENTF_UNICODE | (_KEYEVENTF_KEYUP if up else 0)
-        i.u.ki = _KEYBDINPUT(0, ch, flags, 0, 0)
+        i.u.ki = _KEYBDINPUT(0, ch, flags, 0, _ACTION_SYNTH_SIG)
         return i
 
     def _mk_mouse(flags, dx=0, dy=0, data=0):
         i = _INPUT()
         i.type = _INPUT_MOUSE
-        i.u.mi = _MOUSEINPUT(dx, dy, data, flags, 0, 0)
+        i.u.mi = _MOUSEINPUT(dx, dy, data, flags, 0, _ACTION_SYNTH_SIG)
         return i
 
 
@@ -960,7 +965,7 @@ def mouse_to(x, y):
 
 
 def click(button="left"):
-    """Click a mouse button ('left'|'right'|'middle'). Arm-gated."""
+    """Click a mouse button ('left'|'right'|'middle'|'back'|'x1'|'forward'|'x2'). Arm-gated."""
     if _BOUND:
         return _effect("click", str(button), done=True)
     if not _IS_WIN:
@@ -968,13 +973,18 @@ def click(button="left"):
     if _gated():
         return _undone("[disarmed]")
     b = button.strip().lower()
+    data = 0
     if b == "right":
         down, up = _MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP
     elif b == "middle":
         down, up = _MOUSEEVENTF_MIDDLEDOWN, _MOUSEEVENTF_MIDDLEUP
+    elif b in ("back", "x1"):
+        down, up, data = _MOUSEEVENTF_XDOWN, _MOUSEEVENTF_XUP, _XBUTTON1
+    elif b in ("forward", "x2"):
+        down, up, data = _MOUSEEVENTF_XDOWN, _MOUSEEVENTF_XUP, _XBUTTON2
     else:
         down, up = _MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP
-    _send_keys([_mk_mouse(down), _mk_mouse(up)])
+    _send_keys([_mk_mouse(down, data=data), _mk_mouse(up, data=data)])
     return True
 
 
