@@ -559,7 +559,7 @@ fn evaluate_perception(p: &HapsPerception, t: f32) -> (f32, f32, f32) {
                 let weighted_amp = (amp.max(0.0) * gain).min(max_cap);
                 amp_sum += weighted_amp;
                 if let Some(fc) = &note.m_haptic_effect.m_frequency_modulation {
-                    let hz = eval_curve(fc, local_t, len).max(0.0);
+                    let hz = eval_curve(fc, local_t, len).clamp(0.0, 2000.0);
                     if weighted_amp > 0.0 && hz > 0.0 {
                         freq_weighted += hz * weighted_amp;
                         freq_weight_total += weighted_amp;
@@ -888,20 +888,12 @@ impl HapticMixer {
             }
         };
 
-        let mut top_prio: Option<WyvrnPriority> = None;
-        for a in &self.active {
-            top_prio = Some(top_prio.map_or(a.priority, |p| p.max(a.priority)));
-        }
-        let Some(top_prio) = top_prio else {
-            return HapticFrame::default();
+        let targets_overlap = |xs: &[HapticTargeting], ys: &[HapticTargeting]| -> bool {
+            xs.iter().any(|x| {
+                ys.iter()
+                    .any(|y| x.target.matches_device(y.target) || y.target.matches_device(x.target))
+            })
         };
-        let last_override_idx = self
-            .active
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, a)| a.priority == top_prio && a.mixing == HapticMixing::Override)
-            .map(|(i, _)| i);
 
         let mut left = HapticSample::default();
         let mut right = HapticSample::default();
@@ -911,13 +903,22 @@ impl HapticMixer {
         let mut r_wt = 0.0_f32;
 
         for (idx, a) in self.active.iter().enumerate() {
-            if a.priority != top_prio {
+            // Respect per-target priority silencing and Override only among overlapping targets
+            // (so a Hand click Override never drops a disjoint Chest explosion).
+            let silenced_by_higher = self.active.iter().any(|other| {
+                other.priority > a.priority && targets_overlap(&other.targeting, &a.targeting)
+            });
+            if silenced_by_higher {
                 continue;
             }
-            if let Some(ov) = last_override_idx {
-                if idx < ov {
-                    continue;
-                }
+            let masked_by_override = self.active.iter().enumerate().any(|(j, other)| {
+                j > idx
+                    && other.priority == a.priority
+                    && other.mixing == HapticMixing::Override
+                    && targets_overlap(&other.targeting, &a.targeting)
+            });
+            if masked_by_override {
+                continue;
             }
             let elapsed_f64 = (now_secs - a.started_at_secs).max(0.0);
             let sample_t = if a.duration_secs > 0.0 {
@@ -1243,6 +1244,53 @@ mod tests {
             (0.30..=0.41).contains(&frame.left.amplitude),
             "All target must be counted once (expected ~0.4, got {})",
             frame.left.amplitude
+        );
+    }
+
+    #[test]
+    fn sample_body_frame_disjoint_hand_override_does_not_drop_chest_explosion() {
+        let chest_boom = HapsFile::parse_json(BODY_HIT_HAPS).unwrap();
+        let hand_click = HapsFile::parse_json(
+            r#"{
+                "m_gain": 0.05,
+                "m_vibration": {
+                    "m_gain": 1, "m_maximum": 1,
+                    "m_melodies": [{"m_gain": 1, "m_notes": [{
+                        "m_gain": 1, "m_startingPoint": 0, "m_length": 1.0,
+                        "m_hapticEffect": { "m_amplitudeModulation": { "m_keyframes": [
+                            {"m_time": 0, "m_value": 1.0}, {"m_time": 1.0, "m_value": 1.0}
+                        ]}}
+                    }]}]
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut mixer = HapticMixer::new();
+        mixer.trigger(
+            "chest_boom",
+            "chest_boom",
+            chest_boom,
+            WyvrnPriority::Medium,
+            HapticMixing::Merge,
+            1,
+            vec![HapticTargeting { target: HapticTarget::Chest, ..Default::default() }],
+            0.0,
+        );
+        mixer.trigger(
+            "hand_click",
+            "hand_click",
+            hand_click,
+            WyvrnPriority::Medium,
+            HapticMixing::Override,
+            1,
+            vec![HapticTargeting { target: HapticTarget::Hand, ..Default::default() }],
+            0.01,
+        );
+        let body = mixer.sample_body_frame(0.225);
+        assert!(
+            body.left.transient > 0.5,
+            "disjoint Hand Override must not silence Chest explosion, got {:?}",
+            body.left
         );
     }
 }

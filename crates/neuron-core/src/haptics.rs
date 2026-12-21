@@ -332,6 +332,7 @@ impl HapticGamutState {
 
     /// Map a hardware-independent [`TactileIntent`] into capability-matched [`Rumble`] and
     /// [`WidebandHaptic`] outputs for `profile` at timestamp `now_secs`.
+    #[must_use]
     pub fn map(&mut self, intent: TactileIntent, profile: TactileProfile, now_secs: f64) -> MappedTactile {
         let dt = match self.last_secs {
             Some(prev) if now_secs.is_finite() && prev.is_finite() && now_secs >= prev => {

@@ -385,7 +385,13 @@ impl ChromaAnimation {
     /// Return the frame index at `elapsed_secs` (matching `WyvrnChroma`'s `ChromaPlayer`).
     pub fn frame_index_at(&self, elapsed_secs: f32, looping: bool) -> usize {
         let count = self.frames.len();
-        if count <= 1 || !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
+        if count <= 1 {
+            return 0;
+        }
+        if !looping && elapsed_secs == f32::INFINITY {
+            return count - 1;
+        }
+        if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
             return 0;
         }
         if self.total_duration_secs <= 0.0 {
@@ -728,7 +734,7 @@ pub fn project_grid_into(
 
 /// Linear RGB crossfade (`t = 0.0` → `from`, `t = 1.0` → `to`).
 pub fn blend_frames(from: &[Rgb], to: &[Rgb], t: f32) -> Vec<Rgb> {
-    let alpha = t.clamp(0.0, 1.0);
+    let alpha = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
     let inv = 1.0 - alpha;
     let len = from.len().max(to.len());
     let mut out = Vec::with_capacity(len);

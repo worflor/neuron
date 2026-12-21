@@ -1836,19 +1836,33 @@ pub mod server {
         let (ap, ap_size) = appreg;
         if ap != 0 && ap_size >= APP_REGISTRY_RECORD0 + 0x10 {
             let p = ap as *mut u8;
-            // Write PID payload BEFORE publishing `app_count = 1` with Release semantics.
-            std::ptr::write_unaligned(p.add(APP_REGISTRY_RECORD0 + 0x0c).cast::<u32>(), pid.to_le());
-            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-            std::ptr::write_unaligned(p.cast::<u32>(), 1u32.to_le()); // app count = 1
+            if ap.is_multiple_of(std::mem::align_of::<u32>()) {
+                std::sync::atomic::AtomicU32::from_ptr(p.add(APP_REGISTRY_RECORD0 + 0x0c).cast::<u32>())
+                    .store(pid.to_le(), std::sync::atomic::Ordering::Relaxed);
+                std::sync::atomic::AtomicU32::from_ptr(p.cast::<u32>())
+                    .store(1u32.to_le(), std::sync::atomic::Ordering::Release);
+            } else {
+                std::ptr::write_unaligned(p.add(APP_REGISTRY_RECORD0 + 0x0c).cast::<u32>(), pid.to_le());
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                std::ptr::write_unaligned(p.cast::<u32>(), 1u32.to_le());
+            }
         }
         let (sp, sp_size) = sessinfo;
         if sp != 0 && sp_size >= 12 {
             let s = sp as *mut u8;
-            // Write slot0 payload BEFORE publishing `head = 0` with Release semantics.
-            std::ptr::write_unaligned(s.add(4).cast::<u32>(), 8u32.to_le()); // slot0 event-type 8
-            std::ptr::write_unaligned(s.add(8).cast::<u32>(), sess.to_le()); // slot0 session id
-            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-            std::ptr::write_unaligned(s.cast::<u32>(), 0u32.to_le()); // head
+            if sp.is_multiple_of(std::mem::align_of::<u32>()) {
+                std::sync::atomic::AtomicU32::from_ptr(s.add(4).cast::<u32>())
+                    .store(8u32.to_le(), std::sync::atomic::Ordering::Relaxed);
+                std::sync::atomic::AtomicU32::from_ptr(s.add(8).cast::<u32>())
+                    .store(sess.to_le(), std::sync::atomic::Ordering::Relaxed);
+                std::sync::atomic::AtomicU32::from_ptr(s.cast::<u32>())
+                    .store(0u32.to_le(), std::sync::atomic::Ordering::Release);
+            } else {
+                std::ptr::write_unaligned(s.add(4).cast::<u32>(), 8u32.to_le());
+                std::ptr::write_unaligned(s.add(8).cast::<u32>(), sess.to_le());
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                std::ptr::write_unaligned(s.cast::<u32>(), 0u32.to_le());
+            }
         }
     }
 

@@ -271,11 +271,13 @@ impl EventRingReader {
         };
 
         if delta > RING_SLOT_COUNT_U32 {
-            self.stats.lapped_dropped += u64::from(delta - RING_SLOT_COUNT_U32);
-            if let Some(dseq) = self.deferred_seq {
+            if self.deferred_seq.is_none() {
+                self.stats.lapped_dropped += u64::from(delta - RING_SLOT_COUNT_U32);
+            } else if let Some(dseq) = self.deferred_seq {
                 if ring_distance(counter, dseq).is_none_or(|d| d >= RING_SLOT_COUNT_U32) {
                     self.deferred_seq = None;
                     self.deferred_polls = 0;
+                    self.stats.lapped_dropped += u64::from(delta - RING_SLOT_COUNT_U32);
                 }
             }
         }
@@ -1478,6 +1480,9 @@ fn lex_regex(pattern: &str) -> Option<Vec<RegexToken>> {
                             'W' => (ClassItem::NonWord, None),
                             's' => (ClassItem::Space, None),
                             'S' => (ClassItem::NonSpace, None),
+                            'n' => (ClassItem::Single('\n'), Some('\n')),
+                            'r' => (ClassItem::Single('\r'), Some('\r')),
+                            't' => (ClassItem::Single('\t'), Some('\t')),
                             c => {
                                 let lc = c.to_ascii_lowercase();
                                 (ClassItem::Single(lc), Some(c))
@@ -1499,7 +1504,12 @@ fn lex_regex(pattern: &str) -> Option<Vec<RegexToken>> {
                                     return None;
                                 }
                                 i += 1;
-                                let c = chars[i];
+                                let c = match chars[i] {
+                                    'n' => '\n',
+                                    'r' => '\r',
+                                    't' => '\t',
+                                    other => other,
+                                };
                                 i += 1;
                                 c
                             } else {
@@ -2061,13 +2071,26 @@ impl HapticCatalog {
     /// Load all game folders from a `HapticFolders` root directory on disk (case-insensitive
     /// `wyvrn.config` resolution for Linux/Windows parity).
     pub fn load_from_dir(root: &Path) -> std::io::Result<Self> {
+        Self::load_from_dir_cancellable(root, None)
+    }
+
+    /// Load all game folders from a `HapticFolders` root directory while checking an optional
+    /// cancellation flag between folders and skipping symlinks.
+    pub fn load_from_dir_cancellable(
+        root: &Path,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> std::io::Result<Self> {
         let mut catalog = Self::new();
         for dir_entry in std::fs::read_dir(root)? {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                break;
+            }
             let dir_entry = dir_entry?;
-            let path = dir_entry.path();
-            if !path.is_dir() {
+            let Ok(ft) = dir_entry.file_type() else { continue };
+            if ft.is_symlink() || !ft.is_dir() {
                 continue;
             }
+            let path = dir_entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -2465,7 +2488,11 @@ impl WyvrnAdapter {
             WyvrnWireCommand::Stop { event_name } => match event_name {
                 Some(ev) if !ev.is_empty() => {
                     self.haptics.interrupt_commands(std::slice::from_ref(ev));
+                    if self.haptics.active_count() == 0 {
+                        host.publish("wyvrn.haptic_active", Value::Bool(false));
+                    }
                     for st in self.categories.values_mut() {
+                        st.pushed.retain(|a| !a.command_id.eq_ignore_ascii_case(ev));
                         if st
                             .active
                             .as_ref()
@@ -2532,6 +2559,8 @@ impl WyvrnAdapter {
         self.layers.clear();
         self.categories.clear();
         self.hotkeys.clear();
+        self.cooldown_accum_secs = 0.0;
+        self.last_tick = None;
         self.haptics.stop_all();
         self.active_game = None;
         self.active_pid = None;
@@ -2589,6 +2618,7 @@ impl WyvrnAdapter {
 
         if interrupt_all {
             self.haptics.stop_all();
+            host.publish("wyvrn.haptic_active", Value::Bool(false));
             for st in self.categories.values_mut() {
                 st.active = None;
                 st.pushed.clear();
@@ -2826,8 +2856,13 @@ impl WyvrnAdapter {
             return;
         }
 
-        // `OnlyWhenIdle`: ignore if a non-idle animation is currently active.
-        if ce.only_when_idle && st.active.is_some() {
+        // `OnlyWhenIdle`: ignore only while a non-idle animation is still actively playing.
+        if ce.only_when_idle
+            && st
+                .active
+                .as_ref()
+                .is_some_and(|cur| !cur.anim.is_finished(cur.elapsed_secs, cur.looping))
+        {
             return;
         }
 
@@ -2960,6 +2995,14 @@ impl WyvrnAdapter {
             });
         }
 
+        let origin = *self.origin.get_or_insert(now);
+        let now_secs = now.saturating_duration_since(origin).as_secs_f64();
+        let had_haptics = self.haptics.active_count() > 0;
+        self.haptics.prune(now_secs);
+        if had_haptics && self.haptics.active_count() == 0 {
+            host.publish("wyvrn.haptic_active", Value::Bool(false));
+        }
+
         self.paint_all_surfaces(host, now);
     }
 
@@ -2995,19 +3038,14 @@ impl WyvrnAdapter {
             return;
         };
         let surfaces = host.surfaces();
-        // Prune claims for hot-unplugged surfaces so stale entries never linger.
-        let live_keys: HashSet<&str> = surfaces.iter().map(|s| s.key.as_str()).collect();
-        let stale_keys: Vec<String> = self
-            .layers
-            .keys()
-            .filter(|k| !live_keys.contains(k.as_str()))
-            .cloned()
-            .collect();
-        for k in stale_keys {
-            if let Some(claim) = self.layers.remove(&k) {
+        // Prune claims for hot-unplugged surfaces without per-tick HashSet/Vec allocation.
+        self.layers.retain(|k, claim| {
+            let still_live = surfaces.iter().any(|s| s.key == *k);
+            if !still_live {
                 host.release(claim.id);
             }
-        }
+            still_live
+        });
         for surface in &surfaces {
             let cat = surface_kind_to_category(surface.kind);
             let Some(cells) = self.render_surface(cat, surface) else {
@@ -3680,5 +3718,20 @@ mod tests {
                 let _ = reader.poll_slots(head, |_| SlotRead::Empty);
             }
         }
+    }
+
+    #[test]
+    fn round3_class_escapes_and_lapped_stats_no_double_count() {
+        assert!(simple_regex_matches(r"[\n]", "\n"));
+        assert!(!simple_regex_matches(r"[\n]", "n"));
+        assert!(!simple_regex_matches(r"[^\n]+", "\n"));
+        assert!(simple_regex_matches(r"[\t]+", "\t\t"));
+
+        let mut r = EventRingReader::from_zero();
+        let _ = r.poll_slots(1, |_| SlotRead::Ok("v1;play;Init".to_string()));
+        for _ in 0..3 {
+            let _ = r.poll_slots(110, |_| SlotRead::Torn);
+        }
+        assert_eq!(r.stats().lapped_dropped, 9, "must count lapped gap once, not per torn retry");
     }
 }

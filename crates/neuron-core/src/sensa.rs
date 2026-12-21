@@ -29,6 +29,7 @@ pub const KRAKEN_REPORT_LEN: usize = 64;
 pub const SENSA_WRITE_GATE_ENV: &str = "NEURON_SENSA_WRITE";
 
 /// True when `NEURON_SENSA_WRITE` is explicitly enabled (`"1"` or `"true"`).
+#[must_use]
 pub fn sensa_writes_enabled() -> bool {
     std::env::var(SENSA_WRITE_GATE_ENV)
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -77,6 +78,7 @@ impl KrakenHapticsProfile {
 
 /// Two's-complement negative sum checksum at byte `[62]` used by Kraken V4 Pro haptics packets
 /// (`0x8C` / `0x8A` / `0x8B`): `(-sum(report[10..62])) & 0xFF`.
+#[must_use]
 pub fn haptics_checksum(report: &[u8; KRAKEN_REPORT_LEN]) -> u8 {
     let sum = report[10..62]
         .iter()
@@ -85,6 +87,7 @@ pub fn haptics_checksum(report: &[u8; KRAKEN_REPORT_LEN]) -> u8 {
 }
 
 /// XOR checksum at byte `[62]` over `report[0..62]` used by general & RGB frame packets.
+#[must_use]
 pub fn xor_checksum(report: &[u8; KRAKEN_REPORT_LEN]) -> u8 {
     report[0..62].iter().fold(0u8, |acc, &b| acc ^ b)
 }
@@ -180,6 +183,7 @@ pub fn build_rgb_frame(leds: &[[u8; 3]; 8]) -> [u8; KRAKEN_REPORT_LEN] {
 }
 
 /// Parse a `0x8C` reply for `Get` profile (`8C A4`), verifying checksum.
+#[must_use]
 pub fn parse_profile_reply(reply: &[u8; KRAKEN_REPORT_LEN]) -> Option<KrakenHapticsProfile> {
     if reply[0] != 0x02 || reply[10] != 0x8C || reply[11] != 0x01 || reply[12] != 0xA4 {
         return None;
@@ -191,6 +195,7 @@ pub fn parse_profile_reply(reply: &[u8; KRAKEN_REPORT_LEN]) -> Option<KrakenHapt
 }
 
 /// Parse a `0x8B` reply for `Get` intensity & enable state, returning `(enabled, level)`.
+#[must_use]
 pub fn parse_intensity_reply(reply: &[u8; KRAKEN_REPORT_LEN]) -> Option<(bool, u8)> {
     if reply[0] != 0x02 || reply[10] != 0x8B || reply[11] != 0x01 {
         return None;
@@ -231,6 +236,7 @@ impl KrakenWidebandState {
     }
 
     /// Compute only the packets that changed since the previous call.
+    #[must_use]
     pub fn diff_packets(
         &mut self,
         link: KrakenLink,
@@ -290,6 +296,7 @@ impl KrakenWidebandState {
     }
 
     /// Gated variant returning `None` when `NEURON_SENSA_WRITE` is disabled.
+    #[must_use]
     pub fn diff_gated_packets(
         &mut self,
         link: KrakenLink,
@@ -307,6 +314,7 @@ impl KrakenWidebandState {
 /// Convert a normalized WYVRN wideband haptic sample `(amplitude 0..1, frequency_hz)` into a
 /// gated sequence of Kraken V4 Pro HID packets (custom profile + frequency + volume + intensity +
 /// apply). Returns `None` if `NEURON_SENSA_WRITE` is not enabled.
+#[must_use]
 pub fn build_gated_wideband_update(
     link: KrakenLink,
     amplitude: f32,
@@ -319,6 +327,7 @@ pub fn build_gated_wideband_update(
 }
 
 /// Pure packet sequence builder for a wideband haptic sample (testable without env vars).
+#[must_use]
 pub fn build_wideband_update_unchecked(
     link: KrakenLink,
     amplitude: f32,
@@ -407,19 +416,14 @@ where
         if !self.allow_unchecked_for_test && !sensa_writes_enabled() {
             return false;
         }
-        let pkts = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.diff_packets(self.link, sample.amplitude, sample.frequency_hz, sample.transient)
-        };
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pkts = st.diff_packets(self.link, sample.amplitude, sample.frequency_hz, sample.transient);
         for pkt in &pkts {
             if !(self.write_report)(pkt) {
-                self.state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .reset();
+                st.reset();
                 return false;
             }
         }

@@ -1051,14 +1051,14 @@ impl WyvrnPump {
                 if stop_flag.load(Ordering::Relaxed) {
                     return;
                 }
-                if let Ok(loaded) = HapticCatalog::load_from_dir(&dir) {
+                if let Ok(loaded) = HapticCatalog::load_from_dir_cancellable(&dir, Some(&stop_flag)) {
                     catalog.merge_overlay(loaded);
                 }
             }
             if !stop_flag.load(Ordering::Relaxed) {
                 if let Some(appdata) = std::env::var_os("APPDATA") {
                     let user_wyvrn = std::path::PathBuf::from(appdata).join("neuron").join("wyvrn");
-                    if let Ok(overlay) = HapticCatalog::load_from_dir(&user_wyvrn) {
+                    if let Ok(overlay) = HapticCatalog::load_from_dir_cancellable(&user_wyvrn, Some(&stop_flag)) {
                         catalog.merge_overlay(overlay);
                     }
                 }
@@ -1123,6 +1123,9 @@ impl WyvrnPump {
                             }
                             last_wideband_active = !silent;
                         }
+                    } else if last_wideband_active {
+                        wb_gamut.reset();
+                        last_wideband_active = false;
                     }
 
                     let pads = neuron::haptics::devices();
@@ -1156,6 +1159,9 @@ impl WyvrnPump {
                             }
                             last_rumble_active = !silent;
                         }
+                    } else if last_rumble_active {
+                        pad_gamut.reset();
+                        last_rumble_active = false;
                     }
                 } else {
                     // Game unloaded or crashed — reset gamut state and zero all motors.
