@@ -41,6 +41,8 @@ pub struct WsStream {
     /// Bytes of a message whose fragments are still arriving (see [`WsStream::poll`]). Empty
     /// between messages; a control frame may legally arrive mid-message and leaves it untouched.
     partial: Vec<u8>,
+    msg_deadline: Option<Instant>,
+    fragments_seen: usize,
 }
 
 impl WsStream {
@@ -89,9 +91,17 @@ impl WsStream {
         sock.write_all(req.as_bytes())?;
 
         // Read response headers up to the blank line.
+        let hs_deadline = Instant::now() + Duration::from_millis(750);
         let mut head = Vec::new();
         let mut b = [0u8; 1];
         while !head.ends_with(b"\r\n\r\n") {
+            let Some(rem) = hs_deadline.checked_duration_since(Instant::now()) else {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "websocket handshake exceeded total wall-clock deadline",
+                ));
+            };
+            sock.set_read_timeout(Some(rem.max(Duration::from_millis(1)))).ok();
             let n = sock.read(&mut b)?;
             if n == 0 {
                 return Err(io::Error::new(ErrorKind::UnexpectedEof, "eof during handshake"));
@@ -126,6 +136,8 @@ impl WsStream {
             mask_pool,
             mask_pos: 0,
             partial: Vec::new(),
+            msg_deadline: None,
+            fragments_seen: 0,
         })
     }
 
@@ -163,15 +175,15 @@ impl WsStream {
         const MAX_FRAGMENTS_PER_MSG: usize = 256;
         const MAX_CONTROL_FRAMES_PER_POLL: usize = 16;
         let frame_budget = idle.max(Duration::from_millis(50));
-        let mut msg_deadline: Option<Instant> = None;
-        let mut fragments_seen: usize = 0;
         let mut control_frames_seen: usize = 0;
         loop {
-            let wait = match msg_deadline {
+            let wait = match self.msg_deadline {
                 Some(deadline) => {
                     let rem = deadline.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
                         self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
                         return Err(io::Error::new(ErrorKind::TimedOut, "incomplete websocket message"));
                     }
                     rem
@@ -183,8 +195,10 @@ impl WsStream {
             match self.sock.read(&mut b0) {
                 Ok(0) => return Ok(WsIn::Closed),
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    if msg_deadline.is_some() || !self.partial.is_empty() {
+                    if self.msg_deadline.is_some() || !self.partial.is_empty() {
                         self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
                         return Err(io::Error::new(ErrorKind::TimedOut, "incomplete websocket message"));
                     }
                     return Ok(WsIn::Idle);
@@ -218,11 +232,19 @@ impl WsStream {
                 }
                 control_frames_seen += 1;
                 if control_frames_seen > MAX_CONTROL_FRAMES_PER_POLL {
-                    return Ok(WsIn::Idle);
+                    self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
+                    self.msg_deadline = None;
+                    self.fragments_seen = 0;
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "too many WebSocket control frames in a single poll",
+                    ));
                 }
             } else if opcode == 0x0 || !fin {
-                fragments_seen += 1;
-                if fragments_seen > MAX_FRAGMENTS_PER_MSG {
+                self.fragments_seen += 1;
+                if self.fragments_seen > MAX_FRAGMENTS_PER_MSG {
                     return Err(io::Error::new(
                         ErrorKind::InvalidData,
                         "too many WebSocket fragments in a single message",
@@ -247,6 +269,8 @@ impl WsStream {
                     if opcode == 0x1 && !self.partial.is_empty() {
                         // a new data frame while a message is still open: the peer broke framing.
                         self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
                         return Err(io::Error::new(
                             ErrorKind::InvalidData,
                             "interleaved data frame inside a fragmented message",
@@ -265,6 +289,8 @@ impl WsStream {
                     self.partial.extend_from_slice(&payload);
                     if self.partial.len() > MAX_FRAME {
                         self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
                         return Err(io::Error::new(
                             ErrorKind::InvalidData,
                             "fragmented message too large",
@@ -273,10 +299,12 @@ impl WsStream {
                     if fin {
                         let msg = String::from_utf8_lossy(&self.partial).into_owned();
                         self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
                         return Ok(WsIn::Text(msg));
                     }
                     // more fragments to come — keep reading, within the message budget.
-                    msg_deadline.get_or_insert_with(|| Instant::now() + frame_budget * 10);
+                    self.msg_deadline.get_or_insert_with(|| Instant::now() + frame_budget * 10);
                 }
                 0x2 => {
                     // A BINARY data frame is a data frame: opening one while a text message is
@@ -288,6 +316,8 @@ impl WsStream {
                     // encoding would be worse than ignoring it.
                     if !self.partial.is_empty() {
                         self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
                         return Err(io::Error::new(
                             ErrorKind::InvalidData,
                             "binary frame inside a fragmented text message",
@@ -300,6 +330,8 @@ impl WsStream {
                     // in `partial` would make a future reuse of the struct splice a dead session's
                     // fragment onto the next message.
                     self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
                     return Ok(WsIn::Closed);
                 }
                 0x9 => {
@@ -320,6 +352,8 @@ impl WsStream {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
                 return Err(io::Error::new(ErrorKind::TimedOut, "incomplete websocket frame"));
             }
             self.sock.set_read_timeout(Some(rem))?;
@@ -329,6 +363,8 @@ impl WsStream {
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
                     return Err(io::Error::new(ErrorKind::TimedOut, "incomplete websocket frame"));
                 }
                 Err(e) => return Err(e),
@@ -554,7 +590,9 @@ mod tests {
                 mask_pool: [0x5A; 256],
             mask_pos: 0,
                 partial: Vec::new(),
-            },
+            msg_deadline: None,
+            fragments_seen: 0,
+        },
             server,
         )
     }

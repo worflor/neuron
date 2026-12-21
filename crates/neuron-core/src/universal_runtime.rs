@@ -59,16 +59,20 @@ impl AsyncElgatoSink {
             let mut failures: u32 = 0;
             let mut backoff_until: Option<std::time::Instant> = None;
             while !s_clone.load(Ordering::Relaxed) {
+                let now = std::time::Instant::now();
+                if let Some(until) = backoff_until {
+                    if now < until {
+                        let wait = until
+                            .saturating_duration_since(now)
+                            .min(std::time::Duration::from_millis(8));
+                        std::thread::sleep(wait);
+                        continue;
+                    }
+                }
                 let packed = p_clone.swap(0, Ordering::AcqRel);
                 if packed == 0 {
                     std::thread::sleep(std::time::Duration::from_millis(8));
                     continue;
-                }
-                let now = std::time::Instant::now();
-                if let Some(until) = backoff_until {
-                    if now < until {
-                        continue;
-                    }
                 }
                 // Revocation-consistent policy check immediately before hitting the wire.
                 if !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting {
@@ -229,6 +233,7 @@ impl DeskLightingSink {
         }
         let usb_vid = match self {
             Self::Razer(_) => Some(0x1532u16),
+            Self::NzxtHue2(_) => Some(crate::argb_ecosystem::VID_NZXT),
             Self::DualSense(_) => Some(0x054Cu16),
             Self::StatusBeacon(b) => Some(match b.kind {
                 crate::status_beacon::BeaconKind::Blink1 => crate::status_beacon::VID_BLINK1,

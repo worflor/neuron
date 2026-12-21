@@ -442,11 +442,21 @@ impl MqttClient {
     }
 
     fn read_packet_raw(&mut self) -> Result<MqttPacket> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let apply_deadline = |stream: &TcpStream| -> Result<()> {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                bail!("mqtt packet read exceeded wall-clock deadline");
+            };
+            stream.set_read_timeout(Some(rem.max(std::time::Duration::from_millis(1))))?;
+            Ok(())
+        };
+        apply_deadline(&self.stream)?;
         let mut fixed = [0u8; 1];
         self.stream.read_exact(&mut fixed)?;
 
         let mut var_bytes = Vec::with_capacity(4);
         loop {
+            apply_deadline(&self.stream)?;
             let mut b = [0u8; 1];
             self.stream.read_exact(&mut b)?;
             var_bytes.push(b[0]);

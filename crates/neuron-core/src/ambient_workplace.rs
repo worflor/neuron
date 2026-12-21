@@ -706,22 +706,33 @@ pub fn verify_linux_policy_file_acl(path: &std::path::Path) -> anyhow::Result<St
     use std::io::Read as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let pmeta = std::fs::symlink_metadata(parent)?;
-            if !pmeta.is_dir() {
-                anyhow::bail!("policy parent path is not a directory");
-            }
-            if pmeta.uid() != 0 {
-                anyhow::bail!("policy parent dir is not owned by root (uid={})", pmeta.uid());
-            }
-            if (pmeta.mode() & 0o022) != 0 {
-                anyhow::bail!(
-                    "policy parent dir is group- or world-writable (mode={:o})",
-                    pmeta.mode() & 0o777
-                );
-            }
+    if !path.is_absolute() {
+        anyhow::bail!("policy path must be absolute");
+    }
+    let mut anc = path.parent();
+    while let Some(dir) = anc {
+        if dir.as_os_str().is_empty() {
+            break;
         }
+        let dmeta = std::fs::symlink_metadata(dir)?;
+        if !dmeta.is_dir() {
+            anyhow::bail!("policy ancestor '{}' is not a real directory", dir.display());
+        }
+        if dmeta.uid() != 0 {
+            anyhow::bail!(
+                "policy ancestor '{}' is not owned by root (uid={})",
+                dir.display(),
+                dmeta.uid()
+            );
+        }
+        if (dmeta.mode() & 0o022) != 0 {
+            anyhow::bail!(
+                "policy ancestor '{}' is group- or world-writable (mode={:o})",
+                dir.display(),
+                dmeta.mode() & 0o777
+            );
+        }
+        anc = dir.parent();
     }
 
     let file = std::fs::OpenOptions::new()
