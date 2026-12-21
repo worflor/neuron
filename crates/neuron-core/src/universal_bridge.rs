@@ -311,21 +311,7 @@ pub fn fold_u64_to_u16(mask: u64) -> u16 {
 // Universal Lighting Sink (WLED + Status Beacons + DualSense Lightbar)
 // ============================================================================
 
-/// Compute the mean RGB color of a frame for single-zone sinks (beacons, DualSense lightbar).
-#[must_use]
-pub fn mean_rgb(pixels: &[[u8; 3]]) -> [u8; 3] {
-    if pixels.is_empty() {
-        return [0, 0, 0];
-    }
-    let (mut r, mut g, mut b) = (0u64, 0u64, 0u64);
-    for &[pr, pg, pb] in pixels {
-        r += u64::from(pr);
-        g += u64::from(pg);
-        b += u64::from(pb);
-    }
-    let n = pixels.len() as u64;
-    [(r / n) as u8, (g / n) as u8, (b / n) as u8]
-}
+pub use crate::zone_resample::mean_rgb;
 
 /// Unified protocol-agnostic lighting sink (consolidated onto [`crate::universal_runtime::DeskLightingSink`]).
 pub use crate::universal_runtime::DeskLightingSink as UniversalLightingSink;

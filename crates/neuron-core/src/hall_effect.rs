@@ -663,7 +663,7 @@ impl HallEffectBackend {
         Ok(match self.protocol {
             HallEffectProtocol::WootingV1 => decode_wooting_analog_v1(slice),
             HallEffectProtocol::WootingV2 => decode_wooting_analog_v2(slice),
-            HallEffectProtocol::RazerAnalog => decode_razer_analog_report_07(raw),
+            HallEffectProtocol::RazerAnalog => decode_razer_analog_report_07(slice),
             HallEffectProtocol::WootingArmCfg | HallEffectProtocol::KeychronHe { .. } => Vec::new(),
         })
     }

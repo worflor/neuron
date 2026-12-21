@@ -79,10 +79,10 @@ pub const fn duallink_tx_master(seq: u8) -> u8 {
     0x80 | (seq % 31)
 }
 
-/// Compute the DualLink secondary paired-mouse `tx_id` (`seq % 31` -> `0x00..=0x1E`).
+/// Compute the DualLink secondary paired-mouse `tx_id` (`1 + (seq % 31)` -> `0x01..=0x1F`, never `0x00`).
 #[must_use]
 pub const fn duallink_tx_secondary(seq: u8) -> u8 {
-    seq % 31
+    1 + (seq % 31)
 }
 
 /// Build a DualLink V2 Multi-Device Wireless Connection Status GET (`0x00/0xBF`, `size = 0x50`).
@@ -292,6 +292,11 @@ pub enum RazerPushEvent {
 /// Decode a raw Razer vendor HID input push report into a typed [`RazerPushEvent`].
 #[must_use]
 pub fn decode_razer_push_event(report: &[u8]) -> Option<RazerPushEvent> {
+    let report = if report.first() == Some(&0x00) {
+        &report[1..]
+    } else {
+        report
+    };
     if report.len() < 2 {
         return None;
     }
@@ -359,8 +364,8 @@ mod tests {
         assert_eq!(duallink_tx_master(0), 0x80);
         assert_eq!(duallink_tx_master(30), 0x9E);
         assert_eq!(duallink_tx_master(31), 0x80);
-        assert_eq!(duallink_tx_secondary(0), 0x00);
-        assert_eq!(duallink_tx_secondary(30), 0x1E);
+        assert_eq!(duallink_tx_secondary(0), 0x01);
+        assert_eq!(duallink_tx_secondary(30), 0x1F);
 
         let req = build_duallink_status_v2_request(3);
         assert_eq!((req.transaction_id, req.class, req.id, req.data_size), (0x83, 0x00, 0xBF, 0x50));

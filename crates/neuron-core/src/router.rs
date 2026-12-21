@@ -25,7 +25,6 @@ use crate::device::Device;
 use crate::dpi_origin::Cause;
 use crate::facet::{
     BatteryInfo, CapabilityBackend, DpiInfo, FallbackBatteryBackend, HardwareDescriptor,
-    ZoneGeometry,
 };
 use crate::dualsense::{self, DualSenseBackend, DualSenseBus};
 use crate::fringe_hid::{
@@ -458,7 +457,7 @@ impl RazerBackend {
 impl CapabilityBackend for RazerBackend {
     fn describe(&self) -> HardwareDescriptor {
         let mut capabilities = Vec::new();
-        if self.0.def.has_command("battery") {
+        if self.0.def.has_command("battery") || self.0.def.has_command("battery_level") {
             capabilities.push("battery");
         }
         if self.0.def.has_command("dpi") {
@@ -491,15 +490,8 @@ impl CapabilityBackend for RazerBackend {
         let mut zones = Vec::new();
         if let Some(light) = &self.0.def.lighting {
             capabilities.push("lighting");
-            if light.rows == 1 && light.cols > 0 {
-                zones.push(ZoneGeometry::Linear {
-                    count: u16::from(light.cols),
-                });
-            } else if light.rows > 0 && light.cols > 0 {
-                zones.push(ZoneGeometry::Matrix {
-                    rows: u16::from(light.rows),
-                    cols: u16::from(light.cols),
-                });
+            if light.rows > 0 && light.cols > 0 {
+                zones.push(light.zone_geometry());
             }
         }
         HardwareDescriptor {

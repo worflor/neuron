@@ -64,16 +64,11 @@ impl DeskLightingSink {
                 crate::status_beacon::BeaconKind::KuandoBusylight => ZoneGeometry::Single,
             },
             Self::DualSense(_) => ZoneGeometry::Single,
-            Self::Razer(dev) => match &dev.def.lighting {
-                Some(l) if l.rows == 1 && l.cols > 0 => ZoneGeometry::Linear {
-                    count: u16::from(l.cols),
-                },
-                Some(l) if l.rows > 0 && l.cols > 0 => ZoneGeometry::Matrix {
-                    rows: u16::from(l.rows),
-                    cols: u16::from(l.cols),
-                },
-                _ => ZoneGeometry::Single,
-            },
+            Self::Razer(dev) => dev
+                .def
+                .lighting
+                .as_ref()
+                .map_or(ZoneGeometry::Single, crate::lighting::LightingDef::zone_geometry),
             Self::LaunchpadX { .. } => ZoneGeometry::Matrix { rows: 8, cols: 8 },
         }
     }

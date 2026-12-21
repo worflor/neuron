@@ -1451,9 +1451,13 @@ pub struct BatteryReading {
 pub fn read_battery(t: &dyn Transport, index: u8, table: &FeatureTable) -> Option<BatteryReading> {
     if let Some(fidx) = table.index_of(FEATURE_UNIFIED_BATTERY) {
         let rep = call(t, index, fidx, FN_UNIFIED_GET_STATUS, &[]).ok()?;
-        let pct = if rep[4] > 0 {
-            rep[4].min(100)
-        } else {
+        // UnifiedBattery status (byte 6): 0=discharging, 1..=4=charging/full/slow, >=5=error
+        if rep[6] > 4 {
+            return None;
+        }
+        let pct = if (1..=100).contains(&rep[4]) {
+            rep[4]
+        } else if rep[4] == 0 {
             // Coarse-level fallback (Solaar UnifiedBattery: bit 3=full 90%, 2=good 50%, 1=low 20%, 0=critical 5%)
             match rep[5] {
                 f if f & 0x08 != 0 => 90,
@@ -1462,8 +1466,9 @@ pub fn read_battery(t: &dyn Transport, index: u8, table: &FeatureTable) -> Optio
                 f if f & 0x01 != 0 => 5,
                 _ => return None,
             }
+        } else {
+            return None;
         };
-        // UnifiedBattery charging_status (byte 6): 1=recharging, 2=almost full, 3=full, 4=slow
         let charging = matches!(rep[6], 1..=4);
         return Some(BatteryReading {
             percent: pct,
@@ -1473,7 +1478,10 @@ pub fn read_battery(t: &dyn Transport, index: u8, table: &FeatureTable) -> Optio
     }
     if let Some(fidx) = table.index_of(FEATURE_BATTERY) {
         let rep = call(t, index, fidx, FN_GET_BATTERY_STATUS, &[]).ok()?;
-        let pct = rep[4].min(100);
+        if !(1..=100).contains(&rep[4]) || rep[6] >= 5 {
+            return None;
+        }
+        let pct = rep[4];
         let charging = matches!(rep[6], 1..=4);
         return Some(BatteryReading {
             percent: pct,
@@ -1484,10 +1492,11 @@ pub fn read_battery(t: &dyn Transport, index: u8, table: &FeatureTable) -> Optio
     if let Some(fidx) = table.index_of(FEATURE_BATTERY_VOLTAGE) {
         let rep = call(t, index, fidx, FN_VOLTAGE_GET_STATUS, &[]).ok()?;
         let mv = be16(rep[4], rep[5]);
-        if !(2500..=5000).contains(&mv) {
+        let flags = rep[6];
+        let charging_error = (flags & 0x80) != 0 && (flags & 0x07) == 7;
+        if charging_error || !(3300..=4500).contains(&mv) {
             return None;
         }
-        let flags = rep[6];
         // voltage_percent already returns 0..=100 (never double-scale by 100/255).
         let pct = voltage_percent(mv, flags).min(100) as u8;
         let charging = (flags & 0x80) != 0;
@@ -1560,7 +1569,7 @@ pub fn write_dpi(
     dpi_y: u16,
 ) -> Result<DpiReading> {
     if dpi_x == 0 || dpi_y == 0 || dpi_x == u16::MAX || dpi_y == u16::MAX {
-        bail!("DPI must be non-zero");
+        bail!("DPI must be in 1..=65534 (got ({dpi_x}, {dpi_y}))");
     }
     if let Some(fidx) = table.index_of(FEATURE_EXTENDED_DPI) {
         let [xh, xl] = dpi_x.to_be_bytes();
@@ -1594,7 +1603,7 @@ pub fn read_report_rate_hz(t: &dyn Transport, index: u8, table: &FeatureTable) -
     let fidx = table.index_of(FEATURE_REPORT_RATE)?;
     let rep = call(t, index, fidx, FN_REPORT_RATE_GET, &[]).ok()?;
     let ms = rep[4];
-    (ms > 0).then(|| 1000u16 / u16::from(ms))
+    (ms > 0 && 1000u16.is_multiple_of(u16::from(ms))).then(|| 1000u16 / u16::from(ms))
 }
 
 /// Write report rate in Hz (`125`, `250`, `500`, `1000`) via `ReportRate` (0x8060) and verify by

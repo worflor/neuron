@@ -149,6 +149,7 @@ impl SimpleHapticsController {
             let scaled = if let Some(int_f) = fields.iter().find(|f| {
                 !f.constant
                     && f.variable
+                    && f.parent_usage == manual.parent_usage
                     && f.usage_page == PAGE_HAPTICS
                     && f.usage == USAGE_INTENSITY
             }) {

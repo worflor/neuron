@@ -11,7 +11,23 @@
 //! lightbar) coherently in one pass.
 
 use crate::facet::ZoneGeometry;
-use crate::universal_bridge::mean_rgb;
+
+/// Compute the mean RGB color of a frame for single-zone sinks (beacons, DualSense lightbar).
+#[must_use]
+pub fn mean_rgb(pixels: &[[u8; 3]]) -> [u8; 3] {
+    if pixels.is_empty() {
+        return [0, 0, 0];
+    }
+    let (mut r, mut g, mut b) = (0u64, 0u64, 0u64);
+    for &[pr, pg, pb] in pixels {
+        r += u64::from(pr);
+        g += u64::from(pg);
+        b += u64::from(pb);
+    }
+    let n = pixels.len() as u64;
+    [(r / n) as u8, (g / n) as u8, (b / n) as u8]
+}
+
 
 /// Hard output pixel cap preventing multi-gigabyte OOM allocations on hostile `ZoneGeometry` dims.
 pub const MAX_RESAMPLE_PIXELS: usize = 1_048_576;

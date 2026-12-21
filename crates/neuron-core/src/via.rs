@@ -961,7 +961,10 @@ fn ask_vial_raw(t: &dyn Transport, subcmd: u8, args: &[u8]) -> Option<[u8; DATA_
 pub fn probe_vial(t: &dyn Transport) -> Option<VialInfo> {
     let id = ask_vial_raw(t, VIAL_GET_KEYBOARD_ID, &[])?;
     let protocol = u32::from_le_bytes([id[0], id[1], id[2], id[3]]);
-    if protocol == 0 || protocol > 0x00FF_FFFF {
+    if !(1..=0x7F).contains(&protocol)
+        || (id[12] & !0x01) != 0
+        || !id[13..].iter().all(|&b| b == 0)
+    {
         return None;
     }
     let mut uid = [0u8; 8];
@@ -969,7 +972,9 @@ pub fn probe_vial(t: &dyn Transport) -> Option<VialInfo> {
     let has_vialrgb = (id[12] & 0x01) != 0;
 
     let def_size = ask_vial_raw(t, VIAL_GET_SIZE, &[])
-        .map_or(0, |r| u32::from_le_bytes([r[0], r[1], r[2], r[3]]));
+        .map(|r| u32::from_le_bytes([r[0], r[1], r[2], r[3]]))
+        .filter(|&sz| sz as usize <= MAX_VIAL_DEF_BYTES)
+        .unwrap_or(0);
     let (unlocked, unlock_in_progress) = match vial_get_unlock_status(t) {
         Some(u) => (Some(u.unlocked), Some(u.in_progress)),
         None => (None, None),
@@ -1076,13 +1081,16 @@ pub fn vial_get_dynamic_counts(t: &dyn Transport) -> Option<VialDynamicCounts> {
     if r[0..4].iter().all(|&b| b == 0xFF) {
         return None;
     }
+    // Per vial-kb/vial-gui#302, r[3] holds feature flags (bit 0 = caps_word, bit 1 = layer_lock);
+    // keep r[31] OR-fallback for older custom forks that pack flags at the tail byte.
+    let flags = r[3] | r[31];
     Some(VialDynamicCounts {
         tap_dance: r[0],
         combo: r[1],
         key_override: r[2],
-        alt_repeat_key: r[3],
-        caps_word: (r[31] & 0x01) != 0,
-        layer_lock: (r[31] & 0x02) != 0,
+        alt_repeat_key: r[4],
+        caps_word: (flags & 0x01) != 0,
+        layer_lock: (flags & 0x02) != 0,
     })
 }
 

@@ -1125,8 +1125,8 @@ fn vial_unlock_status_fail_closed_and_dynamic_counts_and_xz_magic() {
     dyn_counts[0] = 8;
     dyn_counts[1] = 16;
     dyn_counts[2] = 4;
-    dyn_counts[3] = 2;
-    dyn_counts[31] = 0x03;
+    dyn_counts[3] = 0x03; // feature flags: caps_word | layer_lock
+    dyn_counts[4] = 2; // alt_repeat_key
 
     let t = ScriptedVial(Mutex::new(VecDeque::from([
         unlock_ok,

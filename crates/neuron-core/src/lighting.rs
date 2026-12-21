@@ -344,6 +344,23 @@ impl LightingDef {
     /// The command to DISPLAY a written custom frame (CUSTOMFRAME effect). Legacy keyboards
     /// take `[custom_id, varstore]` (effect-first, `OpenRazer` standard: `0x03/0x0A` args `05 00`,
     /// `data_size` 0x02); matrix takes the prefix then the id.
+    /// Convert this lighting definition's `(rows, cols)` into Neuron's canonical [`crate::facet::ZoneGeometry`].
+    #[must_use]
+    pub fn zone_geometry(&self) -> crate::facet::ZoneGeometry {
+        if self.rows == 1 && self.cols > 0 {
+            crate::facet::ZoneGeometry::Linear {
+                count: u16::from(self.cols),
+            }
+        } else if self.rows > 0 && self.cols > 0 {
+            crate::facet::ZoneGeometry::Matrix {
+                rows: u16::from(self.rows),
+                cols: u16::from(self.cols),
+            }
+        } else {
+            crate::facet::ZoneGeometry::Single
+        }
+    }
+
     #[must_use]
     pub fn custom_display_report(&self) -> Report {
         let (args, size) = match self.protocol {

@@ -875,7 +875,7 @@ proptest! {
         };
 
         prop_assert!((0x80..=0x9E).contains(&duallink_tx_master(seq)));
-        prop_assert!(duallink_tx_secondary(seq) <= 0x1E);
+        prop_assert!((0x01..=0x1F).contains(&duallink_tx_secondary(seq)));
 
         let slots = parse_duallink_status_v2_reply(&raw);
         for s in slots {
