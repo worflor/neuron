@@ -9,7 +9,7 @@
 //! SpaceMouse 6-DoF buttons/axes, Plover steno chords, OpenTrack head/gaze transitions, Surface
 //! Dial rotation/press, HID Sensor presence/ambient thresholds, and Hall-Effect analog edges —
 //! projects deterministically onto [`Trigger::Input`] on dedicated synthetic usage pages
-//! (`0xFF80..=0xFF89`), so every existing `Rule`, `HyperShift` layer, macro, and `Action` works
+//! (`0xFF80..=0xFF8D`), so every existing `Rule`, `HyperShift` layer, macro, and `Action` works
 //! uniformly across all hardware.
 
 use crate::engine::Trigger;
@@ -20,6 +20,8 @@ use crate::opentrack::OpenTrackEvent;
 use crate::razer_universal::{NagaSidePlate, RazerPushEvent};
 use crate::registry::CanonicalPid;
 use crate::streamdeck::{StreamDeckInput, TouchEvent};
+use crate::env_desk::AirQualityBand;
+use crate::studio_control::SpeedEditorEvent;
 use crate::tourbox::{TourBoxEvent, TourBoxRotary};
 
 /// Synthetic non-colliding HID Usage Pages for projecting universal peripherals onto `Trigger::Input`.
@@ -33,6 +35,10 @@ pub const PAGE_HID_SENSOR: u16 = 0xFF86;
 pub const PAGE_HALL_EFFECT: u16 = 0xFF87;
 pub const PAGE_MIDI: u16 = 0xFF88;
 pub const PAGE_RAZER_PUSH: u16 = 0xFF89;
+pub const PAGE_AIR_QUALITY: u16 = 0xFF8A;
+pub const PAGE_MIC_MUTE: u16 = 0xFF8B;
+pub const PAGE_SPEED_EDITOR: u16 = 0xFF8C;
+pub const PAGE_KVM_SWITCH: u16 = 0xFF8D;
 
 /// Unified edge event emitted by any universal peripheral decoder before spine projection.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,11 +67,17 @@ pub enum UniversalInputEvent {
     Midi(MidiMessage),
     /// Razer vendor HID push events (Naga side plates, Mouse Dock Pro dock/undock, DualLink wake, BW V4 Pro dial).
     RazerPush(RazerPushEvent),
+    /// Environmental air-quality band transition (CO2Mini / Aranet4 BLE).
+    AirQuality(AirQualityBand),
+    /// Physical microphone mute edge (HyperX QuadCast 2 / USB-IF HID Telephony).
+    MicMuteEdge { muted: bool },
+    /// Blackmagic DaVinci Resolve Speed Editor jog/keys (`0x1EDB:0xDA0E`).
+    SpeedEditor(SpeedEditorEvent),
+    /// Hardware KVM active port switch (TESMart TCP/RS-232, 1-based port `1..=16`).
+    KvmPortChanged { port: u8 },
 }
 
 /// Project any [`UniversalInputEvent`] onto Neuron's single [`Trigger::Input`] spine.
-/// Returns `Vec<Trigger>` because a single report (e.g. Stream Deck simultaneous keys or dial
-/// turns) can fire multiple independent triggers.
 /// Zero-allocation visitor projecting any [`UniversalInputEvent`] onto Neuron's single
 /// `Trigger::Input` spine without allocating intermediate `Vec<Trigger>` buffers.
 pub fn visit_triggers(
@@ -290,6 +302,73 @@ pub fn visit_triggers(
                 pid,
             });
         }
+        UniversalInputEvent::AirQuality(band) => {
+            let usage = match band {
+                AirQualityBand::Good => 0x0001,
+                AirQualityBand::Moderate => 0x0002,
+                AirQualityBand::Poor => 0x0003,
+                AirQualityBand::Critical => 0x0004,
+            };
+            emit(Trigger::Input {
+                page: PAGE_AIR_QUALITY,
+                usage,
+                pid,
+            });
+        }
+        UniversalInputEvent::MicMuteEdge { muted } => {
+            emit(Trigger::Input {
+                page: PAGE_MIC_MUTE,
+                usage: if *muted { 0x0001 } else { 0x0002 },
+                pid,
+            });
+        }
+        UniversalInputEvent::SpeedEditor(ev) => match ev {
+            SpeedEditorEvent::Keys(keys) => {
+                for &kc in keys {
+                    if kc != 0 && kc < 0x8000 {
+                        emit(Trigger::Input {
+                            page: PAGE_SPEED_EDITOR,
+                            usage: kc,
+                            pid,
+                        });
+                    }
+                }
+            }
+            SpeedEditorEvent::Jog { mode, value } => {
+                let base = match *mode {
+                    1 => 0x8010, // shuttle
+                    2 => 0x8020, // scroll
+                    _ => 0x8000, // jog
+                };
+                if *value > 0 {
+                    let ticks = (*value as u32).min(8);
+                    for _ in 0..ticks {
+                        emit(Trigger::Input {
+                            page: PAGE_SPEED_EDITOR,
+                            usage: base,
+                            pid,
+                        });
+                    }
+                } else if *value < 0 {
+                    let ticks = value.unsigned_abs().min(8);
+                    for _ in 0..ticks {
+                        emit(Trigger::Input {
+                            page: PAGE_SPEED_EDITOR,
+                            usage: base + 1,
+                            pid,
+                        });
+                    }
+                }
+            }
+            SpeedEditorEvent::Battery { .. } => {}
+        },
+        UniversalInputEvent::KvmPortChanged { port } if *port > 0 => {
+            emit(Trigger::Input {
+                page: PAGE_KVM_SWITCH,
+                usage: u16::from(*port),
+                pid,
+            });
+        }
         _ => {}
     }
 }
@@ -322,6 +401,27 @@ pub fn fold_u64_to_u16(mask: u64) -> u16 {
 
 pub use crate::zone_resample::mean_rgb;
 
+
+/// Edge-detecting tracker for Blackmagic Speed Editor 6KRO key reports (`0x04`).
+/// Diffs current vs. previous snapshots so held keys never re-fire as fresh presses.
+#[derive(Debug, Default, Clone)]
+pub struct SpeedEditorTracker {
+    prev_keys: [u16; 6],
+}
+
+impl SpeedEditorTracker {
+    /// Update with a decoded 6KRO key snapshot and return only newly pressed keycodes.
+    pub fn update_keys(&mut self, keys: [u16; 6]) -> Vec<u16> {
+        let mut pressed = Vec::new();
+        for &kc in &keys {
+            if kc != 0 && !self.prev_keys.contains(&kc) && !pressed.contains(&kc) {
+                pressed.push(kc);
+            }
+        }
+        self.prev_keys = keys;
+        pressed
+    }
+}
 
 #[cfg(test)]
 mod tests {

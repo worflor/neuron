@@ -92,6 +92,12 @@ pub enum DescriptorProbeHint {
     HidBraille,
     /// Logitech / Saitek Pro Flight Panel (`0x06A3:0x0D67`/`0x0D06`/`0x0D05`).
     FlightPanel,
+    SpeedEditor,
+    NzxtHue2,
+    HyperXWireless,
+    Co2Mini,
+    DctRelay,
+    DelcomIndicator,
     /// P.I. Engineering X-keys programmable keypad (`VID 0x05F3`).
     XKeys,
     /// USB-IF HID POS Barcode / QR Scanner (`Usage Page 0x8C`, `Usage 0x02`).
@@ -137,6 +143,12 @@ impl DescriptorProbeHint {
             Self::HidDigitizer => 27,
             Self::HidBraille => 27,
             Self::FlightPanel => 35,
+            Self::SpeedEditor => 38,
+            Self::NzxtHue2 => 39,
+            Self::HyperXWireless => 39,
+            Self::Co2Mini => 33,
+            Self::DctRelay => 33,
+            Self::DelcomIndicator => 33,
             Self::XKeys => 37,
             Self::PosScanner => 29,
             Self::GenericHid => 10,
@@ -624,6 +636,52 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         && !hints.contains(&DescriptorProbeHint::FlightPanel)
     {
         hints.push(DescriptorProbeHint::FlightPanel);
+    }
+
+    if vid == crate::studio_control::VID_BLACKMAGIC
+        && pid == crate::studio_control::PID_SPEED_EDITOR
+        && (candidate.usage_page >= 0xFF00 || candidate.feature_len >= 10 || candidate.input_len >= 7)
+        && !hints.contains(&DescriptorProbeHint::SpeedEditor)
+    {
+        hints.push(DescriptorProbeHint::SpeedEditor);
+    }
+
+    if crate::argb_ecosystem::is_nzxt_hue2_controller(vid, pid)
+        && (candidate.usage_page >= 0xFF00 || candidate.output_len >= 64)
+        && !hints.contains(&DescriptorProbeHint::NzxtHue2)
+    {
+        hints.push(DescriptorProbeHint::NzxtHue2);
+    }
+
+    if crate::argb_ecosystem::is_hyperx_haste2_wireless(vid, pid)
+        && candidate.usage_page >= 0xFF00
+        && !hints.contains(&DescriptorProbeHint::HyperXWireless)
+    {
+        hints.push(DescriptorProbeHint::HyperXWireless);
+    }
+
+    if vid == crate::env_desk::VID_HOLTEK
+        && pid == crate::env_desk::PID_CO2MINI
+        && (candidate.usage_page >= 0xFF00 || candidate.feature_len >= 8 || candidate.input_len >= 8)
+        && !hints.contains(&DescriptorProbeHint::Co2Mini)
+    {
+        hints.push(DescriptorProbeHint::Co2Mini);
+    }
+
+    if vid == crate::eink_industrial::VID_DCT_RELAY
+        && pid == crate::eink_industrial::PID_DCT_RELAY
+        && (candidate.usage_page >= 0xFF00 || candidate.feature_len >= 8)
+        && !hints.contains(&DescriptorProbeHint::DctRelay)
+    {
+        hints.push(DescriptorProbeHint::DctRelay);
+    }
+
+    if vid == crate::eink_industrial::VID_DELCOM
+        && pid == crate::eink_industrial::PID_DELCOM_INDICATOR
+        && (candidate.usage_page >= 0xFF00 || candidate.feature_len >= 8)
+        && !hints.contains(&DescriptorProbeHint::DelcomIndicator)
+    {
+        hints.push(DescriptorProbeHint::DelcomIndicator);
     }
 
     if vid == crate::budget_peripherals::VID_STEELSERIES
@@ -1158,6 +1216,35 @@ fn collect_sibling_endpoints(
 /// automatically layers [`FallbackBatteryBackend`].
 pub struct UniversalDeviceRouter;
 
+fn open_auxiliary_backends<F>(
+    sibling_endpoints: &[CandidateEndpoint],
+    primary_dialect: &str,
+    primary_top_hint: Option<DescriptorProbeHint>,
+    open_backend: &F,
+) -> Vec<Box<dyn CapabilityBackend>>
+where
+    F: Fn(&CandidateEndpoint, &[DescriptorProbeHint]) -> Option<Box<dyn CapabilityBackend>>,
+{
+    let mut auxiliary_backends: Vec<Box<dyn CapabilityBackend>> = Vec::new();
+    for sib in sibling_endpoints {
+        let sib_hints = classify_candidate(sib);
+        if sib_hints.first().copied() == primary_top_hint {
+            continue;
+        }
+        if let Some(sib_backend) = open_backend(sib, &sib_hints) {
+            let sib_dialect = sib_backend.describe().dialect;
+            if sib_dialect != primary_dialect
+                && !auxiliary_backends
+                    .iter()
+                    .any(|b| b.describe().dialect == sib_dialect)
+            {
+                auxiliary_backends.push(sib_backend);
+            }
+        }
+    }
+    auxiliary_backends
+}
+
 impl UniversalDeviceRouter {
     pub fn route<F>(candidates: &[CandidateEndpoint], open_backend: F) -> Vec<ProbedDevice>
     where
@@ -1204,20 +1291,12 @@ impl UniversalDeviceRouter {
                 .unwrap_or_else(|| generic_backend(active_candidate, &hints));
             let sibling_endpoints = collect_sibling_endpoints(candidates, &unit.active_link, active_idx);
             let primary_dialect = raw_backend.describe().dialect;
-            let mut auxiliary_backends: Vec<Box<dyn CapabilityBackend>> = Vec::new();
-            for sib in &sibling_endpoints {
-                let sib_hints = classify_candidate(sib);
-                if let Some(sib_backend) = open_backend(sib, &sib_hints) {
-                    let sib_dialect = sib_backend.describe().dialect;
-                    if sib_dialect != primary_dialect
-                        && !auxiliary_backends
-                            .iter()
-                            .any(|b| b.describe().dialect == sib_dialect)
-                    {
-                        auxiliary_backends.push(sib_backend);
-                    }
-                }
-            }
+            let auxiliary_backends = open_auxiliary_backends(
+                &sibling_endpoints,
+                primary_dialect,
+                hints.first().copied(),
+                &open_backend,
+            );
             let backend = compose_with_os_battery(raw_backend, &unit);
             out.push(ProbedDevice {
                 unit,
@@ -1287,6 +1366,12 @@ impl UniversalDeviceRouter {
             | DescriptorProbeHint::SteelSeries
             | DescriptorProbeHint::XKeys
             | DescriptorProbeHint::FlightPanel
+            | DescriptorProbeHint::SpeedEditor
+            | DescriptorProbeHint::NzxtHue2
+            | DescriptorProbeHint::HyperXWireless
+            | DescriptorProbeHint::Co2Mini
+            | DescriptorProbeHint::DctRelay
+            | DescriptorProbeHint::DelcomIndicator
             | DescriptorProbeHint::PosScanner => true,
             DescriptorProbeHint::HidUps
             | DescriptorProbeHint::HidTelephony => candidate.report_map.is_some(),
@@ -1451,6 +1536,45 @@ impl UniversalDeviceRouter {
                 )));
             }
         }
+        if hints.contains(&DescriptorProbeHint::SpeedEditor) {
+            return Some(Box::new(crate::studio_control::SpeedEditorBackend::new(
+                candidate.name.clone(),
+                transport,
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::NzxtHue2) {
+            return Some(Box::new(crate::argb_ecosystem::NzxtHue2Backend::new(
+                candidate.name.clone().unwrap_or_else(|| "NZXT Hue 2".to_string()),
+                0,
+                24,
+                transport,
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::HyperXWireless) {
+            return Some(Box::new(crate::argb_ecosystem::HyperXWirelessBackend::new(
+                candidate.name.clone(),
+                transport,
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::Co2Mini) {
+            return Some(Box::new(crate::env_desk::Co2MiniBackend::new(
+                candidate.name.clone(),
+                false,
+                transport,
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::DctRelay) {
+            return Some(Box::new(crate::eink_industrial::DctRelayBackend::new(
+                candidate.name.clone(),
+                transport,
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::DelcomIndicator) {
+            return Some(Box::new(crate::eink_industrial::DelcomIndicatorBackend::new(
+                candidate.name.clone(),
+                transport,
+            )));
+        }
         // Lower-priority HUTRR 63 Haptics (priority 30) runs before PosScanner (29) / UPS (25) / Telephony (25).
         if hints.contains(&DescriptorProbeHint::HidHaptics) {
             if let Some(map) = &candidate.report_map {
@@ -1568,6 +1692,7 @@ struct SessionEntry {
     hints: Vec<DescriptorProbeHint>,
     raw_backend: Box<dyn CapabilityBackend>,
     sibling_endpoints: Vec<CandidateEndpoint>,
+    auxiliary_backends: Vec<Box<dyn CapabilityBackend>>,
 }
 
 /// Stateful hotplug session tracking deduplicated physical units across unplug/replug cycles.
@@ -1657,10 +1782,18 @@ impl UniversalSession {
                 let raw_backend = active_candidate
                     .and_then(|c| open_backend(c, &hints))
                     .unwrap_or_else(|| generic_backend(active_candidate, &hints));
+                let primary_dialect = raw_backend.describe().dialect;
+                let auxiliary_backends = open_auxiliary_backends(
+                    &sibling_endpoints,
+                    primary_dialect,
+                    hints.first().copied(),
+                    &open_backend,
+                );
                 existing.unit = unit;
                 existing.hints = hints;
                 existing.raw_backend = raw_backend;
                 existing.sibling_endpoints = sibling_endpoints;
+                existing.auxiliary_backends = auxiliary_backends;
             } else {
                 let hints = match active_candidate {
                     Some(c) => classify_candidate(c),
@@ -1669,6 +1802,13 @@ impl UniversalSession {
                 let raw_backend = active_candidate
                     .and_then(|c| open_backend(c, &hints))
                     .unwrap_or_else(|| generic_backend(active_candidate, &hints));
+                let primary_dialect = raw_backend.describe().dialect;
+                let auxiliary_backends = open_auxiliary_backends(
+                    &sibling_endpoints,
+                    primary_dialect,
+                    hints.first().copied(),
+                    &open_backend,
+                );
                 self.entries.insert(
                     key.clone(),
                     SessionEntry {
@@ -1676,6 +1816,7 @@ impl UniversalSession {
                         hints,
                         raw_backend,
                         sibling_endpoints,
+                        auxiliary_backends,
                     },
                 );
                 diff.added.push(key);

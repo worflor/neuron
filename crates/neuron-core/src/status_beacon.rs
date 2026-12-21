@@ -346,7 +346,7 @@ impl StatusBeaconBackend {
             BeaconKind::LuxaforFlag => VID_LUXAFOR,
             BeaconKind::KuandoBusylight => VID_KUANDO,
         };
-        if let Err(denial) = crate::ambient_workplace::active_workplace_policy().enforce_lighting(vid) {
+        if let Err(denial) = crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(vid) {
             anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
         }
         match self.kind {
@@ -372,7 +372,7 @@ impl StatusBeaconBackend {
             BeaconKind::LuxaforFlag => VID_LUXAFOR,
             BeaconKind::KuandoBusylight => VID_KUANDO,
         };
-        if let Err(denial) = crate::ambient_workplace::active_workplace_policy().enforce_lighting(vid) {
+        if let Err(denial) = crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(vid) {
             anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
         }
         match self.kind {

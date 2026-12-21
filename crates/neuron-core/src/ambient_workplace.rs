@@ -622,20 +622,42 @@ impl LayeredWorkplacePolicy {
     }
 }
 
-static LAYERED_POLICY: std::sync::OnceLock<std::sync::RwLock<LayeredWorkplacePolicy>> =
+struct CachedLayeredPolicy {
+    layers: LayeredWorkplacePolicy,
+    effective: std::sync::Arc<WorkplacePolicy>,
+}
+
+impl Default for CachedLayeredPolicy {
+    fn default() -> Self {
+        let layers = LayeredWorkplacePolicy::default();
+        let effective = std::sync::Arc::new(layers.effective());
+        Self { layers, effective }
+    }
+}
+
+static LAYERED_POLICY: std::sync::OnceLock<std::sync::RwLock<CachedLayeredPolicy>> =
     std::sync::OnceLock::new();
 
-fn policy_lock() -> &'static std::sync::RwLock<LayeredWorkplacePolicy> {
-    LAYERED_POLICY.get_or_init(|| std::sync::RwLock::new(LayeredWorkplacePolicy::default()))
+fn policy_lock() -> &'static std::sync::RwLock<CachedLayeredPolicy> {
+    LAYERED_POLICY.get_or_init(|| std::sync::RwLock::new(CachedLayeredPolicy::default()))
+}
+
+/// Zero-allocation handle to the precomputed effective [`WorkplacePolicy`] (`org ∩ user ∩ session`).
+/// Performs only an atomic refcount increment (zero `Vec<u16>` clones or intersections on hot paths).
+#[must_use]
+pub fn active_workplace_policy_arc() -> std::sync::Arc<WorkplacePolicy> {
+    std::sync::Arc::clone(
+        &policy_lock()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .effective,
+    )
 }
 
 /// Read the effective runtime [`WorkplacePolicy`] (`organization ∩ user ∩ session`).
 #[must_use]
 pub fn active_workplace_policy() -> WorkplacePolicy {
-    policy_lock()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .effective()
+    (*active_workplace_policy_arc()).clone()
 }
 
 /// Update the trusted IT/organization policy layer (e.g. from root-owned `/etc/neuron/policy.toml`
@@ -643,20 +665,23 @@ pub fn active_workplace_policy() -> WorkplacePolicy {
 /// without a restart, while user/session restrictions remain intersected.
 pub fn set_organization_workplace_policy(policy: WorkplacePolicy) {
     let mut guard = policy_lock().write().unwrap_or_else(|e| e.into_inner());
-    guard.organization = policy;
+    guard.layers.organization = policy;
+    guard.effective = std::sync::Arc::new(guard.layers.effective());
 }
 
 /// Update the user policy layer. Can never expand permissions beyond `organization`.
 pub fn set_user_workplace_policy(policy: WorkplacePolicy) {
     let mut guard = policy_lock().write().unwrap_or_else(|e| e.into_inner());
-    guard.user = policy;
+    guard.layers.user = policy;
+    guard.effective = std::sync::Arc::new(guard.layers.effective());
 }
 
 /// Update the ephemeral session policy layer. Can never expand permissions beyond
 /// `organization ∩ user`.
 pub fn set_session_workplace_policy(policy: WorkplacePolicy) {
     let mut guard = policy_lock().write().unwrap_or_else(|e| e.into_inner());
-    guard.session = policy;
+    guard.layers.session = policy;
+    guard.effective = std::sync::Arc::new(guard.layers.effective());
 }
 
 /// Convenience setter for untrusted/user-layer updates; routes to [`set_user_workplace_policy`]
@@ -670,7 +695,7 @@ pub fn set_active_workplace_policy(policy: WorkplacePolicy) {
 #[allow(dead_code)]
 pub(crate) fn reset_workplace_policy_for_tests() {
     let mut guard = policy_lock().write().unwrap_or_else(|e| e.into_inner());
-    *guard = LayeredWorkplacePolicy::default();
+    *guard = CachedLayeredPolicy::default();
 }
 
 /// Verify Linux read-only IT policy file ownership & permissions (`/etc/neuron/policy.toml`):
@@ -681,22 +706,33 @@ pub fn verify_linux_policy_file_acl(path: &std::path::Path) -> anyhow::Result<St
     use std::io::Read as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let pmeta = std::fs::symlink_metadata(parent)?;
-            if !pmeta.is_dir() {
-                anyhow::bail!("policy parent path is not a directory");
-            }
-            if pmeta.uid() != 0 {
-                anyhow::bail!("policy parent dir is not owned by root (uid={})", pmeta.uid());
-            }
-            if (pmeta.mode() & 0o022) != 0 {
-                anyhow::bail!(
-                    "policy parent dir is group- or world-writable (mode={:o})",
-                    pmeta.mode() & 0o777
-                );
-            }
+    if !path.is_absolute() {
+        anyhow::bail!("policy path must be absolute");
+    }
+    let mut anc = path.parent();
+    while let Some(dir) = anc {
+        if dir.as_os_str().is_empty() {
+            break;
         }
+        let dmeta = std::fs::symlink_metadata(dir)?;
+        if !dmeta.is_dir() {
+            anyhow::bail!("policy ancestor '{}' is not a real directory", dir.display());
+        }
+        if dmeta.uid() != 0 {
+            anyhow::bail!(
+                "policy ancestor '{}' is not owned by root (uid={})",
+                dir.display(),
+                dmeta.uid()
+            );
+        }
+        if (dmeta.mode() & 0o022) != 0 {
+            anyhow::bail!(
+                "policy ancestor '{}' is group- or world-writable (mode={:o})",
+                dir.display(),
+                dmeta.mode() & 0o777
+            );
+        }
+        anc = dir.parent();
     }
 
     let file = std::fs::OpenOptions::new()
@@ -725,6 +761,131 @@ pub fn verify_linux_policy_file_acl(path: &std::path::Path) -> anyhow::Result<St
         anyhow::bail!("policy file content exceeds max size ({MAX_POLICY_FILE_BYTES})");
     }
     Ok(content)
+}
+
+/// Parse an IT-supplied comma/whitespace-separated hex USB VID allowlist (`"0x046D, 1532"`).
+/// Empty input fails closed as `VidPolicy::AllowList(Vec::new())` (deny-all).
+pub fn parse_vid_allowlist(raw: &str) -> anyhow::Result<VidPolicy> {
+    let mut out = Vec::new();
+    for tok in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        if tok.is_empty() {
+            continue;
+        }
+        let hex = tok
+            .strip_prefix("0x")
+            .or_else(|| tok.strip_prefix("0X"))
+            .unwrap_or(tok);
+        let vid = u16::from_str_radix(hex, 16)
+            .map_err(|_| anyhow::anyhow!("invalid USB VID token in workplace policy: '{tok}'"))?;
+        if !out.contains(&vid) {
+            out.push(vid);
+        }
+    }
+    Ok(VidPolicy::AllowList(out))
+}
+
+/// Read managed IT organization policy from `HKLM\SOFTWARE\Policies\WofloLabs\Neuron` (read-only).
+/// Returns `Ok(None)` when no managed policy key exists, `Ok(Some(policy))` when valid values are
+/// present, and `Err` if a present value is malformed (never silently weakens policy).
+#[cfg(windows)]
+pub fn read_windows_hklm_workplace_policy() -> anyhow::Result<Option<WorkplacePolicy>> {
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    };
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const ERROR_MORE_DATA: u32 = 234;
+    const SUBKEY: &str = "SOFTWARE\\Policies\\WofloLabs\\Neuron";
+
+    let key: Vec<u16> = SUBKEY.encode_utf16().chain([0]).collect();
+
+    let read_dword = |name: &str| -> anyhow::Result<Option<bool>> {
+        let val: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let mut data: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: UTF-16 names are NUL-terminated and live for the call; `data` matches `size`.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                val.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&raw mut data).cast(),
+                &raw mut size,
+            )
+        };
+        match status {
+            0 => Ok(Some(data != 0)),
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(None),
+            other => anyhow::bail!("HKLM policy value '{name}' failed with Win32 error {other}"),
+        }
+    };
+
+    let read_string = |name: &str| -> anyhow::Result<Option<String>> {
+        let val: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let mut size: u32 = 0;
+        // SAFETY: Query required byte length for `REG_SZ` value under HKLM policy subkey.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                val.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &raw mut size,
+            )
+        };
+        match status {
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => return Ok(None),
+            0 | ERROR_MORE_DATA => {}
+            other => anyhow::bail!("HKLM policy value '{name}' failed with Win32 error {other}"),
+        }
+        if size == 0 || size > MAX_POLICY_FILE_BYTES as u32 {
+            anyhow::bail!("HKLM policy value '{name}' has invalid size {size}");
+        }
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        let mut actual = (buf.len() * 2) as u32;
+        // SAFETY: `buf` is properly aligned UTF-16 storage of `actual` bytes.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                val.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &raw mut actual,
+            )
+        };
+        if status != 0 {
+            anyhow::bail!("HKLM policy value '{name}' read failed with Win32 error {status}");
+        }
+        let units = (actual as usize) / 2;
+        let slice = &buf[..units.min(buf.len())];
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        Ok(Some(String::from_utf16_lossy(&slice[..end])))
+    };
+
+    let mut found = false;
+    let mut policy = WorkplacePolicy::default();
+    for (name, field) in [
+        ("AllowScriptMacros", &mut policy.allow_script_macros),
+        ("AllowHardwareWrites", &mut policy.allow_hardware_writes),
+        ("AllowLighting", &mut policy.allow_lighting),
+        ("RequireSignedBundles", &mut policy.require_signed_bundles),
+    ] {
+        if let Some(v) = read_dword(name)? {
+            *field = v;
+            found = true;
+        }
+    }
+    if let Some(raw_vids) = read_string("AllowedVids")? {
+        policy.vid_policy = parse_vid_allowlist(&raw_vids)?;
+        found = true;
+    }
+    Ok(found.then_some(policy))
 }
 
 #[cfg(test)]
@@ -820,5 +981,23 @@ mod tests {
         layered.organization = org;
         assert!(layered.effective().allow_lighting);
         assert!(!layered.effective().allow_hardware_writes);
+    }
+
+    #[test]
+    fn vid_allowlist_parser_fails_closed_on_empty_and_malformed_tokens() {
+        assert_eq!(parse_vid_allowlist("").unwrap(), VidPolicy::AllowList(Vec::new()));
+        assert_eq!(parse_vid_allowlist("  ,  ").unwrap(), VidPolicy::AllowList(Vec::new()));
+        assert_eq!(
+            parse_vid_allowlist("0x046D, 1532 0X046d").unwrap(),
+            VidPolicy::AllowList(vec![0x046D, 0x1532])
+        );
+        assert!(parse_vid_allowlist("0x046D,not-hex").is_err());
+        assert!(parse_vid_allowlist("0x10000").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_hklm_workplace_policy_read_never_panics() {
+        let _ = read_windows_hklm_workplace_policy();
     }
 }

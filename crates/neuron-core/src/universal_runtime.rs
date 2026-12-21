@@ -31,6 +31,106 @@ use crate::zone_resample::ResamplePlan;
 /// Callback transmitting one raw MIDI SysEx frame to a Launchpad X matrix.
 pub type SysExWriter = Box<dyn FnMut(&[u8]) -> Result<()>>;
 
+/// Non-blocking, 1-slot coalescing background worker for slow HTTP Elgato lights.
+///
+/// `paint_canvas` submits the latest RGB color via a single atomic store (~50 ns) so an
+/// unresponsive HTTP light can NEVER stall 60 Hz WLED/Art-Net/Razer/DualSense/NZXT sinks.
+/// The worker re-checks `active_workplace_policy_arc().allow_lighting` immediately before every
+/// wire transmission so an IT policy revocation cancels queued writes immediately.
+pub struct AsyncElgatoSink {
+    pub name: String,
+    // Packed `(1 << 24) | (r << 16) | (g << 8) | b`; `0` means no pending frame.
+    pending_rgb: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AsyncElgatoSink {
+    #[must_use]
+    pub fn spawn(backend: crate::elgato_light::ElgatoLightBackend) -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use std::sync::Arc;
+        let name = backend.name.clone();
+        let pending_rgb = Arc::new(AtomicU32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let p_clone = Arc::clone(&pending_rgb);
+        let s_clone = Arc::clone(&stop);
+        let handle = match crate::worker::spawn_named("elgato-light", move || {
+            let mut failures: u32 = 0;
+            let mut backoff_until: Option<std::time::Instant> = None;
+            while !s_clone.load(Ordering::Relaxed) {
+                let now = std::time::Instant::now();
+                if let Some(until) = backoff_until {
+                    if now < until {
+                        let wait = until
+                            .saturating_duration_since(now)
+                            .min(std::time::Duration::from_millis(8));
+                        std::thread::sleep(wait);
+                        continue;
+                    }
+                }
+                let packed = p_clone.swap(0, Ordering::AcqRel);
+                if packed == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                    continue;
+                }
+                // Revocation-consistent policy check immediately before hitting the wire.
+                if !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting {
+                    continue;
+                }
+                let rgb = [
+                    ((packed >> 16) & 0xFF) as u8,
+                    ((packed >> 8) & 0xFF) as u8,
+                    (packed & 0xFF) as u8,
+                ];
+                match backend.set_rgb(rgb) {
+                    Ok(_) => {
+                        failures = 0;
+                        backoff_until = None;
+                    }
+                    Err(_) => {
+                        failures = failures.saturating_add(1);
+                        let shift = failures.saturating_sub(1).min(4);
+                        backoff_until =
+                            Some(now + std::time::Duration::from_millis(250u64 << shift));
+                    }
+                }
+            }
+        }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("warning: failed to spawn elgato-light worker for '{name}': {e}");
+                None
+            }
+        };
+        Self {
+            name,
+            pending_rgb,
+            stop,
+            worker: handle,
+        }
+    }
+
+    /// Submit the latest RGB frame non-blockingly (coalesces/overwrites any unsent prior frame).
+    pub fn submit_rgb(&self, rgb: [u8; 3]) {
+        let packed = (1u32 << 24)
+            | (u32::from(rgb[0]) << 16)
+            | (u32::from(rgb[1]) << 8)
+            | u32::from(rgb[2]);
+        self.pending_rgb
+            .store(packed, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for AsyncElgatoSink {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// One physical lighting destination on a heterogeneous desk.
 pub enum DeskLightingSink {
     Wled {
@@ -50,8 +150,10 @@ pub enum DeskLightingSink {
         name: String,
         write_sysex: SysExWriter,
     },
-    /// Elgato Key Light / Key Light Air / Ring Light / Light Strip over local HTTP.
+    /// Elgato Key Light / Key Light Air / Ring Light / Light Strip over local HTTP (synchronous).
     ElgatoLight(crate::elgato_light::ElgatoLightBackend),
+    /// Non-blocking coalescing background-worker Elgato Key Light sink (never stalls 60 Hz loop).
+    AsyncElgato(AsyncElgatoSink),
     /// LIFX LAN smart light over UDP 56700.
     Lifx {
         backend: crate::lan_lights::LifxBackend,
@@ -62,6 +164,8 @@ pub enum DeskLightingSink {
         backend: crate::lan_lights::GoveeLanBackend,
         socket: UdpSocket,
     },
+    /// NZXT Hue 2 / Smart Device V2 / Kraken 2024 Elite direct RAM-only GRB ARGB channel.
+    NzxtHue2(crate::argb_ecosystem::NzxtHue2Backend),
 }
 
 impl DeskLightingSink {
@@ -84,9 +188,12 @@ impl DeskLightingSink {
                     .map_or(ZoneGeometry::Single, crate::lighting::LightingDef::zone_geometry),
             ),
             Self::LaunchpadX { .. } => Cow::Owned(ZoneGeometry::Matrix { rows: 8, cols: 8 }),
-            Self::ElgatoLight(_) | Self::Lifx { .. } | Self::Govee { .. } => {
+            Self::ElgatoLight(_) | Self::AsyncElgato(_) | Self::Lifx { .. } | Self::Govee { .. } => {
                 Cow::Owned(ZoneGeometry::Single)
             }
+            Self::NzxtHue2(b) => Cow::Owned(ZoneGeometry::Linear {
+                count: b.led_count,
+            }),
         }
     }
 
@@ -106,8 +213,10 @@ impl DeskLightingSink {
             Self::Razer(dev) => &dev.def.name,
             Self::LaunchpadX { name, .. } => name,
             Self::ElgatoLight(e) => &e.name,
+            Self::AsyncElgato(e) => &e.name,
             Self::Lifx { backend, .. } => &backend.name,
             Self::Govee { backend, .. } => &backend.name,
+            Self::NzxtHue2(b) => &b.name,
         }
     }
 
@@ -124,12 +233,13 @@ impl DeskLightingSink {
         scratch_rgb: &mut Vec<Rgb>,
         razer_controlled: &mut bool,
     ) -> Result<()> {
-        let policy = crate::ambient_workplace::active_workplace_policy();
+        let policy = crate::ambient_workplace::active_workplace_policy_arc();
         if !policy.allow_lighting {
             anyhow::bail!("workplace policy denied lighting sink '{}'", self.label());
         }
         let usb_vid = match self {
             Self::Razer(dev) => Some(dev.def.vendor_id),
+            Self::NzxtHue2(_) => Some(crate::argb_ecosystem::VID_NZXT),
             Self::DualSense(_) => Some(0x054Cu16),
             Self::StatusBeacon(b) => Some(match b.kind {
                 crate::status_beacon::BeaconKind::Blink1 => crate::status_beacon::VID_BLINK1,
@@ -196,6 +306,10 @@ impl DeskLightingSink {
                 let _ = elgato.set_rgb(rgb)?;
                 Ok(())
             }
+            Self::AsyncElgato(elgato) => {
+                elgato.submit_rgb(mean_rgb(pixels));
+                Ok(())
+            }
             Self::Lifx { backend, socket } => {
                 let rgb = mean_rgb(pixels);
                 backend.send_rgb(socket, rgb, 0)
@@ -204,6 +318,7 @@ impl DeskLightingSink {
                 let rgb = mean_rgb(pixels);
                 backend.send_rgb(socket, rgb)
             }
+            Self::NzxtHue2(nzxt) => nzxt.push_rgb_frame(pixels),
         }
     }
 }
@@ -221,6 +336,8 @@ struct CachedSinkState {
     geom: ZoneGeometry,
     plan: ResamplePlan,
     razer_controlled: bool,
+    consecutive_failures: u32,
+    backoff_until: Option<std::time::Instant>,
 }
 
 /// Live orchestrator unifying universal peripheral input dispatch (`Engine`) and heterogeneous
@@ -291,7 +408,7 @@ impl UniversalRuntime {
         src_cols: usize,
     ) -> PaintReport {
         let mut report = PaintReport::default();
-        if !crate::ambient_workplace::active_workplace_policy().allow_lighting {
+        if !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting {
             return report;
         }
         let Some(expected) = src_rows.checked_mul(src_cols) else {
@@ -312,17 +429,28 @@ impl UniversalRuntime {
             if needs_compile {
                 let prev_controlled = cache_slot.as_ref().is_some_and(|c| c.razer_controlled);
                 let plan = ResamplePlan::compile(src_rows, src_cols, &geom_ref);
+                let (prev_fails, prev_backoff) = cache_slot
+                    .as_ref()
+                    .map_or((0, None), |c| (c.consecutive_failures, c.backoff_until));
                 *cache_slot = Some(CachedSinkState {
                     src_rows,
                     src_cols,
                     geom: geom_ref.into_owned(),
                     plan,
                     razer_controlled: prev_controlled,
+                    consecutive_failures: prev_fails,
+                    backoff_until: prev_backoff,
                 });
             }
             let Some(cached) = cache_slot.as_mut() else {
                 continue;
             };
+            let now = std::time::Instant::now();
+            if let Some(until) = cached.backoff_until {
+                if now < until {
+                    continue;
+                }
+            }
             cached.plan.apply(src, &mut self.scratch_pixels);
             if self.scratch_pixels.is_empty() {
                 continue;
@@ -332,8 +460,20 @@ impl UniversalRuntime {
                 &mut self.scratch_rgb,
                 &mut cached.razer_controlled,
             ) {
-                Ok(()) => report.succeeded += 1,
-                Err(e) => report.failed.push((sink.label().to_string(), e.to_string())),
+                Ok(()) => {
+                    cached.consecutive_failures = 0;
+                    cached.backoff_until = None;
+                    report.succeeded += 1;
+                }
+                Err(e) => {
+                    cached.consecutive_failures = cached.consecutive_failures.saturating_add(1);
+                    // Exponential circuit-breaker backoff (250ms -> 500ms -> 1s -> 2s -> 4s cap)
+                    // so an unresponsive HTTP/LAN sink cannot stall 60 Hz lighting for other sinks.
+                    let shift = cached.consecutive_failures.saturating_sub(1).min(4);
+                    let backoff_ms = 250u64 << shift;
+                    cached.backoff_until = Some(now + std::time::Duration::from_millis(backoff_ms));
+                    report.failed.push((sink.label().to_string(), e.to_string()));
+                }
             }
         }
         report

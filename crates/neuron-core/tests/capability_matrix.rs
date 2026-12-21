@@ -75,6 +75,18 @@ const CAPABILITY_MATRIX: &[CapabilityEvidenceRow] = &[
     CapabilityEvidenceRow { protocol: "mcu_surface", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
     CapabilityEvidenceRow { protocol: "mqtt", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
     CapabilityEvidenceRow { protocol: "osc", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "co2mini", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: true },
+    CapabilityEvidenceRow { protocol: "blackmagic_speed_editor", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: true },
+    CapabilityEvidenceRow { protocol: "nzxt_hue2", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: true, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "hyperx_wireless", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "dct_usb_relay", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "delcom_indicator", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "patlite_lr6", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "trmnl_byos", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "openrgb_sdk", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "ha_mqtt_discovery", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "hue_clip_v2", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "nerve_stub", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
 ];
 
 #[test]
@@ -177,4 +189,68 @@ fn round2_networking_dos_and_validation_regression() {
         kind: "awtrix3",
     };
     assert!(good_lan.validate().is_ok());
+}
+
+#[test]
+fn round3_new_hardware_events_project_onto_universal_trigger_spine() {
+    use neuron::engine::Trigger;
+    use neuron::env_desk::AirQualityBand;
+    use neuron::studio_control::SpeedEditorEvent;
+    use neuron::universal_bridge::{
+        project_to_triggers, UniversalInputEvent, PAGE_AIR_QUALITY, PAGE_KVM_SWITCH,
+        PAGE_MIC_MUTE, PAGE_SPEED_EDITOR,
+    };
+
+    assert_eq!(
+        project_to_triggers(&UniversalInputEvent::AirQuality(AirQualityBand::Poor), None),
+        vec![Trigger::Input { page: PAGE_AIR_QUALITY, usage: 0x0003, pid: None }]
+    );
+    assert_eq!(
+        project_to_triggers(&UniversalInputEvent::MicMuteEdge { muted: true }, None),
+        vec![Trigger::Input { page: PAGE_MIC_MUTE, usage: 0x0001, pid: None }]
+    );
+    assert_eq!(
+        project_to_triggers(
+            &UniversalInputEvent::SpeedEditor(SpeedEditorEvent::Jog { mode: 0, value: 2 }),
+            None
+        ),
+        vec![
+            Trigger::Input { page: PAGE_SPEED_EDITOR, usage: 0x8000, pid: None },
+            Trigger::Input { page: PAGE_SPEED_EDITOR, usage: 0x8000, pid: None },
+        ]
+    );
+    assert_eq!(
+        project_to_triggers(&UniversalInputEvent::KvmPortChanged { port: 2 }, None),
+        vec![Trigger::Input { page: PAGE_KVM_SWITCH, usage: 2, pid: None }]
+    );
+}
+
+#[test]
+fn round3_hardware_and_tracker_regressions() {
+    use neuron::argb_ecosystem::{parse_asus_rog_mouse_battery, parse_hyperx_haste2_battery};
+    use neuron::env_desk::{decode_co2mini_frame, Co2MiniReading};
+    use neuron::studio_control::encode_apc_mini_mk2_rgb_sysex;
+    use neuron::universal_bridge::SpeedEditorTracker;
+
+    // APC Mini MK2 RGB SysEx uses 1+7 bit split
+    let sysex = encode_apc_mini_mk2_rgb_sysex(0, 0, [255, 0, 128]);
+    assert_eq!(&sysex[9..15], &[1, 127, 0, 0, 1, 0]);
+
+    // CO2Mini humidity opcode is 0x41 (chk = (0x41 + 0x12 + 0x34) & 0xFF = 0x87)
+    let hum = decode_co2mini_frame([0x41, 0x12, 0x34, 0x87, 0x0D, 0, 0, 0]);
+    assert!(matches!(hum, Some(Co2MiniReading::HumidityPercent(_))));
+
+    // HyperX Haste 2 status=2 (full on charger) counts as charging
+    let hx_full = parse_hyperx_haste2_battery(&[0x51, 0x02, 100, 0x02, 0x1E, 0x00, 0x48, 0x0F]).expect("full");
+    assert!(hx_full.charging);
+
+    // ASUS ROG 0% + not charging is standby sentinel -> None
+    let rog_standby = [0x03, 0x12, 0x07, 0x00, 0x00, 0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    assert_eq!(parse_asus_rog_mouse_battery(&rog_standby), None);
+
+    // SpeedEditorTracker emits only newly pressed keys (no held-key re-fire)
+    let mut tracker = SpeedEditorTracker::default();
+    assert_eq!(tracker.update_keys([0x0F, 0, 0, 0, 0, 0]), vec![0x0F]);
+    assert_eq!(tracker.update_keys([0x0F, 0x10, 0, 0, 0, 0]), vec![0x10]);
+    assert!(tracker.update_keys([0x0F, 0x10, 0, 0, 0, 0]).is_empty());
 }

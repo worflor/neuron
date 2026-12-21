@@ -155,10 +155,15 @@ fn http_request(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) 
     };
     stream.write_all(req.as_bytes())?;
 
+    let deadline = std::time::Instant::now() + HTTP_TIMEOUT;
     let mut raw = Vec::with_capacity(512);
     let mut header_end = None;
     let mut chunk = [0u8; 512];
     while raw.len() < MAX_HTTP_RESPONSE_BYTES {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            bail!("Elgato HTTP response exceeded total wall-clock deadline from {addr}");
+        };
+        let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
         let n = stream.read(&mut chunk)?;
         if n == 0 {
             break;

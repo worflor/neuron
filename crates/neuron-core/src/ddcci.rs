@@ -350,12 +350,15 @@ impl WindowsDxva2DdcTransport {
             _rect: *mut core::ffi::c_void,
             lparam: isize,
         ) -> i32 {
-            // SAFETY: `lparam` points to the stack-owned `Vec<*mut c_void>` in `enumerate_backends`.
-            let list = unsafe { &mut *(lparam as *mut Vec<*mut core::ffi::c_void>) };
-            if !hmon.is_null() {
-                list.push(hmon);
-            }
-            1
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `lparam` points to the stack-owned `Vec<*mut c_void>` in `enumerate_backends`.
+                let list = unsafe { &mut *(lparam as *mut Vec<*mut core::ffi::c_void>) };
+                if !hmon.is_null() {
+                    list.push(hmon);
+                }
+                1
+            }))
+            .unwrap_or(0)
         }
         let mut hmons: Vec<*mut core::ffi::c_void> = Vec::new();
         // SAFETY: `enum_cb` only pushes non-null `HMONITOR` values into `hmons` synchronously.
@@ -371,10 +374,10 @@ impl WindowsDxva2DdcTransport {
         for hmon in hmons {
             let mut count: u32 = 0;
             // SAFETY: `hmon` came from `EnumDisplayMonitors` and `count` is a valid local.
-            if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count) } == 0 || count == 0 {
+            if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count) } == 0 || count == 0 || count > 64 {
                 continue;
             }
-            let mut arr: Vec<PhysicalMonitorW> = (0..count.min(16))
+            let mut arr: Vec<PhysicalMonitorW> = (0..count)
                 .map(|_| PhysicalMonitorW {
                     h_physical_monitor: core::ptr::null_mut(),
                     sz_physical_monitor_description: [0u16; 128],
@@ -410,7 +413,7 @@ impl WindowsDxva2DdcTransport {
 impl Drop for WindowsDxva2DdcTransport {
     fn drop(&mut self) {
         if self.owned {
-            let h = *self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let h = *self.handle.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
             if h != 0 {
                 // SAFETY: `h` is an owned DXVA2 physical monitor handle being destroyed exactly once.
                 let _ = unsafe { DestroyPhysicalMonitor(h as *mut core::ffi::c_void) };
@@ -552,6 +555,9 @@ impl DdcTransport for LinuxI2cDdcTransport {
 pub struct DdcMonitorBackend {
     pub name: String,
     transport: Box<dyn DdcTransport>,
+    cached_max_luminance: std::sync::atomic::AtomicU16,
+    cached_max_contrast: std::sync::atomic::AtomicU16,
+    cached_max_volume: std::sync::atomic::AtomicU16,
 }
 
 impl DdcMonitorBackend {
@@ -560,7 +566,21 @@ impl DdcMonitorBackend {
         Self {
             name: name.into(),
             transport,
+            cached_max_luminance: std::sync::atomic::AtomicU16::new(0),
+            cached_max_contrast: std::sync::atomic::AtomicU16::new(0),
+            cached_max_volume: std::sync::atomic::AtomicU16::new(0),
         }
+    }
+
+    fn resolve_max(&self, vcp: u8, slot: &std::sync::atomic::AtomicU16) -> Result<u16> {
+        let cached = slot.load(std::sync::atomic::Ordering::Relaxed);
+        if cached > 0 {
+            return Ok(cached);
+        }
+        let cur = self.transport.get_vcp(vcp)?;
+        ensure!(cur.max > 0, "monitor reported max VCP {vcp:#04x} value 0");
+        slot.store(cur.max, std::sync::atomic::Ordering::Relaxed);
+        Ok(cur.max)
     }
 
     pub fn read_vcp(&self, vcp: u8) -> Result<VcpReply> {
@@ -579,9 +599,8 @@ impl DdcMonitorBackend {
     /// Set monitor speaker volume (`0..=100%`), scaled cleanly against the panel's reported `max`.
     pub fn set_volume_percent(&self, percent: u8) -> Result<u8> {
         let p = percent.min(100);
-        let cur = self.transport.get_vcp(VCP_AUDIO_VOLUME)?;
-        ensure!(cur.max > 0, "monitor reported max audio volume 0");
-        let raw = ((u32::from(p) * u32::from(cur.max) + 50) / 100) as u16;
+        let max = self.resolve_max(VCP_AUDIO_VOLUME, &self.cached_max_volume)?;
+        let raw = ((u32::from(p) * u32::from(max) + 50) / 100) as u16;
         self.transport.set_vcp(VCP_AUDIO_VOLUME, raw)?;
         Ok(p)
     }
@@ -589,9 +608,8 @@ impl DdcMonitorBackend {
     /// Set monitor contrast (`0..=100%`, VCP `0x12`), scaled against the panel's reported `max`.
     pub fn set_contrast_percent(&self, percent: u8) -> Result<u8> {
         let p = percent.min(100);
-        let cur = self.transport.get_vcp(VCP_CONTRAST)?;
-        ensure!(cur.max > 0, "monitor reported max contrast 0");
-        let raw = ((u32::from(p) * u32::from(cur.max) + 50) / 100) as u16;
+        let max = self.resolve_max(VCP_CONTRAST, &self.cached_max_contrast)?;
+        let raw = ((u32::from(p) * u32::from(max) + 50) / 100) as u16;
         self.transport.set_vcp(VCP_CONTRAST, raw)?;
         Ok(p)
     }
@@ -629,9 +647,8 @@ impl CapabilityBackend for DdcMonitorBackend {
 
     fn write_brightness_percent(&self, percent: u8) -> Result<u8> {
         let p = percent.min(100);
-        let cur = self.transport.get_vcp(VCP_LUMINANCE)?;
-        ensure!(cur.max > 0, "monitor reported max luminance 0");
-        let raw = ((u32::from(p) * u32::from(cur.max) + 50) / 100) as u16;
+        let max = self.resolve_max(VCP_LUMINANCE, &self.cached_max_luminance)?;
+        let raw = ((u32::from(p) * u32::from(max) + 50) / 100) as u16;
         self.transport.set_vcp(VCP_LUMINANCE, raw)?;
         Ok(p)
     }
@@ -659,6 +676,21 @@ mod tests {
         // Corrupted checksum must be rejected.
         reply[10] ^= 0x01;
         assert_eq!(parse_vcp_reply(&reply), None);
+    }
+
+    /// Read-only live DXVA2 monitor enumeration smoke check (writes nothing, sends no VCP sets).
+    ///
+    /// `cargo test -p neuron --lib ddcci::tests::dxva2_enumerate_attached_monitors -- --ignored --nocapture`
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "enumerates physical monitors attached to this Windows machine via DXVA2"]
+    fn dxva2_enumerate_attached_monitors() {
+        let monitors = WindowsDxva2DdcTransport::enumerate_backends();
+        println!("DXVA2 physical monitors: {}", monitors.len());
+        for m in &monitors {
+            let bri = m.read_brightness_percent();
+            println!("  {}  brightness={bri:?}", m.name);
+        }
     }
 
     #[test]

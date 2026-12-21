@@ -129,6 +129,8 @@ fn decode_packet_depth(buf: &[u8], depth: usize, out: &mut Vec<OscMessage>) -> R
                 .checked_add(elem_len)
                 .ok_or_else(|| anyhow::anyhow!("OSC bundle offset overflow"))?;
             ensure!(end <= buf.len(), "truncated OSC bundle element");
+            const MAX_TOTAL_MESSAGES: usize = 256;
+            ensure!(out.len() < MAX_TOTAL_MESSAGES, "OSC bundle exceeds {MAX_TOTAL_MESSAGES} messages");
             decode_packet_depth(&buf[off..end], depth + 1, out)?;
             off = end;
         }
