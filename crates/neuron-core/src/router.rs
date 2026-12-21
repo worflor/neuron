@@ -91,6 +91,8 @@ pub enum DescriptorProbeHint {
     NzxtHue2,
     HyperXWireless,
     Co2Mini,
+    DctRelay,
+    DelcomIndicator,
     /// P.I. Engineering X-keys programmable keypad (`VID 0x05F3`).
     XKeys,
     /// USB-IF HID POS Barcode / QR Scanner (`Usage Page 0x8C`, `Usage 0x02`).
@@ -139,6 +141,8 @@ impl DescriptorProbeHint {
             Self::NzxtHue2 => 39,
             Self::HyperXWireless => 39,
             Self::Co2Mini => 33,
+            Self::DctRelay => 33,
+            Self::DelcomIndicator => 33,
             Self::XKeys => 37,
             Self::PosScanner => 29,
             Self::GenericHid => 10,
@@ -434,6 +438,22 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         && !hints.contains(&DescriptorProbeHint::Co2Mini)
     {
         hints.push(DescriptorProbeHint::Co2Mini);
+    }
+
+    if vid == crate::eink_industrial::VID_DCT_RELAY
+        && pid == crate::eink_industrial::PID_DCT_RELAY
+        && (candidate.usage_page >= 0xFF00 || candidate.feature_len >= 8)
+        && !hints.contains(&DescriptorProbeHint::DctRelay)
+    {
+        hints.push(DescriptorProbeHint::DctRelay);
+    }
+
+    if vid == crate::eink_industrial::VID_DELCOM
+        && pid == crate::eink_industrial::PID_DELCOM_INDICATOR
+        && (candidate.usage_page >= 0xFF00 || candidate.feature_len >= 8)
+        && !hints.contains(&DescriptorProbeHint::DelcomIndicator)
+    {
+        hints.push(DescriptorProbeHint::DelcomIndicator);
     }
 
     if vid == crate::budget_peripherals::VID_STEELSERIES
@@ -1060,6 +1080,8 @@ impl UniversalDeviceRouter {
             | DescriptorProbeHint::NzxtHue2
             | DescriptorProbeHint::HyperXWireless
             | DescriptorProbeHint::Co2Mini
+            | DescriptorProbeHint::DctRelay
+            | DescriptorProbeHint::DelcomIndicator
             | DescriptorProbeHint::PosScanner
             | DescriptorProbeHint::HidUps
             | DescriptorProbeHint::HidTelephony => true,
@@ -1248,6 +1270,18 @@ impl UniversalDeviceRouter {
             return Some(Box::new(crate::env_desk::Co2MiniBackend::new(
                 candidate.name.clone(),
                 false,
+                transport,
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::DctRelay) {
+            return Some(Box::new(crate::eink_industrial::DctRelayBackend::new(
+                candidate.name.clone(),
+                transport,
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::DelcomIndicator) {
+            return Some(Box::new(crate::eink_industrial::DelcomIndicatorBackend::new(
+                candidate.name.clone(),
                 transport,
             )));
         }

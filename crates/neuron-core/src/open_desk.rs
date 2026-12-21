@@ -1,0 +1,188 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+//! Open Smart-Desk Standards, Circadian Sync & WCAG 2.3.1 Safety Floor.
+//!
+//! Pure, zero-new-dependency helpers uniting Neuron's local-first lighting & workspace engine:
+//! 1. **WCAG 2.3.1 Level A 3 Hz Flash Safety Limiter (`FlashRateLimiter`)**: enforces `<= 3`
+//!    flashes per rolling `1000 ms` window across any lighting/beacon sink to prevent
+//!    photosensitive hazards.
+//! 2. **Cross-Device Circadian Curve (`circadian_kelvin_and_brightness`)**: smooth solar color
+//!    temperature (`2700K..=6500K`) + brightness for syncing DDC/CI monitors and desk lamps.
+//! 3. **OpenRGB SDK Clean-Room Framing** (`127.0.0.1:6742`, `"ORGB"` 16-byte header, zero GPL dep).
+//! 4. **Home Assistant MQTT Discovery** topic/JSON builder (exposes Neuron desk sensors/lights).
+//! 5. **Philips Hue CLIP v2** local REST path builder (`/clip/v2/resource/light/<id>`).
+
+// ============================================================================
+// 1. WCAG 2.3.1 Level A Photosensitive Flash Rate Limiter (<= 3 Hz)
+// ============================================================================
+
+/// Zero-allocation rolling 1-second rate limiter enforcing the WCAG 2.3.1 Level A safety floor
+/// of at most **3 luminance flashes in any 1000 ms window**.
+#[derive(Debug, Default, Clone)]
+pub struct FlashRateLimiter {
+    timestamps_ms: [u64; 3],
+    head: usize,
+    count: usize,
+}
+
+impl FlashRateLimiter {
+    /// Returns `true` and records `now_ms` if another flash transition is safe; returns `false`
+    /// if 3 transitions have already occurred within the trailing `1000 ms`.
+    pub fn allow_flash(&mut self, now_ms: u64) -> bool {
+        if self.count < 3 {
+            self.timestamps_ms[self.count] = now_ms;
+            self.count += 1;
+            return true;
+        }
+        let oldest = self.timestamps_ms[self.head];
+        if now_ms.saturating_sub(oldest) >= 1000 {
+            self.timestamps_ms[self.head] = now_ms;
+            self.head = (self.head + 1) % 3;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Detect whether transitioning between two RGB colors is a high-saturation red flash hazard
+/// (WCAG 2.3.1 red-flash guard: saturated red delta exceeding threshold).
+#[must_use]
+pub fn is_saturated_red_flash(prev: [u8; 3], next: [u8; 3]) -> bool {
+    let is_sat_red = |c: [u8; 3]| {
+        let r = u16::from(c[0]);
+        let g = u16::from(c[1]);
+        let b = u16::from(c[2]);
+        let sum = r + g + b;
+        sum > 0 && r * 10 >= sum * 8 && r >= 128
+    };
+    is_sat_red(prev) != is_sat_red(next)
+        && prev[0].abs_diff(next[0]) >= 64
+}
+
+// ============================================================================
+// 2. Cross-Device Circadian Color-Temperature Curve (2700K..=6500K)
+// ============================================================================
+
+/// Compute a smooth circadian `(kelvin, brightness_pct)` target from `hour_of_day` (`0.0..24.0`).
+/// Peaks at `6500 K / 100%` midday and warms down to `2700 K / 35%` overnight.
+#[must_use]
+pub fn circadian_kelvin_and_brightness(hour_of_day: f32) -> (u16, u8) {
+    let h = hour_of_day.rem_euclid(24.0);
+    // Smooth cosine curve peaking at 13:00 (0.0 -> trough at 01:00).
+    let phase = ((h - 13.0) / 24.0) * core::f32::consts::TAU;
+    let level = ((phase.cos() + 1.0) * 0.5).clamp(0.0, 1.0);
+    let kelvin = (2700.0 + level * (6500.0 - 2700.0)).round() as u16;
+    let brightness = (35.0 + level * 65.0).round() as u8;
+    (kelvin.clamp(2700, 6500), brightness.clamp(35, 100))
+}
+
+// ============================================================================
+// 3. OpenRGB SDK Clean-Room Packet Framing (TCP 6742, "ORGB" 16-byte header)
+// ============================================================================
+
+pub const OPENRGB_DEFAULT_PORT: u16 = 6742;
+pub const OPENRGB_MAGIC: [u8; 4] = *b"ORGB";
+pub const OPENRGB_CMD_SET_PROTOCOL_VERSION: u32 = 40;
+pub const OPENRGB_CMD_REQUEST_CONTROLLER_COUNT: u32 = 0;
+
+/// Encode one 16-byte OpenRGB SDK header followed by `payload`.
+#[must_use]
+pub fn encode_openrgb_packet(device_idx: u32, packet_id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + payload.len());
+    out.extend_from_slice(&OPENRGB_MAGIC);
+    out.extend_from_slice(&device_idx.to_le_bytes());
+    out.extend_from_slice(&packet_id.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Encode an OpenRGB protocol-version negotiation packet (`SET_PROTOCOL_VERSION = 40`).
+#[must_use]
+pub fn encode_openrgb_set_version(version: u32) -> Vec<u8> {
+    encode_openrgb_packet(0, OPENRGB_CMD_SET_PROTOCOL_VERSION, &version.to_le_bytes())
+}
+
+// ============================================================================
+// 4. Home Assistant MQTT Discovery Topic & Payload Builder
+// ============================================================================
+
+/// Build a Home Assistant MQTT Discovery config topic (`<prefix>/<component>/<node>/<object>/config`).
+#[must_use]
+pub fn ha_mqtt_discovery_topic(
+    prefix: &str,
+    component: &str,
+    node_id: &str,
+    object_id: &str,
+) -> String {
+    format!("{prefix}/{component}/{node_id}/{object_id}/config")
+}
+
+/// Build a minimal Home Assistant MQTT Discovery JSON payload linking a Neuron entity to one device.
+#[must_use]
+pub fn ha_mqtt_sensor_config_json(
+    node_id: &str,
+    object_id: &str,
+    name: &str,
+    state_topic: &str,
+    unit: &str,
+) -> String {
+    format!(
+        r#"{{"name":"{name}","unique_id":"neuron_{node_id}_{object_id}","state_topic":"{state_topic}","unit_of_measurement":"{unit}","availability_topic":"neuron/{node_id}/status","dev":{{"ids":["neuron_{node_id}"],"name":"Neuron Desk","mf":"Woflo Labs"}}}}"#
+    )
+}
+
+// ============================================================================
+// 5. Philips Hue CLIP v2 Local REST Path Helper
+// ============================================================================
+
+/// Build a Philips Hue CLIP v2 local resource path (sanitizes `resource_id` to safe chars).
+#[must_use]
+pub fn hue_clip_v2_light_path(light_id: &str) -> String {
+    let safe: String = light_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(64)
+        .collect();
+    format!("/clip/v2/resource/light/{safe}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wcag_flash_limiter_enforces_3hz_ceiling_and_red_guard() {
+        let mut lim = FlashRateLimiter::default();
+        assert!(lim.allow_flash(0));
+        assert!(lim.allow_flash(200));
+        assert!(lim.allow_flash(400));
+        // 4th flash inside 1000 ms MUST be blocked
+        assert!(!lim.allow_flash(600));
+        assert!(!lim.allow_flash(999));
+        // After 1000 ms elapses from first flash, allowed again
+        assert!(lim.allow_flash(1000));
+
+        assert!(is_saturated_red_flash([0, 0, 0], [255, 0, 0]));
+        assert!(!is_saturated_red_flash([20, 20, 20], [180, 180, 180]));
+    }
+
+    #[test]
+    fn circadian_openrgb_ha_and_hue_helpers() {
+        let (k_day, b_day) = circadian_kelvin_and_brightness(13.0);
+        let (k_night, b_night) = circadian_kelvin_and_brightness(1.0);
+        assert_eq!((k_day, b_day), (6500, 100));
+        assert_eq!((k_night, b_night), (2700, 35));
+
+        let pkt = encode_openrgb_set_version(5);
+        assert_eq!(&pkt[..4], b"ORGB");
+        assert_eq!(pkt.len(), 20);
+
+        let topic = ha_mqtt_discovery_topic("homeassistant", "sensor", "desk1", "co2");
+        assert_eq!(topic, "homeassistant/sensor/desk1/co2/config");
+        assert_eq!(hue_clip_v2_light_path("abc-123/../x"), "/clip/v2/resource/light/abc-123x");
+    }
+}

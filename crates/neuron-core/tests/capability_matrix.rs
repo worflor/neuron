@@ -79,6 +79,14 @@ const CAPABILITY_MATRIX: &[CapabilityEvidenceRow] = &[
     CapabilityEvidenceRow { protocol: "blackmagic_speed_editor", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: true },
     CapabilityEvidenceRow { protocol: "nzxt_hue2", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: true, input_bridge: false },
     CapabilityEvidenceRow { protocol: "hyperx_wireless", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "dct_usb_relay", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "delcom_indicator", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "patlite_lr6", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "trmnl_byos", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "openrgb_sdk", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "ha_mqtt_discovery", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "hue_clip_v2", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "nerve_stub", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
 ];
 
 #[test]
