@@ -1,0 +1,380 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+//! End-to-end integration and proptest fuzz harness for fringe & niche peripherals on Neuron's
+//! universal hardware spine (`fringe_hid`, `wled`, `opentrack`, `status_beacon`, `dualsense`,
+//! `streamdeck`, `router`, and `hidraw` quirk wiring).
+
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use proptest::prelude::*;
+
+use neuron::ble_hid::{TransportLink, TransportLinkKind};
+use neuron::dualsense::{
+    build_bt_output_report, dualsense_bt_crc32, DualSenseOutputState, TriggerEffect,
+    PID_DUALSENSE, VID_SONY,
+};
+use neuron::fringe_hid::{
+    apply_descriptor_quirks, PloverStenoTracker, SpaceMouseConfig, SpaceMouseState,
+    USAGE_MULTI_AXIS_CONTROLLER, USAGE_PAGE_GENERIC_DESKTOP, USAGE_PAGE_PLOVER_STENO,
+    USAGE_PAGE_SENSORS, USAGE_PLOVER_STENO, USAGE_RADIAL_CONTROLLER, USAGE_SENSOR_AMBIENT_LIGHT,
+    VID_ELECOM, VID_LOGITECH_3DCONNEXION,
+};
+use neuron::opentrack::{OpenTrackTracker, OpenTrackTriggerConfig};
+use neuron::router::{
+    classify_candidate, CandidateEndpoint, DescriptorProbeHint, UniversalDeviceRouter,
+};
+use neuron::status_beacon::{
+    kuando_solid_rgb, PID_BLINK1, PID_KUANDO_OMEGA_A, PID_LUXAFOR_FLAG, VID_BLINK1, VID_KUANDO,
+    VID_LUXAFOR,
+};
+use neuron::streamdeck::{
+    decode_input_report, StreamDeckGen, StreamDeckInput, StreamDeckModel, VID_ELGATO,
+};
+use neuron::transport::hid_schema::CompiledReportMap;
+use neuron::transport::Transport;
+use neuron::wled::{build_ddp_packets, build_drgb_packet, WLED_DRGB_MAX_LEDS};
+
+#[derive(Clone, Default)]
+struct RecordingTransport {
+    outputs: Arc<Mutex<Vec<Vec<u8>>>>,
+    features: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Transport for RecordingTransport {
+    fn set_feature(&self, buf: &[u8]) -> Result<()> {
+        if let Ok(mut guard) = self.features.lock() {
+            guard.push(buf.to_vec());
+        }
+        Ok(())
+    }
+    fn get_feature(&self, _buf: &mut [u8]) -> Result<usize> {
+        Ok(0)
+    }
+    fn write_output(&self, buf: &[u8]) -> Result<()> {
+        if let Ok(mut guard) = self.outputs.lock() {
+            guard.push(buf.to_vec());
+        }
+        Ok(())
+    }
+    fn read_input(&self, _buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+        Ok(0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_candidate(
+    kind: TransportLinkKind,
+    key: &str,
+    vid: u16,
+    pid: u16,
+    usage_page: u16,
+    usage: u16,
+    input_len: u16,
+    output_len: u16,
+    feature_len: u16,
+    report_map: Option<CompiledReportMap>,
+) -> CandidateEndpoint {
+    CandidateEndpoint {
+        link: TransportLink {
+            kind,
+            os_unit_key: key.to_string(),
+            vid,
+            pid,
+            serial: None,
+            bt_mac: None,
+            pnp_id: None,
+            os_battery: None,
+        },
+        name: Some(key.to_string()),
+        report_map,
+        usage_page,
+        usage,
+        input_len,
+        output_len,
+        feature_len,
+    }
+}
+
+#[test]
+fn router_gates_composite_sibling_interfaces_and_attaches_backends() {
+    // DualSense Gamepad interface (control) vs DualSense Audio/Consumer sibling interface
+    let ds_gamepad = make_candidate(
+        TransportLinkKind::WiredUsb,
+        "ds-gamepad",
+        VID_SONY,
+        PID_DUALSENSE,
+        USAGE_PAGE_GENERIC_DESKTOP,
+        0x05,
+        64,
+        63,
+        0,
+        None,
+    );
+    let ds_audio_sibling = make_candidate(
+        TransportLinkKind::WiredUsb,
+        "ds-audio",
+        VID_SONY,
+        PID_DUALSENSE,
+        0x000C, // Consumer Control (audio mute/vol), NOT gamepad control
+        0x01,
+        4,
+        0,
+        0,
+        None,
+    );
+    assert!(classify_candidate(&ds_gamepad).contains(&DescriptorProbeHint::DualSense));
+    assert!(!classify_candidate(&ds_audio_sibling).contains(&DescriptorProbeHint::DualSense));
+
+    // Stream Deck Plus XL + blink(1) + Plover HID + SpaceMouse + Radial + Sensor
+    let sd_plus_xl = make_candidate(
+        TransportLinkKind::WiredUsb,
+        "sd-plus-xl",
+        VID_ELGATO,
+        0x00C6,
+        0x000C,
+        0x01,
+        512,
+        1024,
+        32,
+        None,
+    );
+    let blink1 = make_candidate(
+        TransportLinkKind::WiredUsb,
+        "blink1",
+        VID_BLINK1,
+        PID_BLINK1,
+        0xFF00,
+        0x01,
+        0,
+        0,
+        9,
+        None,
+    );
+    let plover = make_candidate(
+        TransportLinkKind::Bluetooth,
+        "plover-ble",
+        0x1234,
+        0x5678,
+        USAGE_PAGE_PLOVER_STENO,
+        USAGE_PLOVER_STENO,
+        9,
+        0,
+        0,
+        None,
+    );
+    let spacemouse = make_candidate(
+        TransportLinkKind::WiredUsb,
+        "spacemouse",
+        VID_LOGITECH_3DCONNEXION,
+        0xC626,
+        USAGE_PAGE_GENERIC_DESKTOP,
+        USAGE_MULTI_AXIS_CONTROLLER,
+        7,
+        2,
+        0,
+        None,
+    );
+    let dial = make_candidate(
+        TransportLinkKind::Bluetooth,
+        "surface-dial",
+        0x045E,
+        0x091B,
+        USAGE_PAGE_GENERIC_DESKTOP,
+        USAGE_RADIAL_CONTROLLER,
+        4,
+        0,
+        0,
+        None,
+    );
+    let als = make_candidate(
+        TransportLinkKind::WiredUsb,
+        "laptop-als",
+        0x8087,
+        0x0001,
+        USAGE_PAGE_SENSORS,
+        USAGE_SENSOR_AMBIENT_LIGHT,
+        8,
+        0,
+        0,
+        None,
+    );
+
+    let candidates = vec![
+        ds_gamepad,
+        ds_audio_sibling,
+        sd_plus_xl,
+        blink1,
+        plover,
+        spacemouse,
+        dial,
+        als,
+    ];
+    let probed = UniversalDeviceRouter::route(&candidates, |c, hints| {
+        UniversalDeviceRouter::open_live_backend(c, hints, |_| {
+            Some(Box::new(RecordingTransport::default()))
+        })
+    });
+
+    let find = |key: &str| probed.iter().find(|p| p.unit.active_link.os_unit_key == key);
+    assert_eq!(find("ds-gamepad").map(|p| p.backend.describe().dialect), Some("dualsense"));
+    assert_eq!(find("ds-audio").map(|p| p.backend.describe().dialect), Some("hid-generic"));
+    assert_eq!(find("sd-plus-xl").map(|p| p.backend.describe().dialect), Some("streamdeck"));
+    assert_eq!(find("blink1").map(|p| p.backend.describe().dialect), Some("beacon-blink1"));
+    assert!(find("plover-ble").is_some_and(|p| p.hints.contains(&DescriptorProbeHint::PloverSteno)));
+    assert!(find("spacemouse").is_some_and(|p| p.hints.contains(&DescriptorProbeHint::MultiAxis)));
+    assert!(find("surface-dial").is_some_and(|p| p.hints.contains(&DescriptorProbeHint::RadialController)));
+    assert!(find("laptop-als").is_some_and(|p| p.hints.contains(&DescriptorProbeHint::HidSensor)));
+}
+
+#[test]
+fn router_attaches_luxafor_and_kuando_beacons() {
+    let lux = make_candidate(
+        TransportLinkKind::WiredUsb,
+        "luxafor",
+        VID_LUXAFOR,
+        PID_LUXAFOR_FLAG,
+        0xFF00,
+        0x01,
+        0,
+        9,
+        0,
+        None,
+    );
+    let kuando = make_candidate(
+        TransportLinkKind::WiredUsb,
+        "kuando",
+        VID_KUANDO,
+        PID_KUANDO_OMEGA_A,
+        0xFF00,
+        0x01,
+        0,
+        65,
+        0,
+        None,
+    );
+    let probed = UniversalDeviceRouter::route(&[lux, kuando], |c, hints| {
+        UniversalDeviceRouter::open_live_backend(c, hints, |_| {
+            Some(Box::new(RecordingTransport::default()))
+        })
+    });
+    assert_eq!(probed.len(), 2);
+    assert!(probed.iter().any(|p| p.backend.describe().dialect == "beacon-luxafor"));
+    assert!(probed.iter().any(|p| p.backend.describe().dialect == "beacon-kuando"));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn fuzz_descriptor_quirks_never_panics(
+        vid in prop_oneof![Just(VID_LOGITECH_3DCONNEXION), Just(VID_ELECOM), any::<u16>()],
+        pid in prop_oneof![Just(0xC626u16), Just(0x010Cu16), any::<u16>()],
+        raw in proptest::collection::vec(any::<u8>(), 0..128),
+    ) {
+        let patched = apply_descriptor_quirks(vid, pid, &raw);
+        prop_assert_eq!(patched.len(), raw.len());
+    }
+
+    #[test]
+    fn fuzz_spacemouse_and_plover_never_panic(
+        report in proptest::collection::vec(any::<u8>(), 0..32),
+        deadzone in any::<i16>(),
+    ) {
+        let mut sm = SpaceMouseState::default();
+        let _ = sm.apply_report(&report, SpaceMouseConfig { deadzone, axis_scale: 350.0 });
+        for axis in [sm.tx, sm.ty, sm.tz, sm.rx, sm.ry, sm.rz] {
+            prop_assert!(axis.is_finite());
+            prop_assert!((-1.0..=1.0).contains(&axis));
+        }
+
+        let mut plover = PloverStenoTracker::new();
+        let _ = plover.apply_report(&report);
+    }
+
+    #[test]
+    fn fuzz_opentrack_never_poisons_state(
+        p1 in proptest::collection::vec(any::<u8>(), 48..=48),
+        p2 in proptest::collection::vec(any::<u8>(), 48..=48),
+    ) {
+        let mut tracker = OpenTrackTracker::try_new(OpenTrackTriggerConfig::default())
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let _ = tracker.apply_packet(&p1);
+        let _ = tracker.apply_packet(&p2);
+        if let Some(cur) = tracker.current_pose() {
+            prop_assert!(cur.x_cm.is_finite() && cur.y_cm.is_finite() && cur.z_cm.is_finite());
+            prop_assert!(cur.yaw_deg.is_finite() && cur.pitch_deg.is_finite() && cur.roll_deg.is_finite());
+        }
+    }
+
+    #[test]
+    fn fuzz_wled_never_emits_255_timeout_and_sets_push(
+        n in 0usize..600,
+        timeout in any::<u8>(),
+        seq in any::<u8>(),
+    ) {
+        let pixels = vec![[1u8, 2, 3]; n];
+        let ddp = build_ddp_packets(&pixels, seq);
+        prop_assert!(!ddp.is_empty());
+        if let Some(last) = ddp.last() {
+            prop_assert_eq!(last[0] & 0x01, 0x01); // PUSH set on last chunk
+        }
+        let drgb = build_drgb_packet(&pixels, timeout);
+        if n == 0 {
+            prop_assert!(drgb.is_empty());
+        } else {
+            prop_assert!(drgb[1] >= 1 && drgb[1] <= 254);
+            prop_assert!(drgb.len() <= 2 + WLED_DRGB_MAX_LEDS * 3);
+        }
+    }
+
+    #[test]
+    fn fuzz_dualsense_bt_crc_and_kuando_checksum_always_valid(
+        r in any::<u8>(),
+        g in any::<u8>(),
+        b in any::<u8>(),
+        seq in any::<u8>(),
+        pos in any::<u8>(),
+        strength in any::<u8>(),
+    ) {
+        let st = DualSenseOutputState {
+            rumble: Some((r, g)),
+            right_trigger: Some(TriggerEffect::Feedback { position: pos, strength }),
+            lightbar_rgb: Some([r, g, b]),
+            ..DualSenseOutputState::default()
+        };
+        let bt = build_bt_output_report(st, seq);
+        let expected_crc = dualsense_bt_crc32(&bt[..74]);
+        prop_assert_eq!(&bt[74..78], &expected_crc.to_le_bytes());
+
+        let ku = kuando_solid_rgb(r, g, b);
+        let sum: u16 = ku[1..63].iter().fold(0u16, |a, &x| a.wrapping_add(u16::from(x)));
+        prop_assert_eq!(u16::from_be_bytes([ku[63], ku[64]]), sum);
+        prop_assert!(ku[3] <= 100 && ku[4] <= 100 && ku[5] <= 100);
+    }
+
+    #[test]
+    fn fuzz_streamdeck_decode_rejects_non_0x01_and_never_panics(
+        report in proptest::collection::vec(any::<u8>(), 0..64),
+    ) {
+        for (model, gen) in [
+            (StreamDeckModel::Original, StreamDeckGen::Gen1Original),
+            (StreamDeckModel::Mini, StreamDeckGen::Gen1Mini),
+            (StreamDeckModel::Mk2, StreamDeckGen::Gen2),
+            (StreamDeckModel::Plus, StreamDeckGen::Gen2),
+            (StreamDeckModel::PlusXl, StreamDeckGen::Gen2),
+            (StreamDeckModel::Neo, StreamDeckGen::Gen2),
+            (StreamDeckModel::Pedal, StreamDeckGen::Pedal),
+        ] {
+            let res = decode_input_report(model, gen, &report);
+            if report.first().copied() != Some(0x01) {
+                prop_assert_eq!(&res, &None);
+            }
+            if let Some(StreamDeckInput::DialTurn(d)) = res {
+                prop_assert_eq!(d.len(), model.dial_count());
+            }
+        }
+    }
+}

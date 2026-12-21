@@ -26,9 +26,17 @@ use crate::facet::{
     BatteryInfo, CapabilityBackend, DpiInfo, FallbackBatteryBackend, HardwareDescriptor,
     ZoneGeometry,
 };
+use crate::dualsense::{self, DualSenseBackend, DualSenseBus};
+use crate::fringe_hid::{
+    USAGE_MULTI_AXIS_CONTROLLER, USAGE_PAGE_GENERIC_DESKTOP, USAGE_PAGE_PLOVER_STENO,
+    USAGE_PAGE_SENSORS, USAGE_PLOVER_STENO, USAGE_RADIAL_CONTROLLER, USAGE_SENSOR_AMBIENT_LIGHT,
+    USAGE_SENSOR_HUMAN_PRESENCE,
+};
 use crate::haptics_universal::SimpleHapticsController;
 use crate::hidpp::{self, OwnedHidppBackend};
 use crate::lamparray::LampArrayBackend;
+use crate::status_beacon::{BeaconKind, StatusBeaconBackend};
+use crate::streamdeck::{StreamDeckBackend, StreamDeckModel};
 use crate::transport::hid_schema::{CompiledReportMap, ReportKind};
 use crate::transport::{FeatureLayout, Transport, WireLock};
 use crate::via::ViaBackend;
@@ -50,6 +58,20 @@ pub enum DescriptorProbeHint {
     Razer,
     /// USB-IF HUTRR 63 Haptics (`Page 0x0E`, `ManualTrigger 0x21`) or PID Rumble (`Page 0x0F`, `0x70`).
     HidHaptics,
+    /// Sony DualSense / DualSense Edge (`0x054C:0x0CE6` / `0x0DF2`) adaptive triggers & lightbar.
+    DualSense,
+    /// Elgato Stream Deck family (`VID 0x0FD9`: Mini, Original/V2, MK.2, XL, Plus, Neo, Pedal).
+    StreamDeck,
+    /// USB HID desk status beacons (`blink(1)`, Luxafor Flag, Kuando Busylight).
+    StatusBeacon,
+    /// Plover HID Steno (`Usage Page 0xFF50, Usage 0x4C56`, Report ID `0x50`).
+    PloverSteno,
+    /// 6-DoF Multi-Axis Controller (`0x01/0x08`, e.g. 3Dconnexion SpaceMouse).
+    MultiAxis,
+    /// HID Radial Controller / Surface Dial (`0x01/0x0E`, HUTRR 72).
+    RadialController,
+    /// USB HID Sensors Page `0x20` (Ambient Light `0x41`, Human Presence `0x11`).
+    HidSensor,
     /// Standard self-describing USB HID 1.11 / BLE HOGP peripheral.
     GenericHid,
 }
@@ -64,7 +86,14 @@ impl DescriptorProbeHint {
             Self::ViaVial => 50,
             Self::Hidpp20 => 45,
             Self::Razer => 40,
+            Self::StreamDeck => 38,
+            Self::DualSense => 36,
+            Self::StatusBeacon => 34,
             Self::HidHaptics => 30,
+            Self::PloverSteno => 28,
+            Self::MultiAxis => 26,
+            Self::RadialController => 24,
+            Self::HidSensor => 22,
             Self::GenericHid => 10,
         }
     }
@@ -125,6 +154,45 @@ pub fn classify_descriptor(
         if has_haptics {
             hints.push(DescriptorProbeHint::HidHaptics);
         }
+
+        let has_plover = m
+            .fields
+            .values()
+            .flatten()
+            .any(|f| f.top_usage == (USAGE_PAGE_PLOVER_STENO, USAGE_PLOVER_STENO)
+                || f.parent_usage == (USAGE_PAGE_PLOVER_STENO, USAGE_PLOVER_STENO))
+            || m.vendor_pipes
+                .iter()
+                .any(|p| p.usage_page == USAGE_PAGE_PLOVER_STENO);
+        if has_plover {
+            hints.push(DescriptorProbeHint::PloverSteno);
+        }
+
+        let has_multiaxis = m
+            .fields
+            .values()
+            .flatten()
+            .any(|f| f.top_usage == (USAGE_PAGE_GENERIC_DESKTOP, USAGE_MULTI_AXIS_CONTROLLER));
+        if has_multiaxis {
+            hints.push(DescriptorProbeHint::MultiAxis);
+        }
+
+        let has_radial = m
+            .fields
+            .values()
+            .flatten()
+            .any(|f| f.top_usage == (USAGE_PAGE_GENERIC_DESKTOP, USAGE_RADIAL_CONTROLLER));
+        if has_radial {
+            hints.push(DescriptorProbeHint::RadialController);
+        }
+
+        let has_sensor = m.fields.values().flatten().any(|f| {
+            f.top_usage == (USAGE_PAGE_SENSORS, USAGE_SENSOR_AMBIENT_LIGHT)
+                || f.top_usage == (USAGE_PAGE_SENSORS, USAGE_SENSOR_HUMAN_PRESENCE)
+        });
+        if has_sensor {
+            hints.push(DescriptorProbeHint::HidSensor);
+        }
     }
 
     if vid == VID_RAZER && feature_len == RAZER_FEATURE_LEN {
@@ -143,15 +211,63 @@ pub fn classify_descriptor(
 /// `report_map` is `None`.
 #[must_use]
 pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeHint> {
-    if candidate.report_map.is_some() {
-        return classify_descriptor(
-            candidate.link.vid,
-            candidate.report_map.as_ref(),
-            candidate.feature_len,
-        );
-    }
-    let mut hints = Vec::new();
     let vid = candidate.link.vid;
+    let pid = candidate.link.pid;
+    let mut hints = if candidate.report_map.is_some() {
+        classify_descriptor(vid, candidate.report_map.as_ref(), candidate.feature_len)
+    } else {
+        Vec::new()
+    };
+
+    // Gate VID/PID-based hints on interface/descriptor shape so sibling audio/consumer
+    // interfaces on composite USB devices are never misclassified as control pipes.
+    let dualsense_shape = candidate.output_len >= 48
+        || (candidate.usage_page == USAGE_PAGE_GENERIC_DESKTOP && candidate.usage == 0x05)
+        || candidate.report_map.as_ref().is_some_and(|m| {
+            m.fields
+                .values()
+                .flatten()
+                .any(|f| f.top_usage == (USAGE_PAGE_GENERIC_DESKTOP, 0x05))
+                || m.fields.contains_key(&(ReportKind::Output, dualsense::DUALSENSE_USB_REPORT_ID))
+                || m.fields.contains_key(&(ReportKind::Output, dualsense::DUALSENSE_BT_REPORT_ID))
+        });
+    if dualsense::is_dualsense(vid, pid)
+        && dualsense_shape
+        && !hints.contains(&DescriptorProbeHint::DualSense)
+    {
+        hints.push(DescriptorProbeHint::DualSense);
+    }
+
+    if let Some(model) = StreamDeckModel::from_vid_pid(vid, pid) {
+        let sd_shape = candidate.usage_page == 0x000C
+            || candidate.usage_page >= 0xFF00
+            || candidate.output_len >= 1024
+            || candidate.feature_len >= 17
+            || (matches!(model, StreamDeckModel::Pedal) && candidate.input_len >= 7);
+        if sd_shape && !hints.contains(&DescriptorProbeHint::StreamDeck) {
+            hints.push(DescriptorProbeHint::StreamDeck);
+        }
+    }
+
+    if let Some(beacon) = BeaconKind::from_vid_pid(vid, pid) {
+        let beacon_shape = match beacon {
+            BeaconKind::Blink1 => candidate.usage_page >= 0xFF00 || candidate.feature_len >= 8,
+            BeaconKind::LuxaforFlag => candidate.usage_page >= 0xFF00 || candidate.output_len >= 8,
+            BeaconKind::KuandoBusylight => {
+                candidate.usage_page >= 0xFF00 || candidate.output_len >= 64
+            }
+        };
+        if beacon_shape && !hints.contains(&DescriptorProbeHint::StatusBeacon) {
+            hints.push(DescriptorProbeHint::StatusBeacon);
+        }
+    }
+
+    if candidate.report_map.is_some() {
+        if hints.len() > 1 {
+            hints.retain(|h| *h != DescriptorProbeHint::GenericHid);
+        }
+        return hints;
+    }
     if candidate.usage_page == 0x0059 && candidate.usage == 0x01 && candidate.feature_len > 1 {
         hints.push(DescriptorProbeHint::LampArray);
     }
@@ -177,6 +293,27 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         && candidate.output_len > 0
     {
         hints.push(DescriptorProbeHint::HidHaptics);
+    }
+    if candidate.usage_page == USAGE_PAGE_PLOVER_STENO && candidate.usage == USAGE_PLOVER_STENO {
+        hints.push(DescriptorProbeHint::PloverSteno);
+    }
+    if candidate.usage_page == USAGE_PAGE_GENERIC_DESKTOP
+        && candidate.usage == USAGE_MULTI_AXIS_CONTROLLER
+    {
+        hints.push(DescriptorProbeHint::MultiAxis);
+    }
+    if candidate.usage_page == USAGE_PAGE_GENERIC_DESKTOP
+        && candidate.usage == USAGE_RADIAL_CONTROLLER
+    {
+        hints.push(DescriptorProbeHint::RadialController);
+    }
+    if candidate.usage_page == USAGE_PAGE_SENSORS
+        && matches!(
+            candidate.usage,
+            USAGE_SENSOR_AMBIENT_LIGHT | USAGE_SENSOR_HUMAN_PRESENCE
+        )
+    {
+        hints.push(DescriptorProbeHint::HidSensor);
     }
     if hints.is_empty() {
         hints.push(DescriptorProbeHint::GenericHid);
@@ -504,25 +641,19 @@ impl UniversalDeviceRouter {
     where
         O: FnOnce(&CandidateEndpoint) -> Option<Box<dyn Transport>>,
     {
-        if hints.contains(&DescriptorProbeHint::HidHaptics) {
-            if let Some(map) = &candidate.report_map {
-                if let Some(ctrl) = SimpleHapticsController::discover(map, candidate.name.clone()) {
-                    return Some(Box::new(ctrl));
-                }
-            }
-        }
         let needs_wire = hints.iter().any(|h| {
             matches!(
                 h,
                 DescriptorProbeHint::LampArray
                     | DescriptorProbeHint::ViaVial
                     | DescriptorProbeHint::Hidpp20
+                    | DescriptorProbeHint::StreamDeck
+                    | DescriptorProbeHint::DualSense
+                    | DescriptorProbeHint::StatusBeacon
             )
         });
-        if !needs_wire {
-            return None;
-        }
-        let transport = open_transport(candidate)?;
+        if needs_wire {
+            if let Some(transport) = open_transport(candidate) {
         if hints.contains(&DescriptorProbeHint::LampArray) {
             if let Ok(b) = LampArrayBackend::from_transport(transport.as_ref(), candidate.name.clone())
             {
@@ -544,6 +675,49 @@ impl UniversalDeviceRouter {
                     features,
                     sensor: 0,
                 }));
+            }
+        }
+        if hints.contains(&DescriptorProbeHint::StreamDeck) {
+            if let Some(model) = StreamDeckModel::from_vid_pid(candidate.link.vid, candidate.link.pid) {
+                let max_out = (candidate.output_len > 0).then_some(usize::from(candidate.output_len));
+                return Some(Box::new(StreamDeckBackend::new(
+                    model,
+                    max_out,
+                    candidate.name.clone(),
+                    transport,
+                )));
+            }
+        }
+        if hints.contains(&DescriptorProbeHint::DualSense) {
+            let bus = if candidate.link.kind == TransportLinkKind::Bluetooth {
+                DualSenseBus::Bluetooth
+            } else {
+                DualSenseBus::Usb
+            };
+            return Some(Box::new(DualSenseBackend::new(
+                candidate.name.clone(),
+                bus,
+                transport,
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::StatusBeacon) {
+            if let Some(kind) = BeaconKind::from_vid_pid(candidate.link.vid, candidate.link.pid) {
+                return Some(Box::new(StatusBeaconBackend::new(
+                    kind,
+                    candidate.name.clone(),
+                    transport,
+                )));
+            }
+        }
+            }
+        }
+        // Lower-priority HUTRR 63 Haptics (priority 30) runs only after all higher-priority
+        // wire backends so it never shadows LampArray, VIA/Vial, HID++, StreamDeck, or DualSense.
+        if hints.contains(&DescriptorProbeHint::HidHaptics) {
+            if let Some(map) = &candidate.report_map {
+                if let Some(ctrl) = SimpleHapticsController::discover(map, candidate.name.clone()) {
+                    return Some(Box::new(ctrl));
+                }
             }
         }
         None

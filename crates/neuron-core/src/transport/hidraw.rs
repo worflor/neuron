@@ -304,7 +304,8 @@ fn enumerate_in(class_root: &Path) -> Result<Vec<HidDeviceInfo>> {
             usb_product_string(&canonical).unwrap_or_default()
         };
 
-        for (i, caps) in hid_descriptor::parse(&desc_bytes).into_iter().enumerate() {
+        let desc_patched = crate::fringe_hid::apply_descriptor_quirks(vid, pid, &desc_bytes);
+        for (i, caps) in hid_descriptor::parse(&desc_patched).into_iter().enumerate() {
             out.push(HidDeviceInfo {
                 vid,
                 pid,
@@ -386,7 +387,8 @@ pub fn enumerate_candidates_in(
         } else {
             None
         };
-        let parsed_caps = hid_descriptor::parse(&desc_bytes);
+        let desc_patched = crate::fringe_hid::apply_descriptor_quirks(uevent.vid, uevent.pid, &desc_bytes);
+        let parsed_caps = hid_descriptor::parse(&desc_patched);
         let best_cap = parsed_caps
             .iter()
             .max_by_key(|c| (c.usage_page >= 0xFF00 || matches!(c.usage_page, 0x59 | 0x0E | 0x0F), c.feature_len, c.output_len));
@@ -394,7 +396,7 @@ pub fn enumerate_candidates_in(
             Some(c) => (c.usage_page, c.usage, c.input_len, c.output_len, c.feature_len),
             None => (0, 0, 0, 0, 0),
         };
-        let report_map = CompiledReportMap::from_descriptor(&desc_bytes);
+        let report_map = CompiledReportMap::from_descriptor(&desc_patched);
 
         out.push(CandidateEndpoint {
             link: TransportLink {
@@ -506,8 +508,14 @@ impl HidRaw {
         let fd = open_rdwr(&dev_node)?;
         let (input_len, input_reports, output_reports) = decode_path(&path.as_os_str().to_string_lossy())
             .and_then(|(sysfs_path, col)| {
-                let desc = std::fs::read(Path::new(sysfs_path).join("device").join("report_descriptor")).ok()?;
-                let caps = hid_descriptor::parse(&desc).into_iter().nth((col as usize).saturating_sub(1))?;
+                let dev_dir = Path::new(sysfs_path).join("device");
+                let desc = std::fs::read(dev_dir.join("report_descriptor")).ok()?;
+                let (vid, pid) = std::fs::read_to_string(dev_dir.join("uevent"))
+                    .ok()
+                    .and_then(|u| crate::ble_hid::parse_hid_uevent(&u))
+                    .map_or((0, 0), |u| (u.vid, u.pid));
+                let patched = crate::fringe_hid::apply_descriptor_quirks(vid, pid, &desc);
+                let caps = hid_descriptor::parse(&patched).into_iter().nth((col as usize).saturating_sub(1))?;
                 Some((usize::from(caps.input_len), caps.input_reports, caps.output_reports))
             })
             .unwrap_or_default();
@@ -550,9 +558,15 @@ impl Transport for HidRaw {
     fn feature_layout(&self) -> Result<super::FeatureLayout> {
         let raw = self.path.as_os_str().to_string_lossy();
         let (sysfs_path, col) = decode_path(&raw).ok_or_else(|| anyhow::anyhow!("not a hidraw DevicePath: {raw:?}"))?;
-        let desc = std::fs::read(std::path::Path::new(sysfs_path).join("device").join("report_descriptor"))?;
+        let dev_dir = std::path::Path::new(sysfs_path).join("device");
+        let desc = std::fs::read(dev_dir.join("report_descriptor"))?;
         anyhow::ensure!(desc.len() <= 65_536, "descriptor exceeds 64 KiB");
-        Ok(super::FeatureLayout::from_descriptor(&desc, (col as usize).saturating_sub(1)))
+        let (vid, pid) = std::fs::read_to_string(dev_dir.join("uevent"))
+            .ok()
+            .and_then(|u| crate::ble_hid::parse_hid_uevent(&u))
+            .map_or((0, 0), |u| (u.vid, u.pid));
+        let patched = crate::fringe_hid::apply_descriptor_quirks(vid, pid, &desc);
+        Ok(super::FeatureLayout::from_descriptor(&patched, (col as usize).saturating_sub(1)))
     }
 
     fn set_feature(&self, buf: &[u8]) -> Result<()> {
@@ -1133,5 +1147,43 @@ mod tests {
             }
             Err(e) => println!("enumerate() failed: {e}"),
         }
+    }
+
+    #[test]
+    fn enumerate_candidates_applies_spacemouse_rel_to_abs_quirk() -> Result<()> {
+        let base = std::env::temp_dir().join(format!("neuron_hidraw_quirk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let hidraw_root = base.join("hidraw");
+        let ps_root = base.join("power_supply");
+        std::fs::create_dir_all(hidraw_root.join("hidraw0/device"))?;
+        std::fs::create_dir_all(&ps_root)?;
+        std::fs::write(
+            hidraw_root.join("hidraw0/device/uevent"),
+            "HID_ID=0003:0000046D:0000C626\nHID_NAME=3Dconnexion SpaceNavigator\nHID_UNIQ=SN001\n",
+        )?;
+        let desc: Vec<u8> = vec![
+            0x05, 0x01, 0x09, 0x08, 0xA1, 0x01, 0xA1, 0x00, 0x85, 0x01,
+            0x16, 0xA2, 0xFE, 0x26, 0x5E, 0x01, 0x36, 0x88, 0xFA, 0x46, 0x78, 0x05, 0x55, 0x0C, 0x65, 0x11,
+            0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x75, 0x10, 0x95, 0x03, 0x81, 0x06,
+            0xC0, 0xA1, 0x00, 0x85, 0x02,
+            0x09, 0x33, 0x09, 0x34, 0x09, 0x35, 0x75, 0x10, 0x95, 0x03, 0x81, 0x06,
+            0xC0, 0xC0,
+        ];
+        std::fs::write(hidraw_root.join("hidraw0/device/report_descriptor"), &desc)?;
+
+        let candidates = enumerate_candidates_in(&hidraw_root, &ps_root)?;
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(candidates.len(), 1);
+        let map = candidates[0].report_map.as_ref();
+        assert!(map.is_some());
+        if let Some(m) = map {
+            let id1 = m
+                .fields
+                .get(&(crate::transport::hid_schema::ReportKind::Input, 1))
+                .map_or(&[][..], Vec::as_slice);
+            assert_eq!(id1.len(), 3);
+            assert!(id1.iter().all(|f| !f.relative));
+        }
+        Ok(())
     }
 }

@@ -714,7 +714,7 @@ impl Transport for WinHid {
         // Windows queues input reports per open handle, from the moment it opens. Open the reply
         // handle before the request goes out, or a fast reply lands before it exists and is lost.
         // Without it a request has no reply path, so a failure is returned before anything is written.
-        if !self.read_preopened.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        if self.input_len > 0 && !self.read_preopened.swap(true, std::sync::atomic::Ordering::Relaxed) {
             if let Err(e) = self.read_handle() {
                 self.read_preopened.store(false, std::sync::atomic::Ordering::Relaxed);
                 return Err(e);
