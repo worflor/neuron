@@ -1143,6 +1143,157 @@ pub enum HidReportOp {
     Feature,
 }
 
+/// Platform-neutral representation of a Windows `HIDP_LINK_COLLECTION_NODE` used to synthesize a
+/// full [`CompiledReportMap`] when the OS exposes preparsed HID caps instead of raw descriptor bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreparsedLinkNode {
+    pub usage_page: u16,
+    pub usage: u16,
+    pub parent: u16,
+    pub collection_type: u8,
+    pub is_alias: bool,
+}
+
+/// Platform-neutral representation of one placed Windows `HIDP_VALUE_CAPS` / `HIDP_BUTTON_CAPS` field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreparsedField {
+    pub kind: ReportKind,
+    pub report_id: u8,
+    pub usage_page: u16,
+    pub usage: u16,
+    pub bit_offset: u32,
+    pub bit_size: u8,
+    pub logical_min: i64,
+    pub logical_max: i64,
+    pub physical_min: i64,
+    pub physical_max: i64,
+    pub unit_exponent: i8,
+    pub unit: u32,
+    pub bit_field: u16,
+    pub link_collection: u16,
+}
+
+impl CompiledReportMap {
+    /// Synthesize a [`CompiledReportMap`] from Windows `HidP_*` link-collection nodes and placed
+    /// value/button fields, producing the exact same schema representation as [`Self::from_descriptor`].
+    #[must_use]
+    pub fn from_preparsed_records(
+        links: &[PreparsedLinkNode],
+        fields: &[PreparsedField],
+    ) -> Self {
+        let mut map = Self::default();
+        let mut max_bits: BTreeMap<(ReportKind, u8), u32> = BTreeMap::new();
+        let mut vendor_pipes_map: BTreeMap<(u16, u8), (u16, u16, u16)> = BTreeMap::new();
+
+        for f in fields {
+            if f.bit_size == 0 || f.bit_size > 32 {
+                continue;
+            }
+            let mut parent_usage = (0u16, 0u16);
+            let mut top_usage = (0u16, 0u16);
+            let mut collection_type = 0u8;
+            if let Some(node) = links.get(usize::from(f.link_collection)) {
+                parent_usage = (node.usage_page, node.usage);
+                collection_type = node.collection_type;
+                let mut cur_idx = usize::from(f.link_collection);
+                for _ in 0..links.len().min(64) {
+                    let Some(cur) = links.get(cur_idx) else { break };
+                    if cur.collection_type == 0x01 {
+                        top_usage = (cur.usage_page, cur.usage);
+                    }
+                    let next = usize::from(cur.parent);
+                    if next == cur_idx || (cur_idx == 0 && next == 0) {
+                        break;
+                    }
+                    cur_idx = next;
+                }
+                if top_usage == (0, 0) {
+                    if let Some(root) = links.first() {
+                        top_usage = (root.usage_page, root.usage);
+                    }
+                }
+            }
+
+            if f.report_id != 0 {
+                map.uses_report_ids = true;
+                map.kind_uses_ids[f.kind as usize] = true;
+            }
+            let end_bit = f.bit_offset.saturating_add(u32::from(f.bit_size));
+            let entry = max_bits.entry((f.kind, f.report_id)).or_insert(0);
+            if end_bit > *entry {
+                *entry = end_bit;
+            }
+
+            let bf = BitField {
+                kind: f.kind,
+                report_id: f.report_id,
+                bit_offset: f.bit_offset,
+                bit_size: f.bit_size,
+                usage_page: f.usage_page,
+                usage: f.usage,
+                top_usage,
+                parent_usage,
+                collection_type,
+                logical_min: f.logical_min,
+                logical_max: f.logical_max,
+                physical_min: f.physical_min,
+                physical_max: f.physical_max,
+                unit_exponent: f.unit_exponent,
+                unit: f.unit,
+                signed: f.logical_min < 0,
+                variable: (f.bit_field & 0x02) != 0,
+                relative: (f.bit_field & 0x04) != 0,
+                null_state: (f.bit_field & 0x40) != 0,
+                constant: (f.bit_field & 0x01) != 0,
+            };
+            map.fields.entry((f.kind, f.report_id)).or_default().push(bf);
+        }
+
+        for ((kind, rid), bits) in max_bits {
+            let bytes = bits.div_ceil(8).min(u32::from(u16::MAX)) as u16;
+            map.report_bytes.insert((kind, rid), bytes);
+        }
+
+        for ((kind, rid), list) in &mut map.fields {
+            list.sort_by_key(|f| (f.bit_offset, f.usage_page, f.usage));
+            if *kind == ReportKind::Input {
+                map.input_fields.insert(*rid, list.clone());
+            }
+            let bytes = map.report_bytes.get(&(*kind, *rid)).copied().unwrap_or(0);
+            for f in list.iter() {
+                let page = if f.usage_page >= 0xFF00 {
+                    Some(f.usage_page)
+                } else if f.top_usage.0 >= 0xFF00 {
+                    Some(f.top_usage.0)
+                } else {
+                    None
+                };
+                if let Some(vp) = page {
+                    let e = vendor_pipes_map.entry((vp, *rid)).or_insert((0, 0, 0));
+                    match kind {
+                        ReportKind::Input => e.0 = e.0.max(bytes),
+                        ReportKind::Output => e.1 = e.1.max(bytes),
+                        ReportKind::Feature => e.2 = e.2.max(bytes),
+                    }
+                }
+            }
+        }
+
+        for ((usage_page, report_id), (input_bytes, output_bytes, feature_bytes)) in vendor_pipes_map
+        {
+            map.vendor_pipes.push(VendorPipeFingerprint {
+                usage_page,
+                report_id,
+                input_bytes,
+                output_bytes,
+                feature_bytes,
+            });
+        }
+
+        map
+    }
+}
+
 /// Returns whether the current OS HID write layer expects a leading `0x00` Report ID byte
 /// ahead of unnumbered (`report_id == 0`) reports:
 /// - **Windows** (`WriteFile` / `HidD_SetFeature` / `hidapi`): `true` (byte 0 must be `0x00`).
@@ -1535,5 +1686,130 @@ mod tests {
         let mut tail = [0u8; 5];
         assert!(write_bits_le(&mut tail, 3, 32, 0xDEAD_BEEF));
         assert_eq!(extract_bits_le(&tail, 3, 32), Some(0xDEAD_BEEF));
+    }
+
+    #[test]
+    fn from_preparsed_records_synthesizes_telephony_ups_haptics_and_vendor_pipes() {
+        let tel_links = [PreparsedLinkNode {
+            usage_page: 0x0B,
+            usage: 0x05,
+            parent: 0,
+            collection_type: 0x01,
+            is_alias: false,
+        }];
+        let tel_fields = [
+            PreparsedField {
+                kind: ReportKind::Input,
+                report_id: 0x01,
+                usage_page: 0x0B,
+                usage: 0x20,
+                bit_offset: 0,
+                bit_size: 1,
+                logical_min: 0,
+                logical_max: 1,
+                physical_min: 0,
+                physical_max: 0,
+                unit_exponent: 0,
+                unit: 0,
+                bit_field: 0x02,
+                link_collection: 0,
+            },
+            PreparsedField {
+                kind: ReportKind::Input,
+                report_id: 0x01,
+                usage_page: 0x0B,
+                usage: 0x2F,
+                bit_offset: 1,
+                bit_size: 1,
+                logical_min: 0,
+                logical_max: 1,
+                physical_min: 0,
+                physical_max: 0,
+                unit_exponent: 0,
+                unit: 0,
+                bit_field: 0x02,
+                link_collection: 0,
+            },
+            PreparsedField {
+                kind: ReportKind::Output,
+                report_id: 0x01,
+                usage_page: 0x08,
+                usage: 0x09,
+                bit_offset: 0,
+                bit_size: 1,
+                logical_min: 0,
+                logical_max: 1,
+                physical_min: 0,
+                physical_max: 0,
+                unit_exponent: 0,
+                unit: 0,
+                bit_field: 0x02,
+                link_collection: 0,
+            },
+        ];
+        let tel_map = CompiledReportMap::from_preparsed_records(&tel_links, &tel_fields);
+        assert!(tel_map.uses_report_ids);
+        assert!(tel_map.kind_uses_report_ids(ReportKind::Input));
+        assert!(tel_map.kind_uses_report_ids(ReportKind::Output));
+        assert_eq!(tel_map.wire_report_len(ReportKind::Output, 0x01), Some(2));
+        let ctrl = crate::hid_telephony::HidTelephonyController::discover(&tel_map)
+            .expect("Windows HidP-synthesized Telephony map must parse cleanly");
+        let in_state = ctrl.decode_input(&[0x01, 0b0000_0011]);
+        assert_eq!(in_state.hook_switch, Some(true));
+        assert_eq!(in_state.phone_mute, Some(true));
+        let out_pkt = ctrl
+            .encode_leds(crate::hid_telephony::TelephonyLedState {
+                mute: true,
+                ..Default::default()
+            })
+            .expect("encode mute LED");
+        assert_eq!(out_pkt, vec![0x01, 0x01]);
+
+        let via_links = [PreparsedLinkNode {
+            usage_page: 0xFF60,
+            usage: 0x61,
+            parent: 0,
+            collection_type: 0x01,
+            is_alias: false,
+        }];
+        let via_fields = [
+            PreparsedField {
+                kind: ReportKind::Input,
+                report_id: 0,
+                usage_page: 0xFF60,
+                usage: 0x62,
+                bit_offset: 31 * 8,
+                bit_size: 8,
+                logical_min: 0,
+                logical_max: 255,
+                physical_min: 0,
+                physical_max: 0,
+                unit_exponent: 0,
+                unit: 0,
+                bit_field: 0x02,
+                link_collection: 0,
+            },
+            PreparsedField {
+                kind: ReportKind::Output,
+                report_id: 0,
+                usage_page: 0xFF60,
+                usage: 0x63,
+                bit_offset: 31 * 8,
+                bit_size: 8,
+                logical_min: 0,
+                logical_max: 255,
+                physical_min: 0,
+                physical_max: 0,
+                unit_exponent: 0,
+                unit: 0,
+                bit_field: 0x02,
+                link_collection: 0,
+            },
+        ];
+        let via_map = CompiledReportMap::from_preparsed_records(&via_links, &via_fields);
+        assert!(!via_map.uses_report_ids);
+        assert_eq!(via_map.vendor_pipes.len(), 1);
+        assert_eq!(via_map.vendor_pipes[0].input_bytes, 32);
+        assert_eq!(via_map.vendor_pipes[0].output_bytes, 32);
     }
 }
