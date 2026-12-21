@@ -294,6 +294,12 @@ note = "TUXEDO NB04 keyboard backlight driver (drivers/platform/x86/tuxedo/nb04/
 # razer_report framing, transport, timing
 # ------------------------------------------------------------------------------------------------
 
+[sources.razer-kraken-v4-pro-linux]
+url = "https://github.com/RGBLizard/razer-kraken-v4-pro-linux"
+license = "MIT"
+sha = "openrazer-issue-2965-2026-10-25"
+note = "USB HID captures and reference tool (docs/PROTOCOL.md, reference/krakenctl.py) for Kraken V4 Pro fw 1.6.3.0 (1532:0568 hub IF4, 1532:0567 wired IF5), reported in OpenRazer issue #2965."
+
 [[fact]]
 key = "razer/frame/report"
 dialect = "razer"
@@ -3409,4 +3415,58 @@ grade = "derived"
 evidence = [
   { kind = "source", src = "neuron", at = "crates/neuron-core/src/lamparray.rs", what = "take refuses while Dynamic Lighting is on" },
   { kind = "source", src = "neuron", at = "crates/neuron-core/src/registry.rs", what = "pair_lamp_arrays" },
+]
+
+[[fact]]
+key = "razer-audio/frame/kraken-v4-pro-haptics-checksum"
+dialect = "razer-audio"
+kind = "frame"
+layout = "64-byte Report ID 0x02: [0]=0x02, [2]=0x60, [6]=0x25, [7]=0x16, [8]=0x5F, [9]=0x80(hub)|0x00(wired), [10..62]=payload, [62]=(-sum(bytes[10..62])) & 0xFF"
+meaning = "Kraken V4 Pro Sensa HD haptics packet framing and two's-complement negative-sum checksum over payload bytes 10..61 (distinct from the XOR checksum used by general/RGB packets)."
+devices = ["0568", "0567"]
+grade = "single"
+evidence = [
+  { kind = "source", src = "razer-kraken-v4-pro-linux", at = "docs/PROTOCOL.md", what = "Kraken V4 Pro fw 1.6.3.0 USB IF4/IF5 64-byte Report ID 2 haptics framing and negative-sum checksum" },
+]
+
+[[fact]]
+key = "razer-audio/16/5f#sensa-haptics-set"
+dialect = "razer-audio"
+kind = "set"
+class = 0x16
+id = 0x5f
+layout = "8C 24 <1..4> (profile) | 8C 23 01 <hi> <lo> (custom Hz 40..250) | 8C 0C 01 01 <hi> <lo> (custom vol 0..100) | 8C 09 01 00 D8 00 43 (apply) | 8A 01 <on> <1..6> (intensity)"
+meaning = "Set Kraken V4 Pro Sensa HD haptics profile, custom frequency, custom bass volume, intensity/enable, and perception-volume apply command (sensa.rs)."
+devices = ["0568", "0567"]
+grade = "single"
+gate = "NEURON_SENSA_WRITE"
+evidence = [
+  { kind = "source", src = "razer-kraken-v4-pro-linux", at = "reference/krakenctl.py", what = "Kraken V4 Pro Sensa haptics set/apply/intensity commands verified on fw 1.6.3.0" },
+]
+
+[[fact]]
+key = "razer-audio/mode/kraken-v4-pro-sensa-get"
+dialect = "razer-audio"
+kind = "mode"
+layout = "8C A4 (profile) | 8C A3 (custom Hz) | 8C 8C 01 (custom vol) | 8C 89 (perception vol) | 8B (intensity/enable)"
+meaning = "Read Kraken V4 Pro Sensa HD haptics profile, custom frequency, custom bass volume, and intensity/enable state (sensa.rs)."
+devices = ["0568", "0567"]
+grade = "single"
+evidence = [
+  { kind = "source", src = "razer-kraken-v4-pro-linux", at = "reference/krakenctl.py", what = "Kraken V4 Pro Sensa haptics getter commands and reply offsets on fw 1.6.3.0" },
+]
+
+[[fact]]
+key = "razer-audio/0f/03#kraken-v4-pro-rgb"
+dialect = "razer-audio"
+kind = "frame"
+class = 0x0f
+id = 0x03
+layout = "02 00 60 00 00 00 21 0F 03 80 00 00 00 00 08 + 8x(R,G,B), [62]=XOR(bytes[0..62])"
+meaning = "Kraken V4 Pro 8-LED custom RGB frame stream (Driver mode 3, XOR checksum)."
+devices = ["0568", "0567"]
+grade = "single"
+gate = "NEURON_SENSA_WRITE"
+evidence = [
+  { kind = "source", src = "razer-kraken-v4-pro-linux", at = "docs/PROTOCOL.md", what = "Kraken V4 Pro class 0x0F id 0x03 8-LED custom RGB frame layout and XOR checksum" },
 ]

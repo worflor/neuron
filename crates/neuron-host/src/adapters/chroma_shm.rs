@@ -91,8 +91,8 @@ pub const RENDEZVOUS: [&str; 2] = [
 /// then UTF-16 device-instance strings), NOT pixels.
 pub const CONTROL_SECTION: &str = "96264859-7FDE-4DA1-A433-BB5109D17DB2";
 
-/// The object map — the canonical in-code source of truth. 35 objects: 4
-/// client-created, 22 server-created (14 sections + 6 events + 2 mutexes), 9
+/// The object map — the canonical in-code source of truth. 36 objects: 4
+/// client-created, 23 server-created (15 sections + 6 events + 2 mutexes), 9
 /// on-demand. Section sizes are EXACT — the game opens our mappings, so a wrong
 /// size corrupts its layout.
 pub const OBJECTS: &[Obj] = &[
@@ -111,6 +111,7 @@ pub const OBJECTS: &[Obj] = &[
     // ── server-created: sections. Sizes are EXACT: the game opens OUR mapping, so a
     //    wrong size corrupts its layout and it silently no-ops. Do not round these. ──
     Obj { guid: "96264859-7FDE-4DA1-A433-BB5109D17DB2", kind: Kind::Section(130804), origin: Origin::ServerCreated, note: "CONTROL / device roster: u32 count + UTF-16 device-instance strings" },
+    Obj { guid: "280F4D44-6AC8-4B21-9F33-EFD0548D76B4", kind: Kind::Section(3277608), origin: Origin::ServerCreated, note: "WYVRN SetEventName UTF-16LE event ring buffer (100 slots x 0x8008)" },
     Obj { guid: "735A64EB-02D2-498D-954E-23FC11A050A9", kind: Kind::Section(1637048), origin: Origin::ServerCreated, note: "large effect/stream buffer (~1.6 MB)" },
     Obj { guid: "74164FAD-E73C-4FA1-A9AA-70813315ED9C", kind: Kind::Section(40088), origin: Origin::ServerCreated, note: "device buffer — keyboard (device-type 0x01)" },
     Obj { guid: "E26206E3-F6C2-4E07-BA5C-6C214FD726D9", kind: Kind::Section(38808), origin: Origin::ServerCreated, note: "device buffer" },
@@ -1455,8 +1456,8 @@ pub mod server {
     const SERVER_ONLINE_EVENT: &str = "{A84AF9C8-EFE0-430D-871C-10DA760C2CCD}";
     /// The `SessionInfo` section the grant writes its {event-type, session-id} slots into.
     const SESSION_INFO: &str = "821AA2A2-8215-4A16-BE9D-7CD8CEBDC398";
-    /// The Chroma client DLL a game loads — the marker we scan processes for.
-    const CHROMA_CLIENT_DLL: &str = "rzchromasdk64.dll";
+    /// The Chroma/WYVRN client DLLs a game loads — markers we scan processes for.
+    const CHROMA_CLIENT_DLLS: &[&str] = &["rzchromasdk64.dll", "rzchromatic64.dll", "rzchromatic.dll"];
 
     /// A grant candidate must have completed client registration AND still carry the SDK
     /// module. Kept as a tiny pure predicate so fallback discovery's identity contract stays
@@ -1953,7 +1954,7 @@ pub mod server {
                         pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
                     let exe = String::from_utf16_lossy(&pe.szExeFile[..end]);
                     let registered = named_mutex_present(&rz_mutex_name(&exe));
-                    let module_loaded = registered && process_has_module(pid, CHROMA_CLIENT_DLL);
+                    let module_loaded = registered && CHROMA_CLIENT_DLLS.iter().any(|dll| process_has_module(pid, dll));
                     if client_identity_matches(registered, module_loaded) {
                         found = Some(pid);
                         break;
@@ -2482,8 +2483,8 @@ mod tests {
 
     #[test]
     fn object_map_matches_the_capture() {
-        // 35 total; no duplicate GUIDs; every GUID is a well-formed 36-char id.
-        assert_eq!(OBJECTS.len(), 35);
+        // 36 total; no duplicate GUIDs; every GUID is a well-formed 36-char id.
+        assert_eq!(OBJECTS.len(), 36);
         let mut seen = HashSet::new();
         for o in OBJECTS {
             assert!(seen.insert(o.guid), "duplicate GUID {}", o.guid);
@@ -2491,20 +2492,21 @@ mod tests {
             assert_eq!(o.guid.chars().filter(|c| *c == '-').count(), 4, "GUID {}", o.guid);
             assert_eq!(o.guid, o.guid.to_uppercase(), "GUID must be uppercase {}", o.guid);
         }
-        // Create-direction split: 4 client, 22 server, 9 on-demand.
+        // Create-direction split: 4 client, 23 server, 9 on-demand.
         let count = |orig| OBJECTS.iter().filter(|o| o.origin == orig).count();
         assert_eq!(count(Origin::ClientCreated), 4);
-        assert_eq!(count(Origin::ServerCreated), 22);
+        assert_eq!(count(Origin::ServerCreated), 23);
         assert_eq!(count(Origin::OnDemand), 9);
     }
 
     #[test]
-    fn server_side_is_14_sections_6_events_2_mutexes() {
+    fn server_side_is_15_sections_6_events_2_mutexes() {
         let secs = sections();
-        assert_eq!(secs.len(), 14, "14 server-created sections");
-        // sorted biggest-first: the 1.6 MB stream buffer, then control.
-        assert_eq!(secs[0], ("735A64EB-02D2-498D-954E-23FC11A050A9", 1637048));
-        assert_eq!(secs[1], (CONTROL_SECTION, 130804));
+        assert_eq!(secs.len(), 15, "15 server-created sections");
+        // sorted biggest-first: 3.28 MB WYVRN event ring, 1.6 MB stream buffer, then control.
+        assert_eq!(secs[0], ("280F4D44-6AC8-4B21-9F33-EFD0548D76B4", 3277608));
+        assert_eq!(secs[1], ("735A64EB-02D2-498D-954E-23FC11A050A9", 1637048));
+        assert_eq!(secs[2], (CONTROL_SECTION, 130804));
         let events = server_objects().filter(|o| o.kind == Kind::Event).count();
         let mutexes = server_objects().filter(|o| o.kind == Kind::Mutex).count();
         assert_eq!(events, 6, "6 server-created events (incl. the 2 rendezvous)");

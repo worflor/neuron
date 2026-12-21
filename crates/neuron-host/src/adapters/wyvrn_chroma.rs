@@ -1,0 +1,600 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+//! Binary codec and frame player for Razer `.chroma` animation files.
+//!
+//! Format verified against `razerofficial/CChromaEditor` (`Animation1D.cpp`,
+//! `Animation2D.cpp`, `ChromaSDKPlugin.cpp`) and `moeilijk/WyvrnChroma`:
+//!
+//! - 10-byte packed little-endian header:
+//!   - `[0..4]`: `version: i32` (must equal `1`)
+//!   - `[4]`: `device_type: u8` (`0` = 1D, `1` = 2D)
+//!   - `[5]`: `device: u8` (scoped to `device_type`)
+//!   - `[6..10]`: `frame_count: u32` (`> 0`)
+//! - `frame_count` sequential frames, each `4 + 4 * led_count` bytes:
+//!   - `[+0..+4]`: `duration: f32` LE in seconds (SDK clamps `< 0.033` to `0.033`)
+//!   - `[+4..]`: `led_count` × `u32` LE `COLORREF` (`0x00BBGGRR`)
+
+#![forbid(unsafe_code)]
+
+use std::fmt;
+
+use crate::api::SurfaceKind;
+use crate::arbiter::Rgb;
+
+/// Expected `.chroma` file format version (`ANIMATION_VERSION` in `CChromaEditor`).
+pub const CHROMA_ANIMATION_VERSION: i32 = 1;
+
+/// Header byte length (`i32` version + `u8` type + `u8` device + `u32` frame count).
+pub const CHROMA_HEADER_LEN: usize = 10;
+
+/// Minimum frame duration enforced by `ChromaSDKPlugin::OpenAnimationFromMemory` (~30 FPS).
+pub const MIN_FRAME_DURATION_SECS: f32 = 0.033;
+
+/// Defensive cap on frame count when decoding untrusted `.chroma` files (~5.5 min @ 30 FPS).
+pub const MAX_CHROMA_FRAMES: usize = 10_000;
+
+/// Defensive cap on `.chroma` file size (16 MiB).
+pub const MAX_CHROMA_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Device layout encoded inside a `.chroma` animation header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChromaDevice {
+    /// 1D (`type=0, dev=0`): 1 × 5 LEDs.
+    ChromaLink,
+    /// 1D (`type=0, dev=1`): 1 × 5 LEDs.
+    Headset,
+    /// 1D (`type=0, dev=2`): 1 × 15 LEDs.
+    Mousepad,
+    /// 2D (`type=1, dev=0`): 6 × 22 LEDs (132).
+    Keyboard,
+    /// 2D (`type=1, dev=1`): 4 × 5 LEDs (20).
+    Keypad,
+    /// 2D (`type=1, dev=2`): 9 × 7 LEDs (63).
+    Mouse,
+    /// 2D (`type=1, dev=3`): 8 × 24 LEDs (192).
+    KeyboardExtended,
+}
+
+impl ChromaDevice {
+    /// Decode `(device_type, device)` header bytes into a [`ChromaDevice`].
+    pub fn from_header_bytes(device_type: u8, device: u8) -> Option<Self> {
+        match (device_type, device) {
+            (0, 0) => Some(Self::ChromaLink),
+            (0, 1) => Some(Self::Headset),
+            (0, 2) => Some(Self::Mousepad),
+            (1, 0) => Some(Self::Keyboard),
+            (1, 1) => Some(Self::Keypad),
+            (1, 2) => Some(Self::Mouse),
+            (1, 3) => Some(Self::KeyboardExtended),
+            _ => None,
+        }
+    }
+
+    /// Encode this device back to `(device_type, device)` header bytes.
+    pub fn to_header_bytes(self) -> (u8, u8) {
+        match self {
+            Self::ChromaLink => (0, 0),
+            Self::Headset => (0, 1),
+            Self::Mousepad => (0, 2),
+            Self::Keyboard => (1, 0),
+            Self::Keypad => (1, 1),
+            Self::Mouse => (1, 2),
+            Self::KeyboardExtended => (1, 3),
+        }
+    }
+
+    /// Parse a device category name (case-insensitive) from `WYVRN.config` (`Stop_Category` or
+    /// effect filename suffix after the last `_`).
+    pub fn from_category_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "chromalink" => Some(Self::ChromaLink),
+            "headset" => Some(Self::Headset),
+            "mousepad" => Some(Self::Mousepad),
+            "keyboard" => Some(Self::Keyboard),
+            "keyboardextended" => Some(Self::KeyboardExtended),
+            "keypad" => Some(Self::Keypad),
+            "mouse" => Some(Self::Mouse),
+            _ => None,
+        }
+    }
+
+    /// Infer the WYVRN category key used for per-category idle/stop state (folds
+    /// `KeyboardExtended` into `Keyboard`, matching `WYVRN.config`'s 6 categories).
+    pub fn category(self) -> ChromaCategory {
+        match self {
+            Self::ChromaLink => ChromaCategory::ChromaLink,
+            Self::Headset => ChromaCategory::Headset,
+            Self::Mousepad => ChromaCategory::Mousepad,
+            Self::Keyboard | Self::KeyboardExtended => ChromaCategory::Keyboard,
+            Self::Keypad => ChromaCategory::Keypad,
+            Self::Mouse => ChromaCategory::Mouse,
+        }
+    }
+
+    /// Grid dimensions `(rows, cols)`. 1D devices report `(1, led_count)`.
+    pub fn dimensions(self) -> (usize, usize) {
+        match self {
+            Self::ChromaLink | Self::Headset => (1, 5),
+            Self::Mousepad => (1, 15),
+            Self::Keyboard => (6, 22),
+            Self::Keypad => (4, 5),
+            Self::Mouse => (9, 7),
+            Self::KeyboardExtended => (8, 24),
+        }
+    }
+
+    /// Total LED count per frame (`rows * cols`).
+    pub fn led_count(self) -> usize {
+        let (r, c) = self.dimensions();
+        r * c
+    }
+
+    /// True if this is a 2D matrix device.
+    pub fn is_2d(self) -> bool {
+        matches!(
+            self,
+            Self::Keyboard | Self::Keypad | Self::Mouse | Self::KeyboardExtended
+        )
+    }
+}
+
+/// The 6 device categories used by `WYVRN.config` (`Stop_Category`, per-category `Idle`, and
+/// per-category priority/push stacks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChromaCategory {
+    ChromaLink,
+    Headset,
+    Keyboard,
+    Keypad,
+    Mouse,
+    Mousepad,
+}
+
+impl ChromaCategory {
+    /// All 6 categories in canonical order.
+    pub const ALL: [Self; 6] = [
+        Self::ChromaLink,
+        Self::Headset,
+        Self::Keyboard,
+        Self::Keypad,
+        Self::Mouse,
+        Self::Mousepad,
+    ];
+
+    /// Parse a category string case-insensitively.
+    pub fn from_name(name: &str) -> Option<Self> {
+        ChromaDevice::from_category_name(name).map(ChromaDevice::category)
+    }
+
+    /// Infer category from a `Chroma_Effect` stem suffix after the last `_`.
+    pub fn from_effect_stem(stem: &str) -> Option<Self> {
+        let (_, suffix) = stem.rsplit_once('_')?;
+        Self::from_name(suffix)
+    }
+
+    /// Map to Neuron's [`SurfaceKind`].
+    pub fn to_surface_kind(self) -> SurfaceKind {
+        match self {
+            Self::ChromaLink => SurfaceKind::Generic,
+            Self::Headset => SurfaceKind::Headset,
+            Self::Keyboard => SurfaceKind::Keyboard,
+            Self::Keypad => SurfaceKind::Keypad,
+            Self::Mouse => SurfaceKind::Mouse,
+            Self::Mousepad => SurfaceKind::Mousepad,
+        }
+    }
+}
+
+/// Errors produced when decoding a `.chroma` binary stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChromaDecodeError {
+    TooLarge(usize),
+    TooShort { expected: usize, actual: usize },
+    UnsupportedVersion(i32),
+    UnknownDevice { device_type: u8, device: u8 },
+    InvalidFrameCount(u32),
+    TooManyFrames(usize),
+    LengthOverflow,
+}
+
+impl fmt::Display for ChromaDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge(n) => write!(f, ".chroma payload too large ({n} bytes)"),
+            Self::TooShort { expected, actual } => {
+                write!(f, ".chroma payload truncated: need {expected} bytes, got {actual}")
+            }
+            Self::UnsupportedVersion(v) => write!(f, "unsupported .chroma version {v} (expected 1)"),
+            Self::UnknownDevice { device_type, device } => {
+                write!(f, "unknown .chroma device ({device_type}, {device})")
+            }
+            Self::InvalidFrameCount(n) => write!(f, "invalid .chroma frame count ({n})"),
+            Self::TooManyFrames(n) => write!(f, ".chroma frame count {n} exceeds limit {MAX_CHROMA_FRAMES}"),
+            Self::LengthOverflow => write!(f, ".chroma frame byte length overflow"),
+        }
+    }
+}
+
+impl std::error::Error for ChromaDecodeError {}
+
+/// One decoded animation frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChromaFrame {
+    /// Duration in seconds (clamped to `>= MIN_FRAME_DURATION_SECS`).
+    pub duration_secs: f32,
+    /// Row-major (2D) or linear (1D) RGB pixels decoded from `COLORREF` (`0x00BBGGRR`).
+    pub colors: Vec<Rgb>,
+}
+
+/// A decoded `.chroma` animation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChromaAnimation {
+    pub device: ChromaDevice,
+    pub frames: Vec<ChromaFrame>,
+    /// Cumulative end timestamps (seconds) for fast frame lookup.
+    frame_ends: Vec<f32>,
+    total_duration_secs: f32,
+}
+
+impl ChromaAnimation {
+    /// Decode a `.chroma` binary buffer.
+    pub fn decode(bytes: &[u8]) -> Result<Self, ChromaDecodeError> {
+        if bytes.len() > MAX_CHROMA_FILE_BYTES {
+            return Err(ChromaDecodeError::TooLarge(bytes.len()));
+        }
+        if bytes.len() < CHROMA_HEADER_LEN {
+            return Err(ChromaDecodeError::TooShort {
+                expected: CHROMA_HEADER_LEN,
+                actual: bytes.len(),
+            });
+        }
+
+        let version = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if version != CHROMA_ANIMATION_VERSION {
+            return Err(ChromaDecodeError::UnsupportedVersion(version));
+        }
+
+        let device_type = bytes[4];
+        let device_sub = bytes[5];
+        let device = ChromaDevice::from_header_bytes(device_type, device_sub)
+            .ok_or(ChromaDecodeError::UnknownDevice { device_type, device: device_sub })?;
+
+        let raw_frames = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
+        if raw_frames == 0 {
+            return Err(ChromaDecodeError::InvalidFrameCount(raw_frames));
+        }
+        let frame_count = raw_frames as usize;
+        if frame_count > MAX_CHROMA_FRAMES {
+            return Err(ChromaDecodeError::TooManyFrames(frame_count));
+        }
+
+        let led_count = device.led_count();
+        let frame_bytes = led_count
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(4))
+            .ok_or(ChromaDecodeError::LengthOverflow)?;
+        let expected = frame_count
+            .checked_mul(frame_bytes)
+            .and_then(|n| n.checked_add(CHROMA_HEADER_LEN))
+            .ok_or(ChromaDecodeError::LengthOverflow)?;
+        if bytes.len() < expected {
+            return Err(ChromaDecodeError::TooShort { expected, actual: bytes.len() });
+        }
+
+        let mut frames = Vec::with_capacity(frame_count);
+        let mut frame_ends = Vec::with_capacity(frame_count);
+        let mut elapsed = 0.0_f32;
+        let mut cursor = CHROMA_HEADER_LEN;
+
+        for _ in 0..frame_count {
+            let raw_dur = f32::from_le_bytes([
+                bytes[cursor],
+                bytes[cursor + 1],
+                bytes[cursor + 2],
+                bytes[cursor + 3],
+            ]);
+            cursor += 4;
+            let duration_secs = if raw_dur.is_finite() && raw_dur >= MIN_FRAME_DURATION_SECS {
+                raw_dur
+            } else {
+                MIN_FRAME_DURATION_SECS
+            };
+            let mut colors = Vec::with_capacity(led_count);
+            for _ in 0..led_count {
+                let word = u32::from_le_bytes([
+                    bytes[cursor],
+                    bytes[cursor + 1],
+                    bytes[cursor + 2],
+                    bytes[cursor + 3],
+                ]);
+                cursor += 4;
+                colors.push(colorref_to_rgb(word));
+            }
+            elapsed += duration_secs;
+            frame_ends.push(elapsed);
+            frames.push(ChromaFrame { duration_secs, colors });
+        }
+
+        Ok(Self {
+            device,
+            frames,
+            frame_ends,
+            total_duration_secs: elapsed,
+        })
+    }
+
+    /// Construct an animation programmatically (useful for tests and synthetic fixtures).
+    pub fn from_frames(device: ChromaDevice, frames: Vec<ChromaFrame>) -> Option<Self> {
+        if frames.is_empty() || frames.len() > MAX_CHROMA_FRAMES {
+            return None;
+        }
+        let led_count = device.led_count();
+        let mut frame_ends = Vec::with_capacity(frames.len());
+        let mut elapsed = 0.0_f32;
+        for f in &frames {
+            if f.colors.len() != led_count {
+                return None;
+            }
+            let d = if f.duration_secs.is_finite() && f.duration_secs >= MIN_FRAME_DURATION_SECS {
+                f.duration_secs
+            } else {
+                MIN_FRAME_DURATION_SECS
+            };
+            elapsed += d;
+            frame_ends.push(elapsed);
+        }
+        Some(Self {
+            device,
+            frames,
+            frame_ends,
+            total_duration_secs: elapsed,
+        })
+    }
+
+    /// Encode back to the `.chroma` v1 binary format.
+    pub fn encode(&self) -> Vec<u8> {
+        let led_count = self.device.led_count();
+        let cap = CHROMA_HEADER_LEN + self.frames.len() * (4 + led_count * 4);
+        let mut out = Vec::with_capacity(cap);
+        out.extend_from_slice(&CHROMA_ANIMATION_VERSION.to_le_bytes());
+        let (dev_type, dev_sub) = self.device.to_header_bytes();
+        out.push(dev_type);
+        out.push(dev_sub);
+        out.extend_from_slice(&(self.frames.len() as u32).to_le_bytes());
+        for frame in &self.frames {
+            out.extend_from_slice(&frame.duration_secs.to_le_bytes());
+            for &c in &frame.colors {
+                out.extend_from_slice(&rgb_to_colorref(c).to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// Total duration of one pass in seconds.
+    pub fn total_duration_secs(&self) -> f32 {
+        self.total_duration_secs
+    }
+
+    /// Grid dimensions `(rows, cols)` of this animation.
+    pub fn dimensions(&self) -> (usize, usize) {
+        self.device.dimensions()
+    }
+
+    /// Return the frame index at `elapsed_secs` (matching `WyvrnChroma`'s `ChromaPlayer`).
+    pub fn frame_index_at(&self, elapsed_secs: f32, looping: bool) -> usize {
+        let count = self.frames.len();
+        if count <= 1 || !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
+            return 0;
+        }
+        if self.total_duration_secs <= 0.0 {
+            return if looping { 0 } else { count - 1 };
+        }
+        let t = if elapsed_secs >= self.total_duration_secs {
+            if !looping {
+                return count - 1;
+            }
+            elapsed_secs % self.total_duration_secs
+        } else {
+            elapsed_secs
+        };
+        // Binary search on cumulative frame end timestamps.
+        let idx = self.frame_ends.partition_point(|&end| end <= t);
+        idx.min(count - 1)
+    }
+
+    /// Whether a non-looping playback has finished at `elapsed_secs`.
+    pub fn is_finished(&self, elapsed_secs: f32, looping: bool) -> bool {
+        !looping && elapsed_secs >= self.total_duration_secs
+    }
+
+    /// Sample frame at `elapsed_secs`, resampled (if needed) to `(dst_rows, dst_cols)`.
+    pub fn sample_resampled(
+        &self,
+        elapsed_secs: f32,
+        looping: bool,
+        dst_rows: usize,
+        dst_cols: usize,
+    ) -> Vec<Rgb> {
+        let idx = self.frame_index_at(elapsed_secs, looping);
+        let frame = &self.frames[idx];
+        let (src_rows, src_cols) = self.device.dimensions();
+        resample_grid(&frame.colors, src_rows, src_cols, dst_rows, dst_cols)
+    }
+}
+
+/// Decode a Windows `COLORREF` (`0x00BBGGRR`, upper byte ignored) to [`Rgb`].
+#[inline]
+pub fn colorref_to_rgb(word: u32) -> Rgb {
+    Rgb((word & 0xFF) as u8, ((word >> 8) & 0xFF) as u8, ((word >> 16) & 0xFF) as u8)
+}
+
+/// Encode [`Rgb`] to a Windows `COLORREF` (`0x00BBGGRR`).
+#[inline]
+pub fn rgb_to_colorref(c: Rgb) -> u32 {
+    u32::from(c.0) | (u32::from(c.1) << 8) | (u32::from(c.2) << 16)
+}
+
+/// Nearest-neighbor 2D/1D grid resampling (`8×24 -> 6×22`, `1×15 -> 1×20`, etc.), matching
+/// `WyvrnChroma`'s `ChromaGrid` formula.
+pub fn resample_grid(
+    src: &[Rgb],
+    src_rows: usize,
+    src_cols: usize,
+    dst_rows: usize,
+    dst_cols: usize,
+) -> Vec<Rgb> {
+    let dst_len = dst_rows.saturating_mul(dst_cols);
+    if dst_len == 0 {
+        return Vec::new();
+    }
+    if src_rows == dst_rows && src_cols == dst_cols && src.len() == dst_len {
+        return src.to_vec();
+    }
+    if src.is_empty() || src_rows == 0 || src_cols == 0 {
+        return vec![Rgb(0, 0, 0); dst_len];
+    }
+
+    let mut out = Vec::with_capacity(dst_len);
+    for dr in 0..dst_rows {
+        let sr = nearest_axis(dr, dst_rows, src_rows);
+        for dc in 0..dst_cols {
+            let sc = nearest_axis(dc, dst_cols, src_cols);
+            let sidx = sr * src_cols + sc;
+            out.push(src.get(sidx).copied().unwrap_or(Rgb(0, 0, 0)));
+        }
+    }
+    out
+}
+
+#[inline]
+fn nearest_axis(dst_idx: usize, dst_extent: usize, src_extent: usize) -> usize {
+    if src_extent <= 1 || dst_extent <= 1 {
+        return 0;
+    }
+    let ratio = (dst_idx as f64) * ((src_extent - 1) as f64) / ((dst_extent - 1) as f64);
+    let rounded = ratio.round();
+    if rounded <= 0.0 {
+        0
+    } else {
+        (rounded as usize).min(src_extent - 1)
+    }
+}
+
+/// Linear RGB crossfade (`t = 0.0` → `from`, `t = 1.0` → `to`).
+pub fn blend_frames(from: &[Rgb], to: &[Rgb], t: f32) -> Vec<Rgb> {
+    let alpha = t.clamp(0.0, 1.0);
+    let inv = 1.0 - alpha;
+    let len = from.len().max(to.len());
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let a = from.get(i).copied().unwrap_or(Rgb(0, 0, 0));
+        let b = to.get(i).copied().unwrap_or(Rgb(0, 0, 0));
+        out.push(Rgb((f32::from(a.0) * inv + f32::from(b.0) * alpha).round() as u8, (f32::from(a.1) * inv + f32::from(b.1) * alpha).round() as u8, (f32::from(a.2) * inv + f32::from(b.2) * alpha).round() as u8));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_sample_file_sizes_match_all_seven_devices() {
+        let cases = [
+            (ChromaDevice::ChromaLink, 1usize, 34usize),
+            (ChromaDevice::Headset, 1, 34),
+            (ChromaDevice::Mousepad, 1, 74),
+            (ChromaDevice::Keyboard, 1, 542),
+            (ChromaDevice::Keypad, 1, 94),
+            (ChromaDevice::Mouse, 1, 266),
+            (ChromaDevice::KeyboardExtended, 300, 231_610),
+        ];
+        for (dev, frame_count, expected_bytes) in cases {
+            let frames = (0..frame_count)
+                .map(|i| ChromaFrame {
+                    duration_secs: if frame_count == 300 { 0.033 } else { 0.1 },
+                    colors: vec![
+                        Rgb((i & 0xFF) as u8, 0x40, 0x80);
+                        dev.led_count()
+                    ],
+                })
+                .collect();
+            let anim = ChromaAnimation::from_frames(dev, frames).unwrap();
+            let encoded = anim.encode();
+            assert_eq!(encoded.len(), expected_bytes, "size mismatch for {dev:?}");
+            let decoded = ChromaAnimation::decode(&encoded).unwrap();
+            assert_eq!(decoded.device, dev);
+            assert_eq!(decoded.frames.len(), frame_count);
+            assert_eq!(decoded.frames[0].colors[0], Rgb(0, 0x40, 0x80 ));
+        }
+    }
+
+    #[test]
+    fn colorref_decodes_bgr_and_ignores_high_byte() {
+        assert_eq!(colorref_to_rgb(0x00_33_22_11), Rgb(0x11, 0x22, 0x33 ));
+        assert_eq!(colorref_to_rgb(0x01_FF_80_10), Rgb(0x10, 0x80, 0xFF ));
+        assert_eq!(rgb_to_colorref(Rgb(0x11, 0x22, 0x33 )), 0x00_33_22_11);
+    }
+
+    #[test]
+    fn duration_below_30fps_clamps_to_033s() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&1_i32.to_le_bytes());
+        raw.push(0); // 1D
+        raw.push(0); // ChromaLink (5 LEDs)
+        raw.extend_from_slice(&1_u32.to_le_bytes());
+        raw.extend_from_slice(&0.001_f32.to_le_bytes());
+        for _ in 0..5 {
+            raw.extend_from_slice(&0x0000_00FF_u32.to_le_bytes());
+        }
+        let anim = ChromaAnimation::decode(&raw).unwrap();
+        assert!((anim.frames[0].duration_secs - MIN_FRAME_DURATION_SECS).abs() < 1e-6);
+    }
+
+    #[test]
+    fn playback_index_handles_oneshot_and_loop() {
+        let frames = vec![
+            ChromaFrame { duration_secs: 0.1, colors: vec![Rgb(0, 0, 0); 5] },
+            ChromaFrame { duration_secs: 0.2, colors: vec![Rgb(0, 0, 0); 5] },
+            ChromaFrame { duration_secs: 0.1, colors: vec![Rgb(0, 0, 0); 5] },
+        ];
+        let anim = ChromaAnimation::from_frames(ChromaDevice::ChromaLink, frames).unwrap();
+        assert_eq!(anim.frame_index_at(0.0, false), 0);
+        assert_eq!(anim.frame_index_at(0.05, false), 0);
+        assert_eq!(anim.frame_index_at(0.15, false), 1);
+        assert_eq!(anim.frame_index_at(0.35, false), 2);
+        assert_eq!(anim.frame_index_at(1.0, false), 2);
+        assert!(anim.is_finished(0.4, false));
+        assert!(!anim.is_finished(0.4, true));
+        assert_eq!(anim.frame_index_at(0.45, true), 0);
+        assert_eq!(anim.frame_index_at(0.55, true), 1);
+    }
+
+    #[test]
+    fn resample_8x24_to_6x22_preserves_corners() {
+        let mut src = vec![Rgb(0, 0, 0); 8 * 24];
+        src[0] = Rgb(255, 0, 0 );
+        src[23] = Rgb(0, 255, 0 );
+        src[7 * 24] = Rgb(0, 0, 255 );
+        src[7 * 24 + 23] = Rgb(255, 255, 255 );
+        let dst = resample_grid(&src, 8, 24, 6, 22);
+        assert_eq!(dst.len(), 6 * 22);
+        assert_eq!(dst[0], Rgb(255, 0, 0 ));
+        assert_eq!(dst[21], Rgb(0, 255, 0 ));
+        assert_eq!(dst[5 * 22], Rgb(0, 0, 255 ));
+        assert_eq!(dst[5 * 22 + 21], Rgb(255, 255, 255 ));
+    }
+
+    #[test]
+    fn rejects_bad_version_and_truncation() {
+        let mut raw = [0u8; 34];
+        raw[0..4].copy_from_slice(&2_i32.to_le_bytes());
+        assert_eq!(ChromaAnimation::decode(&raw), Err(ChromaDecodeError::UnsupportedVersion(2)));
+        assert!(matches!(
+            ChromaAnimation::decode(&raw[..8]),
+            Err(ChromaDecodeError::TooShort { expected: 10, actual: 8 })
+        ));
+    }
+}

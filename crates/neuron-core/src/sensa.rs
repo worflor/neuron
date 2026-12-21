@@ -1,0 +1,309 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+//! Razer Sensa HD Haptics HID protocol codecs (pure packet builders/parsers + write gate).
+//!
+//! Currently implements the **Razer Kraken V4 Pro** (`1532:0568` OLED hub on USB interface 4,
+//! `1532:0567` direct USB cable on USB interface 5, firmware `1.6.3.0`) verified against
+//! `RGBLizard/razer-kraken-v4-pro-linux` and OpenRazer issue `#2965`.
+//!
+//! All write commands are graded `single` in `protocol/ledger.toml` and stay gated behind
+//! `NEURON_SENSA_WRITE=1` until live-verified on physical hardware.
+
+#![forbid(unsafe_code)]
+
+/// Razer USB Vendor ID.
+pub const RAZER_VID: u16 = 0x1532;
+
+/// Kraken V4 Pro OLED hub + wireless headset (`interface 4`, target byte `0x80` for headset).
+pub const KRAKEN_V4_PRO_HUB_PID: u16 = 0x0568;
+
+/// Kraken V4 Pro wired USB headset (`interface 5`, target byte `0x00`).
+pub const KRAKEN_V4_PRO_WIRED_PID: u16 = 0x0567;
+
+/// Fixed HID report length (bytes) for Kraken V4 Pro Report ID `0x02`.
+pub const KRAKEN_REPORT_LEN: usize = 64;
+
+/// Environment variable gating unproven Sensa HID writes (see `protocol/ledger.toml`).
+pub const SENSA_WRITE_GATE_ENV: &str = "NEURON_SENSA_WRITE";
+
+/// True when `NEURON_SENSA_WRITE` is explicitly enabled (`"1"` or `"true"`).
+pub fn sensa_writes_enabled() -> bool {
+    std::env::var(SENSA_WRITE_GATE_ENV)
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Transport routing for Kraken V4 Pro packets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KrakenLink {
+    /// Wireless via OLED hub (`1532:0568`, interface 4, byte `[9] = 0x80`).
+    WirelessHub,
+    /// Direct USB cable (`1532:0567`, interface 5, byte `[9] = 0x00`).
+    WiredUsb,
+}
+
+impl KrakenLink {
+    /// Byte `[9]` routing target.
+    pub fn target_byte(self) -> u8 {
+        match self {
+            Self::WirelessHub => 0x80,
+            Self::WiredUsb => 0x00,
+        }
+    }
+}
+
+/// Kraken V4 Pro Sensa haptics profile presets (`8C 24 <n>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum KrakenHapticsProfile {
+    Controlled = 1,
+    Balanced = 2,
+    Dynamic = 3,
+    Custom = 4,
+}
+
+impl KrakenHapticsProfile {
+    pub fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::Controlled),
+            2 => Some(Self::Balanced),
+            3 => Some(Self::Dynamic),
+            4 => Some(Self::Custom),
+            _ => None,
+        }
+    }
+}
+
+/// Two's-complement negative sum checksum at byte `[62]` used by Kraken V4 Pro haptics packets
+/// (`0x8C` / `0x8A` / `0x8B`): `(-sum(report[10..62])) & 0xFF`.
+pub fn haptics_checksum(report: &[u8; KRAKEN_REPORT_LEN]) -> u8 {
+    let sum = report[10..62]
+        .iter()
+        .fold(0u8, |acc, &b| acc.wrapping_add(b));
+    0u8.wrapping_sub(sum)
+}
+
+/// XOR checksum at byte `[62]` over `report[0..62]` used by general & RGB frame packets.
+pub fn xor_checksum(report: &[u8; KRAKEN_REPORT_LEN]) -> u8 {
+    report[0..62].iter().fold(0u8, |acc, &b| acc ^ b)
+}
+
+fn build_haptics_packet(link: KrakenLink, payload: &[u8]) -> [u8; KRAKEN_REPORT_LEN] {
+    let mut pkt = [0u8; KRAKEN_REPORT_LEN];
+    pkt[0] = 0x02; // Report ID 2
+    pkt[1] = 0x00;
+    pkt[2] = 0x60;
+    pkt[6] = 0x25;
+    pkt[7] = 0x16;
+    pkt[8] = 0x5F;
+    pkt[9] = link.target_byte();
+    let copy_len = payload.len().min(52);
+    pkt[10..10 + copy_len].copy_from_slice(&payload[..copy_len]);
+    pkt[62] = haptics_checksum(&pkt);
+    pkt
+}
+
+/// Build `Get` haptics profile packet (`8C A4`).
+pub fn build_get_profile(link: KrakenLink) -> [u8; KRAKEN_REPORT_LEN] {
+    build_haptics_packet(link, &[0x8C, 0xA4])
+}
+
+/// Build `Set` haptics profile packet (`8C 24 <1..4>`).
+pub fn build_set_profile(link: KrakenLink, profile: KrakenHapticsProfile) -> [u8; KRAKEN_REPORT_LEN] {
+    build_haptics_packet(link, &[0x8C, 0x24, profile as u8])
+}
+
+/// Build `Get` custom frequency packet (`8C A3`).
+pub fn build_get_custom_frequency(link: KrakenLink) -> [u8; KRAKEN_REPORT_LEN] {
+    build_haptics_packet(link, &[0x8C, 0xA3])
+}
+
+/// Build `Set` custom frequency packet (`8C 23 01 <hi> <lo>`, clamped to `40..=250` Hz).
+pub fn build_set_custom_frequency(link: KrakenLink, hz: u16) -> [u8; KRAKEN_REPORT_LEN] {
+    let clamped = hz.clamp(40, 250);
+    let [hi, lo] = clamped.to_be_bytes();
+    build_haptics_packet(link, &[0x8C, 0x23, 0x01, hi, lo])
+}
+
+/// Build `Get` custom bass volume packet (`8C 8C 01`).
+pub fn build_get_custom_volume(link: KrakenLink) -> [u8; KRAKEN_REPORT_LEN] {
+    build_haptics_packet(link, &[0x8C, 0x8C, 0x01])
+}
+
+/// Build `Set` custom bass volume packet (`8C 0C 01 01 <hi> <lo>`, clamped to `0..=100`).
+pub fn build_set_custom_volume(link: KrakenLink, volume: u16) -> [u8; KRAKEN_REPORT_LEN] {
+    let clamped = volume.min(100);
+    let [hi, lo] = clamped.to_be_bytes();
+    build_haptics_packet(link, &[0x8C, 0x0C, 0x01, 0x01, hi, lo])
+}
+
+/// Build perception-volume "apply" packet (`8C 09 01 00 D8 00 43`).
+/// Must be sent after haptics parameter changes so sliders take effect.
+pub fn build_apply_haptics(link: KrakenLink) -> [u8; KRAKEN_REPORT_LEN] {
+    build_haptics_packet(link, &[0x8C, 0x09, 0x01, 0x00, 0xD8, 0x00, 0x43])
+}
+
+/// Build `Get` haptics intensity & enable state packet (`8B`).
+pub fn build_get_intensity(link: KrakenLink) -> [u8; KRAKEN_REPORT_LEN] {
+    build_haptics_packet(link, &[0x8B])
+}
+
+/// Build `Set` haptics enable & intensity packet (`8A 01 <on> <level>`).
+/// `level == 0` disables haptics (`8A 01 00 00`); `1..=6` enables at that intensity.
+pub fn build_set_intensity(link: KrakenLink, enabled: bool, level: u8) -> [u8; KRAKEN_REPORT_LEN] {
+    if !enabled || level == 0 {
+        build_haptics_packet(link, &[0x8A, 0x01, 0x00, 0x00])
+    } else {
+        build_haptics_packet(link, &[0x8A, 0x01, 0x01, level.clamp(1, 6)])
+    }
+}
+
+/// Build Kraken V4 Pro 8-LED custom RGB frame (`class 0x0F, id 0x03`, XOR checksum).
+pub fn build_rgb_frame(leds: &[[u8; 3]; 8]) -> [u8; KRAKEN_REPORT_LEN] {
+    let mut pkt = [0u8; KRAKEN_REPORT_LEN];
+    pkt[0] = 0x02;
+    pkt[2] = 0x60;
+    pkt[6] = 0x21;
+    pkt[7] = 0x0F;
+    pkt[8] = 0x03;
+    pkt[9] = 0x80;
+    pkt[14] = 0x08;
+    for (i, rgb) in leds.iter().enumerate() {
+        let base = 15 + i * 3;
+        pkt[base] = rgb[0];
+        pkt[base + 1] = rgb[1];
+        pkt[base + 2] = rgb[2];
+    }
+    pkt[62] = xor_checksum(&pkt);
+    pkt
+}
+
+/// Parse a `0x8C` reply for `Get` profile (`8C A4`), verifying checksum.
+pub fn parse_profile_reply(reply: &[u8; KRAKEN_REPORT_LEN]) -> Option<KrakenHapticsProfile> {
+    if reply[0] != 0x02 || reply[10] != 0x8C || reply[11] != 0x01 || reply[12] != 0xA4 {
+        return None;
+    }
+    if reply[62] != haptics_checksum(reply) {
+        return None;
+    }
+    KrakenHapticsProfile::from_byte(reply[13])
+}
+
+/// Parse a `0x8B` reply for `Get` intensity & enable state, returning `(enabled, level)`.
+pub fn parse_intensity_reply(reply: &[u8; KRAKEN_REPORT_LEN]) -> Option<(bool, u8)> {
+    if reply[0] != 0x02 || reply[10] != 0x8B || reply[11] != 0x01 {
+        return None;
+    }
+    if reply[62] != haptics_checksum(reply) {
+        return None;
+    }
+    Some((reply[13] != 0, reply[14]))
+}
+
+/// Convert a normalized WYVRN wideband haptic sample `(amplitude 0..1, frequency_hz)` into a
+/// gated sequence of Kraken V4 Pro HID packets (custom profile + frequency + volume + intensity +
+/// apply). Returns `None` if `NEURON_SENSA_WRITE` is not enabled.
+pub fn build_gated_wideband_update(
+    link: KrakenLink,
+    amplitude: f32,
+    frequency_hz: f32,
+) -> Option<Vec<[u8; KRAKEN_REPORT_LEN]>> {
+    if !sensa_writes_enabled() {
+        return None;
+    }
+    Some(build_wideband_update_unchecked(link, amplitude, frequency_hz))
+}
+
+/// Pure packet sequence builder for a wideband haptic sample (testable without env vars).
+pub fn build_wideband_update_unchecked(
+    link: KrakenLink,
+    amplitude: f32,
+    frequency_hz: f32,
+) -> Vec<[u8; KRAKEN_REPORT_LEN]> {
+    let amp = amplitude.clamp(0.0, 1.0);
+    if amp <= 0.01 {
+        return vec![
+            build_set_intensity(link, false, 0),
+            build_apply_haptics(link),
+        ];
+    }
+    let hz = if frequency_hz.is_finite() && frequency_hz > 0.0 {
+        frequency_hz.round() as u16
+    } else {
+        100
+    };
+    let vol = (amp * 100.0).round() as u16;
+    let level = ((amp * 6.0).ceil() as u8).clamp(1, 6);
+    vec![
+        build_set_profile(link, KrakenHapticsProfile::Custom),
+        build_set_custom_frequency(link, hz),
+        build_set_custom_volume(link, vol),
+        build_set_intensity(link, true, level),
+        build_apply_haptics(link),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn haptics_checksum_is_negative_sum_over_bytes_10_to_61() {
+        let pkt = build_apply_haptics(KrakenLink::WirelessHub);
+        assert_eq!(pkt[0], 0x02);
+        assert_eq!(pkt[6], 0x25);
+        assert_eq!(pkt[7], 0x16);
+        assert_eq!(pkt[8], 0x5F);
+        assert_eq!(pkt[9], 0x80);
+        assert_eq!(&pkt[10..17], &[0x8C, 0x09, 0x01, 0x00, 0xD8, 0x00, 0x43]);
+        // Sum of [0x8C, 0x09, 0x01, 0x00, 0xD8, 0x00, 0x43] = 0x1B1 -> low byte 0xB1 -> -0xB1 = 0x4F.
+        assert_eq!(pkt[62], 0x4F);
+    }
+
+    #[test]
+    fn wired_vs_hub_routing_and_clamping() {
+        let p_freq = build_set_custom_frequency(KrakenLink::WiredUsb, 500);
+        assert_eq!(p_freq[9], 0x00);
+        assert_eq!(&p_freq[10..15], &[0x8C, 0x23, 0x01, 0x00, 0xFA]); // 250 Hz clamped
+        assert_eq!(p_freq[62], haptics_checksum(&p_freq));
+
+        let p_vol = build_set_custom_volume(KrakenLink::WirelessHub, 150);
+        assert_eq!(&p_vol[10..16], &[0x8C, 0x0C, 0x01, 0x01, 0x00, 0x64]); // 100 clamped
+
+        let p_off = build_set_intensity(KrakenLink::WirelessHub, false, 4);
+        assert_eq!(&p_off[10..14], &[0x8A, 0x01, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn rgb_frame_uses_xor_checksum() {
+        let leds = [[255, 0, 128]; 8];
+        let pkt = build_rgb_frame(&leds);
+        assert_eq!(pkt[7], 0x0F);
+        assert_eq!(pkt[8], 0x03);
+        assert_eq!(pkt[14], 0x08);
+        assert_eq!(&pkt[15..18], &[255, 0, 128]);
+        assert_eq!(pkt[62], xor_checksum(&pkt));
+    }
+
+    #[test]
+    fn parses_profile_and_intensity_replies() {
+        let mut rep = [0u8; KRAKEN_REPORT_LEN];
+        rep[0] = 0x02;
+        rep[10] = 0x8C;
+        rep[11] = 0x01;
+        rep[12] = 0xA4;
+        rep[13] = 4;
+        rep[62] = haptics_checksum(&rep);
+        assert_eq!(parse_profile_reply(&rep), Some(KrakenHapticsProfile::Custom));
+
+        let mut rep2 = [0u8; KRAKEN_REPORT_LEN];
+        rep2[0] = 0x02;
+        rep2[10] = 0x8B;
+        rep2[11] = 0x01;
+        rep2[13] = 1;
+        rep2[14] = 5;
+        rep2[62] = haptics_checksum(&rep2);
+        assert_eq!(parse_intensity_reply(&rep2), Some((true, 5)));
+    }
+}

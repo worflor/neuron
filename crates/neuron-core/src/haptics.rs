@@ -131,6 +131,59 @@ pub fn devices() -> Vec<String> {
     out
 }
 
+
+/// Wideband Sensa HD haptic command (frequency + amplitude + transient impulse) for non-gamepad
+/// actuators such as headsets (Kraken V4 Pro) and haptic cushions (Freyja).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WidebandHaptic {
+    pub amplitude: f32,
+    pub frequency_hz: f32,
+    pub transient: f32,
+}
+
+impl WidebandHaptic {
+    pub const OFF: Self = Self { amplitude: 0.0, frequency_hz: 0.0, transient: 0.0 };
+}
+
+/// Platform backend for wideband Sensa HD haptic actuators (not restricted to `analog::sticks()`).
+pub trait WidebandSink: Send + Sync {
+    fn owns_wideband(&self, device: &str) -> bool;
+    fn set_wideband(&self, device: &str, sample: WidebandHaptic) -> bool;
+    fn wideband_devices(&self) -> Vec<String>;
+}
+
+static WIDEBAND_SINKS: Mutex<Vec<Box<dyn WidebandSink>>> = Mutex::new(Vec::new());
+
+/// Register a wideband Sensa HD haptics backend.
+pub fn register_wideband(sink: Box<dyn WidebandSink>) {
+    WIDEBAND_SINKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(sink);
+}
+
+/// Drive a wideband Sensa actuator on `device`. Returns `false` if no wideband sink owns it.
+pub fn set_wideband(device: &str, sample: WidebandHaptic) -> bool {
+    WIDEBAND_SINKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .fold(false, |owned, s| s.set_wideband(device, sample) | owned)
+}
+
+/// Enumerate all connected wideband Sensa haptic devices across registered backends.
+#[must_use]
+pub fn wideband_devices() -> Vec<String> {
+    let mut out = Vec::new();
+    let sinks = WIDEBAND_SINKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for s in sinks.iter() {
+        out.extend(s.wideband_devices());
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

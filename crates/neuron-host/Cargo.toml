@@ -67,6 +67,10 @@ name = "neuron-chroma-broker"
 path = "src/bin/chroma_broker.rs"
 required-features = ["bridge"]
 
+[[bin]]
+name = "wyvrn-mock"
+path = "src/bin/wyvrn_mock.rs"
+
 [dev-dependencies]
 proptest = "1"
 static_assertions = "1.1"
