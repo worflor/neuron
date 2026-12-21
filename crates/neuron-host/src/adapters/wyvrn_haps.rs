@@ -1209,4 +1209,40 @@ mod tests {
         );
         mixer.prune(f64::NAN);
     }
+
+    #[test]
+    fn sample_body_frame_does_not_quadruple_count_all_target() {
+        let single_half = HapsFile::parse_json(
+            r#"{
+                "m_gain": 0.4,
+                "m_vibration": {
+                    "m_gain": 1, "m_maximum": 1,
+                    "m_melodies": [{"m_gain": 1, "m_notes": [{
+                        "m_gain": 1, "m_startingPoint": 0, "m_length": 1.0,
+                        "m_hapticEffect": { "m_amplitudeModulation": { "m_keyframes": [
+                            {"m_time": 0, "m_value": 1.0}, {"m_time": 1.0, "m_value": 1.0}
+                        ]}}
+                    }]}]
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut mixer = HapticMixer::new();
+        mixer.trigger(
+            "all_half",
+            "all_half",
+            single_half,
+            WyvrnPriority::Medium,
+            HapticMixing::Merge,
+            1,
+            vec![HapticTargeting { target: HapticTarget::All, ..Default::default() }],
+            0.0,
+        );
+        let frame = mixer.sample_body_frame(0.5);
+        assert!(
+            (0.30..=0.41).contains(&frame.left.amplitude),
+            "All target must be counted once (expected ~0.4, got {})",
+            frame.left.amplitude
+        );
+    }
 }

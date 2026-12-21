@@ -863,4 +863,27 @@ mod tests {
         project_grid_into(&kb, 6, 22, 1, 1, &mut single);
         assert_eq!(single, vec![Rgb(180, 60, 240)]);
     }
+
+    mod chroma_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            #[test]
+            fn project_grid_into_never_panics_for_any_dimensions(
+                sr in 0usize..=16,
+                sc in 0usize..=24,
+                dr in 0usize..=16,
+                dc in 0usize..=24,
+                fill in any::<(u8, u8, u8)>(),
+            ) {
+                let src = vec![Rgb(fill.0, fill.1, fill.2); sr * sc];
+                let mut out = Vec::new();
+                project_grid_into(&src, sr, sc, dr, dc, &mut out);
+                prop_assert_eq!(out.len(), dr * dc);
+            }
+        }
+    }
 }

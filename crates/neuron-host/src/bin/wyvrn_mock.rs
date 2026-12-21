@@ -508,3 +508,11 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn wyvrn_mock_demo_passes_end_to_end() {
+        assert!(super::run_demo().is_ok());
+    }
+}

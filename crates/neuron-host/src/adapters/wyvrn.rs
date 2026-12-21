@@ -2146,8 +2146,10 @@ impl HapticCatalog {
         if normalized.starts_with('/') || normalized.contains(':') {
             return Err(ZipImportError::PathTraversal(normalized));
         }
-        let stripped = if normalized.len() >= 14
-            && normalized[..14].eq_ignore_ascii_case("hapticfolders/")
+        let stripped = if normalized
+            .as_bytes()
+            .get(..14)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"hapticfolders/"))
         {
             &normalized[14..]
         } else {
@@ -3627,5 +3629,56 @@ mod tests {
         let evil = format!("v1;play;{}}}", ";{".repeat(2047));
         let cmd = WyvrnWireCommand::parse(&evil);
         assert!(cmd.is_some());
+    }
+
+    mod wyvrn_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            #[test]
+            fn compiled_regex_never_panics_or_hangs_on_arbitrary_patterns(
+                pat in ".*",
+                text in ".*",
+            ) {
+                if let Some(re) = CompiledRegex::compile(&pat) {
+                    let _ = re.is_match(&text);
+                }
+            }
+
+            #[test]
+            fn wire_parse_and_archive_sanitizer_never_panic(raw in ".*") {
+                let _ = WyvrnWireCommand::parse(&raw);
+                if let Ok(Some(rel)) = HapticCatalog::sanitize_archive_entry_path(&raw) {
+                    for comp in rel.components() {
+                        assert!(matches!(comp, std::path::Component::Normal(_)));
+                    }
+                }
+            }
+
+            #[test]
+            fn ring_reader_poll_slots_survives_arbitrary_deltas_and_torn_reads(
+                ops in prop::collection::vec((1u32..=250u32, 0u8..=3u8), 1..40),
+            ) {
+                let mut reader = EventRingReader::from_zero();
+                let mut head: u32 = 0;
+                for (step, kind) in ops {
+                    head = head.wrapping_add(step);
+                    if head == 0 {
+                        head = 1;
+                    }
+                    let _ = reader.poll_slots(head, |seq| match kind {
+                        0 => SlotRead::Ok(format!("v1;play;E{seq}")),
+                        1 => SlotRead::Empty,
+                        2 => SlotRead::Torn,
+                        _ => SlotRead::Lapped,
+                    });
+                }
+                // Idle poll after arbitrary churn must never panic.
+                let _ = reader.poll_slots(head, |_| SlotRead::Empty);
+            }
+        }
     }
 }
