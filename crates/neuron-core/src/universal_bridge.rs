@@ -10,7 +10,7 @@
 //! SpaceMouse 6-DoF buttons/axes, Plover steno chords, OpenTrack head/gaze transitions, Surface
 //! Dial rotation/press, HID Sensor presence/ambient thresholds, and Hall-Effect analog edges —
 //! projects deterministically onto [`Trigger::Input`] on dedicated synthetic usage pages
-//! (`0xFF80..=0xFF87`), so every existing `Rule`, `HyperShift` layer, macro, and `Action` works
+//! (`0xFF80..=0xFF88`), so every existing `Rule`, `HyperShift` layer, macro, and `Action` works
 //! uniformly across all hardware.
 
 use std::net::UdpSocket;
@@ -84,7 +84,7 @@ pub fn project_to_triggers(
         }
         UniversalInputEvent::StreamDeck(sd) => match sd {
             StreamDeckInput::Keys(keys) => {
-                for (i, &pressed) in keys.iter().enumerate() {
+                for (i, &pressed) in keys.iter().take(256).enumerate() {
                     if pressed {
                         out.push(Trigger::Input {
                             page: PAGE_STREAMDECK,
@@ -95,7 +95,7 @@ pub fn project_to_triggers(
                 }
             }
             StreamDeckInput::DialPush(dials) => {
-                for (i, &pressed) in dials.iter().enumerate() {
+                for (i, &pressed) in dials.iter().take(256).enumerate() {
                     if pressed {
                         out.push(Trigger::Input {
                             page: PAGE_STREAMDECK,
@@ -106,7 +106,7 @@ pub fn project_to_triggers(
                 }
             }
             StreamDeckInput::DialTurn(deltas) => {
-                for (i, &delta) in deltas.iter().enumerate() {
+                for (i, &delta) in deltas.iter().take(256).enumerate() {
                     if delta > 0 {
                         out.push(Trigger::Input {
                             page: PAGE_STREAMDECK,

@@ -9,7 +9,7 @@
 //! Verified against the Launchpad X Programmer's Reference Manual, MIDI Fighter Twister User
 //! Guide, Behringer X-Touch Mini Quick Start Guide, and Korg nanoKONTROL2 MIDI Implementation Rev 1.00.
 
-/// Maximum SysEx payload bytes buffered before dropping an unterminated/oversized SysEx stream.
+/// Maximum total SysEx bytes buffered (including `0xF0` and `0xF7` framing) before dropping.
 pub const MAX_SYSEX_LEN: usize = 4096;
 
 /// Decoded MIDI 1.0 message (0-indexed channels `0..=15` matching wire status nibbles).
@@ -85,6 +85,10 @@ impl MidiStreamParser {
         }
 
         if b == 0xF7 {
+            // 0xF7 (EOX) is System Common and must cancel Running Status even when orphaned.
+            self.running_status = 0;
+            self.data_len = 0;
+            self.expected_data = 0;
             if self.in_sysex {
                 self.in_sysex = false;
                 if !self.sysex_overflow && self.sysex_buf.len() < MAX_SYSEX_LEN {
@@ -105,13 +109,9 @@ impl MidiStreamParser {
             self.data_len = 0;
 
             if b >= 0xF0 {
-                // System Common cancels running status.
+                // System Common cancels running status; data bytes are ignored until next status.
                 self.running_status = 0;
-                self.expected_data = match b {
-                    0xF1 | 0xF3 => 1,
-                    0xF2 => 2,
-                    _ => 0,
-                };
+                self.expected_data = 0;
             } else {
                 self.running_status = b;
                 self.expected_data = match b & 0xF0 {

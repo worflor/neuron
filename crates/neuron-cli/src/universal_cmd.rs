@@ -12,8 +12,14 @@ use anyhow::Result;
 use clap::Subcommand;
 use serde::Serialize;
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use neuron::midi_transport;
+use neuron::opentrack::{self, OpenTrackTracker, OpenTrackTriggerConfig, OPENTRACK_DEFAULT_PORT};
 use neuron::router::{DescriptorProbeHint, UniversalDeviceRouter};
 use neuron::transport;
+use neuron::universal_bridge::{project_to_triggers, UniversalInputEvent};
 
 use crate::out;
 
@@ -23,6 +29,17 @@ pub enum UniversalCmd {
     List,
     /// Show all built-in universal & fringe peripheral protocol families supported by this build
     Protocols,
+    /// List connected OS-native USB-MIDI ports and inferred controller profiles
+    Midi,
+    /// Stream live OpenTrack UDP / raw MIDI events projected onto Neuron's Trigger::Input spine
+    Watch {
+        /// Optional loopback OpenTrack UDP port to listen on (0 disables)
+        #[arg(long, default_value_t = OPENTRACK_DEFAULT_PORT)]
+        opentrack_port: u16,
+        /// Stop cleanly after N seconds (0 = run until Ctrl-C)
+        #[arg(long, default_value_t = 0)]
+        duration_secs: u64,
+    },
 }
 
 #[derive(Serialize)]
@@ -71,6 +88,8 @@ pub fn run(action: UniversalCmd) -> Result<()> {
     match action {
         UniversalCmd::List => run_list(),
         UniversalCmd::Protocols => run_protocols(),
+        UniversalCmd::Midi => run_midi(),
+        UniversalCmd::Watch { opentrack_port, duration_secs } => run_watch(opentrack_port, duration_secs),
     }
 }
 
@@ -132,4 +151,110 @@ fn run_protocols() -> Result<()> {
 
 fn hint_label(h: &DescriptorProbeHint) -> String {
     format!("{h:?}")
+}
+
+#[derive(Serialize)]
+struct MidiPortRow {
+    id: String,
+    name: String,
+    direction: String,
+    profile: String,
+}
+
+fn run_midi() -> Result<()> {
+    let ports = midi_transport::enumerate_midi_ports()?;
+    let rows: Vec<MidiPortRow> = ports
+        .into_iter()
+        .map(|p| MidiPortRow {
+            id: p.id,
+            name: p.name,
+            direction: format!("{:?}", p.direction),
+            profile: format!("{:?}", p.profile),
+        })
+        .collect();
+    out::emit(&rows, || {
+        if rows.is_empty() {
+            println!("No OS-native MIDI ports discovered.");
+            return;
+        }
+        for r in &rows {
+            println!("{:<14} {:<8} {:<20} {}", r.id, r.direction, r.profile, r.name);
+        }
+    })
+}
+
+fn run_watch(opentrack_port: u16, duration_secs: u64) -> Result<()> {
+    let ot_sock = if opentrack_port > 0 {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), opentrack_port);
+        Some(opentrack::bind_listener(addr)?)
+    } else {
+        None
+    };
+    let mut ot_tracker = OpenTrackTracker::try_new(OpenTrackTriggerConfig::default())?;
+    let deadline = (duration_secs > 0).then(|| Instant::now() + Duration::from_secs(duration_secs));
+
+    if !out::json() {
+        println!(
+            "Watching universal peripheral streams (opentrack_udp={})...",
+            if opentrack_port > 0 { format!("127.0.0.1:{opentrack_port}") } else { "off".into() }
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    let mut midi_ports: Vec<(String, midi_transport::RawMidiPort)> = midi_transport::enumerate_midi_ports()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|info| {
+            let path = info.dev_path?;
+            let port = midi_transport::RawMidiPort::open(&path).ok()?;
+            Some((info.name, port))
+        })
+        .collect();
+
+    let mut buf = [0u8; 128];
+    loop {
+        if let Some(end) = deadline {
+            if Instant::now() >= end {
+                break;
+            }
+        }
+        if let Some(sock) = &ot_sock {
+            loop {
+                match sock.recv_from(&mut buf) {
+                    Ok((n, _)) => {
+                        if let Some(events) = ot_tracker.apply_packet(&buf[..n]) {
+                            for ev in events {
+                                for trig in project_to_triggers(&UniversalInputEvent::OpenTrack(ev), None) {
+                                    if out::json() {
+                                        out::print_json(&serde_json::to_value(&trig)?);
+                                    } else {
+                                        println!("opentrack -> {ev:?} => {}", trig.describe());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        for (name, port) in &mut midi_ports {
+            if let Ok(msgs) = port.poll_messages() {
+                for msg in msgs {
+                    for trig in project_to_triggers(&UniversalInputEvent::Midi(msg.clone()), None) {
+                        if out::json() {
+                            out::print_json(&serde_json::to_value(&trig)?);
+                        } else {
+                            println!("midi[{name}] -> {msg:?} => {}", trig.describe());
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
 }

@@ -23,20 +23,23 @@ pub fn sample_bilinear(
     u: f32,
     v: f32,
 ) -> [u8; 3] {
-    if src.is_empty() || src_rows == 0 || src_cols == 0 || src.len() < src_rows * src_cols {
+    let Some(expected) = src_rows.checked_mul(src_cols) else {
+        return [0, 0, 0];
+    };
+    if expected == 0 || src.len() < expected {
         return [0, 0, 0];
     }
-    let u_c = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.0 };
-    let v_c = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    let u_c = if u.is_finite() { f64::from(u).clamp(0.0, 1.0) } else { 0.0 };
+    let v_c = if v.is_finite() { f64::from(v).clamp(0.0, 1.0) } else { 0.0 };
 
-    let fx = u_c * ((src_cols - 1) as f32);
-    let fy = v_c * ((src_rows - 1) as f32);
+    let fx = u_c * ((src_cols - 1) as f64);
+    let fy = v_c * ((src_rows - 1) as f64);
     let x0 = (fx.floor() as usize).min(src_cols - 1);
     let y0 = (fy.floor() as usize).min(src_rows - 1);
     let x1 = (x0 + 1).min(src_cols - 1);
     let y1 = (y0 + 1).min(src_rows - 1);
-    let tx = fx - (x0 as f32);
-    let ty = fy - (y0 as f32);
+    let tx = fx - (x0 as f64);
+    let ty = fy - (y0 as f64);
 
     let c00 = src[y0 * src_cols + x0];
     let c10 = src[y0 * src_cols + x1];
@@ -45,8 +48,8 @@ pub fn sample_bilinear(
 
     let mut out = [0u8; 3];
     for ch in 0..3 {
-        let top = f32::from(c00[ch]) * (1.0 - tx) + f32::from(c10[ch]) * tx;
-        let bot = f32::from(c01[ch]) * (1.0 - tx) + f32::from(c11[ch]) * tx;
+        let top = f64::from(c00[ch]) * (1.0 - tx) + f64::from(c10[ch]) * tx;
+        let bot = f64::from(c01[ch]) * (1.0 - tx) + f64::from(c11[ch]) * tx;
         let val = top * (1.0 - ty) + bot * ty;
         out[ch] = val.round().clamp(0.0, 255.0) as u8;
     }
@@ -61,11 +64,14 @@ pub fn resample_canvas_to_zone(
     src_cols: usize,
     dst: &ZoneGeometry,
 ) -> Vec<[u8; 3]> {
-    if src.is_empty() || src_rows == 0 || src_cols == 0 || src.len() < src_rows * src_cols {
+    let Some(expected) = src_rows.checked_mul(src_cols) else {
+        return Vec::new();
+    };
+    if expected == 0 || src.len() < expected {
         return Vec::new();
     }
     match dst {
-        ZoneGeometry::Single => vec![mean_rgb(&src[..src_rows * src_cols])],
+        ZoneGeometry::Single => vec![mean_rgb(&src[..expected])],
         ZoneGeometry::Linear { count } => {
             let n = usize::from(*count);
             if n == 0 {
@@ -88,7 +94,8 @@ pub fn resample_canvas_to_zone(
             if r_cnt == 0 || c_cnt == 0 {
                 return Vec::new();
             }
-            let mut out = Vec::with_capacity(r_cnt * c_cnt);
+            let Some(total) = r_cnt.checked_mul(c_cnt) else { return Vec::new(); };
+            let mut out = Vec::with_capacity(total);
             for r in 0..r_cnt {
                 let v = if r_cnt == 1 {
                     0.5
@@ -110,13 +117,16 @@ pub fn resample_canvas_to_zone(
             positions_um,
             bounds_um,
         } => {
-            let bx = bounds_um.0.max(1) as f32;
-            let by = bounds_um.1.max(1) as f32;
+            if bounds_um.0 <= 0 || bounds_um.1 <= 0 {
+                return Vec::new();
+            }
+            let bx = f64::from(bounds_um.0);
+            let by = f64::from(bounds_um.1);
             positions_um
                 .iter()
                 .map(|&(x, y, _z)| {
-                    let u = ((x as f32) / bx).clamp(0.0, 1.0);
-                    let v = ((y as f32) / by).clamp(0.0, 1.0);
+                    let u = (f64::from(x) / bx).clamp(0.0, 1.0) as f32;
+                    let v = (f64::from(y) / by).clamp(0.0, 1.0) as f32;
                     sample_bilinear(src, src_rows, src_cols, u, v)
                 })
                 .collect()

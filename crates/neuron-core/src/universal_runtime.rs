@@ -161,9 +161,18 @@ impl UniversalRuntime {
         src_cols: usize,
     ) -> PaintReport {
         let mut report = PaintReport::default();
+        let Some(expected) = src_rows.checked_mul(src_cols) else {
+            return report;
+        };
+        if expected == 0 || src.len() < expected {
+            return report;
+        }
         for sink in &mut self.sinks {
             let geom = sink.geometry();
             let resampled = resample_canvas_to_zone(src, src_rows, src_cols, &geom);
+            if resampled.is_empty() {
+                continue;
+            }
             match sink.push_resampled(&resampled) {
                 Ok(()) => report.succeeded += 1,
                 Err(e) => report.failed.push((sink.label().to_string(), e.to_string())),

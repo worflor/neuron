@@ -216,7 +216,7 @@ pub const fn decode_event_byte(byte: u8) -> Option<TourBoxEvent> {
 /// replies so trailing `0x00` bytes are never misread as `Tall` button presses.
 #[must_use]
 pub fn decode_packet(buf: &[u8]) -> Vec<TourBoxEvent> {
-    if buf.is_empty() || buf.len() >= 20 {
+    if buf.is_empty() || (buf.len() >= 20 && buf[0] == 0x07) || buf.starts_with(b"<!") {
         return Vec::new();
     }
     buf.iter().filter_map(|&b| decode_event_byte(b)).collect()

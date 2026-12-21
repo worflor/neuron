@@ -116,21 +116,22 @@ pub fn decode_wooting_analog_v2(report: &[u8]) -> Vec<AnalogKeySample> {
     for chunk in report.chunks_exact(4) {
         let matrix_pos = chunk[0];
         let scancode_lo = chunk[1];
-        if scancode_lo == 0 {
-            break;
-        }
         let packed = chunk[2];
         let value_hi = chunk[3];
 
+        let scancode_hi = u16::from((packed >> 2) & 0x0F);
+        let scancode = (scancode_hi << 8) | u16::from(scancode_lo);
+        if scancode == 0 {
+            break;
+        }
         let row = (matrix_pos >> 5) & 0x07;
         let col = matrix_pos & 0x1F;
         let actuated = (packed & 0x01) != 0;
-        let scancode_hi = u16::from((packed >> 2) & 0x0F);
         let value_lo = u16::from((packed >> 6) & 0x03);
         let value_10bit = (u16::from(value_hi) << 2) | value_lo;
 
         out.push(AnalogKeySample {
-            scancode: (scancode_hi << 8) | u16::from(scancode_lo),
+            scancode,
             matrix_pos: Some((row, col)),
             travel: (f32::from(value_10bit) / 1023.0).clamp(0.0, 1.0),
             firmware_actuated: Some(actuated),
@@ -153,7 +154,8 @@ pub fn wooting_um_to_raw(um: u16) -> u16 {
 pub fn wooting_raw_to_um(raw: u16) -> Option<u16> {
     let delta = raw.checked_sub(16_384)?;
     let um = (u32::from(delta) * 1000 + 2048) / 4096;
-    u16::try_from(um).ok()
+    let um16 = u16::try_from(um).ok()?;
+    (um16 <= STANDARD_SWITCH_TRAVEL_UM).then_some(um16)
 }
 
 // ============================================================================
@@ -217,7 +219,12 @@ pub fn keychron_he_set_travel(
     pkt[6] = to_tenth_mm(tuning.rapid_trigger_release_um);
     pkt[7] = u8::from(entire);
     if !entire {
+        ensure!(
+            row_masks.iter().any(|&m| m != 0),
+            "Keychron HE per-key set_travel requires at least one non-zero row mask when entire=false"
+        );
         for (r, &mask) in row_masks.iter().enumerate() {
+            ensure!(mask <= 0x00FF_FFFF, "Keychron HE row_mask[{r}] exceeds 24 bits");
             let base = 8 + r * 3;
             let bytes = mask.to_le_bytes();
             pkt[base] = bytes[0];
@@ -335,7 +342,7 @@ impl AnalogSwitchTracker {
             } else {
                 0.0
             };
-            present.insert(s.scancode, t);
+            present.entry(s.scancode).and_modify(|prev| *prev = prev.max(t)).or_insert(t);
         }
 
         let mut events = Vec::new();
@@ -392,7 +399,7 @@ impl AnalogSwitchTracker {
                     pressed: st.pressed,
                 });
             }
-            if !st.pressed && travel == 0.0 {
+            if !st.pressed && travel <= 0.01 {
                 self.keys.remove(&code);
             }
         }

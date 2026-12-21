@@ -92,6 +92,10 @@ pub fn build_artnet_rgb_packets(
     physical: u8,
     pixels: &[[u8; 3]],
 ) -> Result<Vec<Vec<u8>>> {
+    ensure!(
+        start_port_address >= 1 && start_port_address <= 0x7FFF,
+        "Art-Net 4 Port-Address must be in 1..=32767 (got {start_port_address})"
+    );
     if pixels.is_empty() {
         return Ok(Vec::new());
     }
@@ -149,19 +153,37 @@ impl ArtNetBackend {
         if pixels.is_empty() {
             return Ok(0);
         }
+        let total_universes = pixels.len().div_ceil(ARTNET_RGB_PER_UNIVERSE);
+        ensure!(
+            usize::from(self.start_port_address) + total_universes - 1 <= 0x7FFF,
+            "Art-Net frame exceeds 15-bit Port-Address limit"
+        );
         let seq = self.next_seq();
         let packets = build_artnet_rgb_packets(self.start_port_address, seq, self.physical, pixels)?;
         let mut total = 0usize;
-        for pkt in &packets {
+        for (idx, pkt) in packets.iter().enumerate() {
             let sent = socket.send_to(pkt, self.addr)?;
             if sent != pkt.len() {
-                bail!("short Art-Net UDP send to {}: sent {sent} of {}", self.addr, pkt.len());
+                bail!(
+                    "short Art-Net UDP send to {} (universe {}/{}): sent {sent} of {}",
+                    self.addr,
+                    idx + 1,
+                    packets.len(),
+                    pkt.len()
+                );
             }
             total = total.saturating_add(sent);
         }
         if packets.len() > 1 {
             let sync = build_artsync_packet();
             let sent = socket.send_to(&sync, self.addr)?;
+            if sent != sync.len() {
+                bail!(
+                    "short Art-Net ArtSync UDP send to {}: sent {sent} of {}",
+                    self.addr,
+                    sync.len()
+                );
+            }
             total = total.saturating_add(sent);
         }
         Ok(total)

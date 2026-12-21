@@ -453,5 +453,6 @@ fn hall_effect_and_tourbox_fuzz_invariants() {
     assert!(is_valid_unlock_reply(&reply));
     assert!(decode_packet(&reply).is_empty());
     assert!(decode_wooting_analog_v1(&[0x00, 0x00, 0xFF]).is_empty());
-    assert!(decode_wooting_analog_v2(&[0xFF, 0x00, 0xFF, 0xFF]).is_empty());
+    assert_eq!(decode_wooting_analog_v2(&[0xFF, 0x00, 0xFF, 0xFF]).first().map(|s| s.scancode), Some(0x0F00));
+    assert!(decode_wooting_analog_v2(&[0x00, 0x00, 0x00, 0x00]).is_empty());
 }

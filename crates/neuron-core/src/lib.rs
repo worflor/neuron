@@ -109,6 +109,7 @@ pub mod macros;
 pub mod manage;
 pub mod mic_state;
 pub mod midi;
+pub mod midi_transport;
 pub mod obs_hook;
 pub mod pad;
 pub mod pairing;
