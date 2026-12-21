@@ -588,4 +588,205 @@ proptest! {
         let g1m = build_key_image_packets(StreamDeckGen::Gen1Mini, key_index, &img);
         prop_assert_eq!(g1m.is_ok(), usize::from(key_index) < 6);
     }
+
+    #[test]
+    fn fuzz_hid_sensor_tracker_hysteresis_and_nan_safety(
+        samples in proptest::collection::vec(any::<f64>(), 0..64),
+        presence in proptest::collection::vec(any::<bool>(), 0..32),
+    ) {
+        use neuron::fringe_hid::{HidSensorConfig, HidSensorEdge, HidSensorReading, HidSensorTracker};
+        let mut tracker = HidSensorTracker::new(HidSensorConfig::default());
+        let mut last_band = None;
+        for lux in samples {
+            if let Some(HidSensorEdge::AmbientBand(b)) = tracker.update(HidSensorReading::IlluminanceLux(lux)) {
+                prop_assert!(lux.is_finite() && lux >= 0.0);
+                prop_assert_ne!(last_band, Some(b));
+                last_band = Some(b);
+            }
+        }
+        let mut last_p = None;
+        for p_val in presence {
+            if let Some(HidSensorEdge::HumanPresence(cur)) = tracker.update(HidSensorReading::HumanPresence(p_val)) {
+                prop_assert_ne!(last_p, Some(cur));
+                last_p = Some(cur);
+            }
+        }
+    }
+}
+
+#[test]
+fn router_wooting_multi_collection_preserves_siblings_and_opens_hall_effect() {
+    use neuron::ble_hid::{TransportLink, TransportLinkKind};
+    use neuron::hall_effect::{
+        USAGE_PAGE_WOOTING_ANALOG_V1, USAGE_PAGE_WOOTING_ANALOG_V2, USAGE_PAGE_WOOTING_ARM_CFG,
+        VID_WOOTING,
+    };
+    use neuron::router::{CandidateEndpoint, DescriptorProbeHint, UniversalDeviceRouter};
+
+    let make_ep = |usage_page: u16| CandidateEndpoint {
+        link: TransportLink {
+            kind: TransportLinkKind::WiredUsb,
+            vid: VID_WOOTING,
+            pid: 0x1310, // Wooting 60HE
+            serial: Some("WOOT-60HE-01".into()),
+            bt_mac: None,
+            pnp_id: None,
+            os_unit_key: "usb-wooting-1".into(),
+            os_battery: None,
+        },
+        name: Some("Wooting 60HE".into()),
+        report_map: None,
+        usage_page,
+        usage: 0x01,
+        input_len: 64,
+        output_len: 64,
+        feature_len: 0,
+    };
+
+    // Pass ARM config first, then V1, then V2 — router must deterministically pick V2 as primary
+    // and preserve ARM config (0xFF55) and V1 (0xFF54) in sibling_endpoints.
+    let candidates = vec![
+        make_ep(USAGE_PAGE_WOOTING_ARM_CFG),
+        make_ep(USAGE_PAGE_WOOTING_ANALOG_V1),
+        make_ep(USAGE_PAGE_WOOTING_ANALOG_V2),
+    ];
+
+    struct NoopTransport;
+    impl neuron::transport::Transport for NoopTransport {
+        fn set_feature(&self, _buf: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        fn get_feature(&self, _buf: &mut [u8]) -> anyhow::Result<usize> { Ok(0) }
+        fn write_output(&self, _buf: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        fn read_input(&self, _buf: &mut [u8], _timeout_ms: u32) -> anyhow::Result<usize> { Ok(0) }
+    }
+    let routed = UniversalDeviceRouter::route(&candidates, |c, hints| {
+        UniversalDeviceRouter::open_live_backend(c, hints, |_| {
+            Some(Box::new(NoopTransport))
+        })
+    });
+    assert_eq!(routed.len(), 1);
+    let dev = &routed[0];
+    assert!(dev.hints.contains(&DescriptorProbeHint::HallEffect));
+    let desc = dev.backend.describe();
+    assert_eq!(desc.dialect, "hall-effect");
+    assert!(desc.capabilities.contains(&"analog-travel"));
+    assert!(dev.find_sibling_by_usage_page(USAGE_PAGE_WOOTING_ARM_CFG).is_some());
+    assert!(dev.find_sibling_by_usage_page(USAGE_PAGE_WOOTING_ANALOG_V1).is_some());
+}
+
+#[test]
+fn router_keychron_he_beats_via_when_probe_succeeds_and_falls_back_to_via_otherwise() {
+    use neuron::ble_hid::{TransportLink, TransportLinkKind};
+    use neuron::hall_effect::{KEYCHRON_AMC_GET_VERSION, KEYCHRON_HE_PREFIX, VID_KEYCHRON};
+    use neuron::router::{CandidateEndpoint, DescriptorProbeHint, UniversalDeviceRouter};
+    use neuron::transport::Transport;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    struct ScriptedRawHid {
+        replies: RefCell<VecDeque<Vec<u8>>>,
+    }
+    impl Transport for ScriptedRawHid {
+        fn set_feature(&self, _buf: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        fn get_feature(&self, _buf: &mut [u8]) -> anyhow::Result<usize> { Ok(0) }
+        fn write_output(&self, _buf: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        fn read_input(&self, buf: &mut [u8], _timeout_ms: u32) -> anyhow::Result<usize> {
+            let Some(next) = self.replies.borrow_mut().pop_front() else {
+                anyhow::bail!("timeout");
+            };
+            let n = next.len().min(buf.len());
+            buf[..n].copy_from_slice(&next[..n]);
+            Ok(n)
+        }
+    }
+
+    let candidate = CandidateEndpoint {
+        link: TransportLink {
+            kind: TransportLinkKind::WiredUsb,
+            vid: VID_KEYCHRON,
+            pid: 0x0B10, // Keychron Q1 HE
+            serial: Some("KCH-Q1HE-1".into()),
+            bt_mac: None,
+            pnp_id: None,
+            os_unit_key: "usb-keychron-he".into(),
+            os_battery: None,
+        },
+        name: Some("Keychron Q1 HE".into()),
+        report_map: None,
+        usage_page: 0xFF60,
+        usage: 0x61,
+        input_len: 33,
+        output_len: 33,
+        feature_len: 0,
+    };
+
+    // Case 1: Board responds to Keychron HE AMC_GET_VERSION (0xA9 0x01) -> HallEffectBackend wins.
+    let mut he_reply = vec![0u8; 32];
+    he_reply[0] = KEYCHRON_HE_PREFIX;
+    he_reply[1] = KEYCHRON_AMC_GET_VERSION;
+    he_reply[2] = 4; // am_version = 4
+    he_reply[31] = 0x45; // supports_bulk_travel = true
+
+    let routed_he = UniversalDeviceRouter::route(std::slice::from_ref(&candidate), |c, hints| {
+        assert!(hints.contains(&DescriptorProbeHint::HallEffect));
+        assert!(hints.contains(&DescriptorProbeHint::ViaVial));
+        let mut q = VecDeque::new();
+        q.push_back(he_reply.clone());
+        UniversalDeviceRouter::open_live_backend(c, hints, |_| {
+            Some(Box::new(ScriptedRawHid { replies: RefCell::new(q) }))
+        })
+    });
+    assert_eq!(routed_he.len(), 1);
+    let desc_he = routed_he[0].backend.describe();
+    assert_eq!(desc_he.dialect, "hall-effect");
+    assert!(desc_he.capabilities.contains(&"switch-tuning"));
+    assert!(desc_he.capabilities.contains(&"bulk-travel"));
+
+    // Case 2: Non-HE QMK firmware returns 0xFF unhandled to 0xA9 0x01, then replies to VIA 0x01 -> ViaBackend wins.
+    let mut unhandled = vec![0u8; 32];
+    unhandled[0] = 0xFF;
+    let mut via_ver = vec![0u8; 32];
+    via_ver[0] = 0x01; // CMD_GET_PROTOCOL_VERSION
+    via_ver[1] = 0x00;
+    via_ver[2] = 0x0C; // VIA v12
+
+    let routed_via = UniversalDeviceRouter::route(std::slice::from_ref(&candidate), |c, hints| {
+        let mut q = VecDeque::new();
+        q.push_back(unhandled.clone());
+        q.push_back(via_ver.clone());
+        UniversalDeviceRouter::open_live_backend(c, hints, |_| {
+            Some(Box::new(ScriptedRawHid { replies: RefCell::new(q) }))
+        })
+    });
+    assert_eq!(routed_via.len(), 1);
+    assert_eq!(routed_via[0].backend.describe().dialect, "via");
+}
+
+#[test]
+fn hid_sensor_tracker_suppresses_boundary_chatter_and_projects_onto_spine() {
+    use neuron::engine::Trigger;
+    use neuron::fringe_hid::{AmbientBand, HidSensorConfig, HidSensorEdge, HidSensorReading, HidSensorTracker};
+    use neuron::universal_bridge::{project_to_triggers, UniversalInputEvent, PAGE_HID_SENSOR};
+
+    let mut tracker = HidSensorTracker::new(HidSensorConfig::default()); // dark=20, bright=150, hyst=5
+    assert_eq!(
+        tracker.update(HidSensorReading::IlluminanceLux(10.0)),
+        Some(HidSensorEdge::AmbientBand(AmbientBand::Dark))
+    );
+    // Jitter across 20.0 within hysteresis band (< 25.0) must not chatter
+    assert_eq!(tracker.update(HidSensorReading::IlluminanceLux(19.5)), None);
+    assert_eq!(tracker.update(HidSensorReading::IlluminanceLux(22.0)), None);
+    assert_eq!(tracker.update(HidSensorReading::IlluminanceLux(24.9)), None);
+    // Crossing >= 25.0 transitions cleanly to Dim
+    let dim_edge = tracker.update(HidSensorReading::IlluminanceLux(25.0));
+    assert_eq!(dim_edge, Some(HidSensorEdge::AmbientBand(AmbientBand::Dim)));
+    assert_eq!(
+        project_to_triggers(&UniversalInputEvent::HidSensorEdge(dim_edge.unwrap_or(HidSensorEdge::AmbientBand(AmbientBand::Dark))), None),
+        vec![Trigger::Input { page: PAGE_HID_SENSOR, usage: 0x0011, pid: None }]
+    );
+    // Dropping back to 16.0 (> 15.0) stays Dim; dropping below 15.0 transitions to Dark
+    assert_eq!(tracker.update(HidSensorReading::IlluminanceLux(16.0)), None);
+    assert_eq!(
+        tracker.update(HidSensorReading::IlluminanceLux(14.9)),
+        Some(HidSensorEdge::AmbientBand(AmbientBand::Dark))
+    );
 }

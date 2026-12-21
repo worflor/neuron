@@ -400,6 +400,142 @@ pub enum HidSensorReading {
     HumanPresence(bool),
 }
 
+/// Quantized ambient illuminance band emitted by [`HidSensorTracker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmbientBand {
+    Dark,
+    Dim,
+    Bright,
+}
+
+/// Debounced edge transition emitted by [`HidSensorTracker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HidSensorEdge {
+    HumanPresence(bool),
+    AmbientBand(AmbientBand),
+}
+
+/// Threshold & hysteresis configuration for [`HidSensorTracker`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HidSensorConfig {
+    /// Lux boundary between `Dark` and `Dim` (default `20.0`).
+    pub dark_lux: f64,
+    /// Lux boundary between `Dim` and `Bright` (default `150.0`).
+    pub bright_lux: f64,
+    /// Half-width Schmitt hysteresis deadband in lux (default `5.0`).
+    pub hysteresis_lux: f64,
+}
+
+impl Default for HidSensorConfig {
+    fn default() -> Self {
+        Self {
+            dark_lux: 20.0,
+            bright_lux: 150.0,
+            hysteresis_lux: 5.0,
+        }
+    }
+}
+
+impl HidSensorConfig {
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.dark_lux.is_finite()
+            && self.bright_lux.is_finite()
+            && self.hysteresis_lux.is_finite()
+            && self.dark_lux >= 0.0
+            && self.hysteresis_lux > 0.0
+            && (self.dark_lux + self.hysteresis_lux) < (self.bright_lux - self.hysteresis_lux)
+    }
+}
+
+/// Stateful hysteresis tracker for USB HID Sensor Page `0x20` streams so ambient lux jitter
+/// near 20 lux or 150 lux never chatters on Neuron's `Trigger -> Action` spine.
+#[derive(Debug, Clone)]
+pub struct HidSensorTracker {
+    cfg: HidSensorConfig,
+    last_presence: Option<bool>,
+    last_band: Option<AmbientBand>,
+}
+
+impl HidSensorTracker {
+    #[must_use]
+    pub fn new(cfg: HidSensorConfig) -> Self {
+        let cfg = if cfg.is_valid() {
+            cfg
+        } else {
+            HidSensorConfig::default()
+        };
+        Self {
+            cfg,
+            last_presence: None,
+            last_band: None,
+        }
+    }
+
+    pub fn update(&mut self, reading: HidSensorReading) -> Option<HidSensorEdge> {
+        match reading {
+            HidSensorReading::HumanPresence(present) => {
+                if self.last_presence == Some(present) {
+                    None
+                } else {
+                    self.last_presence = Some(present);
+                    Some(HidSensorEdge::HumanPresence(present))
+                }
+            }
+            HidSensorReading::IlluminanceLux(lux) => {
+                if !lux.is_finite() || lux < 0.0 {
+                    return None;
+                }
+                let h = self.cfg.hysteresis_lux;
+                let next = match self.last_band {
+                    None => {
+                        if lux < self.cfg.dark_lux {
+                            AmbientBand::Dark
+                        } else if lux < self.cfg.bright_lux {
+                            AmbientBand::Dim
+                        } else {
+                            AmbientBand::Bright
+                        }
+                    }
+                    Some(AmbientBand::Dark) => {
+                        if lux >= self.cfg.bright_lux + h {
+                            AmbientBand::Bright
+                        } else if lux >= self.cfg.dark_lux + h {
+                            AmbientBand::Dim
+                        } else {
+                            AmbientBand::Dark
+                        }
+                    }
+                    Some(AmbientBand::Dim) => {
+                        if lux < (self.cfg.dark_lux - h).max(0.0) {
+                            AmbientBand::Dark
+                        } else if lux >= self.cfg.bright_lux + h {
+                            AmbientBand::Bright
+                        } else {
+                            AmbientBand::Dim
+                        }
+                    }
+                    Some(AmbientBand::Bright) => {
+                        if lux < (self.cfg.dark_lux - h).max(0.0) {
+                            AmbientBand::Dark
+                        } else if lux < (self.cfg.bright_lux - h).max(0.0) {
+                            AmbientBand::Dim
+                        } else {
+                            AmbientBand::Bright
+                        }
+                    }
+                };
+                if self.last_band == Some(next) {
+                    None
+                } else {
+                    self.last_band = Some(next);
+                    Some(HidSensorEdge::AmbientBand(next))
+                }
+            }
+        }
+    }
+}
+
 /// Extract supported HID Sensor Page `0x20` readings from an Input Report using its compiled map.
 #[must_use]
 pub fn decode_hid_sensor_report(

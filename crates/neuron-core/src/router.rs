@@ -32,7 +32,10 @@ use crate::fringe_hid::{
     USAGE_PAGE_SENSORS, USAGE_PLOVER_STENO, USAGE_RADIAL_CONTROLLER, USAGE_SENSOR_AMBIENT_LIGHT,
     USAGE_SENSOR_HUMAN_PRESENCE,
 };
-use crate::hall_effect::{self, USAGE_PAGE_WOOTING_ANALOG_V1, USAGE_PAGE_WOOTING_ANALOG_V2, USAGE_PAGE_WOOTING_ARM_CFG};
+use crate::hall_effect::{
+    self, HallEffectBackend, HallEffectProtocol, USAGE_PAGE_WOOTING_ANALOG_V1,
+    USAGE_PAGE_WOOTING_ANALOG_V2, USAGE_PAGE_WOOTING_ARM_CFG,
+};
 use crate::haptics_universal::SimpleHapticsController;
 use crate::hidpp::{self, OwnedHidppBackend};
 use crate::lamparray::LampArrayBackend;
@@ -86,9 +89,9 @@ impl DescriptorProbeHint {
     pub const fn priority(self) -> u8 {
         match self {
             Self::LampArray => 60,
+            Self::HallEffect => 52,
             Self::ViaVial => 50,
             Self::Hidpp20 => 45,
-            Self::HallEffect => 42,
             Self::Razer => 40,
             Self::StreamDeck => 38,
             Self::DualSense => 36,
@@ -576,15 +579,43 @@ pub struct ProbedDevice {
     pub unit: ResolvedUnit,
     pub hints: Vec<DescriptorProbeHint>,
     pub backend: Box<dyn CapabilityBackend>,
+    /// Additional specialized sibling HID collections on the same physical unit (e.g., Wooting
+    /// `0xFF55` ARM config alongside `0xFF53` V2 analog stream, or HUTRR 63 Haptics alongside
+    /// LampArray) so multi-collection peripherals are never silently collapsed.
+    pub sibling_endpoints: Vec<CandidateEndpoint>,
 }
 
-fn candidate_rank(c: &CandidateEndpoint) -> (u8, u16, u16) {
+impl ProbedDevice {
+    /// Locate a preserved sibling collection by HID Usage Page (e.g., `0xFF55` on Wooting).
+    #[must_use]
+    pub fn find_sibling_by_usage_page(&self, usage_page: u16) -> Option<&CandidateEndpoint> {
+        self.sibling_endpoints
+            .iter()
+            .find(|c| c.usage_page == usage_page)
+    }
+}
+
+fn wooting_collection_tiebreak(usage_page: u16) -> u8 {
+    match usage_page {
+        USAGE_PAGE_WOOTING_ANALOG_V2 => 3,
+        USAGE_PAGE_WOOTING_ARM_CFG => 2,
+        USAGE_PAGE_WOOTING_ANALOG_V1 => 1,
+        _ => 0,
+    }
+}
+
+fn candidate_rank(c: &CandidateEndpoint) -> (u8, u8, u16, u16) {
     let best_hint = classify_candidate(c)
         .into_iter()
         .map(DescriptorProbeHint::priority)
         .max()
         .unwrap_or(0);
-    (best_hint, c.feature_len, c.output_len)
+    (
+        best_hint,
+        wooting_collection_tiebreak(c.usage_page),
+        c.feature_len,
+        c.output_len,
+    )
 }
 
 fn index_best_candidates(candidates: &[CandidateEndpoint]) -> BTreeMap<(u8, &str), &CandidateEndpoint> {
@@ -646,11 +677,28 @@ impl UniversalDeviceRouter {
                         has_haptics: hints.contains(&DescriptorProbeHint::HidHaptics),
                     })
                 });
+            let sibling_endpoints: Vec<CandidateEndpoint> = candidates
+                .iter()
+                .filter(|c| {
+                    c.link.kind == unit.active_link.kind
+                        && c.link.os_unit_key == unit.active_link.os_unit_key
+                        && active_candidate
+                            .is_none_or(|best| !std::ptr::eq(*c, best))
+                })
+                .filter(|c| {
+                    c.usage_page >= 0xFF00
+                        || classify_candidate(c)
+                            .iter()
+                            .any(|h| *h != DescriptorProbeHint::GenericHid)
+                })
+                .cloned()
+                .collect();
             let backend = compose_with_os_battery(raw_backend, &unit);
             out.push(ProbedDevice {
                 unit,
                 hints,
                 backend,
+                sibling_endpoints,
             });
         }
         out
@@ -671,6 +719,7 @@ impl UniversalDeviceRouter {
             matches!(
                 h,
                 DescriptorProbeHint::LampArray
+                    | DescriptorProbeHint::HallEffect
                     | DescriptorProbeHint::ViaVial
                     | DescriptorProbeHint::Hidpp20
                     | DescriptorProbeHint::StreamDeck
@@ -684,6 +733,43 @@ impl UniversalDeviceRouter {
             if let Ok(b) = LampArrayBackend::from_transport(transport.as_ref(), candidate.name.clone())
             {
                 return Some(Box::new(b));
+            }
+        }
+        if hints.contains(&DescriptorProbeHint::HallEffect) {
+            let wooting_proto = match candidate.usage_page {
+                USAGE_PAGE_WOOTING_ANALOG_V2 => Some(HallEffectProtocol::WootingV2),
+                USAGE_PAGE_WOOTING_ANALOG_V1 => Some(HallEffectProtocol::WootingV1),
+                USAGE_PAGE_WOOTING_ARM_CFG => Some(HallEffectProtocol::WootingArmCfg),
+                _ => candidate.report_map.as_ref().and_then(|m| {
+                    if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ANALOG_V2) {
+                        Some(HallEffectProtocol::WootingV2)
+                    } else if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ARM_CFG) {
+                        Some(HallEffectProtocol::WootingArmCfg)
+                    } else if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ANALOG_V1) {
+                        Some(HallEffectProtocol::WootingV1)
+                    } else {
+                        None
+                    }
+                }),
+            };
+            if let Some(proto) = wooting_proto {
+                return Some(Box::new(HallEffectBackend::new_wooting(
+                    proto,
+                    candidate.name.clone(),
+                    transport,
+                )));
+            }
+            if hall_effect::is_keychron_he(candidate.link.vid, candidate.link.pid) {
+                if let Some((am_version, supports_bulk_travel)) =
+                    hall_effect::probe_keychron_he_version(transport.as_ref())
+                {
+                    return Some(Box::new(HallEffectBackend::new_keychron_he(
+                        am_version,
+                        supports_bulk_travel,
+                        candidate.name.clone(),
+                        transport,
+                    )));
+                }
             }
         }
         if hints.contains(&DescriptorProbeHint::ViaVial) {
@@ -779,6 +865,7 @@ impl UniversalDeviceRouter {
                 unit: slot_unit,
                 hints: vec![DescriptorProbeHint::Hidpp20],
                 backend,
+                sibling_endpoints: Vec::new(),
             });
         }
         out

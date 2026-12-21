@@ -24,7 +24,8 @@ use std::collections::BTreeMap;
 
 use anyhow::{ensure, Result};
 
-use crate::facet::SwitchTuning;
+use crate::facet::{CapabilityBackend, HardwareDescriptor, SwitchTuning};
+use crate::transport::Transport;
 
 pub const VID_WOOTING: u16 = 0x31E3;
 pub const VID_WOOTING_LEGACY_ATMEL: u16 = 0x03EB;
@@ -409,6 +410,172 @@ impl AnalogSwitchTracker {
         }
 
         events
+    }
+}
+
+
+// ============================================================================
+// HallEffectBackend (CapabilityBackend adapter for Wooting & Keychron HE)
+// ============================================================================
+
+const RAW_HID_WIRE_LEN: usize = 33;
+const RAW_HID_DATA_LEN: usize = 32;
+const KEYCHRON_READ_WINDOW_MS: u32 = 100;
+const KEYCHRON_MAX_SILENT_WINDOWS: u32 = 3;
+const KEYCHRON_MAX_FOREIGN_FRAMES: u32 = 16;
+
+/// Concrete Hall-Effect wire dialect attached to a [`HallEffectBackend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HallEffectProtocol {
+    WootingV1,
+    WootingV2,
+    WootingArmCfg,
+    KeychronHe {
+        am_version: u8,
+        supports_bulk_travel: bool,
+    },
+}
+
+fn raw_hid_data_of(buf: &[u8]) -> Option<&[u8]> {
+    match buf.len() {
+        RAW_HID_WIRE_LEN if buf[0] == 0 => Some(&buf[1..]),
+        RAW_HID_DATA_LEN => Some(buf),
+        _ => None,
+    }
+}
+
+fn keychron_exchange(t: &dyn Transport, payload: &[u8; 32], expected_cmd: u8) -> Option<[u8; 32]> {
+    let wire = t.wire_lock();
+    let _guard = wire.as_ref().map(|w| w.acquire());
+    let mut wire_req = [0u8; RAW_HID_WIRE_LEN];
+    wire_req[1..].copy_from_slice(payload);
+    t.write_output(&wire_req).ok()?;
+
+    let (mut silent, mut foreign) = (0u32, 0u32);
+    while silent < KEYCHRON_MAX_SILENT_WINDOWS && foreign < KEYCHRON_MAX_FOREIGN_FRAMES {
+        let mut buf = [0u8; RAW_HID_WIRE_LEN];
+        let n = match t.read_input(&mut buf, KEYCHRON_READ_WINDOW_MS) {
+            Ok(n) if n <= RAW_HID_WIRE_LEN => n,
+            Ok(_) => continue,
+            Err(_) => {
+                silent += 1;
+                continue;
+            }
+        };
+        let Some(data) = raw_hid_data_of(&buf[..n]) else {
+            foreign += 1;
+            continue;
+        };
+        if data[0] == KEYCHRON_HE_PREFIX && data[1] == expected_cmd {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(data);
+            return Some(out);
+        }
+        if data[0] == 0xFF {
+            return None;
+        }
+        foreign += 1;
+    }
+    None
+}
+
+/// Probe a Raw HID `0xFF60` transport for Keychron HE `AMC_GET_VERSION` (`0xA9 0x01`) support
+/// without consuming the transport (so callers can fall through to VIA/Vial if non-HE).
+#[must_use]
+pub fn probe_keychron_he_version(t: &dyn Transport) -> Option<(u8, bool)> {
+    let reply = keychron_exchange(t, &keychron_he_get_version(), KEYCHRON_AMC_GET_VERSION)?;
+    keychron_he_parse_version(&reply)
+}
+
+/// Protocol-agnostic [`CapabilityBackend`] adapter over a Wooting or Keychron HE keyboard.
+pub struct HallEffectBackend {
+    pub protocol: HallEffectProtocol,
+    pub name: Option<String>,
+    transport: Box<dyn Transport>,
+}
+
+impl HallEffectBackend {
+    #[must_use]
+    pub fn new_wooting(
+        protocol: HallEffectProtocol,
+        name: Option<String>,
+        transport: Box<dyn Transport>,
+    ) -> Self {
+        Self {
+            protocol,
+            name,
+            transport,
+        }
+    }
+
+    #[must_use]
+    pub fn new_keychron_he(
+        am_version: u8,
+        supports_bulk_travel: bool,
+        name: Option<String>,
+        transport: Box<dyn Transport>,
+    ) -> Self {
+        Self {
+            protocol: HallEffectProtocol::KeychronHe {
+                am_version,
+                supports_bulk_travel,
+            },
+            name,
+            transport,
+        }
+    }
+
+    /// Read one live analog travel frame from a Wooting V1/V2 analog interface.
+    pub fn read_analog_frame(&self, timeout_ms: u32) -> Result<Vec<AnalogKeySample>> {
+        let mut buf = [0u8; 64];
+        let n = self.transport.read_input(&mut buf, timeout_ms)?;
+        let slice = &buf[..n.min(buf.len())];
+        Ok(match self.protocol {
+            HallEffectProtocol::WootingV1 => decode_wooting_analog_v1(slice),
+            HallEffectProtocol::WootingV2 => decode_wooting_analog_v2(slice),
+            HallEffectProtocol::WootingArmCfg | HallEffectProtocol::KeychronHe { .. } => Vec::new(),
+        })
+    }
+
+    /// Poll a single key's realtime travel on a Keychron HE board (`AMC_GET_REALTIME_TRAVEL`).
+    #[must_use]
+    pub fn poll_keychron_travel(&self, row: u8, col: u8) -> Option<f32> {
+        let HallEffectProtocol::KeychronHe { am_version, .. } = self.protocol else {
+            return None;
+        };
+        let reply = keychron_exchange(
+            self.transport.as_ref(),
+            &keychron_he_poll_travel(row, col),
+            KEYCHRON_AMC_GET_REALTIME_TRAVEL,
+        )?;
+        keychron_he_parse_travel(&reply, am_version)
+    }
+}
+
+impl CapabilityBackend for HallEffectBackend {
+    fn describe(&self) -> HardwareDescriptor {
+        let mut capabilities = vec!["analog-travel", "rapid-trigger"];
+        match self.protocol {
+            HallEffectProtocol::WootingV1 | HallEffectProtocol::WootingV2 => {}
+            HallEffectProtocol::WootingArmCfg => {
+                capabilities.push("switch-tuning");
+            }
+            HallEffectProtocol::KeychronHe {
+                supports_bulk_travel,
+                ..
+            } => {
+                capabilities.push("switch-tuning");
+                if supports_bulk_travel {
+                    capabilities.push("bulk-travel");
+                }
+            }
+        }
+        HardwareDescriptor {
+            dialect: "hall-effect",
+            name: self.name.clone(),
+            capabilities,
+            zones: Vec::new(),
+        }
     }
 }
 

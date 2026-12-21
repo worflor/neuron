@@ -13,21 +13,14 @@
 //! (`0xFF80..=0xFF88`), so every existing `Rule`, `HyperShift` layer, macro, and `Action` works
 //! uniformly across all hardware.
 
-use std::net::UdpSocket;
-
-use anyhow::Result;
-
-use crate::dualsense::{DualSenseBackend, DualSenseOutputState};
 use crate::engine::Trigger;
-use crate::fringe_hid::{HidSensorReading, RadialDialEvent};
+use crate::fringe_hid::{AmbientBand, HidSensorEdge, HidSensorReading, RadialDialEvent};
 use crate::hall_effect::AnalogEdgeEvent;
 use crate::midi::MidiMessage;
 use crate::opentrack::OpenTrackEvent;
 use crate::registry::CanonicalPid;
-use crate::status_beacon::StatusBeaconBackend;
 use crate::streamdeck::{StreamDeckInput, TouchEvent};
 use crate::tourbox::{TourBoxEvent, TourBoxRotary};
-use crate::wled::WledBackend;
 
 /// Synthetic non-colliding HID Usage Pages for projecting universal peripherals onto `Trigger::Input`.
 pub const PAGE_STREAMDECK: u16 = 0xFF80;
@@ -57,8 +50,10 @@ pub enum UniversalInputEvent {
     OpenTrack(OpenTrackEvent),
     /// Surface Dial / HID Radial Controller press or CW/CCW rotation.
     RadialDial(RadialDialEvent),
-    /// HID Sensor Page `0x20` presence/illuminance reading.
+    /// HID Sensor Page `0x20` raw presence/illuminance reading.
     HidSensor(HidSensorReading),
+    /// HID Sensor Page `0x20` hysteresis-filtered edge transition from [`crate::fringe_hid::HidSensorTracker`].
+    HidSensorEdge(HidSensorEdge),
     /// Hall-Effect keyboard software Rapid-Trigger / actuation press edge.
     HallEffect(AnalogEdgeEvent),
     /// MIDI 1.0 NoteOn (`0x0000 | ch<<8 | note`) or ControlChange (`0x1000 | ch<<8 | cc`).
@@ -234,6 +229,20 @@ pub fn project_to_triggers(
             }
             HidSensorReading::IlluminanceLux(_) => {}
         },
+        UniversalInputEvent::HidSensorEdge(edge) => {
+            let usage = match edge {
+                HidSensorEdge::HumanPresence(true) => 0x0001,
+                HidSensorEdge::HumanPresence(false) => 0x0002,
+                HidSensorEdge::AmbientBand(AmbientBand::Dark) => 0x0010,
+                HidSensorEdge::AmbientBand(AmbientBand::Dim) => 0x0011,
+                HidSensorEdge::AmbientBand(AmbientBand::Bright) => 0x0012,
+            };
+            out.push(Trigger::Input {
+                page: PAGE_HID_SENSOR,
+                usage,
+                pid,
+            });
+        }
         UniversalInputEvent::Midi(msg) => match msg {
             MidiMessage::NoteOn { channel, note, velocity } if *velocity > 0 => {
                 out.push(Trigger::Input {
@@ -295,37 +304,8 @@ pub fn mean_rgb(pixels: &[[u8; 3]]) -> [u8; 3] {
     [(r / n) as u8, (g / n) as u8, (b / n) as u8]
 }
 
-/// Protocol-agnostic lighting sink unifying LAN WLED strips/matrices, USB HID status beacons,
-/// and DualSense lightbars behind a single `push_frame(&[[u8; 3]])` call.
-pub enum UniversalLightingSink {
-    Wled { backend: WledBackend, socket: UdpSocket },
-    StatusBeacon(StatusBeaconBackend),
-    DualSense(DualSenseBackend),
-}
-
-impl UniversalLightingSink {
-    /// Push a rendered RGB frame to the underlying peripheral, downsampling to mean RGB for
-    /// single-zone beacons and controller lightbars.
-    pub fn push_frame(&self, pixels: &[[u8; 3]]) -> Result<()> {
-        match self {
-            Self::Wled { backend, socket } => {
-                let _ = backend.send_frame(socket, pixels)?;
-                Ok(())
-            }
-            Self::StatusBeacon(beacon) => {
-                let [r, g, b] = mean_rgb(pixels);
-                beacon.set_rgb(r, g, b)
-            }
-            Self::DualSense(ds) => {
-                let rgb = mean_rgb(pixels);
-                ds.write_state(DualSenseOutputState {
-                    lightbar_rgb: Some(rgb),
-                    ..DualSenseOutputState::default()
-                })
-            }
-        }
-    }
-}
+/// Unified protocol-agnostic lighting sink (consolidated onto [`crate::universal_runtime::DeskLightingSink`]).
+pub use crate::universal_runtime::DeskLightingSink as UniversalLightingSink;
 
 #[cfg(test)]
 mod tests {

@@ -17,7 +17,7 @@ use anyhow::Result;
 use crate::artnet::ArtNetBackend;
 use crate::dualsense::{DualSenseBackend, DualSenseOutputState};
 use crate::engine::{Engine, Rule, Trigger};
-use crate::facet::{CapabilityBackend, ZoneGeometry};
+use crate::facet::ZoneGeometry;
 use crate::midi::launchpad_x_matrix_sysex;
 use crate::registry::CanonicalPid;
 use crate::status_beacon::StatusBeaconBackend;
