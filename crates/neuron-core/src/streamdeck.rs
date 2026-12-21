@@ -506,6 +506,7 @@ impl StreamDeckBackend {
     }
 
     pub fn set_brightness(&self, percent: u8) -> Result<()> {
+        crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_ELGATO)?;
         if let Some(pkt) = build_brightness_feature(self.gen, percent) {
             self.transport.set_feature(&pkt)?;
         }
@@ -520,6 +521,7 @@ impl StreamDeckBackend {
     }
 
     pub fn write_key_image(&self, key_index: u8, image_bytes: &[u8]) -> Result<()> {
+        crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_ELGATO)?;
         if usize::from(key_index) >= self.model.key_count() {
             bail!(
                 "Stream Deck key_index {key_index} out of bounds for {:?} ({} keys)",

@@ -89,7 +89,7 @@ impl Report {
         }
         fields.sort_by_key(|f| f.bit);
         let len = *layout.report_len.get(&id)?;
-        let bits = fields.iter().map(|f| f.bit + u32::from(f.bits)).max().unwrap_or(0);
+        let bits = fields.iter().filter_map(|f| f.bit.checked_add(u32::from(f.bits))).max().unwrap_or(0);
         (len > bits.div_ceil(8) as usize).then_some(Report { id, len, fields })
     }
 
@@ -236,7 +236,7 @@ pub fn kind_name(kind: u32) -> &'static str {
 fn get(t: &dyn Transport, r: &Report) -> Result<Vec<u8>> {
     let mut buf = r.blank();
     let n = t.get_feature(&mut buf).with_context(|| format!("reading feature report {}", r.id))?;
-    let bits = r.fields.iter().map(|f| f.bit + u32::from(f.bits)).max().unwrap_or(0);
+    let bits = r.fields.iter().filter_map(|f| f.bit.checked_add(u32::from(f.bits))).max().unwrap_or(0);
     anyhow::ensure!(n > bits.div_ceil(8) as usize, "feature report {} came back short ({n} bytes)", r.id);
     anyhow::ensure!(buf[0] == r.id, "asked for feature report {}, got {}", r.id, buf[0]);
     Ok(buf)

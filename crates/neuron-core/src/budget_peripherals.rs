@@ -486,6 +486,7 @@ impl Ch57xMacroPadBackend {
 
     /// Set the CH57x pad onboard LED mode & color and commit.
     pub fn set_led_mode(&self, layer: u8, color: Ch57xLedColor, mode: Ch57xLedMode) -> anyhow::Result<()> {
+        crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_CH57X_ALT)?;
         let pkt = build_ch57x_led_record(layer, color, mode);
         self.transport.write_output(&pkt)?;
         for commit in build_ch57x_commit() {
@@ -531,6 +532,8 @@ impl CapabilityBackend for SteelSeriesBackend {
     }
 
     fn read_battery(&self) -> Option<BatteryInfo> {
+        let wire = self.transport.wire_lock();
+        let _guard = wire.as_ref().map(|w| w.acquire());
         let req = build_steelseries_aerox_battery_req(self.wireless);
         self.transport.write_output(&req).ok()?;
         let mut buf = [0u8; 65];
