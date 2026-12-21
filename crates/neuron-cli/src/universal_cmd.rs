@@ -115,6 +115,22 @@ const SUPPORTED_FAMILIES: &[ProtocolFamilyRow] = &[
     ProtocolFamilyRow { id: "oem-ram-rgb", transport: "USB HID (RAM-only, PID-gated)", coverage: "Dell AlienFX AW-ELC (0x187C:0550/0551), Lenovo Legion ITE (0x048D), UltraSharp/ThinkVision VCP" },
     ProtocolFamilyRow { id: "razer-pro", transport: "USB HID (0x1532, 90B feature)", coverage: "Razer Pro Type Ergo (02C4), Pro Click V2/Vertical, Chroma ARGB Hub (6x80), Cooling Pad (0F43)" },
     ProtocolFamilyRow { id: "fringe-corp-hid", transport: "USB HID (Zero Kernel Driver)", coverage: "Contour ShuttlePRO v2, Olympus/Philips transcription pedals & SpeechMike, Loupedeck, Kensington" },
+    ProtocolFamilyRow { id: "co2mini", transport: "USB HID (0x04D9:0xA052)", coverage: "Holtek/ZyAura CO2Mini air-quality sensor (CO2 ppm, Temp, RH) + AirQualityBand triggers" },
+    ProtocolFamilyRow { id: "aranet4-ble", transport: "BLE GATT 0xFCE0 / Adv 0x0702", coverage: "Aranet4 wireless CO2, temperature, humidity & barometric pressure sensor" },
+    ProtocolFamilyRow { id: "turing-screen", transport: "USB CDC (0x1A86:0x5722)", coverage: "Turing / UsbMonitor 3.5-inch USB-C IPS sub-display (RGB565 bitmap, brightness, orientation)" },
+    ProtocolFamilyRow { id: "tesmart-kvm", transport: "LAN TCP (:5000) / RS-232", coverage: "TESMart HDMI/DP hardware KVM switching & active-port query (pairs with KvmSwitchPlan)" },
+    ProtocolFamilyRow { id: "kasa-tasmota", transport: "LAN TCP (:9999) / HTTP", coverage: "Local TP-Link Kasa XOR-autokey & Tasmota/ESPHome smart plugs" },
+    ProtocolFamilyRow { id: "blackmagic-speed-editor", transport: "USB HID (0x1EDB:0xDA0E)", coverage: "DaVinci Resolve Speed Editor auth, weighted jog/shuttle wheel, 6KRO keys, 21 LEDs & battery" },
+    ProtocolFamilyRow { id: "elgato-wave3", transport: "USB UAC IF-3 (0x0FD9:0x0070)", coverage: "Elgato Wave:3 16-byte config block (mute, Clipguard, HP volume, mute-ring RGB, mix)" },
+    ProtocolFamilyRow { id: "quadcast2-mute", transport: "USB HID (0x03F0:*)", coverage: "HyperX QuadCast 2 tap-to-mute state feeding workplace MicMuteState arbitration" },
+    ProtocolFamilyRow { id: "nzxt-hue2", transport: "USB HID (0x1E71:*)", coverage: "NZXT Hue 2 / Smart Device V2 / Kraken 2024 Elite RAM-only GRB direct ARGB channels" },
+    ProtocolFamilyRow { id: "hyperx-wireless", transport: "USB HID (0x03F0:*)", coverage: "HyperX Pulsefire Haste 2 / 2 S wireless battery, mV & charge telemetry" },
+    ProtocolFamilyRow { id: "asus-rog-wireless", transport: "USB HID (0x0B05:*)", coverage: "ASUS ROG wireless mice/keyboards/OMNI receiver battery with FF AA wake-NAK retry" },
+    ProtocolFamilyRow { id: "dct-usb-relay", transport: "USB HID (0x16C0:0x05DF)", coverage: "DCT Tech 1-8 channel driverless USB HID relay boards (policy-gated)" },
+    ProtocolFamilyRow { id: "delcom-indicator", transport: "USB HID (0x0FC5:0xB080)", coverage: "Delcom USB HID visual status indicators (policy-gated)" },
+    ProtocolFamilyRow { id: "patlite-lr6", transport: "USB HID (0x191A:0x8003)", coverage: "Patlite LR6-USB 5-tier industrial signal tower + buzzer" },
+    ProtocolFamilyRow { id: "trmnl-byos", transport: "Local HTTP BYOS", coverage: "TRMNL OG/X e-ink desk badges & always-readable room status signs" },
+    ProtocolFamilyRow { id: "open-desk", transport: "TCP (:6742) / MQTT / HTTPS", coverage: "Clean-room OpenRGB SDK framing, HA MQTT Discovery, Hue CLIP v2, circadian & WCAG 3 Hz limiter" },
 ];
 
 pub fn run(action: UniversalCmd) -> Result<()> {

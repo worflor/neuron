@@ -5,7 +5,7 @@
 //! E-Ink Desk Badges (TRMNL BYOS) & Zero-Driver Industrial HID Indicators / Relays.
 //!
 //! Zero kernel drivers, zero cloud accounts, zero non-commercial firmware deps:
-//! 1. **TRMNL OG / X / DIY BYOS** (`usetrmnl/trmnl-api`, MIT): local Bring-Your-Own-Server display
+//! 1. **TRMNL OG / X / DIY BYOS** (MIT BYOS HTTP display API): local Bring-Your-Own-Server display
 //!    specification (`800×480` OG, `1872×1404` X) and HTTP JSON display response builder.
 //! 2. **DCT Tech USB HID Relay Boards (`0x16C0:0x05DF`)**: 9-byte Feature Report command protocol
 //!    (`0xFF` on / `0xFD` off / `0xFE` all on / `0xFC` all off, 1..=8 channels) + [`DctRelayBackend`].

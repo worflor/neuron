@@ -90,6 +90,7 @@ pub enum DescriptorProbeHint {
     SpeedEditor,
     NzxtHue2,
     HyperXWireless,
+    AsusRogWireless,
     Co2Mini,
     DctRelay,
     DelcomIndicator,
@@ -140,6 +141,7 @@ impl DescriptorProbeHint {
             Self::SpeedEditor => 38,
             Self::NzxtHue2 => 39,
             Self::HyperXWireless => 39,
+            Self::AsusRogWireless => 39,
             Self::Co2Mini => 33,
             Self::DctRelay => 33,
             Self::DelcomIndicator => 33,
@@ -430,6 +432,14 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         && !hints.contains(&DescriptorProbeHint::HyperXWireless)
     {
         hints.push(DescriptorProbeHint::HyperXWireless);
+    }
+
+    if vid == crate::argb_ecosystem::VID_ASUS
+        && candidate.usage_page >= 0xFF00
+        && (candidate.output_len >= 64 || candidate.input_len >= 64)
+        && !hints.contains(&DescriptorProbeHint::AsusRogWireless)
+    {
+        hints.push(DescriptorProbeHint::AsusRogWireless);
     }
 
     if vid == crate::env_desk::VID_HOLTEK
@@ -1079,6 +1089,7 @@ impl UniversalDeviceRouter {
             | DescriptorProbeHint::SpeedEditor
             | DescriptorProbeHint::NzxtHue2
             | DescriptorProbeHint::HyperXWireless
+            | DescriptorProbeHint::AsusRogWireless
             | DescriptorProbeHint::Co2Mini
             | DescriptorProbeHint::DctRelay
             | DescriptorProbeHint::DelcomIndicator
@@ -1263,6 +1274,18 @@ impl UniversalDeviceRouter {
         if hints.contains(&DescriptorProbeHint::HyperXWireless) {
             return Some(Box::new(crate::argb_ecosystem::HyperXWirelessBackend::new(
                 candidate.name.clone(),
+                transport,
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::AsusRogWireless) {
+            let uses_ids = candidate
+                .report_map
+                .as_ref()
+                .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
+            let report_id = if uses_ids { 0x03 } else { 0x00 };
+            return Some(Box::new(crate::argb_ecosystem::AsusRogWirelessBackend::new(
+                candidate.name.clone(),
+                report_id,
                 transport,
             )));
         }
@@ -1580,6 +1603,25 @@ impl UniversalSession {
     #[must_use]
     pub fn backend(&self, canonical_key: &str) -> Option<&dyn CapabilityBackend> {
         self.entries.get(canonical_key).map(|e| e.raw_backend.as_ref())
+    }
+
+    /// Composed auxiliary sibling backends opened for a multi-collection managed unit.
+    #[must_use]
+    pub fn auxiliary_backends(&self, canonical_key: &str) -> &[Box<dyn CapabilityBackend>] {
+        self.entries
+            .get(canonical_key)
+            .map_or(&[], |e| e.auxiliary_backends.as_slice())
+    }
+
+    /// Iterate over the primary backend followed by all composed auxiliary backends for `canonical_key`.
+    pub fn all_backends<'a>(
+        &'a self,
+        canonical_key: &str,
+    ) -> impl Iterator<Item = &'a dyn CapabilityBackend> {
+        self.entries.get(canonical_key).into_iter().flat_map(|e| {
+            std::iter::once(e.raw_backend.as_ref())
+                .chain(e.auxiliary_backends.iter().map(Box::as_ref))
+        })
     }
 
     /// Preserved sibling HID collections on a managed hotplug unit (e.g., Wooting `0xFF55` ARM
