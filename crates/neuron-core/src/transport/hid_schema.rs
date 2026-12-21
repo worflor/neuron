@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 const MAX_GLOBAL_STACK: usize = 64;
 const MAX_COLLECTION_DEPTH: usize = 32;
 const MAX_FIELDS_PER_REPORT: usize = 512;
+const MAX_TOTAL_FIELDS: usize = 4096;
 const MAX_USAGES_PER_ITEM: usize = 512;
 
 /// Report direction / kind in USB HID 1.11.
@@ -166,10 +167,12 @@ impl BitField {
         if self.logical_max <= self.logical_min {
             return 0.0;
         }
-        let v = if self.signed { i64::from(value) } else { i64::from(value as u32) };
-        let clamped = v.clamp(self.logical_min, self.logical_max);
-        let span = (self.logical_max - self.logical_min) as f64;
-        let frac = (clamped - self.logical_min) as f64 / span;
+        let v = if self.signed { i128::from(value) } else { i128::from(value as u32) };
+        let lmin = i128::from(self.logical_min);
+        let lmax = i128::from(self.logical_max);
+        let clamped = v.clamp(lmin, lmax);
+        let span = (lmax - lmin) as f64;
+        let frac = (clamped - lmin) as f64 / span;
         if self.logical_min < 0 {
             (frac * 2.0 - 1.0) as f32
         } else {
@@ -185,10 +188,14 @@ impl BitField {
         if self.physical_min == self.physical_max || self.logical_max <= self.logical_min {
             return None;
         }
-        let v = if self.signed { i64::from(value) } else { i64::from(value as u32) };
-        let l_span = (self.logical_max - self.logical_min) as f64;
-        let p_span = (self.physical_max - self.physical_min) as f64;
-        let base = (self.physical_min as f64) + ((v - self.logical_min) as f64) * (p_span / l_span);
+        let v = if self.signed { i128::from(value) } else { i128::from(value as u32) };
+        let lmin = i128::from(self.logical_min);
+        let lmax = i128::from(self.logical_max);
+        let pmin = i128::from(self.physical_min);
+        let pmax = i128::from(self.physical_max);
+        let l_span = (lmax - lmin) as f64;
+        let p_span = (pmax - pmin) as f64;
+        let base = (pmin as f64) + ((v - lmin) as f64) * (p_span / l_span);
         let scaled = base * 10.0_f64.powi(i32::from(self.unit_exponent));
         scaled.is_finite().then_some(scaled)
     }
@@ -271,6 +278,8 @@ impl CompiledReportMap {
         let mut in_delimiter = false;
         let mut delimiter_consumed = false;
         let mut bit_cursors: BTreeMap<(ReportKind, u8), u32> = BTreeMap::new();
+        let mut total_fields: usize = 0;
+        let mut overflow_global_depth: usize = 0;
         let mut vendor_sizes: BTreeMap<(u16, u8), (u16, u16, u16)> = BTreeMap::new();
 
         let mut i = 0usize;
@@ -551,17 +560,21 @@ impl CompiledReportMap {
     /// Exact wire length in bytes (including leading Report ID byte when numbered) for `(kind, report_id)`.
     #[must_use]
     pub fn wire_report_len(&self, kind: ReportKind, report_id: u8) -> Option<usize> {
-        if self.uses_report_ids && report_id == 0 {
-            return None;
-        }
         let payload = usize::from(*self.report_bytes.get(&(kind, report_id))?);
         Some(payload + usize::from(report_id != 0))
+    }
+
+    /// True if `kind` uses numbered reports (`report_id != 0`) rather than an unnumbered report `0`.
+    #[must_use]
+    pub fn kind_uses_report_ids(&self, kind: ReportKind) -> bool {
+        !self.report_bytes.contains_key(&(kind, 0))
+            && self.report_bytes.keys().any(|&(k, id)| k == kind && id != 0)
     }
 
     /// Decode one raw HID report of any [`ReportKind`] into typed [`DecodedField`]s.
     #[must_use]
     pub fn decode_report(&self, kind: ReportKind, report: &[u8]) -> Vec<DecodedField> {
-        let report_id = if self.uses_report_ids {
+        let report_id = if self.kind_uses_report_ids(kind) {
             match report.first() {
                 Some(&id) => id,
                 None => return Vec::new(),
@@ -614,7 +627,7 @@ impl CompiledReportMap {
         for &((page, usage), val) in values {
             if let Some(f) = fields
                 .iter()
-                .find(|f| !f.constant && f.usage_page == page && f.usage == usage)
+                .find(|f| !f.constant && f.variable && f.usage_page == page && f.usage == usage)
             {
                 let _ = f.write_i32(&mut buf, val);
             }
@@ -639,7 +652,7 @@ impl CompiledReportMap {
         for &((page, usage), val) in values {
             if let Some(f) = fields
                 .iter()
-                .find(|f| !f.constant && f.usage_page == page && f.usage == usage)
+                .find(|f| !f.constant && f.variable && f.usage_page == page && f.usage == usage)
             {
                 let _ = f.write_u32(&mut buf, val);
             }
@@ -664,8 +677,31 @@ impl CompiledReportMap {
         for &((page, usage), val) in values {
             if let Some(f) = fields
                 .iter()
-                .find(|f| !f.constant && f.usage_page == page && f.usage == usage)
+                .find(|f| !f.constant && f.variable && f.usage_page == page && f.usage == usage)
             {
+                let _ = f.write_clamped(&mut buf, val);
+            }
+        }
+        Some(buf)
+    }
+
+    /// Encode a report by exact `(bit_offset, value)` pairs — supports multi-slot / duplicate-usage
+    /// reports (e.g. HUTRR 84 multi-lamp updates) where `(usage_page, usage)` is not unique.
+    #[must_use]
+    pub fn encode_report_by_offset(
+        &self,
+        kind: ReportKind,
+        report_id: u8,
+        values: &[(u32, i64)],
+    ) -> Option<Vec<u8>> {
+        let total_len = self.wire_report_len(kind, report_id)?;
+        let mut buf = vec![0u8; total_len];
+        if report_id != 0 {
+            buf[0] = report_id;
+        }
+        let fields = self.fields_for(kind, report_id);
+        for &(bit_offset, val) in values {
+            if let Some(f) = fields.iter().find(|f| !f.constant && f.bit_offset == bit_offset) {
                 let _ = f.write_clamped(&mut buf, val);
             }
         }
@@ -711,7 +747,7 @@ impl HidStateTracker {
 
     #[must_use]
     pub fn process_report(&mut self, map: &CompiledReportMap, report: &[u8]) -> Vec<HidEvent> {
-        let report_id = if map.uses_report_ids {
+        let report_id = if map.kind_uses_report_ids(ReportKind::Input) {
             match report.first() {
                 Some(&id) => id,
                 None => return Vec::new(),
@@ -721,11 +757,18 @@ impl HidStateTracker {
         };
         let mut events = Vec::new();
         let mut seen_arrays: BTreeMap<u16, std::collections::BTreeSet<u16>> = BTreeMap::new();
+        let mut rollover_pages: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
         for f in map.input_fields_for(report_id) {
             if !f.variable {
                 // Array field (e.g. USB boot keyboard 6-key rollover): non-zero values are active usages.
                 let set = seen_arrays.entry(f.usage_page).or_default();
                 if let Some(code) = f.extract_u32(report) {
+                    // USB HID Usage Tables §10: Keyboard page 0x07 codes 0x01..=0x03
+                    // (ErrorRollOver, POSTFail, ErrorUndefined) invalidate the entire frame.
+                    if f.usage_page == 0x07 && matches!(code, 1..=3) {
+                        rollover_pages.insert(f.usage_page);
+                        continue;
+                    }
                     if code != 0 && code <= u32::from(u16::MAX) {
                         set.insert(code as u16);
                     }
@@ -743,14 +786,14 @@ impl HidStateTracker {
                     && v >= f.logical_min
                     && v <= f.logical_max;
                 let deg = if in_range {
-                    let span = f.logical_max.saturating_sub(f.logical_min);
-                    let idx = (v - f.logical_min) as u64;
+                    let span = (i128::from(f.logical_max) - i128::from(f.logical_min)) as u128;
+                    let idx = (i128::from(v) - i128::from(f.logical_min)) as u128;
                     if span == 7 {
                         Some((idx * 45) as u16)
                     } else if span == 3 {
                         Some((idx * 90) as u16)
                     } else if span > 0 {
-                        Some(((idx * 360) / (span as u64 + 1)) as u16)
+                        Some(((idx * 360) / (span + 1)) as u16)
                     } else {
                         None
                     }
@@ -808,6 +851,9 @@ impl HidStateTracker {
         }
         // Diff Array usage sets (e.g. 6KRO keyboard keycode press/release)
         for (page, now_set) in seen_arrays {
+            if rollover_pages.contains(&page) {
+                continue;
+            }
             let prev_set = self.arrays.entry((report_id, page)).or_default();
             for &released in prev_set.difference(&now_set) {
                 events.push(HidEvent::Button {

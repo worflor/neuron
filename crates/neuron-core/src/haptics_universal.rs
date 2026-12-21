@@ -89,31 +89,35 @@ impl SimpleHapticsController {
             if kind != ReportKind::Output {
                 continue;
             }
-            let has_manual = fields.iter().any(|f| {
-                !f.constant && f.usage_page == PAGE_HAPTICS && f.usage == USAGE_MANUAL_TRIGGER
-            });
-            if !has_manual {
+            let Some(manual) = fields.iter().find(|f| {
+                !f.constant
+                    && f.variable
+                    && f.usage_page == PAGE_HAPTICS
+                    && f.usage == USAGE_MANUAL_TRIGGER
+            }) else {
                 continue;
-            }
-            let has_intensity = fields.iter().any(|f| {
-                !f.constant && f.usage_page == PAGE_HAPTICS && f.usage == USAGE_INTENSITY
-            });
+            };
+            let parent = manual.parent_usage;
+            let in_group = |usage: u16| {
+                fields.iter().any(|f| {
+                    !f.constant
+                        && f.variable
+                        && f.parent_usage == parent
+                        && f.usage_page == PAGE_HAPTICS
+                        && f.usage == usage
+                })
+            };
+            let has_intensity = in_group(USAGE_INTENSITY);
             // HUTRR 63 paired rule: RepeatCount, RetriggerPeriod, and WaveformCutoffTime are
             // optional as a group — treat repeat support as present when all three exist.
-            let has_repeat = fields.iter().any(|f| {
-                !f.constant && f.usage_page == PAGE_HAPTICS && f.usage == USAGE_REPEAT_COUNT
-            });
-            let has_retrigger = fields.iter().any(|f| {
-                !f.constant && f.usage_page == PAGE_HAPTICS && f.usage == USAGE_RETRIGGER_PERIOD
-            });
-            let has_cutoff = fields.iter().any(|f| {
-                !f.constant && f.usage_page == PAGE_HAPTICS && f.usage == USAGE_WAVEFORM_CUTOFF_TIME
-            });
+            let has_repeat_group = in_group(USAGE_REPEAT_COUNT)
+                && in_group(USAGE_RETRIGGER_PERIOD)
+                && in_group(USAGE_WAVEFORM_CUTOFF_TIME);
             return Some(Self {
                 name,
                 report_id,
                 has_intensity,
-                has_repeat_group: has_repeat && has_retrigger && has_cutoff,
+                has_repeat_group,
                 map: map.clone(),
             });
         }
@@ -121,16 +125,44 @@ impl SimpleHapticsController {
     }
 
     /// Encode a [`HapticsCommand`] into its exact wire Output report bytes using the compiled
-    /// descriptor's bit positions and logical clamping.
+    /// descriptor's bit positions, validating `waveform_ordinal` against the descriptor's logical
+    /// range and linearly scaling `intensity_pct` (`0..=100`) into `Intensity`'s logical range.
     #[must_use]
     pub fn encode_trigger(&self, cmd: HapticsCommand) -> Option<Vec<u8>> {
+        let fields = self.map.output_fields_for(self.report_id);
+        let manual = fields.iter().find(|f| {
+            !f.constant
+                && f.variable
+                && f.usage_page == PAGE_HAPTICS
+                && f.usage == USAGE_MANUAL_TRIGGER
+        })?;
+        let ord = i64::from(cmd.waveform_ordinal);
+        if manual.logical_max >= manual.logical_min
+            && (ord < manual.logical_min || ord > manual.logical_max)
+        {
+            return None;
+        }
         let mut vals = Vec::with_capacity(5);
-        vals.push(((PAGE_HAPTICS, USAGE_MANUAL_TRIGGER), i64::from(cmd.waveform_ordinal)));
+        vals.push(((PAGE_HAPTICS, USAGE_MANUAL_TRIGGER), ord));
         if self.has_intensity {
-            vals.push((
-                (PAGE_HAPTICS, USAGE_INTENSITY),
-                i64::from(cmd.intensity_pct.min(100)),
-            ));
+            let pct = i128::from(cmd.intensity_pct.min(100));
+            let scaled = if let Some(int_f) = fields.iter().find(|f| {
+                !f.constant
+                    && f.variable
+                    && f.usage_page == PAGE_HAPTICS
+                    && f.usage == USAGE_INTENSITY
+            }) {
+                if int_f.logical_max > int_f.logical_min {
+                    let lmin = i128::from(int_f.logical_min);
+                    let span = i128::from(int_f.logical_max) - lmin;
+                    (lmin + (span * pct + 50) / 100) as i64
+                } else {
+                    pct as i64
+                }
+            } else {
+                pct as i64
+            };
+            vals.push(((PAGE_HAPTICS, USAGE_INTENSITY), scaled));
         }
         if self.has_repeat_group {
             vals.push(((PAGE_HAPTICS, USAGE_REPEAT_COUNT), i64::from(cmd.repeat_count)));
