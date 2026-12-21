@@ -423,22 +423,24 @@ fn os_random_fill(out: &mut [u8]) -> io::Result<()> {
             ) -> i32;
         }
         const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-        // SAFETY: `out` is a valid mutable byte slice of length `out.len()`.
-        let status = unsafe {
-            BCryptGenRandom(
-                core::ptr::null_mut(),
-                out.as_mut_ptr(),
-                out.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        if status == 0 {
-            return Ok(());
+        for chunk in out.chunks_mut(u32::MAX as usize) {
+            // SAFETY: `chunk` is a valid mutable byte slice of length `<= u32::MAX`.
+            let status = unsafe {
+                BCryptGenRandom(
+                    core::ptr::null_mut(),
+                    chunk.as_mut_ptr(),
+                    chunk.len() as u32,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            };
+            if status != 0 {
+                return Err(io::Error::new(
+                    ErrorKind::Other,
+                    format!("BCryptGenRandom failed with NTSTATUS {status:#x}"),
+                ));
+            }
         }
-        return Err(io::Error::new(
-            ErrorKind::Other,
-            format!("BCryptGenRandom failed with NTSTATUS {status:#x}"),
-        ));
+        return Ok(());
     }
     #[cfg(not(any(unix, windows)))]
     {

@@ -193,7 +193,7 @@ fn run_list() -> Result<()> {
 fn run_protocols() -> Result<()> {
     out::emit(&SUPPORTED_FAMILIES, || {
         for fam in SUPPORTED_FAMILIES {
-            println!("{:<15} {:<30} {}", fam.id, fam.transport, fam.coverage);
+            println!("{:<24} {:<30} {}", fam.id, fam.transport, fam.coverage);
         }
     })
 }

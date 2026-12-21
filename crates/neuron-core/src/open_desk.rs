@@ -30,6 +30,7 @@ pub struct FlashRateLimiter {
 impl FlashRateLimiter {
     /// Returns `true` and records `now_ms` if another flash transition is safe; returns `false`
     /// if 3 transitions have already occurred within the trailing `1000 ms`.
+    /// Callers must pass monotonically non-decreasing timestamps (e.g. from `Instant`).
     pub fn allow_flash(&mut self, now_ms: u64) -> bool {
         if self.count < 3 {
             self.timestamps_ms[self.count] = now_ms;
@@ -91,12 +92,14 @@ pub const OPENRGB_CMD_REQUEST_CONTROLLER_COUNT: u32 = 0;
 /// Encode one 16-byte OpenRGB SDK header followed by `payload`.
 #[must_use]
 pub fn encode_openrgb_packet(device_idx: u32, packet_id: u32, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 + payload.len());
+    let bounded_len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    let body = &payload[..bounded_len as usize];
+    let mut out = Vec::with_capacity(16 + body.len());
     out.extend_from_slice(&OPENRGB_MAGIC);
     out.extend_from_slice(&device_idx.to_le_bytes());
     out.extend_from_slice(&packet_id.to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(payload);
+    out.extend_from_slice(&bounded_len.to_le_bytes());
+    out.extend_from_slice(body);
     out
 }
 
@@ -123,6 +126,25 @@ pub fn ha_mqtt_discovery_topic(
 
 /// Build a minimal Home Assistant MQTT Discovery JSON payload linking a Neuron entity to one device.
 #[must_use]
+fn escape_json_str(s: &str) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn ha_mqtt_sensor_config_json(
     node_id: &str,
     object_id: &str,
@@ -130,8 +152,13 @@ pub fn ha_mqtt_sensor_config_json(
     state_topic: &str,
     unit: &str,
 ) -> String {
+    let e_node = escape_json_str(node_id);
+    let e_obj = escape_json_str(object_id);
+    let e_name = escape_json_str(name);
+    let e_topic = escape_json_str(state_topic);
+    let e_unit = escape_json_str(unit);
     format!(
-        r#"{{"name":"{name}","unique_id":"neuron_{node_id}_{object_id}","state_topic":"{state_topic}","unit_of_measurement":"{unit}","availability_topic":"neuron/{node_id}/status","dev":{{"ids":["neuron_{node_id}"],"name":"Neuron Desk","mf":"Woflo Labs"}}}}"#
+        r#"{{"name":"{e_name}","unique_id":"neuron_{e_node}_{e_obj}","state_topic":"{e_topic}","unit_of_measurement":"{e_unit}","availability_topic":"neuron/{e_node}/status","dev":{{"ids":["neuron_{e_node}"],"name":"Neuron Desk","mf":"Woflo Labs"}}}}"#
     )
 }
 
@@ -184,5 +211,16 @@ mod tests {
         let topic = ha_mqtt_discovery_topic("homeassistant", "sensor", "desk1", "co2");
         assert_eq!(topic, "homeassistant/sensor/desk1/co2/config");
         assert_eq!(hue_clip_v2_light_path("abc-123/../x"), "/clip/v2/resource/light/abc-123x");
+
+        let cfg = ha_mqtt_sensor_config_json(
+            "desk\"1",
+            "co2\\x",
+            "Desk \"CO2\"\x07",
+            "neuron/desk/co2",
+            "ppm",
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&cfg).expect("valid escaped JSON");
+        assert_eq!(parsed["name"].as_str(), Some("Desk \"CO2\"\u{0007}"));
+        assert_eq!(parsed["unique_id"].as_str(), Some("neuron_desk\"1_co2\\x"));
     }
 }

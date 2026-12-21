@@ -123,7 +123,7 @@ impl NzxtHue2Backend {
         for pkt in encode_nzxt_hue2_direct_frames(self.channel_idx, pixels) {
             #[cfg(windows)]
             {
-                if self.transport.output_report_len(0x22) == Some(64) {
+                if self.transport.output_report_len(0x22).is_some() {
                     self.transport.write_output(&pkt)?;
                 } else {
                     let mut win_pkt = [0u8; 65];
@@ -220,7 +220,20 @@ impl CapabilityBackend for HyperXWirelessBackend {
 
     fn read_battery(&self) -> Option<BatteryInfo> {
         let req = build_hyperx_haste2_battery_req();
-        self.transport.write_output(&req).ok()?;
+        #[cfg(windows)]
+        {
+            if self.transport.output_report_len(0x50).is_some() {
+                self.transport.write_output(&req).ok()?;
+            } else {
+                let mut win_pkt = [0u8; 65];
+                win_pkt[1..65].copy_from_slice(&req);
+                self.transport.write_output(&win_pkt).ok()?;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.transport.write_output(&req).ok()?;
+        }
         let mut buf = [0u8; 65];
         let n = self.transport.read_input(&mut buf, 120).ok()?;
         parse_hyperx_haste2_battery(&buf[..n])

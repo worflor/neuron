@@ -8,7 +8,7 @@
 //! (`0x60`), audio speaker volume (`0x62`), and power mode (`0xD6`) directly over DisplayPort,
 //! HDMI, or USB-C without vendor monitor bloatware.
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{ensure, Result};
 
 use crate::facet::{CapabilityBackend, HardwareDescriptor};
 
@@ -510,7 +510,7 @@ impl DdcTransport for LinuxI2cDdcTransport {
                 }
             }
         }
-        bail!("DDC/CI Get VCP {vcp:#04x} did not return a valid reply")
+        anyhow::bail!("DDC/CI Get VCP {vcp:#04x} did not return a valid reply")
     }
 
     fn set_vcp(&self, vcp: u8, value: u16) -> Result<()> {

@@ -1437,6 +1437,35 @@ pub struct UniversalSession {
     entries: BTreeMap<String, SessionEntry>,
 }
 
+fn collect_auxiliary_backends<F>(
+    primary_dialect: &'static str,
+    primary_top_hint: Option<DescriptorProbeHint>,
+    sibling_endpoints: &[CandidateEndpoint],
+    open_backend: &F,
+) -> Vec<Box<dyn CapabilityBackend>>
+where
+    F: Fn(&CandidateEndpoint, &[DescriptorProbeHint]) -> Option<Box<dyn CapabilityBackend>>,
+{
+    let mut auxiliary_backends = Vec::new();
+    for sib in sibling_endpoints {
+        let sib_hints = classify_candidate(sib);
+        if sib_hints.first().copied() == primary_top_hint {
+            continue;
+        }
+        if let Some(sb) = open_backend(sib, &sib_hints) {
+            let sd = sb.describe().dialect;
+            if sd != primary_dialect
+                && !auxiliary_backends
+                    .iter()
+                    .any(|b: &Box<dyn CapabilityBackend>| b.describe().dialect == sd)
+            {
+                auxiliary_backends.push(sb);
+            }
+        }
+    }
+    auxiliary_backends
+}
+
 impl UniversalSession {
     pub fn reconcile<F>(&mut self, candidates: &[CandidateEndpoint], open_backend: F) -> SessionDiff
     where
@@ -1519,10 +1548,17 @@ impl UniversalSession {
                             has_haptics: hints.contains(&DescriptorProbeHint::HidHaptics),
                         })
                     });
+                let auxiliary_backends = collect_auxiliary_backends(
+                    raw_backend.describe().dialect,
+                    hints.first().copied(),
+                    &sibling_endpoints,
+                    &open_backend,
+                );
                 existing.unit = unit;
                 existing.hints = hints;
                 existing.raw_backend = raw_backend;
                 existing.sibling_endpoints = sibling_endpoints;
+                existing.auxiliary_backends = auxiliary_backends;
             } else {
                 let hints = match active_candidate {
                     Some(c) => classify_candidate(c),
@@ -1537,21 +1573,12 @@ impl UniversalSession {
                             has_haptics: hints.contains(&DescriptorProbeHint::HidHaptics),
                         })
                     });
-                let primary_dialect = raw_backend.describe().dialect;
-                let primary_top_hint = hints.first().copied();
-                let mut auxiliary_backends = Vec::new();
-                for sib in &sibling_endpoints {
-                    let sib_hints = classify_candidate(sib);
-                    if sib_hints.first().copied() == primary_top_hint {
-                        continue;
-                    }
-                    if let Some(sb) = open_backend(sib, &sib_hints) {
-                        let sd = sb.describe().dialect;
-                        if sd != primary_dialect && !auxiliary_backends.iter().any(|b: &Box<dyn CapabilityBackend>| b.describe().dialect == sd) {
-                            auxiliary_backends.push(sb);
-                        }
-                    }
-                }
+                let auxiliary_backends = collect_auxiliary_backends(
+                    raw_backend.describe().dialect,
+                    hints.first().copied(),
+                    &sibling_endpoints,
+                    &open_backend,
+                );
                 self.entries.insert(
                     key.clone(),
                     SessionEntry {
