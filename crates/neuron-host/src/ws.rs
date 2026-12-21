@@ -19,7 +19,7 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 const MAX_FRAME: usize = 16 << 20; // 16 MiB — obs frames are tiny; this is a hostile-length guard.
 
@@ -36,7 +36,8 @@ pub enum WsIn {
 
 pub struct WsStream {
     sock: TcpStream,
-    mask_seed: u64,
+    mask_pool: [u8; 256],
+    mask_pos: usize,
     /// Bytes of a message whose fragments are still arriving (see [`WsStream::poll`]). Empty
     /// between messages; a control frame may legally arrive mid-message and leaves it untouched.
     partial: Vec<u8>,
@@ -74,17 +75,8 @@ impl WsStream {
         // overwritten per-call by `poll` below.
         sock.set_read_timeout(Some(Duration::from_millis(750))).ok();
         sock.set_write_timeout(Some(Duration::from_millis(750))).ok();
-        // The Sec-WebSocket-Key is a per-connection nonce, not a secret; the
-        // RFC only asks that it vary. Time + address entropy is ample.
-        let seed = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64)
-            ^ (&raw const sock as u64);
-        // RFC 6455 Section 4.1 requires a 16-byte random nonce (read from OS CSPRNG when available).
-        let nonce = os_random_16(seed);
-        let _seed = u64::from_le_bytes([
-            nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7],
-        ]) ^ seed;
+        // RFC 6455 Section 4.1 requires a 16-byte unpredictable nonce from OS CSPRNG.
+        let nonce = os_random_16()?;
         let key = crate::crypto::base64(&nonce);
         let req = format!(
             "GET {path} HTTP/1.1\r\n\
@@ -127,30 +119,36 @@ impl WsStream {
                 "not a websocket upgrade (is this obs-websocket?)",
             ));
         }
-        let csprng_seed = u64::from_le_bytes([
-            nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7],
-        ]) ^ u64::from_le_bytes([
-            nonce[8], nonce[9], nonce[10], nonce[11], nonce[12], nonce[13], nonce[14], nonce[15],
-        ]);
+        let mut mask_pool = [0u8; 256];
+        os_random_fill(&mut mask_pool)?;
         Ok(WsStream {
             sock,
-            mask_seed: csprng_seed,
+            mask_pool,
+            mask_pos: 0,
             partial: Vec::new(),
         })
     }
 
     /// Send one text message as a single masked frame.
-    fn next_mask(&mut self) -> u32 {
-        // SplitMix64 keyed from OS CSPRNG at connect() — zero per-frame /dev/urandom syscalls.
-        self.mask_seed = self.mask_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.mask_seed;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        ((z ^ (z >> 31)) >> 32) as u32
+    /// Draw 4 cryptographically unpredictable RFC 6455 masking bytes from a 256-byte
+    /// OS CSPRNG buffer (refilled from `/dev/urandom` or `BCryptGenRandom` once every 64 frames).
+    fn next_mask(&mut self) -> io::Result<u32> {
+        if self.mask_pos + 4 > self.mask_pool.len() {
+            os_random_fill(&mut self.mask_pool)?;
+            self.mask_pos = 0;
+        }
+        let i = self.mask_pos;
+        self.mask_pos += 4;
+        Ok(u32::from_le_bytes([
+            self.mask_pool[i],
+            self.mask_pool[i + 1],
+            self.mask_pool[i + 2],
+            self.mask_pool[i + 3],
+        ]))
     }
 
     pub fn send_text(&mut self, text: &str) -> io::Result<()> {
-        let mask = self.next_mask();
+        let mask = self.next_mask()?;
         let frame = encode_text_frame(text.as_bytes(), mask);
         self.sock.write_all(&frame)
     }
@@ -307,7 +305,7 @@ impl WsStream {
                 0x9 => {
                     // ping → pong (echo payload). Then loop for the next frame. Deliberately does
                     // NOT touch `partial`: a control frame between fragments is legal.
-                    let mask = self.next_mask();
+                    let mask = self.next_mask()?;
                     let pong = encode_frame(0xA, &payload, mask);
                     self.sock.write_all(&pong)?;
                 }
@@ -368,14 +366,14 @@ impl WsStream {
     }
 }
 
-/// Fill 16 random bytes from OS CSPRNG (`/dev/urandom` on Unix), falling back to mixed time/stack entropy.
-fn os_random_16(fallback_seed: u64) -> [u8; 16] {
-    let mut out = [0u8; 16];
+/// Fill `out` with cryptographically secure random bytes from the OS CSPRNG
+/// (`/dev/urandom` on Unix, `BCryptGenRandom` on Windows). Fails closed on OS RNG error.
+fn os_random_fill(out: &mut [u8]) -> io::Result<()> {
     #[cfg(unix)]
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        if f.read_exact(&mut out).is_ok() {
-            return out;
-        }
+    {
+        let mut f = std::fs::File::open("/dev/urandom")?;
+        f.read_exact(out)?;
+        return Ok(());
     }
     #[cfg(windows)]
     {
@@ -389,7 +387,7 @@ fn os_random_16(fallback_seed: u64) -> [u8; 16] {
             ) -> i32;
         }
         const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-        // SAFETY: `out` is a valid 16-byte stack buffer; `BCryptGenRandom` writes `out.len()` bytes.
+        // SAFETY: `out` is a valid mutable byte slice of length `out.len()`.
         let status = unsafe {
             BCryptGenRandom(
                 core::ptr::null_mut(),
@@ -399,14 +397,27 @@ fn os_random_16(fallback_seed: u64) -> [u8; 16] {
             )
         };
         if status == 0 {
-            return out;
+            return Ok(());
         }
+        return Err(io::Error::new(
+            ErrorKind::Other,
+            format!("BCryptGenRandom failed with NTSTATUS {status:#x}"),
+        ));
     }
-    let s1 = fallback_seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-    let s2 = s1.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-    out[..8].copy_from_slice(&s1.to_le_bytes());
-    out[8..16].copy_from_slice(&s2.to_le_bytes());
-    out
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = out;
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "no OS CSPRNG available on this target",
+        ))
+    }
+}
+
+fn os_random_16() -> io::Result<[u8; 16]> {
+    let mut out = [0u8; 16];
+    os_random_fill(&mut out)?;
+    Ok(out)
 }
 
 
@@ -540,7 +551,8 @@ mod tests {
         (
             WsStream {
                 sock: client,
-                mask_seed: 0x1234_5678,
+                mask_pool: [0x5A; 256],
+            mask_pos: 0,
                 partial: Vec::new(),
             },
             server,
