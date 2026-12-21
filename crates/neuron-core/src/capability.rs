@@ -254,7 +254,13 @@ pub fn polling2_code_to_hz(code: u8) -> u32 {
 #[must_use]
 pub fn polling_rate_hz_hires(dev: &Device) -> Option<u32> {
     let a = dev.run("polling2").ok()?;
-    let hz = polling2_code_to_hz(a.first().copied().unwrap_or(0));
+    let code = a
+        .get(1)
+        .copied()
+        .filter(|&b| b != 0)
+        .or_else(|| a.first().copied())
+        .unwrap_or(0);
+    let hz = polling2_code_to_hz(code);
     (hz > 0).then_some(hz)
 }
 

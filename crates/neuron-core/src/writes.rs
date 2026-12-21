@@ -1472,9 +1472,9 @@ fn set_lift_off_asymmetric_inner(
 const CLASS_SNAP_TAP: u8 = 0x02;
 const ID_SNAP_TAP_SET: u8 = 0x27;
 const ID_SNAP_TAP_GET: u8 = 0xA7;
-/// Snap Tap payload size (0x0F = 15): `[enable, count, {key_a, key_b} * 4 (8 bytes), pad..]`.
+/// Snap Tap payload size (0x0F = 15): `[profile 0x01, reserved 0x00, enabled, {key_a, key_b, 0x00} * 4]`.
 const SNAP_TAP_SIZE: u8 = 0x0F;
-/// Up to four SOCD key-pairs fit the 0x0F-byte report (1 enable + 1 count + 4*2 pair bytes = 10).
+/// Up to four SOCD key-pairs fit the 0x0F-byte report (3 header bytes + 4*3 pair slots = 15).
 const SNAP_TAP_MAX_PAIRS: usize = 4;
 /// HID usage IDs for the default counter-strafe pair — `A` (0x04) and `D` (0x07), USB HID keyboard
 /// usage page. The default SOCD pair Synapse seeds for counter-strafing.
@@ -1529,13 +1529,16 @@ pub fn build_snap_tap_payload(pairs: &[SnapTapPair], enable: bool) -> Result<Vec
         );
     }
     let mut buf = vec![0u8; SNAP_TAP_SIZE as usize];
+    buf[0] = 0x01; // profile 1
+    buf[1] = 0x00; // reserved
     let on = enable && !pairs.is_empty();
-    buf[0] = u8::from(on);
-    buf[1] = if on { pairs.len() as u8 } else { 0 };
+    buf[2] = u8::from(on);
     if on {
         for (i, p) in pairs.iter().enumerate() {
-            buf[2 + i * 2] = p.a;
-            buf[2 + i * 2 + 1] = p.b;
+            let base = 3 + i * 3;
+            buf[base] = p.a;
+            buf[base + 1] = p.b;
+            buf[base + 2] = 0x00;
         }
     }
     Ok(buf)
@@ -2240,25 +2243,25 @@ mod tests {
 
     #[test]
     fn snap_tap_payload_layout_default_ad_pair() {
-        // OpenRazer #2754: [enable, count, {a, b} * count, pad]. The default A/D counter-strafe pair.
+        // OpenRazer #2754: [profile 0x01, reserved 0x00, enabled, {a, b, 0x00} * 4].
         let p = build_snap_tap_payload(&[SnapTapPair::ad()], true).unwrap();
         assert_eq!(p.len(), SNAP_TAP_SIZE as usize, "buffer is the full 0x0F report");
-        assert_eq!(p[0], 0x01, "enable");
-        assert_eq!(p[1], 0x01, "one pair");
-        assert_eq!(&p[2..4], &[SNAP_TAP_KEY_A, SNAP_TAP_KEY_D], "A=0x04, D=0x07");
-        assert!(p[4..].iter().all(|&b| b == 0), "remainder zero-padded");
+        assert_eq!(p[0], 0x01, "profile 1");
+        assert_eq!(p[1], 0x00, "reserved");
+        assert_eq!(p[2], 0x01, "enabled");
+        assert_eq!(&p[3..6], &[SNAP_TAP_KEY_A, SNAP_TAP_KEY_D, 0x00], "A=0x04, D=0x07");
+        assert!(p[6..].iter().all(|&b| b == 0), "remaining pair slots zeroed");
     }
 
     #[test]
     fn snap_tap_payload_disable_zeroes_pairs() {
-        // enable=false (or an empty list) writes the OFF payload: [0, 0, 0..] — never a stray pair.
+        // enable=false (or an empty list) writes profile header [0x01, 0x00], enabled=0, zeroed slots.
         let off = build_snap_tap_payload(&[SnapTapPair::ad()], false).unwrap();
-        assert_eq!(off[0], 0x00, "disabled");
-        assert_eq!(off[1], 0x00, "no pairs counted when disabled");
-        assert!(off[2..].iter().all(|&b| b == 0));
+        assert_eq!(&off[0..3], &[0x01, 0x00, 0x00], "disabled");
+        assert!(off[3..].iter().all(|&b| b == 0));
         let empty = build_snap_tap_payload(&[], true).unwrap();
-        assert_eq!(empty[0], 0x00, "an empty pair list is the disable payload");
-        assert_eq!(empty[1], 0x00);
+        assert_eq!(&empty[0..3], &[0x01, 0x00, 0x00], "empty pair list disables");
+        assert!(empty[3..].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -2268,8 +2271,8 @@ mod tests {
             SnapTapPair { a: 0x1A, b: 0x16 }, // W / S
         ];
         let p = build_snap_tap_payload(&pairs, true).unwrap();
-        assert_eq!(p[1], 2, "two pairs");
-        assert_eq!(&p[2..6], &[0x04, 0x07, 0x1A, 0x16]);
+        assert_eq!(&p[0..3], &[0x01, 0x00, 0x01]);
+        assert_eq!(&p[3..9], &[0x04, 0x07, 0x00, 0x1A, 0x16, 0x00]);
     }
 
     #[test]

@@ -1002,7 +1002,7 @@ evidence = [
   { kind = "source", src = "razerlite", at = "src/Protocol.cs#L138-L155", what = "reply code at args[1]; NOT_SUPPORTED means classic polling" },
 ]
 conflicts = [
-  "neuron verifies/decodes the code at args[0] (capability.rs polling_rate_hz_hires, writes.rs verify_getter index 0); openrazer, RazerLite and RazerMouse read args[1], opsrzr args[0]. UNSETTLED: no 00B3 dongle to read.",
+  "capability.rs polling_rate_hz_hires prefers args[1] (openrazer, RazerLite, RazerMouse) with fallback to args[0] when args[1] == 0 (opsrzr); writes.rs verify_getter still awaits live 00B3 dongle confirmation.",
   "The Naga TOML declares polling2 although its dongle answered UNSUPPORTED on 2026-07-06.",
 ]
 
@@ -2069,7 +2069,7 @@ dialect = "razer"
 kind = "set"
 class = 0x02
 id = 0x27
-layout = "neuron: size 0x0F, [enable, count, {key_a, key_b} * n, pad]"
+layout = "size 0x0F, [profile 0x01, reserved 0x00, enabled, {key_a, key_b, 0x00} * 4]"
 meaning = "Snap Tap (SOCD) pairs on V4-class keyboards (allowlisted pids); not the BW Chroma V2."
 devices = ["0287", "02a5", "028b", "02a6", "02a7", "02a8"]
 grade = "single"
@@ -2078,7 +2078,7 @@ evidence = [
   { kind = "source", src = "openrazer-issues", at = "https://github.com/openrazer/openrazer/issues/2754", what = "Snap Tap RE on a BW V4 TKL HyperSpeed: set 02/27 size 0x0F" },
 ]
 conflicts = [
-  "Layout disagrees with its own cited source: issue 2754 sends [profile 0x01, reserved 0x00, enabled, {key1, key2, 0x00} * n] (3-byte pairs), neuron sends [enable, count, {a, b} * n]. The gate holds; fix the builder before any hardware test.",
+  "Aligned to issue 2754's 15-byte [0x01, 0x00, enabled, {key1, key2, 0x00} * 4] layout; NEURON_SNAP_TAP_WRITE gate remains until live-verified on a V4/Huntsman V3 keyboard.",
 ]
 
 [[fact]]
