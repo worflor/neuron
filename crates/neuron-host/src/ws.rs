@@ -46,12 +46,9 @@ pub struct WsStream {
 }
 
 impl WsStream {
-    /// Connect and perform the upgrade handshake to `host` at `path`
-    /// (obs-websocket lives at `/`). We don't verify `Sec-WebSocket-Accept`:
-    /// it guards against a confused cache/proxy sitting between client and
-    /// server, which cannot exist on a loopback connection to OBS — a 101 with
-    /// an `upgrade: websocket` header is conclusive here. Documented, not
-    /// silently skipped.
+    /// Connect and perform the RFC 6455 upgrade handshake to `host` at `path`
+    /// (obs-websocket lives at `/`), verifying `HTTP/1.1 101`, `Upgrade: websocket`,
+    /// and the RFC 6455 `Sec-WebSocket-Accept` hash derived from our OS-CSPRNG nonce.
     pub fn connect(addr: &str, host: &str, path: &str) -> io::Result<WsStream> {
         // Bound the CONNECT itself, not just the post-connect I/O. `TcpStream::connect` blocks with
         // no timeout: pointed at an unreachable OBS host (a remote box that's off, a firewall
@@ -102,7 +99,11 @@ impl WsStream {
                 ));
             };
             sock.set_read_timeout(Some(rem.max(Duration::from_millis(1)))).ok();
-            let n = sock.read(&mut b)?;
+            let n = match sock.read(&mut b) {
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
             if n == 0 {
                 return Err(io::Error::new(ErrorKind::UnexpectedEof, "eof during handshake"));
             }
@@ -194,11 +195,22 @@ impl WsStream {
             let mut b0 = [0u8; 1];
             match self.sock.read(&mut b0) {
                 Ok(0) => return Ok(WsIn::Closed),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    return Ok(WsIn::Closed);
+                }
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     if self.msg_deadline.is_some() || !self.partial.is_empty() {
                         self.partial.clear();
-                    self.fragments_seen = 0;
-                    self.msg_deadline = None;
+                        self.fragments_seen = 0;
+                        self.msg_deadline = None;
                         return Err(io::Error::new(ErrorKind::TimedOut, "incomplete websocket message"));
                     }
                     return Ok(WsIn::Idle);

@@ -141,6 +141,7 @@ pub struct ElgatoBatteryInfo {
 /// Build an HTTP/1.1 request without an `Origin` header (avoiding Elgato's `403` CSRF guard).
 fn http_request(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String)> {
     let mut stream = TcpStream::connect_timeout(&addr, HTTP_TIMEOUT)?;
+    let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(HTTP_TIMEOUT))?;
     stream.set_write_timeout(Some(HTTP_TIMEOUT))?;
 
@@ -164,7 +165,11 @@ fn http_request(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) 
             bail!("Elgato HTTP response exceeded total wall-clock deadline from {addr}");
         };
         let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
-        let n = stream.read(&mut chunk)?;
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
         if n == 0 {
             break;
         }
