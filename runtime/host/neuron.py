@@ -974,7 +974,9 @@ def click(button="left"):
         return _undone("[disarmed]")
     b = button.strip().lower()
     data = 0
-    if b == "right":
+    if b == "left":
+        down, up = _MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP
+    elif b == "right":
         down, up = _MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP
     elif b == "middle":
         down, up = _MOUSEEVENTF_MIDDLEDOWN, _MOUSEEVENTF_MIDDLEUP
@@ -983,7 +985,7 @@ def click(button="left"):
     elif b in ("forward", "x2"):
         down, up, data = _MOUSEEVENTF_XDOWN, _MOUSEEVENTF_XUP, _XBUTTON2
     else:
-        down, up = _MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP
+        return _undone("[unknown button %r]" % button)
     _send_keys([_mk_mouse(down, data=data), _mk_mouse(up, data=data)])
     return True
 

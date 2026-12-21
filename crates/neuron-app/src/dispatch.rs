@@ -995,6 +995,7 @@ fn run_worker(
     LAYER_HELD.store(false, Ordering::Relaxed);
     SNIPER_HELD.store(false, Ordering::Relaxed);
     push_hold_state();
+    neuron::intercept::set_layer_latched("hypershift", false);
     neuron::intercept::deactivate(); // uninstall the remap-shim hook; the desktop returns to normal
     crate::buttonfw::stop(); // and every firmware-performed bind returns to its factory key
     drop(ctx); // the hook (among everything else) drops here (uninstalls)

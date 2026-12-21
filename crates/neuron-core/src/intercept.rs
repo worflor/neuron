@@ -463,16 +463,11 @@ static LAYER_HOLDS: Mutex<Option<HashMap<String, Vec<crate::controls::ControlRef
 /// Currently software-latched layer names (e.g. `"hypershift"`).
 static LATCHED_LAYERS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
-fn current_latched_holds() -> Vec<crate::controls::ControlRef> {
-    let layers = LATCHED_LAYERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(latched) = layers.as_ref() else {
-        return Vec::new();
-    };
-    if latched.is_empty() {
-        return Vec::new();
-    }
-    let holds = LAYER_HOLDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(map) = holds.as_ref() else {
+fn compute_latched_holds(
+    latched: Option<&HashSet<String>>,
+    holds: Option<&HashMap<String, Vec<crate::controls::ControlRef>>>,
+) -> Vec<crate::controls::ControlRef> {
+    let (Some(latched), Some(map)) = (latched, holds) else {
         return Vec::new();
     };
     latched
@@ -484,17 +479,18 @@ fn current_latched_holds() -> Vec<crate::controls::ControlRef> {
 
 /// Mirror a software layer latch (e.g. tray/toggle HyperShift latch) into the hook core so
 /// `SwallowWhileHeld` mouse/wheel/key claims stay active without a physical hold.
+/// Acquires `LATCHED_LAYERS -> LAYER_HOLDS -> CORE` without releasing in between so concurrent
+/// latch flips cannot overwrite a newer state with a stale snapshot.
 pub fn set_layer_latched(layer: &str, on: bool) {
-    {
-        let mut g = LATCHED_LAYERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let set = g.get_or_insert_with(HashSet::new);
-        if on {
-            set.insert(layer.to_string());
-        } else {
-            set.remove(layer);
-        }
+    let mut layers_g = LATCHED_LAYERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let set = layers_g.get_or_insert_with(HashSet::new);
+    if on {
+        set.insert(layer.to_string());
+    } else {
+        set.remove(layer);
     }
-    let holds = current_latched_holds();
+    let holds_g = LAYER_HOLDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let holds = compute_latched_holds(layers_g.as_ref(), holds_g.as_ref());
     if let Some(core) = CORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
         core.set_latched_holds(holds);
     }
@@ -597,13 +593,19 @@ fn now_us() -> u64 {
 /// pays for a global mouse hook, and vice versa. A later empty config tears everything down.
 /// Idempotent.
 pub fn configure(remaps: Vec<Remap>) {
+    configure_inner(remaps, None);
+}
+
+fn configure_inner(
+    remaps: Vec<Remap>,
+    new_layer_holds: Option<HashMap<String, Vec<crate::controls::ControlRef>>>,
+) {
     let _standdown = STANDDOWN_TRANSITION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let any = !remaps.is_empty();
     let want_mouse = remaps.iter().any(|r| r.from & MOUSE_PHYSKEY_BASE != 0);
     let want_kbd = remaps.iter().any(|r| r.from & MOUSE_PHYSKEY_BASE == 0);
     let has_left = remaps.iter().any(|r| r.from == mouse_physkey(1));
     let has_right = remaps.iter().any(|r| r.from == mouse_physkey(2));
-    let latched = current_latched_holds();
     let keysets = device_keysets(&crate::registry::shared());
     // A config swap stands down the old remaps and releases their held outputs before the new
     // rules can own an edge. No key already withheld from the desktop is discarded.
@@ -617,6 +619,13 @@ pub fn configure(remaps: Vec<Remap>) {
                 state = EDGE_IDLE.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
+        // Strict lock order: EDGE_TRANSITION -> LATCHED_LAYERS -> LAYER_HOLDS -> CORE.
+        let layers_g = LATCHED_LAYERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut holds_g = LAYER_HOLDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(lh) = new_layer_holds {
+            *holds_g = Some(lh);
+        }
+        let latched = compute_latched_holds(layers_g.as_ref(), holds_g.as_ref());
         let mut g = CORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let core = g.get_or_insert_with(Interceptor::live);
         core.set_remaps(remaps);
@@ -766,8 +775,7 @@ pub fn configure_from_engine_with(
             (name.clone(), holds)
         })
         .collect();
-    *LAYER_HOLDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(layer_holds);
-    configure(compose_remaps(engine, held_bind));
+    configure_inner(compose_remaps(engine, held_bind), Some(layer_holds));
 }
 
 /// The pure remap-set composer behind [`configure_from_engine_with`] (split out so precedence is
@@ -907,9 +915,15 @@ pub fn deactivate() {
                 state = EDGE_IDLE.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
+        if let Ok(mut layers_g) = LATCHED_LAYERS.lock() {
+            if let Some(set) = layers_g.as_mut() {
+                set.clear();
+            }
+        }
         if let Ok(mut g) = CORE.lock() {
             if let Some(c) = g.as_mut() {
                 c.set_remaps([]);
+                c.set_latched_holds([]);
             }
         }
         (pending, emission)
@@ -1289,9 +1303,9 @@ mod sys {
         CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
     }
 
-    /// The mouse twin of `proc`: middle/X button edges enter the SAME correlation core via the
-    /// mouse physkey namespace. Left/right buttons and motion pass through untouched — this proc
-    /// never even inspects them beyond the message id, so the pointer path stays cold.
+    /// The mouse twin of `proc`: middle/X button edges (and Left/Right when `HAS_LEFT_CLAIM` /
+    /// `HAS_RIGHT_CLAIM` is armed for a HyperShift layer) enter the SAME correlation core via the
+    /// mouse physkey namespace. Motion and unclaimed primary buttons stay cold.
     unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 {
             let ms = &*(lparam as *const MSLLHOOKSTRUCT);

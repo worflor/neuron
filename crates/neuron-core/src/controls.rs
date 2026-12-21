@@ -4380,6 +4380,9 @@ pub(crate) mod win {
                                         // ignored so injected events never spoof physical mice.
                                         let now = Instant::now();
                                         if hdev != 0
+                                            && !super::is_synthetic_extra(
+                                                mouse.ulExtraInformation as usize,
+                                            )
                                             && (flags != 0
                                                 || pointer_seen.0 != hdev
                                                 || pointer_seen.1.is_none_or(|at| {
@@ -4709,25 +4712,24 @@ mod sidecar_scope_tests {
     }
 }
 
+/// True when a Raw Input `ExtraInformation` value carries neuron's own `SendInput` signature.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_synthetic_extra(extra: usize) -> bool {
+    extra == crate::action::ACTION_SYNTH_SIG || extra == crate::intercept::INJECT_SIG
+}
+
 /// Whether a `RIM_TYPEKEYBOARD` packet represents a physical key edge (never `SendInput`
 /// `hdev == 0`, Windows' `0xFF`/zero-scancode shims, or neuron's own action/remap output).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn accept_raw_keyboard(hdev: isize, vkey: u16, make_code: u16, extra: usize) -> bool {
-    hdev != 0
-        && vkey != 0xFF
-        && make_code != 0
-        && extra != crate::action::ACTION_SYNTH_SIG
-        && extra != crate::intercept::INJECT_SIG
+    hdev != 0 && vkey != 0xFF && make_code != 0 && !is_synthetic_extra(extra)
 }
 
 /// Whether a `RIM_TYPEMOUSE` button/wheel packet represents a physical device edge (never
 /// `SendInput` `hdev == 0` or neuron's own action/remap output).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn accept_raw_mouse(hdev: isize, flags: u16, extra: usize) -> bool {
-    hdev != 0
-        && flags != 0
-        && extra != crate::action::ACTION_SYNTH_SIG
-        && extra != crate::intercept::INJECT_SIG
+    hdev != 0 && flags != 0 && !is_synthetic_extra(extra)
 }
 
 #[cfg(test)]

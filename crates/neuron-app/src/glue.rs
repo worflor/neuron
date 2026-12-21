@@ -7826,7 +7826,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
                 move |t| runtime::apply_lod_target(&t, lvl.max(0) as u8),
                 |app, sh, target, (msg, readout)| {
                     if target.is_selected_in(&sh.borrow().rt) {
-                        apply_lod_readout(app, readout);
+                        apply_lod_readout(app, target.pid, &target.unit, readout);
                     }
                     msg
                 },
@@ -7843,7 +7843,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
                 move |t| runtime::apply_lod_async_target(&t, lift.max(0) as u8, land.max(0) as u8),
                 |app, sh, target, (msg, readout)| {
                     if target.is_selected_in(&sh.borrow().rt) {
-                        apply_lod_readout(app, readout);
+                        apply_lod_readout(app, target.pid, &target.unit, readout);
                     }
                     msg
                 },
@@ -8051,9 +8051,13 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_dpi_flash_color(hex.as_str());
                 let saved = crate::prefs::dpi_flash_color();
+                let swatch = accent_color(&saved);
                 let st = app.global::<State>();
-                st.set_dpi_flash_swatch(accent_color(&saved));
+                st.set_dpi_flash_swatch(swatch);
                 st.set_dpi_flash_color(saved.into());
+                st.set_hex_preview_ok(true);
+                st.set_hex_preview_bad(false);
+                st.set_hex_preview_col(swatch);
                 st.set_status_line(msg.into());
             }
         });
@@ -8288,7 +8292,7 @@ fn refresh_snap_tap(app: &AppWindow, _sh: &SharedRt) {
 }
 
 /// Mirror an off-thread lift-off-distance read-back into the UI controls and readout label.
-fn apply_lod_readout(app: &AppWindow, readout: runtime::LodReadout) {
+fn apply_lod_readout(app: &AppWindow, pid: u16, unit: &str, readout: runtime::LodReadout) {
     let st = app.global::<State>();
     match readout {
         runtime::LodReadout::Async(lift, land) => {
@@ -8305,7 +8309,7 @@ fn apply_lod_readout(app: &AppWindow, readout: runtime::LodReadout) {
         }
         runtime::LodReadout::Unread => {
             st.set_lod_level(-1);
-            st.set_lod_readout("\u{2014}".into());
+            st.set_lod_readout(unread_lod_readout(pid, unit).into());
         }
     }
 }
@@ -8610,6 +8614,8 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
         st.set_sel_can_hyperpoll(false);
         st.set_sel_can_lod_async(false);
         st.set_lod_async(false);
+        st.set_lod_level(-1);
+        st.set_lod_readout("\u{2014}".into());
         st.set_sel_can_plate(false);
         // the KEY GUARD firmware sibling gate + its live state — unset with every other row gate
         // (the round-8 rule) so a cleared panel can't keep showing the previous keyboard's row.
