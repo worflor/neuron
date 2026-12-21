@@ -204,6 +204,9 @@ impl WsStream {
                             | ErrorKind::BrokenPipe
                     ) =>
                 {
+                    self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
                     return Ok(WsIn::Closed);
                 }
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {

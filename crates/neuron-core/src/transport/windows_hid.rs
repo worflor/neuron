@@ -139,7 +139,8 @@ unsafe fn overlapped_read_timed(handle: HANDLE, buf: &mut [u8], timeout_ms: u32)
     // Manual-reset, initially non-signaled event for the overlapped completion.
     let ev = CreateEventW(ptr::null(), 1, 0, ptr::null());
     if ev.is_null() {
-        bail!("CreateEvent for overlapped read failed");
+        let err = GetLastError();
+        bail!("CreateEventW for overlapped read failed: {err}");
     }
     let mut ov: Overlapped = std::mem::zeroed();
     ov.h_event = ev;
@@ -169,8 +170,9 @@ unsafe fn overlapped_read_timed(handle: HANDLE, buf: &mut [u8], timeout_ms: u32)
             return Ok(None);
         }
         if GetOverlappedResult(handle, ov_ptr, &raw mut got, 0) == 0 {
+            let err = GetLastError();
             CloseHandle(ev);
-            bail!("GetOverlappedResult (overlapped read) failed");
+            bail!("GetOverlappedResult (overlapped read) failed: {err}");
         }
     }
     CloseHandle(ev);
