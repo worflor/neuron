@@ -376,7 +376,7 @@ where
 {
     device_key: String,
     link: KrakenLink,
-    state: std::sync::Mutex<KrakenWidebandState>,
+    state: std::sync::Mutex<(KrakenWidebandState, u64)>,
     write_report: W,
     /// Test-only bypass for verifying packet emission without mutating process env vars.
     allow_unchecked_for_test: bool,
@@ -391,7 +391,7 @@ where
         Self {
             device_key: device_key.into(),
             link,
-            state: std::sync::Mutex::new(KrakenWidebandState::default()),
+            state: std::sync::Mutex::new((KrakenWidebandState::default(), 0)),
             write_report,
             allow_unchecked_for_test: false,
         }
@@ -402,7 +402,7 @@ where
         Self {
             device_key: device_key.into(),
             link,
-            state: std::sync::Mutex::new(KrakenWidebandState::default()),
+            state: std::sync::Mutex::new((KrakenWidebandState::default(), 0)),
             write_report,
             allow_unchecked_for_test: true,
         }
@@ -424,14 +424,29 @@ where
         if !self.allow_unchecked_for_test && !sensa_writes_enabled() {
             return false;
         }
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let pkts = st.diff_packets(self.link, sample.amplitude, sample.frequency_hz, sample.transient);
+        let (pkts, gen_id) = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pkts = guard.0.diff_packets(
+                self.link,
+                sample.amplitude,
+                sample.frequency_hz,
+                sample.transient,
+            );
+            guard.1 = guard.1.wrapping_add(1);
+            (pkts, guard.1)
+        };
         for pkt in &pkts {
             if !(self.write_report)(pkt) {
-                st.reset();
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.1 == gen_id {
+                    guard.0.reset();
+                }
                 return false;
             }
         }

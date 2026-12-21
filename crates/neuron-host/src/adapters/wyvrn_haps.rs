@@ -452,9 +452,14 @@ fn stereo_rms(left: f32, right: f32) -> f32 {
     ((l * l + r * r) * 0.5).sqrt().max(l.max(r) * 0.85)
 }
 
+const MAX_HAPS_JSON_BYTES: usize = 4 * 1024 * 1024;
+
 impl HapsFile {
     /// Parse a `.haps` JSON document.
     pub fn parse_json(text: &str) -> Result<Self, serde_json::Error> {
+        if text.len() > MAX_HAPS_JSON_BYTES {
+            return Err(serde::de::Error::custom("haps JSON exceeds 4 MiB safety limit"));
+        }
         let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut parsed: Self = serde_json::from_str(clean)?;
         let mut total_notes_left = MAX_HAPS_TOTAL_NOTES;
@@ -592,8 +597,9 @@ fn eval_curve(curve: &HapsCurve, local_t: f32, note_len: f32) -> f32 {
     // Handle real-world `.haps` quirk (observed in `Body Hit.haps`): last keyframe `m_time` can
     // exceed `m_length` (~2x), so scale `local_t` proportionally when `last_t > note_len`.
     let last_t = finite_or_zero(kfs.last().map_or(0.0, |k| k.m_time));
-    let sample_t = if note_len > 0.0 && last_t > note_len * 1.01 {
-        local_t * (last_t / note_len)
+    let scale = if note_len > 0.0 { last_t / note_len } else { 1.0 };
+    let sample_t = if note_len > 0.0 && last_t > note_len * 1.01 && scale.is_finite() {
+        finite_or_zero(local_t * scale)
     } else {
         local_t
     };
@@ -744,7 +750,13 @@ impl HapticMixer {
             duration_secs,
             priority,
             mixing,
-            loop_count: if loop_count == 0 { 1 } else { loop_count },
+            loop_count: if loop_count == -1 {
+                -1
+            } else if loop_count <= 0 {
+                1
+            } else {
+                loop_count
+            },
             targeting,
             started_at_secs: now_secs,
         });
@@ -772,7 +784,7 @@ impl HapticMixer {
             return;
         }
         self.active.retain(|a| {
-            if a.loop_count < 0 {
+            if a.loop_count == -1 {
                 return true;
             }
             if a.duration_secs <= 0.0 {
@@ -787,6 +799,9 @@ impl HapticMixer {
     /// (e.g., `HapticTarget::Head` for Kraken V4 Pro, `HapticTarget::Hand` for controllers,
     /// `HapticTarget::Chest`/`Waist`/`Leg` for Freyja).
     pub fn sample_for_target(&mut self, device_target: HapticTarget, now_secs: f64) -> HapticFrame {
+        if !now_secs.is_finite() {
+            return HapticFrame::default();
+        }
         self.prune(now_secs);
 
         // Collect all active entries targeting `device_target`, along with highest priority.

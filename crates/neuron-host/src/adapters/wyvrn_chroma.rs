@@ -338,7 +338,7 @@ impl ChromaAnimation {
                 return None;
             }
             let d = if f.duration_secs.is_finite() && f.duration_secs >= MIN_FRAME_DURATION_SECS {
-                f.duration_secs
+                f.duration_secs.min(3600.0)
             } else {
                 MIN_FRAME_DURATION_SECS
             };

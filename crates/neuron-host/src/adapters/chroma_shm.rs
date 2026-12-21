@@ -1353,14 +1353,14 @@ pub mod server {
                 u32::from_le(raw)
             };
             let counter = read_head();
+            let max_units = RING_MAX_CHARS.min(RING_RECORD_STRIDE / 2);
+            let mut units = Vec::with_capacity(max_units.min(256));
             reader.poll_slots(counter, |seq| {
                 if seq == 0 {
                     return SlotRead::Empty;
                 }
                 let slot = ((seq.wrapping_sub(1)) as usize) % RING_SLOT_COUNT;
                 let base = RING_RECORD_BASE + slot * RING_RECORD_STRIDE;
-                let max_units = RING_MAX_CHARS.min(RING_RECORD_STRIDE / 2);
-                let mut units = Vec::with_capacity(max_units.min(256));
                 for _attempt in 0..4 {
                     let before = read_head();
                     let Some(dist_before) = ring_distance(before, seq) else {
@@ -1807,6 +1807,9 @@ pub mod server {
                 if discovery.scan_due(now, client_transport_present()) {
                     discovery.note_scan(now);
                     if let Some(pid) = find_chroma_client(&stop) {
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
                         unsafe { activate_once(appreg, sessinfo, pid, pid_session(pid)) };
                         activated = Some(pid);
                     }

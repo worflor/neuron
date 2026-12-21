@@ -160,21 +160,25 @@ pub trait WidebandSink: Send + Sync {
     fn wideband_devices(&self) -> Vec<String>;
 }
 
-static WIDEBAND_SINKS: Mutex<Vec<Box<dyn WidebandSink>>> = Mutex::new(Vec::new());
+static WIDEBAND_SINKS: Mutex<Vec<std::sync::Arc<dyn WidebandSink>>> = Mutex::new(Vec::new());
 
 /// Register a wideband Sensa HD haptics backend.
 pub fn register_wideband(sink: Box<dyn WidebandSink>) {
     WIDEBAND_SINKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(sink);
+        .push(std::sync::Arc::from(sink));
 }
 
 /// Drive a wideband Sensa actuator on `device`. Returns `false` if no wideband sink owns it.
+/// Clones the registered `Arc` handles and releases the global registry lock before invoking
+/// any sink I/O so a stalled wireless USB/HID write never freezes `stop_all()` or other sinks.
 pub fn set_wideband(device: &str, sample: WidebandHaptic) -> bool {
-    WIDEBAND_SINKS
+    let sinks: Vec<std::sync::Arc<dyn WidebandSink>> = WIDEBAND_SINKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    sinks
         .iter()
         .fold(false, |owned, s| s.set_wideband(device, sample) | owned)
 }
@@ -182,9 +186,12 @@ pub fn set_wideband(device: &str, sample: WidebandHaptic) -> bool {
 /// Enumerate all connected wideband Sensa haptic devices across registered backends.
 #[must_use]
 pub fn wideband_devices() -> Vec<String> {
+    let sinks: Vec<std::sync::Arc<dyn WidebandSink>> = WIDEBAND_SINKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     let mut out = Vec::new();
-    let sinks = WIDEBAND_SINKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    for s in sinks.iter() {
+    for s in &sinks {
         out.extend(s.wideband_devices());
     }
     out.sort();

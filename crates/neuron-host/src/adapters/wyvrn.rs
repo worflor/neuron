@@ -541,6 +541,9 @@ impl WyvrnWireCommand {
             }
             "unload" => {
                 let (game_name, pid) = split_game_and_pid(arg_rest);
+                if game_name.is_empty() {
+                    return None;
+                }
                 Some(Self::Unload { game_name, pid })
             }
             "stop" => {
@@ -753,9 +756,15 @@ impl ParsedEventName {
                     "fallback" if !val.is_empty() => fallback = Some(val.to_string()),
                     "hotkeys" => {
                         for hk in val.split(',') {
+                            if hotkeys.len() >= 128 {
+                                break;
+                            }
                             let h = hk.trim();
                             if !h.is_empty() {
-                                hotkeys.push(h.to_ascii_uppercase());
+                                let upper = h.to_ascii_uppercase();
+                                if !hotkeys.contains(&upper) {
+                                    hotkeys.push(upper);
+                                }
                             }
                         }
                     }
@@ -1140,48 +1149,75 @@ pub struct WyvrnConfig {
     pub fallback_commands: Vec<WyvrnCommandSpec>,
 }
 
+const MAX_CONFIG_ALIASES: usize = 1024;
+const MAX_CONFIG_GROUPS: usize = 256;
+const MAX_CONFIG_GROUP_MEMBERS: usize = 256;
+const MAX_CONFIG_EXTERNAL_COMMANDS: usize = 4096;
+const MAX_CONFIG_FALLBACK_COMMANDS: usize = 256;
+const MAX_EVENTS_PER_COMMAND: usize = 64;
+const MAX_EXPANDED_INTERRUPTS: usize = 512;
+
 impl WyvrnConfig {
     /// Parse a `WYVRN.config` JSON string (UTF-8, BOM tolerated).
     pub fn parse_json(text: &str) -> Result<Self, serde_json::Error> {
+        if text.len() > MAX_CONFIG_BYTES as usize {
+            return Err(serde::de::Error::custom("WYVRN.config exceeds 4 MiB safety limit"));
+        }
         let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
         let raw: RawWyvrnConfig = serde_json::from_str(clean)?;
         let mut cfg = Self::default();
 
-        for a in raw.alias_events {
+        for a in raw.alias_events.into_iter().take(MAX_CONFIG_ALIASES) {
             if !a.from.is_empty() && !a.to.is_empty() {
                 cfg.aliases.insert(a.from.to_ascii_lowercase(), a.to);
             }
         }
-        for g in raw.groups {
+        for mut g in raw.groups.into_iter().take(MAX_CONFIG_GROUPS) {
             if !g.id.is_empty() {
+                g.members.truncate(MAX_CONFIG_GROUP_MEMBERS);
                 cfg.groups.insert(g.id.to_ascii_lowercase(), g.members);
             }
         }
-        for cmd in raw.external_commands {
-            let norm = normalize_command(cmd);
+        for cmd in raw.external_commands.into_iter().take(MAX_CONFIG_EXTERNAL_COMMANDS) {
+            let mut norm = normalize_command(cmd);
             if norm.id.is_empty() {
                 continue;
+            }
+            norm.chroma_events.truncate(MAX_EVENTS_PER_COMMAND);
+            norm.haptic_events.truncate(MAX_EVENTS_PER_COMMAND);
+            if let InterruptSpec::Ids(ids) = &mut norm.interrupts {
+                ids.truncate(MAX_EXPANDED_INTERRUPTS);
             }
             let key = norm.id.to_ascii_lowercase();
             // Aggregate duplicate `External_Command_ID` entries (matches `WyvrnConfig.cs`).
             if let Some(existing) = cfg.external_commands.get_mut(&key) {
-                existing.chroma_events.extend(norm.chroma_events);
-                existing.haptic_events.extend(norm.haptic_events);
+                let c_room = MAX_EVENTS_PER_COMMAND.saturating_sub(existing.chroma_events.len());
+                existing.chroma_events.extend(norm.chroma_events.into_iter().take(c_room));
+                let h_room = MAX_EVENTS_PER_COMMAND.saturating_sub(existing.haptic_events.len());
+                existing.haptic_events.extend(norm.haptic_events.into_iter().take(h_room));
                 match (&mut existing.interrupts, norm.interrupts) {
                     (_, InterruptSpec::All) => existing.interrupts = InterruptSpec::All,
                     (InterruptSpec::None, InterruptSpec::Ids(ids)) => {
                         existing.interrupts = InterruptSpec::Ids(ids);
                     }
-                    (InterruptSpec::Ids(dst), InterruptSpec::Ids(src)) => dst.extend(src),
+                    (InterruptSpec::Ids(dst), InterruptSpec::Ids(src)) => {
+                        let i_room = MAX_EXPANDED_INTERRUPTS.saturating_sub(dst.len());
+                        dst.extend(src.into_iter().take(i_room));
+                    }
                     _ => {}
                 }
             } else {
                 cfg.external_commands.insert(key, norm);
             }
         }
-        for cmd in raw.fallback_commands {
+        for cmd in raw.fallback_commands.into_iter().take(MAX_CONFIG_FALLBACK_COMMANDS) {
             let mut norm = normalize_command(cmd);
             if !norm.id.is_empty() {
+                norm.chroma_events.truncate(MAX_EVENTS_PER_COMMAND);
+                norm.haptic_events.truncate(MAX_EVENTS_PER_COMMAND);
+                if let InterruptSpec::Ids(ids) = &mut norm.interrupts {
+                    ids.truncate(MAX_EXPANDED_INTERRUPTS);
+                }
                 norm.compiled_regex = CompiledRegex::compile(&norm.id);
                 cfg.fallback_commands.push(norm);
             }
@@ -1216,17 +1252,33 @@ impl WyvrnConfig {
         })
     }
 
-    /// Expand an [`InterruptSpec`] using `Groups`.
+    /// Expand an [`InterruptSpec`] using `Groups` (deduplicated and bounded against quadratic expansion).
     pub fn expand_interrupts(&self, spec: &InterruptSpec) -> (bool, Vec<String>) {
         match spec {
             InterruptSpec::None => (false, Vec::new()),
             InterruptSpec::All => (true, Vec::new()),
             InterruptSpec::Ids(ids) => {
                 let mut out = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut seen_groups: HashSet<String> = HashSet::new();
                 for id in ids {
-                    if let Some(members) = self.groups.get(&id.to_ascii_lowercase()) {
-                        out.extend(members.iter().cloned());
-                    } else {
+                    if out.len() >= MAX_EXPANDED_INTERRUPTS {
+                        break;
+                    }
+                    let lower = id.to_ascii_lowercase();
+                    if let Some(members) = self.groups.get(&lower) {
+                        if !seen_groups.insert(lower) {
+                            continue;
+                        }
+                        for m in members {
+                            if out.len() >= MAX_EXPANDED_INTERRUPTS {
+                                break;
+                            }
+                            if seen.insert(m.to_ascii_lowercase()) {
+                                out.push(m.clone());
+                            }
+                        }
+                    } else if seen.insert(lower) {
                         out.push(id.clone());
                     }
                 }
@@ -2098,8 +2150,13 @@ impl HapticCatalog {
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> std::io::Result<Self> {
         let mut catalog = Self::new();
+        let mut total_bytes: u64 = 0;
+        let mut loaded_games: usize = 0;
         for dir_entry in std::fs::read_dir(root)? {
-            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            if loaded_games >= MAX_CATALOG_GAMES
+                || total_bytes >= MAX_CATALOG_TOTAL_BYTES
+                || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            {
                 break;
             }
             let dir_entry = dir_entry?;
@@ -2111,8 +2168,9 @@ impl HapticCatalog {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if let Ok(Some(entry)) = load_game_folder(&path, name, cancel) {
+            if let Ok(Some(entry)) = load_game_folder(&path, name, &mut total_bytes, cancel) {
                 catalog.insert_game(entry);
+                loaded_games += 1;
             }
         }
         Ok(catalog)
@@ -2278,9 +2336,12 @@ fn read_regular_file_bounded(path: &Path, limit: u64) -> std::io::Result<Option<
 fn load_game_folder(
     dir: &Path,
     name: &str,
+    total_bytes: &mut u64,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<Option<GameCatalogEntry>> {
-    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+    if *total_bytes >= MAX_CATALOG_TOTAL_BYTES
+        || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    {
         return Ok(None);
     }
     let mut config_path: Option<PathBuf> = None;
@@ -2307,9 +2368,11 @@ fn load_game_folder(
     let Some(cfg_path) = config_path else {
         return Ok(None);
     };
-    let Some(cfg_bytes) = read_regular_file_bounded(&cfg_path, MAX_CONFIG_BYTES)? else {
+    let remaining = MAX_CATALOG_TOTAL_BYTES.saturating_sub(*total_bytes);
+    let Some(cfg_bytes) = read_regular_file_bounded(&cfg_path, MAX_CONFIG_BYTES.min(remaining))? else {
         return Ok(None);
     };
+    *total_bytes = total_bytes.saturating_add(cfg_bytes.len() as u64);
     let Ok(text) = String::from_utf8(cfg_bytes) else {
         return Ok(None);
     };
@@ -2323,14 +2386,28 @@ fn load_game_folder(
         haps_assets: HashMap::new(),
     };
     let mut loaded_files = 0usize;
-    walk_assets(dir, dir, &mut entry, 0, &mut loaded_files, cancel)?;
+    let mut scanned_entries = 0usize;
+    walk_assets(
+        dir,
+        dir,
+        &mut entry,
+        0,
+        &mut loaded_files,
+        &mut scanned_entries,
+        total_bytes,
+        cancel,
+    )?;
     Ok(Some(entry))
 }
 
 const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_HAPS_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CATALOG_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_CATALOG_GAMES: usize = 256;
 const MAX_WALK_DEPTH: usize = 16;
 const MAX_CATALOG_FILES: usize = 2048;
+const MAX_SCANNED_ENTRIES: usize = 8192;
+const MAX_SUBDIRS_PER_DIR: usize = 256;
 
 fn is_windows_reserved_name(comp: &str) -> bool {
     let trimmed = comp.trim_end_matches([' ', '.']);
@@ -2363,16 +2440,21 @@ fn is_windows_reserved_name(comp: &str) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_assets(
     root: &Path,
     dir: &Path,
     entry: &mut GameCatalogEntry,
     depth: usize,
     loaded_files: &mut usize,
+    scanned_entries: &mut usize,
+    total_bytes: &mut u64,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<()> {
     if depth >= MAX_WALK_DEPTH
         || *loaded_files >= MAX_CATALOG_FILES
+        || *scanned_entries >= MAX_SCANNED_ENTRIES
+        || *total_bytes >= MAX_CATALOG_TOTAL_BYTES
         || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
     {
         return Ok(());
@@ -2382,10 +2464,13 @@ fn walk_assets(
     let mut subdirs: Vec<PathBuf> = Vec::new();
     for item in std::fs::read_dir(dir)? {
         if *loaded_files >= MAX_CATALOG_FILES
+            || *scanned_entries >= MAX_SCANNED_ENTRIES
+            || *total_bytes >= MAX_CATALOG_TOTAL_BYTES
             || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
         {
             return Ok(());
         }
+        *scanned_entries += 1;
         let item = item?;
         let Ok(ft) = item.file_type() else { continue };
         if ft.is_symlink() {
@@ -2393,26 +2478,34 @@ fn walk_assets(
         }
         let p = item.path();
         if ft.is_dir() {
-            subdirs.push(p);
+            if subdirs.len() < MAX_SUBDIRS_PER_DIR {
+                subdirs.push(p);
+            }
         } else if ft.is_file() {
-            *loaded_files += 1;
             let ext = p
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(str::to_ascii_lowercase);
             let rel = p.strip_prefix(root).unwrap_or(&p);
             let rel_str = rel.to_string_lossy();
+            let remaining = MAX_CATALOG_TOTAL_BYTES.saturating_sub(*total_bytes);
             match ext.as_deref() {
                 Some("chroma") => {
-                    let limit = crate::adapters::wyvrn_chroma::MAX_CHROMA_FILE_BYTES as u64;
+                    *loaded_files += 1;
+                    let limit = (crate::adapters::wyvrn_chroma::MAX_CHROMA_FILE_BYTES as u64)
+                        .min(remaining);
                     if let Ok(Some(bytes)) = read_regular_file_bounded(&p, limit) {
+                        *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
                         if let Ok(anim) = ChromaAnimation::decode(&bytes) {
                             entry.insert_chroma(&rel_str, anim);
                         }
                     }
                 }
                 Some("haps") => {
-                    if let Ok(Some(bytes)) = read_regular_file_bounded(&p, MAX_HAPS_BYTES) {
+                    *loaded_files += 1;
+                    let limit = MAX_HAPS_BYTES.min(remaining);
+                    if let Ok(Some(bytes)) = read_regular_file_bounded(&p, limit) {
+                        *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
                         if let Ok(text) = String::from_utf8(bytes) {
                             if let Ok(haps) = HapsFile::parse_json(&text) {
                                 entry.insert_haps(&rel_str, haps);
@@ -2426,11 +2519,22 @@ fn walk_assets(
     }
     for sub in subdirs {
         if *loaded_files >= MAX_CATALOG_FILES
+            || *scanned_entries >= MAX_SCANNED_ENTRIES
+            || *total_bytes >= MAX_CATALOG_TOTAL_BYTES
             || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
         {
             break;
         }
-        walk_assets(root, &sub, entry, depth + 1, loaded_files, cancel)?;
+        walk_assets(
+            root,
+            &sub,
+            entry,
+            depth + 1,
+            loaded_files,
+            scanned_entries,
+            total_bytes,
+            cancel,
+        )?;
     }
     Ok(())
 }
@@ -2574,10 +2678,11 @@ impl WyvrnAdapter {
                 let name_ok = self
                     .active_game
                     .as_deref()
-                    .is_some_and(|g| g.eq_ignore_ascii_case(game_name) || game_name.is_empty());
+                    .is_some_and(|g| !game_name.is_empty() && g.eq_ignore_ascii_case(game_name));
                 let pid_ok = match (self.active_pid, *pid) {
                     (Some(cur), Some(req)) => cur == req,
-                    _ => true,
+                    (Some(_), None) => false,
+                    (None, _) => true,
                 };
                 if name_ok && pid_ok {
                     self.unload_game(host);
@@ -2614,7 +2719,7 @@ impl WyvrnAdapter {
                 fallback_event,
                 ..
             } => {
-                if let Some(g) = game_name {
+                if let Some(g) = game_name.as_deref().filter(|s| !s.trim().is_empty()) {
                     if self
                         .active_game
                         .as_deref()
@@ -2641,7 +2746,7 @@ impl WyvrnAdapter {
         host.label_source(owner, &format!("wyvrn: {game_name}"));
         self.owner = Some(owner);
         self.active_game = Some(game_name.to_string());
-        self.active_pid = pid;
+        self.active_pid = pid.filter(|&p| p != 0);
         self.last_tick = Some(now);
         host.publish("wyvrn.active_game", Value::Text(game_name.to_string()));
 
@@ -2662,6 +2767,7 @@ impl WyvrnAdapter {
         self.haptics.stop_all();
         self.active_game = None;
         self.active_pid = None;
+        self.last_event = None;
         host.publish("wyvrn.active_game", Value::Text(String::new()));
         host.publish("wyvrn.haptic_active", Value::Bool(false));
     }
@@ -2676,8 +2782,9 @@ impl WyvrnAdapter {
     ) {
         let parsed = ParsedEventName::parse(raw_event);
         self.event_count += 1;
-        self.last_event = Some(raw_event.to_string());
-        host.publish("wyvrn.last_event", Value::Text(raw_event.to_string()));
+        let summary: String = raw_event.chars().take(128).collect();
+        self.last_event = Some(summary.clone());
+        host.publish("wyvrn.last_event", Value::Text(summary));
         host.publish("wyvrn.event_count", Value::Int(self.event_count as i64));
 
         if parsed.stop_haptics {
@@ -2895,10 +3002,10 @@ impl WyvrnAdapter {
                     continue;
                 };
                 match cooldown {
-                    Some(0) => {
+                    Some(n) if n <= 0 => {
                         self.hotkeys.remove(&coord);
                     }
-                    Some(n) if n > 0 => {
+                    Some(n) => {
                         self.hotkeys.insert(
                             coord,
                             ActiveHotkey {
@@ -2907,7 +3014,7 @@ impl WyvrnAdapter {
                             },
                         );
                     }
-                    _ => {
+                    None => {
                         self.hotkeys.insert(
                             coord,
                             ActiveHotkey {
@@ -3036,10 +3143,11 @@ impl WyvrnAdapter {
     /// Advance animation clocks, decrement hotkey cooldowns on advancing keyboard frames, and
     /// push updated frames into [`HostApi`]. Call at ~30 Hz (or at any injected `Instant`).
     pub fn tick(&mut self, host: &mut dyn HostApi, now: Instant) {
-        let dt = match self.last_tick {
+        let raw_dt = match self.last_tick {
             Some(prev) => now.saturating_duration_since(prev).as_secs_f32(),
             None => 0.0,
         };
+        let dt = if raw_dt.is_finite() { raw_dt.clamp(0.0, 5.0) } else { 0.0 };
         self.last_tick = Some(now);
         if self.active_game.is_none() || self.owner.is_none() {
             return;
@@ -3050,6 +3158,9 @@ impl WyvrnAdapter {
         for (&cat, st) in &mut self.categories {
             if let Some(active) = &mut st.active {
                 active.elapsed_secs += dt;
+                if active.looping && active.anim.total_duration_secs() > 0.0 {
+                    active.elapsed_secs %= active.anim.total_duration_secs();
+                }
                 let new_idx = active.anim.frame_index_at(active.elapsed_secs, active.looping);
                 active.last_frame_idx = new_idx;
                 let finished = active.anim.is_finished(active.elapsed_secs, active.looping);
@@ -3057,10 +3168,15 @@ impl WyvrnAdapter {
                     kb_anim_running = true;
                 }
                 if finished {
-                    if let Some(resumed) = st.pushed.pop() {
-                        if cat == ChromaCategory::Keyboard
-                            && (resumed.looping || !resumed.anim.is_finished(resumed.elapsed_secs, false))
-                        {
+                    let mut resumed_live = None;
+                    while let Some(resumed) = st.pushed.pop() {
+                        if resumed.looping || !resumed.anim.is_finished(resumed.elapsed_secs, false) {
+                            resumed_live = Some(resumed);
+                            break;
+                        }
+                    }
+                    if let Some(resumed) = resumed_live {
+                        if cat == ChromaCategory::Keyboard {
                             kb_anim_running = true;
                         }
                         st.active = Some(resumed);
@@ -3075,6 +3191,9 @@ impl WyvrnAdapter {
                 }
             } else if let Some(idle) = &mut st.idle {
                 idle.elapsed_secs += dt;
+                if idle.anim.total_duration_secs() > 0.0 {
+                    idle.elapsed_secs %= idle.anim.total_duration_secs();
+                }
                 idle.last_frame_idx = idle.anim.frame_index_at(idle.elapsed_secs, true);
                 if cat == ChromaCategory::Keyboard {
                     kb_anim_running = true;
@@ -3096,7 +3215,11 @@ impl WyvrnAdapter {
         let kb_advanced_frames = if kb_anim_running && dt > 0.0 {
             self.cooldown_accum_secs += dt;
             let ticks = (self.cooldown_accum_secs / WYVRN_TICK_SECS).floor() as u32;
-            self.cooldown_accum_secs -= (ticks as f32) * WYVRN_TICK_SECS;
+            if ticks == u32::MAX || !self.cooldown_accum_secs.is_finite() {
+                self.cooldown_accum_secs = 0.0;
+            } else {
+                self.cooldown_accum_secs = (self.cooldown_accum_secs - (ticks as f32) * WYVRN_TICK_SECS).max(0.0);
+            }
             ticks
         } else {
             0
