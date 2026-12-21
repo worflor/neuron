@@ -63,6 +63,8 @@ const SUPPORTED_FAMILIES: &[ProtocolFamilyRow] = &[
     ProtocolFamilyRow { id: "wled", transport: "LAN UDP (4048 DDP / 21324 DRGB)", coverage: "Zero-cloud WLED LED strips & 2D matrices" },
     ProtocolFamilyRow { id: "opentrack", transport: "Loopback UDP (4242)", coverage: "Vendor-agnostic 6-DoF head/gaze triggers" },
     ProtocolFamilyRow { id: "tourbox", transport: "USB CDC / BLE GATT (fff0)", coverage: "TourBox Neo, Lite, and Elite (+ 94B haptic detent config)" },
+    ProtocolFamilyRow { id: "midi", transport: "USB-MIDI 1.0 / SysEx", coverage: "Launchpad X 8x8 RGB, MIDI Fighter Twister, X-Touch Mini, nanoKONTROL2" },
+    ProtocolFamilyRow { id: "artnet4", transport: "LAN UDP (6454 ArtDmx/ArtSync)", coverage: "Art-Net 4 DMX512 stage & studio multi-universe lighting" },
 ];
 
 pub fn run(action: UniversalCmd) -> Result<()> {

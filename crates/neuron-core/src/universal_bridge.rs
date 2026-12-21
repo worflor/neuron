@@ -21,6 +21,7 @@ use crate::dualsense::{DualSenseBackend, DualSenseOutputState};
 use crate::engine::Trigger;
 use crate::fringe_hid::{HidSensorReading, RadialDialEvent};
 use crate::hall_effect::AnalogEdgeEvent;
+use crate::midi::MidiMessage;
 use crate::opentrack::OpenTrackEvent;
 use crate::registry::CanonicalPid;
 use crate::status_beacon::StatusBeaconBackend;
@@ -37,6 +38,7 @@ pub const PAGE_OPENTRACK: u16 = 0xFF84;
 pub const PAGE_RADIAL_DIAL: u16 = 0xFF85;
 pub const PAGE_HID_SENSOR: u16 = 0xFF86;
 pub const PAGE_HALL_EFFECT: u16 = 0xFF87;
+pub const PAGE_MIDI: u16 = 0xFF88;
 
 /// Unified edge event emitted by any universal peripheral decoder before spine projection.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +61,8 @@ pub enum UniversalInputEvent {
     HidSensor(HidSensorReading),
     /// Hall-Effect keyboard software Rapid-Trigger / actuation press edge.
     HallEffect(AnalogEdgeEvent),
+    /// MIDI 1.0 NoteOn (`0x0000 | ch<<8 | note`) or ControlChange (`0x1000 | ch<<8 | cc`).
+    Midi(MidiMessage),
 }
 
 /// Project any [`UniversalInputEvent`] onto Neuron's single [`Trigger::Input`] spine.
@@ -229,6 +233,23 @@ pub fn project_to_triggers(
                 });
             }
             HidSensorReading::IlluminanceLux(_) => {}
+        },
+        UniversalInputEvent::Midi(msg) => match msg {
+            MidiMessage::NoteOn { channel, note, velocity } if *velocity > 0 => {
+                out.push(Trigger::Input {
+                    page: PAGE_MIDI,
+                    usage: (u16::from(*channel & 0x0F) << 8) | u16::from(*note & 0x7F),
+                    pid,
+                });
+            }
+            MidiMessage::ControlChange { channel, controller, value } if *value > 0 => {
+                out.push(Trigger::Input {
+                    page: PAGE_MIDI,
+                    usage: 0x1000 | (u16::from(*channel & 0x0F) << 8) | u16::from(*controller & 0x7F),
+                    pid,
+                });
+            }
+            _ => {}
         },
         UniversalInputEvent::HallEffect(edge) if edge.pressed => {
             out.push(Trigger::Input {

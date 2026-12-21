@@ -1,0 +1,159 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+//! Heterogeneous [`ZoneGeometry`] spatial RGB canvas resampler.
+//!
+//! Projects any 2D Neuron shader canvas (`src_rows × src_cols` RGB) onto any physical peripheral
+//! geometry (`Single`, `Linear`, `Matrix`, or `Spatial3D`) using bilinear interpolation, so one
+//! rendered lighting effect paints an entire mixed desk (Razer keyboard, WLED strip, Launchpad X
+//! 8×8 pad grid, HID LampArray 3D lightbar, Art-Net DMX fixture, status beacons, DualSense
+//! lightbar) coherently in one pass.
+
+use crate::facet::ZoneGeometry;
+use crate::universal_bridge::mean_rgb;
+
+/// Bilinearly sample a `src_rows × src_cols` row-major RGB canvas at normalized coordinates
+/// `(u, v) ∈ [0.0, 1.0] × [0.0, 1.0]` (`u` = left→right, `v` = top→bottom).
+#[must_use]
+pub fn sample_bilinear(
+    src: &[[u8; 3]],
+    src_rows: usize,
+    src_cols: usize,
+    u: f32,
+    v: f32,
+) -> [u8; 3] {
+    if src.is_empty() || src_rows == 0 || src_cols == 0 || src.len() < src_rows * src_cols {
+        return [0, 0, 0];
+    }
+    let u_c = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.0 };
+    let v_c = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+
+    let fx = u_c * ((src_cols - 1) as f32);
+    let fy = v_c * ((src_rows - 1) as f32);
+    let x0 = (fx.floor() as usize).min(src_cols - 1);
+    let y0 = (fy.floor() as usize).min(src_rows - 1);
+    let x1 = (x0 + 1).min(src_cols - 1);
+    let y1 = (y0 + 1).min(src_rows - 1);
+    let tx = fx - (x0 as f32);
+    let ty = fy - (y0 as f32);
+
+    let c00 = src[y0 * src_cols + x0];
+    let c10 = src[y0 * src_cols + x1];
+    let c01 = src[y1 * src_cols + x0];
+    let c11 = src[y1 * src_cols + x1];
+
+    let mut out = [0u8; 3];
+    for ch in 0..3 {
+        let top = f32::from(c00[ch]) * (1.0 - tx) + f32::from(c10[ch]) * tx;
+        let bot = f32::from(c01[ch]) * (1.0 - tx) + f32::from(c11[ch]) * tx;
+        let val = top * (1.0 - ty) + bot * ty;
+        out[ch] = val.round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+/// Project a `src_rows × src_cols` row-major RGB shader canvas onto any [`ZoneGeometry`].
+#[must_use]
+pub fn resample_canvas_to_zone(
+    src: &[[u8; 3]],
+    src_rows: usize,
+    src_cols: usize,
+    dst: &ZoneGeometry,
+) -> Vec<[u8; 3]> {
+    if src.is_empty() || src_rows == 0 || src_cols == 0 || src.len() < src_rows * src_cols {
+        return Vec::new();
+    }
+    match dst {
+        ZoneGeometry::Single => vec![mean_rgb(&src[..src_rows * src_cols])],
+        ZoneGeometry::Linear { count } => {
+            let n = usize::from(*count);
+            if n == 0 {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let u = if n == 1 {
+                    0.5
+                } else {
+                    (i as f32) / ((n - 1) as f32)
+                };
+                out.push(sample_bilinear(src, src_rows, src_cols, u, 0.5));
+            }
+            out
+        }
+        ZoneGeometry::Matrix { rows, cols } => {
+            let r_cnt = usize::from(*rows);
+            let c_cnt = usize::from(*cols);
+            if r_cnt == 0 || c_cnt == 0 {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity(r_cnt * c_cnt);
+            for r in 0..r_cnt {
+                let v = if r_cnt == 1 {
+                    0.5
+                } else {
+                    (r as f32) / ((r_cnt - 1) as f32)
+                };
+                for c in 0..c_cnt {
+                    let u = if c_cnt == 1 {
+                        0.5
+                    } else {
+                        (c as f32) / ((c_cnt - 1) as f32)
+                    };
+                    out.push(sample_bilinear(src, src_rows, src_cols, u, v));
+                }
+            }
+            out
+        }
+        ZoneGeometry::Spatial3D {
+            positions_um,
+            bounds_um,
+        } => {
+            let bx = bounds_um.0.max(1) as f32;
+            let by = bounds_um.1.max(1) as f32;
+            positions_um
+                .iter()
+                .map(|&(x, y, _z)| {
+                    let u = ((x as f32) / bx).clamp(0.0, 1.0);
+                    let v = ((y as f32) / by).clamp(0.0, 1.0);
+                    sample_bilinear(src, src_rows, src_cols, u, v)
+                })
+                .collect()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resamples_horizontal_gradient_across_single_linear_matrix_and_spatial3d() {
+        // 2x2 canvas: left column red [255,0,0], right column blue [0,0,255]
+        let src = [[255, 0, 0], [0, 0, 255], [255, 0, 0], [0, 0, 255]];
+
+        let single = resample_canvas_to_zone(&src, 2, 2, &ZoneGeometry::Single);
+        assert_eq!(single, vec![[127, 0, 127]]);
+
+        let strip = resample_canvas_to_zone(&src, 2, 2, &ZoneGeometry::Linear { count: 3 });
+        assert_eq!(strip, vec![[255, 0, 0], [128, 0, 128], [0, 0, 255]]);
+
+        let matrix = resample_canvas_to_zone(&src, 2, 2, &ZoneGeometry::Matrix { rows: 2, cols: 3 });
+        assert_eq!(matrix.len(), 6);
+        assert_eq!(matrix[0], [255, 0, 0]);
+        assert_eq!(matrix[1], [128, 0, 128]);
+        assert_eq!(matrix[2], [0, 0, 255]);
+
+        let spatial = resample_canvas_to_zone(
+            &src,
+            2,
+            2,
+            &ZoneGeometry::Spatial3D {
+                positions_um: vec![(0, 0, 0), (500, 500, 0), (1000, 1000, 0)],
+                bounds_um: (1000, 1000, 100),
+            },
+        );
+        assert_eq!(spatial, vec![[255, 0, 0], [128, 0, 128], [0, 0, 255]]);
+    }
+}
