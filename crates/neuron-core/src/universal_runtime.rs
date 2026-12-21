@@ -124,7 +124,7 @@ impl DeskLightingSink {
         scratch_rgb: &mut Vec<Rgb>,
         razer_controlled: &mut bool,
     ) -> Result<()> {
-        let policy = crate::ambient_workplace::active_workplace_policy();
+        let policy = crate::ambient_workplace::active_workplace_policy_arc();
         if !policy.allow_lighting {
             anyhow::bail!("workplace policy denied lighting sink '{}'", self.label());
         }
@@ -221,6 +221,8 @@ struct CachedSinkState {
     geom: ZoneGeometry,
     plan: ResamplePlan,
     razer_controlled: bool,
+    consecutive_failures: u32,
+    backoff_until: Option<std::time::Instant>,
 }
 
 /// Live orchestrator unifying universal peripheral input dispatch (`Engine`) and heterogeneous
@@ -291,7 +293,7 @@ impl UniversalRuntime {
         src_cols: usize,
     ) -> PaintReport {
         let mut report = PaintReport::default();
-        if !crate::ambient_workplace::active_workplace_policy().allow_lighting {
+        if !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting {
             return report;
         }
         let Some(expected) = src_rows.checked_mul(src_cols) else {
@@ -312,17 +314,28 @@ impl UniversalRuntime {
             if needs_compile {
                 let prev_controlled = cache_slot.as_ref().is_some_and(|c| c.razer_controlled);
                 let plan = ResamplePlan::compile(src_rows, src_cols, &geom_ref);
+                let (prev_fails, prev_backoff) = cache_slot
+                    .as_ref()
+                    .map_or((0, None), |c| (c.consecutive_failures, c.backoff_until));
                 *cache_slot = Some(CachedSinkState {
                     src_rows,
                     src_cols,
                     geom: geom_ref.into_owned(),
                     plan,
                     razer_controlled: prev_controlled,
+                    consecutive_failures: prev_fails,
+                    backoff_until: prev_backoff,
                 });
             }
             let Some(cached) = cache_slot.as_mut() else {
                 continue;
             };
+            let now = std::time::Instant::now();
+            if let Some(until) = cached.backoff_until {
+                if now < until {
+                    continue;
+                }
+            }
             cached.plan.apply(src, &mut self.scratch_pixels);
             if self.scratch_pixels.is_empty() {
                 continue;
@@ -332,8 +345,20 @@ impl UniversalRuntime {
                 &mut self.scratch_rgb,
                 &mut cached.razer_controlled,
             ) {
-                Ok(()) => report.succeeded += 1,
-                Err(e) => report.failed.push((sink.label().to_string(), e.to_string())),
+                Ok(()) => {
+                    cached.consecutive_failures = 0;
+                    cached.backoff_until = None;
+                    report.succeeded += 1;
+                }
+                Err(e) => {
+                    cached.consecutive_failures = cached.consecutive_failures.saturating_add(1);
+                    // Exponential circuit-breaker backoff (250ms -> 500ms -> 1s -> 2s -> 4s cap)
+                    // so an unresponsive HTTP/LAN sink cannot stall 60 Hz lighting for other sinks.
+                    let shift = cached.consecutive_failures.saturating_sub(1).min(4);
+                    let backoff_ms = 250u64 << shift;
+                    cached.backoff_until = Some(now + std::time::Duration::from_millis(backoff_ms));
+                    report.failed.push((sink.label().to_string(), e.to_string()));
+                }
             }
         }
         report

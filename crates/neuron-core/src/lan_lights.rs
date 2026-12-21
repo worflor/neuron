@@ -211,7 +211,7 @@ impl LifxBackend {
 
     /// Transmit an RGB color to the LIFX light (zero heap allocations).
     pub fn send_rgb(&self, socket: &UdpSocket, rgb: [u8; 3], duration_ms: u32) -> Result<()> {
-        if !crate::ambient_workplace::active_workplace_policy().allow_lighting {
+        if !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting {
             anyhow::bail!("workplace policy denied LIFX lighting write");
         }
         let (h, s, b) = rgb_to_lifx_hsb(rgb);
@@ -294,7 +294,7 @@ impl GoveeLanBackend {
     }
 
     pub fn send_rgb(&self, socket: &UdpSocket, rgb: [u8; 3]) -> Result<()> {
-        if !crate::ambient_workplace::active_workplace_policy().allow_lighting {
+        if !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting {
             anyhow::bail!("workplace policy denied Govee lighting write");
         }
         let json = build_govee_rgb(rgb);

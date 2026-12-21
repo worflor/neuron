@@ -250,7 +250,13 @@ fn run_watch(opentrack_port: u16, duration_secs: u64) -> Result<()> {
             }
         }
         if let Some(sock) = &ot_sock {
-            loop {
+            const MAX_UDP_PACKETS_PER_TICK: usize = 256;
+            for _ in 0..MAX_UDP_PACKETS_PER_TICK {
+                if let Some(end) = deadline {
+                    if Instant::now() >= end {
+                        break;
+                    }
+                }
                 match sock.recv_from(&mut buf) {
                     Ok((n, _)) => {
                         if let Some(events) = ot_tracker.apply_packet(&buf[..n]) {

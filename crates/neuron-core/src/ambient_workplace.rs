@@ -622,20 +622,42 @@ impl LayeredWorkplacePolicy {
     }
 }
 
-static LAYERED_POLICY: std::sync::OnceLock<std::sync::RwLock<LayeredWorkplacePolicy>> =
+struct CachedLayeredPolicy {
+    layers: LayeredWorkplacePolicy,
+    effective: std::sync::Arc<WorkplacePolicy>,
+}
+
+impl Default for CachedLayeredPolicy {
+    fn default() -> Self {
+        let layers = LayeredWorkplacePolicy::default();
+        let effective = std::sync::Arc::new(layers.effective());
+        Self { layers, effective }
+    }
+}
+
+static LAYERED_POLICY: std::sync::OnceLock<std::sync::RwLock<CachedLayeredPolicy>> =
     std::sync::OnceLock::new();
 
-fn policy_lock() -> &'static std::sync::RwLock<LayeredWorkplacePolicy> {
-    LAYERED_POLICY.get_or_init(|| std::sync::RwLock::new(LayeredWorkplacePolicy::default()))
+fn policy_lock() -> &'static std::sync::RwLock<CachedLayeredPolicy> {
+    LAYERED_POLICY.get_or_init(|| std::sync::RwLock::new(CachedLayeredPolicy::default()))
+}
+
+/// Zero-allocation handle to the precomputed effective [`WorkplacePolicy`] (`org ∩ user ∩ session`).
+/// Performs only an atomic refcount increment (zero `Vec<u16>` clones or intersections on hot paths).
+#[must_use]
+pub fn active_workplace_policy_arc() -> std::sync::Arc<WorkplacePolicy> {
+    std::sync::Arc::clone(
+        &policy_lock()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .effective,
+    )
 }
 
 /// Read the effective runtime [`WorkplacePolicy`] (`organization ∩ user ∩ session`).
 #[must_use]
 pub fn active_workplace_policy() -> WorkplacePolicy {
-    policy_lock()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .effective()
+    (*active_workplace_policy_arc()).clone()
 }
 
 /// Update the trusted IT/organization policy layer (e.g. from root-owned `/etc/neuron/policy.toml`
@@ -643,20 +665,23 @@ pub fn active_workplace_policy() -> WorkplacePolicy {
 /// without a restart, while user/session restrictions remain intersected.
 pub fn set_organization_workplace_policy(policy: WorkplacePolicy) {
     let mut guard = policy_lock().write().unwrap_or_else(|e| e.into_inner());
-    guard.organization = policy;
+    guard.layers.organization = policy;
+    guard.effective = std::sync::Arc::new(guard.layers.effective());
 }
 
 /// Update the user policy layer. Can never expand permissions beyond `organization`.
 pub fn set_user_workplace_policy(policy: WorkplacePolicy) {
     let mut guard = policy_lock().write().unwrap_or_else(|e| e.into_inner());
-    guard.user = policy;
+    guard.layers.user = policy;
+    guard.effective = std::sync::Arc::new(guard.layers.effective());
 }
 
 /// Update the ephemeral session policy layer. Can never expand permissions beyond
 /// `organization ∩ user`.
 pub fn set_session_workplace_policy(policy: WorkplacePolicy) {
     let mut guard = policy_lock().write().unwrap_or_else(|e| e.into_inner());
-    guard.session = policy;
+    guard.layers.session = policy;
+    guard.effective = std::sync::Arc::new(guard.layers.effective());
 }
 
 /// Convenience setter for untrusted/user-layer updates; routes to [`set_user_workplace_policy`]
@@ -670,7 +695,7 @@ pub fn set_active_workplace_policy(policy: WorkplacePolicy) {
 #[allow(dead_code)]
 pub(crate) fn reset_workplace_policy_for_tests() {
     let mut guard = policy_lock().write().unwrap_or_else(|e| e.into_inner());
-    *guard = LayeredWorkplacePolicy::default();
+    *guard = CachedLayeredPolicy::default();
 }
 
 /// Verify Linux read-only IT policy file ownership & permissions (`/etc/neuron/policy.toml`):

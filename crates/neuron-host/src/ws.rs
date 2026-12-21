@@ -82,7 +82,7 @@ impl WsStream {
             ^ (&raw const sock as u64);
         // RFC 6455 Section 4.1 requires a 16-byte random nonce (read from OS CSPRNG when available).
         let nonce = os_random_16(seed);
-        let seed = u64::from_le_bytes([
+        let _seed = u64::from_le_bytes([
             nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7],
         ]) ^ seed;
         let key = crate::crypto::base64(&nonce);
@@ -127,16 +127,30 @@ impl WsStream {
                 "not a websocket upgrade (is this obs-websocket?)",
             ));
         }
+        let csprng_seed = u64::from_le_bytes([
+            nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7],
+        ]) ^ u64::from_le_bytes([
+            nonce[8], nonce[9], nonce[10], nonce[11], nonce[12], nonce[13], nonce[14], nonce[15],
+        ]);
         Ok(WsStream {
             sock,
-            mask_seed: seed,
+            mask_seed: csprng_seed,
             partial: Vec::new(),
         })
     }
 
     /// Send one text message as a single masked frame.
+    fn next_mask(&mut self) -> u32 {
+        // SplitMix64 keyed from OS CSPRNG at connect() — zero per-frame /dev/urandom syscalls.
+        self.mask_seed = self.mask_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.mask_seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) >> 32) as u32
+    }
+
     pub fn send_text(&mut self, text: &str) -> io::Result<()> {
-        let mask = os_random_u32(self.mask_seed)?;
+        let mask = self.next_mask();
         let frame = encode_text_frame(text.as_bytes(), mask);
         self.sock.write_all(&frame)
     }
@@ -148,8 +162,12 @@ impl WsStream {
     pub fn poll(&mut self, idle: Duration) -> io::Result<WsIn> {
         // Each frame must complete within `frame_budget` of its first byte; a fragmented message
         // gets a longer whole-message budget. Control frames at a boundary arm neither.
+        const MAX_FRAGMENTS_PER_MSG: usize = 256;
+        const MAX_CONTROL_FRAMES_PER_POLL: usize = 16;
         let frame_budget = idle.max(Duration::from_millis(50));
         let mut msg_deadline: Option<Instant> = None;
+        let mut fragments_seen: usize = 0;
+        let mut control_frames_seen: usize = 0;
         loop {
             let wait = match msg_deadline {
                 Some(deadline) => {
@@ -193,11 +211,25 @@ impl WsStream {
                 ));
             }
             let len = self.read_len((b1[0] & 0x7f) as usize, frame_deadline)?;
-            if is_control && (!fin || len > 125) {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "RFC 6455 §5.5 requires control frames to have FIN=1 and len <= 125",
-                ));
+            if is_control {
+                if !fin || len > 125 {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "RFC 6455 §5.5 requires control frames to have FIN=1 and len <= 125",
+                    ));
+                }
+                control_frames_seen += 1;
+                if control_frames_seen > MAX_CONTROL_FRAMES_PER_POLL {
+                    return Ok(WsIn::Idle);
+                }
+            } else if opcode == 0x0 || !fin {
+                fragments_seen += 1;
+                if fragments_seen > MAX_FRAGMENTS_PER_MSG {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "too many WebSocket fragments in a single message",
+                    ));
+                }
             }
             if len > MAX_FRAME {
                 return Err(io::Error::new(ErrorKind::InvalidData, "frame too large"));
@@ -275,7 +307,7 @@ impl WsStream {
                 0x9 => {
                     // ping → pong (echo payload). Then loop for the next frame. Deliberately does
                     // NOT touch `partial`: a control frame between fragments is legal.
-                    let mask = os_random_u32(self.mask_seed)?;
+                    let mask = self.next_mask();
                     let pong = encode_frame(0xA, &payload, mask);
                     self.sock.write_all(&pong)?;
                 }
@@ -377,10 +409,6 @@ fn os_random_16(fallback_seed: u64) -> [u8; 16] {
     out
 }
 
-fn os_random_u32(fallback_seed: u64) -> io::Result<u32> {
-    let bytes = os_random_16(fallback_seed);
-    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
 
 fn encode_text_frame(payload: &[u8], mask: u32) -> Vec<u8> {
     encode_frame(0x1, payload, mask)

@@ -539,6 +539,9 @@ impl DdcTransport for LinuxI2cDdcTransport {
 pub struct DdcMonitorBackend {
     pub name: String,
     transport: Box<dyn DdcTransport>,
+    cached_max_luminance: std::sync::atomic::AtomicU16,
+    cached_max_contrast: std::sync::atomic::AtomicU16,
+    cached_max_volume: std::sync::atomic::AtomicU16,
 }
 
 impl DdcMonitorBackend {
@@ -547,7 +550,21 @@ impl DdcMonitorBackend {
         Self {
             name: name.into(),
             transport,
+            cached_max_luminance: std::sync::atomic::AtomicU16::new(0),
+            cached_max_contrast: std::sync::atomic::AtomicU16::new(0),
+            cached_max_volume: std::sync::atomic::AtomicU16::new(0),
         }
+    }
+
+    fn resolve_max(&self, vcp: u8, slot: &std::sync::atomic::AtomicU16) -> Result<u16> {
+        let cached = slot.load(std::sync::atomic::Ordering::Relaxed);
+        if cached > 0 {
+            return Ok(cached);
+        }
+        let cur = self.transport.get_vcp(vcp)?;
+        ensure!(cur.max > 0, "monitor reported max VCP {vcp:#04x} value 0");
+        slot.store(cur.max, std::sync::atomic::Ordering::Relaxed);
+        Ok(cur.max)
     }
 
     pub fn read_vcp(&self, vcp: u8) -> Result<VcpReply> {
@@ -566,9 +583,8 @@ impl DdcMonitorBackend {
     /// Set monitor speaker volume (`0..=100%`), scaled cleanly against the panel's reported `max`.
     pub fn set_volume_percent(&self, percent: u8) -> Result<u8> {
         let p = percent.min(100);
-        let cur = self.transport.get_vcp(VCP_AUDIO_VOLUME)?;
-        ensure!(cur.max > 0, "monitor reported max audio volume 0");
-        let raw = ((u32::from(p) * u32::from(cur.max) + 50) / 100) as u16;
+        let max = self.resolve_max(VCP_AUDIO_VOLUME, &self.cached_max_volume)?;
+        let raw = ((u32::from(p) * u32::from(max) + 50) / 100) as u16;
         self.transport.set_vcp(VCP_AUDIO_VOLUME, raw)?;
         Ok(p)
     }
@@ -576,9 +592,8 @@ impl DdcMonitorBackend {
     /// Set monitor contrast (`0..=100%`, VCP `0x12`), scaled against the panel's reported `max`.
     pub fn set_contrast_percent(&self, percent: u8) -> Result<u8> {
         let p = percent.min(100);
-        let cur = self.transport.get_vcp(VCP_CONTRAST)?;
-        ensure!(cur.max > 0, "monitor reported max contrast 0");
-        let raw = ((u32::from(p) * u32::from(cur.max) + 50) / 100) as u16;
+        let max = self.resolve_max(VCP_CONTRAST, &self.cached_max_contrast)?;
+        let raw = ((u32::from(p) * u32::from(max) + 50) / 100) as u16;
         self.transport.set_vcp(VCP_CONTRAST, raw)?;
         Ok(p)
     }
@@ -616,9 +631,8 @@ impl CapabilityBackend for DdcMonitorBackend {
 
     fn write_brightness_percent(&self, percent: u8) -> Result<u8> {
         let p = percent.min(100);
-        let cur = self.transport.get_vcp(VCP_LUMINANCE)?;
-        ensure!(cur.max > 0, "monitor reported max luminance 0");
-        let raw = ((u32::from(p) * u32::from(cur.max) + 50) / 100) as u16;
+        let max = self.resolve_max(VCP_LUMINANCE, &self.cached_max_luminance)?;
+        let raw = ((u32::from(p) * u32::from(max) + 50) / 100) as u16;
         self.transport.set_vcp(VCP_LUMINANCE, raw)?;
         Ok(p)
     }
