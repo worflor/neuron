@@ -12,7 +12,7 @@
 //! 3. **Delcom USB HID Visual Indicator (`0x0FC5:0xB080`)**: 8-byte major/minor LED & flash frame.
 //! 4. **Patlite LR6-USB Signal Tower (`0x191A:0x8003`)**: 8-byte HID 5-tier LED + buzzer frame.
 
-use anyhow::{ensure, Result};
+use anyhow::Result;
 
 use crate::facet::{CapabilityBackend, HardwareDescriptor};
 use crate::transport::Transport;
@@ -130,18 +130,20 @@ impl DctRelayBackend {
         let Some(pkt) = build_dct_relay_cmd(channel_1based, on) else {
             anyhow::bail!("relay channel {channel_1based} out of range (expected 1..=8)");
         };
-        ensure!(
-            crate::ambient_workplace::active_workplace_policy_arc().allow_hardware_writes,
-            "workplace policy denied hardware write to USB relay"
-        );
+        if let Err(denial) = crate::ambient_workplace::active_workplace_policy_arc()
+            .enforce_hardware_write(VID_DCT_RELAY)
+        {
+            anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
+        }
         self.transport.set_feature(&pkt)
     }
 
     pub fn set_all(&self, on: bool) -> Result<()> {
-        ensure!(
-            crate::ambient_workplace::active_workplace_policy_arc().allow_hardware_writes,
-            "workplace policy denied hardware write to USB relay"
-        );
+        if let Err(denial) = crate::ambient_workplace::active_workplace_policy_arc()
+            .enforce_hardware_write(VID_DCT_RELAY)
+        {
+            anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
+        }
         self.transport.set_feature(&build_dct_relay_all_cmd(on))
     }
 
@@ -241,7 +243,23 @@ pub enum PatliteTierMode {
 }
 
 /// Build an 8-byte Patlite LR6-USB HID output report (command `0x00 0x00`, buzzer, 5 tiers).
+/// Downgrade flashing Patlite tier patterns to steady `On` under `reduced_motion` and silence
+/// the buzzer when `mute_buzzer` is requested.
 #[must_use]
+pub const fn apply_patlite_accessibility(
+    mode: PatliteTierMode,
+    buzzer: u8,
+    reduced_motion: bool,
+    mute_buzzer: bool,
+) -> (PatliteTierMode, u8) {
+    let safe_mode = match (mode, reduced_motion) {
+        (PatliteTierMode::Flash1, true) => PatliteTierMode::On,
+        (m, _) => m,
+    };
+    let safe_buzzer = if mute_buzzer { 0 } else { buzzer };
+    (safe_mode, safe_buzzer)
+}
+
 pub const fn build_patlite_lr6_cmd(
     red: PatliteTierMode,
     amber: PatliteTierMode,

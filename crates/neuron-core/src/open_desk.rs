@@ -63,6 +63,58 @@ pub fn is_saturated_red_flash(prev: [u8; 3], next: [u8; 3]) -> bool {
         && prev[0].abs_diff(next[0]) >= 64
 }
 
+/// Zero-allocation per-sink lighting accessibility guard enforcing:
+/// - `AccessibilityPrefs::max_brightness_pct` luminance ceiling,
+/// - WCAG 2.3.1 Level A `<= 3 Hz` flash rate limit ([`FlashRateLimiter`]),
+/// - saturated-red flash blocking when `reduced_motion` is enabled.
+#[derive(Debug, Default, Clone)]
+pub struct AccessibilityLightingGuard {
+    prev_mean: Option<[u8; 3]>,
+    limiter: FlashRateLimiter,
+}
+
+impl AccessibilityLightingGuard {
+    /// Filter a resampled RGB slice in place before wire transmit.
+    /// Holds the previous safe color instead of emitting a hazardous flash.
+    pub fn filter_frame(
+        &mut self,
+        pixels: &mut [[u8; 3]],
+        prefs: crate::ambient_workplace::AccessibilityPrefs,
+        now_ms: u64,
+    ) {
+        if pixels.is_empty() {
+            return;
+        }
+        let max_pct = prefs.max_brightness_pct.clamp(10, 100);
+        if max_pct < 100 {
+            let pct = u16::from(max_pct);
+            for px in pixels.iter_mut() {
+                px[0] = ((u16::from(px[0]) * pct + 50) / 100) as u8;
+                px[1] = ((u16::from(px[1]) * pct + 50) / 100) as u8;
+                px[2] = ((u16::from(px[2]) * pct + 50) / 100) as u8;
+            }
+        }
+        let next = crate::universal_bridge::mean_rgb(pixels);
+        if let Some(prev) = self.prev_mean {
+            let lum_delta = prev[0]
+                .abs_diff(next[0])
+                .max(prev[1].abs_diff(next[1]))
+                .max(prev[2].abs_diff(next[2]));
+            let red_hazard = is_saturated_red_flash(prev, next);
+            let is_flash = lum_delta >= 32 || red_hazard;
+            let blocked = is_flash
+                && ((prefs.reduced_motion && red_hazard) || !self.limiter.allow_flash(now_ms));
+            if blocked {
+                for px in pixels.iter_mut() {
+                    *px = prev;
+                }
+                return;
+            }
+        }
+        self.prev_mean = Some(next);
+    }
+}
+
 // ============================================================================
 // 2. Cross-Device Circadian Color-Temperature Curve (2700K..=6500K)
 // ============================================================================
@@ -78,6 +130,25 @@ pub fn circadian_kelvin_and_brightness(hour_of_day: f32) -> (u16, u8) {
     let kelvin = (2700.0 + level * (6500.0 - 2700.0)).round() as u16;
     let brightness = (35.0 + level * 65.0).round() as u8;
     (kelvin.clamp(2700, 6500), brightness.clamp(35, 100))
+}
+
+/// Compute a circadian `(kelvin, brightness_pct)` target respecting user brightness bounds
+/// (`min_brightness_pct..=max_brightness_pct`) and guarding against `NaN`/infinite hours.
+#[must_use]
+pub fn circadian_target_with_prefs(
+    hour_of_day: f32,
+    max_brightness_pct: u8,
+    min_brightness_pct: u8,
+) -> (u16, u8) {
+    let h = if hour_of_day.is_finite() {
+        hour_of_day.rem_euclid(24.0)
+    } else {
+        13.0
+    };
+    let (kelvin, raw_b) = circadian_kelvin_and_brightness(h);
+    let hi = max_brightness_pct.clamp(10, 100);
+    let lo = min_brightness_pct.min(hi);
+    (kelvin, raw_b.clamp(lo, hi))
 }
 
 // ============================================================================
@@ -121,7 +192,18 @@ pub fn ha_mqtt_discovery_topic(
     node_id: &str,
     object_id: &str,
 ) -> String {
-    format!("{prefix}/{component}/{node_id}/{object_id}/config")
+    let clean = |v: &str| -> String {
+        v.chars()
+            .filter(|c| !matches!(c, '/' | '+' | '#' | '\0'))
+            .collect()
+    };
+    format!(
+        "{}/{}/{}/{}/config",
+        clean(prefix),
+        clean(component),
+        clean(node_id),
+        clean(object_id)
+    )
 }
 
 /// Build a minimal Home Assistant MQTT Discovery JSON payload linking a Neuron entity to one device.

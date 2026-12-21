@@ -42,7 +42,9 @@ use anyhow::{bail, Result};
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::os::unix::io::RawFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

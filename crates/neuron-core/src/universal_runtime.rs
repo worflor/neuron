@@ -121,8 +121,9 @@ impl AsyncElgatoSink {
     pub fn submit_rgb(&self, rgb: [u8; 3]) {
         let (lock, cv) = &*self.mailbox;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.pending_rgb = Some(rgb);
-        cv.notify_one();
+        if guard.pending_rgb.replace(rgb).is_none() {
+            cv.notify_one();
+        }
     }
 }
 
@@ -233,7 +234,8 @@ impl DeskLightingSink {
     pub fn push_resampled(&mut self, pixels: &[[u8; 3]]) -> Result<()> {
         let mut scratch_rgb = Vec::new();
         let mut controlled = false;
-        self.push_resampled_cached(pixels, &mut scratch_rgb, &mut controlled)
+        let policy = crate::ambient_workplace::active_workplace_policy_arc();
+        self.push_resampled_cached(pixels, &mut scratch_rgb, &mut controlled, &policy)
     }
 
     fn push_resampled_cached(
@@ -241,8 +243,8 @@ impl DeskLightingSink {
         pixels: &[[u8; 3]],
         scratch_rgb: &mut Vec<Rgb>,
         razer_controlled: &mut bool,
+        policy: &crate::ambient_workplace::WorkplacePolicy,
     ) -> Result<()> {
-        let policy = crate::ambient_workplace::active_workplace_policy_arc();
         if !policy.allow_lighting {
             anyhow::bail!("workplace policy denied lighting sink '{}'", self.label());
         }
@@ -347,6 +349,7 @@ struct CachedSinkState {
     razer_controlled: bool,
     consecutive_failures: u32,
     backoff_until: Option<std::time::Instant>,
+    a11y_guard: crate::open_desk::AccessibilityLightingGuard,
 }
 
 /// Live orchestrator unifying universal peripheral input dispatch (`Engine`) and heterogeneous
@@ -354,6 +357,10 @@ struct CachedSinkState {
 pub struct UniversalRuntime {
     pub engine: Engine,
     pub sinks: Vec<DeskLightingSink>,
+    /// Accessibility preferences (WCAG 2.3.1 flash limiting, brightness ceiling, reduced motion)
+    /// applied uniformly to every lighting sink before wire transmit.
+    pub accessibility: crate::ambient_workplace::AccessibilityPrefs,
+    started_at: std::time::Instant,
     scratch_pixels: Vec<[u8; 3]>,
     scratch_rgb: Vec<Rgb>,
     sink_cache: Vec<Option<CachedSinkState>>,
@@ -365,6 +372,8 @@ impl UniversalRuntime {
         Self {
             engine,
             sinks: Vec::new(),
+            accessibility: crate::ambient_workplace::AccessibilityPrefs::default(),
+            started_at: std::time::Instant::now(),
             scratch_pixels: Vec::new(),
             scratch_rgb: Vec::new(),
             sink_cache: Vec::new(),
@@ -435,7 +444,8 @@ impl UniversalRuntime {
         src_cols: usize,
     ) -> PaintReport {
         let mut report = PaintReport::default();
-        if !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting {
+        let policy = crate::ambient_workplace::active_workplace_policy_arc();
+        if !policy.allow_lighting {
             return report;
         }
         let Some(expected) = src_rows.checked_mul(src_cols) else {
@@ -447,6 +457,8 @@ impl UniversalRuntime {
         if self.sink_cache.len() != self.sinks.len() {
             self.sink_cache.resize_with(self.sinks.len(), || None);
         }
+        let frame_now = std::time::Instant::now();
+        let now_ms = frame_now.saturating_duration_since(self.started_at).as_millis() as u64;
         for (sink, cache_slot) in self.sinks.iter_mut().zip(self.sink_cache.iter_mut()) {
             let geom_ref = sink.geometry_ref();
             let needs_compile = match cache_slot.as_ref() {
@@ -456,9 +468,10 @@ impl UniversalRuntime {
             if needs_compile {
                 let prev_controlled = cache_slot.as_ref().is_some_and(|c| c.razer_controlled);
                 let plan = ResamplePlan::compile(src_rows, src_cols, &geom_ref);
-                let (prev_fails, prev_backoff) = cache_slot
-                    .as_ref()
-                    .map_or((0, None), |c| (c.consecutive_failures, c.backoff_until));
+                let (prev_fails, prev_backoff, prev_guard) = cache_slot.as_ref().map_or_else(
+                    || (0, None, crate::open_desk::AccessibilityLightingGuard::default()),
+                    |c| (c.consecutive_failures, c.backoff_until, c.a11y_guard.clone()),
+                );
                 *cache_slot = Some(CachedSinkState {
                     src_rows,
                     src_cols,
@@ -467,14 +480,14 @@ impl UniversalRuntime {
                     razer_controlled: prev_controlled,
                     consecutive_failures: prev_fails,
                     backoff_until: prev_backoff,
+                    a11y_guard: prev_guard,
                 });
             }
             let Some(cached) = cache_slot.as_mut() else {
                 continue;
             };
-            let now = std::time::Instant::now();
             if let Some(until) = cached.backoff_until {
-                if now < until {
+                if frame_now < until {
                     continue;
                 }
             }
@@ -482,10 +495,16 @@ impl UniversalRuntime {
             if self.scratch_pixels.is_empty() {
                 continue;
             }
+            cached.a11y_guard.filter_frame(
+                &mut self.scratch_pixels,
+                self.accessibility,
+                now_ms,
+            );
             match sink.push_resampled_cached(
                 &self.scratch_pixels,
                 &mut self.scratch_rgb,
                 &mut cached.razer_controlled,
+                &policy,
             ) {
                 Ok(()) => {
                     cached.consecutive_failures = 0;
@@ -498,7 +517,8 @@ impl UniversalRuntime {
                     // so an unresponsive HTTP/LAN sink cannot stall 60 Hz lighting for other sinks.
                     let shift = cached.consecutive_failures.saturating_sub(1).min(4);
                     let backoff_ms = 250u64 << shift;
-                    cached.backoff_until = Some(now + std::time::Duration::from_millis(backoff_ms));
+                    cached.backoff_until =
+                        Some(frame_now + std::time::Duration::from_millis(backoff_ms));
                     report.failed.push((sink.label().to_string(), e.to_string()));
                 }
             }

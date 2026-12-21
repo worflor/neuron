@@ -539,8 +539,9 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
     {
         hints.push(DescriptorProbeHint::HidSensor);
     }
-    if candidate.usage_page == crate::hid_ups::PAGE_POWER
-        && candidate.usage == crate::hid_ups::USAGE_POWER_UPS
+    if (candidate.usage_page == crate::hid_ups::PAGE_POWER
+        && candidate.usage == crate::hid_ups::USAGE_POWER_UPS)
+        || candidate.usage_page == crate::hid_ups::PAGE_BATTERY
     {
         hints.push(DescriptorProbeHint::HidUps);
     }
