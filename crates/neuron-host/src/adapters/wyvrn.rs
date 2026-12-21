@@ -23,8 +23,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -39,6 +40,7 @@ use crate::adapters::wyvrn_haps::{
 use crate::api::{HostApi, LeaseSpec, SurfaceInfo};
 use crate::arbiter::{band, Content, LayerId, Rgb, SourceId};
 use crate::bus::Value;
+use crate::paint::{PaintPolicy, PolicyLayer};
 
 /// Shared-memory mapping GUID written by `RzChromatic64.dll` (`PluginCoreSetEventName`).
 pub const WYVRN_EVENT_RING_GUID: &str = "280F4D44-6AC8-4B21-9F33-EFD0548D76B4";
@@ -51,6 +53,7 @@ pub const RING_RECORD_STRIDE: usize = 0x8008;
 
 /// Number of ring-buffer slots.
 pub const RING_SLOT_COUNT: usize = 100;
+pub const RING_SLOT_COUNT_U32: u32 = 100;
 
 /// Exact total byte length of the ring-buffer mapping (`0x8 + 100 * 0x8008 = 3,277,608`).
 pub const RING_TOTAL_SIZE: usize = RING_RECORD_BASE + RING_SLOT_COUNT * RING_RECORD_STRIDE;
@@ -175,13 +178,12 @@ impl EventRingReader {
         self.last_counter
     }
 
-    /// Poll `buf` (must be at least [`RING_TOTAL_SIZE`] bytes) and return any newly written
-    /// UTF-16LE record strings in chronological order.
-    pub fn poll(&mut self, buf: &[u8]) -> Vec<String> {
-        if buf.len() < RING_TOTAL_SIZE {
-            return Vec::new();
-        }
-        let counter = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    /// Poll using an external counter + per-slot reader (avoids copying the 3.28 MB ring on
+    /// every tick when reading Win32 shared memory).
+    pub fn poll_with<F>(&mut self, counter: u32, mut read_slot: F) -> Vec<String>
+    where
+        F: FnMut(u32) -> Option<String>,
+    {
         let Some(prev) = self.last_counter else {
             self.last_counter = Some(counter);
             return Vec::new();
@@ -189,13 +191,28 @@ impl EventRingReader {
         if counter == prev {
             return Vec::new();
         }
-        let delta = counter.wrapping_sub(prev) as usize;
-        let count = delta.min(RING_SLOT_COUNT);
-        let start = counter.wrapping_sub(count as u32);
-        let mut out = Vec::with_capacity(count);
-        for i in 1..=count {
-            let seq = start.wrapping_add(i as u32);
-            if let Some(record) = read_ring_slot(buf, seq) {
+        // Distance across the 1..=u32::MAX ring (skipping 0 on u32::MAX -> 1 wrap).
+        let delta: u32 = if counter >= prev {
+            counter - prev
+        } else {
+            // Wrapped past u32::MAX -> 1 (0 is never a valid sequence number).
+            (u32::MAX - prev).saturating_add(counter)
+        };
+        let count = (delta as usize).min(RING_SLOT_COUNT);
+        // Walk backward `count` steps from `counter` skipping 0, then forward.
+        let mut seqs = Vec::with_capacity(count);
+        let mut cur = counter;
+        for _ in 0..count {
+            if cur == 0 {
+                break;
+            }
+            seqs.push(cur);
+            cur = if cur == 1 { u32::MAX } else { cur - 1 };
+        }
+        seqs.reverse();
+        let mut out = Vec::with_capacity(seqs.len());
+        for seq in seqs {
+            if let Some(record) = read_slot(seq) {
                 if !record.is_empty() {
                     out.push(record);
                 }
@@ -203,6 +220,16 @@ impl EventRingReader {
         }
         self.last_counter = Some(counter);
         out
+    }
+
+    /// Poll `buf` (must be at least [`RING_TOTAL_SIZE`] bytes) and return any newly written
+    /// UTF-16LE record strings in chronological order.
+    pub fn poll(&mut self, buf: &[u8]) -> Vec<String> {
+        if buf.len() < RING_TOTAL_SIZE {
+            return Vec::new();
+        }
+        let counter = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        self.poll_with(counter, |seq| read_ring_slot(buf, seq))
     }
 }
 
@@ -439,11 +466,20 @@ fn split_game_and_pid(s: &str) -> (String, Option<u32>) {
 }
 
 fn split_trailing_json(s: &str) -> (&str, Option<&str>) {
-    if let Some(idx) = s.rfind(";{") {
-        (&s[..idx], Some(&s[idx + 1..]))
-    } else {
-        (s, None)
+    let trimmed = s.trim_end();
+    if !trimmed.ends_with('}') {
+        return (s, None);
     }
+    let bytes = trimmed.as_bytes();
+    for i in (0..bytes.len().saturating_sub(1)).rev() {
+        if bytes[i] == b';' && bytes[i + 1] == b'{' {
+            let candidate = &trimmed[i + 1..];
+            if serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
+                return (&trimmed[..i], Some(candidate));
+            }
+        }
+    }
+    (s, None)
 }
 
 // ── `SetEventName` parameter parser & key vocabulary ────────────────────────────────────────
@@ -538,11 +574,11 @@ impl ParsedEventName {
 }
 
 fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-    if s.len() > suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
-        Some(&s[..s.len() - suffix.len()])
-    } else {
-        None
+    let start = s.len().checked_sub(suffix.len())?;
+    if start == 0 || !s.is_char_boundary(start) {
+        return None;
     }
+    s[start..].eq_ignore_ascii_case(suffix).then_some(&s[..start])
 }
 
 /// Map a WYVRN hotkey name (case-insensitive, no `RZKEY_` prefix) to a Razer standard 6×22
@@ -674,6 +710,38 @@ pub fn wyvrn_key_to_matrix(name: &str) -> Option<(usize, usize)> {
         "NUMPAD_DECIMAL" => Some((5, 20)),
         _ => None,
     }
+}
+
+/// Map a Razer 6×22 `RZKEY` coordinate `(r, c)` onto an arbitrary keyboard surface grid.
+/// - `6×22`: identity.
+/// - `8×24` (`KeyboardExtended`): exact `(+1, +1)` border inset.
+/// - Other compact/QMK grids: nearest-axis scaling.
+pub fn map_key_6x22_to_grid(
+    r: usize,
+    c: usize,
+    dst_rows: usize,
+    dst_cols: usize,
+) -> Option<(usize, usize)> {
+    if dst_rows == 0 || dst_cols == 0 || r >= 6 || c >= 22 {
+        return None;
+    }
+    if dst_rows == 6 && dst_cols == 22 {
+        return Some((r, c));
+    }
+    if dst_rows == 8 && dst_cols == 24 {
+        return Some((r + 1, c + 1));
+    }
+    let mr = if dst_rows <= 1 {
+        0
+    } else {
+        (((r as f64) * ((dst_rows - 1) as f64) / 5.0).round() as usize).min(dst_rows - 1)
+    };
+    let mc = if dst_cols <= 1 {
+        0
+    } else {
+        (((c as f64) * ((dst_cols - 1) as f64) / 21.0).round() as usize).min(dst_cols - 1)
+    };
+    Some((mr, mc))
 }
 
 // ── `WYVRN.config` JSON schema ──────────────────────────────────────────────────────────────
@@ -902,19 +970,29 @@ impl WyvrnConfig {
         Ok(cfg)
     }
 
-    /// Resolve an event ID against `AliasEvents` -> `ExternalCommands` -> `FallbackCommands`.
+    /// Resolve an event ID against `AliasEvents` (chained, cycle-safe) -> `ExternalCommands`
+    /// -> `FallbackCommands`.
     pub fn resolve<'a>(&'a self, event_id: &str) -> Option<&'a WyvrnCommandSpec> {
-        let canonical = self
-            .aliases
-            .get(&event_id.to_ascii_lowercase())
-            .map_or(event_id, String::as_str);
-        let lower = canonical.to_ascii_lowercase();
+        let mut current = event_id;
+        let mut visited: HashSet<String> = HashSet::new();
+        for _ in 0..16 {
+            let key = current.to_ascii_lowercase();
+            if !visited.insert(key.clone()) {
+                break;
+            }
+            if let Some(next) = self.aliases.get(&key) {
+                current = next.as_str();
+            } else {
+                break;
+            }
+        }
+        let lower = current.to_ascii_lowercase();
         if let Some(exact) = self.external_commands.get(&lower) {
             return Some(exact);
         }
         self.fallback_commands
             .iter()
-            .find(|fb| simple_regex_matches(&fb.id, canonical))
+            .find(|fb| simple_regex_matches(&fb.id, current))
     }
 
     /// Expand an [`InterruptSpec`] using `Groups`.
@@ -1058,28 +1136,56 @@ pub fn simple_regex_matches(pattern: &str, text: &str) -> bool {
     let p_lower = pattern.to_ascii_lowercase();
     let t_lower = text.to_ascii_lowercase();
     let t_chars: Vec<char> = t_lower.chars().collect();
-    for branch in p_lower.split('|') {
+    let mut budget = MAX_REGEX_STEPS;
+    for branch in split_unescaped_pipes(&p_lower) {
+        if budget == 0 {
+            break;
+        }
         let anchored_start = branch.starts_with('^');
-        let anchored_end = branch.ends_with('$');
-        let inner = branch
-            .strip_prefix('^')
-            .unwrap_or(branch)
-            .strip_suffix('$')
-            .unwrap_or(branch.strip_prefix('^').unwrap_or(branch));
+        let after_start = branch.strip_prefix('^').unwrap_or(branch);
+        let anchored_end = after_start.ends_with('$') && !after_start.ends_with(r"\$");
+        let inner = if anchored_end {
+            &after_start[..after_start.len() - 1]
+        } else {
+            after_start
+        };
         let tokens = compile_regex_tokens(inner);
         if anchored_start {
-            if regex_match_at(&tokens, &t_chars, 0, anchored_end) {
+            if regex_match_at(&tokens, &t_chars, 0, anchored_end, &mut budget) {
                 return true;
             }
         } else {
             for start in 0..=t_chars.len() {
-                if regex_match_at(&tokens, &t_chars, start, anchored_end) {
+                if budget == 0 {
+                    break;
+                }
+                if regex_match_at(&tokens, &t_chars, start, anchored_end, &mut budget) {
                     return true;
                 }
             }
         }
     }
     false
+}
+
+fn split_unescaped_pipes(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'|' {
+            out.push(&s[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push(&s[start..]);
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -1141,12 +1247,23 @@ fn atom_matches(atom: RegexAtom, c: char) -> bool {
     }
 }
 
+/// Defensive backtracking step cap for `FallbackCommands` regexes (prevents ReDoS).
+const MAX_REGEX_STEPS: usize = 4096;
+
+/// Defensive cap on nested `Push: true` animation frames per device category.
+const MAX_PUSH_DEPTH: usize = 16;
+
 fn regex_match_at(
     tokens: &[(RegexAtom, RegexQuant)],
     text: &[char],
     pos: usize,
     anchored_end: bool,
+    budget: &mut usize,
 ) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
     let Some(&(atom, quant)) = tokens.first() else {
         return !anchored_end || pos == text.len();
     };
@@ -1155,13 +1272,13 @@ fn regex_match_at(
         RegexQuant::One => {
             pos < text.len()
                 && atom_matches(atom, text[pos])
-                && regex_match_at(rest, text, pos + 1, anchored_end)
+                && regex_match_at(rest, text, pos + 1, anchored_end, budget)
         }
         RegexQuant::ZeroOrOne => {
             (pos < text.len()
                 && atom_matches(atom, text[pos])
-                && regex_match_at(rest, text, pos + 1, anchored_end))
-                || regex_match_at(rest, text, pos, anchored_end)
+                && regex_match_at(rest, text, pos + 1, anchored_end, budget))
+                || regex_match_at(rest, text, pos, anchored_end, budget)
         }
         RegexQuant::ZeroOrMore => {
             let mut end = pos;
@@ -1169,7 +1286,10 @@ fn regex_match_at(
                 end += 1;
             }
             for k in (pos..=end).rev() {
-                if regex_match_at(rest, text, k, anchored_end) {
+                if *budget == 0 {
+                    return false;
+                }
+                if regex_match_at(rest, text, k, anchored_end, budget) {
                     return true;
                 }
             }
@@ -1184,7 +1304,10 @@ fn regex_match_at(
                 return false;
             }
             for k in ((pos + 1)..=end).rev() {
-                if regex_match_at(rest, text, k, anchored_end) {
+                if *budget == 0 {
+                    return false;
+                }
+                if regex_match_at(rest, text, k, anchored_end, budget) {
                     return true;
                 }
             }
@@ -1297,6 +1420,28 @@ impl HapticCatalog {
         Ok(catalog)
     }
 
+    /// Merge `overlay` on top of `self` (user-authored local game packs override vendor packs).
+    pub fn merge_overlay(&mut self, overlay: Self) {
+        for (k, v) in overlay.games {
+            self.games.insert(k, v);
+        }
+        if let Some(g) = overlay.generic {
+            self.generic = Some(g);
+        }
+    }
+
+    /// Verify a downloaded `hapticFolders` ZIP archive against a manifest SHA-256 hex digest
+    /// using `neuron-host`'s zero-dep SHA-256 implementation.
+    pub fn verify_manifest_sha256(zip_bytes: &[u8], expected_hex: &str) -> bool {
+        let digest = crate::crypto::sha256(zip_bytes);
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex.eq_ignore_ascii_case(expected_hex.trim())
+    }
+
     /// Default Windows `HapticFolders` install directories checked by Synapse/Interhaptics.
     pub fn default_windows_dirs() -> [PathBuf; 2] {
         [
@@ -1326,6 +1471,9 @@ fn load_game_folder(dir: &Path, name: &str) -> std::io::Result<Option<GameCatalo
     let Some(cfg_path) = config_path else {
         return Ok(None);
     };
+    if std::fs::metadata(&cfg_path)?.len() > MAX_CONFIG_BYTES {
+        return Ok(None);
+    }
     let text = std::fs::read_to_string(&cfg_path)?;
     let Ok(config) = WyvrnConfig::parse_json(&text) else {
         return Ok(None);
@@ -1336,17 +1484,34 @@ fn load_game_folder(dir: &Path, name: &str) -> std::io::Result<Option<GameCatalo
         chroma_assets: HashMap::new(),
         haps_assets: HashMap::new(),
     };
-    walk_assets(dir, dir, &mut entry)?;
+    walk_assets(dir, dir, &mut entry, 0)?;
     Ok(Some(entry))
 }
 
-fn walk_assets(root: &Path, dir: &Path, entry: &mut GameCatalogEntry) -> std::io::Result<()> {
+const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_HAPS_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_WALK_DEPTH: usize = 16;
+
+fn walk_assets(
+    root: &Path,
+    dir: &Path,
+    entry: &mut GameCatalogEntry,
+    depth: usize,
+) -> std::io::Result<()> {
+    if depth >= MAX_WALK_DEPTH {
+        return Ok(());
+    }
     for item in std::fs::read_dir(dir)? {
         let item = item?;
+        let Ok(ft) = item.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = item.path();
-        if p.is_dir() {
-            walk_assets(root, &p, entry)?;
-        } else if p.is_file() {
+        if ft.is_dir() {
+            walk_assets(root, &p, entry, depth + 1)?;
+        } else if ft.is_file() {
+            let Ok(meta) = item.metadata() else { continue };
             let ext = p
                 .extension()
                 .and_then(|e| e.to_str())
@@ -1354,14 +1519,17 @@ fn walk_assets(root: &Path, dir: &Path, entry: &mut GameCatalogEntry) -> std::io
             let rel = p.strip_prefix(root).unwrap_or(&p);
             let rel_str = rel.to_string_lossy();
             match ext.as_deref() {
-                Some("chroma") => {
+                Some("chroma")
+                    if meta.len()
+                        <= crate::adapters::wyvrn_chroma::MAX_CHROMA_FILE_BYTES as u64 =>
+                {
                     if let Ok(bytes) = std::fs::read(&p) {
                         if let Ok(anim) = ChromaAnimation::decode(&bytes) {
                             entry.insert_chroma(&rel_str, anim);
                         }
                     }
                 }
-                Some("haps") => {
+                Some("haps") if meta.len() <= MAX_HAPS_BYTES => {
                     if let Ok(text) = std::fs::read_to_string(&p) {
                         if let Ok(haps) = HapsFile::parse_json(&text) {
                             entry.insert_haps(&rel_str, haps);
@@ -1391,6 +1559,8 @@ struct PlayingAnim {
 #[derive(Clone, Debug)]
 struct CrossfadeState {
     from_frame: Vec<Rgb>,
+    from_rows: usize,
+    from_cols: usize,
     remaining_frames: u32,
     total_frames: u32,
 }
@@ -1410,16 +1580,25 @@ struct ActiveHotkey {
     remaining_frames: Option<u32>,
 }
 
-/// Pure WYVRN protocol adapter driving [`HostApi`] lighting surfaces, [`HapticMixer`], and bus
-/// telemetry.
+/// Claimed PolicyLayer handle + shared pixel buffer per surface.
+struct SurfaceClaim {
+    id: LayerId,
+    leds: usize,
+    cells: Arc<Mutex<Vec<Option<Rgb>>>>,
+}
+
+/// Pure WYVRN protocol adapter driving [`HostApi`] lighting surfaces (through [`PolicyLayer`]),
+/// [`HapticMixer`], and bus telemetry.
 pub struct WyvrnAdapter {
     catalog: HapticCatalog,
+    policy: Arc<PaintPolicy>,
     active_game: Option<String>,
     active_pid: Option<u32>,
     owner: Option<SourceId>,
-    layers: HashMap<String, LayerId>,
+    layers: HashMap<String, SurfaceClaim>,
     categories: HashMap<ChromaCategory, CategoryState>,
     hotkeys: HashMap<(usize, usize), ActiveHotkey>,
+    cooldown_accum_secs: f32,
     pub haptics: HapticMixer,
     last_tick: Option<Instant>,
     origin: Option<Instant>,
@@ -1428,16 +1607,24 @@ pub struct WyvrnAdapter {
 }
 
 impl WyvrnAdapter {
-    /// Construct a new adapter backed by `catalog`.
+    /// Construct a new adapter backed by `catalog` with default (identity, instant-fade) policy.
     pub fn new(catalog: HapticCatalog) -> Self {
+        Self::with_policy(catalog, PaintPolicy::opaque())
+    }
+
+    /// Construct a new adapter backed by `catalog` and shared [`PaintPolicy`] (hue/sat/brightness
+    /// lens, blend mode, fade ramp, and per-device scope toggles).
+    pub fn with_policy(catalog: HapticCatalog, policy: Arc<PaintPolicy>) -> Self {
         Self {
             catalog,
+            policy,
             active_game: None,
             active_pid: None,
             owner: None,
             layers: HashMap::new(),
             categories: HashMap::new(),
             hotkeys: HashMap::new(),
+            cooldown_accum_secs: 0.0,
             haptics: HapticMixer::new(),
             last_tick: None,
             origin: None,
@@ -1449,6 +1636,11 @@ impl WyvrnAdapter {
     /// Currently loaded game title (if any).
     pub fn active_game(&self) -> Option<&str> {
         self.active_game.as_deref()
+    }
+
+    /// PID of the currently loaded game (if supplied by `v1;load` / `v1;play`).
+    pub fn active_pid(&self) -> Option<u32> {
+        self.active_pid
     }
 
     /// Total number of `play` events processed.
@@ -1484,12 +1676,16 @@ impl WyvrnAdapter {
             WyvrnWireCommand::Load { game_name, pid } => {
                 self.load_game(game_name, *pid, host, now, now_secs);
             }
-            WyvrnWireCommand::Unload { game_name, .. } => {
-                if self
+            WyvrnWireCommand::Unload { game_name, pid } => {
+                let name_ok = self
                     .active_game
                     .as_deref()
-                    .is_some_and(|g| g.eq_ignore_ascii_case(game_name) || game_name.is_empty())
-                {
+                    .is_some_and(|g| g.eq_ignore_ascii_case(game_name) || game_name.is_empty());
+                let pid_ok = match (self.active_pid, *pid) {
+                    (Some(cur), Some(req)) => cur == req,
+                    _ => true,
+                };
+                if name_ok && pid_ok {
                     self.unload_game(host);
                 }
             }
@@ -1502,7 +1698,8 @@ impl WyvrnAdapter {
                             .as_ref()
                             .is_some_and(|a| a.command_id.eq_ignore_ascii_case(ev))
                         {
-                            st.active = None;
+                            st.active = st.pushed.pop();
+                            st.crossfade = None;
                         }
                     }
                     self.paint_all_surfaces(host, now);
@@ -1619,8 +1816,28 @@ impl WyvrnAdapter {
 
         if interrupt_all {
             self.haptics.stop_all();
+            for st in self.categories.values_mut() {
+                st.active = None;
+                st.pushed.clear();
+                st.crossfade = None;
+            }
         } else if !interrupt_ids.is_empty() {
             self.haptics.interrupt_commands(&interrupt_ids);
+            for st in self.categories.values_mut() {
+                st.pushed.retain(|a| {
+                    !interrupt_ids
+                        .iter()
+                        .any(|id| id.eq_ignore_ascii_case(&a.command_id))
+                });
+                if st.active.as_ref().is_some_and(|a| {
+                    interrupt_ids
+                        .iter()
+                        .any(|id| id.eq_ignore_ascii_case(&a.command_id))
+                }) {
+                    st.active = st.pushed.pop();
+                    st.crossfade = None;
+                }
+            }
         }
 
         // Apply Chroma events (unless `_Haptic` filter).
@@ -1841,21 +2058,26 @@ impl WyvrnAdapter {
             return;
         }
 
-        // Priority & self-interrupt checks.
+        // Priority & self-interrupt checks (finished one-shots may always restart).
         if let Some(cur) = &st.active {
-            if ce.priority < cur.priority {
+            let cur_finished = cur.anim.is_finished(cur.elapsed_secs, cur.looping);
+            if !cur_finished && ce.priority < cur.priority {
                 return;
             }
-            if !ce.interrupt_self && cur.effect_stem.eq_ignore_ascii_case(&ce.chroma_effect) {
+            if !cur_finished
+                && !ce.interrupt_self
+                && cur.effect_stem.eq_ignore_ascii_case(&ce.chroma_effect)
+            {
                 return;
             }
         }
 
-        // Capture current frame for crossfade if requested.
+        // Capture current frame at its NATIVE dimensions for single-pass crossfade.
         let prev_frame = if ce.crossfade_frames > 0 {
             st.active.as_ref().or(st.idle.as_ref()).map(|cur| {
-                let (r, c) = anim.dimensions();
-                cur.anim.sample_resampled(cur.elapsed_secs, cur.looping, r, c)
+                let (r, c) = cur.anim.dimensions();
+                let frame = cur.anim.sample_resampled(cur.elapsed_secs, cur.looping, r, c);
+                (frame, r, c)
             })
         } else {
             None
@@ -1863,6 +2085,9 @@ impl WyvrnAdapter {
 
         if ce.push {
             if let Some(prev) = st.active.take() {
+                if st.pushed.len() >= MAX_PUSH_DEPTH {
+                    st.pushed.remove(0);
+                }
                 st.pushed.push(prev);
             }
         }
@@ -1876,8 +2101,10 @@ impl WyvrnAdapter {
             elapsed_secs: 0.0,
             last_frame_idx: 0,
         });
-        st.crossfade = prev_frame.map(|from_frame| CrossfadeState {
+        st.crossfade = prev_frame.map(|(from_frame, from_rows, from_cols)| CrossfadeState {
             from_frame,
+            from_rows,
+            from_cols,
             remaining_frames: ce.crossfade_frames,
             total_frames: ce.crossfade_frames,
         });
@@ -1895,32 +2122,34 @@ impl WyvrnAdapter {
             return;
         }
 
-        let mut kb_advanced_frames: u32 = 0;
+        let mut kb_anim_running = false;
 
         for (&cat, st) in &mut self.categories {
-            let mut advanced = 0u32;
             if let Some(active) = &mut st.active {
                 active.elapsed_secs += dt;
                 let new_idx = active.anim.frame_index_at(active.elapsed_secs, active.looping);
-                if new_idx != active.last_frame_idx {
-                    advanced = ((dt / WYVRN_TICK_SECS).round() as u32).max(1);
-                    active.last_frame_idx = new_idx;
+                active.last_frame_idx = new_idx;
+                let finished = active.anim.is_finished(active.elapsed_secs, active.looping);
+                if (!finished || active.looping) && cat == ChromaCategory::Keyboard {
+                    kb_anim_running = true;
                 }
-                if active.anim.is_finished(active.elapsed_secs, active.looping) {
+                if finished {
                     if let Some(resumed) = st.pushed.pop() {
                         st.active = Some(resumed);
+                        st.crossfade = None;
                     } else if st.idle.is_some() {
-                        // Fall back to idle when finished.
                         st.active = None;
+                        st.crossfade = None;
+                        if cat == ChromaCategory::Keyboard {
+                            kb_anim_running = true;
+                        }
                     }
-                    // Without idle, one-shot holds its last frame (matching official docs).
                 }
             } else if let Some(idle) = &mut st.idle {
                 idle.elapsed_secs += dt;
-                let new_idx = idle.anim.frame_index_at(idle.elapsed_secs, true);
-                if new_idx != idle.last_frame_idx {
-                    advanced = ((dt / WYVRN_TICK_SECS).round() as u32).max(1);
-                    idle.last_frame_idx = new_idx;
+                idle.last_frame_idx = idle.anim.frame_index_at(idle.elapsed_secs, true);
+                if cat == ChromaCategory::Keyboard {
+                    kb_anim_running = true;
                 }
             }
 
@@ -1932,14 +2161,18 @@ impl WyvrnAdapter {
                     cf.remaining_frames -= step;
                 }
             }
-
-            if cat == ChromaCategory::Keyboard {
-                kb_advanced_frames = advanced;
-            }
         }
 
-        // Spec rule: `hotkey_cooldown` counts animation frames and does NOT decrement while no
-        // animation is advancing.
+        // Advance keyboard hotkey cooldowns at 30 FPS while any keyboard animation is running
+        // (including 1-frame looping idle animations), pausing when no animation is running.
+        let kb_advanced_frames = if kb_anim_running && dt > 0.0 {
+            self.cooldown_accum_secs += dt;
+            let ticks = (self.cooldown_accum_secs / WYVRN_TICK_SECS).floor() as u32;
+            self.cooldown_accum_secs -= (ticks as f32) * WYVRN_TICK_SECS;
+            ticks
+        } else {
+            0
+        };
         if kb_advanced_frames > 0 {
             self.hotkeys.retain(|_, hk| match &mut hk.remaining_frames {
                 None => true,
@@ -1978,29 +2211,60 @@ impl WyvrnAdapter {
         let surfaces = host.surfaces();
         for surface in &surfaces {
             let cat = surface_kind_to_category(surface.kind);
-            let Some(colors) = self.render_surface(cat, surface) else {
+            let Some(cells) = self.render_surface(cat, surface) else {
+                if let Some(claim) = self.layers.remove(&surface.key) {
+                    host.release(claim.id);
+                }
                 continue;
             };
-            let content = Content::Cells(colors.into_iter().map(Some).collect());
-            if let Some(&layer_id) = self.layers.get(&surface.key) {
-                if host.set_content(layer_id, content.clone(), now) {
-                    continue;
+            if let Some(claim) = self.layers.get(&surface.key) {
+                if claim.leds == surface.leds {
+                    claim
+                        .cells
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone_from(&cells);
+                    if host.refresh(claim.id, now) {
+                        continue;
+                    }
+                } else {
+                    host.release(claim.id);
                 }
             }
-            if let Some(layer_id) = host.claim(
+            let buf = Arc::new(Mutex::new(cells));
+            let initial_alpha = if self.policy.allows_key(&surface.key) { 1.0 } else { 0.0 };
+            let layer = PolicyLayer::new(
+                surface.key.clone(),
+                surface.leds,
+                Arc::clone(&buf),
+                Arc::clone(&self.policy),
+                initial_alpha,
+            );
+            if let Some(id) = host.claim(
                 &surface.key,
                 owner,
                 band::SESSION,
                 LeaseSpec::Ttl(WYVRN_SESSION_TTL),
-                content,
+                Content::Live(Box::new(layer)),
                 now,
             ) {
-                self.layers.insert(surface.key.clone(), layer_id);
+                self.layers.insert(
+                    surface.key.clone(),
+                    SurfaceClaim {
+                        id,
+                        leds: surface.leds,
+                        cells: buf,
+                    },
+                );
             }
         }
     }
 
-    fn render_surface(&self, cat: ChromaCategory, surface: &SurfaceInfo) -> Option<Vec<Rgb>> {
+    fn render_surface(
+        &self,
+        cat: ChromaCategory,
+        surface: &SurfaceInfo,
+    ) -> Option<Vec<Option<Rgb>>> {
         let st = self.categories.get(&cat);
         let has_hotkeys = cat == ChromaCategory::Keyboard && !self.hotkeys.is_empty();
         let current = st.and_then(|s| s.active.as_ref().or(s.idle.as_ref()));
@@ -2012,7 +2276,9 @@ impl WyvrnAdapter {
             .grid
             .map_or((1, surface.leds), |g| (g.rows, g.cols));
 
-        let mut grid = if let Some(playing) = current {
+        // When only hotkeys are active (no base animation), keep non-hotkey keys transparent
+        // (`None`) so Neuron's user lighting shines through underneath.
+        let mut grid: Vec<Option<Rgb>> = if let Some(playing) = current {
             let mut sampled = playing.anim.sample_resampled(
                 playing.elapsed_secs,
                 playing.looping,
@@ -2020,11 +2286,10 @@ impl WyvrnAdapter {
                 dst_cols,
             );
             if let Some(cf) = st.and_then(|s| s.crossfade.as_ref()) {
-                let (src_r, src_c) = playing.anim.dimensions();
                 let from = crate::adapters::wyvrn_chroma::resample_grid(
                     &cf.from_frame,
-                    src_r,
-                    src_c,
+                    cf.from_rows,
+                    cf.from_cols,
                     dst_rows,
                     dst_cols,
                 );
@@ -2035,36 +2300,37 @@ impl WyvrnAdapter {
                 };
                 sampled = blend_frames(&from, &sampled, progress);
             }
-            sampled
+            sampled.into_iter().map(Some).collect()
         } else {
-            vec![Rgb(0, 0, 0); dst_rows * dst_cols]
+            vec![None; dst_rows * dst_cols]
         };
 
-        // Overlay keyboard hotkeys onto the 6×22 (or resampled) grid.
+        // Overlay keyboard hotkeys mapped cleanly from 6×22 to 6×22, 8×24 (+1,+1), or compact grids.
         if has_hotkeys {
             for (&(r, c), hk) in &self.hotkeys {
-                if r < dst_rows && c < dst_cols {
-                    let idx = r * dst_cols + c;
-                    if let Some(slot) = grid.get_mut(idx) {
-                        *slot = hk.color;
+                if let Some((dr, dc)) = map_key_6x22_to_grid(r, c, dst_rows, dst_cols) {
+                    if let Some(slot) = grid.get_mut(dr * dst_cols + dc) {
+                        *slot = Some(hk.color);
                     }
                 }
             }
         }
 
-        // Map grid cells to linear surface LEDs (honouring `matrix_map` when present).
+        // Map grid cells to linear surface LEDs safely (honouring `matrix_map` when present).
         if surface.matrix_map.is_some() {
-            let mut leds = vec![Rgb(0, 0, 0); surface.leds];
+            let mut leds = vec![None; surface.leds];
             for r in 0..dst_rows {
                 for c in 0..dst_cols {
                     if let Some(led_idx) = surface.led_at(r, c) {
-                        leds[led_idx] = grid[r * dst_cols + c];
+                        if let Some(slot) = leds.get_mut(led_idx) {
+                            *slot = grid[r * dst_cols + c];
+                        }
                     }
                 }
             }
             Some(leds)
         } else {
-            grid.resize(surface.leds, Rgb(0, 0, 0));
+            grid.resize(surface.leds, None);
             Some(grid)
         }
     }
@@ -2251,5 +2517,133 @@ mod tests {
         let frame = kernel.resolve("kb", t3).unwrap();
         assert_eq!(frame[0], Some(blue));
         assert_eq!(frame[wr * 22 + wc], Some(blue));
+    }
+
+    #[test]
+    fn red_team_utf8_suffix_and_ring_wraparound_never_panic_or_drop() {
+        // Multi-byte UTF-8 where `len - 7` lands inside '🦀' (4 bytes).
+        let parsed = ParsedEventName::parse("🦀ab_de");
+        assert_eq!(parsed.event, "🦀ab_de");
+        assert_eq!(parsed.channel, EventChannelFilter::Both);
+
+        // 125-slot burst wraparound returns latest 100 in order.
+        let mut buf = vec![0u8; RING_TOTAL_SIZE];
+        let mut reader = EventRingReader::from_zero();
+        for i in 1..=125u32 {
+            write_ring_record(&mut buf, &format!("v1;play;Ev{i}"));
+        }
+        let recs = reader.poll(&buf);
+        assert_eq!(recs.len(), 100);
+        assert_eq!(recs.first().map(String::as_str), Some("v1;play;Ev26"));
+        assert_eq!(recs.last().map(String::as_str), Some("v1;play;Ev125"));
+
+        // u32::MAX -> 1 wraparound skips 0 cleanly.
+        let mut wrap_reader = EventRingReader { last_counter: Some(u32::MAX - 1) };
+        let mut seen = Vec::new();
+        let _ = wrap_reader.poll_with(2, |seq| {
+            seen.push(seq);
+            Some(format!("v1;play;Seq{seq}"))
+        });
+        assert_eq!(seen, vec![u32::MAX, 1, 2]);
+    }
+
+    #[test]
+    fn red_team_alias_chaining_and_cycle_guard() {
+        let cfg = WyvrnConfig::parse_json(r#"{
+            "AliasEvents": [
+                { "From": "A", "To": "B" },
+                { "From": "B", "To": "C" },
+                { "From": "Loop1", "To": "Loop2" },
+                { "From": "Loop2", "To": "Loop1" }
+            ],
+            "ExternalCommands": [
+                { "External_Command_ID": "C" }
+            ]
+        }"#).unwrap();
+        assert_eq!(cfg.resolve("A").map(|c| c.id.as_str()), Some("C"));
+        assert!(cfg.resolve("Loop1").is_none());
+    }
+
+    #[test]
+    fn red_team_transparent_hotkeys_8x24_inset_and_paint_policy() {
+        let gen_json = r#"{
+          "ExternalCommands": [
+            {
+              "External_Command_ID": "@Idle_Green",
+              "Chroma_Events": [{ "Chroma_Effect": "Green_Keyboard", "Loop": "infinity" }]
+            }
+          ]
+        }"#;
+        let mut generic = GameCatalogEntry {
+            name: "GenericEvent".to_string(),
+            config: WyvrnConfig::parse_json(gen_json).unwrap(),
+            ..Default::default()
+        };
+        generic.insert_chroma("Green_Keyboard", solid_kb(Rgb(0, 255, 0), 1, 0.1));
+        let mut catalog = HapticCatalog::new();
+        catalog.insert_game(generic);
+
+        let policy = PaintPolicy::opaque();
+        let mut kernel = Kernel::new();
+        // 8x24 KeyboardExtended surface.
+        kernel.declare(SurfaceInfo::grid("kb_ext", "Huntsman", SurfaceKind::Keyboard, 8, 24));
+        let t0 = Instant::now();
+        let mut adapter = WyvrnAdapter::with_policy(catalog, Arc::clone(&policy));
+        adapter.handle_wire_line("v1;load;EmptyGame;77", &mut kernel, t0);
+        assert_eq!(adapter.active_pid(), Some(77));
+
+        // Hotkey-only mode: W (2,3) maps to (3,4) on 8x24; all other keys are transparent (None).
+        adapter.handle_wire_line("v1;play;@Idle_Green;hotkeys=W", &mut kernel, t0);
+        let frame = kernel.resolve("kb_ext", t0).unwrap();
+        assert_eq!(frame[3 * 24 + 4], Some(Rgb(0, 255, 0)));
+        assert_eq!(frame[0], None, "unpainted keys must remain transparent");
+
+        // Disabling kb_ext via PaintPolicy hides WYVRN paint immediately (fade_ms=0).
+        policy.update(crate::arbiter::BlendMode::Over, 100, 0, Some(HashSet::new()));
+        let frame_off = kernel.resolve("kb_ext", t0 + Duration::from_millis(10)).unwrap();
+        assert_eq!(frame_off[3 * 24 + 4], None);
+    }
+
+    #[test]
+    fn red_team_crossfade_midpoint_interrupt_chroma_and_merge_after_override() {
+        let cfg_json = r#"{
+          "Groups": [{ "ID": "G1", "Members": ["RedAnim"] }],
+          "ExternalCommands": [
+            { "External_Command_ID": "Start", "Chroma_Events": [{ "Chroma_Effect": "Blue_Kb", "Idle": "set" }] },
+            { "External_Command_ID": "RedAnim", "Chroma_Events": [{ "Chroma_Effect": "Red_Kb", "Crossfade": 2, "Interrupt": false }] },
+            { "External_Command_ID": "KillG1", "Interrupts_Commands": ["G1"] }
+          ]
+        }"#;
+        let mut game = GameCatalogEntry {
+            name: "CFGame".to_string(),
+            config: WyvrnConfig::parse_json(cfg_json).unwrap(),
+            ..Default::default()
+        };
+        game.insert_chroma("Blue_Kb", solid_kb(Rgb(0, 0, 255), 1, 0.1));
+        game.insert_chroma("Red_Kb", solid_kb(Rgb(255, 0, 0), 4, 0.033));
+        let mut catalog = HapticCatalog::new();
+        catalog.insert_game(game);
+
+        let mut kernel = Kernel::new();
+        kernel.declare(SurfaceInfo::grid("kb", "KB", SurfaceKind::Keyboard, 6, 22));
+        let t0 = Instant::now();
+        let mut adapter = WyvrnAdapter::new(catalog);
+        adapter.handle_wire_line("v1;load;CFGame;99", &mut kernel, t0);
+        adapter.handle_wire_line("v1;play;RedAnim", &mut kernel, t0);
+        // Tick 1 of 2-frame crossfade -> midpoint blend (128, 0, 128).
+        let t1 = t0 + Duration::from_millis(33);
+        adapter.tick(&mut kernel, t1);
+        let mid = kernel.resolve("kb", t1).unwrap()[0].unwrap();
+        assert!((i16::from(mid.0) - 128).abs() <= 2 && (i16::from(mid.2) - 128).abs() <= 2, "got {mid:?}");
+
+        // Interrupts_Commands clears Chroma layer back to Blue idle.
+        adapter.handle_wire_line("v1;play;KillG1", &mut kernel, t1);
+        assert_eq!(kernel.resolve("kb", t1).unwrap()[0], Some(Rgb(0, 0, 255)));
+
+        // Verify SHA-256 known-answer check for empty slice.
+        assert!(HapticCatalog::verify_manifest_sha256(
+            b"",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        ));
     }
 }

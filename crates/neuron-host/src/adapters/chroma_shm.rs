@@ -1296,6 +1296,80 @@ pub mod server {
             Some((lit.len(), effect))
         }
 
+        /// The WYVRN `SetEventName` ring buffer write counter (`u32` at offset 0 of
+        /// `Global\{280F4D44-6AC8-4B21-9F33-EFD0548D76B4}`). Reads 4 volatile bytes when idle.
+        #[must_use]
+        pub fn wyvrn_event_head(&self) -> Option<u32> {
+            use crate::adapters::wyvrn::WYVRN_EVENT_RING_GUID;
+            let s = self.sections.iter().find(|s| s.guid == WYVRN_EVENT_RING_GUID)?;
+            if s.size < 4 {
+                return None;
+            }
+            // SAFETY: `MapViewOfFile` returns a page-aligned pointer (`>= 4096` alignment) and
+            // `4 <= s.size`, so reading an aligned `u32` at offset 0 is sound and atomic on x86/ARM.
+            let raw = unsafe { std::ptr::read_volatile(s.view.cast::<u32>()) };
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            Some(u32::from_le(raw))
+        }
+
+        /// Poll new UTF-16LE records from the WYVRN `SetEventName` ring buffer without copying the
+        /// full 3.28 MB section. Re-checks both `before` and `after` against `seq` to reject
+        /// torn or lapped slot reads.
+        pub fn poll_wyvrn_events(
+            &self,
+            reader: &mut crate::adapters::wyvrn::EventRingReader,
+        ) -> Vec<String> {
+            use crate::adapters::wyvrn::{
+                RING_MAX_CHARS, RING_RECORD_BASE, RING_RECORD_STRIDE, RING_SLOT_COUNT,
+                RING_SLOT_COUNT_U32, RING_TOTAL_SIZE, WYVRN_EVENT_RING_GUID,
+            };
+            let Some(s) = self.sections.iter().find(|s| s.guid == WYVRN_EVENT_RING_GUID) else {
+                return Vec::new();
+            };
+            if s.size < RING_TOTAL_SIZE {
+                return Vec::new();
+            }
+            let Some(counter) = self.wyvrn_event_head() else {
+                return Vec::new();
+            };
+            reader.poll_with(counter, |seq| {
+                if seq == 0 {
+                    return None;
+                }
+                let slot = ((seq.wrapping_sub(1)) as usize) % RING_SLOT_COUNT;
+                let base = RING_RECORD_BASE + slot * RING_RECORD_STRIDE;
+                let max_units = RING_MAX_CHARS.min(RING_RECORD_STRIDE / 2);
+                for _attempt in 0..2 {
+                    let before = self.wyvrn_event_head()?;
+                    if before.wrapping_sub(seq) >= RING_SLOT_COUNT_U32 {
+                        return None;
+                    }
+                    let mut units = Vec::new();
+                    for i in 0..max_units {
+                        let off = base + i * 2;
+                        // SAFETY: `s.view` is page-aligned, `base` and `off` are even (`2`-byte
+                        // aligned), and `off + 2 <= RING_TOTAL_SIZE <= s.size`.
+                        let raw_u16 = unsafe {
+                            std::ptr::read_volatile(s.view.add(off).cast::<u16>())
+                        };
+                        let unit = u16::from_le(raw_u16);
+                        if unit == 0 {
+                            break;
+                        }
+                        units.push(unit);
+                    }
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                    let after = self.wyvrn_event_head()?;
+                    if after.wrapping_sub(seq) < RING_SLOT_COUNT_U32
+                        && after.wrapping_sub(before) < RING_SLOT_COUNT_U32
+                    {
+                        return Some(String::from_utf16_lossy(&units));
+                    }
+                }
+                None
+            })
+        }
+
         /// A device section's ring write head (`u32` at offset 0). The game bumps it once per
         /// committed frame, so a changed value is the cheap "new frame" signal: 4 bytes read
         /// instead of a whole-section snapshot. `None` if the section isn't mapped.
@@ -1394,7 +1468,7 @@ pub mod server {
     /// behind [`ShmServer::any_client_connected`]. Opens with the minimal query right
     /// (works when elevated), reads the exit code, and treats `STILL_ACTIVE` as alive; a
     /// PID that has exited or was never valid can't be opened and reads as not-alive.
-    fn process_alive(pid: u32) -> bool {
+    pub fn process_alive(pid: u32) -> bool {
         const STILL_ACTIVE: u32 = 259;
         if pid == 0 {
             return false;

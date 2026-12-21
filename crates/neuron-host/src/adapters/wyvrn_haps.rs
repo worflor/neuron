@@ -412,7 +412,20 @@ impl HapsFile {
     /// Parse a `.haps` JSON document.
     pub fn parse_json(text: &str) -> Result<Self, serde_json::Error> {
         let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
-        serde_json::from_str(clean)
+        let mut parsed: Self = serde_json::from_str(clean)?;
+        for p in [&mut parsed.m_vibration, &mut parsed.m_texture, &mut parsed.m_stiffness] {
+            for m in &mut p.m_melodies {
+                for n in &mut m.m_notes {
+                    if let Some(c) = &mut n.m_haptic_effect.m_amplitude_modulation {
+                        c.m_keyframes.sort_by(|a, b| a.m_time.total_cmp(&b.m_time));
+                    }
+                    if let Some(c) = &mut n.m_haptic_effect.m_frequency_modulation {
+                        c.m_keyframes.sort_by(|a, b| a.m_time.total_cmp(&b.m_time));
+                    }
+                }
+            }
+        }
+        Ok(parsed)
     }
 
     /// Total duration of one pass in seconds across all perceptions.
@@ -509,53 +522,63 @@ fn evaluate_perception(p: &HapsPerception, t: f32) -> (f32, f32, f32) {
     (amp_sum.clamp(0.0, max_cap), freq_hz, trans_max.clamp(0.0, max_cap))
 }
 
+fn finite_or_zero(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 fn eval_curve(curve: &HapsCurve, local_t: f32, note_len: f32) -> f32 {
     let kfs = &curve.m_keyframes;
-    if kfs.is_empty() {
+    if kfs.is_empty() || !local_t.is_finite() {
         return 0.0;
     }
     if kfs.len() == 1 {
-        return kfs[0].m_value;
+        return finite_or_zero(kfs[0].m_value);
     }
     // Handle real-world `.haps` quirk (observed in `Body Hit.haps`): last keyframe `m_time` can
     // exceed `m_length` (~2x), so scale `local_t` proportionally when `last_t > note_len`.
-    let last_t = kfs.last().map_or(0.0, |k| k.m_time);
+    let last_t = finite_or_zero(kfs.last().map_or(0.0, |k| k.m_time));
     let sample_t = if note_len > 0.0 && last_t > note_len * 1.01 {
         local_t * (last_t / note_len)
     } else {
         local_t
     };
 
-    if sample_t <= kfs[0].m_time {
-        return kfs[0].m_value;
+    let first_t = finite_or_zero(kfs[0].m_time);
+    if sample_t <= first_t {
+        return finite_or_zero(kfs[0].m_value);
     }
     if sample_t >= last_t {
-        return kfs[kfs.len() - 1].m_value;
+        return finite_or_zero(kfs[kfs.len() - 1].m_value);
     }
 
     for pair in kfs.windows(2) {
         let a = &pair[0];
         let b = &pair[1];
-        if sample_t >= a.m_time && sample_t <= b.m_time {
-            let dt = b.m_time - a.m_time;
+        let at = finite_or_zero(a.m_time);
+        let bt = finite_or_zero(b.m_time);
+        if sample_t >= at && sample_t <= bt {
+            let av = finite_or_zero(a.m_value);
+            let bv = finite_or_zero(b.m_value);
+            let dt = bt - at;
             if dt <= 1e-6 {
-                return b.m_value;
+                return bv;
             }
-            let u = ((sample_t - a.m_time) / dt).clamp(0.0, 1.0);
+            let u = ((sample_t - at) / dt).clamp(0.0, 1.0);
             if let (Some(m0), Some(m1)) = (a.m_out_slope, b.m_in_slope) {
-                // Cubic Hermite interpolation when tangents are authored.
-                let u2 = u * u;
-                let u3 = u2 * u;
-                let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
-                let h10 = u3 - 2.0 * u2 + u;
-                let h01 = -2.0 * u3 + 3.0 * u2;
-                let h11 = u3 - u2;
-                return h00 * a.m_value + h10 * dt * m0 + h01 * b.m_value + h11 * dt * m1;
+                if m0.is_finite() && m1.is_finite() {
+                    let u2 = u * u;
+                    let u3 = u2 * u;
+                    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+                    let h10 = u3 - 2.0 * u2 + u;
+                    let h01 = -2.0 * u3 + 3.0 * u2;
+                    let h11 = u3 - u2;
+                    return finite_or_zero(h00 * av + h10 * dt * m0 + h01 * bv + h11 * dt * m1);
+                }
             }
-            return a.m_value + (b.m_value - a.m_value) * u;
+            return finite_or_zero(av + (bv - av) * u);
         }
     }
-    kfs[kfs.len() - 1].m_value
+    finite_or_zero(kfs[kfs.len() - 1].m_value)
 }
 
 /// Active haptic playback entry managed by [`HapticMixer`].
@@ -588,6 +611,9 @@ pub struct GamepadRumbleHint {
     pub left_trigger: f32,
     pub right_trigger: f32,
 }
+
+/// Defensive cap on simultaneously active haptic playbacks.
+pub const MAX_ACTIVE_HAPTICS: usize = 32;
 
 /// Pure, clock-injected WYVRN haptics playback mixer.
 #[derive(Clone, Debug, Default)]
@@ -637,6 +663,18 @@ impl HapticMixer {
             });
         }
         let duration_secs = haps.duration_secs();
+        self.prune(now_secs);
+        if self.active.len() >= MAX_ACTIVE_HAPTICS {
+            // Evict the oldest lowest-priority active haptic playback.
+            if let Some((drop_idx, _)) = self
+                .active
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, a)| (a.priority, a.started_at_secs.to_bits()))
+            {
+                self.active.remove(drop_idx);
+            }
+        }
         self.active.push(ActiveHaptic {
             command_id: command_id.to_string(),
             effect_name: effect_name.to_string(),
@@ -723,7 +761,7 @@ impl HapticMixer {
                 continue;
             }
             if let Some(ov) = last_override_idx {
-                if idx != ov {
+                if idx < ov {
                     continue;
                 }
             }
@@ -736,9 +774,13 @@ impl HapticMixer {
             if matching.is_empty() {
                 continue;
             }
-            let elapsed = (now_secs - a.started_at_secs).max(0.0) as f32;
+            let elapsed_f64 = (now_secs - a.started_at_secs).max(0.0);
             let sample_t = if a.duration_secs > 0.0 {
-                elapsed % a.duration_secs
+                if a.loop_count == 1 {
+                    (elapsed_f64.min(f64::from(a.duration_secs))) as f32
+                } else {
+                    (elapsed_f64 % f64::from(a.duration_secs)) as f32
+                }
             } else {
                 0.0
             };
@@ -765,9 +807,23 @@ impl HapticMixer {
         HapticFrame { left, right }
     }
 
-    /// Downmix `HapticTarget::Hand` output into 4-motor gamepad rumble (low/high + L/R triggers).
+    /// Downmix Sensa haptics into 4-motor gamepad rumble (low/high + stereo L/R triggers).
+    /// Queries `Hand` first, then falls back to `All`, `Chest`, and `Head` so controller players
+    /// still feel whole-body/headset Sensa events even without dedicated Sensa hardware.
     pub fn sample_gamepad_rumble(&mut self, now_secs: f64) -> GamepadRumbleHint {
-        let frame = self.sample_for_target(HapticTarget::Hand, now_secs);
+        let mut frame = HapticFrame::default();
+        for tgt in [
+            HapticTarget::Hand,
+            HapticTarget::All,
+            HapticTarget::Chest,
+            HapticTarget::Head,
+        ] {
+            let f = self.sample_for_target(tgt, now_secs);
+            if !f.left.is_silent() || !f.right.is_silent() {
+                frame = f;
+                break;
+            }
+        }
         let avg_amp = (frame.left.amplitude + frame.right.amplitude) * 0.5;
         let avg_trans = (frame.left.transient + frame.right.transient) * 0.5;
         let avg_freq = if frame.left.frequency_hz > 0.0 && frame.right.frequency_hz > 0.0 {
@@ -775,21 +831,16 @@ impl HapticMixer {
         } else {
             frame.left.frequency_hz.max(frame.right.frequency_hz)
         };
-        // Split continuous vibration across low-freq (<140 Hz) and high-freq (>=140 Hz) motors;
-        // sharp transients punch the high-frequency motor.
         let high_ratio = if avg_freq <= 0.0 {
             0.5
         } else {
             ((avg_freq - 60.0) / 200.0).clamp(0.0, 1.0)
         };
-        let low = (avg_amp * (1.0 - high_ratio * 0.65)).clamp(0.0, 1.0);
-        let high = (avg_amp * (0.35 + high_ratio * 0.65) + avg_trans * 0.8).clamp(0.0, 1.0);
-        GamepadRumbleHint {
-            low,
-            high,
-            left_trigger: frame.left.stiffness.clamp(0.0, 1.0),
-            right_trigger: frame.right.stiffness.clamp(0.0, 1.0),
-        }
+        let low = (avg_amp * (1.0 - high_ratio * 0.65) + avg_trans * 0.35).clamp(0.0, 1.0);
+        let high = (avg_amp * (0.35 + high_ratio * 0.65) + avg_trans * 0.80).clamp(0.0, 1.0);
+        let lt = frame.left.stiffness.max(frame.left.texture * 0.25).clamp(0.0, 1.0);
+        let rt = frame.right.stiffness.max(frame.right.texture * 0.25).clamp(0.0, 1.0);
+        GamepadRumbleHint { low, high, left_trigger: lt, right_trigger: rt }
     }
 
     /// Snapshot summary of active effect names per target (for diagnostics / bus telemetry).

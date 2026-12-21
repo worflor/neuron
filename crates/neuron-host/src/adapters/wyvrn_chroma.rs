@@ -297,7 +297,7 @@ impl ChromaAnimation {
             ]);
             cursor += 4;
             let duration_secs = if raw_dur.is_finite() && raw_dur >= MIN_FRAME_DURATION_SECS {
-                raw_dur
+                raw_dur.min(3600.0)
             } else {
                 MIN_FRAME_DURATION_SECS
             };
@@ -406,7 +406,7 @@ impl ChromaAnimation {
 
     /// Whether a non-looping playback has finished at `elapsed_secs`.
     pub fn is_finished(&self, elapsed_secs: f32, looping: bool) -> bool {
-        !looping && elapsed_secs >= self.total_duration_secs
+        !looping && (!elapsed_secs.is_finite() || elapsed_secs >= self.total_duration_secs)
     }
 
     /// Sample frame at `elapsed_secs`, resampled (if needed) to `(dst_rows, dst_cols)`.

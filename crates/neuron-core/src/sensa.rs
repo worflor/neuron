@@ -201,6 +201,103 @@ pub fn parse_intensity_reply(reply: &[u8; KRAKEN_REPORT_LEN]) -> Option<(bool, u
     Some((reply[13] != 0, reply[14]))
 }
 
+/// Gated wrapper for [`build_rgb_frame`]; returns `None` unless `NEURON_SENSA_WRITE` is set.
+pub fn build_gated_rgb_frame(leds: &[[u8; 3]; 8]) -> Option<[u8; KRAKEN_REPORT_LEN]> {
+    if !sensa_writes_enabled() {
+        return None;
+    }
+    Some(build_rgb_frame(leds))
+}
+
+/// Stateful packet deduplicator for Kraken V4 Pro wideband haptics.
+///
+/// Tracks the last-sent quantized `(profile, hz, vol, level, active)` state so steady-state ticks
+/// emit 0 HID packets (down from 5/tick), `SetProfile(Custom)` is sent only once, and transient
+/// impulses are folded into effective amplitude.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KrakenWidebandState {
+    pub active: bool,
+    pub profile_is_custom: bool,
+    pub hz: u16,
+    pub vol: u16,
+    pub level: u8,
+}
+
+impl KrakenWidebandState {
+    /// Compute only the packets that changed since the previous call.
+    pub fn diff_packets(
+        &mut self,
+        link: KrakenLink,
+        amplitude: f32,
+        frequency_hz: f32,
+        transient: f32,
+    ) -> Vec<[u8; KRAKEN_REPORT_LEN]> {
+        let a = if amplitude.is_finite() { amplitude.clamp(0.0, 1.0) } else { 0.0 };
+        let tr = if transient.is_finite() { transient.clamp(0.0, 1.0) } else { 0.0 };
+        let eff_amp = (a + tr * 0.85).clamp(0.0, 1.0);
+
+        if eff_amp <= 0.01 {
+            if !self.active {
+                return Vec::new();
+            }
+            self.active = false;
+            self.vol = 0;
+            self.level = 0;
+            return vec![
+                build_set_intensity(link, false, 0),
+                build_apply_haptics(link),
+            ];
+        }
+
+        let target_hz = if frequency_hz.is_finite() && frequency_hz > 0.0 {
+            frequency_hz.round().clamp(40.0, 250.0) as u16
+        } else if tr > 0.1 {
+            160
+        } else {
+            100
+        };
+        let target_vol = (eff_amp * 100.0).round().clamp(0.0, 100.0) as u16;
+        let target_level = ((eff_amp * 6.0).ceil().clamp(1.0, 6.0)) as u8;
+
+        let mut pkts = Vec::new();
+        if !self.profile_is_custom {
+            pkts.push(build_set_profile(link, KrakenHapticsProfile::Custom));
+            self.profile_is_custom = true;
+        }
+        if !self.active || self.hz != target_hz {
+            pkts.push(build_set_custom_frequency(link, target_hz));
+            self.hz = target_hz;
+        }
+        if !self.active || self.vol != target_vol {
+            pkts.push(build_set_custom_volume(link, target_vol));
+            self.vol = target_vol;
+        }
+        if !self.active || self.level != target_level {
+            pkts.push(build_set_intensity(link, true, target_level));
+            self.level = target_level;
+        }
+        self.active = true;
+        if !pkts.is_empty() {
+            pkts.push(build_apply_haptics(link));
+        }
+        pkts
+    }
+
+    /// Gated variant returning `None` when `NEURON_SENSA_WRITE` is disabled.
+    pub fn diff_gated_packets(
+        &mut self,
+        link: KrakenLink,
+        amplitude: f32,
+        frequency_hz: f32,
+        transient: f32,
+    ) -> Option<Vec<[u8; KRAKEN_REPORT_LEN]>> {
+        if !sensa_writes_enabled() {
+            return None;
+        }
+        Some(self.diff_packets(link, amplitude, frequency_hz, transient))
+    }
+}
+
 /// Convert a normalized WYVRN wideband haptic sample `(amplitude 0..1, frequency_hz)` into a
 /// gated sequence of Kraken V4 Pro HID packets (custom profile + frequency + volume + intensity +
 /// apply). Returns `None` if `NEURON_SENSA_WRITE` is not enabled.
@@ -305,5 +402,27 @@ mod tests {
         rep2[14] = 5;
         rep2[62] = haptics_checksum(&rep2);
         assert_eq!(parse_intensity_reply(&rep2), Some((true, 5)));
+    }
+
+    #[test]
+    fn wideband_state_deduplicates_steady_state_and_folds_transients() {
+        let mut st = KrakenWidebandState::default();
+        let p1 = st.diff_packets(KrakenLink::WirelessHub, 0.5, 120.0, 0.0);
+        assert_eq!(p1.len(), 5, "initial play sends profile+freq+vol+intensity+apply");
+
+        let p2 = st.diff_packets(KrakenLink::WirelessHub, 0.5, 120.0, 0.0);
+        assert!(p2.is_empty(), "steady-state tick must emit 0 packets");
+
+        let p3 = st.diff_packets(KrakenLink::WirelessHub, 0.5, 180.0, 0.0);
+        assert_eq!(p3.len(), 2, "frequency-only change emits freq+apply");
+
+        let p4 = st.diff_packets(KrakenLink::WirelessHub, 0.0, 0.0, 0.8);
+        assert!(!p4.is_empty(), "transient-only shock keeps actuator active");
+
+        let p5 = st.diff_packets(KrakenLink::WirelessHub, 0.0, 0.0, 0.0);
+        assert_eq!(p5.len(), 2, "silence emits off+apply once");
+
+        let p6 = st.diff_packets(KrakenLink::WirelessHub, 0.0, 0.0, 0.0);
+        assert!(p6.is_empty(), "repeated silence emits 0 packets");
     }
 }

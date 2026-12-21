@@ -1012,6 +1012,166 @@ struct ChromaShm {
     /// The Chroma lab's read-only scene tap over the same server; stopped and joined on drop.
     #[cfg(windows)]
     _lab: Option<crate::chroma_lab::Tap>,
+    /// The WYVRN SetEventName ring-buffer pump (Chroma + Sensa haptics + bus events); stopped and
+    /// joined cleanly on drop before `_host` tears down.
+    #[cfg(windows)]
+    _wyvrn: Option<WyvrnPump>,
+}
+
+/// 30 Hz background pump that reads `Global\{280F4D44-6AC8-4B21-9F33-EFD0548D76B4}` via
+/// `ShmServer::poll_wyvrn_events`, feeds [`neuron_host::adapters::wyvrn::WyvrnAdapter`], paints
+/// into `HostHandle`, and forwards evaluated Sensa HD haptics to wideband & gamepad sinks.
+#[cfg(windows)]
+struct WyvrnPump {
+    stop: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl WyvrnPump {
+    fn start(
+        server: ChromaShmHandle,
+        mut host: HostHandle,
+        policy: Arc<PaintPolicy>,
+    ) -> Option<Self> {
+        use neuron_host::adapters::chroma_shm::server::process_alive;
+        use neuron_host::adapters::wyvrn::{EventRingReader, HapticCatalog, WyvrnAdapter};
+        use neuron_host::adapters::wyvrn_haps::HapticTarget;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let join = crate::worker::spawn_named("neuron-wyvrn", move || {
+            // Load vendor HapticFolders first, then merge optional user-local overrides.
+            let mut catalog = HapticCatalog::new();
+            for dir in HapticCatalog::default_windows_dirs() {
+                if let Ok(loaded) = HapticCatalog::load_from_dir(&dir) {
+                    catalog.merge_overlay(loaded);
+                }
+            }
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                let user_wyvrn = std::path::PathBuf::from(appdata).join("neuron").join("wyvrn");
+                if let Ok(overlay) = HapticCatalog::load_from_dir(&user_wyvrn) {
+                    catalog.merge_overlay(overlay);
+                }
+            }
+
+            let mut adapter = WyvrnAdapter::with_policy(catalog, policy);
+            let mut reader = EventRingReader::new();
+            let mut last_rumble_active = false;
+            let mut last_wideband_active = false;
+            let mut liveness_ticks: u32 = 0;
+
+            while !stop_flag.load(Ordering::Relaxed) {
+                let now = Instant::now();
+                for rec in server.poll_wyvrn_events(&mut reader) {
+                    adapter.handle_wire_line(&rec, &mut host, now);
+                }
+
+                // Detect crashed games (~1 Hz) so lighting & haptics never stick after a crash.
+                liveness_ticks = liveness_ticks.wrapping_add(1);
+                if liveness_ticks % 30 == 0 {
+                    if let Some(pid) = adapter.active_pid() {
+                        if !process_alive(pid) {
+                            adapter.unload_game(&mut host);
+                        }
+                    }
+                }
+
+                if adapter.active_game().is_some() {
+                    adapter.tick(&mut host, now);
+
+                    let wb_devs = neuron::haptics::wideband_devices();
+                    if !wb_devs.is_empty() {
+                        let head = adapter.sample_haptics(HapticTarget::Head, now);
+                        let amp = head.left.amplitude.max(head.right.amplitude);
+                        let freq = head.left.frequency_hz.max(head.right.frequency_hz);
+                        let trans = head.left.transient.max(head.right.transient);
+                        let silent = amp <= 0.001 && trans <= 0.001;
+                        if !silent || last_wideband_active {
+                            let sample = if silent {
+                                neuron::haptics::WidebandHaptic::OFF
+                            } else {
+                                neuron::haptics::WidebandHaptic {
+                                    amplitude: amp,
+                                    frequency_hz: freq,
+                                    transient: trans,
+                                }
+                            };
+                            for dev in &wb_devs {
+                                let _ = neuron::haptics::set_wideband(dev, sample);
+                            }
+                            last_wideband_active = !silent;
+                        }
+                    }
+
+                    let pads = neuron::haptics::devices();
+                    if !pads.is_empty() {
+                        let hint = adapter.sample_gamepad_rumble(now);
+                        let silent = hint.low <= 0.001
+                            && hint.high <= 0.001
+                            && hint.left_trigger <= 0.001
+                            && hint.right_trigger <= 0.001;
+                        if !silent || last_rumble_active {
+                            let rumble = if silent {
+                                neuron::haptics::Rumble::OFF
+                            } else {
+                                neuron::haptics::Rumble {
+                                    low: hint.low,
+                                    high: hint.high,
+                                    left_trigger: hint.left_trigger,
+                                    right_trigger: hint.right_trigger,
+                                }
+                            };
+                            for pad in &pads {
+                                let _ = neuron::haptics::set(pad, rumble);
+                            }
+                            last_rumble_active = !silent;
+                        }
+                    }
+                } else {
+                    // Game unloaded or crashed — zero any motors that were vibrating.
+                    if last_wideband_active {
+                        for dev in neuron::haptics::wideband_devices() {
+                            let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+                        }
+                        last_wideband_active = false;
+                    }
+                    if last_rumble_active {
+                        for pad in neuron::haptics::devices() {
+                            let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
+                        }
+                        last_rumble_active = false;
+                    }
+                }
+                thread::sleep(Duration::from_millis(33));
+            }
+
+            // Clean teardown: release arbiter layers and zero any active motors.
+            adapter.unload_game(&mut host);
+            if last_wideband_active {
+                for dev in neuron::haptics::wideband_devices() {
+                    let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+                }
+            }
+            if last_rumble_active {
+                for pad in neuron::haptics::devices() {
+                    let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
+                }
+            }
+        })
+        .ok()?;
+        Some(Self { stop, join: Some(join) })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WyvrnPump {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(j) = self.join.take() {
+            let _ = neuron_host::worker::join_bounded(j, Duration::from_millis(500), "neuron-wyvrn");
+        }
+    }
 }
 
 /// The Heartbeat TTL on each game layer. This lease is refreshed ONLY by the app's UI-thread
@@ -1109,6 +1269,7 @@ fn spawn_chroma_shm(
         }
     }
     let lab = crate::chroma_lab::start(Arc::clone(&server));
+    let wyvrn = WyvrnPump::start(Arc::clone(&server), h.clone(), Arc::clone(&policy));
     (
         Some(ChromaShm {
             handle: server,
@@ -1118,6 +1279,7 @@ fn spawn_chroma_shm(
             policy,
             last_shm_game_pid: None,
             _lab: lab,
+            _wyvrn: wyvrn,
         }),
         None,
     )
