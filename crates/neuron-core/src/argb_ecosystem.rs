@@ -123,9 +123,13 @@ impl NzxtHue2Backend {
         for pkt in encode_nzxt_hue2_direct_frames(self.channel_idx, pixels) {
             #[cfg(windows)]
             {
-                let mut win_pkt = [0u8; 65];
-                win_pkt[1..65].copy_from_slice(&pkt);
-                self.transport.write_output(&win_pkt)?;
+                if self.transport.output_report_len(0x22) == Some(64) {
+                    self.transport.write_output(&pkt)?;
+                } else {
+                    let mut win_pkt = [0u8; 65];
+                    win_pkt[1..65].copy_from_slice(&pkt);
+                    self.transport.write_output(&win_pkt)?;
+                }
             }
             #[cfg(not(windows))]
             {
@@ -181,7 +185,7 @@ pub fn parse_hyperx_haste2_battery(raw: &[u8]) -> Option<BatteryInfo> {
     if percent == 0 || percent > 100 {
         return None;
     }
-    let charging = frame[3] == 1;
+    let charging = matches!(frame[3], 1 | 2);
     let voltage_mv = u16::from_le_bytes([frame[6], frame[7]]);
     Some(BatteryInfo {
         percent,
@@ -260,10 +264,10 @@ pub fn parse_asus_rog_mouse_battery(raw: &[u8]) -> Option<BatteryInfo> {
         return None;
     };
     let percent = f.get(4).copied()?;
-    if percent > 100 {
+    let charging = f.get(9).copied().unwrap_or(0) != 0;
+    if percent > 100 || (percent == 0 && !charging) {
         return None;
     }
-    let charging = f.get(9).copied().unwrap_or(0) != 0;
     Some(BatteryInfo {
         percent,
         charging,
@@ -298,9 +302,10 @@ impl CapabilityBackend for AsusRogWirelessBackend {
 
     fn read_battery(&self) -> Option<BatteryInfo> {
         let req = build_asus_rog_mouse_battery_req(self.report_id);
+        let req_slice = if self.report_id != 0 { &req[..64] } else { &req[..] };
         let mut buf = [0u8; 65];
         for attempt in 0..2 {
-            self.transport.write_output(&req).ok()?;
+            self.transport.write_output(req_slice).ok()?;
             let n = self.transport.read_input(&mut buf, 120).ok()?;
             if is_asus_rog_wake_nak(&buf[..n]) && attempt == 0 {
                 std::thread::sleep(std::time::Duration::from_millis(40));

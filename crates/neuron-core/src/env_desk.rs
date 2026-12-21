@@ -6,8 +6,8 @@
 //!
 //! Zero-kernel-driver, local-first codecs & backends verified from primary open-source specs:
 //! 1. **Holtek / ZyAura CO2Mini (`0x04D9:0xA052`)**: 9-byte `SET_FEATURE` key handshake, 4-stage
-//!    decryption (`shuffle -> XOR -> rol3 -> sub nibble-swapped "Htemp99e"`), plaintext bypass for
-//!    `bcdDevice > 0x0100`, CO2 ppm (`0x50`), Temperature °C (`0x42`), Relative Humidity % (`0x44`),
+//!    decryption (`shuffle -> XOR -> ror3 -> sub nibble-swapped "Htemp99e"`), plaintext bypass for
+//!    `bcdDevice > 0x0100`, CO2 ppm (`0x50`), Temperature °C (`0x42`), Relative Humidity % (`0x41`),
 //!    plus live [`Co2MiniBackend`].
 //! 2. **PCsensor TEMPer USB Thermometers (`0x0C45:0x7401/7402`, `0x413D:0x2107`, `0x1A86:0xE025`)**:
 //!    8-byte HID query (`01 80 33 01...`), `0x4E20` absent sentinel, SHT20 & standard scaling.
@@ -84,7 +84,7 @@ pub enum Co2MiniReading {
     Co2Ppm(u16),
     /// Ambient temperature in °C (`opcode 0x42`, `val / 16.0 - 273.15`).
     TempCelsius(f32),
-    /// Relative humidity in % (`opcode 0x44`, `val / 100.0`).
+    /// Relative humidity in % (`opcode 0x41`, `val / 100.0`).
     HumidityPercent(f32),
 }
 
@@ -103,7 +103,7 @@ pub fn decode_co2mini_frame(frame: [u8; 8]) -> Option<Co2MiniReading> {
     match frame[0] {
         0x50 => Some(Co2MiniReading::Co2Ppm(val)),
         0x42 => Some(Co2MiniReading::TempCelsius(f32::from(val) / 16.0 - 273.15)),
-        0x44 => Some(Co2MiniReading::HumidityPercent(f32::from(val) / 100.0)),
+        0x41 => Some(Co2MiniReading::HumidityPercent(f32::from(val) / 100.0)),
         _ => None,
     }
 }
@@ -179,7 +179,7 @@ impl Co2MiniBackend {
             return Ok(decode_co2mini_frame(raw));
         }
         let decrypted = decrypt_co2mini_packet(raw, self.key);
-        Ok(decode_co2mini_frame(decrypted).or_else(|| decode_co2mini_frame(raw)))
+        Ok(if raw[4] == 0x0D { decode_co2mini_frame(raw).or_else(|| decode_co2mini_frame(decrypted)) } else { decode_co2mini_frame(decrypted) })
     }
 }
 
@@ -205,7 +205,7 @@ pub const TEMPER_ABSENT_SENTINEL: i16 = 0x4E20;
 /// Decode a standard TEMPer Gold / TEMPerX / TEMPer2 8-byte response (`[2..4]` / `divisor`).
 #[must_use]
 pub fn decode_temper_celsius(report: &[u8], divisor: f32) -> Option<f32> {
-    if report.len() < 4 || divisor <= 0.0 {
+    if report.len() < 4 || !divisor.is_finite() || divisor <= 0.0 {
         return None;
     }
     let raw = i16::from_be_bytes([report[2], report[3]]);
@@ -381,7 +381,7 @@ pub fn encode_kasa_tcp_frame(json: &str) -> Vec<u8> {
 pub fn decode_kasa_tcp_frame(frame: &[u8]) -> Result<String> {
     ensure!(frame.len() >= 4, "truncated Kasa TCP frame");
     let len = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
-    ensure!(frame.len() >= 4 + len && len <= 65536, "invalid Kasa frame length {len}");
+    ensure!(len <= 65536 && frame.len() >= 4 + len, "invalid Kasa frame length {len}");
     let mut out = Vec::with_capacity(len);
     let mut key: u8 = 0xAB;
     for &b in &frame[4..4 + len] {

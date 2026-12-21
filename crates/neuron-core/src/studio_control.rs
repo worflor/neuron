@@ -317,12 +317,12 @@ pub const fn encode_apc_mini_mk2_rgb_sysex(start_pad: u8, end_pad: u8, rgb: [u8;
         0x08,
         start_pad & 0x7F,
         end_pad & 0x7F,
-        r >> 1,
-        r & 1,
-        g >> 1,
-        g & 1,
-        b >> 1,
-        b & 1,
+        r >> 7,
+        r & 0x7F,
+        g >> 7,
+        g & 0x7F,
+        b >> 7,
+        b & 0x7F,
         0xF7,
     ]
 }
@@ -375,6 +375,6 @@ mod tests {
         let sysex = encode_apc_mini_mk2_rgb_sysex(0, 63, [255, 0, 128]);
         assert_eq!(sysex[0], 0xF0);
         assert_eq!(sysex[15], 0xF7);
-        assert_eq!(&sysex[9..11], &[127, 1]); // 255 = (127<<1)|1
+        assert_eq!(&sysex[9..11], &[1, 127]); // 255 = (1<<7)|127 (1+7 split)
     }
 }

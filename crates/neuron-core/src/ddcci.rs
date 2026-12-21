@@ -337,12 +337,15 @@ impl WindowsDxva2DdcTransport {
             _rect: *mut core::ffi::c_void,
             lparam: isize,
         ) -> i32 {
-            // SAFETY: `lparam` points to the stack-owned `Vec<*mut c_void>` in `enumerate_backends`.
-            let list = unsafe { &mut *(lparam as *mut Vec<*mut core::ffi::c_void>) };
-            if !hmon.is_null() {
-                list.push(hmon);
-            }
-            1
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `lparam` points to the stack-owned `Vec<*mut c_void>` in `enumerate_backends`.
+                let list = unsafe { &mut *(lparam as *mut Vec<*mut core::ffi::c_void>) };
+                if !hmon.is_null() {
+                    list.push(hmon);
+                }
+                1
+            }))
+            .unwrap_or(0)
         }
         let mut hmons: Vec<*mut core::ffi::c_void> = Vec::new();
         // SAFETY: `enum_cb` only pushes non-null `HMONITOR` values into `hmons` synchronously.
@@ -358,10 +361,10 @@ impl WindowsDxva2DdcTransport {
         for hmon in hmons {
             let mut count: u32 = 0;
             // SAFETY: `hmon` came from `EnumDisplayMonitors` and `count` is a valid local.
-            if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count) } == 0 || count == 0 {
+            if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count) } == 0 || count == 0 || count > 64 {
                 continue;
             }
-            let mut arr: Vec<PhysicalMonitorW> = (0..count.min(16))
+            let mut arr: Vec<PhysicalMonitorW> = (0..count)
                 .map(|_| PhysicalMonitorW {
                     h_physical_monitor: core::ptr::null_mut(),
                     sz_physical_monitor_description: [0u16; 128],
@@ -397,7 +400,7 @@ impl WindowsDxva2DdcTransport {
 impl Drop for WindowsDxva2DdcTransport {
     fn drop(&mut self) {
         if self.owned {
-            let h = *self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let h = *self.handle.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
             if h != 0 {
                 // SAFETY: `h` is an owned DXVA2 physical monitor handle being destroyed exactly once.
                 let _ = unsafe { DestroyPhysicalMonitor(h as *mut core::ffi::c_void) };
