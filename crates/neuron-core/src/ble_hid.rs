@@ -259,7 +259,7 @@ fn normalize_serial(raw: &str) -> Option<String> {
         return None;
     }
     let first = compact.as_bytes()[0];
-    if compact.bytes().all(|b| b == first || b == b'0' || b == b'f')
+    if compact.bytes().all(|b| b == first)
         || matches!(
             lower.as_str(),
             "none"

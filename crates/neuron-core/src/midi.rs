@@ -10,7 +10,7 @@
 //! Guide, Behringer X-Touch Mini Quick Start Guide, and Korg nanoKONTROL2 MIDI Implementation Rev 1.00.
 
 /// Maximum total SysEx bytes buffered (including `0xF0` and `0xF7` framing) before dropping.
-pub const MAX_SYSEX_LEN: usize = 4096;
+pub const MAX_SYSEX_LEN: usize = 65_536;
 
 /// Decoded MIDI 1.0 message (0-indexed channels `0..=15` matching wire status nibbles).
 #[derive(Debug, Clone, PartialEq, Eq)]

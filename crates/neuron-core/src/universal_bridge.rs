@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
-//! Unified universal peripheral bridge into Neuron's single `Trigger -> Action` spine and
-//! protocol-agnostic [`UniversalLightingSink`].
+//! Unified universal peripheral bridge into Neuron's single `Trigger -> Action` spine.
 //!
 //! Architecture invariant: Neuron NEVER creates a parallel dispatch loop for fringe hardware.
 //! Every universal peripheral input — Stream Deck keys/dials/touch, TourBox buttons/rotaries,
@@ -313,8 +312,6 @@ pub fn fold_u64_to_u16(mask: u64) -> u16 {
 
 pub use crate::zone_resample::mean_rgb;
 
-/// Unified protocol-agnostic lighting sink (consolidated onto [`crate::universal_runtime::DeskLightingSink`]).
-pub use crate::universal_runtime::DeskLightingSink as UniversalLightingSink;
 
 #[cfg(test)]
 mod tests {

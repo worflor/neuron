@@ -1084,15 +1084,7 @@ pub fn polling_divisor(hz: u32) -> u8 {
 /// Pure & unit-testable.
 #[must_use]
 pub fn hyperpoll_bitmask(hz: u32) -> u8 {
-    match hz {
-        h if h >= 8000 => 0x01,
-        h if h >= 4000 => 0x02,
-        h if h >= 2000 => 0x04,
-        h if h >= 1000 => 0x08,
-        h if h >= 500 => 0x10,
-        h if h >= 250 => 0x20,
-        _ => 0x40,
-    }
+    crate::razer_universal::hyperpolling_hz_to_code_floor(hz)
 }
 
 /// Build the EXTENDED `HyperPolling` SET payload: `[0x00, bitmask]` (the 0x00/0x40 command). Pure &

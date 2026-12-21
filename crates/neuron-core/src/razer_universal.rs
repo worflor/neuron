@@ -25,7 +25,7 @@ use anyhow::{ensure, Result};
 use crate::capability::Store;
 use crate::protocol::Report;
 
-pub const VID_RAZER: u16 = 0x1532;
+pub use crate::dialect::RAZER_VID as VID_RAZER;
 pub const PID_HYPERPOLLING_DONGLE: u16 = 0x00B3;
 pub const PID_MOUSE_DOCK_PRO: u16 = 0x00A4;
 pub const PID_CHARGING_DOCK_CHROMA: u16 = 0x007E;
@@ -148,6 +148,26 @@ pub enum DongleLedMode {
     ConnectionStatus = 0x01,
     BatteryStatus = 0x02,
     BatteryWarning = 0x03,
+}
+
+/// Snap any requested Hz down to the nearest supported Razer `0x00/0x40` HyperPolling v2 code byte.
+#[must_use]
+pub const fn hyperpolling_hz_to_code_floor(hz: u32) -> u8 {
+    if hz >= 8000 {
+        0x01
+    } else if hz >= 4000 {
+        0x02
+    } else if hz >= 2000 {
+        0x04
+    } else if hz >= 1000 {
+        0x08
+    } else if hz >= 500 {
+        0x10
+    } else if hz >= 250 {
+        0x20
+    } else {
+        0x40
+    }
 }
 
 /// Map Hz (`125..=8000`) to the Razer `0x00/0x40` / `0x00/0xC0` polling-v2 code byte.

@@ -895,7 +895,7 @@ pub const VIAL_GET_SIZE: u8 = 0x01;
 pub const VIAL_GET_DEF: u8 = 0x02;
 pub const VIAL_GET_ENCODER: u8 = 0x03;
 pub const VIAL_GET_UNLOCK_STATUS: u8 = 0x05;
-const MAX_VIAL_DEF_BYTES: usize = 64 * 1024;
+const MAX_VIAL_DEF_BYTES: usize = 512 * 1024;
 
 /// Read-only Vial metadata discovered over the `0xFE` prefix on Usage Page `0xFF60/0x61`.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -61,7 +61,7 @@ const UPDATE_COMPLETE: u32 = 0x01;
 /// LampArrayKind 1.
 const KIND_KEYBOARD: u32 = 1;
 /// Lamps asked at adoption. LampId is 16 bits; a device past this is not a peripheral.
-pub(crate) const MAX_LAMPS: u16 = 1024;
+pub(crate) const MAX_LAMPS: u16 = 4096;
 /// The longest neuron waits between frames for a device's MinUpdateInterval.
 const MAX_FRAME_WAIT: Duration = Duration::from_millis(250);
 /// The keyboard frame a keyboard's lamps are placed on: the same grid every keyboard paints.

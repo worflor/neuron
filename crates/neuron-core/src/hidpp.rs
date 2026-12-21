@@ -519,7 +519,7 @@ impl Dialect for HidppDialect {
         } else {
             info.input_len == SHORT_LEN
                 || info.input_len == LONG_LEN as u16
-                || info.input_len == VERY_LONG_LEN as u16
+                || (VERY_LONG_LEN as u16..=MAX_HIDPP_RX_LEN as u16).contains(&info.input_len)
         };
         info.vid == HIDPP_VID
             && !is_webcam_pid(info.pid)

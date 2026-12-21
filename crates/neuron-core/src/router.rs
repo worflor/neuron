@@ -45,9 +45,8 @@ use crate::transport::hid_schema::{CompiledReportMap, ReportKind};
 use crate::transport::{FeatureLayout, Transport, WireLock};
 use crate::via::ViaBackend;
 
-const VID_LOGITECH: u16 = 0x046D;
-const VID_RAZER: u16 = 0x1532;
-const RAZER_FEATURE_LEN: u16 = 91;
+use crate::dialect::{RAZER_FEATURE_LEN, RAZER_VID as VID_RAZER};
+use crate::hidpp::HIDPP_VID as VID_LOGITECH;
 
 /// Pure descriptor + transport-shape classification hints (zero PID tables).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -248,12 +247,13 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
                 || m.fields.contains_key(&(ReportKind::Output, dualsense::DUALSENSE_USB_REPORT_ID))
                 || m.fields.contains_key(&(ReportKind::Output, dualsense::DUALSENSE_BT_REPORT_ID))
         });
-    if ((hall_effect::is_wooting(vid, pid)
+    if (((vid == hall_effect::VID_WOOTING || hall_effect::is_wooting(vid, pid))
         && matches!(
             candidate.usage_page,
             USAGE_PAGE_WOOTING_ANALOG_V2 | USAGE_PAGE_WOOTING_ANALOG_V1 | USAGE_PAGE_WOOTING_ARM_CFG
         ))
-        || (hall_effect::is_keychron_he(vid, pid) && candidate.usage_page == 0xFF60)
+        || (matches!(vid, hall_effect::VID_KEYCHRON | hall_effect::VID_LEMOKEY)
+            && candidate.usage_page == 0xFF60)
         || (hall_effect::is_razer_analog(vid, pid)
             && candidate.usage_page == USAGE_PAGE_GENERIC_DESKTOP
             && candidate.usage == 0x0000))
@@ -312,7 +312,7 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
     if vid == VID_LOGITECH
         && candidate.usage_page == 0xFF00
         && (matches!(candidate.output_len, 7 | 20) || (64..=256).contains(&candidate.output_len))
-        && matches!(candidate.input_len, 7 | 20 | 64)
+        && (matches!(candidate.input_len, 7 | 20) || (64..=256).contains(&candidate.input_len))
     {
         hints.push(DescriptorProbeHint::Hidpp20);
     }
@@ -892,7 +892,7 @@ impl UniversalDeviceRouter {
                     transport,
                 )));
             }
-            if hall_effect::is_keychron_he(candidate.link.vid, candidate.link.pid) {
+            if matches!(candidate.link.vid, hall_effect::VID_KEYCHRON | hall_effect::VID_LEMOKEY) {
                 if let Some((am_version, supports_bulk_travel)) =
                     hall_effect::probe_keychron_he_version(transport.as_ref())
                 {

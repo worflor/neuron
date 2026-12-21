@@ -27,7 +27,7 @@ use std::borrow::Cow;
 
 use crate::transport::hid_schema::{CompiledReportMap, ReportKind};
 
-pub const VID_LOGITECH_3DCONNEXION: u16 = 0x046D;
+pub use crate::hidpp::HIDPP_VID as VID_LOGITECH_3DCONNEXION;
 pub const VID_3DCONNEXION: u16 = 0x256F;
 pub const VID_ELECOM: u16 = 0x056E;
 

@@ -85,7 +85,7 @@ pub const fn is_keychron_he(vid: u16, pid: u16) -> bool {
     }
 }
 
-pub const VID_RAZER: u16 = 0x1532;
+pub use crate::dialect::RAZER_VID as VID_RAZER;
 pub const RAZER_ANALOG_REPORT_ID: u8 = 0x07;
 
 /// Check if `(vid, pid)` is a Razer optical-analog keyboard/keypad emitting Input Report `0x07`
