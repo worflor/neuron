@@ -80,6 +80,7 @@ pub mod haptics;
 pub mod gwyph;
 pub mod ble_hid;
 pub mod facet;
+pub mod desk_rescue;
 pub mod dualsense;
 pub mod fringe_hid;
 pub mod hall_effect;

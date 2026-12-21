@@ -255,3 +255,119 @@ fn round3_hardware_and_tracker_regressions() {
     assert_eq!(tracker.update_keys([0x0F, 0x10, 0, 0, 0, 0]), vec![0x10]);
     assert!(tracker.update_keys([0x0F, 0x10, 0, 0, 0, 0]).is_empty());
 }
+
+#[test]
+fn desk_rescue_routing_and_community_pain_point_codecs() {
+    use neuron::ble_hid::{TransportLink, TransportLinkKind};
+    use neuron::desk_rescue::{
+        chatmix_gains, clamp_standing_desk_target_mm, decode_linak_reference_output,
+        decode_uplift_v3_height_mm, encode_uplift_v3_command, resolve_audio_endpoint_by_name,
+        AudioEndpointInfo, AudioEndpointRule, FootPedal, FootPedalTracker,
+        PID_VEC_INFINITY_FOOT_PEDAL, USAGE_PAGE_STREAM_DOCK, USAGE_STREAM_DOCK, VID_VEC_INFINITY,
+    };
+    use neuron::open_desk::{PollingRateContext, PollingRatePolicy};
+    use neuron::router::{CandidateEndpoint, DescriptorProbeHint, UniversalDeviceRouter};
+    use neuron::transport::Transport;
+    struct DummyHid;
+    impl Transport for DummyHid {
+        fn set_feature(&self, _buf: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        fn get_feature(&self, _buf: &mut [u8]) -> anyhow::Result<usize> { Ok(0) }
+        fn write_output(&self, _buf: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        fn read_input(&self, _buf: &mut [u8], _timeout_ms: u32) -> anyhow::Result<usize> { Ok(0) }
+    }
+
+    let stream_dock = CandidateEndpoint {
+        link: TransportLink {
+            vid: 0x6603,
+            pid: 0x1002,
+            serial: Some("SDN3-001".into()),
+            os_unit_key: "/dev/hidraw9".into(),
+            bt_mac: None,
+            pnp_id: None,
+            kind: TransportLinkKind::WiredUsb,
+            os_battery: None,
+        },
+        name: Some("Stream Dock N3".into()),
+        report_map: None,
+        usage_page: USAGE_PAGE_STREAM_DOCK,
+        usage: USAGE_STREAM_DOCK,
+        input_len: 512,
+        output_len: 1024,
+        feature_len: 0,
+    };
+    let pedal = CandidateEndpoint {
+        link: TransportLink {
+            vid: VID_VEC_INFINITY,
+            pid: PID_VEC_INFINITY_FOOT_PEDAL,
+            serial: Some("VEC-001".into()),
+            os_unit_key: "/dev/hidraw10".into(),
+            bt_mac: None,
+            pnp_id: None,
+            kind: TransportLinkKind::WiredUsb,
+            os_battery: None,
+        },
+        name: Some("VEC Infinity Foot Pedal".into()),
+        report_map: None,
+        usage_page: 0x000C,
+        usage: 0x0001,
+        input_len: 2,
+        output_len: 0,
+        feature_len: 0,
+    };
+
+    let probed = UniversalDeviceRouter::route(&[stream_dock, pedal], |cand, hints| {
+        UniversalDeviceRouter::open_live_backend(cand, hints, |_| Some(Box::new(DummyHid)))
+    });
+    assert_eq!(probed.len(), 2);
+    let sd = probed
+        .iter()
+        .find(|d| d.hints.contains(&DescriptorProbeHint::StreamDock))
+        .expect("StreamDock routed");
+    assert_eq!(sd.backend.describe().dialect, "stream-dock-crt");
+    assert_eq!(sd.backend.write_brightness_percent(60).expect("brightness"), 60);
+
+    let fp = probed
+        .iter()
+        .find(|d| d.hints.contains(&DescriptorProbeHint::FootPedal))
+        .expect("FootPedal routed");
+    assert!(!fp.hints.contains(&DescriptorProbeHint::XKeys));
+
+    // Foot pedal edge tracker + Linak/Uplift BLE + Polling policy + Audio/ChatMix
+    let mut tr = FootPedalTracker::default();
+    let (evs, n) = tr.update(0x02);
+    assert_eq!(n, 1);
+    assert_eq!(evs[0].map(|e| (e.pedal, e.pressed)), Some((FootPedal::Center, true)));
+
+    let linak = decode_linak_reference_output(&[0xE8, 0x03, 0x00, 0x00]).expect("linak");
+    assert_eq!(linak.height_mm, 720);
+    assert_eq!(clamp_standing_desk_target_mm(200), 600);
+    let up_cmd = encode_uplift_v3_command(0x07, &[]).expect("uplift");
+    assert_eq!(up_cmd[0..2], [0xF1, 0xF1]);
+    assert_eq!(
+        decode_uplift_v3_height_mm(&[0xF2, 0xF2, 0x01, 0x02, 0x04, 0x1A, 0x21, 0x7E]),
+        Some(1050)
+    );
+
+    let pol = PollingRatePolicy::default();
+    assert_eq!(
+        pol.resolve_hz(PollingRateContext {
+            game_active: true,
+            battery_pct: Some(15),
+            charging: false,
+            max_supported_hz: 8000,
+        }),
+        500
+    );
+
+    let eps = [AudioEndpointInfo {
+        id: "{guid-2}".into(),
+        friendly_name: "Speakers (Wave:3)".into(),
+        active: true,
+    }];
+    assert_eq!(
+        resolve_audio_endpoint_by_name(&eps, &AudioEndpointRule::Contains("Wave:3".into()))
+            .map(|e| e.id.as_str()),
+        Some("{guid-2}")
+    );
+    assert_eq!(chatmix_gains(0), (1.0, 1.0));
+}

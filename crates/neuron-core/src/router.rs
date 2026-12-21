@@ -5,6 +5,8 @@
 //! Protocol-agnostic universal device router (`UniversalDeviceRouter`) and stateful hotplug
 //! reconciler (`UniversalSession`).
 //!
+//! *"As it is, there are many parts, yet one body."* — 1 Corinthians 12:20
+//!
 //! Unifies descriptor-driven protocol classification (`CompiledReportMap` on Linux, `HIDP_CAPS`
 //! fallback on Windows), multi-transport physical unit deduplication (`PhysicalUnitResolver`:
 //! `WiredUsb > ProprietaryDongle > Bluetooth`), live `CapabilityBackend` attachment
@@ -106,6 +108,10 @@ pub enum DescriptorProbeHint {
     CorsairBragi,
     /// SteelSeries Aerox/Prime/Rival vendor HID (`VID 0x1038`, `0xFFC0:0x0001`).
     SteelSeries,
+    /// Mirabox / HotSpot / Stream Dock `"CRT"` LCD macro deck (`Usage Page 0xFFA0`, 512B/1024B).
+    StreamDock,
+    /// VEC Infinity (`0x05F3:0x00FF`) & 3-pedal USB HID foot switches.
+    FootPedal,
     /// Standard self-describing USB HID 1.11 / BLE HOGP peripheral.
     GenericHid,
 }
@@ -146,6 +152,8 @@ impl DescriptorProbeHint {
             Self::DctRelay => 33,
             Self::DelcomIndicator => 33,
             Self::XKeys => 37,
+            Self::StreamDock => 38,
+            Self::FootPedal => 31,
             Self::PosScanner => 29,
             Self::GenericHid => 10,
         }
@@ -255,6 +263,13 @@ pub fn classify_descriptor(
         });
         if has_sensor {
             hints.push(DescriptorProbeHint::HidSensor);
+        }
+
+        let has_stream_dock = m.vendor_pipes.iter().any(|p| {
+            p.usage_page == crate::desk_rescue::USAGE_PAGE_STREAM_DOCK && p.output_bytes >= 512
+        });
+        if has_stream_dock {
+            hints.push(DescriptorProbeHint::StreamDock);
         }
 
         let has_ups = m.fields.values().flatten().any(|f| {
@@ -471,6 +486,23 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         && !hints.contains(&DescriptorProbeHint::SteelSeries)
     {
         hints.push(DescriptorProbeHint::SteelSeries);
+    }
+
+    if (crate::desk_rescue::is_known_stream_dock(vid, pid)
+        || (candidate.usage_page == crate::desk_rescue::USAGE_PAGE_STREAM_DOCK
+            && candidate.output_len >= 512))
+        && (candidate.usage_page == crate::desk_rescue::USAGE_PAGE_STREAM_DOCK
+            || candidate.output_len >= 512)
+        && !hints.contains(&DescriptorProbeHint::StreamDock)
+    {
+        hints.push(DescriptorProbeHint::StreamDock);
+    }
+
+    if vid == crate::desk_rescue::VID_VEC_INFINITY
+        && pid == crate::desk_rescue::PID_VEC_INFINITY_FOOT_PEDAL
+        && !hints.contains(&DescriptorProbeHint::FootPedal)
+    {
+        hints.push(DescriptorProbeHint::FootPedal);
     }
 
     if let Some(beacon) = BeaconKind::from_vid_pid(vid, pid) {
@@ -1114,6 +1146,7 @@ impl UniversalDeviceRouter {
             | DescriptorProbeHint::DctRelay
             | DescriptorProbeHint::DelcomIndicator
             | DescriptorProbeHint::PosScanner
+            | DescriptorProbeHint::StreamDock
             | DescriptorProbeHint::HidUps
             | DescriptorProbeHint::HidTelephony => true,
             _ => false,
@@ -1297,6 +1330,20 @@ impl UniversalDeviceRouter {
                 candidate.name.clone(),
                 transport,
             )));
+        }
+        if hints.contains(&DescriptorProbeHint::StreamDock) {
+            if let Some(proto) = crate::desk_rescue::StreamDockProtocol::detect(
+                candidate.link.vid,
+                candidate.link.pid,
+                candidate.output_len,
+            ) {
+                return Some(Box::new(crate::desk_rescue::StreamDockBackend::new(
+                    candidate.name.clone().unwrap_or_else(|| "Stream Dock".to_string()),
+                    candidate.link.vid,
+                    proto,
+                    transport,
+                )));
+            }
         }
         if hints.contains(&DescriptorProbeHint::AsusRogWireless) {
             let uses_ids = transport.output_report_len(0x03).is_some()

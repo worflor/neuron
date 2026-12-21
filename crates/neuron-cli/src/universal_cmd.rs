@@ -80,7 +80,7 @@ const SUPPORTED_FAMILIES: &[ProtocolFamilyRow] = &[
     ProtocolFamilyRow { id: "hall-effect", transport: "USB HID (0xFF53/54/55, 0xA9)", coverage: "Wooting V1/V2 analog & ARM actuation; Keychron/Lemokey HE VIA" },
     ProtocolFamilyRow { id: "streamdeck", transport: "USB HID (0x0FD9)", coverage: "Elgato Stream Deck Mini/Orig/V2/MK.2/XL/Plus/Plus XL/Neo/Pedal" },
     ProtocolFamilyRow { id: "elgato-light", transport: "LAN HTTP JSON (:9123)", coverage: "Elgato Key Light, Key Light Air/Mini, Ring Light, Light Strip" },
-    ProtocolFamilyRow { id: "ddcci", transport: "VESA DDC/CI (I2C 0x37)", coverage: "Universal monitor brightness, contrast, KVM input source (0x60), volume & power" },
+    ProtocolFamilyRow { id: "ddcci", transport: "VESA DDC/CI (I2C 0x37)", coverage: "Universal monitor brightness, contrast, KVM input (0x60 & LG 0xF4/0x50), volume & power" },
     ProtocolFamilyRow { id: "ch57x-macropad", transport: "USB HID (0x1189/0x514C)", coverage: "CH57x/WCH 3/6/12-key + rotary-knob programmable macro pads" },
     ProtocolFamilyRow { id: "compx", transport: "USB HID (0xFF02:0x0002)", coverage: "Compx 17B 0x08 wireless mice (Pulsar X2, VGN, ATK/VXE, Zaopin, LAMZU, Ajazz, Redragon)" },
     ProtocolFamilyRow { id: "corsair-bragi", transport: "USB HID (0x1B1C FF42)", coverage: "Corsair Bragi unified USB & Slipstream multi-slot mice, keyboards & headsets" },
@@ -109,7 +109,7 @@ const SUPPORTED_FAMILIES: &[ProtocolFamilyRow] = &[
     ProtocolFamilyRow { id: "visca-ip", transport: "LAN UDP (:52381 / :1259)", coverage: "Sony VISCA-over-IP & raw PTZ camera pan/tilt/zoom/presets (studio & conference rooms)" },
     ProtocolFamilyRow { id: "sim-telemetry", transport: "LAN / Loopback UDP", coverage: "Forza Data Out (311/323/331B), F1 24/25 (:20777) & Logitech G29/G920 7B HID shift LEDs" },
     ProtocolFamilyRow { id: "flight-panel", transport: "USB HID (0x06A3)", coverage: "Logitech/Saitek Pro Flight Switch, Multi (12B) & Radio (22B) panels + 7-seg LCDs" },
-    ProtocolFamilyRow { id: "standing-desk", transport: "UART 9600 8N1 (5V)", coverage: "Jiecang / Fully Jarvis / Uplift desks: exact mm height (0x1B), presets & emergency stop" },
+    ProtocolFamilyRow { id: "standing-desk", transport: "UART / BLE GATT", coverage: "Jiecang/Jarvis UART + Linak/Idasen & Uplift V3 BLE desks: mm height, presets & safety bounds" },
     ProtocolFamilyRow { id: "scpi", transport: "LAN TCP (:5025 ASCII)", coverage: "SCPI lab bench PSUs & meters with software OVP/OCP guardrails (Rigol/Siglent/Keysight)" },
     ProtocolFamilyRow { id: "shelly-rpc", transport: "LAN HTTP (:80 JSON-RPC)", coverage: "Shelly Gen2/3/4 smart plugs & relays: wattage/temp telemetry & relay control" },
     ProtocolFamilyRow { id: "pulse8-cec", transport: "USB-CDC 38400 (0x2548:0x1002)", coverage: "Pulse-Eight HDMI-CEC bridge: conference-room TV remote input, wake & standby" },
@@ -139,7 +139,9 @@ const SUPPORTED_FAMILIES: &[ProtocolFamilyRow] = &[
     ProtocolFamilyRow { id: "delcom-indicator", transport: "USB HID (0x0FC5:0xB080)", coverage: "Delcom USB HID visual status indicators (policy-gated)" },
     ProtocolFamilyRow { id: "patlite-lr6", transport: "USB HID (0x191A:0x8003)", coverage: "Patlite LR6-USB 5-tier industrial signal tower + buzzer" },
     ProtocolFamilyRow { id: "trmnl-byos", transport: "Local HTTP BYOS", coverage: "TRMNL OG/X e-ink desk badges & always-readable room status signs" },
-    ProtocolFamilyRow { id: "open-desk", transport: "TCP (:6742) / MQTT / HTTPS", coverage: "Clean-room OpenRGB SDK framing, HA MQTT Discovery, Hue CLIP v2, circadian & WCAG 3 Hz limiter" },
+    ProtocolFamilyRow { id: "open-desk", transport: "TCP (:6742) / MQTT / HTTPS", coverage: "Clean-room OpenRGB SDK, HA MQTT Discovery, Hue CLIP v2, circadian, polling policy & WCAG 3 Hz" },
+    ProtocolFamilyRow { id: "stream-dock-crt", transport: "USB HID (0xFFA0 512/1024B)", coverage: "Mirabox / HotSpot / Stream Dock CRT LCD decks (wake, brightness, clear, keepalive, key events)" },
+    ProtocolFamilyRow { id: "foot-pedal", transport: "USB HID (0x05F3:0x00FF)", coverage: "VEC Infinity & 3-pedal USB foot switches (zero-alloc edge tracker + UVC/Audio/ChatMix rescue)" },
 ];
 
 pub fn run(action: UniversalCmd) -> Result<()> {
