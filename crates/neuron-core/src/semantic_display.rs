@@ -36,11 +36,29 @@ impl EnrolledLanDevice {
         let ip = self.ip;
         anyhow::ensure!(!ip.is_unspecified(), "enrolled LAN device IP must not be unspecified");
         anyhow::ensure!(!ip.is_multicast(), "enrolled LAN device IP must not be multicast");
-        if let std::net::IpAddr::V4(v4) = ip {
-            anyhow::ensure!(
-                !v4.is_link_local(),
-                "enrolled LAN device IP must not target link-local metadata range 169.254.0.0/16"
-            );
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                anyhow::ensure!(
+                    !v4.is_link_local(),
+                    "enrolled LAN device IP must not target link-local metadata range 169.254.0.0/16"
+                );
+                anyhow::ensure!(!v4.is_broadcast(), "enrolled LAN device IP must not be broadcast");
+            }
+            std::net::IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    anyhow::ensure!(
+                        !v4.is_unspecified()
+                            && !v4.is_multicast()
+                            && !v4.is_link_local()
+                            && !v4.is_broadcast(),
+                        "enrolled LAN device IPv4-mapped IPv6 address targets disallowed range"
+                    );
+                }
+                anyhow::ensure!(
+                    (v6.segments()[0] & 0xffc0) != 0xfe80,
+                    "enrolled LAN device IP must not target IPv6 link-local fe80::/10"
+                );
+            }
         }
         Ok(())
     }

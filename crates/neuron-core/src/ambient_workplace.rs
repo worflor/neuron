@@ -889,8 +889,10 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
     const DACL_SECURITY_INFORMATION: u32 = 4;
     const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_ALLOWED_COMPOUND_ACE_TYPE: u8 = 4;
     const ACCESS_ALLOWED_OBJECT_ACE_TYPE: u8 = 5;
     const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 9;
+    const ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE: u8 = 11;
     const UNTRUSTED_WRITE_MASK: u32 = 0x0002 // FILE_WRITE_DATA
         | 0x0004 // FILE_APPEND_DATA
         | 0x0010 // FILE_WRITE_EA
@@ -968,6 +970,8 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
             pp_security_descriptor: *mut *mut core::ffi::c_void,
         ) -> u32;
         fn IsWellKnownSid(p_sid: *mut core::ffi::c_void, well_known_sid_type: i32) -> i32;
+        fn IsValidSid(p_sid: *mut core::ffi::c_void) -> i32;
+        fn GetLengthSid(p_sid: *mut core::ffi::c_void) -> u32;
         fn GetAclInformation(
             p_acl: *mut core::ffi::c_void,
             p_acl_information: *mut core::ffi::c_void,
@@ -1095,20 +1099,33 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
                 let header = unsafe { &*(ace_ptr.cast::<AceHeader>()) };
                 match header.ace_type {
                     ACCESS_ALLOWED_ACE_TYPE => {
+                        let ace_size = usize::from(header.ace_size);
+                        if ace_size < core::mem::size_of::<AccessAllowedAce>() {
+                            dacl_err = Some("policy file DACL contains truncated ACCESS_ALLOWED_ACE");
+                            break;
+                        }
                         let ace = unsafe { &*(ace_ptr.cast::<AccessAllowedAce>()) };
                         if (ace.mask & UNTRUSTED_WRITE_MASK) != 0 {
-                            let sid_ptr =
-                                core::ptr::addr_of!(ace.sid_start).cast_mut().cast::<core::ffi::c_void>();
-                            if !is_trusted_sid(sid_ptr) {
+                            let sid_ptr = core::ptr::addr_of!(ace.sid_start)
+                                .cast_mut()
+                                .cast::<core::ffi::c_void>();
+                            let sid_avail =
+                                ace_size.saturating_sub(core::mem::offset_of!(AccessAllowedAce, sid_start));
+                            let sid_valid = unsafe { IsValidSid(sid_ptr) } != 0
+                                && (unsafe { GetLengthSid(sid_ptr) } as usize) <= sid_avail;
+                            if !sid_valid || !is_trusted_sid(sid_ptr) {
                                 dacl_err = Some(
-                                    "policy file DACL grants write/delete/ACL permission to non-admin SID",
+                                    "policy file DACL grants write/delete/ACL permission to invalid or non-admin SID",
                                 );
                                 break;
                             }
                         }
                     }
-                    ACCESS_ALLOWED_OBJECT_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_ACE_TYPE => {
-                        dacl_err = Some("policy file DACL contains unsupported object/callback allow ACE");
+                    ACCESS_ALLOWED_COMPOUND_ACE_TYPE
+                    | ACCESS_ALLOWED_OBJECT_ACE_TYPE
+                    | ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+                    | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE => {
+                        dacl_err = Some("policy file DACL contains unsupported allow ACE type");
                         break;
                     }
                     _ => {}
