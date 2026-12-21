@@ -74,6 +74,67 @@ use anyhow::{bail, Result};
 /// Logitech's USB vendor id.
 pub const HIDPP_VID: u16 = 0x046D;
 
+/// Logitech Logi Dock USB PID (`0x046D:0x0ACC`, HID Telephony + Vendor `0xFFA0`/`0xFFA1`).
+pub const LOGI_DOCK_PID: u16 = 0x0ACC;
+
+/// Logi Bolt (`0x046D:0xC548`) HID++ 1.0 receiver registers.
+pub const REG_BOLT_UNIQUE_ID: u8 = 0xFB;
+pub const REG_PAIRING_INFO: u8 = 0xB5;
+pub const SUB_BOLT_PAIRING_INFO_BASE: u8 = 0x50;
+pub const SUB_BOLT_DEVICE_NAME_BASE: u8 = 0x60;
+pub const REG_BOLT_DISCOVERY: u8 = 0xC0;
+pub const REG_BOLT_PAIRING: u8 = 0xC1;
+pub const NOTIF_DEVICE_CONNECTION: u8 = 0x41;
+
+/// Logi Bolt `0x41` connection-notification device kind nibble (differs from Unifying on `0x07..=0x09`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoltDeviceKind {
+    Unknown,
+    Keyboard,
+    Mouse,
+    Numpad,
+    Presenter,
+    Remote,
+    Trackball,
+    Touchpad,
+}
+
+impl BoltDeviceKind {
+    #[must_use]
+    pub const fn from_bolt_nibble(nibble: u8) -> Self {
+        match nibble & 0x0F {
+            0x01 => Self::Keyboard,
+            0x02 => Self::Mouse,
+            0x03 => Self::Numpad,
+            0x04 => Self::Presenter,
+            0x07 => Self::Remote,
+            0x08 => Self::Trackball,
+            0x09 => Self::Touchpad,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Extract little-endian wireless PID (WPID) from a Logi Bolt `0xB5 / 0x5N` long-register reply.
+#[must_use]
+pub const fn parse_bolt_pairing_wpid_le(params: &[u8]) -> Option<u16> {
+    if params.len() < 4 {
+        return None;
+    }
+    Some(u16::from_le_bytes([params[2], params[3]]))
+}
+
+/// Returns `true` if `report` is a Logi Dock (`0x0ACC`) 30-second keepalive ping
+/// (`04 02 01 02`) rather than a real video-button press (`04 02 01 01` / `00`).
+#[must_use]
+pub const fn is_logi_dock_keepalive(report: &[u8]) -> bool {
+    report.len() >= 4
+        && report[0] == 0x04
+        && report[1] == 0x02
+        && report[2] == 0x01
+        && report[3] == 0x02
+}
+
 /// Known Logitech USB RECEIVER product ids (Unifying / Bolt / Nano / Lightspeed / EX100 families).
 /// The receiver itself at [`DEVICE_INDEX`] `0xFF` speaks HID++ 1.0 registers; the devices paired to it
 /// answer the 2.0 feature protocol on pairing slots `1..=6` ([`PAIRING_SLOTS`]), so a receiver is

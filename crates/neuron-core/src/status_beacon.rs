@@ -190,6 +190,11 @@ pub const fn luxafor_fade_rgb(target: LuxaforTarget, r: u8, g: u8, b: u8, speed:
 const KUANDO_OP_JUMP: u8 = 0x10;
 const KUANDO_OP_KEEPALIVE: u8 = 0x80;
 
+/// Recommended Kuando Busylight hardware keepalive timeout (max 15s).
+pub const KUANDO_KEEPALIVE_TIMEOUT_SECS: u8 = 15;
+/// Recommended host keepalive refresh interval (8-10s prevents uncommanded flash).
+pub const KUANDO_KEEPALIVE_INTERVAL_SECS: u64 = 8;
+
 /// Scale an 8-bit RGB channel (`0..=255`) into Kuando's `0..=100` wire range (rounded to nearest).
 #[inline]
 #[must_use]
@@ -211,6 +216,25 @@ pub fn kuando_solid_rgb(r: u8, g: u8, b: u8) -> [u8; 65] {
     payload[4] = kuando_scale_rgb(b);
     payload[5] = 0x01;
     payload[6] = 0x00;
+    payload[7] = 0x00;
+    kuando_finalize_footer(&mut payload);
+    buf[1..65].copy_from_slice(&payload);
+    buf
+}
+
+/// Build a 65-byte Kuando Busylight pulsing color Output Report (duty cycles in 0.1s ticks,
+/// silent `audio = 0x00`, leading `0x00` Report ID for Windows 11 compatibility).
+#[must_use]
+pub fn kuando_pulse_rgb(r: u8, g: u8, b: u8, duty_on: u8, duty_off: u8) -> [u8; 65] {
+    let mut buf = [0u8; 65];
+    let mut payload = [0u8; 64];
+    payload[0] = KUANDO_OP_JUMP;
+    payload[1] = 0;
+    payload[2] = kuando_scale_rgb(r);
+    payload[3] = kuando_scale_rgb(g);
+    payload[4] = kuando_scale_rgb(b);
+    payload[5] = duty_on.max(1);
+    payload[6] = duty_off;
     payload[7] = 0x00;
     kuando_finalize_footer(&mut payload);
     buf[1..65].copy_from_slice(&payload);
