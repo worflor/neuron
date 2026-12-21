@@ -123,12 +123,14 @@ impl NzxtHue2Backend {
         for pkt in encode_nzxt_hue2_direct_frames(self.channel_idx, pixels) {
             #[cfg(windows)]
             {
-                if self.transport.output_report_len(0x22).is_some() {
-                    self.transport.write_output(&pkt)?;
-                } else {
+                let needs_zero_prefix = self.transport.output_report_len(0x22).is_none()
+                    && self.transport.output_report_len(0x00).is_none_or(|n| n >= 65);
+                if needs_zero_prefix {
                     let mut win_pkt = [0u8; 65];
                     win_pkt[1..65].copy_from_slice(&pkt);
                     self.transport.write_output(&win_pkt)?;
+                } else {
+                    self.transport.write_output(&pkt)?;
                 }
             }
             #[cfg(not(windows))]
@@ -222,12 +224,14 @@ impl CapabilityBackend for HyperXWirelessBackend {
         let req = build_hyperx_haste2_battery_req();
         #[cfg(windows)]
         {
-            if self.transport.output_report_len(0x50).is_some() {
-                self.transport.write_output(&req).ok()?;
-            } else {
+            let needs_zero_prefix = self.transport.output_report_len(0x50).is_none()
+                && self.transport.output_report_len(0x00).is_none_or(|n| n >= 65);
+            if needs_zero_prefix {
                 let mut win_pkt = [0u8; 65];
                 win_pkt[1..65].copy_from_slice(&req);
                 self.transport.write_output(&win_pkt).ok()?;
+            } else {
+                self.transport.write_output(&req).ok()?;
             }
         }
         #[cfg(not(windows))]
@@ -315,7 +319,13 @@ impl CapabilityBackend for AsusRogWirelessBackend {
 
     fn read_battery(&self) -> Option<BatteryInfo> {
         let req = build_asus_rog_mouse_battery_req(self.report_id);
-        let req_slice = if self.report_id != 0 { &req[..64] } else { &req[..] };
+        let wire_len = self
+            .transport
+            .output_report_len(self.report_id)
+            .map(usize::from)
+            .unwrap_or(if self.report_id != 0 || cfg!(windows) { 65 } else { 64 })
+            .clamp(3, req.len());
+        let req_slice = &req[..wire_len];
         let mut buf = [0u8; 65];
         for attempt in 0..2 {
             self.transport.write_output(req_slice).ok()?;

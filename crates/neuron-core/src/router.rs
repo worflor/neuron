@@ -1209,10 +1209,11 @@ impl UniversalDeviceRouter {
             )));
         }
         if hints.contains(&DescriptorProbeHint::CorsairBragi) {
-            let uses_ids = candidate
-                .report_map
-                .as_ref()
-                .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
+            let uses_ids = transport.output_report_len(0x01).is_some()
+                || candidate
+                    .report_map
+                    .as_ref()
+                    .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
             let report_id = if uses_ids { 0x01 } else { 0x00 };
             return Some(Box::new(crate::budget_peripherals::BragiBackend::new(
                 candidate.name.clone(),
@@ -1278,10 +1279,11 @@ impl UniversalDeviceRouter {
             )));
         }
         if hints.contains(&DescriptorProbeHint::AsusRogWireless) {
-            let uses_ids = candidate
-                .report_map
-                .as_ref()
-                .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
+            let uses_ids = transport.output_report_len(0x03).is_some()
+                || candidate
+                    .report_map
+                    .as_ref()
+                    .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
             let report_id = if uses_ids { 0x03 } else { 0x00 };
             return Some(Box::new(crate::argb_ecosystem::AsusRogWirelessBackend::new(
                 candidate.name.clone(),

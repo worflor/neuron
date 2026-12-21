@@ -199,8 +199,17 @@ impl DelcomIndicatorBackend {
         {
             anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
         }
-        self.transport
-            .set_feature(&build_delcom_led_cmd(green, red, blue))
+        let cmd = build_delcom_led_cmd(green, red, blue);
+        #[cfg(windows)]
+        {
+            let mut win_buf = [0u8; 9];
+            win_buf[1..9].copy_from_slice(&cmd);
+            self.transport.set_feature(&win_buf)
+        }
+        #[cfg(not(windows))]
+        {
+            self.transport.set_feature(&cmd)
+        }
     }
 }
 

@@ -227,6 +227,10 @@ unsafe fn collect_report_ids(pp: isize, caps: &HIDP_CAPS) -> (BTreeMap<u8, u16>,
 }
 
 unsafe fn query(path: &[u16]) -> Option<HidDeviceInfo> {
+    query_with_serial(path).map(|(info, _)| info)
+}
+
+unsafe fn query_with_serial(path: &[u16]) -> Option<(HidDeviceInfo, Option<String>)> {
     let h = CreateFileW(
         path.as_ptr(),
         0, // query only — works on protected mouse/keyboard collections
@@ -262,7 +266,8 @@ unsafe fn query(path: &[u16]) -> Option<HidDeviceInfo> {
                     String::new()
                 };
                 let (input_reports, output_reports) = collect_report_ids(pp, &caps);
-                info = Some(HidDeviceInfo {
+                let serial = query_serial(h);
+                info = Some((HidDeviceInfo {
                     vid: attr.VendorID,
                     pid: attr.ProductID,
                     usage_page: caps.UsagePage,
@@ -278,7 +283,7 @@ unsafe fn query(path: &[u16]) -> Option<HidDeviceInfo> {
                     // opaque key (NUL stripped) — `WinHid::open` re-adds it via `to_wide_nul`.
                     path: DevicePath::from_wide(path),
                     product,
-                });
+                }, serial));
             }
             HidD_FreePreparsedData(pp);
         }
@@ -361,6 +366,7 @@ pub struct WinHid {
     /// are zero-padded up to this length before `WriteFile`, as Windows requires on padded collections.
     output_len: usize,
     input_len: usize,
+    feature_len: usize,
     input_reports: BTreeMap<u8, u16>,
     output_reports: BTreeMap<u8, u16>,
     /// Kept so `read_input` can lazily open its OWN overlapped read handle on first use (the trait
@@ -414,10 +420,12 @@ impl WinHid {
                 );
             }
             if h == INVALID_HANDLE_VALUE {
-                bail!("CreateFile on control interface failed");
+                let err = std::io::Error::last_os_error();
+                bail!("CreateFileW on control interface failed: {err}");
             }
             let mut output_len = 0usize;
             let mut input_len = 0usize;
+            let mut feature_len = 0usize;
             let mut input_reports = BTreeMap::new();
             let mut output_reports = BTreeMap::new();
             let mut pp = 0isize;
@@ -426,6 +434,7 @@ impl WinHid {
                 if HidP_GetCaps(pp, &raw mut caps) == HIDP_OK {
                     output_len = usize::from(caps.OutputReportByteLength);
                     input_len = usize::from(caps.InputReportByteLength);
+                    feature_len = usize::from(caps.FeatureReportByteLength);
                     (input_reports, output_reports) = collect_report_ids(pp, &caps);
                 }
                 HidD_FreePreparsedData(pp);
@@ -435,6 +444,7 @@ impl WinHid {
                 can_write,
                 output_len,
                 input_len,
+                feature_len,
                 input_reports,
                 output_reports,
                 path: path.clone(),
@@ -681,14 +691,55 @@ impl Transport for WinHid {
     }
 
     fn set_feature(&self, buf: &[u8]) -> Result<()> {
+        if buf.is_empty() {
+            bail!("HidD_SetFeature called with empty buffer");
+        }
+        let target_len = if self.feature_len > buf.len() {
+            self.feature_len
+        } else {
+            buf.len()
+        };
+        let mut scratch = [0u8; 256];
+        let (ptr, len): (*const u8, usize) = if target_len == buf.len() {
+            (buf.as_ptr(), buf.len())
+        } else if target_len <= scratch.len() {
+            scratch[..buf.len()].copy_from_slice(buf);
+            (scratch.as_ptr(), target_len)
+        } else {
+            let mut heap = vec![0u8; target_len];
+            heap[..buf.len()].copy_from_slice(buf);
+            unsafe {
+                if HidD_SetFeature(self.handle, heap.as_ptr().cast::<c_void>(), heap.len() as u32) == 0 {
+                    let err = std::io::Error::last_os_error();
+                    bail!("HidD_SetFeature failed: {err}");
+                }
+            }
+            return Ok(());
+        };
         unsafe {
-            if HidD_SetFeature(self.handle, buf.as_ptr().cast::<c_void>(), buf.len() as u32) == 0 {
-                bail!("HidD_SetFeature failed");
+            if HidD_SetFeature(self.handle, ptr.cast::<c_void>(), len as u32) == 0 {
+                let err = std::io::Error::last_os_error();
+                bail!("HidD_SetFeature failed: {err}");
             }
         }
         Ok(())
     }
     fn get_feature(&self, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() {
+            bail!("HidD_GetFeature called with empty buffer");
+        }
+        if self.feature_len > buf.len() {
+            let mut tmp = vec![0u8; self.feature_len];
+            tmp[0] = buf[0];
+            unsafe {
+                if HidD_GetFeature(self.handle, tmp.as_mut_ptr().cast::<c_void>(), tmp.len() as u32) == 0 {
+                    let err = std::io::Error::last_os_error();
+                    bail!("HidD_GetFeature failed: {err}");
+                }
+            }
+            buf.copy_from_slice(&tmp[..buf.len()]);
+            return Ok(buf.len());
+        }
         unsafe {
             if HidD_GetFeature(
                 self.handle,
@@ -696,14 +747,10 @@ impl Transport for WinHid {
                 buf.len() as u32,
             ) == 0
             {
-                bail!("HidD_GetFeature failed");
+                let err = std::io::Error::last_os_error();
+                bail!("HidD_GetFeature failed: {err}");
             }
         }
-        // HidD_GetFeature is all-or-nothing at this layer: the driver either transfers the whole
-        // report the collection declares (which is what `buf` is sized to) or fails. So a success
-        // means `buf.len()` bytes — the honest count for this API. A transport whose wire CAN
-        // deliver a partial frame (the phantom, a future backend) reports its real count, and the
-        // dialects reject anything short of a full frame.
         Ok(buf.len())
     }
 
@@ -1179,7 +1226,7 @@ pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
             let header_bytes = (path_ptr as usize).saturating_sub(detail as usize);
             let max_units = (req as usize).saturating_sub(header_bytes) / std::mem::size_of::<u16>();
             let path = wide_from_ptr(path_ptr, max_units);
-            let Some(info) = query(&path) else {
+            let Some((info, serial)) = query_with_serial(&path) else {
                 continue;
             };
 
@@ -1190,25 +1237,6 @@ pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
             let container_id = (node.DevInst != 0)
                 .then(|| query_container_id(set.0, &node))
                 .flatten();
-
-            let serial = {
-                let h = CreateFileW(
-                    path.as_ptr(),
-                    0,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    ptr::null(),
-                    OPEN_EXISTING,
-                    0,
-                    ptr::null_mut(),
-                );
-                if h == INVALID_HANDLE_VALUE {
-                    None
-                } else {
-                    let s = query_serial(h);
-                    CloseHandle(h);
-                    s
-                }
-            };
 
             let is_bt = is_windows_bluetooth_hid_path(&path_str)
                 || instance_id

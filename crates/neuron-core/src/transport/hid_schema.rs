@@ -1120,10 +1120,22 @@ pub enum HidReportOp {
     Feature,
 }
 
-/// Shared HID write framing contract across Linux `hidraw` and Windows `hidapi`:
+/// Returns whether the current OS HID write layer expects a leading `0x00` Report ID byte
+/// ahead of unnumbered (`report_id == 0`) reports:
+/// - **Windows** (`WriteFile` / `HidD_SetFeature` / `hidapi`): `true` (byte 0 must be `0x00`).
+/// - **Linux** (`hidraw`): `false` for unnumbered output reports (or handled per-ioctl).
+/// - **macOS** (`IOHIDDeviceSetReport`): `false` (`reportID` is passed out-of-band as a separate parameter).
+#[must_use]
+pub const fn prefix_zero_for_unnumbered_platform() -> bool {
+    cfg!(windows)
+}
+
+/// Shared HID write framing contract across Linux `hidraw`, macOS IOKit, and Windows `hidapi`:
 /// - When `report_id != 0`, byte 0 is `report_id` and `payload` starts at byte 1.
-/// - When `report_id == 0` and `prefix_zero_for_unnumbered` is true (Windows `hidapi` convention),
+/// - When `report_id == 0` and `prefix_zero_for_unnumbered` is true (Windows convention),
 ///   byte 0 is `0x00` and `payload` starts at byte 1.
+/// - When `report_id == 0` and `prefix_zero_for_unnumbered` is false (Linux/macOS IOKit),
+///   `payload` starts at byte 0 with no synthetic prefix.
 /// - Pads with trailing zeros up to `expected_wire_len` (when non-zero).
 #[must_use]
 pub fn frame_hid_write(
