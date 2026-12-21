@@ -204,10 +204,16 @@ pub const fn launchpad_x_pad_to_grid(pad: u8) -> Option<(u8, u8)> {
 /// Automatically chunks at 81 LED entries per SysEx message per Novation's reference manual.
 #[must_use]
 pub fn launchpad_x_rgb_sysex(entries: &[(u8, [u8; 3])]) -> Vec<Vec<u8>> {
-    if entries.is_empty() {
+    let valid: Vec<(u8, [u8; 3])> = entries
+        .iter()
+        .copied()
+        .filter(|(idx, _)| *idx <= 0x7F)
+        .take(128)
+        .collect();
+    if valid.is_empty() {
         return Vec::new();
     }
-    entries
+    valid
         .chunks(81)
         .map(|chunk| {
             let mut pkt = Vec::with_capacity(8 + chunk.len() * 5);
@@ -215,7 +221,7 @@ pub fn launchpad_x_rgb_sysex(entries: &[(u8, [u8; 3])]) -> Vec<Vec<u8>> {
             pkt.push(0x03);
             for &(led_idx, [r, g, b]) in chunk {
                 pkt.push(0x03); // direct RGB spec
-                pkt.push(led_idx & 0x7F);
+                pkt.push(led_idx);
                 pkt.push(r >> 1); // 8-bit -> 7-bit (0..=127)
                 pkt.push(g >> 1);
                 pkt.push(b >> 1);
@@ -248,20 +254,20 @@ pub fn launchpad_x_matrix_sysex(pixels: &[[u8; 3]; 64]) -> Vec<u8> {
 /// Set MIDI Fighter Twister encoder indicator ring position (`enc: 0..=15`, `val: 0..=127`) on Ch 0 (`0xB0`).
 #[must_use]
 pub const fn twister_ring_position(enc: u8, value: u8) -> [u8; 3] {
-    [0xB0, enc & 0x3F, value & 0x7F]
+    [0xB0, if enc > 15 { 15 } else { enc }, if value > 127 { 127 } else { value }]
 }
 
 /// Set MIDI Fighter Twister RGB ring color (`enc: 0..=15`, `hue: 0..=127`) on Ch 1 (`0xB1`).
 #[must_use]
 pub const fn twister_rgb_hue(enc: u8, hue: u8) -> [u8; 3] {
-    [0xB1, enc & 0x3F, hue & 0x7F]
+    [0xB1, if enc > 15 { 15 } else { enc }, if hue > 127 { 127 } else { hue }]
 }
 
 /// Set MIDI Fighter Twister RGB brightness (`enc: 0..=15`, `level: 0..=30` -> wire `17..=47`) on Ch 2 (`0xB2`).
 #[must_use]
 pub const fn twister_rgb_brightness(enc: u8, level: u8) -> [u8; 3] {
     let clamped = if level > 30 { 30 } else { level };
-    [0xB2, enc & 0x3F, 17 + clamped]
+    [0xB2, if enc > 15 { 15 } else { enc }, 17 + clamped]
 }
 
 // ============================================================================

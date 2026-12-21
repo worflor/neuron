@@ -268,14 +268,17 @@ pub fn keychron_he_parse_travel(reply: &[u8], am_version: u8) -> Option<f32> {
 /// Decode four consecutive 32-byte `AMC_GET_REALTIME_TRAVEL_ALL` (`0xA9 0x31`) replies into a
 /// 120-element row-major travel array (`[0.0, 1.0]`).
 #[must_use]
-pub fn keychron_he_parse_travel_all(reports: &[[u8; 32]; 4]) -> [f32; 120] {
+pub fn keychron_he_parse_travel_all(reports: &[[u8; 32]; 4]) -> Option<[f32; 120]> {
     let mut out = [0.0f32; 120];
     for (chunk_idx, rep) in reports.iter().enumerate() {
+        if rep[0] != KEYCHRON_HE_PREFIX || rep[1] != KEYCHRON_AMC_GET_REALTIME_TRAVEL_ALL {
+            return None;
+        }
         for (i, &raw) in rep[2..32].iter().enumerate() {
             out[chunk_idx * 30 + i] = (f32::from(raw) / 235.0).clamp(0.0, 1.0);
         }
     }
-    out
+    Some(out)
 }
 
 // ============================================================================
@@ -346,9 +349,10 @@ impl AnalogSwitchTracker {
         }
 
         let mut events = Vec::new();
+        const MAX_TRACKED_KEYS: usize = 512;
         let mut all_codes: Vec<u16> = self.keys.keys().copied().collect();
         for &code in present.keys() {
-            if !self.keys.contains_key(&code) {
+            if !self.keys.contains_key(&code) && all_codes.len() < MAX_TRACKED_KEYS {
                 all_codes.push(code);
             }
         }

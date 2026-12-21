@@ -242,7 +242,9 @@ pub fn build_key_image_packets(
     }
     match gen {
         StreamDeckGen::Gen1Original => {
-            let wire_key = flip_key_column(usize::from(key_index), 5) as u8;
+            ensure!(usize::from(key_index) < 15, "Gen1Original key_index out of bounds: {key_index}");
+            let wire_key = u8::try_from(flip_key_column(usize::from(key_index), 5))
+                .map_err(|_| anyhow::anyhow!("flipped key_index overflow: {key_index}"))?;
             let max_payload = GEN1_ORIG_IMAGE_PACKET_LEN - GEN1_IMAGE_HEADER_LEN;
             let total = image_bytes.len().div_ceil(max_payload);
             ensure!(total <= 255, "Gen1Original image exceeds 255 chunks ({total})");
@@ -263,6 +265,7 @@ pub fn build_key_image_packets(
                 .collect())
         }
         StreamDeckGen::Gen1Mini => {
+            ensure!(usize::from(key_index) < 6, "Gen1Mini key_index out of bounds: {key_index}");
             let max_payload = GEN2_IMAGE_PACKET_LEN - GEN1_IMAGE_HEADER_LEN;
             let total = image_bytes.len().div_ceil(max_payload);
             ensure!(total <= 255, "Gen1Mini image exceeds 255 chunks ({total})");
@@ -319,6 +322,7 @@ pub fn build_plus_touchscreen_packets(
     height: u16,
     jpeg_bytes: &[u8],
 ) -> Result<Vec<Vec<u8>>> {
+    ensure!(width > 0 && height > 0, "Plus touchscreen dimensions must be non-zero");
     if jpeg_bytes.is_empty() {
         return Ok(Vec::new());
     }

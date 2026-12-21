@@ -211,16 +211,17 @@ pub fn encode_common_payload(state: DualSenseOutputState) -> [u8; 47] {
     }
     if state.release_leds {
         valid1 |= VALID1_RELEASE_LEDS;
-    }
-    if let Some(mask) = state.player_leds {
-        valid1 |= VALID1_PLAYER_LEDS;
-        c[43] = mask & 0x1F;
-    }
-    if let Some([r, g, b]) = state.lightbar_rgb {
-        valid1 |= VALID1_LIGHTBAR_CTRL;
-        c[44] = r;
-        c[45] = g;
-        c[46] = b;
+    } else {
+        if let Some(mask) = state.player_leds {
+            valid1 |= VALID1_PLAYER_LEDS;
+            c[43] = mask & 0x1F;
+        }
+        if let Some([r, g, b]) = state.lightbar_rgb {
+            valid1 |= VALID1_LIGHTBAR_CTRL;
+            c[44] = r;
+            c[45] = g;
+            c[46] = b;
+        }
     }
 
     c[0] = valid0;

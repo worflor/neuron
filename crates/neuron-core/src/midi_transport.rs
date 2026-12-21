@@ -168,7 +168,12 @@ impl RawMidiPort {
         let mut total_read = 0usize;
         while total_read < 16_384 {
             match self.file.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => {
+                    if total_read == 0 {
+                        return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "rawmidi port disconnected (EOF)").into());
+                    }
+                    break;
+                }
                 Ok(n) => {
                     total_read += n;
                     out.extend(self.parser.push_bytes(&buf[..n]));
@@ -216,6 +221,9 @@ impl RawMidiPort {
                         }
                         return Err(err.into());
                     }
+                    if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                        anyhow::bail!("rawmidi port disconnected during write (revents={:#x})", pfd.revents);
+                    }
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -230,7 +238,7 @@ fn windows_enumerate_midi_ports() -> Vec<MidiPortInfo> {
     use std::os::windows::ffi::OsStringExt as _;
     use windows_sys::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
-    #[repr(C, packed)]
+    #[repr(C)]
     struct MidiInCapsW {
         w_mid: u16,
         w_pid: u16,
@@ -238,7 +246,7 @@ fn windows_enumerate_midi_ports() -> Vec<MidiPortInfo> {
         sz_pname: [u16; 32],
         dw_support: u32,
     }
-    #[repr(C, packed)]
+    #[repr(C)]
     struct MidiOutCapsW {
         w_mid: u16,
         w_pid: u16,
@@ -257,7 +265,7 @@ fn windows_enumerate_midi_ports() -> Vec<MidiPortInfo> {
 
     let dll_name: Vec<u16> = "winmm.dll\0".encode_utf16().collect();
     // SAFETY: `dll_name` is a valid NUL-terminated UTF-16 string; handle is freed before return.
-    const _: () = assert!(std::mem::size_of::<MidiInCapsW>() == 76 && std::mem::size_of::<MidiOutCapsW>() == 84);
+    const _: () = assert!(std::mem::size_of::<MidiInCapsW>() == 76 && std::mem::align_of::<MidiInCapsW>() == 4 && std::mem::size_of::<MidiOutCapsW>() == 84 && std::mem::align_of::<MidiOutCapsW>() == 4);
     let hmod = unsafe { LoadLibraryExW(dll_name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
     if hmod.is_null() {
         return Vec::new();

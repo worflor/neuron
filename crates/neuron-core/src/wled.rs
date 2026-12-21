@@ -27,6 +27,8 @@ pub const WLED_UDP_DEFAULT_PORT: u16 = 21324;
 
 /// Maximum RGB payload bytes per DDP datagram (`480` RGB LEDs × 3 bytes).
 pub const DDP_MAX_DATALEN: usize = 480 * 3;
+/// Hard per-frame DDP LED cap preventing giant allocation bombs.
+pub const MAX_DDP_LEDS: usize = 65_536;
 /// Maximum RGB LEDs in a single WLED DRGB datagram (`2 + 490*3 = 1472` bytes).
 pub const WLED_DRGB_MAX_LEDS: usize = 490;
 
@@ -69,6 +71,9 @@ pub fn build_ddp_packets(pixels: &[[u8; 3]], seq: u8) -> Vec<Vec<u8>> {
         return vec![header.to_vec()];
     }
 
+    if pixels.len() > MAX_DDP_LEDS {
+        return Vec::new();
+    }
     let Some(total_bytes) = pixels.len().checked_mul(3) else {
         return Vec::new();
     };

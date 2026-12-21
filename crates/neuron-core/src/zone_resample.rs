@@ -13,6 +13,9 @@
 use crate::facet::ZoneGeometry;
 use crate::universal_bridge::mean_rgb;
 
+/// Hard output pixel cap preventing multi-gigabyte OOM allocations on hostile `ZoneGeometry` dims.
+pub const MAX_RESAMPLE_PIXELS: usize = 1_048_576;
+
 /// Bilinearly sample a `src_rows × src_cols` row-major RGB canvas at normalized coordinates
 /// `(u, v) ∈ [0.0, 1.0] × [0.0, 1.0]` (`u` = left→right, `v` = top→bottom).
 #[must_use]
@@ -74,7 +77,7 @@ pub fn resample_canvas_to_zone(
         ZoneGeometry::Single => vec![mean_rgb(&src[..expected])],
         ZoneGeometry::Linear { count } => {
             let n = usize::from(*count);
-            if n == 0 {
+            if n == 0 || n > MAX_RESAMPLE_PIXELS {
                 return Vec::new();
             }
             let mut out = Vec::with_capacity(n);
@@ -95,6 +98,9 @@ pub fn resample_canvas_to_zone(
                 return Vec::new();
             }
             let Some(total) = r_cnt.checked_mul(c_cnt) else { return Vec::new(); };
+            if total > MAX_RESAMPLE_PIXELS {
+                return Vec::new();
+            }
             let mut out = Vec::with_capacity(total);
             for r in 0..r_cnt {
                 let v = if r_cnt == 1 {
@@ -117,7 +123,7 @@ pub fn resample_canvas_to_zone(
             positions_um,
             bounds_um,
         } => {
-            if bounds_um.0 <= 0 || bounds_um.1 <= 0 {
+            if bounds_um.0 <= 0 || bounds_um.1 <= 0 || positions_um.len() > MAX_RESAMPLE_PIXELS {
                 return Vec::new();
             }
             let bx = f64::from(bounds_um.0);

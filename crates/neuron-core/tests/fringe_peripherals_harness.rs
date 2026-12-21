@@ -456,3 +456,136 @@ fn hall_effect_and_tourbox_fuzz_invariants() {
     assert_eq!(decode_wooting_analog_v2(&[0xFF, 0x00, 0xFF, 0xFF]).first().map(|s| s.scancode), Some(0x0F00));
     assert!(decode_wooting_analog_v2(&[0x00, 0x00, 0x00, 0x00]).is_empty());
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn fuzz_zone_resample_constant_field_corners_and_oom_cap(
+        r in 1usize..12,
+        c in 1usize..12,
+        color in any::<[u8; 3]>(),
+        u in prop_oneof![any::<f32>(), Just(f32::NAN), Just(f32::INFINITY), Just(f32::NEG_INFINITY)],
+        v in prop_oneof![any::<f32>(), Just(f32::NAN), Just(f32::INFINITY), Just(f32::NEG_INFINITY)],
+    ) {
+        use neuron::facet::ZoneGeometry;
+        use neuron::zone_resample::{resample_canvas_to_zone, sample_bilinear};
+
+        let solid = vec![color; r * c];
+        prop_assert_eq!(sample_bilinear(&solid, r, c, u, v), color);
+        prop_assert_eq!(sample_bilinear(&solid, r, c, 0.0, 0.0), color);
+        prop_assert_eq!(sample_bilinear(&solid, r, c, 1.0, 1.0), color);
+
+        // OOM bomb Matrix(65535 x 65535) must safely return empty without aborting
+        let oom = resample_canvas_to_zone(&solid, r, c, &ZoneGeometry::Matrix { rows: u16::MAX, cols: u16::MAX });
+        prop_assert!(oom.is_empty());
+
+        // Spatial3D with non-positive bounds must return empty
+        let bad_3d = resample_canvas_to_zone(
+            &solid,
+            r,
+            c,
+            &ZoneGeometry::Spatial3D { positions_um: vec![(10, 10, 0)], bounds_um: (0, -5, 10) },
+        );
+        prop_assert!(bad_3d.is_empty());
+    }
+
+    #[test]
+    fn fuzz_midi_parser_chunk_invariance_and_sysex_framing(
+        bytes in proptest::collection::vec(any::<u8>(), 0..256),
+        split_at in 0usize..256,
+    ) {
+        use neuron::midi::{launchpad_x_grid_to_pad, launchpad_x_pad_to_grid, MidiMessage, MidiStreamParser, MAX_SYSEX_LEN};
+
+        let mut p_bulk = MidiStreamParser::new();
+        let bulk = p_bulk.push_bytes(&bytes);
+
+        let cut = split_at.min(bytes.len());
+        let mut p_split = MidiStreamParser::new();
+        let mut split = p_split.push_bytes(&bytes[..cut]);
+        split.extend(p_split.push_bytes(&bytes[cut..]));
+        prop_assert_eq!(&bulk, &split);
+
+        for msg in &bulk {
+            if let MidiMessage::SysEx(v) = msg {
+                prop_assert!(v.len() >= 2 && v.len() <= MAX_SYSEX_LEN);
+                prop_assert_eq!(v[0], 0xF0);
+                prop_assert_eq!(v[v.len() - 1], 0xF7);
+                prop_assert!(v[1..v.len() - 1].iter().all(|&b| b < 0x80));
+            }
+        }
+
+        // Launchpad X grid <-> pad bijection
+        for row in 0..8u8 {
+            for col in 0..8u8 {
+                if let Some(pad) = launchpad_x_grid_to_pad(row, col) {
+                    prop_assert_eq!(launchpad_x_pad_to_grid(pad), Some((row, col)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_artnet_header_even_length_and_universe_bounds(
+        port_address in any::<u16>(),
+        seq in any::<u8>(),
+        dmx_len in 1usize..=512,
+    ) {
+        use neuron::artnet::build_artdmx_packet;
+        let data = vec![0x5Au8; dmx_len];
+        let res = build_artdmx_packet(port_address, seq, 0, &data);
+        if port_address == 0 || port_address > 0x7FFF {
+            prop_assert!(res.is_err());
+        } else {
+            let pkt = res.map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let wire_len = u16::from_be_bytes([pkt[16], pkt[17]]) as usize;
+            prop_assert_eq!(wire_len % 2, 0);
+            prop_assert!(wire_len >= 2 && wire_len <= 512);
+            prop_assert_eq!(pkt.len(), 18 + wire_len);
+        }
+    }
+
+    #[test]
+    fn fuzz_hall_effect_v1_v2_units_and_dos_cap(
+        raw in proptest::collection::vec(any::<u8>(), 0..96),
+        um in 100u16..=4000,
+    ) {
+        use neuron::hall_effect::{
+            decode_wooting_analog_v1, decode_wooting_analog_v2, wooting_raw_to_um, wooting_um_to_raw,
+        };
+        for s in decode_wooting_analog_v1(&raw) {
+            prop_assert!(s.scancode != 0);
+            prop_assert!((0.0..=1.0).contains(&s.travel));
+        }
+        for s in decode_wooting_analog_v2(&raw) {
+            prop_assert!(s.scancode != 0);
+            prop_assert!((0.0..=1.0).contains(&s.travel));
+        }
+        let encoded = wooting_um_to_raw(um);
+        let decoded = wooting_raw_to_um(encoded);
+        prop_assert!(decoded.is_some_and(|d| d.abs_diff(um) <= 1));
+    }
+
+    #[test]
+    fn fuzz_tourbox_packet_decoder_never_panics(
+        buf in proptest::collection::vec(any::<u8>(), 0..64),
+    ) {
+        use neuron::tourbox::decode_packet;
+        let events = decode_packet(&buf);
+        if buf.starts_with(b"<!") || (buf.len() >= 20 && buf[0] == 0x07) {
+            prop_assert!(events.is_empty());
+        }
+    }
+
+    #[test]
+    fn fuzz_streamdeck_key_image_bounds_prevent_wraparound(
+        key_index in any::<u8>(),
+    ) {
+        use neuron::streamdeck::build_key_image_packets;
+        let img = [0xAAu8; 32];
+        let g1o = build_key_image_packets(StreamDeckGen::Gen1Original, key_index, &img);
+        prop_assert_eq!(g1o.is_ok(), usize::from(key_index) < 15);
+        let g1m = build_key_image_packets(StreamDeckGen::Gen1Mini, key_index, &img);
+        prop_assert_eq!(g1m.is_ok(), usize::from(key_index) < 6);
+    }
+}

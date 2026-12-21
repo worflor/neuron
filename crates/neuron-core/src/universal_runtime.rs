@@ -51,12 +51,11 @@ impl DeskLightingSink {
         match self {
             Self::Wled { backend, .. } => backend.geometry.clone(),
             Self::ArtNet { backend, .. } => backend.geometry.clone(),
-            Self::StatusBeacon(b) => b
-                .describe()
-                .zones
-                .into_iter()
-                .next()
-                .unwrap_or(ZoneGeometry::Single),
+            Self::StatusBeacon(b) => match b.kind {
+                crate::status_beacon::BeaconKind::Blink1 => ZoneGeometry::Linear { count: 2 },
+                crate::status_beacon::BeaconKind::LuxaforFlag => ZoneGeometry::Linear { count: 6 },
+                crate::status_beacon::BeaconKind::KuandoBusylight => ZoneGeometry::Single,
+            },
             Self::DualSense(_) => ZoneGeometry::Single,
             Self::LaunchpadX { .. } => ZoneGeometry::Matrix { rows: 8, cols: 8 },
         }

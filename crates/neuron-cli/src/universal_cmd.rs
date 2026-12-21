@@ -201,15 +201,9 @@ fn run_watch(opentrack_port: u16, duration_secs: u64) -> Result<()> {
     }
 
     #[cfg(target_os = "linux")]
-    let mut midi_ports: Vec<(String, midi_transport::RawMidiPort)> = midi_transport::enumerate_midi_ports()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|info| {
-            let path = info.dev_path?;
-            let port = midi_transport::RawMidiPort::open(&path).ok()?;
-            Some((info.name, port))
-        })
-        .collect();
+    let mut midi_ports: Vec<(std::path::PathBuf, String, midi_transport::RawMidiPort)> = Vec::new();
+    #[cfg(target_os = "linux")]
+    let mut last_midi_scan = Instant::now() - Duration::from_secs(5);
 
     let mut buf = [0u8; 128];
     loop {
@@ -226,7 +220,11 @@ fn run_watch(opentrack_port: u16, duration_secs: u64) -> Result<()> {
                             for ev in events {
                                 for trig in project_to_triggers(&UniversalInputEvent::OpenTrack(ev), None) {
                                     if out::json() {
-                                        out::print_json(&serde_json::to_value(&trig)?);
+                                        let line = serde_json::to_string(&serde_json::json!({
+                                            "source": "opentrack",
+                                            "trigger": trig,
+                                        }))?;
+                                        println!("{line}");
                                     } else {
                                         println!("opentrack -> {ev:?} => {}", trig.describe());
                                     }
@@ -241,18 +239,40 @@ fn run_watch(opentrack_port: u16, duration_secs: u64) -> Result<()> {
             }
         }
         #[cfg(target_os = "linux")]
-        for (name, port) in &mut midi_ports {
-            if let Ok(msgs) = port.poll_messages() {
-                for msg in msgs {
-                    for trig in project_to_triggers(&UniversalInputEvent::Midi(msg.clone()), None) {
-                        if out::json() {
-                            out::print_json(&serde_json::to_value(&trig)?);
-                        } else {
-                            println!("midi[{name}] -> {msg:?} => {}", trig.describe());
+        {
+            if last_midi_scan.elapsed() >= Duration::from_secs(2) {
+                last_midi_scan = Instant::now();
+                for info in midi_transport::enumerate_midi_ports().unwrap_or_default() {
+                    if let Some(path) = info.dev_path {
+                        if !midi_ports.iter().any(|(p, _, _)| *p == path) {
+                            if let Ok(port) = midi_transport::RawMidiPort::open(&path) {
+                                midi_ports.push((path, info.name, port));
+                            }
                         }
                     }
                 }
             }
+            midi_ports.retain_mut(|(_, name, port)| match port.poll_messages() {
+                Ok(msgs) => {
+                    for msg in msgs {
+                        for trig in project_to_triggers(&UniversalInputEvent::Midi(msg.clone()), None) {
+                            if out::json() {
+                                if let Ok(line) = serde_json::to_string(&serde_json::json!({
+                                    "source": "midi",
+                                    "port": name.as_str(),
+                                    "trigger": trig,
+                                })) {
+                                    println!("{line}");
+                                }
+                            } else {
+                                println!("midi[{name}] -> {msg:?} => {}", trig.describe());
+                            }
+                        }
+                    }
+                    true
+                }
+                Err(_) => false, // Evict unplugged / broken MIDI fd cleanly
+            });
         }
         std::thread::sleep(Duration::from_millis(5));
     }

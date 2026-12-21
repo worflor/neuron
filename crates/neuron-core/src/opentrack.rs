@@ -104,7 +104,7 @@ impl OpenTrackTriggerConfig {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.smoothing_alpha.is_finite()
-                && self.smoothing_alpha > 0.0
+                && self.smoothing_alpha >= 1e-6
                 && self.smoothing_alpha <= 1.0,
             "smoothing_alpha must be finite and in (0.0, 1.0]"
         );
@@ -113,7 +113,7 @@ impl OpenTrackTriggerConfig {
             "lean-in Z thresholds must be finite"
         );
         ensure!(
-            self.lean_in_enter_z <= self.lean_in_exit_z,
+            self.lean_in_enter_z < self.lean_in_exit_z,
             "inverted lean-in hysteresis: enter ({}) > exit ({})",
             self.lean_in_enter_z,
             self.lean_in_exit_z
@@ -123,7 +123,7 @@ impl OpenTrackTriggerConfig {
             "gaze-away yaw thresholds must be finite"
         );
         ensure!(
-            self.gaze_away_exit_yaw >= 0.0 && self.gaze_away_exit_yaw <= self.gaze_away_enter_yaw,
+            self.gaze_away_exit_yaw >= 0.0 && self.gaze_away_exit_yaw < self.gaze_away_enter_yaw,
             "invalid gaze-away hysteresis: require 0 <= exit ({}) <= enter ({})",
             self.gaze_away_exit_yaw,
             self.gaze_away_enter_yaw

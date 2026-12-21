@@ -135,6 +135,13 @@ impl ArtNetBackend {
         geometry: ZoneGeometry,
     ) -> Result<Self> {
         ensure!(
+            !addr.ip().is_unspecified() && !addr.ip().is_multicast(),
+            "Art-Net 4 ArtDmx requires a unicast IP address (got {addr})"
+        );
+        if let std::net::IpAddr::V4(v4) = addr.ip() {
+            ensure!(!v4.is_broadcast(), "Art-Net 4 ArtDmx forbids broadcast ({addr})");
+        }
+        ensure!(
             start_port_address >= 1 && start_port_address <= 0x7FFF,
             "Art-Net 4 Port-Address must be in 1..=32767"
         );
