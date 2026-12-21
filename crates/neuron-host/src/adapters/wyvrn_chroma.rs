@@ -326,14 +326,14 @@ impl ChromaAnimation {
     }
 
     /// Construct an animation programmatically (useful for tests and synthetic fixtures).
-    pub fn from_frames(device: ChromaDevice, frames: Vec<ChromaFrame>) -> Option<Self> {
+    pub fn from_frames(device: ChromaDevice, mut frames: Vec<ChromaFrame>) -> Option<Self> {
         if frames.is_empty() || frames.len() > MAX_CHROMA_FRAMES {
             return None;
         }
         let led_count = device.led_count();
         let mut frame_ends = Vec::with_capacity(frames.len());
         let mut elapsed = 0.0_f32;
-        for f in &frames {
+        for f in &mut frames {
             if f.colors.len() != led_count {
                 return None;
             }
@@ -342,6 +342,7 @@ impl ChromaAnimation {
             } else {
                 MIN_FRAME_DURATION_SECS
             };
+            f.duration_secs = d;
             elapsed += d;
             frame_ends.push(elapsed);
         }

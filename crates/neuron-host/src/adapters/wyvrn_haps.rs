@@ -728,7 +728,11 @@ impl HapticMixer {
                 .active
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, a)| (a.priority, a.started_at_secs.to_bits()))
+                .min_by(|(_, a), (_, b)| {
+                    a.priority
+                        .cmp(&b.priority)
+                        .then_with(|| a.started_at_secs.total_cmp(&b.started_at_secs))
+                })
             {
                 self.active.remove(drop_idx);
             }
@@ -826,13 +830,7 @@ impl HapticMixer {
                     continue;
                 }
             }
-            let matching: Vec<HapticTargeting> = a
-                .targeting
-                .iter()
-                .copied()
-                .filter(|t| t.target.matches_device(device_target))
-                .collect();
-            if matching.is_empty() {
+            if !a.targeting.iter().any(|t| t.target.matches_device(device_target)) {
                 continue;
             }
             let elapsed_f64 = (now_secs - a.started_at_secs).max(0.0);
@@ -846,7 +844,7 @@ impl HapticMixer {
                 0.0
             };
             let s = a.haps.evaluate(sample_t);
-            for tgt in matching {
+            for tgt in a.targeting.iter().filter(|t| t.target.matches_device(device_target)) {
                 let g = tgt.gain.clamp(0.0, 1.0);
                 let apply_left = matches!(tgt.spatialization, Spatialization::Global | Spatialization::Left);
                 let apply_right = matches!(tgt.spatialization, Spatialization::Global | Spatialization::Right);

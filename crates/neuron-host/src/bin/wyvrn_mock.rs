@@ -139,7 +139,13 @@ impl Drop for TempDirGuard {
 }
 
 fn build_demo_fixture_dir(tag: &str) -> Result<TempDirGuard, String> {
-    let base = std::env::temp_dir().join(format!("neuron-wyvrn-{tag}-{}", std::process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_NONCE: AtomicU64 = AtomicU64::new(0);
+    let nonce = NEXT_NONCE.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!(
+        "neuron-wyvrn-{tag}-{}-{nonce}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&base);
     let guard = TempDirGuard(base);
     let game_dir = guard.path().join("Marvel Rivals");
@@ -661,6 +667,7 @@ fn run_script(catalog_dir: &Path, script_path: &Path) -> Result<(), String> {
     let mut now = Instant::now();
     let mut lines_processed = 0usize;
 
+    let script = script.strip_prefix('\u{feff}').unwrap_or(&script);
     for line in script.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {

@@ -85,10 +85,18 @@ impl Motors {
                 return None;
             }
             let mut caps: HIDP_CAPS = std::mem::zeroed();
-            HidP_GetCaps(pp, &raw mut caps);
+            if HidP_GetCaps(pp, &raw mut caps) != HIDP_STATUS_SUCCESS {
+                HidD_FreePreparsedData(pp);
+                return None;
+            }
             let mut n = caps.NumberOutputValueCaps;
             let mut vcaps: Vec<HIDP_VALUE_CAPS> = vec![std::mem::zeroed(); usize::from(n)];
-            HidP_GetValueCaps(HidP_Output, vcaps.as_mut_ptr(), &raw mut n, pp);
+            if HidP_GetValueCaps(HidP_Output, vcaps.as_mut_ptr(), &raw mut n, pp) != HIDP_STATUS_SUCCESS
+                || usize::from(n) > vcaps.len()
+            {
+                HidD_FreePreparsedData(pp);
+                return None;
+            }
             let mag = vcaps[..usize::from(n)]
                 .iter()
                 .find(|v| v.UsagePage == PID && v.IsRange == 0 && v.Anonymous.NotRange.Usage == MAGNITUDE)
@@ -151,7 +159,12 @@ thread_local! {
 
 /// Writes to a pad outside the verified XInput-HID shadow class are enabled.
 fn unverified_writes() -> bool {
-    std::env::var_os("NEURON_HAPTICS_WRITE").is_some()
+    std::env::var("NEURON_HAPTICS_WRITE")
+        .ok()
+        .is_some_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
 }
 
 /// Invalidate cached joins when GameInput's connected-unit set changes.

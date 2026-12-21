@@ -907,7 +907,8 @@ pub mod server {
     use super::{u32_at, u64_at, SECURITY_SDDL, OBJECTS, Origin, Kind, APP_REGISTRY, device_section, decode_device, fit_cells, DeviceClass, DeviceFrame, Effect, AppEntry, parse_app_registry, SessionTable, SESSION_TABLE, parse_session_table, rz_mutex_name, APP_REGISTRY_RECORD0, client_objects};
     use std::io;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, HANDLE,
+        INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
@@ -1363,7 +1364,7 @@ pub mod server {
                 for _attempt in 0..4 {
                     let before = read_head();
                     let Some(dist_before) = ring_distance(before, seq) else {
-                        return SlotRead::Empty;
+                        return SlotRead::Torn;
                     };
                     if before < seq && dist_before > 1_000_000 {
                         return SlotRead::Torn;
@@ -1581,7 +1582,12 @@ pub mod server {
     /// The `SessionInfo` section the grant writes its {event-type, session-id} slots into.
     const SESSION_INFO: &str = "821AA2A2-8215-4A16-BE9D-7CD8CEBDC398";
     /// The Chroma/WYVRN client DLLs a game loads — markers we scan processes for.
-    const CHROMA_CLIENT_DLLS: &[&str] = &["rzchromasdk64.dll", "rzchromatic64.dll", "rzchromatic.dll"];
+    const CHROMA_CLIENT_DLLS: &[&str] = &[
+        "rzchromasdk64.dll",
+        "rzchromasdk.dll",
+        "rzchromatic64.dll",
+        "rzchromatic.dll",
+    ];
 
     /// A grant candidate must have completed client registration AND still carry the SDK
     /// module. Kept as a tiny pure predicate so fallback discovery's identity contract stays
@@ -1800,7 +1806,7 @@ pub mod server {
                 let now = std::time::Instant::now();
                 if discovery.scan_due(now, client_transport_present()) {
                     discovery.note_scan(now);
-                    if let Some(pid) = find_chroma_client() {
+                    if let Some(pid) = find_chroma_client(&stop) {
                         unsafe { activate_once(appreg, sessinfo, pid, pid_session(pid)) };
                         activated = Some(pid);
                     }
@@ -2080,7 +2086,7 @@ pub mod server {
     ///
     /// Returns the first match (the common case is a single game); skips processes we can't
     /// snapshot (bitness / access), which is harmless.
-    fn find_chroma_client() -> Option<u32> {
+    fn find_chroma_client(stop: &std::sync::atomic::AtomicBool) -> Option<u32> {
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snap == INVALID_HANDLE_VALUE {
             return None;
@@ -2090,6 +2096,9 @@ pub mod server {
         let mut found = None;
         if unsafe { Process32FirstW(snap, &raw mut pe) } != 0 {
             loop {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
                 let pid = pe.th32ProcessID;
                 if pid > 4 {
                     let end =
@@ -2126,14 +2135,28 @@ pub mod server {
     /// Returns `AccessDenied` when a kernel anti-cheat blocks `TH32CS_SNAPMODULE` so callers
     /// with an already-verified `Global\<exe>_rz` registration mutex don't falsely reject it.
     fn probe_chroma_modules(pid: u32) -> ModuleProbe {
-        let snap =
-            unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
-        if snap == INVALID_HANDLE_VALUE {
-            return if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+        // `CreateToolhelp32Snapshot(TH32CS_SNAPMODULE)` transiently fails with `ERROR_BAD_LENGTH`
+        // while a newly launched process is still mutating its loader list; retry briefly.
+        let mut snap = INVALID_HANDLE_VALUE;
+        for _ in 0..4 {
+            snap =
+                unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
+            if snap != INVALID_HANDLE_VALUE {
+                break;
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_BAD_LENGTH {
+                std::thread::yield_now();
+                continue;
+            }
+            return if err == ERROR_ACCESS_DENIED {
                 ModuleProbe::AccessDenied
             } else {
                 ModuleProbe::Absent
             };
+        }
+        if snap == INVALID_HANDLE_VALUE {
+            return ModuleProbe::Absent;
         }
         let mut me: MODULEENTRY32W = unsafe { std::mem::zeroed() };
         me.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;

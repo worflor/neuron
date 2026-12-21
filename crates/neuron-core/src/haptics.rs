@@ -334,13 +334,14 @@ impl HapticGamutState {
     /// [`WidebandHaptic`] outputs for `profile` at timestamp `now_secs`.
     #[must_use]
     pub fn map(&mut self, intent: TactileIntent, profile: TactileProfile, now_secs: f64) -> MappedTactile {
+        let first_call = self.last_secs.is_none();
         let dt = match self.last_secs {
             Some(prev) if now_secs.is_finite() && prev.is_finite() && now_secs >= prev => {
                 (now_secs - prev).min(0.25) as f32
             }
             _ => 0.0,
         };
-        if now_secs.is_finite() {
+        if now_secs.is_finite() && self.last_secs.is_none_or(|prev| now_secs >= prev) {
             self.last_secs = Some(now_secs);
         }
 
@@ -433,7 +434,13 @@ impl HapticGamutState {
         // Update estimated rotor velocity (first-order mechanical inertia lag). On the very first
         // active tick (`dt == 0.0`), step by one nominal 30 Hz frame so a second hit 33 ms later
         // sees a warming rotor instead of another full cold-motor boost.
-        let dt_vel = if dt > 0.0 { dt } else if target_low > 0.005 || target_high > 0.005 { 1.0 / 30.0 } else { 0.0 };
+        let dt_vel = if dt > 0.0 {
+            dt
+        } else if first_call && (target_low > 0.005 || target_high > 0.005) {
+            1.0 / 30.0
+        } else {
+            0.0
+        };
         if dt_vel > 0.0 {
             let tau_l = if target_low >= self.est_vel_low { 0.065 } else { 0.090 };
             let tau_h = if target_high >= self.est_vel_high { 0.035 } else { 0.050 };

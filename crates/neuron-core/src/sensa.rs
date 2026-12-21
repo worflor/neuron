@@ -226,13 +226,19 @@ pub struct KrakenWidebandState {
     pub hz: u16,
     pub vol: u16,
     pub level: u8,
+    needs_disable: bool,
 }
 
 impl KrakenWidebandState {
     /// Reset cached hardware state (e.g., after USB replug, sleep/wake, or HID write error) so
-    /// the next active update re-sends `SetProfile(Custom)` and full parameters.
+    /// the next active update re-sends `SetProfile(Custom)` and full parameters, and a subsequent
+    /// `OFF` still emits an explicit disable packet if haptics were active when the reset occurred.
     pub fn reset(&mut self) {
-        *self = Self::default();
+        let was_active = self.active || self.needs_disable;
+        *self = Self {
+            needs_disable: was_active,
+            ..Self::default()
+        };
     }
 
     /// Compute only the packets that changed since the previous call.
@@ -249,10 +255,11 @@ impl KrakenWidebandState {
         let eff_amp = crate::haptics::soft_clip(a + tr * 0.85, 0.72);
 
         if eff_amp <= 0.01 {
-            if !self.active {
+            if !self.active && !self.needs_disable {
                 return Vec::new();
             }
             self.active = false;
+            self.needs_disable = false;
             self.vol = 0;
             self.level = 0;
             return vec![
@@ -289,6 +296,7 @@ impl KrakenWidebandState {
             self.level = target_level;
         }
         self.active = true;
+        self.needs_disable = false;
         if !pkts.is_empty() {
             pkts.push(build_apply_haptics(link));
         }
@@ -406,11 +414,11 @@ where
     W: Fn(&[u8; KRAKEN_REPORT_LEN]) -> bool + Send + Sync,
 {
     fn owns_wideband(&self, device: &str) -> bool {
-        device == self.device_key
+        device.eq_ignore_ascii_case(&self.device_key)
     }
 
     fn set_wideband(&self, device: &str, sample: crate::haptics::WidebandHaptic) -> bool {
-        if device != self.device_key {
+        if !device.eq_ignore_ascii_case(&self.device_key) {
             return false;
         }
         if !self.allow_unchecked_for_test && !sensa_writes_enabled() {

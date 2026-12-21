@@ -2094,7 +2094,7 @@ impl HapticCatalog {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if let Ok(Some(entry)) = load_game_folder(&path, name) {
+            if let Ok(Some(entry)) = load_game_folder(&path, name, cancel) {
                 catalog.insert_game(entry);
             }
         }
@@ -2125,38 +2125,51 @@ impl HapticCatalog {
 
     /// Default Windows `HapticFolders` install directories checked by Synapse/Interhaptics.
     ///
-    /// Reads `ProgramFiles(x86)`, `ProgramFiles`, and `ProgramData` (falling back to the
-    /// standard `C:\` locations when unset) and deduplicates while preserving priority order.
+    /// On Windows, reads `ProgramFiles(x86)`, `ProgramFiles`, and `ProgramData` (falling back to
+    /// the standard `C:\` locations when unset) and deduplicates ASCII-case-insensitively while
+    /// preserving priority order. Returns an empty list on non-Windows platforms so POSIX callers
+    /// never resolve literal backslash relative paths.
     #[must_use]
     pub fn default_windows_dirs() -> Vec<PathBuf> {
-        let mut dirs: Vec<PathBuf> = Vec::with_capacity(3);
-        let mut push_unique = |base: PathBuf| {
-            let candidate = base.join("Interhaptics").join("HapticFolders");
-            if !dirs.contains(&candidate) {
-                dirs.push(candidate);
+        #[cfg(not(windows))]
+        {
+            Vec::new()
+        }
+        #[cfg(windows)]
+        {
+            let mut dirs: Vec<PathBuf> = Vec::with_capacity(3);
+            let mut push_unique = |base: PathBuf| {
+                let candidate = base.join("Interhaptics").join("HapticFolders");
+                let cand_str = candidate.to_string_lossy();
+                if !dirs
+                    .iter()
+                    .any(|existing| existing.to_string_lossy().eq_ignore_ascii_case(&cand_str))
+                {
+                    dirs.push(candidate);
+                }
+            };
+            if let Some(pf86) = std::env::var_os("ProgramFiles(x86)").filter(|v| !v.is_empty()) {
+                push_unique(PathBuf::from(pf86));
+            } else {
+                push_unique(PathBuf::from(r"C:\Program Files (x86)"));
             }
-        };
-        if let Some(pf86) = std::env::var_os("ProgramFiles(x86)").filter(|v| !v.is_empty()) {
-            push_unique(PathBuf::from(pf86));
-        } else {
-            push_unique(PathBuf::from(r"C:\Program Files (x86)"));
+            if let Some(pf) = std::env::var_os("ProgramFiles").filter(|v| !v.is_empty()) {
+                push_unique(PathBuf::from(pf));
+            } else {
+                push_unique(PathBuf::from(r"C:\Program Files"));
+            }
+            if let Some(pd) = std::env::var_os("ProgramData").filter(|v| !v.is_empty()) {
+                push_unique(PathBuf::from(pd));
+            } else {
+                push_unique(PathBuf::from(r"C:\ProgramData"));
+            }
+            dirs
         }
-        if let Some(pf) = std::env::var_os("ProgramFiles").filter(|v| !v.is_empty()) {
-            push_unique(PathBuf::from(pf));
-        } else {
-            push_unique(PathBuf::from(r"C:\Program Files"));
-        }
-        if let Some(pd) = std::env::var_os("ProgramData").filter(|v| !v.is_empty()) {
-            push_unique(PathBuf::from(pd));
-        } else {
-            push_unique(PathBuf::from(r"C:\ProgramData"));
-        }
-        dirs
     }
 }
 
 
-/// Errors returned by [`HapticCatalog::import_verified_zip`].
+/// Errors returned by [`HapticCatalog::sanitize_archive_entry_path`] and archive import helpers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZipImportError {
     Sha256Mismatch,
@@ -2212,6 +2225,9 @@ impl HapticCatalog {
             if comp == ".."
                 || comp.ends_with('.')
                 || comp.ends_with(' ')
+                || comp
+                    .chars()
+                    .any(|ch| ch.is_ascii_control() || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*'))
                 || is_windows_reserved_name(comp)
             {
                 return Err(ZipImportError::PathTraversal(normalized));
@@ -2226,23 +2242,47 @@ impl HapticCatalog {
     }
 }
 
-fn load_game_folder(dir: &Path, name: &str) -> std::io::Result<Option<GameCatalogEntry>> {
+fn read_regular_file_bounded(path: &Path, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > limit {
+        return Ok(None);
+    }
+    let cap = usize::try_from(meta.len().min(limit)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > limit {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
+fn load_game_folder(
+    dir: &Path,
+    name: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> std::io::Result<Option<GameCatalogEntry>> {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Ok(None);
+    }
     let mut config_path: Option<PathBuf> = None;
     for entry in std::fs::read_dir(dir)? {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Ok(None);
+        }
         let entry = entry?;
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_symlink() || !ft.is_file() {
             continue;
         }
         let p = entry.path();
-        {
-            if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-                let lower = fname.to_ascii_lowercase();
-                if lower == "wyvrn.config" || lower.ends_with(".config") {
-                    config_path = Some(p);
-                    if lower == "wyvrn.config" {
-                        break;
-                    }
+        if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+            let lower = fname.to_ascii_lowercase();
+            if lower == "wyvrn.config" || lower.ends_with(".config") {
+                config_path = Some(p);
+                if lower == "wyvrn.config" {
+                    break;
                 }
             }
         }
@@ -2250,10 +2290,12 @@ fn load_game_folder(dir: &Path, name: &str) -> std::io::Result<Option<GameCatalo
     let Some(cfg_path) = config_path else {
         return Ok(None);
     };
-    if std::fs::metadata(&cfg_path)?.len() > MAX_CONFIG_BYTES {
+    let Some(cfg_bytes) = read_regular_file_bounded(&cfg_path, MAX_CONFIG_BYTES)? else {
         return Ok(None);
-    }
-    let text = std::fs::read_to_string(&cfg_path)?;
+    };
+    let Ok(text) = String::from_utf8(cfg_bytes) else {
+        return Ok(None);
+    };
     let Ok(config) = WyvrnConfig::parse_json(&text) else {
         return Ok(None);
     };
@@ -2264,7 +2306,7 @@ fn load_game_folder(dir: &Path, name: &str) -> std::io::Result<Option<GameCatalo
         haps_assets: HashMap::new(),
     };
     let mut loaded_files = 0usize;
-    walk_assets(dir, dir, &mut entry, 0, &mut loaded_files)?;
+    walk_assets(dir, dir, &mut entry, 0, &mut loaded_files, cancel)?;
     Ok(Some(entry))
 }
 
@@ -2310,13 +2352,22 @@ fn walk_assets(
     entry: &mut GameCatalogEntry,
     depth: usize,
     loaded_files: &mut usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<()> {
-    if depth >= MAX_WALK_DEPTH || *loaded_files >= MAX_CATALOG_FILES {
+    if depth >= MAX_WALK_DEPTH
+        || *loaded_files >= MAX_CATALOG_FILES
+        || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    {
         return Ok(());
     }
+    // Collect subdirectories before recursing so the parent `ReadDir` FD closes first
+    // (important on macOS where default `RLIMIT_NOFILE` is 256).
+    let mut subdirs: Vec<PathBuf> = Vec::new();
     for item in std::fs::read_dir(dir)? {
-        if *loaded_files >= MAX_CATALOG_FILES {
-            break;
+        if *loaded_files >= MAX_CATALOG_FILES
+            || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Ok(());
         }
         let item = item?;
         let Ok(ft) = item.file_type() else { continue };
@@ -2325,10 +2376,9 @@ fn walk_assets(
         }
         let p = item.path();
         if ft.is_dir() {
-            walk_assets(root, &p, entry, depth + 1, loaded_files)?;
+            subdirs.push(p);
         } else if ft.is_file() {
             *loaded_files += 1;
-            let Ok(meta) = item.metadata() else { continue };
             let ext = p
                 .extension()
                 .and_then(|e| e.to_str())
@@ -2336,26 +2386,34 @@ fn walk_assets(
             let rel = p.strip_prefix(root).unwrap_or(&p);
             let rel_str = rel.to_string_lossy();
             match ext.as_deref() {
-                Some("chroma")
-                    if meta.len()
-                        <= crate::adapters::wyvrn_chroma::MAX_CHROMA_FILE_BYTES as u64 =>
-                {
-                    if let Ok(bytes) = std::fs::read(&p) {
+                Some("chroma") => {
+                    let limit = crate::adapters::wyvrn_chroma::MAX_CHROMA_FILE_BYTES as u64;
+                    if let Ok(Some(bytes)) = read_regular_file_bounded(&p, limit) {
                         if let Ok(anim) = ChromaAnimation::decode(&bytes) {
                             entry.insert_chroma(&rel_str, anim);
                         }
                     }
                 }
-                Some("haps") if meta.len() <= MAX_HAPS_BYTES => {
-                    if let Ok(text) = std::fs::read_to_string(&p) {
-                        if let Ok(haps) = HapsFile::parse_json(&text) {
-                            entry.insert_haps(&rel_str, haps);
+                Some("haps") => {
+                    if let Ok(Some(bytes)) = read_regular_file_bounded(&p, MAX_HAPS_BYTES) {
+                        if let Ok(text) = String::from_utf8(bytes) {
+                            if let Ok(haps) = HapsFile::parse_json(&text) {
+                                entry.insert_haps(&rel_str, haps);
+                            }
                         }
                     }
                 }
                 _ => {}
             }
         }
+    }
+    for sub in subdirs {
+        if *loaded_files >= MAX_CATALOG_FILES
+            || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            break;
+        }
+        walk_assets(root, &sub, entry, depth + 1, loaded_files, cancel)?;
     }
     Ok(())
 }
@@ -2843,13 +2901,17 @@ impl WyvrnAdapter {
             return;
         }
 
-        let Some(anim) = self.lookup_chroma(&ce.chroma_effect, is_generic).cloned() else {
+        let Some(cat) = self
+            .lookup_chroma(&ce.chroma_effect, is_generic)
+            .map(|a| a.device.category())
+        else {
             return;
         };
-        let cat = anim.device.category();
         let st = self.categories.entry(cat).or_default();
 
         if ce.stop_animation {
+            st.pushed
+                .retain(|a| !a.effect_stem.eq_ignore_ascii_case(&ce.chroma_effect));
             if st
                 .active
                 .as_ref()
@@ -2867,6 +2929,10 @@ impl WyvrnAdapter {
         }
 
         if ce.idle == Some(IdleDirective::Set) {
+            let Some(anim) = self.lookup_chroma(&ce.chroma_effect, is_generic).cloned() else {
+                return;
+            };
+            let st = self.categories.entry(cat).or_default();
             st.idle = Some(PlayingAnim {
                 command_id: command_id.to_string(),
                 effect_stem: ce.chroma_effect.clone(),
@@ -2902,6 +2968,12 @@ impl WyvrnAdapter {
                 return;
             }
         }
+
+        // Clone the animation only after all early-return guards have passed.
+        let Some(anim) = self.lookup_chroma(&ce.chroma_effect, is_generic).cloned() else {
+            return;
+        };
+        let st = self.categories.entry(cat).or_default();
 
         // Capture current frame at its NATIVE dimensions for single-pass crossfade.
         let prev_frame = if ce.crossfade_frames > 0 {
@@ -2966,6 +3038,11 @@ impl WyvrnAdapter {
                 }
                 if finished {
                     if let Some(resumed) = st.pushed.pop() {
+                        if cat == ChromaCategory::Keyboard
+                            && (resumed.looping || !resumed.anim.is_finished(resumed.elapsed_secs, false))
+                        {
+                            kb_anim_running = true;
+                        }
                         st.active = Some(resumed);
                         st.crossfade = None;
                     } else if st.idle.is_some() {
