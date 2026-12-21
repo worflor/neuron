@@ -8,7 +8,7 @@
 - **Linux:** the app and CLI build from source and haven't run on real hardware yet. **macOS:** no backend.
 - **Got different hardware?** press **check** on its row, then **report**, or [collect evidence yourself](reference/COMPATIBILITY-LAB.md#try-it-yourself).
 
-The current downloadable release is [v0.2.4](https://github.com/worflor/neuron/releases/tag/v0.2.4), published 2026-12-18 (CI, checksums, signed manifest and provenance passed). This page tracks v0.2.4 plus current `main` (`dde4b10`); release history lives in [`CHANGELOG.md`](../CHANGELOG.md).
+The current downloadable release is [v0.2.5](https://github.com/worflor/neuron/releases/tag/v0.2.5), published 2026-12-21 (CI, checksums, signed manifest and provenance verified before publishing). This page tracks v0.2.5 / current `main`; release history lives in [`CHANGELOG.md`](../CHANGELOG.md).
 
 The Compatibility Lab inventories a machine's HID collections into a report you can read before sharing; it was checked against 30 collections across six Windows device groups. [How the Lab works](reference/COMPATIBILITY-LAB.md).
 
@@ -33,7 +33,7 @@ reports from people trying neuron on hardware i don't have. each one is how a de
 |---|---|---|---|
 | BlackWidow V4 X (wired) | [@shinobun33t](https://github.com/worflor/neuron/issues/23), 2026-10-15 | detected; lighting and M keys didn't work | v0.1.7 fixes the M keys on a keyboard picked up after launch and the lighting region its generated file used. in v0.1.9, lighting goes to the backlight LED in openrazer's packet layout and adoption finds the control collection that answers lighting. not yet retried on a V4 X |
 | BlackWidow V3 (wired) | [@kurakanai](https://github.com/worflor/neuron/issues/33), 2026-11-01 | hardware game mode worked; lighting and macros didn't; on 0.1.7 and 0.1.8 neuron said no device supports brightness | macros work on 0.1.8. in v0.1.9, adoption asks for the board's lighting at each transaction id (openrazer reads this board at 0x3F, neuron asked only at 0x1F) and on each control collection, and rebuilds the old generated file. not yet retried on a V3; its row's **check** shows what it answers |
-| Basilisk V3 X HyperSpeed (USB receiver, Windows 11) | [@bettmitkasten-cell](https://github.com/worflor/neuron/issues/38#issuecomment-7628113494), 2026-12-11 | binds stopped after idle; putting driver mode back from 0 to 3 brought binds and HyperShift back across three sleeps | v0.2.3 wake recovery (`05 09 03`) was confirmed by @bettmitkasten-cell on #38 (2026-12-14). v0.2.4 follow-ups add Raw Input capture fan-out, HyperShift-only Left Click, bindable `0x52`/`0x50`/`0x57`, `0x0B/0x8B` LOD fallback + wake persistence, profile auto-refresh, and DPI flash colour cues (unit/mock/GUI-harness checked; experimental, not yet run on hardware) |
+| Basilisk V3 X HyperSpeed (USB receiver, Windows 11) | [@bettmitkasten-cell](https://github.com/worflor/neuron/issues/38#issuecomment-7628113494), 2026-12-11 | binds stopped after idle; putting driver mode back from 0 to 3 brought binds and HyperShift back across three sleeps | v0.2.3 wake recovery (`05 09 03`) was confirmed by @bettmitkasten-cell on #38 (2026-12-14). v0.2.4 added capture fan-out, HyperShift-only Left Click, bindable `0x52`/`0x50`/`0x57`, `0x0B/0x8B` LOD fallback + wake persistence, profile auto-refresh, and DPI flash (confirmed working on v0.2.4; HIGH LOD unsupported by mouse, battery swap resets LOD to LOW). v0.2.5 (#48) fixes HyperShift Right Click + software-latch swallowing, stamps synthetic mouse/Python `SendInput` and filters Raw Input loopback, shows unread LOD as `—` with saved intent instead of `LOW`, and switches DPI flash custom colour to the shared `ColorPicker` (unit/mock/GUI-harness checked; awaiting live retest on `0x00b9`) |
 | Basilisk V3 (wired) | [@KaaaooS](https://github.com/worflor/neuron/issues/40), 2026-12-16 | Razer Basilisk V3 (`0x0099`) device report | Mouse-atlas-backed auto-synthesis produces `1x11` underglow on `if3` (`000C/0001`), whole-device `0x00` effects/frames (`spectrum = 0x03`, `wave = 0x04`), and `0x04` brightness (mock-tested; experimental, not yet run on real Basilisk V3 hardware, feedback welcome) |
 
 got one of these, or something else? press **check** on its row for a read-only look at what it answers, then **report** to open a [device report](https://github.com/worflor/neuron/issues/new?template=device_report.yml) with the device and the check filled in.
@@ -84,12 +84,12 @@ For device-write evidence and feature gates, see the [README ledger](../README.m
 
 ## Current engineering checks
 
-**`main` (`dde4b10`, 2026-12-20, unreleased after v0.2.4):**
-- **Included:** maintenance hardening, updated Audio Meter, whiteboard lifecycle/palette hardening, and `engram::stability` (Schur-coordinate averaging in `engram::brain::Brain::absorb`, used by Knockback's rhythm familiar).
-- **Checks green:** Windows `.\validate.ps1 -Mode quick -Locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and local `.\release.ps1` build/launch.
-- **Experimental live:** WASAPI loopback + keyboard output for the new Audio Meter modes, whiteboard cursor/palette feel at desktop DPI, `overlay.rs` dusk/prism rendering, and Raw Input / `macro_host` paths from PR #42.
+**v0.2.5 (2026-12-21):**
+- **Included:** PR #48 (`#38` fixes: HyperShift Right Click + software-latch swallowing, synthetic Raw Input isolation and Python `SendInput` stamping, honest unread LOD readout + saved intent, DPI flash `ColorPicker`, atomic `deactivate()` latch clear), plus the `main` hardening since v0.2.4 (updated Audio Meter, whiteboard lifecycle/palette hardening, `engram::stability`, RAWINPUT bounds and HTTPS redirect checks).
+- **Checks green:** Windows `cargo clippy --workspace --all-targets --locked -- -D warnings`, `.\validate.ps1 -Locked`, `py_compile runtime/host/neuron.py`, `apptest::device_dpi_flash_drawer_fits_at_min_width`, and local `.\release.ps1` build/launch (release workflow runs `validate (full)` + manifest signing + provenance on tag push).
+- **Experimental live:** #48 fixes on a Basilisk V3 X HyperSpeed (`0x00b9`), WASAPI loopback + keyboard output for the new Audio Meter modes, whiteboard cursor/palette feel at desktop DPI, `overlay.rs` dusk/prism rendering, and Raw Input / `macro_host` paths from PR #42.
 
-**v0.2.4 (2026-12-18, latest downloadable release):** `./validate.ps1 -Mode full -Locked` passed locally, the Windows release workflow passed `validate (full)`, and Windows and Linux CI passed on the tagged commit. Both packages matched `SHA256SUMS.txt`, signed manifest, and `gh attestation verify`.
+**v0.2.4 (2026-12-18):** `./validate.ps1 -Mode full -Locked` passed locally, the Windows release workflow passed `validate (full)`, and Windows and Linux CI passed on the tagged commit. Both packages matched `SHA256SUMS.txt`, signed manifest, and `gh attestation verify`.
 
 Feature history lives in [`CHANGELOG.md`](../CHANGELOG.md); prior release verification logs (`v0.1.7`–`v0.2.3`, including Defender scans and unpublished `v0.1.6`) are preserved at `git show eb2f121:docs/STATUS.md`.
 
