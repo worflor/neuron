@@ -30,7 +30,7 @@ The workspace has six crates:
 - `crates/neuron-core`: hardware protocol, profiles, bindings, trigger/action engine, shared dispatch executor, device session resolver, import, macros, gesture/rhythm/twin logic, and process-wide safety gates.
 - `crates/neuron-app`: Slint desktop app, tray resident runtime, live dispatch worker, UI glue, spellweaving/beacon service, overlays, audio UI, window instruments, diagnostics, and reliability surfaces.
 - `crates/neuron-cli`: command-line device control and daemon-style run path. It is still an important reference implementation for the GUI live dispatcher.
-- `crates/neuron-host`: the protocol-host kernel (ownership arbiter, signal bus, declaration journal, restart governor, host shell) plus the OpenRGB and Chroma protocol adapters other apps drive Neuron through.
+- `crates/neuron-host`: the protocol-host kernel (ownership arbiter, signal bus, declaration journal, restart governor, host shell) plus the OpenRGB, Chroma, and Razer WYVRN (`wyvrn.rs`, `wyvrn_chroma.rs`, `wyvrn_haps.rs`, `wyvrn-mock`) protocol adapters other apps drive Neuron through.
 - `crates/engram`: [trajectory codec](https://github.com/worflor/engram) used by the newer rhythm/twin systems.
 - `crates/neuron-testkit`: shared test scaffolding (mock transport, fault injection) for the other crates.
 
@@ -80,6 +80,7 @@ Core long-lived workers:
 - Optional lighting animation worker in `runtime.rs`.
 - On-demand overlay and window instrument workers: `SpellOverlay` (and `notifs`) allocate their layered surface and pixel buffers lazily and release them after idle timeouts; `glance` blocks on its command channel when no tiles or possession are active; teleport scry, whiteboard, and knockback spawn on demand.
 - Demand-driven audio cache worker (`neuron-audio-cache`) in `beacon::audio_cache`, parked on a `Condvar` when `Idle`, sampling capture mute in `MicOnly` while mic-tap rules or the main window are active, and activating full render+capture topology for 15 s on weave/control use so Core Audio reads do not block hot input paths.
+- On Windows, the WYVRN protocol pump (`neuron-wyvrn`, `WyvrnPump` in `crates/neuron-app/src/host.rs`) loads vendor `HapticFolders` and `%APPDATA%\neuron\wyvrn` overlays, polls `Global\{280F4D44-6AC8-4B21-9F33-EFD0548D76B4}` at ~30 Hz with atomic seqlock reads and bounded torn-read deferral, enforces ~1 Hz `process_alive` crash cleanup, paints matched and cross-surface projected devices through `PaintPolicy`, and maps wideband/body haptics through `HapticGamutState` (`NEURON_SENSA_WRITE`-gated for Kraken V4 Pro).
 
 Linux has a hidraw transport and Slint GUI. On `main`, live input, overlays and audio still need native backends; that work continues on `codex/linux-runtime-parity`. Windows is the daily-driver runtime with real Razer hardware verification. Linux HID and input paths still need a native hardware run.
 
