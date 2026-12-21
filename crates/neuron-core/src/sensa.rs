@@ -224,6 +224,12 @@ pub struct KrakenWidebandState {
 }
 
 impl KrakenWidebandState {
+    /// Reset cached hardware state (e.g., after USB replug, sleep/wake, or HID write error) so
+    /// the next active update re-sends `SetProfile(Custom)` and full parameters.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     /// Compute only the packets that changed since the previous call.
     pub fn diff_packets(
         &mut self,
@@ -234,7 +240,7 @@ impl KrakenWidebandState {
     ) -> Vec<[u8; KRAKEN_REPORT_LEN]> {
         let a = if amplitude.is_finite() { amplitude.clamp(0.0, 1.0) } else { 0.0 };
         let tr = if transient.is_finite() { transient.clamp(0.0, 1.0) } else { 0.0 };
-        let eff_amp = (a + tr * 0.85).clamp(0.0, 1.0);
+        let eff_amp = crate::haptics::soft_clip(a + tr * 0.85, 0.72);
 
         if eff_amp <= 0.01 {
             if !self.active {
@@ -318,7 +324,7 @@ pub fn build_wideband_update_unchecked(
     amplitude: f32,
     frequency_hz: f32,
 ) -> Vec<[u8; KRAKEN_REPORT_LEN]> {
-    let amp = amplitude.clamp(0.0, 1.0);
+    let amp = if amplitude.is_finite() { amplitude.clamp(0.0, 1.0) } else { 0.0 };
     if amp <= 0.01 {
         return vec![
             build_set_intensity(link, false, 0),
@@ -537,5 +543,20 @@ mod tests {
         assert_eq!(log.lock().unwrap().len(), 7);
         assert!(sink.set_wideband("kraken-v4-pro-0568", WidebandHaptic::OFF));
         assert_eq!(log.lock().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn nan_amplitude_never_emits_active_buzz_and_reset_resends_profile() {
+        let pkts = build_wideband_update_unchecked(KrakenLink::WirelessHub, f32::NAN, 120.0);
+        assert_eq!(pkts.len(), 2, "NaN amplitude must emit silence (intensity off + apply)");
+        assert_eq!(pkts[0][10], 0x8A);
+        assert_eq!(pkts[0][14], 0x00, "NaN must disable haptics, not set level 1");
+
+        let mut st = KrakenWidebandState::default();
+        let p1 = st.diff_packets(KrakenLink::WirelessHub, 0.6, 120.0, 0.0);
+        assert!(p1.iter().any(|p| p[10] == 0x8C));
+        st.reset();
+        let p2 = st.diff_packets(KrakenLink::WirelessHub, 0.6, 120.0, 0.0);
+        assert!(p2.iter().any(|p| p[10] == 0x8C), "reset() must re-send SetProfile(Custom)");
     }
 }

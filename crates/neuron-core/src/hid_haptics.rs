@@ -187,7 +187,7 @@ fn target_for(device: &str) -> Option<crate::transport::DevicePath> {
             unique_shadow_index(identity.vid, identity.pid, gameinput_units, &links).and_then(|index| linked.into_iter().nth(index).map(|(_, _, i)| i))
         } else {
             let matches: Vec<_> = eligible.into_iter().filter(|i| i.path.as_os_str().to_string_lossy().eq_ignore_ascii_case(device)).collect();
-            (matches.len() == 1).then(|| matches.into_iter().next().expect("one matching device"))
+            if matches.len() == 1 { matches.into_iter().next() } else { None }
         }
     });
     let path = if DEVICE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch { found.map(|i| i.path) } else { None };
@@ -305,7 +305,7 @@ fn gip_link_from_ids(parent: &str, ids: &[String]) -> Option<(u16, u16)> {
         };
         Some((field("VID_")?, field("PID_")?))
     }).collect();
-    (matches.len() == 1).then(|| matches.into_iter().next().expect("one matching USB child"))
+    if matches.len() == 1 { matches.into_iter().next() } else { None }
 }
 
 fn unique_shadow_index(vid: u16, pid: u16, gameinput_units: usize, shadows: &[(u16, u16)]) -> Option<usize> {

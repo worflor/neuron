@@ -408,18 +408,65 @@ impl HapticSample {
     }
 }
 
+/// Defensive caps on `.haps` structure complexity to keep 30 Hz evaluation bounded.
+pub const MAX_HAPS_MELODIES: usize = 128;
+pub const MAX_HAPS_NOTES: usize = 2048;
+pub const MAX_HAPS_KEYFRAMES: usize = 4096;
+
+fn soft_clip(x: f32, knee: f32) -> f32 {
+    let x = if x.is_finite() && x > 0.0 { x } else { 0.0 };
+    let k = knee.clamp(0.05, 0.95);
+    if x <= k {
+        x
+    } else {
+        let y = (x - k) / (1.0 - k);
+        (k + (1.0 - k) * (y / (1.0 + y))).clamp(0.0, 1.0)
+    }
+}
+
+fn vibrotactile_sensitivity(hz: f32) -> f32 {
+    if !hz.is_finite() || hz <= 0.0 {
+        return 0.75;
+    }
+    let ln_f = hz.clamp(10.0, 600.0).ln();
+    let d_pc = (ln_f - 200.0_f32.ln()) / 0.55;
+    let w_pc = (-0.5 * d_pc * d_pc).exp();
+    let d_me = (ln_f - 40.0_f32.ln()) / 0.65;
+    let w_me = 0.62 * (-0.5 * d_me * d_me).exp();
+    w_pc.max(w_me).clamp(0.15, 1.0)
+}
+
+fn log_frequency_crossover(hz: f32) -> (f32, f32) {
+    if !hz.is_finite() || hz <= 0.0 {
+        return (std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2);
+    }
+    let t = ((hz.clamp(10.0, 600.0).ln() - 110.0_f32.ln()) / 0.45).clamp(-6.0, 6.0);
+    let high_power = 1.0 / (1.0 + (-t).exp());
+    ((1.0 - high_power).max(0.0).sqrt(), high_power.sqrt())
+}
+
+fn stereo_rms(left: f32, right: f32) -> f32 {
+    let l = if left.is_finite() && left > 0.0 { left } else { 0.0 };
+    let r = if right.is_finite() && right > 0.0 { right } else { 0.0 };
+    ((l * l + r * r) * 0.5).sqrt().max(l.max(r) * 0.85)
+}
+
 impl HapsFile {
     /// Parse a `.haps` JSON document.
     pub fn parse_json(text: &str) -> Result<Self, serde_json::Error> {
         let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut parsed: Self = serde_json::from_str(clean)?;
         for p in [&mut parsed.m_vibration, &mut parsed.m_texture, &mut parsed.m_stiffness] {
+            p.m_melodies.truncate(MAX_HAPS_MELODIES);
             for m in &mut p.m_melodies {
+                m.m_notes.truncate(MAX_HAPS_NOTES);
                 for n in &mut m.m_notes {
                     if let Some(c) = &mut n.m_haptic_effect.m_amplitude_modulation {
+                        c.m_keyframes.truncate(MAX_HAPS_KEYFRAMES);
                         c.m_keyframes.sort_by(|a, b| a.m_time.total_cmp(&b.m_time));
                     }
                     if let Some(c) = &mut n.m_haptic_effect.m_frequency_modulation {
+                        c.m_keyframes.truncate(MAX_HAPS_KEYFRAMES);
                         c.m_keyframes.sort_by(|a, b| a.m_time.total_cmp(&b.m_time));
                     }
                 }
@@ -452,24 +499,28 @@ impl HapsFile {
         if !elapsed_secs.is_finite() || elapsed_secs < 0.0 {
             return HapticSample::default();
         }
-        let master = self.m_gain.max(0.0);
+        let master = finite_or_zero(self.m_gain).max(0.0);
         let (vib_amp, vib_freq, vib_trans) = evaluate_perception(&self.m_vibration, elapsed_secs);
         let (tex_amp, _, _) = evaluate_perception(&self.m_texture, elapsed_secs);
         let (stiff_amp, _, _) = evaluate_perception(&self.m_stiffness, elapsed_secs);
 
         HapticSample {
-            amplitude: (vib_amp * master).clamp(0.0, 1.0),
-            frequency_hz: vib_freq,
-            transient: (vib_trans * master).clamp(0.0, 1.0),
-            stiffness: (stiff_amp * master).clamp(0.0, 1.0),
-            texture: (tex_amp * master).clamp(0.0, 1.0),
+            amplitude: soft_clip(vib_amp * master, 0.78),
+            frequency_hz: finite_or_zero(vib_freq).max(0.0),
+            transient: soft_clip(vib_trans * master, 0.80),
+            stiffness: soft_clip(stiff_amp * master, 0.80),
+            texture: soft_clip(tex_amp * master, 0.80),
         }
     }
 }
 
 fn evaluate_perception(p: &HapsPerception, t: f32) -> (f32, f32, f32) {
-    let p_gain = p.m_gain.max(0.0);
-    let max_cap = if p.m_maximum > 0.0 { p.m_maximum } else { 1.0 };
+    let p_gain = finite_or_zero(p.m_gain).max(0.0);
+    let max_cap = if p.m_maximum.is_finite() && p.m_maximum > 0.0 {
+        p.m_maximum.min(4.0)
+    } else {
+        1.0
+    };
     let mut amp_sum = 0.0_f32;
     let mut trans_max = 0.0_f32;
     let mut freq_weighted = 0.0_f32;
@@ -479,15 +530,15 @@ fn evaluate_perception(p: &HapsPerception, t: f32) -> (f32, f32, f32) {
         if melody.m_mute != 0 {
             continue;
         }
-        let m_gain = melody.m_gain.max(0.0);
+        let m_gain = finite_or_zero(melody.m_gain).max(0.0);
         for note in &melody.m_notes {
-            let start = note.m_starting_point.max(0.0);
-            let len = note.m_length.max(0.0);
+            let start = finite_or_zero(note.m_starting_point).max(0.0);
+            let len = finite_or_zero(note.m_length).max(0.0);
             if t < start || t > start + len || len <= 0.0 {
                 continue;
             }
             let local_t = t - start;
-            let gain = p_gain * m_gain * note.m_gain.max(0.0);
+            let gain = p_gain * m_gain * finite_or_zero(note.m_gain).max(0.0);
             if note.m_haptic_effect.m_type.is_some() {
                 // Transient shock note (e.g., 22 ms impulse).
                 let env = 1.0 - (local_t / len).clamp(0.0, 1.0);
@@ -519,7 +570,7 @@ fn evaluate_perception(p: &HapsPerception, t: f32) -> (f32, f32, f32) {
     } else {
         0.0
     };
-    (amp_sum.clamp(0.0, max_cap), freq_hz, trans_max.clamp(0.0, max_cap))
+    (soft_clip(amp_sum / max_cap, 0.78) * max_cap, freq_hz, trans_max.clamp(0.0, max_cap))
 }
 
 fn finite_or_zero(v: f32) -> f32 {
@@ -643,6 +694,9 @@ impl HapticMixer {
         targeting: Vec<HapticTargeting>,
         now_secs: f64,
     ) {
+        if !now_secs.is_finite() {
+            return;
+        }
         let targeting = if targeting.is_empty() {
             vec![HapticTargeting::default()]
         } else {
@@ -706,6 +760,9 @@ impl HapticMixer {
 
     /// Prune finished non-looping playbacks at `now_secs`.
     pub fn prune(&mut self, now_secs: f64) {
+        if !now_secs.is_finite() {
+            return;
+        }
         self.active.retain(|a| {
             if a.loop_count < 0 {
                 return true;
@@ -807,39 +864,77 @@ impl HapticMixer {
         HapticFrame { left, right }
     }
 
-    /// Downmix Sensa haptics into 4-motor gamepad rumble (low/high + stereo L/R triggers).
-    /// Queries `Hand` first, then falls back to `All`, `Chest`, and `Head` so controller players
-    /// still feel whole-body/headset Sensa events even without dedicated Sensa hardware.
-    pub fn sample_gamepad_rumble(&mut self, now_secs: f64) -> GamepadRumbleHint {
-        let mut frame = HapticFrame::default();
-        for tgt in [
-            HapticTarget::Hand,
-            HapticTarget::All,
-            HapticTarget::Chest,
-            HapticTarget::Head,
+    /// Aggregate active body targets (`Hand`, `All`, `Chest`, `Head`) without letting a subtle
+    /// `Hand` texture mask a full-scale `Chest` explosion.
+    pub fn sample_body_frame(&mut self, now_secs: f64) -> HapticFrame {
+        let mut out = HapticFrame::default();
+        let mut l_fw = 0.0_f32;
+        let mut l_wt = 0.0_f32;
+        let mut r_fw = 0.0_f32;
+        let mut r_wt = 0.0_f32;
+        for (tgt, weight) in [
+            (HapticTarget::Hand, 1.0_f32),
+            (HapticTarget::All, 1.0_f32),
+            (HapticTarget::Chest, 0.90_f32),
+            (HapticTarget::Head, 0.75_f32),
         ] {
             let f = self.sample_for_target(tgt, now_secs);
-            if !f.left.is_silent() || !f.right.is_silent() {
-                frame = f;
-                break;
+            if !f.left.is_silent() {
+                accumulate_sample(&mut out.left, &mut l_fw, &mut l_wt, f.left, weight);
+            }
+            if !f.right.is_silent() {
+                accumulate_sample(&mut out.right, &mut r_fw, &mut r_wt, f.right, weight);
             }
         }
-        let avg_amp = (frame.left.amplitude + frame.right.amplitude) * 0.5;
-        let avg_trans = (frame.left.transient + frame.right.transient) * 0.5;
-        let avg_freq = if frame.left.frequency_hz > 0.0 && frame.right.frequency_hz > 0.0 {
-            (frame.left.frequency_hz + frame.right.frequency_hz) * 0.5
+        if l_wt > 0.0 {
+            out.left.frequency_hz = l_fw / l_wt;
+        }
+        if r_wt > 0.0 {
+            out.right.frequency_hz = r_fw / r_wt;
+        }
+        out
+    }
+
+    /// Perceptually downmix Sensa haptics into 4-motor gamepad rumble (low/high + stereo L/R
+    /// triggers) using Pacinian/Meissner frequency weighting, constant-power 110 Hz crossover,
+    /// RMS stereo downmix, Stevens' power-law loudness, and soft-knee dynamic compression.
+    pub fn sample_gamepad_rumble(&mut self, now_secs: f64) -> GamepadRumbleHint {
+        let frame = self.sample_body_frame(now_secs);
+        let mono_amp = stereo_rms(frame.left.amplitude, frame.right.amplitude);
+        let mono_trans = stereo_rms(frame.left.transient, frame.right.transient);
+        let mono_tex = stereo_rms(frame.left.texture, frame.right.texture);
+        let mono_stiff = stereo_rms(frame.left.stiffness, frame.right.stiffness);
+
+        let mut fw = 0.0_f32;
+        let mut wt = 0.0_f32;
+        if frame.left.frequency_hz > 0.0 && frame.left.amplitude > 0.0 {
+            fw += frame.left.frequency_hz * frame.left.amplitude;
+            wt += frame.left.amplitude;
+        }
+        if frame.right.frequency_hz > 0.0 && frame.right.amplitude > 0.0 {
+            fw += frame.right.frequency_hz * frame.right.amplitude;
+            wt += frame.right.amplitude;
+        }
+        let dom_hz = if wt > 0.0 { fw / wt } else { frame.left.frequency_hz.max(frame.right.frequency_hz) };
+
+        let eq_gain = (1.0 / vibrotactile_sensitivity(dom_hz)).clamp(0.78, 1.55);
+        let sub_rolloff = if dom_hz > 0.0 && dom_hz < 25.0 {
+            let r = dom_hz / 25.0;
+            r * r
         } else {
-            frame.left.frequency_hz.max(frame.right.frequency_hz)
+            1.0
         };
-        let high_ratio = if avg_freq <= 0.0 {
-            0.5
-        } else {
-            ((avg_freq - 60.0) / 200.0).clamp(0.0, 1.0)
-        };
-        let low = (avg_amp * (1.0 - high_ratio * 0.65) + avg_trans * 0.35).clamp(0.0, 1.0);
-        let high = (avg_amp * (0.35 + high_ratio * 0.65) + avg_trans * 0.80).clamp(0.0, 1.0);
-        let lt = frame.left.stiffness.max(frame.left.texture * 0.25).clamp(0.0, 1.0);
-        let rt = frame.right.stiffness.max(frame.right.texture * 0.25).clamp(0.0, 1.0);
+        let (g_low, g_high) = log_frequency_crossover(dom_hz);
+        let eq_amp = soft_clip(mono_amp * eq_gain, 0.72);
+
+        let raw_low = soft_clip(eq_amp * g_low * sub_rolloff + mono_stiff * 0.12 + mono_trans * 0.32, 0.75);
+        let raw_high = soft_clip(eq_amp * g_high * sub_rolloff + mono_tex * 0.18 + mono_trans * 0.78, 0.75);
+        let low = if raw_low <= 0.005 { 0.0 } else { raw_low.powf(0.68).clamp(0.0, 1.0) };
+        let high = if raw_high <= 0.005 { 0.0 } else { raw_high.powf(0.68).clamp(0.0, 1.0) };
+        let lt_raw = soft_clip(frame.left.stiffness.max(frame.left.texture * 0.35), 0.78);
+        let rt_raw = soft_clip(frame.right.stiffness.max(frame.right.texture * 0.35), 0.78);
+        let lt = if lt_raw <= 0.005 { 0.0 } else { lt_raw.powf(0.68).clamp(0.0, 1.0) };
+        let rt = if rt_raw <= 0.005 { 0.0 } else { rt_raw.powf(0.68).clamp(0.0, 1.0) };
         GamepadRumbleHint { low, high, left_trigger: lt, right_trigger: rt }
     }
 
@@ -860,11 +955,11 @@ fn accumulate_sample(
     src: HapticSample,
     gain: f32,
 ) {
-    let amp = (src.amplitude * gain).clamp(0.0, 1.0);
-    dst.amplitude = (dst.amplitude + amp).clamp(0.0, 1.0);
-    dst.transient = dst.transient.max((src.transient * gain).clamp(0.0, 1.0));
-    dst.stiffness = dst.stiffness.max((src.stiffness * gain).clamp(0.0, 1.0));
-    dst.texture = (dst.texture + src.texture * gain).clamp(0.0, 1.0);
+    let amp = finite_or_zero(src.amplitude * gain).max(0.0);
+    dst.amplitude = soft_clip(dst.amplitude + amp, 0.78);
+    dst.transient = soft_clip(dst.transient.hypot(finite_or_zero(src.transient * gain).max(0.0)), 0.82);
+    dst.stiffness = dst.stiffness.max(finite_or_zero(src.stiffness * gain).clamp(0.0, 1.0));
+    dst.texture = soft_clip(dst.texture + finite_or_zero(src.texture * gain).max(0.0), 0.78);
     if amp > 0.0 && src.frequency_hz > 0.0 {
         *freq_w += src.frequency_hz * amp;
         *w_total += amp;
@@ -990,5 +1085,64 @@ mod tests {
         assert!(HapticTarget::Arm.matches_device(HapticTarget::Hand));
         assert!(HapticTarget::Head.matches_device(HapticTarget::Skull));
         assert!(!HapticTarget::Head.matches_device(HapticTarget::Foot));
+    }
+
+    #[test]
+    fn body_frame_aggregates_chest_explosion_alongside_subtle_hand_texture() {
+        let subtle_hand = HapsFile::parse_json(
+            r#"{
+                "m_gain": 0.02,
+                "m_vibration": {
+                    "m_gain": 1, "m_maximum": 1,
+                    "m_melodies": [{"m_gain": 1, "m_notes": [{
+                        "m_gain": 1, "m_startingPoint": 0, "m_length": 1.0,
+                        "m_hapticEffect": { "m_amplitudeModulation": { "m_keyframes": [
+                            {"m_time": 0, "m_value": 1.0}, {"m_time": 1.0, "m_value": 1.0}
+                        ]}}
+                    }]}]
+                }
+            }"#,
+        )
+        .unwrap();
+        let big_chest = HapsFile::parse_json(BODY_HIT_HAPS).unwrap();
+        let mut mixer = HapticMixer::new();
+        mixer.trigger(
+            "hand_tex",
+            "hand_tex",
+            subtle_hand,
+            WyvrnPriority::Medium,
+            HapticMixing::Merge,
+            1,
+            vec![HapticTargeting { target: HapticTarget::Hand, ..Default::default() }],
+            0.0,
+        );
+        mixer.trigger(
+            "chest_boom",
+            "chest_boom",
+            big_chest,
+            WyvrnPriority::Medium,
+            HapticMixing::Merge,
+            1,
+            vec![HapticTargeting { target: HapticTarget::Chest, ..Default::default() }],
+            0.0,
+        );
+        let rumble = mixer.sample_gamepad_rumble(0.225);
+        assert!(
+            rumble.high > 0.5,
+            "subtle Hand texture must not mask Chest explosion, got {rumble:?}"
+        );
+
+        // NaN timestamp must not panic or corrupt mixer state
+        mixer.trigger(
+            "nan_hit",
+            "nan_hit",
+            HapsFile::parse_json(BODY_HIT_HAPS).unwrap(),
+            WyvrnPriority::High,
+            HapticMixing::Override,
+            1,
+            vec![],
+            f64::NAN,
+        );
+        mixer.prune(f64::NAN);
     }
 }
