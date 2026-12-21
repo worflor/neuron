@@ -24,7 +24,11 @@ neuron can import supported plaintext Synapse exports. encrypted cloud-only prof
 
 ### do i need Razer gear?
 
-not for a lot of it. gamepads, spellweaving and the radial, app-aware profile switching, clipboard pockets and transforms, window, audio and screenshot actions, and macros run on ordinary Windows input, so they don't care what brand your gear is. device settings like DPI and polling still need supported Razer hardware. Logitech HID++ mice and keyboards read their name, battery and DPI, QMK boards with VIA read brightness, and Logitech, QMK/VialRGB and Windows Dynamic Lighting (LampArray) devices are wired for lighting too — none of those three families have run on real hardware yet.
+not for a lot of it.
+
+- **any brand (ordinary Windows input):** gamepads, spellweaving, the radial, app-aware profiles, clipboard tools, window/audio/screenshot actions, and macros work regardless of brand. ordinary OS input won't reach proprietary buttons, firmware settings, or lighting.
+- **native dialects:** DPI, polling, and similar controls are proven on Razer today (where each device supports them). Logitech HID++ (G HUB alternative) reads name, battery, and DPI; QMK/VIA reads brightness; Logitech, QMK/VialRGB, and Windows Dynamic Lighting (LampArray) are wired for RGB. none of those three families have run on real hardware yet.
+- **other RGB brands (OpenRGB):** Redragon, Corsair, SteelSeries, ASUS, HyperX, and anything else exposed by an OpenRGB server can be pulled in as lighting surfaces through neuron's outbound OpenRGB SDK client (lighting only; mock-tested, not yet run against a live external OpenRGB server).
 
 ### does it work with anti-cheat?
 
@@ -38,11 +42,11 @@ yes. use **INPUT** to connect a button or gesture to an action. HyperShift and a
 
 ### can my lighting react to music?
 
-yes. the **Audio Meter** effect follows whatever's playing: brightness tracks loudness and colour tracks tone. **Typing Heat**, **Ripple** and **Tidepool** react to your keys, and **Pulse** shows your CPU and memory load.
+yes. the **Audio Meter** effect follows whatever's playing (or your mic) with EQ, mirror, band, pulse, and tint modes plus optional peak caps. **Typing Heat**, **Ripple** and **Tidepool** react to your keys, and **Pulse** shows your CPU and memory load.
 
 ### how do i update it?
 
-from 0.1.8 on, neuron does it for you. when a newer release is out, a small pill shows up in the header and a line in the tray: click `& install` (or the tray line) and it downloads, checks, installs and restarts, keeping your settings. click the version first to read what's new. `neuron update status`, `check` and `install` do the same from a terminal. it's off for source builds and Steam copies, and `NEURON_NO_UPDATE` turns it off anywhere.
+neuron updates itself. when a newer release is out, a small pill shows up in the header and a line in the tray: click `& install` (or the tray line) and it downloads, checks, installs and restarts, keeping your settings. click the version first to read what's new. `neuron update status`, `check` and `install` do the same from a terminal. it's off for source builds and Steam copies, and `NEURON_NO_UPDATE` turns it off anywhere.
 
 by hand: if you used the installer, download and run the newer setup from [Releases](https://github.com/worflor/neuron/releases/latest). your settings live separately in `%LOCALAPPDATA%\neuron`.
 
@@ -78,7 +82,7 @@ Windows installer and source builds: `%LOCALAPPDATA%\neuron`. a marked portable 
 
 ### which hardware is supported?
 
-neuron is a **Windows beta** with device controls tested on the **Naga V2 Pro** and **BlackWidow Chroma V2**, and a PowerA gamepad tested for input and rumble. neuron learns most other Razer devices on its own when you plug them in, and [the status page](STATUS.md) says what's been checked on real hardware. got something else? [help test it](#my-device-isnt-recognized-or-stays-dark-what-should-i-do).
+neuron is a **Windows beta** with hardware controls proven on the **Naga V2 Pro** and **BlackWidow Chroma V2**, and a PowerA gamepad tested for input and rumble. other Razer devices are auto-learned when plugged in; Logitech HID++, QMK/VIA/VialRGB, and Windows Dynamic Lighting (LampArray) dialects are **experimental** (source-derived); and an outbound OpenRGB SDK client (**experimental**, mock-tested) bridges other brands exposed by an OpenRGB server. [the status page](STATUS.md) lists exact evidence and limits. got something else? [help test it](#my-device-isnt-recognized-or-stays-dark-what-should-i-do).
 
 ### my device isn't recognized, or stays dark. what should i do?
 
@@ -98,7 +102,7 @@ security issues should be [reported privately](https://github.com/worflor/neuron
 
 ### does it work on Linux or macOS?
 
-Windows is the downloadable release. Linux builds the app and CLI from source but hasn't run on Razer hardware yet, and has no download. macOS has no backend. [current platform status](STATUS.md).
+Windows is the downloadable release. Linux builds the app and CLI from source but hasn't run on real hardware yet, and has no download. macOS has no backend. [current platform status](STATUS.md).
 
 ### is it free? can i read the source?
 

@@ -1,24 +1,23 @@
 # neuron
 
-**your razer hardware. your rules.**
+**Your hardware. Beyond its software.**  
+One control layer for your entire desk.
 
-neuron is my replacement for Razer Synapse: a free Windows app and CLI for DPI, polling, lighting, profiles and button remapping. i reverse-engineered how Synapse talks to my Razer hardware and built my own controls in Rust. no account, cloud sync, telemetry, extra kernel driver or vendor SDK.
+neuron is a free, open-source Windows app and CLI for DPI, polling, remapping, macros, and lighting across your desk. no account, no cloud, no telemetry, no kernel driver, no vendor SDK.
 
-i don't run Synapse anymore. neuron handles my Naga V2 Pro and BlackWidow Chroma V2 every day. if something's missing, i build it in.
+it started as my Razer Synapse replacement (i don't run Synapse anymore; neuron handles my Naga V2 Pro and BlackWidow Chroma V2 every day). it also speaks Chroma SDK and OpenRGB (server and client), learns Logitech HID++, QMK/VIA/VialRGB, and Windows Dynamic Lighting (LampArray), and uses ordinary Windows input on any brand. [proven vs experimental →](docs/STATUS.md)
 
-**more than a replacement.** layered reactive lighting, Python macros, app-aware binds, radial menus and gesture controls. it's the Synapse stuff i needed, plus the things i always wanted.
+beyond settings: layered lighting, an offline palette AI ([Luma-T](#luma-t-autocomplete-for-the-colour-picker)), [spellweaving](crates/neuron-core/src/spellweaving.rs) gestures, radial menus, Python macros, app-aware profiles, and a click-through whiteboard. everything runs through one `Trigger → Action` engine.
 
-**not just for Razer.** gamepads, the radial, spellweaving, app-aware profiles, clipboard tools and window actions run on ordinary Windows input, so they don't care what brand your mouse, keyboard or pad is. Razer hardware gets device controls and lighting on top. Logitech mice and keyboards, QMK boards with VIA, and lights that work with Windows Dynamic Lighting are learned too. [here's what works on what](docs/STATUS.md).
-
-**[download for Windows](https://github.com/worflor/neuron/releases/latest)** · [FAQ & manual help](docs/FAQ.md) · [check device support](docs/STATUS.md) · [help test yours](#help-neuron-on-your-hardware)
+**[download for Windows](https://github.com/worflor/neuron/releases/latest)** · [FAQ & manual help](docs/FAQ.md) · [device support & status](docs/STATUS.md) · [help test yours](#help-neuron-on-your-hardware)
 
 <p align="center"><img src="docs/media/hero-desktop.webp" alt="The neuron window on a desktop, with a spellweaving stroke mid-cast and three change confirmations in the corner" width="100%"></p>
 
 | | |
 |---|---|
-| **status** | Windows beta, daily-driven on the Naga V2 Pro and BlackWidow Chroma V2. got other Razer gear? [help test it](#help-neuron-on-your-hardware) |
-| **platforms** | Windows 10/11 download. Linux builds from source and hasn't run on Razer hardware yet. no macOS backend |
-| **under the hood** | shared trigger → action engine; verified hardware reads/writes; an [evidence ledger](crates/neuron-core/protocol/ledger.toml) for the protocol |
+| **status** | Windows beta, daily-driven on the Naga V2 Pro and BlackWidow Chroma V2. this README tracks `main`; latest download is [v0.2.4](https://github.com/worflor/neuron/releases/latest). [device status →](docs/STATUS.md) |
+| **platforms** | Windows 10/11 download. Linux builds from source and hasn't run on real hardware yet. no macOS backend |
+| **under the hood** | single `trigger → action` spine; cross-brand HID dialects + protocol hub, offline ML ([Luma-T](#luma-t-autocomplete-for-the-colour-picker)), [spellweaving](crates/neuron-core/src/spellweaving.rs) eigenmotion gestures built on [engram](https://github.com/worflor/engram) oscillator math ([integration brief](https://github.com/worflor/engram/blob/main/docs/AGENT-INTEGRATION.md)); [evidence ledger](crates/neuron-core/protocol/ledger.toml) |
 | **docs** | [features (GDD)](docs/GDD.md) · [architecture (TDD)](docs/TDD.md) · [project status](docs/STATUS.md) · [Luma-T model card](https://huggingface.co/woflo/Luma-T) |
 | **license** | mostly GPL-3.0-or-later with an exception; some research components have separate community-source terms. [details](LICENSE.md) |
 
@@ -52,22 +51,39 @@ because a drawn glyph and a button press are *the same kind of event*, anything 
 
 [the full trigger and action tables →](docs/GDD.md#the-idea-trigger--action)
 
+## coming from another tool or brand?
+
+one lightweight app instead of a pile of vendor daemons. this table separates hardware-tested support from source-derived or bridged paths.
+
+| if you're using / bringing | what neuron does today | evidence |
+|---|---|---|
+| **Razer Synapse** | DPI, stage cycles, polling (125–1000 Hz; hi-res up to 8 kHz gated), brightness, LOD, idle timer, scroll stages, Naga side plates, firmware thumb-grid binds, reactive lighting, plaintext Synapse import & service cleanup (where supported by the device) | **proven** on Naga V2 Pro & BlackWidow Chroma V2 (each for its own controls); Basilisk V3 X HS wake contributor-tested (follow-ups mock-tested); other Razer PIDs auto-adopted |
+| **Logitech G HUB** (HID++ 2.0) | direct or receiver: name, battery, DPI reads, plus RAM-only per-key and zone RGB writes | **experimental** (source-derived; not yet run on hardware) |
+| **QMK / VIA / VialRGB** | brightness reads and RAM-only per-key lighting | **experimental** (source-derived; not yet run on hardware) |
+| **Windows Dynamic Lighting** (HID LampArray) | OS-standard RGB collection fallback (including keyboards whose vendor lighting is off or dark) | **experimental** (field placement checked on Windows; not yet run on hardware) |
+| **OpenRGB-supported brands** (Redragon, Corsair, SteelSeries, ASUS, HyperX, etc.) | outbound **OpenRGB SDK client** (`v0`–`v5`, hotplug, 3-layer loop avoidance) pulls OpenRGB lighting devices in as `openrgb-remote:*` surfaces (lighting only, no device settings); also exposes an **OpenRGB server** | **experimental** (mock-tested; not yet run against a live OpenRGB server) |
+| **Razer Chroma SDK games** | loopback REST (`54235`) and native Windows shared memory (protected broker) route game lighting into neuron's arbiter alongside your profile, on any surface neuron drives, plus a Chroma lab for alerts, recolouring, and hiding | **live-tested** on Overwatch (tuned on one game so far) |
+| **any keyboard, mouse, or gamepad** | binds, HyperShift layers, app-aware profiles, radial wheel, spellweaving, audio/mic controls, screenshots, clipboard pockets, and rumble (Xbox/GameInput, Raw Input HID, Switch Pro layout). ordinary OS input only; not proprietary buttons, firmware settings, or lighting | **ordinary Windows input** (PowerA pad verified for input + rumble) |
+| **OBS Studio** (`obs-websocket` v5) | `onair` reactive layer plus scene-switch, stream, and record actions | **implemented** |
+
+don't see native support for your brand yet? plug it in anyway for binds, profiles, and gestures. if your gear already runs under OpenRGB (or you're coming from a lighting-only tool like SignalRGB), point neuron's OpenRGB client at a local OpenRGB server for cross-brand lighting (no SignalRGB integration). full matrix and limits live in [docs/STATUS.md](docs/STATUS.md).
+
 ## what it does
 
 the short tour. each line links into [the feature doc](docs/GDD.md), which has the real depth.
 
 | | |
 |---|---|
-| **[device control](docs/GDD.md#talks-to-your-gear)** | DPI and stage cycles, polling, brightness, scroll stages, lift-off, battery and idle settings on supported hardware. no Synapse needed. |
-| **[lighting](docs/GDD.md#lighting)** | layer effects (fire, shallow-water ripples, typing heat, audio meters), gradients, blends and typing reactions. build palettes with [Luma-T](#luma-t-autocomplete-for-the-colour-picker), paint per-key lighting, use live system data, and fade smoothly between looks. share a look or a palette as a link a friend can open in their browser or in neuron. |
-| **[buttons & profiles](docs/GDD.md#the-spine)** | remap supported controls, use HyperShift and Naga side-plate layers, and switch profiles automatically for different apps. |
-| **[spellweaving & radial](docs/GDD.md#spellweaving)** | draw a glyph or flick a wheel to trigger the same actions as a button. teleport windows, summon tools, even draw on your screen. |
+| **[device control](docs/GDD.md#talks-to-your-gear)** | DPI and stage cycles, polling, brightness, scroll stages, lift-off, battery and idle settings, plus pushed hardware events (like Naga magnetic side-plate swaps) on supported hardware. |
+| **[lighting](docs/GDD.md#lighting)** | layer effects (fire, shallow-water ripples, typing heat, an audio meter that moves to your music), gradients, blends, and typing reactions. build palettes with [Luma-T](#luma-t-autocomplete-for-the-colour-picker), paint per-key lighting, use live system data, and fade smoothly between looks. share a look or palette as a link a friend can open in a browser or in neuron. |
+| **[buttons & profiles](docs/GDD.md#the-spine)** | remap supported controls, use four-stance HyperShift and Naga side-plate layers, and switch profiles automatically for different apps. |
+| **[spellweaving & radial](docs/GDD.md#spellweaving)** | draw a glyph or flick a wheel to trigger the same actions as a button. teleport windows, summon tools, or draw on your screen with the click-through whiteboard. |
 | **[macros & beacons](docs/GDD.md#macros--beacons)** | Python macros, a visual block editor, persistent state and on-screen questions from your scripts. BOUND by default, RAW when you want full Python. |
 | **[audio & other actions](docs/reference/CLI.md#triggers-and-actions)** | bind mic mute/gain, output switching, clipboard cleanup, screenshots, undo and window actions to your controls. |
-| **[games & RGB tools](docs/reference/PROTOCOL-HOST.md)** | opt-in Chroma and OpenRGB connections let games paint through neuron alongside your own lighting, with a Chroma lab to isolate, recolour, hide or react to game effects. tuned on one game so far. |
-| **[life after Synapse](docs/GDD.md#life-after-synapse)** | import supported Synapse exports, clean up its Windows services, and investigate unfamiliar devices. |
-| **[gamepads](docs/GDD.md#controllers-and-anything-else-with-buttons)** | buttons, sticks and triggers can become binds. aim the radial with a stick and use rumble where it's been verified on Windows. |
-| **[app & CLI](docs/reference/CLI.md)** | use the app to set things up, or the CLI to change the same settings by hand. configs stay on disk as plain TOML. |
+| **[Chroma & OpenRGB hub](docs/reference/PROTOCOL-HOST.md)** | opt-in Chroma SDK (REST + native shared memory) and OpenRGB server *and* outbound client connect games, external RGB servers, and non-Razer gear into one arbiter alongside your own lighting, plus a Chroma lab for game effects. |
+| **[life after Synapse](docs/GDD.md#life-after-synapse)** | import supported Synapse exports, clean up its Windows services, and run read-only diagnostics on unfamiliar devices. |
+| **[gamepads](docs/GDD.md#controllers-and-anything-else-with-buttons)** | buttons, sticks and triggers become binds. aim the radial with a stick and use rumble where verified on Windows. |
+| **[app & CLI](docs/reference/CLI.md)** | use the app to set things up, or the CLI to drive the same engine by hand. configs stay on disk as plain TOML. |
 
 ### Luma-T: autocomplete for the colour picker
 
@@ -110,7 +126,7 @@ neuron can change hardware settings, send input and run Python. the boring safet
 
 <table>
 <tr>
-<td width="42%"><img src="docs/media/safety-gates.webp" alt="The safety gates: device writes on, input and macros off until armed"></td>
+<td width="42%"><img src="docs/media/safety-gates.webp" alt="The safety gates in a disarmed state: device writes on, input and macros off until armed"></td>
 <td width="58%"><img src="docs/media/toasts.webp" alt="Three confirmation cards in the corner of the desktop: profile, polling and dpi"></td>
 </tr>
 </table>
@@ -199,7 +215,7 @@ feel      feel (show · timing · sniper · dpi · polling · stages · scroll �
           game-mode · idle)
 input     bind · control · action · trigger · cast · gesture · radial · macro · pocket ·
           run [--safe] · watch · pads · rumble · audio · twin
-lighting  lighting (catalog · stack · fps · apply · effect · …)
+lighting  lighting (catalog · stack · fps · apply · effect · …) · palette · share
 setup     profile · config · dump · apply · reload · status · catalog · import · report · update
 gui       neuron-app  [--safe · --tray · --purge-synapse · --scan-synapse]
 ```
@@ -210,7 +226,7 @@ clipboard tools live on the same `Trigger → Action` path: ordered bounded text
 
 ## help neuron on your hardware
 
-i can't own every Razer mouse and keyboard, so this is where you come in. plug yours in, press **check** on its row, then **report**: a device report opens with the device, your system and the check filled in. add what worked and what didn't. a partial result is still useful. no row for it? [file a device report](https://github.com/worflor/neuron/issues/new?template=device_report.yml) by hand.
+i can't own every mouse, keyboard, and pad: Razer, Logitech HID++, QMK/VIA/VialRGB, LampArray, or OpenRGB-bridged gear (Redragon, Corsair, SteelSeries, ASUS, HyperX, etc.). plug yours in, press **check** on its row, then **report**: a device report opens with the device, your system and the check filled in. add what worked and what didn't. a partial result is still useful. no row for it? [file a device report](https://github.com/worflor/neuron/issues/new?template=device_report.yml) by hand.
 
 want to dig deeper? [Compatibility Lab](docs/reference/COMPATIBILITY-LAB.md#try-it-yourself) walks you through read-only steps that inspect your device and export a report you can read before you share it. nothing uploads on its own. the optional [`neuron-compat` skill](skills/neuron-compat/SKILL.md) can guide the same steps.
 
@@ -243,7 +259,8 @@ on linux, [OpenRazer](https://github.com/openrazer/openrazer) is the mature opti
 | Basilisk V3 X HyperSpeed wake recovery (`05 09 03` → driver mode) | **contributor-tested** on Windows 11 over the USB receiver ([#38](https://github.com/worflor/neuron/issues/38#issuecomment-7628113494)): mode restored and read back across wakes; neuron's wake handler is mock-tested and still needs a live run |
 | thumb-grid binds in firmware (`02/0C`) | **proven** on the Naga V2 Pro: volatile, **normal mode only**, read back via `02/8C` and re-applied on connect/wake |
 | in-game hi-res polling · scroll *stage* table · snap-tap (SOCD) | **gated** behind `NEURON_*_WRITE` until a capture confirms; payloads unit-tested |
-| colour on Logitech (HID++ per-key and zones), QMK (VIA, VialRGB) and HID LampArray devices | **source-derived**: RAM-only writes the open-source projects agree on, read back where the protocol can; not yet run on a real device |
+| colour on Logitech (HID++ per-key and zones), QMK (VIA, VialRGB) and HID LampArray devices | **experimental** (source-derived): RAM-only writes the open-source projects agree on, read back where the protocol can; not yet run on a real device |
+| outbound OpenRGB SDK client (`openrgb-remote:*` surfaces) | **experimental** (mock-tested): v0–v5 client, hotplug, and 3-layer loop avoidance pass unit and mock-server tests; not yet run against a live OpenRGB server |
 | debounce | **no known opcode**: bails with a "needs RE" note, never a blind write |
 | saving binds into an onboard slot | **known, unused**: `02/0C` slots 1–5 persist across power cycles, but neuron keeps binds volatile |
 
@@ -256,8 +273,9 @@ things it doesn't do, so you know before you install:
 ## philosophy / non-goals
 
 - do what's asked, change nothing else; if neuron doesn't know something about your hardware, it says so and doesn't guess.
-- lean is a feature. every background cost has to earn itself, and extra features only ship if they stay deliberate and low-level.
+- **more, never bloat.** every background cost has to earn itself, and extra features only ship on the shared spine, deliberate and low-level.
 - novelty done well (spellweaving, radial, the open effects engine, Luma-T) is the fun. reheated gimmicks are not.
 - started on my desk. i'm building the tools to make it work on more of yours, one verified device at a time.
+- **where it's heading (not shipped yet):** a broader universal hardware spine (richer HID descriptor handling, Hall-effect/analog keyboards, creator decks, MIDI, networked desk lighting like WLED/Art-Net, Linux runtime parity, and handhelds like Steam Deck). still in development or planned until merged and verified on hardware.
 
 built from first principles because the alternative is a 2GB login screen for a mouse.
