@@ -1155,6 +1155,267 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
     Ok(content)
 }
 
+/// Parse an IT-managed USB VID allowlist string (`"*"` / `"all"` -> [`VidPolicy::AllowAll`];
+/// empty -> fail-closed [`VidPolicy::AllowList`] with 0 entries; otherwise comma/semicolon/whitespace
+/// separated 16-bit hex VIDs with optional `0x` prefix).
+pub fn parse_vid_allowlist(raw: &str) -> anyhow::Result<VidPolicy> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("*") || trimmed.eq_ignore_ascii_case("all") {
+        return Ok(VidPolicy::AllowAll);
+    }
+    let mut vids = Vec::new();
+    for tok in trimmed.split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace()) {
+        if tok.is_empty() {
+            continue;
+        }
+        let hex = tok
+            .strip_prefix("0x")
+            .or_else(|| tok.strip_prefix("0X"))
+            .unwrap_or(tok);
+        if hex.is_empty() || hex.len() > 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            anyhow::bail!("invalid USB VID token '{tok}' in vid_allowlist");
+        }
+        let vid = u16::from_str_radix(hex, 16)?;
+        vids.push(vid);
+    }
+    vids.sort_unstable();
+    vids.dedup();
+    Ok(VidPolicy::AllowList(vids))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RawVidAllowlist {
+    Str(String),
+    List(Vec<String>),
+    Nums(Vec<u16>),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWorkplacePolicyToml {
+    preset: Option<String>,
+    allow_script_macros: Option<bool>,
+    allow_hardware_writes: Option<bool>,
+    allow_lighting: Option<bool>,
+    require_signed_bundles: Option<bool>,
+    vid_allowlist: Option<RawVidAllowlist>,
+}
+
+/// Parse an IT-managed `policy.toml` document with `#[serde(deny_unknown_fields)]` so typos fail
+/// closed instead of silently leaving a policy capability enabled.
+pub fn parse_workplace_policy_toml(toml_src: &str) -> anyhow::Result<WorkplacePolicy> {
+    let raw: RawWorkplacePolicyToml = toml::from_str(toml_src)?;
+    let mut policy = match raw.preset.as_deref() {
+        Some("enterprise_restricted") => WorkplacePolicy::enterprise_restricted(),
+        Some("default") | None => WorkplacePolicy::default(),
+        Some(other) => anyhow::bail!("unknown workplace policy preset '{other}'"),
+    };
+    if let Some(v) = raw.allow_script_macros {
+        policy.allow_script_macros = v;
+    }
+    if let Some(v) = raw.allow_hardware_writes {
+        policy.allow_hardware_writes = v;
+    }
+    if let Some(v) = raw.allow_lighting {
+        policy.allow_lighting = v;
+    }
+    if let Some(v) = raw.require_signed_bundles {
+        policy.require_signed_bundles = v;
+    }
+    if let Some(vl) = raw.vid_allowlist {
+        policy.vid_policy = match vl {
+            RawVidAllowlist::Str(s) => parse_vid_allowlist(&s)?,
+            RawVidAllowlist::List(items) => parse_vid_allowlist(&items.join(","))?,
+            RawVidAllowlist::Nums(mut vids) => {
+                vids.sort_unstable();
+                vids.dedup();
+                VidPolicy::AllowList(vids)
+            }
+        };
+    }
+    Ok(policy)
+}
+
+/// Read managed IT policy overrides from `HKLM\SOFTWARE\Policies\WofloLabs\Neuron` on Windows
+/// using `KEY_READ | KEY_WOW64_64KEY` and an RAII `RegCloseKey` guard. Returns `None` when the key
+/// does not exist or contains no recognized policy values (so an empty key never shadows `%ProgramData%`).
+#[cfg(target_os = "windows")]
+#[must_use]
+pub fn read_windows_hklm_workplace_policy() -> Option<WorkplacePolicy> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        KEY_WOW64_64KEY, REG_DWORD, REG_MULTI_SZ, REG_SZ,
+    };
+
+    struct OwnedRegKey(HKEY);
+    impl Drop for OwnedRegKey {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: handle opened by RegOpenKeyExW and closed exactly once.
+                unsafe { RegCloseKey(self.0) };
+            }
+        }
+    }
+
+    let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(core::iter::once(0)).collect() };
+    let subkey = to_wide(r"SOFTWARE\Policies\WofloLabs\Neuron");
+    let mut hkey: HKEY = core::ptr::null_mut();
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut hkey,
+        )
+    };
+    if rc != ERROR_SUCCESS || hkey.is_null() {
+        return None;
+    }
+    let _guard = OwnedRegKey(hkey);
+
+    let read_dword = |name: &str| -> Option<u32> {
+        let wname = to_wide(name);
+        let mut ty: u32 = 0;
+        let mut val: u32 = 0;
+        let mut len: u32 = 4;
+        let r = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wname.as_ptr(),
+                core::ptr::null(),
+                &mut ty,
+                (&raw mut val).cast::<u8>(),
+                &mut len,
+            )
+        };
+        (r == ERROR_SUCCESS && ty == REG_DWORD && len == 4).then_some(val)
+    };
+
+    let read_str = |name: &str| -> Option<String> {
+        let wname = to_wide(name);
+        let mut ty: u32 = 0;
+        let mut bytes: u32 = 0;
+        let r0 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wname.as_ptr(),
+                core::ptr::null(),
+                &mut ty,
+                core::ptr::null_mut(),
+                &mut bytes,
+            )
+        };
+        if r0 != ERROR_SUCCESS
+            || (ty != REG_SZ && ty != REG_MULTI_SZ)
+            || u64::from(bytes) > MAX_POLICY_FILE_BYTES
+        {
+            return None;
+        }
+        let units = (bytes as usize).div_ceil(2);
+        let mut buf = vec![0u16; units];
+        let mut len = (buf.len() * 2) as u32;
+        let r1 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wname.as_ptr(),
+                core::ptr::null(),
+                &mut ty,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut len,
+            )
+        };
+        if r1 != ERROR_SUCCESS {
+            return None;
+        }
+        let valid_units = (len as usize) / 2;
+        let slice = &buf[..valid_units.min(buf.len())];
+        if ty == REG_MULTI_SZ {
+            let parts: Vec<String> = slice
+                .split(|&c| c == 0)
+                .filter(|seg| !seg.is_empty())
+                .map(String::from_utf16_lossy)
+                .collect();
+            Some(parts.join(","))
+        } else {
+            let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            Some(String::from_utf16_lossy(&slice[..end]))
+        }
+    };
+
+    let mut any_set = false;
+    let mut policy = match read_str("preset").as_deref() {
+        Some("enterprise_restricted") => {
+            any_set = true;
+            WorkplacePolicy::enterprise_restricted()
+        }
+        _ => WorkplacePolicy::default(),
+    };
+    if let Some(v) = read_dword("allow_script_macros") {
+        policy.allow_script_macros = v != 0;
+        any_set = true;
+    }
+    if let Some(v) = read_dword("allow_hardware_writes") {
+        policy.allow_hardware_writes = v != 0;
+        any_set = true;
+    }
+    if let Some(v) = read_dword("allow_lighting") {
+        policy.allow_lighting = v != 0;
+        any_set = true;
+    }
+    if let Some(v) = read_dword("require_signed_bundles") {
+        policy.require_signed_bundles = v != 0;
+        any_set = true;
+    }
+    if let Some(raw_vids) = read_str("vid_allowlist") {
+        any_set = true;
+        policy.vid_policy = parse_vid_allowlist(&raw_vids)
+            .unwrap_or_else(|_| VidPolicy::AllowList(Vec::new()));
+    }
+    any_set.then_some(policy)
+}
+
+/// Unified cross-OS organization IT policy loader:
+/// - **Windows**: `HKLM\SOFTWARE\Policies\WofloLabs\Neuron` > verified `%ProgramData%\WofloLabs\Neuron\policy.toml`
+/// - **macOS**: verified `/Library/Application Support/WofloLabs/Neuron/policy.toml`
+/// - **Linux / BSD**: verified `/etc/neuron/policy.toml`
+///
+/// Returns `Ok(None)` when no org policy is deployed, and fails closed (`Err`) if a deployed
+/// policy file fails ACL/symlink verification or TOML validation.
+pub fn load_org_workplace_policy() -> anyhow::Result<Option<WorkplacePolicy>> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hklm) = read_windows_hklm_workplace_policy() {
+            return Ok(Some(hklm));
+        }
+        let path = std::env::var_os("ProgramData")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("WofloLabs").join("Neuron").join("policy.toml"))
+            .unwrap_or_else(|| std::path::PathBuf::from(WINDOWS_ORG_POLICY_PATH));
+        if !path.try_exists().unwrap_or(false) {
+            return Ok(None);
+        }
+        let content = verify_windows_policy_file_acl(&path)?;
+        Ok(Some(parse_workplace_policy_toml(&content)?))
+    }
+    #[cfg(unix)]
+    {
+        let path = std::path::Path::new(default_org_policy_path());
+        if !path.try_exists().unwrap_or(false) {
+            return Ok(None);
+        }
+        let content = verify_unix_policy_file_acl(path)?;
+        Ok(Some(parse_workplace_policy_toml(&content)?))
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        Ok(None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1248,5 +1509,31 @@ mod tests {
         layered.organization = org;
         assert!(layered.effective().allow_lighting);
         assert!(!layered.effective().allow_hardware_writes);
+    }
+
+    #[test]
+    fn org_policy_toml_and_vid_allowlist_parsers_fail_closed_on_typos() {
+        assert_eq!(parse_vid_allowlist("*").unwrap(), VidPolicy::AllowAll);
+        assert_eq!(parse_vid_allowlist("").unwrap(), VidPolicy::AllowList(vec![]));
+        assert_eq!(
+            parse_vid_allowlist("0x1532, 046d; 0x1532").unwrap(),
+            VidPolicy::AllowList(vec![0x046D, 0x1532])
+        );
+        assert!(parse_vid_allowlist("0xZZZZ").is_err());
+
+        let pol = parse_workplace_policy_toml(
+            r#"
+            preset = "enterprise_restricted"
+            allow_lighting = true
+            vid_allowlist = ["0x046D", "0x1532"]
+            "#,
+        )
+        .unwrap();
+        assert!(pol.allow_lighting);
+        assert!(!pol.allow_hardware_writes);
+        assert_eq!(pol.vid_policy, VidPolicy::AllowList(vec![0x046D, 0x1532]));
+
+        // Unknown key typo must fail closed.
+        assert!(parse_workplace_policy_toml("allow_lightng = false").is_err());
     }
 }
