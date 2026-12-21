@@ -136,8 +136,7 @@ impl WsStream {
 
     /// Send one text message as a single masked frame.
     pub fn send_text(&mut self, text: &str) -> io::Result<()> {
-        self.mask_seed = self.mask_seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-        let mask = (self.mask_seed >> 16) as u32;
+        let mask = os_random_u32(self.mask_seed);
         let frame = encode_text_frame(text.as_bytes(), mask);
         self.sock.write_all(&frame)
     }
@@ -181,35 +180,38 @@ impl WsStream {
             // TimedOut instead of hanging poll() indefinitely.
             let frame_deadline = Instant::now() + frame_budget;
             let fin_op = b0[0];
+            let fin = fin_op & 0x80 != 0;
             let opcode = fin_op & 0x0f;
+            let is_control = (opcode & 0x08) != 0;
             let mut b1 = [0u8; 1];
             self.read_exact_until(&mut b1, frame_deadline)?;
             let masked = b1[0] & 0x80 != 0;
+            if masked {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "RFC 6455 §5.1 forbids masked server-to-client frames",
+                ));
+            }
             let len = self.read_len((b1[0] & 0x7f) as usize, frame_deadline)?;
+            if is_control && (!fin || len > 125) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "RFC 6455 §5.5 requires control frames to have FIN=1 and len <= 125",
+                ));
+            }
             if len > MAX_FRAME {
                 return Err(io::Error::new(ErrorKind::InvalidData, "frame too large"));
             }
-            let mask = if masked {
-                let mut m = [0u8; 4];
-                self.read_exact_until(&mut m, frame_deadline)?;
-                Some(m)
-            } else {
-                None
-            };
-            let mut payload = vec![0u8; len];
-            self.read_exact_until(&mut payload, frame_deadline)?;
-            if let Some(m) = mask {
-                for (i, byte) in payload.iter_mut().enumerate() {
-                    *byte ^= m[i & 3];
-                }
+            // Incremental chunked allocation prevents a stalled peer from pinning MAX_FRAME upfront.
+            let mut payload = Vec::with_capacity(len.min(64 * 1024));
+            let mut remaining = len;
+            let mut scratch = [0u8; 8192];
+            while remaining > 0 {
+                let want = remaining.min(scratch.len());
+                self.read_exact_until(&mut scratch[..want], frame_deadline)?;
+                payload.extend_from_slice(&scratch[..want]);
+                remaining -= want;
             }
-            // RFC 6455 fragmentation. A message is FIN=1 in ONE frame, or a FIN=0 data frame
-            // followed by continuation frames (opcode 0x0) with FIN=1 on the last. OBS fragments
-            // large payloads (a big scene list), so ignoring the FIN bit meant returning the first
-            // fragment AS IF it were the whole message — truncated JSON handed to the parser — and
-            // silently DROPPING every continuation frame. Control frames (ping/pong/close) may be
-            // interleaved between fragments and must not disturb the partial message.
-            let fin = fin_op & 0x80 != 0;
             match opcode {
                 0x1 | 0x0 => {
                     if opcode == 0x1 && !self.partial.is_empty() {
@@ -273,9 +275,8 @@ impl WsStream {
                 0x9 => {
                     // ping → pong (echo payload). Then loop for the next frame. Deliberately does
                     // NOT touch `partial`: a control frame between fragments is legal.
-                    self.mask_seed =
-                        self.mask_seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                    let pong = encode_frame(0xA, &payload, (self.mask_seed >> 16) as u32);
+                    let mask = os_random_u32(self.mask_seed);
+                    let pong = encode_frame(0xA, &payload, mask);
                     self.sock.write_all(&pong)?;
                 }
                 // pong (0xA) and anything reserved — obs sends none of these meaningfully.
@@ -311,12 +312,21 @@ impl WsStream {
             126 => {
                 let mut b = [0u8; 2];
                 self.read_exact_until(&mut b, deadline)?;
-                Ok(u16::from_be_bytes(b) as usize)
+                let v = u16::from_be_bytes(b) as usize;
+                if v < 126 {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "non-minimal ws 16-bit length"));
+                }
+                Ok(v)
             }
             127 => {
                 let mut b = [0u8; 8];
                 self.read_exact_until(&mut b, deadline)?;
-                decode_len64(u64::from_be_bytes(b))
+                let raw = u64::from_be_bytes(b);
+                let len = decode_len64(raw)?;
+                if u16::try_from(raw).is_ok() {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "non-minimal ws 64-bit length"));
+                }
+                Ok(len)
             }
             n => Ok(n),
         }
@@ -345,24 +355,24 @@ fn os_random_16(fallback_seed: u64) -> [u8; 16] {
         #[link(name = "bcrypt")]
         extern "system" {
             fn BCryptGenRandom(
-                algorithm: *mut std::ffi::c_void,
-                buffer: *mut u8,
-                len: u32,
-                flags: u32,
+                h_algorithm: *mut core::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
             ) -> i32;
         }
         const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
         // SAFETY: `out` is a writable 16-byte stack buffer; null algorithm selects the OS default
         // CSPRNG when BCRYPT_USE_SYSTEM_PREFERRED_RNG is set.
-        if unsafe {
+        let status = unsafe {
             BCryptGenRandom(
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
                 out.as_mut_ptr(),
                 out.len() as u32,
                 BCRYPT_USE_SYSTEM_PREFERRED_RNG,
             )
-        } == 0
-        {
+        };
+        if status == 0 {
             return out;
         }
     }
@@ -371,6 +381,11 @@ fn os_random_16(fallback_seed: u64) -> [u8; 16] {
     out[..8].copy_from_slice(&s1.to_le_bytes());
     out[8..16].copy_from_slice(&s2.to_le_bytes());
     out
+}
+
+fn os_random_u32(fallback_seed: u64) -> u32 {
+    let bytes = os_random_16(fallback_seed);
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
 fn encode_text_frame(payload: &[u8], mask: u32) -> Vec<u8> {

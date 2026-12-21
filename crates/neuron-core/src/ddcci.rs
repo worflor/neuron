@@ -191,6 +191,279 @@ pub fn parse_vcp_reply(buf: &[u8]) -> Option<VcpReply> {
     })
 }
 
+/// Parse the `vcp(...)` section of an MCCS capabilities string into supported VCP feature codes.
+/// Example: `"(prot(monitor)type(LCD)vcp(02 04 10 12 60(0F 11 12 1B) 62 8D D6(01 04 05)))"`
+#[must_use]
+pub fn parse_capabilities_vcp_codes(caps: &str) -> Vec<u8> {
+    let raw = caps.as_bytes();
+    let mut start_idx = None;
+    for i in 0..raw.len().saturating_sub(3) {
+        let boundary_ok = i == 0 || matches!(raw[i - 1], b'(' | b')' | b' ' | b'\t' | b'\r' | b'\n');
+        if boundary_ok && raw[i..i + 4].eq_ignore_ascii_case(b"vcp(") {
+            start_idx = Some(i + 4);
+            break;
+        }
+    }
+    let Some(start) = start_idx else {
+        return Vec::new();
+    };
+    let bytes = &raw[start..];
+    let mut depth = 1usize;
+    let mut codes = Vec::new();
+    let mut tok = String::new();
+    let flush_tok = |tok: &mut String, codes: &mut Vec<u8>| {
+        if !tok.is_empty() {
+            if tok.len() <= 2 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if let Ok(code) = u8::from_str_radix(tok, 16) {
+                    if !codes.contains(&code) {
+                        codes.push(code);
+                    }
+                }
+            }
+            tok.clear();
+        }
+    };
+    for &b in bytes {
+        match b {
+            b'(' => {
+                if depth == 1 {
+                    flush_tok(&mut tok, &mut codes);
+                }
+                depth += 1;
+            }
+            b')' => {
+                if depth == 1 {
+                    flush_tok(&mut tok, &mut codes);
+                }
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+            c if c.is_ascii_whitespace() => {
+                if depth == 1 {
+                    flush_tok(&mut tok, &mut codes);
+                }
+            }
+            c => {
+                if depth == 1 {
+                    tok.push(c as char);
+                }
+            }
+        }
+    }
+    codes
+}
+
+/// Windows native DXVA2 (`dxva2.dll`) DDC/CI transport with serialized access and RAII
+/// `DestroyPhysicalMonitor` ownership. Zero kernel drivers required.
+#[cfg(target_os = "windows")]
+pub struct WindowsDxva2DdcTransport {
+    // Serializes concurrent I2C/AUX transactions on the same physical monitor handle.
+    handle: std::sync::Mutex<usize>,
+    owned: bool,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct PhysicalMonitorW {
+    h_physical_monitor: *mut core::ffi::c_void,
+    sz_physical_monitor_description: [u16; 128],
+}
+
+#[cfg(all(target_os = "windows", target_pointer_width = "64"))]
+const _: () = assert!(
+    core::mem::size_of::<PhysicalMonitorW>() == 264
+        && core::mem::align_of::<PhysicalMonitorW>() == 8
+);
+#[cfg(all(target_os = "windows", target_pointer_width = "32"))]
+const _: () = assert!(
+    core::mem::size_of::<PhysicalMonitorW>() == 260
+        && core::mem::align_of::<PhysicalMonitorW>() == 4
+);
+
+#[cfg(target_os = "windows")]
+#[link(name = "dxva2")]
+extern "system" {
+    fn GetNumberOfPhysicalMonitorsFromHMONITOR(
+        h_monitor: *mut core::ffi::c_void,
+        pdw_number_of_physical_monitors: *mut u32,
+    ) -> i32;
+    fn GetPhysicalMonitorsFromHMONITOR(
+        h_monitor: *mut core::ffi::c_void,
+        dw_physical_monitor_array_size: u32,
+        p_physical_monitor_array: *mut PhysicalMonitorW,
+    ) -> i32;
+    fn DestroyPhysicalMonitor(h_monitor: *mut core::ffi::c_void) -> i32;
+    fn GetVCPFeatureAndVCPFeatureReply(
+        h_monitor: *mut core::ffi::c_void,
+        b_vcp_code: u8,
+        pvct: *mut u32,
+        pdw_current_value: *mut u32,
+        pdw_maximum_value: *mut u32,
+    ) -> i32;
+    fn SetVCPFeature(
+        h_monitor: *mut core::ffi::c_void,
+        b_vcp_code: u8,
+        dw_new_value: u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "user32")]
+extern "system" {
+    fn EnumDisplayMonitors(
+        hdc: *mut core::ffi::c_void,
+        lprc_clip: *const core::ffi::c_void,
+        lpfn_enum: unsafe extern "system" fn(
+            *mut core::ffi::c_void,
+            *mut core::ffi::c_void,
+            *mut core::ffi::c_void,
+            isize,
+        ) -> i32,
+        dw_data: isize,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsDxva2DdcTransport {
+    /// Wrap a non-null Windows physical monitor `HANDLE`. When `owned` is true, `Drop` calls
+    /// `DestroyPhysicalMonitor` automatically.
+    ///
+    /// # Safety
+    /// Caller must ensure `hmonitor` is a valid physical monitor handle returned by DXVA2.
+    pub unsafe fn from_raw_handle(hmonitor: *mut core::ffi::c_void, owned: bool) -> Result<Self> {
+        ensure!(!hmonitor.is_null(), "DXVA2 physical monitor handle is null");
+        Ok(Self {
+            handle: std::sync::Mutex::new(hmonitor as usize),
+            owned,
+        })
+    }
+
+    /// Enumerate all attached Windows physical monitors via `EnumDisplayMonitors` +
+    /// `GetPhysicalMonitorsFromHMONITOR`, returning owned `(description, DdcMonitorBackend)` pairs.
+    #[must_use]
+    pub fn enumerate_backends() -> Vec<DdcMonitorBackend> {
+        unsafe extern "system" fn enum_cb(
+            hmon: *mut core::ffi::c_void,
+            _hdc: *mut core::ffi::c_void,
+            _rect: *mut core::ffi::c_void,
+            lparam: isize,
+        ) -> i32 {
+            // SAFETY: `lparam` points to the stack-owned `Vec<*mut c_void>` in `enumerate_backends`.
+            let list = unsafe { &mut *(lparam as *mut Vec<*mut core::ffi::c_void>) };
+            if !hmon.is_null() {
+                list.push(hmon);
+            }
+            1
+        }
+        let mut hmons: Vec<*mut core::ffi::c_void> = Vec::new();
+        // SAFETY: `enum_cb` only pushes non-null `HMONITOR` values into `hmons` synchronously.
+        let _ = unsafe {
+            EnumDisplayMonitors(
+                core::ptr::null_mut(),
+                core::ptr::null(),
+                enum_cb,
+                (&mut hmons as *mut Vec<*mut core::ffi::c_void>) as isize,
+            )
+        };
+        let mut out = Vec::new();
+        for hmon in hmons {
+            let mut count: u32 = 0;
+            // SAFETY: `hmon` came from `EnumDisplayMonitors` and `count` is a valid local.
+            if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count) } == 0 || count == 0 {
+                continue;
+            }
+            let mut arr: Vec<PhysicalMonitorW> = (0..count.min(16))
+                .map(|_| PhysicalMonitorW {
+                    h_physical_monitor: core::ptr::null_mut(),
+                    sz_physical_monitor_description: [0u16; 128],
+                })
+                .collect();
+            // SAFETY: `arr` has length `arr.len() as u32` matching the requested count.
+            if unsafe { GetPhysicalMonitorsFromHMONITOR(hmon, arr.len() as u32, arr.as_mut_ptr()) } == 0 {
+                continue;
+            }
+            for pm in arr {
+                let end = pm
+                    .sz_physical_monitor_description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(pm.sz_physical_monitor_description.len());
+                let desc = String::from_utf16_lossy(&pm.sz_physical_monitor_description[..end]);
+                // SAFETY: `pm.h_physical_monitor` was just allocated by `GetPhysicalMonitorsFromHMONITOR`.
+                if let Ok(t) = unsafe { Self::from_raw_handle(pm.h_physical_monitor, true) } {
+                    let name = if desc.trim().is_empty() {
+                        "Windows Physical Monitor".to_string()
+                    } else {
+                        desc
+                    };
+                    out.push(DdcMonitorBackend::new(name, Box::new(t)));
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsDxva2DdcTransport {
+    fn drop(&mut self) {
+        if self.owned {
+            let h = *self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if h != 0 {
+                // SAFETY: `h` is an owned DXVA2 physical monitor handle being destroyed exactly once.
+                let _ = unsafe { DestroyPhysicalMonitor(h as *mut core::ffi::c_void) };
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl DdcTransport for WindowsDxva2DdcTransport {
+    fn get_vcp(&self, vcp: u8) -> Result<VcpReply> {
+        let h = *self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut vct: u32 = 0;
+        let mut cur: u32 = 0;
+        let mut max: u32 = 0;
+        // SAFETY: `h` is a serialized, non-null DXVA2 physical monitor handle and outputs are locals.
+        let ok = unsafe {
+            GetVCPFeatureAndVCPFeatureReply(
+                h as *mut core::ffi::c_void,
+                vcp,
+                &mut vct,
+                &mut cur,
+                &mut max,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(VcpReply {
+            vcp,
+            vcp_type: (vct & 0xFF) as u8,
+            max: max.min(u32::from(u16::MAX)) as u16,
+            current: cur.min(u32::from(u16::MAX)) as u16,
+        })
+    }
+
+    fn set_vcp(&self, vcp: u8, value: u16) -> Result<()> {
+        let h = *self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: `h` is a serialized, non-null DXVA2 physical monitor handle.
+        let ok = unsafe {
+            SetVCPFeature(
+                h as *mut core::ffi::c_void,
+                vcp,
+                u32::from(value),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+}
+
 /// Platform-agnostic DDC/CI I2C / DXVA2 transport seam.
 pub trait DdcTransport: Send + Sync {
     fn get_vcp(&self, vcp: u8) -> Result<VcpReply>;
@@ -257,9 +530,20 @@ impl DdcTransport for LinuxI2cDdcTransport {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let req = build_set_vcp(vcp, value);
-        f.write_all(&req)?;
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        Ok(())
+        let mut last_err = None;
+        for _ in 0..3 {
+            match f.write_all(&req) {
+                Ok(()) => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    return Ok(());
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+        Err(last_err.map_or_else(|| anyhow::anyhow!("DDC/CI Set VCP {vcp:#04x} failed"), Into::into))
     }
 }
 
@@ -300,6 +584,21 @@ impl DdcMonitorBackend {
         let raw = ((u32::from(p) * u32::from(cur.max) + 50) / 100) as u16;
         self.transport.set_vcp(VCP_AUDIO_VOLUME, raw)?;
         Ok(p)
+    }
+
+    /// Set monitor contrast (`0..=100%`, VCP `0x12`), scaled against the panel's reported `max`.
+    pub fn set_contrast_percent(&self, percent: u8) -> Result<u8> {
+        let p = percent.min(100);
+        let cur = self.transport.get_vcp(VCP_CONTRAST)?;
+        ensure!(cur.max > 0, "monitor reported max contrast 0");
+        let raw = ((u32::from(p) * u32::from(cur.max) + 50) / 100) as u16;
+        self.transport.set_vcp(VCP_CONTRAST, raw)?;
+        Ok(p)
+    }
+
+    /// Set monitor speaker mute state (VCP `0x8D`: `1` = mute, `2` = unmute per MCCS 2.2a).
+    pub fn set_mute(&self, muted: bool) -> Result<()> {
+        self.transport.set_vcp(VCP_AUDIO_MUTE, if muted { 0x01 } else { 0x02 })
     }
 
     /// Set monitor power mode (VCP `0xD6`: On / Standby / Off).
@@ -360,5 +659,15 @@ mod tests {
         // Corrupted checksum must be rejected.
         reply[10] ^= 0x01;
         assert_eq!(parse_vcp_reply(&reply), None);
+    }
+
+    #[test]
+    fn parses_mccs_capabilities_vcp_codes() {
+        let caps = "(prot(monitor)type(LCD)vcp(02 04 10 12 60(0F 11 12 1B) 62 8D D6(01 04 05) DF))";
+        let codes = parse_capabilities_vcp_codes(caps);
+        assert_eq!(codes, vec![0x02, 0x04, 0x10, 0x12, 0x60, 0x62, 0x8D, 0xD6, 0xDF]);
+        // Must not match `myvcp(` or accept `+10`.
+        assert!(parse_capabilities_vcp_codes("(myvcp(10 12))").is_empty());
+        assert_eq!(parse_capabilities_vcp_codes("(vcp(+10 12))"), vec![0x12]);
     }
 }

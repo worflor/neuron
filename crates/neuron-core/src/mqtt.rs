@@ -104,6 +104,9 @@ pub fn decode_varint(buf: &[u8]) -> Result<(usize, usize)> {
         if i >= 4 {
             bail!("malformed mqtt variable length integer (>4 bytes)");
         }
+        if i > 0 && b == 0 {
+            bail!("overlong non-canonical mqtt variable length integer");
+        }
         value += ((b & 0x7F) as usize) * multiplier;
         if (b & 0x80) == 0 {
             return Ok((value, i + 1));
@@ -114,6 +117,9 @@ pub fn decode_varint(buf: &[u8]) -> Result<(usize, usize)> {
 }
 
 fn push_mqtt_str(out: &mut Vec<u8>, s: &str) -> Result<()> {
+    if s.as_bytes().contains(&0) {
+        bail!("mqtt string must not contain embedded NUL (MQTT 3.1.1 §1.5.3)");
+    }
     if s.len() > u16::MAX as usize {
         bail!("mqtt string exceeds 65535 bytes");
     }
@@ -213,6 +219,9 @@ pub const fn encode_puback(packet_id: u16) -> [u8; 4] {
 
 /// Encode an MQTT 3.1.1 `SUBSCRIBE` packet for one topic filter.
 pub fn encode_subscribe(packet_id: u16, topic_filter: &str, qos: MqttQos) -> Result<Vec<u8>> {
+    if topic_filter.is_empty() {
+        bail!("empty mqtt subscribe topic filter");
+    }
     let mut body = Vec::with_capacity(topic_filter.len() + 5);
     body.extend_from_slice(&packet_id.to_be_bytes());
     push_mqtt_str(&mut body, topic_filter)?;
@@ -321,6 +330,7 @@ pub fn ha_discovery_topic(component: &str, node_id: &str, object_id: &str) -> St
 pub struct MqttClient {
     stream: TcpStream,
     next_packet_id: u16,
+    pending_publishes: std::collections::VecDeque<MqttPacket>,
 }
 
 impl MqttClient {
@@ -343,6 +353,7 @@ impl MqttClient {
         let mut client = Self {
             stream,
             next_packet_id: 1,
+            pending_publishes: std::collections::VecDeque::new(),
         };
         match client.read_packet()? {
             MqttPacket::ConnAck {
@@ -366,11 +377,31 @@ impl MqttClient {
         Ok(())
     }
 
+    fn read_until_control(&mut self) -> Result<MqttPacket> {
+        for _ in 0..64 {
+            let pkt = self.read_packet_raw()?;
+            if matches!(pkt, MqttPacket::Publish { .. }) {
+                if self.pending_publishes.len() >= 64 {
+                    bail!("mqtt pending_publishes queue full (64); refusing to silently drop PUBLISH");
+                }
+                self.pending_publishes.push_back(pkt);
+                continue;
+            }
+            return Ok(pkt);
+        }
+        bail!("mqtt broker flooded 64 inbound PUBLISH frames before ack")
+    }
+
+    /// Pop any inbound `PUBLISH` packet queued while awaiting a control ack.
+    pub fn pop_pending_publish(&mut self) -> Option<MqttPacket> {
+        self.pending_publishes.pop_front()
+    }
+
     pub fn publish_qos1(&mut self, topic: &str, payload: &[u8], retain: bool) -> Result<u16> {
         let pid = self.alloc_packet_id();
         let pkt = encode_publish(topic, payload, MqttQos::AtLeastOnce, retain, Some(pid))?;
         self.stream.write_all(&pkt)?;
-        match self.read_packet()? {
+        match self.read_until_control()? {
             MqttPacket::PubAck { packet_id } if packet_id == pid => Ok(pid),
             other => bail!("expected mqtt PUBACK({pid}), got {other:?}"),
         }
@@ -380,7 +411,7 @@ impl MqttClient {
         let pid = self.alloc_packet_id();
         let pkt = encode_subscribe(pid, topic_filter, qos)?;
         self.stream.write_all(&pkt)?;
-        match self.read_packet()? {
+        match self.read_until_control()? {
             MqttPacket::SubAck {
                 packet_id,
                 return_codes,
@@ -391,7 +422,7 @@ impl MqttClient {
 
     pub fn ping(&mut self) -> Result<()> {
         self.stream.write_all(&MQTT_PINGREQ_PACKET)?;
-        match self.read_packet()? {
+        match self.read_until_control()? {
             MqttPacket::PingResp => Ok(()),
             other => bail!("expected mqtt PINGRESP, got {other:?}"),
         }
@@ -404,6 +435,13 @@ impl MqttClient {
 
     /// Read and decode the next complete MQTT 3.1.1 packet from the TCP stream.
     pub fn read_packet(&mut self) -> Result<MqttPacket> {
+        if let Some(pkt) = self.pending_publishes.pop_front() {
+            return Ok(pkt);
+        }
+        self.read_packet_raw()
+    }
+
+    fn read_packet_raw(&mut self) -> Result<MqttPacket> {
         let mut fixed = [0u8; 1];
         self.stream.read_exact(&mut fixed)?;
 

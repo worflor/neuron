@@ -176,6 +176,100 @@ pub const fn encode_radio_panel(
     ]
 }
 
+
+/// Windows/hidapi-safe 2-byte Switch Panel LED report (leading `0x00` Report ID).
+#[must_use]
+pub const fn encode_switch_panel_leds_hid(
+    nose: GearLedColor,
+    left: GearLedColor,
+    right: GearLedColor,
+) -> [u8; 2] {
+    let [mask] = encode_switch_panel_leds(nose, left, right);
+    [0x00, mask]
+}
+
+/// Windows/hidapi-safe 13-byte Multi Panel LCD report (leading `0x00` Report ID).
+#[must_use]
+pub const fn encode_multi_panel_hid(top_5: [u8; 5], bottom_5: [u8; 5], button_leds: u8) -> [u8; 13] {
+    let p = encode_multi_panel(top_5, bottom_5, button_leds);
+    [0x00, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11]]
+}
+
+/// Windows/hidapi-safe 23-byte Radio Panel LCD report (leading `0x00` Report ID + 2 trailing zeros).
+#[must_use]
+pub const fn encode_radio_panel_hid(
+    top_left: [u8; 5],
+    top_right: [u8; 5],
+    bottom_left: [u8; 5],
+    bottom_right: [u8; 5],
+) -> [u8; 23] {
+    let p = encode_radio_panel(top_left, top_right, bottom_left, bottom_right);
+    let mut out = [0u8; 23];
+    let mut i = 0;
+    while i < 22 {
+        out[i + 1] = p[i];
+        i += 1;
+    }
+    out
+}
+
+
+/// Live [`crate::facet::CapabilityBackend`] for Saitek/Logitech Pro Flight Panels.
+///
+/// Real Pro Flight Switch (`0x0D67`), Multi (`0x0D06`), and Radio (`0x0D05`) panels expect
+/// LED and 7-segment LCD updates via **HID Feature Reports** (`set_feature`), NOT Output reports.
+pub struct FlightPanelBackend {
+    pub model: FlightPanelModel,
+    pub name: Option<String>,
+    transport: Box<dyn crate::transport::Transport>,
+}
+
+impl FlightPanelBackend {
+    #[must_use]
+    pub fn new(
+        model: FlightPanelModel,
+        name: Option<String>,
+        transport: Box<dyn crate::transport::Transport>,
+    ) -> Self {
+        Self { model, name, transport }
+    }
+
+    /// Update the Pro Flight Switch Panel landing-gear LEDs via HID Feature Report.
+    pub fn set_switch_leds(&self, nose: GearLedColor, left: GearLedColor, right: GearLedColor) -> anyhow::Result<()> {
+        let pkt = encode_switch_panel_leds_hid(nose, left, right);
+        self.transport.set_feature(&pkt)
+    }
+
+    /// Update the Pro Flight Multi Panel 7-segment LCD & autopilot LEDs via HID Feature Report.
+    pub fn set_multi_panel(&self, upper: [u8; 5], lower: [u8; 5], led_mask: u8) -> anyhow::Result<()> {
+        let pkt = encode_multi_panel_hid(upper, lower, led_mask);
+        self.transport.set_feature(&pkt)
+    }
+
+    /// Update the Pro Flight Radio Panel 4×5-digit 7-segment LCDs via HID Feature Report.
+    pub fn set_radio_panel(
+        &self,
+        upper_active: [u8; 5],
+        upper_standby: [u8; 5],
+        lower_active: [u8; 5],
+        lower_standby: [u8; 5],
+    ) -> anyhow::Result<()> {
+        let pkt = encode_radio_panel_hid(upper_active, upper_standby, lower_active, lower_standby);
+        self.transport.set_feature(&pkt)
+    }
+}
+
+impl crate::facet::CapabilityBackend for FlightPanelBackend {
+    fn describe(&self) -> crate::facet::HardwareDescriptor {
+        crate::facet::HardwareDescriptor {
+            dialect: "flight-panel",
+            name: self.name.clone(),
+            capabilities: vec!["flight-panel-input", "flight-panel-display"],
+            zones: Vec::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

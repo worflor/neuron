@@ -343,7 +343,7 @@ impl BragiBackend {
 
     fn read_prop_once(&self, prop_id: u8) -> Option<u32> {
         let req = build_bragi_get_prop(self.report_id, self.target, prop_id);
-        let wire = if self.report_id == 0 { &req[..] } else { &req[..64] };
+        let wire = &req[..];
         self.transport.write_output(wire).ok()?;
         let mut buf = [0u8; 65];
         let n = self.transport.read_input(&mut buf, 120).ok()?;
@@ -389,10 +389,11 @@ impl CapabilityBackend for BragiBackend {
 pub const VID_STEELSERIES: u16 = 0x1038;
 pub const STEELSERIES_USAGE_PAGE: u16 = 0xFFC0;
 
-/// Build a 64-byte SteelSeries Aerox/Prime battery query (`0xD2` wireless, `0x92` wired).
+/// Build a 65-byte Windows/Linux HID SteelSeries Aerox/Prime battery query (leading `0x00`
+/// Report ID + 64-byte payload: `0xD2` wireless, `0x92` wired).
 #[must_use]
-pub const fn build_steelseries_aerox_battery_req(wireless: bool) -> [u8; 64] {
-    let mut pkt = [0u8; 64];
+pub const fn build_steelseries_aerox_battery_req(wireless: bool) -> [u8; 65] {
+    let mut pkt = [0u8; 65];
     pkt[0] = 0x00;
     pkt[1] = if wireless { 0xD2 } else { 0x92 };
     pkt
@@ -402,6 +403,7 @@ pub const fn build_steelseries_aerox_battery_req(wireless: bool) -> [u8; 64] {
 /// bit 7 = charging, bits 0..6 = `1..=21` step (`(v - 1) * 5%`, with `0x7F` = 100%).
 #[must_use]
 pub fn parse_steelseries_aerox_battery(frame: &[u8]) -> Option<BatteryInfo> {
+    let frame = crate::transport::hid_schema::strip_leading_zero_report_id(frame);
     if frame.len() < 2 || (frame[0] != 0xD2 && frame[0] != 0x92) {
         return None;
     }
@@ -441,6 +443,100 @@ pub const fn build_steelseries_rival110_polling(hz: u16) -> Option<[u8; 32]> {
     pkt[1] = 0x00;
     pkt[2] = code;
     Some(pkt)
+}
+
+
+/// Build a 33-byte Windows-ready (`0x00` Report ID prefixed) SteelSeries Rival 110/106
+/// polling-rate Output packet (`1000/500/250/125 Hz`).
+#[must_use]
+pub const fn build_steelseries_rival110_polling_hid(hz: u16) -> Option<[u8; 33]> {
+    let Some(raw) = build_steelseries_rival110_polling(hz) else {
+        return None;
+    };
+    let mut pkt = [0u8; 33];
+    let mut i = 0;
+    while i < 32 {
+        pkt[i + 1] = raw[i];
+        i += 1;
+    }
+    Some(pkt)
+}
+
+/// Live [`CapabilityBackend`] for CH57x/WCH budget programmable macro pads.
+pub struct Ch57xMacroPadBackend {
+    pub name: Option<String>,
+    transport: Box<dyn Transport>,
+}
+
+impl Ch57xMacroPadBackend {
+    #[must_use]
+    pub fn new(name: Option<String>, transport: Box<dyn Transport>) -> Self {
+        Self { name, transport }
+    }
+
+    /// Program a key/knob binding on the CH57x pad and commit to flash.
+    pub fn program_key(&self, slot: u8, layer: u8, steps: &[(u8, u8)]) -> anyhow::Result<()> {
+        let pkt = build_ch57x_key_record(slot, layer, steps);
+        self.transport.write_output(&pkt)?;
+        for commit in build_ch57x_commit() {
+            self.transport.write_output(&commit)?;
+        }
+        Ok(())
+    }
+
+    /// Set the CH57x pad onboard LED mode & color and commit.
+    pub fn set_led_mode(&self, layer: u8, color: Ch57xLedColor, mode: Ch57xLedMode) -> anyhow::Result<()> {
+        let pkt = build_ch57x_led_record(layer, color, mode);
+        self.transport.write_output(&pkt)?;
+        for commit in build_ch57x_commit() {
+            self.transport.write_output(&commit)?;
+        }
+        Ok(())
+    }
+}
+
+impl CapabilityBackend for Ch57xMacroPadBackend {
+    fn describe(&self) -> HardwareDescriptor {
+        HardwareDescriptor {
+            dialect: "ch57x-macropad",
+            name: self.name.clone(),
+            capabilities: vec!["hid-macro-pad"],
+            zones: Vec::new(),
+        }
+    }
+}
+
+/// Live [`CapabilityBackend`] for SteelSeries Aerox/Prime/Rival HID peripherals.
+pub struct SteelSeriesBackend {
+    pub name: Option<String>,
+    pub wireless: bool,
+    transport: Box<dyn Transport>,
+}
+
+impl SteelSeriesBackend {
+    #[must_use]
+    pub fn new(name: Option<String>, wireless: bool, transport: Box<dyn Transport>) -> Self {
+        Self { name, wireless, transport }
+    }
+}
+
+impl CapabilityBackend for SteelSeriesBackend {
+    fn describe(&self) -> HardwareDescriptor {
+        HardwareDescriptor {
+            dialect: "steelseries",
+            name: self.name.clone(),
+            capabilities: vec!["battery"],
+            zones: Vec::new(),
+        }
+    }
+
+    fn read_battery(&self) -> Option<BatteryInfo> {
+        let req = build_steelseries_aerox_battery_req(self.wireless);
+        self.transport.write_output(&req).ok()?;
+        let mut buf = [0u8; 65];
+        let n = self.transport.read_input(&mut buf, 120).ok()?;
+        parse_steelseries_aerox_battery(&buf[..n])
+    }
 }
 
 #[cfg(test)]

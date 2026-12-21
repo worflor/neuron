@@ -584,6 +584,147 @@ impl WorkplacePolicy {
             })
         }
     }
+
+    pub fn enforce_signed_bundle(&self, signature_verified: bool) -> Result<(), PolicyDenial> {
+        if !self.require_signed_bundles || signature_verified {
+            Ok(())
+        } else {
+            Err(PolicyDenial {
+                boundary: "signed-bundle",
+                reason: "unsigned or unverified bundle rejected by workplace policy",
+                vid: None,
+            })
+        }
+    }
+}
+
+/// Maximum size of a policy file read by [`verify_linux_policy_file_acl`] (64 KiB).
+pub const MAX_POLICY_FILE_BYTES: u64 = 64 * 1024;
+
+/// Layered authority model: `P_effective = P_organization ∩ P_user ∩ P_session`.
+///
+/// Each authority owns its own layer. Lower-privilege layers (`user`, `session`) can further
+/// restrict permissions but can never expand `organization` permissions, while trusted IT updates
+/// to `organization` can legitimately relax restrictions without restarting the process.
+#[derive(Debug, Clone, Default)]
+pub struct LayeredWorkplacePolicy {
+    pub organization: WorkplacePolicy,
+    pub user: WorkplacePolicy,
+    pub session: WorkplacePolicy,
+}
+
+impl LayeredWorkplacePolicy {
+    #[must_use]
+    pub fn effective(&self) -> WorkplacePolicy {
+        self.organization
+            .intersect(&self.user)
+            .intersect(&self.session)
+    }
+}
+
+static LAYERED_POLICY: std::sync::OnceLock<std::sync::RwLock<LayeredWorkplacePolicy>> =
+    std::sync::OnceLock::new();
+
+fn policy_lock() -> &'static std::sync::RwLock<LayeredWorkplacePolicy> {
+    LAYERED_POLICY.get_or_init(|| std::sync::RwLock::new(LayeredWorkplacePolicy::default()))
+}
+
+/// Read the effective runtime [`WorkplacePolicy`] (`organization ∩ user ∩ session`).
+#[must_use]
+pub fn active_workplace_policy() -> WorkplacePolicy {
+    policy_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .effective()
+}
+
+/// Update the trusted IT/organization policy layer (e.g. from root-owned `/etc/neuron/policy.toml`
+/// or `HKLM\SOFTWARE\Policies\WofloLabs\Neuron`). Can legitimately tighten or relax org rules
+/// without a restart, while user/session restrictions remain intersected.
+pub fn set_organization_workplace_policy(policy: WorkplacePolicy) {
+    let mut guard = policy_lock().write().unwrap_or_else(|e| e.into_inner());
+    guard.organization = policy;
+}
+
+/// Update the user policy layer. Can never expand permissions beyond `organization`.
+pub fn set_user_workplace_policy(policy: WorkplacePolicy) {
+    let mut guard = policy_lock().write().unwrap_or_else(|e| e.into_inner());
+    guard.user = policy;
+}
+
+/// Update the ephemeral session policy layer. Can never expand permissions beyond
+/// `organization ∩ user`.
+pub fn set_session_workplace_policy(policy: WorkplacePolicy) {
+    let mut guard = policy_lock().write().unwrap_or_else(|e| e.into_inner());
+    guard.session = policy;
+}
+
+/// Convenience setter for untrusted/user-layer updates; routes to [`set_user_workplace_policy`]
+/// so calling this with `WorkplacePolicy::default()` can NEVER weaken an installed IT
+/// `organization` policy.
+pub fn set_active_workplace_policy(policy: WorkplacePolicy) {
+    set_user_workplace_policy(policy);
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn reset_workplace_policy_for_tests() {
+    let mut guard = policy_lock().write().unwrap_or_else(|e| e.into_inner());
+    *guard = LayeredWorkplacePolicy::default();
+}
+
+/// Verify Linux read-only IT policy file ownership & permissions (`/etc/neuron/policy.toml`):
+/// parent directory and file must be owned by root (`uid == 0`), opened `libc::O_NOFOLLOW`,
+/// with no group/world write (`mode & 0o022 == 0`), and bounded to [`MAX_POLICY_FILE_BYTES`].
+#[cfg(target_os = "linux")]
+pub fn verify_linux_policy_file_acl(path: &std::path::Path) -> anyhow::Result<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let pmeta = std::fs::symlink_metadata(parent)?;
+            if !pmeta.is_dir() {
+                anyhow::bail!("policy parent path is not a directory");
+            }
+            if pmeta.uid() != 0 {
+                anyhow::bail!("policy parent dir is not owned by root (uid={})", pmeta.uid());
+            }
+            if (pmeta.mode() & 0o022) != 0 {
+                anyhow::bail!(
+                    "policy parent dir is group- or world-writable (mode={:o})",
+                    pmeta.mode() & 0o777
+                );
+            }
+        }
+    }
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        anyhow::bail!("policy path is not a regular file");
+    }
+    if meta.uid() != 0 {
+        anyhow::bail!("policy file is not owned by root (uid={})", meta.uid());
+    }
+    if (meta.mode() & 0o022) != 0 {
+        anyhow::bail!("policy file is group- or world-writable (mode={:o})", meta.mode() & 0o777);
+    }
+    if meta.len() > MAX_POLICY_FILE_BYTES {
+        anyhow::bail!(
+            "policy file exceeds max size ({} > {MAX_POLICY_FILE_BYTES})",
+            meta.len()
+        );
+    }
+    let mut content = String::new();
+    file.take(MAX_POLICY_FILE_BYTES + 1).read_to_string(&mut content)?;
+    if content.len() as u64 > MAX_POLICY_FILE_BYTES {
+        anyhow::bail!("policy file content exceeds max size ({MAX_POLICY_FILE_BYTES})");
+    }
+    Ok(content)
 }
 
 #[cfg(test)]
@@ -653,5 +794,31 @@ mod tests {
         );
         assert!(!acc.desk_surface.pulse);
         assert_eq!(acc.room_busylight.r, 107); // 213 * 50% rounded
+    }
+
+    #[test]
+    fn layered_policy_prevents_user_expansion_but_allows_it_relaxation() {
+        let mut org = WorkplacePolicy::enterprise_restricted();
+        org.allow_lighting = false;
+        org.vid_policy = VidPolicy::AllowList(vec![0x046D]);
+        let mut layered = LayeredWorkplacePolicy {
+            organization: org.clone(),
+            user: WorkplacePolicy::default(), // user tries to allow everything
+            session: WorkplacePolicy::default(),
+        };
+        let eff = layered.effective();
+        assert!(!eff.allow_lighting, "user layer must never expand org lighting ban");
+        assert!(eff.permits_vid(0x046D));
+        assert!(!eff.permits_vid(0x1532));
+
+        // User further restricts session; effective is tighter.
+        layered.session.allow_hardware_writes = false;
+        assert!(!layered.effective().allow_hardware_writes);
+
+        // IT legitimately relaxes lighting without restart; session restriction still holds.
+        org.allow_lighting = true;
+        layered.organization = org;
+        assert!(layered.effective().allow_lighting);
+        assert!(!layered.effective().allow_hardware_writes);
     }
 }

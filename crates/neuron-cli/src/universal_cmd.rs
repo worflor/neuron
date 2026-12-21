@@ -53,6 +53,8 @@ struct UniversalDeviceRow {
     hints: Vec<String>,
     capabilities: Vec<&'static str>,
     capabilities_state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feature_report_bytes: Option<u16>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     known_capabilities: Vec<&'static str>,
     battery_percent: Option<u8>,
@@ -179,6 +181,7 @@ fn run_list() -> Result<()> {
                 hints: dev.hints.iter().copied().map(hint_label).collect(),
                 capabilities: desc.capabilities,
                 capabilities_state,
+                feature_report_bytes: (dev.feature_report_bytes > 0).then_some(dev.feature_report_bytes),
                 known_capabilities,
                 battery_percent: battery,
                 standby_links: dev.unit.standby_links.len(),
@@ -205,8 +208,11 @@ fn run_list() -> Result<()> {
             } else {
                 format!(" known={} (builtin,unqueried)", row.known_capabilities.len())
             };
+            let feat_tx = row
+                .feature_report_bytes
+                .map_or_else(String::new, |n| format!(" feature-transport={n}B"));
             println!(
-                "{} ({}:{}) [{}] schema={} hints=[{}] caps={caps}{known}{bat}",
+                "{} ({}:{}) [{}] schema={} hints=[{}] caps={caps}{feat_tx}{known}{bat}",
                 row.name,
                 row.vid,
                 row.pid,
@@ -348,7 +354,7 @@ fn run_watch(opentrack_port: u16, duration_secs: u64) -> Result<()> {
                             }
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionReset) => break,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(e) => return Err(e.into()),
                 }

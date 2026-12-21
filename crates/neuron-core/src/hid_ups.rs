@@ -108,10 +108,14 @@ impl HidUpsParser {
     }
 
     /// Decode any matching fields present in `report` (Input or Feature) into `snap`.
+    /// Enforces exact `f.report_id` matching so multiplexed UPS reports never cross-corrupt.
     pub fn apply_report(&self, kind: ReportKind, report: &[u8], snap: &mut UpsSnapshot) {
+        let matches_report = |f: &BitField| -> bool {
+            f.kind == kind && (f.report_id == 0 || report.first().copied() == Some(f.report_id))
+        };
         let extract_bool = |opt: Option<BitField>| -> Option<bool> {
             let f = opt?;
-            if f.kind != kind {
+            if !matches_report(&f) {
                 return None;
             }
             Some(f.extract_u32(report)? != 0)
@@ -128,22 +132,30 @@ impl HidUpsParser {
         if let Some(v) = extract_bool(self.below_limit) {
             snap.below_capacity_limit = Some(v);
         }
-        if let Some(f) = self.remaining_capacity.filter(|f| f.kind == kind) {
+        if let Some(f) = self.remaining_capacity.filter(matches_report) {
             if let Some(v) = f.extract_u32(report) {
-                snap.remaining_capacity_pct = Some(v.min(100) as u8);
+                let pct = if f.logical_max > 100 && f.logical_max > f.logical_min {
+                    let lo = f.logical_min.max(0) as u64;
+                    let span = (f.logical_max as u64).saturating_sub(lo).max(1);
+                    let scaled = (u64::from(v).saturating_sub(lo) * 100 + span / 2) / span;
+                    scaled.min(100) as u8
+                } else {
+                    v.min(100) as u8
+                };
+                snap.remaining_capacity_pct = Some(pct);
             }
         }
-        if let Some(f) = self.runtime_to_empty.filter(|f| f.kind == kind) {
+        if let Some(f) = self.runtime_to_empty.filter(matches_report) {
             if let Some(v) = f.extract_u32(report) {
                 snap.runtime_to_empty_raw = Some(v);
             }
         }
-        if let Some(f) = self.percent_load.filter(|f| f.kind == kind) {
+        if let Some(f) = self.percent_load.filter(matches_report) {
             if let Some(v) = f.extract_u32(report) {
                 snap.percent_load = Some(v.min(100) as u8);
             }
         }
-        if let Some(f) = self.voltage.filter(|f| f.kind == kind) {
+        if let Some(f) = self.voltage.filter(matches_report) {
             if let Some(raw) = f.extract(report) {
                 snap.voltage_volts = f.to_physical(raw).or(Some(f64::from(raw)));
             }
@@ -156,6 +168,36 @@ impl HidUpsParser {
         self.remaining_capacity
             .filter(|f| f.kind == ReportKind::Feature)
             .map(|f| f.report_id)
+    }
+
+    /// Distinct `(report_id, min_wire_len)` pairs across all Feature-report fields
+    /// (`remaining_capacity`, `charging`, `discharging`, `ac_present`, `voltage`) so APC/CyberPower/Eaton
+    /// UPS units that split battery status across multiple Feature Report IDs are queried completely.
+    #[must_use]
+    pub fn distinct_feature_reports(&self) -> Vec<(u8, usize)> {
+        let mut out: Vec<(u8, usize)> = Vec::new();
+        for f in [
+            self.remaining_capacity,
+            self.charging,
+            self.discharging,
+            self.ac_present,
+            self.voltage,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if f.kind != ReportKind::Feature {
+                continue;
+            }
+            let min_bytes = ((f.bit_offset as usize) + (f.bit_size as usize)).div_ceil(8);
+            let wire_len = min_bytes + usize::from(f.report_id != 0);
+            if let Some(existing) = out.iter_mut().find(|(rid, _)| *rid == f.report_id) {
+                existing.1 = existing.1.max(wire_len);
+            } else {
+                out.push((f.report_id, wire_len));
+            }
+        }
+        out
     }
 }
 
@@ -231,12 +273,20 @@ impl CapabilityBackend for HidUpsBackend {
     }
 
     fn read_battery(&self) -> Option<BatteryInfo> {
-        let rid = self.parser.capacity_feature_report_id()?;
-        let mut buf = [0u8; 64];
-        buf[0] = rid;
-        let n = self.transport.get_feature(&mut buf).ok()?;
+        let reports = self.parser.distinct_feature_reports();
+        if reports.is_empty() {
+            return None;
+        }
         let mut snap = UpsSnapshot::default();
-        self.parser.apply_report(ReportKind::Feature, &buf[..n], &mut snap);
+        for (rid, min_len) in reports {
+            let mut buf = vec![0u8; min_len.clamp(2, 64)];
+            buf[0] = rid;
+            if let Ok(n) = self.transport.get_feature(&mut buf) {
+                if n > 0 {
+                    self.parser.apply_report(ReportKind::Feature, &buf[..n], &mut snap);
+                }
+            }
+        }
         let percent = snap.remaining_capacity_pct?;
         Some(BatteryInfo {
             percent,

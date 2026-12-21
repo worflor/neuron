@@ -145,9 +145,9 @@ impl PosScanAssembler {
     /// Feed a raw HID Input report (`Report ID 0x02` optional or already stripped).
     /// Returns `Some(BarcodeScanEvent)` when the final packet arrives and passes sanitization.
     pub fn push_report(&mut self, raw: &[u8]) -> Option<BarcodeScanEvent> {
-        let data = if raw.first().copied() == Some(0x02)
-            && (raw.len() == 55 || raw.len() == 64 || raw.len() == 65)
-        {
+        // Only strip leading Report ID 0x02 on exact 55B (canonical) or 65B (Honeywell+ID) wire frames;
+        // never strip on 64B payloads where data[0] == 2 is a valid 2-byte barcode length!
+        let data = if raw.first().copied() == Some(0x02) && (raw.len() == 55 || raw.len() == 65) {
             &raw[1..]
         } else {
             raw
@@ -170,22 +170,20 @@ impl PosScanAssembler {
                     data.get(3).copied().unwrap_or(0),
                 ];
                 4
-            } else if first_packet && data.get(2) == Some(&b']') {
-                self.aim_id = [
-                    data[2],
-                    data.get(3).copied().unwrap_or(0),
-                    data.get(4).copied().unwrap_or(0),
-                ];
-                5
             } else {
                 1
             };
-            let max_end = data.len().saturating_sub(4);
-            let Some(end) = aim_off.checked_add(n) else {
+            let max_end = data.len().saturating_sub(4).min(57);
+            let payload_len = if aim_off == 4 && n >= 3 && aim_off.saturating_add(n) > max_end {
+                n - 3
+            } else {
+                n
+            };
+            let Some(end) = aim_off.checked_add(payload_len) else {
                 self.reset();
                 return None;
             };
-            if end > max_end || self.buf.len().saturating_add(n) > MAX_SCAN_BYTES {
+            if end > max_end || self.buf.len().saturating_add(payload_len) > MAX_SCAN_BYTES {
                 self.reset();
                 return None;
             }
@@ -234,6 +232,47 @@ impl PosScanAssembler {
         });
         self.reset();
         event
+    }
+}
+
+
+/// Live [`CapabilityBackend`] for USB-IF HID POS Barcode / QR scanners (`Page 0x8C / 0x02`).
+pub struct PosScannerBackend {
+    pub name: Option<String>,
+    transport: Box<dyn crate::transport::Transport>,
+    reassembler: std::cell::RefCell<PosScanAssembler>,
+}
+
+impl PosScannerBackend {
+    #[must_use]
+    pub fn new(name: Option<String>, transport: Box<dyn crate::transport::Transport>) -> Self {
+        Self {
+            name,
+            transport,
+            reassembler: std::cell::RefCell::new(PosScanAssembler::default()),
+        }
+    }
+
+    /// Poll one HID POS packet from the scanner and return a completed [`BarcodeScanEvent`] when
+    /// the final packet of a scan arrives.
+    pub fn poll_scan(&self, timeout_ms: u32) -> anyhow::Result<Option<BarcodeScanEvent>> {
+        let mut buf = [0u8; 64];
+        let n = self.transport.read_input(&mut buf, timeout_ms)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        Ok(self.reassembler.borrow_mut().push_report(&buf[..n]))
+    }
+}
+
+impl crate::facet::CapabilityBackend for PosScannerBackend {
+    fn describe(&self) -> crate::facet::HardwareDescriptor {
+        crate::facet::HardwareDescriptor {
+            dialect: "hid-pos-scanner",
+            name: self.name.clone(),
+            capabilities: vec!["pos-barcode-scan"],
+            zones: Vec::new(),
+        }
     }
 }
 

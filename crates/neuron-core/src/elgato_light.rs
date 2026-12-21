@@ -156,9 +156,47 @@ fn http_request(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) 
     stream.write_all(req.as_bytes())?;
 
     let mut raw = Vec::with_capacity(512);
-    stream
-        .take(MAX_HTTP_RESPONSE_BYTES as u64)
-        .read_to_end(&mut raw)?;
+    let mut header_end = None;
+    let mut chunk = [0u8; 512];
+    while raw.len() < MAX_HTTP_RESPONSE_BYTES {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        let take_n = n.min(MAX_HTTP_RESPONSE_BYTES - raw.len());
+        raw.extend_from_slice(&chunk[..take_n]);
+        if header_end.is_none() {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+            }
+        }
+        if let Some(he) = header_end {
+            let head_str = String::from_utf8_lossy(&raw[..he]);
+            if head_str.lines().any(|l| {
+                l.split_once(':').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("transfer-encoding")
+                        && v.to_ascii_lowercase().contains("chunked")
+                })
+            }) {
+                bail!("unsupported Transfer-Encoding: chunked from Elgato light at {addr}");
+            }
+            if let Some(cl) = head_str.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+            }) {
+                let Some(total) = he.checked_add(cl) else {
+                    bail!("Elgato HTTP Content-Length overflow from {addr}");
+                };
+                if total > MAX_HTTP_RESPONSE_BYTES {
+                    bail!("Elgato HTTP response exceeds limit ({total} > {MAX_HTTP_RESPONSE_BYTES})");
+                }
+                if raw.len() >= total {
+                    raw.truncate(total);
+                    break;
+                }
+            }
+        }
+    }
     let text = String::from_utf8_lossy(&raw);
     let Some((head, resp_body)) = text.split_once("\r\n\r\n") else {
         bail!("malformed HTTP response from Elgato light at {addr}");

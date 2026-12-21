@@ -437,6 +437,8 @@ impl WinMidiInPort {
         if close_rc == 0 {
             drop(Box::from_raw(ctx));
             windows_sys::Win32::Foundation::FreeLibrary(hmod);
+        } else {
+            eprintln!("warning: midiInClose failed (MMRESULT={close_rc}); keeping callback context and winmm.dll pinned");
         }
         close_rc
     }

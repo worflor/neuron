@@ -1110,6 +1110,52 @@ pub(crate) fn write_bits_le(bytes: &mut [u8], bit_offset: usize, len: u8, value:
     true
 }
 
+
+/// Explicit HID transport operation distinguishing Input, Output, and Feature reports so
+/// backends never silently send Feature payloads over Output pipes (e.g. Saitek Flight Panels).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HidReportOp {
+    Input,
+    Output,
+    Feature,
+}
+
+/// Shared HID write framing contract across Linux `hidraw` and Windows `hidapi`:
+/// - When `report_id != 0`, byte 0 is `report_id` and `payload` starts at byte 1.
+/// - When `report_id == 0` and `prefix_zero_for_unnumbered` is true (Windows `hidapi` convention),
+///   byte 0 is `0x00` and `payload` starts at byte 1.
+/// - Pads with trailing zeros up to `expected_wire_len` (when non-zero).
+#[must_use]
+pub fn frame_hid_write(
+    report_id: u8,
+    payload: &[u8],
+    expected_wire_len: usize,
+    prefix_zero_for_unnumbered: bool,
+) -> Vec<u8> {
+    let has_prefix = report_id != 0 || prefix_zero_for_unnumbered;
+    let min_len = payload.len() + usize::from(has_prefix);
+    let total = expected_wire_len.max(min_len);
+    let mut out = vec![0u8; total];
+    if has_prefix {
+        out[0] = report_id;
+        out[1..1 + payload.len()].copy_from_slice(payload);
+    } else {
+        out[..payload.len()].copy_from_slice(payload);
+    }
+    out
+}
+
+/// Strip a single leading `0x00` unnumbered Report ID byte when an OS HID layer (e.g. Windows
+/// `hidapi` or padded transport) prepends one ahead of a known non-zero command byte.
+#[must_use]
+pub fn strip_leading_zero_report_id(raw: &[u8]) -> &[u8] {
+    if raw.len() >= 2 && raw[0] == 0x00 {
+        &raw[1..]
+    } else {
+        raw
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

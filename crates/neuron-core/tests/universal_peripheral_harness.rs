@@ -1894,3 +1894,73 @@ fn red_team_p0_linux_usb_serial_never_climbs_onto_root_hub_pci_address() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn multi_endpoint_device_composes_primary_and_auxiliary_backends_without_dropping_sibling() {
+    use neuron::ble_hid::{TransportLink, TransportLinkKind};
+    use neuron::facet::{CapabilityBackend, HardwareDescriptor};
+    use neuron::router::{CandidateEndpoint, DescriptorProbeHint, UniversalDeviceRouter};
+
+    struct StubBackend(&'static str, &'static [&'static str]);
+    impl CapabilityBackend for StubBackend {
+        fn describe(&self) -> HardwareDescriptor {
+            HardwareDescriptor {
+                dialect: self.0,
+                name: Some(self.0.to_string()),
+                capabilities: self.1.to_vec(),
+                zones: Vec::new(),
+            }
+        }
+    }
+
+    let base_link = TransportLink {
+        kind: TransportLinkKind::WiredUsb,
+        vid: 0x1532,
+        pid: 0x0266, // Razer Huntsman V2 Analog
+        serial: Some("HUNTSMAN-SN-1".to_string()),
+        bt_mac: None,
+        os_unit_key: "usb-1-2".to_string(),
+        os_battery: None,
+        pnp_id: None,
+    };
+
+    // IF1 analog pipe (HallEffect p52) + IF2 Razer 91B control pipe (Razer p40)
+    let analog_ep = CandidateEndpoint {
+        link: base_link.clone(),
+        name: Some("Huntsman V2 Analog IF1".to_string()),
+        report_map: None,
+        hid_meta: None,
+        usage_page: 0x0001,
+        usage: 0x0000,
+        input_len: 16,
+        output_len: 0,
+        feature_len: 0,
+    };
+    let razer_ctrl_ep = CandidateEndpoint {
+        link: base_link,
+        name: Some("Huntsman V2 Analog IF2".to_string()),
+        report_map: None,
+        hid_meta: None,
+        usage_page: 0xFF00,
+        usage: 0x0001,
+        input_len: 0,
+        output_len: 0,
+        feature_len: 91,
+    };
+
+    let probed = UniversalDeviceRouter::route(&[analog_ep, razer_ctrl_ep], |_cand, hints| {
+        if hints.contains(&DescriptorProbeHint::Razer) {
+            Some(Box::new(StubBackend("razer", &["lighting", "brightness"])))
+        } else if hints.contains(&DescriptorProbeHint::HallEffect) {
+            Some(Box::new(StubBackend("hall-effect", &["analog-keys"])))
+        } else {
+            None
+        }
+    });
+
+    assert_eq!(probed.len(), 1, "both interfaces belong to one physical keyboard");
+    let dev = &probed[0];
+    assert!(dev.has_capability("analog-keys"), "primary HallEffect capability present");
+    assert!(dev.has_capability("lighting"), "composed auxiliary Razer capability present");
+    assert_eq!(dev.auxiliary_backends.len(), 1);
+}
