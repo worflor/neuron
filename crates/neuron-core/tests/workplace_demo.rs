@@ -10,6 +10,7 @@
 //! 1. **Kuando Busylight Omega** (`0x27BB:0x3BCD`) -> Outward-facing `RoomBusylight`
 //! 2. **P.I. Engineering X-keys XK-24M-RGB** (`0x05F3:0x057C`) -> Inward-facing `DeskSurface` (`G,R,B`)
 //! 3. **Logi Dock / HID Telephony Headset** (`0x046D:0x0ACC`, Page `0x0B`/`0x08`) -> `DedicatedMuteLed`
+//!
 //! Plus verifies:
 //! - Non-allowlisted **Razer** (`0x1532`) is cleanly denied by policy.
 //! - Disconnected authoritative mute source emits `ClearStaleUnknown` (extinguishes stale LED).
@@ -22,6 +23,7 @@ use neuron::ambient_workplace::{
 };
 use neuron::hid_telephony::{HidTelephonyController, TelephonyLedState};
 use neuron::hid_ups::UpsPowerEdge;
+use neuron::semantic_display::{encode_awtrix3_notify_json, SemanticDisplayFrame, SemanticIcon};
 use neuron::status_beacon::{kuando_pulse_rgb, kuando_scale_rgb, kuando_solid_rgb, VID_KUANDO};
 use neuron::transport::hid_schema::CompiledReportMap;
 use neuron::xkeys::{cmd_set_remap24_rgb, VID_PI_ENGINEERING};
@@ -103,6 +105,12 @@ fn fifteen_second_enterprise_multi_brand_workplace_demo() {
     assert!(p4.desk_surface.pulse);
     let xkeys_4 = cmd_set_remap24_rgb(1, 1, p4.desk_surface.r, p4.desk_surface.g, p4.desk_surface.b, p4.desk_surface.pulse);
     assert_eq!(&xkeys_4[1..7], &[0xB5, 0, 165, 255, 0, 1]);
+    // And simultaneously the desk pixel clock (Ulanzi TC001 / AWTRIX 3) shows literal "WAIT"!
+    let disp_4 = SemanticDisplayFrame::from_channel_plan(&p4);
+    assert_eq!(disp_4.text, "WAIT");
+    assert_eq!(disp_4.icon, SemanticIcon::Waiting);
+    let awtrix_4 = encode_awtrix3_notify_json(&disp_4, 15);
+    assert!(awtrix_4.contains("\"text\":\"WAIT\""));
 
     // Accessibility check: reduced_motion disables strobe while preserving amber cue
     let p4_calm = apply_accessibility(

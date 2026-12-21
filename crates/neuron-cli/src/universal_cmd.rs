@@ -108,6 +108,13 @@ const SUPPORTED_FAMILIES: &[ProtocolFamilyRow] = &[
     ProtocolFamilyRow { id: "xkeys", transport: "USB HID (0x05F3, 36B out)", coverage: "P.I. Engineering X-keys XK-4/12/16/24/24M-RGB/60/80 & X-blox RGBx2 keypads" },
     ProtocolFamilyRow { id: "hid-pos-scanner", transport: "USB HID (Page 0x8C/0x02)", coverage: "Non-keyboard-wedge POS barcode & QR scanners (55B USB-IF & 64B Honeywell/Youjie)" },
     ProtocolFamilyRow { id: "workplace-ambient", transport: "Policy + Mute/Presence Spine", coverage: "Split mic-mute vs Teams/social presence lighting resolver & offline IT WorkplacePolicy" },
+    ProtocolFamilyRow { id: "semantic-display", transport: "LAN HTTP/MQTT (:80 / :8080)", coverage: "Symbolic pixel clocks & desk displays (Ulanzi TC001 AWTRIX 3, Divoom Pixoo-64, LaMetric TIME)" },
+    ProtocolFamilyRow { id: "yeelight-lan", transport: "LAN TCP (:55443 JSON-RPC)", coverage: "Yeelight Monitor Light Bar Pro & LAN ambient fixtures (RGB, CT, brightness, Music Mode)" },
+    ProtocolFamilyRow { id: "nanoleaf-lan", transport: "LAN HTTP (:16021) / UDP (:60222)", coverage: "Nanoleaf Shapes, Lines, Canvas & 4D local state & External Control v2 streaming" },
+    ProtocolFamilyRow { id: "twinkly-lan", transport: "LAN UDP (:5555 / :7777 v3)", coverage: "Twinkly zero-cloud discovery & Gen2 v3 fragmented real-time RGB/RGBW streaming" },
+    ProtocolFamilyRow { id: "oem-ram-rgb", transport: "USB HID (RAM-only, PID-gated)", coverage: "Dell AlienFX AW-ELC (0x187C:0550/0551), Lenovo Legion ITE (0x048D), UltraSharp/ThinkVision VCP" },
+    ProtocolFamilyRow { id: "razer-pro", transport: "USB HID (0x1532, 90B feature)", coverage: "Razer Pro Type Ergo (02C4), Pro Click V2/Vertical, Chroma ARGB Hub (6x80), Cooling Pad (0F43)" },
+    ProtocolFamilyRow { id: "fringe-corp-hid", transport: "USB HID (Zero Kernel Driver)", coverage: "Contour ShuttlePRO v2, Olympus/Philips transcription pedals & SpeechMike, Loupedeck, Kensington" },
 ];
 
 pub fn run(action: UniversalCmd) -> Result<()> {
