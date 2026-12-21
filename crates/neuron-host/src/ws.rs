@@ -431,8 +431,7 @@ fn os_random_fill(out: &mut [u8]) -> io::Result<()> {
     #[cfg(unix)]
     {
         let mut f = std::fs::File::open("/dev/urandom")?;
-        f.read_exact(out)?;
-        return Ok(());
+        f.read_exact(out)
     }
     #[cfg(windows)]
     {
@@ -457,13 +456,12 @@ fn os_random_fill(out: &mut [u8]) -> io::Result<()> {
                 )
             };
             if status != 0 {
-                return Err(io::Error::new(
-                    ErrorKind::Other,
-                    format!("BCryptGenRandom failed with NTSTATUS {status:#x}"),
-                ));
+                return Err(io::Error::other(format!(
+                    "BCryptGenRandom failed with NTSTATUS {status:#x}"
+                )));
             }
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(any(unix, windows)))]
     {

@@ -791,7 +791,7 @@ pub fn verify_unix_policy_file_acl(path: &std::path::Path) -> anyhow::Result<Str
     // Open root '/' and walk each directory component with openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC).
     let root_raw = unsafe {
         libc::open(
-            b"/\0".as_ptr().cast(),
+            c"/".as_ptr(),
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
         )
     };
@@ -937,6 +937,10 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
         file_index_high: u32,
         file_index_low: u32,
     }
+    const _: () = assert!(
+        core::mem::size_of::<ByHandleFileInfo>() == 52
+            && core::mem::align_of::<ByHandleFileInfo>() == 4
+    );
 
     #[link(name = "kernel32")]
     extern "system" {

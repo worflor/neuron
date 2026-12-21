@@ -206,8 +206,6 @@ pub fn ha_mqtt_discovery_topic(
     )
 }
 
-/// Build a minimal Home Assistant MQTT Discovery JSON payload linking a Neuron entity to one device.
-#[must_use]
 fn escape_json_str(s: &str) -> String {
     use core::fmt::Write as _;
     let mut out = String::with_capacity(s.len());
@@ -227,6 +225,8 @@ fn escape_json_str(s: &str) -> String {
     out
 }
 
+/// Build a minimal Home Assistant MQTT Discovery JSON payload linking a Neuron entity to one device.
+#[must_use]
 pub fn ha_mqtt_sensor_config_json(
     node_id: &str,
     object_id: &str,

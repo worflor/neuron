@@ -61,7 +61,7 @@ impl AsyncElgatoSink {
             Condvar::new(),
         ));
         let mb = Arc::clone(&mailbox);
-        let handle = std::thread::spawn(move || {
+        let worker = crate::worker::spawn_named("elgato-light", move || {
             let mut failures: u32 = 0;
             // Bounded <= 4 s circuit-breaker backoff (uses monotonic Instant; pauses across macOS sleep).
             let mut backoff_until: Option<std::time::Instant> = None;
@@ -109,11 +109,11 @@ impl AsyncElgatoSink {
                     }
                 }
             }
-        });
+        }).ok();
         Self {
             name,
             mailbox,
-            worker: Some(handle),
+            worker,
         }
     }
 

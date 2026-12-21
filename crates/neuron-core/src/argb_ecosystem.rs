@@ -347,7 +347,6 @@ impl CapabilityBackend for AsusRogWirelessBackend {
         let wire_len = self
             .transport
             .output_report_len(self.report_id)
-            .map(usize::from)
             .unwrap_or(if self.report_id != 0 || cfg!(windows) { 65 } else { 64 })
             .clamp(3, req.len());
         let req_slice = &req[..wire_len];
