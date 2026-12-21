@@ -88,6 +88,11 @@ const SUPPORTED_FAMILIES: &[ProtocolFamilyRow] = &[
     ProtocolFamilyRow { id: "tourbox", transport: "USB CDC / BLE GATT (fff0)", coverage: "TourBox Neo, Lite, and Elite (+ 94B haptic detent config)" },
     ProtocolFamilyRow { id: "midi", transport: "USB-MIDI 1.0 / SysEx", coverage: "Launchpad X 8x8 RGB, MIDI Fighter Twister, X-Touch Mini, nanoKONTROL2" },
     ProtocolFamilyRow { id: "artnet4", transport: "LAN UDP (6454 ArtDmx/ArtSync)", coverage: "Art-Net 4 DMX512 stage & studio multi-universe lighting" },
+    ProtocolFamilyRow { id: "hid-ups", transport: "USB HID (Page 0x84 / 0x85)", coverage: "USB-IF Power Device / UPS battery, load, voltage & AC-loss triggers (APC/CyberPower/Eaton)" },
+    ProtocolFamilyRow { id: "hid-telephony", transport: "USB HID (Page 0x0B / 0x08)", coverage: "USB-IF Telephony headsets & speakerphones: HookSwitch/Mute + busylight LED sync (Jabra/Poly/Yealink)" },
+    ProtocolFamilyRow { id: "osc", transport: "LAN / Loopback UDP (OSC 1.0)", coverage: "Open Sound Control 1.0 binary messages & bundles (X32/XR18, TotalMix, TouchOSC, VRChat, DAWs)" },
+    ProtocolFamilyRow { id: "lifx-lan", transport: "LAN UDP (:56700 binary)", coverage: "Zero-cloud LIFX bulbs/strips/beams (49B SetColor & 42B SetLightPower stack frames)" },
+    ProtocolFamilyRow { id: "govee-lan", transport: "LAN UDP (:4003 JSON)", coverage: "Zero-cloud Govee LAN desk strips, light bars & lamps (turn, brightness, colorwc)" },
 ];
 
 pub fn run(action: UniversalCmd) -> Result<()> {

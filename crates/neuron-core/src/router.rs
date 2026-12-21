@@ -77,6 +77,10 @@ pub enum DescriptorProbeHint {
     RadialController,
     /// USB HID Sensors Page `0x20` (Ambient Light `0x41`, Human Presence `0x11`).
     HidSensor,
+    /// USB-IF HID Power Device / UPS (`Usage Page 0x84` Power + `0x85` Battery System).
+    HidUps,
+    /// USB-IF HID Telephony (`Usage Page 0x0B`) & LED (`0x08`) headset / speakerphone.
+    HidTelephony,
     /// CH57x / WCH budget programmable macro pads (`VID 0x1189` / `0x514C`, `0xFF00` Report ID `0x03`).
     Ch57xMacroPad,
     /// Compx 17-byte `0x08` wireless gaming mice (`VID 0x3554`/`0x3710`/`0x373B`, `0xFF02:0x0002`).
@@ -112,6 +116,8 @@ impl DescriptorProbeHint {
             Self::MultiAxis => 26,
             Self::RadialController => 24,
             Self::HidSensor => 22,
+            Self::HidUps => 25,
+            Self::HidTelephony => 25,
             Self::GenericHid => 10,
         }
     }
@@ -220,6 +226,27 @@ pub fn classify_descriptor(
         });
         if has_sensor {
             hints.push(DescriptorProbeHint::HidSensor);
+        }
+
+        let has_ups = m.fields.values().flatten().any(|f| {
+            f.top_usage == (crate::hid_ups::PAGE_POWER, crate::hid_ups::USAGE_POWER_UPS)
+                || f.usage_page == crate::hid_ups::PAGE_POWER
+                || f.usage_page == crate::hid_ups::PAGE_BATTERY
+        });
+        if has_ups {
+            hints.push(DescriptorProbeHint::HidUps);
+        }
+
+        let has_telephony = m.fields.values().flatten().any(|f| {
+            f.top_usage.0 == crate::hid_telephony::PAGE_TELEPHONY
+                && matches!(
+                    f.top_usage.1,
+                    crate::hid_telephony::USAGE_TEL_PHONE
+                        | crate::hid_telephony::USAGE_TEL_HEADSET
+                )
+        });
+        if has_telephony {
+            hints.push(DescriptorProbeHint::HidTelephony);
         }
     }
 
@@ -385,6 +412,19 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         )
     {
         hints.push(DescriptorProbeHint::HidSensor);
+    }
+    if candidate.usage_page == crate::hid_ups::PAGE_POWER
+        && candidate.usage == crate::hid_ups::USAGE_POWER_UPS
+    {
+        hints.push(DescriptorProbeHint::HidUps);
+    }
+    if candidate.usage_page == crate::hid_telephony::PAGE_TELEPHONY
+        && matches!(
+            candidate.usage,
+            crate::hid_telephony::USAGE_TEL_PHONE | crate::hid_telephony::USAGE_TEL_HEADSET
+        )
+    {
+        hints.push(DescriptorProbeHint::HidTelephony);
     }
     if hints.is_empty() {
         hints.push(DescriptorProbeHint::GenericHid);

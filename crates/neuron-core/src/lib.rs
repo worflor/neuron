@@ -156,4 +156,8 @@ pub mod writes;
 pub mod budget_peripherals;
 pub mod ddcci;
 pub mod elgato_light;
+pub mod hid_telephony;
+pub mod hid_ups;
+pub mod lan_lights;
+pub mod osc;
 pub mod zone_resample;
