@@ -77,6 +77,14 @@ pub enum DescriptorProbeHint {
     RadialController,
     /// USB HID Sensors Page `0x20` (Ambient Light `0x41`, Human Presence `0x11`).
     HidSensor,
+    /// CH57x / WCH budget programmable macro pads (`VID 0x1189` / `0x514C`, `0xFF00` Report ID `0x03`).
+    Ch57xMacroPad,
+    /// Compx 17-byte `0x08` wireless gaming mice (`VID 0x3554`/`0x3710`/`0x373B`, `0xFF02:0x0002`).
+    CompxMouse,
+    /// Corsair Bragi unified Slipstream/USB protocol (`VID 0x1B1C`, `0xFF42:0x0001`).
+    CorsairBragi,
+    /// SteelSeries Aerox/Prime/Rival vendor HID (`VID 0x1038`, `0xFFC0:0x0001`).
+    SteelSeries,
     /// Standard self-describing USB HID 1.11 / BLE HOGP peripheral.
     GenericHid,
 }
@@ -92,6 +100,10 @@ impl DescriptorProbeHint {
             Self::ViaVial => 50,
             Self::Hidpp20 => 45,
             Self::Razer => 40,
+            Self::CorsairBragi => 39,
+            Self::SteelSeries => 39,
+            Self::CompxMouse => 39,
+            Self::Ch57xMacroPad => 39,
             Self::StreamDeck => 38,
             Self::DualSense => 36,
             Self::StatusBeacon => 34,
@@ -278,6 +290,34 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         if sd_shape && !hints.contains(&DescriptorProbeHint::StreamDeck) {
             hints.push(DescriptorProbeHint::StreamDeck);
         }
+    }
+
+    if crate::budget_peripherals::is_ch57x_macropad(vid, pid)
+        && candidate.usage_page == 0xFF00
+        && !hints.contains(&DescriptorProbeHint::Ch57xMacroPad)
+    {
+        hints.push(DescriptorProbeHint::Ch57xMacroPad);
+    }
+
+    if crate::budget_peripherals::is_compx_mouse_vid(vid)
+        && candidate.usage_page == 0xFF02
+        && !hints.contains(&DescriptorProbeHint::CompxMouse)
+    {
+        hints.push(DescriptorProbeHint::CompxMouse);
+    }
+
+    if vid == crate::budget_peripherals::VID_CORSAIR
+        && candidate.usage_page == crate::budget_peripherals::BRAGI_USAGE_PAGE
+        && !hints.contains(&DescriptorProbeHint::CorsairBragi)
+    {
+        hints.push(DescriptorProbeHint::CorsairBragi);
+    }
+
+    if vid == crate::budget_peripherals::VID_STEELSERIES
+        && candidate.usage_page == crate::budget_peripherals::STEELSERIES_USAGE_PAGE
+        && !hints.contains(&DescriptorProbeHint::SteelSeries)
+    {
+        hints.push(DescriptorProbeHint::SteelSeries);
     }
 
     if let Some(beacon) = BeaconKind::from_vid_pid(vid, pid) {

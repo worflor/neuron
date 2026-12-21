@@ -153,4 +153,7 @@ pub mod user_effects;
 pub mod vitals;
 pub mod worker;
 pub mod writes;
+pub mod budget_peripherals;
+pub mod ddcci;
+pub mod elgato_light;
 pub mod zone_resample;
