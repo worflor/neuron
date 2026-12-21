@@ -20,7 +20,6 @@
 //! - **Software Rapid-Trigger & Actuation Tracker**: turns any per-key analog travel stream into
 //!   debounced digital press/release edges on Neuron's `Trigger -> Action` spine.
 
-use std::collections::BTreeMap;
 
 use anyhow::{ensure, Result};
 
@@ -187,12 +186,12 @@ pub const fn razer_at101_to_hid_usage(at101: u8) -> Option<u16> {
 
 /// Decode a Razer Analog Input Report `0x07` (`[0x07, at101_key_0, depth_0, ...]`, zero-terminated)
 /// into normalized [`AnalogKeySample`]s compatible with [`AnalogSwitchTracker`].
-#[must_use]
-pub fn decode_razer_analog_report_07(report: &[u8]) -> Vec<AnalogKeySample> {
+/// Zero-allocation variant of [`decode_razer_analog_report_07`] appending into `out`.
+pub fn decode_razer_analog_report_07_into(report: &[u8], out: &mut Vec<AnalogKeySample>) {
+    out.clear();
     if report.first().copied() != Some(RAZER_ANALOG_REPORT_ID) {
-        return Vec::new();
+        return;
     }
-    let mut out = Vec::new();
     for pair in report[1..].chunks_exact(2) {
         let at101 = pair[0];
         if at101 == 0 {
@@ -202,10 +201,16 @@ pub fn decode_razer_analog_report_07(report: &[u8]) -> Vec<AnalogKeySample> {
         out.push(AnalogKeySample {
             scancode,
             matrix_pos: None,
-            travel: f32::from(pair[1]) / 255.0,
+            travel: f32::from(pair[1]) * (1.0 / 255.0),
             firmware_actuated: None,
         });
     }
+}
+
+#[must_use]
+pub fn decode_razer_analog_report_07(report: &[u8]) -> Vec<AnalogKeySample> {
+    let mut out = Vec::new();
+    decode_razer_analog_report_07_into(report, &mut out);
     out
 }
 
@@ -213,11 +218,9 @@ pub fn decode_razer_analog_report_07(report: &[u8]) -> Vec<AnalogKeySample> {
 // Wooting Analog Read V1 (0xFF54) & V2 (0xFF53) + ARM 0xFF55 Actuation Units
 // ============================================================================
 
-/// Decode a Wooting Analog Read V1 (`0xFF54`) Input Report (repeating 3B `[hi, lo, u8]`,
-/// terminated by `scancode == 0x0000`).
-#[must_use]
-pub fn decode_wooting_analog_v1(report: &[u8]) -> Vec<AnalogKeySample> {
-    let mut out = Vec::new();
+/// Zero-allocation variant of [`decode_wooting_analog_v1`] appending into `out`.
+pub fn decode_wooting_analog_v1_into(report: &[u8], out: &mut Vec<AnalogKeySample>) {
+    out.clear();
     for chunk in report.chunks_exact(3) {
         let scancode = u16::from_be_bytes([chunk[0], chunk[1]]);
         if scancode == 0 {
@@ -226,18 +229,24 @@ pub fn decode_wooting_analog_v1(report: &[u8]) -> Vec<AnalogKeySample> {
         out.push(AnalogKeySample {
             scancode,
             matrix_pos: None,
-            travel: f32::from(chunk[2]) / 255.0,
+            travel: f32::from(chunk[2]) * (1.0 / 255.0),
             firmware_actuated: None,
         });
     }
+}
+
+/// Decode a Wooting Analog Read V1 (`0xFF54`) Input Report (repeating 3B `[hi, lo, u8]`,
+/// terminated by `scancode == 0x0000`).
+#[must_use]
+pub fn decode_wooting_analog_v1(report: &[u8]) -> Vec<AnalogKeySample> {
+    let mut out = Vec::new();
+    decode_wooting_analog_v1_into(report, &mut out);
     out
 }
 
-/// Decode a Wooting Analog Read V2 (`0xFF53`) Input Report (repeating 4B packed records with
-/// 10-bit travel `0..=1023`, terminated by `scancode_lo == 0x00`).
-#[must_use]
-pub fn decode_wooting_analog_v2(report: &[u8]) -> Vec<AnalogKeySample> {
-    let mut out = Vec::new();
+/// Zero-allocation variant of [`decode_wooting_analog_v2`] appending into `out`.
+pub fn decode_wooting_analog_v2_into(report: &[u8], out: &mut Vec<AnalogKeySample>) {
+    out.clear();
     for chunk in report.chunks_exact(4) {
         let matrix_pos = chunk[0];
         let scancode_lo = chunk[1];
@@ -258,10 +267,18 @@ pub fn decode_wooting_analog_v2(report: &[u8]) -> Vec<AnalogKeySample> {
         out.push(AnalogKeySample {
             scancode,
             matrix_pos: Some((row, col)),
-            travel: (f32::from(value_10bit) / 1023.0).clamp(0.0, 1.0),
+            travel: (f32::from(value_10bit) * (1.0 / 1023.0)).clamp(0.0, 1.0),
             firmware_actuated: Some(actuated),
         });
     }
+}
+
+/// Decode a Wooting Analog Read V2 (`0xFF53`) Input Report (repeating 4B packed records with
+/// 10-bit travel `0..=1023`, terminated by `scancode_lo == 0x00`).
+#[must_use]
+pub fn decode_wooting_analog_v2(report: &[u8]) -> Vec<AnalogKeySample> {
+    let mut out = Vec::new();
+    decode_wooting_analog_v2_into(report, &mut out);
     out
 }
 
@@ -439,11 +456,13 @@ const REST_DEADBAND_UM: u16 = 40;
 const NON_RT_HYSTERESIS_UM: u16 = 120;
 
 /// Turns any per-key [`AnalogKeySample`] stream (Wooting V1/V2, Keychron HE, or Razer Analog) into
-/// crisp digital press/release edges using exact integer-micrometer [`SwitchTuning`] math.
+/// crisp digital press/release edges using exact integer-micrometer [`SwitchTuning`] math in a
+/// flat L1-cache-contiguous `Vec` (zero BTree node allocations on every keystroke).
 #[derive(Debug, Clone)]
 pub struct AnalogSwitchTracker {
     tuning: SwitchTuning,
-    keys: BTreeMap<u16, KeyRtEntry>,
+    /// Active non-resting keys kept sorted by `scancode` for deterministic edge order.
+    keys: Vec<(u16, KeyRtEntry)>,
     frame_gen: u32,
     scratch_present: Vec<(u16, u16)>,
 }
@@ -453,7 +472,7 @@ impl AnalogSwitchTracker {
     pub fn new(tuning: SwitchTuning) -> Self {
         Self {
             tuning,
-            keys: BTreeMap::new(),
+            keys: Vec::new(),
             frame_gen: 0,
             scratch_present: Vec::new(),
         }
@@ -472,7 +491,7 @@ impl AnalogSwitchTracker {
         events
     }
 
-    /// Zero-scratch-allocation variant of [`Self::update`] appending edges into `events`.
+    /// Zero-allocation steady-state variant of [`Self::update`] appending edges into `events`.
     pub fn update_into(&mut self, samples: &[AnalogKeySample], events: &mut Vec<AnalogEdgeEvent>) {
         let act_um = self
             .tuning
@@ -493,14 +512,14 @@ impl AnalogSwitchTracker {
         const MAX_TRACKED_KEYS: usize = 512;
         self.frame_gen = self.frame_gen.wrapping_add(1);
         if self.frame_gen == 0 {
-            for entry in self.keys.values_mut() {
+            for (_, entry) in &mut self.keys {
                 entry.seen_gen = 0;
             }
             self.frame_gen = 1;
         }
         let gen = self.frame_gen;
 
-        // Pass 1: fold duplicate scancodes in `samples` without allocating a per-frame BTreeMap.
+        // Pass 1: fold duplicate scancodes in `samples` directly into L1-resident flat vec.
         self.scratch_present.clear();
         for s in samples {
             let t = if s.travel.is_finite() {
@@ -509,7 +528,8 @@ impl AnalogSwitchTracker {
                 0.0
             };
             let travel_um = (t * f32::from(STANDARD_SWITCH_TRAVEL_UM)).round() as u16;
-            if let Some(entry) = self.keys.get_mut(&s.scancode) {
+            if let Ok(idx) = self.keys.binary_search_by_key(&s.scancode, |&(c, _)| c) {
+                let entry = &mut self.keys[idx].1;
                 if entry.seen_gen == gen {
                     entry.frame_max_um = entry.frame_max_um.max(travel_um);
                 } else {
@@ -527,7 +547,8 @@ impl AnalogSwitchTracker {
         }
 
         // Pass 2: advance all currently tracked keys in-place and drop keys returning to Rest.
-        self.keys.retain(|&code, entry| {
+        self.keys.retain_mut(|(code, entry)| {
+            let code = *code;
             let travel_um = if entry.seen_gen == gen {
                 entry.frame_max_um
             } else {
@@ -590,13 +611,20 @@ impl AnalogSwitchTracker {
         if !self.scratch_present.is_empty() {
             self.scratch_present.sort_unstable_by_key(|&(code, _)| code);
             for &(code, travel_um) in &self.scratch_present {
+                let pos = self
+                    .keys
+                    .binary_search_by_key(&code, |&(c, _)| c)
+                    .unwrap_or_else(|i| i);
                 self.keys.insert(
-                    code,
-                    KeyRtEntry {
-                        phase: KeyRtPhase::Pressed { peak_um: travel_um },
-                        seen_gen: gen,
-                        frame_max_um: travel_um,
-                    },
+                    pos,
+                    (
+                        code,
+                        KeyRtEntry {
+                            phase: KeyRtPhase::Pressed { peak_um: travel_um },
+                            seen_gen: gen,
+                            frame_max_um: travel_um,
+                        },
+                    ),
                 );
                 events.push(AnalogEdgeEvent {
                     scancode: code,
@@ -723,18 +751,31 @@ impl HallEffectBackend {
         }
     }
 
-    /// Read one live analog travel frame from a Wooting V1/V2 analog interface.
-    pub fn read_analog_frame(&self, timeout_ms: u32) -> Result<Vec<AnalogKeySample>> {
+    /// Zero-allocation variant of [`Self::read_analog_frame`] writing samples into `out`.
+    pub fn read_analog_frame_into(
+        &self,
+        timeout_ms: u32,
+        out: &mut Vec<AnalogKeySample>,
+    ) -> Result<()> {
+        out.clear();
         let mut buf = [0u8; 65];
         let n = self.transport.read_input(&mut buf, timeout_ms)?;
         let raw = &buf[..n.min(buf.len())];
         let slice = if raw.len() == 65 && raw[0] == 0 { &raw[1..] } else { raw };
-        Ok(match self.protocol {
-            HallEffectProtocol::WootingV1 => decode_wooting_analog_v1(slice),
-            HallEffectProtocol::WootingV2 => decode_wooting_analog_v2(slice),
-            HallEffectProtocol::RazerAnalog => decode_razer_analog_report_07(slice),
-            HallEffectProtocol::WootingArmCfg | HallEffectProtocol::KeychronHe { .. } => Vec::new(),
-        })
+        match self.protocol {
+            HallEffectProtocol::WootingV1 => decode_wooting_analog_v1_into(slice, out),
+            HallEffectProtocol::WootingV2 => decode_wooting_analog_v2_into(slice, out),
+            HallEffectProtocol::RazerAnalog => decode_razer_analog_report_07_into(slice, out),
+            HallEffectProtocol::WootingArmCfg | HallEffectProtocol::KeychronHe { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// Read one live analog travel frame from a Wooting V1/V2 analog interface.
+    pub fn read_analog_frame(&self, timeout_ms: u32) -> Result<Vec<AnalogKeySample>> {
+        let mut out = Vec::new();
+        self.read_analog_frame_into(timeout_ms, &mut out)?;
+        Ok(out)
     }
 
     /// Poll a single key's realtime travel on a Keychron HE board (`AMC_GET_REALTIME_TRAVEL`).

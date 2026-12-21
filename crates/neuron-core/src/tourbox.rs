@@ -212,14 +212,25 @@ pub const fn decode_event_byte(byte: u8) -> Option<TourBoxEvent> {
     }
 }
 
+/// Zero-allocation visitor variant of [`decode_packet`].
+pub fn visit_packet(buf: &[u8], mut f: impl FnMut(TourBoxEvent)) {
+    if buf.is_empty() || (buf.len() >= 20 && buf[0] == 0x07) || buf.starts_with(b"<!") {
+        return;
+    }
+    for &b in buf {
+        if let Some(ev) = decode_event_byte(b) {
+            f(ev);
+        }
+    }
+}
+
 /// Decode a raw USB/BLE read buffer into TourBox events, filtering out `>= 20`-byte unlock/status
 /// replies so trailing `0x00` bytes are never misread as `Tall` button presses.
 #[must_use]
 pub fn decode_packet(buf: &[u8]) -> Vec<TourBoxEvent> {
-    if buf.is_empty() || (buf.len() >= 20 && buf[0] == 0x07) || buf.starts_with(b"<!") {
-        return Vec::new();
-    }
-    buf.iter().filter_map(|&b| decode_event_byte(b)).collect()
+    let mut out = Vec::new();
+    visit_packet(buf, |ev| out.push(ev));
+    out
 }
 
 #[cfg(test)]

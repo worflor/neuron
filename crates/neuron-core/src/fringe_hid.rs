@@ -233,26 +233,54 @@ impl SpaceMouseState {
         cfg: SpaceMouseConfig,
     ) -> Option<SpaceMouseReportKind> {
         let &report_id = report.first()?;
+        let muted = cfg.deadzone == i16::MAX;
+        let dz = i32::from(cfg.deadzone.max(0));
+        let inv_scale = if cfg.axis_scale.is_finite() && cfg.axis_scale > 0.0 {
+            cfg.axis_scale.recip()
+        } else {
+            1.0 / 350.0
+        };
         match report_id {
             0x01 if report.len() >= 13 => {
-                self.tx = normalize_axis(read_i16_le(report, 1), cfg, 1.0);
-                self.ty = normalize_axis(read_i16_le(report, 3), cfg, -1.0);
-                self.tz = normalize_axis(read_i16_le(report, 5), cfg, -1.0);
-                self.rx = normalize_axis(read_i16_le(report, 7), cfg, -1.0);
-                self.ry = normalize_axis(read_i16_le(report, 9), cfg, -1.0);
-                self.rz = normalize_axis(read_i16_le(report, 11), cfg, 1.0);
+                if muted {
+                    self.tx = 0.0;
+                    self.ty = 0.0;
+                    self.tz = 0.0;
+                    self.rx = 0.0;
+                    self.ry = 0.0;
+                    self.rz = 0.0;
+                } else {
+                    self.tx = normalize_axis_fast(read_i16_le(report, 1), dz, inv_scale);
+                    self.ty = normalize_axis_fast(read_i16_le(report, 3), dz, -inv_scale);
+                    self.tz = normalize_axis_fast(read_i16_le(report, 5), dz, -inv_scale);
+                    self.rx = normalize_axis_fast(read_i16_le(report, 7), dz, -inv_scale);
+                    self.ry = normalize_axis_fast(read_i16_le(report, 9), dz, -inv_scale);
+                    self.rz = normalize_axis_fast(read_i16_le(report, 11), dz, inv_scale);
+                }
                 Some(SpaceMouseReportKind::Combined6Dof)
             }
             0x01 if report.len() == 7 => {
-                self.tx = normalize_axis(read_i16_le(report, 1), cfg, 1.0);
-                self.ty = normalize_axis(read_i16_le(report, 3), cfg, -1.0);
-                self.tz = normalize_axis(read_i16_le(report, 5), cfg, -1.0);
+                if muted {
+                    self.tx = 0.0;
+                    self.ty = 0.0;
+                    self.tz = 0.0;
+                } else {
+                    self.tx = normalize_axis_fast(read_i16_le(report, 1), dz, inv_scale);
+                    self.ty = normalize_axis_fast(read_i16_le(report, 3), dz, -inv_scale);
+                    self.tz = normalize_axis_fast(read_i16_le(report, 5), dz, -inv_scale);
+                }
                 Some(SpaceMouseReportKind::Translation)
             }
             0x02 if report.len() >= 7 => {
-                self.rx = normalize_axis(read_i16_le(report, 1), cfg, -1.0);
-                self.ry = normalize_axis(read_i16_le(report, 3), cfg, -1.0);
-                self.rz = normalize_axis(read_i16_le(report, 5), cfg, 1.0);
+                if muted {
+                    self.rx = 0.0;
+                    self.ry = 0.0;
+                    self.rz = 0.0;
+                } else {
+                    self.rx = normalize_axis_fast(read_i16_le(report, 1), dz, -inv_scale);
+                    self.ry = normalize_axis_fast(read_i16_le(report, 3), dz, -inv_scale);
+                    self.rz = normalize_axis_fast(read_i16_le(report, 5), dz, inv_scale);
+                }
                 Some(SpaceMouseReportKind::Rotation)
             }
             0x03 if report.len() >= 2 => {
@@ -280,21 +308,12 @@ fn read_i16_le(buf: &[u8], offset: usize) -> i16 {
 }
 
 #[inline]
-fn normalize_axis(raw: i16, cfg: SpaceMouseConfig, sign: f32) -> f32 {
-    if cfg.deadzone == i16::MAX {
-        return 0.0;
-    }
-    let dz = i32::from(cfg.deadzone.max(0));
+fn normalize_axis_fast(raw: i16, dz: i32, signed_inv_scale: f32) -> f32 {
     let val = i32::from(raw);
     if val.abs() <= dz {
         return 0.0;
     }
-    let scale = if cfg.axis_scale.is_finite() && cfg.axis_scale > 0.0 {
-        cfg.axis_scale
-    } else {
-        350.0
-    };
-    ((val as f32 / scale) * sign).clamp(-1.0, 1.0)
+    ((val as f32) * signed_inv_scale).clamp(-1.0, 1.0)
 }
 
 // ============================================================================

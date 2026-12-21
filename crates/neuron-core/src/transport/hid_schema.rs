@@ -125,18 +125,27 @@ impl BitField {
         extract_bits_le(payload, self.bit_offset as usize, self.bit_size)
     }
 
+    #[inline]
+    fn sign_extend(&self, raw: u32) -> i32 {
+        if self.signed && self.bit_size > 0 && self.bit_size <= 32 {
+            let shift = 32 - u32::from(self.bit_size);
+            ((raw << shift) as i32) >> shift
+        } else {
+            raw as i32
+        }
+    }
+
+    #[inline]
+    fn extract_from_payload(&self, payload: &[u8]) -> Option<i32> {
+        let raw = extract_bits_le(payload, self.bit_offset as usize, self.bit_size)?;
+        Some(self.sign_extend(raw))
+    }
+
     /// Extract the signed or unsigned value for this field from `report` bytes.
     #[must_use]
     pub fn extract(&self, report: &[u8]) -> Option<i32> {
         let raw = self.extract_u32(report)?;
-        if self.signed && self.bit_size > 0 && self.bit_size < 32 {
-            let sign_bit = 1u32 << (self.bit_size - 1);
-            if raw & sign_bit != 0 {
-                let mask = !((1u32 << self.bit_size) - 1);
-                return Some((raw | mask) as i32);
-            }
-        }
-        Some(raw as i32)
+        Some(self.sign_extend(raw))
     }
 
     /// True if `self.null_state` is set and `value` falls outside `[logical_min, logical_max]`.
@@ -167,12 +176,10 @@ impl BitField {
         if self.logical_max <= self.logical_min {
             return 0.0;
         }
-        let v = if self.signed { i128::from(value) } else { i128::from(value as u32) };
-        let lmin = i128::from(self.logical_min);
-        let lmax = i128::from(self.logical_max);
-        let clamped = v.clamp(lmin, lmax);
-        let span = (lmax - lmin) as f64;
-        let frac = (clamped - lmin) as f64 / span;
+        let v = if self.signed { i64::from(value) } else { i64::from(value as u32) };
+        let clamped = v.clamp(self.logical_min, self.logical_max);
+        let span = (self.logical_max - self.logical_min) as f64;
+        let frac = (clamped - self.logical_min) as f64 / span;
         if self.logical_min < 0 {
             (frac * 2.0 - 1.0) as f32
         } else {
@@ -188,14 +195,10 @@ impl BitField {
         if self.physical_min == self.physical_max || self.logical_max <= self.logical_min {
             return None;
         }
-        let v = if self.signed { i128::from(value) } else { i128::from(value as u32) };
-        let lmin = i128::from(self.logical_min);
-        let lmax = i128::from(self.logical_max);
-        let pmin = i128::from(self.physical_min);
-        let pmax = i128::from(self.physical_max);
-        let l_span = (lmax - lmin) as f64;
-        let p_span = (pmax - pmin) as f64;
-        let base = (pmin as f64) + ((v - lmin) as f64) * (p_span / l_span);
+        let v = if self.signed { i64::from(value) } else { i64::from(value as u32) };
+        let l_span = (self.logical_max - self.logical_min) as f64;
+        let p_span = (self.physical_max - self.physical_min) as f64;
+        let base = (self.physical_min as f64) + ((v - self.logical_min) as f64) * (p_span / l_span);
         let scaled = base * 10.0_f64.powi(i32::from(self.unit_exponent));
         scaled.is_finite().then_some(scaled)
     }
@@ -611,18 +614,18 @@ impl CompiledReportMap {
     /// Decode one raw HID report of any [`ReportKind`] into typed [`DecodedField`]s.
     #[must_use]
     pub fn decode_report(&self, kind: ReportKind, report: &[u8]) -> Vec<DecodedField> {
-        let report_id = if self.kind_uses_report_ids(kind) {
-            match report.first() {
-                Some(&id) => id,
-                None => return Vec::new(),
-            }
+        let (report_id, payload) = if self.kind_uses_report_ids(kind) {
+            let Some((&id, rest)) = report.split_first() else {
+                return Vec::new();
+            };
+            (id, rest)
         } else {
-            0
+            (0, report)
         };
         let fields = self.fields_for(kind, report_id);
         let mut out = Vec::with_capacity(fields.len());
         for f in fields {
-            if let Some(value) = f.extract(report) {
+            if let Some(value) = f.extract_from_payload(payload) {
                 if f.null_state && f.is_null(value) {
                     continue;
                 }
@@ -757,34 +760,57 @@ pub enum HidEvent {
     Hat { value: i32, deg: Option<u16> },
 }
 
-/// Stateful debounced delta tracker converting any raw HID input report stream into clean semantic
-/// button edges, relative deltas, absolute axes, and hat-switch transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackerSlot {
+    Empty,
+    Button(bool),
+    Axis(i32),
+    Hat(Option<u16>),
+}
+
 #[derive(Debug, Clone, Default)]
+struct ArrayPageState {
+    page: u16,
+    prev: Vec<u16>,
+    seen: Vec<u16>,
+    touched: bool,
+    rollover: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ReportSlotState {
+    slots: Vec<TrackerSlot>,
+    arrays: Vec<ArrayPageState>,
+}
+
+/// Flat-indexed, zero-BTree stateful debounced delta tracker converting any raw HID input report
+/// stream into clean semantic button edges, relative deltas, absolute axes, and hat-switch edges
+/// with O(1) slot indexing and zero steady-state heap allocations.
+#[derive(Debug, Clone)]
 pub struct HidStateTracker {
-    /// Keyed by `(report_id, bit_offset)` to prevent aliasing when two fields share `(page, usage)`.
-    buttons: BTreeMap<(u8, u32), bool>,
-    axes: BTreeMap<(u8, u32), i32>,
-    hats: BTreeMap<(u8, u32), Option<u16>>,
-    /// Active usage set per `(report_id, usage_page)` for `Input (Data, Array)` fields (e.g. 6KRO keyboards).
-    arrays: BTreeMap<(u8, u16), std::collections::BTreeSet<u16>>,
-    /// Reusable scratch maps for array diffing (stays empty on pure variable mouse/gamepad reports).
-    scratch_seen_arrays: BTreeMap<u16, std::collections::BTreeSet<u16>>,
-    scratch_rollover_pages: std::collections::BTreeSet<u16>,
+    /// Direct lookup from `report_id` to index in `reports` (`u16::MAX` = unseen).
+    report_lut: [u16; 256],
+    reports: Vec<ReportSlotState>,
+}
+
+impl Default for HidStateTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HidStateTracker {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            report_lut: [u16::MAX; 256],
+            reports: Vec::new(),
+        }
     }
 
     pub fn reset(&mut self) {
-        self.buttons.clear();
-        self.axes.clear();
-        self.hats.clear();
-        self.arrays.clear();
-        self.scratch_seen_arrays.clear();
-        self.scratch_rollover_pages.clear();
+        self.report_lut.fill(u16::MAX);
+        self.reports.clear();
     }
 
     #[must_use]
@@ -794,50 +820,87 @@ impl HidStateTracker {
         events
     }
 
-    /// Zero-scratch-allocation variant of [`Self::process_report`] appending into a caller-owned buffer.
+    /// Zero-allocation steady-state variant of [`Self::process_report`] appending into `events`.
     pub fn process_report_into(
         &mut self,
         map: &CompiledReportMap,
         report: &[u8],
         events: &mut Vec<HidEvent>,
     ) {
-        let report_id = if map.kind_uses_report_ids(ReportKind::Input) {
-            match report.first() {
-                Some(&id) => id,
-                None => return,
-            }
+        let (report_id, payload) = if map.kind_uses_report_ids(ReportKind::Input) {
+            let Some((&id, rest)) = report.split_first() else {
+                return;
+            };
+            (id, rest)
         } else {
-            0
+            (0, report)
         };
-        if !self.scratch_seen_arrays.is_empty() {
-            self.scratch_seen_arrays.clear();
+        let fields = map.input_fields_for(report_id);
+        if fields.is_empty() {
+            return;
         }
-        if !self.scratch_rollover_pages.is_empty() {
-            self.scratch_rollover_pages.clear();
+        let r_idx = {
+            let entry = &mut self.report_lut[usize::from(report_id)];
+            if *entry == u16::MAX {
+                let idx = self.reports.len() as u16;
+                self.reports.push(ReportSlotState::default());
+                *entry = idx;
+            }
+            usize::from(*entry)
+        };
+        let r_state = &mut self.reports[r_idx];
+        if r_state.slots.len() < fields.len() {
+            r_state.slots.resize(fields.len(), TrackerSlot::Empty);
         }
-        for f in map.input_fields_for(report_id) {
+        for arr in &mut r_state.arrays {
+            arr.seen.clear();
+            arr.touched = false;
+            arr.rollover = false;
+        }
+
+        let mut any_array_touched = false;
+        for (field_idx, f) in fields.iter().enumerate() {
             if !f.variable {
                 // Array field (e.g. USB boot keyboard 6-key rollover): non-zero values are active usages.
                 // Only record the page if extraction succeeds so a truncated report never releases held keys.
-                let Some(code) = f.extract_u32(report) else {
+                let Some(code) = extract_bits_le(payload, f.bit_offset as usize, f.bit_size) else {
                     continue;
                 };
-                let set = self.scratch_seen_arrays.entry(f.usage_page).or_default();
+                any_array_touched = true;
+                let arr_idx = match r_state.arrays.iter().position(|a| a.page == f.usage_page) {
+                    Some(i) => i,
+                    None => {
+                        let i = r_state.arrays.len();
+                        r_state.arrays.push(ArrayPageState {
+                            page: f.usage_page,
+                            prev: Vec::new(),
+                            seen: Vec::new(),
+                            touched: false,
+                            rollover: false,
+                        });
+                        i
+                    }
+                };
+                let arr = &mut r_state.arrays[arr_idx];
+                arr.touched = true;
                 // USB HID Usage Tables §10: Keyboard page 0x07 codes 0x01..=0x03
                 // (ErrorRollOver, POSTFail, ErrorUndefined) invalidate the entire frame.
                 if f.usage_page == 0x07 && matches!(code, 1..=3) {
-                    self.scratch_rollover_pages.insert(f.usage_page);
+                    arr.rollover = true;
                     continue;
                 }
                 if code != 0 && code <= u32::from(u16::MAX) {
-                    set.insert(code as u16);
+                    let u = code as u16;
+                    if !arr.seen.contains(&u) {
+                        arr.seen.push(u);
+                    }
                 }
                 continue;
             }
-            let Some(value) = f.extract(report) else {
+
+            let Some(value) = f.extract_from_payload(payload) else {
                 continue;
             };
-            let key = (report_id, f.bit_offset);
 
             if f.is_hat_switch() {
                 let v = if f.signed { i64::from(value) } else { i64::from(value as u32) };
@@ -845,8 +908,8 @@ impl HidStateTracker {
                     && v >= f.logical_min
                     && v <= f.logical_max;
                 let deg = if in_range {
-                    let span = (i128::from(f.logical_max) - i128::from(f.logical_min)) as u128;
-                    let idx = (i128::from(v) - i128::from(f.logical_min)) as u128;
+                    let span = (f.logical_max - f.logical_min) as u64;
+                    let idx = (v - f.logical_min) as u64;
                     if span == 7 {
                         Some((idx * 45) as u16)
                     } else if span == 3 {
@@ -859,10 +922,15 @@ impl HidStateTracker {
                 } else {
                     None
                 };
-                match self.hats.insert(key, deg) {
-                    None if deg.is_none() => {} // suppress initial centered/null state
-                    prev if prev != Some(deg) => events.push(HidEvent::Hat { value, deg }),
-                    _ => {}
+                match r_state.slots[field_idx] {
+                    TrackerSlot::Empty if deg.is_none() => {
+                        r_state.slots[field_idx] = TrackerSlot::Hat(None);
+                    }
+                    TrackerSlot::Hat(prev) if prev == deg => {}
+                    _ => {
+                        r_state.slots[field_idx] = TrackerSlot::Hat(deg);
+                        events.push(HidEvent::Hat { value, deg });
+                    }
                 }
                 continue;
             }
@@ -884,22 +952,25 @@ impl HidStateTracker {
 
             if f.usage_page == 0x09 || f.bit_size == 1 {
                 let pressed = value != 0;
-                match self.buttons.insert(key, pressed) {
-                    None if !pressed => {} // suppress initial idle release burst
-                    prev if prev != Some(pressed) => {
+                match r_state.slots[field_idx] {
+                    TrackerSlot::Empty if !pressed => {
+                        r_state.slots[field_idx] = TrackerSlot::Button(false);
+                    }
+                    TrackerSlot::Button(prev) if prev == pressed => {}
+                    _ => {
+                        r_state.slots[field_idx] = TrackerSlot::Button(pressed);
                         events.push(HidEvent::Button {
                             page: f.usage_page,
                             usage: f.usage,
                             pressed,
                         });
                     }
-                    _ => {}
                 }
                 continue;
             }
 
-            if self.axes.get(&key).copied() != Some(value) {
-                self.axes.insert(key, value);
+            if r_state.slots[field_idx] != TrackerSlot::Axis(value) {
+                r_state.slots[field_idx] = TrackerSlot::Axis(value);
                 events.push(HidEvent::Axis {
                     page: f.usage_page,
                     usage: f.usage,
@@ -908,29 +979,35 @@ impl HidStateTracker {
                 });
             }
         }
-        // Diff Array usage sets (e.g. 6KRO keyboard keycode press/release)
-        if !self.scratch_seen_arrays.is_empty() {
-            for (&page, now_set) in &self.scratch_seen_arrays {
-                if self.scratch_rollover_pages.contains(&page) {
+
+        // Diff Array usage sets in-place (retaining Vec capacities across frames).
+        if any_array_touched {
+            for arr in &mut r_state.arrays {
+                if !arr.touched || arr.rollover {
                     continue;
                 }
-                let prev_set = self.arrays.entry((report_id, page)).or_default();
-                for &released in prev_set.difference(now_set) {
-                    events.push(HidEvent::Button {
-                        page,
-                        usage: released,
-                        pressed: false,
-                    });
+                arr.seen.sort_unstable();
+                let page = arr.page;
+                for &released in &arr.prev {
+                    if !arr.seen.contains(&released) {
+                        events.push(HidEvent::Button {
+                            page,
+                            usage: released,
+                            pressed: false,
+                        });
+                    }
                 }
-                for &pressed in now_set.difference(prev_set) {
-                    events.push(HidEvent::Button {
-                        page,
-                        usage: pressed,
-                        pressed: true,
-                    });
+                for &pressed in &arr.seen {
+                    if !arr.prev.contains(&pressed) {
+                        events.push(HidEvent::Button {
+                            page,
+                            usage: pressed,
+                            pressed: true,
+                        });
+                    }
                 }
-                prev_set.clear();
-                prev_set.extend(now_set.iter().copied());
+                arr.prev.clear();
+                arr.prev.extend_from_slice(&arr.seen);
             }
         }
     }
@@ -938,13 +1015,8 @@ impl HidStateTracker {
 
 /// Decode USB HID 1.11 §6.2.2.7 4-bit signed Unit Exponent (`0x0..=0x7` → `0..=+7`, `0x8..=0xF` → `-8..=-1`).
 #[must_use]
-pub fn decode_unit_exponent(raw: u32) -> i8 {
-    let n = (raw & 0x0F) as u8;
-    if n >= 8 {
-        n as i8 - 16
-    } else {
-        n as i8
-    }
+pub const fn decode_unit_exponent(raw: u32) -> i8 {
+    ((raw as i8) << 4) >> 4
 }
 
 fn resolve_usage(current_page: u16, data_len: usize, value: u32) -> (u16, u16) {
@@ -971,42 +1043,69 @@ fn decode_le_i32(data: &[u8]) -> i32 {
     }
 }
 
-fn extract_bits_le(bytes: &[u8], bit_offset: usize, len: u8) -> Option<u32> {
+/// O(1) word-level little-endian bitfield extraction (`1 <= len <= 32`, zero `unsafe`).
+/// Since `bit_in_byte <= 7` and `len <= 32`, the field spans at most 5 bytes (`<= 39` bits) and
+/// always fits inside a single `u64` word load.
+#[inline]
+pub(crate) fn extract_bits_le(bytes: &[u8], bit_offset: usize, len: u8) -> Option<u32> {
     if len == 0 || len > 32 {
         return None;
     }
     let end_bit = bit_offset.checked_add(usize::from(len))?;
-    if end_bit.div_ceil(8) > bytes.len() {
+    let end_byte = end_bit.div_ceil(8);
+    if end_byte > bytes.len() {
         return None;
     }
-    let mut out = 0u32;
-    for i in 0..usize::from(len) {
-        let b = bit_offset + i;
-        let bit = (bytes[b / 8] >> (b % 8)) & 1;
-        out |= u32::from(bit) << i;
-    }
-    Some(out)
+    let byte_idx = bit_offset >> 3;
+    let bit_in_byte = (bit_offset & 7) as u32;
+    let word = if let Some(chunk) = bytes.get(byte_idx..byte_idx + 8) {
+        if let Ok(arr) = <[u8; 8]>::try_from(chunk) {
+            u64::from_le_bytes(arr)
+        } else {
+            return None;
+        }
+    } else {
+        let mut tmp = [0u8; 8];
+        let n = end_byte - byte_idx;
+        tmp[..n].copy_from_slice(&bytes[byte_idx..end_byte]);
+        u64::from_le_bytes(tmp)
+    };
+    let mask = u32::MAX >> (32 - u32::from(len));
+    Some(((word >> bit_in_byte) as u32) & mask)
 }
 
-fn write_bits_le(bytes: &mut [u8], bit_offset: usize, len: u8, value: u32) -> bool {
+/// O(1) word-level little-endian bitfield insertion (`1 <= len <= 32`, zero `unsafe`).
+#[inline]
+pub(crate) fn write_bits_le(bytes: &mut [u8], bit_offset: usize, len: u8, value: u32) -> bool {
     if len == 0 || len > 32 {
         return false;
     }
     let Some(end_bit) = bit_offset.checked_add(usize::from(len)) else {
         return false;
     };
-    if end_bit.div_ceil(8) > bytes.len() {
+    let end_byte = end_bit.div_ceil(8);
+    if end_byte > bytes.len() {
         return false;
     }
-    for i in 0..usize::from(len) {
-        let b = bit_offset + i;
-        let bit = ((value >> i) & 1) as u8;
-        let mask = 1u8 << (b % 8);
-        if bit != 0 {
-            bytes[b / 8] |= mask;
+    let byte_idx = bit_offset >> 3;
+    let bit_in_byte = (bit_offset & 7) as u32;
+    let field_mask = u64::from(u32::MAX >> (32 - u32::from(len)));
+    let shifted_mask = field_mask << bit_in_byte;
+    let shifted_val = (u64::from(value) & field_mask) << bit_in_byte;
+
+    if let Some(slot) = bytes.get_mut(byte_idx..byte_idx + 8) {
+        if let Ok(arr) = <[u8; 8]>::try_from(&*slot) {
+            let updated = (u64::from_le_bytes(arr) & !shifted_mask) | shifted_val;
+            slot.copy_from_slice(&updated.to_le_bytes());
         } else {
-            bytes[b / 8] &= !mask;
+            return false;
         }
+    } else {
+        let n = end_byte - byte_idx;
+        let mut tmp = [0u8; 8];
+        tmp[..n].copy_from_slice(&bytes[byte_idx..end_byte]);
+        let updated = (u64::from_le_bytes(tmp) & !shifted_mask) | shifted_val;
+        bytes[byte_idx..end_byte].copy_from_slice(&updated.to_le_bytes()[..n]);
     }
     true
 }
@@ -1308,5 +1407,22 @@ mod tests {
         // Truncated 0-byte report must emit zero events (no spurious release).
         let ev_trunc = tracker.process_report(&kbd_map, &[]);
         assert!(ev_trunc.is_empty());
+    }
+
+    #[test]
+    fn word_level_bitfield_roundtrip_all_offsets_and_widths() {
+        for bit_off in 0..16usize {
+            for len in 1..=32u8 {
+                let mut buf = [0u8; 8];
+                let mask = u32::MAX >> (32 - u32::from(len));
+                let val = 0xA5C3_5A3C & mask;
+                assert!(write_bits_le(&mut buf, bit_off, len, val));
+                assert_eq!(extract_bits_le(&buf, bit_off, len), Some(val));
+            }
+        }
+        // Tail-boundary check: 32-bit field at bit offset 3 in a 5-byte buffer (35 bits <= 40 bits).
+        let mut tail = [0u8; 5];
+        assert!(write_bits_le(&mut tail, 3, 32, 0xDEAD_BEEF));
+        assert_eq!(extract_bits_le(&tail, 3, 32), Some(0xDEAD_BEEF));
     }
 }

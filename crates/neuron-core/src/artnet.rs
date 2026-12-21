@@ -155,7 +155,8 @@ impl ArtNetBackend {
         })
     }
 
-    /// Encode and unicast an RGB frame over Art-Net 4 (emitting `ArtSync` when spanning >1 universe).
+    /// Encode and unicast an RGB frame over Art-Net 4 using a single 530-byte stack buffer
+    /// (zero heap allocations per frame, emitting `ArtSync` when spanning >1 universe).
     pub fn send_frame(&self, socket: &UdpSocket, pixels: &[[u8; 3]]) -> Result<usize> {
         if pixels.is_empty() {
             return Ok(0);
@@ -166,22 +167,48 @@ impl ArtNetBackend {
             "Art-Net frame exceeds 15-bit Port-Address limit"
         );
         let seq = self.next_seq();
-        let packets = build_artnet_rgb_packets(self.start_port_address, seq, self.physical, pixels)?;
+        let mut pkt = [0u8; 18 + 512];
+        pkt[0..8].copy_from_slice(&ARTNET_ID);
+        pkt[8..10].copy_from_slice(&ARTNET_OP_DMX.to_le_bytes());
+        pkt[10..12].copy_from_slice(&ARTNET_PROT_VER.to_be_bytes());
+        pkt[12] = seq;
+        pkt[13] = self.physical;
+
         let mut total = 0usize;
-        for (idx, pkt) in packets.iter().enumerate() {
-            let sent = socket.send_to(pkt, self.addr)?;
-            if sent != pkt.len() {
+        for (idx, chunk) in pixels.chunks(ARTNET_RGB_PER_UNIVERSE).enumerate() {
+            let port_address = self.start_port_address + idx as u16;
+            let raw_len = chunk.len() * 3;
+            let padded_len = if raw_len % 2 == 1 {
+                (raw_len + 1).min(512)
+            } else {
+                raw_len.max(2)
+            };
+            pkt[14] = (port_address & 0x00FF) as u8;
+            pkt[15] = ((port_address >> 8) & 0x007F) as u8;
+            pkt[16..18].copy_from_slice(&(padded_len as u16).to_be_bytes());
+            let mut off = 18;
+            for &[r, g, b] in chunk {
+                pkt[off] = r;
+                pkt[off + 1] = g;
+                pkt[off + 2] = b;
+                off += 3;
+            }
+            if padded_len > raw_len {
+                pkt[off] = 0;
+                off += 1;
+            }
+            let sent = socket.send_to(&pkt[..off], self.addr)?;
+            if sent != off {
                 bail!(
-                    "short Art-Net UDP send to {} (universe {}/{}): sent {sent} of {}",
+                    "short Art-Net UDP send to {} (universe {}/{}): sent {sent} of {off}",
                     self.addr,
                     idx + 1,
-                    packets.len(),
-                    pkt.len()
+                    total_universes,
                 );
             }
             total = total.saturating_add(sent);
         }
-        if packets.len() > 1 {
+        if total_universes > 1 {
             let sync = build_artsync_packet();
             let sent = socket.send_to(&sync, self.addr)?;
             if sent != sync.len() {

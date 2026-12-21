@@ -12,7 +12,7 @@
 use anyhow::{bail, Result};
 
 use crate::facet::{CapabilityBackend, HardwareDescriptor};
-use crate::transport::hid_schema::{CompiledReportMap, ReportKind};
+use crate::transport::hid_schema::{BitField, CompiledReportMap, ReportKind};
 use crate::transport::Transport;
 
 /// USB-IF HUTRR 63 Haptics Usage Page (`0x0E`).
@@ -77,7 +77,10 @@ pub struct SimpleHapticsController {
     pub report_id: u8,
     pub has_intensity: bool,
     pub has_repeat_group: bool,
-    map: CompiledReportMap,
+    wire_len: usize,
+    manual: BitField,
+    intensity: Option<BitField>,
+    repeat: Option<[BitField; 3]>,
 }
 
 impl SimpleHapticsController {
@@ -89,7 +92,7 @@ impl SimpleHapticsController {
             if kind != ReportKind::Output {
                 continue;
             }
-            let Some(manual) = fields.iter().find(|f| {
+            let Some(&manual) = fields.iter().find(|f| {
                 !f.constant
                     && f.variable
                     && f.usage_page == PAGE_HAPTICS
@@ -97,87 +100,86 @@ impl SimpleHapticsController {
             }) else {
                 continue;
             };
+            let wire_len = map.wire_report_len(ReportKind::Output, report_id)?;
+            if wire_len == 0 {
+                continue;
+            }
             let parent = manual.parent_usage;
-            let in_group = |usage: u16| {
-                fields.iter().any(|f| {
-                    !f.constant
-                        && f.variable
-                        && f.parent_usage == parent
-                        && f.usage_page == PAGE_HAPTICS
-                        && f.usage == usage
-                })
+            let find_in_group = |usage: u16| {
+                fields
+                    .iter()
+                    .find(|f| {
+                        !f.constant
+                            && f.variable
+                            && f.parent_usage == parent
+                            && f.usage_page == PAGE_HAPTICS
+                            && f.usage == usage
+                    })
+                    .copied()
             };
-            let has_intensity = in_group(USAGE_INTENSITY);
+            let intensity = find_in_group(USAGE_INTENSITY);
             // HUTRR 63 paired rule: RepeatCount, RetriggerPeriod, and WaveformCutoffTime are
             // optional as a group — treat repeat support as present when all three exist.
-            let has_repeat_group = in_group(USAGE_REPEAT_COUNT)
-                && in_group(USAGE_RETRIGGER_PERIOD)
-                && in_group(USAGE_WAVEFORM_CUTOFF_TIME);
+            let repeat = match (
+                find_in_group(USAGE_REPEAT_COUNT),
+                find_in_group(USAGE_RETRIGGER_PERIOD),
+                find_in_group(USAGE_WAVEFORM_CUTOFF_TIME),
+            ) {
+                (Some(rc), Some(rp), Some(ct)) => Some([rc, rp, ct]),
+                _ => None,
+            };
             return Some(Self {
                 name,
                 report_id,
-                has_intensity,
-                has_repeat_group,
-                map: map.clone(),
+                has_intensity: intensity.is_some(),
+                has_repeat_group: repeat.is_some(),
+                wire_len,
+                manual,
+                intensity,
+                repeat,
             });
         }
         None
     }
 
-    /// Encode a [`HapticsCommand`] into its exact wire Output report bytes using the compiled
-    /// descriptor's bit positions, validating `waveform_ordinal` against the descriptor's logical
-    /// range and linearly scaling `intensity_pct` (`0..=100`) into `Intensity`'s logical range.
+    /// Encode a [`HapticsCommand`] into its exact wire Output report bytes using the pre-resolved
+    /// descriptor bit positions (zero map lookups, zero intermediate allocations).
     #[must_use]
     pub fn encode_trigger(&self, cmd: HapticsCommand) -> Option<Vec<u8>> {
-        let fields = self.map.output_fields_for(self.report_id);
-        let manual = fields.iter().find(|f| {
-            !f.constant
-                && f.variable
-                && f.usage_page == PAGE_HAPTICS
-                && f.usage == USAGE_MANUAL_TRIGGER
-        })?;
         let ord = i64::from(cmd.waveform_ordinal);
-        if manual.logical_max >= manual.logical_min
-            && (ord < manual.logical_min || ord > manual.logical_max)
+        if self.manual.logical_max >= self.manual.logical_min
+            && (ord < self.manual.logical_min || ord > self.manual.logical_max)
         {
             return None;
         }
-        let mut vals = Vec::with_capacity(5);
-        vals.push(((PAGE_HAPTICS, USAGE_MANUAL_TRIGGER), ord));
-        if self.has_intensity {
-            let pct = i128::from(cmd.intensity_pct.min(100));
-            let scaled = if let Some(int_f) = fields.iter().find(|f| {
-                !f.constant
-                    && f.variable
-                    && f.parent_usage == manual.parent_usage
-                    && f.usage_page == PAGE_HAPTICS
-                    && f.usage == USAGE_INTENSITY
-            }) {
-                if int_f.logical_max > int_f.logical_min {
-                    let lmin = i128::from(int_f.logical_min);
-                    let span = i128::from(int_f.logical_max) - lmin;
-                    (lmin + (span * pct + 50) / 100) as i64
-                } else {
-                    pct as i64
-                }
+        let mut buf = vec![0u8; self.wire_len];
+        if self.report_id != 0 {
+            buf[0] = self.report_id;
+        }
+        if !self.manual.write_clamped(&mut buf, ord) {
+            return None;
+        }
+        if let Some(int_f) = self.intensity {
+            let pct = i64::from(cmd.intensity_pct.min(100));
+            let scaled = if int_f.logical_max > int_f.logical_min {
+                let span = int_f.logical_max - int_f.logical_min;
+                int_f.logical_min + (span * pct + 50) / 100
             } else {
-                pct as i64
+                pct
             };
-            vals.push(((PAGE_HAPTICS, USAGE_INTENSITY), scaled));
+            if !int_f.write_clamped(&mut buf, scaled) {
+                return None;
+            }
         }
-        if self.has_repeat_group {
-            vals.push(((PAGE_HAPTICS, USAGE_REPEAT_COUNT), i64::from(cmd.repeat_count)));
-            vals.push((
-                (PAGE_HAPTICS, USAGE_RETRIGGER_PERIOD),
-                i64::from(cmd.retrigger_period_ms),
-            ));
-            vals.push((
-                (PAGE_HAPTICS, USAGE_WAVEFORM_CUTOFF_TIME),
-                i64::from(cmd.cutoff_ms),
-            ));
+        if let Some([rc, rp, ct]) = self.repeat {
+            if !rc.write_clamped(&mut buf, i64::from(cmd.repeat_count))
+                || !rp.write_clamped(&mut buf, i64::from(cmd.retrigger_period_ms))
+                || !ct.write_clamped(&mut buf, i64::from(cmd.cutoff_ms))
+            {
+                return None;
+            }
         }
-        self.map
-            .encode_report_clamped(ReportKind::Output, self.report_id, &vals)
+        Some(buf)
     }
 
     /// Send a manual haptic feedback trigger over `t`.

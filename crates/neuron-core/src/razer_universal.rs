@@ -153,20 +153,11 @@ pub enum DongleLedMode {
 /// Snap any requested Hz down to the nearest supported Razer `0x00/0x40` HyperPolling v2 code byte.
 #[must_use]
 pub const fn hyperpolling_hz_to_code_floor(hz: u32) -> u8 {
-    if hz >= 8000 {
-        0x01
-    } else if hz >= 4000 {
-        0x02
-    } else if hz >= 2000 {
-        0x04
-    } else if hz >= 1000 {
-        0x08
-    } else if hz >= 500 {
-        0x10
-    } else if hz >= 250 {
-        0x20
-    } else {
+    let q = 8000u32.div_ceil(if hz == 0 { 1 } else { hz });
+    if q >= 64 {
         0x40
+    } else {
+        q.next_power_of_two() as u8
     }
 }
 
@@ -188,15 +179,10 @@ pub const fn hyperpolling_hz_to_code(hz: u16) -> Option<u8> {
 /// Map a Razer `0x00/0xC0` polling-v2 code byte back to Hz.
 #[must_use]
 pub const fn hyperpolling_code_to_hz(code: u8) -> Option<u16> {
-    match code {
-        0x01 => Some(8000),
-        0x02 => Some(4000),
-        0x04 => Some(2000),
-        0x08 => Some(1000),
-        0x10 => Some(500),
-        0x20 => Some(250),
-        0x40 => Some(125),
-        _ => None,
+    if code.is_power_of_two() && code <= 0x40 {
+        Some(8000u16 >> code.trailing_zeros())
+    } else {
+        None
     }
 }
 

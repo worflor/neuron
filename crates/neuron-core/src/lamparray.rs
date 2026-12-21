@@ -135,22 +135,22 @@ fn field_max(f: &FeatureField) -> u32 {
 }
 
 /// Fields are little-endian, bit 0 of the first data byte first (HID 1.11 §5.8).
+#[inline]
 fn read_bits(buf: &[u8], f: &FeatureField) -> u32 {
-    (0..u32::from(f.bits.min(32))).fold(0u32, |v, i| {
-        let at = (f.bit + i) as usize;
-        let on = buf.get(1 + at / 8).is_some_and(|b| b & (1 << (at % 8)) != 0);
-        v | (u32::from(on) << i)
-    })
+    let Some(payload) = buf.get(1..) else { return 0 };
+    crate::transport::hid_schema::extract_bits_le(payload, f.bit as usize, f.bits.min(32) as u8)
+        .unwrap_or(0)
 }
 
+#[inline]
 fn write_bits(buf: &mut [u8], f: &FeatureField, value: u32) {
-    for i in 0..u32::from(f.bits.min(32)) {
-        let at = (f.bit + i) as usize;
-        if let Some(b) = buf.get_mut(1 + at / 8) {
-            let mask = 1u8 << (at % 8);
-            if value >> i & 1 != 0 { *b |= mask } else { *b &= !mask }
-        }
-    }
+    let Some(payload) = buf.get_mut(1..) else { return };
+    let _ = crate::transport::hid_schema::write_bits_le(
+        payload,
+        f.bit as usize,
+        f.bits.min(32) as u8,
+        value,
+    );
 }
 
 /// The collection's reports. Attributes, the lamp interrogation pair and one update report are

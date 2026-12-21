@@ -112,9 +112,11 @@ fn ask(t: &dyn Transport, command: u8, data: &[u8]) -> Answer {
     if t.write_output(&request(command, data)).is_err() {
         return Answer::Silent;
     }
-    let mut echo = vec![command];
-    echo.extend_from_slice(data);
-    await_reply(t, &echo)
+    let mut echo = [0u8; DATA_LEN];
+    echo[0] = command;
+    let take = data.len().min(DATA_LEN - 1);
+    echo[1..1 + take].copy_from_slice(&data[..take]);
+    await_reply(t, &echo[..1 + take])
 }
 
 /// The VIA protocol version a board reports, or `None` when it doesn't speak VIA.
@@ -655,12 +657,18 @@ impl ColourLink {
                         continue;
                     }
                     let end = (i + FASTSET_LEDS).min(want.len());
+                    let count = end - i;
                     let first = (colours[i].0).to_le_bytes();
-                    let mut data = vec![first[0], first[1], (end - i) as u8];
+                    let mut data = [0u8; 3 + FASTSET_LEDS * 3];
+                    data[0] = first[0];
+                    data[1] = first[1];
+                    data[2] = count as u8;
+                    let mut off = 3;
                     for hsv in &want[i..end] {
-                        data.extend_from_slice(hsv);
+                        data[off..off + 3].copy_from_slice(hsv);
+                        off += 3;
                     }
-                    r = write_value(t, &[VIALRGB_DIRECT_FASTSET], &data);
+                    r = write_value(t, &[VIALRGB_DIRECT_FASTSET], &data[..off]);
                     if r.is_ok() {
                         for (slot, hsv) in sent[i..end].iter_mut().zip(&want[i..end]) {
                             *slot = Some(*hsv);

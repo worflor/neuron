@@ -21,10 +21,10 @@ use crate::lighting::{Lights, Rgb};
 use crate::dualsense::{DualSenseBackend, DualSenseOutputState};
 use crate::engine::{Engine, Rule, Trigger};
 use crate::facet::ZoneGeometry;
-use crate::midi::launchpad_x_matrix_sysex;
+use crate::midi::launchpad_x_matrix_sysex_array;
 use crate::registry::CanonicalPid;
 use crate::status_beacon::StatusBeaconBackend;
-use crate::universal_bridge::{mean_rgb, project_to_triggers, UniversalInputEvent};
+use crate::universal_bridge::{mean_rgb, project_to_triggers, visit_triggers, UniversalInputEvent};
 use crate::wled::WledBackend;
 use crate::zone_resample::resample_canvas_to_zone_into;
 
@@ -139,7 +139,7 @@ impl DeskLightingSink {
                 for (dst, src) in grid.iter_mut().zip(pixels.iter().copied()) {
                     *dst = src;
                 }
-                let pkt = launchpad_x_matrix_sysex(&grid);
+                let pkt = launchpad_x_matrix_sysex_array(&grid);
                 write_sysex(&pkt)
             }
         }
@@ -173,6 +173,20 @@ impl UniversalRuntime {
 
     pub fn add_sink(&mut self, sink: DeskLightingSink) {
         self.sinks.push(sink);
+    }
+
+    /// Zero-allocation end-to-end input dispatch: projects `event` onto Neuron's single
+    /// `Trigger::Input` spine and invokes `f(&trigger, rule)` for every matching rule with zero
+    /// intermediate heap allocations (even at 8 kHz).
+    pub fn dispatch_input<'a>(
+        &'a self,
+        event: &UniversalInputEvent,
+        pid: Option<CanonicalPid>,
+        mut f: impl FnMut(&Trigger, &'a Rule),
+    ) {
+        visit_triggers(event, pid, |trig| {
+            self.engine.resolve_each(&trig, |rule| f(&trig, rule));
+        });
     }
 
     /// Project any [`UniversalInputEvent`] onto Neuron's single `Trigger::Input` spine and

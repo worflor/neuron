@@ -160,11 +160,9 @@ impl RawMidiPort {
         })
     }
 
-    /// Drain currently available raw MIDI bytes (up to 16 KiB per poll, retrying `EINTR`) and
-    /// parse into complete [`MidiMessage`]s.
-    pub fn poll_messages(&mut self) -> Result<Vec<MidiMessage>> {
+    /// Zero-allocation steady-state variant of [`Self::poll_messages`] appending into `out`.
+    pub fn poll_messages_into(&mut self, out: &mut Vec<MidiMessage>) -> Result<()> {
         use std::io::Read as _;
-        let mut out = Vec::new();
         let mut buf = [0u8; 512];
         let mut total_read = 0usize;
         while total_read < 16_384 {
@@ -177,13 +175,21 @@ impl RawMidiPort {
                 }
                 Ok(n) => {
                     total_read += n;
-                    self.parser.push_bytes_into(&buf[..n], &mut out);
+                    self.parser.push_bytes_into(&buf[..n], out);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e.into()),
             }
         }
+        Ok(())
+    }
+
+    /// Drain currently available raw MIDI bytes (up to 16 KiB per poll, retrying `EINTR`) and
+    /// parse into complete [`MidiMessage`]s.
+    pub fn poll_messages(&mut self) -> Result<Vec<MidiMessage>> {
+        let mut out = Vec::new();
+        self.poll_messages_into(&mut out)?;
         Ok(out)
     }
 

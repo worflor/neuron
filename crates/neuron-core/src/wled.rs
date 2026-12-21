@@ -184,27 +184,72 @@ impl WledBackend {
         }
     }
 
-    /// Transmit an encoded RGB frame over UDP to `self.addr`.
+    /// Transmit an encoded RGB frame over UDP to `self.addr` using a single stack buffer
+    /// (zero heap allocations per frame).
     pub fn send_frame(&self, socket: &UdpSocket, pixels: &[[u8; 3]]) -> Result<usize> {
-        let packets = self.encode_frame(pixels);
-        let mut total_bytes = 0usize;
-        for (idx, pkt) in packets.iter().enumerate() {
-            if pkt.is_empty() {
-                continue;
-            }
-            let sent = socket.send_to(pkt, self.addr)?;
-            if sent != pkt.len() {
-                bail!(
-                    "short UDP send to WLED {} (chunk {}/{}): sent {sent} of {} bytes",
-                    self.addr,
-                    idx + 1,
-                    packets.len(),
-                    pkt.len()
-                );
-            }
-            total_bytes = total_bytes.saturating_add(sent);
+        if pixels.is_empty() {
+            return Ok(0);
         }
-        Ok(total_bytes)
+        const WLED_MAX_PKT: usize = 2 + WLED_DRGB_MAX_LEDS * 3; // 1472 >= 10 + 1440 (DDP max)
+        let mut buf = [0u8; WLED_MAX_PKT];
+        match self.protocol {
+            WledProtocol::Ddp => {
+                let seq = self.next_ddp_seq() & 0x0F;
+                let capped = pixels.len().min(MAX_DDP_LEDS);
+                let total_chunks = capped.div_ceil(DDP_MAX_DATALEN / 3);
+                let mut total_bytes = 0usize;
+                for (idx, chunk) in pixels[..capped].chunks(DDP_MAX_DATALEN / 3).enumerate() {
+                    let is_last = idx + 1 == total_chunks;
+                    let flags = DDP_FLAGS1_VER1 | if is_last { DDP_FLAGS1_PUSH } else { 0 };
+                    let byte_offset = (idx * (DDP_MAX_DATALEN / 3) * 3) as u32;
+                    let data_len = (chunk.len() * 3) as u16;
+                    buf[0] = flags;
+                    buf[1] = seq;
+                    buf[2] = DDP_TYPE_RGB_8BIT;
+                    buf[3] = DDP_ID_DISPLAY;
+                    buf[4..8].copy_from_slice(&byte_offset.to_be_bytes());
+                    buf[8..10].copy_from_slice(&data_len.to_be_bytes());
+                    let mut off = 10;
+                    for &[r, g, b] in chunk {
+                        buf[off] = r;
+                        buf[off + 1] = g;
+                        buf[off + 2] = b;
+                        off += 3;
+                    }
+                    let sent = socket.send_to(&buf[..off], self.addr)?;
+                    if sent != off {
+                        bail!(
+                            "short UDP send to WLED {} (chunk {}/{}): sent {sent} of {off} bytes",
+                            self.addr,
+                            idx + 1,
+                            total_chunks,
+                        );
+                    }
+                    total_bytes = total_bytes.saturating_add(sent);
+                }
+                Ok(total_bytes)
+            }
+            WledProtocol::Drgb { timeout_secs } => {
+                let take = pixels.len().min(WLED_DRGB_MAX_LEDS);
+                buf[0] = WLED_PROTO_DRGB;
+                buf[1] = timeout_secs.clamp(1, 254);
+                let mut off = 2;
+                for &[r, g, b] in &pixels[..take] {
+                    buf[off] = r;
+                    buf[off + 1] = g;
+                    buf[off + 2] = b;
+                    off += 3;
+                }
+                let sent = socket.send_to(&buf[..off], self.addr)?;
+                if sent != off {
+                    bail!(
+                        "short UDP send to WLED {} (chunk 1/1): sent {sent} of {off} bytes",
+                        self.addr,
+                    );
+                }
+                Ok(sent)
+            }
+        }
     }
 
     /// Release WLED DRGB realtime control cleanly so onboard effects resume immediately.

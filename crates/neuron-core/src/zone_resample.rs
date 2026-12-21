@@ -167,6 +167,149 @@ pub fn resample_canvas_to_zone(
     out
 }
 
+/// One precompiled fixed-point Q8 bilinear tap (`w00 + w10 + w01 + w11 == 65536`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BilinearTapQ8 {
+    pub idx: [u32; 4],
+    pub w: [u32; 4],
+}
+
+/// Precompiled resampling plan for a fixed `(src_rows, src_cols, ZoneGeometry)` tuple.
+/// Executes in pure integer Q8 multiply-add arithmetic with zero floats and zero coordinate math
+/// per frame.
+#[derive(Debug, Clone)]
+pub enum ResamplePlan {
+    Empty,
+    SingleMean { expected: usize },
+    Bilinear { expected: usize, taps: Vec<BilinearTapQ8> },
+}
+
+impl ResamplePlan {
+    #[inline]
+    fn make_tap(src_rows: usize, src_cols: usize, u: f64, v: f64) -> BilinearTapQ8 {
+        let u = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.0 };
+        let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let max_x = ((src_cols - 1) as u32) * 256;
+        let max_y = ((src_rows - 1) as u32) * 256;
+        let fx = (u * f64::from(max_x)).round() as u32;
+        let fy = (v * f64::from(max_y)).round() as u32;
+        let x0 = (fx >> 8) as usize;
+        let y0 = (fy >> 8) as usize;
+        let x1 = (x0 + 1).min(src_cols - 1);
+        let y1 = (y0 + 1).min(src_rows - 1);
+        let tx = fx & 0xFF;
+        let ty = fy & 0xFF;
+        let itx = 256 - tx;
+        let ity = 256 - ty;
+        BilinearTapQ8 {
+            idx: [
+                (y0 * src_cols + x0) as u32,
+                (y0 * src_cols + x1) as u32,
+                (y1 * src_cols + x0) as u32,
+                (y1 * src_cols + x1) as u32,
+            ],
+            w: [itx * ity, tx * ity, itx * ty, tx * ty],
+        }
+    }
+
+    /// Precompile a fixed-point resampling plan for `(src_rows, src_cols)` -> `dst`.
+    #[must_use]
+    pub fn compile(src_rows: usize, src_cols: usize, dst: &ZoneGeometry) -> Self {
+        let Some(expected) = src_rows.checked_mul(src_cols) else {
+            return Self::Empty;
+        };
+        if expected == 0 {
+            return Self::Empty;
+        }
+        match dst {
+            ZoneGeometry::Single => Self::SingleMean { expected },
+            ZoneGeometry::Linear { count } => {
+                let n = usize::from(*count);
+                if n == 0 || n > MAX_RESAMPLE_PIXELS {
+                    return Self::Empty;
+                }
+                let mut taps = Vec::with_capacity(n);
+                for i in 0..n {
+                    let u = if n == 1 { 0.5 } else { (i as f64) / ((n - 1) as f64) };
+                    taps.push(Self::make_tap(src_rows, src_cols, u, 0.5));
+                }
+                Self::Bilinear { expected, taps }
+            }
+            ZoneGeometry::Matrix { rows, cols } => {
+                let r_cnt = usize::from(*rows);
+                let c_cnt = usize::from(*cols);
+                if r_cnt == 0 || c_cnt == 0 {
+                    return Self::Empty;
+                }
+                let Some(total) = r_cnt.checked_mul(c_cnt) else { return Self::Empty; };
+                if total > MAX_RESAMPLE_PIXELS {
+                    return Self::Empty;
+                }
+                let mut taps = Vec::with_capacity(total);
+                for r in 0..r_cnt {
+                    let v = if r_cnt == 1 { 0.5 } else { (r as f64) / ((r_cnt - 1) as f64) };
+                    for c in 0..c_cnt {
+                        let u = if c_cnt == 1 { 0.5 } else { (c as f64) / ((c_cnt - 1) as f64) };
+                        taps.push(Self::make_tap(src_rows, src_cols, u, v));
+                    }
+                }
+                Self::Bilinear { expected, taps }
+            }
+            ZoneGeometry::Spatial3D { positions_um, bounds_um } => {
+                if bounds_um.0 <= 0 || bounds_um.1 <= 0 || positions_um.len() > MAX_RESAMPLE_PIXELS {
+                    return Self::Empty;
+                }
+                let bx = f64::from(bounds_um.0);
+                let by = f64::from(bounds_um.1);
+                let taps = positions_um
+                    .iter()
+                    .map(|&(x, y, _z)| {
+                        let u = (f64::from(x) / bx).clamp(0.0, 1.0);
+                        let v = (f64::from(y) / by).clamp(0.0, 1.0);
+                        Self::make_tap(src_rows, src_cols, u, v)
+                    })
+                    .collect();
+                Self::Bilinear { expected, taps }
+            }
+        }
+    }
+
+    /// Execute the precompiled Q8 integer resampling plan into `out` (zero floats, zero allocs).
+    pub fn apply(&self, src: &[[u8; 3]], out: &mut Vec<[u8; 3]>) {
+        out.clear();
+        match self {
+            Self::Empty => {}
+            Self::SingleMean { expected } => {
+                if src.len() >= *expected {
+                    out.push(mean_rgb(&src[..*expected]));
+                }
+            }
+            Self::Bilinear { expected, taps } => {
+                if src.len() < *expected {
+                    return;
+                }
+                out.reserve(taps.len());
+                for tap in taps {
+                    let p00 = src[tap.idx[0] as usize];
+                    let p10 = src[tap.idx[1] as usize];
+                    let p01 = src[tap.idx[2] as usize];
+                    let p11 = src[tap.idx[3] as usize];
+                    let [w00, w10, w01, w11] = tap.w;
+                    let mut rgb = [0u8; 3];
+                    for ch in 0..3 {
+                        let sum = u32::from(p00[ch]) * w00
+                            + u32::from(p10[ch]) * w10
+                            + u32::from(p01[ch]) * w01
+                            + u32::from(p11[ch]) * w11;
+                        rgb[ch] = ((sum + 32_768) >> 16) as u8;
+                    }
+                    out.push(rgb);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,5 +341,33 @@ mod tests {
             },
         );
         assert_eq!(spatial, vec![[255, 0, 0], [128, 0, 128], [0, 0, 255]]);
+    }
+
+    #[test]
+    fn resample_plan_q8_matches_f64_reference_within_1_lsb() {
+        let src = [
+            [255, 0, 0], [0, 255, 0], [0, 0, 255],
+            [255, 255, 0], [0, 255, 255], [255, 0, 255],
+        ];
+        for geom in [
+            ZoneGeometry::Single,
+            ZoneGeometry::Linear { count: 7 },
+            ZoneGeometry::Matrix { rows: 4, cols: 5 },
+            ZoneGeometry::Spatial3D {
+                positions_um: vec![(0, 0, 0), (500, 250, 0), (1000, 500, 0)],
+                bounds_um: (1000, 500, 100),
+            },
+        ] {
+            let ref_px = resample_canvas_to_zone(&src, 2, 3, &geom);
+            let plan = ResamplePlan::compile(2, 3, &geom);
+            let mut fast_px = Vec::new();
+            plan.apply(&src, &mut fast_px);
+            assert_eq!(ref_px.len(), fast_px.len());
+            for (a, b) in ref_px.iter().zip(&fast_px) {
+                for ch in 0..3 {
+                    assert!(a[ch].abs_diff(b[ch]) <= 1, "mismatch: {a:?} vs {b:?}");
+                }
+            }
+        }
     }
 }

@@ -66,15 +66,16 @@ pub enum UniversalInputEvent {
 /// Project any [`UniversalInputEvent`] onto Neuron's single [`Trigger::Input`] spine.
 /// Returns `Vec<Trigger>` because a single report (e.g. Stream Deck simultaneous keys or dial
 /// turns) can fire multiple independent triggers.
-#[must_use]
-pub fn project_to_triggers(
+/// Zero-allocation visitor projecting any [`UniversalInputEvent`] onto Neuron's single
+/// `Trigger::Input` spine without allocating intermediate `Vec<Trigger>` buffers.
+pub fn visit_triggers(
     event: &UniversalInputEvent,
     pid: Option<CanonicalPid>,
-) -> Vec<Trigger> {
-    let mut out = Vec::new();
+    mut emit: impl FnMut(Trigger),
+) {
     match event {
         UniversalInputEvent::HidUsage { page, usage } => {
-            out.push(Trigger::Input {
+            emit(Trigger::Input {
                 page: *page,
                 usage: *usage,
                 pid,
@@ -84,7 +85,7 @@ pub fn project_to_triggers(
             StreamDeckInput::Keys(keys) => {
                 for (i, &pressed) in keys.iter().take(256).enumerate() {
                     if pressed {
-                        out.push(Trigger::Input {
+                        emit(Trigger::Input {
                             page: PAGE_STREAMDECK,
                             usage: i as u16,
                             pid,
@@ -95,7 +96,7 @@ pub fn project_to_triggers(
             StreamDeckInput::DialPush(dials) => {
                 for (i, &pressed) in dials.iter().take(256).enumerate() {
                     if pressed {
-                        out.push(Trigger::Input {
+                        emit(Trigger::Input {
                             page: PAGE_STREAMDECK,
                             usage: 0x0100u16.saturating_add(i as u16),
                             pid,
@@ -106,13 +107,13 @@ pub fn project_to_triggers(
             StreamDeckInput::DialTurn(deltas) => {
                 for (i, &delta) in deltas.iter().take(256).enumerate() {
                     if delta > 0 {
-                        out.push(Trigger::Input {
+                        emit(Trigger::Input {
                             page: PAGE_STREAMDECK,
                             usage: 0x0200u16.saturating_add(i as u16),
                             pid,
                         });
                     } else if delta < 0 {
-                        out.push(Trigger::Input {
+                        emit(Trigger::Input {
                             page: PAGE_STREAMDECK,
                             usage: 0x0300u16.saturating_add(i as u16),
                             pid,
@@ -126,7 +127,7 @@ pub fn project_to_triggers(
                     TouchEvent::LongPress { .. } => 0x0401,
                     TouchEvent::Drag { .. } => 0x0402,
                 };
-                out.push(Trigger::Input {
+                emit(Trigger::Input {
                     page: PAGE_STREAMDECK,
                     usage,
                     pid,
@@ -135,7 +136,7 @@ pub fn project_to_triggers(
         },
         UniversalInputEvent::TourBox(tb) => match tb {
             TourBoxEvent::Button { button, pressed: true } => {
-                out.push(Trigger::Input {
+                emit(Trigger::Input {
                     page: PAGE_TOURBOX,
                     usage: u16::from(*button as u8),
                     pid,
@@ -148,7 +149,7 @@ pub fn project_to_triggers(
                     TourBoxRotary::Dial => 0x0120,
                 };
                 let usage = if *delta > 0 { base + 1 } else { base + 2 };
-                out.push(Trigger::Input {
+                emit(Trigger::Input {
                     page: PAGE_TOURBOX,
                     usage,
                     pid,
@@ -157,7 +158,7 @@ pub fn project_to_triggers(
             _ => {}
         },
         UniversalInputEvent::SpaceMouseButton { button_idx } => {
-            out.push(Trigger::Input {
+            emit(Trigger::Input {
                 page: PAGE_SPACEMOUSE,
                 usage: u16::from(*button_idx),
                 pid,
@@ -166,7 +167,7 @@ pub fn project_to_triggers(
         UniversalInputEvent::PloverChord { chord_mask } if *chord_mask != 0 => {
             // Deterministic FNV-1a 16-bit fold of the 64-bit steno chord bitmask
             let hash = fold_u64_to_u16(*chord_mask);
-            out.push(Trigger::Input {
+            emit(Trigger::Input {
                 page: PAGE_PLOVER_STENO,
                 usage: hash,
                 pid,
@@ -179,7 +180,7 @@ pub fn project_to_triggers(
                 OpenTrackEvent::GazeAwayEntered => 0x0003,
                 OpenTrackEvent::GazeAwayExited => 0x0004,
             };
-            out.push(Trigger::Input {
+            emit(Trigger::Input {
                 page: PAGE_OPENTRACK,
                 usage,
                 pid,
@@ -187,20 +188,20 @@ pub fn project_to_triggers(
         }
         UniversalInputEvent::RadialDial(d) => {
             if d.button_pressed {
-                out.push(Trigger::Input {
+                emit(Trigger::Input {
                     page: PAGE_RADIAL_DIAL,
                     usage: 0x0001,
                     pid,
                 });
             }
             if d.rotation_delta > 0 {
-                out.push(Trigger::Input {
+                emit(Trigger::Input {
                     page: PAGE_RADIAL_DIAL,
                     usage: 0x0002,
                     pid,
                 });
             } else if d.rotation_delta < 0 {
-                out.push(Trigger::Input {
+                emit(Trigger::Input {
                     page: PAGE_RADIAL_DIAL,
                     usage: 0x0003,
                     pid,
@@ -209,7 +210,7 @@ pub fn project_to_triggers(
         }
         UniversalInputEvent::HidSensor(reading) => match reading {
             HidSensorReading::HumanPresence(present) => {
-                out.push(Trigger::Input {
+                emit(Trigger::Input {
                     page: PAGE_HID_SENSOR,
                     usage: if *present { 0x0001 } else { 0x0002 },
                     pid,
@@ -224,7 +225,7 @@ pub fn project_to_triggers(
                 } else {
                     0x0012
                 };
-                out.push(Trigger::Input {
+                emit(Trigger::Input {
                     page: PAGE_HID_SENSOR,
                     usage,
                     pid,
@@ -240,7 +241,7 @@ pub fn project_to_triggers(
                 HidSensorEdge::AmbientBand(AmbientBand::Dim) => 0x0011,
                 HidSensorEdge::AmbientBand(AmbientBand::Bright) => 0x0012,
             };
-            out.push(Trigger::Input {
+            emit(Trigger::Input {
                 page: PAGE_HID_SENSOR,
                 usage,
                 pid,
@@ -248,14 +249,14 @@ pub fn project_to_triggers(
         }
         UniversalInputEvent::Midi(msg) => match msg {
             MidiMessage::NoteOn { channel, note, velocity } if *velocity > 0 => {
-                out.push(Trigger::Input {
+                emit(Trigger::Input {
                     page: PAGE_MIDI,
                     usage: (u16::from(*channel & 0x0F) << 8) | u16::from(*note & 0x7F),
                     pid,
                 });
             }
             MidiMessage::ControlChange { channel, controller, value } if *value > 0 => {
-                out.push(Trigger::Input {
+                emit(Trigger::Input {
                     page: PAGE_MIDI,
                     usage: 0x1000 | (u16::from(*channel & 0x0F) << 8) | u16::from(*controller & 0x7F),
                     pid,
@@ -264,7 +265,7 @@ pub fn project_to_triggers(
             _ => {}
         },
         UniversalInputEvent::HallEffect(edge) if edge.pressed => {
-            out.push(Trigger::Input {
+            emit(Trigger::Input {
                 page: PAGE_HALL_EFFECT,
                 usage: edge.scancode,
                 pid,
@@ -283,7 +284,7 @@ pub fn project_to_triggers(
                 RazerPushEvent::DualLinkConnected { .. } => 0x0200,
                 RazerPushEvent::CommandDialPress => 0x0300,
             };
-            out.push(Trigger::Input {
+            emit(Trigger::Input {
                 page: PAGE_RAZER_PUSH,
                 usage,
                 pid,
@@ -291,6 +292,15 @@ pub fn project_to_triggers(
         }
         _ => {}
     }
+}
+
+#[must_use]
+pub fn project_to_triggers(
+    event: &UniversalInputEvent,
+    pid: Option<CanonicalPid>,
+) -> Vec<Trigger> {
+    let mut out = Vec::new();
+    visit_triggers(event, pid, |t| out.push(t));
     out
 }
 

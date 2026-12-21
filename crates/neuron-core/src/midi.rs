@@ -237,19 +237,43 @@ pub fn launchpad_x_rgb_sysex(entries: &[(u8, [u8; 3])]) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Zero-allocation, compile-time-capable Launchpad X 8×8 RGB SysEx frame (`328` bytes on stack).
+#[must_use]
+pub const fn launchpad_x_matrix_sysex_array(pixels: &[[u8; 3]; 64]) -> [u8; 328] {
+    let mut pkt = [0u8; 328];
+    pkt[0] = 0xF0;
+    pkt[1] = 0x00;
+    pkt[2] = 0x20;
+    pkt[3] = 0x29;
+    pkt[4] = 0x02;
+    pkt[5] = 0x0C;
+    pkt[6] = 0x03;
+    let mut off = 7;
+    let mut row = 0u8;
+    while row < 8 {
+        let hw_row = 7 - row;
+        let mut col = 0u8;
+        while col < 8 {
+            let [r, g, b] = pixels[(row as usize) * 8 + (col as usize)];
+            pkt[off] = 0x03;
+            pkt[off + 1] = (hw_row + 1) * 10 + (col + 1);
+            pkt[off + 2] = r >> 1;
+            pkt[off + 3] = g >> 1;
+            pkt[off + 4] = b >> 1;
+            off += 5;
+            col += 1;
+        }
+        row += 1;
+    }
+    pkt[327] = 0xF7;
+    pkt
+}
+
 /// Render an 8×8 row-major RGB canvas (`64` pixels, top-left first) into a single Launchpad X
 /// RGB SysEx frame (`64 <= 81` entries -> 1 atomic SysEx packet!).
 #[must_use]
 pub fn launchpad_x_matrix_sysex(pixels: &[[u8; 3]; 64]) -> Vec<u8> {
-    let mut entries = Vec::with_capacity(64);
-    for row in 0..8u8 {
-        for col in 0..8u8 {
-            if let Some(pad) = launchpad_x_grid_to_pad(row, col) {
-                entries.push((pad, pixels[usize::from(row) * 8 + usize::from(col)]));
-            }
-        }
-    }
-    launchpad_x_rgb_sysex(&entries).into_iter().next().unwrap_or_default()
+    launchpad_x_matrix_sysex_array(pixels).to_vec()
 }
 
 // ============================================================================

@@ -1177,10 +1177,15 @@ impl ColourLink {
                 for chunk in changed.chunks(KEYS_PER_REPORT) {
                     // a short report repeats its last key, so no slot reads as key 0
                     let last = chunk[chunk.len() - 1];
-                    let params: Vec<u8> = (0..KEYS_PER_REPORT)
-                        .map(|i| chunk.get(i).copied().unwrap_or(last))
-                        .flat_map(|(id, c)| [id as u8, c.r, c.g, c.b])
-                        .collect();
+                    let mut params = [0u8; KEYS_PER_REPORT * 4];
+                    for i in 0..KEYS_PER_REPORT {
+                        let (id, c) = chunk.get(i).copied().unwrap_or(last);
+                        let off = i * 4;
+                        params[off] = id as u8;
+                        params[off + 1] = c.r;
+                        params[off + 2] = c.g;
+                        params[off + 3] = c.b;
+                    }
                     verdict = worst(verdict, sent_of(call(t, self.index, keys, FN_8081_SET_INDIVIDUAL, &params)));
                     if verdict == Sent::Lost {
                         break;
