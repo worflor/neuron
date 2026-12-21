@@ -915,17 +915,15 @@ pub fn deactivate() {
                 state = EDGE_IDLE.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
-        if let Ok(mut layers_g) = LATCHED_LAYERS.lock() {
-            if let Some(set) = layers_g.as_mut() {
-                set.clear();
-            }
+        let mut layers_g = LATCHED_LAYERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(set) = layers_g.as_mut() {
+            set.clear();
         }
-        if let Ok(mut g) = CORE.lock() {
-            if let Some(c) = g.as_mut() {
-                c.set_remaps([]);
-                c.set_latched_holds([]);
-            }
+        if let Some(c) = CORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+            c.set_remaps([]);
+            c.set_latched_holds([]);
         }
+        drop(layers_g);
         (pending, emission)
     };
     for (physkey, taken) in pending { release(physkey, taken); }
