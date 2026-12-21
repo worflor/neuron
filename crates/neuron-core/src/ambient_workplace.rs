@@ -1,0 +1,657 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+//! Enterprise Workplace Ambient Lighting, Audience-Split Semantic Arbitration, & Admin Policy.
+//!
+//! Enforces four core invariants for business-deployed RGB & status beacons:
+//! 1. **Strict Mute Truth & Disconnect Safety:** [`MicLedDirective`] is driven *exclusively* by
+//!    [`MicMuteState`], and `MicMuteState::Unknown` emits `ClearStaleUnknown` so a disconnected
+//!    authoritative source never leaves a stale mute LED illuminated indefinitely.
+//! 2. **Audience-Split Routing:** Outward-facing `RoomBusylight` (Kuando/Luxafor) and inward-facing
+//!    `DeskSurface` (X-keys/Stream Deck/Razer) arbitrate independently so an AI agent requesting
+//!    approval never drops your hallway beacon out of solid red while presenting to 200 colleagues.
+//! 3. **Freshness & Accessibility:** Stale feeds expire cleanly (`expire_stale_signals`) instead
+//!    of communicating confidently wrong state, and [`AccessibilityPrefs`] supports reduced motion,
+//!    brightness caps, and colorblind-safe high-contrast cues without losing semantic meaning.
+//! 4. **Monotonic Fail-Closed IT Policy:** `P_effective = P_org ∩ P_user` (`WorkplacePolicy::intersect`)
+//!    ensures user preferences can only further restrict—never weaken—organizational policy, and
+//!    `VidPolicy::AllowList(vec![])` is strictly deny-all.
+
+use crate::hid_ups::UpsPowerEdge;
+
+/// Authoritative physical or OS-reported microphone mute state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MicMuteState {
+    #[default]
+    Unknown,
+    LiveUnmuted,
+    Muted,
+}
+
+/// Explicit hardware directive for the dedicated microphone mute indicator LED.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicLedDirective {
+    /// Authoritative source confirms mic is muted — illuminate mute indicator.
+    AssertMuted,
+    /// Authoritative source confirms mic is live — extinguish mute indicator.
+    AssertLive,
+    /// Authoritative source is unknown or disconnected — explicitly clear any stale mute LED
+    /// rather than leaving a stuck indicator that lies about microphone state.
+    ClearStaleUnknown,
+}
+
+impl MicLedDirective {
+    #[must_use]
+    pub const fn hardware_led_state(self) -> bool {
+        matches!(self, Self::AssertMuted)
+    }
+}
+
+/// Social / calendar availability state (Teams, Zoom, Slack, Webex).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PresenceState {
+    #[default]
+    Unknown,
+    Available,
+    Busy,
+    InCall,
+    Presenting,
+    DoNotDisturb,
+    BeRightBack,
+    Away,
+    Offline,
+}
+
+/// Local developer / AI-agent / build workflow signal (e.g., Claude Code hooks, CI watcher).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AgentSignal {
+    #[default]
+    Idle,
+    Working,
+    Finished,
+    InputRequired,
+    Error,
+}
+
+/// Physical power-backup alert derived from [`UpsPowerEdge`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerAlert {
+    /// Utility AC lost (`UpsPowerEdge::OnBattery`).
+    OnBattery,
+    /// Below capacity limit (`UpsPowerEdge::LowBattery`) — imminent shutdown.
+    LowBattery,
+}
+
+impl PowerAlert {
+    #[must_use]
+    pub const fn from_ups_edge(edge: UpsPowerEdge) -> Option<Self> {
+        match edge {
+            UpsPowerEdge::OnBattery => Some(Self::OnBattery),
+            UpsPowerEdge::LowBattery => Some(Self::LowBattery),
+            UpsPowerEdge::OnAcPower | UpsPowerEdge::BatteryRestored => None,
+        }
+    }
+}
+
+/// Unified semantic inputs collected from OS audio, Teams/Zoom, Claude Code, and HID UPS.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkplaceSignals {
+    pub mic: MicMuteState,
+    /// True when local VAD / Teams "You're muted" detector sees speech while muted.
+    pub speaking_while_muted: bool,
+    pub presence: PresenceState,
+    pub agent: AgentSignal,
+    pub power_alert: Option<PowerAlert>,
+    /// True when an active meeting has `<= N` minutes remaining.
+    pub meeting_ending_soon: bool,
+    /// True when the local user's hand is raised in Teams/Zoom.
+    pub hand_raised: bool,
+}
+
+/// Monotonic millisecond timestamps for each authoritative signal source.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SignalTimestampsMs {
+    pub mic_ms: u64,
+    pub presence_ms: u64,
+    pub agent_ms: u64,
+    pub power_ms: u64,
+}
+
+/// Maximum allowed staleness (in ms) before a disconnected source degrades safely to unknown/idle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignalFreshnessPolicy {
+    pub mic_ttl_ms: u64,
+    pub presence_ttl_ms: u64,
+    pub agent_ttl_ms: u64,
+    pub power_ttl_ms: u64,
+}
+
+impl Default for SignalFreshnessPolicy {
+    fn default() -> Self {
+        Self {
+            mic_ttl_ms: 10_000,
+            presence_ttl_ms: 60_000,
+            agent_ttl_ms: 300_000,
+            power_ttl_ms: 30_000,
+        }
+    }
+}
+
+/// Expire stale or disconnected signal feeds so Neuron never displays confidently wrong state.
+#[must_use]
+pub const fn expire_stale_signals(
+    mut signals: WorkplaceSignals,
+    ts: SignalTimestampsMs,
+    now_ms: u64,
+    ttl: SignalFreshnessPolicy,
+) -> WorkplaceSignals {
+    if now_ms.saturating_sub(ts.mic_ms) > ttl.mic_ttl_ms {
+        signals.mic = MicMuteState::Unknown;
+        signals.speaking_while_muted = false;
+    }
+    if now_ms.saturating_sub(ts.presence_ms) > ttl.presence_ttl_ms {
+        signals.presence = PresenceState::Unknown;
+        signals.meeting_ending_soon = false;
+        signals.hand_raised = false;
+    }
+    if now_ms.saturating_sub(ts.agent_ms) > ttl.agent_ttl_ms {
+        signals.agent = AgentSignal::Idle;
+    }
+    if now_ms.saturating_sub(ts.power_ms) > ttl.power_ttl_ms {
+        signals.power_alert = None;
+    }
+    signals
+}
+
+/// Resolved RGB + pulse behavior for a status beacon or desk lighting zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmbientCue {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub pulse: bool,
+    pub label: &'static str,
+}
+
+impl AmbientCue {
+    pub const OFF: Self = Self { r: 0, g: 0, b: 0, pulse: false, label: "off" };
+    pub const MIC_MUTED_RED: Self = Self { r: 255, g: 0, b: 0, pulse: false, label: "mic-muted" };
+    pub const TALKING_WHILE_MUTED: Self = Self { r: 255, g: 0, b: 140, pulse: true, label: "talking-while-muted" };
+    pub const POWER_EMERGENCY_RED: Self = Self { r: 255, g: 16, b: 16, pulse: true, label: "power-emergency" };
+    pub const POWER_BATTERY_AMBER: Self = Self { r: 255, g: 130, b: 0, pulse: true, label: "power-on-battery" };
+    pub const INPUT_REQUIRED_AMBER: Self = Self { r: 255, g: 165, b: 0, pulse: true, label: "input-required" };
+    pub const AGENT_ERROR_RED: Self = Self { r: 255, g: 24, b: 24, pulse: true, label: "agent-error" };
+    pub const IN_CALL_RED: Self = Self { r: 220, g: 0, b: 0, pulse: false, label: "in-call" };
+    pub const MEETING_ENDING_AMBER: Self = Self { r: 255, g: 180, b: 30, pulse: true, label: "meeting-ending-soon" };
+    pub const HAND_RAISED_CYAN: Self = Self { r: 0, g: 180, b: 255, pulse: false, label: "hand-raised" };
+    pub const AGENT_FINISHED_GREEN: Self = Self { r: 0, g: 230, b: 90, pulse: true, label: "agent-finished" };
+    pub const FOCUS_VIOLET: Self = Self { r: 138, g: 43, b: 226, pulse: false, label: "focus-mode" };
+    pub const AVAILABLE_GREEN: Self = Self { r: 0, g: 180, b: 60, pulse: false, label: "available" };
+    pub const BUSY_AMBER: Self = Self { r: 255, g: 140, b: 0, pulse: false, label: "busy" };
+
+    /// Scale RGB channels by `brightness_pct` (`10..=100`).
+    #[must_use]
+    pub const fn scaled(self, brightness_pct: u8) -> Self {
+        let pct = if brightness_pct < 10 {
+            10
+        } else if brightness_pct > 100 {
+            100
+        } else {
+            brightness_pct
+        } as u16;
+        Self {
+            r: (((self.r as u16) * pct + 50) / 100) as u8,
+            g: (((self.g as u16) * pct + 50) / 100) as u8,
+            b: (((self.b as u16) * pct + 50) / 100) as u8,
+            pulse: self.pulse,
+            label: self.label,
+        }
+    }
+}
+
+/// Visual accessibility preferences preserving semantic meaning under reduced motion or colorblindness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccessibilityPrefs {
+    /// Convert flashing/pulsing cues into calm persistent lighting (no strobe).
+    pub reduced_motion: bool,
+    /// Global brightness ceiling (`10..=100`%).
+    pub max_brightness_pct: u8,
+    /// Remap red/green cues onto an Okabe-Ito-inspired high-contrast Blue/Amber/Magenta/White palette.
+    pub colorblind_safe: bool,
+}
+
+impl Default for AccessibilityPrefs {
+    fn default() -> Self {
+        Self {
+            reduced_motion: false,
+            max_brightness_pct: 100,
+            colorblind_safe: false,
+        }
+    }
+}
+
+/// Configurable IT/user arbitration rules governing how signals route across output audiences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArbitrationRules {
+    /// Keep `RoomBusylight` solid red during `InCall`/`Presenting` even when `AgentSignal` fires.
+    pub protect_room_beacon_in_call: bool,
+    /// Suppress non-urgent `AgentSignal::Finished` on `DeskSurface` while `Presenting`.
+    pub suppress_non_urgent_agent_while_presenting: bool,
+    /// Pulse `DeskSurface` + flag `mic_led_blink` when speech is detected while muted.
+    pub enable_talking_while_muted_alert: bool,
+    /// Allow UPS `OnBattery`/`LowBattery` alerts to override `DoNotDisturb` and `Presenting`.
+    pub emergency_ups_overrides_all: bool,
+    /// Only paint `RoomBusylight` red for `MicMuteState::Muted` when actually `InCall`/`Presenting`.
+    pub room_mute_red_only_in_call: bool,
+}
+
+impl Default for ArbitrationRules {
+    fn default() -> Self {
+        Self {
+            protect_room_beacon_in_call: true,
+            suppress_non_urgent_agent_while_presenting: true,
+            enable_talking_while_muted_alert: true,
+            emergency_ups_overrides_all: true,
+            room_mute_red_only_in_call: true,
+        }
+    }
+}
+
+/// Audience-split workplace output plan with deterministic audit reasons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelPlan {
+    /// Dedicated mute indicator LED (Logi Dock / HID Telephony `0x08/0x09` + `0x08/0x21`).
+    /// Driven **exclusively** by [`MicMuteState`] — never mutated by presence, agent, or power.
+    pub mic_led: MicLedDirective,
+    /// True when the dedicated mute indicator should blink (talking-while-muted, suppressed if reduced_motion).
+    pub mic_led_blink: bool,
+    /// Outward-facing door/monitor beacon (Kuando Busylight Omega, Luxafor Flag).
+    pub room_busylight: AmbientCue,
+    /// Inward-facing desk surface (X-keys XK-24M-RGB, Stream Deck, Razer strip).
+    pub desk_surface: AmbientCue,
+    /// Audit label for which arbitration rule won `room_busylight`.
+    pub room_reason: &'static str,
+    /// Audit label for which arbitration rule won `desk_surface`.
+    pub desk_reason: &'static str,
+}
+
+const fn remap_colorblind_cue(cue: AmbientCue) -> AmbientCue {
+    // High-contrast Okabe-Ito-inspired remapping:
+    // Available/Finished (green) -> Sky Blue (0, 158, 255)
+    // InCall/Error/Muted (red) -> Vermilion/Magenta (213, 94, 0) or (204, 121, 167)
+    let (r, g, b) = match cue.label.as_bytes() {
+        b"available" | b"agent-finished" => (0, 158, 255),
+        b"mic-muted" | b"in-call" | b"agent-error" | b"power-emergency" => (213, 94, 0),
+        _ => (cue.r, cue.g, cue.b),
+    };
+    AmbientCue { r, g, b, pulse: cue.pulse, label: cue.label }
+}
+
+/// Apply [`AccessibilityPrefs`] (reduced motion, brightness cap, colorblind-safe palette) to a [`ChannelPlan`].
+#[must_use]
+pub const fn apply_accessibility(mut plan: ChannelPlan, prefs: AccessibilityPrefs) -> ChannelPlan {
+    if prefs.colorblind_safe {
+        plan.room_busylight = remap_colorblind_cue(plan.room_busylight);
+        plan.desk_surface = remap_colorblind_cue(plan.desk_surface);
+    }
+    if prefs.reduced_motion {
+        plan.mic_led_blink = false;
+        plan.room_busylight.pulse = false;
+        plan.desk_surface.pulse = false;
+    }
+    if prefs.max_brightness_pct < 100 {
+        plan.room_busylight = plan.room_busylight.scaled(prefs.max_brightness_pct);
+        plan.desk_surface = plan.desk_surface.scaled(prefs.max_brightness_pct);
+    }
+    plan
+}
+
+/// Arbitrate live [`WorkplaceSignals`] into an audience-split [`ChannelPlan`].
+#[must_use]
+pub const fn arbitrate_workplace(
+    signals: WorkplaceSignals,
+    rules: ArbitrationRules,
+) -> ChannelPlan {
+    // 1. Dedicated Mute LED: strict authoritative truth; Unknown explicitly clears stale LEDs.
+    let mic_led = match signals.mic {
+        MicMuteState::Muted => MicLedDirective::AssertMuted,
+        MicMuteState::LiveUnmuted => MicLedDirective::AssertLive,
+        MicMuteState::Unknown => MicLedDirective::ClearStaleUnknown,
+    };
+    let mic_led_blink = rules.enable_talking_while_muted_alert
+        && matches!(signals.mic, MicMuteState::Muted)
+        && signals.speaking_while_muted;
+
+    let in_live_session = matches!(
+        signals.presence,
+        PresenceState::InCall | PresenceState::Presenting
+    );
+
+    // 2. Emergency physical power loss (UPS) overrides everything if enabled.
+    if rules.emergency_ups_overrides_all {
+        if let Some(alert) = signals.power_alert {
+            let cue = match alert {
+                PowerAlert::LowBattery => AmbientCue::POWER_EMERGENCY_RED,
+                PowerAlert::OnBattery => AmbientCue::POWER_BATTERY_AMBER,
+            };
+            return ChannelPlan {
+                mic_led,
+                mic_led_blink,
+                room_busylight: cue,
+                desk_surface: cue,
+                room_reason: "ups-emergency-override",
+                desk_reason: "ups-emergency-override",
+            };
+        }
+    }
+
+    // 3. Outward-facing Room Busylight (for coworkers walking by).
+    let (room_busylight, room_reason) = if in_live_session && rules.protect_room_beacon_in_call {
+        let cue = if matches!(signals.mic, MicMuteState::Muted) {
+            AmbientCue::MIC_MUTED_RED
+        } else {
+            AmbientCue::IN_CALL_RED
+        };
+        (cue, "protected-in-call")
+    } else {
+        match signals.agent {
+            AgentSignal::Error => (AmbientCue::AGENT_ERROR_RED, "agent-error"),
+            AgentSignal::InputRequired => (AmbientCue::INPUT_REQUIRED_AMBER, "agent-input-required"),
+            _ => match signals.presence {
+                PresenceState::InCall | PresenceState::Presenting => {
+                    let cue = if matches!(signals.mic, MicMuteState::Muted) {
+                        AmbientCue::MIC_MUTED_RED
+                    } else {
+                        AmbientCue::IN_CALL_RED
+                    };
+                    (cue, "in-call")
+                }
+                PresenceState::DoNotDisturb => (AmbientCue::FOCUS_VIOLET, "focus-dnd"),
+                PresenceState::Busy | PresenceState::BeRightBack | PresenceState::Away => {
+                    (AmbientCue::BUSY_AMBER, "busy")
+                }
+                PresenceState::Available => {
+                    if !rules.room_mute_red_only_in_call && matches!(signals.mic, MicMuteState::Muted) {
+                        (AmbientCue::MIC_MUTED_RED, "mic-muted")
+                    } else {
+                        (AmbientCue::AVAILABLE_GREEN, "available")
+                    }
+                }
+                PresenceState::Offline | PresenceState::Unknown => {
+                    if !rules.room_mute_red_only_in_call && matches!(signals.mic, MicMuteState::Muted) {
+                        (AmbientCue::MIC_MUTED_RED, "mic-muted")
+                    } else {
+                        (AmbientCue::OFF, "idle")
+                    }
+                }
+            },
+        }
+    };
+
+    // 4. Inward-facing Desk Surface (private cues for the user).
+    let (desk_surface, desk_reason) = if mic_led_blink {
+        (AmbientCue::TALKING_WHILE_MUTED, "talking-while-muted")
+    } else {
+        match signals.agent {
+            AgentSignal::Error => (AmbientCue::AGENT_ERROR_RED, "agent-error"),
+            AgentSignal::InputRequired => (AmbientCue::INPUT_REQUIRED_AMBER, "agent-input-required"),
+            AgentSignal::Finished
+                if !(matches!(signals.presence, PresenceState::Presenting)
+                    && rules.suppress_non_urgent_agent_while_presenting) =>
+            {
+                (AmbientCue::AGENT_FINISHED_GREEN, "agent-finished")
+            }
+            _ if in_live_session && signals.hand_raised => {
+                (AmbientCue::HAND_RAISED_CYAN, "hand-raised")
+            }
+            _ if in_live_session && signals.meeting_ending_soon => {
+                (AmbientCue::MEETING_ENDING_AMBER, "meeting-ending-soon")
+            }
+            _ => (room_busylight, "mirror-room"),
+        }
+    };
+
+    ChannelPlan {
+        mic_led,
+        mic_led_blink,
+        room_busylight,
+        desk_surface,
+        room_reason,
+        desk_reason,
+    }
+}
+
+/// Partial-failure recovery strategy for coordinated multi-bus KVM switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvmFailurePolicy {
+    /// If DDC/CI monitor switch fails after switching Logitech host, roll the receiver back.
+    RollbackHostOnDisplayFailure { previous_host_slot: u8 },
+    /// Leave completed steps in place and report partial completion.
+    BestEffort,
+}
+
+/// Coordinated multi-bus KVM switch plan (DDC/CI monitor `VCP 0x60` + Logi Bolt Easy-Switch).
+/// Modeled honestly as a two-phase transaction with verification and partial-failure recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvmSwitchPlan {
+    pub monitor_input_vcp60: u8,
+    pub logi_host_slot: u8,
+    pub mute_mic_on_leave: bool,
+    pub display_switch_delay_ms: u16,
+    pub failure_policy: KvmFailurePolicy,
+}
+
+/// Explicit USB Vendor ID policy — never fails open on an empty allowlist.
+/// Note: USB VIDs are a compatibility/policy restriction, not cryptographic hardware identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VidPolicy {
+    /// Personal / unmanaged workstations: permit any USB Vendor ID.
+    AllowAll,
+    /// Managed enterprise workstations: permit **only** listed VIDs (empty list = deny all).
+    AllowList(Vec<u16>),
+}
+
+impl VidPolicy {
+    /// Monotonic intersection: `AllowAll ∩ X = X`, `AllowList(A) ∩ AllowList(B) = AllowList(A ∩ B)`.
+    #[must_use]
+    pub fn intersect(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::AllowAll, x) | (x, Self::AllowAll) => x.clone(),
+            (Self::AllowList(a), Self::AllowList(b)) => {
+                Self::AllowList(a.iter().copied().filter(|v| b.contains(v)).collect())
+            }
+        }
+    }
+}
+
+/// Structured audit record emitted whenever [`WorkplacePolicy`] denies an operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyDenial {
+    pub boundary: &'static str,
+    pub reason: &'static str,
+    pub vid: Option<u16>,
+}
+
+/// Offline, Intune/GPO-friendly administrator policy for managed workplace deployments.
+///
+/// Managed IT locations (read-only, root/SYSTEM-owned):
+/// - Windows: `HKLM\SOFTWARE\Policies\WofloLabs\Neuron` > `%ProgramData%\WofloLabs\Neuron\policy.toml`
+/// - Linux: `/etc/neuron/policy.toml` (`0644`, `uid == 0`, `O_NOFOLLOW`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkplacePolicy {
+    pub allow_script_macros: bool,
+    pub allow_hardware_writes: bool,
+    pub allow_lighting: bool,
+    pub require_signed_bundles: bool,
+    pub vid_policy: VidPolicy,
+}
+
+impl Default for WorkplacePolicy {
+    fn default() -> Self {
+        Self {
+            allow_script_macros: true,
+            allow_hardware_writes: true,
+            allow_lighting: true,
+            require_signed_bundles: false,
+            vid_policy: VidPolicy::AllowAll,
+        }
+    }
+}
+
+impl WorkplacePolicy {
+    /// Fail-closed locked-down preset for regulated corporate workstations:
+    /// no script execution, no hardware register writes, signed bundles required,
+    /// and **deny-all VIDs** until IT explicitly allowlists approved hardware.
+    #[must_use]
+    pub fn enterprise_restricted() -> Self {
+        Self {
+            allow_script_macros: false,
+            allow_hardware_writes: false,
+            allow_lighting: true,
+            require_signed_bundles: true,
+            vid_policy: VidPolicy::AllowList(Vec::new()),
+        }
+    }
+
+    /// Compute `P_effective = P_org ∩ P_user`.
+    /// User preferences can only further restrict organizational policy, never weaken it.
+    #[must_use]
+    pub fn intersect(&self, user: &Self) -> Self {
+        Self {
+            allow_script_macros: self.allow_script_macros && user.allow_script_macros,
+            allow_hardware_writes: self.allow_hardware_writes && user.allow_hardware_writes,
+            allow_lighting: self.allow_lighting && user.allow_lighting,
+            require_signed_bundles: self.require_signed_bundles || user.require_signed_bundles,
+            vid_policy: self.vid_policy.intersect(&user.vid_policy),
+        }
+    }
+
+    #[must_use]
+    pub fn permits_vid(&self, vid: u16) -> bool {
+        match &self.vid_policy {
+            VidPolicy::AllowAll => true,
+            VidPolicy::AllowList(list) => list.contains(&vid),
+        }
+    }
+
+    pub fn enforce_vid(&self, vid: u16) -> Result<(), PolicyDenial> {
+        if self.permits_vid(vid) {
+            Ok(())
+        } else {
+            Err(PolicyDenial {
+                boundary: "usb-vid",
+                reason: "vendor id not in enterprise allowlist",
+                vid: Some(vid),
+            })
+        }
+    }
+
+    pub fn enforce_lighting(&self, vid: u16) -> Result<(), PolicyDenial> {
+        self.enforce_vid(vid)?;
+        if self.allow_lighting {
+            Ok(())
+        } else {
+            Err(PolicyDenial {
+                boundary: "lighting",
+                reason: "lighting output disabled by workplace policy",
+                vid: Some(vid),
+            })
+        }
+    }
+
+    pub fn enforce_hardware_write(&self, vid: u16) -> Result<(), PolicyDenial> {
+        self.enforce_vid(vid)?;
+        if self.allow_hardware_writes {
+            Ok(())
+        } else {
+            Err(PolicyDenial {
+                boundary: "hardware-write",
+                reason: "hardware configuration writes disabled by workplace policy",
+                vid: Some(vid),
+            })
+        }
+    }
+
+    pub fn enforce_script_macro(&self) -> Result<(), PolicyDenial> {
+        if self.allow_script_macros {
+            Ok(())
+        } else {
+            Err(PolicyDenial {
+                boundary: "script-macro",
+                reason: "script macro execution disabled by workplace policy",
+                vid: None,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presenting_to_200_protects_room_beacon_while_alerting_desk_privately() {
+        let plan = arbitrate_workplace(
+            WorkplaceSignals {
+                mic: MicMuteState::Muted,
+                presence: PresenceState::Presenting,
+                agent: AgentSignal::InputRequired,
+                ..Default::default()
+            },
+            ArbitrationRules::default(),
+        );
+        assert_eq!(plan.mic_led, MicLedDirective::AssertMuted);
+        assert_eq!(plan.room_busylight.label, "mic-muted");
+        assert_eq!(plan.room_reason, "protected-in-call");
+        assert_eq!(plan.desk_surface.label, "input-required");
+        assert!(plan.desk_surface.pulse);
+    }
+
+    #[test]
+    fn policy_intersection_never_weakens_org_restrictions() {
+        let mut org = WorkplacePolicy::enterprise_restricted();
+        org.vid_policy = VidPolicy::AllowList(vec![0x046D, 0x27BB]);
+
+        let user = WorkplacePolicy::default(); // permissive user attempts to allow everything
+        let eff = org.intersect(&user);
+        assert!(!eff.allow_script_macros);
+        assert!(!eff.allow_hardware_writes);
+        assert!(eff.require_signed_bundles);
+        assert!(eff.permits_vid(0x046D));
+        assert!(!eff.permits_vid(0x1532));
+
+        // User CAN further restrict lighting off
+        let quiet_user = WorkplacePolicy { allow_lighting: false, ..Default::default() };
+        let eff2 = org.intersect(&quiet_user);
+        assert!(!eff2.allow_lighting);
+    }
+
+    #[test]
+    fn stale_signals_expire_and_accessibility_prefs_remove_strobe() {
+        let raw = WorkplaceSignals {
+            mic: MicMuteState::Muted,
+            speaking_while_muted: true,
+            presence: PresenceState::Presenting,
+            agent: AgentSignal::InputRequired,
+            power_alert: Some(PowerAlert::OnBattery),
+            ..Default::default()
+        };
+        let ts = SignalTimestampsMs { mic_ms: 0, presence_ms: 50_000, agent_ms: 50_000, power_ms: 0 };
+        let fresh = expire_stale_signals(raw, ts, 60_000, SignalFreshnessPolicy::default());
+        assert_eq!(fresh.mic, MicMuteState::Unknown);
+        assert!(!fresh.speaking_while_muted);
+        assert_eq!(fresh.power_alert, None);
+
+        let plan = arbitrate_workplace(fresh, ArbitrationRules::default());
+        assert_eq!(plan.mic_led, MicLedDirective::ClearStaleUnknown);
+        assert!(!plan.mic_led.hardware_led_state());
+
+        let acc = apply_accessibility(
+            plan,
+            AccessibilityPrefs { reduced_motion: true, max_brightness_pct: 50, colorblind_safe: true },
+        );
+        assert!(!acc.desk_surface.pulse);
+        assert_eq!(acc.room_busylight.r, 107); // 213 * 50% rounded
+    }
+}

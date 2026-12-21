@@ -80,7 +80,12 @@ impl WsStream {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as u64)
             ^ (&raw const sock as u64);
-        let key = crate::crypto::base64(&seed.to_le_bytes()[..]);
+        // RFC 6455 Section 4.1 requires a 16-byte random nonce (read from OS CSPRNG when available).
+        let nonce = os_random_16(seed);
+        let seed = u64::from_le_bytes([
+            nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7],
+        ]) ^ seed;
+        let key = crate::crypto::base64(&nonce);
         let req = format!(
             "GET {path} HTTP/1.1\r\n\
              Host: {host}\r\n\
@@ -105,8 +110,17 @@ impl WsStream {
             }
         }
         let head = String::from_utf8_lossy(&head);
-        let ok = head.starts_with("HTTP/1.1 101")
-            && head.to_ascii_lowercase().contains("upgrade: websocket");
+        let lower = head.to_ascii_lowercase();
+        let expected_accept = crate::crypto::ws_accept_key(&key);
+        let accept_ok = match head.lines().find(|l| {
+            l.len() >= 21 && l[..21].eq_ignore_ascii_case("sec-websocket-accept:")
+        }) {
+            Some(line) => line[21..].trim() == expected_accept,
+            None => false,
+        };
+        let ok = lower.starts_with("http/1.1 101")
+            && lower.contains("upgrade: websocket")
+            && accept_ok;
         if !ok {
             return Err(io::Error::new(
                 ErrorKind::ConnectionRefused,
@@ -314,6 +328,49 @@ fn decode_len64(raw: u64) -> io::Result<usize> {
         return Err(io::Error::new(ErrorKind::InvalidData, "frame length MSB set"));
     }
     usize::try_from(raw).map_err(|_| io::Error::new(ErrorKind::InvalidData, "frame too large"))
+}
+
+/// Fill 16 random bytes from OS CSPRNG (`/dev/urandom` on Unix, `BCryptGenRandom` on Windows),
+/// falling back to mixed time/stack entropy only if the OS call fails.
+fn os_random_16(fallback_seed: u64) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    #[cfg(unix)]
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut out).is_ok() {
+            return out;
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                algorithm: *mut std::ffi::c_void,
+                buffer: *mut u8,
+                len: u32,
+                flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        // SAFETY: `out` is a writable 16-byte stack buffer; null algorithm selects the OS default
+        // CSPRNG when BCRYPT_USE_SYSTEM_PREFERRED_RNG is set.
+        if unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                out.as_mut_ptr(),
+                out.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        } == 0
+        {
+            return out;
+        }
+    }
+    let s1 = fallback_seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let s2 = s1.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    out[..8].copy_from_slice(&s1.to_le_bytes());
+    out[8..16].copy_from_slice(&s2.to_le_bytes());
+    out
 }
 
 fn encode_text_frame(payload: &[u8], mask: u32) -> Vec<u8> {

@@ -814,10 +814,9 @@ pub(crate) const BUILTINS: &[&str] = &[
     include_str!("../devices/razer-blackwidow-chroma-v2.toml"),
 ];
 
-/// Look up the transport mode name (`"wired"`, `"dongle"`, `"bluetooth"`, ...) declared by a
-/// built-in curated device definition for `(vid, pid)`, without touching user config or hardware.
+/// Return the compiled built-in device definition matching `(vid, pid)`, if any.
 #[must_use]
-pub fn builtin_link_mode(vid: u16, pid: u16) -> Option<&'static str> {
+pub fn builtin_def(vid: u16, pid: u16) -> Option<&'static DeviceDef> {
     static DEFS: std::sync::OnceLock<Vec<DeviceDef>> = std::sync::OnceLock::new();
     let defs = DEFS.get_or_init(|| {
         BUILTINS
@@ -826,7 +825,14 @@ pub fn builtin_link_mode(vid: u16, pid: u16) -> Option<&'static str> {
             .collect()
     });
     defs.iter()
-        .find(|d| d.vendor_id == vid)
+        .find(|d| d.vendor_id == vid && d.mode_for(pid).is_some())
+}
+
+/// Look up the transport mode name (`"wired"`, `"dongle"`, `"bluetooth"`, ...) declared by a
+/// built-in curated device definition for `(vid, pid)`, without touching user config or hardware.
+#[must_use]
+pub fn builtin_link_mode(vid: u16, pid: u16) -> Option<&'static str> {
+    builtin_def(vid, pid)
         .and_then(|d| d.mode_for(pid))
         .map(|m| m.name.as_str())
 }

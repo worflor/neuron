@@ -322,6 +322,7 @@ fn every_opcode_the_core_sends_has_a_fact() {
             ("exec_dynamic(", 0),
             ("verify_getter(", 1),
             ("Report::command(", 1),
+            ("exec_fast(", 2),
         ] {
             for args in call_args(text, call) {
                 if args.len() < skip + 2 {

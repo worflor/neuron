@@ -365,6 +365,24 @@ fn windows_enumerate_midi_ports() -> Vec<MidiPortInfo> {
 
 /// Non-blocking Windows WinMM MIDI input handle backed by `CALLBACK_FUNCTION` and a bounded
 /// `sync_channel`, keeping zero allocation, parsing, or blocking inside the OS driver callback.
+///
+/// Scope: decodes short MIDI 1.0 messages delivered via `MIM_DATA` only. Incoming SysEx requires
+/// `MIDIHDR` buffers (`midiInPrepareHeader`/`midiInAddBuffer`/`MIM_LONGDATA`), not yet implemented.
+#[cfg(windows)]
+struct WinMidiCallbackCtx {
+    tx: std::sync::mpsc::SyncSender<u32>,
+    dropped: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(windows)]
+impl WinMidiCallbackCtx {
+    fn push_short(&self, word: u32) {
+        if let Err(std::sync::mpsc::TrySendError::Full(_)) = self.tx.try_send(word) {
+            self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 #[cfg(windows)]
 pub struct WinMidiInPort {
     handle: *mut std::ffi::c_void,
@@ -372,7 +390,7 @@ pub struct WinMidiInPort {
     fn_stop: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
     fn_reset: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
     fn_close: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
-    ctx: *mut std::sync::mpsc::SyncSender<u32>,
+    ctx: *mut WinMidiCallbackCtx,
     rx: std::sync::mpsc::Receiver<u32>,
     parser: MidiStreamParser,
 }
@@ -393,10 +411,43 @@ impl WinMidiInPort {
         if w_msg != Self::MIM_DATA || dw_instance == 0 {
             return;
         }
-        // SAFETY: `dw_instance` points to a heap-boxed `SyncSender<u32>` owned by `WinMidiInPort`,
-        // which is only reclaimed after `midiInClose` returns.
-        let tx = unsafe { &*(dw_instance as *const std::sync::mpsc::SyncSender<u32>) };
-        let _ = tx.try_send(dw_param1 as u32);
+        // SAFETY: `dw_instance` points to a heap-boxed `WinMidiCallbackCtx` owned by
+        // `WinMidiInPort`, which is only freed after `midiInClose` succeeds (`MMRESULT == 0`).
+        let ctx = unsafe { &*(dw_instance as *const WinMidiCallbackCtx) };
+        ctx.push_short(dw_param1 as u32);
+    }
+
+    /// Close a WinMM input handle safely. Only frees `ctx` and unloads `winmm.dll` when
+    /// `midiInClose` returns `0` (`MMSYSERR_NOERROR`); if close fails (for example
+    /// `MIDIERR_STILLPLAYING`), `ctx` and `hmod` remain pinned to avoid callback UAF.
+    unsafe fn close_handle(
+        handle: *mut std::ffi::c_void,
+        hmod: windows_sys::Win32::Foundation::HMODULE,
+        fn_stop: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+        fn_reset: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+        fn_close: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+        ctx: *mut WinMidiCallbackCtx,
+        started: bool,
+    ) -> u32 {
+        if started {
+            let _ = fn_stop(handle);
+            let _ = fn_reset(handle);
+        }
+        let close_rc = fn_close(handle);
+        if close_rc == 0 {
+            drop(Box::from_raw(ctx));
+            windows_sys::Win32::Foundation::FreeLibrary(hmod);
+        }
+        close_rc
+    }
+
+    /// Return and reset the number of `MIM_DATA` messages dropped because the bounded queue filled.
+    #[must_use]
+    pub fn take_dropped_count(&self) -> u64 {
+        // SAFETY: `self.ctx` remains allocated for at least as long as `self` is alive.
+        unsafe { &*self.ctx }
+            .dropped
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Open a WinMM MIDI input port from an enumerated port id (`"winmm:in:<index>"`).
@@ -411,6 +462,7 @@ impl WinMidiInPort {
     /// Open a WinMM MIDI input device by numeric index and begin streaming short messages.
     pub fn open(device_id: u32) -> Result<Self> {
         use std::ffi::c_void;
+        use std::sync::atomic::AtomicU64;
         use std::sync::mpsc::sync_channel;
         use windows_sys::Win32::Foundation::FreeLibrary;
         use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
@@ -425,7 +477,7 @@ impl WinMidiInPort {
         }
 
         // SAFETY: Function pointer signatures match Microsoft WinMM `mmsystem.h` ABI;
-        // `hmod` stays loaded until `Drop` completes `midiInClose` (or on every error path).
+        // `hmod` stays loaded until `midiInClose` succeeds (or on load/export failure).
         let (fn_open, fn_start, fn_stop, fn_reset, fn_close): (FnInOpen, FnInCtl, FnInCtl, FnInCtl, FnInCtl) = unsafe {
             let (Some(p_open), Some(p_start), Some(p_stop), Some(p_reset), Some(p_close)) = (
                 GetProcAddress(hmod, c"midiInOpen".as_ptr().cast::<u8>()),
@@ -447,11 +499,14 @@ impl WinMidiInPort {
         };
 
         let (tx, rx) = sync_channel::<u32>(Self::CHANNEL_CAP);
-        let ctx = Box::into_raw(Box::new(tx));
+        let ctx = Box::into_raw(Box::new(WinMidiCallbackCtx {
+            tx,
+            dropped: AtomicU64::new(0),
+        }));
         let mut handle: *mut c_void = std::ptr::null_mut();
 
         // SAFETY: `handle` is valid stack storage, `midi_in_proc` matches `CALLBACK_FUNCTION`
-        // ABI, and `ctx` remains alive until after `midiInClose` returns on error or Drop.
+        // ABI, and `ctx` remains alive until `midiInClose` succeeds on error or Drop.
         let open_rc = unsafe {
             fn_open(
                 &raw mut handle,
@@ -473,13 +528,11 @@ impl WinMidiInPort {
         // SAFETY: `handle` was successfully opened by `midiInOpen`.
         let start_rc = unsafe { fn_start(handle) };
         if start_rc != 0 {
-            // SAFETY: Close the handle before reclaiming `ctx` and unloading `winmm.dll`.
-            unsafe {
-                let _ = fn_close(handle);
-                drop(Box::from_raw(ctx));
-                FreeLibrary(hmod);
-            }
-            anyhow::bail!("midiInStart({device_id}) failed (MMRESULT={start_rc})");
+            // SAFETY: Only reclaim `ctx` and unload `winmm.dll` if `midiInClose` succeeds.
+            let close_rc = unsafe {
+                Self::close_handle(handle, hmod, fn_stop, fn_reset, fn_close, ctx, false)
+            };
+            anyhow::bail!("midiInStart({device_id}) failed (MMRESULT={start_rc}, close={close_rc})");
         }
 
         Ok(Self {
@@ -531,13 +584,17 @@ impl WinMidiInPort {
 impl Drop for WinMidiInPort {
     fn drop(&mut self) {
         // SAFETY: Stop -> Reset -> Close guarantees WinMM will no longer invoke `midi_in_proc`
-        // before `ctx` is freed and `winmm.dll` is released.
+        // before `ctx` is freed and `winmm.dll` is released; if close fails, both stay pinned.
         unsafe {
-            let _ = (self.fn_stop)(self.handle);
-            let _ = (self.fn_reset)(self.handle);
-            let _ = (self.fn_close)(self.handle);
-            drop(Box::from_raw(self.ctx));
-            windows_sys::Win32::Foundation::FreeLibrary(self.hmod);
+            let _ = Self::close_handle(
+                self.handle,
+                self.hmod,
+                self.fn_stop,
+                self.fn_reset,
+                self.fn_close,
+                self.ctx,
+                true,
+            );
         }
     }
 }
@@ -613,5 +670,22 @@ mod tests {
         assert_eq!(mim_data_len(0xF6), 1);
         assert_eq!(mim_data_len(0xF8), 1);
         assert_eq!(mim_data_len(0xFF), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win_midi_overflow_counter_tracks_full_queue() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<u32>(2);
+        let ctx = WinMidiCallbackCtx {
+            tx,
+            dropped: std::sync::atomic::AtomicU64::new(0),
+        };
+        ctx.push_short(0x007F_3C90);
+        ctx.push_short(0x0040_3D90);
+        ctx.push_short(0x0020_3E90);
+        assert_eq!(ctx.dropped.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(rx.try_recv().ok(), Some(0x007F_3C90));
+        assert_eq!(rx.try_recv().ok(), Some(0x0040_3D90));
+        assert!(rx.try_recv().is_err());
     }
 }

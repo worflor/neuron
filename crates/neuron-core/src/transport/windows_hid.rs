@@ -996,7 +996,7 @@ pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
                 })
                 .flatten();
 
-            let serial = {
+            let (serial, hid_meta) = {
                 let h = CreateFileW(
                     path.as_ptr(),
                     0,
@@ -1007,11 +1007,20 @@ pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
                     ptr::null_mut(),
                 );
                 if h == INVALID_HANDLE_VALUE {
-                    None
+                    (None, None)
                 } else {
                     let s = query_serial(h);
+                    // Read kernel-cached preparsed HID caps/usages/collections (zero device I/O).
+                    let mut meta = super::research::Metadata::unavailable();
+                    let mut pp = 0isize;
+                    if HidD_GetPreparsedData(h, &raw mut pp) != 0 {
+                        let _ = super::research::windows::describe_preparsed(pp, &mut meta);
+                        HidD_FreePreparsedData(pp);
+                    }
                     CloseHandle(h);
-                    s
+                    let m = (meta.source == super::research::DescriptorSource::WindowsHidParser)
+                        .then_some(meta);
+                    (s, m)
                 }
             };
 
@@ -1046,6 +1055,7 @@ pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
                 },
                 name: (!info.product.is_empty()).then_some(info.product),
                 report_map: None,
+                hid_meta,
                 usage_page: info.usage_page,
                 usage: info.usage,
                 input_len: info.input_len,

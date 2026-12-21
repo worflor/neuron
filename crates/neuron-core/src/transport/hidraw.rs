@@ -411,6 +411,7 @@ pub fn enumerate_candidates_in(
             },
             name,
             report_map: Some(report_map),
+            hid_meta: None,
             usage_page,
             usage,
             input_len,

@@ -50,7 +50,7 @@ unsafe fn describe_handle(handle: windows_sys::Win32::Foundation::HANDLE) -> Res
     Ok(result)
 }
 
-unsafe fn describe_preparsed(pp: isize, result: &mut Metadata) -> Result<()> {
+pub(crate) unsafe fn describe_preparsed(pp: isize, result: &mut Metadata) -> Result<()> {
     let mut caps: HIDP_CAPS = std::mem::zeroed();
     if HidP_GetCaps(pp, &raw mut caps) != HIDP_OK { return Ok(()); }
     result.source = DescriptorSource::WindowsHidParser;

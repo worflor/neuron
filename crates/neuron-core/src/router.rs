@@ -42,6 +42,7 @@ use crate::lamparray::LampArrayBackend;
 use crate::status_beacon::{BeaconKind, StatusBeaconBackend};
 use crate::streamdeck::{StreamDeckBackend, StreamDeckModel};
 use crate::transport::hid_schema::{CompiledReportMap, ReportKind};
+use crate::transport::research::{self, ReportKind as MetaReportKind};
 use crate::transport::{FeatureLayout, Transport, WireLock};
 use crate::via::ViaBackend;
 
@@ -81,6 +82,28 @@ pub enum DescriptorProbeHint {
     RadialController,
     /// USB HID Sensors Page `0x20` (Ambient Light `0x41`, Human Presence `0x11`).
     HidSensor,
+    /// USB-IF HID Power Device / UPS (`Usage Page 0x84` Power + `0x85` Battery System).
+    HidUps,
+    /// USB-IF HID Telephony (`Usage Page 0x0B`) & LED (`0x08`) headset / speakerphone.
+    HidTelephony,
+    /// USB-IF HID Digitizer / Pen Tablet (`Usage Page 0x0D`: Pen, Stylus, Digitizer).
+    HidDigitizer,
+    /// USB-IF HID Braille Display (`Usage Page 0x41` / HUTRR 78).
+    HidBraille,
+    /// Logitech / Saitek Pro Flight Panel (`0x06A3:0x0D67`/`0x0D06`/`0x0D05`).
+    FlightPanel,
+    /// P.I. Engineering X-keys programmable keypad (`VID 0x05F3`).
+    XKeys,
+    /// USB-IF HID POS Barcode / QR Scanner (`Usage Page 0x8C`, `Usage 0x02`).
+    PosScanner,
+    /// CH57x / WCH budget programmable macro pads (`VID 0x1189` / `0x514C`, `0xFF00` Report ID `0x03`).
+    Ch57xMacroPad,
+    /// Compx 17-byte `0x08` wireless gaming mice (`VID 0x3554`/`0x3710`/`0x373B`, `0xFF02:0x0002`).
+    CompxMouse,
+    /// Corsair Bragi unified Slipstream/USB protocol (`VID 0x1B1C`, `0xFF42:0x0001`).
+    CorsairBragi,
+    /// SteelSeries Aerox/Prime/Rival vendor HID (`VID 0x1038`, `0xFFC0:0x0001`).
+    SteelSeries,
     /// Standard self-describing USB HID 1.11 / BLE HOGP peripheral.
     GenericHid,
 }
@@ -97,6 +120,10 @@ impl DescriptorProbeHint {
             Self::Hidpp20 => 45,
             Self::Razer => 40,
             Self::RazerAudio => 39,
+            Self::CorsairBragi => 39,
+            Self::SteelSeries => 39,
+            Self::CompxMouse => 39,
+            Self::Ch57xMacroPad => 39,
             Self::StreamDeck => 38,
             Self::DualSense => 36,
             Self::StatusBeacon => 34,
@@ -105,6 +132,13 @@ impl DescriptorProbeHint {
             Self::MultiAxis => 26,
             Self::RadialController => 24,
             Self::HidSensor => 22,
+            Self::HidUps => 25,
+            Self::HidTelephony => 25,
+            Self::HidDigitizer => 27,
+            Self::HidBraille => 27,
+            Self::FlightPanel => 35,
+            Self::XKeys => 37,
+            Self::PosScanner => 29,
             Self::GenericHid => 10,
         }
     }
@@ -214,6 +248,56 @@ pub fn classify_descriptor(
         if has_sensor {
             hints.push(DescriptorProbeHint::HidSensor);
         }
+
+        let has_ups = m.fields.values().flatten().any(|f| {
+            f.top_usage == (crate::hid_ups::PAGE_POWER, crate::hid_ups::USAGE_POWER_UPS)
+                || f.usage_page == crate::hid_ups::PAGE_POWER
+                || f.usage_page == crate::hid_ups::PAGE_BATTERY
+        });
+        if has_ups {
+            hints.push(DescriptorProbeHint::HidUps);
+        }
+
+        let has_telephony = m.fields.values().flatten().any(|f| {
+            f.top_usage.0 == crate::hid_telephony::PAGE_TELEPHONY
+                && matches!(
+                    f.top_usage.1,
+                    crate::hid_telephony::USAGE_TEL_PHONE
+                        | crate::hid_telephony::USAGE_TEL_HEADSET
+                )
+        });
+        if has_telephony {
+            hints.push(DescriptorProbeHint::HidTelephony);
+        }
+
+        let has_digitizer = m.fields.values().flatten().any(|f| {
+            f.top_usage.0 == crate::hid_digitizer::PAGE_DIGITIZER
+                && matches!(
+                    f.top_usage.1,
+                    crate::hid_digitizer::USAGE_DIG_DIGITIZER
+                        | crate::hid_digitizer::USAGE_DIG_PEN
+                        | crate::hid_digitizer::USAGE_DIG_STYLUS
+                )
+        });
+        if has_digitizer {
+            hints.push(DescriptorProbeHint::HidDigitizer);
+        }
+
+        let has_braille = m.fields.values().flatten().any(|f| {
+            f.top_usage == (crate::corp_desk::PAGE_BRAILLE, crate::corp_desk::USAGE_BRAILLE_DISPLAY)
+                || f.usage_page == crate::corp_desk::PAGE_BRAILLE
+        });
+        if has_braille {
+            hints.push(DescriptorProbeHint::HidBraille);
+        }
+
+        let has_pos_scanner = m.fields.values().flatten().any(|f| {
+            f.top_usage == (crate::hid_pos_scanner::PAGE_POS_SCANNER, crate::hid_pos_scanner::USAGE_POS_BARCODE_SCANNER)
+                || f.usage_page == crate::hid_pos_scanner::PAGE_POS_SCANNER
+        });
+        if has_pos_scanner {
+            hints.push(DescriptorProbeHint::PosScanner);
+        }
     }
 
     if vid == VID_RAZER && feature_len == RAZER_FEATURE_LEN {
@@ -236,16 +320,218 @@ pub fn classify_descriptor(
     hints
 }
 
+/// Origin of the normalized HID schema inspected for a peripheral.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaSource {
+    /// Full USB HID 1.11 raw report descriptor compiled into bit-exact offsets.
+    RawDescriptorMap,
+    /// Windows userspace `HidP_*` preparsed caps, usages, report IDs, and link collections
+    /// (zero kernel driver; exact bit offsets are omitted unless probed separately).
+    WindowsHidParser,
+    /// Top-level `HIDP_CAPS` usage pair and report byte lengths only.
+    CapsOnly,
+}
+
+impl SchemaSource {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RawDescriptorMap => "raw-map",
+            Self::WindowsHidParser => "windows-hidp",
+            Self::CapsOnly => "caps-only",
+        }
+    }
+}
+
+/// Walk `meta.links` up to the enclosing top-level Application collection (bounded against cycles).
+fn hid_meta_top_usage(meta: &research::Metadata, link_idx: u16) -> (u16, u16) {
+    let mut cur = usize::from(link_idx);
+    for _ in 0..32 {
+        let Some(node) = meta.links.get(cur) else {
+            return (0, 0);
+        };
+        let parent = usize::from(node.parent);
+        if parent == cur || parent >= meta.links.len() || cur == 0 {
+            return (node.usage_page, node.usage);
+        }
+        cur = parent;
+    }
+    (0, 0)
+}
+
+/// Classify a Windows `HidP_*` preparsed capability snapshot (`HidP_GetButtonCaps`,
+/// `HidP_GetValueCaps`, `HidP_GetLinkCollectionNodes`) without raw descriptor bytes or kernel I/O.
+fn classify_windows_metadata(
+    vid: u16,
+    meta: &research::Metadata,
+    input_len: u16,
+    output_len: u16,
+    feature_len: u16,
+) -> Vec<DescriptorProbeHint> {
+    let mut hints = Vec::new();
+    let mut has_lamparray = false;
+    let mut has_via = false;
+    let mut has_wooting_he = false;
+    let mut has_hidpp = false;
+    let mut has_haptics = false;
+    let mut has_plover = false;
+    let mut has_multiaxis = false;
+    let mut has_radial = false;
+    let mut has_sensor = false;
+    let mut has_ups = false;
+    let mut has_telephony = false;
+    let mut has_digitizer = false;
+    let mut has_braille = false;
+    let mut has_pos_scanner = false;
+    let mut has_razer_audio = false;
+
+    for f in &meta.fields {
+        let top = hid_meta_top_usage(meta, f.link_collection);
+        let parent = meta
+            .links
+            .get(usize::from(f.link_collection))
+            .map_or((0, 0), |l| (l.usage_page, l.usage));
+        let is_const = (f.bit_field & 0x01) != 0;
+
+        if top == (0x59, 0x01) {
+            has_lamparray = true;
+        }
+        if f.usage_page == 0xFF60 && input_len == 33 && output_len == 33 {
+            has_via = true;
+        }
+        if matches!(
+            f.usage_page,
+            USAGE_PAGE_WOOTING_ANALOG_V2 | USAGE_PAGE_WOOTING_ANALOG_V1 | USAGE_PAGE_WOOTING_ARM_CFG
+        ) {
+            has_wooting_he = true;
+        }
+        // Keep HID++ 2.0 gated on Logitech VID so Razer 0xFF00 pipes never receive HID++ pings.
+        if vid == VID_LOGITECH
+            && f.usage_page == 0xFF00
+            && matches!(f.report_id, 0x10 | 0x11)
+            && output_len >= 7
+            && input_len >= 7
+        {
+            has_hidpp = true;
+        }
+        if f.kind == MetaReportKind::Output
+            && !is_const
+            && ((f.usage_page == 0x0E && f.usage_min <= 0x21 && 0x21 <= f.usage_max)
+                || (f.usage_page == 0x0F && f.usage_min <= 0x70 && 0x70 <= f.usage_max))
+        {
+            has_haptics = true;
+        }
+        if top == (USAGE_PAGE_PLOVER_STENO, USAGE_PLOVER_STENO)
+            || parent == (USAGE_PAGE_PLOVER_STENO, USAGE_PLOVER_STENO)
+            || f.usage_page == USAGE_PAGE_PLOVER_STENO
+        {
+            has_plover = true;
+        }
+        if top == (USAGE_PAGE_GENERIC_DESKTOP, USAGE_MULTI_AXIS_CONTROLLER) {
+            has_multiaxis = true;
+        }
+        if top == (USAGE_PAGE_GENERIC_DESKTOP, USAGE_RADIAL_CONTROLLER) {
+            has_radial = true;
+        }
+        if top == (USAGE_PAGE_SENSORS, USAGE_SENSOR_AMBIENT_LIGHT)
+            || top == (USAGE_PAGE_SENSORS, USAGE_SENSOR_HUMAN_PRESENCE)
+        {
+            has_sensor = true;
+        }
+        if top == (crate::hid_ups::PAGE_POWER, crate::hid_ups::USAGE_POWER_UPS)
+            || f.usage_page == crate::hid_ups::PAGE_POWER
+            || f.usage_page == crate::hid_ups::PAGE_BATTERY
+        {
+            has_ups = true;
+        }
+        if top.0 == crate::hid_telephony::PAGE_TELEPHONY
+            && matches!(
+                top.1,
+                crate::hid_telephony::USAGE_TEL_PHONE | crate::hid_telephony::USAGE_TEL_HEADSET
+            )
+        {
+            has_telephony = true;
+        }
+        if top.0 == crate::hid_digitizer::PAGE_DIGITIZER
+            && matches!(
+                top.1,
+                crate::hid_digitizer::USAGE_DIG_DIGITIZER
+                    | crate::hid_digitizer::USAGE_DIG_PEN
+                    | crate::hid_digitizer::USAGE_DIG_STYLUS
+            )
+        {
+            has_digitizer = true;
+        }
+        if top == (crate::corp_desk::PAGE_BRAILLE, crate::corp_desk::USAGE_BRAILLE_DISPLAY)
+            || f.usage_page == crate::corp_desk::PAGE_BRAILLE
+        {
+            has_braille = true;
+        }
+        if top == (crate::hid_pos_scanner::PAGE_POS_SCANNER, crate::hid_pos_scanner::USAGE_POS_BARCODE_SCANNER)
+            || f.usage_page == crate::hid_pos_scanner::PAGE_POS_SCANNER
+        {
+            has_pos_scanner = true;
+        }
+        if top == (AUDIO_USAGE_PAGE, AUDIO_USAGE) {
+            has_razer_audio = true;
+        }
+    }
+
+    // Even when a collection exposes no button/value caps, check root link nodes for top usage.
+    for node in &meta.links {
+        if node.usage_page == 0x59 && node.usage == 0x01 {
+            has_lamparray = true;
+        }
+        if node.usage_page == AUDIO_USAGE_PAGE && node.usage == AUDIO_USAGE {
+            has_razer_audio = true;
+        }
+    }
+
+    for (present, hint) in [
+        (has_lamparray, DescriptorProbeHint::LampArray),
+        (has_via, DescriptorProbeHint::ViaVial),
+        (has_wooting_he, DescriptorProbeHint::HallEffect),
+        (has_hidpp, DescriptorProbeHint::Hidpp20),
+        (has_haptics, DescriptorProbeHint::HidHaptics),
+        (has_plover, DescriptorProbeHint::PloverSteno),
+        (has_multiaxis, DescriptorProbeHint::MultiAxis),
+        (has_radial, DescriptorProbeHint::RadialController),
+        (has_sensor, DescriptorProbeHint::HidSensor),
+        (has_ups, DescriptorProbeHint::HidUps),
+        (has_telephony, DescriptorProbeHint::HidTelephony),
+        (has_digitizer, DescriptorProbeHint::HidDigitizer),
+        (has_braille, DescriptorProbeHint::HidBraille),
+        (has_pos_scanner, DescriptorProbeHint::PosScanner),
+    ] {
+        if present {
+            hints.push(hint);
+        }
+    }
+    if vid == VID_RAZER && feature_len == RAZER_FEATURE_LEN {
+        hints.push(DescriptorProbeHint::Razer);
+    } else if vid == VID_RAZER && feature_len == AUDIO_FEATURE_LEN && has_razer_audio {
+        hints.push(DescriptorProbeHint::RazerAudio);
+    }
+    hints
+}
+
 /// Cross-platform classifier that uses [`classify_descriptor`] when a compiled HID 1.11 report
-/// map is available (Linux `hidraw`), and falls back cleanly to Windows `HIDP_CAPS` shape
-/// classification (`usage_page`, `usage`, `input_len`, `output_len`, `feature_len`) when
-/// `report_map` is `None`.
+/// map is available (Linux `hidraw`), [`classify_windows_metadata`] when Windows `HidP_*`
+/// preparsed data is available, and `HIDP_CAPS` shape fallback otherwise.
 #[must_use]
 pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeHint> {
     let vid = candidate.link.vid;
     let pid = candidate.link.pid;
     let mut hints = if candidate.report_map.is_some() {
         classify_descriptor(vid, candidate.report_map.as_ref(), candidate.feature_len)
+    } else if let Some(meta) = candidate.hid_meta.as_ref() {
+        classify_windows_metadata(
+            vid,
+            meta,
+            candidate.input_len,
+            candidate.output_len,
+            candidate.feature_len,
+        )
     } else {
         Vec::new()
     };
@@ -261,6 +547,16 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
                 .any(|f| f.top_usage == (USAGE_PAGE_GENERIC_DESKTOP, 0x05))
                 || m.fields.contains_key(&(ReportKind::Output, dualsense::DUALSENSE_USB_REPORT_ID))
                 || m.fields.contains_key(&(ReportKind::Output, dualsense::DUALSENSE_BT_REPORT_ID))
+        })
+        || candidate.hid_meta.as_ref().is_some_and(|m| {
+            m.fields.iter().any(|f| {
+                hid_meta_top_usage(m, f.link_collection) == (USAGE_PAGE_GENERIC_DESKTOP, 0x05)
+                    || (f.kind == MetaReportKind::Output
+                        && matches!(
+                            f.report_id,
+                            dualsense::DUALSENSE_USB_REPORT_ID | dualsense::DUALSENSE_BT_REPORT_ID
+                        ))
+            })
         });
     if (((vid == hall_effect::VID_WOOTING || hall_effect::is_wooting(vid, pid))
         && matches!(
@@ -295,6 +591,46 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         }
     }
 
+    if crate::budget_peripherals::is_ch57x_macropad(vid, pid)
+        && candidate.usage_page == 0xFF00
+        && !hints.contains(&DescriptorProbeHint::Ch57xMacroPad)
+    {
+        hints.push(DescriptorProbeHint::Ch57xMacroPad);
+    }
+
+    if crate::budget_peripherals::is_compx_mouse_vid(vid)
+        && candidate.usage_page == 0xFF02
+        && !hints.contains(&DescriptorProbeHint::CompxMouse)
+    {
+        hints.push(DescriptorProbeHint::CompxMouse);
+    }
+
+    if vid == crate::budget_peripherals::VID_CORSAIR
+        && candidate.usage_page == crate::budget_peripherals::BRAGI_USAGE_PAGE
+        && !hints.contains(&DescriptorProbeHint::CorsairBragi)
+    {
+        hints.push(DescriptorProbeHint::CorsairBragi);
+    }
+
+    if crate::xkeys::XKeysModelInfo::from_vid_pid(vid, pid).is_some()
+        && !hints.contains(&DescriptorProbeHint::XKeys)
+    {
+        hints.push(DescriptorProbeHint::XKeys);
+    }
+
+    if crate::flight_panels::FlightPanelModel::from_vid_pid(vid, pid).is_some()
+        && !hints.contains(&DescriptorProbeHint::FlightPanel)
+    {
+        hints.push(DescriptorProbeHint::FlightPanel);
+    }
+
+    if vid == crate::budget_peripherals::VID_STEELSERIES
+        && candidate.usage_page == crate::budget_peripherals::STEELSERIES_USAGE_PAGE
+        && !hints.contains(&DescriptorProbeHint::SteelSeries)
+    {
+        hints.push(DescriptorProbeHint::SteelSeries);
+    }
+
     if let Some(beacon) = BeaconKind::from_vid_pid(vid, pid) {
         let beacon_shape = match beacon {
             BeaconKind::Blink1 => candidate.usage_page >= 0xFF00 || candidate.feature_len >= 8,
@@ -314,50 +650,55 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         }
         return hints;
     }
+    let mut push_hint = |h: DescriptorProbeHint| {
+        if !hints.contains(&h) {
+            hints.push(h);
+        }
+    };
     if candidate.usage_page == 0x0059 && candidate.usage == 0x01 && candidate.feature_len > 1 {
-        hints.push(DescriptorProbeHint::LampArray);
+        push_hint(DescriptorProbeHint::LampArray);
     }
     if candidate.usage_page == 0xFF60
         && candidate.usage == 0x61
         && candidate.input_len == 33
         && candidate.output_len == 33
     {
-        hints.push(DescriptorProbeHint::ViaVial);
+        push_hint(DescriptorProbeHint::ViaVial);
     }
     if vid == VID_LOGITECH
         && candidate.usage_page == 0xFF00
         && (matches!(candidate.output_len, 7 | 20) || (64..=256).contains(&candidate.output_len))
         && (matches!(candidate.input_len, 7 | 20) || (64..=256).contains(&candidate.input_len))
     {
-        hints.push(DescriptorProbeHint::Hidpp20);
+        push_hint(DescriptorProbeHint::Hidpp20);
     }
     if vid == VID_RAZER && candidate.feature_len == RAZER_FEATURE_LEN {
-        hints.push(DescriptorProbeHint::Razer);
+        push_hint(DescriptorProbeHint::Razer);
     } else if vid == VID_RAZER
         && candidate.usage_page == AUDIO_USAGE_PAGE
         && candidate.usage == AUDIO_USAGE
         && candidate.feature_len == AUDIO_FEATURE_LEN
     {
-        hints.push(DescriptorProbeHint::RazerAudio);
+        push_hint(DescriptorProbeHint::RazerAudio);
     }
     if candidate.usage_page == 0x000E
         && matches!(candidate.usage, 0x01 | 0x21)
         && candidate.output_len > 0
     {
-        hints.push(DescriptorProbeHint::HidHaptics);
+        push_hint(DescriptorProbeHint::HidHaptics);
     }
     if candidate.usage_page == USAGE_PAGE_PLOVER_STENO && candidate.usage == USAGE_PLOVER_STENO {
-        hints.push(DescriptorProbeHint::PloverSteno);
+        push_hint(DescriptorProbeHint::PloverSteno);
     }
     if candidate.usage_page == USAGE_PAGE_GENERIC_DESKTOP
         && candidate.usage == USAGE_MULTI_AXIS_CONTROLLER
     {
-        hints.push(DescriptorProbeHint::MultiAxis);
+        push_hint(DescriptorProbeHint::MultiAxis);
     }
     if candidate.usage_page == USAGE_PAGE_GENERIC_DESKTOP
         && candidate.usage == USAGE_RADIAL_CONTROLLER
     {
-        hints.push(DescriptorProbeHint::RadialController);
+        push_hint(DescriptorProbeHint::RadialController);
     }
     if candidate.usage_page == USAGE_PAGE_SENSORS
         && matches!(
@@ -365,7 +706,43 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
             USAGE_SENSOR_AMBIENT_LIGHT | USAGE_SENSOR_HUMAN_PRESENCE
         )
     {
-        hints.push(DescriptorProbeHint::HidSensor);
+        push_hint(DescriptorProbeHint::HidSensor);
+    }
+    if candidate.usage_page == crate::hid_ups::PAGE_POWER
+        && candidate.usage == crate::hid_ups::USAGE_POWER_UPS
+    {
+        push_hint(DescriptorProbeHint::HidUps);
+    }
+    if candidate.usage_page == crate::hid_telephony::PAGE_TELEPHONY
+        && matches!(
+            candidate.usage,
+            crate::hid_telephony::USAGE_TEL_PHONE | crate::hid_telephony::USAGE_TEL_HEADSET
+        )
+    {
+        push_hint(DescriptorProbeHint::HidTelephony);
+    }
+    if candidate.usage_page == crate::hid_digitizer::PAGE_DIGITIZER
+        && matches!(
+            candidate.usage,
+            crate::hid_digitizer::USAGE_DIG_DIGITIZER
+                | crate::hid_digitizer::USAGE_DIG_PEN
+                | crate::hid_digitizer::USAGE_DIG_STYLUS
+        )
+    {
+        push_hint(DescriptorProbeHint::HidDigitizer);
+    }
+    if candidate.usage_page == crate::corp_desk::PAGE_BRAILLE
+        && candidate.usage == crate::corp_desk::USAGE_BRAILLE_DISPLAY
+    {
+        push_hint(DescriptorProbeHint::HidBraille);
+    }
+    if candidate.usage_page == crate::hid_pos_scanner::PAGE_POS_SCANNER
+        && candidate.usage == crate::hid_pos_scanner::USAGE_POS_BARCODE_SCANNER
+    {
+        push_hint(DescriptorProbeHint::PosScanner);
+    }
+    if hints.len() > 1 {
+        hints.retain(|h| *h != DescriptorProbeHint::GenericHid);
     }
     if hints.is_empty() {
         hints.push(DescriptorProbeHint::GenericHid);
@@ -418,12 +795,25 @@ impl Transport for SharedTransport {
     }
 }
 
-/// Owned [`CapabilityBackend`] adapter wrapping a standard [`CompiledReportMap`] for any
-/// descriptor-driven USB HID 1.11 or BLE HOGP device that does not speak a vendor control dialect.
+/// Owned [`CapabilityBackend`] adapter wrapping a raw [`CompiledReportMap`] (Linux/BLE) or
+/// normalized Windows `HidP_*` [`research::Metadata`] for descriptor-driven HID peripherals.
 pub struct GenericHidBackend {
     pub name: Option<String>,
     pub report_map: Option<CompiledReportMap>,
+    pub hid_meta: Option<research::Metadata>,
     pub has_haptics: bool,
+}
+
+fn generic_backend(
+    active_candidate: Option<&CandidateEndpoint>,
+    hints: &[DescriptorProbeHint],
+) -> Box<dyn CapabilityBackend> {
+    Box::new(GenericHidBackend {
+        name: active_candidate.and_then(|c| c.name.clone()),
+        report_map: active_candidate.and_then(|c| c.report_map.clone()),
+        hid_meta: active_candidate.and_then(|c| c.hid_meta.clone()),
+        has_haptics: hints.contains(&DescriptorProbeHint::HidHaptics),
+    })
 }
 
 impl CapabilityBackend for GenericHidBackend {
@@ -437,6 +827,16 @@ impl CapabilityBackend for GenericHidBackend {
                 capabilities.push("hid-output");
             }
             if m.fields.keys().any(|(k, _)| *k == ReportKind::Feature) {
+                capabilities.push("hid-feature");
+            }
+        } else if let Some(meta) = &self.hid_meta {
+            if meta.fields.iter().any(|f| f.kind == MetaReportKind::Input) {
+                capabilities.push("hid-input");
+            }
+            if meta.fields.iter().any(|f| f.kind == MetaReportKind::Output) {
+                capabilities.push("hid-output");
+            }
+            if meta.fields.iter().any(|f| f.kind == MetaReportKind::Feature) {
                 capabilities.push("hid-feature");
             }
         }
@@ -629,6 +1029,8 @@ pub struct CandidateEndpoint {
     pub link: TransportLink,
     pub name: Option<String>,
     pub report_map: Option<CompiledReportMap>,
+    /// Normalized Windows `HidP_*` preparsed metadata (no raw bit offsets; zero kernel driver).
+    pub hid_meta: Option<research::Metadata>,
     pub usage_page: u16,
     pub usage: u16,
     pub input_len: u16,
@@ -640,6 +1042,7 @@ pub struct CandidateEndpoint {
 pub struct ProbedDevice {
     pub unit: ResolvedUnit,
     pub hints: Vec<DescriptorProbeHint>,
+    pub schema_source: SchemaSource,
     pub backend: Box<dyn CapabilityBackend>,
     /// Additional specialized sibling HID collections on the same physical unit (e.g., Wooting
     /// `0xFF55` ARM config alongside `0xFF53` V2 analog stream, or HUTRR 63 Haptics alongside
@@ -761,20 +1164,20 @@ impl UniversalDeviceRouter {
                 Some(c) => classify_candidate(c),
                 None => vec![DescriptorProbeHint::GenericHid],
             };
+            let schema_source = match active_candidate {
+                Some(c) if c.report_map.is_some() => SchemaSource::RawDescriptorMap,
+                Some(c) if c.hid_meta.is_some() => SchemaSource::WindowsHidParser,
+                _ => SchemaSource::CapsOnly,
+            };
             let raw_backend = active_candidate
                 .and_then(|c| open_backend(c, &hints))
-                .unwrap_or_else(|| {
-                    Box::new(GenericHidBackend {
-                        name: active_candidate.and_then(|c| c.name.clone()),
-                        report_map: active_candidate.and_then(|c| c.report_map.clone()),
-                        has_haptics: hints.contains(&DescriptorProbeHint::HidHaptics),
-                    })
-                });
+                .unwrap_or_else(|| generic_backend(active_candidate, &hints));
             let sibling_endpoints = collect_sibling_endpoints(candidates, &unit.active_link, active_idx);
             let backend = compose_with_os_battery(raw_backend, &unit);
             out.push(ProbedDevice {
                 unit,
                 hints,
+                schema_source,
                 backend,
                 sibling_endpoints,
             });
@@ -973,6 +1376,7 @@ impl UniversalDeviceRouter {
             out.push(ProbedDevice {
                 unit: slot_unit,
                 hints: vec![DescriptorProbeHint::Hidpp20],
+                schema_source: SchemaSource::CapsOnly,
                 backend,
                 sibling_endpoints: Vec::new(),
             });
@@ -1085,13 +1489,7 @@ impl UniversalSession {
                 }
                 let raw_backend = active_candidate
                     .and_then(|c| open_backend(c, &hints))
-                    .unwrap_or_else(|| {
-                        Box::new(GenericHidBackend {
-                            name: active_candidate.and_then(|c| c.name.clone()),
-                            report_map: active_candidate.and_then(|c| c.report_map.clone()),
-                            has_haptics: hints.contains(&DescriptorProbeHint::HidHaptics),
-                        })
-                    });
+                    .unwrap_or_else(|| generic_backend(active_candidate, &hints));
                 existing.unit = unit;
                 existing.hints = hints;
                 existing.raw_backend = raw_backend;
@@ -1103,13 +1501,7 @@ impl UniversalSession {
                 };
                 let raw_backend = active_candidate
                     .and_then(|c| open_backend(c, &hints))
-                    .unwrap_or_else(|| {
-                        Box::new(GenericHidBackend {
-                            name: active_candidate.and_then(|c| c.name.clone()),
-                            report_map: active_candidate.and_then(|c| c.report_map.clone()),
-                            has_haptics: hints.contains(&DescriptorProbeHint::HidHaptics),
-                        })
-                    });
+                    .unwrap_or_else(|| generic_backend(active_candidate, &hints));
                 self.entries.insert(
                     key.clone(),
                     SessionEntry {
@@ -1201,15 +1593,92 @@ mod tests {
                 pnp_id: None,
                 os_battery: None,
             },
-            name: Some("Razer Audio".into()),
-            report_map: None,
-            usage_page,
-            usage,
-            input_len: 0,
-            output_len: 0,
-            feature_len,
-        }
+        name: Some("Razer Audio".into()),
+        report_map: None,
+        hid_meta: None,
+        usage_page,
+        usage,
+        input_len: 0,
+        output_len: 0,
+        feature_len,
     }
+}
+
+#[test]
+fn windows_hid_meta_classifies_nested_usages_and_populates_generic_caps() {
+    let mut meta = research::Metadata::unavailable();
+    meta.source = research::DescriptorSource::WindowsHidParser;
+    meta.complete = true;
+    meta.links.push(research::LinkCollection {
+        usage_page: crate::hid_ups::PAGE_POWER,
+        usage: crate::hid_ups::USAGE_POWER_UPS,
+        parent: 0,
+        children: 0,
+        first_child: 0,
+        next_sibling: 0,
+        collection_type: 1,
+        alias: false,
+    });
+    meta.fields.push(research::Field {
+        kind: MetaReportKind::Input,
+        button: false,
+        alias: false,
+        is_range: false,
+        report_id: 1,
+        usage_page: crate::hid_ups::PAGE_BATTERY,
+        usage_min: 0x66,
+        usage_max: 0x66,
+        link_collection: 0,
+        data_index_min: 0,
+        data_index_max: 0,
+        bit_field: 0x02,
+        absolute: true,
+        bit_size: Some(8),
+        report_count: 1,
+        logical_min: Some(0),
+        logical_max: Some(100),
+        physical_min: None,
+        physical_max: None,
+        units: None,
+        units_exponent: None,
+        has_null: false,
+    });
+    meta.fields.push(research::Field {
+        kind: MetaReportKind::Feature,
+        button: false,
+        alias: false,
+        is_range: false,
+        report_id: 2,
+        usage_page: crate::hid_ups::PAGE_POWER,
+        usage_min: 0x30,
+        usage_max: 0x30,
+        link_collection: 0,
+        data_index_min: 1,
+        data_index_max: 1,
+        bit_field: 0x02,
+        absolute: true,
+        bit_size: Some(16),
+        report_count: 1,
+        logical_min: None,
+        logical_max: None,
+        physical_min: None,
+        physical_max: None,
+        units: None,
+        units_exponent: None,
+        has_null: false,
+    });
+
+    // Top-level HIDP_CAPS says generic vendor/desktop, but HidP_* metadata exposes UPS + battery.
+    let mut ep = cap_candidate(0x051D, 0x0001, 0x0000, 0);
+    ep.hid_meta = Some(meta);
+    let routed = UniversalDeviceRouter::route(&[ep], |_, _| None);
+    assert_eq!(routed.len(), 1);
+    assert_eq!(routed[0].schema_source, SchemaSource::WindowsHidParser);
+    assert!(routed[0].hints.contains(&DescriptorProbeHint::HidUps));
+    assert!(!routed[0].hints.contains(&DescriptorProbeHint::Hidpp20));
+    let caps = routed[0].backend.describe().capabilities;
+    assert_eq!(caps, vec!["hid-input", "hid-feature"]);
+}
 
     #[test]
     fn razer_audio_hint_is_scoped_and_does_not_alias_razer_or_hidpp() {
