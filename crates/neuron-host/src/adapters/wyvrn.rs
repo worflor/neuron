@@ -272,9 +272,17 @@ impl EventRingReader {
 
         if delta > RING_SLOT_COUNT_U32 {
             self.stats.lapped_dropped += u64::from(delta - RING_SLOT_COUNT_U32);
+            if let Some(dseq) = self.deferred_seq {
+                if ring_distance(counter, dseq).is_none_or(|d| d >= RING_SLOT_COUNT_U32) {
+                    self.deferred_seq = None;
+                    self.deferred_polls = 0;
+                }
+            }
         }
         let count = (delta as usize).min(RING_SLOT_COUNT);
         if count == 0 {
+            self.deferred_seq = None;
+            self.deferred_polls = 0;
             return Vec::new();
         }
 
@@ -636,7 +644,6 @@ fn split_trailing_json(s: &str) -> (&str, Option<&str>) {
     // Linear-time right-to-left brace matcher (avoids O(n^2) serde_json DoS on repeated `;{`).
     let mut depth = 0i32;
     let mut in_str = false;
-    let mut attempts = 0usize;
     let mut i = bytes.len();
     while i > 0 {
         i -= 1;
@@ -662,13 +669,9 @@ fn split_trailing_json(s: &str) -> (&str, Option<&str>) {
             depth -= 1;
             if depth == 0 {
                 if i > 0 && bytes[i - 1] == b';' {
-                    attempts += 1;
                     let candidate = &trimmed[i..];
                     if serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
                         return (&trimmed[..i - 1], Some(candidate));
-                    }
-                    if attempts >= 4 {
-                        break;
                     }
                 }
                 break;
@@ -1361,7 +1364,7 @@ impl ClassItem {
     fn matches(&self, c: char) -> bool {
         match *self {
             Self::Single(ch) => ch == c,
-            Self::Range(lo, hi) => c >= lo && c <= hi,
+            Self::Range(lo, hi) => (c >= lo && c <= hi) || (c.to_ascii_uppercase() >= lo && c.to_ascii_uppercase() <= hi),
             Self::Digit => c.is_ascii_digit(),
             Self::NonDigit => !c.is_ascii_digit(),
             Self::Word => c.is_ascii_alphanumeric() || c == '_',
@@ -1477,36 +1480,37 @@ fn lex_regex(pattern: &str) -> Option<Vec<RegexToken>> {
                             'S' => (ClassItem::NonSpace, None),
                             c => {
                                 let lc = c.to_ascii_lowercase();
-                                (ClassItem::Single(lc), Some(lc))
+                                (ClassItem::Single(lc), Some(c))
                             }
                         };
                         i += 1;
                         res
                     } else {
-                        let lc = chars[i].to_ascii_lowercase();
+                        let raw_c = chars[i];
+                        let lc = raw_c.to_ascii_lowercase();
                         i += 1;
-                        (ClassItem::Single(lc), Some(lc))
+                        (ClassItem::Single(lc), Some(raw_c))
                     };
-                    if let Some(lo) = single_char {
+                    if let Some(raw_lo) = single_char {
                         if i + 1 < chars.len() && chars[i] == '-' && chars[i + 1] != ']' {
                             i += 1;
-                            let hi = if chars[i] == '\\' {
+                            let raw_hi = if chars[i] == '\\' {
                                 if i + 1 >= chars.len() {
                                     return None;
                                 }
                                 i += 1;
-                                let c = chars[i].to_ascii_lowercase();
+                                let c = chars[i];
                                 i += 1;
                                 c
                             } else {
-                                let c = chars[i].to_ascii_lowercase();
+                                let c = chars[i];
                                 i += 1;
                                 c
                             };
-                            if hi < lo {
+                            if raw_hi < raw_lo {
                                 return None;
                             }
-                            items.push(ClassItem::Range(lo, hi));
+                            items.push(ClassItem::Range(raw_lo, raw_hi));
                             continue;
                         }
                     }

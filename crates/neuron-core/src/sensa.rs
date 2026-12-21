@@ -416,6 +416,10 @@ where
         };
         for pkt in &pkts {
             if !(self.write_report)(pkt) {
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .reset();
                 return false;
             }
         }
@@ -558,5 +562,36 @@ mod tests {
         st.reset();
         let p2 = st.diff_packets(KrakenLink::WirelessHub, 0.6, 120.0, 0.0);
         assert!(p2.iter().any(|p| p[10] == 0x8C), "reset() must re-send SetProfile(Custom)");
+    }
+
+    #[test]
+    fn kraken_sink_resets_state_on_write_failure_and_recovers() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use crate::haptics::{WidebandHaptic, WidebandSink};
+
+        let should_succeed = Arc::new(AtomicBool::new(false));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let ok_flag = Arc::clone(&should_succeed);
+        let cnt = Arc::clone(&writes);
+        let sink = KrakenV4ProSink::new_for_test(
+            "kraken-test",
+            KrakenLink::WirelessHub,
+            move |_pkt| {
+                cnt.fetch_add(1, Ordering::Relaxed);
+                ok_flag.load(Ordering::Relaxed)
+            },
+        );
+        let sample = WidebandHaptic { amplitude: 0.7, frequency_hz: 120.0, transient: 0.2 };
+        assert!(!sink.set_wideband("kraken-test", sample));
+        let after_fail = writes.load(Ordering::Relaxed);
+        assert_eq!(after_fail, 1, "first packet fails and aborts");
+
+        should_succeed.store(true, Ordering::Relaxed);
+        assert!(sink.set_wideband("kraken-test", sample));
+        assert!(
+            writes.load(Ordering::Relaxed) > after_fail + 1,
+            "state reset on failure must re-send SetProfile + parameters on recovery"
+        );
     }
 }

@@ -411,6 +411,7 @@ impl HapticSample {
 /// Defensive caps on `.haps` structure complexity to keep 30 Hz evaluation bounded.
 pub const MAX_HAPS_MELODIES: usize = 128;
 pub const MAX_HAPS_NOTES: usize = 2048;
+pub const MAX_HAPS_TOTAL_NOTES: usize = 4096;
 pub const MAX_HAPS_KEYFRAMES: usize = 4096;
 
 fn soft_clip(x: f32, knee: f32) -> f32 {
@@ -456,10 +457,13 @@ impl HapsFile {
     pub fn parse_json(text: &str) -> Result<Self, serde_json::Error> {
         let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut parsed: Self = serde_json::from_str(clean)?;
+        let mut total_notes_left = MAX_HAPS_TOTAL_NOTES;
         for p in [&mut parsed.m_vibration, &mut parsed.m_texture, &mut parsed.m_stiffness] {
             p.m_melodies.truncate(MAX_HAPS_MELODIES);
             for m in &mut p.m_melodies {
-                m.m_notes.truncate(MAX_HAPS_NOTES);
+                let allow = MAX_HAPS_NOTES.min(total_notes_left);
+                m.m_notes.truncate(allow);
+                total_notes_left = total_notes_left.saturating_sub(m.m_notes.len());
                 for n in &mut m.m_notes {
                     if let Some(c) = &mut n.m_haptic_effect.m_amplitude_modulation {
                         c.m_keyframes.truncate(MAX_HAPS_KEYFRAMES);
@@ -864,35 +868,95 @@ impl HapticMixer {
         HapticFrame { left, right }
     }
 
-    /// Aggregate active body targets (`Hand`, `All`, `Chest`, `Head`) without letting a subtle
+    /// Single-pass aggregation across active body targets (`Hand`, `All`, `Chest`, `Head`) without
+    /// double-counting `Hand` or quadruple-counting `All` targets, and without letting a subtle
     /// `Hand` texture mask a full-scale `Chest` explosion.
     pub fn sample_body_frame(&mut self, now_secs: f64) -> HapticFrame {
-        let mut out = HapticFrame::default();
+        self.prune(now_secs);
+        if self.active.is_empty() || !now_secs.is_finite() {
+            return HapticFrame::default();
+        }
+        let target_weight = |t: HapticTarget| -> f32 {
+            if t == HapticTarget::All || t.matches_device(HapticTarget::Hand) {
+                1.0
+            } else if t.matches_device(HapticTarget::Chest) || t.matches_device(HapticTarget::Waist) {
+                0.90
+            } else if t.matches_device(HapticTarget::Head) {
+                0.75
+            } else {
+                0.70
+            }
+        };
+
+        let mut top_prio: Option<WyvrnPriority> = None;
+        for a in &self.active {
+            top_prio = Some(top_prio.map_or(a.priority, |p| p.max(a.priority)));
+        }
+        let Some(top_prio) = top_prio else {
+            return HapticFrame::default();
+        };
+        let last_override_idx = self
+            .active
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, a)| a.priority == top_prio && a.mixing == HapticMixing::Override)
+            .map(|(i, _)| i);
+
+        let mut left = HapticSample::default();
+        let mut right = HapticSample::default();
         let mut l_fw = 0.0_f32;
         let mut l_wt = 0.0_f32;
         let mut r_fw = 0.0_f32;
         let mut r_wt = 0.0_f32;
-        for (tgt, weight) in [
-            (HapticTarget::Hand, 1.0_f32),
-            (HapticTarget::All, 1.0_f32),
-            (HapticTarget::Chest, 0.90_f32),
-            (HapticTarget::Head, 0.75_f32),
-        ] {
-            let f = self.sample_for_target(tgt, now_secs);
-            if !f.left.is_silent() {
-                accumulate_sample(&mut out.left, &mut l_fw, &mut l_wt, f.left, weight);
+
+        for (idx, a) in self.active.iter().enumerate() {
+            if a.priority != top_prio {
+                continue;
             }
-            if !f.right.is_silent() {
-                accumulate_sample(&mut out.right, &mut r_fw, &mut r_wt, f.right, weight);
+            if let Some(ov) = last_override_idx {
+                if idx < ov {
+                    continue;
+                }
+            }
+            let elapsed_f64 = (now_secs - a.started_at_secs).max(0.0);
+            let sample_t = if a.duration_secs > 0.0 {
+                if a.loop_count == 1 {
+                    (elapsed_f64.min(f64::from(a.duration_secs))) as f32
+                } else {
+                    (elapsed_f64 % f64::from(a.duration_secs)) as f32
+                }
+            } else {
+                0.0
+            };
+            let s = a.haps.evaluate(sample_t);
+            // Compute peak left/right gain across this effect's declared targets once (never
+            // accumulating the same effect multiple times across overlapping body slots).
+            let mut best_l = 0.0_f32;
+            let mut best_r = 0.0_f32;
+            for tgt in &a.targeting {
+                let g = tgt.gain.clamp(0.0, 1.0) * target_weight(tgt.target);
+                if matches!(tgt.spatialization, Spatialization::Global | Spatialization::Left) {
+                    best_l = best_l.max(g);
+                }
+                if matches!(tgt.spatialization, Spatialization::Global | Spatialization::Right) {
+                    best_r = best_r.max(g);
+                }
+            }
+            if best_l > 0.0 {
+                accumulate_sample(&mut left, &mut l_fw, &mut l_wt, s, best_l);
+            }
+            if best_r > 0.0 {
+                accumulate_sample(&mut right, &mut r_fw, &mut r_wt, s, best_r);
             }
         }
         if l_wt > 0.0 {
-            out.left.frequency_hz = l_fw / l_wt;
+            left.frequency_hz = l_fw / l_wt;
         }
         if r_wt > 0.0 {
-            out.right.frequency_hz = r_fw / r_wt;
+            right.frequency_hz = r_fw / r_wt;
         }
-        out
+        HapticFrame { left, right }
     }
 
     /// Perceptually downmix Sensa haptics into 4-motor gamepad rumble (low/high + stereo L/R

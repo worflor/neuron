@@ -1359,15 +1359,19 @@ pub mod server {
                 let slot = ((seq.wrapping_sub(1)) as usize) % RING_SLOT_COUNT;
                 let base = RING_RECORD_BASE + slot * RING_RECORD_STRIDE;
                 let max_units = RING_MAX_CHARS.min(RING_RECORD_STRIDE / 2);
+                let mut units = Vec::with_capacity(max_units.min(256));
                 for _attempt in 0..4 {
                     let before = read_head();
                     let Some(dist_before) = ring_distance(before, seq) else {
                         return SlotRead::Empty;
                     };
+                    if before < seq && dist_before > 1_000_000 {
+                        return SlotRead::Torn;
+                    }
                     if dist_before >= RING_SLOT_COUNT_U32 {
                         return SlotRead::Lapped;
                     }
-                    let mut units = Vec::new();
+                    units.clear();
                     let mut saw_nul = false;
                     for i in 0..max_units {
                         let off = base + i * 2;
@@ -1392,12 +1396,15 @@ pub mod server {
                     let Some(adv) = ring_distance(after, before) else {
                         return SlotRead::Torn;
                     };
+                    if after < seq && dist_after > 1_000_000 {
+                        return SlotRead::Torn;
+                    }
                     if dist_after >= RING_SLOT_COUNT_U32 {
                         return SlotRead::Lapped;
                     }
                     // Require a 1-slot safety margin if the head moved while we read.
                     let head_safe = after == before
-                        || (adv < RING_SLOT_COUNT_U32 && dist_after + 1 < RING_SLOT_COUNT_U32);
+                        || (adv < RING_SLOT_COUNT_U32 && dist_after.saturating_add(1) < RING_SLOT_COUNT_U32);
                     if head_safe && saw_nul {
                         if let Ok(decoded) = String::from_utf16(&units) {
                             return if decoded.is_empty() {

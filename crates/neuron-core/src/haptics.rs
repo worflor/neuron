@@ -429,12 +429,15 @@ impl HapticGamutState {
         let target_low = soft_clip(base_low + self.kick_low, 0.75);
         let target_high = soft_clip(base_high + self.kick_high, 0.75);
 
-        // Update estimated rotor velocity (first-order mechanical inertia lag).
-        if dt > 0.0 {
+        // Update estimated rotor velocity (first-order mechanical inertia lag). On the very first
+        // active tick (`dt == 0.0`), step by one nominal 30 Hz frame so a second hit 33 ms later
+        // sees a warming rotor instead of another full cold-motor boost.
+        let dt_vel = if dt > 0.0 { dt } else if target_low > 0.005 || target_high > 0.005 { 1.0 / 30.0 } else { 0.0 };
+        if dt_vel > 0.0 {
             let tau_l = if target_low >= self.est_vel_low { 0.065 } else { 0.090 };
             let tau_h = if target_high >= self.est_vel_high { 0.035 } else { 0.050 };
-            let alpha_l = 1.0 - (-dt / tau_l).exp();
-            let alpha_h = 1.0 - (-dt / tau_h).exp();
+            let alpha_l = 1.0 - (-dt_vel / tau_l).exp();
+            let alpha_h = 1.0 - (-dt_vel / tau_h).exp();
             self.est_vel_low = (self.est_vel_low + alpha_l * (target_low - self.est_vel_low)).clamp(0.0, 1.0);
             self.est_vel_high = (self.est_vel_high + alpha_h * (target_high - self.est_vel_high)).clamp(0.0, 1.0);
         }
@@ -454,7 +457,7 @@ impl HapticGamutState {
                 right_trigger: perceptual_loudness(soft_clip(str_.max(txr * 0.35), 0.75), 0.06),
             },
             TactileProfile::SingleMotor => {
-                let combined = soft_clip(target_low.hypot(target_high), 0.75);
+                let combined = (target_low.hypot(target_high) * std::f32::consts::FRAC_1_SQRT_2).clamp(0.0, 1.0);
                 let out = perceptual_loudness(combined, 0.10);
                 Rumble { low: out, high: out, left_trigger: 0.0, right_trigger: 0.0 }
             }
@@ -473,7 +476,7 @@ impl HapticGamutState {
             }
             _ => (40.0, 250.0, 120.0),
         };
-        let wb_amp = perceptual_loudness(soft_clip(mono_amp * eq_gain + mono_tex * 0.25, 0.72), 0.0);
+        let wb_amp = perceptual_loudness(soft_clip(mono_amp * eq_gain + mono_tex * 0.25 + mono_stiff * 0.20, 0.72), 0.0);
         let wb_trans = soft_clip(mono_trans, 0.75);
         let wb_hz = if wb_amp <= 0.005 && wb_trans <= 0.005 {
             0.0

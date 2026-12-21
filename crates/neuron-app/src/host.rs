@@ -1159,11 +1159,18 @@ impl WyvrnPump {
                     }
                 } else {
                     // Game unloaded or crashed — reset gamut state and zero all motors.
-                    if last_wideband_active || last_rumble_active {
-                        pad_gamut.reset();
+                    if last_wideband_active {
                         wb_gamut.reset();
-                        neuron::haptics::stop_all();
+                        for dev in neuron::haptics::wideband_devices() {
+                            let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+                        }
                         last_wideband_active = false;
+                    }
+                    if last_rumble_active {
+                        pad_gamut.reset();
+                        for pad in neuron::haptics::devices() {
+                            let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
+                        }
                         last_rumble_active = false;
                     }
                 }
@@ -1173,8 +1180,15 @@ impl WyvrnPump {
             // Clean teardown: release arbiter layers and zero any active motors.
             wyvrn_active.store(false, Ordering::Relaxed);
             adapter.unload_game(&mut host);
-            if last_wideband_active || last_rumble_active {
-                neuron::haptics::stop_all();
+            if last_wideband_active {
+                for dev in neuron::haptics::wideband_devices() {
+                    let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+                }
+            }
+            if last_rumble_active {
+                for pad in neuron::haptics::devices() {
+                    let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
+                }
             }
         })
         .ok()?;
@@ -1356,8 +1370,15 @@ fn refresh_chroma_shm(s: &mut HostState, now: Instant) {
     // even while the game is the thing actually on screen. Detecting the PID transition below and
     // raising the existing layers gives the newly active game the band's newest
     // seq, so "whoever most recently became active sits on top" holds the way a user expects.
-    let activated = !shm.wyvrn_active.load(Ordering::Relaxed) && shm_game_activated(shm.last_shm_game_pid, current_pid);
-    shm.last_shm_game_pid = current_pid;
+    let wyvrn_owns = shm.wyvrn_active.load(Ordering::Relaxed);
+    let activated = !wyvrn_owns && shm_game_activated(shm.last_shm_game_pid, current_pid);
+    if wyvrn_owns {
+        // Clear cached PID while WYVRN owns lighting so a concurrent SHM game re-promotes cleanly
+        // once WYVRN yields.
+        shm.last_shm_game_pid = None;
+    } else {
+        shm.last_shm_game_pid = current_pid;
+    }
     // Whether to keep the leases alive this tick:
     //   • no game has EVER connected (`last_live` None) → keep warm. A never-live layer paints
     //     nothing (its alpha is provably 0 with no game input to decode), so holding its lease

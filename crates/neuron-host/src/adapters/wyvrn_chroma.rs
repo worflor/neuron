@@ -629,8 +629,7 @@ pub fn project_grid_into(
                 let mut wt = 0.0_f32;
                 for sr in 0..src_rows {
                     for sc in sc_start..sc_end {
-                        let ov_c = ((sc + 1) as f32).min(c1) - (sc as f32).max(c0);
-                        let ov_c = if scale_c < 1.0 { 1.0 } else { ov_c.max(0.0) };
+                        let ov_c = (((sc + 1) as f32).min(c1) - (sc as f32).max(c0)).max(0.0);
                         let px = src.get(sr * src_cols + sc).copied().unwrap_or(Rgb(0, 0, 0));
                         let r = f32::from(px.0);
                         let g = f32::from(px.1);
@@ -676,17 +675,9 @@ pub fn project_grid_into(
                         let mut bw = 0.0_f32;
                         let mut wt = 0.0_f32;
                         for sr in sr_start..sr_end {
-                            let ov_r = if scale_r < 1.0 {
-                                1.0
-                            } else {
-                                (((sr + 1) as f32).min(r1) - (sr as f32).max(r0)).max(0.0)
-                            };
+                            let ov_r = (((sr + 1) as f32).min(r1) - (sr as f32).max(r0)).max(0.0);
                             for sc in sc_start..sc_end {
-                                let ov_c = if scale_c < 1.0 {
-                                    1.0
-                                } else {
-                                    (((sc + 1) as f32).min(c1) - (sc as f32).max(c0)).max(0.0)
-                                };
+                                let ov_c = (((sc + 1) as f32).min(c1) - (sc as f32).max(c0)).max(0.0);
                                 let w = ov_r * ov_c;
                                 let px = src.get(sr * src_cols + sc).copied().unwrap_or(Rgb(0, 0, 0));
                                 rw += f32::from(px.0) * w;
