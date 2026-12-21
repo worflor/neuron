@@ -35,7 +35,7 @@ pub struct OscMessage {
 #[inline]
 #[must_use]
 pub const fn osc_padded_str_len(len: usize) -> usize {
-    len + 4 - (len & 3)
+    len.saturating_add(4 - (len & 3))
 }
 
 fn push_osc_str(s: &str, out: &mut Vec<u8>) {
@@ -142,6 +142,12 @@ fn decode_packet_depth(buf: &[u8], depth: usize, out: &mut Vec<OscMessage>) -> R
     let Some(tag_chars) = tags.strip_prefix(',') else {
         bail!("OSC type tag string must start with ','");
     };
+    const MAX_OSC_ARGS: usize = 256;
+    ensure!(
+        tag_chars.len() <= MAX_OSC_ARGS,
+        "OSC argument count {} exceeds limit {MAX_OSC_ARGS}",
+        tag_chars.len()
+    );
     let mut args = Vec::with_capacity(tag_chars.len());
     for ch in tag_chars.bytes() {
         match ch {

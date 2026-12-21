@@ -66,9 +66,24 @@ pub fn encode_yeelight_set_power(req_id: u32, on: bool, duration_ms: u16) -> Str
 // ============================================================================
 
 /// Format the Nanoleaf state PUT path (`/api/v1/<token>/state`).
+/// Validate a Nanoleaf API auth token (alphanumeric, `-`, `_` only; rejects path/header injection).
+#[must_use]
+pub fn is_valid_nanoleaf_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 128
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 #[must_use]
 pub fn nanoleaf_state_path(auth_token: &str) -> String {
-    format!("/api/v1/{auth_token}/state")
+    let safe: String = auth_token
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(128)
+        .collect();
+    format!("/api/v1/{safe}/state")
 }
 
 /// Encode a Nanoleaf `PUT /state` JSON body for on/off + brightness (`0..=100`).

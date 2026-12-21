@@ -172,12 +172,26 @@ fn http_request(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) 
         }
         if let Some(he) = header_end {
             let head_str = String::from_utf8_lossy(&raw[..he]);
+            if head_str.lines().any(|l| {
+                l.split_once(':').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("transfer-encoding")
+                        && v.to_ascii_lowercase().contains("chunked")
+                })
+            }) {
+                bail!("unsupported Transfer-Encoding: chunked from Elgato light at {addr}");
+            }
             if let Some(cl) = head_str.lines().find_map(|l| {
                 let (k, v) = l.split_once(':')?;
                 k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
             }) {
-                if raw.len() >= he + cl {
-                    raw.truncate(he + cl);
+                let Some(total) = he.checked_add(cl) else {
+                    bail!("Elgato HTTP Content-Length overflow from {addr}");
+                };
+                if total > MAX_HTTP_RESPONSE_BYTES {
+                    bail!("Elgato HTTP response exceeds limit ({total} > {MAX_HTTP_RESPONSE_BYTES})");
+                }
+                if raw.len() >= total {
+                    raw.truncate(total);
                     break;
                 }
             }

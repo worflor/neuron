@@ -28,6 +28,24 @@ pub struct EnrolledLanDevice {
     pub kind: &'static str,
 }
 
+impl EnrolledLanDevice {
+    /// Reject unspecified (`0.0.0.0`/`::`), multicast, cloud-metadata link-local (`169.254.0.0/16`),
+    /// and port `0` addresses before transmitting over a corporate LAN.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.port != 0, "enrolled LAN device port must be non-zero");
+        let ip = self.ip;
+        anyhow::ensure!(!ip.is_unspecified(), "enrolled LAN device IP must not be unspecified");
+        anyhow::ensure!(!ip.is_multicast(), "enrolled LAN device IP must not be multicast");
+        if let std::net::IpAddr::V4(v4) = ip {
+            anyhow::ensure!(
+                !v4.is_link_local(),
+                "enrolled LAN device IP must not target link-local metadata range 169.254.0.0/16"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Canonical symbolic icon intent rendered by pixel clocks and mini-displays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemanticIcon {

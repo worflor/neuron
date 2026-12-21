@@ -104,6 +104,9 @@ pub fn decode_varint(buf: &[u8]) -> Result<(usize, usize)> {
         if i >= 4 {
             bail!("malformed mqtt variable length integer (>4 bytes)");
         }
+        if i > 0 && b == 0 {
+            bail!("overlong non-canonical mqtt variable length integer");
+        }
         value += ((b & 0x7F) as usize) * multiplier;
         if (b & 0x80) == 0 {
             return Ok((value, i + 1));
@@ -114,6 +117,9 @@ pub fn decode_varint(buf: &[u8]) -> Result<(usize, usize)> {
 }
 
 fn push_mqtt_str(out: &mut Vec<u8>, s: &str) -> Result<()> {
+    if s.as_bytes().contains(&0) {
+        bail!("mqtt string must not contain embedded NUL (MQTT 3.1.1 §1.5.3)");
+    }
     if s.len() > u16::MAX as usize {
         bail!("mqtt string exceeds 65535 bytes");
     }
@@ -375,9 +381,10 @@ impl MqttClient {
         for _ in 0..64 {
             let pkt = self.read_packet_raw()?;
             if matches!(pkt, MqttPacket::Publish { .. }) {
-                if self.pending_publishes.len() < 64 {
-                    self.pending_publishes.push_back(pkt);
+                if self.pending_publishes.len() >= 64 {
+                    bail!("mqtt pending_publishes queue full (64); refusing to silently drop PUBLISH");
                 }
+                self.pending_publishes.push_back(pkt);
                 continue;
             }
             return Ok(pkt);
