@@ -329,7 +329,7 @@ impl DeskLightingSink {
                 let rgb = mean_rgb(pixels);
                 backend.send_rgb(socket, rgb)
             }
-            Self::NzxtHue2(nzxt) => nzxt.push_rgb_frame(pixels),
+            Self::NzxtHue2(nzxt) => nzxt.push_rgb_frame_with_policy(pixels, policy),
         }
     }
 }

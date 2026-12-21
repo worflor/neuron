@@ -48,13 +48,20 @@ pub const fn build_nzxt_discovery_req() -> [u8; 64] {
 /// - Packet 1 (`0x22 0x10`): LEDs `0..20` in **GRB** byte order.
 /// - Packet 2 (`0x22 0x11`): LEDs `20..40` in **GRB** byte order (emitted when `pixels.len() > 20`).
 /// - Commit (`0x22 0xA0`): applies frame in RAM with zero flash wear.
+/// Zero-allocation encoder writing 2 or 3 64-byte NZXT Hue 2 direct-mode frames into `out`,
+/// returning the exact packet count (`2` for `<= 20` LEDs, `3` for `21..=40` LEDs).
 #[must_use]
-pub fn encode_nzxt_hue2_direct_frames(channel_idx: u8, pixels: &[[u8; 3]]) -> Vec<[u8; 64]> {
+pub fn encode_nzxt_hue2_direct_frames_into(
+    channel_idx: u8,
+    pixels: &[[u8; 3]],
+    out: &mut [[u8; 64]; 3],
+) -> usize {
     let mask = 1u8 << (channel_idx & 7);
     let capped = pixels.len().min(NZXT_MAX_LEDS_PER_CHANNEL);
-    let mut out = Vec::with_capacity(3);
+    let mut count = 0usize;
 
-    let mut p1 = [0u8; 64];
+    let p1 = &mut out[count];
+    p1.fill(0);
     p1[0] = 0x22;
     p1[1] = 0x10;
     p1[2] = mask;
@@ -64,10 +71,11 @@ pub fn encode_nzxt_hue2_direct_frames(channel_idx: u8, pixels: &[[u8; 3]]) -> Ve
         p1[off + 1] = r;
         p1[off + 2] = b;
     }
-    out.push(p1);
+    count += 1;
 
     if capped > 20 {
-        let mut p2 = [0u8; 64];
+        let p2 = &mut out[count];
+        p2.fill(0);
         p2[0] = 0x22;
         p2[1] = 0x11;
         p2[2] = mask;
@@ -77,16 +85,24 @@ pub fn encode_nzxt_hue2_direct_frames(channel_idx: u8, pixels: &[[u8; 3]]) -> Ve
             p2[off + 1] = r;
             p2[off + 2] = b;
         }
-        out.push(p2);
+        count += 1;
     }
 
-    let mut commit = [0u8; 64];
+    let commit = &mut out[count];
+    commit.fill(0);
     commit[..16].copy_from_slice(&[
         0x22, 0xA0, mask, 0x00, 0x01, 0x00, 0x00, 0x28, 0x00, 0x00, 0x80, 0x00, 0x32, 0x00, 0x00,
         0x01,
     ]);
-    out.push(commit);
-    out
+    count += 1;
+    count
+}
+
+#[must_use]
+pub fn encode_nzxt_hue2_direct_frames(channel_idx: u8, pixels: &[[u8; 3]]) -> Vec<[u8; 64]> {
+    let mut buf = [[0u8; 64]; 3];
+    let n = encode_nzxt_hue2_direct_frames_into(channel_idx, pixels, &mut buf);
+    buf[..n].to_vec()
 }
 
 /// Live [`CapabilityBackend`] & ARGB sink for NZXT Hue 2 / Smart Device V2 / Kraken 2024 Elite.
@@ -113,29 +129,38 @@ impl NzxtHue2Backend {
         }
     }
 
-    /// Paint a resampled RGB slice onto the NZXT channel in RAM (policy-gated).
+    /// Paint a resampled RGB slice onto the NZXT channel in RAM (policy-gated, zero-alloc).
     pub fn push_rgb_frame(&self, pixels: &[[u8; 3]]) -> Result<()> {
-        if let Err(denial) =
-            crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_NZXT)
-        {
+        let policy = crate::ambient_workplace::active_workplace_policy_arc();
+        self.push_rgb_frame_with_policy(pixels, &policy)
+    }
+
+    pub(crate) fn push_rgb_frame_with_policy(
+        &self,
+        pixels: &[[u8; 3]],
+        policy: &crate::ambient_workplace::WorkplacePolicy,
+    ) -> Result<()> {
+        if let Err(denial) = policy.enforce_lighting(VID_NZXT) {
             anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
         }
-        for pkt in encode_nzxt_hue2_direct_frames(self.channel_idx, pixels) {
+        let mut frames = [[0u8; 64]; 3];
+        let count = encode_nzxt_hue2_direct_frames_into(self.channel_idx, pixels, &mut frames);
+        for pkt in &frames[..count] {
             #[cfg(windows)]
             {
                 let needs_zero_prefix = self.transport.output_report_len(0x22).is_none()
                     && self.transport.output_report_len(0x00).is_none_or(|n| n >= 65);
                 if needs_zero_prefix {
                     let mut win_pkt = [0u8; 65];
-                    win_pkt[1..65].copy_from_slice(&pkt);
+                    win_pkt[1..65].copy_from_slice(pkt);
                     self.transport.write_output(&win_pkt)?;
                 } else {
-                    self.transport.write_output(&pkt)?;
+                    self.transport.write_output(pkt)?;
                 }
             }
             #[cfg(not(windows))]
             {
-                self.transport.write_output(&pkt)?;
+                self.transport.write_output(pkt)?;
             }
         }
         Ok(())

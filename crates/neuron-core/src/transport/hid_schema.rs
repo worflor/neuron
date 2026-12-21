@@ -988,23 +988,46 @@ impl HidStateTracker {
                 }
                 arr.seen.sort_unstable();
                 let page = arr.page;
-                for &released in &arr.prev {
-                    if !arr.seen.contains(&released) {
-                        events.push(HidEvent::Button {
-                            page,
-                            usage: released,
-                            pressed: false,
-                        });
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < arr.prev.len() && j < arr.seen.len() {
+                    match arr.prev[i].cmp(&arr.seen[j]) {
+                        core::cmp::Ordering::Less => {
+                            events.push(HidEvent::Button {
+                                page,
+                                usage: arr.prev[i],
+                                pressed: false,
+                            });
+                            i += 1;
+                        }
+                        core::cmp::Ordering::Greater => {
+                            events.push(HidEvent::Button {
+                                page,
+                                usage: arr.seen[j],
+                                pressed: true,
+                            });
+                            j += 1;
+                        }
+                        core::cmp::Ordering::Equal => {
+                            i += 1;
+                            j += 1;
+                        }
                     }
                 }
-                for &pressed in &arr.seen {
-                    if !arr.prev.contains(&pressed) {
-                        events.push(HidEvent::Button {
-                            page,
-                            usage: pressed,
-                            pressed: true,
-                        });
-                    }
+                while i < arr.prev.len() {
+                    events.push(HidEvent::Button {
+                        page,
+                        usage: arr.prev[i],
+                        pressed: false,
+                    });
+                    i += 1;
+                }
+                while j < arr.seen.len() {
+                    events.push(HidEvent::Button {
+                        page,
+                        usage: arr.seen[j],
+                        pressed: true,
+                    });
+                    j += 1;
                 }
                 arr.prev.clear();
                 arr.prev.extend_from_slice(&arr.seen);
@@ -1137,6 +1160,36 @@ pub const fn prefix_zero_for_unnumbered_platform() -> bool {
 /// - When `report_id == 0` and `prefix_zero_for_unnumbered` is false (Linux/macOS IOKit),
 ///   `payload` starts at byte 0 with no synthetic prefix.
 /// - Pads with trailing zeros up to `expected_wire_len` (when non-zero).
+/// Zero-allocation variant of [`frame_hid_write`] writing into caller-provided `out`.
+/// Returns `Some(written_len)` or `None` if `out` is too small.
+#[must_use]
+pub fn frame_hid_write_into(
+    report_id: u8,
+    payload: &[u8],
+    expected_wire_len: usize,
+    prefix_zero_for_unnumbered: bool,
+    out: &mut [u8],
+) -> Option<usize> {
+    let has_prefix = report_id != 0 || prefix_zero_for_unnumbered;
+    let min_len = payload.len() + usize::from(has_prefix);
+    let total = expected_wire_len.max(min_len);
+    if out.len() < total {
+        return None;
+    }
+    let body_end = if has_prefix {
+        out[0] = report_id;
+        out[1..1 + payload.len()].copy_from_slice(payload);
+        1 + payload.len()
+    } else {
+        out[..payload.len()].copy_from_slice(payload);
+        payload.len()
+    };
+    if body_end < total {
+        out[body_end..total].fill(0);
+    }
+    Some(total)
+}
+
 #[must_use]
 pub fn frame_hid_write(
     report_id: u8,
