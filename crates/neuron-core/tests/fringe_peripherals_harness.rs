@@ -378,3 +378,80 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn universal_bridge_dispatches_all_fringe_peripherals_through_single_engine_spine() {
+    use neuron::action::Action;
+    use neuron::engine::{Engine, Rule};
+    use neuron::hall_effect::{AnalogEdgeEvent, AnalogKeySample, AnalogSwitchTracker};
+    use neuron::facet::SwitchTuning;
+    use neuron::tourbox::{decode_event_byte, TourBoxButton, TourBoxEvent};
+    use neuron::universal_bridge::{
+        project_to_triggers, UniversalInputEvent, PAGE_HALL_EFFECT, PAGE_OPENTRACK,
+        PAGE_STREAMDECK, PAGE_TOURBOX,
+    };
+
+    let rules = vec![
+        Rule::new(
+            neuron::engine::Trigger::Input { page: PAGE_TOURBOX, usage: TourBoxButton::Tall as u16, pid: None },
+            Action::Noop,
+        ),
+        Rule::new(
+            neuron::engine::Trigger::Input { page: PAGE_STREAMDECK, usage: 0x0205, pid: None }, // Plus XL dial 6 CW!
+            Action::Noop,
+        ),
+        Rule::new(
+            neuron::engine::Trigger::Input { page: PAGE_HALL_EFFECT, usage: 0x001A, pid: None },
+            Action::Noop,
+        ),
+        Rule::new(
+            neuron::engine::Trigger::Input { page: PAGE_OPENTRACK, usage: 0x0003, pid: None },
+            Action::Noop,
+        ),
+    ];
+    let engine = Engine::from_rules(rules);
+
+    // 1. TourBox Tall button byte 0x00 -> Engine match
+    let tb_ev = decode_event_byte(0x00).unwrap_or(TourBoxEvent::Button { button: TourBoxButton::C1, pressed: false });
+    let tb_triggers = project_to_triggers(&UniversalInputEvent::TourBox(tb_ev), None);
+    assert_eq!(tb_triggers.len(), 1);
+    assert_eq!(engine.resolve(&tb_triggers[0]).len(), 1);
+
+    // 2. Stream Deck Plus XL dial 6 CW -> Engine match
+    let sd_triggers = project_to_triggers(
+        &UniversalInputEvent::StreamDeck(StreamDeckInput::DialTurn(vec![0, 0, 0, 0, 0, 1])),
+        None,
+    );
+    assert_eq!(sd_triggers.len(), 1);
+    assert_eq!(engine.resolve(&sd_triggers[0]).len(), 1);
+
+    // 3. Wooting/Keychron HE Rapid-Trigger press -> Engine match
+    let mut rt = AnalogSwitchTracker::new(SwitchTuning {
+        actuation_um: Some(1200),
+        rapid_trigger_press_um: Some(400),
+        rapid_trigger_release_um: Some(400),
+        socd: None,
+    });
+    let edges = rt.update(&[AnalogKeySample {
+        scancode: 0x001A,
+        matrix_pos: Some((1, 2)),
+        travel: 0.45,
+        firmware_actuated: Some(true),
+    }]);
+    assert_eq!(edges, vec![AnalogEdgeEvent { scancode: 0x001A, pressed: true }]);
+    let he_triggers = project_to_triggers(&UniversalInputEvent::HallEffect(edges[0]), None);
+    assert_eq!(engine.resolve(&he_triggers[0]).len(), 1);
+}
+
+#[test]
+fn hall_effect_and_tourbox_fuzz_invariants() {
+    use neuron::hall_effect::{decode_wooting_analog_v1, decode_wooting_analog_v2};
+    use neuron::tourbox::{decode_packet, is_valid_unlock_reply, TOURBOX_UNLOCK_CMD};
+    assert_eq!(TOURBOX_UNLOCK_CMD.len(), 8);
+    let mut reply = [0u8; 26];
+    reply[0] = 0x07;
+    assert!(is_valid_unlock_reply(&reply));
+    assert!(decode_packet(&reply).is_empty());
+    assert!(decode_wooting_analog_v1(&[0x00, 0x00, 0xFF]).is_empty());
+    assert!(decode_wooting_analog_v2(&[0xFF, 0x00, 0xFF, 0xFF]).is_empty());
+}

@@ -1,0 +1,469 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+//! Hall-Effect / Analog keyboard protocols for Wooting (`VID 0x31E3`) and Keychron HE
+//! (`VID 0x3434` / Lemokey `0x362D`).
+//!
+//! Verified against `calamity-inc/Soup` (`AnalogueKeyboard.cpp`), `OpenMouse-Project/keyboard-protocol`,
+//! `OpenKeyboard-Pr0ject`, and Keychron QMK `analog_matrix_rx` (`0xA9`):
+//! - **Wooting Analog Read V1 (`Usage Page 0xFF54`)**: repeating 3-byte `[scancode_hi, scancode_lo, u8]`
+//!   tuples (`0..=255`), terminated by `scancode == 0x0000`.
+//! - **Wooting Analog Read V2 (`Usage Page 0xFF53`)**: repeating 4-byte packed records
+//!   `[matrix_pos(row:3,col:5), scancode_lo, packed(actuated:1,res:1,scancode_hi:4,val_lo:2), val_hi]`
+//!   carrying 10-bit travel (`0..=1023`), terminated by `scancode_lo == 0x00`.
+//! - **Wooting ARM `0xFF55` Actuation Unit Codec**: `raw = 16384 + round(mm * 4096)` (0.1–4.0 mm).
+//! - **Keychron HE (`Usage Page 0xFF60`, 32B Raw HID, prefix `0xA9`)**: `AMC_GET_VERSION (0x01)`,
+//!   `AMC_SELECT_PROFILE (0x11)`, `AMC_SET_TRAVAL (0x14)` (0.1 mm actuation + Rapid Trigger press/release
+//!   + global/per-row 24-bit masks), `AMC_SAVE_PROFILE (0x1F)`, `AMC_GET_REALTIME_TRAVEL (0x30)`,
+//!   and `AMC_GET_REALTIME_TRAVEL_ALL (0x31)` (4×30B = 120B row-major matrix, normalized `/ 235.0`).
+//! - **Software Rapid-Trigger & Actuation Tracker**: turns any per-key analog travel stream into
+//!   debounced digital press/release edges on Neuron's `Trigger -> Action` spine.
+
+use std::collections::BTreeMap;
+
+use anyhow::{ensure, Result};
+
+use crate::facet::SwitchTuning;
+
+pub const VID_WOOTING: u16 = 0x31E3;
+pub const VID_WOOTING_LEGACY_ATMEL: u16 = 0x03EB;
+pub const USAGE_PAGE_WOOTING_ANALOG_V2: u16 = 0xFF53;
+pub const USAGE_PAGE_WOOTING_ANALOG_V1: u16 = 0xFF54;
+pub const USAGE_PAGE_WOOTING_ARM_CFG: u16 = 0xFF55;
+
+pub const VID_KEYCHRON: u16 = 0x3434;
+pub const VID_LEMOKEY: u16 = 0x362D;
+pub const KEYCHRON_HE_PREFIX: u8 = 0xA9;
+pub const KEYCHRON_AMC_GET_VERSION: u8 = 0x01;
+pub const KEYCHRON_AMC_SELECT_PROFILE: u8 = 0x11;
+pub const KEYCHRON_AMC_SET_TRAVEL: u8 = 0x14;
+pub const KEYCHRON_AMC_SAVE_PROFILE: u8 = 0x1F;
+pub const KEYCHRON_AMC_GET_REALTIME_TRAVEL: u8 = 0x30;
+pub const KEYCHRON_AMC_GET_REALTIME_TRAVEL_ALL: u8 = 0x31;
+
+/// Full physical switch travel in micrometers (`4.0 mm = 4000 µm`).
+pub const STANDARD_SWITCH_TRAVEL_UM: u16 = 4000;
+
+/// One decoded per-key analog reading from any Hall-Effect keyboard.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnalogKeySample {
+    /// HID Usage (Page `0x07` for `0x00xx`, Consumer `0x0C` for `0x03xx`, OEM `0x04xx`) or matrix index.
+    pub scancode: u16,
+    /// Optional `(row, col)` matrix position (populated on Wooting V2 and Keychron HE).
+    pub matrix_pos: Option<(u8, u8)>,
+    /// Normalized travel depth in `[0.0, 1.0]`.
+    pub travel: f32,
+    /// Firmware-reported digital actuation flag when present (Wooting V2 bit 0).
+    pub firmware_actuated: Option<bool>,
+}
+
+/// Check if `(vid, pid)` is a known Wooting Hall-Effect keyboard.
+#[must_use]
+pub const fn is_wooting(vid: u16, pid: u16) -> bool {
+    match vid {
+        VID_WOOTING => matches!(
+            pid & 0xFFF0,
+            0x1100 | 0x1200 | 0x1210 | 0x1220 | 0x1230 | 0x1300 | 0x1310 | 0x1320 | 0x1340 | 0x1400 | 0x1410 | 0x1500 | 0x1510
+        ),
+        VID_WOOTING_LEGACY_ATMEL => matches!(pid, 0xFF01 | 0xFF02),
+        _ => false,
+    }
+}
+
+/// Check if `(vid, pid)` is a known Keychron / Lemokey Hall-Effect keyboard.
+#[must_use]
+pub const fn is_keychron_he(vid: u16, pid: u16) -> bool {
+    match vid {
+        VID_KEYCHRON => matches!(
+            pid,
+            0x0B10 | 0x0B11 | 0x0B12 | 0x0B30 | 0x0B50 | 0x0E20 | 0x0E21 | 0x0E22
+        ),
+        VID_LEMOKEY => matches!(pid, 0x0610 | 0x0611),
+        _ => false,
+    }
+}
+
+// ============================================================================
+// Wooting Analog Read V1 (0xFF54) & V2 (0xFF53) + ARM 0xFF55 Actuation Units
+// ============================================================================
+
+/// Decode a Wooting Analog Read V1 (`0xFF54`) Input Report (repeating 3B `[hi, lo, u8]`,
+/// terminated by `scancode == 0x0000`).
+#[must_use]
+pub fn decode_wooting_analog_v1(report: &[u8]) -> Vec<AnalogKeySample> {
+    let mut out = Vec::new();
+    for chunk in report.chunks_exact(3) {
+        let scancode = u16::from_be_bytes([chunk[0], chunk[1]]);
+        if scancode == 0 {
+            break;
+        }
+        out.push(AnalogKeySample {
+            scancode,
+            matrix_pos: None,
+            travel: f32::from(chunk[2]) / 255.0,
+            firmware_actuated: None,
+        });
+    }
+    out
+}
+
+/// Decode a Wooting Analog Read V2 (`0xFF53`) Input Report (repeating 4B packed records with
+/// 10-bit travel `0..=1023`, terminated by `scancode_lo == 0x00`).
+#[must_use]
+pub fn decode_wooting_analog_v2(report: &[u8]) -> Vec<AnalogKeySample> {
+    let mut out = Vec::new();
+    for chunk in report.chunks_exact(4) {
+        let matrix_pos = chunk[0];
+        let scancode_lo = chunk[1];
+        if scancode_lo == 0 {
+            break;
+        }
+        let packed = chunk[2];
+        let value_hi = chunk[3];
+
+        let row = (matrix_pos >> 5) & 0x07;
+        let col = matrix_pos & 0x1F;
+        let actuated = (packed & 0x01) != 0;
+        let scancode_hi = u16::from((packed >> 2) & 0x0F);
+        let value_lo = u16::from((packed >> 6) & 0x03);
+        let value_10bit = (u16::from(value_hi) << 2) | value_lo;
+
+        out.push(AnalogKeySample {
+            scancode: (scancode_hi << 8) | u16::from(scancode_lo),
+            matrix_pos: Some((row, col)),
+            travel: (f32::from(value_10bit) / 1023.0).clamp(0.0, 1.0),
+            firmware_actuated: Some(actuated),
+        });
+    }
+    out
+}
+
+/// Convert micrometers (clamped to `100..=4000 µm` = `0.1..=4.0 mm`) into Wooting ARM `0xFF55`
+/// fixed-point actuation units: `16384 + round((um / 1000.0) * 4096.0)`.
+#[must_use]
+pub fn wooting_um_to_raw(um: u16) -> u16 {
+    let clamped = u32::from(um.clamp(100, STANDARD_SWITCH_TRAVEL_UM));
+    let frac = (clamped * 4096 + 500) / 1000;
+    (16_384 + frac).min(u32::from(u16::MAX)) as u16
+}
+
+/// Convert Wooting ARM `0xFF55` fixed-point actuation raw value back to micrometers.
+#[must_use]
+pub fn wooting_raw_to_um(raw: u16) -> Option<u16> {
+    let delta = raw.checked_sub(16_384)?;
+    let um = (u32::from(delta) * 1000 + 2048) / 4096;
+    u16::try_from(um).ok()
+}
+
+// ============================================================================
+// Keychron HE (VID 0x3434 / 0x362D) QMK/VIA 0xFF60 (0xA9) Frame Builders
+// ============================================================================
+
+/// Build a 32-byte Keychron HE `AMC_GET_VERSION` (`0xA9 0x01`) Raw HID request.
+#[must_use]
+pub fn keychron_he_get_version() -> [u8; 32] {
+    let mut pkt = [0u8; 32];
+    pkt[0] = KEYCHRON_HE_PREFIX;
+    pkt[1] = KEYCHRON_AMC_GET_VERSION;
+    pkt
+}
+
+/// Parse a Keychron HE `AMC_GET_VERSION` reply: returns `(am_version, supports_bulk_travel)`.
+#[must_use]
+pub fn keychron_he_parse_version(reply: &[u8]) -> Option<(u8, bool)> {
+    if reply.len() < 32 || reply[0] != KEYCHRON_HE_PREFIX || reply[1] != KEYCHRON_AMC_GET_VERSION {
+        return None;
+    }
+    Some((reply[2], reply[31] == 0x45))
+}
+
+/// Build a 32-byte Keychron HE `AMC_SELECT_PROFILE` (`0xA9 0x11`, profile `0..=2`).
+pub fn keychron_he_select_profile(profile: u8) -> Result<[u8; 32]> {
+    ensure!(profile <= 2, "Keychron HE profile must be 0..=2 (got {profile})");
+    let mut pkt = [0u8; 32];
+    pkt[0] = KEYCHRON_HE_PREFIX;
+    pkt[1] = KEYCHRON_AMC_SELECT_PROFILE;
+    pkt[2] = profile;
+    Ok(pkt)
+}
+
+/// Build a 32-byte Keychron HE `AMC_SET_TRAVAL` (`0xA9 0x14`) actuation + Rapid Trigger write.
+///
+/// Converts [`SwitchTuning`] micrometers into Keychron's 0.1 mm wire units (`100 µm` steps,
+/// clamped to `1..=40` when `Some`, `0` = inherit global profile). `entire = true` applies to the
+/// whole board; otherwise `row_masks` supplies six 24-bit per-row column bitmasks.
+pub fn keychron_he_set_travel(
+    profile: u8,
+    mode: u8,
+    tuning: SwitchTuning,
+    entire: bool,
+    row_masks: [u32; 6],
+) -> Result<[u8; 32]> {
+    ensure!(profile <= 2, "Keychron HE profile must be 0..=2 (got {profile})");
+    let to_tenth_mm = |opt: Option<u16>| -> u8 {
+        match opt {
+            None | Some(0) => 0,
+            Some(um) => (((u32::from(um) + 50) / 100).clamp(1, 40)) as u8,
+        }
+    };
+    let mut pkt = [0u8; 32];
+    pkt[0] = KEYCHRON_HE_PREFIX;
+    pkt[1] = KEYCHRON_AMC_SET_TRAVEL;
+    pkt[2] = profile;
+    pkt[3] = mode;
+    pkt[4] = to_tenth_mm(tuning.actuation_um);
+    pkt[5] = to_tenth_mm(tuning.rapid_trigger_press_um);
+    pkt[6] = to_tenth_mm(tuning.rapid_trigger_release_um);
+    pkt[7] = u8::from(entire);
+    if !entire {
+        for (r, &mask) in row_masks.iter().enumerate() {
+            let base = 8 + r * 3;
+            let bytes = mask.to_le_bytes();
+            pkt[base] = bytes[0];
+            pkt[base + 1] = bytes[1];
+            pkt[base + 2] = bytes[2];
+        }
+    }
+    Ok(pkt)
+}
+
+/// Build a 32-byte Keychron HE `AMC_SAVE_PROFILE` (`0xA9 0x1F`) commit-to-flash request.
+#[must_use]
+pub fn keychron_he_save_profile() -> [u8; 32] {
+    let mut pkt = [0u8; 32];
+    pkt[0] = KEYCHRON_HE_PREFIX;
+    pkt[1] = KEYCHRON_AMC_SAVE_PROFILE;
+    pkt
+}
+
+/// Build a 32-byte Keychron HE `AMC_GET_REALTIME_TRAVEL` (`0xA9 0x30`) single-key poll.
+#[must_use]
+pub fn keychron_he_poll_travel(row: u8, col: u8) -> [u8; 32] {
+    let mut pkt = [0u8; 32];
+    pkt[0] = KEYCHRON_HE_PREFIX;
+    pkt[1] = KEYCHRON_AMC_GET_REALTIME_TRAVEL;
+    pkt[2] = row;
+    pkt[3] = col;
+    pkt
+}
+
+/// Parse a Keychron HE `AMC_GET_REALTIME_TRAVEL` reply into normalized `[0.0, 1.0]` travel.
+#[must_use]
+pub fn keychron_he_parse_travel(reply: &[u8], am_version: u8) -> Option<f32> {
+    if reply.len() < 7 || reply[0] != KEYCHRON_HE_PREFIX || reply[1] != KEYCHRON_AMC_GET_REALTIME_TRAVEL {
+        return None;
+    }
+    let raw = if am_version >= 4 { reply[6] } else { reply[3] };
+    Some((f32::from(raw) / 235.0).clamp(0.0, 1.0))
+}
+
+/// Decode four consecutive 32-byte `AMC_GET_REALTIME_TRAVEL_ALL` (`0xA9 0x31`) replies into a
+/// 120-element row-major travel array (`[0.0, 1.0]`).
+#[must_use]
+pub fn keychron_he_parse_travel_all(reports: &[[u8; 32]; 4]) -> [f32; 120] {
+    let mut out = [0.0f32; 120];
+    for (chunk_idx, rep) in reports.iter().enumerate() {
+        for (i, &raw) in rep[2..32].iter().enumerate() {
+            out[chunk_idx * 30 + i] = (f32::from(raw) / 235.0).clamp(0.0, 1.0);
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Host-Side Software Rapid-Trigger & Actuation Edge Tracker
+// ============================================================================
+
+/// Digital edge emitted by [`AnalogSwitchTracker`] from a continuous Hall-Effect stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnalogEdgeEvent {
+    pub scancode: u16,
+    pub pressed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct KeyRtState {
+    pressed: bool,
+    /// Rapid Trigger is armed after initial actuation until the key returns to rest (`<= 0.01`).
+    armed_rt: bool,
+    peak: f32,
+    trough: f32,
+}
+
+/// Turns any per-key [`AnalogKeySample`] stream (Wooting V1/V2 or Keychron HE) into crisp
+/// digital press/release edges using [`SwitchTuning`] (actuation point + optional Rapid Trigger).
+#[derive(Debug, Clone)]
+pub struct AnalogSwitchTracker {
+    tuning: SwitchTuning,
+    keys: BTreeMap<u16, KeyRtState>,
+}
+
+impl AnalogSwitchTracker {
+    #[must_use]
+    pub fn new(tuning: SwitchTuning) -> Self {
+        Self {
+            tuning,
+            keys: BTreeMap::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.keys.clear();
+    }
+
+    /// Feed a full frame of currently-depressed analog samples (keys absent from `samples` are
+    /// treated as resting at `0.0`).
+    pub fn update(&mut self, samples: &[AnalogKeySample]) -> Vec<AnalogEdgeEvent> {
+        let act = f32::from(self.tuning.actuation_um.unwrap_or(1500).clamp(100, STANDARD_SWITCH_TRAVEL_UM))
+            / f32::from(STANDARD_SWITCH_TRAVEL_UM);
+        let rt_press = self
+            .tuning
+            .rapid_trigger_press_um
+            .filter(|&v| v > 0)
+            .map(|v| f32::from(v.min(STANDARD_SWITCH_TRAVEL_UM)) / f32::from(STANDARD_SWITCH_TRAVEL_UM));
+        let rt_release = self
+            .tuning
+            .rapid_trigger_release_um
+            .filter(|&v| v > 0)
+            .map(|v| f32::from(v.min(STANDARD_SWITCH_TRAVEL_UM)) / f32::from(STANDARD_SWITCH_TRAVEL_UM));
+
+        let mut present: BTreeMap<u16, f32> = BTreeMap::new();
+        for s in samples {
+            let t = if s.travel.is_finite() {
+                s.travel.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            present.insert(s.scancode, t);
+        }
+
+        let mut events = Vec::new();
+        let mut all_codes: Vec<u16> = self.keys.keys().copied().collect();
+        for &code in present.keys() {
+            if !self.keys.contains_key(&code) {
+                all_codes.push(code);
+            }
+        }
+
+        for code in all_codes {
+            let travel = present.get(&code).copied().unwrap_or(0.0);
+            let st = self.keys.entry(code).or_default();
+            let was_pressed = st.pressed;
+
+            if !st.pressed {
+                if travel <= 0.01 {
+                    st.armed_rt = false;
+                    st.trough = travel;
+                } else if travel < st.trough {
+                    st.trough = travel;
+                }
+                let triggered = if let Some(rtp) = rt_press {
+                    travel >= act || (st.armed_rt && travel - st.trough >= rtp)
+                } else {
+                    travel >= act
+                };
+                if triggered {
+                    st.pressed = true;
+                    st.armed_rt = true;
+                    st.peak = travel;
+                }
+            } else {
+                if travel > st.peak {
+                    st.peak = travel;
+                }
+                let released = if let Some(rtr) = rt_release {
+                    travel <= 0.01 || st.peak - travel >= rtr
+                } else {
+                    travel < (act - 0.03).max(0.01)
+                };
+                if released {
+                    st.pressed = false;
+                    if travel <= 0.01 {
+                        st.armed_rt = false;
+                    }
+                    st.trough = travel;
+                }
+            }
+
+            if st.pressed != was_pressed {
+                events.push(AnalogEdgeEvent {
+                    scancode: code,
+                    pressed: st.pressed,
+                });
+            }
+            if !st.pressed && travel == 0.0 {
+                self.keys.remove(&code);
+            }
+        }
+
+        events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wooting_v1_and_v2_analog_decoders_and_fixed_point_units() {
+        // V1: 'W' (0x001A) at 128/255, 'A' (0x0004) at 255/255, terminator 0x0000
+        let v1 = [0x00, 0x1A, 128, 0x00, 0x04, 255, 0x00, 0x00, 0x00];
+        let s1 = decode_wooting_analog_v1(&v1);
+        assert_eq!(s1.len(), 2);
+        assert_eq!(s1[0].scancode, 0x001A);
+        assert!((s1[0].travel - 128.0 / 255.0).abs() < 1e-5);
+        assert_eq!(s1[1].scancode, 0x0004);
+        assert!((s1[1].travel - 1.0).abs() < 1e-5);
+
+        // V2: row=2, col=5 -> matrix_pos = (2<<5)|5 = 0x45; scancode=0x03B5 (hi=3, lo=0xB5);
+        // actuated=1; 10-bit value = 515 (hi=128 = 0x80, lo=3 -> packed bits 7..6 = 0b11)
+        let packed = 0x01 | (3 << 2) | (3 << 6);
+        let v2 = [0x45, 0xB5, packed, 0x80, 0x00, 0x00, 0x00, 0x00];
+        let s2 = decode_wooting_analog_v2(&v2);
+        assert_eq!(s2.len(), 1);
+        assert_eq!(s2[0].matrix_pos, Some((2, 5)));
+        assert_eq!(s2[0].scancode, 0x03B5);
+        assert_eq!(s2[0].firmware_actuated, Some(true));
+        assert!((s2[0].travel - 515.0 / 1023.0).abs() < 1e-5);
+
+        // Wooting ARM 0xFF55 fixed-point: 0.30 mm -> 0x44CD (17613)
+        assert_eq!(wooting_um_to_raw(300), 0x44CD);
+        assert_eq!(wooting_raw_to_um(0x44CD), Some(300));
+    }
+
+    #[test]
+    fn keychron_he_set_travel_and_realtime_travel_roundtrip() -> Result<()> {
+        let tuning = SwitchTuning {
+            actuation_um: Some(1200),
+            rapid_trigger_press_um: Some(400),
+            rapid_trigger_release_um: Some(300),
+            socd: None,
+        };
+        let pkt = keychron_he_set_travel(1, 2, tuning, true, [0; 6])?;
+        assert_eq!(&pkt[0..8], &[0xA9, 0x14, 1, 2, 12, 4, 3, 1]);
+
+        let mut rep = [0u8; 32];
+        rep[0] = 0xA9;
+        rep[1] = 0x30;
+        rep[6] = 235;
+        assert_eq!(keychron_he_parse_travel(&rep, 4), Some(1.0));
+        Ok(())
+    }
+
+    #[test]
+    fn software_rapid_trigger_fires_and_resets_mid_travel() {
+        let mut rt = AnalogSwitchTracker::new(SwitchTuning {
+            actuation_um: Some(1000),            // 0.25
+            rapid_trigger_press_um: Some(400),   // 0.10
+            rapid_trigger_release_um: Some(400), // 0.10
+            socd: None,
+        });
+        let sample = |t: f32| [AnalogKeySample { scancode: 0x04, matrix_pos: None, travel: t, firmware_actuated: None }];
+
+        assert_eq!(rt.update(&sample(0.30)), vec![AnalogEdgeEvent { scancode: 0x04, pressed: true }]);
+        assert_eq!(rt.update(&sample(0.60)), vec![]); // deeper -> peak=0.60
+        assert_eq!(rt.update(&sample(0.45)), vec![AnalogEdgeEvent { scancode: 0x04, pressed: false }]); // lifted 0.15 >= 0.10
+        assert_eq!(rt.update(&sample(0.56)), vec![AnalogEdgeEvent { scancode: 0x04, pressed: true }]); // pressed +0.11 >= 0.10 mid-travel!
+    }
+}

@@ -32,6 +32,7 @@ use crate::fringe_hid::{
     USAGE_PAGE_SENSORS, USAGE_PLOVER_STENO, USAGE_RADIAL_CONTROLLER, USAGE_SENSOR_AMBIENT_LIGHT,
     USAGE_SENSOR_HUMAN_PRESENCE,
 };
+use crate::hall_effect::{self, USAGE_PAGE_WOOTING_ANALOG_V1, USAGE_PAGE_WOOTING_ANALOG_V2, USAGE_PAGE_WOOTING_ARM_CFG};
 use crate::haptics_universal::SimpleHapticsController;
 use crate::hidpp::{self, OwnedHidppBackend};
 use crate::lamparray::LampArrayBackend;
@@ -54,6 +55,8 @@ pub enum DescriptorProbeHint {
     ViaVial,
     /// Logitech HID++ 2.0 (`VID 0x046D` + `Usage Page 0xFF00` with report IDs `0x10`/`0x11`).
     Hidpp20,
+    /// Hall-Effect analog keyboard (Wooting `0xFF53`/`0xFF54`/`0xFF55` or Keychron HE `0xFF60`).
+    HallEffect,
     /// Razer 90-byte feature report (`VID 0x1532`, `feature_len == 91`).
     Razer,
     /// USB-IF HUTRR 63 Haptics (`Page 0x0E`, `ManualTrigger 0x21`) or PID Rumble (`Page 0x0F`, `0x70`).
@@ -85,6 +88,7 @@ impl DescriptorProbeHint {
             Self::LampArray => 60,
             Self::ViaVial => 50,
             Self::Hidpp20 => 45,
+            Self::HallEffect => 42,
             Self::Razer => 40,
             Self::StreamDeck => 38,
             Self::DualSense => 36,
@@ -127,6 +131,16 @@ pub fn classify_descriptor(
             .any(|p| p.usage_page == 0xFF60 && p.input_bytes == 32 && p.output_bytes == 32);
         if has_via {
             hints.push(DescriptorProbeHint::ViaVial);
+        }
+
+        let has_wooting_he = m.vendor_pipes.iter().any(|p| {
+            matches!(
+                p.usage_page,
+                USAGE_PAGE_WOOTING_ANALOG_V2 | USAGE_PAGE_WOOTING_ANALOG_V1 | USAGE_PAGE_WOOTING_ARM_CFG
+            )
+        });
+        if has_wooting_he {
+            hints.push(DescriptorProbeHint::HallEffect);
         }
 
         // Guard HID++ 2.0 with Logitech VID so Razer 0xFF00 vendor pipes never receive HID++ pings.
@@ -231,6 +245,18 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
                 || m.fields.contains_key(&(ReportKind::Output, dualsense::DUALSENSE_USB_REPORT_ID))
                 || m.fields.contains_key(&(ReportKind::Output, dualsense::DUALSENSE_BT_REPORT_ID))
         });
+    if (hall_effect::is_wooting(vid, pid)
+        && matches!(
+            candidate.usage_page,
+            USAGE_PAGE_WOOTING_ANALOG_V2 | USAGE_PAGE_WOOTING_ANALOG_V1 | USAGE_PAGE_WOOTING_ARM_CFG
+        ))
+        || (hall_effect::is_keychron_he(vid, pid) && candidate.usage_page == 0xFF60)
+    {
+        if !hints.contains(&DescriptorProbeHint::HallEffect) {
+            hints.push(DescriptorProbeHint::HallEffect);
+        }
+    }
+
     if dualsense::is_dualsense(vid, pid)
         && dualsense_shape
         && !hints.contains(&DescriptorProbeHint::DualSense)
