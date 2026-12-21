@@ -203,13 +203,46 @@ fn round3_new_hardware_events_project_onto_universal_trigger_spine() {
     );
     assert_eq!(
         project_to_triggers(
-            &UniversalInputEvent::SpeedEditor(SpeedEditorEvent::Jog { mode: 0, value: 12 }),
+            &UniversalInputEvent::SpeedEditor(SpeedEditorEvent::Jog { mode: 0, value: 2 }),
             None
         ),
-        vec![Trigger::Input { page: PAGE_SPEED_EDITOR, usage: 0x0200, pid: None }]
+        vec![
+            Trigger::Input { page: PAGE_SPEED_EDITOR, usage: 0x8000, pid: None },
+            Trigger::Input { page: PAGE_SPEED_EDITOR, usage: 0x8000, pid: None },
+        ]
     );
     assert_eq!(
         project_to_triggers(&UniversalInputEvent::KvmPortChanged { port: 2 }, None),
         vec![Trigger::Input { page: PAGE_KVM_SWITCH, usage: 2, pid: None }]
     );
+}
+
+#[test]
+fn round3_hardware_and_tracker_regressions() {
+    use neuron::argb_ecosystem::{parse_asus_rog_mouse_battery, parse_hyperx_haste2_battery};
+    use neuron::env_desk::{decode_co2mini_frame, Co2MiniReading};
+    use neuron::studio_control::encode_apc_mini_mk2_rgb_sysex;
+    use neuron::universal_bridge::SpeedEditorTracker;
+
+    // APC Mini MK2 RGB SysEx uses 1+7 bit split
+    let sysex = encode_apc_mini_mk2_rgb_sysex(0, 0, [255, 0, 128]);
+    assert_eq!(&sysex[9..15], &[1, 127, 0, 0, 1, 0]);
+
+    // CO2Mini humidity opcode is 0x41 (chk = (0x41 + 0x12 + 0x34) & 0xFF = 0x87)
+    let hum = decode_co2mini_frame([0x41, 0x12, 0x34, 0x87, 0x0D, 0, 0, 0]);
+    assert!(matches!(hum, Some(Co2MiniReading::HumidityPercent(_))));
+
+    // HyperX Haste 2 status=2 (full on charger) counts as charging
+    let hx_full = parse_hyperx_haste2_battery(&[0x51, 0x02, 100, 0x02, 0x1E, 0x00, 0x48, 0x0F]).expect("full");
+    assert!(hx_full.charging);
+
+    // ASUS ROG 0% + not charging is standby sentinel -> None
+    let rog_standby = [0x03, 0x12, 0x07, 0x00, 0x00, 0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    assert_eq!(parse_asus_rog_mouse_battery(&rog_standby), None);
+
+    // SpeedEditorTracker emits only newly pressed keys (no held-key re-fire)
+    let mut tracker = SpeedEditorTracker::default();
+    assert_eq!(tracker.update_keys([0x0F, 0, 0, 0, 0, 0]), vec![0x0F]);
+    assert_eq!(tracker.update_keys([0x0F, 0x10, 0, 0, 0, 0]), vec![0x10]);
+    assert!(tracker.update_keys([0x0F, 0x10, 0, 0, 0, 0]).is_empty());
 }

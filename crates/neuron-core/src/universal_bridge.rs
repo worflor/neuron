@@ -9,7 +9,7 @@
 //! SpaceMouse 6-DoF buttons/axes, Plover steno chords, OpenTrack head/gaze transitions, Surface
 //! Dial rotation/press, HID Sensor presence/ambient thresholds, and Hall-Effect analog edges —
 //! projects deterministically onto [`Trigger::Input`] on dedicated synthetic usage pages
-//! (`0xFF80..=0xFF89`), so every existing `Rule`, `HyperShift` layer, macro, and `Action` works
+//! (`0xFF80..=0xFF8D`), so every existing `Rule`, `HyperShift` layer, macro, and `Action` works
 //! uniformly across all hardware.
 
 use crate::engine::Trigger;
@@ -78,8 +78,6 @@ pub enum UniversalInputEvent {
 }
 
 /// Project any [`UniversalInputEvent`] onto Neuron's single [`Trigger::Input`] spine.
-/// Returns `Vec<Trigger>` because a single report (e.g. Stream Deck simultaneous keys or dial
-/// turns) can fire multiple independent triggers.
 /// Zero-allocation visitor projecting any [`UniversalInputEvent`] onto Neuron's single
 /// `Trigger::Input` spine without allocating intermediate `Vec<Trigger>` buffers.
 pub fn visit_triggers(
@@ -327,7 +325,7 @@ pub fn visit_triggers(
         UniversalInputEvent::SpeedEditor(ev) => match ev {
             SpeedEditorEvent::Keys(keys) => {
                 for &kc in keys {
-                    if kc != 0 {
+                    if kc != 0 && kc < 0x8000 {
                         emit(Trigger::Input {
                             page: PAGE_SPEED_EDITOR,
                             usage: kc,
@@ -336,19 +334,30 @@ pub fn visit_triggers(
                     }
                 }
             }
-            SpeedEditorEvent::Jog { value, .. } => {
+            SpeedEditorEvent::Jog { mode, value } => {
+                let base = match *mode {
+                    1 => 0x8010, // shuttle
+                    2 => 0x8020, // scroll
+                    _ => 0x8000, // jog
+                };
                 if *value > 0 {
-                    emit(Trigger::Input {
-                        page: PAGE_SPEED_EDITOR,
-                        usage: 0x0200,
-                        pid,
-                    });
+                    let ticks = (*value as u32).min(8);
+                    for _ in 0..ticks {
+                        emit(Trigger::Input {
+                            page: PAGE_SPEED_EDITOR,
+                            usage: base,
+                            pid,
+                        });
+                    }
                 } else if *value < 0 {
-                    emit(Trigger::Input {
-                        page: PAGE_SPEED_EDITOR,
-                        usage: 0x0201,
-                        pid,
-                    });
+                    let ticks = value.unsigned_abs().min(8);
+                    for _ in 0..ticks {
+                        emit(Trigger::Input {
+                            page: PAGE_SPEED_EDITOR,
+                            usage: base + 1,
+                            pid,
+                        });
+                    }
                 }
             }
             SpeedEditorEvent::Battery { .. } => {}
@@ -392,6 +401,27 @@ pub fn fold_u64_to_u16(mask: u64) -> u16 {
 
 pub use crate::zone_resample::mean_rgb;
 
+
+/// Edge-detecting tracker for Blackmagic Speed Editor 6KRO key reports (`0x04`).
+/// Diffs current vs. previous snapshots so held keys never re-fire as fresh presses.
+#[derive(Debug, Default, Clone)]
+pub struct SpeedEditorTracker {
+    prev_keys: [u16; 6],
+}
+
+impl SpeedEditorTracker {
+    /// Update with a decoded 6KRO key snapshot and return only newly pressed keycodes.
+    pub fn update_keys(&mut self, keys: [u16; 6]) -> Vec<u16> {
+        let mut pressed = Vec::new();
+        for &kc in &keys {
+            if kc != 0 && !self.prev_keys.contains(&kc) && !pressed.contains(&kc) {
+                pressed.push(kc);
+            }
+        }
+        self.prev_keys = keys;
+        pressed
+    }
+}
 
 #[cfg(test)]
 mod tests {
