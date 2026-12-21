@@ -93,6 +93,10 @@ const SUPPORTED_FAMILIES: &[ProtocolFamilyRow] = &[
     ProtocolFamilyRow { id: "osc", transport: "LAN / Loopback UDP (OSC 1.0)", coverage: "Open Sound Control 1.0 binary messages & bundles (X32/XR18, TotalMix, TouchOSC, VRChat, DAWs)" },
     ProtocolFamilyRow { id: "lifx-lan", transport: "LAN UDP (:56700 binary)", coverage: "Zero-cloud LIFX bulbs/strips/beams (49B SetColor & 42B SetLightPower stack frames)" },
     ProtocolFamilyRow { id: "govee-lan", transport: "LAN UDP (:4003 JSON)", coverage: "Zero-cloud Govee LAN desk strips, light bars & lamps (turn, brightness, colorwc)" },
+    ProtocolFamilyRow { id: "uvc-camera", transport: "USB UVC 1.5 (V4L2 / Win KS)", coverage: "Webcam exposure, white balance, focus, zoom & PTZ presets (Logitech/Elgato/generic UVC)" },
+    ProtocolFamilyRow { id: "mcu-hui", transport: "USB-MIDI 1.0 (MCU & HUI)", coverage: "Motorized 14-bit faders, touch-lockout, V-Pot LED rings & 2x56 LCD scribble strips" },
+    ProtocolFamilyRow { id: "hid-digitizer", transport: "USB HID (Page 0x0D)", coverage: "Pen tablets & digitizers: active-area affine mapping, pressure curves, barrel/eraser edges (Wacom/Huion/XP-Pen)" },
+    ProtocolFamilyRow { id: "mqtt", transport: "LAN TCP (:1883 MQTT 3.1.1)", coverage: "Zero-dep binary MQTT 3.1.1 local bridge & Home Assistant Auto-Discovery" },
 ];
 
 pub fn run(action: UniversalCmd) -> Result<()> {

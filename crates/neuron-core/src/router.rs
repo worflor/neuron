@@ -81,6 +81,8 @@ pub enum DescriptorProbeHint {
     HidUps,
     /// USB-IF HID Telephony (`Usage Page 0x0B`) & LED (`0x08`) headset / speakerphone.
     HidTelephony,
+    /// USB-IF HID Digitizer / Pen Tablet (`Usage Page 0x0D`: Pen, Stylus, Digitizer).
+    HidDigitizer,
     /// CH57x / WCH budget programmable macro pads (`VID 0x1189` / `0x514C`, `0xFF00` Report ID `0x03`).
     Ch57xMacroPad,
     /// Compx 17-byte `0x08` wireless gaming mice (`VID 0x3554`/`0x3710`/`0x373B`, `0xFF02:0x0002`).
@@ -118,6 +120,7 @@ impl DescriptorProbeHint {
             Self::HidSensor => 22,
             Self::HidUps => 25,
             Self::HidTelephony => 25,
+            Self::HidDigitizer => 27,
             Self::GenericHid => 10,
         }
     }
@@ -247,6 +250,19 @@ pub fn classify_descriptor(
         });
         if has_telephony {
             hints.push(DescriptorProbeHint::HidTelephony);
+        }
+
+        let has_digitizer = m.fields.values().flatten().any(|f| {
+            f.top_usage.0 == crate::hid_digitizer::PAGE_DIGITIZER
+                && matches!(
+                    f.top_usage.1,
+                    crate::hid_digitizer::USAGE_DIG_DIGITIZER
+                        | crate::hid_digitizer::USAGE_DIG_PEN
+                        | crate::hid_digitizer::USAGE_DIG_STYLUS
+                )
+        });
+        if has_digitizer {
+            hints.push(DescriptorProbeHint::HidDigitizer);
         }
     }
 
@@ -425,6 +441,16 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         )
     {
         hints.push(DescriptorProbeHint::HidTelephony);
+    }
+    if candidate.usage_page == crate::hid_digitizer::PAGE_DIGITIZER
+        && matches!(
+            candidate.usage,
+            crate::hid_digitizer::USAGE_DIG_DIGITIZER
+                | crate::hid_digitizer::USAGE_DIG_PEN
+                | crate::hid_digitizer::USAGE_DIG_STYLUS
+        )
+    {
+        hints.push(DescriptorProbeHint::HidDigitizer);
     }
     if hints.is_empty() {
         hints.push(DescriptorProbeHint::GenericHid);
