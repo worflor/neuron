@@ -50,6 +50,18 @@ pub enum DeskLightingSink {
         name: String,
         write_sysex: SysExWriter,
     },
+    /// Elgato Key Light / Key Light Air / Ring Light / Light Strip over local HTTP.
+    ElgatoLight(crate::elgato_light::ElgatoLightBackend),
+    /// LIFX LAN smart light over UDP 56700.
+    Lifx {
+        backend: crate::lan_lights::LifxBackend,
+        socket: UdpSocket,
+    },
+    /// Govee LAN smart light over UDP 4003.
+    Govee {
+        backend: crate::lan_lights::GoveeLanBackend,
+        socket: UdpSocket,
+    },
 }
 
 impl DeskLightingSink {
@@ -72,6 +84,9 @@ impl DeskLightingSink {
                     .map_or(ZoneGeometry::Single, crate::lighting::LightingDef::zone_geometry),
             ),
             Self::LaunchpadX { .. } => Cow::Owned(ZoneGeometry::Matrix { rows: 8, cols: 8 }),
+            Self::ElgatoLight(_) | Self::Lifx { .. } | Self::Govee { .. } => {
+                Cow::Owned(ZoneGeometry::Single)
+            }
         }
     }
 
@@ -90,6 +105,9 @@ impl DeskLightingSink {
             Self::DualSense(d) => d.name.as_deref().unwrap_or("dualsense"),
             Self::Razer(dev) => &dev.def.name,
             Self::LaunchpadX { name, .. } => name,
+            Self::ElgatoLight(e) => &e.name,
+            Self::Lifx { backend, .. } => &backend.name,
+            Self::Govee { backend, .. } => &backend.name,
         }
     }
 
@@ -153,6 +171,19 @@ impl DeskLightingSink {
                 }
                 let pkt = launchpad_x_matrix_sysex_array(&grid);
                 write_sysex(&pkt)
+            }
+            Self::ElgatoLight(elgato) => {
+                let rgb = mean_rgb(pixels);
+                let _ = elgato.set_rgb(rgb)?;
+                Ok(())
+            }
+            Self::Lifx { backend, socket } => {
+                let rgb = mean_rgb(pixels);
+                backend.send_rgb(socket, rgb, 0)
+            }
+            Self::Govee { backend, socket } => {
+                let rgb = mean_rgb(pixels);
+                backend.send_rgb(socket, rgb)
             }
         }
     }
@@ -241,6 +272,9 @@ impl UniversalRuntime {
         src_cols: usize,
     ) -> PaintReport {
         let mut report = PaintReport::default();
+        if !crate::ambient_workplace::active_workplace_policy().allow_lighting {
+            return report;
+        }
         let Some(expected) = src_rows.checked_mul(src_cols) else {
             return report;
         };

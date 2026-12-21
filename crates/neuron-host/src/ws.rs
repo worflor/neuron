@@ -316,7 +316,12 @@ impl WsStream {
             127 => {
                 let mut b = [0u8; 8];
                 self.read_exact_until(&mut b, deadline)?;
-                Ok(u64::from_be_bytes(b) as usize)
+                let raw = u64::from_be_bytes(b);
+                if raw > i64::MAX as u64 {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "ws frame length MSB must be 0"));
+                }
+                usize::try_from(raw)
+                    .map_err(|_| io::Error::new(ErrorKind::InvalidData, "ws frame length exceeds usize"))
             }
             n => Ok(n),
         }
@@ -329,6 +334,31 @@ fn os_random_16(fallback_seed: u64) -> [u8; 16] {
     #[cfg(unix)]
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         if f.read_exact(&mut out).is_ok() {
+            return out;
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut core::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        // SAFETY: `out` is a valid 16-byte stack buffer; `BCryptGenRandom` writes `out.len()` bytes.
+        let status = unsafe {
+            BCryptGenRandom(
+                core::ptr::null_mut(),
+                out.as_mut_ptr(),
+                out.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
             return out;
         }
     }

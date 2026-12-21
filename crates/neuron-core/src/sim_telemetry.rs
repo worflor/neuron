@@ -154,6 +154,14 @@ pub const fn encode_g29_shift_leds(rpm_fraction: f32) -> [u8; 7] {
     [0xF8, 0x12, mask, 0x00, 0x00, 0x00, 0x00]
 }
 
+
+/// Windows/hidapi-safe 8-byte Logitech G29/G920 shift-light report (leading `0x00` Report ID).
+#[must_use]
+pub const fn encode_g29_shift_leds_hid(rpm_fraction: f32) -> [u8; 8] {
+    let p = encode_g29_shift_leds(rpm_fraction);
+    [0x00, p[0], p[1], p[2], p[3], p[4], p[5], p[6]]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

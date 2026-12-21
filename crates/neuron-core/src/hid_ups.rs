@@ -108,10 +108,14 @@ impl HidUpsParser {
     }
 
     /// Decode any matching fields present in `report` (Input or Feature) into `snap`.
+    /// Enforces exact `f.report_id` matching so multiplexed UPS reports never cross-corrupt.
     pub fn apply_report(&self, kind: ReportKind, report: &[u8], snap: &mut UpsSnapshot) {
+        let matches_report = |f: &BitField| -> bool {
+            f.kind == kind && (f.report_id == 0 || report.first().copied() == Some(f.report_id))
+        };
         let extract_bool = |opt: Option<BitField>| -> Option<bool> {
             let f = opt?;
-            if f.kind != kind {
+            if !matches_report(&f) {
                 return None;
             }
             Some(f.extract_u32(report)? != 0)
@@ -128,22 +132,30 @@ impl HidUpsParser {
         if let Some(v) = extract_bool(self.below_limit) {
             snap.below_capacity_limit = Some(v);
         }
-        if let Some(f) = self.remaining_capacity.filter(|f| f.kind == kind) {
+        if let Some(f) = self.remaining_capacity.filter(matches_report) {
             if let Some(v) = f.extract_u32(report) {
-                snap.remaining_capacity_pct = Some(v.min(100) as u8);
+                let pct = if f.logical_max > 100 && f.logical_max > f.logical_min {
+                    let lo = f.logical_min.max(0) as u64;
+                    let span = (f.logical_max as u64).saturating_sub(lo).max(1);
+                    let scaled = (u64::from(v).saturating_sub(lo) * 100 + span / 2) / span;
+                    scaled.min(100) as u8
+                } else {
+                    v.min(100) as u8
+                };
+                snap.remaining_capacity_pct = Some(pct);
             }
         }
-        if let Some(f) = self.runtime_to_empty.filter(|f| f.kind == kind) {
+        if let Some(f) = self.runtime_to_empty.filter(matches_report) {
             if let Some(v) = f.extract_u32(report) {
                 snap.runtime_to_empty_raw = Some(v);
             }
         }
-        if let Some(f) = self.percent_load.filter(|f| f.kind == kind) {
+        if let Some(f) = self.percent_load.filter(matches_report) {
             if let Some(v) = f.extract_u32(report) {
                 snap.percent_load = Some(v.min(100) as u8);
             }
         }
-        if let Some(f) = self.voltage.filter(|f| f.kind == kind) {
+        if let Some(f) = self.voltage.filter(matches_report) {
             if let Some(raw) = f.extract(report) {
                 snap.voltage_volts = f.to_physical(raw).or(Some(f64::from(raw)));
             }

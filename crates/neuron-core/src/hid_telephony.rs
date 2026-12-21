@@ -9,7 +9,9 @@
 //! mute-button, and headset LED synchronization using zero VID/PID tables over Neuron's
 //! [`CompiledReportMap`].
 
+use crate::facet::{CapabilityBackend, HardwareDescriptor};
 use crate::transport::hid_schema::{BitField, CompiledReportMap, ReportKind};
+use crate::transport::Transport;
 
 pub const PAGE_LED: u16 = 0x0008;
 pub const PAGE_TELEPHONY: u16 = 0x000B;
@@ -155,7 +157,13 @@ impl HidTelephonyController {
     /// Decode an Input report into [`TelephonyInputState`] (zero heap allocations).
     #[must_use]
     pub fn decode_input(&self, report: &[u8]) -> TelephonyInputState {
-        let bit = |opt: Option<BitField>| opt.and_then(|f| f.extract_u32(report)).map(|v| v != 0);
+        let bit = |opt: Option<BitField>| {
+            let f = opt?;
+            if f.report_id != 0 && report.first().copied() != Some(f.report_id) {
+                return None;
+            }
+            Some(f.extract_u32(report)? != 0)
+        };
         TelephonyInputState {
             hook_switch: bit(self.hook_switch),
             phone_mute: bit(self.phone_mute),
@@ -192,6 +200,43 @@ impl HidTelephonyController {
             let _ = f.write_u32(&mut buf, u32::from(state.hold));
         }
         Some(buf)
+    }
+}
+
+
+/// Live [`CapabilityBackend`] wrapping a USB-IF HID Telephony headset/speakerphone transport.
+pub struct HidTelephonyBackend {
+    pub name: Option<String>,
+    pub controller: HidTelephonyController,
+    transport: Box<dyn Transport>,
+}
+
+impl HidTelephonyBackend {
+    #[must_use]
+    pub fn new(
+        name: Option<String>,
+        controller: HidTelephonyController,
+        transport: Box<dyn Transport>,
+    ) -> Self {
+        Self { name, controller, transport }
+    }
+
+    pub fn write_leds(&self, state: TelephonyLedState) -> anyhow::Result<()> {
+        if let Some(pkt) = self.controller.encode_leds(state) {
+            self.transport.write_output(&pkt)?;
+        }
+        Ok(())
+    }
+}
+
+impl CapabilityBackend for HidTelephonyBackend {
+    fn describe(&self) -> HardwareDescriptor {
+        HardwareDescriptor {
+            dialect: "hid-telephony",
+            name: self.name.clone(),
+            capabilities: vec!["telephony-input", "telephony-leds"],
+            zones: Vec::new(),
+        }
     }
 }
 

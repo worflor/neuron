@@ -936,6 +936,9 @@ impl UniversalDeviceRouter {
         // On 91-byte Razer control pipes, prefer RazerBackend so an unprobed analog hint never
         // shadows battery/DPI/polling/brightness/lighting control; IF1 analog pipes (feature_len=0)
         // fall through cleanly to HallEffectBackend::RazerAnalog.
+        if !crate::ambient_workplace::active_workplace_policy().permits_vid(candidate.link.vid) {
+            return None;
+        }
         if hints.contains(&DescriptorProbeHint::Razer) {
             if let Some(dev) = open_razer(candidate) {
                 return Some(Box::new(RazerBackend(dev)));
@@ -952,6 +955,9 @@ impl UniversalDeviceRouter {
     where
         O: FnOnce(&CandidateEndpoint) -> Option<Box<dyn Transport>>,
     {
+        if !crate::ambient_workplace::active_workplace_policy().permits_vid(candidate.link.vid) {
+            return None;
+        }
         let needs_wire = hints.iter().any(|h| {
             matches!(
                 h,
@@ -962,6 +968,14 @@ impl UniversalDeviceRouter {
                     | DescriptorProbeHint::StreamDeck
                     | DescriptorProbeHint::DualSense
                     | DescriptorProbeHint::StatusBeacon
+                    | DescriptorProbeHint::HidUps
+                    | DescriptorProbeHint::HidTelephony
+                    | DescriptorProbeHint::CompxMouse
+                    | DescriptorProbeHint::CorsairBragi
+                    | DescriptorProbeHint::Ch57xMacroPad
+                    | DescriptorProbeHint::SteelSeries
+                    | DescriptorProbeHint::XKeys
+                    | DescriptorProbeHint::PosScanner
             )
         });
         if needs_wire {
@@ -1064,6 +1078,74 @@ impl UniversalDeviceRouter {
                     transport,
                 )));
             }
+        }
+        if hints.contains(&DescriptorProbeHint::HidUps) {
+            if let Some(map) = &candidate.report_map {
+                if let Some(parser) = crate::hid_ups::HidUpsParser::discover(map) {
+                    return Some(Box::new(crate::hid_ups::HidUpsBackend::new(
+                        candidate.name.clone(),
+                        parser,
+                        transport,
+                    )));
+                }
+            }
+        }
+        if hints.contains(&DescriptorProbeHint::HidTelephony) {
+            if let Some(map) = &candidate.report_map {
+                if let Some(ctrl) = crate::hid_telephony::HidTelephonyController::discover(map) {
+                    return Some(Box::new(crate::hid_telephony::HidTelephonyBackend::new(
+                        candidate.name.clone(),
+                        ctrl,
+                        transport,
+                    )));
+                }
+            }
+        }
+        if hints.contains(&DescriptorProbeHint::CompxMouse) {
+            return Some(Box::new(crate::budget_peripherals::CompxMouseBackend::new(
+                candidate.name.clone(),
+                transport,
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::CorsairBragi) {
+            let report_id = if candidate.output_len >= 65 { 0x00 } else { 0x01 };
+            return Some(Box::new(crate::budget_peripherals::BragiBackend::new(
+                candidate.name.clone(),
+                report_id,
+                crate::budget_peripherals::BRAGI_TARGET_DIRECT,
+                transport,
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::Ch57xMacroPad) {
+            return Some(Box::new(crate::budget_peripherals::Ch57xMacroPadBackend::new(
+                candidate.name.clone(),
+                transport,
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::SteelSeries) {
+            let wireless = candidate.link.kind != TransportLinkKind::WiredUsb;
+            return Some(Box::new(crate::budget_peripherals::SteelSeriesBackend::new(
+                candidate.name.clone(),
+                wireless,
+                transport,
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::XKeys) {
+            if let Some(model) =
+                crate::xkeys::XKeysModelInfo::from_vid_pid(candidate.link.vid, candidate.link.pid)
+            {
+                return Some(Box::new(crate::xkeys::XKeysBackend::new(
+                    model,
+                    candidate.name.clone(),
+                    transport,
+                )));
+            }
+        }
+        if hints.contains(&DescriptorProbeHint::PosScanner) {
+            return Some(Box::new(crate::hid_pos_scanner::PosScannerBackend::new(
+                candidate.name.clone(),
+                transport,
+            )));
         }
             }
         }

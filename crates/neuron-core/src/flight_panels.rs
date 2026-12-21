@@ -176,6 +176,43 @@ pub const fn encode_radio_panel(
     ]
 }
 
+
+/// Windows/hidapi-safe 2-byte Switch Panel LED report (leading `0x00` Report ID).
+#[must_use]
+pub const fn encode_switch_panel_leds_hid(
+    nose: GearLedColor,
+    left: GearLedColor,
+    right: GearLedColor,
+) -> [u8; 2] {
+    let [mask] = encode_switch_panel_leds(nose, left, right);
+    [0x00, mask]
+}
+
+/// Windows/hidapi-safe 13-byte Multi Panel LCD report (leading `0x00` Report ID).
+#[must_use]
+pub const fn encode_multi_panel_hid(top_5: [u8; 5], bottom_5: [u8; 5], button_leds: u8) -> [u8; 13] {
+    let p = encode_multi_panel(top_5, bottom_5, button_leds);
+    [0x00, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11]]
+}
+
+/// Windows/hidapi-safe 23-byte Radio Panel LCD report (leading `0x00` Report ID + 2 trailing zeros).
+#[must_use]
+pub const fn encode_radio_panel_hid(
+    top_left: [u8; 5],
+    top_right: [u8; 5],
+    bottom_left: [u8; 5],
+    bottom_right: [u8; 5],
+) -> [u8; 23] {
+    let p = encode_radio_panel(top_left, top_right, bottom_left, bottom_right);
+    let mut out = [0u8; 23];
+    let mut i = 0;
+    while i < 22 {
+        out[i + 1] = p[i];
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

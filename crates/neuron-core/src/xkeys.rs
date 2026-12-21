@@ -219,6 +219,98 @@ pub const fn cmd_get_descriptor() -> [u8; XKEYS_OUT_LEN] {
     pkt
 }
 
+
+/// Decoded X-keys HID input report (buttons, jog/shuttle, unit ID, and hardware timestamp).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XKeysInputReport {
+    pub unit_id: u8,
+    pub button_bytes: Vec<u8>,
+    pub jog_delta: Option<i8>,
+    pub shuttle_ring: Option<i8>,
+    pub timestamp_ms: Option<u32>,
+}
+
+/// Decode a standard X-keys input report using the model's known layout offsets.
+#[must_use]
+pub fn decode_xkeys_input(model: &XKeysModelInfo, raw: &[u8]) -> Option<XKeysInputReport> {
+    if raw.len() < 2 + model.button_bytes {
+        return None;
+    }
+    // Special descriptor/response reports (e.g., 0xD6 = 214) have status byte > 3.
+    if raw[1] > 3 {
+        return None;
+    }
+    let button_bytes = raw[2..2 + model.button_bytes].to_vec();
+    let (jog_delta, shuttle_ring) = if model.has_jog_shuttle && raw.len() >= 8 {
+        (Some(raw[6] as i8), Some(raw[7] as i8))
+    } else {
+        (None, None)
+    };
+    let timestamp_ms = raw
+        .get(model.timestamp_offset..model.timestamp_offset + 4)
+        .and_then(|sl| <[u8; 4]>::try_from(sl).ok())
+        .map(u32::from_be_bytes);
+    Some(XKeysInputReport {
+        unit_id: raw[0],
+        button_bytes,
+        jog_delta,
+        shuttle_ring,
+        timestamp_ms,
+    })
+}
+
+/// Live [`crate::facet::CapabilityBackend`] for P.I. Engineering X-keys (`VID 0x05F3`).
+pub struct XKeysBackend {
+    pub model: XKeysModelInfo,
+    pub name: Option<String>,
+    transport: Box<dyn crate::transport::Transport>,
+}
+
+impl XKeysBackend {
+    #[must_use]
+    pub fn new(
+        model: XKeysModelInfo,
+        name: Option<String>,
+        transport: Box<dyn crate::transport::Transport>,
+    ) -> Self {
+        Self { model, name, transport }
+    }
+
+    pub fn set_indicator(&self, is_red: bool, state: XKeysLedState) -> anyhow::Result<()> {
+        let pkt = cmd_set_indicator_led(is_red, state);
+        self.transport.write_output(&pkt)
+    }
+
+    pub fn set_rgb_key(&self, col_1based: u8, row_1based: u8, r: u8, g: u8, b: u8, flash: bool) -> anyhow::Result<()> {
+        let pkt = match self.model.backlight {
+            XKeysBacklightMode::Remap24Rgb => cmd_set_remap24_rgb(col_1based, row_1based, r, g, b, flash),
+            XKeysBacklightMode::Rgbx2 => cmd_set_rgbx2(col_1based, 0, r, g, b, flash),
+            XKeysBacklightMode::LegacyDual { red_offset } => {
+                let on = r > 0 || g > 0 || b > 0;
+                let st = if !on { XKeysLedState::Off } else if flash { XKeysLedState::Flash } else { XKeysLedState::On };
+                cmd_set_legacy_backlight(col_1based, row_1based, r >= b, red_offset, st)
+            }
+            XKeysBacklightMode::StickBlue => {
+                let on = r > 0 || g > 0 || b > 0;
+                let st = if !on { XKeysLedState::Off } else if flash { XKeysLedState::Flash } else { XKeysLedState::On };
+                cmd_set_legacy_backlight(col_1based, 1, false, 0, st)
+            }
+        };
+        self.transport.write_output(&pkt)
+    }
+}
+
+impl crate::facet::CapabilityBackend for XKeysBackend {
+    fn describe(&self) -> crate::facet::HardwareDescriptor {
+        crate::facet::HardwareDescriptor {
+            dialect: "xkeys",
+            name: self.name.clone().or_else(|| Some(self.model.name.to_string())),
+            capabilities: vec!["xkeys-input", "xkeys-backlight"],
+            zones: Vec::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

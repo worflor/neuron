@@ -145,9 +145,9 @@ impl PosScanAssembler {
     /// Feed a raw HID Input report (`Report ID 0x02` optional or already stripped).
     /// Returns `Some(BarcodeScanEvent)` when the final packet arrives and passes sanitization.
     pub fn push_report(&mut self, raw: &[u8]) -> Option<BarcodeScanEvent> {
-        let data = if raw.first().copied() == Some(0x02)
-            && (raw.len() == 55 || raw.len() == 64 || raw.len() == 65)
-        {
+        // Only strip leading Report ID 0x02 on exact 55B (canonical) or 65B (Honeywell+ID) wire frames;
+        // never strip on 64B payloads where data[0] == 2 is a valid 2-byte barcode length!
+        let data = if raw.first().copied() == Some(0x02) && (raw.len() == 55 || raw.len() == 65) {
             &raw[1..]
         } else {
             raw
@@ -234,6 +234,31 @@ impl PosScanAssembler {
         });
         self.reset();
         event
+    }
+}
+
+
+/// Live [`CapabilityBackend`] for USB-IF HID POS Barcode / QR scanners (`Page 0x8C / 0x02`).
+pub struct PosScannerBackend {
+    pub name: Option<String>,
+    _transport: Box<dyn crate::transport::Transport>,
+}
+
+impl PosScannerBackend {
+    #[must_use]
+    pub fn new(name: Option<String>, transport: Box<dyn crate::transport::Transport>) -> Self {
+        Self { name, _transport: transport }
+    }
+}
+
+impl crate::facet::CapabilityBackend for PosScannerBackend {
+    fn describe(&self) -> crate::facet::HardwareDescriptor {
+        crate::facet::HardwareDescriptor {
+            dialect: "hid-pos-scanner",
+            name: self.name.clone(),
+            capabilities: vec!["pos-barcode-scan"],
+            zones: Vec::new(),
+        }
     }
 }
 

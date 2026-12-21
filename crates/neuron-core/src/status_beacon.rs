@@ -241,6 +241,59 @@ pub fn kuando_pulse_rgb(r: u8, g: u8, b: u8, duty_on: u8, duty_off: u8) -> [u8; 
     buf
 }
 
+
+/// Kuando Busylight hardware ringtone IDs (shifted into bits 3..6 of payload byte 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum KuandoRingtone {
+    Off = 0,
+    OpenOffice = 1,
+    Quiet = 2,
+    Funky = 3,
+    FairyTale = 4,
+    KuandoTrain = 5,
+    TelephoneNordic = 6,
+    TelephoneOriginal = 7,
+    TelephonePickMeUp = 8,
+    Buzz = 11,
+}
+
+/// Encode Kuando payload byte 7: bit 7 (`0x80`) = update audio, bits 3..6 = ringtone, bits 0..2 = volume (`0..=7`).
+#[must_use]
+pub const fn kuando_audio_byte(ringtone: KuandoRingtone, volume_0_to_7: u8) -> u8 {
+    if matches!(ringtone, KuandoRingtone::Off) {
+        return 0x80; // explicit mute/stop audio
+    }
+    let vol = if volume_0_to_7 > 7 { 7 } else { volume_0_to_7 };
+    0x80 | ((ringtone as u8) << 3) | vol
+}
+
+/// Build a 65-byte Kuando Busylight color + optional ringtone/volume Output Report.
+#[must_use]
+pub fn kuando_rgb_with_audio(
+    r: u8,
+    g: u8,
+    b: u8,
+    duty_on: u8,
+    duty_off: u8,
+    ringtone: KuandoRingtone,
+    volume_0_to_7: u8,
+) -> [u8; 65] {
+    let mut buf = [0u8; 65];
+    let mut payload = [0u8; 64];
+    payload[0] = KUANDO_OP_JUMP;
+    payload[1] = 0;
+    payload[2] = kuando_scale_rgb(r);
+    payload[3] = kuando_scale_rgb(g);
+    payload[4] = kuando_scale_rgb(b);
+    payload[5] = duty_on.max(1);
+    payload[6] = duty_off;
+    payload[7] = kuando_audio_byte(ringtone, volume_0_to_7);
+    kuando_finalize_footer(&mut payload);
+    buf[1..65].copy_from_slice(&payload);
+    buf
+}
+
 /// Build a 65-byte Kuando Busylight KeepAlive Output Report (`timeout_secs` clamped to `1..=15`s).
 #[must_use]
 pub fn kuando_keepalive(timeout_secs: u8) -> [u8; 65] {
@@ -288,6 +341,14 @@ impl StatusBeaconBackend {
 
     /// Set the beacon's solid status color.
     pub fn set_rgb(&self, r: u8, g: u8, b: u8) -> Result<()> {
+        let vid = match self.kind {
+            BeaconKind::Blink1 => VID_BLINK1,
+            BeaconKind::LuxaforFlag => VID_LUXAFOR,
+            BeaconKind::KuandoBusylight => VID_KUANDO,
+        };
+        if let Err(denial) = crate::ambient_workplace::active_workplace_policy().enforce_lighting(vid) {
+            anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
+        }
         match self.kind {
             BeaconKind::Blink1 => {
                 let pkt = blink1_set_rgb(r, g, b, 0);

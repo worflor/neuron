@@ -189,6 +189,147 @@ pub fn parse_vcp_reply(buf: &[u8]) -> Option<VcpReply> {
     })
 }
 
+/// Parse the `vcp(...)` section of an MCCS capabilities string into supported VCP feature codes.
+/// Example: `"(prot(monitor)type(LCD)vcp(02 04 10 12 60(0F 11 12 1B) 62 8D D6(01 04 05)))"`
+#[must_use]
+pub fn parse_capabilities_vcp_codes(caps: &str) -> Vec<u8> {
+    let lower = caps.to_ascii_lowercase();
+    let Some(start) = lower.find("vcp(") else {
+        return Vec::new();
+    };
+    let bytes = &caps.as_bytes()[start + 4..];
+    let mut depth = 1usize;
+    let mut codes = Vec::new();
+    let mut tok = String::new();
+    for &b in bytes {
+        match b {
+            b'(' => {
+                if depth == 1 && !tok.is_empty() {
+                    if let Ok(code) = u8::from_str_radix(&tok, 16) {
+                        if !codes.contains(&code) {
+                            codes.push(code);
+                        }
+                    }
+                    tok.clear();
+                }
+                depth += 1;
+            }
+            b')' => {
+                if depth == 1 && !tok.is_empty() {
+                    if let Ok(code) = u8::from_str_radix(&tok, 16) {
+                        if !codes.contains(&code) {
+                            codes.push(code);
+                        }
+                    }
+                    tok.clear();
+                }
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+            c if c.is_ascii_whitespace() => {
+                if depth == 1 && !tok.is_empty() {
+                    if let Ok(code) = u8::from_str_radix(&tok, 16) {
+                        if !codes.contains(&code) {
+                            codes.push(code);
+                        }
+                    }
+                    tok.clear();
+                }
+            }
+            c => {
+                if depth == 1 {
+                    tok.push(c as char);
+                }
+            }
+        }
+    }
+    codes
+}
+
+/// Windows native DXVA2 (`dxva2.dll`) DDC/CI transport using a physical monitor `HANDLE`.
+/// Zero kernel drivers required — uses the inbox Windows Display Configuration API.
+#[cfg(target_os = "windows")]
+pub struct WindowsDxva2DdcTransport {
+    hmonitor: usize,
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "dxva2")]
+unsafe extern "system" {
+    fn GetVCPFeatureAndVCPFeatureReply(
+        h_monitor: *mut core::ffi::c_void,
+        b_vcp_code: u8,
+        pvct: *mut u32,
+        pdw_current_value: *mut u32,
+        pdw_maximum_value: *mut u32,
+    ) -> i32;
+    fn SetVCPFeature(
+        h_monitor: *mut core::ffi::c_void,
+        b_vcp_code: u8,
+        dw_new_value: u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsDxva2DdcTransport {
+    /// Wrap a Windows physical monitor `HANDLE` obtained from `GetPhysicalMonitorsFromHMONITOR`.
+    ///
+    /// # Safety
+    /// Caller must ensure `hmonitor` remains valid for the lifetime of this transport.
+    #[must_use]
+    pub const unsafe fn from_raw_handle(hmonitor: *mut core::ffi::c_void) -> Self {
+        Self {
+            hmonitor: hmonitor as usize,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl DdcTransport for WindowsDxva2DdcTransport {
+    fn get_vcp(&self, vcp: u8) -> Result<VcpReply> {
+        let mut vct: u32 = 0;
+        let mut cur: u32 = 0;
+        let mut max: u32 = 0;
+        // SAFETY: `hmonitor` is a caller-validated Windows physical monitor handle and output
+        // pointers are valid stack locals.
+        let ok = unsafe {
+            GetVCPFeatureAndVCPFeatureReply(
+                self.hmonitor as *mut core::ffi::c_void,
+                vcp,
+                &mut vct,
+                &mut cur,
+                &mut max,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(VcpReply {
+            vcp,
+            vcp_type: (vct & 0xFF) as u8,
+            max: max.min(u32::from(u16::MAX)) as u16,
+            current: cur.min(u32::from(u16::MAX)) as u16,
+        })
+    }
+
+    fn set_vcp(&self, vcp: u8, value: u16) -> Result<()> {
+        // SAFETY: `hmonitor` is a caller-validated Windows physical monitor handle.
+        let ok = unsafe {
+            SetVCPFeature(
+                self.hmonitor as *mut core::ffi::c_void,
+                vcp,
+                u32::from(value),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+}
+
 /// Platform-agnostic DDC/CI I2C / DXVA2 transport seam.
 pub trait DdcTransport: Send + Sync {
     fn get_vcp(&self, vcp: u8) -> Result<VcpReply>;
@@ -300,6 +441,21 @@ impl DdcMonitorBackend {
         Ok(p)
     }
 
+    /// Set monitor contrast (`0..=100%`, VCP `0x12`), scaled against the panel's reported `max`.
+    pub fn set_contrast_percent(&self, percent: u8) -> Result<u8> {
+        let p = percent.min(100);
+        let cur = self.transport.get_vcp(VCP_CONTRAST)?;
+        ensure!(cur.max > 0, "monitor reported max contrast 0");
+        let raw = ((u32::from(p) * u32::from(cur.max) + 50) / 100) as u16;
+        self.transport.set_vcp(VCP_CONTRAST, raw)?;
+        Ok(p)
+    }
+
+    /// Set monitor speaker mute state (VCP `0x8D`: `1` = mute, `2` = unmute per MCCS 2.2a).
+    pub fn set_mute(&self, muted: bool) -> Result<()> {
+        self.transport.set_vcp(VCP_AUDIO_MUTE, if muted { 0x01 } else { 0x02 })
+    }
+
     /// Set monitor power mode (VCP `0xD6`: On / Standby / Off).
     pub fn set_power_mode(&self, mode: MonitorPowerMode) -> Result<()> {
         self.transport.set_vcp(VCP_POWER_MODE, mode as u16)
@@ -358,5 +514,12 @@ mod tests {
         // Corrupted checksum must be rejected.
         reply[10] ^= 0x01;
         assert_eq!(parse_vcp_reply(&reply), None);
+    }
+
+    #[test]
+    fn parses_mccs_capabilities_vcp_codes() {
+        let caps = "(prot(monitor)type(LCD)vcp(02 04 10 12 60(0F 11 12 1B) 62 8D D6(01 04 05) DF))";
+        let codes = parse_capabilities_vcp_codes(caps);
+        assert_eq!(codes, vec![0x02, 0x04, 0x10, 0x12, 0x60, 0x62, 0x8D, 0xD6, 0xDF]);
     }
 }

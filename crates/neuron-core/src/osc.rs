@@ -166,7 +166,7 @@ fn decode_packet_depth(buf: &[u8], depth: usize, out: &mut Vec<OscMessage>) -> R
                 off += 4;
                 ensure!(len >= 0, "negative OSC blob length");
                 let len = len as usize;
-                let padded = (len + 3) & !3;
+                let padded = len.checked_add(3).map(|v| v & !3).ok_or_else(|| anyhow::anyhow!("osc blob length overflow"))?;
                 let end = off
                     .checked_add(padded)
                     .ok_or_else(|| anyhow::anyhow!("OSC blob offset overflow"))?;

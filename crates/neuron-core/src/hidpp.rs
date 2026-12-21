@@ -2332,6 +2332,51 @@ impl OwnedHidppBackend {
     }
 }
 
+impl OwnedHidppBackend {
+    /// Read paired Easy-Switch host table (`0x1815` `HostsInfo`), returning `(current_host, slots)`.
+    #[must_use]
+    pub fn read_hosts_info(&self) -> Option<(u8, Vec<HostSlotInfo>)> {
+        read_hosts_info(self.transport.as_ref(), self.index, &self.features)
+    }
+
+    /// Switch Easy-Switch host (`0x1814` `ChangeHost`) after bounds-checking `host < slots.len()`.
+    pub fn change_host_checked(&self, host: u8) -> Result<()> {
+        if let Some((_, slots)) = self.read_hosts_info() {
+            if usize::from(host) >= slots.len() {
+                anyhow::bail!("host index {host} out of range (device has {} hosts)", slots.len());
+            }
+        }
+        change_host(self.transport.as_ref(), self.index, &self.features, host)
+    }
+
+    /// Update SmartShift (`0x2110` / `0x2111`) ratchet/freespin mode & torque.
+    pub fn write_smartshift(
+        &self,
+        wheel_mode: Option<WheelMode>,
+        auto_disengage: Option<u8>,
+        tunable_torque: Option<u8>,
+    ) -> Result<()> {
+        write_smartshift(
+            self.transport.as_ref(),
+            self.index,
+            &self.features,
+            wheel_mode,
+            auto_disengage,
+            tunable_torque,
+        )
+    }
+
+    /// Update Hi-Res wheel (`0x2121`) resolution/invert/HID++ reporting flags.
+    pub fn write_hires_wheel_mode(&self, mode: HiResWheelMode) -> Result<()> {
+        write_hires_wheel_mode(self.transport.as_ref(), self.index, &self.features, mode)
+    }
+
+    /// Divert or restore a Control ID (`0x1B04` `ReprogControlsV4`).
+    pub fn write_cid_reporting(&self, cid: u16, patch: CidReportingPatch) -> Result<()> {
+        write_cid_reporting(self.transport.as_ref(), self.index, &self.features, cid, patch)
+    }
+}
+
 impl crate::facet::CapabilityBackend for OwnedHidppBackend {
     fn describe(&self) -> crate::facet::HardwareDescriptor {
         crate::facet::HardwareDescriptor {

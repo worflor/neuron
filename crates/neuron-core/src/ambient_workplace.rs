@@ -584,6 +584,64 @@ impl WorkplacePolicy {
             })
         }
     }
+
+    pub fn enforce_signed_bundle(&self, signature_verified: bool) -> Result<(), PolicyDenial> {
+        if !self.require_signed_bundles || signature_verified {
+            Ok(())
+        } else {
+            Err(PolicyDenial {
+                boundary: "signed-bundle",
+                reason: "unsigned or unverified bundle rejected by workplace policy",
+                vid: None,
+            })
+        }
+    }
+}
+
+static ACTIVE_POLICY: std::sync::OnceLock<std::sync::RwLock<WorkplacePolicy>> =
+    std::sync::OnceLock::new();
+
+/// Read a snapshot of the active runtime [`WorkplacePolicy`].
+#[must_use]
+pub fn active_workplace_policy() -> WorkplacePolicy {
+    ACTIVE_POLICY
+        .get_or_init(|| std::sync::RwLock::new(WorkplacePolicy::default()))
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Install or tighten the active runtime [`WorkplacePolicy`] (used by CLI/host startup & IT loaders).
+pub fn set_active_workplace_policy(policy: WorkplacePolicy) {
+    let lock = ACTIVE_POLICY.get_or_init(|| std::sync::RwLock::new(WorkplacePolicy::default()));
+    *lock.write().unwrap_or_else(|e| e.into_inner()) = policy;
+}
+
+/// Verify Linux read-only IT policy file ownership & permissions (`/etc/neuron/policy.toml`):
+/// must be a regular file owned by root (`uid == 0`), opened `O_NOFOLLOW`, with no group/world write
+/// (`mode & 0o022 == 0`). Returns `Err` (fail-closed) on any tamper or permission violation.
+#[cfg(target_os = "linux")]
+pub fn verify_linux_policy_file_acl(path: &std::path::Path) -> anyhow::Result<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(0x20000) // O_NOFOLLOW on Linux x86_64/aarch64
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        anyhow::bail!("policy path is not a regular file");
+    }
+    if meta.uid() != 0 {
+        anyhow::bail!("policy file is not owned by root (uid={})", meta.uid());
+    }
+    if (meta.mode() & 0o022) != 0 {
+        anyhow::bail!("policy file is group- or world-writable (mode={:o})", meta.mode() & 0o777);
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content)?;
+    Ok(content)
 }
 
 #[cfg(test)]
