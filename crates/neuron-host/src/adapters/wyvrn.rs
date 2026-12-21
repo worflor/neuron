@@ -1451,6 +1451,65 @@ impl HapticCatalog {
     }
 }
 
+
+/// Errors returned by [`HapticCatalog::import_verified_zip`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ZipImportError {
+    Sha256Mismatch,
+    InvalidArchive(String),
+    PathTraversal(String),
+    SizeLimitExceeded(usize),
+    Io(String),
+}
+
+impl std::fmt::Display for ZipImportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sha256Mismatch => write!(f, "catalog ZIP SHA-256 digest mismatch"),
+            Self::InvalidArchive(e) => write!(f, "invalid catalog ZIP archive: {e}"),
+            Self::PathTraversal(p) => write!(f, "unsafe path in catalog ZIP: {p}"),
+            Self::SizeLimitExceeded(n) => write!(f, "catalog ZIP decompressed size exceeded {n} bytes"),
+            Self::Io(e) => write!(f, "catalog ZIP I/O error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ZipImportError {}
+
+impl HapticCatalog {
+    /// Normalize and validate a catalog archive entry path (converts Windows `\` separators to
+    /// `/`, strips an optional top-level `hapticFolders/` wrapper, and rejects absolute paths,
+    /// drive letters/ADS `:`, and `..` traversal components).
+    pub fn sanitize_archive_entry_path(raw_name: &str) -> Result<Option<PathBuf>, ZipImportError> {
+        let normalized = raw_name.replace('\\', "/");
+        if normalized.starts_with('/') || normalized.contains(':') {
+            return Err(ZipImportError::PathTraversal(normalized));
+        }
+        let stripped = normalized
+            .strip_prefix("hapticFolders/")
+            .or_else(|| normalized.strip_prefix("HapticFolders/"))
+            .unwrap_or(&normalized);
+        if stripped.is_empty() || stripped.ends_with('/') {
+            return Ok(None);
+        }
+        let mut rel = PathBuf::new();
+        for comp in stripped.split('/') {
+            if comp.is_empty() || comp == "." {
+                continue;
+            }
+            if comp == ".." {
+                return Err(ZipImportError::PathTraversal(normalized));
+            }
+            rel.push(comp);
+        }
+        if rel.as_os_str().is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(rel))
+        }
+    }
+}
+
 fn load_game_folder(dir: &Path, name: &str) -> std::io::Result<Option<GameCatalogEntry>> {
     let mut config_path: Option<PathBuf> = None;
     for entry in std::fs::read_dir(dir)? {
@@ -1592,6 +1651,7 @@ struct SurfaceClaim {
 pub struct WyvrnAdapter {
     catalog: HapticCatalog,
     policy: Arc<PaintPolicy>,
+    project_unmatched: bool,
     active_game: Option<String>,
     active_pid: Option<u32>,
     owner: Option<SourceId>,
@@ -1618,6 +1678,7 @@ impl WyvrnAdapter {
         Self {
             catalog,
             policy,
+            project_unmatched: true,
             active_game: None,
             active_pid: None,
             owner: None,
@@ -2265,9 +2326,22 @@ impl WyvrnAdapter {
         cat: ChromaCategory,
         surface: &SurfaceInfo,
     ) -> Option<Vec<Option<Rgb>>> {
-        let st = self.categories.get(&cat);
+        let mut st = self.categories.get(&cat);
         let has_hotkeys = cat == ChromaCategory::Keyboard && !self.hotkeys.is_empty();
-        let current = st.and_then(|s| s.active.as_ref().or(s.idle.as_ref()));
+        let mut current = st.and_then(|s| s.active.as_ref().or(s.idle.as_ref()));
+        // Beyond-Synapse projection: if a Generic/OpenRGB surface has no explicit ChromaLink
+        // animation active, mirror the active Keyboard or Mousepad animation onto it.
+        if current.is_none() && self.project_unmatched && cat == ChromaCategory::ChromaLink {
+            for fallback_cat in [ChromaCategory::Keyboard, ChromaCategory::Mousepad] {
+                if let Some(fb_st) = self.categories.get(&fallback_cat) {
+                    if let Some(fb_cur) = fb_st.active.as_ref().or(fb_st.idle.as_ref()) {
+                        st = Some(fb_st);
+                        current = Some(fb_cur);
+                        break;
+                    }
+                }
+            }
+        }
         if current.is_none() && !has_hotkeys {
             return None;
         }
@@ -2645,5 +2719,52 @@ mod tests {
             b"",
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         ));
+    }
+
+    #[test]
+    fn red_team_archive_path_sanitizer_and_openrgb_cross_projection() {
+        assert_eq!(
+            HapticCatalog::sanitize_archive_entry_path(r"hapticFolders\Marvel Rivals\Wyvrn.config"),
+            Ok(Some(PathBuf::from("Marvel Rivals/Wyvrn.config")))
+        );
+        assert!(matches!(
+            HapticCatalog::sanitize_archive_entry_path("../evil.chroma"),
+            Err(ZipImportError::PathTraversal(_))
+        ));
+        assert!(matches!(
+            HapticCatalog::sanitize_archive_entry_path("C:\\Windows\\system32\\x.dll"),
+            Err(ZipImportError::PathTraversal(_))
+        ));
+        assert_eq!(
+            HapticCatalog::sanitize_archive_entry_path("hapticFolders/"),
+            Ok(None)
+        );
+
+        // OpenRGB/Generic surface with no ChromaLink effect mirrors active Keyboard animation.
+        let cfg_json = r#"{
+          "ExternalCommands": [
+            { "External_Command_ID": "Start", "Chroma_Events": [{ "Chroma_Effect": "Kb_Purple", "Idle": "set" }] }
+          ]
+        }"#;
+        let mut game = GameCatalogEntry {
+            name: "DeskGame".to_string(),
+            config: WyvrnConfig::parse_json(cfg_json).unwrap(),
+            ..Default::default()
+        };
+        let purple = Rgb(160, 0, 220);
+        game.insert_chroma("Kb_Purple", solid_kb(purple, 1, 0.1));
+        let mut catalog = HapticCatalog::new();
+        catalog.insert_game(game);
+
+        let mut kernel = Kernel::new();
+        kernel.declare(SurfaceInfo::grid("kb", "KB", SurfaceKind::Keyboard, 6, 22));
+        kernel.declare(SurfaceInfo::grid("openrgb-strip", "LED Strip", SurfaceKind::Generic, 1, 10));
+        let t0 = Instant::now();
+        let mut adapter = WyvrnAdapter::new(catalog);
+        adapter.handle_wire_line("v1;load;DeskGame;101", &mut kernel, t0);
+        let strip = kernel.resolve("openrgb-strip", t0).unwrap();
+        assert_eq!(strip.len(), 10);
+        assert_eq!(strip[0], Some(purple));
+        assert_eq!(strip[9], Some(purple));
     }
 }
