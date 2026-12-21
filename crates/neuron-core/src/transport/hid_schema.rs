@@ -241,6 +241,9 @@ pub struct CompiledReportMap {
     pub vendor_pipes: Vec<VendorPipeFingerprint>,
     /// True if the descriptor uses numbered reports (`Report ID != 0`).
     pub uses_report_ids: bool,
+    /// Cached per-`ReportKind` flag (`[Input, Output, Feature]`) set when any report of that kind
+    /// uses a non-zero Report ID.
+    kind_uses_ids: [bool; 3],
 }
 
 impl CompiledReportMap {
@@ -252,9 +255,11 @@ impl CompiledReportMap {
         struct Globals {
             usage_page: u16,
             logical_min: i64,
-            logical_max: i64,
+            logical_max_u: u32,
+            logical_max_s: i32,
             physical_min: i64,
-            physical_max: i64,
+            physical_max_u: u32,
+            physical_max_s: i32,
             unit_exponent: i8,
             unit: u32,
             report_size: u32,
@@ -323,9 +328,15 @@ impl CompiledReportMap {
                 1 => match b_tag {
                     0x0 => g.usage_page = uval as u16,
                     0x1 => g.logical_min = i64::from(sval),
-                    0x2 => g.logical_max = if g.logical_min < 0 { i64::from(sval) } else { i64::from(uval) },
+                    0x2 => {
+                        g.logical_max_u = uval;
+                        g.logical_max_s = sval;
+                    }
                     0x3 => g.physical_min = i64::from(sval),
-                    0x4 => g.physical_max = if g.physical_min < 0 { i64::from(sval) } else { i64::from(uval) },
+                    0x4 => {
+                        g.physical_max_u = uval;
+                        g.physical_max_s = sval;
+                    }
                     0x5 => g.unit_exponent = decode_unit_exponent(uval),
                     0x6 => g.unit = uval,
                     0x7 => g.report_size = uval,
@@ -462,6 +473,16 @@ impl CompiledReportMap {
                                         .copied()
                                         .unwrap_or((g.usage_page, 0));
                                     total_fields += 1;
+                                    let logical_max = if g.logical_min < 0 {
+                                        i64::from(g.logical_max_s)
+                                    } else {
+                                        i64::from(g.logical_max_u)
+                                    };
+                                    let physical_max = if g.physical_min < 0 {
+                                        i64::from(g.physical_max_s)
+                                    } else {
+                                        i64::from(g.physical_max_u)
+                                    };
                                     list.push(BitField {
                                         report_id: g.report_id,
                                         kind,
@@ -470,9 +491,9 @@ impl CompiledReportMap {
                                         bit_offset,
                                         bit_size: g.report_size as u8,
                                         logical_min: g.logical_min,
-                                        logical_max: g.logical_max,
+                                        logical_max,
                                         physical_min: g.physical_min,
-                                        physical_max: g.physical_max,
+                                        physical_max,
                                         unit_exponent: g.unit_exponent,
                                         unit: g.unit,
                                         constant,
@@ -490,6 +511,9 @@ impl CompiledReportMap {
                             *cursor = cursor.saturating_add(total_bits);
                             let bytes = (*cursor).div_ceil(8).min(u32::from(u16::MAX)) as u16;
                             map.report_bytes.insert((kind, g.report_id), bytes);
+                            if g.report_id != 0 {
+                                map.kind_uses_ids[kind as usize] = true;
+                            }
 
                             if g.usage_page >= 0xFF00 {
                                 let entry = vendor_sizes
@@ -581,8 +605,7 @@ impl CompiledReportMap {
     /// True if `kind` uses numbered reports (`report_id != 0`) rather than an unnumbered report `0`.
     #[must_use]
     pub fn kind_uses_report_ids(&self, kind: ReportKind) -> bool {
-        !self.report_bytes.contains_key(&(kind, 0))
-            && self.report_bytes.keys().any(|&(k, id)| k == kind && id != 0)
+        self.kind_uses_ids[kind as usize]
     }
 
     /// Decode one raw HID report of any [`ReportKind`] into typed [`DecodedField`]s.
@@ -744,6 +767,9 @@ pub struct HidStateTracker {
     hats: BTreeMap<(u8, u32), Option<u16>>,
     /// Active usage set per `(report_id, usage_page)` for `Input (Data, Array)` fields (e.g. 6KRO keyboards).
     arrays: BTreeMap<(u8, u16), std::collections::BTreeSet<u16>>,
+    /// Reusable scratch maps for array diffing (stays empty on pure variable mouse/gamepad reports).
+    scratch_seen_arrays: BTreeMap<u16, std::collections::BTreeSet<u16>>,
+    scratch_rollover_pages: std::collections::BTreeSet<u16>,
 }
 
 impl HidStateTracker {
@@ -757,35 +783,54 @@ impl HidStateTracker {
         self.axes.clear();
         self.hats.clear();
         self.arrays.clear();
+        self.scratch_seen_arrays.clear();
+        self.scratch_rollover_pages.clear();
     }
 
     #[must_use]
     pub fn process_report(&mut self, map: &CompiledReportMap, report: &[u8]) -> Vec<HidEvent> {
+        let mut events = Vec::new();
+        self.process_report_into(map, report, &mut events);
+        events
+    }
+
+    /// Zero-scratch-allocation variant of [`Self::process_report`] appending into a caller-owned buffer.
+    pub fn process_report_into(
+        &mut self,
+        map: &CompiledReportMap,
+        report: &[u8],
+        events: &mut Vec<HidEvent>,
+    ) {
         let report_id = if map.kind_uses_report_ids(ReportKind::Input) {
             match report.first() {
                 Some(&id) => id,
-                None => return Vec::new(),
+                None => return,
             }
         } else {
             0
         };
-        let mut events = Vec::new();
-        let mut seen_arrays: BTreeMap<u16, std::collections::BTreeSet<u16>> = BTreeMap::new();
-        let mut rollover_pages: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
+        if !self.scratch_seen_arrays.is_empty() {
+            self.scratch_seen_arrays.clear();
+        }
+        if !self.scratch_rollover_pages.is_empty() {
+            self.scratch_rollover_pages.clear();
+        }
         for f in map.input_fields_for(report_id) {
             if !f.variable {
                 // Array field (e.g. USB boot keyboard 6-key rollover): non-zero values are active usages.
-                let set = seen_arrays.entry(f.usage_page).or_default();
-                if let Some(code) = f.extract_u32(report) {
-                    // USB HID Usage Tables §10: Keyboard page 0x07 codes 0x01..=0x03
-                    // (ErrorRollOver, POSTFail, ErrorUndefined) invalidate the entire frame.
-                    if f.usage_page == 0x07 && matches!(code, 1..=3) {
-                        rollover_pages.insert(f.usage_page);
-                        continue;
-                    }
-                    if code != 0 && code <= u32::from(u16::MAX) {
-                        set.insert(code as u16);
-                    }
+                // Only record the page if extraction succeeds so a truncated report never releases held keys.
+                let Some(code) = f.extract_u32(report) else {
+                    continue;
+                };
+                let set = self.scratch_seen_arrays.entry(f.usage_page).or_default();
+                // USB HID Usage Tables §10: Keyboard page 0x07 codes 0x01..=0x03
+                // (ErrorRollOver, POSTFail, ErrorUndefined) invalidate the entire frame.
+                if f.usage_page == 0x07 && matches!(code, 1..=3) {
+                    self.scratch_rollover_pages.insert(f.usage_page);
+                    continue;
+                }
+                if code != 0 && code <= u32::from(u16::MAX) {
+                    set.insert(code as u16);
                 }
                 continue;
             }
@@ -864,28 +909,30 @@ impl HidStateTracker {
             }
         }
         // Diff Array usage sets (e.g. 6KRO keyboard keycode press/release)
-        for (page, now_set) in seen_arrays {
-            if rollover_pages.contains(&page) {
-                continue;
+        if !self.scratch_seen_arrays.is_empty() {
+            for (&page, now_set) in &self.scratch_seen_arrays {
+                if self.scratch_rollover_pages.contains(&page) {
+                    continue;
+                }
+                let prev_set = self.arrays.entry((report_id, page)).or_default();
+                for &released in prev_set.difference(now_set) {
+                    events.push(HidEvent::Button {
+                        page,
+                        usage: released,
+                        pressed: false,
+                    });
+                }
+                for &pressed in now_set.difference(prev_set) {
+                    events.push(HidEvent::Button {
+                        page,
+                        usage: pressed,
+                        pressed: true,
+                    });
+                }
+                prev_set.clear();
+                prev_set.extend(now_set.iter().copied());
             }
-            let prev_set = self.arrays.entry((report_id, page)).or_default();
-            for &released in prev_set.difference(&now_set) {
-                events.push(HidEvent::Button {
-                    page,
-                    usage: released,
-                    pressed: false,
-                });
-            }
-            for &pressed in now_set.difference(prev_set) {
-                events.push(HidEvent::Button {
-                    page,
-                    usage: pressed,
-                    pressed: true,
-                });
-            }
-            *prev_set = now_set;
         }
-        events
     }
 }
 
@@ -1222,5 +1269,44 @@ mod tests {
         // Truncated buffer must fail closed
         let mut short = [0u8; 2];
         assert!(!f_unsigned.write_u32(&mut short, 1));
+    }
+
+    #[test]
+    fn logical_max_before_logical_min_and_truncated_6kro_array_are_safe() {
+        // Descriptor: prior negative Logical Minimum (-128), then Logical Maximum (0xFFFF_FFFF)
+        // BEFORE Logical Minimum (0) for a 32-bit unsigned axis.
+        let desc: &[u8] = &[
+            0x05, 0x01, // Usage Page (Generic Desktop)
+            0x09, 0x04, // Usage (Joystick)
+            0xA1, 0x01, // Collection (Application)
+            0x15, 0x80, // Logical Minimum (-128)
+            0x27, 0xFF, 0xFF, 0xFF, 0xFF, // Logical Maximum (0xFFFF_FFFF)
+            0x15, 0x00, // Logical Minimum (0) -- emitted AFTER Logical Maximum
+            0x75, 0x20, // Report Size (32)
+            0x95, 0x01, // Report Count (1)
+            0x09, 0x30, // Usage (X)
+            0x81, 0x02, // Input (Data, Var, Abs)
+            0xC0,
+        ];
+        let map = CompiledReportMap::from_descriptor(desc);
+        let x = &map.input_fields_for(0)[0];
+        assert_eq!(x.logical_min, 0);
+        assert_eq!(x.logical_max, i64::from(u32::MAX));
+
+        // 6KRO keyboard array: holding key 0x04 ('A') must not spuriously release on a truncated report.
+        let kbd_desc: &[u8] = &[
+            0x05, 0x07, // Usage Page (Keyboard)
+            0x19, 0x00, 0x29, 0x65,
+            0x15, 0x00, 0x25, 0x65,
+            0x75, 0x08, 0x95, 0x06,
+            0x81, 0x00, // Input (Data, Array)
+        ];
+        let kbd_map = CompiledReportMap::from_descriptor(kbd_desc);
+        let mut tracker = HidStateTracker::new();
+        let ev1 = tracker.process_report(&kbd_map, &[0x04, 0, 0, 0, 0, 0]);
+        assert_eq!(ev1, vec![HidEvent::Button { page: 0x07, usage: 0x04, pressed: true }]);
+        // Truncated 0-byte report must emit zero events (no spurious release).
+        let ev_trunc = tracker.process_report(&kbd_map, &[]);
+        assert!(ev_trunc.is_empty());
     }
 }

@@ -1289,7 +1289,7 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
     assert_eq!(routed.len(), 3, "dual-mode collapses to 1 + 2 distinct BLE clones = 3");
     let alpha = routed
         .iter()
-        .find(|d| d.unit.canonical_key == "serial:sn-unit-alpha")
+        .find(|d| d.unit.canonical_key == "serial:snunitalpha")
         .expect("alpha");
     assert_eq!(alpha.unit.active_link.kind, TransportLinkKind::WiredUsb);
     assert_eq!(alpha.unit.standby_links.len(), 1);
@@ -1536,7 +1536,7 @@ fn linux_sysfs_enumerate_candidates_feeds_universal_router_end_to_end() {
         .iter()
         .find(|d| d.unit.active_link.kind == TransportLinkKind::WiredUsb)
         .expect("usb device");
-    assert_eq!(usb.unit.canonical_key, "serial:sn-logi-99");
+    assert_eq!(usb.unit.canonical_key, "serial:snlogi99");
     assert!(usb.hints.contains(&DescriptorProbeHint::Hidpp20));
 
     let _ = std::fs::remove_dir_all(&root);
@@ -1700,16 +1700,16 @@ fn universal_session_reconciles_unplug_promotion_replug_and_standby_battery_refr
 
     // 1. Initial plug: WiredUsb wins, standby BT supplies 91% battery
     let d1 = session.reconcile(&[bt_91, dongle.clone(), usb.clone()], opener);
-    assert_eq!(d1.added, vec!["serial:sn-tri-mode"]);
+    assert_eq!(d1.added, vec!["serial:sntrimode"]);
     assert!(d1.promoted.is_empty() && d1.removed.is_empty());
     assert_eq!(opens.get(), 1);
-    assert_eq!(session.read_battery("serial:sn-tri-mode").map(|b| b.percent), Some(91));
+    assert_eq!(session.read_battery("serial:sntrimode").map(|b| b.percent), Some(91));
 
     // 2. Refresh standby battery (91 -> 73) with same active link: ZERO re-opens!
     let d2 = session.reconcile(&[bt_73.clone(), dongle.clone(), usb.clone()], opener);
     assert!(d2.added.is_empty() && d2.removed.is_empty() && d2.promoted.is_empty());
     assert_eq!(opens.get(), 1, "unchanged active link must not re-open hardware");
-    assert_eq!(session.read_battery("serial:sn-tri-mode").map(|b| b.percent), Some(73));
+    assert_eq!(session.read_battery("serial:sntrimode").map(|b| b.percent), Some(73));
 
     // 3. Unplug USB -> promotes ProprietaryDongle
     let d3 = session.reconcile(&[bt_73.clone(), dongle], opener);
@@ -1734,7 +1734,7 @@ fn universal_session_reconciles_unplug_promotion_replug_and_standby_battery_refr
 
     // 6. Full disconnect -> removed
     let d6 = session.reconcile(&[], opener);
-    assert_eq!(d6.removed, vec!["serial:sn-tri-mode"]);
+    assert_eq!(d6.removed, vec!["serial:sntrimode"]);
     assert!(session.is_empty());
 }
 

@@ -75,28 +75,30 @@ pub fn sample_bilinear(
     out
 }
 
-/// Project a `src_rows × src_cols` row-major RGB shader canvas onto any [`ZoneGeometry`].
-#[must_use]
-pub fn resample_canvas_to_zone(
+/// Project a `src_rows × src_cols` row-major RGB shader canvas onto any [`ZoneGeometry`],
+/// reusing `out`'s allocation across frames.
+pub fn resample_canvas_to_zone_into(
     src: &[[u8; 3]],
     src_rows: usize,
     src_cols: usize,
     dst: &ZoneGeometry,
-) -> Vec<[u8; 3]> {
+    out: &mut Vec<[u8; 3]>,
+) {
+    out.clear();
     let Some(expected) = src_rows.checked_mul(src_cols) else {
-        return Vec::new();
+        return;
     };
     if expected == 0 || src.len() < expected {
-        return Vec::new();
+        return;
     }
     match dst {
-        ZoneGeometry::Single => vec![mean_rgb(&src[..expected])],
+        ZoneGeometry::Single => out.push(mean_rgb(&src[..expected])),
         ZoneGeometry::Linear { count } => {
             let n = usize::from(*count);
             if n == 0 || n > MAX_RESAMPLE_PIXELS {
-                return Vec::new();
+                return;
             }
-            let mut out = Vec::with_capacity(n);
+            out.reserve(n);
             for i in 0..n {
                 let u = if n == 1 {
                     0.5
@@ -105,19 +107,18 @@ pub fn resample_canvas_to_zone(
                 };
                 out.push(sample_bilinear(src, src_rows, src_cols, u, 0.5));
             }
-            out
         }
         ZoneGeometry::Matrix { rows, cols } => {
             let r_cnt = usize::from(*rows);
             let c_cnt = usize::from(*cols);
             if r_cnt == 0 || c_cnt == 0 {
-                return Vec::new();
+                return;
             }
-            let Some(total) = r_cnt.checked_mul(c_cnt) else { return Vec::new(); };
+            let Some(total) = r_cnt.checked_mul(c_cnt) else { return; };
             if total > MAX_RESAMPLE_PIXELS {
-                return Vec::new();
+                return;
             }
-            let mut out = Vec::with_capacity(total);
+            out.reserve(total);
             for r in 0..r_cnt {
                 let v = if r_cnt == 1 {
                     0.5
@@ -133,27 +134,37 @@ pub fn resample_canvas_to_zone(
                     out.push(sample_bilinear(src, src_rows, src_cols, u, v));
                 }
             }
-            out
         }
         ZoneGeometry::Spatial3D {
             positions_um,
             bounds_um,
         } => {
             if bounds_um.0 <= 0 || bounds_um.1 <= 0 || positions_um.len() > MAX_RESAMPLE_PIXELS {
-                return Vec::new();
+                return;
             }
             let bx = f64::from(bounds_um.0);
             let by = f64::from(bounds_um.1);
-            positions_um
-                .iter()
-                .map(|&(x, y, _z)| {
-                    let u = (f64::from(x) / bx).clamp(0.0, 1.0) as f32;
-                    let v = (f64::from(y) / by).clamp(0.0, 1.0) as f32;
-                    sample_bilinear(src, src_rows, src_cols, u, v)
-                })
-                .collect()
+            out.reserve(positions_um.len());
+            for &(x, y, _z) in positions_um {
+                let u = (f64::from(x) / bx).clamp(0.0, 1.0) as f32;
+                let v = (f64::from(y) / by).clamp(0.0, 1.0) as f32;
+                out.push(sample_bilinear(src, src_rows, src_cols, u, v));
+            }
         }
     }
+}
+
+/// Project a `src_rows × src_cols` row-major RGB shader canvas onto any [`ZoneGeometry`].
+#[must_use]
+pub fn resample_canvas_to_zone(
+    src: &[[u8; 3]],
+    src_rows: usize,
+    src_cols: usize,
+    dst: &ZoneGeometry,
+) -> Vec<[u8; 3]> {
+    let mut out = Vec::new();
+    resample_canvas_to_zone_into(src, src_rows, src_cols, dst, &mut out);
+    out
 }
 
 #[cfg(test)]

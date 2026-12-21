@@ -177,17 +177,16 @@ unsafe fn overlapped_read_timed(handle: HANDLE, buf: &mut [u8], timeout_ms: u32)
     Ok(Some(got as usize))
 }
 
-unsafe fn wide_from_ptr(p: *const u16) -> Vec<u16> {
+unsafe fn wide_from_ptr(p: *const u16, max_units: usize) -> Vec<u16> {
     let mut v = Vec::new();
-    let mut i = 0isize;
-    loop {
-        let c = *p.offset(i);
+    for i in 0..max_units {
+        let c = *p.add(i);
         v.push(c);
         if c == 0 {
-            break;
+            return v;
         }
-        i += 1;
     }
+    v.push(0);
     v
 }
 
@@ -340,7 +339,9 @@ pub fn enumerate() -> Result<Vec<HidDeviceInfo>> {
                 continue;
             }
             let path_ptr = ptr::addr_of!((*detail).DevicePath).cast::<u16>();
-            let path = wide_from_ptr(path_ptr);
+            let header_bytes = (path_ptr as usize).saturating_sub(detail as usize);
+            let max_units = (req as usize).saturating_sub(header_bytes) / std::mem::size_of::<u16>();
+            let path = wide_from_ptr(path_ptr, max_units);
             if let Some(info) = query(&path) {
                 out.push(info);
             }
@@ -799,6 +800,9 @@ unsafe fn place_feature_fields(pp: isize) -> Result<super::FeatureLayout> {
     }
     let len = usize::from(caps.FeatureReportByteLength);
     let mut n = caps.NumberFeatureValueCaps;
+    if len == 0 {
+        return Ok(super::FeatureLayout::default());
+    }
     let mut values: Vec<HIDP_VALUE_CAPS> = vec![std::mem::zeroed(); usize::from(n)];
     if n > 0 && (HidP_GetValueCaps(HidP_Feature, values.as_mut_ptr(), &raw mut n, pp) != HIDP_OK || n as usize > values.len()) {
         bail!("HidP_GetValueCaps failed");
@@ -857,9 +861,11 @@ unsafe fn place_feature_fields(pp: isize) -> Result<super::FeatureLayout> {
             let u = v.Anonymous.NotRange;
             let count = u32::from(v.ReportCount);
             let bytes = (size * count).div_ceil(8) as usize;
+            let bytes_u16 = u16::try_from(bytes)
+                .map_err(|_| anyhow::anyhow!("report {id}: array byte length {bytes} exceeds u16"))?;
             let (bit, bits) = span(id, &|buf, ones| {
                 let value = vec![if ones { 0xFF } else { 0 }; bytes];
-                HidP_SetUsageValueArray(HidP_Feature, v.UsagePage, v.LinkCollection, u.Usage, value.as_ptr(), bytes as u16, pp, buf.as_mut_ptr(), len as u32) == HIDP_OK
+                HidP_SetUsageValueArray(HidP_Feature, v.UsagePage, v.LinkCollection, u.Usage, value.as_ptr(), bytes_u16, pp, buf.as_mut_ptr(), len as u32) == HIDP_OK
             })
             .ok_or_else(|| anyhow::anyhow!("Windows would not place an array of report {id}"))?;
             anyhow::ensure!(bits == size * count, "report {id}: a {count}x{size}-bit array spans {bits} bits");
@@ -1149,11 +1155,13 @@ pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
                 &raw mut req,
                 &raw mut node,
             );
-            if req == 0 {
+            if (req as usize) < std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() {
                 continue;
             }
-            let mut buf = vec![0u8; req as usize];
+            let mut buf = vec![0u32; (req as usize).div_ceil(std::mem::size_of::<u32>())];
             let detail = buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+            // SAFETY: `buf` is u32-aligned (>= align_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>())
+            // and at least `size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>()` bytes long.
             (*detail).cbSize = if cfg!(target_pointer_width = "64") { 8 } else { 6 };
             if SetupDiGetDeviceInterfaceDetailW(
                 set.0,
@@ -1168,7 +1176,9 @@ pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
             }
 
             let path_ptr = ptr::addr_of!((*detail).DevicePath).cast::<u16>();
-            let path = wide_from_ptr(path_ptr);
+            let header_bytes = (path_ptr as usize).saturating_sub(detail as usize);
+            let max_units = (req as usize).saturating_sub(header_bytes) / std::mem::size_of::<u16>();
+            let path = wide_from_ptr(path_ptr, max_units);
             let Some(info) = query(&path) else {
                 continue;
             };

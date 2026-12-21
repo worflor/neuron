@@ -318,14 +318,15 @@ fn await_reply(t: &dyn Transport, index: u8, feature_idx: u8, fn_id: u8) -> Answ
         .filter(|&l| (LONG_LEN..=MAX_HIDPP_RX_LEN).contains(&l))
         .or_else(|| (max_len > LONG_LEN && max_len <= MAX_HIDPP_RX_LEN).then_some(max_len));
     let mut silent = 0;
-    let mut buf = vec![0u8; rx_len];
+    let mut raw_buf = [0u8; MAX_HIDPP_RX_LEN];
+    let buf = &mut raw_buf[..rx_len];
     while silent < MAX_SILENT_WINDOWS {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             break;
         }
         let window = (left.as_millis() as u32).clamp(1, READ_WINDOW_MS);
-        let n = match t.read_input(&mut buf, window) {
+        let n = match t.read_input(buf, window) {
             Ok(n) => n,
             Err(_) => {
                 silent += 1;
@@ -995,12 +996,16 @@ fn key_id_cell(id: u16) -> Option<(u8, u8)> {
 /// Each 0x8070 zone's index of the fixed-colour effect, or `None` for a zone without one.
 /// Each 0x8070 zone's effect ids, by index, and the device's extended capabilities.
 fn zone_effects(t: &dyn Transport, index: u8, feature: u8) -> Option<(Vec<Vec<u16>>, u16)> {
+    const MAX_8070_ZONES: u8 = 64;
+    const MAX_8070_EFFECTS_PER_ZONE: u8 = 64;
     let info = call(t, index, feature, FN_8070_GET_INFO, &[]).ok()?;
-    let zones = info[4];
+    let zones = info[4].min(MAX_8070_ZONES);
     let ext = be16(info[7], info[8]);
-    let mut effects = Vec::new();
+    let mut effects = Vec::with_capacity(usize::from(zones));
     for zone in 0..zones {
-        let count = call(t, index, feature, FN_8070_GET_ZONE_INFO, &[zone]).map_or(0, |r| r[7]);
+        let count = call(t, index, feature, FN_8070_GET_ZONE_INFO, &[zone])
+            .map_or(0, |r| r[7])
+            .min(MAX_8070_EFFECTS_PER_ZONE);
         let ids = (0..count)
             .map_while(|i| call(t, index, feature, FN_8070_GET_EFFECT_INFO, &[zone, i]).ok().map(|r| be16(r[6], r[7])))
             .collect();
@@ -2263,22 +2268,47 @@ impl OwnedHidppBackend {
 
 impl crate::facet::CapabilityBackend for OwnedHidppBackend {
     fn describe(&self) -> crate::facet::HardwareDescriptor {
-        self.as_borrowed().describe()
+        crate::facet::HardwareDescriptor {
+            dialect: "hidpp",
+            name: self.name.clone(),
+            capabilities: self.features.known_summary(),
+            zones: Vec::new(),
+        }
     }
     fn read_battery(&self) -> Option<crate::facet::BatteryInfo> {
-        self.as_borrowed().read_battery()
+        let r = read_battery(self.transport.as_ref(), self.index, &self.features)?;
+        Some(crate::facet::BatteryInfo {
+            percent: r.percent,
+            charging: r.charging,
+            voltage_mv: r.voltage_mv,
+            source: "hidpp20",
+        })
     }
     fn read_dpi(&self) -> Option<crate::facet::DpiInfo> {
-        self.as_borrowed().read_dpi()
+        let r = read_dpi(self.transport.as_ref(), self.index, &self.features, self.sensor)?;
+        Some(crate::facet::DpiInfo {
+            x: r.x,
+            y: r.y,
+            default_x: r.default_x,
+            default_y: r.default_y,
+            stages: Vec::new(),
+        })
     }
     fn write_dpi(&self, x: u16, y: u16) -> Result<crate::facet::DpiInfo> {
-        self.as_borrowed().write_dpi(x, y)
+        let r = write_dpi(self.transport.as_ref(), self.index, &self.features, self.sensor, x, y)?;
+        Ok(crate::facet::DpiInfo {
+            x: r.x,
+            y: r.y,
+            default_x: r.default_x,
+            default_y: r.default_y,
+            stages: Vec::new(),
+        })
     }
     fn read_polling_hz(&self) -> Option<u16> {
-        self.as_borrowed().read_polling_hz()
+        read_report_rate_hz(self.transport.as_ref(), self.index, &self.features)
     }
     fn write_polling_hz(&self, hz: u16) -> Result<u16> {
-        self.as_borrowed().write_polling_hz(hz)
+        write_report_rate_hz(self.transport.as_ref(), self.index, &self.features, hz)
     }
 }
 

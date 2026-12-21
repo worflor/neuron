@@ -417,21 +417,35 @@ pub struct AnalogEdgeEvent {
     pub pressed: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct KeyRtState {
-    pressed: bool,
-    /// Rapid Trigger is armed after initial actuation until the key returns to rest (`<= 0.01`).
-    armed_rt: bool,
-    peak: f32,
-    trough: f32,
+/// Exact integer-micrometer state for one non-resting Hall-Effect key.
+/// Absence from `AnalogSwitchTracker::keys` represents the resting (`<= REST_UM`) state, making
+/// impossible boolean combinations (`pressed && !armed_rt`) unrepresentable.
+#[derive(Debug, Clone, Copy)]
+enum KeyRtPhase {
+    Pressed { peak_um: u16 },
+    ReleasedRtArmed { trough_um: u16 },
 }
 
-/// Turns any per-key [`AnalogKeySample`] stream (Wooting V1/V2 or Keychron HE) into crisp
-/// digital press/release edges using [`SwitchTuning`] (actuation point + optional Rapid Trigger).
+#[derive(Debug, Clone, Copy)]
+struct KeyRtEntry {
+    phase: KeyRtPhase,
+    seen_gen: u32,
+    frame_max_um: u16,
+}
+
+/// Rest deadband in micrometers (`0.01 * 4000 µm = 40 µm`).
+const REST_DEADBAND_UM: u16 = 40;
+/// Non-RT release hysteresis in micrometers (`0.03 * 4000 µm = 120 µm`).
+const NON_RT_HYSTERESIS_UM: u16 = 120;
+
+/// Turns any per-key [`AnalogKeySample`] stream (Wooting V1/V2, Keychron HE, or Razer Analog) into
+/// crisp digital press/release edges using exact integer-micrometer [`SwitchTuning`] math.
 #[derive(Debug, Clone)]
 pub struct AnalogSwitchTracker {
     tuning: SwitchTuning,
-    keys: BTreeMap<u16, KeyRtState>,
+    keys: BTreeMap<u16, KeyRtEntry>,
+    frame_gen: u32,
+    scratch_present: Vec<(u16, u16)>,
 }
 
 impl AnalogSwitchTracker {
@@ -440,104 +454,156 @@ impl AnalogSwitchTracker {
         Self {
             tuning,
             keys: BTreeMap::new(),
+            frame_gen: 0,
+            scratch_present: Vec::new(),
         }
     }
 
     pub fn reset(&mut self) {
         self.keys.clear();
+        self.scratch_present.clear();
     }
 
     /// Feed a full frame of currently-depressed analog samples (keys absent from `samples` are
     /// treated as resting at `0.0`).
     pub fn update(&mut self, samples: &[AnalogKeySample]) -> Vec<AnalogEdgeEvent> {
-        let act = f32::from(self.tuning.actuation_um.unwrap_or(1500).clamp(100, STANDARD_SWITCH_TRAVEL_UM))
-            / f32::from(STANDARD_SWITCH_TRAVEL_UM);
-        let rt_press = self
+        let mut events = Vec::new();
+        self.update_into(samples, &mut events);
+        events
+    }
+
+    /// Zero-scratch-allocation variant of [`Self::update`] appending edges into `events`.
+    pub fn update_into(&mut self, samples: &[AnalogKeySample], events: &mut Vec<AnalogEdgeEvent>) {
+        let act_um = self
+            .tuning
+            .actuation_um
+            .unwrap_or(1500)
+            .clamp(100, STANDARD_SWITCH_TRAVEL_UM);
+        let rt_press_um = self
             .tuning
             .rapid_trigger_press_um
             .filter(|&v| v > 0)
-            .map(|v| f32::from(v.min(STANDARD_SWITCH_TRAVEL_UM)) / f32::from(STANDARD_SWITCH_TRAVEL_UM));
-        let rt_release = self
+            .map(|v| v.min(STANDARD_SWITCH_TRAVEL_UM));
+        let rt_release_um = self
             .tuning
             .rapid_trigger_release_um
             .filter(|&v| v > 0)
-            .map(|v| f32::from(v.min(STANDARD_SWITCH_TRAVEL_UM)) / f32::from(STANDARD_SWITCH_TRAVEL_UM));
+            .map(|v| v.min(STANDARD_SWITCH_TRAVEL_UM));
 
         const MAX_TRACKED_KEYS: usize = 512;
-        let mut present: BTreeMap<u16, f32> = BTreeMap::new();
+        self.frame_gen = self.frame_gen.wrapping_add(1);
+        if self.frame_gen == 0 {
+            for entry in self.keys.values_mut() {
+                entry.seen_gen = 0;
+            }
+            self.frame_gen = 1;
+        }
+        let gen = self.frame_gen;
+
+        // Pass 1: fold duplicate scancodes in `samples` without allocating a per-frame BTreeMap.
+        self.scratch_present.clear();
         for s in samples {
             let t = if s.travel.is_finite() {
                 s.travel.clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            if let Some(prev) = present.get_mut(&s.scancode) {
-                *prev = prev.max(t);
-            } else if present.len() < MAX_TRACKED_KEYS || self.keys.contains_key(&s.scancode) {
-                present.insert(s.scancode, t);
-            }
-        }
-
-        let mut events = Vec::new();
-        let mut all_codes: Vec<u16> = self.keys.keys().copied().collect();
-        for &code in present.keys() {
-            if !self.keys.contains_key(&code) && all_codes.len() < MAX_TRACKED_KEYS {
-                all_codes.push(code);
-            }
-        }
-
-        for code in all_codes {
-            let travel = present.get(&code).copied().unwrap_or(0.0);
-            let st = self.keys.entry(code).or_default();
-            let was_pressed = st.pressed;
-
-            if !st.pressed {
-                if travel <= 0.01 {
-                    st.armed_rt = false;
-                    st.trough = travel;
-                } else if travel < st.trough {
-                    st.trough = travel;
-                }
-                let triggered = if let Some(rtp) = rt_press {
-                    travel >= act || (st.armed_rt && travel - st.trough >= rtp)
+            let travel_um = (t * f32::from(STANDARD_SWITCH_TRAVEL_UM)).round() as u16;
+            if let Some(entry) = self.keys.get_mut(&s.scancode) {
+                if entry.seen_gen == gen {
+                    entry.frame_max_um = entry.frame_max_um.max(travel_um);
                 } else {
-                    travel >= act
-                };
-                if triggered {
-                    st.pressed = true;
-                    st.armed_rt = true;
-                    st.peak = travel;
+                    entry.seen_gen = gen;
+                    entry.frame_max_um = travel_um;
                 }
+            } else if travel_um >= act_um {
+                // Only newly actuated keys can transition out of Rest.
+                if let Some(slot) = self.scratch_present.iter_mut().find(|(c, _)| *c == s.scancode) {
+                    slot.1 = slot.1.max(travel_um);
+                } else if self.keys.len() + self.scratch_present.len() < MAX_TRACKED_KEYS {
+                    self.scratch_present.push((s.scancode, travel_um));
+                }
+            }
+        }
+
+        // Pass 2: advance all currently tracked keys in-place and drop keys returning to Rest.
+        self.keys.retain(|&code, entry| {
+            let travel_um = if entry.seen_gen == gen {
+                entry.frame_max_um
             } else {
-                if travel > st.peak {
-                    st.peak = travel;
-                }
-                let released = if let Some(rtr) = rt_release {
-                    travel <= 0.01 || st.peak - travel >= rtr
-                } else {
-                    travel < (act - 0.03).max(0.01)
-                };
-                if released {
-                    st.pressed = false;
-                    if travel <= 0.01 {
-                        st.armed_rt = false;
+                0
+            };
+            match entry.phase {
+                KeyRtPhase::Pressed { mut peak_um } => {
+                    if travel_um > peak_um {
+                        peak_um = travel_um;
                     }
-                    st.trough = travel;
+                    let released = if let Some(rtr) = rt_release_um {
+                        travel_um <= REST_DEADBAND_UM || peak_um.saturating_sub(travel_um) >= rtr
+                    } else {
+                        let floor = act_um.saturating_sub(NON_RT_HYSTERESIS_UM).max(REST_DEADBAND_UM);
+                        travel_um < floor
+                    };
+                    if released {
+                        events.push(AnalogEdgeEvent {
+                            scancode: code,
+                            pressed: false,
+                        });
+                        if travel_um <= REST_DEADBAND_UM {
+                            return false;
+                        }
+                        entry.phase = KeyRtPhase::ReleasedRtArmed {
+                            trough_um: travel_um,
+                        };
+                    } else {
+                        entry.phase = KeyRtPhase::Pressed { peak_um };
+                    }
+                    true
+                }
+                KeyRtPhase::ReleasedRtArmed { mut trough_um } => {
+                    if travel_um <= REST_DEADBAND_UM {
+                        return false;
+                    }
+                    if travel_um < trough_um {
+                        trough_um = travel_um;
+                    }
+                    let triggered = if let Some(rtp) = rt_press_um {
+                        travel_um >= act_um || travel_um.saturating_sub(trough_um) >= rtp
+                    } else {
+                        travel_um >= act_um
+                    };
+                    if triggered {
+                        entry.phase = KeyRtPhase::Pressed { peak_um: travel_um };
+                        events.push(AnalogEdgeEvent {
+                            scancode: code,
+                            pressed: true,
+                        });
+                    } else {
+                        entry.phase = KeyRtPhase::ReleasedRtArmed { trough_um };
+                    }
+                    true
                 }
             }
+        });
 
-            if st.pressed != was_pressed {
+        // Pass 3: admit newly actuated keys in deterministic scancode order.
+        if !self.scratch_present.is_empty() {
+            self.scratch_present.sort_unstable_by_key(|&(code, _)| code);
+            for &(code, travel_um) in &self.scratch_present {
+                self.keys.insert(
+                    code,
+                    KeyRtEntry {
+                        phase: KeyRtPhase::Pressed { peak_um: travel_um },
+                        seen_gen: gen,
+                        frame_max_um: travel_um,
+                    },
+                );
                 events.push(AnalogEdgeEvent {
                     scancode: code,
-                    pressed: st.pressed,
+                    pressed: true,
                 });
             }
-            if !st.pressed && travel <= 0.01 {
-                self.keys.remove(&code);
-            }
         }
-
-        events
     }
 }
 
@@ -585,7 +651,10 @@ fn keychron_exchange(t: &dyn Transport, payload: &[u8; 32], expected_cmd: u8) ->
         let mut buf = [0u8; RAW_HID_WIRE_LEN];
         let n = match t.read_input(&mut buf, KEYCHRON_READ_WINDOW_MS) {
             Ok(n) if n <= RAW_HID_WIRE_LEN => n,
-            Ok(_) => continue,
+            Ok(_) => {
+                foreign += 1;
+                continue;
+            }
             Err(_) => {
                 silent += 1;
                 continue;
@@ -776,5 +845,31 @@ mod tests {
         assert_eq!(rt.update(&sample(0.60)), vec![]); // deeper -> peak=0.60
         assert_eq!(rt.update(&sample(0.45)), vec![AnalogEdgeEvent { scancode: 0x04, pressed: false }]); // lifted 0.15 >= 0.10
         assert_eq!(rt.update(&sample(0.56)), vec![AnalogEdgeEvent { scancode: 0x04, pressed: true }]); // pressed +0.11 >= 0.10 mid-travel!
+    }
+
+    #[test]
+    fn rapid_trigger_exact_micrometer_lift_avoids_f32_rounding_miss() {
+        let mut tracker = AnalogSwitchTracker::new(SwitchTuning {
+            actuation_um: Some(1000),
+            rapid_trigger_press_um: Some(400),
+            rapid_trigger_release_um: Some(400),
+            socd: None,
+        });
+        // 0.30 * 4000 = 1200 um (actuates), then lift to 0.20 * 4000 = 800 um (exact 400 um lift).
+        // In f32, 0.30_f32 - 0.20_f32 == 0.099999994 < 0.10, which used to miss release.
+        let ev1 = tracker.update(&[AnalogKeySample {
+            scancode: 0x04,
+            matrix_pos: None,
+            travel: 0.30,
+            firmware_actuated: None,
+        }]);
+        assert_eq!(ev1, vec![AnalogEdgeEvent { scancode: 0x04, pressed: true }]);
+        let ev2 = tracker.update(&[AnalogKeySample {
+            scancode: 0x04,
+            matrix_pos: None,
+            travel: 0.20,
+            firmware_actuated: None,
+        }]);
+        assert_eq!(ev2, vec![AnalogEdgeEvent { scancode: 0x04, pressed: false }]);
     }
 }

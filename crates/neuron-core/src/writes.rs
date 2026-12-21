@@ -99,6 +99,9 @@ const NORMAL_MODE: u8 = 0x00;
 /// (dialect-routed), so a non-razer family can't be handed a razer-framed mode packet. This raw form
 /// is for the RAZER-EXPLICIT paths only (`ensure_custody`, the CLI `mode` verb).
 pub fn set_device_mode(d: &Device, mode: u8) -> Result<[u8; 80]> {
+    if writes_paused() {
+        bail!("device writes are paused");
+    }
     if refuses_mode_writes(&d.def) {
         bail!("{} never takes device-mode writes", d.def.name);
     }
@@ -522,6 +525,9 @@ pub fn set_dpi_stages(
     store: Store,
     cause: crate::dpi_origin::Cause,
 ) -> Result<()> {
+    if writes_paused() {
+        bail!("device writes are paused");
+    }
     // HARDWARE-PROVEN (Naga V2 Pro, 2026-06): SET 0x04/0x06 write + 0x04/0x86 read-back verified
     // live — wrote a 3-stage [400/800/1600] change and the user's real 2-stage [800/30000] back,
     // both round-tripped. Opcode is OpenRazer-confirmed (razer_chroma_misc_set_dpi_stages, PR#1138).
@@ -847,6 +853,9 @@ pub fn build_scroll_stages_payload(modes: &[u8], active_idx: u8, store: Store) -
 /// the record width or opcode is wrong — adjust [`build_scroll_stages_payload`] and re-verify. The
 /// `verify_getter` step here means a wrong layout returns an error rather than silently "working".
 pub fn set_scroll_stages(d: &Device, modes: &[u8], active_idx: u8, store: Store) -> Result<()> {
+    if writes_paused() {
+        bail!("device writes are paused");
+    }
     let payload = build_scroll_stages_payload(modes, active_idx, store)?;
     if !hyperscroll_write_enabled() {
         bail!(
@@ -892,6 +901,9 @@ pub fn build_scroll_stage_payload(stage: u8, store: Store) -> [u8; 2] {
 ///
 /// Read-back verified: the `0x15/0x80` getter on the same plane must report `stage`, or this errors.
 pub fn set_scroll_stage(d: &Device, stage: u8, store: Store) -> Result<()> {
+    if writes_paused() {
+        bail!("device writes are paused");
+    }
     let payload = build_scroll_stage_payload(stage, store);
     ensure_custody(d);
     d.exec_dynamic(
@@ -1015,6 +1027,9 @@ pub fn build_idle_payload(secs: u32) -> Vec<u8> {
 /// and confirms the big-endian seconds echo back, so a regression errors rather than silently
 /// "working".
 pub fn set_idle_secs(d: &Device, secs: u32) -> Result<()> {
+    if writes_paused() {
+        bail!("device writes are paused");
+    }
     let payload = build_idle_payload(secs);
     if !idle_write_enabled() {
         bail!(idle_write_disabled_message());
@@ -1106,6 +1121,9 @@ pub fn build_in_game_polling_payload(hz: u32) -> Vec<u8> {
 /// HARDWARE-VERIFY: on a `HyperPolling` dongle (PID 0x00B3) / Viper-8K-class mouse, set
 /// `NEURON_INGAME_POLL_WRITE=1`, write a hi-res rate, re-read 0x00/0xC0 and confirm the bitmask echo.
 pub fn set_in_game_polling(d: &Device, wired_hz: u32, _dongle_hz: u32) -> Result<()> {
+    if writes_paused() {
+        bail!("device writes are paused");
+    }
     let payload = build_in_game_polling_payload(wired_hz);
     if !ingame_poll_write_enabled() {
         bail!(ingame_poll_write_disabled_message());
@@ -1606,8 +1624,11 @@ pub fn lighting_state_at(d: &Device, def: &DeviceDef, tx: u8) -> Option<Lighting
         .or_else(|_| d.exec_dynamic_tx(def.transaction_id, cmd.class, cmd.id, cmd.size, &cmd.args))
         .ok()?;
     Some(match cmd.class {
-        0x0F => LightingState::Effect(got[2]),
+        0x0F => LightingState::Effect(*got.get(2)?),
         _ => {
+            if got.is_empty() {
+                return None;
+            }
             let size = (cmd.size as usize).clamp(1, got.len());
             LightingState::Lit(got[..size].iter().any(|&b| b != 0))
         }
@@ -1627,8 +1648,8 @@ pub enum LightingState {
 /// tx cohort: custody taken at the wrong tx is acknowledged and ignored. Returns the mode read, if
 /// any.
 pub fn ensure_custody_at(d: &Device, tx: u8) -> Option<u8> {
-    let prior = d.exec_dynamic_tx(tx, CLASS_DEVICE_MODE, ID_DEVICE_MODE_GET, 0x02, &[]).ok().map(|a| a[0]);
-    if refuses_mode_writes(&d.def) {
+    let prior = d.exec_dynamic_tx(tx, CLASS_DEVICE_MODE, ID_DEVICE_MODE_GET, 0x02, &[]).ok().and_then(|a| a.first().copied());
+    if writes_paused() || refuses_mode_writes(&d.def) {
         return prior;
     }
     let want = match d.def.custody() {

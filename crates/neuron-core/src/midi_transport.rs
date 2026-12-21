@@ -152,7 +152,7 @@ impl RawMidiPort {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
             .open(path)?;
         Ok(Self {
             file,
@@ -177,7 +177,7 @@ impl RawMidiPort {
                 }
                 Ok(n) => {
                     total_read += n;
-                    out.extend(self.parser.push_bytes(&buf[..n]));
+                    self.parser.push_bytes_into(&buf[..n], &mut out);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,

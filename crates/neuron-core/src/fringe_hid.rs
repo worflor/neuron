@@ -507,7 +507,8 @@ impl HidSensorTracker {
                         }
                     }
                     Some(AmbientBand::Dim) => {
-                        if lux < (self.cfg.dark_lux - h).max(0.0) {
+                        let dark_enter = (self.cfg.dark_lux - h).max(0.0);
+                        if lux < dark_enter || (dark_enter == 0.0 && lux == 0.0) {
                             AmbientBand::Dark
                         } else if lux >= self.cfg.bright_lux + h {
                             AmbientBand::Bright
@@ -516,7 +517,8 @@ impl HidSensorTracker {
                         }
                     }
                     Some(AmbientBand::Bright) => {
-                        if lux < (self.cfg.dark_lux - h).max(0.0) {
+                        let dark_enter = (self.cfg.dark_lux - h).max(0.0);
+                        if lux < dark_enter || (dark_enter == 0.0 && lux == 0.0) {
                             AmbientBand::Dark
                         } else if lux < (self.cfg.bright_lux - h).max(0.0) {
                             AmbientBand::Dim
@@ -767,5 +769,22 @@ mod tests {
         };
         assert!(lux > 0.0, "unsigned 32-bit illuminance must not sign-extend: {lux}");
         assert!((lux - (f64::from(val) * 0.01)).abs() < 1.0);
+    }
+
+    #[test]
+    fn hid_sensor_dark_band_reachable_when_dark_lux_is_zero() {
+        let mut tracker = HidSensorTracker::new(HidSensorConfig {
+            dark_lux: 0.0,
+            bright_lux: 100.0,
+            hysteresis_lux: 5.0,
+        });
+        assert_eq!(
+            tracker.update(HidSensorReading::IlluminanceLux(50.0)),
+            Some(HidSensorEdge::AmbientBand(AmbientBand::Dim))
+        );
+        assert_eq!(
+            tracker.update(HidSensorReading::IlluminanceLux(0.0)),
+            Some(HidSensorEdge::AmbientBand(AmbientBand::Dark))
+        );
     }
 }

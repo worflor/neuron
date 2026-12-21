@@ -199,10 +199,9 @@ pub struct PhysicalUnitResolver;
 
 impl PhysicalUnitResolver {
     /// Derive the strongest stable canonical key for `link`:
-    /// 1. Non-placeholder `serial` (`serial:<lower>`)
+    /// 1. Non-placeholder normalized `serial` (`serial:<compact>`)
     /// 2. Normalized Bluetooth MAC (`bt:<aa:bb:cc:dd:ee:ff>`)
-    /// 3. BLE DIS `pnp_id` (`pnp:<vid>:<pid>:<ver>`)
-    /// 4. Fallback `os_unit_key` (`os:<key>`)
+    /// 3. Fallback `os_unit_key` (`os:<key>`)
     #[must_use]
     pub fn canonical_key(link: &TransportLink) -> String {
         if let Some(serial) = link.serial.as_deref().and_then(normalize_serial) {
@@ -216,17 +215,101 @@ impl PhysicalUnitResolver {
         format!("os:{}", link.os_unit_key)
     }
 
-    /// Group all active `links` by canonical physical identity and elect the highest-priority
-    /// active control link per device (`WiredUsb > ProprietaryDongle > Bluetooth`).
+    /// Group all active `links` into transitive physical-device equivalence classes (joining links
+    /// that share a normalized `serial` or `bt_mac`, or identical `os_unit_key` when neither is
+    /// present) and elect the highest-priority active control link per device
+    /// (`WiredUsb > ProprietaryDongle > Bluetooth`).
     #[must_use]
     pub fn resolve(links: &[TransportLink]) -> Vec<ResolvedUnit> {
-        let mut groups: BTreeMap<String, Vec<TransportLink>> = BTreeMap::new();
-        for link in links {
-            groups
-                .entry(Self::canonical_key(link))
-                .or_default()
-                .push(link.clone());
+        if links.is_empty() {
+            return Vec::new();
         }
+        // Union-find over `0..links.len()` so A~C and C~B always yields A~B regardless of order.
+        let mut parent: Vec<usize> = (0..links.len()).collect();
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        fn union(parent: &mut [usize], a: usize, b: usize) {
+            let ra = find(parent, a);
+            let rb = find(parent, b);
+            if ra != rb {
+                parent[rb] = ra;
+            }
+        }
+
+        let mut by_serial: BTreeMap<String, usize> = BTreeMap::new();
+        let mut by_mac: BTreeMap<String, usize> = BTreeMap::new();
+        let mut by_os: BTreeMap<&str, usize> = BTreeMap::new();
+
+        for (i, link) in links.iter().enumerate() {
+            let serial = link.serial.as_deref().and_then(normalize_serial);
+            let mac = link.bt_mac.as_deref().and_then(normalize_mac);
+            let mut has_strong = false;
+            if let Some(s) = serial {
+                has_strong = true;
+                if let Some(&prev) = by_serial.get(&s) {
+                    union(&mut parent, prev, i);
+                } else {
+                    by_serial.insert(s, i);
+                }
+            }
+            if let Some(m) = mac {
+                has_strong = true;
+                if let Some(&prev) = by_mac.get(&m) {
+                    union(&mut parent, prev, i);
+                } else {
+                    by_mac.insert(m, i);
+                }
+            }
+            if !has_strong {
+                if let Some(&prev) = by_os.get(link.os_unit_key.as_str()) {
+                    union(&mut parent, prev, i);
+                } else {
+                    by_os.insert(link.os_unit_key.as_str(), i);
+                }
+            }
+        }
+
+        let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for i in 0..links.len() {
+            let root = find(&mut parent, i);
+            components.entry(root).or_default().push(i);
+        }
+
+        // Elect one deterministic canonical key per component: strongest tier (`serial:` < `bt:` < `os:`),
+        // then lexicographic order.
+        let mut groups: BTreeMap<String, Vec<TransportLink>> = BTreeMap::new();
+        for idxs in components.into_values() {
+            let best_serial = idxs
+                .iter()
+                .filter_map(|&i| links[i].serial.as_deref().and_then(normalize_serial))
+                .min();
+            let best_mac = idxs
+                .iter()
+                .filter_map(|&i| links[i].bt_mac.as_deref().and_then(normalize_mac))
+                .min();
+            let canonical_key = if let Some(s) = best_serial {
+                format!("serial:{s}")
+            } else if let Some(m) = best_mac {
+                format!("bt:{m}")
+            } else {
+                let best_os = idxs
+                    .iter()
+                    .map(|&i| links[i].os_unit_key.as_str())
+                    .min()
+                    .unwrap_or("");
+                format!("os:{best_os}")
+            };
+            let members = groups.entry(canonical_key).or_default();
+            for i in idxs {
+                members.push(links[i].clone());
+            }
+        }
+
         let mut out = Vec::with_capacity(groups.len());
         for (canonical_key, mut members) in groups {
             members.sort_by(|a, b| {
@@ -245,7 +328,7 @@ impl PhysicalUnitResolver {
     }
 }
 
-fn normalize_serial(raw: &str) -> Option<String> {
+pub(crate) fn normalize_serial(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.len() < 4 {
         return None;
@@ -261,20 +344,21 @@ fn normalize_serial(raw: &str) -> Option<String> {
     let first = compact.as_bytes()[0];
     if compact.bytes().all(|b| b == first)
         || matches!(
-            lower.as_str(),
+            compact.as_str(),
             "none"
                 | "null"
                 | "n/a"
                 | "na"
                 | "default"
-                | "default string"
+                | "defaultstring"
                 | "unknown"
                 | "invalid"
                 | "placeholder"
-                | "not specified"
-                | "not applicable"
-                | "to be filled by o.e.m."
-                | "to be filled"
+                | "notspecified"
+                | "notapplicable"
+                | "tobefilledbyo.e.m."
+                | "tobefilledbyoem"
+                | "tobefilled"
                 | "12345678"
                 | "123456789"
                 | "0123456789"
@@ -284,7 +368,7 @@ fn normalize_serial(raw: &str) -> Option<String> {
     {
         return None;
     }
-    Some(lower)
+    Some(compact)
 }
 
 fn normalize_mac(raw: &str) -> Option<String> {
@@ -579,7 +663,7 @@ mod tests {
 
         let units = PhysicalUnitResolver::resolve(&[bt.clone(), dongle.clone(), wired.clone(), bt_second]);
         assert_eq!(units.len(), 2);
-        let alpha = units.iter().find(|u| u.canonical_key == "serial:rz-2026-alpha").unwrap();
+        let alpha = units.iter().find(|u| u.canonical_key == "serial:rz2026alpha").unwrap();
         assert_eq!(alpha.active_link.kind, TransportLinkKind::WiredUsb);
         assert_eq!(alpha.standby_links.len(), 2);
         assert_eq!(alpha.standby_links[0].kind, TransportLinkKind::ProprietaryDongle);
@@ -588,5 +672,51 @@ mod tests {
         // Unplug Wired -> Dongle seamlessly becomes active!
         let unplugged = PhysicalUnitResolver::resolve(&[bt, dongle]);
         assert_eq!(unplugged[0].active_link.kind, TransportLinkKind::ProprietaryDongle);
+    }
+
+    #[test]
+    fn resolver_is_transitive_and_canonicalizes_serial_separators() {
+        let a = TransportLink {
+            kind: TransportLinkKind::WiredUsb,
+            vid: 0x1532,
+            pid: 0x00B3,
+            os_unit_key: "usb:1".into(),
+            serial: Some("RZ-2026-ALPHA".into()),
+            bt_mac: None,
+            pnp_id: None,
+            os_battery: None,
+        };
+        let b = TransportLink {
+            kind: TransportLinkKind::Bluetooth,
+            vid: 0x1532,
+            pid: 0x00B3,
+            os_unit_key: "bt:2".into(),
+            serial: None,
+            bt_mac: Some("AA:BB:CC:DD:EE:FF".into()),
+            pnp_id: None,
+            os_battery: Some(BatteryInfo {
+                percent: 82,
+                charging: false,
+                voltage_mv: None,
+                source: "bluez",
+            }),
+        };
+        let c = TransportLink {
+            kind: TransportLinkKind::ProprietaryDongle,
+            vid: 0x1532,
+            pid: 0x00B3,
+            os_unit_key: "dongle:3".into(),
+            serial: Some("rz2026alpha".into()),
+            bt_mac: Some("aabbccddeeff".into()),
+            pnp_id: None,
+            os_battery: None,
+        };
+        let units = PhysicalUnitResolver::resolve(&[a, b, c]);
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].canonical_key, "serial:rz2026alpha");
+        assert_eq!(units[0].active_link.kind, TransportLinkKind::WiredUsb);
+        assert_eq!(units[0].standby_links.len(), 2);
+        // Placeholder serial with separators must be rejected.
+        assert_eq!(normalize_serial("1234-5678"), None);
     }
 }

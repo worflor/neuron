@@ -106,7 +106,7 @@ impl OpenTrackTriggerConfig {
             self.smoothing_alpha.is_finite()
                 && self.smoothing_alpha >= 1e-6
                 && self.smoothing_alpha <= 1.0,
-            "smoothing_alpha must be finite and in (0.0, 1.0]"
+            "smoothing_alpha must be finite and in [1e-6, 1.0]"
         );
         ensure!(
             self.lean_in_enter_z.is_finite() && self.lean_in_exit_z.is_finite(),
@@ -114,7 +114,7 @@ impl OpenTrackTriggerConfig {
         );
         ensure!(
             self.lean_in_enter_z < self.lean_in_exit_z,
-            "inverted lean-in hysteresis: enter ({}) > exit ({})",
+            "invalid lean-in hysteresis: require enter ({}) < exit ({})",
             self.lean_in_enter_z,
             self.lean_in_exit_z
         );
@@ -124,7 +124,7 @@ impl OpenTrackTriggerConfig {
         );
         ensure!(
             self.gaze_away_exit_yaw >= 0.0 && self.gaze_away_exit_yaw < self.gaze_away_enter_yaw,
-            "invalid gaze-away hysteresis: require 0 <= exit ({}) <= enter ({})",
+            "invalid gaze-away hysteresis: require 0 <= exit ({}) < enter ({})",
             self.gaze_away_exit_yaw,
             self.gaze_away_enter_yaw
         );
@@ -177,7 +177,7 @@ impl OpenTrackTracker {
                 x_cm: lerp_safe(prev.x_cm, raw.x_cm, alpha),
                 y_cm: lerp_safe(prev.y_cm, raw.y_cm, alpha),
                 z_cm: lerp_safe(prev.z_cm, raw.z_cm, alpha),
-                yaw_deg: lerp_safe(prev.yaw_deg, raw.yaw_deg, alpha),
+                yaw_deg: lerp_angle_deg(prev.yaw_deg, raw.yaw_deg, alpha),
                 pitch_deg: lerp_safe(prev.pitch_deg, raw.pitch_deg, alpha),
                 roll_deg: lerp_safe(prev.roll_deg, raw.roll_deg, alpha),
             },
@@ -221,11 +221,35 @@ pub fn bind_listener(addr: SocketAddr) -> Result<UdpSocket> {
 /// `b - a` when `a = -1e308` and `b = +1e308`, and guards against non-finite outputs.
 #[inline]
 fn lerp_safe(a: f64, b: f64, alpha: f64) -> f64 {
+    if a == b {
+        return a;
+    }
     let out = a * (1.0 - alpha) + b * alpha;
     if out.is_finite() {
         out
     } else {
         b
+    }
+}
+
+/// Shortest-arc angular EMA in degrees, keeping the result wrapped to `[-180, 180]` so crossing
+/// the back-angle seam (`+179° -> -179°`) never sweeps through `0°` and fires false gaze events.
+#[inline]
+fn lerp_angle_deg(a: f64, b: f64, alpha: f64) -> f64 {
+    if a == b {
+        return a;
+    }
+    let delta = (b - a).rem_euclid(360.0);
+    let shortest = if delta > 180.0 { delta - 360.0 } else { delta };
+    let out = a + shortest * alpha;
+    if !out.is_finite() {
+        return b;
+    }
+    let wrapped = (out + 180.0).rem_euclid(360.0) - 180.0;
+    if wrapped == -180.0 && out > 0.0 {
+        180.0
+    } else {
+        wrapped
     }
 }
 
@@ -318,5 +342,28 @@ mod tests {
         let (n, _) = rx.recv_from(&mut buf)?;
         assert_eq!(OpenTrackPose::decode(&buf[..n]), Some(pose));
         Ok(())
+    }
+
+    #[test]
+    fn yaw_ema_unwraps_across_180_degree_seam_without_false_gaze_exit() {
+        let mut tracker = OpenTrackTracker::try_new(OpenTrackTriggerConfig {
+            smoothing_alpha: 0.5,
+            lean_in_enter_z: -10.0,
+            lean_in_exit_z: -5.0,
+            gaze_away_enter_yaw: 45.0,
+            gaze_away_exit_yaw: 25.0,
+        })
+        .expect("valid config");
+        let pkt = |yaw: f64| {
+            let mut b = [0u8; 48];
+            b[24..32].copy_from_slice(&yaw.to_le_bytes());
+            b
+        };
+        let ev1 = tracker.apply_packet(&pkt(175.0)).expect("valid packet");
+        assert_eq!(ev1, vec![OpenTrackEvent::GazeAwayEntered]);
+        // Crossing +175 -> -175 is a 10-degree turn across the back seam, NOT through 0 degrees.
+        let ev2 = tracker.apply_packet(&pkt(-175.0)).expect("valid packet");
+        assert!(ev2.is_empty(), "must not emit false GazeAwayExited across ±180 seam: {ev2:?}");
+        assert!(tracker.current_pose().expect("pose").yaw_deg.abs() >= 170.0);
     }
 }

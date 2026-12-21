@@ -10,6 +10,7 @@
 //! Launchpad X 8×8 RGB SysEx grids) so a single rendered shader canvas paints an entire mixed
 //! desk coherently without one failing sink blocking the others.
 
+use std::borrow::Cow;
 use std::net::UdpSocket;
 
 use anyhow::Result;
@@ -25,7 +26,7 @@ use crate::registry::CanonicalPid;
 use crate::status_beacon::StatusBeaconBackend;
 use crate::universal_bridge::{mean_rgb, project_to_triggers, UniversalInputEvent};
 use crate::wled::WledBackend;
-use crate::zone_resample::resample_canvas_to_zone;
+use crate::zone_resample::resample_canvas_to_zone_into;
 
 /// Callback transmitting one raw MIDI SysEx frame to a Launchpad X matrix.
 pub type SysExWriter = Box<dyn FnMut(&[u8]) -> Result<()>>;
@@ -52,25 +53,32 @@ pub enum DeskLightingSink {
 }
 
 impl DeskLightingSink {
-    /// Physical [`ZoneGeometry`] of this sink for spatial canvas resampling.
+    /// Physical [`ZoneGeometry`] of this sink, borrowing without cloning for `Spatial3D` sinks.
     #[must_use]
-    pub fn geometry(&self) -> ZoneGeometry {
+    pub fn geometry_ref(&self) -> Cow<'_, ZoneGeometry> {
         match self {
-            Self::Wled { backend, .. } => backend.geometry.clone(),
-            Self::ArtNet { backend, .. } => backend.geometry.clone(),
-            Self::StatusBeacon(b) => match b.kind {
+            Self::Wled { backend, .. } => Cow::Borrowed(&backend.geometry),
+            Self::ArtNet { backend, .. } => Cow::Borrowed(&backend.geometry),
+            Self::StatusBeacon(b) => Cow::Owned(match b.kind {
                 crate::status_beacon::BeaconKind::Blink1 => ZoneGeometry::Linear { count: 2 },
                 crate::status_beacon::BeaconKind::LuxaforFlag => ZoneGeometry::Linear { count: 6 },
                 crate::status_beacon::BeaconKind::KuandoBusylight => ZoneGeometry::Single,
-            },
-            Self::DualSense(_) => ZoneGeometry::Single,
-            Self::Razer(dev) => dev
-                .def
-                .lighting
-                .as_ref()
-                .map_or(ZoneGeometry::Single, crate::lighting::LightingDef::zone_geometry),
-            Self::LaunchpadX { .. } => ZoneGeometry::Matrix { rows: 8, cols: 8 },
+            }),
+            Self::DualSense(_) => Cow::Owned(ZoneGeometry::Single),
+            Self::Razer(dev) => Cow::Owned(
+                dev.def
+                    .lighting
+                    .as_ref()
+                    .map_or(ZoneGeometry::Single, crate::lighting::LightingDef::zone_geometry),
+            ),
+            Self::LaunchpadX { .. } => Cow::Owned(ZoneGeometry::Matrix { rows: 8, cols: 8 }),
         }
+    }
+
+    /// Physical [`ZoneGeometry`] of this sink for spatial canvas resampling.
+    #[must_use]
+    pub fn geometry(&self) -> ZoneGeometry {
+        self.geometry_ref().into_owned()
     }
 
     #[must_use]
@@ -150,6 +158,7 @@ pub struct PaintReport {
 pub struct UniversalRuntime {
     pub engine: Engine,
     pub sinks: Vec<DeskLightingSink>,
+    scratch_pixels: Vec<[u8; 3]>,
 }
 
 impl UniversalRuntime {
@@ -158,6 +167,7 @@ impl UniversalRuntime {
         Self {
             engine,
             sinks: Vec::new(),
+            scratch_pixels: Vec::new(),
         }
     }
 
@@ -199,12 +209,14 @@ impl UniversalRuntime {
             return report;
         }
         for sink in &mut self.sinks {
-            let geom = sink.geometry();
-            let resampled = resample_canvas_to_zone(src, src_rows, src_cols, &geom);
-            if resampled.is_empty() {
+            {
+                let geom = sink.geometry_ref();
+                resample_canvas_to_zone_into(src, src_rows, src_cols, &geom, &mut self.scratch_pixels);
+            }
+            if self.scratch_pixels.is_empty() {
                 continue;
             }
-            match sink.push_resampled(&resampled) {
+            match sink.push_resampled(&self.scratch_pixels) {
                 Ok(()) => report.succeeded += 1,
                 Err(e) => report.failed.push((sink.label().to_string(), e.to_string())),
             }

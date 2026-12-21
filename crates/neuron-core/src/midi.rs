@@ -55,14 +55,19 @@ impl MidiStreamParser {
         self.sysex_buf.clear();
     }
 
-    /// Feed a slice of raw MIDI bytes and return all completed messages in order.
-    pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<MidiMessage> {
-        let mut out = Vec::new();
+    /// Feed a slice of raw MIDI bytes and append completed messages into `out`.
+    pub fn push_bytes_into(&mut self, bytes: &[u8], out: &mut Vec<MidiMessage>) {
         for &b in bytes {
             if let Some(msg) = self.push_byte(b) {
                 out.push(msg);
             }
         }
+    }
+
+    /// Feed a slice of raw MIDI bytes and return all completed messages in order.
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<MidiMessage> {
+        let mut out = Vec::new();
+        self.push_bytes_into(bytes, &mut out);
         out
     }
 

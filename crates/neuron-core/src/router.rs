@@ -578,52 +578,6 @@ impl CapabilityBackend for RazerBackend {
     }
 }
 
-/// Boxed `CapabilityBackend` wrapper so `FallbackBatteryBackend<Box<dyn CapabilityBackend>>`
-/// composes over any dynamic backend without monomorphization explosion.
-struct BoxedBackend(Box<dyn CapabilityBackend>);
-
-impl CapabilityBackend for BoxedBackend {
-    fn describe(&self) -> HardwareDescriptor {
-        self.0.describe()
-    }
-    fn read_battery(&self) -> Option<BatteryInfo> {
-        self.0.read_battery()
-    }
-    fn read_dpi(&self) -> Option<DpiInfo> {
-        self.0.read_dpi()
-    }
-    fn write_dpi(&self, x: u16, y: u16) -> Result<DpiInfo> {
-        self.0.write_dpi(x, y)
-    }
-    fn read_polling_hz(&self) -> Option<u16> {
-        self.0.read_polling_hz()
-    }
-    fn write_polling_hz(&self, hz: u16) -> Result<u16> {
-        self.0.write_polling_hz(hz)
-    }
-    fn read_brightness_percent(&self) -> Option<u8> {
-        self.0.read_brightness_percent()
-    }
-    fn write_brightness_percent(&self, percent: u8) -> Result<u8> {
-        self.0.write_brightness_percent(percent)
-    }
-    fn read_idle_timeout_secs(&self) -> Option<u16> {
-        self.0.read_idle_timeout_secs()
-    }
-    fn read_game_mode(&self) -> Option<bool> {
-        self.0.read_game_mode()
-    }
-    fn write_game_mode(&self, on: bool) -> Result<bool> {
-        self.0.write_game_mode(on)
-    }
-    fn read_switch_tuning(&self) -> Option<crate::facet::SwitchTuning> {
-        self.0.read_switch_tuning()
-    }
-    fn write_switch_tuning(&self, tuning: crate::facet::SwitchTuning) -> Result<crate::facet::SwitchTuning> {
-        self.0.write_switch_tuning(tuning)
-    }
-}
-
 /// Select the best OS/BLE fallback battery reading across a resolved physical unit:
 /// active link first, then any standby link (e.g., dual-mode mouse plugged into USB/dongle
 /// while BlueZ/sysfs still reports battery on its Bluetooth link).
@@ -642,7 +596,7 @@ pub fn compose_with_os_battery(
     unit: &ResolvedUnit,
 ) -> Box<dyn CapabilityBackend> {
     Box::new(FallbackBatteryBackend {
-        inner: BoxedBackend(inner),
+        inner,
         fallback_battery: best_os_battery(unit),
     })
 }
@@ -691,7 +645,9 @@ fn wooting_collection_tiebreak(usage_page: u16) -> u8 {
     }
 }
 
-fn candidate_rank(c: &CandidateEndpoint) -> (u8, u8, u16, u16) {
+type CandidateRank = (u8, u8, u16, u16, u16, u16, u16);
+
+fn candidate_rank(c: &CandidateEndpoint) -> CandidateRank {
     let best_hint = classify_candidate(c)
         .into_iter()
         .map(DescriptorProbeHint::priority)
@@ -702,32 +658,31 @@ fn candidate_rank(c: &CandidateEndpoint) -> (u8, u8, u16, u16) {
         wooting_collection_tiebreak(c.usage_page),
         c.feature_len,
         c.output_len,
+        c.input_len,
+        c.usage_page,
+        c.usage,
     )
 }
 
-type EndpointGroupKey<'a> = (u8, &'a str, Option<&'a str>, Option<&'a str>);
+type EndpointGroupKey = (u8, String);
 
-fn endpoint_group_key(link: &TransportLink) -> EndpointGroupKey<'_> {
-    (
-        link.kind as u8,
-        link.os_unit_key.as_str(),
-        link.bt_mac.as_deref(),
-        link.serial.as_deref(),
-    )
+fn endpoint_group_key(link: &TransportLink) -> EndpointGroupKey {
+    (link.kind as u8, PhysicalUnitResolver::canonical_key(link))
 }
 
-fn index_best_candidates(candidates: &[CandidateEndpoint]) -> BTreeMap<EndpointGroupKey<'_>, usize> {
-    let mut by_key: BTreeMap<EndpointGroupKey<'_>, usize> = BTreeMap::new();
+fn index_best_candidates(candidates: &[CandidateEndpoint]) -> BTreeMap<EndpointGroupKey, usize> {
+    let mut by_key: BTreeMap<EndpointGroupKey, (usize, CandidateRank)> = BTreeMap::new();
     for (idx, c) in candidates.iter().enumerate() {
         let key = endpoint_group_key(&c.link);
+        let rank = candidate_rank(c);
         match by_key.get(&key) {
-            Some(&prev_idx) if candidate_rank(&candidates[prev_idx]) >= candidate_rank(c) => {}
+            Some(&(_, prev_rank)) if prev_rank >= rank => {}
             _ => {
-                by_key.insert(key, idx);
+                by_key.insert(key, (idx, rank));
             }
         }
     }
-    by_key
+    by_key.into_iter().map(|(k, (idx, _))| (k, idx)).collect()
 }
 
 fn collect_sibling_endpoints(

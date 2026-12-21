@@ -119,6 +119,9 @@ pub trait CapabilityBackend {
 
     /// Write polling rate in Hz and verify that the device reads back the requested rate.
     fn write_polling_verified(&self, hz: u16) -> Result<u16> {
+        if hz == 0 {
+            bail!("polling rate must be non-zero");
+        }
         let readback = self.write_polling_hz(hz)?;
         if readback != hz {
             bail!("polling rate read-back mismatch: requested {hz} Hz, hardware reported {readback} Hz");
@@ -201,9 +204,55 @@ pub struct FallbackBatteryBackend<B> {
     pub fallback_battery: Option<BatteryInfo>,
 }
 
+impl<T: CapabilityBackend + ?Sized> CapabilityBackend for Box<T> {
+    fn describe(&self) -> HardwareDescriptor {
+        (**self).describe()
+    }
+    fn read_battery(&self) -> Option<BatteryInfo> {
+        (**self).read_battery()
+    }
+    fn read_dpi(&self) -> Option<DpiInfo> {
+        (**self).read_dpi()
+    }
+    fn write_dpi(&self, x: u16, y: u16) -> Result<DpiInfo> {
+        (**self).write_dpi(x, y)
+    }
+    fn read_polling_hz(&self) -> Option<u16> {
+        (**self).read_polling_hz()
+    }
+    fn write_polling_hz(&self, hz: u16) -> Result<u16> {
+        (**self).write_polling_hz(hz)
+    }
+    fn read_brightness_percent(&self) -> Option<u8> {
+        (**self).read_brightness_percent()
+    }
+    fn write_brightness_percent(&self, percent: u8) -> Result<u8> {
+        (**self).write_brightness_percent(percent)
+    }
+    fn read_idle_timeout_secs(&self) -> Option<u16> {
+        (**self).read_idle_timeout_secs()
+    }
+    fn read_game_mode(&self) -> Option<bool> {
+        (**self).read_game_mode()
+    }
+    fn write_game_mode(&self, on: bool) -> Result<bool> {
+        (**self).write_game_mode(on)
+    }
+    fn read_switch_tuning(&self) -> Option<SwitchTuning> {
+        (**self).read_switch_tuning()
+    }
+    fn write_switch_tuning(&self, tuning: SwitchTuning) -> Result<SwitchTuning> {
+        (**self).write_switch_tuning(tuning)
+    }
+}
+
 impl<B: CapabilityBackend> CapabilityBackend for FallbackBatteryBackend<B> {
     fn describe(&self) -> HardwareDescriptor {
-        self.inner.describe()
+        let mut desc = self.inner.describe();
+        if self.fallback_battery.is_some() && !desc.capabilities.contains(&"battery") {
+            desc.capabilities.push("battery");
+        }
+        desc
     }
     fn read_battery(&self) -> Option<BatteryInfo> {
         self.inner.read_battery().or(self.fallback_battery)

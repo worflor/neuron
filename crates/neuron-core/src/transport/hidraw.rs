@@ -570,6 +570,9 @@ impl Transport for HidRaw {
     }
 
     fn set_feature(&self, buf: &[u8]) -> Result<()> {
+        if buf.len() > IOC_SIZEMASK as usize {
+            anyhow::bail!("HIDIOCSFEATURE buffer length {} exceeds 14-bit ioctl size limit", buf.len());
+        }
         let req = feature_ioctl(HIDIOCSFEATURE_NR, buf.len());
         let ret = retry_eintr(|| unsafe { libc::ioctl(self.fd, req as _, buf.as_ptr()) } as isize);
         if let Err(err) = ret {
@@ -579,6 +582,9 @@ impl Transport for HidRaw {
     }
 
     fn get_feature(&self, buf: &mut [u8]) -> Result<usize> {
+        if buf.len() > IOC_SIZEMASK as usize {
+            anyhow::bail!("HIDIOCGFEATURE buffer length {} exceeds 14-bit ioctl size limit", buf.len());
+        }
         let req = feature_ioctl(HIDIOCGFEATURE_NR, buf.len());
         let ret = match retry_eintr(|| unsafe { libc::ioctl(self.fd, req as _, buf.as_mut_ptr()) } as isize) {
             Ok(n) => n,
@@ -697,7 +703,7 @@ impl OsWireFlock {
         let fd = unsafe {
             libc::open(
                 cpath.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC,
+                libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
                 0o600,
             )
         };
