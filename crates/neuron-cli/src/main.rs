@@ -83,7 +83,7 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)] // parsed once per process; boxing every variant buys nothing
 enum Cmd {
-    /// Universal peripheral spine: discover HID/BLE/LAN devices and supported protocol families
+    /// Discover universal HID, MIDI, and LAN peripherals
     Universal {
         #[command(subcommand)]
         action: universal_cmd::UniversalCmd,
@@ -1014,7 +1014,7 @@ fn twin_cmd(action: TwinCmd) -> Result<()> {
 /// old spellings, the debug harnesses) stay reachable by name. A test keeps this table and the
 /// command tree in step.
 const HELP_GROUPS: &[(&str, &[&str])] = &[
-    ("Devices", &["list", "info", "battery", "adopt", "storage", "mode", "backup", "verify", "badge", "button", "compat"]),
+    ("Devices", &["list", "info", "battery", "adopt", "storage", "mode", "backup", "verify", "badge", "button", "compat", "universal"]),
     ("Feel", &["feel"]),
     ("Input", &["bind", "control", "action", "trigger", "cast", "gesture", "radial", "macro", "pocket", "run", "watch", "pads", "rumble", "audio", "twin"]),
     ("Lighting", &["lighting", "palette", "share"]),

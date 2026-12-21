@@ -42,7 +42,7 @@ pub fn build_artdmx_packet(
     dmx_data: &[u8],
 ) -> Result<Vec<u8>> {
     ensure!(
-        port_address >= 1 && port_address <= 0x7FFF,
+        (1..=0x7FFF).contains(&port_address),
         "Art-Net 4 Port-Address must be in 1..=32767 (got {port_address})"
     );
     ensure!(
@@ -93,7 +93,7 @@ pub fn build_artnet_rgb_packets(
     pixels: &[[u8; 3]],
 ) -> Result<Vec<Vec<u8>>> {
     ensure!(
-        start_port_address >= 1 && start_port_address <= 0x7FFF,
+        (1..=0x7FFF).contains(&start_port_address),
         "Art-Net 4 Port-Address must be in 1..=32767 (got {start_port_address})"
     );
     if pixels.is_empty() {
@@ -142,7 +142,7 @@ impl ArtNetBackend {
             ensure!(!v4.is_broadcast(), "Art-Net 4 ArtDmx forbids broadcast ({addr})");
         }
         ensure!(
-            start_port_address >= 1 && start_port_address <= 0x7FFF,
+            (1..=0x7FFF).contains(&start_port_address),
             "Art-Net 4 Port-Address must be in 1..=32767"
         );
         Ok(Self {

@@ -1699,41 +1699,41 @@ fn universal_session_reconciles_unplug_promotion_replug_and_standby_battery_refr
     let bt_73 = mk_link(TransportLinkKind::Bluetooth, "bt-1", Some(73));
 
     // 1. Initial plug: WiredUsb wins, standby BT supplies 91% battery
-    let d1 = session.reconcile(&[bt_91, dongle.clone(), usb.clone()], &opener);
+    let d1 = session.reconcile(&[bt_91, dongle.clone(), usb.clone()], opener);
     assert_eq!(d1.added, vec!["serial:sn-tri-mode"]);
     assert!(d1.promoted.is_empty() && d1.removed.is_empty());
     assert_eq!(opens.get(), 1);
     assert_eq!(session.read_battery("serial:sn-tri-mode").map(|b| b.percent), Some(91));
 
     // 2. Refresh standby battery (91 -> 73) with same active link: ZERO re-opens!
-    let d2 = session.reconcile(&[bt_73.clone(), dongle.clone(), usb.clone()], &opener);
+    let d2 = session.reconcile(&[bt_73.clone(), dongle.clone(), usb.clone()], opener);
     assert!(d2.added.is_empty() && d2.removed.is_empty() && d2.promoted.is_empty());
     assert_eq!(opens.get(), 1, "unchanged active link must not re-open hardware");
     assert_eq!(session.read_battery("serial:sn-tri-mode").map(|b| b.percent), Some(73));
 
     // 3. Unplug USB -> promotes ProprietaryDongle
-    let d3 = session.reconcile(&[bt_73.clone(), dongle], &opener);
+    let d3 = session.reconcile(&[bt_73.clone(), dongle], opener);
     assert_eq!(d3.promoted.len(), 1);
     assert_eq!(d3.promoted[0].previous_kind, TransportLinkKind::WiredUsb);
     assert_eq!(d3.promoted[0].active_kind, TransportLinkKind::ProprietaryDongle);
     assert_eq!(opens.get(), 2);
 
     // 4. Unplug Dongle -> promotes Bluetooth
-    let d4 = session.reconcile(&[bt_73.clone()], &opener);
+    let d4 = session.reconcile(std::slice::from_ref(&bt_73), opener);
     assert_eq!(d4.promoted.len(), 1);
     assert_eq!(d4.promoted[0].previous_kind, TransportLinkKind::ProprietaryDongle);
     assert_eq!(d4.promoted[0].active_kind, TransportLinkKind::Bluetooth);
     assert_eq!(opens.get(), 3);
 
     // 5. Re-plug USB -> promotes back to WiredUsb
-    let d5 = session.reconcile(&[bt_73, usb], &opener);
+    let d5 = session.reconcile(&[bt_73, usb], opener);
     assert_eq!(d5.promoted.len(), 1);
     assert_eq!(d5.promoted[0].previous_kind, TransportLinkKind::Bluetooth);
     assert_eq!(d5.promoted[0].active_kind, TransportLinkKind::WiredUsb);
     assert_eq!(opens.get(), 4);
 
     // 6. Full disconnect -> removed
-    let d6 = session.reconcile(&[], &opener);
+    let d6 = session.reconcile(&[], opener);
     assert_eq!(d6.removed, vec!["serial:sn-tri-mode"]);
     assert!(session.is_empty());
 }
@@ -1818,7 +1818,7 @@ fn red_team_regression_killers_utf8_rollover_haptics_scaling_and_standby_dedup()
     );
 
     let mut sess = UniversalSession::default();
-    let _ = sess.reconcile(&[mouse.clone()], |_, _| None);
+    let _ = sess.reconcile(std::slice::from_ref(&mouse), |_, _| None);
     assert_eq!(sess.hints("os:win-container:cafe"), Some(&[DescriptorProbeHint::GenericHid][..]));
     let _ = sess.reconcile(&[mouse, razer_ctrl], |_, _| None);
     assert!(

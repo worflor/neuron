@@ -8,7 +8,8 @@
 //! Unifies descriptor-driven protocol classification (`CompiledReportMap` on Linux, `HIDP_CAPS`
 //! fallback on Windows), multi-transport physical unit deduplication (`PhysicalUnitResolver`:
 //! `WiredUsb > ProprietaryDongle > Bluetooth`), live `CapabilityBackend` attachment
-//! (`OwnedHidppBackend`, `ViaBackend`, `LampArrayBackend`, `SimpleHapticsController`,
+//! (`OwnedHidppBackend`, `ViaBackend`, `LampArrayBackend`, `HallEffectBackend`,
+//! `StreamDeckBackend`, `DualSenseBackend`, `StatusBeaconBackend`, `SimpleHapticsController`,
 //! `RazerBackend`, `GenericHidBackend`), multi-slot Bolt/Unifying receiver expansion
 //! (`SharedTransport`), and automatic OS/BLE battery fallback composition (`FallbackBatteryBackend`).
 
@@ -248,16 +249,15 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
                 || m.fields.contains_key(&(ReportKind::Output, dualsense::DUALSENSE_USB_REPORT_ID))
                 || m.fields.contains_key(&(ReportKind::Output, dualsense::DUALSENSE_BT_REPORT_ID))
         });
-    if (hall_effect::is_wooting(vid, pid)
+    if ((hall_effect::is_wooting(vid, pid)
         && matches!(
             candidate.usage_page,
             USAGE_PAGE_WOOTING_ANALOG_V2 | USAGE_PAGE_WOOTING_ANALOG_V1 | USAGE_PAGE_WOOTING_ARM_CFG
         ))
-        || (hall_effect::is_keychron_he(vid, pid) && candidate.usage_page == 0xFF60)
+        || (hall_effect::is_keychron_he(vid, pid) && candidate.usage_page == 0xFF60))
+        && !hints.contains(&DescriptorProbeHint::HallEffect)
     {
-        if !hints.contains(&DescriptorProbeHint::HallEffect) {
-            hints.push(DescriptorProbeHint::HallEffect);
-        }
+        hints.push(DescriptorProbeHint::HallEffect);
     }
 
     if dualsense::is_dualsense(vid, pid)
@@ -508,7 +508,7 @@ impl CapabilityBackend for RazerBackend {
         } else {
             capability::set_polling_hz(&self.0, u32::from(hz))?
         };
-        Ok(u16::try_from(actual).unwrap_or(hz))
+        u16::try_from(actual).map_err(|_| anyhow::anyhow!("polling rate read-back {actual} Hz exceeds u16"))
     }
 }
 
@@ -618,18 +618,49 @@ fn candidate_rank(c: &CandidateEndpoint) -> (u8, u8, u16, u16) {
     )
 }
 
-fn index_best_candidates(candidates: &[CandidateEndpoint]) -> BTreeMap<(u8, &str), &CandidateEndpoint> {
-    let mut by_key: BTreeMap<(u8, &str), &CandidateEndpoint> = BTreeMap::new();
-    for c in candidates {
-        let key = (c.link.kind as u8, c.link.os_unit_key.as_str());
+type EndpointGroupKey<'a> = (u8, &'a str, Option<&'a str>, Option<&'a str>);
+
+fn endpoint_group_key(link: &TransportLink) -> EndpointGroupKey<'_> {
+    (
+        link.kind as u8,
+        link.os_unit_key.as_str(),
+        link.bt_mac.as_deref(),
+        link.serial.as_deref(),
+    )
+}
+
+fn index_best_candidates(candidates: &[CandidateEndpoint]) -> BTreeMap<EndpointGroupKey<'_>, usize> {
+    let mut by_key: BTreeMap<EndpointGroupKey<'_>, usize> = BTreeMap::new();
+    for (idx, c) in candidates.iter().enumerate() {
+        let key = endpoint_group_key(&c.link);
         match by_key.get(&key) {
-            Some(prev) if candidate_rank(prev) >= candidate_rank(c) => {}
+            Some(&prev_idx) if candidate_rank(&candidates[prev_idx]) >= candidate_rank(c) => {}
             _ => {
-                by_key.insert(key, c);
+                by_key.insert(key, idx);
             }
         }
     }
     by_key
+}
+
+fn collect_sibling_endpoints(
+    candidates: &[CandidateEndpoint],
+    active_link: &TransportLink,
+    active_idx: Option<usize>,
+) -> Vec<CandidateEndpoint> {
+    let target_key = endpoint_group_key(active_link);
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(idx, c)| endpoint_group_key(&c.link) == target_key && Some(*idx) != active_idx)
+        .filter(|(_, c)| {
+            c.usage_page >= 0xFF00
+                || classify_candidate(c)
+                    .iter()
+                    .any(|h| *h != DescriptorProbeHint::GenericHid)
+        })
+        .map(|(_, c)| c.clone())
+        .collect()
 }
 
 /// Stateless orchestrator that deduplicates multi-transport endpoints via [`PhysicalUnitResolver`],
@@ -646,12 +677,12 @@ impl UniversalDeviceRouter {
         let by_key = index_best_candidates(candidates);
         let links: Vec<TransportLink> = by_key
             .iter()
-            .map(|(&(kind_u8, unit_key), best)| {
-                let mut link = best.link.clone();
+            .map(|(key, &best_idx)| {
+                let mut link = candidates[best_idx].link.clone();
                 if link.os_battery.is_none() {
                     link.os_battery = candidates
                         .iter()
-                        .filter(|c| c.link.kind as u8 == kind_u8 && c.link.os_unit_key == unit_key)
+                        .filter(|c| endpoint_group_key(&c.link) == *key)
                         .find_map(|c| c.link.os_battery);
                 }
                 link
@@ -661,9 +692,8 @@ impl UniversalDeviceRouter {
 
         let mut out = Vec::with_capacity(resolved.len());
         for unit in resolved {
-            let active_candidate = by_key
-                .get(&(unit.active_link.kind as u8, unit.active_link.os_unit_key.as_str()))
-                .copied();
+            let active_idx = by_key.get(&endpoint_group_key(&unit.active_link)).copied();
+            let active_candidate = active_idx.map(|i| &candidates[i]);
             let hints = match active_candidate {
                 Some(c) => classify_candidate(c),
                 None => vec![DescriptorProbeHint::GenericHid],
@@ -677,22 +707,7 @@ impl UniversalDeviceRouter {
                         has_haptics: hints.contains(&DescriptorProbeHint::HidHaptics),
                     })
                 });
-            let sibling_endpoints: Vec<CandidateEndpoint> = candidates
-                .iter()
-                .filter(|c| {
-                    c.link.kind == unit.active_link.kind
-                        && c.link.os_unit_key == unit.active_link.os_unit_key
-                        && active_candidate
-                            .is_none_or(|best| !std::ptr::eq(*c, best))
-                })
-                .filter(|c| {
-                    c.usage_page >= 0xFF00
-                        || classify_candidate(c)
-                            .iter()
-                            .any(|h| *h != DescriptorProbeHint::GenericHid)
-                })
-                .cloned()
-                .collect();
+            let sibling_endpoints = collect_sibling_endpoints(candidates, &unit.active_link, active_idx);
             let backend = compose_with_os_battery(raw_backend, &unit);
             out.push(ProbedDevice {
                 unit,
@@ -894,6 +909,7 @@ struct SessionEntry {
     unit: ResolvedUnit,
     hints: Vec<DescriptorProbeHint>,
     raw_backend: Box<dyn CapabilityBackend>,
+    sibling_endpoints: Vec<CandidateEndpoint>,
 }
 
 /// Stateful hotplug session tracking deduplicated physical units across unplug/replug cycles.
@@ -915,12 +931,12 @@ impl UniversalSession {
         let by_key = index_best_candidates(candidates);
         let links: Vec<TransportLink> = by_key
             .iter()
-            .map(|(&(kind_u8, unit_key), best)| {
-                let mut link = best.link.clone();
+            .map(|(key, &best_idx)| {
+                let mut link = candidates[best_idx].link.clone();
                 if link.os_battery.is_none() {
                     link.os_battery = candidates
                         .iter()
-                        .filter(|c| c.link.kind as u8 == kind_u8 && c.link.os_unit_key == unit_key)
+                        .filter(|c| endpoint_group_key(&c.link) == *key)
                         .find_map(|c| c.link.os_battery);
                 }
                 link
@@ -947,9 +963,10 @@ impl UniversalSession {
 
         // 2. Add new units or reconcile/promote existing units
         for (key, unit) in resolved {
-            let active_candidate = by_key
-                .get(&(unit.active_link.kind as u8, unit.active_link.os_unit_key.as_str()))
-                .copied();
+            let active_idx = by_key.get(&endpoint_group_key(&unit.active_link)).copied();
+            let active_candidate = active_idx.map(|i| &candidates[i]);
+            let sibling_endpoints =
+                collect_sibling_endpoints(candidates, &unit.active_link, active_idx);
 
             if let Some(existing) = self.entries.get_mut(&key) {
                 let hints = match active_candidate {
@@ -960,6 +977,7 @@ impl UniversalSession {
                     && existing.unit.active_link.os_unit_key == unit.active_link.os_unit_key;
                 if same_active && existing.hints == hints {
                     existing.unit = unit;
+                    existing.sibling_endpoints = sibling_endpoints;
                     continue;
                 }
                 if !same_active {
@@ -983,6 +1001,7 @@ impl UniversalSession {
                 existing.unit = unit;
                 existing.hints = hints;
                 existing.raw_backend = raw_backend;
+                existing.sibling_endpoints = sibling_endpoints;
             } else {
                 let hints = match active_candidate {
                     Some(c) => classify_candidate(c),
@@ -1003,6 +1022,7 @@ impl UniversalSession {
                         unit,
                         hints,
                         raw_backend,
+                        sibling_endpoints,
                     },
                 );
                 diff.added.push(key);
@@ -1046,5 +1066,27 @@ impl UniversalSession {
     #[must_use]
     pub fn backend(&self, canonical_key: &str) -> Option<&dyn CapabilityBackend> {
         self.entries.get(canonical_key).map(|e| e.raw_backend.as_ref())
+    }
+
+    /// Preserved sibling HID collections on a managed hotplug unit (e.g., Wooting `0xFF55` ARM
+    /// config alongside `0xFF53` V2 analog stream).
+    #[must_use]
+    pub fn sibling_endpoints(&self, canonical_key: &str) -> &[CandidateEndpoint] {
+        self.entries
+            .get(canonical_key)
+            .map(|e| e.sibling_endpoints.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Locate a preserved sibling collection on a managed hotplug unit by HID Usage Page.
+    #[must_use]
+    pub fn find_sibling_by_usage_page(
+        &self,
+        canonical_key: &str,
+        usage_page: u16,
+    ) -> Option<&CandidateEndpoint> {
+        self.sibling_endpoints(canonical_key)
+            .iter()
+            .find(|c| c.usage_page == usage_page)
     }
 }

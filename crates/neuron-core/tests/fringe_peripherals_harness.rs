@@ -540,7 +540,7 @@ proptest! {
             let pkt = res.map_err(|e| TestCaseError::fail(e.to_string()))?;
             let wire_len = u16::from_be_bytes([pkt[16], pkt[17]]) as usize;
             prop_assert_eq!(wire_len % 2, 0);
-            prop_assert!(wire_len >= 2 && wire_len <= 512);
+            prop_assert!((2..=512).contains(&wire_len));
             prop_assert_eq!(pkt.len(), 18 + wire_len);
         }
     }
@@ -789,4 +789,73 @@ fn hid_sensor_tracker_suppresses_boundary_chatter_and_projects_onto_spine() {
         tracker.update(HidSensorReading::IlluminanceLux(14.9)),
         Some(HidSensorEdge::AmbientBand(AmbientBand::Dark))
     );
+}
+
+#[test]
+fn universal_session_tracks_sibling_hotplug_and_keeps_dual_bt_mice_distinct() {
+    use neuron::ble_hid::{TransportLink, TransportLinkKind};
+    use neuron::hall_effect::{USAGE_PAGE_WOOTING_ANALOG_V2, USAGE_PAGE_WOOTING_ARM_CFG, VID_WOOTING};
+    use neuron::router::{CandidateEndpoint, UniversalDeviceRouter, UniversalSession};
+
+    let make_wooting = |usage_page: u16| CandidateEndpoint {
+        link: TransportLink {
+            kind: TransportLinkKind::WiredUsb,
+            vid: VID_WOOTING,
+            pid: 0x1310,
+            serial: Some("WOOT-SESS-1".into()),
+            bt_mac: None,
+            pnp_id: None,
+            os_unit_key: "usb-wooting-sess".into(),
+            os_battery: None,
+        },
+        name: Some("Wooting 60HE".into()),
+        report_map: None,
+        usage_page,
+        usage: 0x01,
+        input_len: 64,
+        output_len: 64,
+        feature_len: 0,
+    };
+
+    let mut session = UniversalSession::default();
+    let v2 = make_wooting(USAGE_PAGE_WOOTING_ANALOG_V2);
+    let arm = make_wooting(USAGE_PAGE_WOOTING_ARM_CFG);
+
+    // 1. Initial attach with only V2 analog
+    let d1 = session.reconcile(std::slice::from_ref(&v2), |_, _| None);
+    assert_eq!(d1.added.len(), 1);
+    let key = &d1.added[0];
+    assert!(session.sibling_endpoints(key).is_empty());
+
+    // 2. Sibling 0xFF55 ARM config appears while active link stays unchanged -> refreshed!
+    let d2 = session.reconcile(&[v2.clone(), arm], |_, _| None);
+    assert!(d2.added.is_empty() && d2.promoted.is_empty());
+    assert!(session.find_sibling_by_usage_page(key, USAGE_PAGE_WOOTING_ARM_CFG).is_some());
+
+    // 3. Two distinct Bluetooth mice sharing os_unit_key with different bt_mac stay distinct
+    let bt_mouse = |mac: &str| CandidateEndpoint {
+        link: TransportLink {
+            kind: TransportLinkKind::Bluetooth,
+            vid: 0x1532,
+            pid: 0x00A7,
+            serial: None,
+            bt_mac: Some(mac.into()),
+            pnp_id: None,
+            os_unit_key: "uhid/0005:1532:00a7".into(),
+            os_battery: None,
+        },
+        name: Some("BT Mouse".into()),
+        report_map: None,
+        usage_page: 0x01,
+        usage: 0x02,
+        input_len: 8,
+        output_len: 0,
+        feature_len: 0,
+    };
+    let mice = [
+        bt_mouse("AA:BB:CC:DD:EE:01"),
+        bt_mouse("AA:BB:CC:DD:EE:02"),
+    ];
+    let routed = UniversalDeviceRouter::route(&mice, |_, _| None);
+    assert_eq!(routed.len(), 2);
 }

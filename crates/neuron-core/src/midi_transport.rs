@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+#[cfg(target_os = "linux")]
 use crate::midi::{MidiMessage, MidiStreamParser};
 
 /// Recognized controller profile inferred from a MIDI port's OS display name.
@@ -264,8 +265,9 @@ fn windows_enumerate_midi_ports() -> Vec<MidiPortInfo> {
     type FnOutCapsW = unsafe extern "system" fn(usize, *mut MidiOutCapsW, u32) -> u32;
 
     let dll_name: Vec<u16> = "winmm.dll\0".encode_utf16().collect();
-    // SAFETY: `dll_name` is a valid NUL-terminated UTF-16 string; handle is freed before return.
     const _: () = assert!(std::mem::size_of::<MidiInCapsW>() == 76 && std::mem::align_of::<MidiInCapsW>() == 4 && std::mem::size_of::<MidiOutCapsW>() == 84 && std::mem::align_of::<MidiOutCapsW>() == 4);
+    // SAFETY: `dll_name` is a valid NUL-terminated UTF-16 string; LoadLibraryExW uses
+    // LOAD_LIBRARY_SEARCH_SYSTEM32 and the handle is checked for null and freed before return.
     let hmod = unsafe { LoadLibraryExW(dll_name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
     if hmod.is_null() {
         return Vec::new();

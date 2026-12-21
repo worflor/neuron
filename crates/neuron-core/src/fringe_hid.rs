@@ -762,7 +762,7 @@ mod tests {
         let readings = decode_hid_sensor_report(&map, &val.to_le_bytes());
         assert_eq!(readings.len(), 1);
         let HidSensorReading::IlluminanceLux(lux) = readings[0] else {
-            assert!(false, "expected IlluminanceLux");
+            assert_eq!(true, false, "expected IlluminanceLux");
             return;
         };
         assert!(lux > 0.0, "unsigned 32-bit illuminance must not sign-extend: {lux}");

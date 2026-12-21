@@ -25,6 +25,9 @@ use crate::universal_bridge::{mean_rgb, project_to_triggers, UniversalInputEvent
 use crate::wled::WledBackend;
 use crate::zone_resample::resample_canvas_to_zone;
 
+/// Callback transmitting one raw MIDI SysEx frame to a Launchpad X matrix.
+pub type SysExWriter = Box<dyn FnMut(&[u8]) -> Result<()>>;
+
 /// One physical lighting destination on a heterogeneous desk.
 pub enum DeskLightingSink {
     Wled {
@@ -40,7 +43,7 @@ pub enum DeskLightingSink {
     /// Novation Launchpad X 8×8 RGB matrix fed via a raw MIDI SysEx output callback.
     LaunchpadX {
         name: String,
-        write_sysex: Box<dyn FnMut(&[u8]) -> Result<()>>,
+        write_sysex: SysExWriter,
     },
 }
 

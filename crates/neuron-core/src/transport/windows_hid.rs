@@ -290,6 +290,8 @@ unsafe fn query(path: &[u16]) -> Option<HidDeviceInfo> {
 
 pub fn enumerate() -> Result<Vec<HidDeviceInfo>> {
     let mut out = Vec::new();
+    // SAFETY: All Win32 structs are zero-initialized with cbSize set before calls, buffers are
+    // sized and aligned to SetupAPI requirements, and handles/HDEVINFO are released on all paths.
     unsafe {
         let mut guid: GUID = std::mem::zeroed();
         HidD_GetHidGuid(&raw mut guid);
@@ -321,10 +323,10 @@ pub fn enumerate() -> Result<Vec<HidDeviceInfo>> {
                 &raw mut req,
                 ptr::null_mut(),
             );
-            if req == 0 {
+            if (req as usize) < std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() {
                 continue;
             }
-            let mut buf = vec![0u8; req as usize];
+            let mut buf = vec![0u32; (req as usize).div_ceil(std::mem::size_of::<u32>())];
             let detail = buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
             // cbSize is the size of the fixed header: 8 on 64-bit, 6 on 32-bit.
             (*detail).cbSize = if cfg!(target_pointer_width = "64") {
@@ -1018,6 +1020,7 @@ struct DevInfoSet(HDEVINFO);
 impl Drop for DevInfoSet {
     fn drop(&mut self) {
         if self.0 != -1 {
+            // SAFETY: self.0 is a valid HDEVINFO returned by SetupDiGetClassDevsW and owned uniquely by DevInfoSet.
             unsafe {
                 SetupDiDestroyDeviceInfoList(self.0);
             }
@@ -1025,6 +1028,8 @@ impl Drop for DevInfoSet {
     }
 }
 
+/// # Safety
+/// `set` must be a valid `HDEVINFO` and `node` must come from `set`.
 unsafe fn query_dev_property(
     set: HDEVINFO,
     node: &SP_DEVINFO_DATA,
@@ -1057,6 +1062,8 @@ unsafe fn query_dev_property(
     Some(bytes)
 }
 
+/// # Safety
+/// `set` must be a valid `HDEVINFO` and `node` must come from `set`.
 unsafe fn query_container_id(set: HDEVINFO, node: &SP_DEVINFO_DATA) -> Option<String> {
     let bytes = query_dev_property(set, node, &DEVPKEY_Device_ContainerId, DEVPROP_TYPE_GUID)?;
     // Reject NULL_GUID {00000000-0000-0000-0000-000000000000}
@@ -1067,6 +1074,8 @@ unsafe fn query_container_id(set: HDEVINFO, node: &SP_DEVINFO_DATA) -> Option<St
     }
 }
 
+/// # Safety
+/// `set` must be a valid `HDEVINFO` and `node` must come from `set`.
 unsafe fn query_instance_id(set: HDEVINFO, node: &SP_DEVINFO_DATA) -> Option<String> {
     let bytes = query_dev_property(set, node, &DEVPKEY_Device_InstanceId, DEVPROP_TYPE_STRING)?;
     let wide: Vec<u16> = bytes
@@ -1077,6 +1086,8 @@ unsafe fn query_instance_id(set: HDEVINFO, node: &SP_DEVINFO_DATA) -> Option<Str
     (!wide.is_empty()).then(|| String::from_utf16_lossy(&wide))
 }
 
+/// # Safety
+/// `h` must be a valid open HID device `HANDLE`.
 unsafe fn query_serial(h: HANDLE) -> Option<String> {
     let mut buf = [0u16; 127];
     // HidD_GetSerialNumberString takes byte length, not u16 element count.

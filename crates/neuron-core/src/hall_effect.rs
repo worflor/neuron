@@ -11,11 +11,11 @@
 //!   tuples (`0..=255`), terminated by `scancode == 0x0000`.
 //! - **Wooting Analog Read V2 (`Usage Page 0xFF53`)**: repeating 4-byte packed records
 //!   `[matrix_pos(row:3,col:5), scancode_lo, packed(actuated:1,res:1,scancode_hi:4,val_lo:2), val_hi]`
-//!   carrying 10-bit travel (`0..=1023`), terminated by `scancode_lo == 0x00`.
+//!   carrying 10-bit travel (`0..=1023`), terminated by 12-bit `scancode == 0`.
 //! - **Wooting ARM `0xFF55` Actuation Unit Codec**: `raw = 16384 + round(mm * 4096)` (0.1–4.0 mm).
 //! - **Keychron HE (`Usage Page 0xFF60`, 32B Raw HID, prefix `0xA9`)**: `AMC_GET_VERSION (0x01)`,
-//!   `AMC_SELECT_PROFILE (0x11)`, `AMC_SET_TRAVAL (0x14)` (0.1 mm actuation + Rapid Trigger press/release
-//!   + global/per-row 24-bit masks), `AMC_SAVE_PROFILE (0x1F)`, `AMC_GET_REALTIME_TRAVEL (0x30)`,
+//!   `AMC_SELECT_PROFILE (0x11)`, `AMC_SET_TRAVAL (0x14)` (0.1 mm actuation + Rapid Trigger press/release,
+//!   global/per-row 24-bit masks), `AMC_SAVE_PROFILE (0x1F)`, `AMC_GET_REALTIME_TRAVEL (0x30)`,
 //!   and `AMC_GET_REALTIME_TRAVEL_ALL (0x31)` (4×30B = 120B row-major matrix, normalized `/ 235.0`).
 //! - **Software Rapid-Trigger & Actuation Tracker**: turns any per-key analog travel stream into
 //!   debounced digital press/release edges on Neuron's `Trigger -> Action` spine.
@@ -339,6 +339,7 @@ impl AnalogSwitchTracker {
             .filter(|&v| v > 0)
             .map(|v| f32::from(v.min(STANDARD_SWITCH_TRAVEL_UM)) / f32::from(STANDARD_SWITCH_TRAVEL_UM));
 
+        const MAX_TRACKED_KEYS: usize = 512;
         let mut present: BTreeMap<u16, f32> = BTreeMap::new();
         for s in samples {
             let t = if s.travel.is_finite() {
@@ -346,11 +347,14 @@ impl AnalogSwitchTracker {
             } else {
                 0.0
             };
-            present.entry(s.scancode).and_modify(|prev| *prev = prev.max(t)).or_insert(t);
+            if let Some(prev) = present.get_mut(&s.scancode) {
+                *prev = prev.max(t);
+            } else if present.len() < MAX_TRACKED_KEYS || self.keys.contains_key(&s.scancode) {
+                present.insert(s.scancode, t);
+            }
         }
 
         let mut events = Vec::new();
-        const MAX_TRACKED_KEYS: usize = 512;
         let mut all_codes: Vec<u16> = self.keys.keys().copied().collect();
         for &code in present.keys() {
             if !self.keys.contains_key(&code) && all_codes.len() < MAX_TRACKED_KEYS {
@@ -527,9 +531,10 @@ impl HallEffectBackend {
 
     /// Read one live analog travel frame from a Wooting V1/V2 analog interface.
     pub fn read_analog_frame(&self, timeout_ms: u32) -> Result<Vec<AnalogKeySample>> {
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 65];
         let n = self.transport.read_input(&mut buf, timeout_ms)?;
-        let slice = &buf[..n.min(buf.len())];
+        let raw = &buf[..n.min(buf.len())];
+        let slice = if raw.len() == 65 && raw[0] == 0 { &raw[1..] } else { raw };
         Ok(match self.protocol {
             HallEffectProtocol::WootingV1 => decode_wooting_analog_v1(slice),
             HallEffectProtocol::WootingV2 => decode_wooting_analog_v2(slice),

@@ -288,6 +288,7 @@ pub struct DualSenseBackend {
     pub bus: DualSenseBus,
     transport: Box<dyn Transport>,
     bt_seq: AtomicU8,
+    bt_lightbar_initialized: std::sync::atomic::AtomicBool,
 }
 
 impl DualSenseBackend {
@@ -298,6 +299,7 @@ impl DualSenseBackend {
             bus,
             transport,
             bt_seq: AtomicU8::new(0),
+            bt_lightbar_initialized: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -314,16 +316,27 @@ impl DualSenseBackend {
     }
 
     /// Transmit an output state update (adaptive triggers, rumble, lightbar, player LEDs).
-    pub fn write_state(&self, state: DualSenseOutputState) -> Result<()> {
+    /// On Bluetooth, automatically sends `lightbar_fade_out = true` on the first lightbar RGB
+    /// write so Sony's BT startup animation yields control to host RGB frames.
+    pub fn write_state(&self, mut state: DualSenseOutputState) -> Result<()> {
         match self.bus {
             DualSenseBus::Usb => {
                 let pkt = build_usb_output_report(state);
                 self.transport.write_output(&pkt)
             }
             DualSenseBus::Bluetooth => {
+                if state.lightbar_rgb.is_some()
+                    && !self.bt_lightbar_initialized.load(Ordering::Relaxed)
+                {
+                    state.lightbar_fade_out = true;
+                }
                 let seq = self.bt_seq.fetch_add(1, Ordering::Relaxed) & 0x0F;
                 let pkt = build_bt_output_report(state, seq);
-                self.transport.write_output(&pkt)
+                self.transport.write_output(&pkt)?;
+                if state.lightbar_fade_out {
+                    self.bt_lightbar_initialized.store(true, Ordering::Relaxed);
+                }
+                Ok(())
             }
         }
     }

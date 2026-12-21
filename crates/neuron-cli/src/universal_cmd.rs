@@ -111,7 +111,7 @@ fn run_list() -> Result<()> {
                 pid: format!("{:#06x}", dev.unit.active_link.pid),
                 transport: format!("{:?}", dev.unit.active_link.kind),
                 dialect: desc.dialect,
-                hints: dev.hints.iter().map(hint_label).collect(),
+                hints: dev.hints.iter().copied().map(hint_label).collect(),
                 capabilities: desc.capabilities,
                 battery_percent: battery,
                 standby_links: dev.unit.standby_links.len(),
@@ -149,7 +149,7 @@ fn run_protocols() -> Result<()> {
     })
 }
 
-fn hint_label(h: &DescriptorProbeHint) -> String {
+fn hint_label(h: DescriptorProbeHint) -> String {
     format!("{h:?}")
 }
 
@@ -184,6 +184,10 @@ fn run_midi() -> Result<()> {
 }
 
 fn run_watch(opentrack_port: u16, duration_secs: u64) -> Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    if opentrack_port == 0 {
+        anyhow::bail!("no watch sources enabled: pass --opentrack-port <PORT> on non-Linux platforms");
+    }
     let ot_sock = if opentrack_port > 0 {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), opentrack_port);
         Some(opentrack::bind_listener(addr)?)
@@ -203,7 +207,7 @@ fn run_watch(opentrack_port: u16, duration_secs: u64) -> Result<()> {
     #[cfg(target_os = "linux")]
     let mut midi_ports: Vec<(std::path::PathBuf, String, midi_transport::RawMidiPort)> = Vec::new();
     #[cfg(target_os = "linux")]
-    let mut last_midi_scan = Instant::now() - Duration::from_secs(5);
+    let mut last_midi_scan: Option<Instant> = None;
 
     let mut buf = [0u8; 128];
     loop {
@@ -233,15 +237,15 @@ fn run_watch(opentrack_port: u16, duration_secs: u64) -> Result<()> {
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(e) => return Err(e.into()),
                 }
             }
         }
         #[cfg(target_os = "linux")]
         {
-            if last_midi_scan.elapsed() >= Duration::from_secs(2) {
-                last_midi_scan = Instant::now();
+            if last_midi_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                last_midi_scan = Some(Instant::now());
                 for info in midi_transport::enumerate_midi_ports().unwrap_or_default() {
                     if let Some(path) = info.dev_path {
                         if !midi_ports.iter().any(|(p, _, _)| *p == path) {

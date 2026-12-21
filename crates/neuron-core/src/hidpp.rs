@@ -1577,8 +1577,16 @@ pub fn write_dpi(
     } else {
         bail!("device exposes neither 0x2201 nor 0x2202 DPI feature");
     }
-    read_dpi(t, index, table, sensor)
-        .ok_or_else(|| anyhow::anyhow!("DPI write succeeded but read-back returned no valid value"))
+    let readback = read_dpi(t, index, table, sensor)
+        .ok_or_else(|| anyhow::anyhow!("DPI write succeeded but read-back returned no valid value"))?;
+    if readback.x != dpi_x || readback.y != dpi_y {
+        bail!(
+            "HID++ DPI read-back mismatch: requested ({dpi_x}, {dpi_y}), hardware reported ({}, {})",
+            readback.x,
+            readback.y
+        );
+    }
+    Ok(readback)
 }
 
 /// Read USB/wireless report rate in Hz via `ReportRate` (0x8060).
@@ -3078,7 +3086,9 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::vec_init_then_push)]
     fn enumerate_features_builds_complete_table_and_reads_typed_facets() {
+        #[allow(clippy::vec_init_then_push)]
         let mut replies = Vec::new();
         // 1. IRoot.getFeature(0x0001 FEATURE_SET) -> index 1
         replies.push(build_long(DEVICE_INDEX, IROOT_FEATURE, IROOT_FN_GET_FEATURE, &[1, 0, 0]));
@@ -3119,6 +3129,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::vec_init_then_push)]
     fn enumerate_receiver_slots_discovers_multiple_paired_devices() {
         let err_for_slot = |slot: u8| {
             let mut f = [0u8; LONG_LEN];
@@ -3130,6 +3141,7 @@ mod tests {
             f[5] = 0x09; // RESOURCE_ERROR (empty slot)
             f.to_vec()
         };
+        #[allow(clippy::vec_init_then_push)]
         let mut replies: Vec<Vec<u8>> = Vec::new();
         // Slot 1: live HID++ 4.5 device, no name feature, 1 feature (UnifiedBattery)
         replies.push(build_long(1, IROOT_FEATURE, IROOT_FN_GET_PROTOCOL, &[4, 5, PING_TOKEN]).to_vec());

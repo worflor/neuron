@@ -618,7 +618,7 @@ mod tests {
             &rep,
         );
         let Some(StreamDeckInput::Keys(keys)) = decoded else {
-            assert!(false, "expected Keys");
+            assert_eq!(true, false, "expected Keys");
             return;
         };
         assert!(keys[4]);
