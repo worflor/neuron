@@ -26,7 +26,7 @@ use crate::registry::CanonicalPid;
 use crate::status_beacon::StatusBeaconBackend;
 use crate::universal_bridge::{mean_rgb, project_to_triggers, visit_triggers, UniversalInputEvent};
 use crate::wled::WledBackend;
-use crate::zone_resample::resample_canvas_to_zone_into;
+use crate::zone_resample::ResamplePlan;
 
 /// Callback transmitting one raw MIDI SysEx frame to a Launchpad X matrix.
 pub type SysExWriter = Box<dyn FnMut(&[u8]) -> Result<()>>;
@@ -95,6 +95,17 @@ impl DeskLightingSink {
 
     /// Paint a resampled RGB slice matching `self.geometry()` onto the hardware sink.
     pub fn push_resampled(&mut self, pixels: &[[u8; 3]]) -> Result<()> {
+        let mut scratch_rgb = Vec::new();
+        let mut controlled = false;
+        self.push_resampled_cached(pixels, &mut scratch_rgb, &mut controlled)
+    }
+
+    fn push_resampled_cached(
+        &mut self,
+        pixels: &[[u8; 3]],
+        scratch_rgb: &mut Vec<Rgb>,
+        razer_controlled: &mut bool,
+    ) -> Result<()> {
         match self {
             Self::Wled { backend, socket } => {
                 let _ = backend.send_frame(socket, pixels)?;
@@ -116,7 +127,7 @@ impl DeskLightingSink {
                 })
             }
             Self::Razer(dev) => {
-                let Some(ldef) = dev.def.lighting.clone() else {
+                let Some(ldef) = dev.def.lighting.as_ref() else {
                     anyhow::bail!("Razer device '{}' has no lighting definition", dev.def.name);
                 };
                 anyhow::ensure!(
@@ -131,8 +142,9 @@ impl DeskLightingSink {
                     dev.def.name,
                     pixels.len()
                 );
-                let frame: Vec<Rgb> = pixels.iter().map(|&[r, g, b]| Rgb::new(r, g, b)).collect();
-                Lights::new(dev, ldef).paint_frame(&frame)
+                scratch_rgb.clear();
+                scratch_rgb.extend(pixels.iter().map(|&[r, g, b]| Rgb::new(r, g, b)));
+                Lights::paint_razer_borrowed(dev, ldef, scratch_rgb, razer_controlled)
             }
             Self::LaunchpadX { write_sysex, .. } => {
                 let mut grid = [[0u8; 3]; 64];
@@ -153,12 +165,22 @@ pub struct PaintReport {
     pub failed: Vec<(String, String)>,
 }
 
+struct CachedSinkState {
+    src_rows: usize,
+    src_cols: usize,
+    geom: ZoneGeometry,
+    plan: ResamplePlan,
+    razer_controlled: bool,
+}
+
 /// Live orchestrator unifying universal peripheral input dispatch (`Engine`) and heterogeneous
 /// multi-sink lighting (`DeskLightingSink`).
 pub struct UniversalRuntime {
     pub engine: Engine,
     pub sinks: Vec<DeskLightingSink>,
     scratch_pixels: Vec<[u8; 3]>,
+    scratch_rgb: Vec<Rgb>,
+    sink_cache: Vec<Option<CachedSinkState>>,
 }
 
 impl UniversalRuntime {
@@ -168,11 +190,14 @@ impl UniversalRuntime {
             engine,
             sinks: Vec::new(),
             scratch_pixels: Vec::new(),
+            scratch_rgb: Vec::new(),
+            sink_cache: Vec::new(),
         }
     }
 
     pub fn add_sink(&mut self, sink: DeskLightingSink) {
         self.sinks.push(sink);
+        self.sink_cache.push(None);
     }
 
     /// Zero-allocation end-to-end input dispatch: projects `event` onto Neuron's single
@@ -222,15 +247,38 @@ impl UniversalRuntime {
         if expected == 0 || src.len() < expected {
             return report;
         }
-        for sink in &mut self.sinks {
-            {
-                let geom = sink.geometry_ref();
-                resample_canvas_to_zone_into(src, src_rows, src_cols, &geom, &mut self.scratch_pixels);
+        if self.sink_cache.len() != self.sinks.len() {
+            self.sink_cache.resize_with(self.sinks.len(), || None);
+        }
+        for (sink, cache_slot) in self.sinks.iter_mut().zip(self.sink_cache.iter_mut()) {
+            let geom_ref = sink.geometry_ref();
+            let needs_compile = match cache_slot.as_ref() {
+                Some(c) => c.src_rows != src_rows || c.src_cols != src_cols || c.geom != *geom_ref,
+                None => true,
+            };
+            if needs_compile {
+                let prev_controlled = cache_slot.as_ref().is_some_and(|c| c.razer_controlled);
+                let plan = ResamplePlan::compile(src_rows, src_cols, &geom_ref);
+                *cache_slot = Some(CachedSinkState {
+                    src_rows,
+                    src_cols,
+                    geom: geom_ref.into_owned(),
+                    plan,
+                    razer_controlled: prev_controlled,
+                });
             }
+            let Some(cached) = cache_slot.as_mut() else {
+                continue;
+            };
+            cached.plan.apply(src, &mut self.scratch_pixels);
             if self.scratch_pixels.is_empty() {
                 continue;
             }
-            match sink.push_resampled(&self.scratch_pixels) {
+            match sink.push_resampled_cached(
+                &self.scratch_pixels,
+                &mut self.scratch_rgb,
+                &mut cached.razer_controlled,
+            ) {
                 Ok(()) => report.succeeded += 1,
                 Err(e) => report.failed.push((sink.label().to_string(), e.to_string())),
             }

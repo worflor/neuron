@@ -1592,6 +1592,32 @@ impl<'a> Lights<'a> {
         self.paint_px(frame)
     }
 
+    /// Paint a Razer custom-frame slice directly from a borrowed [`LightingDef`] with caller-held
+    /// memoized control state (avoids cloning `LightingDef` and repeating `device_mode` HID reads
+    /// every frame in `UniversalRuntime::paint_canvas`).
+    pub(crate) fn paint_razer_borrowed(
+        dev: &crate::device::Device,
+        def: &LightingDef,
+        px: &[Rgb],
+        controlled: &mut bool,
+    ) -> anyhow::Result<()> {
+        if !*controlled {
+            if dev.def.custody() == crate::registry::Custody::Firmware
+                || crate::writes::refuses_mode_writes(&dev.def)
+            {
+                crate::writes::ensure_custody(dev);
+            } else if dev.run("device_mode").map_or(0, |m| m[0]) != 0x03 {
+                crate::writes::set_device_mode(dev, 0x03)?;
+            }
+            *controlled = true;
+        }
+        for r in def.frame_reports(px) {
+            dev.apply_lighting(&r)?;
+        }
+        dev.apply_lighting(&def.custom_display_report())?;
+        Ok(())
+    }
+
     /// Paint a raw frame onto a non-Razer family device (`HID++`, `VIA`, `LampArray`),
     /// returning write confirmation fidelity (`Taken`, `Unconfirmed`, `Lost`).
     pub fn paint_family_frame(&self, frame: &[Rgb]) -> anyhow::Result<crate::dialect::Sent> {
