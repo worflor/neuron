@@ -995,6 +995,7 @@ fn run_worker(
     LAYER_HELD.store(false, Ordering::Relaxed);
     SNIPER_HELD.store(false, Ordering::Relaxed);
     push_hold_state();
+    neuron::intercept::set_layer_latched("hypershift", false);
     neuron::intercept::deactivate(); // uninstall the remap-shim hook; the desktop returns to normal
     crate::buttonfw::stop(); // and every firmware-performed bind returns to its factory key
     drop(ctx); // the hook (among everything else) drops here (uninstalls)
@@ -1318,6 +1319,7 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
         ctx.rt
             .borrow_mut()
             .latch_layer("hypershift", ctx.hypershift_latch);
+        neuron::intercept::set_layer_latched("hypershift", ctx.hypershift_latch);
         ctx.applied_hypershift_latch = ctx.hypershift_latch;
         publish_held(&ctx.rt, &ctx.status, &ctx.weak);
     }

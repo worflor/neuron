@@ -254,7 +254,7 @@ export global State {
     callback toggle-game-mode();
     // LIFT-OFF distance — REAL verify-gated write (symmetric low/med/high). Verify-gated +
     // env-gated (NEURON_LOD_WRITE) until confirmed on hardware; the read-back is the safety net.
-    in-out property <int> lod-level: 0;                // 0 low / 1 medium / 2 high
+    in-out property <int> lod-level: -1;               // -1 unread / 0 low / 1 medium / 2 high
     in-out property <string> lod-readout: "—";         // live read of the current device level
     callback apply-lod(int);
     // ASYMMETRIC LIFT-OFF (separate lift vs landing) — the Focus-Pro-30K flex. `lod-async` picks
