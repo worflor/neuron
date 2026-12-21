@@ -22,6 +22,7 @@
 
 use anyhow::{ensure, Result};
 
+use crate::capability::Store;
 use crate::protocol::Report;
 
 pub const VID_RAZER: u16 = 0x1532;
@@ -103,7 +104,7 @@ pub fn parse_duallink_status_v2_reply(args: &[u8]) -> Vec<DualLinkSlot> {
         let base = 1 + i * 3;
         let status = args[base];
         let pid = u16::from_be_bytes([args[base + 1], args[base + 2]]);
-        if pid != 0 {
+        if pid != 0 && pid != 0xFFFF {
             out.push(DualLinkSlot {
                 status,
                 connected: status == 1,
@@ -127,7 +128,7 @@ pub fn parse_duallink_primary_reply(args: &[u8]) -> Option<DualLinkPrimary> {
         return None;
     }
     let pid = u16::from_be_bytes([args[1], args[2]]);
-    if pid == 0 {
+    if pid == 0 || pid == 0xFFFF {
         return None;
     }
     Some(DualLinkPrimary {
@@ -304,7 +305,7 @@ pub fn decode_razer_push_event(report: &[u8]) -> Option<RazerPushEvent> {
         (0x05, 0x37) => Some(RazerPushEvent::DockNearbyScan),
         (0x09, 0x35) if report.len() >= 6 && report[2] == 0x03 => {
             let pid = u16::from_be_bytes([report[4], report[5]]);
-            (pid != 0).then_some(RazerPushEvent::DualLinkConnected {
+            (pid != 0 && pid != 0xFFFF).then_some(RazerPushEvent::DualLinkConnected {
                 device_type: DualLinkDeviceType::from_wire(report[3]),
                 pid,
             })
@@ -320,11 +321,14 @@ pub fn decode_razer_push_event(report: &[u8]) -> Option<RazerPushEvent> {
 
 /// Build a per-channel extended brightness SET (`0x0F/0x04`) for the Razer Chroma ARGB Controller
 /// (`1532:0F1F`), targeting channel `0..6` (LED slots `0x1A..=0x1F`).
-pub fn build_argb_channel_brightness(channel: u8, brightness: u8) -> Result<Report> {
+pub fn build_argb_channel_brightness(channel: u8, brightness: u8, store: Store) -> Result<Report> {
     ensure!(channel < 6, "Chroma ARGB channel must be 0..6 (got {channel})");
     let led_id = 0x1A + channel;
     let mut r = Report::command(0x1F, 0x0F, 0x04, 0x03);
-    r.args[0] = 0x01;
+    r.args[0] = match store {
+        Store::Volatile => 0x00,
+        Store::Persist => 0x01,
+    };
     r.args[1] = led_id;
     r.args[2] = brightness;
     Ok(r)
@@ -418,9 +422,9 @@ mod tests {
 
     #[test]
     fn argb_channel_brightness_and_huntsman_v3_units() -> Result<()> {
-        let r = build_argb_channel_brightness(5, 200)?;
-        assert_eq!((r.class, r.id, r.args[0], r.args[1], r.args[2]), (0x0F, 0x04, 0x01, 0x1F, 200));
-        assert!(build_argb_channel_brightness(6, 200).is_err());
+        let r = build_argb_channel_brightness(5, 200, Store::Volatile)?;
+        assert_eq!((r.class, r.id, r.args[0], r.args[1], r.args[2]), (0x0F, 0x04, 0x00, 0x1F, 200));
+        assert!(build_argb_channel_brightness(6, 200, Store::Volatile).is_err());
 
         let raw = razer_v3_um_to_raw(1200);
         assert_eq!(raw, 19_656);

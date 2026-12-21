@@ -1535,6 +1535,9 @@ pub fn build_snap_tap_payload(pairs: &[SnapTapPair], enable: bool) -> Result<Vec
     buf[2] = u8::from(on);
     if on {
         for (i, p) in pairs.iter().enumerate() {
+            if p.a == 0 || p.b == 0 || p.a == p.b {
+                bail!("invalid Snap Tap pair ({:#04x}, {:#04x}): keys must be non-zero and distinct", p.a, p.b);
+            }
             let base = 3 + i * 3;
             buf[base] = p.a;
             buf[base + 1] = p.b;
@@ -1567,8 +1570,8 @@ pub fn set_snap_tap(d: &Device, pairs: &[SnapTapPair], enable: bool) -> Result<(
     ensure_custody(d);
     d.exec_dynamic(CLASS_SNAP_TAP, ID_SNAP_TAP_SET, SNAP_TAP_SIZE, &payload)
         .map_err(|e| anyhow::anyhow!("Snap Tap write (0x02/0x27) was not accepted: {e}"))?;
-    // The getter echoes the same [enable, count, pairs..] layout; verify the whole written body.
-    verify_getter(d, CLASS_SNAP_TAP, ID_SNAP_TAP_GET, SNAP_TAP_SIZE, 0, &payload)?;
+    // OpenRazer #2754: GET 0x02/0xA7 takes profile [0x01] and echoes the 15-byte layout.
+    verify_getter_args(d, CLASS_SNAP_TAP, ID_SNAP_TAP_GET, SNAP_TAP_SIZE, &[0x01], 0, &payload)?;
     Ok(())
 }
 

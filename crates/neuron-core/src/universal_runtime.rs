@@ -116,6 +116,18 @@ impl DeskLightingSink {
                 let Some(ldef) = dev.def.lighting.clone() else {
                     anyhow::bail!("Razer device '{}' has no lighting definition", dev.def.name);
                 };
+                anyhow::ensure!(
+                    ldef.rows > 0 && ldef.cols > 0 && ldef.custom_frame.is_some(),
+                    "Razer device '{}' does not support custom-frame lighting",
+                    dev.def.name
+                );
+                let expected = usize::from(ldef.rows) * usize::from(ldef.cols);
+                anyhow::ensure!(
+                    pixels.len() == expected,
+                    "Razer frame length mismatch for '{}': got {} pixels, expected {expected}",
+                    dev.def.name,
+                    pixels.len()
+                );
                 let frame: Vec<Rgb> = pixels.iter().map(|&[r, g, b]| Rgb::new(r, g, b)).collect();
                 Lights::new(dev, ldef).paint_frame(&frame)
             }

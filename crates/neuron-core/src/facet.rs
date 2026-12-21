@@ -164,6 +164,24 @@ pub trait CapabilityBackend {
                 readback.actuation_um
             );
         }
+        if tuning.rapid_trigger_press_um.is_some()
+            && readback.rapid_trigger_press_um != tuning.rapid_trigger_press_um
+        {
+            bail!(
+                "rapid-trigger press read-back mismatch: requested {:?}, hardware reported {:?}",
+                tuning.rapid_trigger_press_um,
+                readback.rapid_trigger_press_um
+            );
+        }
+        if tuning.rapid_trigger_release_um.is_some()
+            && readback.rapid_trigger_release_um != tuning.rapid_trigger_release_um
+        {
+            bail!(
+                "rapid-trigger release read-back mismatch: requested {:?}, hardware reported {:?}",
+                tuning.rapid_trigger_release_um,
+                readback.rapid_trigger_release_um
+            );
+        }
         if tuning.socd.is_some() && readback.socd != tuning.socd {
             bail!(
                 "SOCD read-back mismatch: requested {:?}, hardware reported {:?}",

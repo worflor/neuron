@@ -2095,7 +2095,7 @@ evidence = [
   { kind = "source", src = "openrazer-issues", at = "https://github.com/openrazer/openrazer/issues/2754", what = "get 02/A7 with a profile-slot arg" },
 ]
 conflicts = [
-  "neuron verifies against its own payload layout, which differs from the issue's reply layout (see razer/02/27).",
+  "Aligned with razer/02/27 (GET 0x02/0xA7 [0x01]); NEURON_SNAP_TAP_WRITE gate remains until live-verified.",
 ]
 
 # ------------------------------------------------------------------------------------------------

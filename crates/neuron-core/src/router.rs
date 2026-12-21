@@ -467,7 +467,7 @@ impl CapabilityBackend for RazerBackend {
         if self.0.def.has_command("dpi_stages") {
             capabilities.push("dpi-stages");
         }
-        if self.0.def.has_command("polling") || self.0.def.has_command("polling2") {
+        if self.0.def.has_command("polling_rate") || self.0.def.has_command("polling2") {
             capabilities.push("polling");
         }
         if self.0.def.has_command("brightness") {
@@ -830,15 +830,15 @@ impl UniversalDeviceRouter {
         O: FnOnce(&CandidateEndpoint) -> Option<Box<dyn Transport>>,
         R: FnOnce(&CandidateEndpoint) -> Option<Device>,
     {
-        if let Some(b) = Self::open_live_backend(candidate, hints, open_transport) {
-            return Some(b);
-        }
+        // On 91-byte Razer control pipes, prefer RazerBackend so an unprobed analog hint never
+        // shadows battery/DPI/polling/brightness/lighting control; IF1 analog pipes (feature_len=0)
+        // fall through cleanly to HallEffectBackend::RazerAnalog.
         if hints.contains(&DescriptorProbeHint::Razer) {
             if let Some(dev) = open_razer(candidate) {
                 return Some(Box::new(RazerBackend(dev)));
             }
         }
-        None
+        Self::open_live_backend(candidate, hints, open_transport)
     }
 
     pub fn open_live_backend<O>(

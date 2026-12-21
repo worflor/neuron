@@ -946,6 +946,12 @@ fn razer_analog_report_07_and_push_events_project_onto_single_spine() {
     assert_eq!(samples.len(), 2);
     assert_eq!(samples[0].scancode, 0x1A);
     assert_eq!(samples[1].scancode, 0x04);
+    assert_eq!(neuron::hall_effect::razer_at101_to_hid_usage(30), Some(0x39)); // CapsLock
+    assert!(neuron::razer_universal::parse_duallink_status_v2_reply(&[2, 0, 0xFF, 0xFF, 1, 0x00, 0xB7]).len() == 1);
+    assert_ne!(
+        project_to_triggers(&UniversalInputEvent::RazerPush(RazerPushEvent::NagaSidePlate(NagaSidePlate::Unknown(0x00))), None),
+        project_to_triggers(&UniversalInputEvent::RazerPush(RazerPushEvent::NagaSidePlate(NagaSidePlate::Unknown(0x10))), None),
+    );
 
     let mut tracker = AnalogSwitchTracker::new(SwitchTuning {
         actuation_um: Some(1500),

@@ -127,7 +127,8 @@ pub const fn razer_at101_to_hid_usage(at101: u8) -> Option<u16> {
         26 => 0x13,  // P
         27 => 0x2F,  // [
         28 => 0x30,  // ]
-        29 => 0x31,  //         30 => 0x39,  // CapsLock
+        29 => 0x31,  // Backslash
+        30 => 0x39,  // CapsLock
         31 => 0x04,  // A
         32 => 0x16,  // S
         33 => 0x07,  // D

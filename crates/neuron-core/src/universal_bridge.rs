@@ -10,7 +10,7 @@
 //! SpaceMouse 6-DoF buttons/axes, Plover steno chords, OpenTrack head/gaze transitions, Surface
 //! Dial rotation/press, HID Sensor presence/ambient thresholds, and Hall-Effect analog edges —
 //! projects deterministically onto [`Trigger::Input`] on dedicated synthetic usage pages
-//! (`0xFF80..=0xFF88`), so every existing `Rule`, `HyperShift` layer, macro, and `Action` works
+//! (`0xFF80..=0xFF89`), so every existing `Rule`, `HyperShift` layer, macro, and `Action` works
 //! uniformly across all hardware.
 
 use crate::engine::Trigger;
@@ -277,7 +277,7 @@ pub fn project_to_triggers(
                 RazerPushEvent::NagaSidePlate(NagaSidePlate::TwoButton) => 0x0001,
                 RazerPushEvent::NagaSidePlate(NagaSidePlate::SixButton) => 0x0002,
                 RazerPushEvent::NagaSidePlate(NagaSidePlate::TwelveButton) => 0x0003,
-                RazerPushEvent::NagaSidePlate(NagaSidePlate::Unknown(c)) => 0x0010 | u16::from(*c),
+                RazerPushEvent::NagaSidePlate(NagaSidePlate::Unknown(c)) => 0x0400 | u16::from(*c),
                 RazerPushEvent::DockState { docked: true } => 0x0101,
                 RazerPushEvent::DockState { docked: false } => 0x0100,
                 RazerPushEvent::DockNearbyScan => 0x0102,
