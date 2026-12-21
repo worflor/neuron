@@ -115,7 +115,11 @@ pub struct AppInfoType {
     pub category: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<AppInfoAuthor>() == 1024);
 const _: () = assert!(std::mem::size_of::<AppInfoType>() == 3592);
+const _: () = assert!(std::mem::align_of::<AppInfoType>() == 4);
+const _: () = assert!(std::mem::offset_of!(AppInfoType, supported_device) == 3584);
+const _: () = assert!(std::mem::offset_of!(AppInfoType, category) == 3588);
 
 impl AppInfoType {
     /// Construct a null-terminated UTF-16LE [`AppInfoType`].
@@ -140,11 +144,21 @@ impl AppInfoType {
 
 fn encode_utf16_fixed<const N: usize>(s: &str) -> [u16; N] {
     let mut buf = [0u16; N];
-    if N == 0 {
+    if N <= 1 {
         return buf;
     }
-    for (dst, unit) in buf.iter_mut().take(N - 1).zip(s.encode_utf16()) {
-        *dst = unit;
+    let max_units = N - 1;
+    let mut pos = 0usize;
+    let mut tmp = [0u16; 2];
+    for ch in s.chars() {
+        let encoded = ch.encode_utf16(&mut tmp);
+        if pos + encoded.len() > max_units {
+            break;
+        }
+        for &u in encoded.iter() {
+            buf[pos] = u;
+            pos += 1;
+        }
     }
     buf
 }
@@ -156,21 +170,59 @@ fn decode_utf16_z(units: &[u16]) -> String {
 
 // ── Shared-memory ring buffer codec ─────────────────────────────────────────────────────────
 
+/// Wrap-safe distance from `older` to `newer` in the 1-indexed `1..=u32::MAX` ring (skipping `0`).
+/// Returns `None` if either counter is `0`.
+#[must_use]
+pub fn ring_distance(newer: u32, older: u32) -> Option<u32> {
+    if newer == 0 || older == 0 {
+        return None;
+    }
+    Some(if newer >= older {
+        newer - older
+    } else {
+        (u32::MAX - older).wrapping_add(newer)
+    })
+}
+
+/// Outcome of reading a single ring slot under concurrent shared-memory access.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlotRead {
+    Ok(String),
+    Empty,
+    Torn,
+    Lapped,
+}
+
+/// Cumulative sequence-gap and torn-read counters tracked by [`EventRingReader`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PollStats {
+    pub lapped_dropped: u64,
+    pub torn_retries: u64,
+    pub torn_dropped: u64,
+    pub rollbacks: u64,
+}
+
+/// Maximum consecutive polls to defer a torn slot before skipping it.
+const MAX_TORN_DEFERRALS: u8 = 3;
+
 /// Stateless/stateful reader over the `Global\{280F4D44-6AC8-4B21-9F33-EFD0548D76B4}` ring buffer.
 #[derive(Clone, Debug, Default)]
 pub struct EventRingReader {
     last_counter: Option<u32>,
+    deferred_seq: Option<u32>,
+    deferred_polls: u8,
+    stats: PollStats,
 }
 
 impl EventRingReader {
     /// Create a fresh reader (baselines on first poll without replaying stale records).
     pub fn new() -> Self {
-        Self { last_counter: None }
+        Self::default()
     }
 
     /// Create a reader starting from counter `0` (replays from record 1; useful for tests/mocks).
     pub fn from_zero() -> Self {
-        Self { last_counter: Some(0) }
+        Self { last_counter: Some(0), ..Self::default() }
     }
 
     /// Current counter value last observed.
@@ -178,28 +230,55 @@ impl EventRingReader {
         self.last_counter
     }
 
-    /// Poll using an external counter + per-slot reader (avoids copying the 3.28 MB ring on
-    /// every tick when reading Win32 shared memory).
-    pub fn poll_with<F>(&mut self, counter: u32, mut read_slot: F) -> Vec<String>
+    /// Cumulative torn-read and sequence-gap statistics.
+    pub fn stats(&self) -> PollStats {
+        self.stats
+    }
+
+    /// Poll with explicit [`SlotRead`] torn/lapped distinction, bounded torn-read deferral, and
+    /// producer-restart rollback detection.
+    pub fn poll_slots<F>(&mut self, counter: u32, mut read_slot: F) -> Vec<String>
     where
-        F: FnMut(u32) -> Option<String>,
+        F: FnMut(u32) -> SlotRead,
     {
         let Some(prev) = self.last_counter else {
             self.last_counter = Some(counter);
             return Vec::new();
         };
-        if counter == prev {
+        if counter == 0 {
             return Vec::new();
         }
-        // Distance across the 1..=u32::MAX ring (skipping 0 on u32::MAX -> 1 wrap).
-        let delta: u32 = if counter >= prev {
-            counter - prev
+        if counter == prev && self.deferred_seq.is_none() {
+            return Vec::new();
+        }
+
+        // Compute wrap-safe distance across 1..=u32::MAX (with prev == 0 special-cased for `from_zero`).
+        let delta: u32 = if prev == 0 {
+            counter
         } else {
-            // Wrapped past u32::MAX -> 1 (0 is never a valid sequence number).
-            (u32::MAX - prev).saturating_add(counter)
+            let d = ring_distance(counter, prev).unwrap_or(0);
+            // Producer restart heuristic: if counter jumped backwards from a normal value to a small
+            // 1..=RING_SLOT_COUNT counter (apparent wrap > 1_000_000), re-baseline instead of
+            // walking backwards into uninitialized high-numbered slots.
+            if counter < prev && d > 1_000_000 && counter <= RING_SLOT_COUNT_U32 {
+                self.stats.rollbacks += 1;
+                self.deferred_seq = None;
+                self.deferred_polls = 0;
+                self.last_counter = Some(counter);
+                return Vec::new();
+            }
+            d
         };
+
+        if delta > RING_SLOT_COUNT_U32 {
+            self.stats.lapped_dropped += u64::from(delta - RING_SLOT_COUNT_U32);
+        }
         let count = (delta as usize).min(RING_SLOT_COUNT);
-        // Walk backward `count` steps from `counter` skipping 0, then forward.
+        if count == 0 {
+            return Vec::new();
+        }
+
+        // Walk backward `count` steps from `counter` skipping 0, then reverse into chronological order.
         let mut seqs = Vec::with_capacity(count);
         let mut cur = counter;
         for _ in 0..count {
@@ -210,16 +289,69 @@ impl EventRingReader {
             cur = if cur == 1 { u32::MAX } else { cur - 1 };
         }
         seqs.reverse();
+
         let mut out = Vec::with_capacity(seqs.len());
+        let mut last_committed = prev;
         for seq in seqs {
-            if let Some(record) = read_slot(seq) {
-                if !record.is_empty() {
-                    out.push(record);
+            match read_slot(seq) {
+                SlotRead::Ok(record) => {
+                    if !record.is_empty() {
+                        out.push(record);
+                    }
+                    last_committed = seq;
+                    if self.deferred_seq == Some(seq) {
+                        self.deferred_seq = None;
+                        self.deferred_polls = 0;
+                    }
+                }
+                SlotRead::Empty => {
+                    last_committed = seq;
+                    if self.deferred_seq == Some(seq) {
+                        self.deferred_seq = None;
+                        self.deferred_polls = 0;
+                    }
+                }
+                SlotRead::Lapped => {
+                    self.stats.lapped_dropped += 1;
+                    last_committed = seq;
+                    if self.deferred_seq == Some(seq) {
+                        self.deferred_seq = None;
+                        self.deferred_polls = 0;
+                    }
+                }
+                SlotRead::Torn => {
+                    if self.deferred_seq == Some(seq) {
+                        self.deferred_polls = self.deferred_polls.saturating_add(1);
+                    } else {
+                        self.deferred_seq = Some(seq);
+                        self.deferred_polls = 1;
+                    }
+                    if self.deferred_polls <= MAX_TORN_DEFERRALS {
+                        self.stats.torn_retries += 1;
+                        self.last_counter = Some(last_committed);
+                        return out;
+                    }
+                    self.stats.torn_dropped += 1;
+                    self.deferred_seq = None;
+                    self.deferred_polls = 0;
+                    last_committed = seq;
                 }
             }
         }
-        self.last_counter = Some(counter);
+        self.last_counter = Some(last_committed);
         out
+    }
+
+    /// Poll using an external counter + per-slot reader (avoids copying the 3.28 MB ring on
+    /// every tick when reading Win32 shared memory).
+    pub fn poll_with<F>(&mut self, counter: u32, mut read_slot: F) -> Vec<String>
+    where
+        F: FnMut(u32) -> Option<String>,
+    {
+        self.poll_slots(counter, |seq| match read_slot(seq) {
+            Some(s) if !s.is_empty() => SlotRead::Ok(s),
+            _ => SlotRead::Empty,
+        })
     }
 
     /// Poll `buf` (must be at least [`RING_TOTAL_SIZE`] bytes) and return any newly written
@@ -229,32 +361,52 @@ impl EventRingReader {
             return Vec::new();
         }
         let counter = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-        self.poll_with(counter, |seq| read_ring_slot(buf, seq))
+        self.poll_slots(counter, |seq| read_ring_slot_strict(buf, seq))
     }
 }
 
-/// Read the UTF-16LE string stored at 1-indexed sequence number `seq`.
-pub fn read_ring_slot(buf: &[u8], seq: u32) -> Option<String> {
+/// Strictly decode the null-terminated UTF-16LE string at 1-indexed sequence `seq`.
+/// Rejects unterminated buffers and torn lone UTF-16 surrogates as [`SlotRead::Torn`].
+pub fn read_ring_slot_strict(buf: &[u8], seq: u32) -> SlotRead {
     if seq == 0 || buf.len() < RING_TOTAL_SIZE {
-        return None;
+        return SlotRead::Empty;
     }
     let slot = ((seq.wrapping_sub(1)) as usize) % RING_SLOT_COUNT;
     let base = RING_RECORD_BASE + slot * RING_RECORD_STRIDE;
     let max_units = RING_MAX_CHARS.min(RING_RECORD_STRIDE / 2);
     let mut units = Vec::new();
+    let mut saw_nul = false;
     for i in 0..max_units {
         let off = base + i * 2;
         let unit = u16::from_le_bytes([buf[off], buf[off + 1]]);
         if unit == 0 {
+            saw_nul = true;
             break;
         }
         units.push(unit);
     }
-    Some(String::from_utf16_lossy(&units))
+    if !saw_nul {
+        return SlotRead::Torn;
+    }
+    match String::from_utf16(&units) {
+        Ok(s) if s.is_empty() => SlotRead::Empty,
+        Ok(s) => SlotRead::Ok(s),
+        Err(_) => SlotRead::Torn,
+    }
+}
+
+/// Read the UTF-16LE string stored at 1-indexed sequence number `seq`.
+pub fn read_ring_slot(buf: &[u8], seq: u32) -> Option<String> {
+    match read_ring_slot_strict(buf, seq) {
+        SlotRead::Ok(s) => Some(s),
+        SlotRead::Empty => Some(String::new()),
+        SlotRead::Torn | SlotRead::Lapped => None,
+    }
 }
 
 /// Write a record string into the ring buffer (`Global\{280F4D44-...}`) and advance the counter.
-/// Returns the new 1-indexed counter value, or `None` if `buf` is too small.
+/// Preserves UTF-16 surrogate pairs when truncating. Returns the new 1-indexed counter value, or
+/// `None` if `buf` is too small.
 pub fn write_ring_record(buf: &mut [u8], record: &str) -> Option<u32> {
     if buf.len() < RING_TOTAL_SIZE {
         return None;
@@ -266,12 +418,19 @@ pub fn write_ring_record(buf: &mut [u8], record: &str) -> Option<u32> {
     let max_units = RING_MAX_CHARS.min(RING_RECORD_STRIDE / 2).saturating_sub(1);
 
     let mut written = 0usize;
-    for unit in record.encode_utf16().take(max_units) {
-        let off = base + written * 2;
-        let bytes = unit.to_le_bytes();
-        buf[off] = bytes[0];
-        buf[off + 1] = bytes[1];
-        written += 1;
+    let mut tmp = [0u16; 2];
+    for ch in record.chars() {
+        let encoded = ch.encode_utf16(&mut tmp);
+        if written + encoded.len() > max_units {
+            break;
+        }
+        for &unit in encoded.iter() {
+            let off = base + written * 2;
+            let bytes = unit.to_le_bytes();
+            buf[off] = bytes[0];
+            buf[off + 1] = bytes[1];
+            written += 1;
+        }
     }
     // Null-terminate.
     let term_off = base + written * 2;
@@ -329,6 +488,9 @@ struct PlayMetaGameId {
 impl WyvrnWireCommand {
     /// Parse a single wire line (`v1;...` or legacy `load;...` / `play;...` / `stop;...`).
     pub fn parse(line: &str) -> Option<Self> {
+        if line.len() > 16_384 {
+            return None;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             return None;
@@ -471,11 +633,47 @@ fn split_trailing_json(s: &str) -> (&str, Option<&str>) {
         return (s, None);
     }
     let bytes = trimmed.as_bytes();
-    for i in (0..bytes.len().saturating_sub(1)).rev() {
-        if bytes[i] == b';' && bytes[i + 1] == b'{' {
-            let candidate = &trimmed[i + 1..];
-            if serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
-                return (&trimmed[..i], Some(candidate));
+    // Linear-time right-to-left brace matcher (avoids O(n^2) serde_json DoS on repeated `;{`).
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut attempts = 0usize;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        let b = bytes[i];
+        if b == b'"' {
+            let mut bs = 0usize;
+            let mut k = i;
+            while k > 0 && bytes[k - 1] == b'\\' {
+                bs += 1;
+                k -= 1;
+            }
+            if bs % 2 == 0 {
+                in_str = !in_str;
+            }
+            continue;
+        }
+        if in_str {
+            continue;
+        }
+        if b == b'}' {
+            depth += 1;
+        } else if b == b'{' {
+            depth -= 1;
+            if depth == 0 {
+                if i > 0 && bytes[i - 1] == b';' {
+                    attempts += 1;
+                    let candidate = &trimmed[i..];
+                    if serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
+                        return (&trimmed[..i - 1], Some(candidate));
+                    }
+                    if attempts >= 4 {
+                        break;
+                    }
+                }
+                break;
+            } else if depth < 0 {
+                break;
             }
         }
     }
@@ -907,6 +1105,8 @@ pub struct WyvrnCommandSpec {
     pub chroma_events: Vec<ChromaEventSpec>,
     pub haptic_events: Vec<HapticEventSpec>,
     pub interrupts: InterruptSpec,
+    /// Precompiled linear-time Thompson NFA for `FallbackCommands` entries.
+    compiled_regex: Option<CompiledRegex>,
 }
 
 /// Parsed `WYVRN.config` for one game (or `GenericEvent`).
@@ -962,8 +1162,9 @@ impl WyvrnConfig {
             }
         }
         for cmd in raw.fallback_commands {
-            let norm = normalize_command(cmd);
+            let mut norm = normalize_command(cmd);
             if !norm.id.is_empty() {
+                norm.compiled_regex = CompiledRegex::compile(&norm.id);
                 cfg.fallback_commands.push(norm);
             }
         }
@@ -990,9 +1191,11 @@ impl WyvrnConfig {
         if let Some(exact) = self.external_commands.get(&lower) {
             return Some(exact);
         }
-        self.fallback_commands
-            .iter()
-            .find(|fb| simple_regex_matches(&fb.id, current))
+        self.fallback_commands.iter().find(|fb| {
+            fb.compiled_regex
+                .as_ref()
+                .is_some_and(|re| re.is_match(current))
+        })
     }
 
     /// Expand an [`InterruptSpec`] using `Groups`.
@@ -1127,193 +1330,647 @@ fn normalize_command(raw: RawCommand) -> WyvrnCommandSpec {
         chroma_events,
         haptic_events,
         interrupts,
+        compiled_regex: None,
     }
 }
 
-/// Lightweight zero-dependency case-insensitive regex matcher for `WYVRN.config`
-/// `FallbackCommands` (supports `^`, `$`, `|`, `.`, `*`, `+`, `?`, and escapes `\x`).
-pub fn simple_regex_matches(pattern: &str, text: &str) -> bool {
-    let p_lower = pattern.to_ascii_lowercase();
-    let t_lower = text.to_ascii_lowercase();
-    let t_chars: Vec<char> = t_lower.chars().collect();
-    let mut budget = MAX_REGEX_STEPS;
-    for branch in split_unescaped_pipes(&p_lower) {
-        if budget == 0 {
-            break;
-        }
-        let anchored_start = branch.starts_with('^');
-        let after_start = branch.strip_prefix('^').unwrap_or(branch);
-        let anchored_end = after_start.ends_with('$') && !after_start.ends_with(r"\$");
-        let inner = if anchored_end {
-            &after_start[..after_start.len() - 1]
-        } else {
-            after_start
-        };
-        let tokens = compile_regex_tokens(inner);
-        if anchored_start {
-            if regex_match_at(&tokens, &t_chars, 0, anchored_end, &mut budget) {
-                return true;
-            }
-        } else {
-            for start in 0..=t_chars.len() {
-                if budget == 0 {
-                    break;
-                }
-                if regex_match_at(&tokens, &t_chars, start, anchored_end, &mut budget) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn split_unescaped_pipes(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let bytes = s.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'|' {
-            out.push(&s[start..i]);
-            start = i + 1;
-        }
-        i += 1;
-    }
-    out.push(&s[start..]);
-    out
-}
-
-#[derive(Clone, Copy)]
-enum RegexAtom {
-    Any,
-    Lit(char),
-}
-
-#[derive(Clone, Copy)]
-enum RegexQuant {
-    One,
-    ZeroOrOne,
-    ZeroOrMore,
-    OneOrMore,
-}
-
-fn compile_regex_tokens(pat: &str) -> Vec<(RegexAtom, RegexQuant)> {
-    let chars: Vec<char> = pat.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let atom = if chars[i] == '\\' && i + 1 < chars.len() {
-            i += 1;
-            RegexAtom::Lit(chars[i])
-        } else if chars[i] == '.' {
-            RegexAtom::Any
-        } else {
-            RegexAtom::Lit(chars[i])
-        };
-        let quant = if i + 1 < chars.len() {
-            match chars[i + 1] {
-                '*' => {
-                    i += 1;
-                    RegexQuant::ZeroOrMore
-                }
-                '+' => {
-                    i += 1;
-                    RegexQuant::OneOrMore
-                }
-                '?' => {
-                    i += 1;
-                    RegexQuant::ZeroOrOne
-                }
-                _ => RegexQuant::One,
-            }
-        } else {
-            RegexQuant::One
-        };
-        out.push((atom, quant));
-        i += 1;
-    }
-    out
-}
-
-fn atom_matches(atom: RegexAtom, c: char) -> bool {
-    match atom {
-        RegexAtom::Any => true,
-        RegexAtom::Lit(expected) => expected == c,
-    }
-}
-
-/// Defensive backtracking step cap for `FallbackCommands` regexes (prevents ReDoS).
-const MAX_REGEX_STEPS: usize = 4096;
+/// Hard limits for the zero-dependency iterative Thompson NFA regex engine.
+const MAX_PATTERN_BYTES: usize = 1024;
+const MAX_NFA_STATES: usize = 512;
+const MAX_GROUP_DEPTH: usize = 16;
+const MAX_REPEAT_BOUND: usize = 64;
+const MAX_REPEAT_EXPANSION: usize = 256;
+const MAX_VM_STEPS: usize = 65_536;
 
 /// Defensive cap on nested `Push: true` animation frames per device category.
 const MAX_PUSH_DEPTH: usize = 16;
 
-fn regex_match_at(
-    tokens: &[(RegexAtom, RegexQuant)],
-    text: &[char],
-    pos: usize,
-    anchored_end: bool,
-    budget: &mut usize,
-) -> bool {
-    if *budget == 0 {
-        return false;
+#[derive(Clone, Debug)]
+enum ClassItem {
+    Single(char),
+    Range(char, char),
+    Digit,
+    NonDigit,
+    Word,
+    NonWord,
+    Space,
+    NonSpace,
+}
+
+impl ClassItem {
+    fn matches(&self, c: char) -> bool {
+        match *self {
+            Self::Single(ch) => ch == c,
+            Self::Range(lo, hi) => c >= lo && c <= hi,
+            Self::Digit => c.is_ascii_digit(),
+            Self::NonDigit => !c.is_ascii_digit(),
+            Self::Word => c.is_ascii_alphanumeric() || c == '_',
+            Self::NonWord => !(c.is_ascii_alphanumeric() || c == '_'),
+            Self::Space => c.is_ascii_whitespace(),
+            Self::NonSpace => !c.is_ascii_whitespace(),
+        }
     }
-    *budget -= 1;
-    let Some(&(atom, quant)) = tokens.first() else {
-        return !anchored_end || pos == text.len();
-    };
-    let rest = &tokens[1..];
-    match quant {
-        RegexQuant::One => {
-            pos < text.len()
-                && atom_matches(atom, text[pos])
-                && regex_match_at(rest, text, pos + 1, anchored_end, budget)
-        }
-        RegexQuant::ZeroOrOne => {
-            (pos < text.len()
-                && atom_matches(atom, text[pos])
-                && regex_match_at(rest, text, pos + 1, anchored_end, budget))
-                || regex_match_at(rest, text, pos, anchored_end, budget)
-        }
-        RegexQuant::ZeroOrMore => {
-            let mut end = pos;
-            while end < text.len() && atom_matches(atom, text[end]) {
-                end += 1;
+}
+
+#[derive(Clone, Debug)]
+enum NfaInst {
+    Match,
+    Any,
+    Lit(char),
+    Class { items: Vec<ClassItem>, negated: bool },
+    AssertStart,
+    AssertEnd,
+    Split(usize, usize),
+    Jmp(usize),
+}
+
+#[derive(Clone, Debug)]
+enum RegexToken {
+    Any,
+    Lit(char),
+    Class { items: Vec<ClassItem>, negated: bool },
+    AssertStart,
+    AssertEnd,
+    LParen,
+    RParen,
+    Pipe,
+    Quant { min: usize, max: Option<usize> },
+}
+
+/// Precompiled zero-dependency iterative Thompson NFA regex (`O(N * M)` time, zero recursion,
+/// zero backtracking). Supports `^`, `$`, `.` (non-newline), `[a-z]`, `[^...]`, `\d`/`\D`/
+/// `\w`/`\W`/`\s`/`\S`, `(...)`, `(?:...)`, `|`, `?`, `*`, `+`, `{m}`, `{m,}`, `{m,n}`, and
+/// non-greedy quantifier suffixes (`*?`, `+?`, `??`, `{m,n}?`), with ASCII case-insensitivity.
+#[derive(Clone, Debug)]
+pub struct CompiledRegex {
+    insts: Vec<NfaInst>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PatchTarget {
+    SplitB(usize),
+    Jmp(usize),
+}
+
+#[derive(Clone, Debug)]
+struct Frag {
+    start: usize,
+    outs: Vec<PatchTarget>,
+}
+
+fn lex_regex(pattern: &str) -> Option<Vec<RegexToken>> {
+    if pattern.len() > MAX_PATTERN_BYTES {
+        return None;
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                if i + 1 >= chars.len() {
+                    return None;
+                }
+                i += 1;
+                let tok = match chars[i] {
+                    'd' => RegexToken::Class { items: vec![ClassItem::Digit], negated: false },
+                    'D' => RegexToken::Class { items: vec![ClassItem::NonDigit], negated: false },
+                    'w' => RegexToken::Class { items: vec![ClassItem::Word], negated: false },
+                    'W' => RegexToken::Class { items: vec![ClassItem::NonWord], negated: false },
+                    's' => RegexToken::Class { items: vec![ClassItem::Space], negated: false },
+                    'S' => RegexToken::Class { items: vec![ClassItem::NonSpace], negated: false },
+                    'n' => RegexToken::Lit('\n'),
+                    'r' => RegexToken::Lit('\r'),
+                    't' => RegexToken::Lit('\t'),
+                    c => RegexToken::Lit(c.to_ascii_lowercase()),
+                };
+                tokens.push(tok);
+                i += 1;
             }
-            for k in (pos..=end).rev() {
-                if *budget == 0 {
+            '[' => {
+                i += 1;
+                let mut negated = false;
+                if i < chars.len() && chars[i] == '^' {
+                    negated = true;
+                    i += 1;
+                }
+                let mut items = Vec::new();
+                let mut closed = false;
+                let first_pos = i;
+                while i < chars.len() {
+                    if chars[i] == ']' && i > first_pos {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    let (item, single_char) = if chars[i] == '\\' {
+                        if i + 1 >= chars.len() {
+                            return None;
+                        }
+                        i += 1;
+                        let res = match chars[i] {
+                            'd' => (ClassItem::Digit, None),
+                            'D' => (ClassItem::NonDigit, None),
+                            'w' => (ClassItem::Word, None),
+                            'W' => (ClassItem::NonWord, None),
+                            's' => (ClassItem::Space, None),
+                            'S' => (ClassItem::NonSpace, None),
+                            c => {
+                                let lc = c.to_ascii_lowercase();
+                                (ClassItem::Single(lc), Some(lc))
+                            }
+                        };
+                        i += 1;
+                        res
+                    } else {
+                        let lc = chars[i].to_ascii_lowercase();
+                        i += 1;
+                        (ClassItem::Single(lc), Some(lc))
+                    };
+                    if let Some(lo) = single_char {
+                        if i + 1 < chars.len() && chars[i] == '-' && chars[i + 1] != ']' {
+                            i += 1;
+                            let hi = if chars[i] == '\\' {
+                                if i + 1 >= chars.len() {
+                                    return None;
+                                }
+                                i += 1;
+                                let c = chars[i].to_ascii_lowercase();
+                                i += 1;
+                                c
+                            } else {
+                                let c = chars[i].to_ascii_lowercase();
+                                i += 1;
+                                c
+                            };
+                            if hi < lo {
+                                return None;
+                            }
+                            items.push(ClassItem::Range(lo, hi));
+                            continue;
+                        }
+                    }
+                    items.push(item);
+                }
+                if !closed || items.is_empty() {
+                    return None;
+                }
+                tokens.push(RegexToken::Class { items, negated });
+            }
+            '(' => {
+                if i + 2 < chars.len() && chars[i + 1] == '?' && chars[i + 2] == ':' {
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+                tokens.push(RegexToken::LParen);
+            }
+            ')' => {
+                tokens.push(RegexToken::RParen);
+                i += 1;
+            }
+            '|' => {
+                tokens.push(RegexToken::Pipe);
+                i += 1;
+            }
+            '^' => {
+                tokens.push(RegexToken::AssertStart);
+                i += 1;
+            }
+            '$' => {
+                tokens.push(RegexToken::AssertEnd);
+                i += 1;
+            }
+            '.' => {
+                tokens.push(RegexToken::Any);
+                i += 1;
+            }
+            '*' => {
+                i += 1;
+                if i < chars.len() && chars[i] == '?' {
+                    i += 1;
+                }
+                tokens.push(RegexToken::Quant { min: 0, max: None });
+            }
+            '+' => {
+                i += 1;
+                if i < chars.len() && chars[i] == '?' {
+                    i += 1;
+                }
+                tokens.push(RegexToken::Quant { min: 1, max: None });
+            }
+            '?' => {
+                i += 1;
+                if i < chars.len() && chars[i] == '?' {
+                    i += 1;
+                }
+                tokens.push(RegexToken::Quant { min: 0, max: Some(1) });
+            }
+            '{' => {
+                let mut j = i + 1;
+                let mut min_val: usize = 0;
+                let mut has_min = false;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    has_min = true;
+                    min_val = min_val.saturating_mul(10).saturating_add((chars[j] as u8 - b'0') as usize);
+                    j += 1;
+                }
+                if !has_min || min_val > MAX_REPEAT_BOUND {
+                    return None;
+                }
+                let max_val = if j < chars.len() && chars[j] == ',' {
+                    j += 1;
+                    if j < chars.len() && chars[j] == '}' {
+                        None
+                    } else {
+                        let mut mv: usize = 0;
+                        let mut has_max = false;
+                        while j < chars.len() && chars[j].is_ascii_digit() {
+                            has_max = true;
+                            mv = mv.saturating_mul(10).saturating_add((chars[j] as u8 - b'0') as usize);
+                            j += 1;
+                        }
+                        if !has_max || mv < min_val || mv > MAX_REPEAT_BOUND {
+                            return None;
+                        }
+                        Some(mv)
+                    }
+                } else {
+                    Some(min_val)
+                };
+                if j >= chars.len() || chars[j] != '}' {
+                    return None;
+                }
+                i = j + 1;
+                if i < chars.len() && chars[i] == '?' {
+                    i += 1;
+                }
+                tokens.push(RegexToken::Quant { min: min_val, max: max_val });
+            }
+            c => {
+                tokens.push(RegexToken::Lit(c.to_ascii_lowercase()));
+                i += 1;
+            }
+        }
+    }
+    Some(tokens)
+}
+
+#[derive(Clone, Debug)]
+enum AstNode {
+    Empty,
+    Any,
+    Lit(char),
+    Class { items: Vec<ClassItem>, negated: bool },
+    AssertStart,
+    AssertEnd,
+    Concat(Vec<AstNode>),
+    Alt(Vec<AstNode>),
+    Repeat { inner: Box<AstNode>, min: usize, max: Option<usize> },
+}
+
+fn parse_ast(tokens: &[RegexToken]) -> Option<AstNode> {
+    struct Frame {
+        branches: Vec<Vec<AstNode>>,
+        cur: Vec<AstNode>,
+    }
+    let mut stack: Vec<Frame> = vec![Frame { branches: Vec::new(), cur: Vec::new() }];
+    for tok in tokens {
+        match tok {
+            RegexToken::LParen => {
+                if stack.len() >= MAX_GROUP_DEPTH {
+                    return None;
+                }
+                stack.push(Frame { branches: Vec::new(), cur: Vec::new() });
+            }
+            RegexToken::RParen => {
+                if stack.len() <= 1 {
+                    return None;
+                }
+                let mut frame = stack.pop()?;
+                frame.branches.push(frame.cur);
+                let node = fold_branches(frame.branches);
+                stack.last_mut()?.cur.push(node);
+            }
+            RegexToken::Pipe => {
+                let top = stack.last_mut()?;
+                let cur = std::mem::take(&mut top.cur);
+                top.branches.push(cur);
+            }
+            RegexToken::Quant { min, max } => {
+                let top = stack.last_mut()?;
+                let prev = top.cur.pop()?;
+                if matches!(prev, AstNode::Repeat { .. }) {
+                    return None;
+                }
+                top.cur.push(AstNode::Repeat { inner: Box::new(prev), min: *min, max: *max });
+            }
+            RegexToken::Any => stack.last_mut()?.cur.push(AstNode::Any),
+            RegexToken::Lit(c) => stack.last_mut()?.cur.push(AstNode::Lit(*c)),
+            RegexToken::Class { items, negated } => {
+                stack.last_mut()?.cur.push(AstNode::Class { items: items.clone(), negated: *negated });
+            }
+            RegexToken::AssertStart => stack.last_mut()?.cur.push(AstNode::AssertStart),
+            RegexToken::AssertEnd => stack.last_mut()?.cur.push(AstNode::AssertEnd),
+        }
+    }
+    if stack.len() != 1 {
+        return None;
+    }
+    let mut root = stack.pop()?;
+    root.branches.push(root.cur);
+    Some(fold_branches(root.branches))
+}
+
+fn fold_branches(branches: Vec<Vec<AstNode>>) -> AstNode {
+    let mut alts = Vec::with_capacity(branches.len());
+    for mut seq in branches {
+        let node = match seq.len() {
+            0 => AstNode::Empty,
+            1 => seq.pop().unwrap_or(AstNode::Empty),
+            _ => AstNode::Concat(seq),
+        };
+        alts.push(node);
+    }
+    if alts.len() == 1 {
+        alts.pop().unwrap_or(AstNode::Empty)
+    } else {
+        AstNode::Alt(alts)
+    }
+}
+
+struct NfaBuilder {
+    insts: Vec<NfaInst>,
+    expansions: usize,
+}
+
+impl NfaBuilder {
+    fn emit(&mut self, inst: NfaInst) -> Option<usize> {
+        if self.insts.len() >= MAX_NFA_STATES {
+            return None;
+        }
+        let idx = self.insts.len();
+        self.insts.push(inst);
+        Some(idx)
+    }
+
+    fn patch(&mut self, outs: &[PatchTarget], target: usize) {
+        for &p in outs {
+            match p {
+                PatchTarget::SplitB(i) => {
+                    if let Some(NfaInst::Split(_, b)) = self.insts.get_mut(i) {
+                        *b = target;
+                    }
+                }
+                PatchTarget::Jmp(i) => {
+                    if let Some(NfaInst::Jmp(t)) = self.insts.get_mut(i) {
+                        *t = target;
+                    }
+                }
+            }
+        }
+    }
+
+    fn compile_node(&mut self, node: &AstNode, depth: usize) -> Option<Frag> {
+        if depth > MAX_GROUP_DEPTH + 8 {
+            return None;
+        }
+        match node {
+            AstNode::Empty => {
+                let idx = self.emit(NfaInst::Jmp(0))?;
+                Some(Frag { start: idx, outs: vec![PatchTarget::Jmp(idx)] })
+            }
+            AstNode::Any => {
+                let idx = self.emit(NfaInst::Any)?;
+                let jmp = self.emit(NfaInst::Jmp(0))?;
+                Some(Frag { start: idx, outs: vec![PatchTarget::Jmp(jmp)] })
+            }
+            AstNode::Lit(c) => {
+                let idx = self.emit(NfaInst::Lit(*c))?;
+                let jmp = self.emit(NfaInst::Jmp(0))?;
+                Some(Frag { start: idx, outs: vec![PatchTarget::Jmp(jmp)] })
+            }
+            AstNode::Class { items, negated } => {
+                let idx = self.emit(NfaInst::Class { items: items.clone(), negated: *negated })?;
+                let jmp = self.emit(NfaInst::Jmp(0))?;
+                Some(Frag { start: idx, outs: vec![PatchTarget::Jmp(jmp)] })
+            }
+            AstNode::AssertStart => {
+                let idx = self.emit(NfaInst::AssertStart)?;
+                let jmp = self.emit(NfaInst::Jmp(0))?;
+                Some(Frag { start: idx, outs: vec![PatchTarget::Jmp(jmp)] })
+            }
+            AstNode::AssertEnd => {
+                let idx = self.emit(NfaInst::AssertEnd)?;
+                let jmp = self.emit(NfaInst::Jmp(0))?;
+                Some(Frag { start: idx, outs: vec![PatchTarget::Jmp(jmp)] })
+            }
+            AstNode::Concat(nodes) => {
+                let mut iter = nodes.iter();
+                let first = iter.next()?;
+                let mut acc = self.compile_node(first, depth + 1)?;
+                for n in iter {
+                    let next = self.compile_node(n, depth + 1)?;
+                    self.patch(&acc.outs, next.start);
+                    acc.outs = next.outs;
+                }
+                Some(acc)
+            }
+            AstNode::Alt(branches) => {
+                let mut iter = branches.iter();
+                let first = iter.next()?;
+                let mut acc = self.compile_node(first, depth + 1)?;
+                for b in iter {
+                    let right = self.compile_node(b, depth + 1)?;
+                    let split = self.emit(NfaInst::Split(acc.start, right.start))?;
+                    let mut outs = acc.outs;
+                    outs.extend(right.outs);
+                    acc = Frag { start: split, outs };
+                }
+                Some(acc)
+            }
+            AstNode::Repeat { inner, min, max } => {
+                self.expansions = self.expansions.saturating_add((*min).max(1));
+                if self.expansions > MAX_REPEAT_EXPANSION {
+                    return None;
+                }
+                let mut parts: Vec<Frag> = Vec::new();
+                for _ in 0..*min {
+                    parts.push(self.compile_node(inner, depth + 1)?);
+                }
+                match max {
+                    Some(mx) => {
+                        let opt_count = mx.saturating_sub(*min);
+                        self.expansions = self.expansions.saturating_add(opt_count);
+                        if self.expansions > MAX_REPEAT_EXPANSION {
+                            return None;
+                        }
+                        for _ in 0..opt_count {
+                            let f = self.compile_node(inner, depth + 1)?;
+                            let split = self.emit(NfaInst::Split(f.start, 0))?;
+                            let mut outs = f.outs;
+                            outs.push(PatchTarget::SplitB(split));
+                            parts.push(Frag { start: split, outs });
+                        }
+                    }
+                    None => {
+                        let f = self.compile_node(inner, depth + 1)?;
+                        let split = self.emit(NfaInst::Split(f.start, 0))?;
+                        self.patch(&f.outs, split);
+                        parts.push(Frag { start: split, outs: vec![PatchTarget::SplitB(split)] });
+                    }
+                }
+                if parts.is_empty() {
+                    let idx = self.emit(NfaInst::Jmp(0))?;
+                    return Some(Frag { start: idx, outs: vec![PatchTarget::Jmp(idx)] });
+                }
+                let mut iter = parts.into_iter();
+                let mut acc = iter.next()?;
+                for next in iter {
+                    self.patch(&acc.outs, next.start);
+                    acc.outs = next.outs;
+                }
+                Some(acc)
+            }
+        }
+    }
+}
+
+impl CompiledRegex {
+    /// Compile a pattern into a bounded, linear-time Thompson NFA. Returns `None` on malformed
+    /// syntax or patterns exceeding complexity limits.
+    pub fn compile(pattern: &str) -> Option<Self> {
+        let tokens = lex_regex(pattern)?;
+        let ast = parse_ast(&tokens)?;
+        let mut builder = NfaBuilder { insts: Vec::new(), expansions: 0 };
+        let entry = builder.emit(NfaInst::Jmp(0))?;
+        let frag = builder.compile_node(&ast, 0)?;
+        let m = builder.emit(NfaInst::Match)?;
+        builder.patch(&[PatchTarget::Jmp(entry)], frag.start);
+        builder.patch(&frag.outs, m);
+        Some(Self { insts: builder.insts })
+    }
+
+    /// Run linear-time NFA simulation (unanchored search unless pattern uses `^`/`$`).
+    pub fn is_match(&self, text: &str) -> bool {
+        let t_chars: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+        let n = self.insts.len();
+        let mut curr: Vec<usize> = Vec::with_capacity(n);
+        let mut next: Vec<usize> = Vec::with_capacity(n);
+        let mut stack: Vec<usize> = Vec::with_capacity(n);
+        let mut seen: Vec<u32> = vec![0; n];
+        let mut gen_id: u32 = 1;
+        let mut steps_left = MAX_VM_STEPS;
+
+        let add_closure = |start_pc: usize,
+                           pos: usize,
+                           text_len: usize,
+                           insts: &[NfaInst],
+                           out: &mut Vec<usize>,
+                           stack: &mut Vec<usize>,
+                           seen: &mut [u32],
+                           gen_id: u32,
+                           steps: &mut usize|
+         -> bool {
+            stack.clear();
+            stack.push(start_pc);
+            while let Some(pc) = stack.pop() {
+                if *steps == 0 {
                     return false;
                 }
-                if regex_match_at(rest, text, k, anchored_end, budget) {
-                    return true;
+                *steps -= 1;
+                if pc >= insts.len() || seen[pc] == gen_id {
+                    continue;
+                }
+                seen[pc] = gen_id;
+                match &insts[pc] {
+                    NfaInst::Match => return true,
+                    NfaInst::Jmp(t) => stack.push(*t),
+                    NfaInst::Split(a, b) => {
+                        stack.push(*b);
+                        stack.push(*a);
+                    }
+                    NfaInst::AssertStart => {
+                        if pos == 0 {
+                            stack.push(pc + 1);
+                        }
+                    }
+                    NfaInst::AssertEnd => {
+                        if pos == text_len {
+                            stack.push(pc + 1);
+                        }
+                    }
+                    NfaInst::Any | NfaInst::Lit(_) | NfaInst::Class { .. } => {
+                        out.push(pc);
+                    }
                 }
             }
             false
-        }
-        RegexQuant::OneOrMore => {
-            let mut end = pos;
-            while end < text.len() && atom_matches(atom, text[end]) {
-                end += 1;
-            }
-            if end == pos {
+        };
+
+        for pos in 0..=t_chars.len() {
+            if steps_left == 0 {
                 return false;
             }
-            for k in ((pos + 1)..=end).rev() {
-                if *budget == 0 {
-                    return false;
-                }
-                if regex_match_at(rest, text, k, anchored_end, budget) {
+            if add_closure(
+                0,
+                pos,
+                t_chars.len(),
+                &self.insts,
+                &mut curr,
+                &mut stack,
+                &mut seen,
+                gen_id,
+                &mut steps_left,
+            ) {
+                return true;
+            }
+            if pos == t_chars.len() {
+                break;
+            }
+            let ch = t_chars[pos];
+            gen_id = gen_id.wrapping_add(1);
+            if gen_id == 0 {
+                seen.fill(0);
+                gen_id = 1;
+            }
+            next.clear();
+            for &pc in &curr {
+                let matched = match &self.insts[pc] {
+                    NfaInst::Any => ch != '\n',
+                    NfaInst::Lit(expected) => *expected == ch,
+                    NfaInst::Class { items, negated } => {
+                        let hit = items.iter().any(|it| it.matches(ch));
+                        if *negated { !hit } else { hit }
+                    }
+                    _ => false,
+                };
+                if matched
+                    && add_closure(
+                        pc + 1,
+                        pos + 1,
+                        t_chars.len(),
+                        &self.insts,
+                        &mut next,
+                        &mut stack,
+                        &mut seen,
+                        gen_id,
+                        &mut steps_left,
+                    )
+                {
                     return true;
                 }
             }
-            false
+            std::mem::swap(&mut curr, &mut next);
         }
+        false
     }
+}
+
+/// Lightweight zero-dependency case-insensitive Thompson NFA regex matcher for `WYVRN.config`
+/// `FallbackCommands`. Guaranteed linear time, zero recursion, zero backtracking.
+pub fn simple_regex_matches(pattern: &str, text: &str) -> bool {
+    CompiledRegex::compile(pattern).is_some_and(|re| re.is_match(text))
 }
 
 // ── Game catalog (`HapticFolders`) ──────────────────────────────────────────────────────────
@@ -1481,14 +2138,20 @@ impl HapticCatalog {
     /// `/`, strips an optional top-level `hapticFolders/` wrapper, and rejects absolute paths,
     /// drive letters/ADS `:`, and `..` traversal components).
     pub fn sanitize_archive_entry_path(raw_name: &str) -> Result<Option<PathBuf>, ZipImportError> {
+        if raw_name.contains('\0') {
+            return Err(ZipImportError::PathTraversal(raw_name.to_string()));
+        }
         let normalized = raw_name.replace('\\', "/");
         if normalized.starts_with('/') || normalized.contains(':') {
             return Err(ZipImportError::PathTraversal(normalized));
         }
-        let stripped = normalized
-            .strip_prefix("hapticFolders/")
-            .or_else(|| normalized.strip_prefix("HapticFolders/"))
-            .unwrap_or(&normalized);
+        let stripped = if normalized.len() >= 14
+            && normalized[..14].eq_ignore_ascii_case("hapticfolders/")
+        {
+            &normalized[14..]
+        } else {
+            normalized.as_str()
+        };
         if stripped.is_empty() || stripped.ends_with('/') {
             return Ok(None);
         }
@@ -1497,7 +2160,11 @@ impl HapticCatalog {
             if comp.is_empty() || comp == "." {
                 continue;
             }
-            if comp == ".." {
+            if comp == ".."
+                || comp.ends_with('.')
+                || comp.ends_with(' ')
+                || is_windows_reserved_name(comp)
+            {
                 return Err(ZipImportError::PathTraversal(normalized));
             }
             rel.push(comp);
@@ -1514,8 +2181,12 @@ fn load_game_folder(dir: &Path, name: &str) -> std::io::Result<Option<GameCatalo
     let mut config_path: Option<PathBuf> = None;
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
         let p = entry.path();
-        if p.is_file() {
+        {
             if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
                 let lower = fname.to_ascii_lowercase();
                 if lower == "wyvrn.config" || lower.ends_with(".config") {
@@ -1543,24 +2214,61 @@ fn load_game_folder(dir: &Path, name: &str) -> std::io::Result<Option<GameCatalo
         chroma_assets: HashMap::new(),
         haps_assets: HashMap::new(),
     };
-    walk_assets(dir, dir, &mut entry, 0)?;
+    let mut loaded_files = 0usize;
+    walk_assets(dir, dir, &mut entry, 0, &mut loaded_files)?;
     Ok(Some(entry))
 }
 
 const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_HAPS_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_WALK_DEPTH: usize = 16;
+const MAX_CATALOG_FILES: usize = 2048;
+
+fn is_windows_reserved_name(comp: &str) -> bool {
+    let trimmed = comp.trim_end_matches([' ', '.']);
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
 
 fn walk_assets(
     root: &Path,
     dir: &Path,
     entry: &mut GameCatalogEntry,
     depth: usize,
+    loaded_files: &mut usize,
 ) -> std::io::Result<()> {
-    if depth >= MAX_WALK_DEPTH {
+    if depth >= MAX_WALK_DEPTH || *loaded_files >= MAX_CATALOG_FILES {
         return Ok(());
     }
     for item in std::fs::read_dir(dir)? {
+        if *loaded_files >= MAX_CATALOG_FILES {
+            break;
+        }
         let item = item?;
         let Ok(ft) = item.file_type() else { continue };
         if ft.is_symlink() {
@@ -1568,8 +2276,9 @@ fn walk_assets(
         }
         let p = item.path();
         if ft.is_dir() {
-            walk_assets(root, &p, entry, depth + 1)?;
+            walk_assets(root, &p, entry, depth + 1, loaded_files)?;
         } else if ft.is_file() {
+            *loaded_files += 1;
             let Ok(meta) = item.metadata() else { continue };
             let ext = p
                 .extension()
@@ -2612,7 +3321,7 @@ mod tests {
         assert_eq!(recs.last().map(String::as_str), Some("v1;play;Ev125"));
 
         // u32::MAX -> 1 wraparound skips 0 cleanly.
-        let mut wrap_reader = EventRingReader { last_counter: Some(u32::MAX - 1) };
+        let mut wrap_reader = EventRingReader { last_counter: Some(u32::MAX - 1), ..EventRingReader::default() };
         let mut seen = Vec::new();
         let _ = wrap_reader.poll_with(2, |seq| {
             seen.push(seq);
@@ -2766,5 +3475,94 @@ mod tests {
         assert_eq!(strip.len(), 10);
         assert_eq!(strip[0], Some(purple));
         assert_eq!(strip[9], Some(purple));
+    }
+
+    #[test]
+    fn thompson_nfa_handles_classes_groups_quantifiers_and_redos_inputs() {
+        assert!(simple_regex_matches("^boss_.*_phase[0-9]?$", "boss_1_phase2"));
+        assert!(!simple_regex_matches("^boss_.*_phase[0-9]?$", "boss_1_phaseX"));
+        assert!(simple_regex_matches("^[^0-9]+$", "abc"));
+        assert!(!simple_regex_matches("^[^0-9]+$", "ab3"));
+        assert!(simple_regex_matches(r"^\d+\s+\w+$", "42 ok_1"));
+
+        assert!(simple_regex_matches("^(foo|bar)_hit$", "bar_hit"));
+        assert!(!simple_regex_matches("^(foo|bar)_hit$", "baz_hit"));
+        assert!(simple_regex_matches(r"^(?:alpha|beta)_\d{2,4}$", "beta_123"));
+        assert!(!simple_regex_matches(r"^(?:alpha|beta)_\d{2,4}$", "beta_1"));
+
+        assert!(simple_regex_matches(r"^foo\\$", r"foo\"));
+        assert!(simple_regex_matches(r"^foo\$", "foo$"));
+        assert!(!simple_regex_matches(r"^foo\$", "foo"));
+
+        assert!(simple_regex_matches("^a+?b$", "aab"));
+        assert!(simple_regex_matches("🦀+", "🦀🦀"));
+
+        let redos_pat = format!("{}b", "a*".repeat(12));
+        assert!(!simple_regex_matches(&redos_pat, &"a".repeat(60)));
+        assert!(!simple_regex_matches("(a*)*b", &"a".repeat(50)));
+        assert!(!simple_regex_matches("(?:|a)*b", "aaaa"));
+        assert!(simple_regex_matches("(?:^)*a", "a"));
+
+        assert!(CompiledRegex::compile("[unclosed").is_none());
+        assert!(CompiledRegex::compile("(unclosed").is_none());
+        assert!(CompiledRegex::compile(r"trailing\").is_none());
+        assert!(CompiledRegex::compile("a{5,2}").is_none());
+        assert!(CompiledRegex::compile("[z-a]").is_none());
+        assert!(CompiledRegex::compile("a{999}").is_none());
+    }
+
+    #[test]
+    fn ring_distance_wraps_cleanly_and_torn_read_defers_without_dropping() {
+        assert_eq!(ring_distance(1, u32::MAX - 98), Some(99));
+        assert_eq!(ring_distance(1, u32::MAX), Some(1));
+        assert_eq!(ring_distance(0, 1), None);
+
+        let mut reader = EventRingReader::from_zero();
+        let first = reader.poll_slots(2, |seq| {
+            if seq == 1 {
+                SlotRead::Ok("v1;play;Hit".to_string())
+            } else {
+                SlotRead::Torn
+            }
+        });
+        assert_eq!(first, vec!["v1;play;Hit".to_string()]);
+        assert_eq!(reader.last_counter(), Some(1), "must not advance past torn slot 2");
+        assert_eq!(reader.stats().torn_retries, 1);
+
+        let second = reader.poll_slots(2, |seq| {
+            assert_eq!(seq, 2);
+            SlotRead::Ok("v1;play;Heal".to_string())
+        });
+        assert_eq!(second, vec!["v1;play;Heal".to_string()]);
+        assert_eq!(reader.last_counter(), Some(2));
+        assert_eq!(reader.stats().torn_dropped, 0);
+
+        let mut rb = EventRingReader::new();
+        let _ = rb.poll_slots(500, |_| SlotRead::Empty);
+        let out = rb.poll_slots(1, |_| panic!("must not read uninitialized high slots on rollback"));
+        assert!(out.is_empty());
+        assert_eq!(rb.last_counter(), Some(1));
+        assert_eq!(rb.stats().rollbacks, 1);
+    }
+
+    #[test]
+    fn archive_sanitizer_rejects_nul_reserved_names_and_trailing_dots() {
+        assert!(HapticCatalog::sanitize_archive_entry_path("Game/CON.config").is_err());
+        assert!(HapticCatalog::sanitize_archive_entry_path("Game/nul").is_err());
+        assert!(HapticCatalog::sanitize_archive_entry_path("Game/com1.haps").is_err());
+        assert!(HapticCatalog::sanitize_archive_entry_path("Game/file. ").is_err());
+        assert!(HapticCatalog::sanitize_archive_entry_path("Game/file.").is_err());
+        assert!(HapticCatalog::sanitize_archive_entry_path("Game/bad\0name.haps").is_err());
+        assert_eq!(
+            HapticCatalog::sanitize_archive_entry_path("HAPTICFOLDERS/Demo/WYVRN.config").unwrap(),
+            Some(PathBuf::from("Demo/WYVRN.config"))
+        );
+    }
+
+    #[test]
+    fn split_trailing_json_handles_adversarial_semicolon_braces_in_linear_time() {
+        let evil = format!("v1;play;{}}}", ";{".repeat(2047));
+        let cmd = WyvrnWireCommand::parse(&evil);
+        assert!(cmd.is_some());
     }
 }

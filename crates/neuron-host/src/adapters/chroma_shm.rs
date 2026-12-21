@@ -1268,9 +1268,21 @@ pub mod server {
         }
 
         /// The newest frame a game wrote for `class`, if any.
+        /// Uses a bounded seqlock check against `frame_head` so a mid-write frame cannot pair a
+        /// new `tick_ms` keystream with stale pixel bytes.
         #[must_use]
         pub fn device_frame(&self, class: DeviceClass) -> Option<DeviceFrame> {
-            decode_device(&self.section_bytes(class.section())?, class)
+            let bit = class.bit();
+            for _ in 0..3 {
+                let before = self.frame_head(bit)?;
+                let bytes = self.section_bytes(class.section())?;
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                let after = self.frame_head(bit)?;
+                if before == after {
+                    return decode_device(&bytes, class);
+                }
+            }
+            None
         }
 
         /// The newest frame of every class a game has written.
@@ -1297,7 +1309,7 @@ pub mod server {
         }
 
         /// The WYVRN `SetEventName` ring buffer write counter (`u32` at offset 0 of
-        /// `Global\{280F4D44-6AC8-4B21-9F33-EFD0548D76B4}`). Reads 4 volatile bytes when idle.
+        /// `Global\{280F4D44-6AC8-4B21-9F33-EFD0548D76B4}`). Atomic Acquire load of 4 bytes.
         #[must_use]
         pub fn wyvrn_event_head(&self) -> Option<u32> {
             use crate::adapters::wyvrn::WYVRN_EVENT_RING_GUID;
@@ -1306,22 +1318,24 @@ pub mod server {
                 return None;
             }
             // SAFETY: `MapViewOfFile` returns a page-aligned pointer (`>= 4096` alignment) and
-            // `4 <= s.size`, so reading an aligned `u32` at offset 0 is sound and atomic on x86/ARM.
-            let raw = unsafe { std::ptr::read_volatile(s.view.cast::<u32>()) };
-            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            // `4 <= s.size`, so an aligned `AtomicU32` Acquire load at offset 0 is sound.
+            let raw = unsafe {
+                std::sync::atomic::AtomicU32::from_ptr(s.view.cast::<u32>())
+                    .load(std::sync::atomic::Ordering::Acquire)
+            };
             Some(u32::from_le(raw))
         }
 
         /// Poll new UTF-16LE records from the WYVRN `SetEventName` ring buffer without copying the
-        /// full 3.28 MB section. Re-checks both `before` and `after` against `seq` to reject
-        /// torn or lapped slot reads.
+        /// full 3.28 MB section. Uses wrap-safe `ring_distance`, atomic `u16` loads + Acquire
+        /// fence, strict null-termination & UTF-16 validation, and bounded torn-read deferral.
         pub fn poll_wyvrn_events(
             &self,
             reader: &mut crate::adapters::wyvrn::EventRingReader,
         ) -> Vec<String> {
             use crate::adapters::wyvrn::{
-                RING_MAX_CHARS, RING_RECORD_BASE, RING_RECORD_STRIDE, RING_SLOT_COUNT,
-                RING_SLOT_COUNT_U32, RING_TOTAL_SIZE, WYVRN_EVENT_RING_GUID,
+                ring_distance, SlotRead, RING_MAX_CHARS, RING_RECORD_BASE, RING_RECORD_STRIDE,
+                RING_SLOT_COUNT, RING_SLOT_COUNT_U32, RING_TOTAL_SIZE, WYVRN_EVENT_RING_GUID,
             };
             let Some(s) = self.sections.iter().find(|s| s.guid == WYVRN_EVENT_RING_GUID) else {
                 return Vec::new();
@@ -1329,44 +1343,72 @@ pub mod server {
             if s.size < RING_TOTAL_SIZE {
                 return Vec::new();
             }
-            let Some(counter) = self.wyvrn_event_head() else {
-                return Vec::new();
+            let read_head = || -> u32 {
+                // SAFETY: `s.view` is page-aligned and `s.size >= RING_TOTAL_SIZE >= 4`.
+                let raw = unsafe {
+                    std::sync::atomic::AtomicU32::from_ptr(s.view.cast::<u32>())
+                        .load(std::sync::atomic::Ordering::Acquire)
+                };
+                u32::from_le(raw)
             };
-            reader.poll_with(counter, |seq| {
+            let counter = read_head();
+            reader.poll_slots(counter, |seq| {
                 if seq == 0 {
-                    return None;
+                    return SlotRead::Empty;
                 }
                 let slot = ((seq.wrapping_sub(1)) as usize) % RING_SLOT_COUNT;
                 let base = RING_RECORD_BASE + slot * RING_RECORD_STRIDE;
                 let max_units = RING_MAX_CHARS.min(RING_RECORD_STRIDE / 2);
-                for _attempt in 0..2 {
-                    let before = self.wyvrn_event_head()?;
-                    if before.wrapping_sub(seq) >= RING_SLOT_COUNT_U32 {
-                        return None;
+                for _attempt in 0..4 {
+                    let before = read_head();
+                    let Some(dist_before) = ring_distance(before, seq) else {
+                        return SlotRead::Empty;
+                    };
+                    if dist_before >= RING_SLOT_COUNT_U32 {
+                        return SlotRead::Lapped;
                     }
                     let mut units = Vec::new();
+                    let mut saw_nul = false;
                     for i in 0..max_units {
                         let off = base + i * 2;
                         // SAFETY: `s.view` is page-aligned, `base` and `off` are even (`2`-byte
                         // aligned), and `off + 2 <= RING_TOTAL_SIZE <= s.size`.
                         let raw_u16 = unsafe {
-                            std::ptr::read_volatile(s.view.add(off).cast::<u16>())
+                            std::sync::atomic::AtomicU16::from_ptr(s.view.add(off).cast::<u16>())
+                                .load(std::sync::atomic::Ordering::Relaxed)
                         };
                         let unit = u16::from_le(raw_u16);
                         if unit == 0 {
+                            saw_nul = true;
                             break;
                         }
                         units.push(unit);
                     }
                     std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-                    let after = self.wyvrn_event_head()?;
-                    if after.wrapping_sub(seq) < RING_SLOT_COUNT_U32
-                        && after.wrapping_sub(before) < RING_SLOT_COUNT_U32
-                    {
-                        return Some(String::from_utf16_lossy(&units));
+                    let after = read_head();
+                    let Some(dist_after) = ring_distance(after, seq) else {
+                        return SlotRead::Torn;
+                    };
+                    let Some(adv) = ring_distance(after, before) else {
+                        return SlotRead::Torn;
+                    };
+                    if dist_after >= RING_SLOT_COUNT_U32 {
+                        return SlotRead::Lapped;
+                    }
+                    // Require a 1-slot safety margin if the head moved while we read.
+                    let head_safe = after == before
+                        || (adv < RING_SLOT_COUNT_U32 && dist_after + 1 < RING_SLOT_COUNT_U32);
+                    if head_safe && saw_nul {
+                        if let Ok(decoded) = String::from_utf16(&units) {
+                            return if decoded.is_empty() {
+                                SlotRead::Empty
+                            } else {
+                                SlotRead::Ok(decoded)
+                            };
+                        }
                     }
                 }
-                None
+                SlotRead::Torn
             })
         }
 
@@ -1380,15 +1422,13 @@ pub mod server {
             if s.size < 4 {
                 return None;
             }
-            let mut b = [0u8; 4];
-            // SAFETY: `s.view` is a live `s.size`-byte mapping for `self`'s lifetime and 4 <= size.
-            // Volatile byte reads form no reference into the page (see `section_bytes`).
-            unsafe {
-                for (i, x) in b.iter_mut().enumerate() {
-                    *x = std::ptr::read_volatile(s.view.add(i));
-                }
-            }
-            Some(u32::from_le_bytes(b))
+            // SAFETY: `MapViewOfFile` returns a page-aligned view (`>= 4096`) and `4 <= s.size`,
+            // so an aligned `AtomicU32` Acquire load avoids byte-boundary tearing.
+            let raw = unsafe {
+                std::sync::atomic::AtomicU32::from_ptr(s.view.cast::<u32>())
+                    .load(std::sync::atomic::Ordering::Acquire)
+            };
+            Some(u32::from_le(raw))
         }
 
         /// Paint `frame` (the class grid, row-major) for `device_type` in place of the game's own
@@ -1789,15 +1829,19 @@ pub mod server {
         let (ap, ap_size) = appreg;
         if ap != 0 && ap_size >= APP_REGISTRY_RECORD0 + 0x10 {
             let p = ap as *mut u8;
-            std::ptr::write_unaligned(p.cast::<u32>(), 1); // app count = 1
-            std::ptr::write_unaligned(p.add(APP_REGISTRY_RECORD0 + 0x0c).cast::<u32>(), pid); // PID @ +0x20c
+            // Write PID payload BEFORE publishing `app_count = 1` with Release semantics.
+            std::ptr::write_unaligned(p.add(APP_REGISTRY_RECORD0 + 0x0c).cast::<u32>(), pid.to_le());
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            std::ptr::write_unaligned(p.cast::<u32>(), 1u32.to_le()); // app count = 1
         }
         let (sp, sp_size) = sessinfo;
         if sp != 0 && sp_size >= 12 {
             let s = sp as *mut u8;
-            std::ptr::write_unaligned(s.cast::<u32>(), 0); // head
-            std::ptr::write_unaligned(s.add(4).cast::<u32>(), 8); // slot0 event-type 8 (grant access)
-            std::ptr::write_unaligned(s.add(8).cast::<u32>(), sess); // slot0 session id
+            // Write slot0 payload BEFORE publishing `head = 0` with Release semantics.
+            std::ptr::write_unaligned(s.add(4).cast::<u32>(), 8u32.to_le()); // slot0 event-type 8
+            std::ptr::write_unaligned(s.add(8).cast::<u32>(), sess.to_le()); // slot0 session id
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            std::ptr::write_unaligned(s.cast::<u32>(), 0u32.to_le()); // head
         }
     }
 
