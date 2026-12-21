@@ -339,10 +339,14 @@ impl CompiledReportMap {
                     0xA => {
                         if stack.len() < MAX_GLOBAL_STACK {
                             stack.push(g);
+                        } else {
+                            overflow_global_depth += 1;
                         }
                     }
                     0xB => {
-                        if let Some(prev) = stack.pop() {
+                        if overflow_global_depth > 0 {
+                            overflow_global_depth -= 1;
+                        } else if let Some(prev) = stack.pop() {
                             g = prev;
                         }
                     }
@@ -438,7 +442,18 @@ impl CompiledReportMap {
                                 let list = map.fields.entry((kind, g.report_id)).or_default();
                                 let count = g.report_count.min(MAX_FIELDS_PER_REPORT as u32);
                                 for slot in 0..count {
-                                    if list.len() >= MAX_FIELDS_PER_REPORT {
+                                    if list.len() >= MAX_FIELDS_PER_REPORT
+                                        || total_fields >= MAX_TOTAL_FIELDS
+                                    {
+                                        break;
+                                    }
+                                    let Some(bit_offset) = slot
+                                        .checked_mul(g.report_size)
+                                        .and_then(|off| cursor.checked_add(off))
+                                    else {
+                                        break;
+                                    };
+                                    if bit_offset.checked_add(g.report_size).is_none() {
                                         break;
                                     }
                                     let (page, usage) = usages
@@ -446,8 +461,7 @@ impl CompiledReportMap {
                                         .or_else(|| usages.last())
                                         .copied()
                                         .unwrap_or((g.usage_page, 0));
-                                    let bit_offset =
-                                        cursor.saturating_add(slot.saturating_mul(g.report_size));
+                                    total_fields += 1;
                                     list.push(BitField {
                                         report_id: g.report_id,
                                         kind,
