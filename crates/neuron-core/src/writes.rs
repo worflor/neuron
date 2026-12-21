@@ -99,6 +99,9 @@ const NORMAL_MODE: u8 = 0x00;
 /// (dialect-routed), so a non-razer family can't be handed a razer-framed mode packet. This raw form
 /// is for the RAZER-EXPLICIT paths only (`ensure_custody`, the CLI `mode` verb).
 pub fn set_device_mode(d: &Device, mode: u8) -> Result<[u8; 80]> {
+    if writes_paused() {
+        bail!("device writes are paused");
+    }
     if refuses_mode_writes(&d.def) {
         bail!("{} never takes device-mode writes", d.def.name);
     }
@@ -522,6 +525,9 @@ pub fn set_dpi_stages(
     store: Store,
     cause: crate::dpi_origin::Cause,
 ) -> Result<()> {
+    if writes_paused() {
+        bail!("device writes are paused");
+    }
     // HARDWARE-PROVEN (Naga V2 Pro, 2026-06): SET 0x04/0x06 write + 0x04/0x86 read-back verified
     // live — wrote a 3-stage [400/800/1600] change and the user's real 2-stage [800/30000] back,
     // both round-tripped. Opcode is OpenRazer-confirmed (razer_chroma_misc_set_dpi_stages, PR#1138).
@@ -847,6 +853,9 @@ pub fn build_scroll_stages_payload(modes: &[u8], active_idx: u8, store: Store) -
 /// the record width or opcode is wrong — adjust [`build_scroll_stages_payload`] and re-verify. The
 /// `verify_getter` step here means a wrong layout returns an error rather than silently "working".
 pub fn set_scroll_stages(d: &Device, modes: &[u8], active_idx: u8, store: Store) -> Result<()> {
+    if writes_paused() {
+        bail!("device writes are paused");
+    }
     let payload = build_scroll_stages_payload(modes, active_idx, store)?;
     if !hyperscroll_write_enabled() {
         bail!(
@@ -892,6 +901,9 @@ pub fn build_scroll_stage_payload(stage: u8, store: Store) -> [u8; 2] {
 ///
 /// Read-back verified: the `0x15/0x80` getter on the same plane must report `stage`, or this errors.
 pub fn set_scroll_stage(d: &Device, stage: u8, store: Store) -> Result<()> {
+    if writes_paused() {
+        bail!("device writes are paused");
+    }
     let payload = build_scroll_stage_payload(stage, store);
     ensure_custody(d);
     d.exec_dynamic(
@@ -1015,6 +1027,9 @@ pub fn build_idle_payload(secs: u32) -> Vec<u8> {
 /// and confirms the big-endian seconds echo back, so a regression errors rather than silently
 /// "working".
 pub fn set_idle_secs(d: &Device, secs: u32) -> Result<()> {
+    if writes_paused() {
+        bail!("device writes are paused");
+    }
     let payload = build_idle_payload(secs);
     if !idle_write_enabled() {
         bail!(idle_write_disabled_message());
@@ -1048,7 +1063,7 @@ const ID_HYPERPOLL_GET: u8 = 0xC0;
 /// EXTENDED `HyperPolling` setter (hi-res rate write). args = `[0x00, bitmask]`.
 const ID_HYPERPOLL_SET: u8 = 0x40;
 const HYPERPOLL_SET_SIZE: u8 = 0x02;
-const HYPERPOLL_GET_SIZE: u8 = 0x01;
+const HYPERPOLL_GET_SIZE: u8 = 0x02;
 
 /// Independent gate for the EXTENDED `HyperPolling` write. Off by default; the `ingame-poll-write`
 /// Cargo feature or `NEURON_INGAME_POLL_WRITE` env opens it. The plain single-rate `set_polling`
@@ -1084,15 +1099,7 @@ pub fn polling_divisor(hz: u32) -> u8 {
 /// Pure & unit-testable.
 #[must_use]
 pub fn hyperpoll_bitmask(hz: u32) -> u8 {
-    match hz {
-        h if h >= 8000 => 0x01,
-        h if h >= 4000 => 0x02,
-        h if h >= 2000 => 0x04,
-        h if h >= 1000 => 0x08,
-        h if h >= 500 => 0x10,
-        h if h >= 250 => 0x20,
-        _ => 0x40,
-    }
+    crate::razer_universal::hyperpolling_hz_to_code_floor(hz)
 }
 
 /// Build the EXTENDED `HyperPolling` SET payload: `[0x00, bitmask]` (the 0x00/0x40 command). Pure &
@@ -1114,6 +1121,9 @@ pub fn build_in_game_polling_payload(hz: u32) -> Vec<u8> {
 /// HARDWARE-VERIFY: on a `HyperPolling` dongle (PID 0x00B3) / Viper-8K-class mouse, set
 /// `NEURON_INGAME_POLL_WRITE=1`, write a hi-res rate, re-read 0x00/0xC0 and confirm the bitmask echo.
 pub fn set_in_game_polling(d: &Device, wired_hz: u32, _dongle_hz: u32) -> Result<()> {
+    if writes_paused() {
+        bail!("device writes are paused");
+    }
     let payload = build_in_game_polling_payload(wired_hz);
     if !ingame_poll_write_enabled() {
         bail!(ingame_poll_write_disabled_message());
@@ -1126,17 +1136,22 @@ pub fn set_in_game_polling(d: &Device, wired_hz: u32, _dongle_hz: u32) -> Result
         &payload,
     )
     .map_err(|e| anyhow::anyhow!("HyperPolling write (0x00/0x40) was not accepted: {e}"))?;
-    // The getter reflects only the bitmask byte; verify it at args[0].
-    verify_getter(
-        d,
-        CLASS_POLLING,
-        ID_HYPERPOLL_GET,
-        HYPERPOLL_GET_SIZE,
-        0,
-        &[payload[1]],
-    )?;
+    // Match `capability::polling_rate_hz_hires` / `razer_universal::parse_hyperpolling_v2_reply`:
+    // OpenRazer #1869 places the bitmask at args[1] (with args[0] == 0x00), falling back to args[0].
+    let got = d
+        .exec_dynamic(CLASS_POLLING, ID_HYPERPOLL_GET, HYPERPOLL_GET_SIZE, &[])
+        .map_err(|e| anyhow::anyhow!("HyperPolling verify getter (0x00/0xC0) failed: {e}"))?;
+    let expected_hz = crate::capability::polling2_code_to_hz(payload[1]);
+    let actual_hz = crate::razer_universal::parse_hyperpolling_v2_reply(&got).map(u32::from);
+    if actual_hz != Some(expected_hz) {
+        bail!(
+            "HyperPolling verify mismatch (0x00/0xC0): wrote {expected_hz} Hz ({:#04x}), device reported {actual_hz:?} Hz (args[0..2]={:02x?})",
+            payload[1],
+            &got[..2]
+        );
+    }
     // The bitmask snaps between tiers (3000 → 2000 Hz): record the rate the device took.
-    record_in_game_polling(d.pid, crate::capability::polling2_code_to_hz(payload[1]));
+    record_in_game_polling(d.pid, expected_hz);
     Ok(())
 }
 
@@ -1472,9 +1487,9 @@ fn set_lift_off_asymmetric_inner(
 const CLASS_SNAP_TAP: u8 = 0x02;
 const ID_SNAP_TAP_SET: u8 = 0x27;
 const ID_SNAP_TAP_GET: u8 = 0xA7;
-/// Snap Tap payload size (0x0F = 15): `[enable, count, {key_a, key_b} * 4 (8 bytes), pad..]`.
+/// Snap Tap payload size (0x0F = 15): `[profile 0x01, reserved 0x00, enabled, {key_a, key_b, 0x00} * 4]`.
 const SNAP_TAP_SIZE: u8 = 0x0F;
-/// Up to four SOCD key-pairs fit the 0x0F-byte report (1 enable + 1 count + 4*2 pair bytes = 10).
+/// Up to four SOCD key-pairs fit the 0x0F-byte report (3 header bytes + 4*3 pair slots = 15).
 const SNAP_TAP_MAX_PAIRS: usize = 4;
 /// HID usage IDs for the default counter-strafe pair — `A` (0x04) and `D` (0x07), USB HID keyboard
 /// usage page. The default SOCD pair Synapse seeds for counter-strafing.
@@ -1529,13 +1544,19 @@ pub fn build_snap_tap_payload(pairs: &[SnapTapPair], enable: bool) -> Result<Vec
         );
     }
     let mut buf = vec![0u8; SNAP_TAP_SIZE as usize];
+    buf[0] = 0x01; // profile 1
+    buf[1] = 0x00; // reserved
     let on = enable && !pairs.is_empty();
-    buf[0] = u8::from(on);
-    buf[1] = if on { pairs.len() as u8 } else { 0 };
+    buf[2] = u8::from(on);
     if on {
         for (i, p) in pairs.iter().enumerate() {
-            buf[2 + i * 2] = p.a;
-            buf[2 + i * 2 + 1] = p.b;
+            if p.a == 0 || p.b == 0 || p.a == p.b {
+                bail!("invalid Snap Tap pair ({:#04x}, {:#04x}): keys must be non-zero and distinct", p.a, p.b);
+            }
+            let base = 3 + i * 3;
+            buf[base] = p.a;
+            buf[base + 1] = p.b;
+            buf[base + 2] = 0x00;
         }
     }
     Ok(buf)
@@ -1564,8 +1585,8 @@ pub fn set_snap_tap(d: &Device, pairs: &[SnapTapPair], enable: bool) -> Result<(
     ensure_custody(d);
     d.exec_dynamic(CLASS_SNAP_TAP, ID_SNAP_TAP_SET, SNAP_TAP_SIZE, &payload)
         .map_err(|e| anyhow::anyhow!("Snap Tap write (0x02/0x27) was not accepted: {e}"))?;
-    // The getter echoes the same [enable, count, pairs..] layout; verify the whole written body.
-    verify_getter(d, CLASS_SNAP_TAP, ID_SNAP_TAP_GET, SNAP_TAP_SIZE, 0, &payload)?;
+    // OpenRazer #2754: GET 0x02/0xA7 takes profile [0x01] and echoes the 15-byte layout.
+    verify_getter_args(d, CLASS_SNAP_TAP, ID_SNAP_TAP_GET, SNAP_TAP_SIZE, &[0x01], 0, &payload)?;
     Ok(())
 }
 
@@ -1608,8 +1629,11 @@ pub fn lighting_state_at(d: &Device, def: &DeviceDef, tx: u8) -> Option<Lighting
         .or_else(|_| d.exec_dynamic_tx(def.transaction_id, cmd.class, cmd.id, cmd.size, &cmd.args))
         .ok()?;
     Some(match cmd.class {
-        0x0F => LightingState::Effect(got[2]),
+        0x0F => LightingState::Effect(*got.get(2)?),
         _ => {
+            if got.is_empty() {
+                return None;
+            }
             let size = (cmd.size as usize).clamp(1, got.len());
             LightingState::Lit(got[..size].iter().any(|&b| b != 0))
         }
@@ -1629,8 +1653,8 @@ pub enum LightingState {
 /// tx cohort: custody taken at the wrong tx is acknowledged and ignored. Returns the mode read, if
 /// any.
 pub fn ensure_custody_at(d: &Device, tx: u8) -> Option<u8> {
-    let prior = d.exec_dynamic_tx(tx, CLASS_DEVICE_MODE, ID_DEVICE_MODE_GET, 0x02, &[]).ok().map(|a| a[0]);
-    if refuses_mode_writes(&d.def) {
+    let prior = d.exec_dynamic_tx(tx, CLASS_DEVICE_MODE, ID_DEVICE_MODE_GET, 0x02, &[]).ok().and_then(|a| a.first().copied());
+    if writes_paused() || refuses_mode_writes(&d.def) {
         return prior;
     }
     let want = match d.def.custody() {
@@ -2240,25 +2264,25 @@ mod tests {
 
     #[test]
     fn snap_tap_payload_layout_default_ad_pair() {
-        // OpenRazer #2754: [enable, count, {a, b} * count, pad]. The default A/D counter-strafe pair.
+        // OpenRazer #2754: [profile 0x01, reserved 0x00, enabled, {a, b, 0x00} * 4].
         let p = build_snap_tap_payload(&[SnapTapPair::ad()], true).unwrap();
         assert_eq!(p.len(), SNAP_TAP_SIZE as usize, "buffer is the full 0x0F report");
-        assert_eq!(p[0], 0x01, "enable");
-        assert_eq!(p[1], 0x01, "one pair");
-        assert_eq!(&p[2..4], &[SNAP_TAP_KEY_A, SNAP_TAP_KEY_D], "A=0x04, D=0x07");
-        assert!(p[4..].iter().all(|&b| b == 0), "remainder zero-padded");
+        assert_eq!(p[0], 0x01, "profile 1");
+        assert_eq!(p[1], 0x00, "reserved");
+        assert_eq!(p[2], 0x01, "enabled");
+        assert_eq!(&p[3..6], &[SNAP_TAP_KEY_A, SNAP_TAP_KEY_D, 0x00], "A=0x04, D=0x07");
+        assert!(p[6..].iter().all(|&b| b == 0), "remaining pair slots zeroed");
     }
 
     #[test]
     fn snap_tap_payload_disable_zeroes_pairs() {
-        // enable=false (or an empty list) writes the OFF payload: [0, 0, 0..] — never a stray pair.
+        // enable=false (or an empty list) writes profile header [0x01, 0x00], enabled=0, zeroed slots.
         let off = build_snap_tap_payload(&[SnapTapPair::ad()], false).unwrap();
-        assert_eq!(off[0], 0x00, "disabled");
-        assert_eq!(off[1], 0x00, "no pairs counted when disabled");
-        assert!(off[2..].iter().all(|&b| b == 0));
+        assert_eq!(&off[0..3], &[0x01, 0x00, 0x00], "disabled");
+        assert!(off[3..].iter().all(|&b| b == 0));
         let empty = build_snap_tap_payload(&[], true).unwrap();
-        assert_eq!(empty[0], 0x00, "an empty pair list is the disable payload");
-        assert_eq!(empty[1], 0x00);
+        assert_eq!(&empty[0..3], &[0x01, 0x00, 0x00], "empty pair list disables");
+        assert!(empty[3..].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -2268,8 +2292,8 @@ mod tests {
             SnapTapPair { a: 0x1A, b: 0x16 }, // W / S
         ];
         let p = build_snap_tap_payload(&pairs, true).unwrap();
-        assert_eq!(p[1], 2, "two pairs");
-        assert_eq!(&p[2..6], &[0x04, 0x07, 0x1A, 0x16]);
+        assert_eq!(&p[0..3], &[0x01, 0x00, 0x01]);
+        assert_eq!(&p[3..9], &[0x04, 0x07, 0x00, 0x1A, 0x16, 0x00]);
     }
 
     #[test]

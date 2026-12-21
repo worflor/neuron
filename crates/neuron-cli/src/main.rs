@@ -20,6 +20,7 @@ mod profile_cmd;
 mod setup_cmd;
 mod share_cmd;
 mod spec;
+mod universal_cmd;
 mod update_cmd;
 
 use anyhow::{bail, Context, Result};
@@ -82,6 +83,11 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)] // parsed once per process; boxing every variant buys nothing
 enum Cmd {
+    /// Discover universal HID, MIDI, and LAN peripherals
+    Universal {
+        #[command(subcommand)]
+        action: universal_cmd::UniversalCmd,
+    },
     /// Hardware compatibility: collect evidence and prepare a report
     Compat {
         #[command(subcommand)]
@@ -1008,7 +1014,7 @@ fn twin_cmd(action: TwinCmd) -> Result<()> {
 /// old spellings, the debug harnesses) stay reachable by name. A test keeps this table and the
 /// command tree in step.
 const HELP_GROUPS: &[(&str, &[&str])] = &[
-    ("Devices", &["list", "info", "battery", "adopt", "storage", "mode", "backup", "verify", "badge", "button", "compat"]),
+    ("Devices", &["list", "info", "battery", "adopt", "storage", "mode", "backup", "verify", "badge", "button", "compat", "universal"]),
     ("Feel", &["feel"]),
     ("Input", &["bind", "control", "action", "trigger", "cast", "gesture", "radial", "macro", "pocket", "run", "watch", "pads", "rumble", "audio", "twin"]),
     ("Lighting", &["lighting", "palette", "share"]),
@@ -1166,6 +1172,7 @@ fn run() -> Result<()> {
     live::set_skip(cli.no_live);
     // Compatibility export/replay must work even with broken app config and must never migrate it.
     let command = match cli.cmd {
+        Cmd::Universal { action } => return universal_cmd::run(action),
         Cmd::Compat { action } => return compat_cmd::run(action),
         // a bug report must work however broken the config is, and must not migrate it
         Cmd::Report { action } => return report_cmd(action),
@@ -1187,6 +1194,7 @@ fn run() -> Result<()> {
     // write): it fires lazily inside device resolution, the moment a command actually reaches for
     // the bus and comes up short. See `adopt_and_reload`.
     match command {
+        Cmd::Universal { action } => universal_cmd::run(action)?,
         Cmd::Compat { action } => compat_cmd::run(action)?,
         Cmd::Report { action } => report_cmd(action)?,
         Cmd::Update { action } => update_cmd::run(action)?,

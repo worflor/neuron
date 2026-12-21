@@ -1,0 +1,1230 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+//! Protocol-agnostic universal device router (`UniversalDeviceRouter`) and stateful hotplug
+//! reconciler (`UniversalSession`).
+//!
+//! Unifies descriptor-driven protocol classification (`CompiledReportMap` on Linux, `HIDP_CAPS`
+//! fallback on Windows), multi-transport physical unit deduplication (`PhysicalUnitResolver`:
+//! `WiredUsb > ProprietaryDongle > Bluetooth`), live `CapabilityBackend` attachment
+//! (`OwnedHidppBackend`, `ViaBackend`, `LampArrayBackend`, `HallEffectBackend`,
+//! `StreamDeckBackend`, `DualSenseBackend`, `StatusBeaconBackend`, `SimpleHapticsController`,
+//! `RazerBackend`, `GenericHidBackend`), multi-slot Bolt/Unifying receiver expansion
+//! (`SharedTransport`), and automatic OS/BLE battery fallback composition (`FallbackBatteryBackend`).
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use anyhow::Result;
+
+use crate::ble_hid::{PhysicalUnitResolver, ResolvedUnit, TransportLink, TransportLinkKind};
+use crate::capability::{self, Store};
+use crate::device::Device;
+use crate::dpi_origin::Cause;
+use crate::facet::{
+    BatteryInfo, CapabilityBackend, DpiInfo, FallbackBatteryBackend, HardwareDescriptor,
+};
+use crate::dualsense::{self, DualSenseBackend, DualSenseBus};
+use crate::fringe_hid::{
+    USAGE_MULTI_AXIS_CONTROLLER, USAGE_PAGE_GENERIC_DESKTOP, USAGE_PAGE_PLOVER_STENO,
+    USAGE_PAGE_SENSORS, USAGE_PLOVER_STENO, USAGE_RADIAL_CONTROLLER, USAGE_SENSOR_AMBIENT_LIGHT,
+    USAGE_SENSOR_HUMAN_PRESENCE,
+};
+use crate::hall_effect::{
+    self, HallEffectBackend, HallEffectProtocol, USAGE_PAGE_WOOTING_ANALOG_V1,
+    USAGE_PAGE_WOOTING_ANALOG_V2, USAGE_PAGE_WOOTING_ARM_CFG,
+};
+use crate::haptics_universal::SimpleHapticsController;
+use crate::hidpp::{self, OwnedHidppBackend};
+use crate::lamparray::LampArrayBackend;
+use crate::status_beacon::{BeaconKind, StatusBeaconBackend};
+use crate::streamdeck::{StreamDeckBackend, StreamDeckModel};
+use crate::transport::hid_schema::{CompiledReportMap, ReportKind};
+use crate::transport::{FeatureLayout, Transport, WireLock};
+use crate::via::ViaBackend;
+
+use crate::dialect::{
+    AUDIO_FEATURE_LEN, AUDIO_USAGE, AUDIO_USAGE_PAGE, RAZER_FEATURE_LEN, RAZER_VID as VID_RAZER,
+};
+use crate::hidpp::HIDPP_VID as VID_LOGITECH;
+
+/// Pure descriptor + transport-shape classification hints (zero PID tables).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DescriptorProbeHint {
+    /// USB-IF HUTRR 84 LampArray (`Usage Page 0x59, Usage 0x01`).
+    LampArray,
+    /// QMK VIA / Vial Raw HID (`Usage Page 0xFF60`, 32-byte Input + 32-byte Output).
+    ViaVial,
+    /// Logitech HID++ 2.0 (`VID 0x046D` + `Usage Page 0xFF00` with report IDs `0x10`/`0x11`).
+    Hidpp20,
+    /// Hall-Effect analog keyboard (Wooting `0xFF53`/`0xFF54`/`0xFF55` or Keychron HE `0xFF60`).
+    HallEffect,
+    /// Razer 90-byte feature report (`VID 0x1532`, `feature_len == 91`).
+    Razer,
+    /// Razer audio-peripheral Consumer-Control feature pipe (`VID 0x1532`, `0x000C/0x0001`, 64B).
+    RazerAudio,
+    /// USB-IF HUTRR 63 Haptics (`Page 0x0E`, `ManualTrigger 0x21`) or PID Rumble (`Page 0x0F`, `0x70`).
+    HidHaptics,
+    /// Sony DualSense / DualSense Edge (`0x054C:0x0CE6` / `0x0DF2`) adaptive triggers & lightbar.
+    DualSense,
+    /// Elgato Stream Deck family (`VID 0x0FD9`: Mini, Original/V2, MK.2, XL, Plus, Neo, Pedal).
+    StreamDeck,
+    /// USB HID desk status beacons (`blink(1)`, Luxafor Flag, Kuando Busylight).
+    StatusBeacon,
+    /// Plover HID Steno (`Usage Page 0xFF50, Usage 0x4C56`, Report ID `0x50`).
+    PloverSteno,
+    /// 6-DoF Multi-Axis Controller (`0x01/0x08`, e.g. 3Dconnexion SpaceMouse).
+    MultiAxis,
+    /// HID Radial Controller / Surface Dial (`0x01/0x0E`, HUTRR 72).
+    RadialController,
+    /// USB HID Sensors Page `0x20` (Ambient Light `0x41`, Human Presence `0x11`).
+    HidSensor,
+    /// Standard self-describing USB HID 1.11 / BLE HOGP peripheral.
+    GenericHid,
+}
+
+impl DescriptorProbeHint {
+    /// Higher score wins when selecting the primary control collection among sibling TLCs
+    /// on the same physical device (prevents Mouse `0x01/0x02` from shadowing vendor control).
+    #[must_use]
+    pub const fn priority(self) -> u8 {
+        match self {
+            Self::LampArray => 60,
+            Self::HallEffect => 52,
+            Self::ViaVial => 50,
+            Self::Hidpp20 => 45,
+            Self::Razer => 40,
+            Self::RazerAudio => 39,
+            Self::StreamDeck => 38,
+            Self::DualSense => 36,
+            Self::StatusBeacon => 34,
+            Self::HidHaptics => 30,
+            Self::PloverSteno => 28,
+            Self::MultiAxis => 26,
+            Self::RadialController => 24,
+            Self::HidSensor => 22,
+            Self::GenericHid => 10,
+        }
+    }
+}
+
+/// Classify a HID interface from its compiled USB HID 1.11 report descriptor and basic
+/// transport envelope (`vid`, `feature_len`) with zero hardcoded PID tables.
+///
+/// Safety invariant: Razer `0xFF00` pipes (`VID 0x1532`) are NEVER classified as `Hidpp20`,
+/// preventing cross-protocol frame leakage.
+#[must_use]
+pub fn classify_descriptor(
+    vid: u16,
+    map: Option<&CompiledReportMap>,
+    feature_len: u16,
+) -> Vec<DescriptorProbeHint> {
+    let mut hints = Vec::new();
+    if let Some(m) = map {
+        let has_lamparray = m
+            .fields
+            .values()
+            .flatten()
+            .any(|f| f.top_usage == (0x59, 0x01));
+        if has_lamparray {
+            hints.push(DescriptorProbeHint::LampArray);
+        }
+
+        let has_via = m
+            .vendor_pipes
+            .iter()
+            .any(|p| p.usage_page == 0xFF60 && p.input_bytes == 32 && p.output_bytes == 32);
+        if has_via {
+            hints.push(DescriptorProbeHint::ViaVial);
+        }
+
+        let has_wooting_he = m.vendor_pipes.iter().any(|p| {
+            matches!(
+                p.usage_page,
+                USAGE_PAGE_WOOTING_ANALOG_V2 | USAGE_PAGE_WOOTING_ANALOG_V1 | USAGE_PAGE_WOOTING_ARM_CFG
+            )
+        });
+        if has_wooting_he {
+            hints.push(DescriptorProbeHint::HallEffect);
+        }
+
+        // Guard HID++ 2.0 with Logitech VID so Razer 0xFF00 vendor pipes never receive HID++ pings.
+        let has_hidpp = vid == VID_LOGITECH
+            && m.vendor_pipes.iter().any(|p| {
+                p.usage_page == 0xFF00
+                    && matches!(p.report_id, 0x10 | 0x11)
+                    && p.output_bytes >= 6
+                    && p.input_bytes >= 6
+            });
+        if has_hidpp {
+            hints.push(DescriptorProbeHint::Hidpp20);
+        }
+
+        let has_haptics = m
+            .fields
+            .iter()
+            .filter(|((kind, _), _)| *kind == ReportKind::Output)
+            .flat_map(|(_, fields)| fields.iter())
+            .any(|f| {
+                !f.constant
+                    && ((f.usage_page == 0x0E && f.usage == 0x21)
+                        || (f.usage_page == 0x0F && f.usage == 0x70))
+            });
+        if has_haptics {
+            hints.push(DescriptorProbeHint::HidHaptics);
+        }
+
+        let has_plover = m
+            .fields
+            .values()
+            .flatten()
+            .any(|f| f.top_usage == (USAGE_PAGE_PLOVER_STENO, USAGE_PLOVER_STENO)
+                || f.parent_usage == (USAGE_PAGE_PLOVER_STENO, USAGE_PLOVER_STENO))
+            || m.vendor_pipes
+                .iter()
+                .any(|p| p.usage_page == USAGE_PAGE_PLOVER_STENO);
+        if has_plover {
+            hints.push(DescriptorProbeHint::PloverSteno);
+        }
+
+        let has_multiaxis = m
+            .fields
+            .values()
+            .flatten()
+            .any(|f| f.top_usage == (USAGE_PAGE_GENERIC_DESKTOP, USAGE_MULTI_AXIS_CONTROLLER));
+        if has_multiaxis {
+            hints.push(DescriptorProbeHint::MultiAxis);
+        }
+
+        let has_radial = m
+            .fields
+            .values()
+            .flatten()
+            .any(|f| f.top_usage == (USAGE_PAGE_GENERIC_DESKTOP, USAGE_RADIAL_CONTROLLER));
+        if has_radial {
+            hints.push(DescriptorProbeHint::RadialController);
+        }
+
+        let has_sensor = m.fields.values().flatten().any(|f| {
+            f.top_usage == (USAGE_PAGE_SENSORS, USAGE_SENSOR_AMBIENT_LIGHT)
+                || f.top_usage == (USAGE_PAGE_SENSORS, USAGE_SENSOR_HUMAN_PRESENCE)
+        });
+        if has_sensor {
+            hints.push(DescriptorProbeHint::HidSensor);
+        }
+    }
+
+    if vid == VID_RAZER && feature_len == RAZER_FEATURE_LEN {
+        hints.push(DescriptorProbeHint::Razer);
+    } else if vid == VID_RAZER
+        && feature_len == AUDIO_FEATURE_LEN
+        && map.is_some_and(|m| {
+            m.fields
+                .values()
+                .flatten()
+                .any(|f| f.top_usage == (AUDIO_USAGE_PAGE, AUDIO_USAGE))
+        })
+    {
+        hints.push(DescriptorProbeHint::RazerAudio);
+    }
+
+    if hints.is_empty() {
+        hints.push(DescriptorProbeHint::GenericHid);
+    }
+    hints
+}
+
+/// Cross-platform classifier that uses [`classify_descriptor`] when a compiled HID 1.11 report
+/// map is available (Linux `hidraw`), and falls back cleanly to Windows `HIDP_CAPS` shape
+/// classification (`usage_page`, `usage`, `input_len`, `output_len`, `feature_len`) when
+/// `report_map` is `None`.
+#[must_use]
+pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeHint> {
+    let vid = candidate.link.vid;
+    let pid = candidate.link.pid;
+    let mut hints = if candidate.report_map.is_some() {
+        classify_descriptor(vid, candidate.report_map.as_ref(), candidate.feature_len)
+    } else {
+        Vec::new()
+    };
+
+    // Gate VID/PID-based hints on interface/descriptor shape so sibling audio/consumer
+    // interfaces on composite USB devices are never misclassified as control pipes.
+    let dualsense_shape = candidate.output_len >= 48
+        || (candidate.usage_page == USAGE_PAGE_GENERIC_DESKTOP && candidate.usage == 0x05)
+        || candidate.report_map.as_ref().is_some_and(|m| {
+            m.fields
+                .values()
+                .flatten()
+                .any(|f| f.top_usage == (USAGE_PAGE_GENERIC_DESKTOP, 0x05))
+                || m.fields.contains_key(&(ReportKind::Output, dualsense::DUALSENSE_USB_REPORT_ID))
+                || m.fields.contains_key(&(ReportKind::Output, dualsense::DUALSENSE_BT_REPORT_ID))
+        });
+    if (((vid == hall_effect::VID_WOOTING || hall_effect::is_wooting(vid, pid))
+        && matches!(
+            candidate.usage_page,
+            USAGE_PAGE_WOOTING_ANALOG_V2 | USAGE_PAGE_WOOTING_ANALOG_V1 | USAGE_PAGE_WOOTING_ARM_CFG
+        ))
+        || (matches!(vid, hall_effect::VID_KEYCHRON | hall_effect::VID_LEMOKEY)
+            && candidate.usage_page == 0xFF60)
+        || (hall_effect::is_razer_analog(vid, pid)
+            && candidate.usage_page == USAGE_PAGE_GENERIC_DESKTOP
+            && candidate.usage == 0x0000))
+        && !hints.contains(&DescriptorProbeHint::HallEffect)
+    {
+        hints.push(DescriptorProbeHint::HallEffect);
+    }
+
+    if dualsense::is_dualsense(vid, pid)
+        && dualsense_shape
+        && !hints.contains(&DescriptorProbeHint::DualSense)
+    {
+        hints.push(DescriptorProbeHint::DualSense);
+    }
+
+    if let Some(model) = StreamDeckModel::from_vid_pid(vid, pid) {
+        let sd_shape = candidate.usage_page == 0x000C
+            || candidate.usage_page >= 0xFF00
+            || candidate.output_len >= 1024
+            || candidate.feature_len >= 17
+            || (matches!(model, StreamDeckModel::Pedal) && candidate.input_len >= 7);
+        if sd_shape && !hints.contains(&DescriptorProbeHint::StreamDeck) {
+            hints.push(DescriptorProbeHint::StreamDeck);
+        }
+    }
+
+    if let Some(beacon) = BeaconKind::from_vid_pid(vid, pid) {
+        let beacon_shape = match beacon {
+            BeaconKind::Blink1 => candidate.usage_page >= 0xFF00 || candidate.feature_len >= 8,
+            BeaconKind::LuxaforFlag => candidate.usage_page >= 0xFF00 || candidate.output_len >= 8,
+            BeaconKind::KuandoBusylight => {
+                candidate.usage_page >= 0xFF00 || candidate.output_len >= 64
+            }
+        };
+        if beacon_shape && !hints.contains(&DescriptorProbeHint::StatusBeacon) {
+            hints.push(DescriptorProbeHint::StatusBeacon);
+        }
+    }
+
+    if candidate.report_map.is_some() {
+        if hints.len() > 1 {
+            hints.retain(|h| *h != DescriptorProbeHint::GenericHid);
+        }
+        return hints;
+    }
+    if candidate.usage_page == 0x0059 && candidate.usage == 0x01 && candidate.feature_len > 1 {
+        hints.push(DescriptorProbeHint::LampArray);
+    }
+    if candidate.usage_page == 0xFF60
+        && candidate.usage == 0x61
+        && candidate.input_len == 33
+        && candidate.output_len == 33
+    {
+        hints.push(DescriptorProbeHint::ViaVial);
+    }
+    if vid == VID_LOGITECH
+        && candidate.usage_page == 0xFF00
+        && (matches!(candidate.output_len, 7 | 20) || (64..=256).contains(&candidate.output_len))
+        && (matches!(candidate.input_len, 7 | 20) || (64..=256).contains(&candidate.input_len))
+    {
+        hints.push(DescriptorProbeHint::Hidpp20);
+    }
+    if vid == VID_RAZER && candidate.feature_len == RAZER_FEATURE_LEN {
+        hints.push(DescriptorProbeHint::Razer);
+    } else if vid == VID_RAZER
+        && candidate.usage_page == AUDIO_USAGE_PAGE
+        && candidate.usage == AUDIO_USAGE
+        && candidate.feature_len == AUDIO_FEATURE_LEN
+    {
+        hints.push(DescriptorProbeHint::RazerAudio);
+    }
+    if candidate.usage_page == 0x000E
+        && matches!(candidate.usage, 0x01 | 0x21)
+        && candidate.output_len > 0
+    {
+        hints.push(DescriptorProbeHint::HidHaptics);
+    }
+    if candidate.usage_page == USAGE_PAGE_PLOVER_STENO && candidate.usage == USAGE_PLOVER_STENO {
+        hints.push(DescriptorProbeHint::PloverSteno);
+    }
+    if candidate.usage_page == USAGE_PAGE_GENERIC_DESKTOP
+        && candidate.usage == USAGE_MULTI_AXIS_CONTROLLER
+    {
+        hints.push(DescriptorProbeHint::MultiAxis);
+    }
+    if candidate.usage_page == USAGE_PAGE_GENERIC_DESKTOP
+        && candidate.usage == USAGE_RADIAL_CONTROLLER
+    {
+        hints.push(DescriptorProbeHint::RadialController);
+    }
+    if candidate.usage_page == USAGE_PAGE_SENSORS
+        && matches!(
+            candidate.usage,
+            USAGE_SENSOR_AMBIENT_LIGHT | USAGE_SENSOR_HUMAN_PRESENCE
+        )
+    {
+        hints.push(DescriptorProbeHint::HidSensor);
+    }
+    if hints.is_empty() {
+        hints.push(DescriptorProbeHint::GenericHid);
+    }
+    hints
+}
+
+/// Single-threaded reference-counted [`Transport`] wrapper matching Neuron's `!Send` transport
+/// ownership model, allowing one Bolt/Unifying receiver handle to back paired slots `1..=6`.
+#[derive(Clone)]
+pub struct SharedTransport(Rc<dyn Transport>);
+
+impl SharedTransport {
+    #[must_use]
+    pub fn new(t: Box<dyn Transport>) -> Self {
+        Self(Rc::from(t))
+    }
+}
+
+impl Transport for SharedTransport {
+    fn set_feature(&self, buf: &[u8]) -> Result<()> {
+        self.0.set_feature(buf)
+    }
+    fn get_feature(&self, buf: &mut [u8]) -> Result<usize> {
+        self.0.get_feature(buf)
+    }
+    fn write_output(&self, buf: &[u8]) -> Result<()> {
+        self.0.write_output(buf)
+    }
+    fn read_input(&self, buf: &mut [u8], timeout_ms: u32) -> Result<usize> {
+        self.0.read_input(buf, timeout_ms)
+    }
+    fn padded_input_reports(&self) -> bool {
+        self.0.padded_input_reports()
+    }
+    fn input_report_max_len(&self) -> usize {
+        self.0.input_report_max_len()
+    }
+    fn input_report_len(&self, report_id: u8) -> Option<usize> {
+        self.0.input_report_len(report_id)
+    }
+    fn output_report_len(&self, report_id: u8) -> Option<usize> {
+        self.0.output_report_len(report_id)
+    }
+    fn wire_lock(&self) -> Option<Arc<WireLock>> {
+        self.0.wire_lock()
+    }
+    fn feature_layout(&self) -> Result<FeatureLayout> {
+        self.0.feature_layout()
+    }
+}
+
+/// Owned [`CapabilityBackend`] adapter wrapping a standard [`CompiledReportMap`] for any
+/// descriptor-driven USB HID 1.11 or BLE HOGP device that does not speak a vendor control dialect.
+pub struct GenericHidBackend {
+    pub name: Option<String>,
+    pub report_map: Option<CompiledReportMap>,
+    pub has_haptics: bool,
+}
+
+impl CapabilityBackend for GenericHidBackend {
+    fn describe(&self) -> HardwareDescriptor {
+        let mut capabilities = Vec::new();
+        if let Some(m) = &self.report_map {
+            if m.fields.keys().any(|(k, _)| *k == ReportKind::Input) {
+                capabilities.push("hid-input");
+            }
+            if m.fields.keys().any(|(k, _)| *k == ReportKind::Output) {
+                capabilities.push("hid-output");
+            }
+            if m.fields.keys().any(|(k, _)| *k == ReportKind::Feature) {
+                capabilities.push("hid-feature");
+            }
+        }
+        if self.has_haptics {
+            capabilities.push("hid-haptics");
+        }
+        HardwareDescriptor {
+            dialect: "hid-generic",
+            name: self.name.clone(),
+            capabilities,
+            zones: Vec::new(),
+        }
+    }
+}
+
+/// Thin [`CapabilityBackend`] adapter over Neuron's existing Razer [`Device`] handle.
+pub struct RazerBackend(pub Device);
+
+impl RazerBackend {
+    /// Read active HyperScroll stage (1-based) on supported Razer mice.
+    #[must_use]
+    pub fn read_scroll_stage(&self) -> Option<u8> {
+        crate::writes::scroll_stage(&self.0, Store::Volatile).ok()
+    }
+
+    /// Read sensor lift-off distance (mm-step code) on supported Razer mice.
+    #[must_use]
+    pub fn read_lift_off_distance(&self) -> Option<u8> {
+        crate::writes::lift_off_distance(&self.0).ok()
+    }
+
+    /// Read firmware version string (`major.minor.patch`) when supported.
+    #[must_use]
+    pub fn read_firmware(&self) -> Option<String> {
+        capability::firmware(&self.0).ok()
+    }
+}
+
+impl CapabilityBackend for RazerBackend {
+    fn describe(&self) -> HardwareDescriptor {
+        let mut capabilities = Vec::new();
+        if self.0.def.has_command("battery") || self.0.def.has_command("battery_level") {
+            capabilities.push("battery");
+        }
+        if self.0.def.has_command("dpi") {
+            capabilities.push("dpi");
+        }
+        if self.0.def.has_command("dpi_stages") {
+            capabilities.push("dpi-stages");
+        }
+        if self.0.def.has_command("polling_rate") || self.0.def.has_command("polling2") {
+            capabilities.push("polling");
+        }
+        if self.0.def.has_command("brightness") {
+            capabilities.push("brightness");
+        }
+        if self.0.def.has_command("game_mode") {
+            capabilities.push("game-mode");
+        }
+        if self.0.def.has_command("idle") {
+            capabilities.push("idle-timeout");
+        }
+        if self.0.def.has_command("scroll_stage") {
+            capabilities.push("scroll-stage");
+        }
+        if self.0.def.has_command("lod") {
+            capabilities.push("lod");
+        }
+        if self.0.def.has_command("snap_tap") {
+            capabilities.push("snap-tap");
+        }
+        let mut zones = Vec::new();
+        if let Some(light) = &self.0.def.lighting {
+            capabilities.push("lighting");
+            if light.rows > 0 && light.cols > 0 {
+                zones.push(light.zone_geometry());
+            }
+        }
+        HardwareDescriptor {
+            dialect: "razer",
+            name: Some(self.0.def.name.clone()),
+            capabilities,
+            zones,
+        }
+    }
+
+    fn read_battery(&self) -> Option<BatteryInfo> {
+        let percent = capability::battery_percent(&self.0).ok()?;
+        let charging = capability::charging(&self.0).unwrap_or(false);
+        Some(BatteryInfo {
+            percent,
+            charging,
+            voltage_mv: None,
+            source: "razer_report",
+        })
+    }
+
+    fn read_dpi(&self) -> Option<DpiInfo> {
+        let (x, y) = capability::dpi(&self.0).ok()?;
+        let stages = crate::writes::read_persisted_dpi_stages(&self.0)
+            .into_iter()
+            .map(|s| (s, s))
+            .collect();
+        Some(DpiInfo {
+            x,
+            y,
+            default_x: None,
+            default_y: None,
+            stages,
+        })
+    }
+
+    fn write_dpi(&self, x: u16, y: u16) -> Result<DpiInfo> {
+        capability::set_dpi(&self.0, x, y, Store::Volatile, Cause::Momentary)?;
+        let (rx, ry) = capability::dpi(&self.0)?;
+        Ok(DpiInfo {
+            x: rx,
+            y: ry,
+            default_x: None,
+            default_y: None,
+            stages: Vec::new(),
+        })
+    }
+
+    fn read_polling_hz(&self) -> Option<u16> {
+        let hz = capability::polling_rate_hz_hires(&self.0)
+            .or_else(|| capability::polling_rate_hz(&self.0).ok())?;
+        u16::try_from(hz).ok()
+    }
+
+    fn write_polling_hz(&self, hz: u16) -> Result<u16> {
+        let actual = if self.0.def.has_command("polling2") {
+            capability::set_polling_hz_hires(&self.0, u32::from(hz))?
+        } else {
+            capability::set_polling_hz(&self.0, u32::from(hz))?
+        };
+        u16::try_from(actual).map_err(|_| anyhow::anyhow!("polling rate read-back {actual} Hz exceeds u16"))
+    }
+
+    fn read_brightness_percent(&self) -> Option<u8> {
+        capability::brightness_percent(&self.0).ok()
+    }
+
+    fn write_brightness_percent(&self, percent: u8) -> Result<u8> {
+        capability::set_brightness(&self.0, percent, Store::Volatile)?;
+        capability::brightness_percent(&self.0)
+    }
+
+    fn read_idle_timeout_secs(&self) -> Option<u16> {
+        capability::idle_timeout_secs(&self.0).ok()
+    }
+
+    fn read_game_mode(&self) -> Option<bool> {
+        capability::game_mode(&self.0).ok()
+    }
+
+    fn write_game_mode(&self, on: bool) -> Result<bool> {
+        capability::set_game_mode(&self.0, on)?;
+        capability::game_mode(&self.0)
+    }
+}
+
+/// Select the best OS/BLE fallback battery reading across a resolved physical unit:
+/// active link first, then any standby link (e.g., dual-mode mouse plugged into USB/dongle
+/// while BlueZ/sysfs still reports battery on its Bluetooth link).
+#[must_use]
+pub fn best_os_battery(unit: &ResolvedUnit) -> Option<BatteryInfo> {
+    unit.active_link
+        .os_battery
+        .or_else(|| unit.standby_links.iter().find_map(|l| l.os_battery))
+}
+
+/// Wrap any dynamic [`CapabilityBackend`] in [`FallbackBatteryBackend`] using the best OS/BLE
+/// battery available on `unit`. Primary protocol battery always takes precedence.
+#[must_use]
+pub fn compose_with_os_battery(
+    inner: Box<dyn CapabilityBackend>,
+    unit: &ResolvedUnit,
+) -> Box<dyn CapabilityBackend> {
+    Box::new(FallbackBatteryBackend {
+        inner,
+        fallback_battery: best_os_battery(unit),
+    })
+}
+
+/// One candidate OS HID endpoint supplied to [`UniversalDeviceRouter::route`] or
+/// [`UniversalSession::reconcile`].
+#[derive(Debug, Clone)]
+pub struct CandidateEndpoint {
+    pub link: TransportLink,
+    pub name: Option<String>,
+    pub report_map: Option<CompiledReportMap>,
+    pub usage_page: u16,
+    pub usage: u16,
+    pub input_len: u16,
+    pub output_len: u16,
+    pub feature_len: u16,
+}
+
+/// One deduplicated, probed physical peripheral owned by the universal spine.
+pub struct ProbedDevice {
+    pub unit: ResolvedUnit,
+    pub hints: Vec<DescriptorProbeHint>,
+    pub backend: Box<dyn CapabilityBackend>,
+    /// Additional specialized sibling HID collections on the same physical unit (e.g., Wooting
+    /// `0xFF55` ARM config alongside `0xFF53` V2 analog stream, or HUTRR 63 Haptics alongside
+    /// LampArray) so multi-collection peripherals are never silently collapsed.
+    pub sibling_endpoints: Vec<CandidateEndpoint>,
+}
+
+impl ProbedDevice {
+    /// Locate a preserved sibling collection by HID Usage Page (e.g., `0xFF55` on Wooting).
+    #[must_use]
+    pub fn find_sibling_by_usage_page(&self, usage_page: u16) -> Option<&CandidateEndpoint> {
+        self.sibling_endpoints
+            .iter()
+            .find(|c| c.usage_page == usage_page)
+    }
+}
+
+fn wooting_collection_tiebreak(usage_page: u16) -> u8 {
+    match usage_page {
+        USAGE_PAGE_WOOTING_ANALOG_V2 => 3,
+        USAGE_PAGE_WOOTING_ARM_CFG => 2,
+        USAGE_PAGE_WOOTING_ANALOG_V1 => 1,
+        _ => 0,
+    }
+}
+
+type CandidateRank = (u8, u8, u16, u16, u16, u16, u16);
+
+fn candidate_rank(c: &CandidateEndpoint) -> CandidateRank {
+    let best_hint = classify_candidate(c)
+        .into_iter()
+        .map(DescriptorProbeHint::priority)
+        .max()
+        .unwrap_or(0);
+    (
+        best_hint,
+        wooting_collection_tiebreak(c.usage_page),
+        c.feature_len,
+        c.output_len,
+        c.input_len,
+        c.usage_page,
+        c.usage,
+    )
+}
+
+type EndpointGroupKey = (u8, String);
+
+fn endpoint_group_key(link: &TransportLink) -> EndpointGroupKey {
+    (link.kind as u8, PhysicalUnitResolver::canonical_key(link))
+}
+
+fn index_best_candidates(candidates: &[CandidateEndpoint]) -> BTreeMap<EndpointGroupKey, usize> {
+    let mut by_key: BTreeMap<EndpointGroupKey, (usize, CandidateRank)> = BTreeMap::new();
+    for (idx, c) in candidates.iter().enumerate() {
+        let key = endpoint_group_key(&c.link);
+        let rank = candidate_rank(c);
+        match by_key.get(&key) {
+            Some(&(_, prev_rank)) if prev_rank >= rank => {}
+            _ => {
+                by_key.insert(key, (idx, rank));
+            }
+        }
+    }
+    by_key.into_iter().map(|(k, (idx, _))| (k, idx)).collect()
+}
+
+fn collect_sibling_endpoints(
+    candidates: &[CandidateEndpoint],
+    active_link: &TransportLink,
+    active_idx: Option<usize>,
+) -> Vec<CandidateEndpoint> {
+    let target_key = endpoint_group_key(active_link);
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(idx, c)| endpoint_group_key(&c.link) == target_key && Some(*idx) != active_idx)
+        .filter(|(_, c)| {
+            c.usage_page >= 0xFF00
+                || classify_candidate(c)
+                    .iter()
+                    .any(|h| *h != DescriptorProbeHint::GenericHid)
+        })
+        .map(|(_, c)| c.clone())
+        .collect()
+}
+
+/// Stateless orchestrator that deduplicates multi-transport endpoints via [`PhysicalUnitResolver`],
+/// selects the highest-priority control collection per unit, classifies it via
+/// [`classify_candidate`], invokes a protocol opener, falls back to [`GenericHidBackend`], and
+/// automatically layers [`FallbackBatteryBackend`].
+pub struct UniversalDeviceRouter;
+
+impl UniversalDeviceRouter {
+    pub fn route<F>(candidates: &[CandidateEndpoint], open_backend: F) -> Vec<ProbedDevice>
+    where
+        F: Fn(&CandidateEndpoint, &[DescriptorProbeHint]) -> Option<Box<dyn CapabilityBackend>>,
+    {
+        let by_key = index_best_candidates(candidates);
+        let links: Vec<TransportLink> = by_key
+            .iter()
+            .map(|(key, &best_idx)| {
+                let mut link = candidates[best_idx].link.clone();
+                if link.os_battery.is_none() {
+                    link.os_battery = candidates
+                        .iter()
+                        .filter(|c| endpoint_group_key(&c.link) == *key)
+                        .find_map(|c| c.link.os_battery);
+                }
+                link
+            })
+            .collect();
+        let resolved = PhysicalUnitResolver::resolve(&links);
+
+        let mut out = Vec::with_capacity(resolved.len());
+        for unit in resolved {
+            let active_idx = by_key.get(&endpoint_group_key(&unit.active_link)).copied();
+            let active_candidate = active_idx.map(|i| &candidates[i]);
+            let hints = match active_candidate {
+                Some(c) => classify_candidate(c),
+                None => vec![DescriptorProbeHint::GenericHid],
+            };
+            let raw_backend = active_candidate
+                .and_then(|c| open_backend(c, &hints))
+                .unwrap_or_else(|| {
+                    Box::new(GenericHidBackend {
+                        name: active_candidate.and_then(|c| c.name.clone()),
+                        report_map: active_candidate.and_then(|c| c.report_map.clone()),
+                        has_haptics: hints.contains(&DescriptorProbeHint::HidHaptics),
+                    })
+                });
+            let sibling_endpoints = collect_sibling_endpoints(candidates, &unit.active_link, active_idx);
+            let backend = compose_with_os_battery(raw_backend, &unit);
+            out.push(ProbedDevice {
+                unit,
+                hints,
+                backend,
+                sibling_endpoints,
+            });
+        }
+        out
+    }
+
+    /// Standard live protocol opener for `route` / `UniversalSession::reconcile`.
+    /// Probes LampArray, VIA/Vial, direct HID++ 2.0 (`0xFF`), or HUTRR 63 Haptics based on
+    /// `hints` using caller-supplied transport opening.
+    /// Extended live protocol opener that also bridges `DescriptorProbeHint::Razer` via a
+    /// caller-supplied Razer `Device` opener (never sending `0x00/0x04` custody writes during
+    /// discovery so Tartarus Pro `0x0244` and `Custody::Firmware` mice stay safe).
+    pub fn open_live_backend_with_razer<O, R>(
+        candidate: &CandidateEndpoint,
+        hints: &[DescriptorProbeHint],
+        open_transport: O,
+        open_razer: R,
+    ) -> Option<Box<dyn CapabilityBackend>>
+    where
+        O: FnOnce(&CandidateEndpoint) -> Option<Box<dyn Transport>>,
+        R: FnOnce(&CandidateEndpoint) -> Option<Device>,
+    {
+        // On 91-byte Razer control pipes, prefer RazerBackend so an unprobed analog hint never
+        // shadows battery/DPI/polling/brightness/lighting control; IF1 analog pipes (feature_len=0)
+        // fall through cleanly to HallEffectBackend::RazerAnalog.
+        if hints.contains(&DescriptorProbeHint::Razer) {
+            if let Some(dev) = open_razer(candidate) {
+                return Some(Box::new(RazerBackend(dev)));
+            }
+        }
+        Self::open_live_backend(candidate, hints, open_transport)
+    }
+
+    pub fn open_live_backend<O>(
+        candidate: &CandidateEndpoint,
+        hints: &[DescriptorProbeHint],
+        open_transport: O,
+    ) -> Option<Box<dyn CapabilityBackend>>
+    where
+        O: FnOnce(&CandidateEndpoint) -> Option<Box<dyn Transport>>,
+    {
+        let needs_wire = hints.iter().any(|h| {
+            matches!(
+                h,
+                DescriptorProbeHint::LampArray
+                    | DescriptorProbeHint::HallEffect
+                    | DescriptorProbeHint::ViaVial
+                    | DescriptorProbeHint::Hidpp20
+                    | DescriptorProbeHint::StreamDeck
+                    | DescriptorProbeHint::DualSense
+                    | DescriptorProbeHint::StatusBeacon
+            )
+        });
+        if needs_wire {
+            if let Some(transport) = open_transport(candidate) {
+        if hints.contains(&DescriptorProbeHint::LampArray) {
+            if let Ok(b) = LampArrayBackend::from_transport(transport.as_ref(), candidate.name.clone())
+            {
+                return Some(Box::new(b));
+            }
+        }
+        if hints.contains(&DescriptorProbeHint::HallEffect) {
+            let wooting_proto = match candidate.usage_page {
+                USAGE_PAGE_WOOTING_ANALOG_V2 => Some(HallEffectProtocol::WootingV2),
+                USAGE_PAGE_WOOTING_ANALOG_V1 => Some(HallEffectProtocol::WootingV1),
+                USAGE_PAGE_WOOTING_ARM_CFG => Some(HallEffectProtocol::WootingArmCfg),
+                _ => candidate.report_map.as_ref().and_then(|m| {
+                    if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ANALOG_V2) {
+                        Some(HallEffectProtocol::WootingV2)
+                    } else if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ARM_CFG) {
+                        Some(HallEffectProtocol::WootingArmCfg)
+                    } else if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ANALOG_V1) {
+                        Some(HallEffectProtocol::WootingV1)
+                    } else {
+                        None
+                    }
+                }),
+            };
+            if let Some(proto) = wooting_proto {
+                return Some(Box::new(HallEffectBackend::new_wooting(
+                    proto,
+                    candidate.name.clone(),
+                    transport,
+                )));
+            }
+            if hall_effect::is_razer_analog(candidate.link.vid, candidate.link.pid) {
+                return Some(Box::new(HallEffectBackend::new_wooting(
+                    HallEffectProtocol::RazerAnalog,
+                    candidate.name.clone(),
+                    transport,
+                )));
+            }
+            if matches!(candidate.link.vid, hall_effect::VID_KEYCHRON | hall_effect::VID_LEMOKEY) {
+                if let Some((am_version, supports_bulk_travel)) =
+                    hall_effect::probe_keychron_he_version(transport.as_ref())
+                {
+                    return Some(Box::new(HallEffectBackend::new_keychron_he(
+                        am_version,
+                        supports_bulk_travel,
+                        candidate.name.clone(),
+                        transport,
+                    )));
+                }
+            }
+        }
+        if hints.contains(&DescriptorProbeHint::ViaVial) {
+            if let Some(b) = ViaBackend::from_transport(transport.as_ref(), candidate.name.clone())
+            {
+                return Some(Box::new(b));
+            }
+        }
+        if hints.contains(&DescriptorProbeHint::Hidpp20) && !hidpp::is_receiver_pid(candidate.link.pid) {
+            if let Some(features) = hidpp::enumerate_features(transport.as_ref(), 0xFF) {
+                return Some(Box::new(OwnedHidppBackend {
+                    transport,
+                    index: 0xFF,
+                    name: candidate.name.clone(),
+                    features,
+                    sensor: 0,
+                }));
+            }
+        }
+        if hints.contains(&DescriptorProbeHint::StreamDeck) {
+            if let Some(model) = StreamDeckModel::from_vid_pid(candidate.link.vid, candidate.link.pid) {
+                let max_out = (candidate.output_len > 0).then_some(usize::from(candidate.output_len));
+                return Some(Box::new(StreamDeckBackend::new(
+                    model,
+                    max_out,
+                    candidate.name.clone(),
+                    transport,
+                )));
+            }
+        }
+        if hints.contains(&DescriptorProbeHint::DualSense) {
+            let bus = if candidate.link.kind == TransportLinkKind::Bluetooth {
+                DualSenseBus::Bluetooth
+            } else {
+                DualSenseBus::Usb
+            };
+            return Some(Box::new(DualSenseBackend::new(
+                candidate.name.clone(),
+                bus,
+                transport,
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::StatusBeacon) {
+            if let Some(kind) = BeaconKind::from_vid_pid(candidate.link.vid, candidate.link.pid) {
+                return Some(Box::new(StatusBeaconBackend::new(
+                    kind,
+                    candidate.name.clone(),
+                    transport,
+                )));
+            }
+        }
+            }
+        }
+        // Lower-priority HUTRR 63 Haptics (priority 30) runs only after all higher-priority
+        // wire backends so it never shadows LampArray, VIA/Vial, HID++, StreamDeck, or DualSense.
+        if hints.contains(&DescriptorProbeHint::HidHaptics) {
+            if let Some(map) = &candidate.report_map {
+                if let Some(ctrl) = SimpleHapticsController::discover(map, candidate.name.clone()) {
+                    return Some(Box::new(ctrl));
+                }
+            }
+        }
+        None
+    }
+
+    /// Expand a single Bolt/Unifying/Lightspeed receiver transport into one [`ProbedDevice`] per
+    /// active paired slot (`1..=6`), sharing the receiver handle safely via [`SharedTransport`].
+    #[must_use]
+    pub fn expand_hidpp_receiver(
+        transport: Box<dyn Transport>,
+        receiver_unit: &ResolvedUnit,
+    ) -> Vec<ProbedDevice> {
+        let shared = SharedTransport::new(transport);
+        let slots = hidpp::enumerate_receiver_slots(&shared);
+        let mut out = Vec::with_capacity(slots.len());
+        for paired in slots {
+            let Some(features) = paired.features else {
+                continue;
+            };
+            let mut slot_unit = receiver_unit.clone();
+            slot_unit.canonical_key =
+                format!("hidpp-slot:{}:{}", receiver_unit.canonical_key, paired.slot);
+            slot_unit.active_link.kind = TransportLinkKind::ProprietaryDongle;
+            let raw: Box<dyn CapabilityBackend> = Box::new(OwnedHidppBackend {
+                transport: Box::new(shared.clone()),
+                index: paired.slot,
+                name: paired.name,
+                features,
+                sensor: 0,
+            });
+            let backend = compose_with_os_battery(raw, &slot_unit);
+            out.push(ProbedDevice {
+                unit: slot_unit,
+                hints: vec![DescriptorProbeHint::Hidpp20],
+                backend,
+                sibling_endpoints: Vec::new(),
+            });
+        }
+        out
+    }
+}
+
+/// Transport promotion/demotion event emitted by [`UniversalSession::reconcile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotedDevice {
+    pub canonical_key: String,
+    pub previous_kind: TransportLinkKind,
+    pub previous_os_unit_key: String,
+    pub active_kind: TransportLinkKind,
+    pub active_os_unit_key: String,
+}
+
+/// Deterministic delta returned by [`UniversalSession::reconcile`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionDiff {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub promoted: Vec<PromotedDevice>,
+}
+
+struct SessionEntry {
+    unit: ResolvedUnit,
+    hints: Vec<DescriptorProbeHint>,
+    raw_backend: Box<dyn CapabilityBackend>,
+    sibling_endpoints: Vec<CandidateEndpoint>,
+}
+
+/// Stateful hotplug session tracking deduplicated physical units across unplug/replug cycles.
+///
+/// - Unchanged active links keep their live backend open without re-probing hardware, while
+///   refreshing `standby_links` and OS/BLE fallback battery readings.
+/// - Changing the winning active link (e.g. USB unplug `WiredUsb -> ProprietaryDongle -> Bluetooth`,
+///   or USB re-plug `Bluetooth -> WiredUsb`) re-opens cleanly and emits a [`PromotedDevice`] diff.
+#[derive(Default)]
+pub struct UniversalSession {
+    entries: BTreeMap<String, SessionEntry>,
+}
+
+impl UniversalSession {
+    pub fn reconcile<F>(&mut self, candidates: &[CandidateEndpoint], open_backend: F) -> SessionDiff
+    where
+        F: Fn(&CandidateEndpoint, &[DescriptorProbeHint]) -> Option<Box<dyn CapabilityBackend>>,
+    {
+        let by_key = index_best_candidates(candidates);
+        let links: Vec<TransportLink> = by_key
+            .iter()
+            .map(|(key, &best_idx)| {
+                let mut link = candidates[best_idx].link.clone();
+                if link.os_battery.is_none() {
+                    link.os_battery = candidates
+                        .iter()
+                        .filter(|c| endpoint_group_key(&c.link) == *key)
+                        .find_map(|c| c.link.os_battery);
+                }
+                link
+            })
+            .collect();
+        let resolved: BTreeMap<String, ResolvedUnit> = PhysicalUnitResolver::resolve(&links)
+            .into_iter()
+            .map(|u| (u.canonical_key.clone(), u))
+            .collect();
+
+        let mut diff = SessionDiff::default();
+
+        // 1. Remove departed units
+        let stale: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|k| !resolved.contains_key(*k))
+            .cloned()
+            .collect();
+        for key in stale {
+            self.entries.remove(&key);
+            diff.removed.push(key);
+        }
+
+        // 2. Add new units or reconcile/promote existing units
+        for (key, unit) in resolved {
+            let active_idx = by_key.get(&endpoint_group_key(&unit.active_link)).copied();
+            let active_candidate = active_idx.map(|i| &candidates[i]);
+            let sibling_endpoints =
+                collect_sibling_endpoints(candidates, &unit.active_link, active_idx);
+
+            if let Some(existing) = self.entries.get_mut(&key) {
+                let hints = match active_candidate {
+                    Some(c) => classify_candidate(c),
+                    None => vec![DescriptorProbeHint::GenericHid],
+                };
+                let same_active = existing.unit.active_link.kind == unit.active_link.kind
+                    && existing.unit.active_link.os_unit_key == unit.active_link.os_unit_key;
+                if same_active && existing.hints == hints {
+                    existing.unit = unit;
+                    existing.sibling_endpoints = sibling_endpoints;
+                    continue;
+                }
+                if !same_active {
+                    diff.promoted.push(PromotedDevice {
+                        canonical_key: key.clone(),
+                        previous_kind: existing.unit.active_link.kind,
+                        previous_os_unit_key: existing.unit.active_link.os_unit_key.clone(),
+                        active_kind: unit.active_link.kind,
+                        active_os_unit_key: unit.active_link.os_unit_key.clone(),
+                    });
+                }
+                let raw_backend = active_candidate
+                    .and_then(|c| open_backend(c, &hints))
+                    .unwrap_or_else(|| {
+                        Box::new(GenericHidBackend {
+                            name: active_candidate.and_then(|c| c.name.clone()),
+                            report_map: active_candidate.and_then(|c| c.report_map.clone()),
+                            has_haptics: hints.contains(&DescriptorProbeHint::HidHaptics),
+                        })
+                    });
+                existing.unit = unit;
+                existing.hints = hints;
+                existing.raw_backend = raw_backend;
+                existing.sibling_endpoints = sibling_endpoints;
+            } else {
+                let hints = match active_candidate {
+                    Some(c) => classify_candidate(c),
+                    None => vec![DescriptorProbeHint::GenericHid],
+                };
+                let raw_backend = active_candidate
+                    .and_then(|c| open_backend(c, &hints))
+                    .unwrap_or_else(|| {
+                        Box::new(GenericHidBackend {
+                            name: active_candidate.and_then(|c| c.name.clone()),
+                            report_map: active_candidate.and_then(|c| c.report_map.clone()),
+                            has_haptics: hints.contains(&DescriptorProbeHint::HidHaptics),
+                        })
+                    });
+                self.entries.insert(
+                    key.clone(),
+                    SessionEntry {
+                        unit,
+                        hints,
+                        raw_backend,
+                        sibling_endpoints,
+                    },
+                );
+                diff.added.push(key);
+            }
+        }
+
+        diff
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[must_use]
+    pub fn unit(&self, canonical_key: &str) -> Option<&ResolvedUnit> {
+        self.entries.get(canonical_key).map(|e| &e.unit)
+    }
+
+    #[must_use]
+    pub fn hints(&self, canonical_key: &str) -> Option<&[DescriptorProbeHint]> {
+        self.entries.get(canonical_key).map(|e| e.hints.as_slice())
+    }
+
+    /// Read battery for a managed unit: primary protocol battery first, then live OS/BLE fallback
+    /// from the unit's current `active_link` or `standby_links`.
+    #[must_use]
+    pub fn read_battery(&self, canonical_key: &str) -> Option<BatteryInfo> {
+        let entry = self.entries.get(canonical_key)?;
+        entry
+            .raw_backend
+            .read_battery()
+            .or_else(|| best_os_battery(&entry.unit))
+    }
+
+    #[must_use]
+    pub fn backend(&self, canonical_key: &str) -> Option<&dyn CapabilityBackend> {
+        self.entries.get(canonical_key).map(|e| e.raw_backend.as_ref())
+    }
+
+    /// Preserved sibling HID collections on a managed hotplug unit (e.g., Wooting `0xFF55` ARM
+    /// config alongside `0xFF53` V2 analog stream).
+    #[must_use]
+    pub fn sibling_endpoints(&self, canonical_key: &str) -> &[CandidateEndpoint] {
+        self.entries
+            .get(canonical_key)
+            .map(|e| e.sibling_endpoints.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Locate a preserved sibling collection on a managed hotplug unit by HID Usage Page.
+    #[must_use]
+    pub fn find_sibling_by_usage_page(
+        &self,
+        canonical_key: &str,
+        usage_page: u16,
+    ) -> Option<&CandidateEndpoint> {
+        self.sibling_endpoints(canonical_key)
+            .iter()
+            .find(|c| c.usage_page == usage_page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cap_candidate(vid: u16, usage_page: u16, usage: u16, feature_len: u16) -> CandidateEndpoint {
+        CandidateEndpoint {
+            link: TransportLink {
+                kind: TransportLinkKind::WiredUsb,
+                os_unit_key: "test://razer-audio".into(),
+                vid,
+                pid: 0x056A,
+                serial: None,
+                bt_mac: None,
+                pnp_id: None,
+                os_battery: None,
+            },
+            name: Some("Razer Audio".into()),
+            report_map: None,
+            usage_page,
+            usage,
+            input_len: 0,
+            output_len: 0,
+            feature_len,
+        }
+    }
+
+    #[test]
+    fn razer_audio_hint_is_scoped_and_does_not_alias_razer_or_hidpp() {
+        let audio = cap_candidate(VID_RAZER, AUDIO_USAGE_PAGE, AUDIO_USAGE, AUDIO_FEATURE_LEN);
+        let hints = classify_candidate(&audio);
+        assert_eq!(hints, vec![DescriptorProbeHint::RazerAudio]);
+        assert!(!hints.contains(&DescriptorProbeHint::Razer));
+        assert!(!hints.contains(&DescriptorProbeHint::Hidpp20));
+        assert!(DescriptorProbeHint::RazerAudio.priority() < DescriptorProbeHint::Razer.priority());
+        assert!(DescriptorProbeHint::RazerAudio.priority() > DescriptorProbeHint::StreamDeck.priority());
+
+        let non_razer = cap_candidate(0x1234, AUDIO_USAGE_PAGE, AUDIO_USAGE, AUDIO_FEATURE_LEN);
+        assert_eq!(classify_candidate(&non_razer), vec![DescriptorProbeHint::GenericHid]);
+
+        let wrong_len = cap_candidate(VID_RAZER, AUDIO_USAGE_PAGE, AUDIO_USAGE, 32);
+        assert_eq!(classify_candidate(&wrong_len), vec![DescriptorProbeHint::GenericHid]);
+    }
+}

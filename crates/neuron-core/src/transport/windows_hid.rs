@@ -20,14 +20,17 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
-    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+    SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO,
+    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
 };
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid,
-    HidD_GetPreparsedData, HidD_GetProductString, HidD_SetFeature, HidP_GetButtonCaps,
-    HidP_GetCaps, HidP_GetValueCaps, HidP_Input, HidP_Output, HIDD_ATTRIBUTES, HIDP_BUTTON_CAPS,
-    HIDP_CAPS, HIDP_VALUE_CAPS,
+    HidD_GetPreparsedData, HidD_GetProductString, HidD_GetSerialNumberString, HidD_SetFeature,
+    HidP_GetButtonCaps, HidP_GetCaps, HidP_GetValueCaps, HidP_Input, HidP_Output,
+    HIDD_ATTRIBUTES, HIDP_BUTTON_CAPS, HIDP_CAPS, HIDP_VALUE_CAPS,
+};
+use windows_sys::Win32::Devices::Properties::{
+    DEVPKEY_Device_ContainerId, DEVPKEY_Device_InstanceId, DEVPROP_TYPE_GUID,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -172,17 +175,16 @@ unsafe fn overlapped_read_timed(handle: HANDLE, buf: &mut [u8], timeout_ms: u32)
     Ok(Some(got as usize))
 }
 
-unsafe fn wide_from_ptr(p: *const u16) -> Vec<u16> {
+unsafe fn wide_from_ptr(p: *const u16, max_units: usize) -> Vec<u16> {
     let mut v = Vec::new();
-    let mut i = 0isize;
-    loop {
-        let c = *p.offset(i);
+    for i in 0..max_units {
+        let c = *p.add(i);
         v.push(c);
         if c == 0 {
-            break;
+            return v;
         }
-        i += 1;
     }
+    v.push(0);
     v
 }
 
@@ -285,6 +287,8 @@ unsafe fn query(path: &[u16]) -> Option<HidDeviceInfo> {
 
 pub fn enumerate() -> Result<Vec<HidDeviceInfo>> {
     let mut out = Vec::new();
+    // SAFETY: All Win32 structs are zero-initialized with cbSize set before calls, buffers are
+    // sized and aligned to SetupAPI requirements, and handles/HDEVINFO are released on all paths.
     unsafe {
         let mut guid: GUID = std::mem::zeroed();
         HidD_GetHidGuid(&raw mut guid);
@@ -316,10 +320,10 @@ pub fn enumerate() -> Result<Vec<HidDeviceInfo>> {
                 &raw mut req,
                 ptr::null_mut(),
             );
-            if req == 0 {
+            if (req as usize) < std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() {
                 continue;
             }
-            let mut buf = vec![0u8; req as usize];
+            let mut buf = vec![0u32; (req as usize).div_ceil(std::mem::size_of::<u32>())];
             let detail = buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
             // cbSize is the size of the fixed header: 8 on 64-bit, 6 on 32-bit.
             (*detail).cbSize = if cfg!(target_pointer_width = "64") {
@@ -333,7 +337,9 @@ pub fn enumerate() -> Result<Vec<HidDeviceInfo>> {
                 continue;
             }
             let path_ptr = ptr::addr_of!((*detail).DevicePath).cast::<u16>();
-            let path = wide_from_ptr(path_ptr);
+            let header_bytes = (path_ptr as usize).saturating_sub(detail as usize);
+            let max_units = (req as usize).saturating_sub(header_bytes) / std::mem::size_of::<u16>();
+            let path = wide_from_ptr(path_ptr, max_units);
             if let Some(info) = query(&path) {
                 out.push(info);
             }
@@ -709,7 +715,7 @@ impl Transport for WinHid {
         // Windows queues input reports per open handle, from the moment it opens. Open the reply
         // handle before the request goes out, or a fast reply lands before it exists and is lost.
         // Without it a request has no reply path, so a failure is returned before anything is written.
-        if !self.read_preopened.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        if self.input_len > 0 && !self.read_preopened.swap(true, std::sync::atomic::Ordering::Relaxed) {
             if let Err(e) = self.read_handle() {
                 self.read_preopened.store(false, std::sync::atomic::Ordering::Relaxed);
                 return Err(e);
@@ -792,6 +798,9 @@ unsafe fn place_feature_fields(pp: isize) -> Result<super::FeatureLayout> {
     }
     let len = usize::from(caps.FeatureReportByteLength);
     let mut n = caps.NumberFeatureValueCaps;
+    if len == 0 {
+        return Ok(super::FeatureLayout::default());
+    }
     let mut values: Vec<HIDP_VALUE_CAPS> = vec![std::mem::zeroed(); usize::from(n)];
     if n > 0 && (HidP_GetValueCaps(HidP_Feature, values.as_mut_ptr(), &raw mut n, pp) != HIDP_OK || n as usize > values.len()) {
         bail!("HidP_GetValueCaps failed");
@@ -850,9 +859,11 @@ unsafe fn place_feature_fields(pp: isize) -> Result<super::FeatureLayout> {
             let u = v.Anonymous.NotRange;
             let count = u32::from(v.ReportCount);
             let bytes = (size * count).div_ceil(8) as usize;
+            let bytes_u16 = u16::try_from(bytes)
+                .map_err(|_| anyhow::anyhow!("report {id}: array byte length {bytes} exceeds u16"))?;
             let (bit, bits) = span(id, &|buf, ones| {
                 let value = vec![if ones { 0xFF } else { 0 }; bytes];
-                HidP_SetUsageValueArray(HidP_Feature, v.UsagePage, v.LinkCollection, u.Usage, value.as_ptr(), bytes as u16, pp, buf.as_mut_ptr(), len as u32) == HIDP_OK
+                HidP_SetUsageValueArray(HidP_Feature, v.UsagePage, v.LinkCollection, u.Usage, value.as_ptr(), bytes_u16, pp, buf.as_mut_ptr(), len as u32) == HIDP_OK
             })
             .ok_or_else(|| anyhow::anyhow!("Windows would not place an array of report {id}"))?;
             anyhow::ensure!(bits == size * count, "report {id}: a {count}x{size}-bit array spans {bits} bits");
@@ -864,6 +875,186 @@ unsafe fn place_feature_fields(pp: isize) -> Result<super::FeatureLayout> {
     }
     layout.fields.sort_by_key(|f| (f.report_id, f.bit));
     Ok(layout)
+}
+
+struct DevInfoSet(HDEVINFO);
+impl Drop for DevInfoSet {
+    fn drop(&mut self) {
+        if self.0 != -1 {
+            // SAFETY: self.0 is a valid HDEVINFO returned by SetupDiGetClassDevsW and owned uniquely by DevInfoSet.
+            unsafe {
+                SetupDiDestroyDeviceInfoList(self.0);
+            }
+        }
+    }
+}
+
+/// # Safety
+/// `h` must be a valid open HID device `HANDLE`.
+unsafe fn query_serial(h: HANDLE) -> Option<String> {
+    let mut buf = [0u16; 127];
+    // HidD_GetSerialNumberString takes byte length, not u16 element count.
+    if HidD_GetSerialNumberString(
+        h,
+        buf.as_mut_ptr().cast::<c_void>(),
+        (buf.len() * std::mem::size_of::<u16>()) as u32,
+    ) == 0
+    {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Enumerate live Windows HID interfaces enriched with `HidD_GetSerialNumberString`,
+/// `DEVPKEY_Device_ContainerId` (filtering `NULL_GUID`), Bluetooth HOGP/Classic classification
+/// (`BTHLEDEVICE` / `BTHENUM` / HIDS UUID `00001812-...`), and `HIDP_CAPS` report lengths for
+/// direct consumption by [`crate::router::UniversalDeviceRouter`].
+pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
+    use crate::ble_hid::{is_windows_bluetooth_hid_path, TransportLink, TransportLinkKind};
+    use crate::router::CandidateEndpoint;
+
+    let mut out = Vec::new();
+    unsafe {
+        let mut guid: GUID = std::mem::zeroed();
+        HidD_GetHidGuid(&raw mut guid);
+        let raw_set = SetupDiGetClassDevsW(
+            &raw const guid,
+            ptr::null(),
+            ptr::null_mut(),
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        );
+        if raw_set == -1 {
+            bail!("SetupDiGetClassDevs failed");
+        }
+        let set = DevInfoSet(raw_set);
+
+        let mut idx = 0u32;
+        loop {
+            let mut ifa: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
+            ifa.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+            if SetupDiEnumDeviceInterfaces(set.0, ptr::null_mut(), &raw const guid, idx, &raw mut ifa)
+                == 0
+            {
+                break;
+            }
+            idx += 1;
+
+            let mut node: SP_DEVINFO_DATA = std::mem::zeroed();
+            node.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
+            let mut req = 0u32;
+            SetupDiGetDeviceInterfaceDetailW(
+                set.0,
+                &raw const ifa,
+                ptr::null_mut(),
+                0,
+                &raw mut req,
+                &raw mut node,
+            );
+            if (req as usize) < std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() {
+                continue;
+            }
+            let mut buf = vec![0u32; (req as usize).div_ceil(std::mem::size_of::<u32>())];
+            let detail = buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+            // SAFETY: `buf` is u32-aligned (>= align_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>())
+            // and at least `size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>()` bytes long.
+            (*detail).cbSize = if cfg!(target_pointer_width = "64") { 8 } else { 6 };
+            if SetupDiGetDeviceInterfaceDetailW(
+                set.0,
+                &raw const ifa,
+                detail,
+                req,
+                &raw mut req,
+                &raw mut node,
+            ) == 0
+            {
+                continue;
+            }
+
+            let path_ptr = ptr::addr_of!((*detail).DevicePath).cast::<u16>();
+            let header_bytes = (path_ptr as usize).saturating_sub(detail as usize);
+            let max_units = (req as usize).saturating_sub(header_bytes) / std::mem::size_of::<u16>();
+            let path = wide_from_ptr(path_ptr, max_units);
+            let Some(info) = query(&path) else {
+                continue;
+            };
+
+            let path_str = info.path.as_os_str().to_string_lossy().into_owned();
+            let instance_id = (node.DevInst != 0)
+                .then(|| super::research::windows::string_property(set.0, &node, &DEVPKEY_Device_InstanceId))
+                .flatten();
+            let container_id = (node.DevInst != 0)
+                .then(|| {
+                    super::research::windows::property(
+                        set.0,
+                        &node,
+                        &DEVPKEY_Device_ContainerId,
+                        DEVPROP_TYPE_GUID,
+                    )
+                    .and_then(|bytes| super::research::windows::format_non_null_guid(&bytes))
+                })
+                .flatten();
+
+            let serial = {
+                let h = CreateFileW(
+                    path.as_ptr(),
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    ptr::null_mut(),
+                );
+                if h == INVALID_HANDLE_VALUE {
+                    None
+                } else {
+                    let s = query_serial(h);
+                    CloseHandle(h);
+                    s
+                }
+            };
+
+            let is_bt = is_windows_bluetooth_hid_path(&path_str)
+                || instance_id
+                    .as_deref()
+                    .is_some_and(is_windows_bluetooth_hid_path);
+            let kind = match crate::registry::builtin_link_mode(info.vid, info.pid) {
+                Some("bluetooth") => TransportLinkKind::Bluetooth,
+                Some("dongle") => TransportLinkKind::ProprietaryDongle,
+                Some("wired") => TransportLinkKind::WiredUsb,
+                _ if is_bt => TransportLinkKind::Bluetooth,
+                _ if info.vid == crate::hidpp::HIDPP_VID && crate::hidpp::is_receiver_pid(info.pid) => {
+                    TransportLinkKind::ProprietaryDongle
+                }
+                _ => TransportLinkKind::WiredUsb,
+            };
+            let os_unit_key = container_id
+                .map(|id| format!("win-container:{id}"))
+                .unwrap_or(path_str);
+
+            out.push(CandidateEndpoint {
+                link: TransportLink {
+                    kind,
+                    os_unit_key,
+                    vid: info.vid,
+                    pid: info.pid,
+                    serial,
+                    bt_mac: None,
+                    pnp_id: None,
+                    os_battery: None,
+                },
+                name: (!info.product.is_empty()).then_some(info.product),
+                report_map: None,
+                usage_page: info.usage_page,
+                usage: info.usage,
+                input_len: info.input_len,
+                output_len: info.output_len,
+                feature_len: info.feature_len,
+            });
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

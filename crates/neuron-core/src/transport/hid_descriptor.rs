@@ -141,9 +141,9 @@ pub fn parse(desc: &[u8]) -> Vec<CollectionCaps> {
             1 => match b_tag {
                 TAG_USAGE_PAGE => globals.usage_page = value as u16,
                 TAG_REPORT_SIZE => globals.report_size = value,
-                TAG_REPORT_ID => globals.report_id = value as u8,
+                TAG_REPORT_ID => if data.len() <= 1 && value != 0 { globals.report_id = value as u8; },
                 TAG_REPORT_COUNT => globals.report_count = value,
-                TAG_PUSH => global_stack.push(globals),
+                TAG_PUSH => if global_stack.len() < 64 { global_stack.push(globals); },
                 TAG_POP => {
                     if let Some(g) = global_stack.pop() {
                         globals = g;
@@ -315,9 +315,9 @@ pub fn feature_fields(desc: &[u8]) -> (Vec<PlacedField>, HashMap<u8, u32>) {
             1 => match b_tag {
                 TAG_USAGE_PAGE => globals.usage_page = value as u16,
                 TAG_REPORT_SIZE => globals.report_size = value,
-                TAG_REPORT_ID => globals.report_id = value as u8,
+                TAG_REPORT_ID => if data.len() <= 1 && value != 0 { globals.report_id = value as u8; },
                 TAG_REPORT_COUNT => globals.report_count = value,
-                TAG_PUSH => global_stack.push(globals),
+                TAG_PUSH => if global_stack.len() < 64 { global_stack.push(globals); },
                 TAG_POP => globals = global_stack.pop().unwrap_or(globals),
                 _ => {}
             },
@@ -328,7 +328,7 @@ pub fn feature_fields(desc: &[u8]) -> (Vec<PlacedField>, HashMap<u8, u32>) {
                     if let Some((page, lo)) = range_min.take() {
                         let hi = usage_of(value).1;
                         let room = (MAX_ELEMENTS as usize).saturating_sub(usages.len());
-                        usages.extend((lo..=hi.max(lo)).take(room).map(|u| (page, u)));
+                        if hi >= lo { usages.extend((lo..=hi).take(room).map(|u| (page, u))); }
                     }
                 }
                 _ => {}
@@ -359,11 +359,21 @@ pub fn feature_fields(desc: &[u8]) -> (Vec<PlacedField>, HashMap<u8, u32>) {
                         let at = lengths.entry(globals.report_id).or_insert(0);
                         let size = globals.report_size.min(u32::from(u16::MAX));
                         let count = globals.report_count.min(MAX_ELEMENTS);
-                        let constant = data.first().is_some_and(|f| f & 0x01 != 0);
+                        // In USB HID (e.g. HUTRR 84 LampArrayAttributesReport `0xB1 0x03`),
+                        // read-only Feature fields are marked `Constant` WITH an explicit Usage,
+                        // whereas padding has `Constant` with NO Usage (`usages.is_empty()`).
                         for slot in 0..count.min(MAX_FIELDS.saturating_sub(out.len()) as u32) {
-                            let bit = at.saturating_add(slot.saturating_mul(size));
+                            let Some(bit) = slot
+                                .checked_mul(size)
+                                .and_then(|off| at.checked_add(off))
+                            else {
+                                break;
+                            };
+                            if size == 0 || size > 32 || bit.checked_add(size).is_none() {
+                                continue;
+                            }
                             let usage = usages.get(slot as usize).or(usages.last());
-                            if let (false, Some(&usage)) = (constant, usage) {
+                            if let Some(&usage) = usage {
                                 out.push(PlacedField {
                                     top,
                                     report_id: globals.report_id,
@@ -374,7 +384,7 @@ pub fn feature_fields(desc: &[u8]) -> (Vec<PlacedField>, HashMap<u8, u32>) {
                                 });
                             }
                         }
-                        *at = at.saturating_add(size.saturating_mul(count));
+                        *at = at.saturating_add(globals.report_size.saturating_mul(globals.report_count));
                     }
                     _ => {}
                 }

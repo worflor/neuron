@@ -814,6 +814,23 @@ pub(crate) const BUILTINS: &[&str] = &[
     include_str!("../devices/razer-blackwidow-chroma-v2.toml"),
 ];
 
+/// Look up the transport mode name (`"wired"`, `"dongle"`, `"bluetooth"`, ...) declared by a
+/// built-in curated device definition for `(vid, pid)`, without touching user config or hardware.
+#[must_use]
+pub fn builtin_link_mode(vid: u16, pid: u16) -> Option<&'static str> {
+    static DEFS: std::sync::OnceLock<Vec<DeviceDef>> = std::sync::OnceLock::new();
+    let defs = DEFS.get_or_init(|| {
+        BUILTINS
+            .iter()
+            .filter_map(|text| toml::from_str::<DeviceDef>(text).ok())
+            .collect()
+    });
+    defs.iter()
+        .find(|d| d.vendor_id == vid)
+        .and_then(|d| d.mode_for(pid))
+        .map(|m| m.name.as_str())
+}
+
 impl Registry {
     /// Razer event PIDs eligible for deferred macro-key input. DPI-device ownership
     /// takes precedence, including receiver aliases; firmware custody stays untouched.

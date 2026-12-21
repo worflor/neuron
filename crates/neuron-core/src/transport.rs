@@ -780,12 +780,24 @@ mod windows_hid;
 #[cfg(target_os = "linux")]
 mod hidraw;
 
+#[cfg(target_os = "linux")]
+pub use hidraw::{enumerate_candidates, enumerate_candidates_in};
+
+#[cfg(windows)]
+pub use windows_hid::enumerate_candidates;
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
+    Ok(Vec::new())
+}
+
 // Compiled on every platform — see the module doc for why (its tests should run in Windows CI
 // too, since the byte-level parsing logic has no OS dependency). Its only production caller is
 // `hidraw.rs`, so a non-Linux build has nothing that calls `parse` outside `#[cfg(test)]` — expected,
 // not a bug.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod hid_descriptor;
+pub mod hid_schema;
 
 // Fixture format + the cross-check that re-parses captured descriptors against Windows' own caps.
 // Compiled everywhere for the same reason hid_descriptor is: the comparison is byte-level, and it

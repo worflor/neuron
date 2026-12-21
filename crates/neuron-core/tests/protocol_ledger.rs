@@ -317,7 +317,12 @@ fn every_opcode_the_core_sends_has_a_fact() {
             }
             locals.get(tok).copied().or_else(|| globals.get(tok).copied().flatten())
         };
-        for (call, skip) in [("exec_dynamic_tx(", 1usize), ("exec_dynamic(", 0), ("verify_getter(", 1)] {
+        for (call, skip) in [
+            ("exec_dynamic_tx(", 1usize),
+            ("exec_dynamic(", 0),
+            ("verify_getter(", 1),
+            ("Report::command(", 1),
+        ] {
             for args in call_args(text, call) {
                 if args.len() < skip + 2 {
                     continue;
