@@ -223,7 +223,7 @@ pub fn parse_compx_battery(frame: &[u8]) -> Option<BatteryInfo> {
     {
         return None;
     }
-    if frame[0] == COMPX_REPORT_ID && !valid_compx_checksum(frame) {
+    if !valid_compx_checksum(frame) {
         return None;
     }
     let percent = frame[6];

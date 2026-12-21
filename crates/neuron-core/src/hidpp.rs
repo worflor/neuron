@@ -766,7 +766,7 @@ impl Dialect for HidppDialect {
                     if charging_error {
                         bail!("HID++ battery charging error flags {flags:#04x} for feature {feature_idx:#06x}");
                     }
-                    if !((3300..=4500).contains(&mv)
+                    if !((2500..=4500).contains(&mv)
                         || (mv > 0 && ((full && mv >= 3000) || (critical && mv >= 2500))))
                     {
                         bail!("HID++ battery voltage {mv} mV out of range for feature {feature_idx:#06x}");

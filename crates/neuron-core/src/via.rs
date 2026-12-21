@@ -656,7 +656,11 @@ impl ColourLink {
                         i += 1;
                         continue;
                     }
-                    let end = (i + FASTSET_LEDS).min(want.len());
+                    let max_end = (i + FASTSET_LEDS).min(want.len());
+                    let mut end = i + 1;
+                    while end < max_end && colours[end].0 == colours[end - 1].0.saturating_add(1) {
+                        end += 1;
+                    }
                     let count = end - i;
                     let first = (colours[i].0).to_le_bytes();
                     let mut data = [0u8; 3 + FASTSET_LEDS * 3];
@@ -1004,7 +1008,7 @@ pub fn probe_vial(t: &dyn Transport) -> Option<VialInfo> {
 }
 
 /// Download the raw firmware-embedded Vial definition payload (`0xFE/0x02`) in 32-byte pages
-/// (capped at 64 KiB against runaway replies).
+/// (capped at 512 KiB against runaway replies).
 pub fn vial_get_definition_raw(t: &dyn Transport, size: u32) -> Result<Vec<u8>> {
     let total = size as usize;
     if total == 0 || total > MAX_VIAL_DEF_BYTES {
