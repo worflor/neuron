@@ -407,16 +407,26 @@ pub fn find_power_supply_battery_for_uniq(
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        if !lower.starts_with("hid-") || !lower.contains("-battery") {
-            continue;
-        }
-        let mid = lower
-            .strip_prefix("hid-")
-            .and_then(|s| s.split("-battery").next())
-            .unwrap_or("");
-        if mid == needle || mid.replace(':', "") == needle_nocolon {
-            if let Some(info) = read_power_supply_battery(&entry.path()) {
-                return Some(info);
+        if lower.starts_with("hid-") && lower.contains("-battery") {
+            let mid = lower
+                .strip_prefix("hid-")
+                .and_then(|s| s.split("-battery").next())
+                .unwrap_or("");
+            if mid == needle || mid.replace(':', "") == needle_nocolon {
+                if let Some(info) = read_power_supply_battery(&entry.path()) {
+                    return Some(info);
+                }
+            }
+        } else if lower.starts_with("hidpp_battery_") {
+            if let Ok(sn) = std::fs::read_to_string(entry.path().join("serial_number")) {
+                let sn_norm = sn.trim().to_ascii_lowercase();
+                if !sn_norm.is_empty()
+                    && (sn_norm == needle || sn_norm.replace(':', "") == needle_nocolon)
+                {
+                    if let Some(info) = read_power_supply_battery(&entry.path()) {
+                        return Some(info);
+                    }
+                }
             }
         }
     }
@@ -426,10 +436,19 @@ pub fn find_power_supply_battery_for_uniq(
 /// Parse Windows BLE HOGP PnP instance ID:
 /// `BTHLEDEVICE\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&<2hex-src><4hex-vid>_PID&<4hex-pid>...`
 /// Returns `(vendor_id_source, vid, pid)`.
+/// Returns `true` if a Windows HID device path or PnP instance ID belongs to a Bluetooth
+/// Classic (`BTHENUM`) or Bluetooth LE HOGP (`BTHLEDEVICE` / HIDS UUID `00001812-...`) device.
 #[must_use]
+pub fn is_windows_bluetooth_hid_path(path_or_instance: &str) -> bool {
+    let upper = path_or_instance.to_ascii_uppercase();
+    upper.contains("BTHLEDEVICE")
+        || upper.contains("BTHENUM")
+        || upper.contains("00001812-0000-1000-8000-00805F9B34FB")
+}
+
 pub fn parse_windows_bthle_instance_id(instance_id: &str) -> Option<(u8, u16, u16)> {
     let upper = instance_id.to_ascii_uppercase();
-    if !upper.starts_with("BTHLEDEVICE\\") {
+    if !is_windows_bluetooth_hid_path(&upper) {
         return None;
     }
     let vid_pos = upper.find("DEV_VID&")?;

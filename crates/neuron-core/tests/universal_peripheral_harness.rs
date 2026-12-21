@@ -1219,6 +1219,10 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
             },
             name: Some("Dual-Mode Mouse".into()),
             report_map: None,
+            usage_page: 0,
+            usage: 0,
+            input_len: 0,
+            output_len: 0,
             feature_len: 0,
         },
         CandidateEndpoint {
@@ -1234,6 +1238,10 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
             },
             name: Some("Dual-Mode Mouse".into()),
             report_map: Some(ff00_map),
+            usage_page: 0xFF00,
+            usage: 0x02,
+            input_len: 20,
+            output_len: 20,
             feature_len: 0,
         },
         // Two identical BLE mice with placeholder serial "00000000" -> MUST stay separate
@@ -1250,6 +1258,10 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
             },
             name: Some("Clone A".into()),
             report_map: None,
+            usage_page: 0,
+            usage: 0,
+            input_len: 0,
+            output_len: 0,
             feature_len: 0,
         },
         CandidateEndpoint {
@@ -1265,6 +1277,10 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
             },
             name: Some("Clone B".into()),
             report_map: None,
+            usage_page: 0,
+            usage: 0,
+            input_len: 0,
+            output_len: 0,
             feature_len: 0,
         },
     ];
@@ -1524,4 +1540,200 @@ fn linux_sysfs_enumerate_candidates_feeds_universal_router_end_to_end() {
     assert!(usb.hints.contains(&DescriptorProbeHint::Hidpp20));
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// ── Layer 4: Windows HIDP_CAPS Classification, Multi-Collection Ranking, Receiver Expansion & Hotplug ──
+
+#[test]
+fn windows_hidp_caps_classification_and_multi_collection_priority_ranking() {
+    use neuron::ble_hid::{
+        find_power_supply_battery_for_uniq, is_windows_bluetooth_hid_path,
+        parse_windows_bthle_instance_id, TransportLink, TransportLinkKind,
+    };
+    use neuron::router::{
+        classify_candidate, CandidateEndpoint, DescriptorProbeHint, UniversalDeviceRouter,
+    };
+
+    // 1. Windows HID# BLE HOGP path (not just BTHLEDEVICE\) is detected & parsed
+    let hid_bt_path = r"\\?\hid#{00001812-0000-1000-8000-00805f9b34fb}_dev_vid&02046d_pid&b034&col01#9&1234";
+    assert!(is_windows_bluetooth_hid_path(hid_bt_path));
+    assert_eq!(parse_windows_bthle_instance_id(hid_bt_path), Some((0x02, 0x046D, 0xB034)));
+    assert!(!is_windows_bluetooth_hid_path(r"\\?\hid#vid_1532&pid_00b7&mi_00#7&1234"));
+
+    // 2. Linux hidpp_battery_* serial_number matching
+    let root = std::env::temp_dir().join(format!("neuron_hidpp_ps_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let ps = root.join("hidpp_battery_3");
+    std::fs::create_dir_all(&ps).unwrap();
+    std::fs::write(ps.join("serial_number"), "ab-cd-ef-01\n").unwrap();
+    std::fs::write(ps.join("capacity"), "53\n").unwrap();
+    std::fs::write(ps.join("status"), "Discharging\n").unwrap();
+    let b = find_power_supply_battery_for_uniq(&root, "AB-CD-EF-01").expect("hidpp_battery match");
+    assert_eq!(b.percent, 53);
+    let _ = std::fs::remove_dir_all(&root);
+
+    // 3. Windows HIDP_CAPS-only (report_map: None) classification for all 5 protocols
+    let mk = |vid, up, u, il, ol, fl| CandidateEndpoint {
+        link: TransportLink {
+            kind: TransportLinkKind::WiredUsb,
+            os_unit_key: "win-container:deadbeef".into(),
+            vid,
+            pid: 0x1234,
+            serial: None,
+            bt_mac: None,
+            pnp_id: None,
+            os_battery: None,
+        },
+        name: None,
+        report_map: None,
+        usage_page: up,
+        usage: u,
+        input_len: il,
+        output_len: ol,
+        feature_len: fl,
+    };
+    assert!(classify_candidate(&mk(0x1234, 0x0059, 0x01, 0, 0, 20)).contains(&DescriptorProbeHint::LampArray));
+    assert!(classify_candidate(&mk(0xFEED, 0xFF60, 0x61, 33, 33, 0)).contains(&DescriptorProbeHint::ViaVial));
+    assert!(classify_candidate(&mk(0x046D, 0xFF00, 0x02, 20, 20, 0)).contains(&DescriptorProbeHint::Hidpp20));
+    // Razer 0xFF00 with 91B feature report MUST be Razer and NEVER Hidpp20
+    let razer_hints = classify_candidate(&mk(0x1532, 0xFF00, 0x02, 20, 20, 91));
+    assert!(razer_hints.contains(&DescriptorProbeHint::Razer));
+    assert!(!razer_hints.contains(&DescriptorProbeHint::Hidpp20));
+    assert!(classify_candidate(&mk(0x045E, 0x000E, 0x01, 0, 9, 0)).contains(&DescriptorProbeHint::HidHaptics));
+
+    // 4. Multi-collection ranking: Mouse 0x01/0x02 enumerated BEFORE Razer control must NOT shadow Razer
+    let mouse_tlc = mk(0x1532, 0x0001, 0x02, 8, 0, 0);
+    let razer_ctrl_tlc = mk(0x1532, 0xFF00, 0x02, 0, 0, 91);
+    let routed = UniversalDeviceRouter::route(&[mouse_tlc, razer_ctrl_tlc], |_, _| None);
+    assert_eq!(routed.len(), 1);
+    assert!(
+        routed[0].hints.contains(&DescriptorProbeHint::Razer),
+        "control collection must outrank sibling mouse TLC under the same ContainerId"
+    );
+}
+
+#[test]
+fn universal_router_expands_multi_slot_hidpp_receiver_via_shared_transport() {
+    use neuron::ble_hid::{ResolvedUnit, TransportLink, TransportLinkKind};
+    use neuron::router::UniversalDeviceRouter;
+
+    let mut s1 = VirtualHidppDevice::superlight("G Pro X Superlight");
+    s1.battery_pct = 88;
+    s1.battery_charging = false;
+    s1.dpi_x = 1600;
+    s1.dpi_y = 1600;
+    let mut s3 = VirtualHidppDevice::superlight("MX Keys Mini");
+    s3.battery_pct = 42;
+    s3.battery_charging = true;
+    let mut slots: [Option<VirtualHidppDevice>; 6] = Default::default();
+    slots[0] = Some(s1);
+    slots[2] = Some(s3);
+    let receiver = VirtualLightspeedReceiver::receiver(slots);
+
+    let unit = ResolvedUnit {
+        canonical_key: "serial:bolt-dongle-1".into(),
+        active_link: TransportLink {
+            kind: TransportLinkKind::WiredUsb,
+            os_unit_key: "usb-bolt".into(),
+            vid: 0x046D,
+            pid: 0xC548,
+            serial: Some("bolt-dongle-1".into()),
+            bt_mac: None,
+            pnp_id: None,
+            os_battery: None,
+        },
+        standby_links: Vec::new(),
+    };
+
+    let expanded = UniversalDeviceRouter::expand_hidpp_receiver(Box::new(receiver), &unit);
+    assert_eq!(expanded.len(), 2);
+    assert_eq!(expanded[0].unit.canonical_key, "hidpp-slot:serial:bolt-dongle-1:1");
+    assert_eq!(expanded[1].unit.canonical_key, "hidpp-slot:serial:bolt-dongle-1:3");
+    assert_eq!(expanded[0].backend.read_battery().map(|b| b.percent), Some(88));
+    assert_eq!(expanded[0].backend.read_dpi().map(|d| d.x), Some(1600));
+    assert_eq!(expanded[1].backend.read_battery().map(|b| (b.percent, b.charging)), Some((42, true)));
+}
+
+#[test]
+fn universal_session_reconciles_unplug_promotion_replug_and_standby_battery_refresh() {
+    use neuron::ble_hid::{TransportLink, TransportLinkKind};
+    use neuron::facet::BatteryInfo;
+    use neuron::router::{CandidateEndpoint, UniversalSession};
+    use std::cell::Cell;
+
+    let mk_link = |kind, key: &str, batt: Option<u8>| CandidateEndpoint {
+        link: TransportLink {
+            kind,
+            os_unit_key: key.into(),
+            vid: 0x046D,
+            pid: 0xB034,
+            serial: Some("SN-TRI-MODE".into()),
+            bt_mac: None,
+            pnp_id: None,
+            os_battery: batt.map(|p| BatteryInfo {
+                percent: p,
+                charging: false,
+                voltage_mv: None,
+                source: "bluez-battery1",
+            }),
+        },
+        name: Some("Tri-Mode Mouse".into()),
+        report_map: None,
+        usage_page: 0xFF00,
+        usage: 0x02,
+        input_len: 20,
+        output_len: 20,
+        feature_len: 0,
+    };
+
+    let opens = Cell::new(0u32);
+    let opener = |_: &CandidateEndpoint, _: &[neuron::router::DescriptorProbeHint]| {
+        opens.set(opens.get() + 1);
+        None
+    };
+
+    let mut session = UniversalSession::default();
+    let usb = mk_link(TransportLinkKind::WiredUsb, "usb-1", None);
+    let dongle = mk_link(TransportLinkKind::ProprietaryDongle, "dongle-1", None);
+    let bt_91 = mk_link(TransportLinkKind::Bluetooth, "bt-1", Some(91));
+    let bt_73 = mk_link(TransportLinkKind::Bluetooth, "bt-1", Some(73));
+
+    // 1. Initial plug: WiredUsb wins, standby BT supplies 91% battery
+    let d1 = session.reconcile(&[bt_91, dongle.clone(), usb.clone()], &opener);
+    assert_eq!(d1.added, vec!["serial:sn-tri-mode"]);
+    assert!(d1.promoted.is_empty() && d1.removed.is_empty());
+    assert_eq!(opens.get(), 1);
+    assert_eq!(session.read_battery("serial:sn-tri-mode").map(|b| b.percent), Some(91));
+
+    // 2. Refresh standby battery (91 -> 73) with same active link: ZERO re-opens!
+    let d2 = session.reconcile(&[bt_73.clone(), dongle.clone(), usb.clone()], &opener);
+    assert!(d2.added.is_empty() && d2.removed.is_empty() && d2.promoted.is_empty());
+    assert_eq!(opens.get(), 1, "unchanged active link must not re-open hardware");
+    assert_eq!(session.read_battery("serial:sn-tri-mode").map(|b| b.percent), Some(73));
+
+    // 3. Unplug USB -> promotes ProprietaryDongle
+    let d3 = session.reconcile(&[bt_73.clone(), dongle], &opener);
+    assert_eq!(d3.promoted.len(), 1);
+    assert_eq!(d3.promoted[0].previous_kind, TransportLinkKind::WiredUsb);
+    assert_eq!(d3.promoted[0].active_kind, TransportLinkKind::ProprietaryDongle);
+    assert_eq!(opens.get(), 2);
+
+    // 4. Unplug Dongle -> promotes Bluetooth
+    let d4 = session.reconcile(&[bt_73.clone()], &opener);
+    assert_eq!(d4.promoted.len(), 1);
+    assert_eq!(d4.promoted[0].previous_kind, TransportLinkKind::ProprietaryDongle);
+    assert_eq!(d4.promoted[0].active_kind, TransportLinkKind::Bluetooth);
+    assert_eq!(opens.get(), 3);
+
+    // 5. Re-plug USB -> promotes back to WiredUsb
+    let d5 = session.reconcile(&[bt_73, usb], &opener);
+    assert_eq!(d5.promoted.len(), 1);
+    assert_eq!(d5.promoted[0].previous_kind, TransportLinkKind::Bluetooth);
+    assert_eq!(d5.promoted[0].active_kind, TransportLinkKind::WiredUsb);
+    assert_eq!(opens.get(), 4);
+
+    // 6. Full disconnect -> removed
+    let d6 = session.reconcile(&[], &opener);
+    assert_eq!(d6.removed, vec!["serial:sn-tri-mode"]);
+    assert!(session.is_empty());
 }

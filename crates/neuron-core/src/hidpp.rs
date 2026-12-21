@@ -91,7 +91,7 @@ const RECEIVER_PIDS: &[u16] = &[
 ];
 
 /// Is `pid` one of the [`RECEIVER_PIDS`]?
-fn is_receiver_pid(pid: u16) -> bool {
+pub fn is_receiver_pid(pid: u16) -> bool {
     RECEIVER_PIDS.contains(&pid)
 }
 

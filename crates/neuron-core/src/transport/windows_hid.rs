@@ -20,14 +20,19 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
-    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+    SetupDiGetDeviceInterfaceDetailW, SetupDiGetDevicePropertyW, DIGCF_DEVICEINTERFACE,
+    DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+    SP_DEVINFO_DATA,
 };
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid,
-    HidD_GetPreparsedData, HidD_GetProductString, HidD_SetFeature, HidP_GetButtonCaps,
-    HidP_GetCaps, HidP_GetValueCaps, HidP_Input, HidP_Output, HIDD_ATTRIBUTES, HIDP_BUTTON_CAPS,
-    HIDP_CAPS, HIDP_VALUE_CAPS,
+    HidD_GetPreparsedData, HidD_GetProductString, HidD_GetSerialNumberString, HidD_SetFeature,
+    HidP_GetButtonCaps, HidP_GetCaps, HidP_GetValueCaps, HidP_Input, HidP_Output,
+    HIDD_ATTRIBUTES, HIDP_BUTTON_CAPS, HIDP_CAPS, HIDP_VALUE_CAPS,
+};
+use windows_sys::Win32::Devices::Properties::{
+    DEVPKEY_Device_ContainerId, DEVPKEY_Device_InstanceId, DEVPROPKEY, DEVPROPTYPE,
+    DEVPROP_TYPE_GUID, DEVPROP_TYPE_STRING,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -1007,4 +1012,216 @@ mod tests {
             }
         }
     }
+}
+
+struct DevInfoSet(HDEVINFO);
+impl Drop for DevInfoSet {
+    fn drop(&mut self) {
+        if self.0 != -1 {
+            unsafe {
+                SetupDiDestroyDeviceInfoList(self.0);
+            }
+        }
+    }
+}
+
+unsafe fn query_dev_property(
+    set: HDEVINFO,
+    node: &SP_DEVINFO_DATA,
+    key: &DEVPROPKEY,
+    expected: DEVPROPTYPE,
+) -> Option<Vec<u8>> {
+    let mut ty: DEVPROPTYPE = 0;
+    let mut size: u32 = 0;
+    SetupDiGetDevicePropertyW(set, node, key, &raw mut ty, ptr::null_mut(), 0, &raw mut size, 0);
+    if size == 0 || size > 4096 {
+        return None;
+    }
+    let mut bytes = vec![0u8; size as usize];
+    if SetupDiGetDevicePropertyW(
+        set,
+        node,
+        key,
+        &raw mut ty,
+        bytes.as_mut_ptr(),
+        size,
+        &raw mut size,
+        0,
+    ) == 0
+        || ty != expected
+        || size as usize > bytes.len()
+    {
+        return None;
+    }
+    bytes.truncate(size as usize);
+    Some(bytes)
+}
+
+unsafe fn query_container_id(set: HDEVINFO, node: &SP_DEVINFO_DATA) -> Option<String> {
+    let bytes = query_dev_property(set, node, &DEVPKEY_Device_ContainerId, DEVPROP_TYPE_GUID)?;
+    // Reject NULL_GUID {00000000-0000-0000-0000-000000000000}
+    if bytes.len() == 16 && bytes.iter().any(|&b| b != 0) {
+        Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    } else {
+        None
+    }
+}
+
+unsafe fn query_instance_id(set: HDEVINFO, node: &SP_DEVINFO_DATA) -> Option<String> {
+    let bytes = query_dev_property(set, node, &DEVPKEY_Device_InstanceId, DEVPROP_TYPE_STRING)?;
+    let wide: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .take_while(|&c| c != 0)
+        .collect();
+    (!wide.is_empty()).then(|| String::from_utf16_lossy(&wide))
+}
+
+unsafe fn query_serial(h: HANDLE) -> Option<String> {
+    let mut buf = [0u16; 127];
+    // HidD_GetSerialNumberString takes byte length, not u16 element count.
+    if HidD_GetSerialNumberString(
+        h,
+        buf.as_mut_ptr().cast::<c_void>(),
+        (buf.len() * std::mem::size_of::<u16>()) as u32,
+    ) == 0
+    {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Enumerate live Windows HID interfaces enriched with `HidD_GetSerialNumberString`,
+/// `DEVPKEY_Device_ContainerId` (filtering `NULL_GUID`), Bluetooth HOGP/Classic classification
+/// (`BTHLEDEVICE` / `BTHENUM` / HIDS UUID `00001812-...`), and `HIDP_CAPS` report lengths for
+/// direct consumption by [`crate::router::UniversalDeviceRouter`].
+pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
+    use crate::ble_hid::{is_windows_bluetooth_hid_path, TransportLink, TransportLinkKind};
+    use crate::router::CandidateEndpoint;
+
+    let mut out = Vec::new();
+    unsafe {
+        let mut guid: GUID = std::mem::zeroed();
+        HidD_GetHidGuid(&raw mut guid);
+        let raw_set = SetupDiGetClassDevsW(
+            &raw const guid,
+            ptr::null(),
+            ptr::null_mut(),
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        );
+        if raw_set == -1 {
+            bail!("SetupDiGetClassDevs failed");
+        }
+        let set = DevInfoSet(raw_set);
+
+        let mut idx = 0u32;
+        loop {
+            let mut ifa: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
+            ifa.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+            if SetupDiEnumDeviceInterfaces(set.0, ptr::null_mut(), &raw const guid, idx, &raw mut ifa)
+                == 0
+            {
+                break;
+            }
+            idx += 1;
+
+            let mut node: SP_DEVINFO_DATA = std::mem::zeroed();
+            node.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
+            let mut req = 0u32;
+            SetupDiGetDeviceInterfaceDetailW(
+                set.0,
+                &raw const ifa,
+                ptr::null_mut(),
+                0,
+                &raw mut req,
+                &raw mut node,
+            );
+            if req == 0 {
+                continue;
+            }
+            let mut buf = vec![0u8; req as usize];
+            let detail = buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+            (*detail).cbSize = if cfg!(target_pointer_width = "64") { 8 } else { 6 };
+            if SetupDiGetDeviceInterfaceDetailW(
+                set.0,
+                &raw const ifa,
+                detail,
+                req,
+                &raw mut req,
+                &raw mut node,
+            ) == 0
+            {
+                continue;
+            }
+
+            let path_ptr = ptr::addr_of!((*detail).DevicePath).cast::<u16>();
+            let path = wide_from_ptr(path_ptr);
+            let Some(info) = query(&path) else {
+                continue;
+            };
+
+            let path_str = info.path.as_os_str().to_string_lossy().into_owned();
+            let instance_id = (node.DevInst != 0)
+                .then(|| query_instance_id(set.0, &node))
+                .flatten();
+            let container_id = (node.DevInst != 0)
+                .then(|| query_container_id(set.0, &node))
+                .flatten();
+
+            let serial = {
+                let h = CreateFileW(
+                    path.as_ptr(),
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    ptr::null_mut(),
+                );
+                if h == INVALID_HANDLE_VALUE {
+                    None
+                } else {
+                    let s = query_serial(h);
+                    CloseHandle(h);
+                    s
+                }
+            };
+
+            let is_bt = is_windows_bluetooth_hid_path(&path_str)
+                || instance_id
+                    .as_deref()
+                    .is_some_and(is_windows_bluetooth_hid_path);
+            let kind = if is_bt {
+                TransportLinkKind::Bluetooth
+            } else {
+                TransportLinkKind::WiredUsb
+            };
+            let os_unit_key = container_id
+                .map(|id| format!("win-container:{id}"))
+                .unwrap_or(path_str);
+
+            out.push(CandidateEndpoint {
+                link: TransportLink {
+                    kind,
+                    os_unit_key,
+                    vid: info.vid,
+                    pid: info.pid,
+                    serial,
+                    bt_mac: None,
+                    pnp_id: None,
+                    os_battery: None,
+                },
+                name: (!info.product.is_empty()).then_some(info.product),
+                report_map: None,
+                usage_page: info.usage_page,
+                usage: info.usage,
+                input_len: info.input_len,
+                output_len: info.output_len,
+                feature_len: info.feature_len,
+            });
+        }
+    }
+    Ok(out)
 }

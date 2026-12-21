@@ -378,11 +378,14 @@ pub fn enumerate_candidates_in(
         } else {
             None
         };
-        let feature_len = hid_descriptor::parse(&desc_bytes)
-            .into_iter()
-            .map(|c| c.feature_len)
-            .max()
-            .unwrap_or(0);
+        let parsed_caps = hid_descriptor::parse(&desc_bytes);
+        let best_cap = parsed_caps
+            .iter()
+            .max_by_key(|c| (c.usage_page >= 0xFF00 || c.usage_page == 0x59, c.feature_len, c.output_len));
+        let (usage_page, usage, input_len, output_len, feature_len) = match best_cap {
+            Some(c) => (c.usage_page, c.usage, c.input_len, c.output_len, c.feature_len),
+            None => (0, 0, 0, 0, 0),
+        };
         let report_map = CompiledReportMap::from_descriptor(&desc_bytes);
 
         out.push(CandidateEndpoint {
@@ -398,6 +401,10 @@ pub fn enumerate_candidates_in(
             },
             name,
             report_map: Some(report_map),
+            usage_page,
+            usage,
+            input_len,
+            output_len,
             feature_len,
         });
     }
