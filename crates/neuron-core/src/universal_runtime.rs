@@ -33,7 +33,7 @@ pub type SysExWriter = Box<dyn FnMut(&[u8]) -> Result<()>>;
 
 /// Non-blocking, 1-slot coalescing background worker for slow HTTP Elgato lights.
 ///
-/// `paint_canvas` submits the latest RGB color via a single atomic store (~50 ns) so an
+/// `paint_canvas` submits the latest RGB color via a Condvar-backed 1-slot coalescing mailbox (zero idle wakeups) so an
 /// unresponsive HTTP light can NEVER stall 60 Hz WLED/Art-Net/Razer/DualSense/NZXT sinks.
 /// The worker re-checks `active_workplace_policy_arc().allow_lighting` immediately before every
 /// wire transmission so an IT policy revocation cancels queued writes immediately.
@@ -374,6 +374,24 @@ impl UniversalRuntime {
     pub fn add_sink(&mut self, sink: DeskLightingSink) {
         self.sinks.push(sink);
         self.sink_cache.push(None);
+    }
+
+    /// Remove a sink at `idx` while keeping `sink_cache` in lockstep.
+    pub fn remove_sink(&mut self, idx: usize) -> Option<DeskLightingSink> {
+        if idx < self.sinks.len() {
+            if idx < self.sink_cache.len() {
+                self.sink_cache.remove(idx);
+            }
+            Some(self.sinks.remove(idx))
+        } else {
+            None
+        }
+    }
+
+    /// Clear all sinks and reset their cached backoff/ownership metadata in lockstep.
+    pub fn clear_sinks(&mut self) {
+        self.sinks.clear();
+        self.sink_cache.clear();
     }
 
     /// Zero-allocation end-to-end input dispatch: projects `event` onto Neuron's single

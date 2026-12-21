@@ -155,18 +155,6 @@ fn parse_hid_id(uevent: &str) -> Option<(u16, u16, u16)> {
 const BUS_USB: u16 = 0x0003;
 const BUS_BLUETOOTH: u16 = 0x0005;
 
-/// FNV-1a over raw bytes — used both for the wire-lock file name (below) and available here for
-/// anything else that needs a short, stable, cross-process-reproducible tag from a path. Not
-/// `DefaultHasher`: its SipHash keys are randomized per process, so two processes (the CLI and the
-/// app) would derive two different names for the identical device and never share a lock.
-fn stable_hash(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
 /// Encode a `DevicePath` for one top-level collection: the hidraw node's canonical sysfs path,
 /// plus a 1-based 2-digit collection index. `col_index` must be 1-99.
 fn encode_path(canonical_sysfs_path: &str, col_index: u32) -> DevicePath {
@@ -774,109 +762,9 @@ impl InputReader for HidRawReader {
     }
 }
 
-// ── cross-process wire lock (flock) ───────────────────────────────────────────────────────────
-
-/// Bounded wait for the cross-process flock — mirrors `windows_hid::WIRE_OS_WAIT_MS` and the same
-/// reasoning: a legitimate conversation holds far less than this, so timing out means the foreign
-/// holder is wedged and degrading to process-local-only is the safe choice.
-const WIRE_FLOCK_WAIT_MS: u32 = 2000;
-/// Poll interval while waiting for the flock — `flock(2)` has no built-in timeout, so the bounded
-/// wait above is implemented as a short-sleep retry loop.
-const WIRE_FLOCK_POLL_INTERVAL: Duration = Duration::from_millis(5);
-
-fn lock_dir() -> Option<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
-    let euid = unsafe { libc::geteuid() };
-    let dir = match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        Some(rt) => PathBuf::from(rt).join("neuron"),
-        None => std::env::temp_dir().join(format!("neuron-{euid}")),
-    };
-    if std::fs::symlink_metadata(&dir).is_err() {
-        let mut b = std::fs::DirBuilder::new();
-        b.recursive(true).mode(0o700);
-        b.create(&dir).ok()?;
-    }
-    let meta = std::fs::symlink_metadata(&dir).ok()?;
-    if !meta.is_dir() || meta.uid() != euid || (meta.mode() & 0o077) != 0 {
-        return None;
-    }
-    Some(dir)
-}
-
-/// The KERNEL half of a [`WireLock`] on Linux: an `flock(2)` on a well-known file under
-/// `$XDG_RUNTIME_DIR/neuron/` (falling back to the system temp dir), named from a stable hash of
-/// the `DevicePath` so every neuron process opening the same control pipe locks the same file.
-/// `flock` locks are per OPEN FILE DESCRIPTION, not per process, so two processes (or two
-/// independently-`open()`ed fds in one process — see the test below) contend the SAME lock exactly
-/// the way `OsWireMutex`'s named kernel mutex does on Windows.
-pub(super) struct OsWireFlock {
-    fd: RawFd,
-}
-
-impl OsWireFlock {
-    pub(super) fn for_path(path: &DevicePath) -> Option<OsWireFlock> {
-        let hash = stable_hash(path.as_os_str().to_string_lossy().as_bytes());
-        let dir = lock_dir()?;
-        Self::open_named(&dir.join(format!("wire-{hash:016x}.lock")))
-    }
-
-    /// Create-or-open the lock file and hold its fd (the flock is taken/released per conversation
-    /// by [`acquire`](Self::acquire)/[`release`](Self::release), not for the fd's whole lifetime).
-    /// `None` on any failure (unwritable runtime dir, exotic filesystem) — the caller degrades to
-    /// process-local-only, never worse than the pre-cross-process behavior.
-    pub(super) fn open_named(file: &Path) -> Option<OsWireFlock> {
-        let cpath = CString::new(file.as_os_str().to_string_lossy().into_owned()).ok()?;
-        let fd = unsafe {
-            libc::open(
-                cpath.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-                0o600,
-            )
-        };
-        if fd < 0 {
-            None
-        } else {
-            Some(OsWireFlock { fd })
-        }
-    }
-
-    /// Bounded acquire; `true` = held.
-    pub(super) fn acquire(&self) -> bool {
-        self.acquire_for(WIRE_FLOCK_WAIT_MS)
-    }
-
-    /// [`acquire`](Self::acquire) with an explicit wait budget — the production path always uses
-    /// `WIRE_FLOCK_WAIT_MS`; tests use short budgets to prove blocking without stalling the suite.
-    pub(super) fn acquire_for(&self, ms: u32) -> bool {
-        let deadline = Instant::now() + Duration::from_millis(ms as u64);
-        loop {
-            let ret = unsafe { libc::flock(self.fd, libc::LOCK_EX | libc::LOCK_NB) };
-            if ret == 0 {
-                return true;
-            }
-            // Only contention is worth waiting out; any other failure won't clear by retrying.
-            let errno = errno_of(&last_os_error());
-            if (errno != libc::EWOULDBLOCK && errno != libc::EAGAIN && errno != libc::EINTR) || Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(WIRE_FLOCK_POLL_INTERVAL);
-        }
-    }
-
-    pub(super) fn release(&self) {
-        unsafe {
-            libc::flock(self.fd, libc::LOCK_UN);
-        }
-    }
-}
-
-impl Drop for OsWireFlock {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.fd);
-        }
-    }
-}
+// Cross-process `flock(2)` wire lock lives in `transport/unix_lock.rs` (shared across Linux, macOS, and BSDs).
+#[cfg(test)]
+use super::unix_lock::{stable_hash, OsWireFlock, WIRE_FLOCK_WAIT_MS};
 
 #[cfg(test)]
 mod tests {
