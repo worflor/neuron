@@ -40,6 +40,15 @@ pub enum UniversalCmd {
         #[arg(long, default_value_t = 0)]
         duration_secs: u64,
     },
+    /// Capture a zero-PII read-only JSON hardware fixture (descriptors, HidP_* maps, hints)
+    Capture {
+        /// Optional USB VID filter in hex (e.g. 0x046d or 046d)
+        #[arg(long)]
+        vid: Option<String>,
+        /// Optional USB PID filter in hex (e.g. 0xc548 or c548)
+        #[arg(long)]
+        pid: Option<String>,
+    },
 }
 
 #[derive(Serialize)]
@@ -139,6 +148,7 @@ pub fn run(action: UniversalCmd) -> Result<()> {
         UniversalCmd::Protocols => run_protocols(),
         UniversalCmd::Midi => run_midi(),
         UniversalCmd::Watch { opentrack_port, duration_secs } => run_watch(opentrack_port, duration_secs),
+        UniversalCmd::Capture { vid, pid } => run_capture(vid.as_deref(), pid.as_deref()),
     }
 }
 
@@ -336,4 +346,192 @@ fn run_watch(opentrack_port: u16, duration_secs: u64) -> Result<()> {
         std::thread::sleep(Duration::from_millis(5));
     }
     Ok(())
+}
+
+#[derive(Serialize)]
+struct CaptureFixture {
+    schema_version: u32,
+    os: &'static str,
+    arch: &'static str,
+    devices: Vec<CapturedDevice>,
+}
+
+#[derive(Serialize)]
+struct CapturedDevice {
+    name: Option<String>,
+    vid: String,
+    pid: String,
+    transport: String,
+    dialect: &'static str,
+    serial_hash: Option<String>,
+    bt_mac_hash: Option<String>,
+    standby_links: usize,
+    usage_page: String,
+    usage: String,
+    input_len: u16,
+    output_len: u16,
+    feature_len: u16,
+    hints: Vec<String>,
+    capabilities: Vec<&'static str>,
+    report_map: Option<ReportMapSummary>,
+}
+
+#[derive(Serialize)]
+struct ReportLengthRow {
+    report_id: u8,
+    bytes: u16,
+}
+
+#[derive(Serialize)]
+struct VendorPipeSummary {
+    usage_page: String,
+    report_id: u8,
+    input_bytes: u16,
+    output_bytes: u16,
+    feature_bytes: u16,
+}
+
+#[derive(Serialize)]
+struct ReportMapSummary {
+    uses_report_ids: bool,
+    total_fields: usize,
+    input_reports: Vec<ReportLengthRow>,
+    output_reports: Vec<ReportLengthRow>,
+    feature_reports: Vec<ReportLengthRow>,
+    vendor_pipes: Vec<VendorPipeSummary>,
+}
+
+fn parse_hex_u16_filter(flag: &str, raw: &str) -> Result<u16> {
+    let hex = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or(raw.trim());
+    if hex.is_empty() || hex.len() > 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("invalid --{flag} hex value '{raw}' (expected 1..=4 hex digits)");
+    }
+    Ok(u16::from_str_radix(hex, 16)?)
+}
+
+fn summarize_report_map(map: &neuron::transport::hid_schema::CompiledReportMap) -> ReportMapSummary {
+    use neuron::transport::hid_schema::ReportKind;
+    let total_fields: usize = map.fields.values().map(Vec::len).sum();
+    let collect_kind = |k: ReportKind| -> Vec<ReportLengthRow> {
+        map.report_bytes
+            .iter()
+            .filter(|((rk, _), _)| *rk == k)
+            .map(|((_, rid), &bytes)| ReportLengthRow {
+                report_id: *rid,
+                bytes,
+            })
+            .collect()
+    };
+    let vendor_pipes = map
+        .vendor_pipes
+        .iter()
+        .map(|vp| VendorPipeSummary {
+            usage_page: format!("{:#06x}", vp.usage_page),
+            report_id: vp.report_id,
+            input_bytes: vp.input_bytes,
+            output_bytes: vp.output_bytes,
+            feature_bytes: vp.feature_bytes,
+        })
+        .collect();
+    ReportMapSummary {
+        uses_report_ids: map.uses_report_ids,
+        total_fields,
+        input_reports: collect_kind(ReportKind::Input),
+        output_reports: collect_kind(ReportKind::Output),
+        feature_reports: collect_kind(ReportKind::Feature),
+        vendor_pipes,
+    }
+}
+
+fn run_capture(vid_filter: Option<&str>, pid_filter: Option<&str>) -> Result<()> {
+    let want_vid = vid_filter
+        .map(|v| parse_hex_u16_filter("vid", v))
+        .transpose()?;
+    let want_pid = pid_filter
+        .map(|p| parse_hex_u16_filter("pid", p))
+        .transpose()?;
+
+    let candidates = transport::enumerate_candidates()?;
+    let probed = UniversalDeviceRouter::route(&candidates, |_, _| None);
+
+    let mut devices = Vec::new();
+    for dev in &probed {
+        let link = &dev.unit.active_link;
+        if want_vid.is_some_and(|v| v != link.vid) || want_pid.is_some_and(|p| p != link.pid) {
+            continue;
+        }
+        let desc = dev.backend.describe();
+        let primary = candidates
+            .iter()
+            .find(|c| c.link.kind == link.kind && c.link.os_unit_key == link.os_unit_key);
+        let (usage_page, usage, input_len, output_len, feature_len, report_map) = match primary {
+            Some(c) => (
+                c.usage_page,
+                c.usage,
+                c.input_len,
+                c.output_len,
+                c.feature_len,
+                c.report_map.as_ref().map(summarize_report_map),
+            ),
+            None => (0, 0, 0, 0, 0, None),
+        };
+        devices.push(CapturedDevice {
+            name: desc.name,
+            vid: format!("{:#06x}", link.vid),
+            pid: format!("{:#06x}", link.pid),
+            transport: format!("{:?}", link.kind),
+            dialect: desc.dialect,
+            serial_hash: link
+                .serial
+                .as_deref()
+                .map(|v| neuron::router::redact_identifier_sha256("serial", v)),
+            bt_mac_hash: link
+                .bt_mac
+                .as_deref()
+                .map(|v| neuron::router::redact_identifier_sha256("bt_mac", v)),
+            standby_links: dev.unit.standby_links.len(),
+            usage_page: format!("{usage_page:#06x}"),
+            usage: format!("{usage:#06x}"),
+            input_len,
+            output_len,
+            feature_len,
+            hints: dev.hints.iter().copied().map(hint_label).collect(),
+            capabilities: desc.capabilities,
+            report_map,
+        });
+    }
+
+    let fixture = CaptureFixture {
+        schema_version: 1,
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        devices,
+    };
+
+    out::emit(&fixture, || {
+        println!(
+            "Captured {} zero-PII device fixture(s) on {}/{} (pass --json for machine-readable fixture).",
+            fixture.devices.len(),
+            fixture.os,
+            fixture.arch,
+        );
+        for d in &fixture.devices {
+            let fields = d.report_map.as_ref().map_or(0, |r| r.total_fields);
+            println!(
+                "  {}:{} [{}] dialect={} usage={}:{} fields={} hints=[{}]",
+                d.vid,
+                d.pid,
+                d.transport,
+                d.dialect,
+                d.usage_page,
+                d.usage,
+                fields,
+                d.hints.join(","),
+            );
+        }
+    })
 }

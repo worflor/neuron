@@ -830,6 +830,25 @@ pub fn compose_with_os_battery(
 
 /// One candidate OS HID endpoint supplied to [`UniversalDeviceRouter::route`] or
 /// [`UniversalSession::reconcile`].
+/// Deterministically hash a sensitive hardware identifier (serial, Bluetooth MAC, OS unit path)
+/// into a short `sha256:<16-hex>` token for zero-PII hardware capture fixtures.
+#[must_use]
+pub fn redact_identifier_sha256(prefix: &str, value: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    h.update(prefix.as_bytes());
+    h.update(b":");
+    h.update(value.trim().to_ascii_lowercase().as_bytes());
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(7 + 16);
+    hex.push_str("sha256:");
+    for b in &digest[..8] {
+        use core::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
 #[derive(Debug, Clone)]
 pub struct CandidateEndpoint {
     pub link: TransportLink,
