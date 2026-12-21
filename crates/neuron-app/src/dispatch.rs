@@ -1318,6 +1318,7 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
         ctx.rt
             .borrow_mut()
             .latch_layer("hypershift", ctx.hypershift_latch);
+        neuron::intercept::set_layer_latched("hypershift", ctx.hypershift_latch);
         ctx.applied_hypershift_latch = ctx.hypershift_latch;
         publish_held(&ctx.rt, &ctx.status, &ctx.weak);
     }

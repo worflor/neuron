@@ -4424,7 +4424,7 @@ pub(crate) mod win {
                                                 )
                                                 .unwrap_or(0);
                                                 for &(d, u, n) in &BTN {
-                                                    if n == 1 || (3..=5).contains(&n) {
+                                                    if (1..=5).contains(&n) {
                                                         if flags & d != 0 {
                                                             crate::intercept::on_raw_mouse(
                                                                 n, true, pid,
