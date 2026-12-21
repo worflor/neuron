@@ -655,4 +655,19 @@ mod tests {
         let out_stiff = st.map(stiff_only, TactileProfile::DualErmGamepad, 0.1);
         assert!(out_stiff.rumble.low > 0.1, "stiffness must fold into low motor on DualErm");
     }
+
+    #[test]
+    fn duplicate_and_backwards_timestamps_do_not_spuriously_warm_rotor() {
+        let mut st = HapticGamutState::default();
+        let hit = TactileIntent { amp_left: 0.6, amp_right: 0.6, freq_left_hz: 80.0, freq_right_hz: 80.0, ..Default::default() };
+        let _ = st.map(hit, TactileProfile::DualErmGamepad, 2.0);
+        let vel_after_first = st.est_vel_low;
+        // Duplicate timestamp (dt == 0) must not advance rotor inertia further.
+        let _ = st.map(hit, TactileProfile::DualErmGamepad, 2.0);
+        assert_eq!(st.est_vel_low, vel_after_first);
+        // Backwards timestamp must not advance rotor or rewind last_secs.
+        let _ = st.map(hit, TactileProfile::DualErmGamepad, 1.0);
+        assert_eq!(st.est_vel_low, vel_after_first);
+        assert_eq!(st.last_secs, Some(2.0));
+    }
 }

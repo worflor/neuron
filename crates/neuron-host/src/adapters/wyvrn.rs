@@ -211,6 +211,7 @@ pub struct EventRingReader {
     last_counter: Option<u32>,
     deferred_seq: Option<u32>,
     deferred_polls: u8,
+    lapped_accounted_to: Option<u32>,
     stats: PollStats,
 }
 
@@ -264,6 +265,7 @@ impl EventRingReader {
                 self.stats.rollbacks += 1;
                 self.deferred_seq = None;
                 self.deferred_polls = 0;
+                self.lapped_accounted_to = None;
                 self.last_counter = Some(counter);
                 return Vec::new();
             }
@@ -271,15 +273,18 @@ impl EventRingReader {
         };
 
         if delta > RING_SLOT_COUNT_U32 {
-            if self.deferred_seq.is_none() {
-                self.stats.lapped_dropped += u64::from(delta - RING_SLOT_COUNT_U32);
-            } else if let Some(dseq) = self.deferred_seq {
+            if let Some(dseq) = self.deferred_seq {
                 if ring_distance(counter, dseq).is_none_or(|d| d >= RING_SLOT_COUNT_U32) {
                     self.deferred_seq = None;
                     self.deferred_polls = 0;
-                    self.stats.lapped_dropped += u64::from(delta - RING_SLOT_COUNT_U32);
                 }
             }
+            let newly_lapped = match self.lapped_accounted_to {
+                Some(acct) => ring_distance(counter, acct).unwrap_or(0),
+                None => delta - RING_SLOT_COUNT_U32,
+            };
+            self.stats.lapped_dropped += u64::from(newly_lapped);
+            self.lapped_accounted_to = Some(counter);
         }
         let count = (delta as usize).min(RING_SLOT_COUNT);
         if count == 0 {
@@ -347,6 +352,9 @@ impl EventRingReader {
                     last_committed = seq;
                 }
             }
+        }
+        if last_committed != prev {
+            self.lapped_accounted_to = None;
         }
         self.last_counter = Some(last_committed);
         out
@@ -1871,7 +1879,11 @@ impl CompiledRegex {
         let mut stack: Vec<usize> = Vec::with_capacity(n);
         let mut seen: Vec<u32> = vec![0; n];
         let mut gen_id: u32 = 1;
-        let mut steps_left = MAX_VM_STEPS;
+        let mut steps_left = t_chars
+            .len()
+            .saturating_mul(n)
+            .saturating_mul(4)
+            .clamp(MAX_VM_STEPS, 1_048_576);
 
         let add_closure = |start_pc: usize,
                            pos: usize,
@@ -2707,6 +2719,9 @@ impl WyvrnAdapter {
             }
         } else if !interrupt_ids.is_empty() {
             self.haptics.interrupt_commands(&interrupt_ids);
+            if self.haptics.active_count() == 0 {
+                host.publish("wyvrn.haptic_active", Value::Bool(false));
+            }
             for st in self.categories.values_mut() {
                 st.pushed.retain(|a| {
                     !interrupt_ids
@@ -3833,5 +3848,26 @@ mod tests {
             let _ = r.poll_slots(110, |_| SlotRead::Torn);
         }
         assert_eq!(r.stats().lapped_dropped, 9, "must count lapped gap once, not per torn retry");
+        // Advance head by 1 so deferred slot 11 itself is lapped: only +1 new drop (total 10, not 19).
+        let _ = r.poll_slots(111, |seq| SlotRead::Ok(format!("v1;play;E{seq}")));
+        assert_eq!(r.stats().lapped_dropped, 10, "advancing head past deferred slot must add only incremental lap");
+    }
+
+    #[test]
+    fn cross_platform_sanitizer_and_default_dirs_contract() {
+        for bad in ["game/bad<name>.chroma", "game/bad>name.chroma", "game/bad\"q.chroma", "game/a|b.chroma", "game/a?b.chroma", "game/a*b.chroma", "game/ctrl\x07.chroma"] {
+            assert!(
+                matches!(
+                    HapticCatalog::sanitize_archive_entry_path(bad),
+                    Err(ZipImportError::PathTraversal(_))
+                ),
+                "expected rejection for {bad:?}"
+            );
+        }
+        #[cfg(not(windows))]
+        assert!(
+            HapticCatalog::default_windows_dirs().is_empty(),
+            "POSIX platforms must not emit literal backslash Windows paths"
+        );
     }
 }

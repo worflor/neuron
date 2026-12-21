@@ -675,7 +675,7 @@ impl Transport for WinHid {
     fn set_feature(&self, buf: &[u8]) -> Result<()> {
         unsafe {
             if HidD_SetFeature(self.handle, buf.as_ptr().cast::<c_void>(), buf.len() as u32) == 0 {
-                bail!("HidD_SetFeature failed");
+                bail!("HidD_SetFeature failed: {}", std::io::Error::last_os_error());
             }
         }
         Ok(())
@@ -688,7 +688,7 @@ impl Transport for WinHid {
                 buf.len() as u32,
             ) == 0
             {
-                bail!("HidD_GetFeature failed");
+                bail!("HidD_GetFeature failed: {}", std::io::Error::last_os_error());
             }
         }
         // HidD_GetFeature is all-or-nothing at this layer: the driver either transfers the whole

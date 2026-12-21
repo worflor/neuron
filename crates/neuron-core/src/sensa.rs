@@ -349,11 +349,11 @@ pub fn build_wideband_update_unchecked(
         ];
     }
     let hz = if frequency_hz.is_finite() && frequency_hz > 0.0 {
-        frequency_hz.round() as u16
+        frequency_hz.round().clamp(40.0, 250.0) as u16
     } else {
         100
     };
-    let vol = (amp * 100.0).round() as u16;
+    let vol = (amp * 100.0).round().clamp(0.0, 100.0) as u16;
     let level = ((amp * 6.0).ceil() as u8).clamp(1, 6);
     vec![
         build_set_profile(link, KrakenHapticsProfile::Custom),
@@ -604,6 +604,19 @@ mod tests {
         assert!(
             writes.load(Ordering::Relaxed) > after_fail + 1,
             "state reset on failure must re-send SetProfile + parameters on recovery"
+        );
+
+        // Case-insensitive Windows HID path matching + explicit OFF after a mid-stream reset.
+        assert!(sink.owns_wideband("KRAKEN-TEST"));
+        should_succeed.store(false, Ordering::Relaxed);
+        assert!(!sink.set_wideband("KRAKEN-TEST", WidebandHaptic { amplitude: 0.9, frequency_hz: 150.0, transient: 0.0 }));
+        should_succeed.store(true, Ordering::Relaxed);
+        let before_off = writes.load(Ordering::Relaxed);
+        assert!(sink.set_wideband("KRAKEN-TEST", WidebandHaptic::OFF));
+        assert_eq!(
+            writes.load(Ordering::Relaxed) - before_off,
+            2,
+            "OFF after failed active write must still emit intensity=0 + apply"
         );
     }
 }
