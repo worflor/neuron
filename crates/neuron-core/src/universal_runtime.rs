@@ -31,6 +31,96 @@ use crate::zone_resample::ResamplePlan;
 /// Callback transmitting one raw MIDI SysEx frame to a Launchpad X matrix.
 pub type SysExWriter = Box<dyn FnMut(&[u8]) -> Result<()>>;
 
+/// Non-blocking, 1-slot coalescing background worker for slow HTTP Elgato lights.
+///
+/// `paint_canvas` submits the latest RGB color via a single atomic store (~50 ns) so an
+/// unresponsive HTTP light can NEVER stall 60 Hz WLED/Art-Net/Razer/DualSense/NZXT sinks.
+/// The worker re-checks `active_workplace_policy_arc().allow_lighting` immediately before every
+/// wire transmission so an IT policy revocation cancels queued writes immediately.
+pub struct AsyncElgatoSink {
+    pub name: String,
+    // Packed `(1 << 24) | (r << 16) | (g << 8) | b`; `0` means no pending frame.
+    pending_rgb: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AsyncElgatoSink {
+    #[must_use]
+    pub fn spawn(backend: crate::elgato_light::ElgatoLightBackend) -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use std::sync::Arc;
+        let name = backend.name.clone();
+        let pending_rgb = Arc::new(AtomicU32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let p_clone = Arc::clone(&pending_rgb);
+        let s_clone = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let mut failures: u32 = 0;
+            let mut backoff_until: Option<std::time::Instant> = None;
+            while !s_clone.load(Ordering::Relaxed) {
+                let packed = p_clone.swap(0, Ordering::AcqRel);
+                if packed == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                    continue;
+                }
+                let now = std::time::Instant::now();
+                if let Some(until) = backoff_until {
+                    if now < until {
+                        continue;
+                    }
+                }
+                // Revocation-consistent policy check immediately before hitting the wire.
+                if !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting {
+                    continue;
+                }
+                let rgb = [
+                    ((packed >> 16) & 0xFF) as u8,
+                    ((packed >> 8) & 0xFF) as u8,
+                    (packed & 0xFF) as u8,
+                ];
+                match backend.set_rgb(rgb) {
+                    Ok(_) => {
+                        failures = 0;
+                        backoff_until = None;
+                    }
+                    Err(_) => {
+                        failures = failures.saturating_add(1);
+                        let shift = failures.saturating_sub(1).min(4);
+                        backoff_until =
+                            Some(now + std::time::Duration::from_millis(250u64 << shift));
+                    }
+                }
+            }
+        });
+        Self {
+            name,
+            pending_rgb,
+            stop,
+            worker: Some(handle),
+        }
+    }
+
+    /// Submit the latest RGB frame non-blockingly (coalesces/overwrites any unsent prior frame).
+    pub fn submit_rgb(&self, rgb: [u8; 3]) {
+        let packed = (1u32 << 24)
+            | (u32::from(rgb[0]) << 16)
+            | (u32::from(rgb[1]) << 8)
+            | u32::from(rgb[2]);
+        self.pending_rgb
+            .store(packed, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for AsyncElgatoSink {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// One physical lighting destination on a heterogeneous desk.
 pub enum DeskLightingSink {
     Wled {
@@ -50,8 +140,10 @@ pub enum DeskLightingSink {
         name: String,
         write_sysex: SysExWriter,
     },
-    /// Elgato Key Light / Key Light Air / Ring Light / Light Strip over local HTTP.
+    /// Elgato Key Light / Key Light Air / Ring Light / Light Strip over local HTTP (synchronous).
     ElgatoLight(crate::elgato_light::ElgatoLightBackend),
+    /// Non-blocking coalescing background-worker Elgato Key Light sink (never stalls 60 Hz loop).
+    AsyncElgato(AsyncElgatoSink),
     /// LIFX LAN smart light over UDP 56700.
     Lifx {
         backend: crate::lan_lights::LifxBackend,
@@ -86,7 +178,7 @@ impl DeskLightingSink {
                     .map_or(ZoneGeometry::Single, crate::lighting::LightingDef::zone_geometry),
             ),
             Self::LaunchpadX { .. } => Cow::Owned(ZoneGeometry::Matrix { rows: 8, cols: 8 }),
-            Self::ElgatoLight(_) | Self::Lifx { .. } | Self::Govee { .. } => {
+            Self::ElgatoLight(_) | Self::AsyncElgato(_) | Self::Lifx { .. } | Self::Govee { .. } => {
                 Cow::Owned(ZoneGeometry::Single)
             }
             Self::NzxtHue2(b) => Cow::Owned(ZoneGeometry::Linear {
@@ -111,6 +203,7 @@ impl DeskLightingSink {
             Self::Razer(dev) => &dev.def.name,
             Self::LaunchpadX { name, .. } => name,
             Self::ElgatoLight(e) => &e.name,
+            Self::AsyncElgato(e) => &e.name,
             Self::Lifx { backend, .. } => &backend.name,
             Self::Govee { backend, .. } => &backend.name,
             Self::NzxtHue2(b) => &b.name,
@@ -200,6 +293,10 @@ impl DeskLightingSink {
             Self::ElgatoLight(elgato) => {
                 let rgb = mean_rgb(pixels);
                 let _ = elgato.set_rgb(rgb)?;
+                Ok(())
+            }
+            Self::AsyncElgato(elgato) => {
+                elgato.submit_rgb(mean_rgb(pixels));
                 Ok(())
             }
             Self::Lifx { backend, socket } => {

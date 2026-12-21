@@ -20,6 +20,8 @@ use crate::opentrack::OpenTrackEvent;
 use crate::razer_universal::{NagaSidePlate, RazerPushEvent};
 use crate::registry::CanonicalPid;
 use crate::streamdeck::{StreamDeckInput, TouchEvent};
+use crate::env_desk::AirQualityBand;
+use crate::studio_control::SpeedEditorEvent;
 use crate::tourbox::{TourBoxEvent, TourBoxRotary};
 
 /// Synthetic non-colliding HID Usage Pages for projecting universal peripherals onto `Trigger::Input`.
@@ -33,6 +35,10 @@ pub const PAGE_HID_SENSOR: u16 = 0xFF86;
 pub const PAGE_HALL_EFFECT: u16 = 0xFF87;
 pub const PAGE_MIDI: u16 = 0xFF88;
 pub const PAGE_RAZER_PUSH: u16 = 0xFF89;
+pub const PAGE_AIR_QUALITY: u16 = 0xFF8A;
+pub const PAGE_MIC_MUTE: u16 = 0xFF8B;
+pub const PAGE_SPEED_EDITOR: u16 = 0xFF8C;
+pub const PAGE_KVM_SWITCH: u16 = 0xFF8D;
 
 /// Unified edge event emitted by any universal peripheral decoder before spine projection.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +67,14 @@ pub enum UniversalInputEvent {
     Midi(MidiMessage),
     /// Razer vendor HID push events (Naga side plates, Mouse Dock Pro dock/undock, DualLink wake, BW V4 Pro dial).
     RazerPush(RazerPushEvent),
+    /// Environmental air-quality band transition (CO2Mini / Aranet4 BLE).
+    AirQuality(AirQualityBand),
+    /// Physical microphone mute edge (HyperX QuadCast 2 / USB-IF HID Telephony).
+    MicMuteEdge { muted: bool },
+    /// Blackmagic DaVinci Resolve Speed Editor jog/keys (`0x1EDB:0xDA0E`).
+    SpeedEditor(SpeedEditorEvent),
+    /// Hardware KVM active port switch (TESMart TCP/RS-232, 1-based port `1..=16`).
+    KvmPortChanged { port: u8 },
 }
 
 /// Project any [`UniversalInputEvent`] onto Neuron's single [`Trigger::Input`] spine.
@@ -287,6 +301,62 @@ pub fn visit_triggers(
             emit(Trigger::Input {
                 page: PAGE_RAZER_PUSH,
                 usage,
+                pid,
+            });
+        }
+        UniversalInputEvent::AirQuality(band) => {
+            let usage = match band {
+                AirQualityBand::Good => 0x0001,
+                AirQualityBand::Moderate => 0x0002,
+                AirQualityBand::Poor => 0x0003,
+                AirQualityBand::Critical => 0x0004,
+            };
+            emit(Trigger::Input {
+                page: PAGE_AIR_QUALITY,
+                usage,
+                pid,
+            });
+        }
+        UniversalInputEvent::MicMuteEdge { muted } => {
+            emit(Trigger::Input {
+                page: PAGE_MIC_MUTE,
+                usage: if *muted { 0x0001 } else { 0x0002 },
+                pid,
+            });
+        }
+        UniversalInputEvent::SpeedEditor(ev) => match ev {
+            SpeedEditorEvent::Keys(keys) => {
+                for &kc in keys {
+                    if kc != 0 {
+                        emit(Trigger::Input {
+                            page: PAGE_SPEED_EDITOR,
+                            usage: kc,
+                            pid,
+                        });
+                    }
+                }
+            }
+            SpeedEditorEvent::Jog { value, .. } => {
+                if *value > 0 {
+                    emit(Trigger::Input {
+                        page: PAGE_SPEED_EDITOR,
+                        usage: 0x0200,
+                        pid,
+                    });
+                } else if *value < 0 {
+                    emit(Trigger::Input {
+                        page: PAGE_SPEED_EDITOR,
+                        usage: 0x0201,
+                        pid,
+                    });
+                }
+            }
+            SpeedEditorEvent::Battery { .. } => {}
+        },
+        UniversalInputEvent::KvmPortChanged { port } if *port > 0 => {
+            emit(Trigger::Input {
+                page: PAGE_KVM_SWITCH,
+                usage: u16::from(*port),
                 pid,
             });
         }
