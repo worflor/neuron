@@ -1016,6 +1016,8 @@ struct ChromaShm {
     /// joined cleanly on drop before `_host` tears down.
     #[cfg(windows)]
     _wyvrn: Option<WyvrnPump>,
+    #[cfg(windows)]
+    wyvrn_active: Arc<AtomicBool>,
 }
 
 /// 30 Hz background pump that reads `Global\{280F4D44-6AC8-4B21-9F33-EFD0548D76B4}` via
@@ -1033,6 +1035,7 @@ impl WyvrnPump {
         server: ChromaShmHandle,
         mut host: HostHandle,
         policy: Arc<PaintPolicy>,
+        wyvrn_active: Arc<AtomicBool>,
     ) -> Option<Self> {
         use neuron_host::adapters::chroma_shm::server::process_alive;
         use neuron_host::adapters::wyvrn::{EventRingReader, HapticCatalog, WyvrnAdapter};
@@ -1077,7 +1080,9 @@ impl WyvrnPump {
                     }
                 }
 
-                if adapter.active_game().is_some() {
+                let is_active = adapter.active_game().is_some();
+                wyvrn_active.store(is_active, Ordering::Relaxed);
+                if is_active {
                     adapter.tick(&mut host, now);
 
                     let wb_devs = neuron::haptics::wideband_devices();
@@ -1147,6 +1152,7 @@ impl WyvrnPump {
             }
 
             // Clean teardown: release arbiter layers and zero any active motors.
+            wyvrn_active.store(false, Ordering::Relaxed);
             adapter.unload_game(&mut host);
             if last_wideband_active {
                 for dev in neuron::haptics::wideband_devices() {
@@ -1269,7 +1275,13 @@ fn spawn_chroma_shm(
         }
     }
     let lab = crate::chroma_lab::start(Arc::clone(&server));
-    let wyvrn = WyvrnPump::start(Arc::clone(&server), h.clone(), Arc::clone(&policy));
+    let wyvrn_active = Arc::new(AtomicBool::new(false));
+    let wyvrn = WyvrnPump::start(
+        Arc::clone(&server),
+        h.clone(),
+        Arc::clone(&policy),
+        Arc::clone(&wyvrn_active),
+    );
     (
         Some(ChromaShm {
             handle: server,
@@ -1280,6 +1292,7 @@ fn spawn_chroma_shm(
             last_shm_game_pid: None,
             _lab: lab,
             _wyvrn: wyvrn,
+            wyvrn_active,
         }),
         None,
     )
@@ -1331,7 +1344,7 @@ fn refresh_chroma_shm(s: &mut HostState, now: Instant) {
     // even while the game is the thing actually on screen. Detecting the PID transition below and
     // raising the existing layers gives the newly active game the band's newest
     // seq, so "whoever most recently became active sits on top" holds the way a user expects.
-    let activated = shm_game_activated(shm.last_shm_game_pid, current_pid);
+    let activated = !shm.wyvrn_active.load(Ordering::Relaxed) && shm_game_activated(shm.last_shm_game_pid, current_pid);
     shm.last_shm_game_pid = current_pid;
     // Whether to keep the leases alive this tick:
     //   • no game has EVER connected (`last_live` None) → keep warm. A never-live layer paints

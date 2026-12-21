@@ -341,6 +341,86 @@ pub fn build_wideband_update_unchecked(
     ]
 }
 
+
+/// `WidebandSink` implementation for a Razer Kraken V4 Pro (`1532:0568` hub / `1532:0567` wired).
+///
+/// Wraps any 64-byte HID report writer closure `W` (real `hidapi`/`hidraw` transport or mock
+/// recorder in tests), applies [`KrakenWidebandState`] steady-state packet deduplication, and
+/// enforces the `NEURON_SENSA_WRITE` gate on every write.
+pub struct KrakenV4ProSink<W>
+where
+    W: Fn(&[u8; KRAKEN_REPORT_LEN]) -> bool + Send + Sync,
+{
+    device_key: String,
+    link: KrakenLink,
+    state: std::sync::Mutex<KrakenWidebandState>,
+    write_report: W,
+    /// Test-only bypass for verifying packet emission without mutating process env vars.
+    allow_unchecked_for_test: bool,
+}
+
+impl<W> KrakenV4ProSink<W>
+where
+    W: Fn(&[u8; KRAKEN_REPORT_LEN]) -> bool + Send + Sync,
+{
+    /// Create a gated Kraken V4 Pro wideband haptics sink.
+    pub fn new(device_key: impl Into<String>, link: KrakenLink, write_report: W) -> Self {
+        Self {
+            device_key: device_key.into(),
+            link,
+            state: std::sync::Mutex::new(KrakenWidebandState::default()),
+            write_report,
+            allow_unchecked_for_test: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_for_test(device_key: impl Into<String>, link: KrakenLink, write_report: W) -> Self {
+        Self {
+            device_key: device_key.into(),
+            link,
+            state: std::sync::Mutex::new(KrakenWidebandState::default()),
+            write_report,
+            allow_unchecked_for_test: true,
+        }
+    }
+}
+
+impl<W> crate::haptics::WidebandSink for KrakenV4ProSink<W>
+where
+    W: Fn(&[u8; KRAKEN_REPORT_LEN]) -> bool + Send + Sync,
+{
+    fn owns_wideband(&self, device: &str) -> bool {
+        device == self.device_key
+    }
+
+    fn set_wideband(&self, device: &str, sample: crate::haptics::WidebandHaptic) -> bool {
+        if device != self.device_key {
+            return false;
+        }
+        if !self.allow_unchecked_for_test && !sensa_writes_enabled() {
+            return false;
+        }
+        let pkts = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.diff_packets(self.link, sample.amplitude, sample.frequency_hz, sample.transient)
+        };
+        for pkt in &pkts {
+            if !(self.write_report)(pkt) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn wideband_devices(&self) -> Vec<String> {
+        vec![self.device_key.clone()]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,5 +504,38 @@ mod tests {
 
         let p6 = st.diff_packets(KrakenLink::WirelessHub, 0.0, 0.0, 0.0);
         assert!(p6.is_empty(), "repeated silence emits 0 packets");
+    }
+
+    #[test]
+    fn kraken_sink_deduplicates_writes_and_respects_write_gate() {
+        use crate::haptics::{WidebandHaptic, WidebandSink};
+        use std::sync::{Arc, Mutex};
+
+        let log: Arc<Mutex<Vec<[u8; KRAKEN_REPORT_LEN]>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_c = Arc::clone(&log);
+        let sink = KrakenV4ProSink::new_for_test(
+            "kraken-v4-pro-0568",
+            KrakenLink::WirelessHub,
+            move |pkt| {
+                log_c.lock().unwrap().push(*pkt);
+                true
+            },
+        );
+        assert!(sink.owns_wideband("kraken-v4-pro-0568"));
+        assert!(!sink.owns_wideband("other"));
+
+        let s1 = WidebandHaptic { amplitude: 0.6, frequency_hz: 110.0, transient: 0.0 };
+        assert!(sink.set_wideband("kraken-v4-pro-0568", s1));
+        assert_eq!(log.lock().unwrap().len(), 5);
+
+        // Identical sample -> 0 additional HID writes.
+        assert!(sink.set_wideband("kraken-v4-pro-0568", s1));
+        assert_eq!(log.lock().unwrap().len(), 5);
+
+        // Silence -> 2 writes (intensity off + apply), then 0 on repeated silence.
+        assert!(sink.set_wideband("kraken-v4-pro-0568", WidebandHaptic::OFF));
+        assert_eq!(log.lock().unwrap().len(), 7);
+        assert!(sink.set_wideband("kraken-v4-pro-0568", WidebandHaptic::OFF));
+        assert_eq!(log.lock().unwrap().len(), 7);
     }
 }

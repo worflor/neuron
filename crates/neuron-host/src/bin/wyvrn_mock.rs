@@ -386,10 +386,37 @@ fn run_demo() -> Result<(), String> {
         return Err("regex fallback Damage_Keyboard did not paint red".to_string());
     }
 
-    // 6. Advance frames so cooldown expires and animations tick cleanly, then UnInit.
-    adapter.tick(&mut kernel, t_hap + Duration::from_millis(35));
-    adapter.tick(&mut kernel, t_hap + Duration::from_millis(70));
-    adapter.tick(&mut kernel, t_hap + Duration::from_millis(105));
+    // 6. Advance frames so 2-frame hotkey cooldown expires and verify W returns to base/active color.
+    let t_cd1 = t_hap + Duration::from_millis(35);
+    adapter.tick(&mut kernel, t_cd1);
+    let t_cd2 = t_cd1 + Duration::from_millis(35);
+    adapter.tick(&mut kernel, t_cd2);
+    let t_cd3 = t_cd2 + Duration::from_millis(35);
+    adapter.tick(&mut kernel, t_cd3);
+    let kb_after_cd = kernel.resolve("kb", t_cd3).ok_or("missing kb after cooldown")?;
+    if kb_after_cd[wr * 22 + wc] == Some(Rgb(0, 255, 0)) {
+        return Err("W hotkey did not expire after cooldown".to_string());
+    }
+
+    // 7. Group interrupt (`CancelCombat` -> `CombatGroup`) stops active haptics cleanly.
+    let rc = sdk.core_set_event_name("CancelCombat");
+    if rc != rz_result::SUCCESS {
+        return Err(format!("CoreSetEventName(CancelCombat) failed with {rc}"));
+    }
+    for rec in reader.poll(&sdk.ring) {
+        adapter.handle_wire_line(&rec, &mut kernel, t_cd3);
+    }
+    let head_after_cancel = adapter.sample_haptics(HapticTarget::Head, t_cd3);
+    if !head_after_cancel.left.is_silent() {
+        return Err(format!("CancelCombat did not silence Head haptics: {head_after_cancel:?}"));
+    }
+
+    // 8. Verify 6/6 declared surfaces (incl. Mousepad, Keypad, ChromaLink) received paint.
+    for key in ["kb", "mouse", "pad", "headset", "keypad", "link"] {
+        if kernel.resolve(key, t_cd3).is_none() {
+            return Err(format!("surface {key} missing from kernel"));
+        }
+    }
 
     let rc = sdk.core_uninit();
     if rc != rz_result::SUCCESS {
