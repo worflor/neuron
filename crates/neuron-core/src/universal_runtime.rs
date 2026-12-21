@@ -124,6 +124,25 @@ impl DeskLightingSink {
         scratch_rgb: &mut Vec<Rgb>,
         razer_controlled: &mut bool,
     ) -> Result<()> {
+        let policy = crate::ambient_workplace::active_workplace_policy();
+        if !policy.allow_lighting {
+            anyhow::bail!("workplace policy denied lighting sink '{}'", self.label());
+        }
+        let usb_vid = match self {
+            Self::Razer(_) => Some(0x1532u16),
+            Self::DualSense(_) => Some(0x054Cu16),
+            Self::StatusBeacon(b) => Some(match b.kind {
+                crate::status_beacon::BeaconKind::Blink1 => crate::status_beacon::VID_BLINK1,
+                crate::status_beacon::BeaconKind::LuxaforFlag => crate::status_beacon::VID_LUXAFOR,
+                crate::status_beacon::BeaconKind::KuandoBusylight => crate::status_beacon::VID_KUANDO,
+            }),
+            _ => None,
+        };
+        if let Some(vid) = usb_vid {
+            if let Err(denial) = policy.enforce_lighting(vid) {
+                anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
+            }
+        }
         match self {
             Self::Wled { backend, socket } => {
                 let _ = backend.send_frame(socket, pixels)?;

@@ -872,6 +872,13 @@ impl UniversalDeviceRouter {
     where
         F: Fn(&CandidateEndpoint, &[DescriptorProbeHint]) -> Option<Box<dyn CapabilityBackend>>,
     {
+        let policy = crate::ambient_workplace::active_workplace_policy();
+        let permitted: Vec<CandidateEndpoint> = candidates
+            .iter()
+            .filter(|c| policy.permits_vid(c.link.vid))
+            .cloned()
+            .collect();
+        let candidates = permitted.as_slice();
         let by_key = index_best_candidates(candidates);
         let links: Vec<TransportLink> = by_key
             .iter()
@@ -1168,6 +1175,11 @@ impl UniversalDeviceRouter {
         transport: Box<dyn Transport>,
         receiver_unit: &ResolvedUnit,
     ) -> Vec<ProbedDevice> {
+        if !crate::ambient_workplace::active_workplace_policy()
+            .permits_vid(receiver_unit.active_link.vid)
+        {
+            return Vec::new();
+        }
         let shared = SharedTransport::new(transport);
         let slots = hidpp::enumerate_receiver_slots(&shared);
         let mut out = Vec::with_capacity(slots.len());
@@ -1239,6 +1251,13 @@ impl UniversalSession {
     where
         F: Fn(&CandidateEndpoint, &[DescriptorProbeHint]) -> Option<Box<dyn CapabilityBackend>>,
     {
+        let policy = crate::ambient_workplace::active_workplace_policy();
+        let permitted: Vec<CandidateEndpoint> = candidates
+            .iter()
+            .filter(|c| policy.permits_vid(c.link.vid))
+            .cloned()
+            .collect();
+        let candidates = permitted.as_slice();
         let by_key = index_best_candidates(candidates);
         let links: Vec<TransportLink> = by_key
             .iter()

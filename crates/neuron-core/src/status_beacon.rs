@@ -367,6 +367,14 @@ impl StatusBeaconBackend {
 
     /// Send a watchdog / keepalive heartbeat if supported by this beacon family.
     pub fn send_keepalive(&self, timeout_secs: u8) -> Result<()> {
+        let vid = match self.kind {
+            BeaconKind::Blink1 => VID_BLINK1,
+            BeaconKind::LuxaforFlag => VID_LUXAFOR,
+            BeaconKind::KuandoBusylight => VID_KUANDO,
+        };
+        if let Err(denial) = crate::ambient_workplace::active_workplace_policy().enforce_lighting(vid) {
+            anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
+        }
         match self.kind {
             BeaconKind::Blink1 => {
                 let ms = u32::from(timeout_secs.max(1)) * 1000;

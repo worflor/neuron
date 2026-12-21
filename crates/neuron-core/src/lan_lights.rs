@@ -197,13 +197,23 @@ impl LifxBackend {
             name: name.into(),
             addr,
             target_mac,
-            source: 0x4E45_5552, // "NEUR" (non-zero, != 1)
+            source: {
+                let pid = std::process::id();
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0u32, |d| d.subsec_nanos());
+                let mixed = 0x4E45_5552u32 ^ pid.rotate_left(13) ^ nanos;
+                if mixed <= 1 { 0x4E45_5552 } else { mixed }
+            },
             seq: AtomicU8::new(1),
         }
     }
 
     /// Transmit an RGB color to the LIFX light (zero heap allocations).
     pub fn send_rgb(&self, socket: &UdpSocket, rgb: [u8; 3], duration_ms: u32) -> Result<()> {
+        if !crate::ambient_workplace::active_workplace_policy().allow_lighting {
+            anyhow::bail!("workplace policy denied LIFX lighting write");
+        }
         let (h, s, b) = rgb_to_lifx_hsb(rgb);
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let pkt = build_lifx_set_color(self.source, self.target_mac, seq, false, h, s, b, 3500, duration_ms);
@@ -284,6 +294,9 @@ impl GoveeLanBackend {
     }
 
     pub fn send_rgb(&self, socket: &UdpSocket, rgb: [u8; 3]) -> Result<()> {
+        if !crate::ambient_workplace::active_workplace_policy().allow_lighting {
+            anyhow::bail!("workplace policy denied Govee lighting write");
+        }
         let json = build_govee_rgb(rgb);
         let sent = socket.send_to(json.as_bytes(), self.addr)?;
         if sent != json.len() {
