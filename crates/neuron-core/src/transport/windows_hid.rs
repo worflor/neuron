@@ -14,10 +14,15 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Security::{
-    InitializeSecurityDescriptor, SetSecurityDescriptorDacl, ACL, SECURITY_ATTRIBUTES,
-    SECURITY_DESCRIPTOR,
+    AddAccessAllowedAce, CreateWellKnownSid, GetLengthSid, GetTokenInformation, InitializeAcl,
+    InitializeSecurityDescriptor, IsValidSid, SetSecurityDescriptorDacl, TokenUser,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
 };
-use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, GetCurrentProcess, OpenProcessToken, ReleaseMutex, ResetEvent,
+    MUTEX_ALL_ACCESS,
+};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
     SetupDiGetDeviceInterfaceDetailW, SetupDiGetDevicePropertyW, DIGCF_DEVICEINTERFACE,
@@ -85,12 +90,6 @@ extern "system" {
         written: *mut u32,
         overlapped: *mut c_void,
     ) -> i32;
-    fn CreateEventW(
-        attrs: *const c_void,
-        manual_reset: i32,
-        initial_state: i32,
-        name: *const u16,
-    ) -> HANDLE;
     fn WaitForSingleObject(handle: HANDLE, ms: u32) -> u32;
     fn CancelIo(handle: HANDLE) -> i32;
     fn GetOverlappedResult(
@@ -135,12 +134,15 @@ extern "system" {
 /// (Rust doesn't skip drops/cleanup here — there IS no separate cleanup to skip, since this
 /// function contains no early-return before the cancel-and-reap sequence completes; the only heap
 /// object involved, `ev`, is a plain `HANDLE` closed on every exit, including the timeout path).
-unsafe fn overlapped_read_timed(handle: HANDLE, buf: &mut [u8], timeout_ms: u32) -> Result<Option<usize>> {
-    // Manual-reset, initially non-signaled event for the overlapped completion.
-    let ev = CreateEventW(ptr::null(), 1, 0, ptr::null());
-    if ev.is_null() {
+unsafe fn overlapped_read_timed(
+    handle: HANDLE,
+    ev: HANDLE,
+    buf: &mut [u8],
+    timeout_ms: u32,
+) -> Result<Option<usize>> {
+    if ResetEvent(ev) == 0 {
         let err = GetLastError();
-        bail!("CreateEventW for overlapped read failed: {err}");
+        bail!("ResetEvent for overlapped read failed: {err}");
     }
     let mut ov: Overlapped = std::mem::zeroed();
     ov.h_event = ev;
@@ -156,7 +158,6 @@ unsafe fn overlapped_read_timed(handle: HANDLE, buf: &mut [u8], timeout_ms: u32)
     if started == 0 {
         let err = GetLastError();
         if err != ERROR_IO_PENDING {
-            CloseHandle(ev);
             bail!("ReadFile (overlapped) failed: {err}");
         }
         // In flight: wait the caller's bounded patience.
@@ -173,7 +174,6 @@ unsafe fn overlapped_read_timed(handle: HANDLE, buf: &mut [u8], timeout_ms: u32)
             // with `wait=TRUE` blocks until the kernel confirms the cancellation actually landed.
             CancelIo(handle);
             let _ = GetOverlappedResult(handle, ov_ptr, &raw mut got, 1 /* bWait */);
-            CloseHandle(ev);
             if let Some(code) = wait_err {
                 bail!("WaitForSingleObject (overlapped read) failed: rc={wait_rc:#x}, err={code}");
             }
@@ -181,11 +181,9 @@ unsafe fn overlapped_read_timed(handle: HANDLE, buf: &mut [u8], timeout_ms: u32)
         }
         if GetOverlappedResult(handle, ov_ptr, &raw mut got, 0) == 0 {
             let err = GetLastError();
-            CloseHandle(ev);
             bail!("GetOverlappedResult (overlapped read) failed: {err}");
         }
     }
-    CloseHandle(ev);
     Ok(Some(got as usize))
 }
 
@@ -401,7 +399,7 @@ pub struct WinHid {
     /// Lazily-opened `GENERIC_READ` + `FILE_FLAG_OVERLAPPED` handle for `read_input`. `Mutex` gives the
     /// interior mutability the `&self` trait method needs; `WinHid` is single-threaded per `Device`
     /// so the lock is uncontended. `None` until the first `read_input`.
-    read_handle: Mutex<Option<HANDLE>>,
+    read_handle: Mutex<Option<(HANDLE, HANDLE)>>,
     /// Set once `write_output` has tried to pre-open `read_handle`, so a collection that refuses
     /// read access costs one failed open, not one per output report.
     read_preopened: std::sync::atomic::AtomicBool,
@@ -484,14 +482,14 @@ impl WinHid {
 
 impl WinHid {
     /// The overlapped read handle `read_input` waits on, opened on first use and cached.
-    fn read_handle(&self) -> Result<HANDLE> {
+    fn ensure_read_handle(&self) -> Result<(HANDLE, HANDLE)> {
         let mut slot = self.read_handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(rh) = *slot {
-            return Ok(rh);
+        if let Some(pair) = *slot {
+            return Ok(pair);
         }
         let wide = self.path.to_wide_nul();
         // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call; the returned
-        // handle is owned by `self.read_handle` and closed in `Drop`.
+        // handles are owned by `self.read_handle` and closed in `Drop`.
         let rh = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -506,8 +504,13 @@ impl WinHid {
         if rh == INVALID_HANDLE_VALUE {
             bail!("CreateFile (overlapped input read) failed — collection is OS-protected or busy");
         }
-        *slot = Some(rh);
-        Ok(rh)
+        let ev = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if ev.is_null() {
+            unsafe { CloseHandle(rh) };
+            bail!("CreateEventW (overlapped input read) failed");
+        }
+        *slot = Some((rh, ev));
+        Ok((rh, ev))
     }
 }
 
@@ -515,8 +518,9 @@ impl Drop for WinHid {
     fn drop(&mut self) {
         unsafe {
             CloseHandle(self.handle);
-            // Close the lazily-opened overlapped read handle too, if `read_input` ever opened one.
-            if let Some(rh) = *self.read_handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            // Close the lazily-opened overlapped read handle and reusable event too.
+            if let Some((rh, ev)) = *self.read_handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                CloseHandle(ev);
                 CloseHandle(rh);
             }
         }
@@ -534,6 +538,7 @@ impl Drop for WinHid {
 /// own schedule to re-issue the read (see `overlapped_read_timed`'s cancellation contract).
 pub struct WinHidReader {
     handle: HANDLE,
+    event: HANDLE,
 }
 
 // The handle is a raw OS pointer; we own it solely here and close it on drop, so it's safe to move
@@ -561,7 +566,12 @@ impl WinHidReader {
             if h == INVALID_HANDLE_VALUE {
                 bail!("CreateFile (read) failed — collection is OS-protected or busy");
             }
-            Ok(WinHidReader { handle: h })
+            let ev = CreateEventW(ptr::null(), 1, 0, ptr::null());
+            if ev.is_null() {
+                CloseHandle(h);
+                bail!("CreateEventW (reader) failed");
+            }
+            Ok(WinHidReader { handle: h, event: ev })
         }
     }
 }
@@ -571,7 +581,7 @@ impl super::InputReader for WinHidReader {
         // One bounded overlapped read; see `overlapped_read_timed` for the cancellation/lifetime
         // contract. `Ok(None)` (timeout) is NOT an error — the caller's loop is expected to spin
         // back around and call `read` again, which is exactly what re-issues the ReadFile.
-        unsafe { overlapped_read_timed(self.handle, buf, READER_POLL_TIMEOUT_MS) }
+        unsafe { overlapped_read_timed(self.handle, self.event, buf, READER_POLL_TIMEOUT_MS) }
     }
 }
 
@@ -581,6 +591,7 @@ impl Drop for WinHidReader {
         // own timeout before returning — see `overlapped_read_timed`), so there is nothing to
         // cancel here; a plain close is safe.
         unsafe {
+            CloseHandle(self.event);
             CloseHandle(self.handle);
         }
     }
@@ -617,19 +628,87 @@ impl OsWireMutex {
         Self::open_named(&format!("Local\\neuron-wire-{h:016x}"))
     }
 
-    /// Create or open the named mutex with an explicit NULL DACL so local Neuron processes with
-    /// different tokens can share the transport lock. A hostile process can delay this public
-    /// mutex, so acquisition is bounded to two seconds before falling back to the process lock.
+    /// Create or open the named mutex with an explicit DACL granting `MUTEX_ALL_ACCESS` only to
+    /// the current token's user SID, Built-in Administrators, and Local SYSTEM — allowing standard
+    /// and elevated Neuron processes for the same user to share the lock while blocking other users
+    /// from squatting on the mutex.
     pub(super) fn open_named(name: &str) -> Option<OsWireMutex> {
         unsafe {
+            let mut token: HANDLE = ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) == 0 || token.is_null() {
+                return None;
+            }
+            let mut needed: u32 = 0;
+            let _ = GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &raw mut needed);
+            if needed == 0 || needed > 4096 {
+                CloseHandle(token);
+                return None;
+            }
+            let mut token_buf = vec![0u32; (needed as usize).div_ceil(4)];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                token_buf.as_mut_ptr().cast::<c_void>(),
+                (token_buf.len() * 4) as u32,
+                &raw mut needed,
+            );
+            CloseHandle(token);
+            if ok == 0 {
+                return None;
+            }
+            let user_sid = (*token_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            if user_sid.is_null() || IsValidSid(user_sid) == 0 {
+                return None;
+            }
+
+            let mut admin_sid_buf = [0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(4)];
+            let mut admin_len = (admin_sid_buf.len() * 4) as u32;
+            let admin_sid = admin_sid_buf.as_mut_ptr().cast::<c_void>();
+            if CreateWellKnownSid(
+                WinBuiltinAdministratorsSid,
+                ptr::null_mut(),
+                admin_sid,
+                &raw mut admin_len,
+            ) == 0
+            {
+                return None;
+            }
+
+            let mut sys_sid_buf = [0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(4)];
+            let mut sys_len = (sys_sid_buf.len() * 4) as u32;
+            let sys_sid = sys_sid_buf.as_mut_ptr().cast::<c_void>();
+            if CreateWellKnownSid(
+                WinLocalSystemSid,
+                ptr::null_mut(),
+                sys_sid,
+                &raw mut sys_len,
+            ) == 0
+            {
+                return None;
+            }
+
+            let sids = [user_sid, admin_sid, sys_sid];
+            let ace_hdr = std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>();
+            let acl_bytes = std::mem::size_of::<ACL>()
+                + sids.len() * ace_hdr
+                + sids.iter().map(|&s| GetLengthSid(s) as usize).sum::<usize>();
+            let mut acl_buf = vec![0u32; acl_bytes.div_ceil(4)];
+            let pacl = acl_buf.as_mut_ptr().cast::<ACL>();
+            if InitializeAcl(pacl, (acl_buf.len() * 4) as u32, ACL_REVISION) == 0 {
+                return None;
+            }
+            for &sid in &sids {
+                if AddAccessAllowedAce(pacl, ACL_REVISION, MUTEX_ALL_ACCESS, sid) == 0 {
+                    return None;
+                }
+            }
+
             let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
             let psd = (&raw mut sd).cast::<c_void>();
             if InitializeSecurityDescriptor(psd, SECURITY_DESCRIPTOR_REVISION) == 0 {
                 return None;
             }
-            // present=TRUE + dacl=NULL is the documented "NULL DACL" (allow everyone) shape —
-            // distinct from "no DACL present", which would fall back to the default DACL.
-            if SetSecurityDescriptorDacl(psd, 1, ptr::null::<ACL>(), 0) == 0 {
+            if SetSecurityDescriptorDacl(psd, 1, pacl, 0) == 0 {
                 return None;
             }
             let sa = SECURITY_ATTRIBUTES {
@@ -755,7 +834,14 @@ impl Transport for WinHid {
             bail!("HidD_GetFeature called with empty buffer");
         }
         if self.feature_len > buf.len() {
-            let mut tmp = vec![0u8; self.feature_len];
+            let mut stack_tmp = [0u8; 256];
+            let mut heap_tmp = Vec::new();
+            let tmp: &mut [u8] = if self.feature_len <= stack_tmp.len() {
+                &mut stack_tmp[..self.feature_len]
+            } else {
+                heap_tmp.resize(self.feature_len, 0);
+                &mut heap_tmp
+            };
             tmp[0] = buf[0];
             unsafe {
                 if HidD_GetFeature(self.handle, tmp.as_mut_ptr().cast::<c_void>(), tmp.len() as u32) == 0 {
@@ -791,13 +877,25 @@ impl Transport for WinHid {
         // handle before the request goes out, or a fast reply lands before it exists and is lost.
         // Without it a request has no reply path, so a failure is returned before anything is written.
         if self.input_len > 0 && !self.read_preopened.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            if let Err(e) = self.read_handle() {
+            if let Err(e) = self.ensure_read_handle() {
                 self.read_preopened.store(false, std::sync::atomic::Ordering::Relaxed);
                 return Err(e);
             }
         }
-        let mut scratch = Vec::new();
-        let wire = pad_output_report(buf, self.output_len, &mut scratch)?;
+        let mut stack_scratch = [0u8; 256];
+        let mut heap_scratch = Vec::new();
+        let wire: &[u8] = if self.output_len > 0
+            && buf.len() < self.output_len
+            && self.output_len <= stack_scratch.len()
+        {
+            if buf.is_empty() {
+                bail!("output report cannot be empty");
+            }
+            stack_scratch[..buf.len()].copy_from_slice(buf);
+            &stack_scratch[..self.output_len]
+        } else {
+            pad_output_report(buf, self.output_len, &mut heap_scratch)?
+        };
         unsafe {
             let mut written: u32 = 0;
             if WriteFile(
@@ -824,11 +922,15 @@ impl Transport for WinHid {
         // GENERIC_READ + FILE_FLAG_OVERLAPPED and enforce the timeout with WaitForSingleObject +
         // CancelIo. Opened lazily on first use (many devices never speak the output/input surface)
         // and cached in `read_handle`. Contained here — the proven feature-report path never sees it.
-        let rh = self.read_handle()?;
+        let _ = self.ensure_read_handle()?;
+        let guard = self.read_handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((rh, ev)) = *guard else {
+            bail!("overlapped read handle unavailable");
+        };
         // `read_input`'s contract (unlike `InputReader::read`) is request/reply: "did the reply
         // arrive in the window" — a timeout here IS the caller's answer, not a spurious wakeup to
         // loop past. So the shared helper's `Ok(None)` is turned back into an honest error.
-        match unsafe { overlapped_read_timed(rh, buf, timeout_ms) }? {
+        match unsafe { overlapped_read_timed(rh, ev, buf, timeout_ms) }? {
             Some(n) => Ok(n),
             None => bail!("read_input timed out after {timeout_ms} ms"),
         }

@@ -804,7 +804,7 @@ fn classify_raw_descriptor(desc: &[u8]) -> Option<Archetype> {
     if map.vendor_pipes.iter().any(|p| p.usage_page == 0xFF00 && (p.report_id == 0x10 || p.report_id == 0x11) && p.is_bidirectional()) {
         return Some(Archetype::HidppReceiver);
     }
-    let all_in: Vec<_> = map.input_fields.values().flat_map(|v| v.iter()).collect();
+    let all_in: Vec<_> = map.iter_input_fields().collect();
     if all_in.iter().any(|f| f.usage_page == 0x01 && f.usage == 0x37 && f.relative) {
         return Some(Archetype::RotaryDial);
     }

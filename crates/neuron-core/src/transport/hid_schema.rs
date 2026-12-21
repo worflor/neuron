@@ -542,11 +542,6 @@ impl CompiledReportMap {
             i = data_end;
         }
 
-        for (&(kind, rid), list) in &map.fields {
-            if kind == ReportKind::Input {
-                map.input_fields.insert(rid, list.clone());
-            }
-        }
 
         map.vendor_pipes = vendor_sizes
             .into_iter()
@@ -574,6 +569,13 @@ impl CompiledReportMap {
     #[must_use]
     pub fn input_fields_for(&self, report_id: u8) -> &[BitField] {
         self.fields_for(ReportKind::Input, report_id)
+    }
+
+    /// Iterate over every Input [`BitField`] across all report IDs with zero heap allocation.
+    pub fn iter_input_fields(&self) -> impl Iterator<Item = &BitField> {
+        self.fields
+            .range((ReportKind::Input, 0)..=(ReportKind::Input, u8::MAX))
+            .flat_map(|(_, v)| v.iter())
     }
 
     #[must_use]
@@ -1256,9 +1258,6 @@ impl CompiledReportMap {
 
         for ((kind, rid), list) in &mut map.fields {
             list.sort_by_key(|f| (f.bit_offset, f.usage_page, f.usage));
-            if *kind == ReportKind::Input {
-                map.input_fields.insert(*rid, list.clone());
-            }
             let bytes = map.report_bytes.get(&(*kind, *rid)).copied().unwrap_or(0);
             for f in list.iter() {
                 let page = if f.usage_page >= 0xFF00 {

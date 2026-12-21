@@ -665,6 +665,9 @@ pub struct GenericHidBackend {
 }
 
 impl CapabilityBackend for GenericHidBackend {
+    fn dialect(&self) -> &'static str {
+        "hid-generic"
+    }
     fn describe(&self) -> HardwareDescriptor {
         let mut capabilities = Vec::new();
         if let Some(m) = &self.report_map {
@@ -714,6 +717,9 @@ impl RazerBackend {
 }
 
 impl CapabilityBackend for RazerBackend {
+    fn dialect(&self) -> &'static str {
+        "razer"
+    }
     fn describe(&self) -> HardwareDescriptor {
         let mut capabilities = Vec::new();
         if self.0.def.has_command("battery") || self.0.def.has_command("battery_level") {
@@ -942,22 +948,6 @@ fn wooting_collection_tiebreak(usage_page: u16) -> u8 {
 
 type CandidateRank = (u8, u8, u16, u16, u16, u16, u16);
 
-fn candidate_rank(c: &CandidateEndpoint) -> CandidateRank {
-    let best_hint = classify_candidate(c)
-        .into_iter()
-        .map(DescriptorProbeHint::priority)
-        .max()
-        .unwrap_or(0);
-    (
-        best_hint,
-        wooting_collection_tiebreak(c.usage_page),
-        c.feature_len,
-        c.output_len,
-        c.input_len,
-        c.usage_page,
-        c.usage,
-    )
-}
 
 type EndpointGroupKey = (u8, String);
 
@@ -965,39 +955,108 @@ fn endpoint_group_key(link: &TransportLink) -> EndpointGroupKey {
     (link.kind as u8, PhysicalUnitResolver::canonical_key(link))
 }
 
-fn index_best_candidates(candidates: &[CandidateEndpoint]) -> BTreeMap<EndpointGroupKey, usize> {
-    let mut by_key: BTreeMap<EndpointGroupKey, (usize, CandidateRank)> = BTreeMap::new();
-    for (idx, c) in candidates.iter().enumerate() {
-        let key = endpoint_group_key(&c.link);
-        let rank = candidate_rank(c);
-        match by_key.get(&key) {
-            Some(&(_, prev_rank)) if prev_rank >= rank => {}
-            _ => {
-                by_key.insert(key, (idx, rank));
-            }
-        }
-    }
-    by_key.into_iter().map(|(k, (idx, _))| (k, idx)).collect()
+struct EndpointGroup {
+    best_idx: usize,
+    best_rank: CandidateRank,
+    fallback_os_battery: Option<BatteryInfo>,
+    members: Vec<usize>,
 }
 
-fn collect_sibling_endpoints(
-    candidates: &[CandidateEndpoint],
-    active_link: &TransportLink,
-    active_idx: Option<usize>,
-) -> Vec<CandidateEndpoint> {
-    let target_key = endpoint_group_key(active_link);
-    candidates
-        .iter()
-        .enumerate()
-        .filter(|(idx, c)| endpoint_group_key(&c.link) == target_key && Some(*idx) != active_idx)
-        .filter(|(_, c)| {
-            c.usage_page >= 0xFF00
-                || classify_candidate(c)
-                    .iter()
-                    .any(|h| *h != DescriptorProbeHint::GenericHid)
-        })
-        .map(|(_, c)| c.clone())
-        .collect()
+struct GroupIndex<'a> {
+    permitted: Vec<&'a CandidateEndpoint>,
+    hints_by_idx: Vec<Vec<DescriptorProbeHint>>,
+    groups: BTreeMap<EndpointGroupKey, EndpointGroup>,
+}
+
+impl<'a> GroupIndex<'a> {
+    fn build(candidates: &'a [CandidateEndpoint]) -> Self {
+        let policy = crate::ambient_workplace::active_workplace_policy();
+        let permitted: Vec<&'a CandidateEndpoint> = candidates
+            .iter()
+            .filter(|c| policy.permits_vid(c.link.vid))
+            .collect();
+        let mut hints_by_idx = Vec::with_capacity(permitted.len());
+        let mut groups: BTreeMap<EndpointGroupKey, EndpointGroup> = BTreeMap::new();
+        for (idx, c) in permitted.iter().enumerate() {
+            let hints = classify_candidate(c);
+            let best_hint = hints
+                .iter()
+                .map(|h| h.priority())
+                .max()
+                .unwrap_or(0);
+            let rank: CandidateRank = (
+                best_hint,
+                wooting_collection_tiebreak(c.usage_page),
+                c.feature_len,
+                c.output_len,
+                c.input_len,
+                c.usage_page,
+                c.usage,
+            );
+            hints_by_idx.push(hints);
+            let key = endpoint_group_key(&c.link);
+            match groups.get_mut(&key) {
+                Some(g) => {
+                    if g.fallback_os_battery.is_none() {
+                        g.fallback_os_battery = c.link.os_battery;
+                    }
+                    if rank > g.best_rank {
+                        g.best_idx = idx;
+                        g.best_rank = rank;
+                    }
+                    g.members.push(idx);
+                }
+                None => {
+                    groups.insert(
+                        key,
+                        EndpointGroup {
+                            best_idx: idx,
+                            best_rank: rank,
+                            fallback_os_battery: c.link.os_battery,
+                            members: vec![idx],
+                        },
+                    );
+                }
+            }
+        }
+        Self {
+            permitted,
+            hints_by_idx,
+            groups,
+        }
+    }
+
+    fn resolved_links(&self) -> Vec<TransportLink> {
+        self.groups
+            .values()
+            .map(|g| {
+                let mut link = self.permitted[g.best_idx].link.clone();
+                if link.os_battery.is_none() {
+                    link.os_battery = g.fallback_os_battery;
+                }
+                link
+            })
+            .collect()
+    }
+
+    fn siblings_for(&self, group_key: &EndpointGroupKey) -> Vec<CandidateEndpoint> {
+        let Some(g) = self.groups.get(group_key) else {
+            return Vec::new();
+        };
+        g.members
+            .iter()
+            .copied()
+            .filter(|&idx| idx != g.best_idx)
+            .filter(|&idx| {
+                let c = self.permitted[idx];
+                c.usage_page >= 0xFF00
+                    || self.hints_by_idx[idx]
+                        .iter()
+                        .any(|h| *h != DescriptorProbeHint::GenericHid)
+            })
+            .map(|idx| self.permitted[idx].clone())
+            .collect()
+    }
 }
 
 /// Stateless orchestrator that deduplicates multi-transport endpoints via [`PhysicalUnitResolver`],
@@ -1011,37 +1070,18 @@ impl UniversalDeviceRouter {
     where
         F: Fn(&CandidateEndpoint, &[DescriptorProbeHint]) -> Option<Box<dyn CapabilityBackend>>,
     {
-        let policy = crate::ambient_workplace::active_workplace_policy();
-        let permitted: Vec<CandidateEndpoint> = candidates
-            .iter()
-            .filter(|c| policy.permits_vid(c.link.vid))
-            .cloned()
-            .collect();
-        let candidates = permitted.as_slice();
-        let by_key = index_best_candidates(candidates);
-        let links: Vec<TransportLink> = by_key
-            .iter()
-            .map(|(key, &best_idx)| {
-                let mut link = candidates[best_idx].link.clone();
-                if link.os_battery.is_none() {
-                    link.os_battery = candidates
-                        .iter()
-                        .filter(|c| endpoint_group_key(&c.link) == *key)
-                        .find_map(|c| c.link.os_battery);
-                }
-                link
-            })
-            .collect();
+        let index = GroupIndex::build(candidates);
+        let links = index.resolved_links();
         let resolved = PhysicalUnitResolver::resolve(&links);
 
         let mut out = Vec::with_capacity(resolved.len());
         for unit in resolved {
-            let active_idx = by_key.get(&endpoint_group_key(&unit.active_link)).copied();
-            let active_candidate = active_idx.map(|i| &candidates[i]);
-            let hints = match active_candidate {
-                Some(c) => classify_candidate(c),
-                None => vec![DescriptorProbeHint::GenericHid],
-            };
+            let group_key = endpoint_group_key(&unit.active_link);
+            let active_idx = index.groups.get(&group_key).map(|g| g.best_idx);
+            let active_candidate = active_idx.map(|i| index.permitted[i]);
+            let hints = active_idx
+                .map(|i| index.hints_by_idx[i].clone())
+                .unwrap_or_else(|| vec![DescriptorProbeHint::GenericHid]);
             let raw_backend = active_candidate
                 .and_then(|c| open_backend(c, &hints))
                 .unwrap_or_else(|| {
@@ -1051,26 +1091,13 @@ impl UniversalDeviceRouter {
                         has_haptics: hints.contains(&DescriptorProbeHint::HidHaptics),
                     })
                 });
-            let sibling_endpoints = collect_sibling_endpoints(candidates, &unit.active_link, active_idx);
-            let primary_dialect = raw_backend.describe().dialect;
-            let mut auxiliary_backends = Vec::new();
-            let primary_top_hint = hints.first().copied();
-            for sib in &sibling_endpoints {
-                let sib_hints = classify_candidate(sib);
-                if sib_hints.first().copied() == primary_top_hint {
-                    continue;
-                }
-                if let Some(sib_backend) = open_backend(sib, &sib_hints) {
-                    let sib_dialect = sib_backend.describe().dialect;
-                    if sib_dialect != primary_dialect
-                        && !auxiliary_backends
-                            .iter()
-                            .any(|b: &Box<dyn CapabilityBackend>| b.describe().dialect == sib_dialect)
-                    {
-                        auxiliary_backends.push(sib_backend);
-                    }
-                }
-            }
+            let sibling_endpoints = index.siblings_for(&group_key);
+            let auxiliary_backends = collect_auxiliary_backends(
+                raw_backend.dialect(),
+                hints.first().copied(),
+                &sibling_endpoints,
+                &open_backend,
+            );
             let backend = compose_with_os_battery(raw_backend, &unit);
             out.push(ProbedDevice {
                 unit,
@@ -1516,18 +1543,16 @@ where
     F: Fn(&CandidateEndpoint, &[DescriptorProbeHint]) -> Option<Box<dyn CapabilityBackend>>,
 {
     let mut auxiliary_backends = Vec::new();
+    let mut seen_dialects = vec![primary_dialect];
     for sib in sibling_endpoints {
         let sib_hints = classify_candidate(sib);
         if sib_hints.first().copied() == primary_top_hint {
             continue;
         }
         if let Some(sb) = open_backend(sib, &sib_hints) {
-            let sd = sb.describe().dialect;
-            if sd != primary_dialect
-                && !auxiliary_backends
-                    .iter()
-                    .any(|b: &Box<dyn CapabilityBackend>| b.describe().dialect == sd)
-            {
+            let sd = sb.dialect();
+            if !seen_dialects.contains(&sd) {
+                seen_dialects.push(sd);
                 auxiliary_backends.push(sb);
             }
         }
@@ -1540,27 +1565,8 @@ impl UniversalSession {
     where
         F: Fn(&CandidateEndpoint, &[DescriptorProbeHint]) -> Option<Box<dyn CapabilityBackend>>,
     {
-        let policy = crate::ambient_workplace::active_workplace_policy();
-        let permitted: Vec<CandidateEndpoint> = candidates
-            .iter()
-            .filter(|c| policy.permits_vid(c.link.vid))
-            .cloned()
-            .collect();
-        let candidates = permitted.as_slice();
-        let by_key = index_best_candidates(candidates);
-        let links: Vec<TransportLink> = by_key
-            .iter()
-            .map(|(key, &best_idx)| {
-                let mut link = candidates[best_idx].link.clone();
-                if link.os_battery.is_none() {
-                    link.os_battery = candidates
-                        .iter()
-                        .filter(|c| endpoint_group_key(&c.link) == *key)
-                        .find_map(|c| c.link.os_battery);
-                }
-                link
-            })
-            .collect();
+        let index = GroupIndex::build(candidates);
+        let links = index.resolved_links();
         let resolved: BTreeMap<String, ResolvedUnit> = PhysicalUnitResolver::resolve(&links)
             .into_iter()
             .map(|u| (u.canonical_key.clone(), u))
@@ -1582,16 +1588,15 @@ impl UniversalSession {
 
         // 2. Add new units or reconcile/promote existing units
         for (key, unit) in resolved {
-            let active_idx = by_key.get(&endpoint_group_key(&unit.active_link)).copied();
-            let active_candidate = active_idx.map(|i| &candidates[i]);
-            let sibling_endpoints =
-                collect_sibling_endpoints(candidates, &unit.active_link, active_idx);
+            let group_key = endpoint_group_key(&unit.active_link);
+            let active_idx = index.groups.get(&group_key).map(|g| g.best_idx);
+            let active_candidate = active_idx.map(|i| index.permitted[i]);
+            let sibling_endpoints = index.siblings_for(&group_key);
 
             if let Some(existing) = self.entries.get_mut(&key) {
-                let hints = match active_candidate {
-                    Some(c) => classify_candidate(c),
-                    None => vec![DescriptorProbeHint::GenericHid],
-                };
+                let hints = active_idx
+                    .map(|i| index.hints_by_idx[i].clone())
+                    .unwrap_or_else(|| vec![DescriptorProbeHint::GenericHid]);
                 let same_active = existing.unit.active_link.kind == unit.active_link.kind
                     && existing.unit.active_link.os_unit_key == unit.active_link.os_unit_key;
                 if same_active && existing.hints == hints {
@@ -1618,7 +1623,7 @@ impl UniversalSession {
                         })
                     });
                 let auxiliary_backends = collect_auxiliary_backends(
-                    raw_backend.describe().dialect,
+                    raw_backend.dialect(),
                     hints.first().copied(),
                     &sibling_endpoints,
                     &open_backend,
@@ -1629,10 +1634,9 @@ impl UniversalSession {
                 existing.sibling_endpoints = sibling_endpoints;
                 existing.auxiliary_backends = auxiliary_backends;
             } else {
-                let hints = match active_candidate {
-                    Some(c) => classify_candidate(c),
-                    None => vec![DescriptorProbeHint::GenericHid],
-                };
+                let hints = active_idx
+                    .map(|i| index.hints_by_idx[i].clone())
+                    .unwrap_or_else(|| vec![DescriptorProbeHint::GenericHid]);
                 let raw_backend = active_candidate
                     .and_then(|c| open_backend(c, &hints))
                     .unwrap_or_else(|| {
@@ -1643,7 +1647,7 @@ impl UniversalSession {
                         })
                     });
                 let auxiliary_backends = collect_auxiliary_backends(
-                    raw_backend.describe().dialect,
+                    raw_backend.dialect(),
                     hints.first().copied(),
                     &sibling_endpoints,
                     &open_backend,

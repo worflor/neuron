@@ -80,6 +80,11 @@ pub struct HardwareDescriptor {
 pub trait CapabilityBackend {
     fn describe(&self) -> HardwareDescriptor;
 
+    /// Lightweight static dialect identifier (avoids allocating a full [`HardwareDescriptor`]).
+    fn dialect(&self) -> &'static str {
+        self.describe().dialect
+    }
+
     fn read_battery(&self) -> Option<BatteryInfo> {
         None
     }
@@ -208,6 +213,9 @@ impl<T: CapabilityBackend + ?Sized> CapabilityBackend for Box<T> {
     fn describe(&self) -> HardwareDescriptor {
         (**self).describe()
     }
+    fn dialect(&self) -> &'static str {
+        (**self).dialect()
+    }
     fn read_battery(&self) -> Option<BatteryInfo> {
         (**self).read_battery()
     }
@@ -247,6 +255,9 @@ impl<T: CapabilityBackend + ?Sized> CapabilityBackend for Box<T> {
 }
 
 impl<B: CapabilityBackend> CapabilityBackend for FallbackBatteryBackend<B> {
+    fn dialect(&self) -> &'static str {
+        self.inner.dialect()
+    }
     fn describe(&self) -> HardwareDescriptor {
         let mut desc = self.inner.describe();
         if self.fallback_battery.is_some() && !desc.capabilities.contains(&"battery") {
