@@ -17,8 +17,13 @@
 //!   pause/resume stack, `Crossfade`, `Stop_*`, and keyboard-only `Hotkeys` overlay with
 //!   animation-frame-counted cooldowns) pushing into [`HostApi`] at `band::SESSION`.
 //! - Lockstep Sensa HD haptics playback via [`super::wyvrn_haps::HapticMixer`].
-//! - Bus telemetry (`wyvrn.active_game`, `wyvrn.last_event`, `wyvrn.event_count`,
-//!   `wyvrn.haptic_active`) for Neuron's `Trigger -> Action` spine.
+//! - Read-only diagnostic/HUD bus telemetry (`wyvrn.active_game`, `wyvrn.last_event`,
+//!   `wyvrn.event_count`, `wyvrn.haptic_active`).
+//!
+//! **Fair-play boundary:** WYVRN is strictly one-way sensory output (lighting, haptics, and
+//! feedback-only telemetry). Game-emitted events must never be exposed to Python macros or bound
+//! to input-synthesizing / automation actions (matching `Trigger::is_game_event` /
+//! `Action::is_feedback` in `neuron-core`).
 //! - Canonical C ABI `AppInfoType` (`3,592` bytes) and `RZRESULT_*` codes from `WyvrnErrors.h`.
 
 #![forbid(unsafe_code)]

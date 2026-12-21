@@ -84,7 +84,7 @@ razer's lighting hardware speaks two dialects, and neuron confirmed both live: t
 - **per-key custom frames** painted at the device's *true* LED count, one report per matrix row, never downsampled. you can paint directly on the device in the GUI.
 - **an open effects engine** that computes frames host-side for anything the firmware lacks.
 
-When a native Chroma game exits, its lighting fades back to the profile. LEDs without a profile colour fade to black. WYVRN games follow the same `PaintPolicy` rules (hue, saturation, brightness, blend, per-device scope) and can project keyboard/mousepad animations onto unmatched OpenRGB and peripheral surfaces using topology-aware resampling (`Area2D` for matrices, `ColumnEnergy1D` for ambient strips, and `DominantAccent` for single-LED zones), while mapping `.haps` tactile intent through `HapticGamut` onto wideband actuators or standard gamepads.
+When a native Chroma game exits, its lighting fades back to the profile. LEDs without a profile colour fade to black. WYVRN games follow the same `PaintPolicy` rules (hue, saturation, brightness, blend, per-device scope) and can project keyboard/mousepad animations onto unmatched OpenRGB and peripheral surfaces using topology-aware resampling (`Area2D` for matrices, `ColumnEnergy1D` for ambient strips, and `DominantAccent` for single-LED zones), while mapping `.haps` tactile intent through `HapticGamut` onto wideband actuators or standard gamepads. Fair-play boundary: like Chroma `GameLight`, WYVRN events are strictly one-way sensory feedback (lighting, haptics, HUD/OBS/audio/profile feedback) and can never trigger macros, scripts, or synthesized input.
 
 that last one is the fun part. a custom effect is two halves that compose, a **pattern** and a **spectrum**:
 
