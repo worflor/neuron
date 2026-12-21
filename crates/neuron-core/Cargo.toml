@@ -110,7 +110,7 @@ flate2 = "1"
 # /dev/hidrawN. No higher-level hidapi/nix wrapper — the surface needed (a handful of ioctls,
 # poll, flock) is small enough that a direct libc binding stays simpler than a dependency that
 # would pull in its own abstraction over the same syscalls.
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies.windows-sys]

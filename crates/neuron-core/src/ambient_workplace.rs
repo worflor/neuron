@@ -698,47 +698,135 @@ pub(crate) fn reset_workplace_policy_for_tests() {
     *guard = CachedLayeredPolicy::default();
 }
 
-/// Verify Linux read-only IT policy file ownership & permissions (`/etc/neuron/policy.toml`):
-/// parent directory and file must be owned by root (`uid == 0`), opened `libc::O_NOFOLLOW`,
-/// with no group/world write (`mode & 0o022 == 0`), and bounded to [`MAX_POLICY_FILE_BYTES`].
-#[cfg(target_os = "linux")]
-pub fn verify_linux_policy_file_acl(path: &std::path::Path) -> anyhow::Result<String> {
+/// Default read-only organization IT policy paths per platform.
+pub const LINUX_ORG_POLICY_PATH: &str = "/etc/neuron/policy.toml";
+pub const MACOS_ORG_POLICY_PATH: &str = "/Library/Application Support/WofloLabs/Neuron/policy.toml";
+pub const WINDOWS_ORG_POLICY_PATH: &str = r"C:\ProgramData\WofloLabs\Neuron\policy.toml";
+
+/// Return the default organization policy file path for the current target OS.
+#[must_use]
+pub const fn default_org_policy_path() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        MACOS_ORG_POLICY_PATH
+    }
+    #[cfg(target_os = "windows")]
+    {
+        WINDOWS_ORG_POLICY_PATH
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        LINUX_ORG_POLICY_PATH
+    }
+}
+
+/// Verify Unix (Linux, macOS, BSD) read-only IT policy file ownership & permissions via a
+/// TOCTOU-free `openat(O_NOFOLLOW | O_CLOEXEC)` directory-descriptor chain from `/`.
+///
+/// Every ancestor directory and the final file must be owned by root (`uid == 0`), free of
+/// symlinks, non-world-writable, and bounded to [`MAX_POLICY_FILE_BYTES`]. On macOS, the
+/// system-managed `/Library/Application Support` directory (`gid == 80`, `admin`) is permitted
+/// to carry group-write (`0o020`) while world-write (`0o002`) remains unconditionally forbidden.
+#[cfg(unix)]
+pub fn verify_unix_policy_file_acl(path: &std::path::Path) -> anyhow::Result<String> {
+    use std::ffi::CString;
     use std::io::Read as _;
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::Component;
 
     if !path.is_absolute() {
         anyhow::bail!("policy path must be absolute");
     }
-    let mut anc = path.parent();
-    while let Some(dir) = anc {
-        if dir.as_os_str().is_empty() {
-            break;
+
+    let mut segments: Vec<CString> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(seg) => {
+                let c = CString::new(seg.as_bytes())
+                    .map_err(|_| anyhow::anyhow!("policy path segment contains NUL byte"))?;
+                segments.push(c);
+            }
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                anyhow::bail!("policy path must be normalized without '.' or '..' components");
+            }
         }
-        let dmeta = std::fs::symlink_metadata(dir)?;
-        if !dmeta.is_dir() {
-            anyhow::bail!("policy ancestor '{}' is not a real directory", dir.display());
+    }
+    let Some((leaf, dirs)) = segments.split_last() else {
+        anyhow::bail!("policy path must point to a regular file, not '/'");
+    };
+
+    // Helper: fstat an open fd and verify root ownership & directory permissions.
+    let check_dir_fd = |fd: i32, depth: usize, name: &str| -> anyhow::Result<()> {
+        let mut st: libc::stat = unsafe { core::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
         }
-        if dmeta.uid() != 0 {
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            anyhow::bail!("policy ancestor '{name}' is not a real directory");
+        }
+        if st.st_uid != 0 {
+            anyhow::bail!("policy ancestor '{name}' is not owned by root (uid={})", st.st_uid);
+        }
+        let mode = st.st_mode & 0o777;
+        #[cfg(target_os = "macos")]
+        let allow_admin_group_write = depth == 2 && name == "Application Support" && st.st_gid == 80;
+        #[cfg(not(target_os = "macos"))]
+        let allow_admin_group_write = {
+            let _ = (depth, name);
+            false
+        };
+        let forbidden_bits = if allow_admin_group_write { 0o002 } else { 0o022 };
+        if (mode & forbidden_bits) != 0 {
             anyhow::bail!(
-                "policy ancestor '{}' is not owned by root (uid={})",
-                dir.display(),
-                dmeta.uid()
+                "policy ancestor '{name}' is group- or world-writable (mode={mode:o})"
             );
         }
-        if (dmeta.mode() & 0o022) != 0 {
-            anyhow::bail!(
-                "policy ancestor '{}' is group- or world-writable (mode={:o})",
-                dir.display(),
-                dmeta.mode() & 0o777
-            );
+        Ok(())
+    };
+
+    // Open root '/' and walk each directory component with openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC).
+    let root_raw = unsafe {
+        libc::open(
+            b"/ ".as_ptr().cast(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_raw < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+    check_dir_fd(std::os::fd::AsRawFd::as_raw_fd(&dir_fd), 0, "/")?;
+
+    for (idx, seg) in dirs.iter().enumerate() {
+        let next_raw = unsafe {
+            libc::openat(
+                std::os::fd::AsRawFd::as_raw_fd(&dir_fd),
+                seg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_raw < 0 {
+            return Err(std::io::Error::last_os_error().into());
         }
-        anc = dir.parent();
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        let seg_str = seg.to_string_lossy();
+        check_dir_fd(std::os::fd::AsRawFd::as_raw_fd(&dir_fd), idx + 1, &seg_str)?;
     }
 
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
+    let file_raw = unsafe {
+        libc::openat(
+            std::os::fd::AsRawFd::as_raw_fd(&dir_fd),
+            leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if file_raw < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(file_raw) };
     let meta = file.metadata()?;
     if !meta.is_file() {
         anyhow::bail!("policy path is not a regular file");
@@ -747,7 +835,10 @@ pub fn verify_linux_policy_file_acl(path: &std::path::Path) -> anyhow::Result<St
         anyhow::bail!("policy file is not owned by root (uid={})", meta.uid());
     }
     if (meta.mode() & 0o022) != 0 {
-        anyhow::bail!("policy file is group- or world-writable (mode={:o})", meta.mode() & 0o777);
+        anyhow::bail!(
+            "policy file is group- or world-writable (mode={:o})",
+            meta.mode() & 0o777
+        );
     }
     if meta.len() > MAX_POLICY_FILE_BYTES {
         anyhow::bail!(
@@ -755,6 +846,179 @@ pub fn verify_linux_policy_file_acl(path: &std::path::Path) -> anyhow::Result<St
             meta.len()
         );
     }
+    let mut content = String::new();
+    file.take(MAX_POLICY_FILE_BYTES + 1).read_to_string(&mut content)?;
+    if content.len() as u64 > MAX_POLICY_FILE_BYTES {
+        anyhow::bail!("policy file content exceeds max size ({MAX_POLICY_FILE_BYTES})");
+    }
+    Ok(content)
+}
+
+/// Backwards-compatible alias for [`verify_unix_policy_file_acl`] on Linux.
+#[cfg(target_os = "linux")]
+pub use verify_unix_policy_file_acl as verify_linux_policy_file_acl;
+
+/// Verify Windows read-only IT policy file ownership & reparse-point safety
+/// (`%ProgramData%\WofloLabs\Neuron\policy.toml`):
+/// rejects relative paths, symlinks/NTFS junctions (`FILE_ATTRIBUTE_REPARSE_POINT`) on any
+/// ancestor or the file itself, requires owner SID to be `SYSTEM` or `Administrators`, and
+/// bounds reads to [`MAX_POLICY_FILE_BYTES`].
+#[cfg(target_os = "windows")]
+pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<String> {
+    use std::io::Read as _;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::FromRawHandle as _;
+
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 1;
+    const WIN_LOCAL_SYSTEM_SID: i32 = 22;
+    const WIN_BUILTIN_ADMINISTRATORS_SID: i32 = 26;
+
+    #[repr(C)]
+    struct ByHandleFileInfo {
+        file_attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const core::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+        fn GetFileInformationByHandle(
+            h_file: *mut core::ffi::c_void,
+            lp_file_information: *mut ByHandleFileInfo,
+        ) -> i32;
+        fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetSecurityInfo(
+            handle: *mut core::ffi::c_void,
+            object_type: u32,
+            security_info: u32,
+            ppsid_owner: *mut *mut core::ffi::c_void,
+            ppsid_group: *mut *mut core::ffi::c_void,
+            pp_dacl: *mut *mut core::ffi::c_void,
+            pp_sacl: *mut *mut core::ffi::c_void,
+            pp_security_descriptor: *mut *mut core::ffi::c_void,
+        ) -> u32;
+        fn IsWellKnownSid(p_sid: *mut core::ffi::c_void, well_known_sid_type: i32) -> i32;
+    }
+
+    if !path.is_absolute() {
+        anyhow::bail!("policy path must be absolute");
+    }
+    let to_wide = |p: &std::path::Path| -> Vec<u16> {
+        p.as_os_str().encode_wide().chain(core::iter::once(0)).collect()
+    };
+
+    // Walk every ancestor directory and reject NTFS junctions / symlinks.
+    let mut anc = path.parent();
+    while let Some(dir) = anc {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        let wide = to_wide(dir);
+        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            anyhow::bail!("policy ancestor '{}' is a reparse point / symlink", dir.display());
+        }
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            anyhow::bail!("policy ancestor '{}' is not a directory", dir.display());
+        }
+        anc = dir.parent();
+    }
+
+    // Open without following reparse points and immediately wrap in File for RAII close.
+    let wide = to_wide(path);
+    let raw_handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            core::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            core::ptr::null_mut(),
+        )
+    };
+    if raw_handle.is_null() || raw_handle == (-1isize) as *mut core::ffi::c_void {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let file = unsafe { std::fs::File::from_raw_handle(raw_handle) };
+
+    let mut info: ByHandleFileInfo = unsafe { core::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(raw_handle, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if (info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        anyhow::bail!("policy file is a reparse point / symlink");
+    }
+    if (info.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        anyhow::bail!("policy path is a directory, not a regular file");
+    }
+    let file_size = (u64::from(info.file_size_high) << 32) | u64::from(info.file_size_low);
+    if file_size > MAX_POLICY_FILE_BYTES {
+        anyhow::bail!("policy file exceeds max size ({file_size} > {MAX_POLICY_FILE_BYTES})");
+    }
+
+    // Verify owner SID is SYSTEM or Built-in Administrators.
+    let mut owner_sid: *mut core::ffi::c_void = core::ptr::null_mut();
+    let mut sd: *mut core::ffi::c_void = core::ptr::null_mut();
+    let sec_err = unsafe {
+        GetSecurityInfo(
+            raw_handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if sec_err != 0 || owner_sid.is_null() {
+        if !sd.is_null() {
+            unsafe { LocalFree(sd) };
+        }
+        anyhow::bail!("failed to query Windows security info for policy file (error {sec_err})");
+    }
+    let is_system = unsafe { IsWellKnownSid(owner_sid, WIN_LOCAL_SYSTEM_SID) } != 0;
+    let is_admin = unsafe { IsWellKnownSid(owner_sid, WIN_BUILTIN_ADMINISTRATORS_SID) } != 0;
+    if !sd.is_null() {
+        unsafe { LocalFree(sd) };
+    }
+    if !is_system && !is_admin {
+        anyhow::bail!("policy file owner SID is neither SYSTEM nor Administrators");
+    }
+
     let mut content = String::new();
     file.take(MAX_POLICY_FILE_BYTES + 1).read_to_string(&mut content)?;
     if content.len() as u64 > MAX_POLICY_FILE_BYTES {
