@@ -1044,28 +1044,38 @@ impl WyvrnPump {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let join = crate::worker::spawn_named("neuron-wyvrn", move || {
-            // Load vendor HapticFolders first, then merge optional user-local overrides.
+            // Load vendor HapticFolders first, then merge optional user-local overrides,
+            // checking `stop_flag` between directories so teardown never stalls.
             let mut catalog = HapticCatalog::new();
             for dir in HapticCatalog::default_windows_dirs() {
+                if stop_flag.load(Ordering::Relaxed) {
+                    return;
+                }
                 if let Ok(loaded) = HapticCatalog::load_from_dir(&dir) {
                     catalog.merge_overlay(loaded);
                 }
             }
-            if let Some(appdata) = std::env::var_os("APPDATA") {
-                let user_wyvrn = std::path::PathBuf::from(appdata).join("neuron").join("wyvrn");
-                if let Ok(overlay) = HapticCatalog::load_from_dir(&user_wyvrn) {
-                    catalog.merge_overlay(overlay);
+            if !stop_flag.load(Ordering::Relaxed) {
+                if let Some(appdata) = std::env::var_os("APPDATA") {
+                    let user_wyvrn = std::path::PathBuf::from(appdata).join("neuron").join("wyvrn");
+                    if let Ok(overlay) = HapticCatalog::load_from_dir(&user_wyvrn) {
+                        catalog.merge_overlay(overlay);
+                    }
                 }
             }
 
             let mut adapter = WyvrnAdapter::with_policy(catalog, policy);
             let mut reader = EventRingReader::new();
+            let mut pad_gamut = neuron::haptics::HapticGamutState::default();
+            let mut wb_gamut = neuron::haptics::HapticGamutState::default();
+            let pump_origin = Instant::now();
             let mut last_rumble_active = false;
             let mut last_wideband_active = false;
             let mut liveness_ticks: u32 = 0;
 
             while !stop_flag.load(Ordering::Relaxed) {
                 let now = Instant::now();
+                let now_secs = now.saturating_duration_since(pump_origin).as_secs_f64();
                 for rec in server.poll_wyvrn_events(&mut reader) {
                     adapter.handle_wire_line(&rec, &mut host, now);
                 }
@@ -1088,19 +1098,25 @@ impl WyvrnPump {
                     let wb_devs = neuron::haptics::wideband_devices();
                     if !wb_devs.is_empty() {
                         let head = adapter.sample_haptics(HapticTarget::Head, now);
-                        let amp = head.left.amplitude.max(head.right.amplitude);
-                        let freq = head.left.frequency_hz.max(head.right.frequency_hz);
-                        let trans = head.left.transient.max(head.right.transient);
-                        let silent = amp <= 0.001 && trans <= 0.001;
+                        let intent = neuron::haptics::TactileIntent {
+                            amp_left: head.left.amplitude,
+                            amp_right: head.right.amplitude,
+                            freq_left_hz: head.left.frequency_hz,
+                            freq_right_hz: head.right.frequency_hz,
+                            transient_l: head.left.transient,
+                            transient_r: head.right.transient,
+                            texture_l: head.left.texture,
+                            texture_r: head.right.texture,
+                            stiffness_l: head.left.stiffness,
+                            stiffness_r: head.right.stiffness,
+                        };
+                        let mapped = wb_gamut.map(intent, neuron::haptics::TactileProfile::KRAKEN_V4_PRO, now_secs);
+                        let silent = mapped.wideband.amplitude <= 0.005 && mapped.wideband.transient <= 0.005;
                         if !silent || last_wideband_active {
                             let sample = if silent {
                                 neuron::haptics::WidebandHaptic::OFF
                             } else {
-                                neuron::haptics::WidebandHaptic {
-                                    amplitude: amp,
-                                    frequency_hz: freq,
-                                    transient: trans,
-                                }
+                                mapped.wideband
                             };
                             for dev in &wb_devs {
                                 let _ = neuron::haptics::set_wideband(dev, sample);
@@ -1111,21 +1127,29 @@ impl WyvrnPump {
 
                     let pads = neuron::haptics::devices();
                     if !pads.is_empty() {
-                        let hint = adapter.sample_gamepad_rumble(now);
-                        let silent = hint.low <= 0.001
-                            && hint.high <= 0.001
-                            && hint.left_trigger <= 0.001
-                            && hint.right_trigger <= 0.001;
+                        let body = adapter.sample_body_haptics(now);
+                        let intent = neuron::haptics::TactileIntent {
+                            amp_left: body.left.amplitude,
+                            amp_right: body.right.amplitude,
+                            freq_left_hz: body.left.frequency_hz,
+                            freq_right_hz: body.right.frequency_hz,
+                            transient_l: body.left.transient,
+                            transient_r: body.right.transient,
+                            texture_l: body.left.texture,
+                            texture_r: body.right.texture,
+                            stiffness_l: body.left.stiffness,
+                            stiffness_r: body.right.stiffness,
+                        };
+                        let mapped = pad_gamut.map(intent, neuron::haptics::TactileProfile::QuadTriggerGamepad, now_secs);
+                        let silent = mapped.rumble.low <= 0.005
+                            && mapped.rumble.high <= 0.005
+                            && mapped.rumble.left_trigger <= 0.005
+                            && mapped.rumble.right_trigger <= 0.005;
                         if !silent || last_rumble_active {
                             let rumble = if silent {
                                 neuron::haptics::Rumble::OFF
                             } else {
-                                neuron::haptics::Rumble {
-                                    low: hint.low,
-                                    high: hint.high,
-                                    left_trigger: hint.left_trigger,
-                                    right_trigger: hint.right_trigger,
-                                }
+                                mapped.rumble
                             };
                             for pad in &pads {
                                 let _ = neuron::haptics::set(pad, rumble);
@@ -1134,17 +1158,12 @@ impl WyvrnPump {
                         }
                     }
                 } else {
-                    // Game unloaded or crashed — zero any motors that were vibrating.
-                    if last_wideband_active {
-                        for dev in neuron::haptics::wideband_devices() {
-                            let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
-                        }
+                    // Game unloaded or crashed — reset gamut state and zero all motors.
+                    if last_wideband_active || last_rumble_active {
+                        pad_gamut.reset();
+                        wb_gamut.reset();
+                        neuron::haptics::stop_all();
                         last_wideband_active = false;
-                    }
-                    if last_rumble_active {
-                        for pad in neuron::haptics::devices() {
-                            let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
-                        }
                         last_rumble_active = false;
                     }
                 }
@@ -1154,15 +1173,8 @@ impl WyvrnPump {
             // Clean teardown: release arbiter layers and zero any active motors.
             wyvrn_active.store(false, Ordering::Relaxed);
             adapter.unload_game(&mut host);
-            if last_wideband_active {
-                for dev in neuron::haptics::wideband_devices() {
-                    let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
-                }
-            }
-            if last_rumble_active {
-                for pad in neuron::haptics::devices() {
-                    let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
-                }
+            if last_wideband_active || last_rumble_active {
+                neuron::haptics::stop_all();
             }
         })
         .ok()?;

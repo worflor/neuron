@@ -422,6 +422,23 @@ impl ChromaAnimation {
         let (src_rows, src_cols) = self.device.dimensions();
         resample_grid(&frame.colors, src_rows, src_cols, dst_rows, dst_cols)
     }
+
+    /// Sample frame at `elapsed_secs`, projecting into `out` using topology-aware resampling
+    /// ([`ProjectionMode::Area2D`], [`ProjectionMode::ColumnEnergy1D`], or
+    /// [`ProjectionMode::DominantAccent`]). Reuses `out`'s allocation.
+    pub fn sample_projected_into(
+        &self,
+        elapsed_secs: f32,
+        looping: bool,
+        dst_rows: usize,
+        dst_cols: usize,
+        out: &mut Vec<Rgb>,
+    ) {
+        let idx = self.frame_index_at(elapsed_secs, looping);
+        let frame = &self.frames[idx];
+        let (src_rows, src_cols) = self.device.dimensions();
+        project_grid_into(&frame.colors, src_rows, src_cols, dst_rows, dst_cols, out);
+    }
 }
 
 /// Decode a Windows `COLORREF` (`0x00BBGGRR`, upper byte ignored) to [`Rgb`].
@@ -479,6 +496,242 @@ fn nearest_axis(dst_idx: usize, dst_extent: usize, src_extent: usize) -> usize {
         0
     } else {
         (rounded as usize).min(src_extent - 1)
+    }
+}
+
+/// Topology-aware projection mode selected automatically by source/destination geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectionMode {
+    /// Area/box average when downsampling and bilinear interpolation when upsampling (2D -> 2D).
+    Area2D,
+    /// Luminance-weighted full-height collapse across all source rows (2D -> 1D ambient strips).
+    ColumnEnergy1D,
+    /// Perceptual luma * chroma-spread weighted accent color (any -> 1x1 logo / single LED).
+    DominantAccent,
+}
+
+/// Select the best [`ProjectionMode`] for `(src_rows, src_cols) -> (dst_rows, dst_cols)`.
+#[must_use]
+pub fn choose_projection(
+    src_rows: usize,
+    _src_cols: usize,
+    dst_rows: usize,
+    dst_cols: usize,
+) -> ProjectionMode {
+    if dst_rows == 1 && dst_cols == 1 {
+        ProjectionMode::DominantAccent
+    } else if dst_rows == 1 && src_rows > 1 {
+        ProjectionMode::ColumnEnergy1D
+    } else {
+        ProjectionMode::Area2D
+    }
+}
+
+/// Extract the dominant perceptual accent color from `src` (weighted by luminance and chroma
+/// spread, ignoring pure black). Zero heap allocations.
+#[must_use]
+pub fn dominant_accent(src: &[Rgb]) -> Rgb {
+    let mut peak_score = 0.0_f32;
+    for &c in src {
+        if c == Rgb(0, 0, 0) {
+            continue;
+        }
+        let r = f32::from(c.0);
+        let g = f32::from(c.1);
+        let b = f32::from(c.2);
+        let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let spread = (max_c - min_c) / 255.0;
+        let score = luma * (0.35 + 0.65 * spread);
+        if score > peak_score {
+            peak_score = score;
+        }
+    }
+    if peak_score <= 1e-4 {
+        return Rgb(0, 0, 0);
+    }
+    let threshold = peak_score * 0.25;
+    let mut rw = 0.0_f32;
+    let mut gw = 0.0_f32;
+    let mut bw = 0.0_f32;
+    let mut wt = 0.0_f32;
+    for &c in src {
+        if c == Rgb(0, 0, 0) {
+            continue;
+        }
+        let r = f32::from(c.0);
+        let g = f32::from(c.1);
+        let b = f32::from(c.2);
+        let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let spread = (max_c - min_c) / 255.0;
+        let score = luma * (0.35 + 0.65 * spread);
+        if score >= threshold {
+            rw += r * score;
+            gw += g * score;
+            bw += b * score;
+            wt += score;
+        }
+    }
+    if wt <= 1e-4 {
+        Rgb(0, 0, 0)
+    } else {
+        Rgb(
+            (rw / wt).round().clamp(0.0, 255.0) as u8,
+            (gw / wt).round().clamp(0.0, 255.0) as u8,
+            (bw / wt).round().clamp(0.0, 255.0) as u8,
+        )
+    }
+}
+
+/// Topology-aware grid projection into a caller-supplied buffer `out`.
+/// Fast-paths exact-dimension copies, uses [`dominant_accent`] for `1x1` zones,
+/// luminance-weighted full-height collapse for `2D -> 1D` strips, and area/bilinear resampling
+/// for `2D -> 2D` matrices.
+pub fn project_grid_into(
+    src: &[Rgb],
+    src_rows: usize,
+    src_cols: usize,
+    dst_rows: usize,
+    dst_cols: usize,
+    out: &mut Vec<Rgb>,
+) {
+    out.clear();
+    let dst_len = dst_rows.saturating_mul(dst_cols);
+    if dst_len == 0 {
+        return;
+    }
+    if src_rows == dst_rows && src_cols == dst_cols && src.len() == dst_len {
+        out.extend_from_slice(src);
+        return;
+    }
+    if src.is_empty() || src_rows == 0 || src_cols == 0 {
+        out.resize(dst_len, Rgb(0, 0, 0));
+        return;
+    }
+    out.reserve(dst_len);
+    match choose_projection(src_rows, src_cols, dst_rows, dst_cols) {
+        ProjectionMode::DominantAccent => {
+            out.push(dominant_accent(src));
+        }
+        ProjectionMode::ColumnEnergy1D => {
+            let scale_c = (src_cols as f32) / (dst_cols as f32);
+            for dc in 0..dst_cols {
+                let c0 = (dc as f32) * scale_c;
+                let c1 = ((dc + 1) as f32) * scale_c;
+                let sc_start = (c0.floor() as usize).min(src_cols - 1);
+                let sc_end = (c1.ceil() as usize).clamp(sc_start + 1, src_cols);
+                let mut rw = 0.0_f32;
+                let mut gw = 0.0_f32;
+                let mut bw = 0.0_f32;
+                let mut wt = 0.0_f32;
+                for sr in 0..src_rows {
+                    for sc in sc_start..sc_end {
+                        let ov_c = ((sc + 1) as f32).min(c1) - (sc as f32).max(c0);
+                        let ov_c = if scale_c < 1.0 { 1.0 } else { ov_c.max(0.0) };
+                        let px = src.get(sr * src_cols + sc).copied().unwrap_or(Rgb(0, 0, 0));
+                        let r = f32::from(px.0);
+                        let g = f32::from(px.1);
+                        let b = f32::from(px.2);
+                        let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+                        // Weight active/bright cells strongly so WASD/ability flashes on rows 1..5
+                        // shine onto 1D ambient strips instead of washing out against black keys.
+                        let w = ov_c * (0.04 + 0.96 * luma);
+                        rw += r * w;
+                        gw += g * w;
+                        bw += b * w;
+                        wt += w;
+                    }
+                }
+                if wt <= 1e-4 {
+                    out.push(Rgb(0, 0, 0));
+                } else {
+                    out.push(Rgb(
+                        (rw / wt).round().clamp(0.0, 255.0) as u8,
+                        (gw / wt).round().clamp(0.0, 255.0) as u8,
+                        (bw / wt).round().clamp(0.0, 255.0) as u8,
+                    ));
+                }
+            }
+        }
+        ProjectionMode::Area2D => {
+            let scale_r = (src_rows as f32) / (dst_rows as f32);
+            let scale_c = (src_cols as f32) / (dst_cols as f32);
+            for dr in 0..dst_rows {
+                let r0 = (dr as f32) * scale_r;
+                let r1 = ((dr + 1) as f32) * scale_r;
+                for dc in 0..dst_cols {
+                    let c0 = (dc as f32) * scale_c;
+                    let c1 = ((dc + 1) as f32) * scale_c;
+                    if scale_r >= 1.0 || scale_c >= 1.0 {
+                        // Area box filter on downsampling axes (prevents dropped flashes/aliasing).
+                        let sr_start = (r0.floor() as usize).min(src_rows - 1);
+                        let sr_end = (r1.ceil() as usize).clamp(sr_start + 1, src_rows);
+                        let sc_start = (c0.floor() as usize).min(src_cols - 1);
+                        let sc_end = (c1.ceil() as usize).clamp(sc_start + 1, src_cols);
+                        let mut rw = 0.0_f32;
+                        let mut gw = 0.0_f32;
+                        let mut bw = 0.0_f32;
+                        let mut wt = 0.0_f32;
+                        for sr in sr_start..sr_end {
+                            let ov_r = if scale_r < 1.0 {
+                                1.0
+                            } else {
+                                (((sr + 1) as f32).min(r1) - (sr as f32).max(r0)).max(0.0)
+                            };
+                            for sc in sc_start..sc_end {
+                                let ov_c = if scale_c < 1.0 {
+                                    1.0
+                                } else {
+                                    (((sc + 1) as f32).min(c1) - (sc as f32).max(c0)).max(0.0)
+                                };
+                                let w = ov_r * ov_c;
+                                let px = src.get(sr * src_cols + sc).copied().unwrap_or(Rgb(0, 0, 0));
+                                rw += f32::from(px.0) * w;
+                                gw += f32::from(px.1) * w;
+                                bw += f32::from(px.2) * w;
+                                wt += w;
+                            }
+                        }
+                        if wt <= 1e-4 {
+                            out.push(Rgb(0, 0, 0));
+                        } else {
+                            out.push(Rgb(
+                                (rw / wt).round().clamp(0.0, 255.0) as u8,
+                                (gw / wt).round().clamp(0.0, 255.0) as u8,
+                                (bw / wt).round().clamp(0.0, 255.0) as u8,
+                            ));
+                        }
+                    } else {
+                        // Bilinear interpolation when upsampling on both axes.
+                        let fy = (((dr as f32) + 0.5) * scale_r - 0.5).clamp(0.0, (src_rows - 1) as f32);
+                        let fx = (((dc as f32) + 0.5) * scale_c - 0.5).clamp(0.0, (src_cols - 1) as f32);
+                        let y0 = fy.floor() as usize;
+                        let x0 = fx.floor() as usize;
+                        let y1 = (y0 + 1).min(src_rows - 1);
+                        let x1 = (x0 + 1).min(src_cols - 1);
+                        let ty = fy - (y0 as f32);
+                        let tx = fx - (x0 as f32);
+                        let c00 = src.get(y0 * src_cols + x0).copied().unwrap_or(Rgb(0, 0, 0));
+                        let c10 = src.get(y0 * src_cols + x1).copied().unwrap_or(Rgb(0, 0, 0));
+                        let c01 = src.get(y1 * src_cols + x0).copied().unwrap_or(Rgb(0, 0, 0));
+                        let c11 = src.get(y1 * src_cols + x1).copied().unwrap_or(Rgb(0, 0, 0));
+                        let bilerp = |v00: u8, v10: u8, v01: u8, v11: u8| -> u8 {
+                            let top = f32::from(v00) * (1.0 - tx) + f32::from(v10) * tx;
+                            let bot = f32::from(v01) * (1.0 - tx) + f32::from(v11) * tx;
+                            (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8
+                        };
+                        out.push(Rgb(
+                            bilerp(c00.0, c10.0, c01.0, c11.0),
+                            bilerp(c00.1, c10.1, c01.1, c11.1),
+                            bilerp(c00.2, c10.2, c01.2, c11.2),
+                        ));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -596,5 +849,27 @@ mod tests {
             ChromaAnimation::decode(&raw[..8]),
             Err(ChromaDecodeError::TooShort { expected: 10, actual: 8 })
         ));
+    }
+
+    #[test]
+    fn column_energy_1d_captures_wasd_rows_not_just_row_zero() {
+        // 6x22 keyboard where row 0 is completely black and row 2 col 3 (W key) is bright cyan.
+        let mut kb = vec![Rgb(0, 0, 0); 6 * 22];
+        kb[2 * 22 + 3] = Rgb(0, 220, 255);
+        let mut strip = Vec::new();
+        project_grid_into(&kb, 6, 22, 1, 11, &mut strip);
+        assert_eq!(strip.len(), 11);
+        // Column 3 maps to strip LED 1 (cols 2..4); must be lit instead of dead row-0 black!
+        assert!(strip[1].2 > 100, "1D strip must capture row-2 flash, got {:?}", strip[1]);
+    }
+
+    #[test]
+    fn dominant_accent_ignores_dead_top_left_corner_on_1x1_surface() {
+        let mut kb = vec![Rgb(0, 0, 0); 6 * 22];
+        // (0,0) is dead black, center has vivid purple
+        kb[3 * 22 + 10] = Rgb(180, 60, 240);
+        let mut single = Vec::new();
+        project_grid_into(&kb, 6, 22, 1, 1, &mut single);
+        assert_eq!(single, vec![Rgb(180, 60, 240)]);
     }
 }

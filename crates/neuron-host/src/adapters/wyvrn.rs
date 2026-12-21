@@ -648,7 +648,7 @@ fn split_trailing_json(s: &str) -> (&str, Option<&str>) {
                 bs += 1;
                 k -= 1;
             }
-            if bs % 2 == 0 {
+            if bs.is_multiple_of(2) {
                 in_str = !in_str;
             }
             continue;
@@ -1798,27 +1798,24 @@ impl NfaBuilder {
                 for _ in 0..*min {
                     parts.push(self.compile_node(inner, depth + 1)?);
                 }
-                match max {
-                    Some(mx) => {
-                        let opt_count = mx.saturating_sub(*min);
-                        self.expansions = self.expansions.saturating_add(opt_count);
-                        if self.expansions > MAX_REPEAT_EXPANSION {
-                            return None;
-                        }
-                        for _ in 0..opt_count {
-                            let f = self.compile_node(inner, depth + 1)?;
-                            let split = self.emit(NfaInst::Split(f.start, 0))?;
-                            let mut outs = f.outs;
-                            outs.push(PatchTarget::SplitB(split));
-                            parts.push(Frag { start: split, outs });
-                        }
+                if let Some(mx) = max {
+                    let opt_count = mx.saturating_sub(*min);
+                    self.expansions = self.expansions.saturating_add(opt_count);
+                    if self.expansions > MAX_REPEAT_EXPANSION {
+                        return None;
                     }
-                    None => {
+                    for _ in 0..opt_count {
                         let f = self.compile_node(inner, depth + 1)?;
                         let split = self.emit(NfaInst::Split(f.start, 0))?;
-                        self.patch(&f.outs, split);
-                        parts.push(Frag { start: split, outs: vec![PatchTarget::SplitB(split)] });
+                        let mut outs = f.outs;
+                        outs.push(PatchTarget::SplitB(split));
+                        parts.push(Frag { start: split, outs });
                     }
+                } else {
+                    let f = self.compile_node(inner, depth + 1)?;
+                    let split = self.emit(NfaInst::Split(f.start, 0))?;
+                    self.patch(&f.outs, split);
+                    parts.push(Frag { start: split, outs: vec![PatchTarget::SplitB(split)] });
                 }
                 if parts.is_empty() {
                     let idx = self.emit(NfaInst::Jmp(0))?;
@@ -2967,6 +2964,14 @@ impl WyvrnAdapter {
         self.haptics.sample_for_target(target, now_secs)
     }
 
+    /// Evaluate the body-aggregated stereo haptic frame (`Hand`/`All`/`Chest`/`Head`) at `now`,
+    /// ready to feed into `neuron::haptics::HapticGamutState`.
+    pub fn sample_body_haptics(&mut self, now: Instant) -> HapticFrame {
+        let origin = *self.origin.get_or_insert(now);
+        let now_secs = now.saturating_duration_since(origin).as_secs_f64();
+        self.haptics.sample_body_frame(now_secs)
+    }
+
     /// Evaluate the current 4-motor gamepad rumble hint at `now`.
     pub fn sample_gamepad_rumble(&mut self, now: Instant) -> GamepadRumbleHint {
         let origin = *self.origin.get_or_insert(now);
@@ -2974,11 +2979,29 @@ impl WyvrnAdapter {
         self.haptics.sample_gamepad_rumble(now_secs)
     }
 
+    /// Enable or disable cross-surface projection of active animations onto unmatched surfaces.
+    pub fn set_project_unmatched(&mut self, enabled: bool) {
+        self.project_unmatched = enabled;
+    }
+
     fn paint_all_surfaces(&mut self, host: &mut dyn HostApi, now: Instant) {
         let Some(owner) = self.owner else {
             return;
         };
         let surfaces = host.surfaces();
+        // Prune claims for hot-unplugged surfaces so stale entries never linger.
+        let live_keys: HashSet<&str> = surfaces.iter().map(|s| s.key.as_str()).collect();
+        let stale_keys: Vec<String> = self
+            .layers
+            .keys()
+            .filter(|k| !live_keys.contains(k.as_str()))
+            .cloned()
+            .collect();
+        for k in stale_keys {
+            if let Some(claim) = self.layers.remove(&k) {
+                host.release(claim.id);
+            }
+        }
         for surface in &surfaces {
             let cat = surface_kind_to_category(surface.kind);
             let Some(cells) = self.render_surface(cat, surface) else {
@@ -3002,7 +3025,11 @@ impl WyvrnAdapter {
                 }
             }
             let buf = Arc::new(Mutex::new(cells));
-            let initial_alpha = if self.policy.allows_key(&surface.key) { 1.0 } else { 0.0 };
+            let initial_alpha = if self.policy.allows_key(&surface.key) && self.policy.fade_secs() <= 0.0 {
+                1.0
+            } else {
+                0.0
+            };
             let layer = PolicyLayer::new(
                 surface.key.clone(),
                 surface.leds,
@@ -3038,10 +3065,37 @@ impl WyvrnAdapter {
         let mut st = self.categories.get(&cat);
         let has_hotkeys = cat == ChromaCategory::Keyboard && !self.hotkeys.is_empty();
         let mut current = st.and_then(|s| s.active.as_ref().or(s.idle.as_ref()));
-        // Beyond-Synapse projection: if a Generic/OpenRGB surface has no explicit ChromaLink
-        // animation active, mirror the active Keyboard or Mousepad animation onto it.
-        if current.is_none() && self.project_unmatched && cat == ChromaCategory::ChromaLink {
-            for fallback_cat in [ChromaCategory::Keyboard, ChromaCategory::Mousepad] {
+        // Beyond-Synapse cross-surface projection: when a surface has no native animation for its
+        // category (e.g., OpenRGB desk strip, mouse, headset, keypad, or mousepad), project an
+        // active animation from a deterministic fallback priority chain using topology-aware
+        // resampling (`Area2D`, `ColumnEnergy1D`, or `DominantAccent`).
+        if current.is_none() && self.project_unmatched {
+            let fallbacks: &[ChromaCategory] = match cat {
+                ChromaCategory::ChromaLink => &[
+                    ChromaCategory::Keyboard,
+                    ChromaCategory::Mousepad,
+                    ChromaCategory::Keypad,
+                    ChromaCategory::Mouse,
+                    ChromaCategory::Headset,
+                ],
+                ChromaCategory::Headset | ChromaCategory::Mousepad => &[
+                    ChromaCategory::Keyboard,
+                    ChromaCategory::ChromaLink,
+                    ChromaCategory::Mouse,
+                    ChromaCategory::Keypad,
+                ],
+                ChromaCategory::Mouse | ChromaCategory::Keypad => &[
+                    ChromaCategory::Keyboard,
+                    ChromaCategory::ChromaLink,
+                    ChromaCategory::Mousepad,
+                    ChromaCategory::Headset,
+                ],
+                ChromaCategory::Keyboard => &[
+                    ChromaCategory::Mousepad,
+                    ChromaCategory::ChromaLink,
+                ],
+            };
+            for &fallback_cat in fallbacks {
                 if let Some(fb_st) = self.categories.get(&fallback_cat) {
                     if let Some(fb_cur) = fb_st.active.as_ref().or(fb_st.idle.as_ref()) {
                         st = Some(fb_st);
@@ -3062,19 +3116,23 @@ impl WyvrnAdapter {
         // When only hotkeys are active (no base animation), keep non-hotkey keys transparent
         // (`None`) so Neuron's user lighting shines through underneath.
         let mut grid: Vec<Option<Rgb>> = if let Some(playing) = current {
-            let mut sampled = playing.anim.sample_resampled(
+            let mut sampled = Vec::with_capacity(dst_rows * dst_cols);
+            playing.anim.sample_projected_into(
                 playing.elapsed_secs,
                 playing.looping,
                 dst_rows,
                 dst_cols,
+                &mut sampled,
             );
             if let Some(cf) = st.and_then(|s| s.crossfade.as_ref()) {
-                let from = crate::adapters::wyvrn_chroma::resample_grid(
+                let mut from = Vec::with_capacity(dst_rows * dst_cols);
+                crate::adapters::wyvrn_chroma::project_grid_into(
                     &cf.from_frame,
                     cf.from_rows,
                     cf.from_cols,
                     dst_rows,
                     dst_cols,
+                    &mut from,
                 );
                 let progress = if cf.total_frames > 0 {
                     1.0 - (cf.remaining_frames as f32 / cf.total_frames as f32)
@@ -3131,9 +3189,10 @@ fn surface_kind_to_category(kind: crate::api::SurfaceKind) -> ChromaCategory {
 }
 
 fn first_nonzero_color(anim: &ChromaAnimation) -> Option<Rgb> {
-    anim.frames
-        .first()
-        .and_then(|f| f.colors.iter().copied().find(|&c| c != Rgb(0, 0, 0)))
+    anim.frames.first().and_then(|f| {
+        let c = crate::adapters::wyvrn_chroma::dominant_accent(&f.colors);
+        (c != Rgb(0, 0, 0)).then_some(c)
+    })
 }
 
 #[cfg(test)]
