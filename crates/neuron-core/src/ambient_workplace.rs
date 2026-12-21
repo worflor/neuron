@@ -667,6 +667,7 @@ pub fn set_active_workplace_policy(policy: WorkplacePolicy) {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn reset_workplace_policy_for_tests() {
     let mut guard = policy_lock().write().unwrap_or_else(|e| e.into_inner());
     *guard = LayeredWorkplacePolicy::default();

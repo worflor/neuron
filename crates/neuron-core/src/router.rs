@@ -385,12 +385,14 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
     }
 
     if crate::xkeys::XKeysModelInfo::from_vid_pid(vid, pid).is_some()
+        && (candidate.usage_page >= 0xFF00 || candidate.output_len >= 32 || candidate.input_len >= 32)
         && !hints.contains(&DescriptorProbeHint::XKeys)
     {
         hints.push(DescriptorProbeHint::XKeys);
     }
 
     if crate::flight_panels::FlightPanelModel::from_vid_pid(vid, pid).is_some()
+        && (candidate.usage_page >= 0xFF00 || candidate.feature_len > 0 || candidate.input_len > 0)
         && !hints.contains(&DescriptorProbeHint::FlightPanel)
     {
         hints.push(DescriptorProbeHint::FlightPanel);
@@ -777,9 +779,13 @@ pub struct ProbedDevice {
     pub hints: Vec<DescriptorProbeHint>,
     pub backend: Box<dyn CapabilityBackend>,
     /// Additional specialized sibling HID collections on the same physical unit (e.g., Wooting
-    /// `0xFF55` ARM config alongside `0xFF53` V2 analog stream, or HUTRR 63 Haptics alongside
-    /// LampArray) so multi-collection peripherals are never silently collapsed.
+    /// `0xFF55` ARM config alongside `0xFF53` V2 analog stream, or Razer Huntsman Analog IF2
+    /// control pipe alongside IF1 analog stream) so multi-collection peripherals are never
+    /// silently collapsed into a single mutually-exclusive personality.
     pub sibling_endpoints: Vec<CandidateEndpoint>,
+    /// Composed live backends opened for distinct compatible sibling collections on the same
+    /// physical device (e.g. `RazerBackend` alongside `HallEffectBackend` on Huntsman Analog).
+    pub auxiliary_backends: Vec<Box<dyn CapabilityBackend>>,
 }
 
 impl ProbedDevice {
@@ -789,6 +795,19 @@ impl ProbedDevice {
         self.sibling_endpoints
             .iter()
             .find(|c| c.usage_page == usage_page)
+    }
+
+    /// Iterate over the primary backend followed by every composed auxiliary sibling backend.
+    pub fn all_backends(&self) -> impl Iterator<Item = &dyn CapabilityBackend> {
+        std::iter::once(self.backend.as_ref())
+            .chain(self.auxiliary_backends.iter().map(Box::as_ref))
+    }
+
+    /// True if either the primary backend or any composed sibling backend advertises `capability`.
+    #[must_use]
+    pub fn has_capability(&self, capability: &str) -> bool {
+        self.all_backends()
+            .any(|b| b.describe().capabilities.contains(&capability))
     }
 }
 
@@ -913,12 +932,28 @@ impl UniversalDeviceRouter {
                     })
                 });
             let sibling_endpoints = collect_sibling_endpoints(candidates, &unit.active_link, active_idx);
+            let primary_dialect = raw_backend.describe().dialect;
+            let mut auxiliary_backends = Vec::new();
+            for sib in &sibling_endpoints {
+                let sib_hints = classify_candidate(sib);
+                if let Some(sib_backend) = open_backend(sib, &sib_hints) {
+                    let sib_dialect = sib_backend.describe().dialect;
+                    if sib_dialect != primary_dialect
+                        && !auxiliary_backends
+                            .iter()
+                            .any(|b: &Box<dyn CapabilityBackend>| b.describe().dialect == sib_dialect)
+                    {
+                        auxiliary_backends.push(sib_backend);
+                    }
+                }
+            }
             let backend = compose_with_os_battery(raw_backend, &unit);
             out.push(ProbedDevice {
                 unit,
                 hints,
                 backend,
                 sibling_endpoints,
+                auxiliary_backends,
             });
         }
         out
@@ -965,25 +1000,23 @@ impl UniversalDeviceRouter {
         if !crate::ambient_workplace::active_workplace_policy().permits_vid(candidate.link.vid) {
             return None;
         }
-        let needs_wire = hints.iter().any(|h| {
-            matches!(
-                h,
-                DescriptorProbeHint::LampArray
-                    | DescriptorProbeHint::HallEffect
-                    | DescriptorProbeHint::ViaVial
-                    | DescriptorProbeHint::Hidpp20
-                    | DescriptorProbeHint::StreamDeck
-                    | DescriptorProbeHint::DualSense
-                    | DescriptorProbeHint::StatusBeacon
-                    | DescriptorProbeHint::HidUps
-                    | DescriptorProbeHint::HidTelephony
-                    | DescriptorProbeHint::CompxMouse
-                    | DescriptorProbeHint::CorsairBragi
-                    | DescriptorProbeHint::Ch57xMacroPad
-                    | DescriptorProbeHint::SteelSeries
-                    | DescriptorProbeHint::XKeys
-                    | DescriptorProbeHint::PosScanner
-            )
+        let needs_wire = hints.iter().any(|h| match h {
+            DescriptorProbeHint::Hidpp20 => !hidpp::is_receiver_pid(candidate.link.pid),
+            DescriptorProbeHint::LampArray
+            | DescriptorProbeHint::HallEffect
+            | DescriptorProbeHint::ViaVial
+            | DescriptorProbeHint::StreamDeck
+            | DescriptorProbeHint::DualSense
+            | DescriptorProbeHint::StatusBeacon
+            | DescriptorProbeHint::CompxMouse
+            | DescriptorProbeHint::CorsairBragi
+            | DescriptorProbeHint::Ch57xMacroPad
+            | DescriptorProbeHint::SteelSeries
+            | DescriptorProbeHint::XKeys
+            | DescriptorProbeHint::PosScanner
+            | DescriptorProbeHint::HidUps
+            | DescriptorProbeHint::HidTelephony => true,
+            _ => false,
         });
         if needs_wire {
             if let Some(transport) = open_transport(candidate) {
@@ -1086,28 +1119,9 @@ impl UniversalDeviceRouter {
                 )));
             }
         }
-        if hints.contains(&DescriptorProbeHint::HidUps) {
-            if let Some(map) = &candidate.report_map {
-                if let Some(parser) = crate::hid_ups::HidUpsParser::discover(map) {
-                    return Some(Box::new(crate::hid_ups::HidUpsBackend::new(
-                        candidate.name.clone(),
-                        parser,
-                        transport,
-                    )));
-                }
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::HidTelephony) {
-            if let Some(map) = &candidate.report_map {
-                if let Some(ctrl) = crate::hid_telephony::HidTelephonyController::discover(map) {
-                    return Some(Box::new(crate::hid_telephony::HidTelephonyBackend::new(
-                        candidate.name.clone(),
-                        ctrl,
-                        transport,
-                    )));
-                }
-            }
-        }
+        // Vendor-specific backends (priority 39..37) run BEFORE generic class backends
+        // (Haptics 30, PosScanner 29, HidUps 25, HidTelephony 25) so composite devices never
+        // get hijacked by a lower-priority class collection.
         if hints.contains(&DescriptorProbeHint::CompxMouse) {
             return Some(Box::new(crate::budget_peripherals::CompxMouseBackend::new(
                 candidate.name.clone(),
@@ -1115,7 +1129,11 @@ impl UniversalDeviceRouter {
             )));
         }
         if hints.contains(&DescriptorProbeHint::CorsairBragi) {
-            let report_id = if candidate.output_len >= 65 { 0x00 } else { 0x01 };
+            let uses_ids = candidate
+                .report_map
+                .as_ref()
+                .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
+            let report_id = if uses_ids { 0x01 } else { 0x00 };
             return Some(Box::new(crate::budget_peripherals::BragiBackend::new(
                 candidate.name.clone(),
                 report_id,
@@ -1148,16 +1166,45 @@ impl UniversalDeviceRouter {
                 )));
             }
         }
+        // Lower-priority HUTRR 63 Haptics (priority 30) runs before PosScanner (29) / UPS (25) / Telephony (25).
+        if hints.contains(&DescriptorProbeHint::HidHaptics) {
+            if let Some(map) = &candidate.report_map {
+                if let Some(ctrl) = SimpleHapticsController::discover(map, candidate.name.clone()) {
+                    return Some(Box::new(ctrl));
+                }
+            }
+        }
         if hints.contains(&DescriptorProbeHint::PosScanner) {
             return Some(Box::new(crate::hid_pos_scanner::PosScannerBackend::new(
                 candidate.name.clone(),
                 transport,
             )));
         }
+        if hints.contains(&DescriptorProbeHint::HidUps) {
+            if let Some(map) = &candidate.report_map {
+                if let Some(parser) = crate::hid_ups::HidUpsParser::discover(map) {
+                    return Some(Box::new(crate::hid_ups::HidUpsBackend::new(
+                        candidate.name.clone(),
+                        parser,
+                        transport,
+                    )));
+                }
             }
         }
-        // Lower-priority HUTRR 63 Haptics (priority 30) runs only after all higher-priority
-        // wire backends so it never shadows LampArray, VIA/Vial, HID++, StreamDeck, or DualSense.
+        if hints.contains(&DescriptorProbeHint::HidTelephony) {
+            if let Some(map) = &candidate.report_map {
+                if let Some(ctrl) = crate::hid_telephony::HidTelephonyController::discover(map) {
+                    return Some(Box::new(crate::hid_telephony::HidTelephonyBackend::new(
+                        candidate.name.clone(),
+                        ctrl,
+                        transport,
+                    )));
+                }
+            }
+        }
+            }
+        }
+        // Fallback when only HidHaptics matched (needs_wire == false).
         if hints.contains(&DescriptorProbeHint::HidHaptics) {
             if let Some(map) = &candidate.report_map {
                 if let Some(ctrl) = SimpleHapticsController::discover(map, candidate.name.clone()) {
@@ -1204,6 +1251,7 @@ impl UniversalDeviceRouter {
                 hints: vec![DescriptorProbeHint::Hidpp20],
                 backend,
                 sibling_endpoints: Vec::new(),
+                auxiliary_backends: Vec::new(),
             });
         }
         out
