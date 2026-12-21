@@ -1063,7 +1063,7 @@ const ID_HYPERPOLL_GET: u8 = 0xC0;
 /// EXTENDED `HyperPolling` setter (hi-res rate write). args = `[0x00, bitmask]`.
 const ID_HYPERPOLL_SET: u8 = 0x40;
 const HYPERPOLL_SET_SIZE: u8 = 0x02;
-const HYPERPOLL_GET_SIZE: u8 = 0x01;
+const HYPERPOLL_GET_SIZE: u8 = 0x02;
 
 /// Independent gate for the EXTENDED `HyperPolling` write. Off by default; the `ingame-poll-write`
 /// Cargo feature or `NEURON_INGAME_POLL_WRITE` env opens it. The plain single-rate `set_polling`
@@ -1136,17 +1136,22 @@ pub fn set_in_game_polling(d: &Device, wired_hz: u32, _dongle_hz: u32) -> Result
         &payload,
     )
     .map_err(|e| anyhow::anyhow!("HyperPolling write (0x00/0x40) was not accepted: {e}"))?;
-    // The getter reflects only the bitmask byte; verify it at args[0].
-    verify_getter(
-        d,
-        CLASS_POLLING,
-        ID_HYPERPOLL_GET,
-        HYPERPOLL_GET_SIZE,
-        0,
-        &[payload[1]],
-    )?;
+    // Match `capability::polling_rate_hz_hires` / `razer_universal::parse_hyperpolling_v2_reply`:
+    // OpenRazer #1869 places the bitmask at args[1] (with args[0] == 0x00), falling back to args[0].
+    let got = d
+        .exec_dynamic(CLASS_POLLING, ID_HYPERPOLL_GET, HYPERPOLL_GET_SIZE, &[])
+        .map_err(|e| anyhow::anyhow!("HyperPolling verify getter (0x00/0xC0) failed: {e}"))?;
+    let expected_hz = crate::capability::polling2_code_to_hz(payload[1]);
+    let actual_hz = crate::razer_universal::parse_hyperpolling_v2_reply(&got).map(u32::from);
+    if actual_hz != Some(expected_hz) {
+        bail!(
+            "HyperPolling verify mismatch (0x00/0xC0): wrote {expected_hz} Hz ({:#04x}), device reported {actual_hz:?} Hz (args[0..2]={:02x?})",
+            payload[1],
+            &got[..2]
+        );
+    }
     // The bitmask snaps between tiers (3000 → 2000 Hz): record the rate the device took.
-    record_in_game_polling(d.pid, crate::capability::polling2_code_to_hz(payload[1]));
+    record_in_game_polling(d.pid, expected_hz);
     Ok(())
 }
 

@@ -243,7 +243,8 @@ impl RawMidiPort {
 fn windows_enumerate_midi_ports() -> Vec<MidiPortInfo> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt as _;
-    use windows_sys::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
     #[repr(C)]
     struct MidiInCapsW {

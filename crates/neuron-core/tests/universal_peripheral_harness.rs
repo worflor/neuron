@@ -1177,7 +1177,12 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
     );
 
     let tmp_root = std::env::temp_dir().join(format!("neuron_ps_test_{}", std::process::id()));
-    let ps_dir = tmp_root.join("hid-c4:23:60:11:22:33-battery-0");
+    let ps_name = if cfg!(windows) {
+        "hid-c4-23-60-11-22-33-battery-0"
+    } else {
+        "hid-c4:23:60:11:22:33-battery-0"
+    };
+    let ps_dir = tmp_root.join(ps_name);
     std::fs::create_dir_all(&ps_dir).unwrap();
     std::fs::write(ps_dir.join("capacity"), "77\n").unwrap();
     std::fs::write(ps_dir.join("status"), "Discharging\n").unwrap();
