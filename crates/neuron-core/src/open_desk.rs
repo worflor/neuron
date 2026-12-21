@@ -259,6 +259,87 @@ pub fn hue_clip_v2_light_path(light_id: &str) -> String {
     format!("/clip/v2/resource/light/{safe}")
 }
 
+// ============================================================================
+// 6. Adaptive Wireless Polling-Rate Policy (Desktop <-> Game <-> Low-Battery)
+// ============================================================================
+
+/// Standard USB/wireless mouse polling rates in ascending order.
+pub const STANDARD_POLLING_RATES_HZ: [u16; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
+
+/// Snap any requested polling rate down to the highest standard rate `<= target` (minimum `125 Hz`).
+#[must_use]
+pub const fn snap_polling_rate_hz(target_hz: u16) -> u16 {
+    let mut best = 125u16;
+    let mut i = 0;
+    while i < STANDARD_POLLING_RATES_HZ.len() {
+        let r = STANDARD_POLLING_RATES_HZ[i];
+        if r <= target_hz {
+            best = r;
+        }
+        i += 1;
+    }
+    best
+}
+
+/// Adaptive polling-rate policy that preserves wireless mouse battery on the desktop while
+/// stepping up to high-Hz polling in games and falling back automatically on low battery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PollingRatePolicy {
+    pub desktop_hz: u16,
+    pub game_hz: u16,
+    pub low_battery_hz: u16,
+    /// Battery percentage at or below which `low_battery_hz` applies (when not charging).
+    pub low_battery_threshold_pct: u8,
+}
+
+impl Default for PollingRatePolicy {
+    fn default() -> Self {
+        Self {
+            desktop_hz: 1000,
+            game_hz: 4000,
+            low_battery_hz: 500,
+            low_battery_threshold_pct: 20,
+        }
+    }
+}
+
+/// Live context fed into [`PollingRatePolicy::resolve_hz`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PollingRateContext {
+    pub game_active: bool,
+    pub battery_pct: Option<u8>,
+    pub charging: bool,
+    /// Maximum polling rate supported by the attached mouse/dongle (e.g. `1000`, `4000`, `8000`).
+    pub max_supported_hz: u16,
+}
+
+impl PollingRatePolicy {
+    /// Resolve the target polling rate in Hz, clamped to `ctx.max_supported_hz` and snapped to a
+    /// standard HID polling rate.
+    #[must_use]
+    pub const fn resolve_hz(&self, ctx: PollingRateContext) -> u16 {
+        let low_bat = if let Some(pct) = ctx.battery_pct {
+            !ctx.charging && pct <= self.low_battery_threshold_pct
+        } else {
+            false
+        };
+        let desired = if low_bat {
+            self.low_battery_hz
+        } else if ctx.game_active {
+            self.game_hz
+        } else {
+            self.desktop_hz
+        };
+        let cap = if ctx.max_supported_hz == 0 {
+            1000
+        } else {
+            ctx.max_supported_hz
+        };
+        let clamped = if desired < cap { desired } else { cap };
+        snap_polling_rate_hz(clamped)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,5 +385,54 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&cfg).expect("valid escaped JSON");
         assert_eq!(parsed["name"].as_str(), Some("Desk \"CO2\"\u{0007}"));
         assert_eq!(parsed["unique_id"].as_str(), Some("neuron_desk\"1_co2\\x"));
+    }
+
+    #[test]
+    fn adaptive_polling_rate_policy_switches_cleanly() {
+        let policy = PollingRatePolicy {
+            desktop_hz: 1000,
+            game_hz: 8000,
+            low_battery_hz: 500,
+            low_battery_threshold_pct: 20,
+        };
+        // Desktop normal
+        assert_eq!(
+            policy.resolve_hz(PollingRateContext {
+                game_active: false,
+                battery_pct: Some(85),
+                charging: false,
+                max_supported_hz: 8000,
+            }),
+            1000
+        );
+        // Fullscreen game on 4 kHz cap dongle
+        assert_eq!(
+            policy.resolve_hz(PollingRateContext {
+                game_active: true,
+                battery_pct: Some(85),
+                charging: false,
+                max_supported_hz: 4000,
+            }),
+            4000
+        );
+        // Low battery overrides game_active unless charging
+        assert_eq!(
+            policy.resolve_hz(PollingRateContext {
+                game_active: true,
+                battery_pct: Some(15),
+                charging: false,
+                max_supported_hz: 8000,
+            }),
+            500
+        );
+        assert_eq!(
+            policy.resolve_hz(PollingRateContext {
+                game_active: true,
+                battery_pct: Some(15),
+                charging: true,
+                max_supported_hz: 8000,
+            }),
+            8000
+        );
     }
 }

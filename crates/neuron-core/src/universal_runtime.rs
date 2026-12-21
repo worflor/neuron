@@ -525,6 +525,55 @@ impl UniversalRuntime {
         }
         report
     }
+
+    /// Immediately blank every attached lighting sink to `[0, 0, 0]` (for OS sleep, lock-screen,
+    /// or shutdown hooks).
+    ///
+    /// Bypasses per-sink backoff and WCAG flash-hold state so sleeping hardware is never left lit
+    /// overnight, while still honoring active workplace lighting policy.
+    pub fn blackout_all_sinks(&mut self) -> PaintReport {
+        let mut report = PaintReport::default();
+        let policy = crate::ambient_workplace::active_workplace_policy_arc();
+        if !policy.allow_lighting {
+            return report;
+        }
+        if self.sink_cache.len() < self.sinks.len() {
+            self.sink_cache.resize_with(self.sinks.len(), || None);
+        }
+        let black_src = [[0u8, 0, 0]];
+        for (sink, slot) in self.sinks.iter_mut().zip(self.sink_cache.iter_mut()) {
+            let geom_ref = sink.geometry_ref();
+            let plan = ResamplePlan::compile(1, 1, &geom_ref);
+            plan.apply(&black_src, &mut self.scratch_pixels);
+            if self.scratch_pixels.is_empty() {
+                self.scratch_pixels.push([0, 0, 0]);
+            }
+            if let Some(cached) = slot.as_mut() {
+                cached.backoff_until = None;
+                cached.a11y_guard = crate::open_desk::AccessibilityLightingGuard::default();
+            }
+            let razer_controlled = slot.as_ref().is_some_and(|c| c.razer_controlled);
+            let mut rc = razer_controlled;
+            match sink.push_resampled_cached(
+                &self.scratch_pixels,
+                &mut self.scratch_rgb,
+                &mut rc,
+                &policy,
+            ) {
+                Ok(()) => {
+                    if let Some(cached) = slot.as_mut() {
+                        cached.razer_controlled = rc;
+                        cached.consecutive_failures = 0;
+                    }
+                    report.succeeded += 1;
+                }
+                Err(e) => {
+                    report.failed.push((sink.label().to_string(), e.to_string()));
+                }
+            }
+        }
+        report
+    }
 }
 
 #[cfg(test)]
@@ -590,6 +639,14 @@ mod tests {
         // Verify Launchpad X received 64-pad SysEx frame
         let lp_pkts = lp_captured.lock().map(|g| g.len()).unwrap_or(0);
         assert_eq!(lp_pkts, 1);
+
+        // Sleep/lock blackout must zero every attached sink cleanly
+        let b_rep = rt.blackout_all_sinks();
+        assert_eq!(b_rep.succeeded, 3);
+        assert!(b_rep.failed.is_empty());
+        let (n3, _) = wled_rx.recv_from(&mut buf)?;
+        assert_eq!(n3, 10 + 12);
+        assert_eq!(&buf[10..22], &[0u8; 12]);
         Ok(())
     }
 }
