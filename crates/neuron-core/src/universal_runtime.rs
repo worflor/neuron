@@ -323,11 +323,11 @@ impl DeskLightingSink {
             }
             Self::Lifx { backend, socket } => {
                 let rgb = mean_rgb(pixels);
-                backend.send_rgb(socket, rgb, 0)
+                backend.send_rgb_with_policy(socket, rgb, 0, policy)
             }
             Self::Govee { backend, socket } => {
                 let rgb = mean_rgb(pixels);
-                backend.send_rgb(socket, rgb)
+                backend.send_rgb_with_policy(socket, rgb, policy)
             }
             Self::NzxtHue2(nzxt) => nzxt.push_rgb_frame_with_policy(pixels, policy),
         }
@@ -568,7 +568,6 @@ impl UniversalRuntime {
             self.sink_cache.resize_with(self.sinks.len(), || None);
         }
         let start = std::time::Instant::now();
-        let black_src = [[0u8, 0, 0]];
         for (sink, slot) in self.sinks.iter_mut().zip(self.sink_cache.iter_mut()) {
             if preserve_safety_beacons && matches!(sink, DeskLightingSink::StatusBeacon(_)) {
                 report.preserved += 1;
@@ -578,15 +577,17 @@ impl UniversalRuntime {
                 report.skipped_budget.push(sink.label().to_string());
                 continue;
             }
-            let geom_ref = sink.geometry_ref();
-            let plan = ResamplePlan::compile(1, 1, &geom_ref);
-            plan.apply(&black_src, &mut self.scratch_pixels);
-            if self.scratch_pixels.is_empty() {
-                self.scratch_pixels.push([0, 0, 0]);
-            }
+            let count = match sink.geometry_ref().as_ref() {
+                ZoneGeometry::Single => 1,
+                ZoneGeometry::Linear { count } => usize::from(*count).max(1),
+                ZoneGeometry::Matrix { rows, cols } => {
+                    (usize::from(*rows) * usize::from(*cols)).max(1)
+                }
+                ZoneGeometry::Spatial3D { positions_um, .. } => positions_um.len().max(1),
+            };
+            self.scratch_pixels.clear();
+            self.scratch_pixels.resize(count, [0, 0, 0]);
             let razer_controlled = slot.as_ref().is_some_and(|c| c.razer_controlled);
-            // Invalidate cached state so post-resume frames re-establish cleanly.
-            *slot = None;
             let mut rc = razer_controlled;
             match sink.push_resampled_cached(
                 &self.scratch_pixels,
@@ -595,6 +596,8 @@ impl UniversalRuntime {
                 &policy,
             ) {
                 Ok(()) => {
+                    // Invalidate cached state only after confirmed blackout so resume repaints cleanly.
+                    *slot = None;
                     report.confirmed += 1;
                 }
                 Err(e) => {

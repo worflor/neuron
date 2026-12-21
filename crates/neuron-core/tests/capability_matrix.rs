@@ -113,8 +113,8 @@ fn capability_coverage_matrix_invariants_hold() {
 fn round2_shared_hid_framing_and_steelseries_zero_prefix() {
     let win_unnumbered = frame_hid_write(0, &[0xA1, 0xB2, 0xC3, 0xD4], 5, true);
     assert_eq!(win_unnumbered, vec![0x00, 0xA1, 0xB2, 0xC3, 0xD4]);
-    let linux_unnumbered = frame_hid_write(0, &[0xA1, 0xB2, 0xC3, 0xD4], 4, false);
-    assert_eq!(linux_unnumbered, vec![0xA1, 0xB2, 0xC3, 0xD4]);
+    let macos_iokit_unnumbered = frame_hid_write(0, &[0xA1, 0xB2, 0xC3, 0xD4], 4, false);
+    assert_eq!(macos_iokit_unnumbered, vec![0xA1, 0xB2, 0xC3, 0xD4]);
     assert_eq!(strip_leading_zero_report_id(&[0x00, 0xD2, 0x95]), &[0xD2, 0x95]);
 
     let batt = parse_steelseries_aerox_battery(&[0x00, 0xD2, 0x80 | 11]).expect("0x00-prefixed");

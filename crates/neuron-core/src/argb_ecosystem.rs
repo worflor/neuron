@@ -145,21 +145,15 @@ impl NzxtHue2Backend {
         }
         let mut frames = [[0u8; 64]; 3];
         let count = encode_nzxt_hue2_direct_frames_into(self.channel_idx, pixels, &mut frames);
+        let needs_zero_prefix = crate::transport::hid_schema::prefix_zero_for_unnumbered_platform()
+            && self.transport.output_report_len(0x22).is_none()
+            && self.transport.output_report_len(0x00).is_none_or(|n| n >= 65);
         for pkt in &frames[..count] {
-            #[cfg(windows)]
-            {
-                let needs_zero_prefix = self.transport.output_report_len(0x22).is_none()
-                    && self.transport.output_report_len(0x00).is_none_or(|n| n >= 65);
-                if needs_zero_prefix {
-                    let mut win_pkt = [0u8; 65];
-                    win_pkt[1..65].copy_from_slice(pkt);
-                    self.transport.write_output(&win_pkt)?;
-                } else {
-                    self.transport.write_output(pkt)?;
-                }
-            }
-            #[cfg(not(windows))]
-            {
+            if needs_zero_prefix {
+                let mut framed = [0u8; 65];
+                framed[1..65].copy_from_slice(pkt);
+                self.transport.write_output(&framed)?;
+            } else {
                 self.transport.write_output(pkt)?;
             }
         }
@@ -385,10 +379,15 @@ pub const fn build_corsair_node_led_commit() -> [u8; 64] {
 /// Decode a 16-byte Commander Pro temperature (`0x11`), voltage (`0x12`), or fan RPM (`0x21`) reply.
 #[must_use]
 pub fn decode_corsair_commander_u16_be(reply: &[u8]) -> Option<u16> {
-    if reply.len() < 3 || reply[0] != 0x00 {
+    let payload = if reply.len() >= 4 && reply[0] == 0x00 && reply[1] == 0x00 {
+        &reply[1..]
+    } else {
+        reply
+    };
+    if payload.len() < 3 || payload[0] != 0x00 {
         return None;
     }
-    Some(u16::from_be_bytes([reply[1], reply[2]]))
+    Some(u16::from_be_bytes([payload[1], payload[2]]))
 }
 
 #[cfg(test)]

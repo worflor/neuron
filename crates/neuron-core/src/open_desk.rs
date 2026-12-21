@@ -420,8 +420,9 @@ impl PollingRateController {
             snap_polling_rate_hz(self.policy.game_hz.min(cap))
         } else {
             let desk = snap_polling_rate_hz(self.policy.desktop_hz.min(cap));
+            let exceeds_cap = self.last_applied_hz.is_some_and(|prev| prev > cap);
             let stepping_down = self.last_applied_hz.is_some_and(|prev| prev > desk);
-            if stepping_down && self.step_down_dwell_ms > 0 {
+            if !exceeds_cap && stepping_down && self.step_down_dwell_ms > 0 {
                 let since = *self.pending_step_down_since_ms.get_or_insert(now_ms);
                 if now_ms.saturating_sub(since) < self.step_down_dwell_ms {
                     return None;

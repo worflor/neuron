@@ -473,6 +473,17 @@ pub struct PolicyDenial {
     pub vid: Option<u16>,
 }
 
+impl core::fmt::Display for PolicyDenial {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.vid {
+            Some(v) => write!(f, "workplace policy denied {} (vid={v:#06x}): {}", self.boundary, self.reason),
+            None => write!(f, "workplace policy denied {}: {}", self.boundary, self.reason),
+        }
+    }
+}
+
+impl std::error::Error for PolicyDenial {}
+
 /// Offline, Intune/GPO-friendly administrator policy for managed workplace deployments.
 ///
 /// Managed IT locations (read-only, root/SYSTEM-owned):
@@ -1075,9 +1086,10 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
         );
     }
     let is_trusted_sid = |sid: *mut core::ffi::c_void| -> bool {
-        unsafe {
-            IsWellKnownSid(sid, WIN_LOCAL_SYSTEM_SID) != 0
-                || IsWellKnownSid(sid, WIN_BUILTIN_ADMINISTRATORS_SID) != 0
+        !sid.is_null() && unsafe {
+            IsValidSid(sid) != 0
+                && (IsWellKnownSid(sid, WIN_LOCAL_SYSTEM_SID) != 0
+                    || IsWellKnownSid(sid, WIN_BUILTIN_ADMINISTRATORS_SID) != 0)
         }
     };
     let owner_ok = is_trusted_sid(owner_sid);
@@ -1102,6 +1114,10 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
                     break;
                 }
                 let header = unsafe { &*(ace_ptr.cast::<AceHeader>()) };
+                const INHERIT_ONLY_ACE: u8 = 0x08;
+                if (header.ace_flags & INHERIT_ONLY_ACE) != 0 {
+                    continue;
+                }
                 match header.ace_type {
                     ACCESS_ALLOWED_ACE_TYPE => {
                         let ace_size = usize::from(header.ace_size);
@@ -1281,7 +1297,7 @@ pub fn read_windows_hklm_workplace_policy() -> anyhow::Result<Option<WorkplacePo
     }
     let _guard = OwnedRegKey(hkey);
 
-    let read_dword = |name: &str| -> Option<u32> {
+    let read_dword = |name: &str| -> anyhow::Result<Option<u32>> {
         let wname = to_wide(name);
         let mut ty: u32 = 0;
         let mut val: u32 = 0;
@@ -1296,10 +1312,19 @@ pub fn read_windows_hklm_workplace_policy() -> anyhow::Result<Option<WorkplacePo
                 &mut len,
             )
         };
-        (r == ERROR_SUCCESS && ty == REG_DWORD && len == 4).then_some(val)
+        if r == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if r != ERROR_SUCCESS {
+            anyhow::bail!("HKLM policy value '{name}' could not be read (rc={r})");
+        }
+        if ty != REG_DWORD || len != 4 {
+            anyhow::bail!("HKLM policy value '{name}' must be REG_DWORD (ty={ty}, len={len})");
+        }
+        Ok(Some(val))
     };
 
-    let read_str = |name: &str| -> Option<String> {
+    let read_str = |name: &str| -> anyhow::Result<Option<String>> {
         let wname = to_wide(name);
         let mut ty: u32 = 0;
         let mut bytes: u32 = 0;
@@ -1313,11 +1338,17 @@ pub fn read_windows_hklm_workplace_policy() -> anyhow::Result<Option<WorkplacePo
                 &mut bytes,
             )
         };
-        if r0 != ERROR_SUCCESS
-            || (ty != REG_SZ && ty != REG_MULTI_SZ)
-            || u64::from(bytes) > MAX_POLICY_FILE_BYTES
-        {
-            return None;
+        if r0 == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if r0 != ERROR_SUCCESS {
+            anyhow::bail!("HKLM policy value '{name}' could not be queried (rc={r0})");
+        }
+        if ty != REG_SZ && ty != REG_MULTI_SZ {
+            anyhow::bail!("HKLM policy value '{name}' must be REG_SZ/REG_MULTI_SZ (ty={ty})");
+        }
+        if u64::from(bytes) > MAX_POLICY_FILE_BYTES {
+            anyhow::bail!("HKLM policy value '{name}' exceeds max size ({bytes} > {MAX_POLICY_FILE_BYTES})");
         }
         let mut req_bytes = bytes;
         let mut buf: Vec<u16> = Vec::new();
@@ -1325,7 +1356,7 @@ pub fn read_windows_hklm_workplace_policy() -> anyhow::Result<Option<WorkplacePo
         let mut ok = false;
         for _ in 0..2 {
             if u64::from(req_bytes) > MAX_POLICY_FILE_BYTES {
-                return None;
+                anyhow::bail!("HKLM policy value '{name}' exceeds max size");
             }
             let units = (req_bytes as usize).div_ceil(2);
             buf.resize(units, 0);
@@ -1348,10 +1379,10 @@ pub fn read_windows_hklm_workplace_policy() -> anyhow::Result<Option<WorkplacePo
                 req_bytes = len;
                 continue;
             }
-            return None;
+            anyhow::bail!("HKLM policy value '{name}' read failed (rc={r1})");
         }
         if !ok || (len % 2) != 0 {
-            return None;
+            anyhow::bail!("HKLM policy value '{name}' returned invalid UTF-16 byte length ({len})");
         }
         let valid_units = (len as usize) / 2;
         let slice = &buf[..valid_units.min(buf.len())];
@@ -1361,15 +1392,15 @@ pub fn read_windows_hklm_workplace_policy() -> anyhow::Result<Option<WorkplacePo
                 .filter(|seg| !seg.is_empty())
                 .map(String::from_utf16_lossy)
                 .collect();
-            Some(parts.join(","))
+            Ok(Some(parts.join(",")))
         } else {
             let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-            Some(String::from_utf16_lossy(&slice[..end]))
+            Ok(Some(String::from_utf16_lossy(&slice[..end])))
         }
     };
 
     let mut any_set = false;
-    let mut policy = match read_str("preset").as_deref() {
+    let mut policy = match read_str("preset")?.as_deref() {
         None => WorkplacePolicy::default(),
         Some("default") => {
             any_set = true;
@@ -1381,26 +1412,25 @@ pub fn read_windows_hklm_workplace_policy() -> anyhow::Result<Option<WorkplacePo
         }
         Some(other) => anyhow::bail!("unknown HKLM workplace policy preset '{other}'"),
     };
-    if let Some(v) = read_dword("allow_script_macros") {
+    if let Some(v) = read_dword("allow_script_macros")? {
         policy.allow_script_macros = v != 0;
         any_set = true;
     }
-    if let Some(v) = read_dword("allow_hardware_writes") {
+    if let Some(v) = read_dword("allow_hardware_writes")? {
         policy.allow_hardware_writes = v != 0;
         any_set = true;
     }
-    if let Some(v) = read_dword("allow_lighting") {
+    if let Some(v) = read_dword("allow_lighting")? {
         policy.allow_lighting = v != 0;
         any_set = true;
     }
-    if let Some(v) = read_dword("require_signed_bundles") {
+    if let Some(v) = read_dword("require_signed_bundles")? {
         policy.require_signed_bundles = v != 0;
         any_set = true;
     }
-    if let Some(raw_vids) = read_str("vid_allowlist") {
+    if let Some(raw_vids) = read_str("vid_allowlist")? {
         any_set = true;
-        policy.vid_policy = parse_vid_allowlist(&raw_vids)
-            .unwrap_or_else(|_| VidPolicy::AllowList(Vec::new()));
+        policy.vid_policy = parse_vid_allowlist(&raw_vids)?;
     }
     Ok(any_set.then_some(policy))
 }

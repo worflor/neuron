@@ -691,6 +691,10 @@ impl LinuxI2cDdcTransport {
         if !file.metadata()?.file_type().is_char_device() {
             anyhow::bail!("DDC/CI path '{}' is not a character device", path.display());
         }
+        const I2C_RETRIES: libc::c_ulong = 0x0701;
+        const I2C_TIMEOUT: libc::c_ulong = 0x0702;
+        let _ = unsafe { libc::ioctl(file.as_raw_fd(), I2C_TIMEOUT as _, 20 as libc::c_ulong) }; // 200 ms kernel timeout
+        let _ = unsafe { libc::ioctl(file.as_raw_fd(), I2C_RETRIES as _, 2 as libc::c_ulong) };
         loop {
             // SAFETY: `file` is a valid open `/dev/i2c-*` char fd and `I2C_SLAVE` takes a 7-bit address.
             let rc = unsafe {
@@ -954,11 +958,28 @@ impl DdcMonitorBackend {
         let Some(first) = profile.slots.first() else {
             return Ok(None);
         };
-        let probe_vcp = first.vcp_code;
-        let next = match self.transport.get_vcp(probe_vcp) {
-            Ok(reply) => profile.next_after(probe_vcp, reply.current),
-            Err(_) => Some(first),
-        };
+        let mut matched_next = None;
+        let mut probed_vcps = [0u8; 8];
+        let mut probed_count = 0usize;
+        for slot in &profile.slots {
+            if probed_vcps[..probed_count].contains(&slot.vcp_code) {
+                continue;
+            }
+            if probed_count < probed_vcps.len() {
+                probed_vcps[probed_count] = slot.vcp_code;
+                probed_count += 1;
+            }
+            if let Ok(reply) = self.transport.get_vcp(slot.vcp_code) {
+                let exact = profile.slots.iter().any(|s| {
+                    s.vcp_code == slot.vcp_code && (s.value & 0xFF) == (reply.current & 0xFF)
+                });
+                if exact {
+                    matched_next = profile.next_after(slot.vcp_code, reply.current);
+                    break;
+                }
+            }
+        }
+        let next = matched_next.or(Some(first));
         let Some(slot) = next else {
             return Ok(None);
         };

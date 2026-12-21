@@ -445,38 +445,48 @@ impl MqttClient {
     }
 
     fn read_packet_raw(&mut self) -> Result<MqttPacket> {
-        let deadline = std::time::Instant::now() + self.io_timeout.max(std::time::Duration::from_millis(50));
-        let apply_deadline = |stream: &TcpStream| -> Result<()> {
-            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+        let start = std::time::Instant::now();
+        let budget = self.io_timeout.max(std::time::Duration::from_millis(50));
+        let deadline = start + budget;
+        self.stream.set_read_timeout(Some(budget))?;
+        let mut last_timeout_update = start;
+        let mut apply_deadline = |stream: &TcpStream| -> Result<()> {
+            let now = std::time::Instant::now();
+            let Some(rem) = deadline.checked_duration_since(now) else {
                 bail!("mqtt packet read exceeded wall-clock deadline");
             };
-            stream.set_read_timeout(Some(rem.max(std::time::Duration::from_millis(1))))?;
+            if now.saturating_duration_since(last_timeout_update) >= std::time::Duration::from_millis(15) {
+                stream.set_read_timeout(Some(rem.max(std::time::Duration::from_millis(1))))?;
+                last_timeout_update = now;
+            }
             Ok(())
         };
-        apply_deadline(&self.stream)?;
         let mut fixed = [0u8; 1];
         self.stream.read_exact(&mut fixed)?;
 
-        let mut var_bytes = Vec::with_capacity(4);
+        let mut var_buf = [0u8; 4];
+        let mut var_len = 0usize;
         loop {
             apply_deadline(&self.stream)?;
             let mut b = [0u8; 1];
             self.stream.read_exact(&mut b)?;
-            var_bytes.push(b[0]);
+            var_buf[var_len] = b[0];
+            var_len += 1;
             if (b[0] & 0x80) == 0 {
                 break;
             }
-            if var_bytes.len() >= 4 {
+            if var_len >= 4 {
                 bail!("malformed mqtt remaining length (>4 bytes)");
             }
         }
-        let (rem_len, _) = decode_varint(&var_bytes)?;
+        let var_bytes = &var_buf[..var_len];
+        let (rem_len, _) = decode_varint(var_bytes)?;
         if rem_len > MAX_MQTT_PACKET_BYTES {
             bail!("mqtt packet length {rem_len} exceeds cap");
         }
-        let mut full = Vec::with_capacity(1 + var_bytes.len() + rem_len);
+        let mut full = Vec::with_capacity(1 + var_len + rem_len);
         full.push(fixed[0]);
-        full.extend_from_slice(&var_bytes);
+        full.extend_from_slice(var_bytes);
         let body_start = full.len();
         full.resize(body_start + rem_len, 0);
         let mut read_pos = 0usize;

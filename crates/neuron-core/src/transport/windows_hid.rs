@@ -1473,7 +1473,14 @@ unsafe fn query_container_id(set: HDEVINFO, node: &SP_DEVINFO_DATA) -> Option<St
     let bytes = query_dev_property(set, node, &DEVPKEY_Device_ContainerId, DEVPROP_TYPE_GUID)?;
     // Reject NULL_GUID {00000000-0000-0000-0000-000000000000}
     if bytes.len() == 16 && bytes.iter().any(|&b| b != 0) {
-        Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+        Some({
+            use core::fmt::Write as _;
+            let mut s = String::with_capacity(bytes.len() * 2);
+            for b in bytes {
+                let _ = write!(s, "{b:02x}");
+            }
+            s
+        })
     } else {
         None
     }

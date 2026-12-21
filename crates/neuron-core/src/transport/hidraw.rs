@@ -686,9 +686,10 @@ impl Transport for HidRaw {
             anyhow::bail!("HIDIOCSFEATURE buffer length {} exceeds 14-bit ioctl size limit", buf.len());
         }
         let req = feature_ioctl(HIDIOCSFEATURE_NR, buf.len());
-        let ret = retry_eintr(|| unsafe { libc::ioctl(self.fd, req as _, buf.as_ptr()) } as isize);
-        if let Err(err) = ret {
-            return Err(device_err("HIDIOCSFEATURE", &err));
+        let sent = retry_eintr(|| unsafe { libc::ioctl(self.fd, req as _, buf.as_ptr()) } as isize)
+            .map_err(|err| device_err("HIDIOCSFEATURE", &err))?;
+        if (sent as usize) != buf.len() {
+            bail!("HIDIOCSFEATURE short write: sent {sent} of {} bytes", buf.len());
         }
         Ok(())
     }
