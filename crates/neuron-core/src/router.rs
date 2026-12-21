@@ -87,6 +87,10 @@ pub enum DescriptorProbeHint {
     HidBraille,
     /// Logitech / Saitek Pro Flight Panel (`0x06A3:0x0D67`/`0x0D06`/`0x0D05`).
     FlightPanel,
+    /// P.I. Engineering X-keys programmable keypad (`VID 0x05F3`).
+    XKeys,
+    /// USB-IF HID POS Barcode / QR Scanner (`Usage Page 0x8C`, `Usage 0x02`).
+    PosScanner,
     /// CH57x / WCH budget programmable macro pads (`VID 0x1189` / `0x514C`, `0xFF00` Report ID `0x03`).
     Ch57xMacroPad,
     /// Compx 17-byte `0x08` wireless gaming mice (`VID 0x3554`/`0x3710`/`0x373B`, `0xFF02:0x0002`).
@@ -127,6 +131,8 @@ impl DescriptorProbeHint {
             Self::HidDigitizer => 27,
             Self::HidBraille => 27,
             Self::FlightPanel => 35,
+            Self::XKeys => 37,
+            Self::PosScanner => 29,
             Self::GenericHid => 10,
         }
     }
@@ -278,6 +284,14 @@ pub fn classify_descriptor(
         if has_braille {
             hints.push(DescriptorProbeHint::HidBraille);
         }
+
+        let has_pos_scanner = m.fields.values().flatten().any(|f| {
+            f.top_usage == (crate::hid_pos_scanner::PAGE_POS_SCANNER, crate::hid_pos_scanner::USAGE_POS_BARCODE_SCANNER)
+                || f.usage_page == crate::hid_pos_scanner::PAGE_POS_SCANNER
+        });
+        if has_pos_scanner {
+            hints.push(DescriptorProbeHint::PosScanner);
+        }
     }
 
     if vid == VID_RAZER && feature_len == RAZER_FEATURE_LEN {
@@ -368,6 +382,12 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         && !hints.contains(&DescriptorProbeHint::CorsairBragi)
     {
         hints.push(DescriptorProbeHint::CorsairBragi);
+    }
+
+    if crate::xkeys::XKeysModelInfo::from_vid_pid(vid, pid).is_some()
+        && !hints.contains(&DescriptorProbeHint::XKeys)
+    {
+        hints.push(DescriptorProbeHint::XKeys);
     }
 
     if crate::flight_panels::FlightPanelModel::from_vid_pid(vid, pid).is_some()
@@ -476,6 +496,11 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         && candidate.usage == crate::corp_desk::USAGE_BRAILLE_DISPLAY
     {
         hints.push(DescriptorProbeHint::HidBraille);
+    }
+    if candidate.usage_page == crate::hid_pos_scanner::PAGE_POS_SCANNER
+        && candidate.usage == crate::hid_pos_scanner::USAGE_POS_BARCODE_SCANNER
+    {
+        hints.push(DescriptorProbeHint::PosScanner);
     }
     if hints.is_empty() {
         hints.push(DescriptorProbeHint::GenericHid);

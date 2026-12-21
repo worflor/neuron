@@ -105,6 +105,9 @@ const SUPPORTED_FAMILIES: &[ProtocolFamilyRow] = &[
     ProtocolFamilyRow { id: "shelly-rpc", transport: "LAN HTTP (:80 JSON-RPC)", coverage: "Shelly Gen2/3/4 smart plugs & relays: wattage/temp telemetry & relay control" },
     ProtocolFamilyRow { id: "pulse8-cec", transport: "USB-CDC 38400 (0x2548:0x1002)", coverage: "Pulse-Eight HDMI-CEC bridge: conference-room TV remote input, wake & standby" },
     ProtocolFamilyRow { id: "hid-braille", transport: "USB HID (Page 0x41)", coverage: "Refreshable Braille displays (ISO/TR 11548-1 8-dot) & Perkins chorded input" },
+    ProtocolFamilyRow { id: "xkeys", transport: "USB HID (0x05F3, 36B out)", coverage: "P.I. Engineering X-keys XK-4/12/16/24/24M-RGB/60/80 & X-blox RGBx2 keypads" },
+    ProtocolFamilyRow { id: "hid-pos-scanner", transport: "USB HID (Page 0x8C/0x02)", coverage: "Non-keyboard-wedge POS barcode & QR scanners (55B USB-IF & 64B Honeywell/Youjie)" },
+    ProtocolFamilyRow { id: "workplace-ambient", transport: "Policy + Mute/Presence Spine", coverage: "Split mic-mute vs Teams/social presence lighting resolver & offline IT WorkplacePolicy" },
 ];
 
 pub fn run(action: UniversalCmd) -> Result<()> {

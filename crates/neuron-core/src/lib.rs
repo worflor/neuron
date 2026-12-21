@@ -167,5 +167,8 @@ pub mod corp_desk;
 pub mod flight_panels;
 pub mod sim_telemetry;
 pub mod visca;
+pub mod ambient_workplace;
+pub mod hid_pos_scanner;
+pub mod xkeys;
 pub mod osc;
 pub mod zone_resample;
