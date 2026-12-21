@@ -75,6 +75,10 @@ const CAPABILITY_MATRIX: &[CapabilityEvidenceRow] = &[
     CapabilityEvidenceRow { protocol: "mcu_surface", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
     CapabilityEvidenceRow { protocol: "mqtt", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
     CapabilityEvidenceRow { protocol: "osc", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "co2mini", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "blackmagic_speed_editor", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "nzxt_hue2", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: true, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "hyperx_wireless", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false },
 ];
 
 #[test]

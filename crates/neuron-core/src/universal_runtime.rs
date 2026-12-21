@@ -62,6 +62,8 @@ pub enum DeskLightingSink {
         backend: crate::lan_lights::GoveeLanBackend,
         socket: UdpSocket,
     },
+    /// NZXT Hue 2 / Smart Device V2 / Kraken 2024 Elite direct RAM-only GRB ARGB channel.
+    NzxtHue2(crate::argb_ecosystem::NzxtHue2Backend),
 }
 
 impl DeskLightingSink {
@@ -87,6 +89,9 @@ impl DeskLightingSink {
             Self::ElgatoLight(_) | Self::Lifx { .. } | Self::Govee { .. } => {
                 Cow::Owned(ZoneGeometry::Single)
             }
+            Self::NzxtHue2(b) => Cow::Owned(ZoneGeometry::Linear {
+                count: b.led_count,
+            }),
         }
     }
 
@@ -108,6 +113,7 @@ impl DeskLightingSink {
             Self::ElgatoLight(e) => &e.name,
             Self::Lifx { backend, .. } => &backend.name,
             Self::Govee { backend, .. } => &backend.name,
+            Self::NzxtHue2(b) => &b.name,
         }
     }
 
@@ -204,6 +210,7 @@ impl DeskLightingSink {
                 let rgb = mean_rgb(pixels);
                 backend.send_rgb(socket, rgb)
             }
+            Self::NzxtHue2(nzxt) => nzxt.push_rgb_frame(pixels),
         }
     }
 }
