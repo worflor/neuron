@@ -7342,6 +7342,7 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
     let st = app.global::<State>();
     // pending state — never show the PREVIOUS board's numbers against the new board's name.
     st.set_idle_readout("…".into());
+    st.set_lod_level(-1);
     st.set_lod_readout("…".into());
     let (pid, unit, dialect) = {
         let s = sh.borrow();
@@ -7378,7 +7379,8 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
                     // the worker never produced a snapshot — leave the readouts honest instead of
                     // stuck on "…", but still resume lighting (that half doesn't need the snapshot).
                     st.set_idle_readout("\u{2014}".into());
-                    st.set_lod_readout("\u{2014}".into());
+                    st.set_lod_level(-1);
+                    st.set_lod_readout(unread_lod_readout(pid, &unit).into());
                     if resume_lighting && LIGHTING_READY.load(std::sync::atomic::Ordering::Acquire) {
                         load_lighting_into_state(&app, sh);
                         let _ = apply_current_lighting(&app, sh);
@@ -7425,7 +7427,8 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
                     st.set_lod_readout(lod_level_label(i32::from(lvl)).into());
                 } else {
                     st.set_lod_async(false);
-                    st.set_lod_readout("\u{2014}".into());
+                    st.set_lod_level(-1);
+                    st.set_lod_readout(unread_lod_readout(pid, &unit).into());
                 }
                 // FIRMWARE GAME MODE (the KEY GUARD's device-side sibling) — seed the toggle from the
                 // same sweep's device truth. `None` (a mouse / unreadable board) leaves it off.
@@ -8221,6 +8224,24 @@ fn lod_level_label(level: i32) -> &'static str {
     }
 }
 
+/// Honest readout when a live LOD getter did not answer: never misreport `low`, and surface any
+/// saved feel-intent alongside the em-dash so restart diagnostics stay transparent.
+fn format_unread_lod_readout(saved: Option<neuron::feel_intent::LodIntent>) -> String {
+    match saved {
+        Some(neuron::feel_intent::LodIntent::Symmetric { level }) => {
+            format!("\u{2014} (saved: {})", lod_level_label(i32::from(level)))
+        }
+        Some(neuron::feel_intent::LodIntent::Asymmetric { lift, landing }) => {
+            format!("\u{2014} (saved: lift {lift} / land {landing})")
+        }
+        None => "\u{2014}".into(),
+    }
+}
+
+fn unread_lod_readout(pid: u16, unit: &str) -> String {
+    format_unread_lod_readout(neuron::feel_intent::get_unit(pid, unit).and_then(|i| i.lod))
+}
+
 /// Whether a Razer product-id takes the EXTENDED `HyperPolling` (>1000Hz, 0x00/0x40) path. RE finding
 /// (OpenRazer): `OpenRazer` routes the Naga V2 Pro's stock links (0x00A7 wired / 0x00A8 dongle / 0x00A9
 /// BT) to the LEGACY path, capped at 1000Hz — so 2000–8000Hz cannot work there. Only the separate
@@ -8283,6 +8304,7 @@ fn apply_lod_readout(app: &AppWindow, readout: runtime::LodReadout) {
             st.set_lod_readout(lod_level_label(lvl).into());
         }
         runtime::LodReadout::Unread => {
+            st.set_lod_level(-1);
             st.set_lod_readout("\u{2014}".into());
         }
     }
