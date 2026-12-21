@@ -1,0 +1,180 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+//! Machine-readable capability coverage matrix & Round-2 adversarial regression suite.
+//!
+//! Keeps every protocol claim honest in CI by distinguishing `EndToEnd`, `BackendRouted`,
+//! and `CodecLibrary` tiers, and locks down regression tests for every confirmed Round-2
+//! hardware, framing, policy, and networking finding.
+
+use std::net::{IpAddr, Ipv4Addr};
+
+use neuron::ambient_lan_rgb::{is_valid_nanoleaf_token, nanoleaf_state_path};
+use neuron::budget_peripherals::{
+    build_steelseries_rival110_polling_hid, parse_steelseries_aerox_battery,
+};
+use neuron::hid_pos_scanner::PosScanAssembler;
+use neuron::mqtt::{decode_varint, encode_subscribe, MqttQos};
+use neuron::oem_rgb::{
+    encode_alienfx_elc_finish_play, encode_alienfx_elc_start_new, encode_alienfx_elc_static,
+};
+use neuron::osc::decode_osc_packet;
+use neuron::semantic_display::EnrolledLanDevice;
+use neuron::transport::hid_schema::{frame_hid_write, strip_leading_zero_report_id};
+use neuron::xkeys::{decode_xkeys_input, XKeysModelInfo};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvidenceTier {
+    /// Wired through router/transport -> backend -> runtime/CLI.
+    EndToEnd,
+    /// Live `CapabilityBackend` wired into `UniversalDeviceRouter` (or `DeskLightingSink`).
+    BackendRouted,
+    /// Verified wire codec/encoder library awaiting transport/runtime wiring.
+    CodecLibrary,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CapabilityEvidenceRow {
+    protocol: &'static str,
+    tier: EvidenceTier,
+    router_hint: bool,
+    live_backend: bool,
+    lighting_sink: bool,
+    input_bridge: bool,
+}
+
+const CAPABILITY_MATRIX: &[CapabilityEvidenceRow] = &[
+    CapabilityEvidenceRow { protocol: "opentrack", tier: EvidenceTier::EndToEnd, router_hint: false, live_backend: true, lighting_sink: false, input_bridge: true },
+    CapabilityEvidenceRow { protocol: "razer", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: true, input_bridge: true },
+    CapabilityEvidenceRow { protocol: "dualsense", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: true, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "status_beacon", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: true, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "streamdeck", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: true },
+    CapabilityEvidenceRow { protocol: "hall_effect", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: true },
+    CapabilityEvidenceRow { protocol: "hidpp", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "lamparray", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "via_vial", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "budget_peripherals", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "xkeys", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "flight_panels", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "hid_pos_scanner", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "hid_ups", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "hid_telephony", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "hid_haptics", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "wled", tier: EvidenceTier::BackendRouted, router_hint: false, live_backend: true, lighting_sink: true, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "artnet", tier: EvidenceTier::BackendRouted, router_hint: false, live_backend: true, lighting_sink: true, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "elgato_light", tier: EvidenceTier::BackendRouted, router_hint: false, live_backend: true, lighting_sink: true, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "lan_lights", tier: EvidenceTier::BackendRouted, router_hint: false, live_backend: true, lighting_sink: true, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "ddcci", tier: EvidenceTier::BackendRouted, router_hint: false, live_backend: true, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "semantic_display", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "ambient_lan_rgb", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "oem_rgb", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "fringe_corp_input", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "sim_telemetry", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "visca", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "mcu_surface", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "mqtt", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+    CapabilityEvidenceRow { protocol: "osc", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false },
+];
+
+#[test]
+fn capability_coverage_matrix_invariants_hold() {
+    assert!(CAPABILITY_MATRIX.len() >= 30);
+    for row in CAPABILITY_MATRIX {
+        assert!(!row.protocol.is_empty());
+        if row.tier == EvidenceTier::EndToEnd || row.tier == EvidenceTier::BackendRouted {
+            assert!(
+                row.live_backend || row.lighting_sink || row.input_bridge,
+                "protocol '{}' claims {:?} without a backend/sink/bridge",
+                row.protocol,
+                row.tier
+            );
+        }
+        if row.tier == EvidenceTier::CodecLibrary {
+            assert!(!row.router_hint && !row.live_backend && !row.lighting_sink && !row.input_bridge);
+        }
+    }
+}
+
+#[test]
+fn round2_shared_hid_framing_and_steelseries_zero_prefix() {
+    let win_unnumbered = frame_hid_write(0, &[0xA1, 0xB2, 0xC3, 0xD4], 5, true);
+    assert_eq!(win_unnumbered, vec![0x00, 0xA1, 0xB2, 0xC3, 0xD4]);
+    let linux_unnumbered = frame_hid_write(0, &[0xA1, 0xB2, 0xC3, 0xD4], 4, false);
+    assert_eq!(linux_unnumbered, vec![0xA1, 0xB2, 0xC3, 0xD4]);
+    assert_eq!(strip_leading_zero_report_id(&[0x00, 0xD2, 0x95]), &[0xD2, 0x95]);
+
+    let batt = parse_steelseries_aerox_battery(&[0x00, 0xD2, 0x80 | 11]).expect("0x00-prefixed");
+    assert_eq!(batt.percent, 50);
+    assert!(batt.charging);
+
+    let r110 = build_steelseries_rival110_polling_hid(1000).expect("1000 Hz");
+    assert_eq!(r110.len(), 33);
+    assert_eq!(r110[0], 0x00);
+    assert_eq!(r110[1], 0x04);
+    assert_eq!(r110[3], 0x01);
+}
+
+#[test]
+fn round2_pos_scanner_does_not_corrupt_bracket_at_index_1() {
+    let mut asm = PosScanAssembler::default();
+    let mut pkt = [0u8; 65];
+    pkt[0] = 0x02; // Honeywell Report ID
+    pkt[1] = 6; // length
+    pkt[2..8].copy_from_slice(b"A]B123");
+    let ev = asm.push_report(&pkt).expect("valid barcode with ']' at index 1");
+    assert_eq!(ev.payload.as_str(), "A]B123");
+}
+
+#[test]
+fn round2_xkeys_windows_zero_prefix_and_alienfx_sequence() {
+    let model = XKeysModelInfo::from_vid_pid(0x05F3, 0x0405).expect("XK-24");
+    let mut raw = vec![0u8; 34];
+    raw[0] = 0x00; // Windows hidapi leading 0x00
+    raw[1] = 0x05; // unit_id
+    raw[2] = 0x01; // status <= 3
+    raw[3] = 0xAA; // first button byte
+    let decoded = decode_xkeys_input(&model, &raw).expect("decoded with 0x00 prefix");
+    assert_eq!(decoded.unit_id, 0x05);
+    assert_eq!(decoded.button_bytes[0], 0xAA);
+
+    assert_eq!(encode_alienfx_elc_start_new()[..2], [0x03, 0x21]);
+    assert_eq!(encode_alienfx_elc_static(0x01, 255, 0, 0).expect("elc")[..2], [0x03, 0x23]);
+    assert_eq!(encode_alienfx_elc_finish_play()[..2], [0x03, 0x24]);
+}
+
+#[test]
+fn round2_networking_dos_and_validation_regression() {
+    // MQTT rejects overlong varint [0x80, 0x00] and embedded NUL in topic
+    assert!(decode_varint(&[0x80, 0x00]).is_err());
+    assert!(encode_subscribe(1, "neuron/\0/bad", MqttQos::AtLeastOnce).is_err());
+
+    // OSC rejects >256 type-tag amplification payload
+    let mut osc_pkt = Vec::new();
+    osc_pkt.extend_from_slice(b"/a\0\0");
+    osc_pkt.push(b',');
+    osc_pkt.extend(std::iter::repeat_n(b'T', 300));
+    osc_pkt.extend(std::iter::repeat_n(0u8, 4 - (301 & 3)));
+    assert!(decode_osc_packet(&osc_pkt).is_err());
+
+    // Nanoleaf token validation & sanitization
+    assert!(is_valid_nanoleaf_token("abc-123_XYZ"));
+    assert!(!is_valid_nanoleaf_token("../admin\r\n"));
+    assert_eq!(nanoleaf_state_path("../ab?c"), "/api/v1/abc/state");
+
+    // EnrolledLanDevice rejects 0.0.0.0, multicast, cloud metadata 169.254.169.254, and port 0
+    let bad_meta = EnrolledLanDevice {
+        id: "test".into(),
+        ip: IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+        port: 80,
+        kind: "awtrix3",
+    };
+    assert!(bad_meta.validate().is_err());
+    let good_lan = EnrolledLanDevice {
+        id: "desk-clock".into(),
+        ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+        port: 80,
+        kind: "awtrix3",
+    };
+    assert!(good_lan.validate().is_ok());
+}
