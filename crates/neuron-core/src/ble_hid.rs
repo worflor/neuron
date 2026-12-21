@@ -251,10 +251,35 @@ fn normalize_serial(raw: &str) -> Option<String> {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.bytes().all(|b| b == b'0' || b == b'f')
+    let compact: String = lower
+        .chars()
+        .filter(|&c| c != '-' && c != '_' && c != ':' && !c.is_whitespace())
+        .collect();
+    if compact.len() < 4 {
+        return None;
+    }
+    let first = compact.as_bytes()[0];
+    if compact.bytes().all(|b| b == first || b == b'0' || b == b'f')
         || matches!(
             lower.as_str(),
-            "none" | "null" | "unknown" | "default" | "n/a" | "12345678" | "0123456789" | "1234567890"
+            "none"
+                | "null"
+                | "n/a"
+                | "na"
+                | "default"
+                | "default string"
+                | "unknown"
+                | "invalid"
+                | "placeholder"
+                | "not specified"
+                | "not applicable"
+                | "to be filled by o.e.m."
+                | "to be filled"
+                | "12345678"
+                | "123456789"
+                | "0123456789"
+                | "1234567890"
+                | "9876543210"
         )
     {
         return None;
@@ -297,7 +322,9 @@ pub fn read_power_supply_battery(dir: &Path) -> Option<BatteryInfo> {
     let voltage_mv = std::fs::read_to_string(dir.join("voltage_now"))
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
-        .map(|uv| (uv / 1000).min(u32::from(u16::MAX)) as u16);
+        .map(|uv| uv / 1000)
+        .filter(|&mv| (500..=6000).contains(&mv))
+        .map(|mv| mv as u16);
     Some(BatteryInfo {
         percent: pct,
         charging,
@@ -399,9 +426,10 @@ pub fn find_power_supply_battery_for_uniq(
     if needle.is_empty() {
         return None;
     }
-    let needle_nocolon = needle.replace(':', "");
-    let entries = std::fs::read_dir(power_supply_root).ok()?;
-    for entry in entries.flatten() {
+    let needle_nocolon = needle.replace([':', '-'], "");
+    let mut entries: Vec<_> = std::fs::read_dir(power_supply_root).ok()?.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
         let fname = entry.file_name();
         let Some(name) = fname.to_str() else {
             continue;
@@ -412,7 +440,7 @@ pub fn find_power_supply_battery_for_uniq(
                 .strip_prefix("hid-")
                 .and_then(|s| s.split("-battery").next())
                 .unwrap_or("");
-            if mid == needle || mid.replace(':', "") == needle_nocolon {
+            if mid == needle || mid.replace([':', '-'], "") == needle_nocolon {
                 if let Some(info) = read_power_supply_battery(&entry.path()) {
                     return Some(info);
                 }
@@ -421,7 +449,7 @@ pub fn find_power_supply_battery_for_uniq(
             if let Ok(sn) = std::fs::read_to_string(entry.path().join("serial_number")) {
                 let sn_norm = sn.trim().to_ascii_lowercase();
                 if !sn_norm.is_empty()
-                    && (sn_norm == needle || sn_norm.replace(':', "") == needle_nocolon)
+                    && (sn_norm == needle || sn_norm.replace([':', '-'], "") == needle_nocolon)
                 {
                     if let Some(info) = read_power_supply_battery(&entry.path()) {
                         return Some(info);
@@ -453,10 +481,27 @@ pub fn parse_windows_bthle_instance_id(instance_id: &str) -> Option<(u8, u16, u1
     }
     let vid_pos = upper.find("DEV_VID&")?;
     let vid_hex = upper.get(vid_pos + 8..vid_pos + 14)?;
+    if !vid_hex.is_ascii() {
+        return None;
+    }
+    if let Some(&b) = upper.as_bytes().get(vid_pos + 14) {
+        if !matches!(b, b'_' | b'&' | b'\\' | b'#') {
+            return None;
+        }
+    }
     let source = u8::from_str_radix(&vid_hex[0..2], 16).ok()?;
     let vid = u16::from_str_radix(&vid_hex[2..6], 16).ok()?;
-    let pid_pos = upper.find("_PID&")?;
-    let pid_hex = upper.get(pid_pos + 5..pid_pos + 9)?;
+    let rest = upper.get(vid_pos + 14..)?;
+    let pid_pos = rest.find("_PID&")?;
+    let pid_hex = rest.get(pid_pos + 5..pid_pos + 9)?;
+    if !pid_hex.is_ascii() {
+        return None;
+    }
+    if let Some(&b) = rest.as_bytes().get(pid_pos + 9) {
+        if !matches!(b, b'_' | b'&' | b'\\' | b'#') {
+            return None;
+        }
+    }
     let pid = u16::from_str_radix(pid_hex, 16).ok()?;
     Some((source, vid, pid))
 }

@@ -1737,3 +1737,148 @@ fn universal_session_reconciles_unplug_promotion_replug_and_standby_battery_refr
     assert_eq!(d6.removed, vec!["serial:sn-tri-mode"]);
     assert!(session.is_empty());
 }
+
+// ── Red-Team Regression Suite (P0/P1 Exploit Killers) ────────────────────────────────────────
+
+#[test]
+fn red_team_regression_killers_utf8_rollover_haptics_scaling_and_standby_dedup() {
+    use neuron::ble_hid::{parse_windows_bthle_instance_id, TransportLink, TransportLinkKind};
+    use neuron::haptics_universal::{HapticsCommand, SimpleHapticsController};
+    use neuron::router::{CandidateEndpoint, DescriptorProbeHint, UniversalDeviceRouter, UniversalSession};
+    use neuron::transport::hid_schema::{CompiledReportMap, HidEvent, HidStateTracker};
+
+    // 1. P1 UTF-8 slice panic killer in parse_windows_bthle_instance_id
+    assert_eq!(
+        parse_windows_bthle_instance_id("BTHLEDEVICE\\DEV_VID&0\u{00E9}1234_PID&0001"),
+        None
+    );
+    assert_eq!(
+        parse_windows_bthle_instance_id("BTHLEDEVICE\\_PID&9999_DEV_VID&02046DFFFF_PID&0001"),
+        None
+    );
+
+    // 2. P1 6KRO ErrorRollOver (0x01) must NOT release held keys or emit key 0x01
+    const KBD_6KRO: &[u8] = &[
+        0x05, 0x01, 0x09, 0x06, 0xA1, 0x01,
+        0x05, 0x07, 0x19, 0x00, 0x29, 0xFF, 0x15, 0x00, 0x26, 0xFF, 0x00,
+        0x75, 0x08, 0x95, 0x06, 0x81, 0x00,
+        0xC0,
+    ];
+    let kbd_map = CompiledReportMap::from_descriptor(KBD_6KRO);
+    let mut tracker = HidStateTracker::default();
+    let ev1 = tracker.process_report(&kbd_map, &[0x04, 0x05, 0, 0, 0, 0]); // A, B pressed
+    assert_eq!(ev1.len(), 2);
+    // 7th key causes ErrorRollOver [0x01; 6] -> MUST emit ZERO events (preserve held A, B!)
+    let ev_ro = tracker.process_report(&kbd_map, &[0x01, 0x01, 0x01, 0x01, 0x01, 0x01]);
+    assert!(ev_ro.is_empty(), "ErrorRollOver must not release held keys or emit 0x01: {ev_ro:?}");
+    // Release B -> only B released, A still held
+    let ev2 = tracker.process_report(&kbd_map, &[0x04, 0, 0, 0, 0, 0]);
+    assert_eq!(ev2, vec![HidEvent::Button { page: 0x07, usage: 0x05, pressed: false }]);
+
+    // 3. P1 Haptics intensity scaling into 0..=255 + out-of-range ordinal rejection
+    const HAPTICS_255: &[u8] = &[
+        0x05, 0x0E, 0x09, 0x01, 0xA1, 0x01,
+        0x15, 0x01, 0x25, 0x05, 0x75, 0x08, 0x95, 0x01, 0x09, 0x21, 0x91, 0x02, // ManualTrigger 1..=5
+        0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x01, 0x09, 0x23, 0x91, 0x02, // Intensity 0..=255
+        0xC0,
+    ];
+    let hmap = CompiledReportMap::from_descriptor(HAPTICS_255);
+    let hctrl = SimpleHapticsController::discover(&hmap, None).expect("haptics");
+    assert_eq!(hctrl.encode_trigger(HapticsCommand::one_shot(3, 100)), Some(vec![3, 255]));
+    assert_eq!(hctrl.encode_trigger(HapticsCommand::one_shot(99, 50)), None);
+
+    // 4. P1 Sibling Windows TLCs must NOT pollute standby_links + late control TLC triggers upgrade
+    let mk = |up, u, fl| CandidateEndpoint {
+        link: TransportLink {
+            kind: TransportLinkKind::WiredUsb,
+            os_unit_key: "win-container:cafe".into(),
+            vid: 0x1532,
+            pid: 0x00B7,
+            serial: None,
+            bt_mac: None,
+            pnp_id: None,
+            os_battery: None,
+        },
+        name: None,
+        report_map: None,
+        usage_page: up,
+        usage: u,
+        input_len: 8,
+        output_len: 0,
+        feature_len: fl,
+    };
+    let mouse = mk(0x01, 0x02, 0);
+    let kbd = mk(0x01, 0x06, 0);
+    let razer_ctrl = mk(0xFF00, 0x02, 91);
+    let routed = UniversalDeviceRouter::route(&[mouse.clone(), kbd.clone(), razer_ctrl.clone()], |_, _| None);
+    assert_eq!(routed.len(), 1);
+    assert!(
+        routed[0].unit.standby_links.is_empty(),
+        "sibling TLCs sharing os_unit_key must NOT pollute standby_links!"
+    );
+
+    let mut sess = UniversalSession::default();
+    let _ = sess.reconcile(&[mouse.clone()], |_, _| None);
+    assert_eq!(sess.hints("os:win-container:cafe"), Some(&[DescriptorProbeHint::GenericHid][..]));
+    let _ = sess.reconcile(&[mouse, razer_ctrl], |_, _| None);
+    assert!(
+        sess.hints("os:win-container:cafe")
+            .unwrap()
+            .contains(&DescriptorProbeHint::Razer),
+        "late-arriving sibling control TLC must upgrade hints out of GenericHid"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn red_team_p0_linux_usb_serial_never_climbs_onto_root_hub_pci_address() {
+    use neuron::transport::enumerate_candidates_in;
+
+    const MOUSE_DESC: &[u8] = &[
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,
+        0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01,
+        0x75, 0x01, 0x95, 0x03, 0x81, 0x02, 0x75, 0x05, 0x95, 0x01, 0x81, 0x03,
+        0xC0,
+    ];
+
+    let root = std::env::temp_dir().join(format!("neuron_roothub_p0_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let hidraw_root = root.join("class/hidraw");
+    let ps_root = root.join("class/power_supply");
+
+    // Parent xHCI root hub has serial="0000:00:14.0" and product="xHCI Host Controller"
+    let hub = root.join("devices/pci0000:00/0000:00:14.0/usb1");
+    std::fs::create_dir_all(&hub).unwrap();
+    std::fs::write(hub.join("serial"), "0000:00:14.0\n").unwrap();
+    std::fs::write(hub.join("product"), "xHCI Host Controller\n").unwrap();
+    std::fs::write(hub.join("uevent"), "DEVTYPE=usb_device\n").unwrap();
+
+    // Child serial-less mouse under usb1/1-2 (NO serial file!)
+    let dev = hub.join("1-2");
+    let hr = dev.join("1-2:1.0/0003:1234:5678.0001/hidraw/hidraw0");
+    std::fs::create_dir_all(hr.join("device")).unwrap();
+    std::fs::write(dev.join("uevent"), "DEVTYPE=usb_device\n").unwrap();
+    std::fs::write(dev.join("idVendor"), "1234\n").unwrap();
+    std::fs::write(
+        hr.join("device/uevent"),
+        "HID_ID=0003:00001234:00005678\nHID_NAME=Serial-less Mouse\nHID_UNIQ=\n",
+    )
+    .unwrap();
+    std::fs::write(hr.join("device/report_descriptor"), MOUSE_DESC).unwrap();
+
+    std::fs::create_dir_all(&hidraw_root).unwrap();
+    std::os::unix::fs::symlink(&hr, hidraw_root.join("hidraw0")).unwrap();
+
+    let cands = enumerate_candidates_in(&hidraw_root, &ps_root).expect("enumerate");
+    assert_eq!(cands.len(), 1);
+    assert_eq!(
+        cands[0].link.serial, None,
+        "MUST NOT steal parent xHCI root hub PCI address as mouse serial!"
+    );
+    assert_eq!(
+        cands[0].name.as_deref(),
+        Some("Serial-less Mouse"),
+        "MUST NOT steal parent xHCI Host Controller product name!"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

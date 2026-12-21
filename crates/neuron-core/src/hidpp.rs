@@ -1373,12 +1373,28 @@ pub fn enumerate_features(t: &dyn Transport, index: u8) -> Option<FeatureTable> 
         flags: 0,
         version: 0,
     });
-    for slot in 1..=count {
-        let Ok(rep) = call(t, index, set_idx, FN_FEATURE_SET_ID, &[slot]) else {
-            continue;
+    let capped = count.min(0xFE); // 0xFF is reserved for HID++ 2.0 error sentinel
+    let mut consecutive_timeouts = 0u8;
+    for slot in 1..=capped {
+        let rep = match call(t, index, set_idx, FN_FEATURE_SET_ID, &[slot]) {
+            Ok(r) => {
+                consecutive_timeouts = 0;
+                r
+            }
+            Err(None) => {
+                consecutive_timeouts += 1;
+                if consecutive_timeouts >= 4 {
+                    break;
+                }
+                continue;
+            }
+            Err(Some(_)) => {
+                consecutive_timeouts = 0;
+                continue;
+            }
         };
         let id = be16(rep[4], rep[5]);
-        if id == 0 {
+        if id == 0 || entries.iter().any(|e| e.id == id) {
             continue;
         }
         entries.push(FeatureEntry {
@@ -1543,7 +1559,7 @@ pub fn write_dpi(
     dpi_x: u16,
     dpi_y: u16,
 ) -> Result<DpiReading> {
-    if dpi_x == 0 || dpi_y == 0 {
+    if dpi_x == 0 || dpi_y == 0 || dpi_x == u16::MAX || dpi_y == u16::MAX {
         bail!("DPI must be non-zero");
     }
     if let Some(fidx) = table.index_of(FEATURE_EXTENDED_DPI) {
@@ -1902,6 +1918,14 @@ pub fn write_smartshift(
     auto_disengage: Option<u8>,
     tunable_torque: Option<u8>,
 ) -> Result<()> {
+    if auto_disengage == Some(0) {
+        bail!("SmartShift auto_disengage must be 1..=255 (0 is the wire 'keep' sentinel)");
+    }
+    if let Some(tq) = tunable_torque {
+        if !(1..=100).contains(&tq) {
+            bail!("SmartShift tunable_torque must be 1..=100 (got {tq})");
+        }
+    }
     if let Some(fidx) = table.index_of(FEATURE_SMARTSHIFT_ENHANCED) {
         let mode_byte = match wheel_mode {
             Some(m) => m as u8,
@@ -1909,18 +1933,20 @@ pub fn write_smartshift(
                 .map_or(0, |s| s.wheel_mode as u8),
             None => 0,
         };
-        let torque = tunable_torque.map_or(0, |v| v.clamp(1, 100));
         call(
             t,
             index,
             fidx,
             0x02,
-            &[mode_byte, auto_disengage.unwrap_or(0), torque],
+            &[mode_byte, auto_disengage.unwrap_or(0), tunable_torque.unwrap_or(0)],
         )
         .map_err(|e| refused("setRatchetControlMode(0x2111)", e))?;
         return Ok(());
     }
     if let Some(fidx) = table.index_of(FEATURE_SMARTSHIFT) {
+        if tunable_torque.is_some() {
+            bail!("SmartShift (0x2110) does not support tunable_torque (requires 0x2111)");
+        }
         let mode_byte = wheel_mode.map_or(0, |m| m as u8);
         call(
             t,
@@ -2137,7 +2163,7 @@ pub fn read_hosts_info(
                 while raw.last() == Some(&0) {
                     raw.pop();
                 }
-                let s = String::from_utf8_lossy(&raw).trim().to_string();
+                let s: String = String::from_utf8_lossy(&raw).chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string();
                 (!s.is_empty()).then_some(s)
             } else {
                 None
@@ -2189,7 +2215,9 @@ pub fn change_host(
     let fidx = table
         .index_of(FEATURE_CHANGE_HOST)
         .ok_or_else(|| anyhow::anyhow!("device does not expose ChangeHost (0x1814)"))?;
-    let frame = [REPORT_ID_SHORT, index, fidx, (0x01 << 4) | SW_ID, host, 0, 0];
+    let wire = t.wire_lock();
+    let _wire = wire.as_ref().map(|w| w.acquire());
+    let frame = build_long(index, fidx, 0x01, &[host]);
     t.write_output(&frame)?;
     Ok(())
 }

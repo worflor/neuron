@@ -912,6 +912,9 @@ pub struct VialInfo {
 /// Send a Vial `0xFE` subcommand (which overwrites `msg[0..]` directly without echoing `0xFE`)
 /// and read one 32-byte reply frame, rejecting `UNHANDLED` (`0xFF`) echoes.
 fn ask_vial_raw(t: &dyn Transport, subcmd: u8, args: &[u8]) -> Option<[u8; DATA_LEN]> {
+    if args.len() > DATA_LEN - 2 {
+        return None;
+    }
     let wire = t.wire_lock();
     let _wire = wire.as_ref().map(|w| w.acquire());
     let mut payload = Vec::with_capacity(1 + args.len());
@@ -940,7 +943,7 @@ fn ask_vial_raw(t: &dyn Transport, subcmd: u8, args: &[u8]) -> Option<[u8; DATA_
         // `[0xFF, subcmd, args.., 0, 0, ...]` — prevents false rejection of legitimate 32B LZMA
         // definition chunks whose payload happens to begin with `[0xFF, 0x02]`.
         let arg_end = (2 + args.len()).min(DATA_LEN);
-        let is_unhandled_echo = data[0] == UNHANDLED
+        let is_unhandled_echo = (data[0] == UNHANDLED || data[0] == CMD_VIAL)
             && data[1] == subcmd
             && data[2..arg_end] == args[..arg_end - 2]
             && data[arg_end..].iter().all(|&b| b == 0);
@@ -1070,6 +1073,9 @@ pub struct VialDynamicCounts {
 /// Query dynamic Vial feature entry counts (`0xFE/0x0D/0x00`).
 pub fn vial_get_dynamic_counts(t: &dyn Transport) -> Option<VialDynamicCounts> {
     let r = ask_vial_raw(t, VIAL_DYNAMIC_ENTRY_OP, &[VIAL_DYNAMIC_GET_COUNTS])?;
+    if r[0..4].iter().all(|&b| b == 0xFF) {
+        return None;
+    }
     Some(VialDynamicCounts {
         tap_dance: r[0],
         combo: r[1],

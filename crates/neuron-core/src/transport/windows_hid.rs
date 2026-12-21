@@ -1195,6 +1195,8 @@ pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
                     .is_some_and(is_windows_bluetooth_hid_path);
             let kind = if is_bt {
                 TransportLinkKind::Bluetooth
+            } else if info.vid == 0x046D && crate::hidpp::is_receiver_pid(info.pid) {
+                TransportLinkKind::ProprietaryDongle
             } else {
                 TransportLinkKind::WiredUsb
             };

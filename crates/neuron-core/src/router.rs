@@ -164,7 +164,7 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
     }
     if vid == VID_LOGITECH
         && candidate.usage_page == 0xFF00
-        && (candidate.output_len == 20 || (64..=256).contains(&candidate.output_len))
+        && (matches!(candidate.output_len, 7 | 20) || (64..=256).contains(&candidate.output_len))
         && matches!(candidate.input_len, 7 | 20 | 64)
     {
         hints.push(DescriptorProbeHint::Hidpp20);
@@ -337,7 +337,11 @@ impl CapabilityBackend for RazerBackend {
     }
 
     fn write_polling_hz(&self, hz: u16) -> Result<u16> {
-        let actual = capability::set_polling_hz(&self.0, u32::from(hz))?;
+        let actual = if self.0.def.has_command("polling2") {
+            capability::set_polling_hz_hires(&self.0, u32::from(hz))?
+        } else {
+            capability::set_polling_hz(&self.0, u32::from(hz))?
+        };
         Ok(u16::try_from(actual).unwrap_or(hz))
     }
 }
@@ -445,9 +449,21 @@ impl UniversalDeviceRouter {
     where
         F: Fn(&CandidateEndpoint, &[DescriptorProbeHint]) -> Option<Box<dyn CapabilityBackend>>,
     {
-        let links: Vec<TransportLink> = candidates.iter().map(|c| c.link.clone()).collect();
-        let resolved = PhysicalUnitResolver::resolve(&links);
         let by_key = index_best_candidates(candidates);
+        let links: Vec<TransportLink> = by_key
+            .iter()
+            .map(|(&(kind_u8, unit_key), best)| {
+                let mut link = best.link.clone();
+                if link.os_battery.is_none() {
+                    link.os_battery = candidates
+                        .iter()
+                        .filter(|c| c.link.kind as u8 == kind_u8 && c.link.os_unit_key == unit_key)
+                        .find_map(|c| c.link.os_battery);
+                }
+                link
+            })
+            .collect();
+        let resolved = PhysicalUnitResolver::resolve(&links);
 
         let mut out = Vec::with_capacity(resolved.len());
         for unit in resolved {
@@ -519,7 +535,7 @@ impl UniversalDeviceRouter {
                 return Some(Box::new(b));
             }
         }
-        if hints.contains(&DescriptorProbeHint::Hidpp20) {
+        if hints.contains(&DescriptorProbeHint::Hidpp20) && !hidpp::is_receiver_pid(candidate.link.pid) {
             if let Some(features) = hidpp::enumerate_features(transport.as_ref(), 0xFF) {
                 return Some(Box::new(OwnedHidppBackend {
                     transport,
@@ -609,12 +625,24 @@ impl UniversalSession {
     where
         F: Fn(&CandidateEndpoint, &[DescriptorProbeHint]) -> Option<Box<dyn CapabilityBackend>>,
     {
-        let links: Vec<TransportLink> = candidates.iter().map(|c| c.link.clone()).collect();
+        let by_key = index_best_candidates(candidates);
+        let links: Vec<TransportLink> = by_key
+            .iter()
+            .map(|(&(kind_u8, unit_key), best)| {
+                let mut link = best.link.clone();
+                if link.os_battery.is_none() {
+                    link.os_battery = candidates
+                        .iter()
+                        .filter(|c| c.link.kind as u8 == kind_u8 && c.link.os_unit_key == unit_key)
+                        .find_map(|c| c.link.os_battery);
+                }
+                link
+            })
+            .collect();
         let resolved: BTreeMap<String, ResolvedUnit> = PhysicalUnitResolver::resolve(&links)
             .into_iter()
             .map(|u| (u.canonical_key.clone(), u))
             .collect();
-        let by_key = index_best_candidates(candidates);
 
         let mut diff = SessionDiff::default();
 
@@ -637,23 +665,25 @@ impl UniversalSession {
                 .copied();
 
             if let Some(existing) = self.entries.get_mut(&key) {
-                let same_active = existing.unit.active_link.kind == unit.active_link.kind
-                    && existing.unit.active_link.os_unit_key == unit.active_link.os_unit_key;
-                if same_active {
-                    existing.unit = unit;
-                    continue;
-                }
-                diff.promoted.push(PromotedDevice {
-                    canonical_key: key.clone(),
-                    previous_kind: existing.unit.active_link.kind,
-                    previous_os_unit_key: existing.unit.active_link.os_unit_key.clone(),
-                    active_kind: unit.active_link.kind,
-                    active_os_unit_key: unit.active_link.os_unit_key.clone(),
-                });
                 let hints = match active_candidate {
                     Some(c) => classify_candidate(c),
                     None => vec![DescriptorProbeHint::GenericHid],
                 };
+                let same_active = existing.unit.active_link.kind == unit.active_link.kind
+                    && existing.unit.active_link.os_unit_key == unit.active_link.os_unit_key;
+                if same_active && existing.hints == hints {
+                    existing.unit = unit;
+                    continue;
+                }
+                if !same_active {
+                    diff.promoted.push(PromotedDevice {
+                        canonical_key: key.clone(),
+                        previous_kind: existing.unit.active_link.kind,
+                        previous_os_unit_key: existing.unit.active_link.os_unit_key.clone(),
+                        active_kind: unit.active_link.kind,
+                        active_os_unit_key: unit.active_link.os_unit_key.clone(),
+                    });
+                }
                 let raw_backend = active_candidate
                     .and_then(|c| open_backend(c, &hints))
                     .unwrap_or_else(|| {

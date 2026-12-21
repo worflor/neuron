@@ -220,32 +220,40 @@ fn current_dev_node(path: &DevicePath) -> Result<String> {
 /// only on a `usb_device`, never on a `usb_interface` or a `hid` bus device, so the first hit while
 /// walking up IS the physical USB device's own string, whatever the exact nesting depth). Bounded
 /// so a Bluetooth device (no such ancestor) or an unexpected layout can't walk indefinitely.
-fn usb_product_string(canonical_hidraw_path: &Path) -> Option<String> {
+/// Locate the immediate owning USB device directory for a `hidraw` sysfs node, stopping at the
+/// FIRST `DEVTYPE=usb_device` (or `idVendor` / `product` sibling) ancestor so we NEVER climb past
+/// the peripheral onto a parent USB hub or xHCI root hub (whose `serial` is the PCI bus address!).
+fn find_usb_device_dir(canonical_hidraw_path: &Path) -> Option<std::path::PathBuf> {
     let mut dir = canonical_hidraw_path.to_path_buf();
-    for _ in 0..8 {
+    for _ in 0..6 {
         dir = dir.parent()?.to_path_buf();
-        if let Ok(s) = std::fs::read_to_string(dir.join("product")) {
-            let s = s.trim();
-            if !s.is_empty() {
-                return Some(s.to_string());
-            }
+        let is_usb_dev_uevent = std::fs::read_to_string(dir.join("uevent"))
+            .ok()
+            .is_some_and(|u| u.lines().any(|l| l.trim() == "DEVTYPE=usb_device"));
+        if is_usb_dev_uevent || dir.join("idVendor").exists() || dir.join("bDeviceClass").exists() {
+            return Some(dir);
+        }
+        // Synthetic test trees without `uevent`/`idVendor`: stop at the first ancestor that
+        // carries `product` (never walk past it into a grandparent hub!).
+        if dir.join("product").exists() {
+            return Some(dir);
         }
     }
     None
 }
 
+fn usb_product_string(canonical_hidraw_path: &Path) -> Option<String> {
+    let dev_dir = find_usb_device_dir(canonical_hidraw_path)?;
+    let s = std::fs::read_to_string(dev_dir.join("product")).ok()?;
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
 fn usb_serial_string(canonical_hidraw_path: &Path) -> Option<String> {
-    let mut dir = canonical_hidraw_path.to_path_buf();
-    for _ in 0..8 {
-        dir = dir.parent()?.to_path_buf();
-        if let Ok(s) = std::fs::read_to_string(dir.join("serial")) {
-            let s = s.trim();
-            if !s.is_empty() {
-                return Some(s.to_string());
-            }
-        }
-    }
-    None
+    let dev_dir = find_usb_device_dir(canonical_hidraw_path)?;
+    let s = std::fs::read_to_string(dev_dir.join("serial")).ok()?;
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_string())
 }
 
 /// Enumerate every present `/dev/hidrawN` interface, emitting one [`HidDeviceInfo`] per top-level
@@ -381,7 +389,7 @@ pub fn enumerate_candidates_in(
         let parsed_caps = hid_descriptor::parse(&desc_bytes);
         let best_cap = parsed_caps
             .iter()
-            .max_by_key(|c| (c.usage_page >= 0xFF00 || c.usage_page == 0x59, c.feature_len, c.output_len));
+            .max_by_key(|c| (c.usage_page >= 0xFF00 || matches!(c.usage_page, 0x59 | 0x0E | 0x0F), c.feature_len, c.output_len));
         let (usage_page, usage, input_len, output_len, feature_len) = match best_cap {
             Some(c) => (c.usage_page, c.usage, c.input_len, c.output_len, c.feature_len),
             None => (0, 0, 0, 0, 0),
@@ -390,7 +398,7 @@ pub fn enumerate_candidates_in(
 
         out.push(CandidateEndpoint {
             link: TransportLink {
-                kind: uevent.bus.to_transport_kind(),
+                kind: if uevent.bus == HidBusType::Usb && uevent.vid == 0x046D && crate::hidpp::is_receiver_pid(uevent.pid) { crate::ble_hid::TransportLinkKind::ProprietaryDongle } else { uevent.bus.to_transport_kind() },
                 os_unit_key: canonical_str,
                 vid: uevent.vid,
                 pid: uevent.pid,
