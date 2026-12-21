@@ -1072,6 +1072,8 @@ impl WyvrnPump {
             let mut last_rumble_active = false;
             let mut last_wideband_active = false;
             let mut liveness_ticks: u32 = 0;
+            let mut wb_devs = neuron::haptics::wideband_devices();
+            let mut pads = neuron::haptics::devices();
 
             while !stop_flag.load(Ordering::Relaxed) {
                 let now = Instant::now();
@@ -1080,9 +1082,11 @@ impl WyvrnPump {
                     adapter.handle_wire_line(&rec, &mut host, now);
                 }
 
-                // Detect crashed games (~1 Hz) so lighting & haptics never stick after a crash.
+                // Detect crashed games and refresh haptic device lists at ~1 Hz.
                 liveness_ticks = liveness_ticks.wrapping_add(1);
-                if liveness_ticks % 30 == 0 {
+                if liveness_ticks.is_multiple_of(30) {
+                    wb_devs = neuron::haptics::wideband_devices();
+                    pads = neuron::haptics::devices();
                     if let Some(pid) = adapter.active_pid() {
                         if !process_alive(pid) {
                             adapter.unload_game(&mut host);
@@ -1094,8 +1098,6 @@ impl WyvrnPump {
                 wyvrn_active.store(is_active, Ordering::Relaxed);
                 if is_active {
                     adapter.tick(&mut host, now);
-
-                    let wb_devs = neuron::haptics::wideband_devices();
                     if !wb_devs.is_empty() {
                         let head = adapter.sample_haptics(HapticTarget::Head, now);
                         let intent = neuron::haptics::TactileIntent {
@@ -1128,7 +1130,6 @@ impl WyvrnPump {
                         last_wideband_active = false;
                     }
 
-                    let pads = neuron::haptics::devices();
                     if !pads.is_empty() {
                         let body = adapter.sample_body_haptics(now);
                         let intent = neuron::haptics::TactileIntent {
@@ -1167,15 +1168,15 @@ impl WyvrnPump {
                     // Game unloaded or crashed — reset gamut state and zero all motors.
                     if last_wideband_active {
                         wb_gamut.reset();
-                        for dev in neuron::haptics::wideband_devices() {
-                            let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+                        for dev in &wb_devs {
+                            let _ = neuron::haptics::set_wideband(dev, neuron::haptics::WidebandHaptic::OFF);
                         }
                         last_wideband_active = false;
                     }
                     if last_rumble_active {
                         pad_gamut.reset();
-                        for pad in neuron::haptics::devices() {
-                            let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
+                        for pad in &pads {
+                            let _ = neuron::haptics::set(pad, neuron::haptics::Rumble::OFF);
                         }
                         last_rumble_active = false;
                     }

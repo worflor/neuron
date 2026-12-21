@@ -2124,11 +2124,34 @@ impl HapticCatalog {
     }
 
     /// Default Windows `HapticFolders` install directories checked by Synapse/Interhaptics.
-    pub fn default_windows_dirs() -> [PathBuf; 2] {
-        [
-            PathBuf::from(r"C:\Program Files (x86)\Interhaptics\HapticFolders"),
-            PathBuf::from(r"C:\Program Files\Interhaptics\HapticFolders"),
-        ]
+    ///
+    /// Reads `ProgramFiles(x86)`, `ProgramFiles`, and `ProgramData` (falling back to the
+    /// standard `C:\` locations when unset) and deduplicates while preserving priority order.
+    #[must_use]
+    pub fn default_windows_dirs() -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = Vec::with_capacity(3);
+        let mut push_unique = |base: PathBuf| {
+            let candidate = base.join("Interhaptics").join("HapticFolders");
+            if !dirs.contains(&candidate) {
+                dirs.push(candidate);
+            }
+        };
+        if let Some(pf86) = std::env::var_os("ProgramFiles(x86)").filter(|v| !v.is_empty()) {
+            push_unique(PathBuf::from(pf86));
+        } else {
+            push_unique(PathBuf::from(r"C:\Program Files (x86)"));
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles").filter(|v| !v.is_empty()) {
+            push_unique(PathBuf::from(pf));
+        } else {
+            push_unique(PathBuf::from(r"C:\Program Files"));
+        }
+        if let Some(pd) = std::env::var_os("ProgramData").filter(|v| !v.is_empty()) {
+            push_unique(PathBuf::from(pd));
+        } else {
+            push_unique(PathBuf::from(r"C:\ProgramData"));
+        }
+        dirs
     }
 }
 

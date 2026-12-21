@@ -907,7 +907,7 @@ pub mod server {
     use super::{u32_at, u64_at, SECURITY_SDDL, OBJECTS, Origin, Kind, APP_REGISTRY, device_section, decode_device, fit_cells, DeviceClass, DeviceFrame, Effect, AppEntry, parse_app_registry, SessionTable, SESSION_TABLE, parse_session_table, rz_mutex_name, APP_REGISTRY_RECORD0, client_objects};
     use std::io;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, LocalFree, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
@@ -1513,8 +1513,11 @@ pub mod server {
 
     /// True if `pid` is a live process — the honest "this game is still running" check
     /// behind [`ShmServer::any_client_connected`]. Opens with the minimal query right
-    /// (works when elevated), reads the exit code, and treats `STILL_ACTIVE` as alive; a
-    /// PID that has exited or was never valid can't be opened and reads as not-alive.
+    /// (works when elevated), reads the exit code, and treats `STILL_ACTIVE` as alive.
+    /// Under kernel anti-cheat (EAC, Vanguard, BattlEye, Ricochet, ACE), `OpenProcess`
+    /// fails with `ERROR_ACCESS_DENIED` on a live protected game while a non-existent
+    /// PID fails with `ERROR_INVALID_PARAMETER`, so `ERROR_ACCESS_DENIED` is treated as
+    /// alive rather than spuriously unloading the game.
     pub fn process_alive(pid: u32) -> bool {
         const STILL_ACTIVE: u32 = 259;
         if pid == 0 {
@@ -1522,7 +1525,7 @@ pub mod server {
         }
         let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if h.is_null() {
-            return false;
+            return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
         }
         let mut code: u32 = 0;
         let ok = unsafe { GetExitCodeProcess(h, &raw mut code) };
@@ -2093,7 +2096,11 @@ pub mod server {
                         pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
                     let exe = String::from_utf16_lossy(&pe.szExeFile[..end]);
                     let registered = named_mutex_present(&rz_mutex_name(&exe));
-                    let module_loaded = registered && CHROMA_CLIENT_DLLS.iter().any(|dll| process_has_module(pid, dll));
+                    let module_loaded = registered
+                        && matches!(
+                            probe_chroma_modules(pid),
+                            ModuleProbe::Found | ModuleProbe::AccessDenied
+                        );
                     if client_identity_matches(registered, module_loaded) {
                         found = Some(pid);
                         break;
@@ -2108,12 +2115,25 @@ pub mod server {
         found
     }
 
-    /// Whether `pid` has a module named `dll_lower` (lowercase) loaded.
-    fn process_has_module(pid: u32, dll_lower: &str) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ModuleProbe {
+        Found,
+        Absent,
+        AccessDenied,
+    }
+
+    /// Check whether `pid` has any Chroma/WYVRN client DLL loaded in a single module snapshot.
+    /// Returns `AccessDenied` when a kernel anti-cheat blocks `TH32CS_SNAPMODULE` so callers
+    /// with an already-verified `Global\<exe>_rz` registration mutex don't falsely reject it.
+    fn probe_chroma_modules(pid: u32) -> ModuleProbe {
         let snap =
             unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
         if snap == INVALID_HANDLE_VALUE {
-            return false;
+            return if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+                ModuleProbe::AccessDenied
+            } else {
+                ModuleProbe::Absent
+            };
         }
         let mut me: MODULEENTRY32W = unsafe { std::mem::zeroed() };
         me.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
@@ -2122,7 +2142,7 @@ pub mod server {
             loop {
                 let end = me.szModule.iter().position(|&c| c == 0).unwrap_or(me.szModule.len());
                 let name = String::from_utf16_lossy(&me.szModule[..end]).to_lowercase();
-                if name == dll_lower {
+                if CHROMA_CLIENT_DLLS.iter().any(|&dll| name == dll) {
                     hit = true;
                     break;
                 }
@@ -2132,7 +2152,7 @@ pub mod server {
             }
         }
         unsafe { CloseHandle(snap) };
-        hit
+        if hit { ModuleProbe::Found } else { ModuleProbe::Absent }
     }
 
     // SAFETY: `ShmServer` shares its mapped views across threads (an `Arc<ShmServer>` backs the

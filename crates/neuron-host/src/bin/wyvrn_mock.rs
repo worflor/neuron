@@ -124,11 +124,26 @@ impl MockWyvrnSdk {
     }
 }
 
-fn build_demo_fixture_dir(tag: &str) -> Result<PathBuf, String> {
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn build_demo_fixture_dir(tag: &str) -> Result<TempDirGuard, String> {
     let base = std::env::temp_dir().join(format!("neuron-wyvrn-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
-    let game_dir = base.join("Marvel Rivals");
-    let gen_dir = base.join("GenericEvent");
+    let guard = TempDirGuard(base);
+    let game_dir = guard.path().join("Marvel Rivals");
+    let gen_dir = guard.path().join("GenericEvent");
     std::fs::create_dir_all(&game_dir).map_err(|e| format!("mkdir game_dir: {e}"))?;
     std::fs::create_dir_all(&gen_dir).map_err(|e| format!("mkdir gen_dir: {e}"))?;
 
@@ -371,7 +386,7 @@ fn build_demo_fixture_dir(tag: &str) -> Result<PathBuf, String> {
             .map_err(|e| format!("write {fname}: {e}"))?;
     }
 
-    Ok(base)
+    Ok(guard)
 }
 
 fn build_demo_kernel() -> Kernel {
@@ -388,7 +403,7 @@ fn build_demo_kernel() -> Kernel {
 
 fn run_demo() -> Result<(), String> {
     let fixture_dir = build_demo_fixture_dir("demo")?;
-    let catalog = HapticCatalog::load_from_dir(&fixture_dir)
+    let catalog = HapticCatalog::load_from_dir(fixture_dir.path())
         .map_err(|e| format!("load catalog: {e}"))?;
     let mut kernel = build_demo_kernel();
     let policy = Arc::new(PaintPolicy::opaque());
@@ -566,7 +581,6 @@ fn run_demo() -> Result<(), String> {
         return Err("active_game did not clear on UnInit".to_string());
     }
 
-    let _ = std::fs::remove_dir_all(&fixture_dir);
     println!(
         "wyvrn-mock demo PASS: AppInfoType=3592B, ring=3277608B, 7 .chroma types, \
          ColumnEnergy1D+DominantAccent, PaintPolicy lens, Thompson NFA precedence, \
@@ -582,7 +596,7 @@ fn run_demo() -> Result<(), String> {
 
 fn run_stress() -> Result<(), String> {
     let fixture_dir = build_demo_fixture_dir("stress")?;
-    let catalog = HapticCatalog::load_from_dir(&fixture_dir)
+    let catalog = HapticCatalog::load_from_dir(fixture_dir.path())
         .map_err(|e| format!("load catalog: {e}"))?;
     let mut kernel = build_demo_kernel();
     let mut adapter = WyvrnAdapter::new(catalog);
@@ -626,7 +640,6 @@ fn run_stress() -> Result<(), String> {
     for rec in reader.poll(&sdk.ring) {
         adapter.handle_wire_line(&rec, &mut kernel, now);
     }
-    let _ = std::fs::remove_dir_all(&fixture_dir);
     println!(
         "wyvrn-mock stress PASS: 1000 events across 10 ring wraps, processed={}, lapped={}, torn_dropped={}",
         adapter.event_count(),
