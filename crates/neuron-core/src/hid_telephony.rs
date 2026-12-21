@@ -201,6 +201,19 @@ impl HidTelephonyController {
         }
         Some(buf)
     }
+
+    /// Encode a [`TelephonyLedState`] Output report framed for Windows `hidapi` (always prepending
+    /// a `0x00` Report ID byte when the descriptor uses unnumbered `rid == 0` reports).
+    #[must_use]
+    pub fn encode_leds_hid(&self, state: TelephonyLedState) -> Option<Vec<u8>> {
+        let rid = self.led_report_id?;
+        let raw = self.encode_leds(state)?;
+        if rid == 0 {
+            Some(crate::transport::hid_schema::frame_hid_write(0, &raw, raw.len() + 1, true))
+        } else {
+            Some(raw)
+        }
+    }
 }
 
 
@@ -222,10 +235,24 @@ impl HidTelephonyBackend {
     }
 
     pub fn write_leds(&self, state: TelephonyLedState) -> anyhow::Result<()> {
-        if let Some(pkt) = self.controller.encode_leds(state) {
+        #[cfg(windows)]
+        let pkt = self.controller.encode_leds_hid(state);
+        #[cfg(not(windows))]
+        let pkt = self.controller.encode_leds(state);
+        if let Some(pkt) = pkt {
             self.transport.write_output(&pkt)?;
         }
         Ok(())
+    }
+
+    /// Read and decode one live HID Telephony input report (hook-switch, mute, flash, redial).
+    pub fn read_input(&self, timeout_ms: u32) -> anyhow::Result<Option<TelephonyInputState>> {
+        let mut buf = [0u8; 64];
+        let n = self.transport.read_input(&mut buf, timeout_ms)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        Ok(Some(self.controller.decode_input(&buf[..n])))
     }
 }
 

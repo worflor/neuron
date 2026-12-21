@@ -169,6 +169,36 @@ impl HidUpsParser {
             .filter(|f| f.kind == ReportKind::Feature)
             .map(|f| f.report_id)
     }
+
+    /// Distinct `(report_id, min_wire_len)` pairs across all Feature-report fields
+    /// (`remaining_capacity`, `charging`, `discharging`, `ac_present`, `voltage`) so APC/CyberPower/Eaton
+    /// UPS units that split battery status across multiple Feature Report IDs are queried completely.
+    #[must_use]
+    pub fn distinct_feature_reports(&self) -> Vec<(u8, usize)> {
+        let mut out: Vec<(u8, usize)> = Vec::new();
+        for f in [
+            self.remaining_capacity,
+            self.charging,
+            self.discharging,
+            self.ac_present,
+            self.voltage,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if f.kind != ReportKind::Feature {
+                continue;
+            }
+            let min_bytes = ((f.bit_offset as usize) + (f.bit_size as usize)).div_ceil(8);
+            let wire_len = min_bytes + usize::from(f.report_id != 0);
+            if let Some(existing) = out.iter_mut().find(|(rid, _)| *rid == f.report_id) {
+                existing.1 = existing.1.max(wire_len);
+            } else {
+                out.push((f.report_id, wire_len));
+            }
+        }
+        out
+    }
 }
 
 /// Edge-triggered UPS power state tracker (zero allocations).
@@ -243,12 +273,20 @@ impl CapabilityBackend for HidUpsBackend {
     }
 
     fn read_battery(&self) -> Option<BatteryInfo> {
-        let rid = self.parser.capacity_feature_report_id()?;
-        let mut buf = [0u8; 64];
-        buf[0] = rid;
-        let n = self.transport.get_feature(&mut buf).ok()?;
+        let reports = self.parser.distinct_feature_reports();
+        if reports.is_empty() {
+            return None;
+        }
         let mut snap = UpsSnapshot::default();
-        self.parser.apply_report(ReportKind::Feature, &buf[..n], &mut snap);
+        for (rid, min_len) in reports {
+            let mut buf = vec![0u8; min_len.clamp(2, 64)];
+            buf[0] = rid;
+            if let Ok(n) = self.transport.get_feature(&mut buf) {
+                if n > 0 {
+                    self.parser.apply_report(ReportKind::Feature, &buf[..n], &mut snap);
+                }
+            }
+        }
         let percent = snap.remaining_capacity_pct?;
         Some(BatteryInfo {
             percent,

@@ -403,6 +403,7 @@ pub const fn build_steelseries_aerox_battery_req(wireless: bool) -> [u8; 65] {
 /// bit 7 = charging, bits 0..6 = `1..=21` step (`(v - 1) * 5%`, with `0x7F` = 100%).
 #[must_use]
 pub fn parse_steelseries_aerox_battery(frame: &[u8]) -> Option<BatteryInfo> {
+    let frame = crate::transport::hid_schema::strip_leading_zero_report_id(frame);
     if frame.len() < 2 || (frame[0] != 0xD2 && frame[0] != 0x92) {
         return None;
     }
@@ -445,16 +446,52 @@ pub const fn build_steelseries_rival110_polling(hz: u16) -> Option<[u8; 32]> {
 }
 
 
+/// Build a 33-byte Windows-ready (`0x00` Report ID prefixed) SteelSeries Rival 110/106
+/// polling-rate Output packet (`1000/500/250/125 Hz`).
+#[must_use]
+pub const fn build_steelseries_rival110_polling_hid(hz: u16) -> Option<[u8; 33]> {
+    let Some(raw) = build_steelseries_rival110_polling(hz) else {
+        return None;
+    };
+    let mut pkt = [0u8; 33];
+    let mut i = 0;
+    while i < 32 {
+        pkt[i + 1] = raw[i];
+        i += 1;
+    }
+    Some(pkt)
+}
+
 /// Live [`CapabilityBackend`] for CH57x/WCH budget programmable macro pads.
 pub struct Ch57xMacroPadBackend {
     pub name: Option<String>,
-    _transport: Box<dyn Transport>,
+    transport: Box<dyn Transport>,
 }
 
 impl Ch57xMacroPadBackend {
     #[must_use]
     pub fn new(name: Option<String>, transport: Box<dyn Transport>) -> Self {
-        Self { name, _transport: transport }
+        Self { name, transport }
+    }
+
+    /// Program a key/knob binding on the CH57x pad and commit to flash.
+    pub fn program_key(&self, slot: u8, layer: u8, steps: &[(u8, u8)]) -> anyhow::Result<()> {
+        let pkt = build_ch57x_key_record(slot, layer, steps);
+        self.transport.write_output(&pkt)?;
+        for commit in build_ch57x_commit() {
+            self.transport.write_output(&commit)?;
+        }
+        Ok(())
+    }
+
+    /// Set the CH57x pad onboard LED mode & color and commit.
+    pub fn set_led_mode(&self, layer: u8, color: Ch57xLedColor, mode: Ch57xLedMode) -> anyhow::Result<()> {
+        let pkt = build_ch57x_led_record(layer, color, mode);
+        self.transport.write_output(&pkt)?;
+        for commit in build_ch57x_commit() {
+            self.transport.write_output(&commit)?;
+        }
+        Ok(())
     }
 }
 

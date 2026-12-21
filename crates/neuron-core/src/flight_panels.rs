@@ -213,6 +213,63 @@ pub const fn encode_radio_panel_hid(
     out
 }
 
+
+/// Live [`crate::facet::CapabilityBackend`] for Saitek/Logitech Pro Flight Panels.
+///
+/// Real Pro Flight Switch (`0x0D67`), Multi (`0x0D06`), and Radio (`0x0D05`) panels expect
+/// LED and 7-segment LCD updates via **HID Feature Reports** (`set_feature`), NOT Output reports.
+pub struct FlightPanelBackend {
+    pub model: FlightPanelModel,
+    pub name: Option<String>,
+    transport: Box<dyn crate::transport::Transport>,
+}
+
+impl FlightPanelBackend {
+    #[must_use]
+    pub fn new(
+        model: FlightPanelModel,
+        name: Option<String>,
+        transport: Box<dyn crate::transport::Transport>,
+    ) -> Self {
+        Self { model, name, transport }
+    }
+
+    /// Update the Pro Flight Switch Panel landing-gear LEDs via HID Feature Report.
+    pub fn set_switch_leds(&self, nose: GearLedColor, left: GearLedColor, right: GearLedColor) -> anyhow::Result<()> {
+        let pkt = encode_switch_panel_leds_hid(nose, left, right);
+        self.transport.set_feature(&pkt)
+    }
+
+    /// Update the Pro Flight Multi Panel 7-segment LCD & autopilot LEDs via HID Feature Report.
+    pub fn set_multi_panel(&self, upper: [u8; 5], lower: [u8; 5], led_mask: u8) -> anyhow::Result<()> {
+        let pkt = encode_multi_panel_hid(upper, lower, led_mask);
+        self.transport.set_feature(&pkt)
+    }
+
+    /// Update the Pro Flight Radio Panel 4×5-digit 7-segment LCDs via HID Feature Report.
+    pub fn set_radio_panel(
+        &self,
+        upper_active: [u8; 5],
+        upper_standby: [u8; 5],
+        lower_active: [u8; 5],
+        lower_standby: [u8; 5],
+    ) -> anyhow::Result<()> {
+        let pkt = encode_radio_panel_hid(upper_active, upper_standby, lower_active, lower_standby);
+        self.transport.set_feature(&pkt)
+    }
+}
+
+impl crate::facet::CapabilityBackend for FlightPanelBackend {
+    fn describe(&self) -> crate::facet::HardwareDescriptor {
+        crate::facet::HardwareDescriptor {
+            dialect: "flight-panel",
+            name: self.name.clone(),
+            capabilities: vec!["flight-panel-input", "flight-panel-display"],
+            zones: Vec::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

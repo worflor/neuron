@@ -139,6 +139,32 @@ pub const fn encode_legion_4zone_static(
     pkt
 }
 
+
+/// AlienFX AW-ELC `START_NEW` (`0x03 0x21`) packet required before `encode_alienfx_elc_static`.
+#[must_use]
+pub const fn encode_alienfx_elc_start_new() -> [u8; 33] {
+    let mut pkt = [0u8; 33];
+    pkt[0] = 0x03;
+    pkt[1] = 0x21;
+    pkt[2] = 0x00;
+    pkt[3] = 0x01;
+    pkt[4] = 0xFF;
+    pkt
+}
+
+/// AlienFX AW-ELC `FINISH_PLAY` (`0x03 0x24`) packet required after `encode_alienfx_elc_static`
+/// so real AW-ELC (`0x187C:0x0550`/`0x0551`) controllers latch and display the color.
+#[must_use]
+pub const fn encode_alienfx_elc_finish_play() -> [u8; 33] {
+    let mut pkt = [0u8; 33];
+    pkt[0] = 0x03;
+    pkt[1] = 0x24;
+    pkt[2] = 0x00;
+    pkt[3] = 0x01;
+    pkt[4] = 0xFF;
+    pkt
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

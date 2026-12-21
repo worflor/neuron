@@ -1013,6 +1013,7 @@ impl UniversalDeviceRouter {
             | DescriptorProbeHint::Ch57xMacroPad
             | DescriptorProbeHint::SteelSeries
             | DescriptorProbeHint::XKeys
+            | DescriptorProbeHint::FlightPanel
             | DescriptorProbeHint::PosScanner
             | DescriptorProbeHint::HidUps
             | DescriptorProbeHint::HidTelephony => true,
@@ -1160,6 +1161,17 @@ impl UniversalDeviceRouter {
                 crate::xkeys::XKeysModelInfo::from_vid_pid(candidate.link.vid, candidate.link.pid)
             {
                 return Some(Box::new(crate::xkeys::XKeysBackend::new(
+                    model,
+                    candidate.name.clone(),
+                    transport,
+                )));
+            }
+        }
+        if hints.contains(&DescriptorProbeHint::FlightPanel) {
+            if let Some(model) =
+                crate::flight_panels::FlightPanelModel::from_vid_pid(candidate.link.vid, candidate.link.pid)
+            {
+                return Some(Box::new(crate::flight_panels::FlightPanelBackend::new(
                     model,
                     candidate.name.clone(),
                     transport,

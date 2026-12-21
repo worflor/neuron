@@ -2339,12 +2339,17 @@ impl OwnedHidppBackend {
         read_hosts_info(self.transport.as_ref(), self.index, &self.features)
     }
 
-    /// Switch Easy-Switch host (`0x1814` `ChangeHost`) after bounds-checking `host < slots.len()`.
+    /// Switch Easy-Switch host (`0x1814` `ChangeHost`) after failing closed on missing `0x1815`
+    /// host metadata, out-of-range host index, or unpaired target slot (prevents user lockout).
     pub fn change_host_checked(&self, host: u8) -> Result<()> {
-        if let Some((_, slots)) = self.read_hosts_info() {
-            if usize::from(host) >= slots.len() {
-                anyhow::bail!("host index {host} out of range (device has {} hosts)", slots.len());
-            }
+        let Some((_, slots)) = self.read_hosts_info() else {
+            anyhow::bail!("refusing Easy-Switch change_host({host}): device did not report 0x1815 HostsInfo");
+        };
+        let Some(slot) = slots.get(usize::from(host)) else {
+            anyhow::bail!("host index {host} out of range (device has {} hosts)", slots.len());
+        };
+        if !slot.paired {
+            anyhow::bail!("refusing Easy-Switch change_host({host}): target host slot is not paired");
         }
         change_host(self.transport.as_ref(), self.index, &self.features, host)
     }

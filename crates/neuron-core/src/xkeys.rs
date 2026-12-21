@@ -233,6 +233,11 @@ pub struct XKeysInputReport {
 /// Decode a standard X-keys input report using the model's known layout offsets.
 #[must_use]
 pub fn decode_xkeys_input(model: &XKeysModelInfo, raw: &[u8]) -> Option<XKeysInputReport> {
+    let raw = if raw.len() > 2 + model.button_bytes && raw[0] == 0x00 && raw.get(2).copied().unwrap_or(0xFF) <= 3 {
+        &raw[1..]
+    } else {
+        raw
+    };
     if raw.len() < 2 + model.button_bytes {
         return None;
     }
@@ -284,11 +289,14 @@ impl XKeysBackend {
     pub fn set_rgb_key(&self, col_1based: u8, row_1based: u8, r: u8, g: u8, b: u8, flash: bool) -> anyhow::Result<()> {
         let pkt = match self.model.backlight {
             XKeysBacklightMode::Remap24Rgb => cmd_set_remap24_rgb(col_1based, row_1based, r, g, b, flash),
-            XKeysBacklightMode::Rgbx2 => cmd_set_rgbx2(col_1based, 0, r, g, b, flash),
+            XKeysBacklightMode::Rgbx2 => {
+                let bank = row_1based.saturating_sub(1).min(1);
+                cmd_set_rgbx2(col_1based, bank, r, g, b, flash)
+            }
             XKeysBacklightMode::LegacyDual { red_offset } => {
                 let on = r > 0 || g > 0 || b > 0;
                 let st = if !on { XKeysLedState::Off } else if flash { XKeysLedState::Flash } else { XKeysLedState::On };
-                cmd_set_legacy_backlight(col_1based, row_1based, r >= b, red_offset, st)
+                cmd_set_legacy_backlight(col_1based, row_1based, r > b, red_offset, st)
             }
             XKeysBacklightMode::StickBlue => {
                 let on = r > 0 || g > 0 || b > 0;
