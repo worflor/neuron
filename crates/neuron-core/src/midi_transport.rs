@@ -217,7 +217,7 @@ impl RawMidiPort {
                     if now >= deadline {
                         anyhow::bail!("rawmidi write timed out after {offset}/{} bytes", bytes.len());
                     }
-                    let rem_ms = (deadline - now).as_millis().min(500) as libc::c_int;
+                    let rem_ms = deadline.saturating_duration_since(now).as_millis().clamp(1, 500) as libc::c_int;
                     let mut pfd = libc::pollfd {
                         fd: self.file.as_raw_fd(),
                         events: libc::POLLOUT,

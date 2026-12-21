@@ -394,14 +394,12 @@ impl PollingRateController {
         }
 
         // Battery Schmitt trigger (hysteresis prevents thrashing around threshold).
-        match ctx.battery_pct {
-            Some(_) if ctx.charging => {
-                self.low_battery_latched = false;
-            }
-            Some(pct) if pct <= self.policy.low_battery_threshold_pct => {
+        if ctx.charging {
+            self.low_battery_latched = false;
+        } else if let Some(pct) = ctx.battery_pct {
+            if pct <= self.policy.low_battery_threshold_pct {
                 self.low_battery_latched = true;
-            }
-            Some(pct) => {
+            } else {
                 let exit = self
                     .policy
                     .low_battery_threshold_pct
@@ -411,7 +409,6 @@ impl PollingRateController {
                     self.low_battery_latched = false;
                 }
             }
-            None => {}
         }
 
         let target = if self.low_battery_latched {

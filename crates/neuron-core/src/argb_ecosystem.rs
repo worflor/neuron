@@ -48,8 +48,8 @@ pub const fn build_nzxt_discovery_req() -> [u8; 64] {
 /// - Packet 1 (`0x22 0x10`): LEDs `0..20` in **GRB** byte order.
 /// - Packet 2 (`0x22 0x11`): LEDs `20..40` in **GRB** byte order (emitted when `pixels.len() > 20`).
 /// - Commit (`0x22 0xA0`): applies frame in RAM with zero flash wear.
-/// Zero-allocation encoder writing 2 or 3 64-byte NZXT Hue 2 direct-mode frames into `out`,
-/// returning the exact packet count (`2` for `<= 20` LEDs, `3` for `21..=40` LEDs).
+///   Zero-allocation encoder writing 2 or 3 64-byte NZXT Hue 2 direct-mode frames into `out`,
+///   returning the exact packet count (`2` for `<= 20` LEDs, `3` for `21..=40` LEDs).
 #[must_use]
 pub fn encode_nzxt_hue2_direct_frames_into(
     channel_idx: u8,
@@ -347,7 +347,7 @@ impl CapabilityBackend for AsusRogWirelessBackend {
         let wire_len = self
             .transport
             .output_report_len(self.report_id)
-            .unwrap_or(if self.report_id != 0 || cfg!(windows) { 65 } else { 64 })
+            .unwrap_or(if self.report_id != 0 || crate::transport::hid_schema::prefix_zero_for_unnumbered_platform() { 65 } else { 64 })
             .clamp(3, req.len());
         let req_slice = &req[..wire_len];
         let mut buf = [0u8; 65];

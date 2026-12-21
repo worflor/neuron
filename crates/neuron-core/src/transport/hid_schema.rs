@@ -1297,19 +1297,19 @@ impl CompiledReportMap {
 /// Returns whether the current OS HID write layer expects a leading `0x00` Report ID byte
 /// ahead of unnumbered (`report_id == 0`) reports:
 /// - **Windows** (`WriteFile` / `HidD_SetFeature`): `true` (byte 0 must be `0x00`).
-/// - **Linux** (`hidraw` `write(2)` / `HIDIOCSFEATURE` / `HIDIOCGFEATURE`): `true` (the kernel
-///   `hidraw` driver always consumes byte 0 as the report number, `0x00` for unnumbered reports).
+/// - **Linux** (`hidraw` `write(2)` / `HIDIOCSFEATURE` / `HIDIOCGFEATURE`): `true` (the kernel `hidraw` driver always consumes byte 0 as the report number, `0x00` for unnumbered reports).
 /// - **macOS** (`IOHIDDeviceSetReport`): `false` (`reportID` is passed out-of-band as a separate parameter).
 #[must_use]
 pub const fn prefix_zero_for_unnumbered_platform() -> bool {
-    cfg!(any(target_os = "windows", target_os = "linux"))
+    cfg!(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))
 }
 
 /// Shared HID write framing contract across Linux `hidraw`, macOS IOKit, and Windows `hidapi`:
 /// - When `report_id != 0`, byte 0 is `report_id` and `payload` starts at byte 1.
-/// - When `report_id == 0` and `prefix_zero_for_unnumbered` is true (Windows / Linux `hidraw`), byte 0 is `0x00` and `payload` starts at byte 1.
+/// - When `report_id == 0` and `prefix_zero_for_unnumbered` is true (Windows / Linux / FreeBSD `hidraw`), byte 0 is `0x00` and `payload` starts at byte 1.
 /// - When `report_id == 0` and `prefix_zero_for_unnumbered` is false (macOS IOKit), `payload` starts at byte 0 with no synthetic prefix.
 /// - Pads with trailing zeros up to `expected_wire_len` (when non-zero).
+///
 /// Zero-allocation variant of [`frame_hid_write`] writing into caller-provided `out`.
 /// Returns `Some(written_len)` or `None` if `out` is too small.
 #[must_use]

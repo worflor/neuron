@@ -920,7 +920,7 @@ unsafe fn place_feature_fields(pp: isize) -> Result<super::FeatureLayout> {
         if v.IsRange != 0 {
             let r = v.Anonymous.Range;
             for k in 0..=r.DataIndexMax.saturating_sub(r.DataIndexMin) {
-                let (bit, bits) = place(r.DataIndexMin + k).ok_or_else(|| anyhow::anyhow!("Windows would not place a field of report {id}"))?;
+                let (bit, bits) = place(r.DataIndexMin.saturating_add(k)).ok_or_else(|| anyhow::anyhow!("Windows would not place a field of report {id}"))?;
                 anyhow::ensure!(bits == size, "report {id}: a {size}-bit field spans {bits} bits");
                 let usage = r.UsageMin.saturating_add(k).min(r.UsageMax);
                 layout.fields.push(super::FeatureField { report_id: id, link, usage: (v.UsagePage, usage), bit, bits: size as u16 });

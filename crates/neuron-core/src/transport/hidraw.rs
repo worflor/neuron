@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86", target_arch = "arm", target_arch = "riscv32", target_arch = "riscv64", target_arch = "loongarch64")))]
 compile_error!(
     "neuron's hidraw backend only derives ioctl numbers for the generic asm-generic/ioctl.h \
-     encoding (x86_64, aarch64). Other architectures (mips/sparc/powerpc/alpha/...) define a \
+     encoding (x86_64, aarch64, x86, arm, riscv32, riscv64, loongarch64). Other architectures (mips/sparc/powerpc/alpha/...) define a \
      different dir/size bit layout and would silently get the WRONG ioctl number here rather \
      than a compile error — add and verify that architecture's encoding before enabling it."
 );

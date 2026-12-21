@@ -421,7 +421,7 @@ impl WsStream {
                 if raw > i64::MAX as u64 {
                     return Err(io::Error::new(ErrorKind::InvalidData, "ws frame length MSB must be 0"));
                 }
-                if raw <= u64::from(u16::MAX) {
+                if u16::try_from(raw).is_ok() {
                     return Err(io::Error::new(ErrorKind::InvalidData, "non-minimal ws 64-bit length"));
                 }
                 usize::try_from(raw)

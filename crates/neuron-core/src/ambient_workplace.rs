@@ -1242,7 +1242,6 @@ pub fn parse_workplace_policy_toml(toml_src: &str) -> anyhow::Result<WorkplacePo
 /// using `KEY_READ | KEY_WOW64_64KEY` and an RAII `RegCloseKey` guard. Returns `None` when the key
 /// does not exist or contains no recognized policy values (so an empty key never shadows `%ProgramData%`).
 #[cfg(target_os = "windows")]
-#[must_use]
 pub fn read_windows_hklm_workplace_policy() -> anyhow::Result<Option<WorkplacePolicy>> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
@@ -1272,8 +1271,8 @@ pub fn read_windows_hklm_workplace_policy() -> anyhow::Result<Option<WorkplacePo
             &mut hkey,
         )
     };
-    const ERROR_FILE_NOT_FOUND: i32 = 2;
-    const ERROR_MORE_DATA: i32 = 234;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_MORE_DATA: u32 = 234;
     if rc == ERROR_FILE_NOT_FOUND {
         return Ok(None);
     }
@@ -1407,7 +1406,7 @@ pub fn read_windows_hklm_workplace_policy() -> anyhow::Result<Option<WorkplacePo
 }
 
 /// Unified cross-OS organization IT policy loader:
-/// - **Windows**: `HKLM\SOFTWARE\Policies\WofloLabs\Neuron` > verified `%ProgramData%\WofloLabs\Neuron\policy.toml`
+/// - **Windows**: `HKLM\SOFTWARE\Policies\WofloLabs\Neuron` intersected with verified `%ProgramData%\WofloLabs\Neuron\policy.toml` (stricter wins)
 /// - **macOS**: verified `/Library/Application Support/WofloLabs/Neuron/policy.toml`
 /// - **Linux / BSD**: verified `/etc/neuron/policy.toml`
 ///

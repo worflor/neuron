@@ -395,6 +395,12 @@ impl DeskMotionPolicy {
         );
         Ok(())
     }
+
+    /// Authorize a target height move and clamp into ergonomic bounds (`600..=1300 mm`).
+    pub fn authorize_target_mm(self, origin: DeskCommandOrigin, target_mm: u16) -> Result<u16> {
+        self.authorize(DeskMotion::Up, origin)?;
+        Ok(clamp_standing_desk_target_mm(target_mm))
+    }
 }
 
 /// Directional motion command for BLE standing desks.
@@ -578,22 +584,11 @@ pub enum AudioEndpointRule {
 impl AudioEndpointRule {
     #[must_use]
     pub fn matches(&self, friendly_name: &str) -> bool {
+        let hay = friendly_name.to_lowercase();
         match self {
-            Self::Exact(needle) => friendly_name.eq_ignore_ascii_case(needle),
-            Self::Prefix(needle) => {
-                let n = needle.len();
-                friendly_name
-                    .get(..n)
-                    .is_some_and(|head| head.eq_ignore_ascii_case(needle))
-            }
-            Self::Contains(needle) => {
-                if needle.is_empty() {
-                    return true;
-                }
-                let hay = friendly_name.to_ascii_lowercase();
-                let ndl = needle.to_ascii_lowercase();
-                hay.contains(&ndl)
-            }
+            Self::Exact(needle) => hay == needle.to_lowercase(),
+            Self::Prefix(needle) => hay.starts_with(&needle.to_lowercase()),
+            Self::Contains(needle) => needle.is_empty() || hay.contains(&needle.to_lowercase()),
         }
     }
 }
