@@ -97,6 +97,14 @@ const SUPPORTED_FAMILIES: &[ProtocolFamilyRow] = &[
     ProtocolFamilyRow { id: "mcu-hui", transport: "USB-MIDI 1.0 (MCU & HUI)", coverage: "Motorized 14-bit faders, touch-lockout, V-Pot LED rings & 2x56 LCD scribble strips" },
     ProtocolFamilyRow { id: "hid-digitizer", transport: "USB HID (Page 0x0D)", coverage: "Pen tablets & digitizers: active-area affine mapping, pressure curves, barrel/eraser edges (Wacom/Huion/XP-Pen)" },
     ProtocolFamilyRow { id: "mqtt", transport: "LAN TCP (:1883 MQTT 3.1.1)", coverage: "Zero-dep binary MQTT 3.1.1 local bridge & Home Assistant Auto-Discovery" },
+    ProtocolFamilyRow { id: "visca-ip", transport: "LAN UDP (:52381 / :1259)", coverage: "Sony VISCA-over-IP & raw PTZ camera pan/tilt/zoom/presets (studio & conference rooms)" },
+    ProtocolFamilyRow { id: "sim-telemetry", transport: "LAN / Loopback UDP", coverage: "Forza Data Out (311/323/331B), F1 24/25 (:20777) & Logitech G29/G920 7B HID shift LEDs" },
+    ProtocolFamilyRow { id: "flight-panel", transport: "USB HID (0x06A3)", coverage: "Logitech/Saitek Pro Flight Switch, Multi (12B) & Radio (22B) panels + 7-seg LCDs" },
+    ProtocolFamilyRow { id: "standing-desk", transport: "UART 9600 8N1 (5V)", coverage: "Jiecang / Fully Jarvis / Uplift desks: exact mm height (0x1B), presets & emergency stop" },
+    ProtocolFamilyRow { id: "scpi", transport: "LAN TCP (:5025 ASCII)", coverage: "SCPI lab bench PSUs & meters with software OVP/OCP guardrails (Rigol/Siglent/Keysight)" },
+    ProtocolFamilyRow { id: "shelly-rpc", transport: "LAN HTTP (:80 JSON-RPC)", coverage: "Shelly Gen2/3/4 smart plugs & relays: wattage/temp telemetry & relay control" },
+    ProtocolFamilyRow { id: "pulse8-cec", transport: "USB-CDC 38400 (0x2548:0x1002)", coverage: "Pulse-Eight HDMI-CEC bridge: conference-room TV remote input, wake & standby" },
+    ProtocolFamilyRow { id: "hid-braille", transport: "USB HID (Page 0x41)", coverage: "Refreshable Braille displays (ISO/TR 11548-1 8-dot) & Perkins chorded input" },
 ];
 
 pub fn run(action: UniversalCmd) -> Result<()> {

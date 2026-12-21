@@ -83,6 +83,10 @@ pub enum DescriptorProbeHint {
     HidTelephony,
     /// USB-IF HID Digitizer / Pen Tablet (`Usage Page 0x0D`: Pen, Stylus, Digitizer).
     HidDigitizer,
+    /// USB-IF HID Braille Display (`Usage Page 0x41` / HUTRR 78).
+    HidBraille,
+    /// Logitech / Saitek Pro Flight Panel (`0x06A3:0x0D67`/`0x0D06`/`0x0D05`).
+    FlightPanel,
     /// CH57x / WCH budget programmable macro pads (`VID 0x1189` / `0x514C`, `0xFF00` Report ID `0x03`).
     Ch57xMacroPad,
     /// Compx 17-byte `0x08` wireless gaming mice (`VID 0x3554`/`0x3710`/`0x373B`, `0xFF02:0x0002`).
@@ -121,6 +125,8 @@ impl DescriptorProbeHint {
             Self::HidUps => 25,
             Self::HidTelephony => 25,
             Self::HidDigitizer => 27,
+            Self::HidBraille => 27,
+            Self::FlightPanel => 35,
             Self::GenericHid => 10,
         }
     }
@@ -264,6 +270,14 @@ pub fn classify_descriptor(
         if has_digitizer {
             hints.push(DescriptorProbeHint::HidDigitizer);
         }
+
+        let has_braille = m.fields.values().flatten().any(|f| {
+            f.top_usage == (crate::corp_desk::PAGE_BRAILLE, crate::corp_desk::USAGE_BRAILLE_DISPLAY)
+                || f.usage_page == crate::corp_desk::PAGE_BRAILLE
+        });
+        if has_braille {
+            hints.push(DescriptorProbeHint::HidBraille);
+        }
     }
 
     if vid == VID_RAZER && feature_len == RAZER_FEATURE_LEN {
@@ -354,6 +368,12 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         && !hints.contains(&DescriptorProbeHint::CorsairBragi)
     {
         hints.push(DescriptorProbeHint::CorsairBragi);
+    }
+
+    if crate::flight_panels::FlightPanelModel::from_vid_pid(vid, pid).is_some()
+        && !hints.contains(&DescriptorProbeHint::FlightPanel)
+    {
+        hints.push(DescriptorProbeHint::FlightPanel);
     }
 
     if vid == crate::budget_peripherals::VID_STEELSERIES
@@ -451,6 +471,11 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         )
     {
         hints.push(DescriptorProbeHint::HidDigitizer);
+    }
+    if candidate.usage_page == crate::corp_desk::PAGE_BRAILLE
+        && candidate.usage == crate::corp_desk::USAGE_BRAILLE_DISPLAY
+    {
+        hints.push(DescriptorProbeHint::HidBraille);
     }
     if hints.is_empty() {
         hints.push(DescriptorProbeHint::GenericHid);
