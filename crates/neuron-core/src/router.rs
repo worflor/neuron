@@ -254,7 +254,10 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
             candidate.usage_page,
             USAGE_PAGE_WOOTING_ANALOG_V2 | USAGE_PAGE_WOOTING_ANALOG_V1 | USAGE_PAGE_WOOTING_ARM_CFG
         ))
-        || (hall_effect::is_keychron_he(vid, pid) && candidate.usage_page == 0xFF60))
+        || (hall_effect::is_keychron_he(vid, pid) && candidate.usage_page == 0xFF60)
+        || (hall_effect::is_razer_analog(vid, pid)
+            && candidate.usage_page == USAGE_PAGE_GENERIC_DESKTOP
+            && candidate.usage == 0x0000))
         && !hints.contains(&DescriptorProbeHint::HallEffect)
     {
         hints.push(DescriptorProbeHint::HallEffect);
@@ -432,6 +435,26 @@ impl CapabilityBackend for GenericHidBackend {
 /// Thin [`CapabilityBackend`] adapter over Neuron's existing Razer [`Device`] handle.
 pub struct RazerBackend(pub Device);
 
+impl RazerBackend {
+    /// Read active HyperScroll stage (1-based) on supported Razer mice.
+    #[must_use]
+    pub fn read_scroll_stage(&self) -> Option<u8> {
+        crate::writes::scroll_stage(&self.0, Store::Volatile).ok()
+    }
+
+    /// Read sensor lift-off distance (mm-step code) on supported Razer mice.
+    #[must_use]
+    pub fn read_lift_off_distance(&self) -> Option<u8> {
+        crate::writes::lift_off_distance(&self.0).ok()
+    }
+
+    /// Read firmware version string (`major.minor.patch`) when supported.
+    #[must_use]
+    pub fn read_firmware(&self) -> Option<String> {
+        capability::firmware(&self.0).ok()
+    }
+}
+
 impl CapabilityBackend for RazerBackend {
     fn describe(&self) -> HardwareDescriptor {
         let mut capabilities = Vec::new();
@@ -441,13 +464,38 @@ impl CapabilityBackend for RazerBackend {
         if self.0.def.has_command("dpi") {
             capabilities.push("dpi");
         }
+        if self.0.def.has_command("dpi_stages") {
+            capabilities.push("dpi-stages");
+        }
         if self.0.def.has_command("polling") || self.0.def.has_command("polling2") {
             capabilities.push("polling");
+        }
+        if self.0.def.has_command("brightness") {
+            capabilities.push("brightness");
+        }
+        if self.0.def.has_command("game_mode") {
+            capabilities.push("game-mode");
+        }
+        if self.0.def.has_command("idle") {
+            capabilities.push("idle-timeout");
+        }
+        if self.0.def.has_command("scroll_stage") {
+            capabilities.push("scroll-stage");
+        }
+        if self.0.def.has_command("lod") {
+            capabilities.push("lod");
+        }
+        if self.0.def.has_command("snap_tap") {
+            capabilities.push("snap-tap");
         }
         let mut zones = Vec::new();
         if let Some(light) = &self.0.def.lighting {
             capabilities.push("lighting");
-            if light.rows > 0 && light.cols > 0 {
+            if light.rows == 1 && light.cols > 0 {
+                zones.push(ZoneGeometry::Linear {
+                    count: u16::from(light.cols),
+                });
+            } else if light.rows > 0 && light.cols > 0 {
                 zones.push(ZoneGeometry::Matrix {
                     rows: u16::from(light.rows),
                     cols: u16::from(light.cols),
@@ -475,12 +523,16 @@ impl CapabilityBackend for RazerBackend {
 
     fn read_dpi(&self) -> Option<DpiInfo> {
         let (x, y) = capability::dpi(&self.0).ok()?;
+        let stages = crate::writes::read_persisted_dpi_stages(&self.0)
+            .into_iter()
+            .map(|s| (s, s))
+            .collect();
         Some(DpiInfo {
             x,
             y,
             default_x: None,
             default_y: None,
-            stages: Vec::new(),
+            stages,
         })
     }
 
@@ -510,6 +562,28 @@ impl CapabilityBackend for RazerBackend {
         };
         u16::try_from(actual).map_err(|_| anyhow::anyhow!("polling rate read-back {actual} Hz exceeds u16"))
     }
+
+    fn read_brightness_percent(&self) -> Option<u8> {
+        capability::brightness_percent(&self.0).ok()
+    }
+
+    fn write_brightness_percent(&self, percent: u8) -> Result<u8> {
+        capability::set_brightness(&self.0, percent, Store::Volatile)?;
+        capability::brightness_percent(&self.0)
+    }
+
+    fn read_idle_timeout_secs(&self) -> Option<u16> {
+        capability::idle_timeout_secs(&self.0).ok()
+    }
+
+    fn read_game_mode(&self) -> Option<bool> {
+        capability::game_mode(&self.0).ok()
+    }
+
+    fn write_game_mode(&self, on: bool) -> Result<bool> {
+        capability::set_game_mode(&self.0, on)?;
+        capability::game_mode(&self.0)
+    }
 }
 
 /// Boxed `CapabilityBackend` wrapper so `FallbackBatteryBackend<Box<dyn CapabilityBackend>>`
@@ -534,6 +608,27 @@ impl CapabilityBackend for BoxedBackend {
     }
     fn write_polling_hz(&self, hz: u16) -> Result<u16> {
         self.0.write_polling_hz(hz)
+    }
+    fn read_brightness_percent(&self) -> Option<u8> {
+        self.0.read_brightness_percent()
+    }
+    fn write_brightness_percent(&self, percent: u8) -> Result<u8> {
+        self.0.write_brightness_percent(percent)
+    }
+    fn read_idle_timeout_secs(&self) -> Option<u16> {
+        self.0.read_idle_timeout_secs()
+    }
+    fn read_game_mode(&self) -> Option<bool> {
+        self.0.read_game_mode()
+    }
+    fn write_game_mode(&self, on: bool) -> Result<bool> {
+        self.0.write_game_mode(on)
+    }
+    fn read_switch_tuning(&self) -> Option<crate::facet::SwitchTuning> {
+        self.0.read_switch_tuning()
+    }
+    fn write_switch_tuning(&self, tuning: crate::facet::SwitchTuning) -> Result<crate::facet::SwitchTuning> {
+        self.0.write_switch_tuning(tuning)
     }
 }
 
@@ -722,6 +817,30 @@ impl UniversalDeviceRouter {
     /// Standard live protocol opener for `route` / `UniversalSession::reconcile`.
     /// Probes LampArray, VIA/Vial, direct HID++ 2.0 (`0xFF`), or HUTRR 63 Haptics based on
     /// `hints` using caller-supplied transport opening.
+    /// Extended live protocol opener that also bridges `DescriptorProbeHint::Razer` via a
+    /// caller-supplied Razer `Device` opener (never sending `0x00/0x04` custody writes during
+    /// discovery so Tartarus Pro `0x0244` and `Custody::Firmware` mice stay safe).
+    pub fn open_live_backend_with_razer<O, R>(
+        candidate: &CandidateEndpoint,
+        hints: &[DescriptorProbeHint],
+        open_transport: O,
+        open_razer: R,
+    ) -> Option<Box<dyn CapabilityBackend>>
+    where
+        O: FnOnce(&CandidateEndpoint) -> Option<Box<dyn Transport>>,
+        R: FnOnce(&CandidateEndpoint) -> Option<Device>,
+    {
+        if let Some(b) = Self::open_live_backend(candidate, hints, open_transport) {
+            return Some(b);
+        }
+        if hints.contains(&DescriptorProbeHint::Razer) {
+            if let Some(dev) = open_razer(candidate) {
+                return Some(Box::new(RazerBackend(dev)));
+            }
+        }
+        None
+    }
+
     pub fn open_live_backend<O>(
         candidate: &CandidateEndpoint,
         hints: &[DescriptorProbeHint],
@@ -770,6 +889,13 @@ impl UniversalDeviceRouter {
             if let Some(proto) = wooting_proto {
                 return Some(Box::new(HallEffectBackend::new_wooting(
                     proto,
+                    candidate.name.clone(),
+                    transport,
+                )));
+            }
+            if hall_effect::is_razer_analog(candidate.link.vid, candidate.link.pid) {
+                return Some(Box::new(HallEffectBackend::new_wooting(
+                    HallEffectProtocol::RazerAnalog,
                     candidate.name.clone(),
                     transport,
                 )));

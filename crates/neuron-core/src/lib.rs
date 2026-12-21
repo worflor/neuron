@@ -84,6 +84,7 @@ pub mod dualsense;
 pub mod fringe_hid;
 pub mod hall_effect;
 pub mod opentrack;
+pub mod razer_universal;
 pub mod router;
 pub mod status_beacon;
 pub mod streamdeck;

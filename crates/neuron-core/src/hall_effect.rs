@@ -85,6 +85,129 @@ pub const fn is_keychron_he(vid: u16, pid: u16) -> bool {
     }
 }
 
+pub const VID_RAZER: u16 = 0x1532;
+pub const RAZER_ANALOG_REPORT_ID: u8 = 0x07;
+
+/// Check if `(vid, pid)` is a Razer optical-analog keyboard/keypad emitting Input Report `0x07`
+/// (Huntsman V2 Analog `0x0266`, Huntsman Mini Analog `0x0282`, Tartarus Pro `0x0244`).
+#[must_use]
+pub const fn is_razer_analog(vid: u16, pid: u16) -> bool {
+    vid == VID_RAZER && matches!(pid, 0x0266 | 0x0282 | 0x0244)
+}
+
+/// Map a Razer Analog AT-101 key number (from Input Report `0x07`) to a standard USB HID
+/// Keyboard Usage (Page `0x07`).
+#[must_use]
+pub const fn razer_at101_to_hid_usage(at101: u8) -> Option<u16> {
+    Some(match at101 {
+        1 => 0x35,   // Grave `
+        2 => 0x1E,   // 1
+        3 => 0x1F,   // 2
+        4 => 0x20,   // 3
+        5 => 0x21,   // 4
+        6 => 0x22,   // 5
+        7 => 0x23,   // 6
+        8 => 0x24,   // 7
+        9 => 0x25,   // 8
+        10 => 0x26,  // 9
+        11 => 0x27,  // 0
+        12 => 0x2D,  // -
+        13 => 0x2E,  // =
+        15 => 0x2A,  // Backspace
+        16 => 0x2B,  // Tab
+        17 => 0x14,  // Q
+        18 => 0x1A,  // W
+        19 => 0x08,  // E
+        20 => 0x15,  // R
+        21 => 0x17,  // T
+        22 => 0x1C,  // Y
+        23 => 0x18,  // U
+        24 => 0x0C,  // I
+        25 => 0x12,  // O
+        26 => 0x13,  // P
+        27 => 0x2F,  // [
+        28 => 0x30,  // ]
+        29 => 0x31,  //         30 => 0x39,  // CapsLock
+        31 => 0x04,  // A
+        32 => 0x16,  // S
+        33 => 0x07,  // D
+        34 => 0x09,  // F
+        35 => 0x0A,  // G
+        36 => 0x0B,  // H
+        37 => 0x0D,  // J
+        38 => 0x0E,  // K
+        39 => 0x0F,  // L
+        40 => 0x33,  // ;
+        41 => 0x34,  // '
+        43 => 0x28,  // Enter
+        44 => 0xE1,  // LShift
+        46 => 0x1D,  // Z
+        47 => 0x1B,  // X
+        48 => 0x06,  // C
+        49 => 0x19,  // V
+        50 => 0x05,  // B
+        51 => 0x11,  // N
+        52 => 0x10,  // M
+        53 => 0x36,  // ,
+        54 => 0x37,  // .
+        55 => 0x38,  // /
+        57 => 0xE5,  // RShift
+        58 => 0xE0,  // LCtrl
+        60 => 0xE2,  // LAlt
+        61 => 0x2C,  // Space
+        62 => 0xE6,  // RAlt
+        64 => 0xE4,  // RCtrl
+        75 => 0x49,  // Insert
+        76 => 0x4C,  // Delete
+        79 => 0x50,  // Left
+        80 => 0x4A,  // Home
+        81 => 0x4D,  // End
+        83 => 0x52,  // Up
+        84 => 0x51,  // Down
+        85 => 0x4B,  // PageUp
+        86 => 0x4E,  // PageDown
+        89 => 0x4F,  // Right
+        110 => 0x29, // Escape
+        112 => 0x3A, // F1
+        113 => 0x3B, // F2
+        114 => 0x3C, // F3
+        115 => 0x3D, // F4
+        116 => 0x3E, // F5
+        117 => 0x3F, // F6
+        118 => 0x40, // F7
+        119 => 0x41, // F8
+        120 => 0x42, // F9
+        121 => 0x43, // F10
+        122 => 0x44, // F11
+        123 => 0x45, // F12
+        _ => return None,
+    })
+}
+
+/// Decode a Razer Analog Input Report `0x07` (`[0x07, at101_key_0, depth_0, ...]`, zero-terminated)
+/// into normalized [`AnalogKeySample`]s compatible with [`AnalogSwitchTracker`].
+#[must_use]
+pub fn decode_razer_analog_report_07(report: &[u8]) -> Vec<AnalogKeySample> {
+    if report.first().copied() != Some(RAZER_ANALOG_REPORT_ID) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for pair in report[1..].chunks_exact(2) {
+        let at101 = pair[0];
+        if at101 == 0 {
+            break;
+        }
+        let scancode = razer_at101_to_hid_usage(at101).unwrap_or(0xFF00 | u16::from(at101));
+        out.push(AnalogKeySample {
+            scancode,
+            matrix_pos: None,
+            travel: f32::from(pair[1]) / 255.0,
+            firmware_actuated: None,
+        });
+    }
+    out
+}
+
 // ============================================================================
 // Wooting Analog Read V1 (0xFF54) & V2 (0xFF53) + ARM 0xFF55 Actuation Units
 // ============================================================================
@@ -438,6 +561,7 @@ pub enum HallEffectProtocol {
         am_version: u8,
         supports_bulk_travel: bool,
     },
+    RazerAnalog,
 }
 
 fn raw_hid_data_of(buf: &[u8]) -> Option<&[u8]> {
@@ -538,6 +662,7 @@ impl HallEffectBackend {
         Ok(match self.protocol {
             HallEffectProtocol::WootingV1 => decode_wooting_analog_v1(slice),
             HallEffectProtocol::WootingV2 => decode_wooting_analog_v2(slice),
+            HallEffectProtocol::RazerAnalog => decode_razer_analog_report_07(raw),
             HallEffectProtocol::WootingArmCfg | HallEffectProtocol::KeychronHe { .. } => Vec::new(),
         })
     }
@@ -561,7 +686,9 @@ impl CapabilityBackend for HallEffectBackend {
     fn describe(&self) -> HardwareDescriptor {
         let mut capabilities = vec!["analog-travel", "rapid-trigger"];
         match self.protocol {
-            HallEffectProtocol::WootingV1 | HallEffectProtocol::WootingV2 => {}
+            HallEffectProtocol::WootingV1
+            | HallEffectProtocol::WootingV2
+            | HallEffectProtocol::RazerAnalog => {}
             HallEffectProtocol::WootingArmCfg => {
                 capabilities.push("switch-tuning");
             }

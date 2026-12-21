@@ -18,6 +18,7 @@ use crate::fringe_hid::{AmbientBand, HidSensorEdge, HidSensorReading, RadialDial
 use crate::hall_effect::AnalogEdgeEvent;
 use crate::midi::MidiMessage;
 use crate::opentrack::OpenTrackEvent;
+use crate::razer_universal::{NagaSidePlate, RazerPushEvent};
 use crate::registry::CanonicalPid;
 use crate::streamdeck::{StreamDeckInput, TouchEvent};
 use crate::tourbox::{TourBoxEvent, TourBoxRotary};
@@ -32,6 +33,7 @@ pub const PAGE_RADIAL_DIAL: u16 = 0xFF85;
 pub const PAGE_HID_SENSOR: u16 = 0xFF86;
 pub const PAGE_HALL_EFFECT: u16 = 0xFF87;
 pub const PAGE_MIDI: u16 = 0xFF88;
+pub const PAGE_RAZER_PUSH: u16 = 0xFF89;
 
 /// Unified edge event emitted by any universal peripheral decoder before spine projection.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +60,8 @@ pub enum UniversalInputEvent {
     HallEffect(AnalogEdgeEvent),
     /// MIDI 1.0 NoteOn (`0x0000 | ch<<8 | note`) or ControlChange (`0x1000 | ch<<8 | cc`).
     Midi(MidiMessage),
+    /// Razer vendor HID push events (Naga side plates, Mouse Dock Pro dock/undock, DualLink wake, BW V4 Pro dial).
+    RazerPush(RazerPushEvent),
 }
 
 /// Project any [`UniversalInputEvent`] onto Neuron's single [`Trigger::Input`] spine.
@@ -264,6 +268,25 @@ pub fn project_to_triggers(
             out.push(Trigger::Input {
                 page: PAGE_HALL_EFFECT,
                 usage: edge.scancode,
+                pid,
+            });
+        }
+        UniversalInputEvent::RazerPush(ev) => {
+            let usage = match ev {
+                RazerPushEvent::NagaSidePlate(NagaSidePlate::Detached) => 0x0000,
+                RazerPushEvent::NagaSidePlate(NagaSidePlate::TwoButton) => 0x0001,
+                RazerPushEvent::NagaSidePlate(NagaSidePlate::SixButton) => 0x0002,
+                RazerPushEvent::NagaSidePlate(NagaSidePlate::TwelveButton) => 0x0003,
+                RazerPushEvent::NagaSidePlate(NagaSidePlate::Unknown(c)) => 0x0010 | u16::from(*c),
+                RazerPushEvent::DockState { docked: true } => 0x0101,
+                RazerPushEvent::DockState { docked: false } => 0x0100,
+                RazerPushEvent::DockNearbyScan => 0x0102,
+                RazerPushEvent::DualLinkConnected { .. } => 0x0200,
+                RazerPushEvent::CommandDialPress => 0x0300,
+            };
+            out.push(Trigger::Input {
+                page: PAGE_RAZER_PUSH,
+                usage,
                 pid,
             });
         }

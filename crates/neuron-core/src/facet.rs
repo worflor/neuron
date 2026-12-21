@@ -125,6 +125,54 @@ pub trait CapabilityBackend {
         }
         Ok(readback)
     }
+
+    fn read_brightness_percent(&self) -> Option<u8> {
+        None
+    }
+
+    fn write_brightness_percent(&self, _percent: u8) -> Result<u8> {
+        bail!("brightness writes are not supported by this backend")
+    }
+
+    fn read_idle_timeout_secs(&self) -> Option<u16> {
+        None
+    }
+
+    fn read_game_mode(&self) -> Option<bool> {
+        None
+    }
+
+    fn write_game_mode(&self, _on: bool) -> Result<bool> {
+        bail!("game mode writes are not supported by this backend")
+    }
+
+    fn read_switch_tuning(&self) -> Option<SwitchTuning> {
+        None
+    }
+
+    fn write_switch_tuning(&self, _tuning: SwitchTuning) -> Result<SwitchTuning> {
+        bail!("switch tuning writes are not supported by this backend")
+    }
+
+    /// Write analog / Hall-effect switch tuning and verify that every requested field reads back.
+    fn write_switch_tuning_verified(&self, tuning: SwitchTuning) -> Result<SwitchTuning> {
+        let readback = self.write_switch_tuning(tuning)?;
+        if tuning.actuation_um.is_some() && readback.actuation_um != tuning.actuation_um {
+            bail!(
+                "actuation read-back mismatch: requested {:?}, hardware reported {:?}",
+                tuning.actuation_um,
+                readback.actuation_um
+            );
+        }
+        if tuning.socd.is_some() && readback.socd != tuning.socd {
+            bail!(
+                "SOCD read-back mismatch: requested {:?}, hardware reported {:?}",
+                tuning.socd,
+                readback.socd
+            );
+        }
+        Ok(readback)
+    }
 }
 
 /// Decorator wrapping any [`CapabilityBackend`] with an OS/BLE battery fallback (e.g. Linux
@@ -153,5 +201,26 @@ impl<B: CapabilityBackend> CapabilityBackend for FallbackBatteryBackend<B> {
     }
     fn write_polling_hz(&self, hz: u16) -> Result<u16> {
         self.inner.write_polling_hz(hz)
+    }
+    fn read_brightness_percent(&self) -> Option<u8> {
+        self.inner.read_brightness_percent()
+    }
+    fn write_brightness_percent(&self, percent: u8) -> Result<u8> {
+        self.inner.write_brightness_percent(percent)
+    }
+    fn read_idle_timeout_secs(&self) -> Option<u16> {
+        self.inner.read_idle_timeout_secs()
+    }
+    fn read_game_mode(&self) -> Option<bool> {
+        self.inner.read_game_mode()
+    }
+    fn write_game_mode(&self, on: bool) -> Result<bool> {
+        self.inner.write_game_mode(on)
+    }
+    fn read_switch_tuning(&self) -> Option<SwitchTuning> {
+        self.inner.read_switch_tuning()
+    }
+    fn write_switch_tuning(&self, tuning: SwitchTuning) -> Result<SwitchTuning> {
+        self.inner.write_switch_tuning(tuning)
     }
 }

@@ -859,3 +859,112 @@ fn universal_session_tracks_sibling_hotplug_and_keeps_dual_bt_mice_distinct() {
     let routed = UniversalDeviceRouter::route(&mice, |_, _| None);
     assert_eq!(routed.len(), 2);
 }
+
+proptest! {
+    #[test]
+    fn fuzz_razer_universal_and_analog_report_07_never_panic(
+        raw in proptest::collection::vec(any::<u8>(), 0..96),
+        um in 100u16..=4000,
+        seq in any::<u8>(),
+    ) {
+        use neuron::hall_effect::decode_razer_analog_report_07;
+        use neuron::razer_universal::{
+            decode_razer_push_event, duallink_tx_master, duallink_tx_secondary,
+            parse_duallink_primary_reply, parse_duallink_status_v2_reply,
+            parse_hyperpolling_v2_reply, razer_v3_raw_to_um, razer_v3_um_to_raw,
+        };
+
+        prop_assert!((0x80..=0x9E).contains(&duallink_tx_master(seq)));
+        prop_assert!(duallink_tx_secondary(seq) <= 0x1E);
+
+        let slots = parse_duallink_status_v2_reply(&raw);
+        for s in slots {
+            prop_assert!(s.pid != 0);
+        }
+        if let Some(pri) = parse_duallink_primary_reply(&raw) {
+            prop_assert!(pri.pid != 0);
+        }
+        let _ = parse_hyperpolling_v2_reply(&raw);
+        let _ = decode_razer_push_event(&raw);
+
+        for sample in decode_razer_analog_report_07(&raw) {
+            prop_assert!((0.0..=1.0).contains(&sample.travel));
+        }
+
+        let encoded = razer_v3_um_to_raw(um);
+        let decoded = razer_v3_raw_to_um(encoded);
+        prop_assert!(decoded.is_some_and(|d| d.abs_diff(um) <= 1));
+    }
+}
+
+#[test]
+fn razer_analog_report_07_and_push_events_project_onto_single_spine() {
+    use neuron::ble_hid::{TransportLink, TransportLinkKind};
+    use neuron::engine::Trigger;
+    use neuron::facet::SwitchTuning;
+    use neuron::hall_effect::{decode_razer_analog_report_07, AnalogSwitchTracker, VID_RAZER};
+    use neuron::razer_universal::{decode_razer_push_event, DualLinkDeviceType, NagaSidePlate, RazerPushEvent};
+    use neuron::router::{CandidateEndpoint, DescriptorProbeHint, UniversalDeviceRouter};
+    use neuron::universal_bridge::{project_to_triggers, UniversalInputEvent, PAGE_HALL_EFFECT, PAGE_RAZER_PUSH};
+
+    // 1. Huntsman V2 Analog (1532:0266) routes to HallEffectBackend on IF1 0x01:0x00
+    struct NoopTransport;
+    impl neuron::transport::Transport for NoopTransport {
+        fn set_feature(&self, _buf: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        fn get_feature(&self, _buf: &mut [u8]) -> anyhow::Result<usize> { Ok(0) }
+        fn write_output(&self, _buf: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        fn read_input(&self, _buf: &mut [u8], _timeout_ms: u32) -> anyhow::Result<usize> { Ok(0) }
+    }
+    let analog_ep = CandidateEndpoint {
+        link: TransportLink {
+            kind: TransportLinkKind::WiredUsb,
+            vid: VID_RAZER,
+            pid: 0x0266,
+            serial: Some("RZ-HV2A-1".into()),
+            bt_mac: None,
+            pnp_id: None,
+            os_unit_key: "usb-hv2a".into(),
+            os_battery: None,
+        },
+        name: Some("Razer Huntsman V2 Analog".into()),
+        report_map: None,
+        usage_page: 0x0001,
+        usage: 0x0000,
+        input_len: 32,
+        output_len: 0,
+        feature_len: 0,
+    };
+    let routed = UniversalDeviceRouter::route(std::slice::from_ref(&analog_ep), |c, hints| {
+        assert!(hints.contains(&DescriptorProbeHint::HallEffect));
+        UniversalDeviceRouter::open_live_backend(c, hints, |_| Some(Box::new(NoopTransport)))
+    });
+    assert_eq!(routed.len(), 1);
+    assert_eq!(routed[0].backend.describe().dialect, "hall-effect");
+
+    // 2. Decode Report ID 0x07: W (AT-101=18 -> HID 0x1A) @ 255, A (AT-101=31 -> HID 0x04) @ 128
+    let samples = decode_razer_analog_report_07(&[0x07, 18, 255, 31, 128, 0, 0]);
+    assert_eq!(samples.len(), 2);
+    assert_eq!(samples[0].scancode, 0x1A);
+    assert_eq!(samples[1].scancode, 0x04);
+
+    let mut tracker = AnalogSwitchTracker::new(SwitchTuning {
+        actuation_um: Some(1500),
+        ..SwitchTuning::default()
+    });
+    let edges = tracker.update(&samples);
+    assert_eq!(edges.len(), 2);
+    assert_eq!(
+        project_to_triggers(&UniversalInputEvent::HallEffect(edges[0]), None),
+        vec![Trigger::Input { page: PAGE_HALL_EFFECT, usage: 0x04, pid: None }]
+    );
+
+    // 3. Razer push events (Naga 12-btn plate, Dock seated, DualLink wake, BW V4 Pro dial)
+    let naga = decode_razer_push_event(&[0x05, 0x0E, 0x03]);
+    assert_eq!(naga, Some(RazerPushEvent::NagaSidePlate(NagaSidePlate::TwelveButton)));
+    assert_eq!(
+        project_to_triggers(&UniversalInputEvent::RazerPush(naga.unwrap_or(RazerPushEvent::CommandDialPress)), None),
+        vec![Trigger::Input { page: PAGE_RAZER_PUSH, usage: 0x0003, pid: None }]
+    );
+    let dl = decode_razer_push_event(&[0x09, 0x35, 0x03, 0x01, 0x00, 0xB7]);
+    assert_eq!(dl, Some(RazerPushEvent::DualLinkConnected { device_type: DualLinkDeviceType::Mouse, pid: 0x00B7 }));
+}

@@ -15,6 +15,8 @@ use std::net::UdpSocket;
 use anyhow::Result;
 
 use crate::artnet::ArtNetBackend;
+use crate::device::Device;
+use crate::lighting::{Lights, Rgb};
 use crate::dualsense::{DualSenseBackend, DualSenseOutputState};
 use crate::engine::{Engine, Rule, Trigger};
 use crate::facet::ZoneGeometry;
@@ -40,6 +42,8 @@ pub enum DeskLightingSink {
     },
     StatusBeacon(StatusBeaconBackend),
     DualSense(DualSenseBackend),
+    /// Any legacy (`0x03/0x0B`) or extended (`0x0F/0x03`) Razer lighting device.
+    Razer(Box<Device>),
     /// Novation Launchpad X 8×8 RGB matrix fed via a raw MIDI SysEx output callback.
     LaunchpadX {
         name: String,
@@ -60,6 +64,16 @@ impl DeskLightingSink {
                 crate::status_beacon::BeaconKind::KuandoBusylight => ZoneGeometry::Single,
             },
             Self::DualSense(_) => ZoneGeometry::Single,
+            Self::Razer(dev) => match &dev.def.lighting {
+                Some(l) if l.rows == 1 && l.cols > 0 => ZoneGeometry::Linear {
+                    count: u16::from(l.cols),
+                },
+                Some(l) if l.rows > 0 && l.cols > 0 => ZoneGeometry::Matrix {
+                    rows: u16::from(l.rows),
+                    cols: u16::from(l.cols),
+                },
+                _ => ZoneGeometry::Single,
+            },
             Self::LaunchpadX { .. } => ZoneGeometry::Matrix { rows: 8, cols: 8 },
         }
     }
@@ -71,6 +85,7 @@ impl DeskLightingSink {
             Self::ArtNet { backend, .. } => &backend.name,
             Self::StatusBeacon(b) => b.name.as_deref().unwrap_or(b.kind.dialect_name()),
             Self::DualSense(d) => d.name.as_deref().unwrap_or("dualsense"),
+            Self::Razer(dev) => &dev.def.name,
             Self::LaunchpadX { name, .. } => name,
         }
     }
@@ -96,6 +111,13 @@ impl DeskLightingSink {
                     lightbar_rgb: Some(rgb),
                     ..DualSenseOutputState::default()
                 })
+            }
+            Self::Razer(dev) => {
+                let Some(ldef) = dev.def.lighting.clone() else {
+                    anyhow::bail!("Razer device '{}' has no lighting definition", dev.def.name);
+                };
+                let frame: Vec<Rgb> = pixels.iter().map(|&[r, g, b]| Rgb::new(r, g, b)).collect();
+                Lights::new(dev, ldef).paint_frame(&frame)
             }
             Self::LaunchpadX { write_sysex, .. } => {
                 let mut grid = [[0u8; 3]; 64];
