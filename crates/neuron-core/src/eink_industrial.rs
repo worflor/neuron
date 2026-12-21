@@ -5,7 +5,7 @@
 //! E-Ink Desk Badges (TRMNL BYOS) & Zero-Driver Industrial HID Indicators / Relays.
 //!
 //! Zero kernel drivers, zero cloud accounts, zero non-commercial firmware deps:
-//! 1. **TRMNL OG / X / DIY BYOS** (`usetrmnl/trmnl-api`, MIT): local Bring-Your-Own-Server display
+//! 1. **TRMNL OG / X / DIY BYOS** (MIT BYOS HTTP display API): local Bring-Your-Own-Server display
 //!    specification (`800×480` OG, `1872×1404` X) and HTTP JSON display response builder.
 //! 2. **DCT Tech USB HID Relay Boards (`0x16C0:0x05DF`)**: 9-byte Feature Report command protocol
 //!    (`0xFF` on / `0xFD` off / `0xFE` all on / `0xFC` all off, 1..=8 channels) + [`DctRelayBackend`].
@@ -66,6 +66,7 @@ pub fn build_trmnl_byos_display_json(
 }
 
 fn escape_json_str(s: &str) -> String {
+    use core::fmt::Write as _;
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -74,7 +75,9 @@ fn escape_json_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => {}
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -196,8 +199,17 @@ impl DelcomIndicatorBackend {
         {
             anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
         }
-        self.transport
-            .set_feature(&build_delcom_led_cmd(green, red, blue))
+        let cmd = build_delcom_led_cmd(green, red, blue);
+        #[cfg(windows)]
+        {
+            let mut win_buf = [0u8; 9];
+            win_buf[1..9].copy_from_slice(&cmd);
+            self.transport.set_feature(&win_buf)
+        }
+        #[cfg(not(windows))]
+        {
+            self.transport.set_feature(&cmd)
+        }
     }
 }
 

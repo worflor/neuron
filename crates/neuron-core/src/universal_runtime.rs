@@ -33,56 +33,67 @@ pub type SysExWriter = Box<dyn FnMut(&[u8]) -> Result<()>>;
 
 /// Non-blocking, 1-slot coalescing background worker for slow HTTP Elgato lights.
 ///
-/// `paint_canvas` submits the latest RGB color via a single atomic store (~50 ns) so an
+/// `paint_canvas` submits the latest RGB color via a 1-slot coalescing `Condvar` mailbox so an
 /// unresponsive HTTP light can NEVER stall 60 Hz WLED/Art-Net/Razer/DualSense/NZXT sinks.
 /// The worker re-checks `active_workplace_policy_arc().allow_lighting` immediately before every
 /// wire transmission so an IT policy revocation cancels queued writes immediately.
+struct ElgatoMailbox {
+    pending_rgb: Option<[u8; 3]>,
+    stop: bool,
+}
+
 pub struct AsyncElgatoSink {
     pub name: String,
-    // Packed `(1 << 24) | (r << 16) | (g << 8) | b`; `0` means no pending frame.
-    pending_rgb: std::sync::Arc<std::sync::atomic::AtomicU32>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mailbox: std::sync::Arc<(std::sync::Mutex<ElgatoMailbox>, std::sync::Condvar)>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl AsyncElgatoSink {
     #[must_use]
     pub fn spawn(backend: crate::elgato_light::ElgatoLightBackend) -> Self {
-        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-        use std::sync::Arc;
+        use std::sync::{Arc, Condvar, Mutex};
         let name = backend.name.clone();
-        let pending_rgb = Arc::new(AtomicU32::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let p_clone = Arc::clone(&pending_rgb);
-        let s_clone = Arc::clone(&stop);
+        let mailbox = Arc::new((
+            Mutex::new(ElgatoMailbox {
+                pending_rgb: None,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let mb = Arc::clone(&mailbox);
         let handle = match crate::worker::spawn_named("elgato-light", move || {
             let mut failures: u32 = 0;
+            // Bounded <= 4 s circuit-breaker backoff (uses monotonic Instant; pauses across macOS sleep).
             let mut backoff_until: Option<std::time::Instant> = None;
-            while !s_clone.load(Ordering::Relaxed) {
-                let now = std::time::Instant::now();
-                if let Some(until) = backoff_until {
-                    if now < until {
-                        let wait = until
-                            .saturating_duration_since(now)
-                            .min(std::time::Duration::from_millis(8));
-                        std::thread::sleep(wait);
-                        continue;
+            loop {
+                let rgb = {
+                    let (lock, cv) = &*mb;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if guard.stop {
+                            return;
+                        }
+                        if let Some(until) = backoff_until {
+                            let now = std::time::Instant::now();
+                            if now < until {
+                                let (g, _) = cv
+                                    .wait_timeout(guard, until.saturating_duration_since(now))
+                                    .unwrap_or_else(|e| e.into_inner());
+                                guard = g;
+                                continue;
+                            }
+                            backoff_until = None;
+                        }
+                        if let Some(rgb) = guard.pending_rgb.take() {
+                            break rgb;
+                        }
+                        guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                     }
-                }
-                let packed = p_clone.swap(0, Ordering::AcqRel);
-                if packed == 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(8));
-                    continue;
-                }
+                };
                 // Revocation-consistent policy check immediately before hitting the wire.
                 if !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting {
                     continue;
                 }
-                let rgb = [
-                    ((packed >> 16) & 0xFF) as u8,
-                    ((packed >> 8) & 0xFF) as u8,
-                    (packed & 0xFF) as u8,
-                ];
                 match backend.set_rgb(rgb) {
                     Ok(_) => {
                         failures = 0;
@@ -91,8 +102,10 @@ impl AsyncElgatoSink {
                     Err(_) => {
                         failures = failures.saturating_add(1);
                         let shift = failures.saturating_sub(1).min(4);
-                        backoff_until =
-                            Some(now + std::time::Duration::from_millis(250u64 << shift));
+                        backoff_until = Some(
+                            std::time::Instant::now()
+                                + std::time::Duration::from_millis(250u64 << shift),
+                        );
                     }
                 }
             }
@@ -105,26 +118,28 @@ impl AsyncElgatoSink {
         };
         Self {
             name,
-            pending_rgb,
-            stop,
+            mailbox,
             worker: handle,
         }
     }
 
     /// Submit the latest RGB frame non-blockingly (coalesces/overwrites any unsent prior frame).
     pub fn submit_rgb(&self, rgb: [u8; 3]) {
-        let packed = (1u32 << 24)
-            | (u32::from(rgb[0]) << 16)
-            | (u32::from(rgb[1]) << 8)
-            | u32::from(rgb[2]);
-        self.pending_rgb
-            .store(packed, std::sync::atomic::Ordering::Release);
+        let (lock, cv) = &*self.mailbox;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_rgb = Some(rgb);
+        cv.notify_one();
     }
 }
 
 impl Drop for AsyncElgatoSink {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        {
+            let (lock, cv) = &*self.mailbox;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stop = true;
+            cv.notify_one();
+        }
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }

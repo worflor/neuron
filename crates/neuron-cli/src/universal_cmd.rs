@@ -125,17 +125,22 @@ const SUPPORTED_FAMILIES: &[ProtocolFamilyRow] = &[
     ProtocolFamilyRow { id: "oem-ram-rgb", transport: "USB HID (RAM-only, PID-gated)", status: EXP_MOCK, coverage: "Dell AlienFX AW-ELC (0x187C:0550/0551), Lenovo Legion ITE (0x048D), UltraSharp/ThinkVision VCP" },
     ProtocolFamilyRow { id: "razer-pro", transport: "USB HID (0x1532, 90B feature)", status: EXP_MOCK, coverage: "Razer Pro Type Ergo (02C4), Pro Click V2/Vertical, Chroma ARGB Hub (6x80), Cooling Pad (0F43)" },
     ProtocolFamilyRow { id: "fringe-corp-hid", transport: "USB HID (Zero Kernel Driver)", status: EXP_MOCK, coverage: "Contour ShuttlePRO v2, Olympus/Philips transcription pedals & SpeechMike, Loupedeck, Kensington" },
-    ProtocolFamilyRow { id: "co2mini", transport: "USB HID (0x04D9:0xA052)", status: EXP_MOCK, coverage: "CO2Mini air quality, temperature & humidity sensor (0x41/0x42/0x50 frames)" },
-    ProtocolFamilyRow { id: "speed-editor", transport: "USB HID (0x1EDB)", status: EXP_MOCK, coverage: "Blackmagic DaVinci Resolve Speed Editor jog/shuttle & key chords" },
-    ProtocolFamilyRow { id: "nzxt-hue2", transport: "USB HID (0x1E71)", status: EXP_MOCK, coverage: "NZXT Hue 2 / RGB & Fan Controller 64B framing" },
-    ProtocolFamilyRow { id: "hyperx-wireless", transport: "USB HID (HyperX)", status: EXP_MOCK, coverage: "HyperX Pulsefire Haste 2 wireless battery & charging state" },
-    ProtocolFamilyRow { id: "dct-relay", transport: "USB HID Relay", status: EXP_MOCK, coverage: "DCTtech USB relay desk switching" },
-    ProtocolFamilyRow { id: "delcom-indicator", transport: "USB HID Indicator", status: EXP_MOCK, coverage: "Delcom USB visual signal indicators" },
-    ProtocolFamilyRow { id: "patlite-lr6", transport: "USB/LAN Industrial Stack", status: EXP_MOCK, coverage: "Patlite LR6/signal tower encoder (codec library)" },
-    ProtocolFamilyRow { id: "trmnl-byos", transport: "LAN HTTP BYOS E-Ink", status: EXP_MOCK, coverage: "TRMNL bring-your-own-server e-ink display frames (codec library)" },
-    ProtocolFamilyRow { id: "openrgb-sdk", transport: "LAN TCP (:6742)", status: EXP_MOCK, coverage: "OpenRGB SDK framing helpers (codec library)" },
-    ProtocolFamilyRow { id: "ha-mqtt", transport: "LAN TCP (:1883 MQTT)", status: EXP_MOCK, coverage: "Home Assistant MQTT discovery payload builder (codec library)" },
-    ProtocolFamilyRow { id: "hue-clip-v2", transport: "LAN HTTPS JSON", status: EXP_MOCK, coverage: "Philips Hue CLIP v2 local payload helpers (codec library)" },
+    ProtocolFamilyRow { id: "co2mini", transport: "USB HID (0x04D9:0xA052)", status: EXP_MOCK, coverage: "Holtek/ZyAura CO2Mini air-quality sensor (CO2 ppm, Temp, RH) + AirQualityBand triggers" },
+    ProtocolFamilyRow { id: "aranet4-ble", transport: "BLE GATT 0xFCE0 / Adv 0x0702", status: EXP_MOCK, coverage: "Aranet4 wireless CO2, temperature, humidity & barometric pressure sensor" },
+    ProtocolFamilyRow { id: "turing-screen", transport: "USB CDC (0x1A86:0x5722)", status: EXP_MOCK, coverage: "Turing / UsbMonitor 3.5-inch USB-C IPS sub-display (RGB565 bitmap, brightness, orientation)" },
+    ProtocolFamilyRow { id: "tesmart-kvm", transport: "LAN TCP (:5000) / RS-232", status: EXP_MOCK, coverage: "TESMart HDMI/DP hardware KVM switching & active-port query (pairs with KvmSwitchPlan)" },
+    ProtocolFamilyRow { id: "kasa-tasmota", transport: "LAN TCP (:9999) / HTTP", status: EXP_MOCK, coverage: "Local TP-Link Kasa XOR-autokey & Tasmota/ESPHome smart plugs" },
+    ProtocolFamilyRow { id: "blackmagic-speed-editor", transport: "USB HID (0x1EDB:0xDA0E)", status: EXP_MOCK, coverage: "DaVinci Resolve Speed Editor auth, weighted jog/shuttle wheel, 6KRO keys, 21 LEDs & battery" },
+    ProtocolFamilyRow { id: "elgato-wave3", transport: "USB UAC IF-3 (0x0FD9:0x0070)", status: EXP_MOCK, coverage: "Elgato Wave:3 16-byte config block (mute, Clipguard, HP volume, mute-ring RGB, mix)" },
+    ProtocolFamilyRow { id: "quadcast2-mute", transport: "USB HID (0x03F0:*)", status: EXP_MOCK, coverage: "HyperX QuadCast 2 tap-to-mute state feeding workplace MicMuteState arbitration" },
+    ProtocolFamilyRow { id: "nzxt-hue2", transport: "USB HID (0x1E71:*)", status: EXP_MOCK, coverage: "NZXT Hue 2 / Smart Device V2 / Kraken 2024 Elite RAM-only GRB direct ARGB channels" },
+    ProtocolFamilyRow { id: "hyperx-wireless", transport: "USB HID (0x03F0:*)", status: EXP_MOCK, coverage: "HyperX Pulsefire Haste 2 / 2 S wireless battery, mV & charge telemetry" },
+    ProtocolFamilyRow { id: "asus-rog-wireless", transport: "USB HID (0x0B05:*)", status: EXP_MOCK, coverage: "ASUS ROG wireless mice/keyboards/OMNI receiver battery with FF AA wake-NAK retry" },
+    ProtocolFamilyRow { id: "dct-usb-relay", transport: "USB HID (0x16C0:0x05DF)", status: EXP_MOCK, coverage: "DCT Tech 1-8 channel driverless USB HID relay boards (policy-gated)" },
+    ProtocolFamilyRow { id: "delcom-indicator", transport: "USB HID (0x0FC5:0xB080)", status: EXP_MOCK, coverage: "Delcom USB HID visual status indicators (policy-gated)" },
+    ProtocolFamilyRow { id: "patlite-lr6", transport: "USB HID (0x191A:0x8003)", status: EXP_MOCK, coverage: "Patlite LR6-USB 5-tier industrial signal tower + buzzer" },
+    ProtocolFamilyRow { id: "trmnl-byos", transport: "Local HTTP BYOS", status: EXP_MOCK, coverage: "TRMNL OG/X e-ink desk badges & always-readable room status signs" },
+    ProtocolFamilyRow { id: "open-desk", transport: "TCP (:6742) / MQTT / HTTPS", status: EXP_MOCK, coverage: "Clean-room OpenRGB SDK framing, HA MQTT Discovery, Hue CLIP v2, circadian & WCAG 3 Hz limiter" },
 ];
 
 pub fn run(action: UniversalCmd) -> Result<()> {
@@ -238,7 +243,7 @@ fn run_list() -> Result<()> {
 fn run_protocols() -> Result<()> {
     out::emit(&SUPPORTED_FAMILIES, || {
         for fam in SUPPORTED_FAMILIES {
-            println!("{:<15} {:<30} [{}]  {}", fam.id, fam.transport, fam.status, fam.coverage);
+            println!("{:<24} {:<30} [{}]  {}", fam.id, fam.transport, fam.status, fam.coverage);
         }
     })
 }

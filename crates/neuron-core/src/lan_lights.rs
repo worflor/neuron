@@ -217,7 +217,13 @@ impl LifxBackend {
         let (h, s, b) = rgb_to_lifx_hsb(rgb);
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let pkt = build_lifx_set_color(self.source, self.target_mac, seq, false, h, s, b, 3500, duration_ms);
-        let sent = socket.send_to(&pkt, self.addr)?;
+        let sent = loop {
+            match socket.send_to(&pkt, self.addr) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
         if sent != pkt.len() {
             bail!("short LIFX UDP send: {sent}/{}", pkt.len());
         }
@@ -298,7 +304,13 @@ impl GoveeLanBackend {
             anyhow::bail!("workplace policy denied Govee lighting write");
         }
         let json = build_govee_rgb(rgb);
-        let sent = socket.send_to(json.as_bytes(), self.addr)?;
+        let sent = loop {
+            match socket.send_to(json.as_bytes(), self.addr) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
         if sent != json.len() {
             bail!("short Govee UDP send: {sent}/{}", json.len());
         }

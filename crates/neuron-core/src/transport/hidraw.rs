@@ -439,11 +439,12 @@ fn poll_read(fd: RawFd, buf: &mut [u8], timeout_ms: i32) -> Result<Option<usize>
     };
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let remaining_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
-        if remaining_ms == 0 && Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Ok(None); // deadline exhausted, possibly across several EINTR retries
         }
+        let remaining = deadline.saturating_duration_since(now);
+        let remaining_ms = remaining.as_millis().max(1).min(i32::MAX as u128) as i32;
         let ret = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
         if ret < 0 {
             let err = last_os_error();
@@ -454,6 +455,14 @@ fn poll_read(fd: RawFd, buf: &mut [u8], timeout_ms: i32) -> Result<Option<usize>
         }
         if ret == 0 {
             return Ok(None); // timed out, nothing to read
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            bail!("hidraw descriptor invalid (POLLNVAL)");
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0
+            && (pfd.revents & libc::POLLIN) == 0
+        {
+            bail!("hidraw device disconnected (POLLERR/POLLHUP)");
         }
         break;
     }
@@ -471,12 +480,39 @@ fn poll_read(fd: RawFd, buf: &mut [u8], timeout_ms: i32) -> Result<Option<usize>
     }
 }
 
+fn verify_char_device_fd(fd: RawFd, dev_node: &str) -> Result<()> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        let err = last_os_error();
+        unsafe { libc::close(fd) };
+        bail!("fstat {dev_node} failed: {err}");
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFCHR {
+        unsafe { libc::close(fd) };
+        bail!("{dev_node} is not a character device");
+    }
+    Ok(())
+}
+
 fn open_rdwr(dev_node: &str) -> Result<RawFd> {
     let cpath = CString::new(dev_node).map_err(|_| anyhow::anyhow!("device node path has an embedded NUL"))?;
-    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
     if fd < 0 {
-        bail!("open {dev_node} failed: {}", last_os_error());
+        let err = last_os_error();
+        let errno = errno_of(&err);
+        if errno == libc::EACCES || errno == libc::EPERM {
+            bail!(
+                r#"open {dev_node} failed: {err} (check udev rule: TAG+="uaccess" or GROUP="plugdev", MODE="0660")"#
+            );
+        }
+        bail!("open {dev_node} failed: {err}");
     }
+    verify_char_device_fd(fd, dev_node)?;
     Ok(fd)
 }
 
@@ -560,7 +596,11 @@ impl Transport for HidRaw {
         let raw = self.path.as_os_str().to_string_lossy();
         let (sysfs_path, col) = decode_path(&raw).ok_or_else(|| anyhow::anyhow!("not a hidraw DevicePath: {raw:?}"))?;
         let dev_dir = std::path::Path::new(sysfs_path).join("device");
-        let desc = std::fs::read(dev_dir.join("report_descriptor"))?;
+        use std::io::Read as _;
+        let mut desc = Vec::new();
+        std::fs::File::open(dev_dir.join("report_descriptor"))?
+            .take(65_537)
+            .read_to_end(&mut desc)?;
         anyhow::ensure!(desc.len() <= 65_536, "descriptor exceeds 64 KiB");
         let (vid, pid) = std::fs::read_to_string(dev_dir.join("uevent"))
             .ok()
@@ -571,6 +611,9 @@ impl Transport for HidRaw {
     }
 
     fn set_feature(&self, buf: &[u8]) -> Result<()> {
+        if buf.is_empty() {
+            anyhow::bail!("HIDIOCSFEATURE buffer must include a report ID byte");
+        }
         if buf.len() > IOC_SIZEMASK as usize {
             anyhow::bail!("HIDIOCSFEATURE buffer length {} exceeds 14-bit ioctl size limit", buf.len());
         }
@@ -583,6 +626,9 @@ impl Transport for HidRaw {
     }
 
     fn get_feature(&self, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() {
+            anyhow::bail!("HIDIOCGFEATURE buffer must include a report ID byte");
+        }
         if buf.len() > IOC_SIZEMASK as usize {
             anyhow::bail!("HIDIOCGFEATURE buffer length {} exceeds 14-bit ioctl size limit", buf.len());
         }
@@ -593,7 +639,7 @@ impl Transport for HidRaw {
         };
         // The hidraw driver's GFEATURE ioctl returns the number of bytes actually transferred —
         // the real short-read count, same contract as `HidD_GetFeature`'s length on Windows.
-        Ok(ret as usize)
+        Ok((ret as usize).min(buf.len()))
     }
 
     fn write_output(&self, buf: &[u8]) -> Result<()> {
@@ -638,10 +684,23 @@ impl HidRawReader {
         let dev_node = current_dev_node(path)?;
         let cpath = CString::new(dev_node.clone())
             .map_err(|_| anyhow::anyhow!("device node path has an embedded NUL"))?;
-        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        let fd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            )
+        };
         if fd < 0 {
-            bail!("open {dev_node} (read) failed: {}", last_os_error());
+            let err = last_os_error();
+            let errno = errno_of(&err);
+            if errno == libc::EACCES || errno == libc::EPERM {
+                bail!(
+                    r#"open {dev_node} (read) failed: {err} (check udev rule: TAG+="uaccess" or GROUP="plugdev", MODE="0660")"#
+                );
+            }
+            bail!("open {dev_node} (read) failed: {err}");
         }
+        verify_char_device_fd(fd, &dev_node)?;
         Ok(HidRawReader { fd })
     }
 }
@@ -670,11 +729,23 @@ const WIRE_FLOCK_WAIT_MS: u32 = 2000;
 /// wait above is implemented as a short-sleep retry loop.
 const WIRE_FLOCK_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-fn lock_dir() -> PathBuf {
-    match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+fn lock_dir() -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+    let euid = unsafe { libc::geteuid() };
+    let dir = match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         Some(rt) => PathBuf::from(rt).join("neuron"),
-        None => std::env::temp_dir().join("neuron"),
+        None => std::env::temp_dir().join(format!("neuron-{euid}")),
+    };
+    if std::fs::symlink_metadata(&dir).is_err() {
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true).mode(0o700);
+        b.create(&dir).ok()?;
     }
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    if !meta.is_dir() || meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+        return None;
+    }
+    Some(dir)
 }
 
 /// The KERNEL half of a [`WireLock`] on Linux: an `flock(2)` on a well-known file under
@@ -690,8 +761,7 @@ pub(super) struct OsWireFlock {
 impl OsWireFlock {
     pub(super) fn for_path(path: &DevicePath) -> Option<OsWireFlock> {
         let hash = stable_hash(path.as_os_str().to_string_lossy().as_bytes());
-        let dir = lock_dir();
-        std::fs::create_dir_all(&dir).ok()?;
+        let dir = lock_dir()?;
         Self::open_named(&dir.join(format!("wire-{hash:016x}.lock")))
     }
 
@@ -731,7 +801,7 @@ impl OsWireFlock {
             }
             // Only contention is worth waiting out; any other failure won't clear by retrying.
             let errno = errno_of(&last_os_error());
-            if (errno != libc::EWOULDBLOCK && errno != libc::EINTR) || Instant::now() >= deadline {
+            if (errno != libc::EWOULDBLOCK && errno != libc::EAGAIN && errno != libc::EINTR) || Instant::now() >= deadline {
                 return false;
             }
             std::thread::sleep(WIRE_FLOCK_POLL_INTERVAL);

@@ -329,6 +329,7 @@ pub fn ha_discovery_topic(component: &str, node_id: &str, object_id: &str) -> St
 /// Lightweight synchronous MQTT 3.1.1 client over `std::net::TcpStream` (no async runtime).
 pub struct MqttClient {
     stream: TcpStream,
+    io_timeout: Duration,
     next_packet_id: u16,
     pending_publishes: std::collections::VecDeque<MqttPacket>,
 }
@@ -352,6 +353,7 @@ impl MqttClient {
 
         let mut client = Self {
             stream,
+            io_timeout: timeout,
             next_packet_id: 1,
             pending_publishes: std::collections::VecDeque::new(),
         };
@@ -442,7 +444,7 @@ impl MqttClient {
     }
 
     fn read_packet_raw(&mut self) -> Result<MqttPacket> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + self.io_timeout.max(std::time::Duration::from_millis(50));
         let apply_deadline = |stream: &TcpStream| -> Result<()> {
             let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 bail!("mqtt packet read exceeded wall-clock deadline");
@@ -476,8 +478,15 @@ impl MqttClient {
         full.extend_from_slice(&var_bytes);
         let body_start = full.len();
         full.resize(body_start + rem_len, 0);
-        if rem_len > 0 {
-            self.stream.read_exact(&mut full[body_start..])?;
+        let mut read_pos = 0usize;
+        while read_pos < rem_len {
+            apply_deadline(&self.stream)?;
+            match self.stream.read(&mut full[body_start + read_pos..]) {
+                Ok(0) => bail!("unexpected EOF while reading mqtt packet body"),
+                Ok(n) => read_pos += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
         }
         let (pkt, _) = decode_packet(&full)?;
         Ok(pkt)

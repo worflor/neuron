@@ -9,8 +9,6 @@
 //! HDMI, or USB-C without vendor monitor bloatware.
 
 use anyhow::{ensure, Result};
-#[cfg(target_os = "linux")]
-use anyhow::bail;
 
 use crate::facet::{CapabilityBackend, HardwareDescriptor};
 
@@ -429,41 +427,55 @@ impl DdcTransport for WindowsDxva2DdcTransport {
         let mut vct: u32 = 0;
         let mut cur: u32 = 0;
         let mut max: u32 = 0;
-        // SAFETY: `h` is a serialized, non-null DXVA2 physical monitor handle and outputs are locals.
-        let ok = unsafe {
-            GetVCPFeatureAndVCPFeatureReply(
-                h as *mut core::ffi::c_void,
-                vcp,
-                &mut vct,
-                &mut cur,
-                &mut max,
-            )
-        };
-        if ok == 0 {
-            return Err(std::io::Error::last_os_error().into());
+        let mut last_err = None;
+        for attempt in 0..3 {
+            // SAFETY: `h` is a serialized, non-null DXVA2 physical monitor handle and outputs are locals.
+            let ok = unsafe {
+                GetVCPFeatureAndVCPFeatureReply(
+                    h as *mut core::ffi::c_void,
+                    vcp,
+                    &mut vct,
+                    &mut cur,
+                    &mut max,
+                )
+            };
+            if ok != 0 {
+                return Ok(VcpReply {
+                    vcp,
+                    vcp_type: (vct & 0xFF) as u8,
+                    max: max.min(u32::from(u16::MAX)) as u16,
+                    current: cur.min(u32::from(u16::MAX)) as u16,
+                });
+            }
+            last_err = Some(std::io::Error::last_os_error());
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
         }
-        Ok(VcpReply {
-            vcp,
-            vcp_type: (vct & 0xFF) as u8,
-            max: max.min(u32::from(u16::MAX)) as u16,
-            current: cur.min(u32::from(u16::MAX)) as u16,
-        })
+        Err(last_err.map_or_else(|| anyhow::anyhow!("DXVA2 GetVCPFeature failed"), Into::into))
     }
 
     fn set_vcp(&self, vcp: u8, value: u16) -> Result<()> {
         let h = *self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SAFETY: `h` is a serialized, non-null DXVA2 physical monitor handle.
-        let ok = unsafe {
-            SetVCPFeature(
-                h as *mut core::ffi::c_void,
-                vcp,
-                u32::from(value),
-            )
-        };
-        if ok == 0 {
-            return Err(std::io::Error::last_os_error().into());
+        let mut last_err = None;
+        for attempt in 0..3 {
+            // SAFETY: `h` is a serialized, non-null DXVA2 physical monitor handle.
+            let ok = unsafe {
+                SetVCPFeature(
+                    h as *mut core::ffi::c_void,
+                    vcp,
+                    u32::from(value),
+                )
+            };
+            if ok != 0 {
+                return Ok(());
+            }
+            last_err = Some(std::io::Error::last_os_error());
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
         }
-        Ok(())
+        Err(last_err.map_or_else(|| anyhow::anyhow!("DXVA2 SetVCPFeature failed"), Into::into))
     }
 }
 
@@ -475,30 +487,99 @@ pub trait DdcTransport: Send + Sync {
 
 /// Linux `/dev/i2c-*` DDC/CI transport (`I2C_SLAVE = 0x0703`, addr `0x37`, 50 ms settle wait).
 #[cfg(target_os = "linux")]
+struct LinuxI2cState {
+    file: std::fs::File,
+    last_io: Option<std::time::Instant>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxI2cState {
+    /// Enforce the VESA DDC/CI 50 ms inter-command settle interval before starting a new command.
+    fn wait_settle(&self) {
+        if let Some(last) = self.last_io {
+            let settle = std::time::Duration::from_millis(50);
+            let elapsed = last.elapsed();
+            if elapsed < settle {
+                std::thread::sleep(settle - elapsed);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub struct LinuxI2cDdcTransport {
-    file: std::sync::Mutex<std::fs::File>,
+    state: std::sync::Mutex<LinuxI2cState>,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxI2cDdcTransport {
-    /// Open `/dev/i2c-<bus>` and bind slave address `0x37`.
+    /// Open `/dev/i2c-<bus>` (verifying `O_NOFOLLOW | O_CLOEXEC` and `S_ISCHR`) and bind slave `0x37`.
     pub fn open(path: &std::path::Path) -> Result<Self> {
         use std::os::fd::AsRawFd as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
         const I2C_SLAVE: libc::c_ulong = 0x0703;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)?;
-        // SAFETY: `file` is a valid open `/dev/i2c-*` fd and `I2C_SLAVE` takes a 7-bit address integer.
-        let rc = unsafe { libc::ioctl(file.as_raw_fd(), I2C_SLAVE as _, libc::c_ulong::from(DDCCI_I2C_ADDR)) };
-        if rc < 0 {
-            return Err(std::io::Error::last_os_error().into());
+        if !file.metadata()?.file_type().is_char_device() {
+            anyhow::bail!("DDC/CI path '{}' is not a character device", path.display());
+        }
+        loop {
+            // SAFETY: `file` is a valid open `/dev/i2c-*` char fd and `I2C_SLAVE` takes a 7-bit address.
+            let rc = unsafe {
+                libc::ioctl(
+                    file.as_raw_fd(),
+                    I2C_SLAVE as _,
+                    libc::c_ulong::from(DDCCI_I2C_ADDR),
+                )
+            };
+            if rc >= 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINTR) {
+                return Err(err.into());
+            }
         }
         Ok(Self {
-            file: std::sync::Mutex::new(file),
+            state: std::sync::Mutex::new(LinuxI2cState {
+                file,
+                last_io: None,
+            }),
         })
+    }
+
+    /// Enumerate `/dev/i2c-*` character devices that respond to VCP luminance (`0x10`).
+    #[must_use]
+    pub fn enumerate_backends() -> Vec<DdcMonitorBackend> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/dev") else {
+            return out;
+        };
+        let mut bus_paths: Vec<(u32, std::path::PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else { continue };
+            let Some(num_str) = s.strip_prefix("i2c-") else { continue };
+            if !num_str.is_empty() && num_str.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(bus) = num_str.parse::<u32>() {
+                    bus_paths.push((bus, entry.path()));
+                }
+            }
+        }
+        bus_paths.sort_by_key(|(bus, _)| *bus);
+        for (bus, path) in bus_paths {
+            let Ok(tx) = Self::open(&path) else { continue };
+            if tx.get_vcp(VCP_LUMINANCE).is_ok() {
+                out.push(DdcMonitorBackend::new(
+                    format!("DDC/CI Monitor (i2c-{bus})"),
+                    Box::new(tx),
+                ));
+            }
+        }
+        out
     }
 }
 
@@ -506,47 +587,84 @@ impl LinuxI2cDdcTransport {
 impl DdcTransport for LinuxI2cDdcTransport {
     fn get_vcp(&self, vcp: u8) -> Result<VcpReply> {
         use std::io::{Read as _, Write as _};
-        let mut f = self
-            .file
+        let mut st = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let req = build_get_vcp(vcp);
         let mut reply = [0u8; 11];
+        let mut last_err: Option<std::io::Error> = None;
         for _ in 0..3 {
-            f.write_all(&req)?;
+            st.wait_settle();
+            if let Err(e) = st.file.write_all(&req) {
+                st.last_io = Some(std::time::Instant::now());
+                last_err = Some(e);
+                continue;
+            }
             std::thread::sleep(std::time::Duration::from_millis(50));
-            if f.read_exact(&mut reply).is_ok() {
-                if let Some(parsed) = parse_vcp_reply(&reply) {
-                    if parsed.vcp == vcp {
-                        return Ok(parsed);
+            match st.file.read_exact(&mut reply) {
+                Ok(()) => {
+                    st.last_io = Some(std::time::Instant::now());
+                    if let Some(parsed) = parse_vcp_reply(&reply) {
+                        if parsed.vcp == vcp {
+                            return Ok(parsed);
+                        }
                     }
+                }
+                Err(e) => {
+                    st.last_io = Some(std::time::Instant::now());
+                    last_err = Some(e);
                 }
             }
         }
-        bail!("DDC/CI Get VCP {vcp:#04x} did not return a valid reply")
+        match last_err {
+            Some(e) => anyhow::bail!("DDC/CI Get VCP {vcp:#04x} failed: {e}"),
+            None => anyhow::bail!("DDC/CI Get VCP {vcp:#04x} did not return a valid reply"),
+        }
     }
 
     fn set_vcp(&self, vcp: u8, value: u16) -> Result<()> {
         use std::io::Write as _;
-        let mut f = self
-            .file
+        let mut st = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let req = build_set_vcp(vcp, value);
         let mut last_err = None;
         for _ in 0..3 {
-            match f.write_all(&req) {
+            st.wait_settle();
+            match st.file.write_all(&req) {
                 Ok(()) => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    st.last_io = Some(std::time::Instant::now());
                     return Ok(());
                 }
                 Err(e) => {
+                    st.last_io = Some(std::time::Instant::now());
                     last_err = Some(e);
-                    std::thread::sleep(std::time::Duration::from_millis(50));
                 }
             }
         }
         Err(last_err.map_or_else(|| anyhow::anyhow!("DDC/CI Set VCP {vcp:#04x} failed"), Into::into))
+    }
+}
+
+/// Platform-dispatched DDC/CI monitor enumeration:
+/// - **Windows**: DXVA2 `EnumDisplayMonitors` + `GetPhysicalMonitorsFromHMONITOR`
+/// - **Linux**: `/dev/i2c-*` character device probe on slave `0x37`
+/// - **macOS**: seam reserved for Apple Silicon (`IOAVService`) / Intel (`IOI2CInterface`)
+#[must_use]
+pub fn enumerate_backends() -> Vec<DdcMonitorBackend> {
+    #[cfg(target_os = "windows")]
+    {
+        WindowsDxva2DdcTransport::enumerate_backends()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        LinuxI2cDdcTransport::enumerate_backends()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        Vec::new()
     }
 }
 
