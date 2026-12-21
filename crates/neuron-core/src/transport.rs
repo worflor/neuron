@@ -323,10 +323,9 @@ pub struct WireLock {
     local: Mutex<()>,
     #[cfg(windows)]
     os: Option<windows_hid::OsWireMutex>,
-    /// The `flock(2)`-based kernel half on Linux — see `transport/hidraw.rs::OsWireFlock`. Same
-    /// role as `os` above, just a different OS primitive.
-    #[cfg(target_os = "linux")]
-    os: Option<hidraw::OsWireFlock>,
+    /// The `flock(2)`-based kernel half on Unix (Linux, macOS, BSD) — see `transport/unix_lock.rs`.
+    #[cfg(unix)]
+    os: Option<unix_lock::OsWireFlock>,
 }
 
 impl WireLock {
@@ -337,14 +336,14 @@ impl WireLock {
             local: Mutex::new(()),
             #[cfg(windows)]
             os: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             os: None,
         }
     }
 
     /// The full lock for a real device pipe: local mutex + the OS kernel half (Windows: a named
-    /// mutex; Linux: an `flock`) derived from the path, shared by every neuron process that opens
-    /// this pipe.
+    /// mutex; Unix/Linux/macOS/BSD: an `flock`) derived from the path, shared by every neuron
+    /// process that opens this pipe.
     fn for_path(path: &DevicePath) -> WireLock {
         #[cfg(windows)]
         {
@@ -353,14 +352,14 @@ impl WireLock {
                 os: windows_hid::OsWireMutex::for_path(path),
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             WireLock {
                 local: Mutex::new(()),
-                os: hidraw::OsWireFlock::for_path(path),
+                os: unix_lock::OsWireFlock::for_path(path),
             }
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = path;
             WireLock::new_local()
@@ -373,13 +372,13 @@ impl WireLock {
         let local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
         #[cfg(windows)]
         let os_held = self.os.as_ref().is_some_and(windows_hid::OsWireMutex::acquire);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let os_held = self.os.as_ref().is_some_and(|m| m.acquire());
         WireGuard {
             _local: local,
             #[cfg(windows)]
             os: if os_held { self.os.as_ref() } else { None },
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             os: if os_held { self.os.as_ref() } else { None },
         }
     }
@@ -387,14 +386,14 @@ impl WireLock {
 
 /// RAII guard from [`WireLock::acquire`]. `!Send` by construction (holds a `MutexGuard`), which
 /// also guarantees the kernel mutex is released by the thread that acquired it — a Win32
-/// `ReleaseMutex` requirement (and, on Linux, keeps `flock`'s acquire/release on the one thread
+/// `ReleaseMutex` requirement (and, on Unix, keeps `flock`'s acquire/release on the one thread
 /// that logically owns the conversation, even though `flock` itself has no such requirement).
 pub struct WireGuard<'a> {
     _local: std::sync::MutexGuard<'a, ()>,
     #[cfg(windows)]
     os: Option<&'a windows_hid::OsWireMutex>,
-    #[cfg(target_os = "linux")]
-    os: Option<&'a hidraw::OsWireFlock>,
+    #[cfg(unix)]
+    os: Option<&'a unix_lock::OsWireFlock>,
 }
 
 #[cfg(windows)]
@@ -406,7 +405,7 @@ impl Drop for WireGuard<'_> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl Drop for WireGuard<'_> {
     fn drop(&mut self) {
         if let Some(m) = self.os {
@@ -779,6 +778,8 @@ mod windows_hid;
 
 #[cfg(target_os = "linux")]
 mod hidraw;
+#[cfg(unix)]
+mod unix_lock;
 
 #[cfg(target_os = "linux")]
 pub use hidraw::{enumerate_candidates, enumerate_candidates_in};

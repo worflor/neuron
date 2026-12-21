@@ -186,10 +186,20 @@ impl SpeedEditorBackend {
     }
 
     pub fn set_button_leds(&self, mask: u32) -> Result<()> {
+        if let Err(denial) = crate::ambient_workplace::active_workplace_policy_arc()
+            .enforce_lighting(VID_BLACKMAGIC)
+        {
+            anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
+        }
         self.transport.write_output(&encode_speed_editor_button_leds(mask))
     }
 
     pub fn set_jog_leds(&self, mask: u8) -> Result<()> {
+        if let Err(denial) = crate::ambient_workplace::active_workplace_policy_arc()
+            .enforce_lighting(VID_BLACKMAGIC)
+        {
+            anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
+        }
         self.transport.write_output(&encode_speed_editor_jog_leds(mask))
     }
 

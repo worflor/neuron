@@ -42,7 +42,9 @@ use anyhow::{bail, Result};
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::os::unix::io::RawFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -155,18 +157,6 @@ fn parse_hid_id(uevent: &str) -> Option<(u16, u16, u16)> {
 const BUS_USB: u16 = 0x0003;
 const BUS_BLUETOOTH: u16 = 0x0005;
 
-/// FNV-1a over raw bytes — used both for the wire-lock file name (below) and available here for
-/// anything else that needs a short, stable, cross-process-reproducible tag from a path. Not
-/// `DefaultHasher`: its SipHash keys are randomized per process, so two processes (the CLI and the
-/// app) would derive two different names for the identical device and never share a lock.
-fn stable_hash(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
 /// Encode a `DevicePath` for one top-level collection: the hidraw node's canonical sysfs path,
 /// plus a 1-based 2-digit collection index. `col_index` must be 1-99.
 fn encode_path(canonical_sysfs_path: &str, col_index: u32) -> DevicePath {
@@ -187,6 +177,16 @@ fn decode_path(raw: &str) -> Option<(&str, u32)> {
 
 /// The `/dev/hidrawN` node a `DevicePath` opens to — the basename of the sysfs path component
 /// before `#colNN` (the canonical sysfs path ends in `.../hidraw/hidrawN`).
+fn read_bounded_descriptor(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut desc = Vec::new();
+    std::fs::File::open(path)?
+        .take(65_537)
+        .read_to_end(&mut desc)?;
+    anyhow::ensure!(desc.len() <= 65_536, "descriptor exceeds 64 KiB");
+    Ok(desc)
+}
+
 fn hidraw_dev_node(path: &DevicePath) -> Result<String> {
     let raw = path.as_os_str().to_string_lossy();
     let (sysfs_path, _col) = decode_path(&raw)
@@ -194,7 +194,10 @@ fn hidraw_dev_node(path: &DevicePath) -> Result<String> {
     let basename = sysfs_path
         .rsplit('/')
         .next()
-        .filter(|s| !s.is_empty())
+        .filter(|s| {
+            s.strip_prefix("hidraw")
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        })
         .ok_or_else(|| anyhow::anyhow!("malformed hidraw sysfs path: {sysfs_path:?}"))?;
     Ok(format!("/dev/{basename}"))
 }
@@ -206,10 +209,10 @@ fn current_dev_node(path: &DevicePath) -> Result<String> {
     let node = hidraw_dev_node(path)?;
     let raw = path.as_os_str().to_string_lossy();
     if let (Some((sysfs_path, _)), Some(name)) = (decode_path(&raw), node.strip_prefix("/dev/")) {
-        if let Ok(now) = std::fs::canonicalize(format!("/sys/class/hidraw/{name}")) {
-            if now.to_string_lossy() != sysfs_path {
-                bail!("{node} now belongs to another device (replugged); rescan");
-            }
+        let now = std::fs::canonicalize(format!("/sys/class/hidraw/{name}"))
+            .map_err(|e| anyhow::anyhow!("{node} sysfs identity unavailable (unplugged?): {e}"))?;
+        if now.to_string_lossy() != sysfs_path {
+            bail!("{node} now belongs to another device (replugged); rescan");
         }
     }
     Ok(node)
@@ -289,7 +292,7 @@ fn enumerate_in(class_root: &Path) -> Result<Vec<HidDeviceInfo>> {
         if bus != BUS_USB && bus != BUS_BLUETOOTH {
             continue;
         }
-        let Ok(desc_bytes) = std::fs::read(device_dir.join("report_descriptor")) else {
+        let Ok(desc_bytes) = read_bounded_descriptor(&device_dir.join("report_descriptor")) else {
             continue;
         };
         let Ok(canonical) = std::fs::canonicalize(entry.path()) else {
@@ -357,7 +360,7 @@ pub fn enumerate_candidates_in(
         if !matches!(uevent.bus, HidBusType::Usb | HidBusType::Bluetooth | HidBusType::I2c) {
             continue;
         }
-        let Ok(desc_bytes) = std::fs::read(device_dir.join("report_descriptor")) else {
+        let Ok(desc_bytes) = read_bounded_descriptor(&device_dir.join("report_descriptor")) else {
             continue;
         };
         let Ok(canonical) = std::fs::canonicalize(entry.path()) else {
@@ -441,10 +444,11 @@ fn poll_read(fd: RawFd, buf: &mut [u8], timeout_ms: i32) -> Result<Option<usize>
     loop {
         let now = Instant::now();
         if now >= deadline {
-            return Ok(None); // deadline exhausted, possibly across several EINTR retries
+            return Ok(None); // deadline exhausted, possibly across EINTR / EAGAIN retries
         }
         let remaining = deadline.saturating_duration_since(now);
         let remaining_ms = remaining.as_millis().max(1).min(i32::MAX as u128) as i32;
+        pfd.revents = 0;
         let ret = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
         if ret < 0 {
             let err = last_os_error();
@@ -464,19 +468,69 @@ fn poll_read(fd: RawFd, buf: &mut [u8], timeout_ms: i32) -> Result<Option<usize>
         {
             bail!("hidraw device disconnected (POLLERR/POLLHUP)");
         }
-        break;
-    }
-    loop {
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
         if n < 0 {
             let err = last_os_error();
             let errno = errno_of(&err);
-            if errno == libc::EINTR {
-                continue;
+            if errno == libc::EINTR || errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
+                continue; // spurious wakeup on O_NONBLOCK fd; re-poll remaining budget
             }
             return Err(device_err("read(2)", &err));
         }
         return Ok(Some(n as usize));
+    }
+}
+
+/// Bounded non-blocking `write(2)` via `poll(POLLOUT)` for `O_NONBLOCK` hidraw descriptors.
+fn poll_write(fd: RawFd, buf: &[u8], timeout_ms: i32) -> Result<usize> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
+    loop {
+        let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let err = last_os_error();
+        let errno = errno_of(&err);
+        if errno == libc::EINTR {
+            continue;
+        }
+        if errno != libc::EAGAIN && errno != libc::EWOULDBLOCK {
+            return Err(device_err("write(2) (output report)", &err));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            bail!("write(2) (output report) timed out after {timeout_ms} ms");
+        }
+        let remaining_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .max(1)
+            .min(i32::MAX as u128) as i32;
+        pfd.revents = 0;
+        let ret = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
+        if ret < 0 {
+            let perr = last_os_error();
+            if errno_of(&perr) == libc::EINTR {
+                continue;
+            }
+            bail!("poll(POLLOUT) failed: {perr}");
+        }
+        if ret == 0 {
+            bail!("write(2) (output report) timed out after {timeout_ms} ms");
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            bail!("hidraw descriptor invalid (POLLNVAL)");
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0
+            && (pfd.revents & libc::POLLOUT) == 0
+        {
+            bail!("hidraw device disconnected (POLLERR/POLLHUP)");
+        }
     }
 }
 
@@ -546,7 +600,7 @@ impl HidRaw {
         let (input_len, input_reports, output_reports) = decode_path(&path.as_os_str().to_string_lossy())
             .and_then(|(sysfs_path, col)| {
                 let dev_dir = Path::new(sysfs_path).join("device");
-                let desc = std::fs::read(dev_dir.join("report_descriptor")).ok()?;
+                let desc = read_bounded_descriptor(&dev_dir.join("report_descriptor")).ok()?;
                 let (vid, pid) = std::fs::read_to_string(dev_dir.join("uevent"))
                     .ok()
                     .and_then(|u| crate::ble_hid::parse_hid_uevent(&u))
@@ -596,12 +650,7 @@ impl Transport for HidRaw {
         let raw = self.path.as_os_str().to_string_lossy();
         let (sysfs_path, col) = decode_path(&raw).ok_or_else(|| anyhow::anyhow!("not a hidraw DevicePath: {raw:?}"))?;
         let dev_dir = std::path::Path::new(sysfs_path).join("device");
-        use std::io::Read as _;
-        let mut desc = Vec::new();
-        std::fs::File::open(dev_dir.join("report_descriptor"))?
-            .take(65_537)
-            .read_to_end(&mut desc)?;
-        anyhow::ensure!(desc.len() <= 65_536, "descriptor exceeds 64 KiB");
+        let desc = read_bounded_descriptor(&dev_dir.join("report_descriptor"))?;
         let (vid, pid) = std::fs::read_to_string(dev_dir.join("uevent"))
             .ok()
             .and_then(|u| crate::ble_hid::parse_hid_uevent(&u))
@@ -643,10 +692,7 @@ impl Transport for HidRaw {
     }
 
     fn write_output(&self, buf: &[u8]) -> Result<()> {
-        let n = match retry_eintr(|| unsafe { libc::write(self.fd, buf.as_ptr().cast(), buf.len()) }) {
-            Ok(n) => n,
-            Err(err) => return Err(device_err("write(2) (output report)", &err)),
-        };
+        let n = poll_write(self.fd, buf, 500)?;
         // An output report is a single fixed-size frame — a real HID device never accepts a
         // partial one, so a short write here means the report did NOT land as sent. `write(2)` on
         // a character device can return fewer bytes than requested without erroring; trust the
@@ -719,109 +765,9 @@ impl InputReader for HidRawReader {
     }
 }
 
-// ── cross-process wire lock (flock) ───────────────────────────────────────────────────────────
-
-/// Bounded wait for the cross-process flock — mirrors `windows_hid::WIRE_OS_WAIT_MS` and the same
-/// reasoning: a legitimate conversation holds far less than this, so timing out means the foreign
-/// holder is wedged and degrading to process-local-only is the safe choice.
-const WIRE_FLOCK_WAIT_MS: u32 = 2000;
-/// Poll interval while waiting for the flock — `flock(2)` has no built-in timeout, so the bounded
-/// wait above is implemented as a short-sleep retry loop.
-const WIRE_FLOCK_POLL_INTERVAL: Duration = Duration::from_millis(5);
-
-fn lock_dir() -> Option<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
-    let euid = unsafe { libc::geteuid() };
-    let dir = match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        Some(rt) => PathBuf::from(rt).join("neuron"),
-        None => std::env::temp_dir().join(format!("neuron-{euid}")),
-    };
-    if std::fs::symlink_metadata(&dir).is_err() {
-        let mut b = std::fs::DirBuilder::new();
-        b.recursive(true).mode(0o700);
-        b.create(&dir).ok()?;
-    }
-    let meta = std::fs::symlink_metadata(&dir).ok()?;
-    if !meta.is_dir() || meta.uid() != euid || (meta.mode() & 0o077) != 0 {
-        return None;
-    }
-    Some(dir)
-}
-
-/// The KERNEL half of a [`WireLock`] on Linux: an `flock(2)` on a well-known file under
-/// `$XDG_RUNTIME_DIR/neuron/` (falling back to the system temp dir), named from a stable hash of
-/// the `DevicePath` so every neuron process opening the same control pipe locks the same file.
-/// `flock` locks are per OPEN FILE DESCRIPTION, not per process, so two processes (or two
-/// independently-`open()`ed fds in one process — see the test below) contend the SAME lock exactly
-/// the way `OsWireMutex`'s named kernel mutex does on Windows.
-pub(super) struct OsWireFlock {
-    fd: RawFd,
-}
-
-impl OsWireFlock {
-    pub(super) fn for_path(path: &DevicePath) -> Option<OsWireFlock> {
-        let hash = stable_hash(path.as_os_str().to_string_lossy().as_bytes());
-        let dir = lock_dir()?;
-        Self::open_named(&dir.join(format!("wire-{hash:016x}.lock")))
-    }
-
-    /// Create-or-open the lock file and hold its fd (the flock is taken/released per conversation
-    /// by [`acquire`](Self::acquire)/[`release`](Self::release), not for the fd's whole lifetime).
-    /// `None` on any failure (unwritable runtime dir, exotic filesystem) — the caller degrades to
-    /// process-local-only, never worse than the pre-cross-process behavior.
-    pub(super) fn open_named(file: &Path) -> Option<OsWireFlock> {
-        let cpath = CString::new(file.as_os_str().to_string_lossy().into_owned()).ok()?;
-        let fd = unsafe {
-            libc::open(
-                cpath.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-                0o600,
-            )
-        };
-        if fd < 0 {
-            None
-        } else {
-            Some(OsWireFlock { fd })
-        }
-    }
-
-    /// Bounded acquire; `true` = held.
-    pub(super) fn acquire(&self) -> bool {
-        self.acquire_for(WIRE_FLOCK_WAIT_MS)
-    }
-
-    /// [`acquire`](Self::acquire) with an explicit wait budget — the production path always uses
-    /// `WIRE_FLOCK_WAIT_MS`; tests use short budgets to prove blocking without stalling the suite.
-    pub(super) fn acquire_for(&self, ms: u32) -> bool {
-        let deadline = Instant::now() + Duration::from_millis(ms as u64);
-        loop {
-            let ret = unsafe { libc::flock(self.fd, libc::LOCK_EX | libc::LOCK_NB) };
-            if ret == 0 {
-                return true;
-            }
-            // Only contention is worth waiting out; any other failure won't clear by retrying.
-            let errno = errno_of(&last_os_error());
-            if (errno != libc::EWOULDBLOCK && errno != libc::EAGAIN && errno != libc::EINTR) || Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(WIRE_FLOCK_POLL_INTERVAL);
-        }
-    }
-
-    pub(super) fn release(&self) {
-        unsafe {
-            libc::flock(self.fd, libc::LOCK_UN);
-        }
-    }
-}
-
-impl Drop for OsWireFlock {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.fd);
-        }
-    }
-}
+// Cross-process `flock(2)` wire lock lives in `transport/unix_lock.rs` (shared across Linux, macOS, and BSDs).
+#[cfg(test)]
+use super::unix_lock::{stable_hash, OsWireFlock, WIRE_FLOCK_WAIT_MS};
 
 #[cfg(test)]
 mod tests {

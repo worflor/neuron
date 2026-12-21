@@ -182,6 +182,9 @@ impl HidUpsParser {
             self.discharging,
             self.ac_present,
             self.voltage,
+            self.below_limit,
+            self.runtime_to_empty,
+            self.percent_load,
         ]
         .into_iter()
         .flatten()

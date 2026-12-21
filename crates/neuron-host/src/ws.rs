@@ -50,6 +50,16 @@ impl WsStream {
     /// (obs-websocket lives at `/`), verifying `HTTP/1.1 101`, `Upgrade: websocket`,
     /// and the RFC 6455 `Sec-WebSocket-Accept` hash derived from our OS-CSPRNG nonce.
     pub fn connect(addr: &str, host: &str, path: &str) -> io::Result<WsStream> {
+        if !path.starts_with('/')
+            || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            || host.is_empty()
+            || host.bytes().any(|b| b < 0x21 || b == 0x7f)
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid websocket host or path",
+            ));
+        }
         // Bound the CONNECT itself, not just the post-connect I/O. `TcpStream::connect` blocks with
         // no timeout: pointed at an unreachable OBS host (a remote box that's off, a firewall
         // dropping SYN), it hangs for the OS default (~21s on Windows) — and `obs_run` only rechecks
@@ -204,6 +214,9 @@ impl WsStream {
                             | ErrorKind::BrokenPipe
                     ) =>
                 {
+                    self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
                     return Ok(WsIn::Closed);
                 }
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -247,14 +260,12 @@ impl WsStream {
                     self.partial.clear();
                     self.fragments_seen = 0;
                     self.msg_deadline = None;
-                    self.msg_deadline = None;
-                    self.fragments_seen = 0;
                     return Err(io::Error::new(
                         ErrorKind::InvalidData,
                         "too many WebSocket control frames in a single poll",
                     ));
                 }
-            } else if opcode == 0x0 || !fin {
+            } else if opcode == 0x0 || (opcode == 0x1 && !fin) {
                 self.fragments_seen += 1;
                 if self.fragments_seen > MAX_FRAGMENTS_PER_MSG {
                     return Err(io::Error::new(
@@ -316,7 +327,7 @@ impl WsStream {
                         return Ok(WsIn::Text(msg));
                     }
                     // more fragments to come — keep reading, within the message budget.
-                    self.msg_deadline.get_or_insert_with(|| Instant::now() + frame_budget * 10);
+                    self.msg_deadline.get_or_insert_with(|| Instant::now() + frame_budget.saturating_mul(10));
                 }
                 0x2 => {
                     // A BINARY data frame is a data frame: opening one while a text message is
@@ -424,8 +435,7 @@ fn os_random_fill(out: &mut [u8]) -> io::Result<()> {
     #[cfg(unix)]
     {
         let mut f = std::fs::File::open("/dev/urandom")?;
-        f.read_exact(out)?;
-        Ok(())
+        f.read_exact(out)
     }
     #[cfg(windows)]
     {
@@ -495,7 +505,20 @@ fn encode_frame(op: u8, payload: &[u8], mask: u32) -> Vec<u8> {
         out.extend_from_slice(&(n as u64).to_be_bytes());
     }
     out.extend_from_slice(&m);
-    out.extend(payload.iter().enumerate().map(|(i, b)| b ^ m[i & 3]));
+    let start = out.len();
+    out.extend_from_slice(payload);
+    let mask64 = u64::from_ne_bytes([m[0], m[1], m[2], m[3], m[0], m[1], m[2], m[3]]);
+    let body = &mut out[start..];
+    let mut chunks = body.chunks_exact_mut(8);
+    for chunk in &mut chunks {
+        let word = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        chunk.copy_from_slice(&(word ^ mask64).to_ne_bytes());
+    }
+    for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+        *b ^= m[i & 3];
+    }
     out
 }
 

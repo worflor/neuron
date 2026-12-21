@@ -410,16 +410,25 @@ pub struct SpeedEditorTracker {
 }
 
 impl SpeedEditorTracker {
-    /// Update with a decoded 6KRO key snapshot and return only newly pressed keycodes.
-    pub fn update_keys(&mut self, keys: [u16; 6]) -> Vec<u16> {
-        let mut pressed = Vec::new();
+    /// Zero-allocation 6KRO edge detector returning `(pressed_array, count)`.
+    #[must_use]
+    pub fn update_keys_array(&mut self, keys: [u16; 6]) -> ([u16; 6], usize) {
+        let mut out = [0u16; 6];
+        let mut count = 0usize;
         for &kc in &keys {
-            if kc != 0 && !self.prev_keys.contains(&kc) && !pressed.contains(&kc) {
-                pressed.push(kc);
+            if kc != 0 && !self.prev_keys.contains(&kc) && !out[..count].contains(&kc) {
+                out[count] = kc;
+                count += 1;
             }
         }
         self.prev_keys = keys;
-        pressed
+        (out, count)
+    }
+
+    /// Update with a decoded 6KRO key snapshot and return only newly pressed keycodes.
+    pub fn update_keys(&mut self, keys: [u16; 6]) -> Vec<u16> {
+        let (arr, count) = self.update_keys_array(keys);
+        arr[..count].to_vec()
     }
 }
 

@@ -137,7 +137,8 @@ unsafe fn overlapped_read_timed(handle: HANDLE, buf: &mut [u8], timeout_ms: u32)
     // Manual-reset, initially non-signaled event for the overlapped completion.
     let ev = CreateEventW(ptr::null(), 1, 0, ptr::null());
     if ev.is_null() {
-        bail!("CreateEvent for overlapped read failed");
+        let err = GetLastError();
+        bail!("CreateEventW for overlapped read failed: {err}");
     }
     let mut ov: Overlapped = std::mem::zeroed();
     ov.h_event = ev;
@@ -167,8 +168,9 @@ unsafe fn overlapped_read_timed(handle: HANDLE, buf: &mut [u8], timeout_ms: u32)
             return Ok(None);
         }
         if GetOverlappedResult(handle, ov_ptr, &raw mut got, 0) == 0 {
+            let err = GetLastError();
             CloseHandle(ev);
-            bail!("GetOverlappedResult (overlapped read) failed");
+            bail!("GetOverlappedResult (overlapped read) failed: {err}");
         }
     }
     CloseHandle(ev);
@@ -224,14 +226,21 @@ unsafe fn collect_report_ids(pp: isize, caps: &HIDP_CAPS) -> (BTreeMap<u8, u16>,
     (input_reports, output_reports)
 }
 
-unsafe fn query(path: &[u16]) -> Option<HidDeviceInfo> {
-    query_with_serial_and_meta(path, false).map(|(info, _, _)| info)
+struct QueriedHidDevice {
+    info: HidDeviceInfo,
+    serial: Option<String>,
+    hid_meta: Option<super::research::Metadata>,
+    report_map: Option<super::hid_schema::CompiledReportMap>,
 }
 
-unsafe fn query_with_serial_and_meta(
+unsafe fn query(path: &[u16]) -> Option<HidDeviceInfo> {
+    query_with_serial_meta_and_map(path, false).map(|q| q.info)
+}
+
+unsafe fn query_with_serial_meta_and_map(
     path: &[u16],
-    want_meta: bool,
-) -> Option<(HidDeviceInfo, Option<String>, Option<super::research::Metadata>)> {
+    want_extras: bool,
+) -> Option<QueriedHidDevice> {
     let h = CreateFileW(
         path.as_ptr(),
         0, // query only — works on protected mouse/keyboard collections
@@ -268,32 +277,39 @@ unsafe fn query_with_serial_and_meta(
                 };
                 let (input_reports, output_reports) = collect_report_ids(pp, &caps);
                 let serial = query_serial(h);
-                let hid_meta = if want_meta {
+                let (hid_meta, report_map) = if want_extras {
                     // Read kernel-cached preparsed HID caps/usages/collections (zero device I/O).
                     let mut meta = super::research::Metadata::unavailable();
                     let _ = super::research::windows::describe_preparsed(pp, &mut meta);
-                    (meta.source == super::research::DescriptorSource::WindowsHidParser)
-                        .then_some(meta)
+                    let m = (meta.source == super::research::DescriptorSource::WindowsHidParser)
+                        .then_some(meta);
+                    let rm = probe_report_map(pp, &caps);
+                    (m, rm)
                 } else {
-                    None
+                    (None, None)
                 };
-                info = Some((HidDeviceInfo {
-                    vid: attr.VendorID,
-                    pid: attr.ProductID,
-                    usage_page: caps.UsagePage,
-                    usage: caps.Usage,
-                    feature_len: caps.FeatureReportByteLength,
-                    // The second wire surface's shape, from the SAME HIDP_CAPS the feature len comes
-                    // from — a HID++ family recognizes its 7/20-byte output/input reports by these.
-                    input_len: caps.InputReportByteLength,
-                    output_len: caps.OutputReportByteLength,
-                    input_reports,
-                    output_reports,
-                    // `path` is the NUL-terminated wide buffer from `wide_from_ptr`; store it as the
-                    // opaque key (NUL stripped) — `WinHid::open` re-adds it via `to_wide_nul`.
-                    path: DevicePath::from_wide(path),
-                    product,
-                }, serial, hid_meta));
+                info = Some(QueriedHidDevice {
+                    info: HidDeviceInfo {
+                        vid: attr.VendorID,
+                        pid: attr.ProductID,
+                        usage_page: caps.UsagePage,
+                        usage: caps.Usage,
+                        feature_len: caps.FeatureReportByteLength,
+                        // The second wire surface's shape, from the SAME HIDP_CAPS the feature len comes
+                        // from — a HID++ family recognizes its 7/20-byte output/input reports by these.
+                        input_len: caps.InputReportByteLength,
+                        output_len: caps.OutputReportByteLength,
+                        input_reports,
+                        output_reports,
+                        // `path` is the NUL-terminated wide buffer from `wide_from_ptr`; store it as the
+                        // opaque key (NUL stripped) — `WinHid::open` re-adds it via `to_wide_nul`.
+                        path: DevicePath::from_wide(path),
+                        product,
+                    },
+                    serial,
+                    hid_meta,
+                    report_map,
+                });
             }
             HidD_FreePreparsedData(pp);
         }
@@ -936,6 +952,332 @@ unsafe fn place_feature_fields(pp: isize) -> Result<super::FeatureLayout> {
     Ok(layout)
 }
 
+/// Synthesize a full [`super::hid_schema::CompiledReportMap`] from a live Windows
+/// `PHIDP_PREPARSED_DATA` block across `HidP_Input`, `HidP_Output`, and `HidP_Feature`
+/// (value caps, variable button caps, and link collection nodes).
+///
+/// # Safety
+/// `pp` must be a live preparsed-data block from `HidD_GetPreparsedData`.
+unsafe fn probe_report_map(
+    pp: isize,
+    caps: &HIDP_CAPS,
+) -> Option<super::hid_schema::CompiledReportMap> {
+    use super::hid_schema::{
+        decode_unit_exponent, CompiledReportMap, PreparsedField, PreparsedLinkNode, ReportKind,
+    };
+    use windows_sys::Win32::Devices::HumanInterfaceDevice::{
+        HidP_Feature, HidP_GetLinkCollectionNodes, HidP_InitializeReportForID, HidP_SetData,
+        HidP_SetUsageValueArray, HIDP_DATA, HIDP_LINK_COLLECTION_NODE,
+    };
+
+    const MAX_SLOTS_PER_CAP: u16 = 256;
+
+    let mut link_nodes = Vec::new();
+    let mut link_count = u32::from(caps.NumberLinkCollectionNodes);
+    if link_count > 0 && link_count <= 512 {
+        let mut raw_links: Vec<HIDP_LINK_COLLECTION_NODE> =
+            vec![std::mem::zeroed(); link_count as usize];
+        if HidP_GetLinkCollectionNodes(raw_links.as_mut_ptr(), &raw mut link_count, pp) == HIDP_OK
+            && (link_count as usize) <= raw_links.len()
+        {
+            raw_links.truncate(link_count as usize);
+            for node in raw_links {
+                let usage_page = node.LinkUsagePage;
+                let usage = node.LinkUsage;
+                let parent = node.Parent;
+                let bf = node._bitfield;
+                link_nodes.push(PreparsedLinkNode {
+                    usage_page,
+                    usage,
+                    parent,
+                    collection_type: (bf & 0xFF) as u8,
+                    is_alias: (bf & 0x100) != 0,
+                });
+            }
+        }
+    }
+
+    let mut fields: Vec<PreparsedField> = Vec::new();
+    let specs = [
+        (
+            HidP_Input,
+            ReportKind::Input,
+            usize::from(caps.InputReportByteLength),
+            caps.NumberInputButtonCaps,
+            caps.NumberInputValueCaps,
+        ),
+        (
+            HidP_Output,
+            ReportKind::Output,
+            usize::from(caps.OutputReportByteLength),
+            caps.NumberOutputButtonCaps,
+            caps.NumberOutputValueCaps,
+        ),
+        (
+            HidP_Feature,
+            ReportKind::Feature,
+            usize::from(caps.FeatureReportByteLength),
+            caps.NumberFeatureButtonCaps,
+            caps.NumberFeatureValueCaps,
+        ),
+    ];
+
+    for (report_type, kind, byte_len, num_buttons, num_values) in specs {
+        if byte_len <= 1 || byte_len > 4096 {
+            continue;
+        }
+        let span = |id: u8, write: &dyn Fn(&mut [u8], bool) -> bool| -> Option<(u32, u32)> {
+            let mut pair = [vec![0u8; byte_len], vec![0u8; byte_len]];
+            for (buf, ones) in pair.iter_mut().zip([false, true]) {
+                if HidP_InitializeReportForID(
+                    report_type,
+                    id,
+                    pp,
+                    buf.as_mut_ptr(),
+                    byte_len as u32,
+                ) != HIDP_OK
+                {
+                    buf.fill(0);
+                    buf[0] = id;
+                }
+                if !write(buf, ones) {
+                    return None;
+                }
+            }
+            let differs = |bit: usize| {
+                (pair[0][1 + bit / 8] ^ pair[1][1 + bit / 8]) & (1 << (bit % 8)) != 0
+            };
+            let bits = (byte_len - 1) * 8;
+            let first = (0..bits).find(|&b| differs(b))?;
+            let last = (0..bits).rev().find(|&b| differs(b))?;
+            Some((first as u32, (last - first + 1) as u32))
+        };
+
+        if num_buttons > 0 {
+            let mut n = num_buttons;
+            let mut bcs: Vec<HIDP_BUTTON_CAPS> = vec![std::mem::zeroed(); usize::from(n)];
+            if HidP_GetButtonCaps(report_type, bcs.as_mut_ptr(), &raw mut n, pp) == HIDP_OK
+                && usize::from(n) <= bcs.len()
+            {
+                bcs.truncate(usize::from(n));
+                for b in bcs.iter().filter(|b| b.IsAlias == 0 && (b.BitField & 0x02) != 0) {
+                    let id = b.ReportID;
+                    let place_btn = |data_index: u16| -> Option<u32> {
+                        let (bit, width) = span(id, &|buf, ones| {
+                            let mut d = HIDP_DATA {
+                                DataIndex: data_index,
+                                Reserved: 0,
+                                Anonymous: std::mem::zeroed(),
+                            };
+                            d.Anonymous.On = u8::from(ones);
+                            let mut count = 1u32;
+                            HidP_SetData(
+                                report_type,
+                                &raw mut d,
+                                &raw mut count,
+                                pp,
+                                buf.as_ptr(),
+                                byte_len as u32,
+                            ) == HIDP_OK
+                                && count == 1
+                        })?;
+                        (width == 1).then_some(bit)
+                    };
+                    if b.IsRange != 0 {
+                        let r = b.Anonymous.Range;
+                        let span_n = r
+                            .DataIndexMax
+                            .saturating_sub(r.DataIndexMin)
+                            .min(MAX_SLOTS_PER_CAP);
+                        for k in 0..=span_n {
+                            if let Some(bit_offset) = place_btn(r.DataIndexMin.saturating_add(k)) {
+                                let usage = r.UsageMin.saturating_add(k).min(r.UsageMax);
+                                fields.push(PreparsedField {
+                                    kind,
+                                    report_id: id,
+                                    usage_page: b.UsagePage,
+                                    usage,
+                                    bit_offset,
+                                    bit_size: 1,
+                                    logical_min: 0,
+                                    logical_max: 1,
+                                    physical_min: 0,
+                                    physical_max: 0,
+                                    unit_exponent: 0,
+                                    unit: 0,
+                                    bit_field: b.BitField,
+                                    link_collection: b.LinkCollection,
+                                });
+                            }
+                        }
+                    } else {
+                        let u = b.Anonymous.NotRange;
+                        if let Some(bit_offset) = place_btn(u.DataIndex) {
+                            fields.push(PreparsedField {
+                                kind,
+                                report_id: id,
+                                usage_page: b.UsagePage,
+                                usage: u.Usage,
+                                bit_offset,
+                                bit_size: 1,
+                                logical_min: 0,
+                                logical_max: 1,
+                                physical_min: 0,
+                                physical_max: 0,
+                                unit_exponent: 0,
+                                unit: 0,
+                                bit_field: b.BitField,
+                                link_collection: b.LinkCollection,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if num_values > 0 {
+            let mut n = num_values;
+            let mut vcs: Vec<HIDP_VALUE_CAPS> = vec![std::mem::zeroed(); usize::from(n)];
+            if HidP_GetValueCaps(report_type, vcs.as_mut_ptr(), &raw mut n, pp) == HIDP_OK
+                && usize::from(n) <= vcs.len()
+            {
+                vcs.truncate(usize::from(n));
+                for v in vcs.iter().filter(|v| v.IsAlias == 0) {
+                    let size = u32::from(v.BitSize);
+                    if !(1..=32).contains(&size) {
+                        continue;
+                    }
+                    let id = v.ReportID;
+                    let mask = if size == 32 { u32::MAX } else { (1u32 << size) - 1 };
+                    let unit_exponent = decode_unit_exponent(v.UnitsExp);
+                    let logical_min = i64::from(v.LogicalMin);
+                    let logical_max = i64::from(v.LogicalMax);
+                    let physical_min = i64::from(v.PhysicalMin);
+                    let physical_max = i64::from(v.PhysicalMax);
+                    let place_val = |data_index: u16| -> Option<u32> {
+                        let (bit, width) = span(id, &|buf, ones| {
+                            let mut d = HIDP_DATA {
+                                DataIndex: data_index,
+                                Reserved: 0,
+                                Anonymous: std::mem::zeroed(),
+                            };
+                            d.Anonymous.RawValue = if ones { mask } else { 0 };
+                            let mut count = 1u32;
+                            HidP_SetData(
+                                report_type,
+                                &raw mut d,
+                                &raw mut count,
+                                pp,
+                                buf.as_ptr(),
+                                byte_len as u32,
+                            ) == HIDP_OK
+                                && count == 1
+                        })?;
+                        (width == size).then_some(bit)
+                    };
+
+                    if v.IsRange != 0 {
+                        let r = v.Anonymous.Range;
+                        let span_n = r
+                            .DataIndexMax
+                            .saturating_sub(r.DataIndexMin)
+                            .min(MAX_SLOTS_PER_CAP);
+                        for k in 0..=span_n {
+                            if let Some(bit_offset) = place_val(r.DataIndexMin.saturating_add(k)) {
+                                let usage = r.UsageMin.saturating_add(k).min(r.UsageMax);
+                                fields.push(PreparsedField {
+                                    kind,
+                                    report_id: id,
+                                    usage_page: v.UsagePage,
+                                    usage,
+                                    bit_offset,
+                                    bit_size: size as u8,
+                                    logical_min,
+                                    logical_max,
+                                    physical_min,
+                                    physical_max,
+                                    unit_exponent,
+                                    unit: v.Units,
+                                    bit_field: v.BitField,
+                                    link_collection: v.LinkCollection,
+                                });
+                            }
+                        }
+                    } else if v.ReportCount <= 1 {
+                        let u = v.Anonymous.NotRange;
+                        if let Some(bit_offset) = place_val(u.DataIndex) {
+                            fields.push(PreparsedField {
+                                kind,
+                                report_id: id,
+                                usage_page: v.UsagePage,
+                                usage: u.Usage,
+                                bit_offset,
+                                bit_size: size as u8,
+                                logical_min,
+                                logical_max,
+                                physical_min,
+                                physical_max,
+                                unit_exponent,
+                                unit: v.Units,
+                                bit_field: v.BitField,
+                                link_collection: v.LinkCollection,
+                            });
+                        }
+                    } else {
+                        let u = v.Anonymous.NotRange;
+                        let count = u32::from(v.ReportCount.min(MAX_SLOTS_PER_CAP));
+                        let bytes = (size * count).div_ceil(8) as usize;
+                        let Ok(bytes_u16) = u16::try_from(bytes) else {
+                            continue;
+                        };
+                        if let Some((bit, width)) = span(id, &|buf, ones| {
+                            let value = vec![if ones { 0xFF } else { 0 }; bytes];
+                            HidP_SetUsageValueArray(
+                                report_type,
+                                v.UsagePage,
+                                v.LinkCollection,
+                                u.Usage,
+                                value.as_ptr(),
+                                bytes_u16,
+                                pp,
+                                buf.as_mut_ptr(),
+                                byte_len as u32,
+                            ) == HIDP_OK
+                        }) {
+                            if width == size * count {
+                                for k in 0..count {
+                                    fields.push(PreparsedField {
+                                        kind,
+                                        report_id: id,
+                                        usage_page: v.UsagePage,
+                                        usage: u.Usage,
+                                        bit_offset: bit + k * size,
+                                        bit_size: size as u8,
+                                        logical_min,
+                                        logical_max,
+                                        physical_min,
+                                        physical_max,
+                                        unit_exponent,
+                                        unit: v.Units,
+                                        bit_field: v.BitField,
+                                        link_collection: v.LinkCollection,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if fields.is_empty() {
+        None
+    } else {
+        Some(CompiledReportMap::from_preparsed_records(&link_nodes, &fields))
+    }
+}
+
 struct DevInfoSet(HDEVINFO);
 impl Drop for DevInfoSet {
     fn drop(&mut self) {
@@ -968,8 +1310,9 @@ unsafe fn query_serial(h: HANDLE) -> Option<String> {
 
 /// Enumerate live Windows HID interfaces enriched with `HidD_GetSerialNumberString`,
 /// `DEVPKEY_Device_ContainerId` (filtering `NULL_GUID`), Bluetooth HOGP/Classic classification
-/// (`BTHLEDEVICE` / `BTHENUM` / HIDS UUID `00001812-...`), and `HIDP_CAPS` report lengths for
-/// direct consumption by [`crate::router::UniversalDeviceRouter`].
+/// (`BTHLEDEVICE` / `BTHENUM` / HIDS UUID `00001812-...`), `HIDP_CAPS` report lengths, and
+/// synthesized `CompiledReportMap` + `HidP_*` metadata for direct consumption by
+/// [`crate::router::UniversalDeviceRouter`].
 pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
     use crate::ble_hid::{is_windows_bluetooth_hid_path, TransportLink, TransportLinkKind};
     use crate::router::CandidateEndpoint;
@@ -1035,7 +1378,13 @@ pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
             let header_bytes = (path_ptr as usize).saturating_sub(detail as usize);
             let max_units = (req as usize).saturating_sub(header_bytes) / std::mem::size_of::<u16>();
             let path = wide_from_ptr(path_ptr, max_units);
-            let Some((info, serial, hid_meta)) = query_with_serial_and_meta(&path, true) else {
+            let Some(QueriedHidDevice {
+                info,
+                serial,
+                hid_meta,
+                report_map,
+            }) = query_with_serial_meta_and_map(&path, true)
+            else {
                 continue;
             };
 
@@ -1085,7 +1434,7 @@ pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
                     os_battery: None,
                 },
                 name: (!info.product.is_empty()).then_some(info.product),
-                report_map: None,
+                report_map,
                 hid_meta,
                 usage_page: info.usage_page,
                 usage: info.usage,

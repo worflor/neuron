@@ -305,6 +305,15 @@ extern "system" {
         b_vcp_code: u8,
         dw_new_value: u32,
     ) -> i32;
+    fn GetCapabilitiesStringLength(
+        h_monitor: *mut core::ffi::c_void,
+        pdw_capabilities_string_length_in_characters: *mut u32,
+    ) -> i32;
+    fn CapabilitiesRequestAndCapabilitiesReply(
+        h_monitor: *mut core::ffi::c_void,
+        psz_ascii_capabilities_string: *mut u8,
+        dw_capabilities_string_length_in_characters: u32,
+    ) -> i32;
 }
 
 #[cfg(target_os = "windows")]
@@ -421,6 +430,64 @@ impl Drop for WindowsDxva2DdcTransport {
 }
 
 #[cfg(target_os = "windows")]
+fn is_permanent_dxva2_error(err: &std::io::Error) -> bool {
+    const ERROR_INVALID_HANDLE: i32 = 6;
+    const ERROR_GRAPHICS_INVALID_DISPLAY_ADAPTER: i32 = 0xC026_2582_u32 as i32;
+    matches!(
+        err.raw_os_error(),
+        Some(ERROR_INVALID_HANDLE | ERROR_GRAPHICS_INVALID_DISPLAY_ADAPTER)
+    )
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsDxva2DdcTransport {
+    /// Query the monitor's MCCS capabilities string via DXVA2 (bounded to 16 KiB).
+    pub fn get_capabilities_string(&self) -> Result<String> {
+        let h = *self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut last_err = None;
+        for attempt in 0..3 {
+            let mut len: u32 = 0;
+            // SAFETY: `h` is a serialized, non-null DXVA2 physical monitor handle.
+            if unsafe { GetCapabilitiesStringLength(h as *mut core::ffi::c_void, &mut len) } == 0 {
+                let err = std::io::Error::last_os_error();
+                if is_permanent_dxva2_error(&err) {
+                    return Err(err.into());
+                }
+                last_err = Some(err);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                continue;
+            }
+            if len == 0 || len > 16_384 {
+                anyhow::bail!("DXVA2 capabilities string length {len} out of bounds");
+            }
+            let mut buf = vec![0u8; len as usize];
+            if unsafe {
+                CapabilitiesRequestAndCapabilitiesReply(
+                    h as *mut core::ffi::c_void,
+                    buf.as_mut_ptr(),
+                    len,
+                )
+            } != 0
+            {
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                return Ok(String::from_utf8_lossy(&buf[..end]).into_owned());
+            }
+            let err = std::io::Error::last_os_error();
+            if is_permanent_dxva2_error(&err) {
+                return Err(err.into());
+            }
+            last_err = Some(err);
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        Err(last_err.map_or_else(|| anyhow::anyhow!("DXVA2 GetCapabilities failed"), Into::into))
+    }
+}
+
+#[cfg(target_os = "windows")]
 impl DdcTransport for WindowsDxva2DdcTransport {
     fn get_vcp(&self, vcp: u8) -> Result<VcpReply> {
         let h = *self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -447,7 +514,11 @@ impl DdcTransport for WindowsDxva2DdcTransport {
                     current: cur.min(u32::from(u16::MAX)) as u16,
                 });
             }
-            last_err = Some(std::io::Error::last_os_error());
+            let err = std::io::Error::last_os_error();
+            if is_permanent_dxva2_error(&err) {
+                return Err(err.into());
+            }
+            last_err = Some(err);
             if attempt < 2 {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
@@ -470,7 +541,11 @@ impl DdcTransport for WindowsDxva2DdcTransport {
             if ok != 0 {
                 return Ok(());
             }
-            last_err = Some(std::io::Error::last_os_error());
+            let err = std::io::Error::last_os_error();
+            if is_permanent_dxva2_error(&err) {
+                return Err(err.into());
+            }
+            last_err = Some(err);
             if attempt < 2 {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
@@ -571,6 +646,9 @@ impl LinuxI2cDdcTransport {
         }
         bus_paths.sort_by_key(|(bus, _)| *bus);
         for (bus, path) in bus_paths {
+            if !is_display_i2c_bus(bus) {
+                continue;
+            }
             let Ok(tx) = Self::open(&path) else { continue };
             if tx.get_vcp(VCP_LUMINANCE).is_ok() {
                 out.push(DdcMonitorBackend::new(
@@ -581,6 +659,34 @@ impl LinuxI2cDdcTransport {
         }
         out
     }
+}
+
+/// Check sysfs to ensure `/dev/i2c-{bus}` is a genuine GPU/display DDC bus and never a
+/// motherboard SMBus, SPD EEPROM, or embedded controller bus.
+#[cfg(target_os = "linux")]
+fn is_display_i2c_bus(bus: u32) -> bool {
+    use std::io::Read as _;
+    let base = std::path::PathBuf::from(format!("/sys/class/i2c-dev/i2c-{bus}"));
+    if base.join("device/drm").exists() {
+        return true;
+    }
+    let mut name = String::new();
+    if let Ok(f) = std::fs::File::open(base.join("name")) {
+        let _ = f.take(256).read_to_string(&mut name);
+    }
+    let lower = name.to_ascii_lowercase();
+    if ["smbus", "piix4", "i801", "ish", "spd", "ich", "nforce"]
+        .iter()
+        .any(|deny| lower.contains(deny))
+    {
+        return false;
+    }
+    [
+        "i915", "amdgpu", "nouveau", "nvidia", "dpddc", "aux", "hdmi", "dvi", "vga", "ddc",
+        "radeon", "msm", "vc4", "drm",
+    ]
+    .iter()
+    .any(|allow| lower.contains(allow))
 }
 
 #[cfg(target_os = "linux")]
