@@ -357,6 +357,12 @@ struct PhysicalMonitorW {
 }
 
 #[cfg(target_os = "windows")]
+const _: () = assert!(
+    core::mem::size_of::<PhysicalMonitorW>()
+        == core::mem::size_of::<*mut core::ffi::c_void>() + 256
+);
+
+#[cfg(target_os = "windows")]
 #[link(name = "dxva2")]
 extern "system" {
     fn GetNumberOfPhysicalMonitorsFromHMONITOR(
@@ -519,7 +525,8 @@ fn is_permanent_dxva2_error(err: &std::io::Error) -> bool {
 impl WindowsDxva2DdcTransport {
     /// Query the monitor's MCCS capabilities string via DXVA2 (bounded to 16 KiB).
     pub fn get_capabilities_string(&self) -> Result<String> {
-        let h = *self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let h = *_guard;
         let mut last_err = None;
         for attempt in 0..3 {
             let mut len: u32 = 0;
@@ -566,7 +573,8 @@ impl WindowsDxva2DdcTransport {
 #[cfg(target_os = "windows")]
 impl DdcTransport for WindowsDxva2DdcTransport {
     fn get_vcp(&self, vcp: u8) -> Result<VcpReply> {
-        let h = *self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let h = *_guard;
         let mut vct: u32 = 0;
         let mut cur: u32 = 0;
         let mut max: u32 = 0;
@@ -603,7 +611,8 @@ impl DdcTransport for WindowsDxva2DdcTransport {
     }
 
     fn set_vcp(&self, vcp: u8, value: u16) -> Result<()> {
-        let h = *self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let h = *_guard;
         let mut last_err = None;
         for attempt in 0..3 {
             // SAFETY: `h` is a serialized, non-null DXVA2 physical monitor handle.
@@ -785,6 +794,12 @@ impl DdcTransport for LinuxI2cDdcTransport {
             st.wait_settle();
             if let Err(e) = st.file.write_all(&req) {
                 st.last_io = Some(std::time::Instant::now());
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENODEV | libc::ENXIO | libc::EACCES | libc::EPERM | libc::EBADF)
+                ) {
+                    anyhow::bail!("DDC/CI Get VCP {vcp:#04x} fatal I2C error: {e}");
+                }
                 last_err = Some(e);
                 continue;
             }
@@ -800,6 +815,12 @@ impl DdcTransport for LinuxI2cDdcTransport {
                 }
                 Err(e) => {
                     st.last_io = Some(std::time::Instant::now());
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ENODEV | libc::ENXIO | libc::EACCES | libc::EPERM | libc::EBADF)
+                    ) {
+                        anyhow::bail!("DDC/CI Get VCP {vcp:#04x} fatal I2C read error: {e}");
+                    }
                     last_err = Some(e);
                 }
             }
@@ -831,6 +852,12 @@ impl DdcTransport for LinuxI2cDdcTransport {
                 }
                 Err(e) => {
                     st.last_io = Some(std::time::Instant::now());
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ENODEV | libc::ENXIO | libc::EACCES | libc::EPERM | libc::EBADF)
+                    ) {
+                        return Err(e.into());
+                    }
                     last_err = Some(e);
                 }
             }

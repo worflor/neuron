@@ -345,6 +345,7 @@ impl MqttClient {
         timeout: Duration,
     ) -> Result<Self> {
         let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+        let _ = stream.set_nodelay(true);
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
 

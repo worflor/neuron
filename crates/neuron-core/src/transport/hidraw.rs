@@ -48,7 +48,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86", target_arch = "arm", target_arch = "riscv32", target_arch = "riscv64", target_arch = "loongarch64")))]
 compile_error!(
     "neuron's hidraw backend only derives ioctl numbers for the generic asm-generic/ioctl.h \
      encoding (x86_64, aarch64). Other architectures (mips/sparc/powerpc/alpha/...) define a \
@@ -476,6 +476,9 @@ fn poll_read(fd: RawFd, buf: &mut [u8], timeout_ms: i32) -> Result<Option<usize>
             }
             return Err(device_err("read(2)", &err));
         }
+        if n == 0 {
+            bail!("hidraw device disconnected (EOF)");
+        }
         return Ok(Some(n as usize));
     }
 }
@@ -543,6 +546,23 @@ fn verify_char_device_fd(fd: RawFd, dev_node: &str) -> Result<()> {
     if (st.st_mode & libc::S_IFMT) != libc::S_IFCHR {
         unsafe { libc::close(fd) };
         bail!("{dev_node} is not a character device");
+    }
+    if let Some(name) = dev_node.strip_prefix("/dev/") {
+        if name.starts_with("hidraw") {
+            let dev_attr = format!("/sys/class/hidraw/{name}/dev");
+            if let Ok(raw) = std::fs::read_to_string(&dev_attr) {
+                if let Some((maj_s, min_s)) = raw.trim().split_once(':') {
+                    if let (Ok(maj), Ok(min)) = (maj_s.parse::<u32>(), min_s.parse::<u32>()) {
+                        let actual_maj = libc::major(st.st_rdev);
+                        let actual_min = libc::minor(st.st_rdev);
+                        if actual_maj != maj || actual_min != min {
+                            unsafe { libc::close(fd) };
+                            bail!("{dev_node} device major:minor changed during open (TOCTOU)");
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }

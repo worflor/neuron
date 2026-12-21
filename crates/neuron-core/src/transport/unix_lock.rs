@@ -53,26 +53,38 @@ pub(super) struct OsWireFlock {
 
 impl OsWireFlock {
     pub(super) fn for_path(path: &DevicePath) -> Option<OsWireFlock> {
-        let hash = stable_hash(path.as_os_str().to_string_lossy().as_bytes());
+        use std::os::unix::ffi::OsStrExt as _;
+        let hash = stable_hash(path.as_os_str().as_bytes());
         let dir = lock_dir()?;
         Self::open_named(&dir.join(format!("wire-{hash:016x}.lock")))
     }
 
-    /// Create-or-open the lock file with `O_NOFOLLOW | O_CLOEXEC` and mode `0o600`.
+    /// Create-or-open the lock file with `O_NOFOLLOW | O_CLOEXEC` and mode `0o600`, then verify
+    /// via `fstat` that the opened fd is a regular file owned by `euid` with no group/other bits.
     pub(super) fn open_named(file: &Path) -> Option<OsWireFlock> {
-        let cpath = CString::new(file.as_os_str().to_string_lossy().into_owned()).ok()?;
+        use std::os::unix::ffi::OsStrExt as _;
+        let cpath = CString::new(file.as_os_str().as_bytes()).ok()?;
         let fd = unsafe {
             libc::open(
                 cpath.as_ptr(),
                 libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-                0o600 as libc::c_uint,
+                0o600 as libc::c_int,
             )
         };
         if fd < 0 {
-            None
-        } else {
-            Some(OsWireFlock { fd })
+            return None;
         }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let euid = unsafe { libc::geteuid() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0
+            || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+            || st.st_uid != euid
+            || (st.st_mode & 0o077) != 0
+        {
+            unsafe { libc::close(fd) };
+            return None;
+        }
+        Some(OsWireFlock { fd })
     }
 
     /// Bounded acquire; `true` = held.
@@ -99,8 +111,13 @@ impl OsWireFlock {
     }
 
     pub(super) fn release(&self) {
-        unsafe {
-            libc::flock(self.fd, libc::LOCK_UN);
+        loop {
+            if unsafe { libc::flock(self.fd, libc::LOCK_UN) } == 0 {
+                return;
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return;
+            }
         }
     }
 }

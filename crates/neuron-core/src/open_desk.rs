@@ -340,6 +340,113 @@ impl PollingRatePolicy {
     }
 }
 
+/// Stateful adaptive polling-rate controller with:
+/// - **Battery hysteresis** (`low_battery_threshold_pct + battery_hysteresis_pct` to exit low-battery mode),
+/// - **Focus-loss step-down dwell** (`step_down_dwell_ms` before dropping from game Hz back to desktop Hz),
+/// - **Explicit user override** (`manual_override_hz` preserved until cleared),
+/// - **Change-only emission** (returns `Some(hz)` only when the target rate actually changes).
+#[derive(Debug, Clone)]
+pub struct PollingRateController {
+    pub policy: PollingRatePolicy,
+    /// Additional percentage points above `low_battery_threshold_pct` required to exit low-battery mode.
+    pub battery_hysteresis_pct: u8,
+    /// Milliseconds a game must remain unfocused before stepping down from `game_hz` to `desktop_hz`.
+    pub step_down_dwell_ms: u64,
+    /// Explicit user override; when set, takes precedence over context switching until cleared.
+    pub manual_override_hz: Option<u16>,
+    low_battery_latched: bool,
+    pending_step_down_since_ms: Option<u64>,
+    last_applied_hz: Option<u16>,
+}
+
+impl PollingRateController {
+    #[must_use]
+    pub fn new(policy: PollingRatePolicy) -> Self {
+        Self {
+            policy,
+            battery_hysteresis_pct: 5,
+            step_down_dwell_ms: 2000,
+            manual_override_hz: None,
+            low_battery_latched: false,
+            pending_step_down_since_ms: None,
+            last_applied_hz: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn last_applied_hz(&self) -> Option<u16> {
+        self.last_applied_hz
+    }
+
+    /// Evaluate the current context at monotonic timestamp `now_ms`.
+    /// Returns `Some(hz)` **only** when the hardware polling rate should actually be written.
+    pub fn evaluate(&mut self, ctx: PollingRateContext, now_ms: u64) -> Option<u16> {
+        let cap = if ctx.max_supported_hz == 0 {
+            1000
+        } else {
+            ctx.max_supported_hz
+        };
+
+        if let Some(override_hz) = self.manual_override_hz {
+            let target = snap_polling_rate_hz(override_hz.min(cap));
+            self.pending_step_down_since_ms = None;
+            return self.commit_if_changed(target);
+        }
+
+        // Battery Schmitt trigger (hysteresis prevents thrashing around threshold).
+        match ctx.battery_pct {
+            Some(_) if ctx.charging => {
+                self.low_battery_latched = false;
+            }
+            Some(pct) if pct <= self.policy.low_battery_threshold_pct => {
+                self.low_battery_latched = true;
+            }
+            Some(pct) => {
+                let exit = self
+                    .policy
+                    .low_battery_threshold_pct
+                    .saturating_add(self.battery_hysteresis_pct)
+                    .min(100);
+                if pct >= exit {
+                    self.low_battery_latched = false;
+                }
+            }
+            None => {}
+        }
+
+        let target = if self.low_battery_latched {
+            self.pending_step_down_since_ms = None;
+            snap_polling_rate_hz(self.policy.low_battery_hz.min(cap))
+        } else if ctx.game_active {
+            // Immediate step-up when entering a game.
+            self.pending_step_down_since_ms = None;
+            snap_polling_rate_hz(self.policy.game_hz.min(cap))
+        } else {
+            let desk = snap_polling_rate_hz(self.policy.desktop_hz.min(cap));
+            let stepping_down = self.last_applied_hz.is_some_and(|prev| prev > desk);
+            if stepping_down && self.step_down_dwell_ms > 0 {
+                let since = *self.pending_step_down_since_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) < self.step_down_dwell_ms {
+                    return None;
+                }
+            }
+            self.pending_step_down_since_ms = None;
+            desk
+        };
+
+        self.commit_if_changed(target)
+    }
+
+    fn commit_if_changed(&mut self, target: u16) -> Option<u16> {
+        if self.last_applied_hz == Some(target) {
+            None
+        } else {
+            self.last_applied_hz = Some(target);
+            Some(target)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,5 +541,26 @@ mod tests {
             }),
             8000
         );
+
+        // Stateful controller: hysteresis + dwell + manual override + change-only emission
+        let mut ctrl = PollingRateController::new(policy);
+        let game = PollingRateContext { game_active: true, battery_pct: Some(80), charging: false, max_supported_hz: 8000 };
+        let desk = PollingRateContext { game_active: false, battery_pct: Some(80), charging: false, max_supported_hz: 8000 };
+        assert_eq!(ctrl.evaluate(game, 0), Some(8000));
+        assert_eq!(ctrl.evaluate(game, 100), None); // no redundant write
+        assert_eq!(ctrl.evaluate(desk, 500), None); // within 2000ms dwell
+        assert_eq!(ctrl.evaluate(desk, 2499), None);
+        assert_eq!(ctrl.evaluate(desk, 2500), Some(1000)); // dwell elapsed -> step down
+        // Battery Schmitt trigger: latch at 20%, stay latched at 22%, clear at 25%
+        let b20 = PollingRateContext { game_active: true, battery_pct: Some(20), charging: false, max_supported_hz: 8000 };
+        let b22 = PollingRateContext { game_active: true, battery_pct: Some(22), charging: false, max_supported_hz: 8000 };
+        let b25 = PollingRateContext { game_active: true, battery_pct: Some(25), charging: false, max_supported_hz: 8000 };
+        assert_eq!(ctrl.evaluate(b20, 3000), Some(500));
+        assert_eq!(ctrl.evaluate(b22, 3100), None);
+        assert_eq!(ctrl.evaluate(b25, 3200), Some(8000));
+        // User manual override wins until cleared
+        ctrl.manual_override_hz = Some(2000);
+        assert_eq!(ctrl.evaluate(b20, 3300), Some(2000));
+        assert_eq!(ctrl.evaluate(b20, 3400), None);
     }
 }

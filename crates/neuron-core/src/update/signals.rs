@@ -32,18 +32,18 @@ pub fn on_termination(callback: fn()) -> std::io::Result<()> {
         }
     }
 
+    static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _init_guard = INIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if WRITE_FD.load(Ordering::SeqCst) >= 0 {
         return Ok(());
     }
     let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: `fds` has room for the two descriptors pipe2 writes.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+    // SAFETY: `fds` has room for the two descriptors pipe2 writes. Both O_CLOEXEC and O_NONBLOCK
+    // are set atomically so a full pipe never stalls the signal handler and FDs never leak on exec.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
         return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: fds[1] was just opened by pipe2. Non-blocking, so a full pipe never stalls the handler.
-    unsafe {
-        let flags = libc::fcntl(fds[1], libc::F_GETFL);
-        libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK);
     }
     // SAFETY: fds[0] is a descriptor this function owns; the File takes it over.
     let mut reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };

@@ -160,13 +160,23 @@ unsafe fn overlapped_read_timed(handle: HANDLE, buf: &mut [u8], timeout_ms: u32)
             bail!("ReadFile (overlapped) failed: {err}");
         }
         // In flight: wait the caller's bounded patience.
-        if WaitForSingleObject(ev, timeout_ms) != WAIT_OBJECT_0 {
-            // Timed out. Cancel and REAP the op (so `buf`/`ov` are safe to drop) before returning —
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        let wait_rc = WaitForSingleObject(ev, timeout_ms);
+        if wait_rc != WAIT_OBJECT_0 {
+            let wait_err = if wait_rc != WAIT_TIMEOUT {
+                Some(GetLastError())
+            } else {
+                None
+            };
+            // Cancel and REAP the op (so `buf`/`ov` are safe to drop) before returning —
             // a dangling overlapped read into this buffer is a use-after-free. `GetOverlappedResult`
             // with `wait=TRUE` blocks until the kernel confirms the cancellation actually landed.
             CancelIo(handle);
             let _ = GetOverlappedResult(handle, ov_ptr, &raw mut got, 1 /* bWait */);
             CloseHandle(ev);
+            if let Some(code) = wait_err {
+                bail!("WaitForSingleObject (overlapped read) failed: rc={wait_rc:#x}, err={code}");
+            }
             return Ok(None);
         }
         if GetOverlappedResult(handle, ov_ptr, &raw mut got, 0) == 0 {
@@ -262,7 +272,7 @@ unsafe fn query_with_serial_and_map(
             if HidP_GetCaps(pp, &raw mut caps) == HIDP_OK {
                 // Product string (IOCTL_HID_GET_PRODUCT_STRING is FILE_ANY_ACCESS, so it works
                 // on this access-0 handle like Get/SetFeature). Best-effort: empty on failure.
-                let mut prod = [0u16; 127];
+                let mut prod = [0u16; 256];
                 let product = if HidD_GetProductString(
                     h,
                     prod.as_mut_ptr().cast::<c_void>(),
@@ -313,16 +323,18 @@ pub fn enumerate() -> Result<Vec<HidDeviceInfo>> {
     unsafe {
         let mut guid: GUID = std::mem::zeroed();
         HidD_GetHidGuid(&raw mut guid);
-        let set = SetupDiGetClassDevsW(
+        let set_raw = SetupDiGetClassDevsW(
             &raw const guid,
             ptr::null(),
             ptr::null_mut(),
             DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
         );
-        if set == -1 {
+        if set_raw == -1 {
             // HDEVINFO is an isize here; failure is INVALID_HANDLE_VALUE (-1).
             bail!("SetupDiGetClassDevs failed");
         }
+        let set_guard = DevInfoSet(set_raw);
+        let set = set_guard.0;
         let mut idx = 0u32;
         loop {
             let mut ifa: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
@@ -365,7 +377,7 @@ pub fn enumerate() -> Result<Vec<HidDeviceInfo>> {
                 out.push(info);
             }
         }
-        SetupDiDestroyDeviceInfoList(set);
+        drop(set_guard);
     }
     Ok(out)
 }

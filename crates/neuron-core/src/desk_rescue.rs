@@ -360,6 +360,43 @@ pub const fn clamp_standing_desk_target_mm(mm: u16) -> u16 {
     }
 }
 
+/// Origin of a standing-desk command — separates deliberate user control from automation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeskCommandOrigin {
+    /// Direct, explicit user action (button press, CLI command, or confirmed UI click).
+    DirectUserAction,
+    /// Background automation, schedule, or autonomous agent event (never permitted to move furniture).
+    AutonomousOrBackground,
+}
+
+/// Physical safety policy for motorized standing desks.
+///
+/// Height observation and emergency `Stop` are always permitted. Physical movement (`Up`/`Down`)
+/// is **opt-in** (`allow_physical_motion` defaults to `false`) and strictly limited to
+/// [`DeskCommandOrigin::DirectUserAction`] so background/agent events can never move furniture.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeskMotionPolicy {
+    pub allow_physical_motion: bool,
+}
+
+impl DeskMotionPolicy {
+    /// Authorize a standing-desk motion command. Emergency [`DeskMotion::Stop`] is always allowed.
+    pub fn authorize(self, motion: DeskMotion, origin: DeskCommandOrigin) -> Result<()> {
+        if matches!(motion, DeskMotion::Stop) {
+            return Ok(());
+        }
+        ensure!(
+            self.allow_physical_motion,
+            "standing desk physical motion is disabled (opt-in required; height observation and Stop remain active)"
+        );
+        ensure!(
+            matches!(origin, DeskCommandOrigin::DirectUserAction),
+            "standing desk physical motion requires DirectUserAction (autonomous/background movement is blocked)"
+        );
+        Ok(())
+    }
+}
+
 /// Directional motion command for BLE standing desks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeskMotion {
@@ -744,6 +781,14 @@ mod tests {
         assert_eq!(clamp_standing_desk_target_mm(400), 600);
         assert_eq!(clamp_standing_desk_target_mm(1500), 1300);
         assert_eq!(clamp_standing_desk_target_mm(1050), 1050);
+
+        // Physical motion safety gate: Stop always allowed, Up/Down opt-in + DirectUserAction only
+        let default_pol = DeskMotionPolicy::default();
+        assert!(default_pol.authorize(DeskMotion::Stop, DeskCommandOrigin::AutonomousOrBackground).is_ok());
+        assert!(default_pol.authorize(DeskMotion::Up, DeskCommandOrigin::DirectUserAction).is_err());
+        let opted_in = DeskMotionPolicy { allow_physical_motion: true };
+        assert!(opted_in.authorize(DeskMotion::Up, DeskCommandOrigin::AutonomousOrBackground).is_err());
+        assert!(opted_in.authorize(DeskMotion::Up, DeskCommandOrigin::DirectUserAction).is_ok());
         Ok(())
     }
 

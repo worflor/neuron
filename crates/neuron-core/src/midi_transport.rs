@@ -149,11 +149,15 @@ impl RawMidiPort {
     /// Open a `/dev/snd/midiC*D*` node in non-blocking read/write mode.
     pub fn open(path: &Path) -> Result<Self> {
         use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::fs::FileTypeExt as _;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
             .open(path)?;
+        if !file.metadata()?.file_type().is_char_device() {
+            anyhow::bail!("rawmidi path '{}' is not a character device", path.display());
+        }
         Ok(Self {
             file,
             parser: MidiStreamParser::new(),

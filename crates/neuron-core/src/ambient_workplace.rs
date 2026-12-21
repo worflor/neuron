@@ -828,7 +828,7 @@ pub fn verify_unix_policy_file_acl(path: &std::path::Path) -> anyhow::Result<Str
         libc::openat(
             std::os::fd::AsRawFd::as_raw_fd(&dir_fd),
             leaf.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
     if file_raw < 0 {
@@ -1019,13 +1019,14 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
     // Open without following reparse points and immediately wrap in File for RAII close.
     let wide = to_wide(path);
     let raw_handle = unsafe {
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         CreateFileW(
             wide.as_ptr(),
             GENERIC_READ,
             FILE_SHARE_READ,
             core::ptr::null(),
             OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
             core::ptr::null_mut(),
         )
     };
@@ -1242,7 +1243,7 @@ pub fn parse_workplace_policy_toml(toml_src: &str) -> anyhow::Result<WorkplacePo
 /// does not exist or contains no recognized policy values (so an empty key never shadows `%ProgramData%`).
 #[cfg(target_os = "windows")]
 #[must_use]
-pub fn read_windows_hklm_workplace_policy() -> Option<WorkplacePolicy> {
+pub fn read_windows_hklm_workplace_policy() -> anyhow::Result<Option<WorkplacePolicy>> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
@@ -1271,8 +1272,13 @@ pub fn read_windows_hklm_workplace_policy() -> Option<WorkplacePolicy> {
             &mut hkey,
         )
     };
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_MORE_DATA: i32 = 234;
+    if rc == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
     if rc != ERROR_SUCCESS || hkey.is_null() {
-        return None;
+        anyhow::bail!("HKLM workplace policy key could not be opened (rc={rc})");
     }
     let _guard = OwnedRegKey(hkey);
 
@@ -1314,20 +1320,38 @@ pub fn read_windows_hklm_workplace_policy() -> Option<WorkplacePolicy> {
         {
             return None;
         }
-        let units = (bytes as usize).div_ceil(2);
-        let mut buf = vec![0u16; units];
-        let mut len = (buf.len() * 2) as u32;
-        let r1 = unsafe {
-            RegQueryValueExW(
-                hkey,
-                wname.as_ptr(),
-                core::ptr::null(),
-                &mut ty,
-                buf.as_mut_ptr().cast::<u8>(),
-                &mut len,
-            )
-        };
-        if r1 != ERROR_SUCCESS {
+        let mut req_bytes = bytes;
+        let mut buf: Vec<u16> = Vec::new();
+        let mut len: u32 = 0;
+        let mut ok = false;
+        for _ in 0..2 {
+            if u64::from(req_bytes) > MAX_POLICY_FILE_BYTES {
+                return None;
+            }
+            let units = (req_bytes as usize).div_ceil(2);
+            buf.resize(units, 0);
+            len = (buf.len() * 2) as u32;
+            let r1 = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    wname.as_ptr(),
+                    core::ptr::null(),
+                    &mut ty,
+                    buf.as_mut_ptr().cast::<u8>(),
+                    &mut len,
+                )
+            };
+            if r1 == ERROR_SUCCESS {
+                ok = true;
+                break;
+            }
+            if r1 == ERROR_MORE_DATA {
+                req_bytes = len;
+                continue;
+            }
+            return None;
+        }
+        if !ok || (len % 2) != 0 {
             return None;
         }
         let valid_units = (len as usize) / 2;
@@ -1347,11 +1371,16 @@ pub fn read_windows_hklm_workplace_policy() -> Option<WorkplacePolicy> {
 
     let mut any_set = false;
     let mut policy = match read_str("preset").as_deref() {
+        None => WorkplacePolicy::default(),
+        Some("default") => {
+            any_set = true;
+            WorkplacePolicy::default()
+        }
         Some("enterprise_restricted") => {
             any_set = true;
             WorkplacePolicy::enterprise_restricted()
         }
-        _ => WorkplacePolicy::default(),
+        Some(other) => anyhow::bail!("unknown HKLM workplace policy preset '{other}'"),
     };
     if let Some(v) = read_dword("allow_script_macros") {
         policy.allow_script_macros = v != 0;
@@ -1374,7 +1403,7 @@ pub fn read_windows_hklm_workplace_policy() -> Option<WorkplacePolicy> {
         policy.vid_policy = parse_vid_allowlist(&raw_vids)
             .unwrap_or_else(|_| VidPolicy::AllowList(Vec::new()));
     }
-    any_set.then_some(policy)
+    Ok(any_set.then_some(policy))
 }
 
 /// Unified cross-OS organization IT policy loader:
@@ -1384,31 +1413,94 @@ pub fn read_windows_hklm_workplace_policy() -> Option<WorkplacePolicy> {
 ///
 /// Returns `Ok(None)` when no org policy is deployed, and fails closed (`Err`) if a deployed
 /// policy file fails ACL/symlink verification or TOML validation.
+#[cfg(target_os = "windows")]
+fn windows_known_program_data_path() -> std::path::PathBuf {
+    use std::os::windows::ffi::OsStringExt as _;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+    // FOLDERID_ProgramData = {62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}
+    const FOLDERID_PROGRAM_DATA: Guid = Guid {
+        data1: 0x62AB_5D82,
+        data2: 0xFDC1,
+        data3: 0x4DC3,
+        data4: [0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97],
+    };
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            dw_flags: u32,
+            h_token: *mut core::ffi::c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut core::ffi::c_void);
+    }
+
+    let mut raw: *mut u16 = core::ptr::null_mut();
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_PROGRAM_DATA,
+            0,
+            core::ptr::null_mut(),
+            &mut raw,
+        )
+    };
+    if hr == 0 && !raw.is_null() {
+        let mut len = 0usize;
+        while len < 32_768 && unsafe { *raw.add(len) } != 0 {
+            len += 1;
+        }
+        let slice = unsafe { core::slice::from_raw_parts(raw, len) };
+        let os = std::ffi::OsString::from_wide(slice);
+        unsafe { CoTaskMemFree(raw.cast()) };
+        let p = std::path::PathBuf::from(os);
+        if p.is_absolute() {
+            return p.join("WofloLabs").join("Neuron").join("policy.toml");
+        }
+    }
+    std::path::PathBuf::from(WINDOWS_ORG_POLICY_PATH)
+}
+
+fn is_io_not_found(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 pub fn load_org_workplace_policy() -> anyhow::Result<Option<WorkplacePolicy>> {
     #[cfg(target_os = "windows")]
     {
-        if let Some(hklm) = read_windows_hklm_workplace_policy() {
-            return Ok(Some(hklm));
-        }
-        let path = std::env::var_os("ProgramData")
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .map(|p| p.join("WofloLabs").join("Neuron").join("policy.toml"))
-            .unwrap_or_else(|| std::path::PathBuf::from(WINDOWS_ORG_POLICY_PATH));
-        if !path.try_exists().unwrap_or(false) {
-            return Ok(None);
-        }
-        let content = verify_windows_policy_file_acl(&path)?;
-        Ok(Some(parse_workplace_policy_toml(&content)?))
+        let hklm = read_windows_hklm_workplace_policy()?;
+        let path = windows_known_program_data_path();
+        let file_policy = match verify_windows_policy_file_acl(&path) {
+            Ok(content) => Some(parse_workplace_policy_toml(&content)?),
+            Err(e) if is_io_not_found(&e) => None,
+            Err(e) => return Err(e),
+        };
+        Ok(match (hklm, file_policy) {
+            (Some(a), Some(b)) => Some(a.intersect(&b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        })
     }
     #[cfg(unix)]
     {
         let path = std::path::Path::new(default_org_policy_path());
-        if !path.try_exists().unwrap_or(false) {
-            return Ok(None);
+        match verify_unix_policy_file_acl(path) {
+            Ok(content) => Ok(Some(parse_workplace_policy_toml(&content)?)),
+            Err(e) if is_io_not_found(&e) => Ok(None),
+            Err(e) => Err(e),
         }
-        let content = verify_unix_policy_file_acl(path)?;
-        Ok(Some(parse_workplace_policy_toml(&content)?))
     }
     #[cfg(not(any(target_os = "windows", unix)))]
     {

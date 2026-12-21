@@ -98,17 +98,24 @@ impl WsStream {
         sock.write_all(req.as_bytes())?;
 
         // Read response headers up to the blank line.
-        let hs_deadline = Instant::now() + Duration::from_millis(750);
+        let hs_start = Instant::now();
+        let hs_deadline = hs_start + Duration::from_millis(750);
+        sock.set_read_timeout(Some(Duration::from_millis(750))).ok();
+        let mut last_timeout_update = hs_start;
         let mut head = Vec::new();
         let mut b = [0u8; 1];
         while !head.ends_with(b"\r\n\r\n") {
-            let Some(rem) = hs_deadline.checked_duration_since(Instant::now()) else {
+            let now = Instant::now();
+            let Some(rem) = hs_deadline.checked_duration_since(now) else {
                 return Err(io::Error::new(
                     ErrorKind::TimedOut,
                     "websocket handshake exceeded total wall-clock deadline",
                 ));
             };
-            sock.set_read_timeout(Some(rem.max(Duration::from_millis(1)))).ok();
+            if now.saturating_duration_since(last_timeout_update) >= Duration::from_millis(15) {
+                sock.set_read_timeout(Some(rem.max(Duration::from_millis(1)))).ok();
+                last_timeout_update = now;
+            }
             let n = match sock.read(&mut b) {
                 Ok(n) => n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,

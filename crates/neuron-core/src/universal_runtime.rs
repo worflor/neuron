@@ -341,6 +341,15 @@ pub struct PaintReport {
     pub failed: Vec<(String, String)>,
 }
 
+/// Summary of a bounded sleep/lock/shutdown blackout pass across attached sinks.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BlackoutReport {
+    pub confirmed: usize,
+    pub preserved: usize,
+    pub skipped_budget: Vec<String>,
+    pub failed: Vec<(String, String)>,
+}
+
 struct CachedSinkState {
     src_rows: usize,
     src_cols: usize,
@@ -526,13 +535,31 @@ impl UniversalRuntime {
         report
     }
 
-    /// Immediately blank every attached lighting sink to `[0, 0, 0]` (for OS sleep, lock-screen,
-    /// or shutdown hooks).
-    ///
-    /// Bypasses per-sink backoff and WCAG flash-hold state so sleeping hardware is never left lit
-    /// overnight, while still honoring active workplace lighting policy.
+    /// Immediately blank attached lighting sinks to `[0, 0, 0]` within a default `500 ms` total
+    /// shutdown/suspend budget (delegates to [`Self::blackout_all_sinks_with_budget`]).
     pub fn blackout_all_sinks(&mut self) -> PaintReport {
-        let mut report = PaintReport::default();
+        let b = self.blackout_all_sinks_with_budget(
+            std::time::Duration::from_millis(500),
+            false,
+        );
+        PaintReport {
+            succeeded: b.confirmed,
+            failed: b.failed,
+        }
+    }
+
+    /// Blank attached lighting sinks to `[0, 0, 0]` for OS sleep, lock-screen, or shutdown hooks
+    /// with a strict total wall-clock `budget` so an unreachable network light never stalls suspend.
+    ///
+    /// When `preserve_safety_beacons` is `true`, dedicated `StatusBeacon` sinks (e.g. mic-mute or
+    /// on-air safety indicators) are left intact instead of being blacked out.
+    /// Clears cached resample/backoff/accessibility state so resume repaints cleanly.
+    pub fn blackout_all_sinks_with_budget(
+        &mut self,
+        budget: std::time::Duration,
+        preserve_safety_beacons: bool,
+    ) -> BlackoutReport {
+        let mut report = BlackoutReport::default();
         let policy = crate::ambient_workplace::active_workplace_policy_arc();
         if !policy.allow_lighting {
             return report;
@@ -540,19 +567,26 @@ impl UniversalRuntime {
         if self.sink_cache.len() < self.sinks.len() {
             self.sink_cache.resize_with(self.sinks.len(), || None);
         }
+        let start = std::time::Instant::now();
         let black_src = [[0u8, 0, 0]];
         for (sink, slot) in self.sinks.iter_mut().zip(self.sink_cache.iter_mut()) {
+            if preserve_safety_beacons && matches!(sink, DeskLightingSink::StatusBeacon(_)) {
+                report.preserved += 1;
+                continue;
+            }
+            if start.elapsed() >= budget {
+                report.skipped_budget.push(sink.label().to_string());
+                continue;
+            }
             let geom_ref = sink.geometry_ref();
             let plan = ResamplePlan::compile(1, 1, &geom_ref);
             plan.apply(&black_src, &mut self.scratch_pixels);
             if self.scratch_pixels.is_empty() {
                 self.scratch_pixels.push([0, 0, 0]);
             }
-            if let Some(cached) = slot.as_mut() {
-                cached.backoff_until = None;
-                cached.a11y_guard = crate::open_desk::AccessibilityLightingGuard::default();
-            }
             let razer_controlled = slot.as_ref().is_some_and(|c| c.razer_controlled);
+            // Invalidate cached state so post-resume frames re-establish cleanly.
+            *slot = None;
             let mut rc = razer_controlled;
             match sink.push_resampled_cached(
                 &self.scratch_pixels,
@@ -561,11 +595,7 @@ impl UniversalRuntime {
                 &policy,
             ) {
                 Ok(()) => {
-                    if let Some(cached) = slot.as_mut() {
-                        cached.razer_controlled = rc;
-                        cached.consecutive_failures = 0;
-                    }
-                    report.succeeded += 1;
+                    report.confirmed += 1;
                 }
                 Err(e) => {
                     report.failed.push((sink.label().to_string(), e.to_string()));
