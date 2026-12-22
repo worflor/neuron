@@ -81,6 +81,7 @@ pub mod gwyph;
 pub mod ble_hid;
 pub mod facet;
 pub mod bench_assistive;
+pub mod desk_hardware;
 pub mod desk_rescue;
 pub mod legacy_surfaces;
 pub mod nintendo;

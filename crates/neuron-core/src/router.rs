@@ -146,6 +146,10 @@ pub enum DescriptorProbeHint {
     PcSensorFootSwitch,
     /// OEM / budget Amazon keyboard RGB controller (AlienFX, Legion, EVision/Redragon, HyperX Alloy, Royal Kludge).
     OemRgb,
+    /// Native USB HID desk audio & broadcast microphones (Shure MV7/MV7+, HyperX QuadCast 2 S/SoloCast, Jabra Speak).
+    DeskAudio,
+    /// Native USB HID PC cooling, fan, AIO & ARGB hubs (Aquacomputer, Lian Li UNI FAN, Corsair iCUE LINK, NZXT).
+    CoolingHub,
     /// Standard self-describing USB HID 1.11 / BLE HOGP peripheral.
     GenericHid,
 }
@@ -166,6 +170,8 @@ impl DescriptorProbeHint {
             Self::CompxMouse => 39,
             Self::Ch57xMacroPad => 39,
             Self::OemRgb => 38,
+            Self::DeskAudio => 38,
+            Self::CoolingHub => 38,
             Self::StreamDeck => 38,
             Self::DualSense => 36,
             Self::StatusBeacon => 34,
@@ -454,6 +460,18 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         && !hints.contains(&DescriptorProbeHint::OemRgb)
     {
         hints.push(DescriptorProbeHint::OemRgb);
+    }
+    if crate::desk_hardware::classify_desk_audio(vid, pid).is_some()
+        && (candidate.usage_page >= 0xFF00 || candidate.usage_page == 0x0B)
+        && !hints.contains(&DescriptorProbeHint::DeskAudio)
+    {
+        hints.push(DescriptorProbeHint::DeskAudio);
+    }
+    if crate::desk_hardware::classify_cooling_hub(vid, pid).is_some()
+        && candidate.usage_page >= 0xFF00
+        && !hints.contains(&DescriptorProbeHint::CoolingHub)
+    {
+        hints.push(DescriptorProbeHint::CoolingHub);
     }
 
     if crate::budget_peripherals::is_compx_mouse_vid(vid)
@@ -1409,6 +1427,8 @@ impl UniversalDeviceRouter {
             | DescriptorProbeHint::CorsairBragi
             | DescriptorProbeHint::Ch57xMacroPad
             | DescriptorProbeHint::OemRgb
+            | DescriptorProbeHint::DeskAudio
+            | DescriptorProbeHint::CoolingHub
             | DescriptorProbeHint::SteelSeries
             | DescriptorProbeHint::XKeys
             | DescriptorProbeHint::FlightPanel
@@ -1578,6 +1598,32 @@ impl UniversalDeviceRouter {
                                 candidate.link.pid,
                             ) {
                                 return Some(Box::new(crate::oem_rgb::OemKeyboardRgbBackend::new(
+                                    candidate.name.clone(),
+                                    candidate.link.vid,
+                                    family,
+                                    transport,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::DeskAudio => {
+                            if let Some(family) = crate::desk_hardware::classify_desk_audio(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                            ) {
+                                return Some(Box::new(crate::desk_hardware::DeskAudioBackend::new(
+                                    candidate.name.clone(),
+                                    candidate.link.vid,
+                                    family,
+                                    transport,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::CoolingHub => {
+                            if let Some(family) = crate::desk_hardware::classify_cooling_hub(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                            ) {
+                                return Some(Box::new(crate::desk_hardware::CoolingHubBackend::new(
                                     candidate.name.clone(),
                                     candidate.link.vid,
                                     family,

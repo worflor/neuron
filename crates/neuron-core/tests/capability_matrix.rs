@@ -102,6 +102,8 @@ const fn matrix_protocol_for_hint(hint: DescriptorProbeHint) -> &'static str {
         DescriptorProbeHint::UsbScale => "usb_scale",
         DescriptorProbeHint::PcSensorFootSwitch => "pcsensor_footswitch",
         DescriptorProbeHint::OemRgb => "oem_rgb",
+        DescriptorProbeHint::DeskAudio => "desk_audio",
+        DescriptorProbeHint::CoolingHub => "cooling_hub",
         DescriptorProbeHint::GenericHid => "generic_hid",
     }
 }
@@ -157,6 +159,8 @@ const ALL_DESCRIPTOR_HINTS: &[DescriptorProbeHint] = &[
     DescriptorProbeHint::UsbScale,
     DescriptorProbeHint::PcSensorFootSwitch,
     DescriptorProbeHint::OemRgb,
+    DescriptorProbeHint::DeskAudio,
+    DescriptorProbeHint::CoolingHub,
     DescriptorProbeHint::GenericHid,
 ];
 
@@ -236,7 +240,9 @@ const CAPABILITY_MATRIX: &[CapabilityEvidenceRow] = &[
     CapabilityEvidenceRow { protocol: "physical_world", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "remote_control", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "env_desk", tier: EvidenceTier::BackendRouted, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: true, cli_wired: false },
-    CapabilityEvidenceRow { protocol: "uvc_camera", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
+    CapabilityEvidenceRow { protocol: "uvc_camera", tier: EvidenceTier::BackendRouted, router_hint: false, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
+    CapabilityEvidenceRow { protocol: "desk_audio", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
+    CapabilityEvidenceRow { protocol: "cooling_hub", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "nerve_stub", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
 ];
 

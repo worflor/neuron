@@ -1258,3 +1258,44 @@ fn amazon_keyboard_rgb_protocols_and_redteam_regressions() {
     assert!(is_known_wireless_dongle(0x3434, 0xD030));
     assert!(!is_known_wireless_dongle(0x1532, 0x0266));
 }
+
+
+#[test]
+fn uvc_xu_descriptor_discovery_and_vendor_payloads() {
+    use neuron::desk_hardware::crc16_usb;
+    use neuron::uvc_camera::{
+        encode_dell_wb7022_fov, encode_elgato_facecam_noise_reduction,
+        encode_elgato_facecam_shutter, encode_insta360_ai_tracking, encode_kiyo_pro_hdr,
+        encode_logitech_brio_fov, encode_logitech_brio_show_mode, encode_obsbot_ch1_frame,
+        encode_obsbot_ch2_ai_mode, find_xu_unit_id, LogitechBrioFov, XU_GUID_LOGITECH_BRIO,
+    };
+
+    // Synthetic USB config descriptor containing a VC_EXTENSION_UNIT (bUnitID = 0x09)
+    let mut desc = vec![0x09, 0x02, 0x20, 0x00, 0x01, 0x01, 0x00, 0x80, 0xFA];
+    desc.push(24); // bLength
+    desc.push(0x24); // CS_INTERFACE
+    desc.push(0x06); // VC_EXTENSION_UNIT
+    desc.push(0x09); // bUnitID
+    desc.extend_from_slice(&XU_GUID_LOGITECH_BRIO);
+    desc.extend_from_slice(&[0x0D, 0x01, 0x01, 0x00]); // trailing fields
+    assert_eq!(find_xu_unit_id(&desc, &XU_GUID_LOGITECH_BRIO), Some(0x09));
+
+    assert_eq!(encode_logitech_brio_fov(LogitechBrioFov::Narrow65), (0x05, [0x02]));
+    assert_eq!(encode_logitech_brio_show_mode(true), (0x0D, [0x01]));
+    assert_eq!(encode_elgato_facecam_shutter(60), (20, 333u32.to_le_bytes()));
+    assert_eq!(encode_elgato_facecam_noise_reduction(true), (18, [0x01]));
+    assert_eq!(encode_insta360_ai_tracking(true), (0x02, [0x01]));
+    assert_eq!(encode_kiyo_pro_hdr(true), [0xFF, 0x02, 0x01, 0, 0, 0, 0, 0]);
+    assert_eq!(encode_dell_wb7022_fov(78), [0xFF, 0x10, 0x01, 78, 0, 0, 0, 0]);
+
+    // OBSBOT Channel 1 frame: verify exact header & body CRC-16/USB
+    let frame = encode_obsbot_ch1_frame(7, 0x02, 0xC2A0, &1u32.to_le_bytes());
+    assert_eq!(frame[0], 0xAA);
+    assert_eq!(frame[1], 0x25);
+    let mut hdr_zero = [0u8; 12];
+    hdr_zero.copy_from_slice(&frame[0..12]);
+    hdr_zero[6] = 0;
+    hdr_zero[7] = 0;
+    assert_eq!(u16::from_le_bytes([frame[6], frame[7]]), crc16_usb(&hdr_zero));
+    assert_eq!(encode_obsbot_ch2_ai_mode(2)[..4], [0x16, 0x02, 0x02, 0x00]);
+}
