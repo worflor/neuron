@@ -1144,7 +1144,7 @@ mod tests {
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             let mut buf = [0u8; 2048];
-            let mut read_next = |s: &mut TcpStream| -> MqttPacket {
+            let read_next = |s: &mut TcpStream| -> MqttPacket {
                 let mut hdr = [0u8; 1];
                 s.read_exact(&mut hdr).unwrap();
                 let mut var = [0u8; 4];
@@ -1177,7 +1177,7 @@ mod tests {
             sock.write_all(&[0x20, 0x02, 0x00, 0x00]).unwrap();
 
             // Helper: expect PUBLISH QoS 1 retained, reply PUBACK, return (topic, payload)
-            let mut expect_pub = |s: &mut TcpStream| -> (String, String) {
+            let expect_pub = |s: &mut TcpStream| -> (String, String) {
                 match read_next(s) {
                     MqttPacket::Publish { topic, payload, packet_id: Some(pid), retain, .. } => {
                         assert!(retain, "HA bridge publishes should be retained for {topic}");

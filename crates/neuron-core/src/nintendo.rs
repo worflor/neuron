@@ -273,9 +273,9 @@ pub mod win_bt_pair {
 
     use anyhow::{bail, Result};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, BOOL, ERROR_SUCCESS, HANDLE, HMODULE, HWND, SYSTEMTIME,
+        CloseHandle, FreeLibrary, BOOL, ERROR_SUCCESS, HANDLE, HMODULE, HWND, SYSTEMTIME,
     };
-    use windows_sys::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
     use super::{is_nintendo_legacy_bt_name, WiimotePairMode, WiimotePairOutcome};
 
