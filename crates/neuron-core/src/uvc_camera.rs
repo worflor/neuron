@@ -428,21 +428,31 @@ pub const XU_GUID_EU1_KIYO_DELL: [u8; 16] = [
 
 /// Dynamically parse a raw USB configuration descriptor stream (e.g. Linux sysfs `descriptors`)
 /// to locate the `bUnitID` of a UVC Extension Unit (`bDescriptorType = 0x24 CS_INTERFACE`,
-/// `bDescriptorSubtype = 0x06 VC_EXTENSION_UNIT`) matching `guid_le`. Never hardcode `bUnitID`.
+/// `bDescriptorSubtype = 0x06 VC_EXTENSION_UNIT`) matching `guid_le` **strictly inside a USB
+/// VideoControl interface** (`bDescriptorType = 0x04`, `bInterfaceClass = 0x0E CC_VIDEO`,
+/// `bInterfaceSubClass = 0x01 SC_VIDEOCONTROL`). Never hardcode `bUnitID`.
 #[must_use]
 pub fn find_xu_unit_id(raw_usb_desc: &[u8], guid_le: &[u8; 16]) -> Option<u8> {
     let mut off = 0usize;
+    let mut in_videocontrol = false;
     while off + 2 <= raw_usb_desc.len() {
         let len = usize::from(raw_usb_desc[off]);
         if len < 2 || off + len > raw_usb_desc.len() {
             break;
         }
-        // VC_EXTENSION_UNIT: [bLength, 0x24, 0x06, bUnitID, guidExtensionCode[16], ...]
-        if len >= 20
-            && raw_usb_desc[off + 1] == 0x24
+        let desc_type = raw_usb_desc[off + 1];
+        if desc_type == 0x04 && len >= 9 {
+            // INTERFACE descriptor: [bLength, 0x04, bIfNum, bAlt, bNumEP, bClass, bSubClass, ...]
+            let class = raw_usb_desc[off + 5];
+            let subclass = raw_usb_desc[off + 6];
+            in_videocontrol = class == 0x0E && subclass == 0x01;
+        } else if in_videocontrol
+            && len >= 20
+            && desc_type == 0x24
             && raw_usb_desc[off + 2] == 0x06
             && &raw_usb_desc[off + 4..off + 20] == guid_le
         {
+            // VC_EXTENSION_UNIT: [bLength, 0x24, 0x06, bUnitID, guidExtensionCode[16], ...]
             return Some(raw_usb_desc[off + 3]);
         }
         off += len;
@@ -627,6 +637,7 @@ impl LinuxV4l2CameraTransport {
     }
 
     /// Issue a raw UVC Extension Unit query (`UVCIOC_CTRL_QUERY`) to dynamically-discovered `unit`.
+    /// Enforces workplace policy on `UVC_SET_CUR` writes at the kernel boundary.
     pub fn uvc_xu_query(
         &self,
         unit: u8,
@@ -635,6 +646,11 @@ impl LinuxV4l2CameraTransport {
         data: &mut [u8],
     ) -> Result<()> {
         use std::os::unix::io::AsRawFd as _;
+        if query == UVC_SET_CUR
+            && !crate::ambient_workplace::active_workplace_policy_arc().allow_hardware_writes
+        {
+            bail!("workplace policy denied UVC Extension Unit write (unit={unit}, sel={selector})");
+        }
         if data.is_empty() || data.len() > usize::from(u16::MAX) {
             bail!("invalid UVC XU payload length {}", data.len());
         }
@@ -694,6 +710,9 @@ impl CameraTransport for LinuxV4l2CameraTransport {
 
     fn set_control(&mut self, control: CameraControl, value: i32) -> Result<()> {
         use std::os::unix::io::AsRawFd as _;
+        if !crate::ambient_workplace::active_workplace_policy_arc().allow_hardware_writes {
+            bail!("workplace policy denied V4L2 camera control write ({control:?})");
+        }
         let mut c = V4l2Control {
             id: control.v4l2_cid(),
             value,

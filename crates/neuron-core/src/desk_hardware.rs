@@ -293,6 +293,14 @@ impl DeskAudioBackend {
         }
     }
 
+    /// Project a microphone mute state transition onto Neuron's vendor-agnostic
+    /// [`crate::universal_bridge::UniversalInputEvent::MicMuteEdge`] spine so any Razer keyboard,
+    /// HyperX light, or Kuando beacon reflects mute state with zero vendor-to-vendor coupling.
+    #[must_use]
+    pub const fn mute_event(muted: bool) -> crate::universal_bridge::UniversalInputEvent {
+        crate::universal_bridge::UniversalInputEvent::MicMuteEdge { muted }
+    }
+
     /// Set hardware mute / mute LED on supported microphones (policy-gated).
     pub fn set_mute(&self, muted: bool) -> Result<()> {
         crate::ambient_workplace::active_workplace_policy_arc()
@@ -512,24 +520,33 @@ pub const fn classify_cooling_hub(vid: u16, pid: u16) -> Option<CoolingHubFamily
 }
 
 /// Decode primary coolant/probe temperatures (°C, big-endian 16-bit hundredths °C) from an
-/// Aquacomputer HID Input Report `0x01`. Disconnected probes (`0x7FFF`) are skipped.
+/// Aquacomputer HID Input Report `0x01`.
+///
+/// Preserves physical probe slot identity: disconnected (`0x7FFF`) or missing probes decode as
+/// `None` so downstream automation never confuses Probe 3 with Probe 2. Returns an empty `Vec`
+/// when `report` does not begin with Report ID `0x01` or is truncated before the probe block.
 #[must_use]
-pub fn decode_aquacomputer_temps_c(family: CoolingHubFamily, report: &[u8]) -> Vec<f32> {
+pub fn decode_aquacomputer_temps_c(family: CoolingHubFamily, report: &[u8]) -> Vec<Option<f32>> {
+    if report.first() != Some(&0x01) {
+        return Vec::new();
+    }
     let (start, count) = match family {
         CoolingHubFamily::AquacomputerQuadro => (0x34usize, 4usize),
         CoolingHubFamily::AquacomputerOcto => (0x3Dusize, 4usize),
         CoolingHubFamily::AquacomputerD5Next => (0x57usize, 1usize),
         _ => return Vec::new(),
     };
+    if report.len() < start + count * 2 {
+        return Vec::new();
+    }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let off = start + i * 2;
-        if off + 2 > report.len() {
-            break;
-        }
         let raw = i16::from_be_bytes([report[off], report[off + 1]]);
-        if raw != 0x7FFF {
-            out.push(f32::from(raw) / 100.0);
+        if raw == 0x7FFF {
+            out.push(None);
+        } else {
+            out.push(Some(f32::from(raw) / 100.0));
         }
     }
     out
@@ -547,10 +564,11 @@ pub const fn encode_lianli_channel_mode(mode_reg: u8, channel: u8) -> [u8; 64] {
 }
 
 /// Decode coolant temperature (°C) from a Corsair iCUE LINK System Hub (`0x1B1C:0x0C3F`)
-/// Bragi endpoint `0x21` 512-byte input report (LE16 at bytes `11..=12`, divided by `10.0`).
+/// Bragi endpoint `0x21` input report (LE16 at bytes `11..=12`, divided by `10.0`).
+/// Validates the Bragi input framing header (`0x00` or `0x08`) and minimum length.
 #[must_use]
 pub fn decode_icue_link_coolant_temp_c(report: &[u8]) -> Option<f32> {
-    if report.len() < 13 {
+    if report.len() < 13 || !matches!(report[0], 0x00 | 0x08) {
         return None;
     }
     let raw = u16::from_le_bytes([report[11], report[12]]);
@@ -565,7 +583,7 @@ pub struct CoolingHubBackend {
     pub name: Option<String>,
     pub vid: u16,
     pub family: CoolingHubFamily,
-    _transport: Box<dyn Transport>,
+    transport: Box<dyn Transport>,
 }
 
 impl CoolingHubBackend {
@@ -580,7 +598,27 @@ impl CoolingHubBackend {
             name,
             vid,
             family,
-            _transport: transport,
+            transport,
+        }
+    }
+
+    /// Read one temperature telemetry snapshot while preserving physical probe slot indices
+    /// (`None` = disconnected or unavailable probe).
+    pub fn read_temps_c(&self) -> Result<Vec<Option<f32>>> {
+        match self.family {
+            CoolingHubFamily::AquacomputerQuadro
+            | CoolingHubFamily::AquacomputerOcto
+            | CoolingHubFamily::AquacomputerD5Next => {
+                let mut buf = [0u8; 256];
+                let n = self.transport.read_input(&mut buf, 100)?;
+                Ok(decode_aquacomputer_temps_c(self.family, &buf[..n]))
+            }
+            CoolingHubFamily::CorsairIcueLinkHub => {
+                let mut buf = [0u8; 512];
+                let n = self.transport.read_input(&mut buf, 100)?;
+                Ok(vec![decode_icue_link_coolant_temp_c(&buf[..n])])
+            }
+            _ => Ok(Vec::new()),
         }
     }
 }
@@ -670,13 +708,25 @@ mod tests {
         aqc[0] = 0x01;
         aqc[0x34..0x36].copy_from_slice(&3125i16.to_be_bytes());
         aqc[0x36..0x38].copy_from_slice(&0x7FFFi16.to_be_bytes()); // disconnected
+        aqc[0x38..0x3A].copy_from_slice(&4200i16.to_be_bytes());
+        aqc[0x3A..0x3C].copy_from_slice(&3500i16.to_be_bytes());
         let temps = decode_aquacomputer_temps_c(CoolingHubFamily::AquacomputerQuadro, &aqc);
-        assert_eq!(temps.len(), 3); // 0x34 valid, 0x36 skipped, 0x38 & 0x3A zero
-        assert!((temps[0] - 31.25).abs() < 0.01);
+        // Preserves physical probe slot identity: [Some(31.25), None, Some(42.0), Some(35.0)]
+        assert_eq!(temps.len(), 4);
+        assert!((temps[0].unwrap() - 31.25).abs() < 0.01);
+        assert_eq!(temps[1], None);
+        assert!((temps[2].unwrap() - 42.0).abs() < 0.01);
+        assert!((temps[3].unwrap() - 35.0).abs() < 0.01);
+        // Wrong Report ID must be rejected
+        aqc[0] = 0x02;
+        assert!(decode_aquacomputer_temps_c(CoolingHubFamily::AquacomputerQuadro, &aqc).is_empty());
 
-        // Corsair iCUE LINK coolant temp (34.5 C = 345)
+        // Corsair iCUE LINK coolant temp (34.5 C = 345) with Bragi header 0x00 / 0x08
         let mut link = [0u8; 16];
+        link[0] = 0x00;
         link[11..13].copy_from_slice(&345u16.to_le_bytes());
         assert!((decode_icue_link_coolant_temp_c(&link).unwrap() - 34.5).abs() < 0.01);
+        link[0] = 0x7F;
+        assert_eq!(decode_icue_link_coolant_temp_c(&link), None);
     }
 }

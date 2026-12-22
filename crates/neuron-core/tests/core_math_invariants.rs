@@ -1270,14 +1270,21 @@ fn uvc_xu_descriptor_discovery_and_vendor_payloads() {
         encode_obsbot_ch2_ai_mode, find_xu_unit_id, LogitechBrioFov, XU_GUID_LOGITECH_BRIO,
     };
 
-    // Synthetic USB config descriptor containing a VC_EXTENSION_UNIT (bUnitID = 0x09)
-    let mut desc = vec![0x09, 0x02, 0x20, 0x00, 0x01, 0x01, 0x00, 0x80, 0xFA];
-    desc.push(24); // bLength
-    desc.push(0x24); // CS_INTERFACE
-    desc.push(0x06); // VC_EXTENSION_UNIT
-    desc.push(0x09); // bUnitID
+    // Synthetic USB config descriptor:
+    // 1. Audio/vendor decoy interface (class 0x01, subclass 0x01) with identical GUID (bUnitID 0x77) MUST be ignored.
+    // 2. Real VideoControl interface (class 0x0E, subclass 0x01) with bUnitID 0x09 MUST match.
+    let mut desc = vec![0x09, 0x02, 0x50, 0x00, 0x02, 0x01, 0x00, 0x80, 0xFA];
+    // Decoy Audio interface
+    desc.extend_from_slice(&[0x09, 0x04, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00]);
+    desc.extend_from_slice(&[24, 0x24, 0x06, 0x77]);
     desc.extend_from_slice(&XU_GUID_LOGITECH_BRIO);
-    desc.extend_from_slice(&[0x0D, 0x01, 0x01, 0x00]); // trailing fields
+    desc.extend_from_slice(&[0x0D, 0x01, 0x01, 0x00]);
+    assert_eq!(find_xu_unit_id(&desc, &XU_GUID_LOGITECH_BRIO), None, "must ignore non-VideoControl interface");
+    // Real VideoControl interface
+    desc.extend_from_slice(&[0x09, 0x04, 0x01, 0x00, 0x01, 0x0E, 0x01, 0x00, 0x00]);
+    desc.extend_from_slice(&[24, 0x24, 0x06, 0x09]);
+    desc.extend_from_slice(&XU_GUID_LOGITECH_BRIO);
+    desc.extend_from_slice(&[0x0D, 0x01, 0x01, 0x00]);
     assert_eq!(find_xu_unit_id(&desc, &XU_GUID_LOGITECH_BRIO), Some(0x09));
 
     assert_eq!(encode_logitech_brio_fov(LogitechBrioFov::Narrow65), (0x05, [0x02]));
