@@ -696,8 +696,8 @@ fn parse_effect(v: &serde_json::Value) -> Option<Action> {
     match effect {
         "CHROMA_NONE" => Some(Action::Clear),
         "CHROMA_STATIC" => {
-            let color = v.pointer("/param/color").and_then(serde_json::Value::as_u64)?;
-            Some(Action::Paint(Paint::Fill(bgr(color as u32))))
+            let color = v.pointer("/param/color").and_then(grid_cell)?;
+            Some(Action::Paint(Paint::Fill(bgr(color))))
         }
         "CHROMA_CUSTOM" | "CHROMA_CUSTOM2" | "CHROMA_CUSTOM_KEY" => {
             let grid = v
@@ -1695,5 +1695,18 @@ mod tests {
                 None,
             ]
         );
+    }
+
+    #[test]
+    fn grid_cell_accepts_whole_u32_and_rejects_overflow_negative_or_fractional() {
+        assert_eq!(grid_cell(&serde_json::json!(0)), Some(0));
+        assert_eq!(grid_cell(&serde_json::json!(u32::MAX)), Some(u32::MAX));
+        assert_eq!(grid_cell(&serde_json::json!(u64::from(u32::MAX) + 1)), None);
+        assert_eq!(grid_cell(&serde_json::json!(-1)), None);
+        assert_eq!(grid_cell(&serde_json::json!(16_711_680.0)), Some(16_711_680));
+        assert_eq!(grid_cell(&serde_json::json!(1.5)), None);
+        assert_eq!(grid_cell(&serde_json::json!(f64::from(u32::MAX))), Some(u32::MAX));
+        assert_eq!(grid_cell(&serde_json::json!(f64::from(u32::MAX) + 1.0)), None);
+        assert_eq!(grid_cell(&serde_json::json!("255")), None);
     }
 }

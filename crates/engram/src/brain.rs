@@ -351,18 +351,15 @@ impl Brain {
             }
         }
 
-        // Dream buffer: add per-article mean K, G, S before mutating state
+        // Dream buffer: add per-article mean K, G, S before mutating state.
+        // When all observations for pair `j` are strictly Schur-stable, average in
+        // Schur/reflection coordinates so the dream memory stays strictly Schur-stable;
+        // otherwise fall back to Cartesian mean (e.g. marginally stable / linear-ramp blocks).
         let mut mean_k = vec![Complex64::ZERO; p];
         let mut mean_g = vec![Complex64::ZERO; p];
         let mut mean_s = vec![0.0_f32; p];
         let n = observations.len() as f64;
 
-        for block in &observations {
-            for j in 0..p {
-                mean_k[j] += block.macro_k[j];
-                mean_g[j] += block.macro_g[j];
-            }
-        }
         for b in &packet.blocks {
             if let Some(ref rms) = b.pair_rms {
                 for j in 0..p {
@@ -370,9 +367,25 @@ impl Brain {
                 }
             }
         }
+        let mut pair_buf = Vec::with_capacity(observations.len());
         for j in 0..p {
-            mean_k[j] /= n;
-            mean_g[j] /= n;
+            pair_buf.clear();
+            for block in &observations {
+                pair_buf.push((block.macro_k[j], block.macro_g[j]));
+            }
+            if let Some((sk, sg)) = crate::stability::average_schur(&pair_buf) {
+                mean_k[j] = sk;
+                mean_g[j] = sg;
+            } else {
+                let mut sk = Complex64::ZERO;
+                let mut sg = Complex64::ZERO;
+                for &(k, g) in &pair_buf {
+                    sk += k;
+                    sg += g;
+                }
+                mean_k[j] = sk / n;
+                mean_g[j] = sg / n;
+            }
             mean_s[j] /= n as f32;
             if !mean_k[j].is_finite() || !mean_g[j].is_finite() || !mean_s[j].is_finite() {
                 return None;

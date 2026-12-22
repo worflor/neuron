@@ -5,6 +5,7 @@
 //! Bounded screen capture output shared by the action spine and its authoring surface.
 
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use std::path::PathBuf;
 
 pub const MAX_CAPTURE_BYTES: usize = 128 * 1024 * 1024;
@@ -66,7 +67,7 @@ fn capture_resolved(target: CaptureTarget, window_rect: Option<Rect>, path: Opti
     if !crate::action::input_armed() { return "screenshot [disarmed]".into(); }
     if !clipboard && path.is_none() { return "screenshot: choose the clipboard or a PNG path".into(); }
     #[cfg(not(windows))]
-    { let _ = (target, path, clipboard); return "screenshot: capture is unsupported on this platform".into(); }
+    { let _ = (target, window_rect, path, clipboard); return "screenshot: capture is unsupported on this platform".into(); }
     #[cfg(windows)]
     {
         let rect = match target {
@@ -124,10 +125,12 @@ fn capture_resolved(target: CaptureTarget, window_rect: Option<Rect>, path: Opti
     }
 }
 
+#[cfg(windows)]
 fn capture_failure(reason: &str, saved_path: Option<&std::path::Path>) -> String {
     format!("screenshot: {reason}{}", saved_path.map_or(String::new(), |path| format!("; saved to {}", path.display())))
 }
 
+#[cfg(windows)]
 fn capture_failure_with_file(reason: &str, saved_path: Option<&std::path::Path>, file_error: Option<&str>) -> String {
     format!("{}{}", capture_failure(reason, saved_path), file_error.map_or(String::new(), |error| format!("; PNG output failed: {error}")))
 }
@@ -191,6 +194,7 @@ fn resolve_window_target(
     }
 }
 
+#[cfg(any(windows, test))]
 fn encode_png(pixels: &Pixels) -> Result<Vec<u8>, String> {
     let expected = usize::try_from(pixels.width).ok().and_then(|w| usize::try_from(pixels.height).ok().and_then(|h| w.checked_mul(h))).and_then(|n| n.checked_mul(4))
         .filter(|bytes| *bytes <= MAX_CAPTURE_BYTES).ok_or_else(|| "invalid pixel dimensions".to_string())?;
@@ -208,6 +212,7 @@ fn encode_png(pixels: &Pixels) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
+#[cfg(any(windows, test))]
 fn to_dib(pixels: &Pixels) -> Option<Vec<u8>> {
     let (width, height) = (i32::try_from(pixels.width).ok()?, i32::try_from(pixels.height).ok()?);
     if pixels.bgra.len() != (pixels.width as usize).checked_mul(pixels.height as usize)?.checked_mul(4)? { return None; }
@@ -227,15 +232,18 @@ fn to_dib(pixels: &Pixels) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[cfg(windows)]
 fn default_path() -> PathBuf {
     crate::runroot::run_root().join("screenshots")
         .join(format!("neuron-{}.png", chrono_free_timestamp()))
 }
 
+#[cfg(windows)]
 fn chrono_free_timestamp() -> String {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().to_string()
 }
 
+#[cfg(any(windows, test))]
 fn save_exclusive(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -247,6 +255,7 @@ fn save_exclusive(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn save_default(bytes: &[u8]) -> Result<PathBuf, String> {
     let base = default_path();
     let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("neuron-shot");
@@ -274,6 +283,7 @@ where F: Fn() -> Option<Rect> + Send + Sync + 'static {
     *REGION_SELECTOR.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::sync::Arc::new(selector));
 }
 
+#[cfg(windows)]
 fn select_region() -> Option<Rect> {
     let selector = REGION_SELECTOR.get()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()?;
     selector()

@@ -549,6 +549,7 @@ fn serve_chroma_conn(
             }
         };
         buf.drain(..consumed);
+        shrink_idle_buf(&mut buf);
 
         let resp = {
             let mut srv = server.lock().unwrap_or_else(PoisonError::into_inner);
@@ -648,15 +649,25 @@ fn parse_http_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, u16> {
 fn host_is_loopback(host: Option<&str>) -> bool {
     let Some(host) = host else { return true };
     let name = if let Some(rest) = host.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
+        let Some((inner, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty()
+            && !tail
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+        inner
     } else {
         host.rsplit_once(':').map_or(host, |(name, _)| name)
     };
-    let name = name.strip_suffix('.').unwrap_or(name);
-    name.eq_ignore_ascii_case("localhost")
-        || name.eq_ignore_ascii_case("chromasdk.io")
-        || name == "127.0.0.1"
-        || name == "::1"
+    if name == "127.0.0.1" || name == "::1" {
+        return true;
+    }
+    let dns_name = name.strip_suffix('.').unwrap_or(name);
+    dns_name.eq_ignore_ascii_case("localhost") || dns_name.eq_ignore_ascii_case("chromasdk.io")
 }
 
 fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Result<()> {
@@ -1042,11 +1053,17 @@ impl FrameSink for OrgbSink {
             self.owed = false;
             return;
         }
-        let colors: Vec<Rgb> = frame.iter().map(|c| c.unwrap_or(Rgb(0, 0, 0))).collect();
-        if self.last.as_deref() == Some(colors.as_slice()) {
+        if self.last.as_deref().is_some_and(|last| {
+            last.len() == frame.len()
+                && last
+                    .iter()
+                    .zip(frame.iter())
+                    .all(|(a, b)| *a == b.unwrap_or(Rgb(0, 0, 0)))
+        }) {
             self.owed = false;
             return;
         }
+        let colors: Vec<Rgb> = frame.iter().map(|c| c.unwrap_or(Rgb(0, 0, 0))).collect();
         match self.tx.try_send(OrgbFrame {
             gen: self.gen,
             dev_idx: self.dev_idx,
@@ -1227,8 +1244,26 @@ impl Drop for OrgbClientConn {
     }
 }
 
+const IDLE_RX_BUF_CAP: usize = 16 * 1024;
+
+fn shrink_idle_buf(buf: &mut Vec<u8>) {
+    if buf.is_empty() && buf.capacity() > IDLE_RX_BUF_CAP {
+        buf.shrink_to(IDLE_RX_BUF_CAP);
+    }
+}
+
 fn set_err(slot: &Arc<Mutex<String>>, msg: &str) {
     *slot.lock().unwrap_or_else(PoisonError::into_inner) = msg.to_string();
+}
+
+const ORGB_MAX_IN_FLIGHT_DNS: usize = 4;
+static ORGB_DNS_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct DnsInFlightGuard;
+impl Drop for DnsInFlightGuard {
+    fn drop(&mut self) {
+        ORGB_DNS_IN_FLIGHT.fetch_sub(1, Ordering::Release);
+    }
 }
 
 fn resolve_addrs_interruptible(
@@ -1238,15 +1273,29 @@ fn resolve_addrs_interruptible(
     if let Ok(sa) = addr.parse::<SocketAddr>() {
         return Ok(vec![sa]);
     }
+    if ORGB_DNS_IN_FLIGHT
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < ORGB_MAX_IN_FLIGHT_DNS).then_some(n + 1)
+        })
+        .is_err()
+    {
+        return Err("DNS resolver concurrency limit reached".to_string());
+    }
     let addr_owned = addr.to_string();
     let (tx, rx) = channel();
-    let _ = crate::worker::spawn_named("neuron-orgb-dns", move || {
+    if crate::worker::spawn_named("neuron-orgb-dns", move || {
+        let _guard = DnsInFlightGuard;
         let res = addr_owned
             .to_socket_addrs()
             .map(|iter| iter.take(ORGB_MAX_DNS_CANDIDATES).collect::<Vec<_>>())
             .map_err(|e| format!("invalid address: {e}"));
         let _ = tx.send(res);
-    });
+    })
+    .is_err()
+    {
+        ORGB_DNS_IN_FLIGHT.fetch_sub(1, Ordering::Release);
+        return Err("DNS worker spawn failed".to_string());
+    }
     let deadline = Instant::now() + ORGB_DNS_TIMEOUT;
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -1353,6 +1402,7 @@ fn read_packet_step(
             if rx_buf.len() >= 16 + data_len_usize {
                 let payload = rx_buf[16..16 + data_len_usize].to_vec();
                 rx_buf.drain(..16 + data_len_usize);
+                shrink_idle_buf(rx_buf);
                 return Ok(Some((dev_idx, pkt_id, payload)));
             }
         }
@@ -2381,6 +2431,29 @@ mod tests {
         let addr = first.addr().to_string();
         // Same port again: refused — the single-instance signal.
         assert!(OrgbServer::bind(&addr, host.handle()).is_err());
+    }
+
+    #[test]
+    fn host_is_loopback_rejects_trailing_garbage_after_ipv6_bracket() {
+        assert!(host_is_loopback(Some("[::1]")));
+        assert!(host_is_loopback(Some("[::1]:54235")));
+        assert!(!host_is_loopback(Some("[::1]evil.com:80")));
+        assert!(!host_is_loopback(Some("[::1]:abc")));
+        assert!(!host_is_loopback(Some("[::1")));
+        assert!(!host_is_loopback(Some("[::1.]")));
+        assert!(!host_is_loopback(Some("127.0.0.1.")));
+        assert!(host_is_loopback(Some("localhost.")));
+    }
+
+    #[test]
+    fn shrink_idle_buf_reclaims_oversized_empty_capacity() {
+        let mut buf = Vec::with_capacity(256 * 1024);
+        buf.extend_from_slice(&[1u8; 64]);
+        shrink_idle_buf(&mut buf);
+        assert!(buf.capacity() >= 256 * 1024, "non-empty buffer must keep capacity");
+        buf.clear();
+        shrink_idle_buf(&mut buf);
+        assert!(buf.capacity() <= IDLE_RX_BUF_CAP, "empty buffer should shrink to idle cap");
     }
 
     #[test]

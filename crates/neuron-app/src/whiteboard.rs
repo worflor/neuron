@@ -375,25 +375,104 @@ struct BoardState {
     laser: bool,
 }
 
-/// A session is live (drives the toggle and keeps doubles impossible).
-static WB_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Set by anything that wants the session to END (toggle again, palette QUIT).
-static WB_CLOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Single atomic lifecycle state for the whiteboard session (eliminates multi-flag races
+/// between `toggle()`, `ESC`/reload teardown, and rapid re-open requests).
+const WB_IDLE: u8 = 0;
+const WB_OPEN: u8 = 1;
+const WB_CLOSING: u8 = 2;
+const WB_REOPEN: u8 = 3;
+static WB_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(WB_IDLE);
+
+/// Upper bound on any single held gesture so a missed key-up event can never wedge the board.
+#[cfg(windows)]
+const MAX_HOLD: std::time::Duration = std::time::Duration::from_mins(1);
+
+/// Transition `WB_OPEN | WB_REOPEN -> WB_CLOSING` atomically (leaving `WB_IDLE`/`WB_CLOSING` as-is).
+fn wb_mark_closing(state: &std::sync::atomic::AtomicU8) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut cur = state.load(SeqCst);
+    while cur == WB_OPEN || cur == WB_REOPEN {
+        match state.compare_exchange(cur, WB_CLOSING, SeqCst, SeqCst) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+/// Pure CAS transition for `toggle()`: returns `true` iff the caller claimed `WB_IDLE -> WB_OPEN`
+/// and must spawn the session worker.
+#[cfg(any(windows, test))]
+fn wb_toggle_transition(state: &std::sync::atomic::AtomicU8) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut cur = state.load(SeqCst);
+    loop {
+        let next = match cur {
+            WB_IDLE => WB_OPEN,
+            WB_OPEN => WB_CLOSING,
+            WB_CLOSING => WB_REOPEN,
+            _ => return false, // WB_REOPEN already queued; never double-spawn
+        };
+        match state.compare_exchange(cur, next, SeqCst, SeqCst) {
+            Ok(_) => return cur == WB_IDLE,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Pure CAS transition on session teardown: returns `true` iff `WB_REOPEN` was pending and has
+/// been atomically handed off to `WB_OPEN` (without ever dropping through `WB_IDLE`).
+#[cfg(any(windows, test))]
+fn wb_finish_transition(state: &std::sync::atomic::AtomicU8) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut cur = state.load(SeqCst);
+    loop {
+        let (next, reopen) = match cur {
+            WB_REOPEN => (WB_OPEN, true),
+            WB_OPEN | WB_CLOSING => (WB_IDLE, false),
+            _ => return false,
+        };
+        match state.compare_exchange(cur, next, SeqCst, SeqCst) {
+            Ok(_) => return reopen,
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 /// Is a whiteboard session live right now? (The weave service consults this: while the board
 /// is open it OWNS its use key — slots sharing that key stand down so a draw-hold inks instead
 /// of casting.)
 pub fn active() -> bool {
     // ...and only while the session is genuinely beating. A board thread that died or wedged
-    // without clearing WB_ACTIVE would dark its use-key forever (the "whiteboard end breaks the
+    // without clearing WB_STATE would dark its use-key forever (the "whiteboard end breaks the
     // weave service" freeze); organ_stalled heals it — the key returns to the weave on its own.
-    WB_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+    WB_STATE.load(std::sync::atomic::Ordering::SeqCst) != WB_IDLE
         && !crate::flight::organ_stalled(crate::flight::organ::WHITEBOARD)
 }
 
 /// Ask the live session to end (the palette's QUIT; the ink stays).
 pub(crate) fn request_close() {
-    WB_CLOSE.store(true, std::sync::atomic::Ordering::SeqCst);
+    wb_mark_closing(&WB_STATE);
+}
+
+#[cfg(windows)]
+fn spawn_session(weak: &slint::Weak<AppWindow>) {
+    let weak_body = weak.clone();
+    let weak_reopen = weak.clone();
+    // RELEASE covers completion, panic, AND spawn refusal alike — WB_STATE must never stay
+    // claimed with nothing running behind it (that's "the board's key is dead until restart").
+    crate::worker::spawn_guarded(
+        "neuron-board-session",
+        move || {
+            crate::flight::pulse_clear(crate::flight::organ::WHITEBOARD);
+            if wb_finish_transition(&WB_STATE) {
+                crate::flight::trace("wb", "session ended -> honoring queued reopen", 0);
+                spawn_session(&weak_reopen);
+            } else {
+                crate::flight::trace("wb", "session ended (key released to weave)", 0);
+            }
+        },
+        move || session_loop(&weak_body),
+    );
 }
 
 /// TOGGLE the whiteboard session — open it on its OWN thread, or close the one that's live.
@@ -402,25 +481,9 @@ pub(crate) fn request_close() {
 /// weave thread was the "whiteboard bricks the spell system" bug).
 #[cfg(windows)]
 pub fn toggle(weak: &slint::Weak<AppWindow>) {
-    use std::sync::atomic::Ordering::SeqCst;
-    if WB_ACTIVE.swap(true, SeqCst) {
-        WB_CLOSE.store(true, SeqCst); // already open — this press closes it (ink stays)
-        return;
+    if wb_toggle_transition(&WB_STATE) {
+        spawn_session(weak);
     }
-    WB_CLOSE.store(false, SeqCst);
-    let weak = weak.clone();
-    // RELEASE covers completion, panic, AND spawn refusal alike — WB_ACTIVE must never stay
-    // claimed with nothing running behind it (that's "the board's key is dead until restart").
-    crate::worker::spawn_guarded(
-        "neuron-board-session",
-        || {
-            crate::flight::pulse_clear(crate::flight::organ::WHITEBOARD);
-            WB_CLOSE.store(false, SeqCst);
-            WB_ACTIVE.store(false, SeqCst);
-            crate::flight::trace("wb", "session ended (key released to weave)", 0);
-        },
-        move || session_loop(&weak),
-    );
 }
 
 #[cfg(not(windows))]
@@ -446,8 +509,14 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
         // "alive" and the weave's key-standdown deadman (organ_stalled) never false-heals mid-draw —
         // which was popping the radial up partway through a long stroke. The outer loop pulses too.
         crate::flight::pulse(crate::flight::organ::WHITEBOARD);
-        WB_CLOSE.load(std::sync::atomic::Ordering::SeqCst)
-            || crate::dispatch::reload_generation() != gen
+        if WB_STATE.load(std::sync::atomic::Ordering::SeqCst) >= WB_CLOSING {
+            return true;
+        }
+        if neuron::glyph::key_down(0x1B) || crate::dispatch::reload_generation() != gen {
+            wb_mark_closing(&WB_STATE);
+            return true;
+        }
+        false
     };
     // No render worker (a refused spawn) → no session to run; the next open retries.
     let Some(tx) = canvas() else {
@@ -506,7 +575,7 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
     let click_window = feel.gap_ms.max(420);
     'session: loop {
         crate::flight::pulse(crate::flight::organ::WHITEBOARD);
-        if done() || neuron::glyph::key_down(0x1B) {
+        if done() {
             break;
         }
         // the trigger is on loan: while the editor records or a beacon presents, the session
@@ -521,7 +590,11 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
             match taps {
                 // a single tap: PING here in laser mode (the presenter's "look"), else UNDO
                 1 if laser => {
-                    let pc = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pen.color;
+                    let pc = {
+                        let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        st.veiled = false; // Cmd::Ping forces visible = true on canvas_thread
+                        st.pen.color
+                    };
                     let _ = tx.send(Cmd::Ping(last_tap.0, last_tap.1, PingKind::Here, pc));
                 }
                 1 => {
@@ -540,6 +613,9 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
             loop {
                 if done() {
                     break 'session;
+                }
+                if pressed.elapsed() > MAX_HOLD {
+                    break;
                 }
                 let now = cursor_pos();
                 let moved = (now.0 - start.0).pow(2) + (now.1 - start.1).pow(2) >= 9;
@@ -610,6 +686,13 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
         }
         std::thread::sleep(std::time::Duration::from_millis(4));
     }
+    wb_mark_closing(&WB_STATE);
+    // Clear active selection/overlays before leaving so canvas_thread drops out of its 30fps
+    // animation loop and returns to blocking rx.recv() when idle.
+    let _ = tx.send(Cmd::Deselect);
+    let _ = tx.send(Cmd::Mark(Command::None, Vec::new()));
+    let _ = tx.send(Cmd::PingWheel(None));
+    let _ = tx.send(Cmd::LaserLift);
     palette::session_ended();
     post_status(
         weak,
@@ -639,9 +722,10 @@ fn draw_stroke(
     // INK STABILIZATION — speed-adaptive EMA on the cursor. Slow, deliberate strokes get the
     // most settling (where hand tremor lives); fast strokes ride nearly raw so the line never
     // lags a flick. Tuned to read like a gentle ~4% tablet smoothing — felt, not seen.
+    let hold_start = std::time::Instant::now();
     let mut sx = f64::from(start.0);
     let mut sy = f64::from(start.1);
-    while neuron::glyph::control_down(vk) && !cancel() {
+    while neuron::glyph::control_down(vk) && !cancel() && hold_start.elapsed() < MAX_HOLD {
         let p = cursor_pos();
         let dx = f64::from(p.0) - sx;
         let dy = f64::from(p.1) - sy;
@@ -714,9 +798,10 @@ fn laser_trail(
     // the SAME speed-adaptive EMA the pen uses (draw_stroke): the laser followed the RAW cursor and
     // so beaded at every jitter while the pen blends — smoothing the path makes the trail one clean
     // ribbon, not a string of dots. Slow moves settle most (where tremor lives); flicks ride near-raw.
+    let hold_start = std::time::Instant::now();
     let mut sx = f64::from(start.0);
     let mut sy = f64::from(start.1);
-    while neuron::glyph::control_down(vk) && !cancel() {
+    while neuron::glyph::control_down(vk) && !cancel() && hold_start.elapsed() < MAX_HOLD {
         let p = cursor_pos();
         let dx = f64::from(p.0) - sx;
         let dy = f64::from(p.1) - sy;
@@ -761,8 +846,9 @@ fn ping_wheel(
         }
         Some(((rel / TAU * n as f32).round() as i32).rem_euclid(n))
     };
+    let hold_start = std::time::Instant::now();
     let mut sect = -1;
-    while neuron::glyph::control_down(vk) && !cancel() {
+    while neuron::glyph::control_down(vk) && !cancel() && hold_start.elapsed() < MAX_HOLD {
         let pick = aim(cursor_pos());
         let s = pick.unwrap_or(-1);
         if s != sect {
@@ -801,9 +887,10 @@ fn command_stroke(
     });
     let _ = tx.send(Cmd::Pt(start.0, start.1));
     let mut pts: Vec<(i32, i32)> = vec![start];
+    let hold_start = std::time::Instant::now();
     let mut marked = Command::None;
     let mut last_mark = std::time::Instant::now();
-    while neuron::glyph::control_down(vk) && !cancel() {
+    while neuron::glyph::control_down(vk) && !cancel() && hold_start.elapsed() < MAX_HOLD {
         let p = cursor_pos();
         let Some(&lp) = pts.last() else {
             break;
@@ -1016,8 +1103,9 @@ fn drag_selection(
     cancel: &(impl Fn() -> bool + ?Sized),
     start: (i32, i32),
 ) {
+    let hold_start = std::time::Instant::now();
     let mut last = start;
-    while neuron::glyph::control_down(vk) && !cancel() {
+    while neuron::glyph::control_down(vk) && !cancel() && hold_start.elapsed() < MAX_HOLD {
         let p = cursor_pos();
         if p != last {
             let _ = tx.send(Cmd::NudgeSelection(p.0 - last.0, p.1 - last.1));
@@ -1100,7 +1188,13 @@ mod imp {
             };
             let hwnd = surf.hwnd();
             let px = surf.bits();
-            let count = (w * h) as usize;
+            let Some(count) = usize::try_from(w)
+                .ok()
+                .and_then(|wu| usize::try_from(h).ok().and_then(|hu| wu.checked_mul(hu)))
+                .filter(|&n| n > 0)
+            else {
+                return;
+            };
             std::ptr::write_bytes(px, 0, count);
             // The raster primitives below all take a bounds-checked PixelBuf/FieldBuf instead of
             // a loose (pointer, w, h) triple — dimensions travel WITH the pointer, so a
@@ -1432,6 +1526,7 @@ mod imp {
                                     }
                                 }
                                 redo.clear(); // moving the selection is a fresh edit
+                                visible = true;
                                 full = true;
                             }
                         }
@@ -1847,12 +1942,9 @@ mod imp {
                 // window-proc ABI aborts the process, so catch_unwind here would be dead code.
                 // pump so the window stays healthy
                 let mut msg: MSG = std::mem::zeroed();
-                while PeekMessageW(&raw mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                while PeekMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                     TranslateMessage(&raw const msg);
                     DispatchMessageW(&raw const msg);
-                }
-                if false {
-                    break 'run; // the channel closing ends the loop; the label documents intent
                 }
             }
             // surf's Drop restores the bitmap, deletes the DIB + mem DC, releases the screen DC,
@@ -3634,6 +3726,7 @@ mod palette {
                     Some(PCmd::SessionEnded) => {
                         ShowWindow(hwnd, SW_HIDE);
                         visible = false;
+                        hover = None;
                         ctx = None;
                         continue;
                     }
@@ -3649,7 +3742,7 @@ mod palette {
 
                 // pump (HTCAPTION drags run their modal loop in here)
                 let mut msg: MSG = std::mem::zeroed();
-                while PeekMessageW(&raw mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                while PeekMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                     TranslateMessage(&raw const msg);
                     DispatchMessageW(&raw const msg);
                 }
@@ -3659,8 +3752,11 @@ mod palette {
                 if (wr.left, wr.top) != expected && !neuron::glyph::key_down(0x01) {
                     expected = (wr.left, wr.top);
                     PAL_POS.store(super::pack_pos(wr.left, wr.top), SeqCst);
-                    let st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    board_save(&st.pen, &st.presets);
+                    let (save_pen, save_presets) = {
+                        let st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        (st.pen, st.presets.clone())
+                    };
+                    board_save(&save_pen, &save_presets);
                     last_use = std::time::Instant::now();
                 }
 
@@ -3693,13 +3789,15 @@ mod palette {
                         // the pen every fresh session opens with — parking there sets your
                         // default.
                         last_use = std::time::Instant::now();
-                        let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let pen = st.pen;
-                        if let Some(slot) = st.presets.get_mut(i) {
-                            *slot = pen;
-                        }
-                        board_save(&st.pen, &st.presets);
-                        drop(st);
+                        let (save_pen, save_presets) = {
+                            let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let pen = st.pen;
+                            if let Some(slot) = st.presets.get_mut(i) {
+                                *slot = pen;
+                            }
+                            (st.pen, st.presets.clone())
+                        };
+                        board_save(&save_pen, &save_presets);
                         super::post_status(
                             weak,
                             if i == 0 {
@@ -3714,120 +3812,111 @@ mod palette {
                 if lmb && !lmb_was && !closing {
                     if let Some(it) = now_hover {
                         last_use = std::time::Instant::now();
-                        let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        match it {
-                            Item::BrushK(i) => {
-                                st.pen.brush = BRUSHES[i % BRUSHES.len()];
-                                // a pen change also re-skins whatever is selected — the palette
-                                // is the selection's action set too (a no-op with none selected).
-                                super::canvas_send(Cmd::RebrushSelection(st.pen.brush));
-                                board_save(&st.pen, &st.presets);
-                            }
-                            Item::Size(i) => {
-                                st.pen.width = SIZES[i % SIZES.len()];
-                                super::canvas_send(Cmd::ResizeSelection(st.pen.width));
-                                board_save(&st.pen, &st.presets);
-                            }
-                            Item::Swatch(i) => {
-                                st.pen.color = PALETTE[i % PALETTE.len()];
-                                // a swatch click also recolours whatever is selected — the
-                                // palette doubles as the selection action set.
-                                super::canvas_send(Cmd::RecolorSelection(st.pen.color));
-                                board_save(&st.pen, &st.presets);
-                            }
-                            Item::Preset(i) => {
-                                if let Some(slot) = st.presets.get(i).copied() {
-                                    st.pen = slot;
-                                    // a preset is the whole pen — selected ink takes all of it.
-                                    super::canvas_send(Cmd::RebrushSelection(slot.brush));
-                                    super::canvas_send(Cmd::ResizeSelection(slot.width));
-                                    super::canvas_send(Cmd::RecolorSelection(slot.color));
-                                    board_save(&st.pen, &st.presets);
-                                    let line = format!(
-                                        "preset {} \u{00b7} {} #{:06X} w{:.1}",
-                                        i + 1,
-                                        st.pen.brush.name(),
-                                        st.pen.color,
-                                        st.pen.width
-                                    );
-                                    drop(st);
-                                    super::post_status(weak, line);
-                                    st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut save_snapshot: Option<(super::Pen, Vec<super::Pen>)> = None;
+                        let mut status_msg: Option<String> = None;
+                        {
+                            let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            match it {
+                                Item::BrushK(i) => {
+                                    st.pen.brush = BRUSHES[i % BRUSHES.len()];
+                                    // a pen change also re-skins whatever is selected — the palette
+                                    // is the selection's action set too (a no-op with none selected).
+                                    super::canvas_send(Cmd::RebrushSelection(st.pen.brush));
+                                    save_snapshot = Some((st.pen, st.presets.clone()));
                                 }
-                            }
-                            Item::Undo => {
-                                super::canvas_send(Cmd::Undo);
-                            }
-                            Item::Redo => {
-                                super::canvas_send(Cmd::Redo);
-                            }
-                            Item::Clear => {
-                                super::canvas_send(Cmd::Clear);
-                            }
-                            Item::Veil => {
-                                st.veiled = !st.veiled;
-                                let veiled = st.veiled;
-                                super::canvas_send(Cmd::Visible(!veiled));
-                                drop(st);
-                                super::post_status(
-                                    weak,
-                                    if veiled {
+                                Item::Size(i) => {
+                                    st.pen.width = SIZES[i % SIZES.len()];
+                                    super::canvas_send(Cmd::ResizeSelection(st.pen.width));
+                                    save_snapshot = Some((st.pen, st.presets.clone()));
+                                }
+                                Item::Swatch(i) => {
+                                    st.pen.color = PALETTE[i % PALETTE.len()];
+                                    // a swatch click also recolours whatever is selected — the
+                                    // palette doubles as the selection action set.
+                                    super::canvas_send(Cmd::RecolorSelection(st.pen.color));
+                                    save_snapshot = Some((st.pen, st.presets.clone()));
+                                }
+                                Item::Preset(i) => {
+                                    if let Some(slot) = st.presets.get(i).copied() {
+                                        st.pen = slot;
+                                        // a preset is the whole pen — selected ink takes all of it.
+                                        super::canvas_send(Cmd::RebrushSelection(slot.brush));
+                                        super::canvas_send(Cmd::ResizeSelection(slot.width));
+                                        super::canvas_send(Cmd::RecolorSelection(slot.color));
+                                        save_snapshot = Some((st.pen, st.presets.clone()));
+                                        status_msg = Some(format!(
+                                            "preset {} \u{00b7} {} #{:06X} w{:.1}",
+                                            i + 1,
+                                            st.pen.brush.name(),
+                                            st.pen.color,
+                                            st.pen.width
+                                        ));
+                                    }
+                                }
+                                Item::Undo => {
+                                    super::canvas_send(Cmd::Undo);
+                                }
+                                Item::Redo => {
+                                    super::canvas_send(Cmd::Redo);
+                                }
+                                Item::Clear => {
+                                    super::canvas_send(Cmd::Clear);
+                                }
+                                Item::Veil => {
+                                    st.veiled = !st.veiled;
+                                    let veiled = st.veiled;
+                                    super::canvas_send(Cmd::Visible(!veiled));
+                                    status_msg = Some(if veiled {
                                         "ink veiled \u{2014} still there; unveil (or any stroke) brings it back".into()
                                     } else {
                                         "ink unveiled".into()
-                                    },
-                                );
-                                st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            }
-                            Item::Laser => {
-                                st.laser = !st.laser;
-                                let on = st.laser;
-                                if !on {
-                                    // leaving presentation mode: make sure no wheel is left up
-                                    super::canvas_send(Cmd::PingWheel(None));
-                                    super::canvas_send(Cmd::LaserLift);
+                                    });
                                 }
-                                drop(st);
-                                super::post_status(
-                                    weak,
-                                    if on {
+                                Item::Laser => {
+                                    st.laser = !st.laser;
+                                    let on = st.laser;
+                                    if !on {
+                                        // leaving presentation mode: make sure no wheel is left up
+                                        super::canvas_send(Cmd::PingWheel(None));
+                                        super::canvas_send(Cmd::LaserLift);
+                                    }
+                                    status_msg = Some(if on {
                                         "laser ON \u{2014} hold to point, tap to ping, hold-in-place for the ping wheel".into()
                                     } else {
                                         "laser off \u{2014} back to ink".into()
-                                    },
-                                );
-                                st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            }
-                            Item::Pin => {
-                                let pinned = !PAL_PIN.load(SeqCst);
-                                PAL_PIN.store(pinned, SeqCst);
-                                // pinning HERE parks it here
-                                PAL_POS.store(super::pack_pos(wr.left, wr.top), SeqCst);
-                                board_save(&st.pen, &st.presets);
-                                drop(st);
-                                super::post_status(
-                                    weak,
-                                    if pinned {
+                                    });
+                                }
+                                Item::Pin => {
+                                    let pinned = !PAL_PIN.load(SeqCst);
+                                    PAL_PIN.store(pinned, SeqCst);
+                                    // pinning HERE parks it here
+                                    PAL_POS.store(super::pack_pos(wr.left, wr.top), SeqCst);
+                                    save_snapshot = Some((st.pen, st.presets.clone()));
+                                    status_msg = Some(if pinned {
                                         "palette pinned \u{2014} it stays while you draw".into()
                                     } else {
                                         "palette unpinned".into()
-                                    },
-                                );
-                                st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            }
-                            Item::Quit => {
-                                drop(st);
-                                super::request_close(); // the session sees it and winds down
-                                closing = true; // pop the panel out as the session ends
-                                continue;
-                            }
-                            Item::Close => {
-                                drop(st);
-                                closing = true; // pop THIS panel out, nothing else
-                                continue;
+                                    });
+                                }
+                                Item::Quit => {
+                                    drop(st);
+                                    super::request_close(); // the session sees it and winds down
+                                    closing = true; // pop the panel out as the session ends
+                                    continue;
+                                }
+                                Item::Close => {
+                                    drop(st);
+                                    closing = true; // pop THIS panel out, nothing else
+                                    continue;
+                                }
                             }
                         }
-                        drop(st);
+                        if let Some((save_pen, save_presets)) = save_snapshot {
+                            board_save(&save_pen, &save_presets);
+                        }
+                        if let Some(msg) = status_msg {
+                            super::post_status(weak, msg);
+                        }
                         repaint = true;
                     } else if !over && !PAL_PIN.load(SeqCst) {
                         // a real click elsewhere = done with the palette (unless pinned) — pop out
@@ -3854,6 +3943,7 @@ mod palette {
                         ShowWindow(hwnd, SW_HIDE);
                         visible = false;
                         closing = false;
+                        hover = None;
                         sca = 255;
                         continue;
                     }
@@ -3864,6 +3954,7 @@ mod palette {
                     if sca == 0 {
                         ShowWindow(hwnd, SW_HIDE);
                         visible = false;
+                        hover = None;
                         sca = 255;
                         continue;
                     }
@@ -3926,9 +4017,10 @@ mod palette {
         fn paint(&self, its: &[(RECT, Item)], hover: Option<Item>, st: &BoardState, sca: u32) {
             use windows_sys::Win32::Foundation::SIZE;
             use windows_sys::Win32::Graphics::Gdi::{
-                CreateFontW, CreateSolidBrush, DeleteObject, Ellipse, FillRect, FrameRect,
-                SelectObject, SetBkMode, SetTextColor, TextOutW, CLEARTYPE_QUALITY, DEFAULT_CHARSET,
-                FW_BOLD, TRANSPARENT,
+                CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, FillRect,
+                FrameRect, SelectObject, SetBkMode, SetTextColor, TextOutW, CLEARTYPE_QUALITY,
+                DEFAULT_CHARSET, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_BOLD,
+                TRANSPARENT,
             };
             unsafe {
                 let dc = self.mem;
@@ -4052,6 +4144,8 @@ mod palette {
                         Item::Preset(i) => {
                             st.presets.get(*i).is_some_and(|p| *p == st.pen)
                         }
+                        Item::Veil => st.veiled,
+                        Item::Laser => st.laser,
                         Item::Pin => pinned,
                         _ => false,
                     };
@@ -4090,7 +4184,7 @@ mod palette {
                             FrameRect(dc, r, if active { accent } else { line });
                             if let Some(p) = st.presets.get(*i) {
                                 let rad = ((p.width / 2.0).clamp(2.5, 9.0)) as i32;
-                                let (cx, cy) = (r.left + 16, i32::midpoint(r.top, r.bottom));
+                                let (cx, cy) = (r.left + 13, i32::midpoint(r.top, r.bottom));
                                 let dot = CreateSolidBrush(rgb(p.color));
                                 let old = SelectObject(dc, dot.cast());
                                 Ellipse(dc, cx - rad, cy - rad, cx + rad, cy + rad);
@@ -4098,14 +4192,26 @@ mod palette {
                                 DeleteObject(dot.cast());
                                 SelectObject(dc, small.cast());
                                 SetTextColor(dc, rgb(0x9aa1ac));
-                                let init = &p.brush.name()[..1];
+                                let init = match p.brush {
+                                    super::Brush::Marker => "m",
+                                    super::Brush::Crayon => "cr",
+                                    super::Brush::Water => "w",
+                                    super::Brush::Chalk => "ch",
+                                    super::Brush::DirectedIntent => "i",
+                                };
                                 let wide: Vec<u16> = init.encode_utf16().collect();
-                                TextOutW(
+                                let mut text_rc = RECT {
+                                    left: r.left + 24,
+                                    top: r.top + 1,
+                                    right: r.right - 2,
+                                    bottom: r.bottom - 1,
+                                };
+                                DrawTextW(
                                     dc,
-                                    r.left + 32,
-                                    r.top + 11,
                                     wide.as_ptr(),
                                     wide.len() as i32,
+                                    &raw mut text_rc,
+                                    DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
                                 );
                             }
                         }
@@ -4253,26 +4359,26 @@ mod palette {
                         let brush = BRUSHES[*i % BRUSHES.len()];
                         let cy = i32::midpoint(r.top, r.bottom);
                         let rad = 4.5f32;
+                        // ICHOR preview uses the REAL material (swatch = accent); analytic
+                        // surface normal from the preview spine. Built once per cell.
+                        let material_mat = if brush == super::Brush::DirectedIntent {
+                            let mut m = crate::weave::live_material();
+                            let pc = st.pen.color;
+                            m.accent = (
+                                ((pc >> 16) & 0xFF) as f32 / 255.0,
+                                ((pc >> 8) & 0xFF) as f32 / 255.0,
+                                (pc & 0xFF) as f32 / 255.0,
+                            );
+                            m.accent_hue = crate::weave::hue_u32(pc);
+                            Some(m)
+                        } else {
+                            None
+                        };
                         for xx in (r.left + 4)..(r.right - 4) {
                             let s = (xx - r.left - 4) as f32 * 3.0; // stretched longitude
                             let spine = cy as f32 + 3.0 * ((xx as f32) * 0.22).sin();
                             let y0 = (spine - 9.0) as i32;
                             let y1 = (spine + 9.0) as i32;
-                            // ICHOR preview uses the REAL material (swatch = accent); analytic
-                            // surface normal from the preview spine. Built once per cell.
-                            let material_mat = if brush == super::Brush::DirectedIntent {
-                                let mut m = crate::weave::live_material();
-                                let pc = st.pen.color;
-                                m.accent = (
-                                    ((pc >> 16) & 0xFF) as f32 / 255.0,
-                                    ((pc >> 8) & 0xFF) as f32 / 255.0,
-                                    (pc & 0xFF) as f32 / 255.0,
-                                );
-                                m.accent_hue = crate::weave::hue_u32(pc);
-                                Some(m)
-                            } else {
-                                None
-                            };
                             for yy in y0.max(0)..=y1.min(H - 1) {
                                 let d = (yy as f32 - spine).abs();
                                 let (c, a) = match &material_mat {
@@ -4327,5 +4433,36 @@ mod palette {
     /// 0xRRGGBB -> COLORREF (GDI wants 0x00BBGGRR).
     fn rgb(c: u32) -> u32 {
         ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
+    }
+}
+
+#[cfg(test)]
+mod wb_state_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+
+    #[test]
+    fn toggle_during_esc_teardown_queues_reopen_without_dropping_to_idle() {
+        let s = AtomicU8::new(WB_IDLE);
+        // Open
+        assert!(wb_toggle_transition(&s));
+        assert_eq!(s.load(SeqCst), WB_OPEN);
+        // ESC triggers teardown via wb_mark_closing
+        wb_mark_closing(&s);
+        assert_eq!(s.load(SeqCst), WB_CLOSING);
+        // Rapid toggle during ESC teardown queues WB_REOPEN
+        assert!(!wb_toggle_transition(&s));
+        assert_eq!(s.load(SeqCst), WB_REOPEN);
+        // Repeated toggle while WB_REOPEN is idempotent (no double-spawn)
+        assert!(!wb_toggle_transition(&s));
+        assert_eq!(s.load(SeqCst), WB_REOPEN);
+        // Teardown finish atomically hands off WB_REOPEN -> WB_OPEN
+        assert!(wb_finish_transition(&s));
+        assert_eq!(s.load(SeqCst), WB_OPEN);
+        // Normal close via toggle -> finish drops to WB_IDLE
+        assert!(!wb_toggle_transition(&s));
+        assert_eq!(s.load(SeqCst), WB_CLOSING);
+        assert!(!wb_finish_transition(&s));
+        assert_eq!(s.load(SeqCst), WB_IDLE);
     }
 }

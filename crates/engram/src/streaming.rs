@@ -89,7 +89,7 @@ impl StreamEncoder {
         }
 
         // Track linear prediction error
-        if t >= SEED_COUNT + 2 {
+        let last_err = if t >= SEED_COUNT + 2 {
             let curr = &self.buf[(t - 1) * dim..t * dim];
             let prev1 = &self.buf[(t - 2) * dim..(t - 1) * dim];
             let prev2 = &self.buf[(t - 3) * dim..(t - 2) * dim];
@@ -112,27 +112,21 @@ impl StreamEncoder {
                 let var = (self.err_sq_sum / self.err_count as f64) - mean * mean;
                 self.threshold = mean + 3.0 * var.max(0.0).sqrt();
             }
-        }
+            Some(err)
+        } else {
+            None
+        };
 
         // Decide whether to emit
         let block_len = t - SEED_COUNT;
         let mut should_emit = block_len >= self.max_block;
 
-        if !should_emit && block_len >= MIN_BLOCK && self.err_count > 0 {
-            // Check last error against threshold
-            let curr = &self.buf[(t - 1) * dim..t * dim];
-            let prev1 = &self.buf[(t - 2) * dim..(t - 1) * dim];
-            let prev2 = &self.buf[(t - 3) * dim..(t - 2) * dim];
-
-            let mut sq = 0.0_f64;
-            for d in 0..dim {
-                let pred = 2.0 * f64::from(prev1[d]) - f64::from(prev2[d]);
-                let diff = f64::from(curr[d]) - pred;
-                sq = diff.mul_add(diff, sq);
-            }
-            if sq.sqrt() > self.threshold {
-                should_emit = true;
-            }
+        if !should_emit
+            && block_len >= MIN_BLOCK
+            && self.err_count > 0
+            && last_err.is_some_and(|err| err > self.threshold)
+        {
+            should_emit = true;
         }
 
         if should_emit { Some(self.emit()) } else { None }
@@ -162,9 +156,8 @@ impl StreamEncoder {
 
         // Keep last two samples as seeds for next block
         let keep_start = (t - 2) * dim;
-        let kept: Vec<f32> = self.buf[keep_start..].to_vec();
-        self.buf.clear();
-        self.buf.extend_from_slice(&kept);
+        self.buf.copy_within(keep_start.., 0);
+        self.buf.truncate(SEED_COUNT * dim);
 
         self.emitted_samples += length;
         blk

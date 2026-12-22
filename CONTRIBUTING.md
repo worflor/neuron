@@ -32,7 +32,7 @@ the honest map, graded by how much groundwork is already done.
 ### bigger pieces, if you want to own a real chunk
 
 - **the linux runtime and mac port.** Linux has a hidraw transport and a Slint GUI with device settings, lighting editor, GTK tray and global hotkeys; the CLI builds and passes local tests. Live input, overlays and audio are being developed on [`codex/linux-runtime-parity`](https://github.com/worflor/neuron/tree/codex/linux-runtime-parity); the overlay still needs visual parity with Windows. A native Linux hardware run is the most useful next check. Mac has no backend yet. Discuss the scope on [#1](https://github.com/worflor/neuron/issues/1) before starting platform work.
-- **another vendor.** Device protocols use a `Dialect` trait. Razer, Logitech HID++ 2.0 and QMK VIA dialects exist; the Logitech and VIA byte layouts come from Solaar, libratbag, QMK and Logitech's documentation, so a run on a real Logitech mouse or VIA board is the most useful next check. Start with [#2](https://github.com/worflor/neuron/issues/2). Other-brand lighting can use a future OpenRGB *client* adapter ([#9](https://github.com/worflor/neuron/issues/9)); neuron-host currently provides the server side only. New vendor dialects need design discussion before implementation. Avoid per-vendor LED SDK DLLs because they add driver and maintenance risk.
+- **another vendor.** Device protocols use a `Dialect` trait. Razer, Logitech HID++ 2.0 and QMK VIA dialects exist; the Logitech and VIA byte layouts come from Solaar, libratbag, QMK and Logitech's documentation, so a run on a real Logitech mouse or VIA board is the most useful next check. Start with [#2](https://github.com/worflor/neuron/issues/2). Other-brand lighting can also bridge through `neuron-host`'s OpenRGB SDK *client* (`OrgbClientConn`, `openrgb-remote:*` surfaces; mock-tested, live run against an external OpenRGB server and real hardware still needed, [#9](https://github.com/worflor/neuron/issues/9)). New vendor dialects need design discussion before implementation. Avoid per-vendor LED SDK DLLs because they add driver and maintenance risk.
 
 ## the layout
 
@@ -56,7 +56,7 @@ The CI build jobs are configured for code changes; docs-only changes skip them.
 
 **don't run `cargo fmt --all`.** the source is hand-formatted and there's no `rustfmt.toml` pinning that style, so a blanket format rewrites ~1900 sites across the repo and buries your change in noise. match the surrounding style. Clippy is a gate in full mode; address warnings in code you change.
 
-the three hard invariants (tests may never arm input; no guessing at hardware; more, never bloat) are spelled out in [AGENTS.md](AGENTS.md#the-invariants-spelled-out). a passing mock test isn't physical verification, and new unverified commands need a gate or an explicit ledger exception.
+the three hard invariants (tests may never arm input; no guessing at hardware; more, never bloat) are spelled out in [AGENTS.md](AGENTS.md#the-invariants-spelled-out). a passing mock test isn't physical verification, and new experimental commands need a gate or an explicit ledger exception.
 
 with a device on your desk, its row's **check** shows what that device answers, and the SYSTEM diagnostics bench runs nine read-only probes across the stack. both are read-only evidence, not a guarantee that every control works.
 

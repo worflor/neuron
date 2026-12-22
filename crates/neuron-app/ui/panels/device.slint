@@ -3,7 +3,7 @@
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
 import { Theme, Signal } from "../theme.slint";
-import { Card, SectionTitle, Label, Button, Field, Slider, ContactRow, Toggle, Pill, Mono, Divider, Readout, PanelHead, SplitButton, SplitToggle, LampRail, Disclosure, SelectTick, SheenText, Lamp } from "../widgets/controls.slint";
+import { Card, SectionTitle, Label, Button, Field, Slider, ContactRow, Toggle, Pill, Mono, Divider, Readout, PanelHead, SplitButton, SplitToggle, LampRail, Disclosure, SelectTick, SheenText, Lamp, ColorPicker, Palette } from "../widgets/controls.slint";
 import { State } from "../state.slint";
 import { DeviceRow } from "../models.slint";
 
@@ -1629,29 +1629,11 @@ export component DevicePanel inherits VerticalLayout {
                                                 }
                                                 Rectangle { horizontal-stretch: 1; min-width: 0px; }
                                             }
-                                            if State.dpi-flash-mode == "custom" : HorizontalLayout {
-                                                spacing: 8px;
-                                                VerticalLayout {
-                                                    alignment: center;
-                                                    Rectangle {
-                                                        width: 20px; height: 20px;
-                                                        border-radius: Theme.radius-sm;
-                                                        border-width: Theme.hair;
-                                                        border-color: Theme.line;
-                                                        background: State.dpi-flash-swatch;
-                                                    }
-                                                }
-                                                Field {
-                                                    fits: "dddddd";
-                                                    placeholder: "4af2b0";
-                                                    text <=> State.dpi-flash-color;
-                                                    accepted(t) => { State.set-dpi-flash-color(t); }
-                                                }
-                                                Button {
-                                                    text: "apply";
-                                                    clicked => { State.set-dpi-flash-color(State.dpi-flash-color); }
-                                                }
-                                                Rectangle { horizontal-stretch: 1; min-width: 0px; }
+                                            if State.dpi-flash-mode == "custom" : ColorPicker {
+                                                current: State.dpi-flash-swatch;
+                                                value: State.dpi-flash-color;
+                                                swatches: Palette.accent;
+                                                pick(h) => { State.set-dpi-flash-color(h); }
                                             }
                                             HorizontalLayout {
                                                 spacing: 8px;

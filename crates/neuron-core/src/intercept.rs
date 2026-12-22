@@ -95,11 +95,11 @@ fn pointer_physkey(page: u16, usage: u16) -> Option<u16> {
     }
 }
 
-/// Layered (`SwallowWhileHeld`) pointer claims also admit Left Click (`0x09/0x01`), which is
-/// only ever swallowed while the physical hold key is down.
+/// Layered (`SwallowWhileHeld`) pointer claims also admit Left (`0x09/0x01`) and Right
+/// (`0x09/0x02`) Click, which are only ever swallowed while the layer's hold key is active.
 fn pointer_physkey_layered(page: u16, usage: u16) -> Option<u16> {
     match page {
-        0x09 if usage == 1 => Some(mouse_physkey(1)),
+        0x09 if usage == 1 || usage == 2 => Some(mouse_physkey(usage)),
         _ => pointer_physkey(page, usage),
     }
 }
@@ -130,6 +130,8 @@ pub struct Interceptor {
     by_scancode: HashMap<u16, Vec<Remap>>,
     /// Answers whether a [`KeyOut::SwallowWhileHeld`] control is down. `None` = never held.
     held: Option<fn(crate::controls::ControlRef) -> bool>,
+    /// Hold-key controls belonging to currently software-latched layers (e.g. HyperShift latch).
+    latched_holds: HashSet<crate::controls::ControlRef>,
     /// Keys taken at the hook and not yet released: the release follows the press's decision,
     /// whatever changed in between.
     taken: HashMap<u16, (crate::registry::CanonicalPid, KeyOut)>,
@@ -162,6 +164,18 @@ impl Interceptor {
     /// Set how [`KeyOut::SwallowWhileHeld`] learns whether its control is down.
     pub fn set_held_query(&mut self, held: fn(crate::controls::ControlRef) -> bool) {
         self.held = Some(held);
+    }
+
+    /// Replace the set of hold-key controls active via software layer latching.
+    pub fn set_latched_holds(
+        &mut self,
+        holds: impl IntoIterator<Item = crate::controls::ControlRef>,
+    ) {
+        self.latched_holds = holds.into_iter().collect();
+    }
+
+    fn is_control_active(&self, c: crate::controls::ControlRef) -> bool {
+        self.latched_holds.contains(&c) || self.held.is_some_and(|held| held(c))
     }
 
     /// Rebuild the active remap table. Keys already taken keep the decision they were taken with.
@@ -243,7 +257,7 @@ impl Interceptor {
         for r in remaps.iter().filter(|r| r.pid == pid) {
             match r.to {
                 KeyOut::SwallowWhileHeld(c) => {
-                    if self.held.is_some_and(|held| held(c)) {
+                    if self.is_control_active(c) {
                         return Some(KeyOut::Swallow);
                     }
                 }
@@ -304,24 +318,31 @@ impl Interceptor {
     fn claim(&self, physkey: u16) -> Option<(crate::registry::CanonicalPid, KeyOut)> {
         let remaps = self.by_scancode.get(&physkey)?;
         let is_mouse = physkey & MOUSE_PHYSKEY_BASE != 0;
-        let shifted = self.held.and_then(|held| {
+        let shifted = if self.held.is_some() || !self.latched_holds.is_empty() {
             let active_mouse = if is_mouse {
                 match self.last_mouse {
                     Some((Some(pid), _)) => Some(pid),
-                    Some((None, _)) | None => return None,
+                    Some((None, _)) | None => None,
                 }
             } else {
                 None
             };
-            remaps.iter().find_map(|r| match r.to {
-                KeyOut::SwallowWhileHeld(c)
-                    if held(c) && active_mouse.is_none_or(|active| active == r.pid) =>
-                {
-                    Some(r.pid)
-                }
-                _ => None,
-            })
-        });
+            if is_mouse && active_mouse.is_none() {
+                None
+            } else {
+                remaps.iter().find_map(|r| match r.to {
+                    KeyOut::SwallowWhileHeld(c)
+                        if self.is_control_active(c)
+                            && active_mouse.is_none_or(|active| active == r.pid) =>
+                    {
+                        Some(r.pid)
+                    }
+                    _ => None,
+                })
+            }
+        } else {
+            None
+        };
         match shifted {
             Some(pid) => Some((pid, KeyOut::Swallow)),
             None => {
@@ -403,8 +424,7 @@ use std::time::Instant;
 
 /// Signature stamped into `dwExtraInfo` on every keystroke WE inject — the hook recognizes its own
 /// replays and passes them through. "nrn\0" — arbitrary but distinctive.
-#[cfg(windows)]
-const INJECT_SIG: usize = 0x006e_726e;
+pub(crate) const INJECT_SIG: usize = 0x006e_726e;
 
 static CORE: Mutex<Option<Interceptor>> = Mutex::new(None);
 struct EdgeState {
@@ -435,6 +455,46 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// True while any active claim targets `mouse_physkey(1)` (`WM_LBUTTONDOWN`/`UP`), keeping
 /// ordinary primary clicks cold unless a HyperShift Left Click rule is configured.
 static HAS_LEFT_CLAIM: AtomicBool = AtomicBool::new(false);
+/// True while any active claim targets `mouse_physkey(2)` (`WM_RBUTTONDOWN`/`UP`), keeping
+/// ordinary secondary clicks cold unless a HyperShift Right Click rule is configured.
+static HAS_RIGHT_CLAIM: AtomicBool = AtomicBool::new(false);
+/// Per-layer hold-key controls from the last configured engine, used to resolve software latches.
+static LAYER_HOLDS: Mutex<Option<HashMap<String, Vec<crate::controls::ControlRef>>>> = Mutex::new(None);
+/// Currently software-latched layer names (e.g. `"hypershift"`).
+static LATCHED_LAYERS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn compute_latched_holds(
+    latched: Option<&HashSet<String>>,
+    holds: Option<&HashMap<String, Vec<crate::controls::ControlRef>>>,
+) -> Vec<crate::controls::ControlRef> {
+    let (Some(latched), Some(map)) = (latched, holds) else {
+        return Vec::new();
+    };
+    latched
+        .iter()
+        .filter_map(|name| map.get(name))
+        .flat_map(|v| v.iter().copied())
+        .collect()
+}
+
+/// Mirror a software layer latch (e.g. tray/toggle HyperShift latch) into the hook core so
+/// `SwallowWhileHeld` mouse/wheel/key claims stay active without a physical hold.
+/// Acquires `LATCHED_LAYERS -> LAYER_HOLDS -> CORE` without releasing in between so concurrent
+/// latch flips cannot overwrite a newer state with a stale snapshot.
+pub fn set_layer_latched(layer: &str, on: bool) {
+    let mut layers_g = LATCHED_LAYERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let set = layers_g.get_or_insert_with(HashSet::new);
+    if on {
+        set.insert(layer.to_string());
+    } else {
+        set.remove(layer);
+    }
+    let holds_g = LAYER_HOLDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let holds = compute_latched_holds(layers_g.as_ref(), holds_g.as_ref());
+    if let Some(core) = CORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+        core.set_latched_holds(holds);
+    }
+}
 /// Temporarily suspend the shim WITHOUT tearing down the hook — set while a press-to-bind capture
 /// is in flight, so pressing a control to BIND it isn't swallowed/remapped (the user is binding it,
 /// not using it). Mirrors how the live dispatcher skips firing during capture.
@@ -533,11 +593,19 @@ fn now_us() -> u64 {
 /// pays for a global mouse hook, and vice versa. A later empty config tears everything down.
 /// Idempotent.
 pub fn configure(remaps: Vec<Remap>) {
+    configure_inner(remaps, None);
+}
+
+fn configure_inner(
+    remaps: Vec<Remap>,
+    new_layer_holds: Option<HashMap<String, Vec<crate::controls::ControlRef>>>,
+) {
     let _standdown = STANDDOWN_TRANSITION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let any = !remaps.is_empty();
     let want_mouse = remaps.iter().any(|r| r.from & MOUSE_PHYSKEY_BASE != 0);
     let want_kbd = remaps.iter().any(|r| r.from & MOUSE_PHYSKEY_BASE == 0);
     let has_left = remaps.iter().any(|r| r.from == mouse_physkey(1));
+    let has_right = remaps.iter().any(|r| r.from == mouse_physkey(2));
     let keysets = device_keysets(&crate::registry::shared());
     // A config swap stands down the old remaps and releases their held outputs before the new
     // rules can own an edge. No key already withheld from the desktop is discarded.
@@ -551,11 +619,20 @@ pub fn configure(remaps: Vec<Remap>) {
                 state = EDGE_IDLE.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
+        // Strict lock order: EDGE_TRANSITION -> LATCHED_LAYERS -> LAYER_HOLDS -> CORE.
+        let layers_g = LATCHED_LAYERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut holds_g = LAYER_HOLDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(lh) = new_layer_holds {
+            *holds_g = Some(lh);
+        }
+        let latched = compute_latched_holds(layers_g.as_ref(), holds_g.as_ref());
         let mut g = CORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let core = g.get_or_insert_with(Interceptor::live);
         core.set_remaps(remaps);
         core.set_keysets(keysets);
+        core.set_latched_holds(latched);
         HAS_LEFT_CLAIM.store(has_left, Ordering::Release);
+        HAS_RIGHT_CLAIM.store(has_right, Ordering::Release);
         (pending, emission)
     };
     for (physkey, taken) in pending { release(physkey, taken); }
@@ -680,7 +757,25 @@ pub fn configure_from_engine_with(
     engine: &crate::engine::Engine,
     held_bind: Option<crate::controls::ControlRef>,
 ) {
-    configure(compose_remaps(engine, held_bind));
+    let layer_holds: HashMap<String, Vec<crate::controls::ControlRef>> = engine
+        .layers
+        .iter()
+        .filter(|(name, _)| !crate::engine::is_plate_layer(name))
+        .map(|(name, rules)| {
+            let holds = rules
+                .iter()
+                .filter(|r| crate::engine::is_hold_key(r))
+                .filter_map(|r| match r.trigger {
+                    crate::engine::Trigger::Input { page, usage, pid } => {
+                        Some(crate::controls::ControlRef { page, usage, pid })
+                    }
+                    _ => None,
+                })
+                .collect();
+            (name.clone(), holds)
+        })
+        .collect();
+    configure_inner(compose_remaps(engine, held_bind), Some(layer_holds));
 }
 
 /// The pure remap-set composer behind [`configure_from_engine_with`] (split out so precedence is
@@ -812,6 +907,7 @@ pub fn deactivate() {
         let mut state = EDGE_TRANSITION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         ACTIVE.store(false, Ordering::SeqCst);
         HAS_LEFT_CLAIM.store(false, Ordering::Relaxed);
+        HAS_RIGHT_CLAIM.store(false, Ordering::Relaxed);
         let pending = if !state.disarming { take_transition_edges() } else { Vec::new() };
         let emission = (!pending.is_empty()).then(|| reserve_emission(&mut state));
         if emission.is_some() {
@@ -819,11 +915,15 @@ pub fn deactivate() {
                 state = EDGE_IDLE.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
-        if let Ok(mut g) = CORE.lock() {
-            if let Some(c) = g.as_mut() {
-                c.set_remaps([]);
-            }
+        let mut layers_g = LATCHED_LAYERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(set) = layers_g.as_mut() {
+            set.clear();
         }
+        if let Some(c) = CORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+            c.set_remaps([]);
+            c.set_latched_holds([]);
+        }
+        drop(layers_g);
         (pending, emission)
     };
     for (physkey, taken) in pending { release(physkey, taken); }
@@ -908,6 +1008,7 @@ fn release_with_emission(physkey: u16, taken: Taken, emission: Emission) {
 }
 
 /// Flush any taken keys and tracked desktop mouse holds when foreground focus changes across apps/UAC.
+#[cfg(windows)]
 pub(crate) fn stand_down_taken() {
     let _standdown = STANDDOWN_TRANSITION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (pending, _emission) = {
@@ -1110,7 +1211,8 @@ mod sys {
         CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
         UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
         WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_SYSKEYDOWN,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MOUSEHWHEEL,
+        WM_MOUSEWHEEL, WM_SYSKEYDOWN,
         WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
 
@@ -1199,9 +1301,9 @@ mod sys {
         CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
     }
 
-    /// The mouse twin of `proc`: middle/X button edges enter the SAME correlation core via the
-    /// mouse physkey namespace. Left/right buttons and motion pass through untouched — this proc
-    /// never even inspects them beyond the message id, so the pointer path stays cold.
+    /// The mouse twin of `proc`: middle/X button edges (and Left/Right when `HAS_LEFT_CLAIM` /
+    /// `HAS_RIGHT_CLAIM` is armed for a HyperShift layer) enter the SAME correlation core via the
+    /// mouse physkey namespace. Motion and unclaimed primary buttons stay cold.
     unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 {
             let ms = &*(lparam as *const MSLLHOOKSTRUCT);
@@ -1210,6 +1312,8 @@ mod sys {
                 let button_edge = match wparam as u32 {
                     WM_LBUTTONDOWN if super::HAS_LEFT_CLAIM.load(Ordering::Acquire) => Some((1u16, true)),
                     WM_LBUTTONUP if super::HAS_LEFT_CLAIM.load(Ordering::Acquire) => Some((1u16, false)),
+                    WM_RBUTTONDOWN if super::HAS_RIGHT_CLAIM.load(Ordering::Acquire) => Some((2u16, true)),
+                    WM_RBUTTONUP if super::HAS_RIGHT_CLAIM.load(Ordering::Acquire) => Some((2u16, false)),
                     WM_MBUTTONDOWN => Some((3u16, true)),
                     WM_MBUTTONUP => Some((3u16, false)),
                     WM_XBUTTONDOWN | WM_XBUTTONUP => {
@@ -1958,8 +2062,116 @@ mod tests {
     }
 
     #[test]
+    fn hypershift_right_click_is_claimed_only_while_hold_is_down_and_for_active_mouse() {
+        use crate::action::Action;
+        use crate::engine::{Engine, Rule, Trigger};
+
+        FN_DOWN.with(|f| f.set(false));
+        let other_mouse = crate::registry::CanonicalPid::of(0x00B9);
+        let right_trigger = Trigger::Input { page: 0x09, usage: 2, pid: Some(naga()) };
+        let hold_trigger = Trigger::Input {
+            page: crate::controls::RAZER_MACRO_PAGE,
+            usage: 0x01,
+            pid: Some(kbd()),
+        };
+
+        assert!(
+            claim_for_rule(&Rule::new(right_trigger.clone(), Action::Echo)).is_none(),
+            "base Right Click is never unconditionally claimed"
+        );
+        assert!(can_claim_trigger(&right_trigger, true));
+        assert!(!can_claim_trigger(&right_trigger, false));
+
+        let engine = Engine::from_rules(vec![
+            Rule::on_layer("hypershift", hold_trigger, Action::Noop),
+            Rule::on_layer("hypershift", right_trigger, Action::Echo),
+        ]);
+        let remaps = compose_remaps(&engine, None);
+        assert!(
+            remaps.iter().any(|r| r.from == mouse_physkey(2)
+                && r.pid == naga()
+                && matches!(r.to, KeyOut::SwallowWhileHeld(_))),
+            "HyperShift layer claims Right Click conditionally"
+        );
+
+        let mut i = Interceptor::new();
+        i.set_held_query(|c| c == fn_ref() && FN_DOWN.with(std::cell::Cell::get));
+        i.set_remaps(remaps);
+
+        i.observe(mouse_physkey(2), naga(), 10);
+        assert_eq!(i.on_edge(mouse_physkey(2), true), None, "passes when hold is up");
+
+        FN_DOWN.with(|f| f.set(true));
+        assert_eq!(
+            i.on_edge(mouse_physkey(2), true),
+            Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true })
+        );
+        assert_eq!(
+            i.on_edge(mouse_physkey(2), false),
+            Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true })
+        );
+
+        i.observe(mouse_physkey(2), other_mouse, 20);
+        assert_eq!(i.on_edge(mouse_physkey(2), true), None, "other mouse stays untouched");
+    }
+
+    #[test]
+    fn latched_layer_swallows_mouse_and_wheel_without_physical_hold() {
+        use crate::action::Action;
+        use crate::engine::{Engine, Rule, Trigger};
+
+        FN_DOWN.with(|f| f.set(false));
+        let mid_trigger = Trigger::Input { page: 0x09, usage: 3, pid: Some(naga()) };
+        let wheel_trigger = Trigger::Input {
+            page: crate::controls::WHEEL_PAGE,
+            usage: crate::controls::WHEEL_UP,
+            pid: Some(naga()),
+        };
+        let hold_trigger = Trigger::Input {
+            page: crate::controls::RAZER_MACRO_PAGE,
+            usage: 0x01,
+            pid: Some(kbd()),
+        };
+        let engine = Engine::from_rules(vec![
+            Rule::on_layer("hypershift", hold_trigger, Action::Noop),
+            Rule::on_layer("hypershift", mid_trigger, Action::Echo),
+            Rule::on_layer("hypershift", wheel_trigger, Action::Echo),
+        ]);
+
+        let mut i = Interceptor::new();
+        i.set_held_query(|_| false);
+        i.set_remaps(compose_remaps(&engine, None));
+        i.observe(mouse_physkey(3), naga(), 10);
+
+        assert_eq!(i.on_edge(mouse_physkey(3), true), None);
+        assert_eq!(i.on_edge(wheel_physkey(crate::controls::WHEEL_UP), true), None);
+
+        i.set_latched_holds([fn_ref()]);
+        assert_eq!(
+            i.on_edge(mouse_physkey(3), true),
+            Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true })
+        );
+        assert_eq!(
+            i.on_edge(mouse_physkey(3), false),
+            Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true })
+        );
+        assert_eq!(
+            i.on_edge(wheel_physkey(crate::controls::WHEEL_UP), true),
+            Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true })
+        );
+        assert_eq!(
+            i.on_edge(wheel_physkey(crate::controls::WHEEL_UP), false),
+            Some(Taken { pid: naga(), to: KeyOut::Swallow, first: true })
+        );
+
+        i.set_latched_holds(std::iter::empty());
+        assert_eq!(i.on_edge(mouse_physkey(3), true), None);
+    }
+
+    #[test]
     fn injected_mouse_events_pass_through_hook_edge() {
         assert!(!hook_edge(mouse_physkey(1), true, true));
+        assert!(!hook_edge(mouse_physkey(2), true, true));
         assert!(!hook_edge(mouse_physkey(4), true, true));
     }
 }

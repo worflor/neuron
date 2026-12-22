@@ -5995,10 +5995,17 @@ pub fn install(app: &AppWindow) -> SharedRt {
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
         app.global::<State>().on_try_whiteboard(move || {
+            let closing = crate::whiteboard::active();
             crate::beacon::request_instrument(2);
             if let Some(app) = w.upgrade() {
-                app.global::<State>()
-                    .set_status_line("whiteboard opening \u{2014} hold your trigger to ink \u{00b7} esc closes (ink stays)".into());
+                app.global::<State>().set_status_line(
+                    if closing {
+                        "whiteboard closing \u{2014} ink stays until you clear it"
+                    } else {
+                        "whiteboard opening \u{2014} hold your trigger to ink \u{00b7} esc closes (ink stays)"
+                    }
+                    .into(),
+                );
             }
         });
     });
@@ -7335,6 +7342,7 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
     let st = app.global::<State>();
     // pending state — never show the PREVIOUS board's numbers against the new board's name.
     st.set_idle_readout("…".into());
+    st.set_lod_level(-1);
     st.set_lod_readout("…".into());
     let (pid, unit, dialect) = {
         let s = sh.borrow();
@@ -7371,7 +7379,8 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
                     // the worker never produced a snapshot — leave the readouts honest instead of
                     // stuck on "…", but still resume lighting (that half doesn't need the snapshot).
                     st.set_idle_readout("\u{2014}".into());
-                    st.set_lod_readout("\u{2014}".into());
+                    st.set_lod_level(-1);
+                    st.set_lod_readout(unread_lod_readout(pid, &unit).into());
                     if resume_lighting && LIGHTING_READY.load(std::sync::atomic::Ordering::Acquire) {
                         load_lighting_into_state(&app, sh);
                         let _ = apply_current_lighting(&app, sh);
@@ -7418,7 +7427,8 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
                     st.set_lod_readout(lod_level_label(i32::from(lvl)).into());
                 } else {
                     st.set_lod_async(false);
-                    st.set_lod_readout("\u{2014}".into());
+                    st.set_lod_level(-1);
+                    st.set_lod_readout(unread_lod_readout(pid, &unit).into());
                 }
                 // FIRMWARE GAME MODE (the KEY GUARD's device-side sibling) — seed the toggle from the
                 // same sweep's device truth. `None` (a mouse / unreadable board) leaves it off.
@@ -7816,7 +7826,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
                 move |t| runtime::apply_lod_target(&t, lvl.max(0) as u8),
                 |app, sh, target, (msg, readout)| {
                     if target.is_selected_in(&sh.borrow().rt) {
-                        apply_lod_readout(app, readout);
+                        apply_lod_readout(app, target.pid, &target.unit, readout);
                     }
                     msg
                 },
@@ -7833,7 +7843,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
                 move |t| runtime::apply_lod_async_target(&t, lift.max(0) as u8, land.max(0) as u8),
                 |app, sh, target, (msg, readout)| {
                     if target.is_selected_in(&sh.borrow().rt) {
-                        apply_lod_readout(app, readout);
+                        apply_lod_readout(app, target.pid, &target.unit, readout);
                     }
                     msg
                 },
@@ -8041,9 +8051,13 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_dpi_flash_color(hex.as_str());
                 let saved = crate::prefs::dpi_flash_color();
+                let swatch = accent_color(&saved);
                 let st = app.global::<State>();
-                st.set_dpi_flash_swatch(accent_color(&saved));
+                st.set_dpi_flash_swatch(swatch);
                 st.set_dpi_flash_color(saved.into());
+                st.set_hex_preview_ok(true);
+                st.set_hex_preview_bad(false);
+                st.set_hex_preview_col(swatch);
                 st.set_status_line(msg.into());
             }
         });
@@ -8214,6 +8228,24 @@ fn lod_level_label(level: i32) -> &'static str {
     }
 }
 
+/// Honest readout when a live LOD getter did not answer: never misreport `low`, and surface any
+/// saved feel-intent alongside the em-dash so restart diagnostics stay transparent.
+fn format_unread_lod_readout(saved: Option<neuron::feel_intent::LodIntent>) -> String {
+    match saved {
+        Some(neuron::feel_intent::LodIntent::Symmetric { level }) => {
+            format!("\u{2014} (saved: {})", lod_level_label(i32::from(level)))
+        }
+        Some(neuron::feel_intent::LodIntent::Asymmetric { lift, landing }) => {
+            format!("\u{2014} (saved: lift {lift} / land {landing})")
+        }
+        None => "\u{2014}".into(),
+    }
+}
+
+fn unread_lod_readout(pid: u16, unit: &str) -> String {
+    format_unread_lod_readout(neuron::feel_intent::get_unit(pid, unit).and_then(|i| i.lod))
+}
+
 /// Whether a Razer product-id takes the EXTENDED `HyperPolling` (>1000Hz, 0x00/0x40) path. RE finding
 /// (OpenRazer): `OpenRazer` routes the Naga V2 Pro's stock links (0x00A7 wired / 0x00A8 dongle / 0x00A9
 /// BT) to the LEGACY path, capped at 1000Hz — so 2000–8000Hz cannot work there. Only the separate
@@ -8260,7 +8292,7 @@ fn refresh_snap_tap(app: &AppWindow, _sh: &SharedRt) {
 }
 
 /// Mirror an off-thread lift-off-distance read-back into the UI controls and readout label.
-fn apply_lod_readout(app: &AppWindow, readout: runtime::LodReadout) {
+fn apply_lod_readout(app: &AppWindow, pid: u16, unit: &str, readout: runtime::LodReadout) {
     let st = app.global::<State>();
     match readout {
         runtime::LodReadout::Async(lift, land) => {
@@ -8276,7 +8308,8 @@ fn apply_lod_readout(app: &AppWindow, readout: runtime::LodReadout) {
             st.set_lod_readout(lod_level_label(lvl).into());
         }
         runtime::LodReadout::Unread => {
-            st.set_lod_readout("\u{2014}".into());
+            st.set_lod_level(-1);
+            st.set_lod_readout(unread_lod_readout(pid, unit).into());
         }
     }
 }
@@ -8581,6 +8614,8 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
         st.set_sel_can_hyperpoll(false);
         st.set_sel_can_lod_async(false);
         st.set_lod_async(false);
+        st.set_lod_level(-1);
+        st.set_lod_readout("\u{2014}".into());
         st.set_sel_can_plate(false);
         // the KEY GUARD firmware sibling gate + its live state — unset with every other row gate
         // (the round-8 rule) so a cleared panel can't keep showing the previous keyboard's row.
@@ -11480,6 +11515,37 @@ fn synthetic_param_layer_id(key: &str, option: usize) -> neuron::pattern::LayerI
     neuron::pattern::LayerInstanceId((1u64 << 63) | hash)
 }
 
+/// Transitive `only_when` visibility check (max depth 4 to guard against cycles):
+/// a parameter is visible only if its gate key's value is allowed AND that gate key itself is visible.
+fn param_visible(
+    p: &neuron::effects::Param,
+    all: &[neuron::effects::Param],
+    bag: &neuron::pattern::Params,
+) -> bool {
+    let mut cur = p;
+    for _ in 0..4 {
+        let Some((gate_key, allowed)) = cur.only_when else {
+            return true;
+        };
+        let gate_default = all
+            .iter()
+            .find(|q| q.key == gate_key)
+            .and_then(|q| match q.kind {
+                neuron::effects::ParamKind::Enum { default, .. } => Some(default),
+                _ => None,
+            })
+            .unwrap_or(0);
+        if !allowed.contains(&bag.u8(gate_key, gate_default)) {
+            return false;
+        }
+        let Some(parent) = all.iter().find(|q| q.key == gate_key) else {
+            return true;
+        };
+        cur = parent;
+    }
+    true
+}
+
 fn build_param_previews(
     active: Option<&neuron::pattern::LayerDef>,
     boosted: &std::collections::HashSet<String>,
@@ -11487,9 +11553,10 @@ fn build_param_previews(
     use neuron::effects::{Blend, ParamKind};
     let Some(layer) = active else { return Vec::new(); };
     let mut out = Vec::new();
-    for p in neuron::pattern::pattern_params(&layer.pattern) {
-        if let Some((gate_key, allowed)) = p.only_when {
-            if !allowed.contains(&layer.params.u8(gate_key, 0)) { continue; }
+    let all_params = neuron::pattern::pattern_params(&layer.pattern);
+    for p in &all_params {
+        if !param_visible(p, &all_params, &layer.params) {
+            continue;
         }
         let ParamKind::Enum { options, default } = p.kind else { continue; };
         let selected_idx = usize::from(layer.params.u8(p.key, default));
@@ -11896,14 +11963,13 @@ fn params_for(def: &neuron::pattern::LayerDef) -> Vec<EffectParam> {
     use neuron::effects::ParamKind;
     let mut out = Vec::new();
     let no_opts = ModelRc::default;
-    for p in neuron::pattern::pattern_params(&def.pattern) {
-        // conditional visibility (schema-driven): a knob gated on another knob's current value
-        // (e.g. the meter's audio `focus` while a CPU source is picked) is simply not rendered —
-        // no dead controls. The gate key's default is its schema default via the layer's bag.
-        if let Some((gate_key, allowed)) = p.only_when {
-            if !allowed.contains(&def.params.u8(gate_key, 0)) {
-                continue;
-            }
+    let all_params = neuron::pattern::pattern_params(&def.pattern);
+    for p in &all_params {
+        // conditional visibility (schema-driven, transitive): a knob gated on another knob
+        // (e.g. `peaks` on `mode` = eq/mirror, which is itself gated on `source` = speakers/mic)
+        // is simply not rendered when any ancestor gate fails.
+        if !param_visible(p, &all_params, &def.params) {
+            continue;
         }
         match p.kind {
             ParamKind::Color => {} // patterns never declare colour (it lives in the spectrum)
@@ -14180,5 +14246,39 @@ mod lighting_persistence_tests {
         acknowledge_lighting_save(0x0226, latest);
         assert_eq!(desired_lighting_snapshot(0x0226).unwrap().fps, 60);
         assert_eq!(crate::prefs::device_light_snapshot(0x0090).unwrap().fps, 30);
+    }
+}
+
+#[cfg(test)]
+mod param_visibility_tests {
+    use super::*;
+
+    fn is_visible(key: &str, source: Option<u8>, mode: Option<u8>) -> bool {
+        let all = neuron::pattern::pattern_params("meter");
+        let p = all.iter().find(|p| p.key == key).expect("meter declares param");
+        let mut bag = neuron::pattern::Params::default();
+        if let Some(s) = source {
+            bag.set("source", f32::from(s));
+        }
+        if let Some(m) = mode {
+            bag.set("mode", f32::from(m));
+        }
+        param_visible(p, &all, &bag)
+    }
+
+    #[test]
+    fn meter_peaks_visibility_follows_mode_and_source_transitively() {
+        assert!(is_visible("mode", None, None));
+        assert!(is_visible("peaks", None, None));
+        assert!(is_visible("peaks", Some(0), None));
+        assert!(is_visible("peaks", Some(1), Some(1)));
+        assert!(!is_visible("peaks", Some(0), Some(2)));
+        assert!(!is_visible("peaks", Some(0), Some(3)));
+        assert!(!is_visible("peaks", Some(0), Some(4)));
+        assert!(!is_visible("mode", Some(2), Some(0)));
+        assert!(!is_visible("peaks", Some(2), Some(0)));
+        assert!(!is_visible("peaks", Some(3), None));
+        assert!(!is_visible("focus", Some(2), Some(0)));
+        assert!(is_visible("focus", Some(0), Some(4)));
     }
 }
