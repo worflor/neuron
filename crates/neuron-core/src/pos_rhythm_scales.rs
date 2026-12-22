@@ -343,9 +343,12 @@ impl UsbScaleBackend {
             .transport
             .read_input(&mut buf, timeout_ms.min(5))
             .ok()
-            .and_then(|n| parse_usb_scale_report(&buf[..n]));
+            .and_then(|n| parse_usb_scale_report(&buf[..n.min(buf.len())]));
         match self.transport.read_input(&mut buf, timeout_ms) {
-            Ok(n) if n > 0 => Ok(parse_usb_scale_report(&buf[..n]).or(drained)),
+            Ok(n) if n > 0 => {
+                let n = n.min(buf.len());
+                Ok(parse_usb_scale_report(&buf[..n]).or(drained))
+            }
             _ => Ok(drained),
         }
     }
@@ -385,6 +388,22 @@ pub fn is_known_pcsensor_footswitch(vid: u16, pid: u16) -> bool {
             | (0x1A86, 0xE026)
             | (0x3553, 0xB001)
     )
+}
+
+/// Typed 1-based PCsensor foot pedal selector (`1..=3`), making out-of-range pedal indices unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PcSensorPedal {
+    P1 = 1,
+    P2 = 2,
+    P3 = 3,
+}
+
+impl PcSensorPedal {
+    #[must_use]
+    pub const fn read_cmd(self) -> [u8; 8] {
+        [0x01, 0x82, 0x08, self as u8, 0x00, 0x00, 0x00, 0x00]
+    }
 }
 
 pub const PCSENSOR_START_WRITE: [u8; 8] = [0x01, 0x80, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00];
@@ -438,13 +457,11 @@ impl PcSensorPedalBinding {
     }
 
     pub fn from_packet(pkt: &[u8]) -> Option<Self> {
-        let body = if pkt.len() >= 9 && pkt[0] == 0x00 {
-            &pkt[1..9]
-        } else if pkt.len() >= 8 {
-            &pkt[..8]
-        } else {
+        let stripped = crate::transport::hid_schema::strip_unnumbered_report_id(pkt, 9);
+        if stripped.len() < 8 {
             return None;
-        };
+        }
+        let body = &stripped[..8];
         Some(Self {
             modifiers: body[2],
             hid_keycode: body[3],
@@ -477,7 +494,7 @@ impl PcSensorFootSwitchBackend {
             self.transport.write_output(&query)?;
         }
         let mut buf = [0u8; 9];
-        let n = self.transport.read_input(&mut buf, 100)?;
+        let n = self.transport.read_input(&mut buf, 100)?.min(buf.len());
         Ok(PcSensorPedalBinding::from_packet(&buf[..n]))
     }
 }

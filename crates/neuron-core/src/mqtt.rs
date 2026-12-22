@@ -1135,4 +1135,151 @@ mod tests {
         assert!(json.contains(r#""availability_mode":"all""#));
         assert!(json.contains(r#""unit_of_measurement":"g""#));
     }
+
+    #[test]
+    fn ha_bridge_live_loopback_lwt_discovery_stale_and_disconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let mut read_next = |s: &mut TcpStream| -> MqttPacket {
+                let mut hdr = [0u8; 1];
+                s.read_exact(&mut hdr).unwrap();
+                let mut var = [0u8; 4];
+                let mut vlen = 0usize;
+                loop {
+                    let mut b = [0u8; 1];
+                    s.read_exact(&mut b).unwrap();
+                    var[vlen] = b[0];
+                    vlen += 1;
+                    if (b[0] & 0x80) == 0 {
+                        break;
+                    }
+                }
+                let (rem, _) = decode_varint(&var[..vlen]).unwrap();
+                let mut full = Vec::with_capacity(1 + vlen + rem);
+                full.push(hdr[0]);
+                full.extend_from_slice(&var[..vlen]);
+                let start = full.len();
+                full.resize(start + rem, 0);
+                s.read_exact(&mut full[start..]).unwrap();
+                decode_packet(&full).unwrap().0
+            };
+
+            // 1. CONNECT with LWT flags (clean_session=0x02 | will_flag=0x04 | will_qos1=0x08 | will_retain=0x20 = 0x2E)
+            let n = sock.read(&mut buf).unwrap();
+            assert_eq!(buf[0], 0x10);
+            assert!(n > 20);
+            assert!(buf[..n].windows(b"neuron/kitchen/status".len()).any(|w| w == b"neuron/kitchen/status"));
+            assert!(buf[..n].windows(b"offline".len()).any(|w| w == b"offline"));
+            sock.write_all(&[0x20, 0x02, 0x00, 0x00]).unwrap();
+
+            // Helper: expect PUBLISH QoS 1 retained, reply PUBACK, return (topic, payload)
+            let mut expect_pub = |s: &mut TcpStream| -> (String, String) {
+                match read_next(s) {
+                    MqttPacket::Publish { topic, payload, packet_id: Some(pid), retain, .. } => {
+                        assert!(retain, "HA bridge publishes should be retained for {topic}");
+                        s.write_all(&encode_puback(pid)).unwrap();
+                        (topic, String::from_utf8(payload).unwrap())
+                    }
+                    other => panic!("expected retained QoS 1 PUBLISH, got {other:?}"),
+                }
+            };
+
+            // 2. Bridge online announcement
+            assert_eq!(expect_pub(&mut sock), ("neuron/kitchen/status".into(), "online".into()));
+            // 3. Entity discovery config
+            let (disc_topic, disc_json) = expect_pub(&mut sock);
+            assert_eq!(disc_topic, "homeassistant/binary_sensor/kitchen/target_weight/config");
+            assert!(disc_json.contains(r#""availability_mode":"all""#));
+            // 4. Threshold Active -> online + ON
+            assert_eq!(expect_pub(&mut sock), ("neuron/kitchen/target_weight/availability".into(), "online".into()));
+            assert_eq!(expect_pub(&mut sock), ("neuron/kitchen/target_weight/state".into(), "ON".into()));
+            // 5. Threshold Stale -> offline ONLY (must NOT publish OFF or 0 to state_topic!)
+            assert_eq!(expect_pub(&mut sock), ("neuron/kitchen/target_weight/availability".into(), "offline".into()));
+            // 6. Sensor finite -> online + formatted value
+            assert_eq!(expect_pub(&mut sock), ("neuron/kitchen/scale_g/availability".into(), "online".into()));
+            assert_eq!(expect_pub(&mut sock), ("neuron/kitchen/scale_g/state".into(), "250.500".into()));
+            // 7. Sensor NaN -> offline ONLY
+            assert_eq!(expect_pub(&mut sock), ("neuron/kitchen/scale_g/availability".into(), "offline".into()));
+            // 8. Graceful disconnect -> bridge offline + DISCONNECT
+            assert_eq!(expect_pub(&mut sock), ("neuron/kitchen/status".into(), "offline".into()));
+            assert_eq!(read_next(&mut sock), MqttPacket::Disconnect);
+        });
+
+        let mut bridge = HomeAssistantBridge::connect(
+            addr,
+            "kitchen",
+            60,
+            None,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let dev = HaDeviceInfo {
+            identifier: "neuron_kitchen".into(),
+            name: "Neuron Kitchen".into(),
+            manufacturer: "Woflo Labs".into(),
+            model: "Neuron Universal Spine".into(),
+        };
+        let bin_cfg = HaEntityConfig {
+            component: HaComponent::BinarySensor,
+            node_id: "kitchen".into(),
+            object_id: "target_weight".into(),
+            unique_id: "neuron_kitchen_target_weight".into(),
+            name: "Target Weight Reached".into(),
+            state_topic: "neuron/kitchen/target_weight/state".into(),
+            availability_topic: "neuron/kitchen/target_weight/availability".into(),
+            bridge_availability_topic: Some(bridge.bridge_availability_topic().to_string()),
+            device_class: None,
+            unit_of_measurement: None,
+            state_class: None,
+            device: dev.clone(),
+        };
+        let sens_cfg = HaEntityConfig {
+            component: HaComponent::Sensor,
+            node_id: "kitchen".into(),
+            object_id: "scale_g".into(),
+            unique_id: "neuron_kitchen_scale_g".into(),
+            name: "Scale Grams".into(),
+            state_topic: "neuron/kitchen/scale_g/state".into(),
+            availability_topic: "neuron/kitchen/scale_g/availability".into(),
+            bridge_availability_topic: Some(bridge.bridge_availability_topic().to_string()),
+            device_class: Some("weight".into()),
+            unit_of_measurement: Some("g".into()),
+            state_class: Some("measurement".into()),
+            device: dev,
+        };
+        bridge.register_entity(&bin_cfg).unwrap();
+        bridge
+            .publish_threshold_event(
+                &bin_cfg,
+                &crate::physical_world::ThresholdEvent {
+                    rule_id: "target_weight".into(),
+                    metric: "scale.grams".into(),
+                    value: Some(250.0),
+                    active: true,
+                    state: crate::physical_world::ThresholdState::Active,
+                },
+            )
+            .unwrap();
+        bridge
+            .publish_threshold_event(
+                &bin_cfg,
+                &crate::physical_world::ThresholdEvent {
+                    rule_id: "target_weight".into(),
+                    metric: "scale.grams".into(),
+                    value: None,
+                    active: false,
+                    state: crate::physical_world::ThresholdState::Stale,
+                },
+            )
+            .unwrap();
+        bridge.publish_sensor_reading(&sens_cfg, Some(250.5)).unwrap();
+        bridge.publish_sensor_reading(&sens_cfg, Some(f64::NAN)).unwrap();
+        bridge.disconnect().unwrap();
+        server.join().unwrap();
+    }
 }
