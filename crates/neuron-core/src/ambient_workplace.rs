@@ -657,21 +657,46 @@ impl Default for CachedLayeredPolicy {
 
 static LAYERED_POLICY: std::sync::OnceLock<std::sync::RwLock<CachedLayeredPolicy>> =
     std::sync::OnceLock::new();
+static POLICY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    static TLS_POLICY_CACHE: std::cell::RefCell<Option<(u64, std::sync::Arc<WorkplacePolicy>)>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 fn policy_lock() -> &'static std::sync::RwLock<CachedLayeredPolicy> {
     LAYERED_POLICY.get_or_init(|| std::sync::RwLock::new(CachedLayeredPolicy::default()))
 }
 
-/// Zero-allocation handle to the precomputed effective [`WorkplacePolicy`] (`org ∩ user ∩ session`).
-/// Performs only an atomic refcount increment (zero `Vec<u16>` clones or intersections on hot paths).
+/// Zero-allocation, lock-free-fast-path handle to the precomputed effective [`WorkplacePolicy`]
+/// (`org ∩ user ∩ session`). Steady-state callers execute a single `Acquire` atomic generation load
+/// + thread-local cache hit with zero `RwLock` contention across cores.
 #[must_use]
 pub fn active_workplace_policy_arc() -> std::sync::Arc<WorkplacePolicy> {
-    std::sync::Arc::clone(
-        &policy_lock()
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .effective,
-    )
+    let gen = POLICY_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let cached = TLS_POLICY_CACHE.try_with(|cell| {
+        let borrow = cell.borrow();
+        if let Some((cached_gen, ref arc)) = *borrow {
+            if cached_gen == gen {
+                return Some(std::sync::Arc::clone(arc));
+            }
+        }
+        None
+    });
+    if let Ok(Some(arc)) = cached {
+        return arc;
+    }
+    let fresh = {
+        let guard = policy_lock().read().unwrap_or_else(|e| e.into_inner());
+        let arc = std::sync::Arc::clone(&guard.effective);
+        // Re-read generation while holding the read lock so TLS never caches a stale generation.
+        let confirmed_gen = POLICY_GEN.load(std::sync::atomic::Ordering::Acquire);
+        (confirmed_gen, arc)
+    };
+    let _ = TLS_POLICY_CACHE.try_with(|cell| {
+        *cell.borrow_mut() = Some((fresh.0, std::sync::Arc::clone(&fresh.1)));
+    });
+    fresh.1
 }
 
 /// Read the effective runtime [`WorkplacePolicy`] (`organization ∩ user ∩ session`).
@@ -687,6 +712,7 @@ pub fn set_organization_workplace_policy(policy: WorkplacePolicy) {
     let mut guard = policy_lock().write().unwrap_or_else(|e| e.into_inner());
     guard.layers.organization = policy;
     guard.effective = std::sync::Arc::new(guard.layers.effective());
+    POLICY_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// Update the user policy layer. Can never expand permissions beyond `organization`.
@@ -694,6 +720,7 @@ pub fn set_user_workplace_policy(policy: WorkplacePolicy) {
     let mut guard = policy_lock().write().unwrap_or_else(|e| e.into_inner());
     guard.layers.user = policy;
     guard.effective = std::sync::Arc::new(guard.layers.effective());
+    POLICY_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// Update the ephemeral session policy layer. Can never expand permissions beyond
@@ -702,6 +729,7 @@ pub fn set_session_workplace_policy(policy: WorkplacePolicy) {
     let mut guard = policy_lock().write().unwrap_or_else(|e| e.into_inner());
     guard.layers.session = policy;
     guard.effective = std::sync::Arc::new(guard.layers.effective());
+    POLICY_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// Convenience setter for untrusted/user-layer updates; routes to [`set_user_workplace_policy`]
@@ -709,13 +737,6 @@ pub fn set_session_workplace_policy(policy: WorkplacePolicy) {
 /// `organization` policy.
 pub fn set_active_workplace_policy(policy: WorkplacePolicy) {
     set_user_workplace_policy(policy);
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn reset_workplace_policy_for_tests() {
-    let mut guard = policy_lock().write().unwrap_or_else(|e| e.into_inner());
-    *guard = CachedLayeredPolicy::default();
 }
 
 /// Default read-only organization IT policy paths per platform.

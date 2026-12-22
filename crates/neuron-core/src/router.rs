@@ -2115,8 +2115,7 @@ fn collect_auxiliary_backends_indexed<F>(
 where
     F: Fn(&CandidateEndpoint, &[DescriptorProbeHint]) -> Option<Box<dyn CapabilityBackend>>,
 {
-    let mut auxiliary_backends = Vec::new();
-    let mut seen_dialects = vec![primary_dialect];
+    let mut auxiliary_backends: Vec<Box<dyn CapabilityBackend>> = Vec::new();
     for &idx in sibling_idxs {
         let sib = index.permitted[idx];
         let sib_hints = &index.hints_by_idx[idx];
@@ -2125,8 +2124,7 @@ where
         }
         if let Some(sb) = open_backend(sib, sib_hints) {
             let sd = sb.dialect();
-            if !seen_dialects.contains(&sd) {
-                seen_dialects.push(sd);
+            if sd != primary_dialect && !auxiliary_backends.iter().any(|b| b.dialect() == sd) {
                 auxiliary_backends.push(sb);
             }
         }
@@ -2150,17 +2148,15 @@ impl UniversalSession {
 
         let mut diff = SessionDiff::default();
 
-        // 1. Remove departed units
-        let stale: Vec<String> = self
-            .entries
-            .keys()
-            .filter(|k| !resolved.contains_key(*k))
-            .cloned()
-            .collect();
-        for key in stale {
-            self.entries.remove(&key);
-            diff.removed.push(key);
-        }
+        // 1. Remove departed units (zero allocation when no units departed)
+        self.entries.retain(|k, _| {
+            if resolved.contains_key(k) {
+                true
+            } else {
+                diff.removed.push(k.clone());
+                false
+            }
+        });
 
         // 2. Add new units or reconcile/promote existing units
         for (key, unit) in resolved {

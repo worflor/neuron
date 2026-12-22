@@ -110,6 +110,7 @@ pub struct NzxtHue2Backend {
     pub name: String,
     pub channel_idx: u8,
     pub led_count: u16,
+    needs_zero_prefix: bool,
     transport: Box<dyn Transport>,
 }
 
@@ -121,10 +122,14 @@ impl NzxtHue2Backend {
         led_count: u16,
         transport: Box<dyn Transport>,
     ) -> Self {
+        let needs_zero_prefix = crate::transport::hid_schema::prefix_zero_for_unnumbered_platform()
+            && transport.output_report_len(0x22).is_none()
+            && transport.output_report_len(0x00).is_none_or(|n| n >= 65);
         Self {
             name: name.into(),
             channel_idx,
             led_count: led_count.clamp(1, NZXT_MAX_LEDS_PER_CHANNEL as u16),
+            needs_zero_prefix,
             transport,
         }
     }
@@ -169,11 +174,8 @@ impl NzxtHue2Backend {
         let _guard = wire.as_ref().map(|w| w.acquire());
         let mut frames = [[0u8; 64]; 3];
         let count = encode_nzxt_hue2_direct_frames_into(self.channel_idx, pixels, &mut frames);
-        let needs_zero_prefix = crate::transport::hid_schema::prefix_zero_for_unnumbered_platform()
-            && self.transport.output_report_len(0x22).is_none()
-            && self.transport.output_report_len(0x00).is_none_or(|n| n >= 65);
         for pkt in &frames[..count] {
-            if needs_zero_prefix {
+            if self.needs_zero_prefix {
                 let mut framed = [0u8; 65];
                 framed[1..65].copy_from_slice(pkt);
                 self.transport.write_output(&framed)?;

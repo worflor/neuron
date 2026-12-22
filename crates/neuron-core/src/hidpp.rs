@@ -1147,7 +1147,10 @@ enum Held {
 pub(crate) struct ColourLink {
     index: u8,
     held: Held,
-    sent: std::collections::HashMap<u16, crate::lighting::Rgb>,
+    /// Direct 1-cycle cache for key/zone IDs `0..=255` (eliminates SipHash per LED per frame).
+    sent: [Option<crate::lighting::Rgb>; 256],
+    /// Reusable per-frame delta scratch buffer (zero heap allocation after first frame).
+    changed_scratch: Vec<(u16, crate::lighting::Rgb)>,
     onboard: Option<(u8, u8)>,
     verified: bool,
     /// The first frame after a claim goes out twice: a device may drop it while it leaves onboard
@@ -1218,7 +1221,7 @@ pub(crate) fn take_lighting(t: &dyn Transport, def: &crate::registry::DeviceDef)
     }
     // only per-key frames are reported dropped after a claim
     let replayed = matches!(held, Held::Zones { .. });
-    Ok(ColourLink { index, held, sent: std::collections::HashMap::new(), onboard, verified: false, replayed })
+    Ok(ColourLink { index, held, sent: [None; 256], changed_scratch: Vec::new(), onboard, verified: false, replayed })
 }
 
 impl ColourLink {
@@ -1226,16 +1229,21 @@ impl ColourLink {
     /// frames commit with frameEnd; a zone's first colour is read back where the device can.
     pub(crate) fn paint(&mut self, t: &dyn Transport, colours: &[(u16, crate::lighting::Rgb)]) -> crate::dialect::Sent {
         use crate::dialect::Sent;
-        let changed: Vec<(u16, crate::lighting::Rgb)> =
-            colours.iter().copied().filter(|(id, c)| self.sent.get(id) != Some(c)).collect();
-        if changed.is_empty() {
+        self.changed_scratch.clear();
+        for &(id, c) in colours {
+            let cached = self.sent.get(usize::from(id)).copied().flatten();
+            if cached != Some(c) {
+                self.changed_scratch.push((id, c));
+            }
+        }
+        if self.changed_scratch.is_empty() {
             return Sent::Taken;
         }
         let verdict = match &self.held {
             Held::PerKey { keys, .. } => {
                 let keys = *keys;
                 let mut verdict = Sent::Taken;
-                for chunk in changed.chunks(KEYS_PER_REPORT) {
+                for chunk in self.changed_scratch.chunks(KEYS_PER_REPORT) {
                     // a short report repeats its last key, so no slot reads as key 0
                     let last = chunk[chunk.len() - 1];
                     let mut params = [0u8; KEYS_PER_REPORT * 4];
@@ -1260,7 +1268,7 @@ impl ColourLink {
             Held::Zones { feature, effects, readback, .. } => {
                 let (feature, readback) = (*feature, *readback);
                 let mut verdict = Sent::Taken;
-                for &(zone, c) in &changed {
+                for &(zone, c) in &self.changed_scratch {
                     let Some(effect) = effects.get(usize::from(zone)).and_then(|ids| fixed_index(ids)) else { continue };
                     let mut params = [0u8; 13];
                     params[0] = zone as u8;
@@ -1280,14 +1288,18 @@ impl ColourLink {
             }
         };
         if verdict != Sent::Taken {
-            self.sent.clear();
+            self.sent.fill(None);
             return verdict;
         }
         if !self.replayed {
             self.replayed = true;
             return self.paint(t, colours);
         }
-        self.sent.extend(changed);
+        for &(id, c) in &self.changed_scratch {
+            if let Some(slot) = self.sent.get_mut(usize::from(id)) {
+                *slot = Some(c);
+            }
+        }
         verdict
     }
 

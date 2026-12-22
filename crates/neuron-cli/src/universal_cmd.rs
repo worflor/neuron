@@ -588,22 +588,23 @@ fn run_capture(vid_filter: Option<&str>, pid_filter: Option<&str>) -> Result<()>
         .transpose()?;
 
     let candidates = transport::enumerate_candidates()?;
-    let primary_by_unit = std::cell::RefCell::new(
-        std::collections::HashMap::<(u8, u16, String), (u8, neuron::router::CandidateEndpoint)>::new(),
-    );
-    let probed = UniversalDeviceRouter::route(&candidates, |c, hints| {
-        let prio = hints.iter().map(|h| h.priority()).max().unwrap_or(0);
-        let key = (c.link.kind as u8, c.link.vid, c.link.os_unit_key.clone());
-        let mut map = primary_by_unit.borrow_mut();
-        match map.get(&key) {
+    let mut primary_idx_by_unit =
+        std::collections::HashMap::<(u8, u16, &str), (u8, usize)>::with_capacity(candidates.len());
+    for (idx, c) in candidates.iter().enumerate() {
+        let prio = neuron::router::classify_candidate(c)
+            .iter()
+            .map(|h| h.priority())
+            .max()
+            .unwrap_or(0);
+        let key = (c.link.kind as u8, c.link.vid, c.link.os_unit_key.as_str());
+        match primary_idx_by_unit.get(&key) {
             Some((existing_prio, _)) if *existing_prio >= prio => {}
             _ => {
-                map.insert(key, (prio, c.clone()));
+                primary_idx_by_unit.insert(key, (prio, idx));
             }
         }
-        None
-    });
-    let primary_by_unit = primary_by_unit.into_inner();
+    }
+    let probed = UniversalDeviceRouter::route(&candidates, |_, _| None);
 
     let mut devices = Vec::new();
     for dev in &probed {
@@ -612,9 +613,9 @@ fn run_capture(vid_filter: Option<&str>, pid_filter: Option<&str>) -> Result<()>
             continue;
         }
         let desc = dev.backend.describe();
-        let primary = primary_by_unit
-            .get(&(link.kind as u8, link.vid, link.os_unit_key.clone()))
-            .map(|(_, c)| c)
+        let primary = primary_idx_by_unit
+            .get(&(link.kind as u8, link.vid, link.os_unit_key.as_str()))
+            .map(|&(_, idx)| &candidates[idx])
             .or_else(|| {
                 candidates
                     .iter()

@@ -963,10 +963,7 @@ impl HidStateTracker {
                     continue;
                 }
                 if code != 0 && code <= u32::from(u16::MAX) {
-                    let u = code as u16;
-                    if !arr.seen.contains(&u) {
-                        arr.seen.push(u);
-                    }
+                    arr.seen.push(code as u16);
                 }
                 continue;
             }
@@ -1060,6 +1057,7 @@ impl HidStateTracker {
                     continue;
                 }
                 arr.seen.sort_unstable();
+                arr.seen.dedup();
                 let page = arr.page;
                 let (mut i, mut j) = (0usize, 0usize);
                 while i < arr.prev.len() && j < arr.seen.len() {
