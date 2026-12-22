@@ -296,12 +296,17 @@ pub fn feature_fields(desc: &[u8]) -> (Vec<PlacedField>, HashMap<u8, u32>) {
     // `parse` counts them; items outside one belong to no entry).
     let mut collections: Vec<((u16, u16), Option<usize>)> = Vec::new();
     let mut tops = 0usize;
+    let mut overflow_depth = 0usize;
     let mut i = 0usize;
     while i < desc.len() {
         let prefix = desc[i];
         if prefix == 0xFE {
             let Some(&size) = desc.get(i + 1) else { break };
-            i += 3 + usize::from(size);
+            let step = 3usize.saturating_add(usize::from(size));
+            if i.saturating_add(step) > desc.len() {
+                break;
+            }
+            i += step;
             continue;
         }
         let data_len = match prefix & 0x03 {
@@ -321,8 +326,20 @@ pub fn feature_fields(desc: &[u8]) -> (Vec<PlacedField>, HashMap<u8, u32>) {
                 TAG_REPORT_SIZE => globals.report_size = value,
                 TAG_REPORT_ID => if data.len() <= 1 && value != 0 { globals.report_id = value as u8; },
                 TAG_REPORT_COUNT => globals.report_count = value,
-                TAG_PUSH => if global_stack.len() < 64 { global_stack.push(globals); },
-                TAG_POP => globals = global_stack.pop().unwrap_or(globals),
+                TAG_PUSH => {
+                    if overflow_depth > 0 || global_stack.len() >= 64 {
+                        overflow_depth = overflow_depth.saturating_add(1);
+                    } else {
+                        global_stack.push(globals);
+                    }
+                }
+                TAG_POP => {
+                    if overflow_depth > 0 {
+                        overflow_depth -= 1;
+                    } else if let Some(saved) = global_stack.pop() {
+                        globals = saved;
+                    }
+                }
                 _ => {}
             },
             2 => match b_tag {

@@ -384,11 +384,38 @@ pub(crate) fn normalize_serial(raw: &str) -> Option<String> {
                 | "0123456789"
                 | "1234567890"
                 | "9876543210"
+                | "2020"
+                | "sn0001"
+                | "v100"
+                | "keychron"
+                | "20240101"
+                | "11223344"
+                | "abcdefgh"
+                | "a020190903"
         )
     {
         return None;
     }
     Some(compact)
+}
+
+/// Returns `true` when `(vid, pid)` is a known 2.4 GHz wireless USB receiver dongle (Logitech
+/// Bolt/Unifying/Lightspeed, Razer HyperSpeed/HyperPolling, Corsair Slipstream, Keychron Link),
+/// ensuring wired USB links strictly outrank 2.4 GHz dongles during identity deduplication.
+#[must_use]
+pub fn is_known_wireless_dongle(vid: u16, pid: u16) -> bool {
+    if vid == crate::hidpp::HIDPP_VID && crate::hidpp::is_receiver_pid(pid) {
+        return true;
+    }
+    match vid {
+        // Razer HyperSpeed / HyperPolling / DualLink / Mouse Dock Pro wireless receivers
+        0x1532 => matches!(pid, 0x008A | 0x00AA | 0x00B3 | 0x00A4 | 0x00B8 | 0x00C0),
+        // Corsair Slipstream wireless dongles
+        0x1B1C => matches!(pid, 0x1B7A | 0x1B94 | 0x1BA6 | 0x1BB3 | 0x1BC0),
+        // Keychron / Lemokey 2.4 GHz Link dongles
+        0x3434 => matches!(pid, 0xD030 | 0xD031),
+        _ => false,
+    }
 }
 
 fn normalize_mac(raw: &str) -> Option<String> {

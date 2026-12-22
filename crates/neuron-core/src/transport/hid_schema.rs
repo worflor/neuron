@@ -484,11 +484,13 @@ impl CompiledReportMap {
                                     if bit_offset.checked_add(g.report_size).is_none() {
                                         break;
                                     }
-                                    let (page, usage) = usages
-                                        .get(slot as usize)
-                                        .or_else(|| usages.last())
-                                        .copied()
-                                        .unwrap_or((g.usage_page, 0));
+                                    let (page, usage) = if (slot as usize) < usages.len() {
+                                        usages[slot as usize]
+                                    } else if usages.len() >= MAX_USAGES_PER_ITEM {
+                                        break;
+                                    } else {
+                                        usages.last().copied().unwrap_or((g.usage_page, 0))
+                                    };
                                     total_fields += 1;
                                     let logical_max = if g.logical_min < 0 {
                                         i64::from(g.logical_max_s)

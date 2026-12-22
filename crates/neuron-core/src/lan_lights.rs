@@ -226,13 +226,16 @@ impl LifxBackend {
         self.send_rgb_inner(socket, rgb, duration_ms, policy, false)
     }
 
-    /// Explicit blackout (`[0, 0, 0]`) allowed even when workplace policy revokes lighting.
+    /// Explicit blackout (`SetLightPower(false)`) allowed even when workplace policy revokes lighting.
     pub fn blackout_with_policy(
         &self,
         socket: &UdpSocket,
-        policy: &crate::ambient_workplace::WorkplacePolicy,
+        _policy: &crate::ambient_workplace::WorkplacePolicy,
     ) -> Result<()> {
-        self.send_rgb_inner(socket, [0, 0, 0], 0, policy, true)
+        crate::ambient_workplace::validate_lan_socket_addr(self.addr)?;
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let pkt = build_lifx_set_light_power(self.source, self.target_mac, seq, false, 0);
+        send_udp_exact(socket, self.addr, &pkt, "LIFX")
     }
 
     fn send_rgb_inner(
@@ -352,13 +355,15 @@ impl GoveeLanBackend {
         self.send_rgb_inner(socket, rgb, policy, false)
     }
 
-    /// Explicit blackout (`[0, 0, 0]`) allowed even when workplace policy revokes lighting.
+    /// Explicit blackout (`turn: 0`) allowed even when workplace policy revokes lighting.
     pub fn blackout_with_policy(
         &self,
         socket: &UdpSocket,
-        policy: &crate::ambient_workplace::WorkplacePolicy,
+        _policy: &crate::ambient_workplace::WorkplacePolicy,
     ) -> Result<()> {
-        self.send_rgb_inner(socket, [0, 0, 0], policy, true)
+        crate::ambient_workplace::validate_lan_socket_addr(self.addr)?;
+        let pkt = build_govee_turn(false);
+        send_udp_exact(socket, self.addr, pkt.as_bytes(), "Govee")
     }
 
     fn send_rgb_inner(

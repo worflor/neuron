@@ -318,11 +318,31 @@ impl ElgatoLightBackend {
         })
     }
 
-    /// Set RGB color on an Elgato Light Strip (converted to HSV).
+    /// Set RGB color on an Elgato Light Strip (HSV) or luminance-mapped brightness on white-only
+    /// Key Light / Air / Mini / Ring Light models. Non-zero RGB never rounds down to `on: 0`.
     pub fn set_rgb(&self, rgb: [u8; 3]) -> Result<ElgatoLightsPayload> {
-        let (hue, saturation, brightness) = rgb_to_elgato_hsv(rgb);
+        let is_black = rgb == [0, 0, 0];
+        if !self.supports_color {
+            let luma = ((u16::from(rgb[0]) * 54 + u16::from(rgb[1]) * 183 + u16::from(rgb[2]) * 19)
+                / 256) as u8;
+            let brightness = if is_black {
+                0
+            } else {
+                ((u16::from(luma) * 100 + 127) / 255).clamp(1, 100) as u8
+            };
+            return self.put_light(ElgatoLightState {
+                on: Some(u8::from(!is_black)),
+                brightness: Some(brightness),
+                temperature: None,
+                hue: None,
+                saturation: None,
+                duration_ms: None,
+            });
+        }
+        let (hue, saturation, raw_bri) = rgb_to_elgato_hsv(rgb);
+        let brightness = if is_black { 0 } else { raw_bri.max(1) };
         self.put_light(ElgatoLightState {
-            on: Some(u8::from(brightness > 0)),
+            on: Some(u8::from(!is_black)),
             brightness: Some(brightness),
             temperature: None,
             hue: Some(hue),

@@ -505,12 +505,12 @@ fn vialrgb(t: &dyn Transport, version: u16) -> Option<crate::lighting::LightingD
         return None;
     }
     let count = vialrgb_get(t, VIALRGB_GET_NUMBER_LEDS, &[]).map(|r| u16::from_le_bytes([r[2], r[3]]))?;
-    if count == 0 || count > 256 {
+    if count == 0 || count > 512 {
         return None;
     }
     let mut leds = Vec::with_capacity(usize::from(count));
     for i in 0..count {
-        let r = vialrgb_get(t, VIALRGB_GET_LED_INFO, &[i as u8, 0])?;
+        let r = vialrgb_get(t, VIALRGB_GET_LED_INFO, &i.to_le_bytes())?;
         leds.push((i, r[2], r[3], r[5], r[6]));
     }
     let keyed = leds.iter().filter(|l| l.3 != NOT_A_KEY && l.4 != NOT_A_KEY);
@@ -780,10 +780,11 @@ impl Dialect for ViaDialect {
     /// The raw HID collection, sized for 32-byte reports in both directions. Any vendor: QMK
     /// boards carry their maker's VID.
     fn claims(&self, info: &HidDeviceInfo) -> bool {
+        let valid_len = |len: u16| matches!(usize::from(len), 32 | WIRE_LEN);
         info.usage_page == RAW_USAGE_PAGE
             && info.usage == RAW_USAGE
-            && usize::from(info.output_len) == WIRE_LEN
-            && usize::from(info.input_len) == WIRE_LEN
+            && valid_len(info.output_len)
+            && valid_len(info.input_len)
     }
 
     fn matches_control(&self, def: &crate::registry::DeviceDef, info: &HidDeviceInfo) -> bool {

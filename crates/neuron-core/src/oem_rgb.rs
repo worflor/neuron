@@ -177,6 +177,295 @@ pub const fn encode_alienfx_elc_finish_play() -> [u8; 33] {
     pkt
 }
 
+// ============================================================================
+// 4. Budget & Mainstream Amazon Keyboard RGB (EVision/Redragon/Glorious,
+//    HyperX Alloy, ASUS ROG Aura, Lenovo Legion 7, Royal Kludge) — RAM-Only
+// ============================================================================
+
+pub const VID_EVISION: u16 = 0x0C45;
+pub const VID_SONIX_EVISION: u16 = 0x320F;
+pub const VID_SINOWEALTH_RK: u16 = 0x258A;
+pub const VID_KINGSTON_HYPERX: u16 = 0x0951;
+pub const VID_ASUS_AURA: u16 = 0x0B05;
+
+/// Build a 64-byte EVision / Redragon / Glorious GMMK checksummed HID packet (`0x04` report ID,
+/// 16-bit LE additive checksum over bytes `3..64` stored in `pkt[1..=2]`).
+#[must_use]
+pub fn encode_evision_packet(cmd: u8, addr: u16, payload: &[u8]) -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    let take = payload.len().min(56);
+    pkt[0] = 0x04;
+    pkt[3] = cmd;
+    pkt[4] = take as u8;
+    pkt[5..7].copy_from_slice(&addr.to_le_bytes());
+    pkt[8..8 + take].copy_from_slice(&payload[..take]);
+    let chk: u16 = pkt[3..64]
+        .iter()
+        .fold(0u16, |acc, &b| acc.wrapping_add(u16::from(b)));
+    pkt[1..3].copy_from_slice(&chk.to_le_bytes());
+    pkt
+}
+
+/// Chunk an RGB pixel slice into volatile EVision RAM direct per-key RGB packets (`cmd = 0x11`).
+#[must_use]
+pub fn encode_evision_per_key_frames(pixels: &[[u8; 3]]) -> Vec<[u8; 64]> {
+    let mut out = Vec::new();
+    for (idx, chunk) in pixels.chunks(18).enumerate() {
+        let mut buf = [0u8; 54];
+        for (i, &[r, g, b]) in chunk.iter().enumerate() {
+            buf[i * 3] = r;
+            buf[i * 3 + 1] = g;
+            buf[i * 3 + 2] = b;
+        }
+        let addr = (idx * 54) as u16;
+        out.push(encode_evision_packet(0x11, addr, &buf[..chunk.len() * 3]));
+    }
+    out
+}
+
+/// Encode up to 108 keys into HyperX Alloy Origins 5x65-byte volatile RAM direct RGB frames
+/// (`0x04 0xF2` start header + 4 payload frames).
+#[must_use]
+pub fn encode_hyperx_alloy_direct_frames(pixels: &[[u8; 3]]) -> [[u8; 65]; 5] {
+    let mut pkts = [[0u8; 65]; 5];
+    pkts[0][1] = 0x04;
+    pkts[0][2] = 0xF2;
+    for (frame_idx, chunk) in pixels.chunks(21).take(4).enumerate() {
+        let p = &mut pkts[frame_idx + 1];
+        for (i, &[r, g, b]) in chunk.iter().enumerate() {
+            let off = 1 + i * 3;
+            p[off] = r;
+            p[off + 1] = g;
+            p[off + 2] = b;
+        }
+    }
+    pkts
+}
+
+/// Encode an ASUS ROG Aura volatile direct static RGB packet (`0x5D 0xB3`, zero EEPROM wear).
+#[must_use]
+pub const fn encode_asus_aura_direct_rgb(zone: u8, rgb: [u8; 3]) -> [u8; 65] {
+    let mut pkt = [0u8; 65];
+    pkt[0] = 0x5D;
+    pkt[1] = 0xB3;
+    pkt[2] = zone;
+    pkt[3] = 0x00; // Direct / static
+    pkt[4] = rgb[0];
+    pkt[5] = rgb[1];
+    pkt[6] = rgb[2];
+    pkt
+}
+
+/// Encode an ASUS ROG Aura volatile RAM apply packet (`0x5D 0xB5`).
+#[must_use]
+pub const fn encode_asus_aura_apply() -> [u8; 65] {
+    let mut pkt = [0u8; 65];
+    pkt[0] = 0x5D;
+    pkt[1] = 0xB5;
+    pkt
+}
+
+/// Encode a Lenovo Legion 7 / 7s volatile RAM per-key RGB frame (`0x07 0xB2`, up to 46 keys).
+#[must_use]
+pub fn encode_legion7_per_key_frame(entries: &[(u16, [u8; 3])]) -> [u8; 192] {
+    let mut pkt = [0u8; 192];
+    pkt[0] = LEGION7_RAM_HOST_PREFIX[0];
+    pkt[1] = LEGION7_RAM_HOST_PREFIX[1];
+    let take = entries.len().min(46);
+    pkt[2] = take as u8;
+    for (i, &(key_id, [r, g, b])) in entries.iter().take(take).enumerate() {
+        let off = 4 + i * 4;
+        pkt[off] = (key_id & 0xFF) as u8;
+        pkt[off + 1] = r;
+        pkt[off + 2] = g;
+        pkt[off + 3] = b;
+    }
+    pkt
+}
+
+/// Encode a Lenovo Legion 7 / 7s firmware-lighting restore frame (`0x07 0xB1`).
+#[must_use]
+pub const fn encode_legion7_restore_firmware() -> [u8; 192] {
+    let mut pkt = [0u8; 192];
+    pkt[0] = LEGION7_RESTORE_FW_PREFIX[0];
+    pkt[1] = LEGION7_RESTORE_FW_PREFIX[1];
+    pkt
+}
+
+/// Encode Royal Kludge / Sinowealth (`0x258A`) Feature Report `0x0A` multi-packet RAM per-key RGB.
+#[must_use]
+pub fn encode_rk_per_key_rgb_packets(pixels: &[[u8; 3]]) -> Vec<[u8; 65]> {
+    let total_pkts = pixels.len().div_ceil(20).max(1) as u8;
+    let mut out = Vec::with_capacity(usize::from(total_pkts));
+    for (idx, chunk) in pixels.chunks(20).enumerate() {
+        let mut pkt = [0u8; 65];
+        pkt[0] = 0x0A;
+        pkt[1] = total_pkts;
+        pkt[2] = (idx as u8).saturating_add(1);
+        pkt[3] = 0x01; // Direct RAM mode
+        for (i, &[r, g, b]) in chunk.iter().enumerate() {
+            let off = 5 + i * 3;
+            pkt[off] = r;
+            pkt[off + 1] = g;
+            pkt[off + 2] = b;
+        }
+        out.push(pkt);
+    }
+    out
+}
+
+/// Recognized OEM / budget Amazon keyboard RGB controller family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OemRgbFamily {
+    AlienFxElc,
+    LenovoLegion4Zone,
+    LenovoLegion7,
+    EvisionPerKey,
+    HyperXAlloy,
+    AsusAura,
+    RoyalKludge,
+}
+
+/// Classify a `(vid, pid)` pair into an OEM/budget keyboard RGB family if known.
+#[must_use]
+pub const fn classify_oem_rgb(vid: u16, pid: u16) -> Option<OemRgbFamily> {
+    if is_alienfx_elc(vid, pid) {
+        return Some(OemRgbFamily::AlienFxElc);
+    }
+    if vid == VID_ITE_LEGION {
+        return match pid {
+            PID_LEGION_4ZONE => Some(OemRgbFamily::LenovoLegion4Zone),
+            PID_LEGION_7 | PID_LEGION_7S => Some(OemRgbFamily::LenovoLegion7),
+            _ => None,
+        };
+    }
+    if vid == VID_KINGSTON_HYPERX && matches!(pid, 0x16E5 | 0x16E6 | 0x16F8 | 0x171F) {
+        return Some(OemRgbFamily::HyperXAlloy);
+    }
+    if matches!(vid, VID_EVISION | VID_SONIX_EVISION)
+        && matches!(pid, 0x5004 | 0x5104 | 0x652F | 0x760B | 0x8008)
+    {
+        return Some(OemRgbFamily::EvisionPerKey);
+    }
+    if vid == VID_SINOWEALTH_RK && matches!(pid, 0x0049 | 0x0055 | 0x006A | 0x0075 | 0x00A1) {
+        return Some(OemRgbFamily::RoyalKludge);
+    }
+    None
+}
+
+/// Unified policy-gated [`crate::facet::CapabilityBackend`] for OEM & budget Amazon keyboard RGB.
+pub struct OemKeyboardRgbBackend {
+    pub name: Option<String>,
+    pub vid: u16,
+    pub family: OemRgbFamily,
+    transport: Box<dyn crate::transport::Transport>,
+}
+
+impl OemKeyboardRgbBackend {
+    #[must_use]
+    pub fn new(
+        name: Option<String>,
+        vid: u16,
+        family: OemRgbFamily,
+        transport: Box<dyn crate::transport::Transport>,
+    ) -> Self {
+        Self {
+            name,
+            vid,
+            family,
+            transport,
+        }
+    }
+
+    /// Push a volatile RAM-only RGB frame (policy-gated by `enforce_lighting(self.vid)`).
+    pub fn push_rgb_frame(&self, pixels: &[[u8; 3]]) -> anyhow::Result<()> {
+        self.push_rgb_inner(pixels, false)
+    }
+
+    /// Explicit `[0, 0, 0]` blackout (allowed even when workplace policy revokes lighting;
+    /// still enforces VID allowlist).
+    pub fn blackout(&self) -> anyhow::Result<()> {
+        self.push_rgb_inner(&[[0, 0, 0]], true)
+    }
+
+    fn push_rgb_inner(&self, pixels: &[[u8; 3]], is_explicit_blackout: bool) -> anyhow::Result<()> {
+        let policy = crate::ambient_workplace::active_workplace_policy_arc();
+        let check = if is_explicit_blackout {
+            policy.enforce_vid(self.vid)
+        } else {
+            policy.enforce_lighting(self.vid)
+        };
+        if let Err(denial) = check {
+            anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
+        }
+        let mean = crate::universal_bridge::mean_rgb(pixels);
+        match self.family {
+            OemRgbFamily::AlienFxElc => {
+                if let Some(tx) = encode_alienfx_elc_transaction(0, mean[0], mean[1], mean[2]) {
+                    for pkt in &tx {
+                        self.transport.write_output(pkt)?;
+                    }
+                }
+            }
+            OemRgbFamily::LenovoLegion4Zone => {
+                let z = (mean[0], mean[1], mean[2]);
+                let pkt = encode_legion_4zone_static([z, z, z, z], 2);
+                self.transport.set_feature(&pkt)?;
+            }
+            OemRgbFamily::LenovoLegion7 => {
+                let entries: Vec<(u16, [u8; 3])> = pixels
+                    .iter()
+                    .take(46)
+                    .enumerate()
+                    .map(|(i, &rgb)| (i as u16, rgb))
+                    .collect();
+                let pkt = encode_legion7_per_key_frame(&entries);
+                self.transport.set_feature(&pkt)?;
+            }
+            OemRgbFamily::EvisionPerKey => {
+                for pkt in encode_evision_per_key_frames(pixels) {
+                    self.transport.write_output(&pkt)?;
+                }
+            }
+            OemRgbFamily::HyperXAlloy => {
+                for pkt in encode_hyperx_alloy_direct_frames(pixels) {
+                    self.transport.write_output(&pkt)?;
+                }
+            }
+            OemRgbFamily::AsusAura => {
+                let pkt = encode_asus_aura_direct_rgb(0, mean);
+                self.transport.set_feature(&pkt)?;
+                let apply = encode_asus_aura_apply();
+                self.transport.set_feature(&apply)?;
+            }
+            OemRgbFamily::RoyalKludge => {
+                for pkt in encode_rk_per_key_rgb_packets(pixels) {
+                    self.transport.set_feature(&pkt)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl crate::facet::CapabilityBackend for OemKeyboardRgbBackend {
+    fn describe(&self) -> crate::facet::HardwareDescriptor {
+        let zones = match self.family {
+            OemRgbFamily::LenovoLegion4Zone => vec![crate::facet::ZoneGeometry::Linear { count: 4 }],
+            OemRgbFamily::AlienFxElc | OemRgbFamily::AsusAura => {
+                vec![crate::facet::ZoneGeometry::Single]
+            }
+            _ => vec![crate::facet::ZoneGeometry::Matrix { rows: 6, cols: 18 }],
+        };
+        crate::facet::HardwareDescriptor {
+            dialect: "oem-keyboard-rgb",
+            name: self.name.clone(),
+            capabilities: vec!["lighting-rgb", "ram-only"],
+            zones,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

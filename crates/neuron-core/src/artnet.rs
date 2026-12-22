@@ -166,6 +166,7 @@ impl ArtNetBackend {
         if !is_explicit_blackout && !policy.allow_lighting {
             anyhow::bail!("workplace policy denied Art-Net lighting write");
         }
+        crate::ambient_workplace::validate_lan_socket_addr(self.addr)?;
         if pixels.is_empty() {
             return Ok(0);
         }

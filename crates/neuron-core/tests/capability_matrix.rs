@@ -101,6 +101,7 @@ const fn matrix_protocol_for_hint(hint: DescriptorProbeHint) -> &'static str {
         DescriptorProbeHint::TaikoDrum => "taiko_drum",
         DescriptorProbeHint::UsbScale => "usb_scale",
         DescriptorProbeHint::PcSensorFootSwitch => "pcsensor_footswitch",
+        DescriptorProbeHint::OemRgb => "oem_rgb",
         DescriptorProbeHint::GenericHid => "generic_hid",
     }
 }
@@ -155,6 +156,7 @@ const ALL_DESCRIPTOR_HINTS: &[DescriptorProbeHint] = &[
     DescriptorProbeHint::TaikoDrum,
     DescriptorProbeHint::UsbScale,
     DescriptorProbeHint::PcSensorFootSwitch,
+    DescriptorProbeHint::OemRgb,
     DescriptorProbeHint::GenericHid,
 ];
 
@@ -210,7 +212,7 @@ const CAPABILITY_MATRIX: &[CapabilityEvidenceRow] = &[
     CapabilityEvidenceRow { protocol: "ddcci", tier: EvidenceTier::BackendRouted, router_hint: false, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "semantic_display", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "ambient_lan_rgb", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
-    CapabilityEvidenceRow { protocol: "oem_rgb", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
+    CapabilityEvidenceRow { protocol: "oem_rgb", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "fringe_corp_input", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "sim_telemetry", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "visca", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },

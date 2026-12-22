@@ -79,6 +79,8 @@ pub fn is_saturated_red_flash(prev: [u8; 3], next: [u8; 3]) -> bool {
 #[derive(Debug, Default, Clone)]
 pub struct AccessibilityLightingGuard {
     prev_mean: Option<[u8; 3]>,
+    prev_even_mean: Option<[u8; 3]>,
+    prev_odd_mean: Option<[u8; 3]>,
     anchor_mean: Option<[u8; 3]>,
     anchor_ms: u64,
     limiter: FlashRateLimiter,
@@ -106,6 +108,32 @@ impl AccessibilityLightingGuard {
             }
         }
         let next = crate::universal_bridge::mean_rgb(pixels);
+        // Zero-alloc even/odd spatial partition means catch checkerboard / half-strip strobes
+        // whose global mean stays constant while individual zones strobe at high Hz.
+        let (next_even, next_odd) = {
+            let (mut er, mut eg, mut eb, mut ec) = (0u64, 0u64, 0u64, 0u64);
+            let (mut or, mut og, mut ob, mut oc) = (0u64, 0u64, 0u64, 0u64);
+            for (i, &[r, g, b]) in pixels.iter().enumerate() {
+                if i % 2 == 0 {
+                    er += u64::from(r);
+                    eg += u64::from(g);
+                    eb += u64::from(b);
+                    ec += 1;
+                } else {
+                    or += u64::from(r);
+                    og += u64::from(g);
+                    ob += u64::from(b);
+                    oc += 1;
+                }
+            }
+            let avg = |r: u64, g: u64, b: u64, c: u64| match (r.checked_div(c), g.checked_div(c), b.checked_div(c)) {
+                (Some(rr), Some(gg), Some(bb)) => [rr as u8, gg as u8, bb as u8],
+                _ => next,
+            };
+            let even = avg(er, eg, eb, ec);
+            let odd = avg(or, og, ob, oc);
+            (even, odd)
+        };
         if let Some(prev) = self.prev_mean {
             if now_ms >= self.anchor_ms && now_ms - self.anchor_ms >= 1000 {
                 self.anchor_mean = Some(prev);
@@ -117,7 +145,11 @@ impl AccessibilityLightingGuard {
                     .max(a[1].abs_diff(b[1]))
                     .max(a[2].abs_diff(b[2]))
             };
-            let lum_delta = delta(prev, next).max(delta(anchor, next));
+            let spatial_delta = self
+                .prev_even_mean
+                .map_or(0, |pe| delta(pe, next_even))
+                .max(self.prev_odd_mean.map_or(0, |po| delta(po, next_odd)));
+            let lum_delta = delta(prev, next).max(delta(anchor, next)).max(spatial_delta);
             let red_hazard = is_saturated_red_flash(prev, next)
                 || is_saturated_red_flash(anchor, next);
             let is_flash = lum_delta >= 32 || red_hazard;
@@ -138,6 +170,8 @@ impl AccessibilityLightingGuard {
             self.anchor_ms = now_ms;
         }
         self.prev_mean = Some(next);
+        self.prev_even_mean = Some(next_even);
+        self.prev_odd_mean = Some(next_odd);
     }
 }
 

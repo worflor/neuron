@@ -1126,3 +1126,135 @@ fn dualsense_input_and_protocol_hardening_regressions() {
     assert!(encode_channel_led_checked(8, McuChannelButton::Mute, McuLedState::Solid).is_none());
     assert!(encode_channel_led_checked(7, McuChannelButton::Mute, McuLedState::Solid).is_some());
 }
+
+
+#[test]
+fn amazon_keyboard_rgb_protocols_and_redteam_regressions() {
+    use neuron::ambient_workplace::AccessibilityPrefs;
+    use neuron::ble_hid::{is_known_wireless_dongle, PhysicalUnitResolver, TransportLink, TransportLinkKind};
+    use neuron::budget_peripherals::{
+        build_bragi_rgb_packets, build_bragi_set_mode, build_steelseries_apex_per_key_packet,
+        build_steelseries_zone_rgb_packet,
+    };
+    use neuron::facet::ZoneGeometry;
+    use neuron::hall_effect::{
+        encode_wooting_direct_matrix_packets, encode_wooting_reset_all_rgb,
+        encode_wooting_single_key_rgb, rgb888_to_rgb565,
+    };
+    use neuron::oem_rgb::{
+        classify_oem_rgb, encode_asus_aura_apply, encode_asus_aura_direct_rgb,
+        encode_evision_per_key_frames, encode_hyperx_alloy_direct_frames,
+        encode_legion7_per_key_frame, encode_legion7_restore_firmware,
+        encode_rk_per_key_rgb_packets, OemRgbFamily, VID_EVISION, VID_KINGSTON_HYPERX,
+        VID_SINOWEALTH_RK,
+    };
+    use neuron::open_desk::AccessibilityLightingGuard;
+    use neuron::zone_resample::{resample_canvas_to_zone, ResamplePlan};
+
+    // 1. Wooting RGB565 + single-key + 4x65B direct matrix + reset-all
+    assert_eq!(rgb888_to_rgb565(255, 0, 0), 0xF800);
+    assert_eq!(rgb888_to_rgb565(0, 255, 0), 0x07E0);
+    assert_eq!(rgb888_to_rgb565(0, 0, 255), 0x001F);
+    let w_single = encode_wooting_single_key_rgb(1, 2, [255, 0, 0]);
+    assert_eq!(&w_single[..6], &[0x00, 0xD0, 0xDA, 0x1E, 1, 2]);
+    assert_eq!(encode_wooting_reset_all_rgb()[3], 0x1F);
+    let w_mat = encode_wooting_direct_matrix_packets(&[[255, 0, 0]; 126]);
+    assert_eq!(&w_mat[0][1..4], &[0xD0, 0xDA, 0x0B]);
+
+    // 2. Corsair Bragi & SteelSeries Apex/Prism direct RGB
+    assert_eq!(build_bragi_set_mode(true)[4], 0x02);
+    assert_eq!(build_bragi_set_mode(false)[4], 0x01);
+    let bragi_pkts = build_bragi_rgb_packets(&[[10, 20, 30]; 30]);
+    assert_eq!(bragi_pkts.len(), 2); // 90B -> 56B in p0 + 34B in p1
+    assert_eq!(bragi_pkts[0][1], 0x06);
+    assert_eq!(bragi_pkts[1][1], 0x07);
+    let ss_pk = build_steelseries_apex_per_key_packet(&[(4, [255, 128, 0])]);
+    assert_eq!(&ss_pk[1..7], &[0x21, 1, 4, 255, 128, 0]);
+    let ss_z = build_steelseries_zone_rgb_packet(2, [0, 255, 64]);
+    assert_eq!(&ss_z[1..6], &[0x22, 2, 0, 255, 64]);
+
+    // 3. EVision/Redragon, HyperX Alloy, ASUS Aura, Legion 7, Royal Kludge
+    assert_eq!(classify_oem_rgb(VID_EVISION, 0x5004), Some(OemRgbFamily::EvisionPerKey));
+    assert_eq!(classify_oem_rgb(VID_KINGSTON_HYPERX, 0x16E5), Some(OemRgbFamily::HyperXAlloy));
+    assert_eq!(classify_oem_rgb(VID_SINOWEALTH_RK, 0x0049), Some(OemRgbFamily::RoyalKludge));
+    let ev = encode_evision_per_key_frames(&[[1, 2, 3]; 20]);
+    assert_eq!(ev.len(), 2);
+    assert_eq!(ev[0][0], 0x04);
+    assert_eq!(ev[0][3], 0x11);
+    let hx = encode_hyperx_alloy_direct_frames(&[[255, 0, 0]; 84]);
+    assert_eq!(&hx[0][1..3], &[0x04, 0xF2]);
+    assert_eq!(&hx[1][1..4], &[255, 0, 0]);
+    assert_eq!(&encode_asus_aura_direct_rgb(0, [10, 20, 30])[..7], &[0x5D, 0xB3, 0, 0, 10, 20, 30]);
+    assert_eq!(&encode_asus_aura_apply()[..2], &[0x5D, 0xB5]);
+    let l7 = encode_legion7_per_key_frame(&[(7, [1, 2, 3])]);
+    assert_eq!(&l7[..3], &[0x07, 0xB2, 1]);
+    assert_eq!(&encode_legion7_restore_firmware()[..2], &[0x07, 0xB1]);
+    let rk = encode_rk_per_key_rgb_packets(&[[9, 8, 7]; 25]);
+    assert_eq!(rk.len(), 2);
+    assert_eq!(&rk[0][..4], &[0x0A, 2, 1, 0x01]);
+
+    // 4. Spatial3D vertical bar (bounds_um.0 == 0) no longer drops to empty
+    let geom = ZoneGeometry::Spatial3D {
+        positions_um: vec![(0, 0, 0), (0, 50_000, 0), (0, 100_000, 0)],
+        bounds_um: (0, 100_000, 0),
+    };
+    let canvas = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
+    let out = resample_canvas_to_zone(&canvas, 2, 2, &geom);
+    assert_eq!(out.len(), 3);
+    let plan = ResamplePlan::compile(2, 2, &geom);
+    let mut plan_out = Vec::new();
+    plan.apply(&canvas, &mut plan_out);
+    assert_eq!(plan_out.len(), 3);
+
+    // 5. Spatial checkerboard strobe with constant global mean is caught by AccessibilityLightingGuard
+    let mut guard = AccessibilityLightingGuard::default();
+    let prefs = AccessibilityPrefs::default();
+    let mut blocked_count = 0usize;
+    for step in 0..10u64 {
+        let mut frame = if step % 2 == 0 {
+            vec![[255, 255, 255], [0, 0, 0], [255, 255, 255], [0, 0, 0]]
+        } else {
+            vec![[0, 0, 0], [255, 255, 255], [0, 0, 0], [255, 255, 255]]
+        };
+        guard.filter_frame(&mut frame, prefs, step * 50);
+        if step > 0 && frame[0] == frame[1] {
+            blocked_count += 1;
+        }
+    }
+    assert!(blocked_count >= 3, "spatial checkerboard strobe must be throttled, blocked={blocked_count}");
+
+    // 6. Placeholder serial denylist & non-Logitech 2.4 GHz dongle classification
+    for placeholder in ["SN0001", "Keychron", "20240101"] {
+        let links = vec![
+            TransportLink {
+                kind: TransportLinkKind::WiredUsb,
+                os_unit_key: "usb:1-1".into(),
+                vid: 0x3434,
+                pid: 0x0101,
+                serial: Some(placeholder.into()),
+                bt_mac: None,
+                pnp_id: None,
+                os_battery: None,
+            },
+            TransportLink {
+                kind: TransportLinkKind::WiredUsb,
+                os_unit_key: "usb:1-2".into(),
+                vid: 0x3434,
+                pid: 0x0101,
+                serial: Some(placeholder.into()),
+                bt_mac: None,
+                pnp_id: None,
+                os_battery: None,
+            },
+        ];
+        assert_eq!(
+            PhysicalUnitResolver::resolve(&links).len(),
+            2,
+            "placeholder serial '{placeholder}' must not merge two distinct keyboards"
+        );
+    }
+    assert!(is_known_wireless_dongle(0x1532, 0x00B3));
+    assert!(is_known_wireless_dongle(0x1B1C, 0x1B7A));
+    assert!(is_known_wireless_dongle(0x3434, 0xD030));
+    assert!(!is_known_wireless_dongle(0x1532, 0x0266));
+}

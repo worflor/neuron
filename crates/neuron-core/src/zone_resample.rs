@@ -139,15 +139,35 @@ pub fn resample_canvas_to_zone_into(
             positions_um,
             bounds_um,
         } => {
-            if bounds_um.0 <= 0 || bounds_um.1 <= 0 || positions_um.len() > MAX_RESAMPLE_PIXELS {
+            if positions_um.is_empty()
+                || positions_um.len() > MAX_RESAMPLE_PIXELS
+                || bounds_um.0 < 0
+                || bounds_um.1 < 0
+                || bounds_um.2 < 0
+                || (bounds_um.0 == 0 && bounds_um.1 == 0 && bounds_um.2 == 0)
+            {
                 return;
             }
-            let bx = f64::from(bounds_um.0);
-            let by = f64::from(bounds_um.1);
-            out.reserve(positions_um.len());
-            for &(x, y, _z) in positions_um {
-                let u = (f64::from(x) / bx).clamp(0.0, 1.0) as f32;
-                let v = (f64::from(y) / by).clamp(0.0, 1.0) as f32;
+            let (bx, by, bz) = (f64::from(bounds_um.0), f64::from(bounds_um.1), f64::from(bounds_um.2));
+            let n = positions_um.len();
+            out.reserve(n);
+            for (idx, &(x, y, z)) in positions_um.iter().enumerate() {
+                let u = if bx > 0.0 {
+                    (f64::from(x) / bx).clamp(0.0, 1.0)
+                } else if bz > 0.0 {
+                    (f64::from(z) / bz).clamp(0.0, 1.0)
+                } else if n > 1 {
+                    idx as f64 / (n - 1) as f64
+                } else {
+                    0.5
+                } as f32;
+                let v = if by > 0.0 {
+                    (f64::from(y) / by).clamp(0.0, 1.0)
+                } else if bz > 0.0 && bx > 0.0 {
+                    (f64::from(z) / bz).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                } as f32;
                 out.push(sample_bilinear(src, src_rows, src_cols, u, v));
             }
         }
@@ -261,16 +281,37 @@ impl ResamplePlan {
                 Self::Bilinear { expected, taps }
             }
             ZoneGeometry::Spatial3D { positions_um, bounds_um } => {
-                if bounds_um.0 <= 0 || bounds_um.1 <= 0 || positions_um.len() > MAX_RESAMPLE_PIXELS {
+                if positions_um.is_empty()
+                    || positions_um.len() > MAX_RESAMPLE_PIXELS
+                    || bounds_um.0 < 0
+                    || bounds_um.1 < 0
+                    || bounds_um.2 < 0
+                    || (bounds_um.0 == 0 && bounds_um.1 == 0 && bounds_um.2 == 0)
+                {
                     return Self::Empty;
                 }
-                let bx = f64::from(bounds_um.0);
-                let by = f64::from(bounds_um.1);
+                let (bx, by, bz) = (f64::from(bounds_um.0), f64::from(bounds_um.1), f64::from(bounds_um.2));
+                let n = positions_um.len();
                 let taps = positions_um
                     .iter()
-                    .map(|&(x, y, _z)| {
-                        let u = (f64::from(x) / bx).clamp(0.0, 1.0);
-                        let v = (f64::from(y) / by).clamp(0.0, 1.0);
+                    .enumerate()
+                    .map(|(idx, &(x, y, z))| {
+                        let u = if bx > 0.0 {
+                            (f64::from(x) / bx).clamp(0.0, 1.0)
+                        } else if bz > 0.0 {
+                            (f64::from(z) / bz).clamp(0.0, 1.0)
+                        } else if n > 1 {
+                            idx as f64 / (n - 1) as f64
+                        } else {
+                            0.5
+                        };
+                        let v = if by > 0.0 {
+                            (f64::from(y) / by).clamp(0.0, 1.0)
+                        } else if bz > 0.0 && bx > 0.0 {
+                            (f64::from(z) / bz).clamp(0.0, 1.0)
+                        } else {
+                            0.5
+                        };
                         Self::make_tap(src_rows, src_cols, u, v)
                     })
                     .collect();

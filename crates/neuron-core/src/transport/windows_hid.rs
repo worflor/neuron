@@ -1254,9 +1254,17 @@ unsafe fn probe_report_map(
                     let mask = if size == 32 { u32::MAX } else { (1u32 << size) - 1 };
                     let unit_exponent = decode_unit_exponent(v.UnitsExp);
                     let logical_min = i64::from(v.LogicalMin);
-                    let logical_max = i64::from(v.LogicalMax);
+                    let logical_max = if v.LogicalMin >= 0 && v.LogicalMax < 0 {
+                        i64::from(v.LogicalMax as u32)
+                    } else {
+                        i64::from(v.LogicalMax)
+                    };
                     let physical_min = i64::from(v.PhysicalMin);
-                    let physical_max = i64::from(v.PhysicalMax);
+                    let physical_max = if v.PhysicalMin >= 0 && v.PhysicalMax < 0 {
+                        i64::from(v.PhysicalMax as u32)
+                    } else {
+                        i64::from(v.PhysicalMax)
+                    };
                     let place_val = |data_index: u16| -> Option<u32> {
                         let (bit, width) = span(id, &|buf, ones| {
                             let mut d = HIDP_DATA {
@@ -1706,7 +1714,7 @@ pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
                     .is_some_and(is_windows_bluetooth_hid_path);
             let kind = if is_bt {
                 TransportLinkKind::Bluetooth
-            } else if info.vid == crate::hidpp::HIDPP_VID && crate::hidpp::is_receiver_pid(info.pid) {
+            } else if crate::ble_hid::is_known_wireless_dongle(info.vid, info.pid) {
                 TransportLinkKind::ProprietaryDongle
             } else {
                 TransportLinkKind::WiredUsb

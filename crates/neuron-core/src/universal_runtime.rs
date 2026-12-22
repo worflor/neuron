@@ -71,6 +71,9 @@ impl AsyncElgatoSink {
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
                         if guard.stop {
+                            if let Some((rgb, true)) = guard.pending_rgb.take() {
+                                break (rgb, true);
+                            }
                             return;
                         }
                         if let Some(until) = backoff_until {

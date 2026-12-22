@@ -262,6 +262,9 @@ impl WledBackend {
                         self.addr,
                     );
                 }
+                if is_explicit_blackout {
+                    let _ = self.send_drgb_release(socket);
+                }
                 Ok(sent)
             }
         }

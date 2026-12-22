@@ -144,6 +144,8 @@ pub enum DescriptorProbeHint {
     UsbScale,
     /// PCsensor / RDing programmable USB foot switches (`0x0C45:0x7403`/`7404`, `0x413D:0x2107`, `0x1A86:0xE026`).
     PcSensorFootSwitch,
+    /// OEM / budget Amazon keyboard RGB controller (AlienFX, Legion, EVision/Redragon, HyperX Alloy, Royal Kludge).
+    OemRgb,
     /// Standard self-describing USB HID 1.11 / BLE HOGP peripheral.
     GenericHid,
 }
@@ -163,6 +165,7 @@ impl DescriptorProbeHint {
             Self::SteelSeries => 39,
             Self::CompxMouse => 39,
             Self::Ch57xMacroPad => 39,
+            Self::OemRgb => 38,
             Self::StreamDeck => 38,
             Self::DualSense => 36,
             Self::StatusBeacon => 34,
@@ -445,6 +448,12 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         && !hints.contains(&DescriptorProbeHint::Ch57xMacroPad)
     {
         hints.push(DescriptorProbeHint::Ch57xMacroPad);
+    }
+    if crate::oem_rgb::classify_oem_rgb(vid, pid).is_some()
+        && candidate.usage_page >= 0xFF00
+        && !hints.contains(&DescriptorProbeHint::OemRgb)
+    {
+        hints.push(DescriptorProbeHint::OemRgb);
     }
 
     if crate::budget_peripherals::is_compx_mouse_vid(vid)
@@ -1399,6 +1408,7 @@ impl UniversalDeviceRouter {
             | DescriptorProbeHint::CompxMouse
             | DescriptorProbeHint::CorsairBragi
             | DescriptorProbeHint::Ch57xMacroPad
+            | DescriptorProbeHint::OemRgb
             | DescriptorProbeHint::SteelSeries
             | DescriptorProbeHint::XKeys
             | DescriptorProbeHint::FlightPanel
@@ -1556,10 +1566,24 @@ impl UniversalDeviceRouter {
                             )));
                         }
                         DescriptorProbeHint::Ch57xMacroPad => {
-                            return Some(Box::new(crate::budget_peripherals::Ch57xMacroPadBackend::new(
+                            return Some(Box::new(crate::budget_peripherals::Ch57xMacroPadBackend::with_vid(
                                 candidate.name.clone(),
+                                candidate.link.vid,
                                 transport,
                             )));
+                        }
+                        DescriptorProbeHint::OemRgb => {
+                            if let Some(family) = crate::oem_rgb::classify_oem_rgb(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                            ) {
+                                return Some(Box::new(crate::oem_rgb::OemKeyboardRgbBackend::new(
+                                    candidate.name.clone(),
+                                    candidate.link.vid,
+                                    family,
+                                    transport,
+                                )));
+                            }
                         }
                         DescriptorProbeHint::SteelSeries => {
                             let wireless = candidate.link.kind != TransportLinkKind::WiredUsb;
