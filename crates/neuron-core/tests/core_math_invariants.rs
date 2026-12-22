@@ -1,0 +1,530 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+//! Property-based mathematical, algebraic, and state-machine invariant tests for the
+//! Universal Capability Spine core modules (`hid_schema`, `zone_resample`, `hall_effect`,
+//! `fringe_hid`, `ble_hid`, `router`, and `universal_runtime`).
+
+use neuron::ambient_workplace::{set_session_workplace_policy, WorkplacePolicy};
+use neuron::ble_hid::{PhysicalUnitResolver, TransportLink, TransportLinkKind};
+use neuron::engine::Engine;
+use neuron::facet::{BatteryInfo, SwitchTuning, ZoneGeometry};
+use neuron::fringe_hid::{
+    AmbientBand, HidSensorConfig, HidSensorEdge, HidSensorReading, HidSensorTracker,
+};
+use neuron::hall_effect::{AnalogKeySample, AnalogSwitchTracker};
+use neuron::router::{CandidateEndpoint, UniversalDeviceRouter};
+use neuron::transport::hid_schema::{
+    BitField, CompiledReportMap, HidEvent, HidStateTracker, ReportKind,
+};
+use neuron::universal_runtime::{DeskLightingSink, UniversalRuntime};
+use neuron::wled::{WledBackend, WledProtocol};
+use neuron::zone_resample::ResamplePlan;
+use proptest::prelude::*;
+use std::net::UdpSocket;
+use std::time::Duration;
+
+fn make_candidate(
+    kind: TransportLinkKind,
+    vid: u16,
+    pid: u16,
+    serial: Option<&str>,
+    bt_mac: Option<&str>,
+    os_unit_key: &str,
+    usage_page: u16,
+    usage: u16,
+    feature_len: u16,
+    os_battery: Option<u8>,
+) -> CandidateEndpoint {
+    CandidateEndpoint {
+        link: TransportLink {
+            kind,
+            vid,
+            pid,
+            serial: serial.map(str::to_string),
+            bt_mac: bt_mac.map(str::to_string),
+            pnp_id: None,
+            os_unit_key: os_unit_key.to_string(),
+            os_battery: os_battery.map(|percent| BatteryInfo {
+                percent,
+                charging: false,
+                voltage_mv: None,
+                source: "os-sysfs",
+            }),
+        },
+        name: Some(format!("dev-{os_unit_key}")),
+        usage_page,
+        usage,
+        feature_len,
+        output_len: 0,
+        input_len: 64,
+        report_map: None,
+    }
+}
+
+struct SessionPolicyResetGuard;
+impl Drop for SessionPolicyResetGuard {
+    fn drop(&mut self) {
+        set_session_workplace_policy(WorkplacePolicy::default());
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// Arbitrary hostile HID descriptors never panic `CompiledReportMap::from_descriptor`, and
+    /// every compiled field produces finite normalized/physical values across the full `i32` domain.
+    #[test]
+    fn hid_schema_arbitrary_descriptors_never_panic_and_stay_finite(
+        raw_desc in prop::collection::vec(any::<u8>(), 0..=256),
+        sample_val in any::<i32>(),
+    ) {
+        let map = CompiledReportMap::from_descriptor(&raw_desc);
+        for field in map.iter_input_fields() {
+            prop_assert!(field.bit_size <= 32);
+            let norm = field.normalize(sample_val);
+            prop_assert!(norm.is_finite());
+            prop_assert!((-1.0..=1.0).contains(&norm));
+            if let Some(phys) = field.to_physical(sample_val) {
+                prop_assert!(phys.is_finite());
+            }
+        }
+    }
+
+    /// `BitField::normalize` and `to_physical` handle extreme `i64::MIN..=i64::MAX` bounds
+    /// without signed-subtraction overflow.
+    #[test]
+    fn hid_schema_bitfield_full_i64_span_is_overflow_free(
+        raw in any::<i32>(),
+    ) {
+        let f = BitField {
+            report_id: 0,
+            kind: ReportKind::Input,
+            usage_page: 0x01,
+            usage: 0x30,
+            bit_offset: 0,
+            bit_size: 32,
+            logical_min: i64::MIN,
+            logical_max: i64::MAX,
+            physical_min: i64::MIN,
+            physical_max: i64::MAX,
+            unit_exponent: 0,
+            unit: 0,
+            constant: false,
+            variable: true,
+            relative: false,
+            null_state: false,
+            signed: true,
+            collection_type: 0x01,
+            top_usage: (0x01, 0x05),
+            parent_usage: (0x01, 0x05),
+        };
+        let n = f.normalize(raw);
+        prop_assert!(n.is_finite());
+        prop_assert!((-1.0..=1.0).contains(&n));
+        if let Some(p) = f.to_physical(raw) {
+            prop_assert!(p.is_finite());
+        }
+    }
+
+    /// Q8 `ResamplePlan` strictly conserves constant color fields (`f(c, ..., c) == c`) with
+    /// zero LSB drift across `Single`, `Linear`, `Matrix`, and `Spatial3D` geometries.
+    #[test]
+    fn zone_resample_conserves_constant_fields_exactly(
+        src_rows in 1usize..=8,
+        src_cols in 1usize..=16,
+        dst_rows in 1u16..=6,
+        dst_cols in 1u16..=12,
+        r in any::<u8>(),
+        g in any::<u8>(),
+        b in any::<u8>(),
+    ) {
+        let color = [r, g, b];
+        let src = vec![color; src_rows * src_cols];
+        let mut out = Vec::new();
+
+        for geom in [
+            ZoneGeometry::Single,
+            ZoneGeometry::Linear { count: dst_cols },
+            ZoneGeometry::Matrix { rows: dst_rows, cols: dst_cols },
+            ZoneGeometry::Spatial3D {
+                bounds_um: (1_000_000, 1_000_000, 1_000),
+                positions_um: vec![(0, 0, 0), (500_000, 500_000, 0), (1_000_000, 1_000_000, 0)],
+            },
+        ] {
+            let plan = ResamplePlan::compile(src_rows, src_cols, &geom);
+            plan.apply(&src, &mut out);
+            prop_assert!(!out.is_empty());
+            for px in &out {
+                prop_assert_eq!(*px, color);
+            }
+        }
+    }
+
+    /// Once Rapid Trigger releases a key (`ReleasedRtArmed`), monotonically lifting the key
+    /// further toward rest must NEVER emit a spurious re-press, even while `travel_um >= act_um`.
+    #[test]
+    fn rapid_trigger_monotonic_lift_never_spurious_represses(
+        act_um in 400u16..=2800,
+        rtp in 100u16..=600,
+        rtr in 100u16..=600,
+        steps in prop::collection::vec(1u16..=300, 3..=25),
+    ) {
+        let tuning = SwitchTuning {
+            actuation_um: Some(act_um),
+            rapid_trigger_press_um: Some(rtp),
+            rapid_trigger_release_um: Some(rtr),
+            socd: None,
+        };
+        let mut tracker = AnalogSwitchTracker::new(tuning);
+
+        // Press all the way to bottom-out (travel = 1.0 -> 4000 um).
+        let pressed = tracker.update(&[AnalogKeySample {
+            scancode: 0x04,
+            matrix_pos: None,
+            travel: 1.0,
+            firmware_actuated: None,
+        }]);
+        prop_assert_eq!(pressed.len(), 1);
+        prop_assert!(pressed[0].pressed);
+
+        // Lift monotonically by `steps`, tracking when RT release fires.
+        let mut travel_um: u16 = 4000;
+        let mut released_once = false;
+        for delta in steps {
+            travel_um = travel_um.saturating_sub(delta);
+            let edges = tracker.update(&[AnalogKeySample {
+                scancode: 0x04,
+                matrix_pos: None,
+                travel: f32::from(travel_um) / 4000.0,
+                firmware_actuated: None,
+            }]);
+            if released_once {
+                let any_press = edges.iter().any(|e| e.pressed);
+                prop_assert!(
+                    !any_press,
+                    "spurious re-press at travel_um={} (act_um={}, rtp={}, rtr={})",
+                    travel_um,
+                    act_um,
+                    rtp,
+                    rtr
+                );
+            } else if edges.iter().any(|e| !e.pressed) {
+                released_once = true;
+            }
+        }
+    }
+
+    /// `UniversalDeviceRouter::route` is strictly permutation-invariant over candidate order:
+    /// canonical keys, active links, fallback OS batteries, hints, and sibling ordering are
+    /// identical for any permutation of the input slice.
+    #[test]
+    fn router_is_permutation_invariant(
+        seed in any::<u64>(),
+    ) {
+        let base = vec![
+            make_candidate(
+                TransportLinkKind::WiredUsb,
+                0x1532,
+                0x02A0,
+                Some("UNIT-ALPHA"),
+                None,
+                "usb-if0",
+                0x0001,
+                0x0006,
+                0,
+                Some(88),
+            ),
+            make_candidate(
+                TransportLinkKind::WiredUsb,
+                0x1532,
+                0x02A0,
+                Some("UNIT-ALPHA"),
+                None,
+                "usb-if1",
+                0xFF00,
+                0x0001,
+                91,
+                None,
+            ),
+            make_candidate(
+                TransportLinkKind::WiredUsb,
+                0x1532,
+                0x02A0,
+                Some("UNIT-ALPHA"),
+                None,
+                "usb-if2",
+                0xFF01,
+                0x0002,
+                64,
+                Some(72),
+            ),
+            make_candidate(
+                TransportLinkKind::Bluetooth,
+                0x1532,
+                0x02A0,
+                Some("unit-alpha"),
+                Some("AA:BB:CC:DD:EE:FF"),
+                "bt-0",
+                0xFF00,
+                0x0001,
+                64,
+                Some(65),
+            ),
+            make_candidate(
+                TransportLinkKind::WiredUsb,
+                0x046D,
+                0xC548,
+                Some("UNIT-ALPHA"), // Same serial on a different vendor!
+                None,
+                "logi-if0",
+                0xFF00,
+                0x0001,
+                20,
+                None,
+            ),
+        ];
+
+        // Deterministic Fisher-Yates shuffle driven by `seed`.
+        let mut perm = base.clone();
+        let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        for i in (1..perm.len()).rev() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let j = (state as usize) % (i + 1);
+            perm.swap(i, j);
+        }
+
+        let r1 = UniversalDeviceRouter::route(&base, |_, _| None);
+        let r2 = UniversalDeviceRouter::route(&perm, |_, _| None);
+
+        prop_assert_eq!(r1.len(), r2.len());
+        // Cross-vendor serial collision MUST stay 2 separate devices!
+        prop_assert_eq!(r1.len(), 2);
+
+        for (d1, d2) in r1.iter().zip(r2.iter()) {
+            prop_assert_eq!(&d1.unit.canonical_key, &d2.unit.canonical_key);
+            prop_assert_eq!(&d1.unit.active_link.os_unit_key, &d2.unit.active_link.os_unit_key);
+            prop_assert_eq!(d1.unit.active_link.os_battery, d2.unit.active_link.os_battery);
+            prop_assert_eq!(&d1.hints, &d2.hints);
+            let s1: Vec<&str> = d1
+                .sibling_endpoints
+                .iter()
+                .map(|c| c.link.os_unit_key.as_str())
+                .collect();
+            let s2: Vec<&str> = d2
+                .sibling_endpoints
+                .iter()
+                .map(|c| c.link.os_unit_key.as_str())
+                .collect();
+            prop_assert_eq!(s1, s2);
+        }
+    }
+}
+
+#[test]
+fn hid_schema_deep_collection_nesting_preserves_enclosing_metadata() {
+    // Build a descriptor with 40 nested collections (exceeding MAX_COLLECTION_DEPTH = 32),
+    // then pop back to the outer Application collection (Usage Page 0x01, Usage 0x06) and emit a field.
+    let mut desc = vec![
+        0x05, 0x01, // Usage Page (Generic Desktop)
+        0x09, 0x06, // Usage (Keyboard)
+        0xA1, 0x01, // Collection (Application) — depth 1
+    ];
+    for _ in 0..38 {
+        desc.extend_from_slice(&[0x05, 0x09, 0x09, 0x01, 0xA1, 0x00]); // Nested Physical
+    }
+    for _ in 0..38 {
+        desc.push(0xC0); // End Collection
+    }
+    // Now back at depth 1 (Application: Generic Desktop / Keyboard).
+    desc.extend_from_slice(&[
+        0x05, 0x07, // Usage Page (Keyboard)
+        0x19, 0x04, // Usage Minimum (A)
+        0x29, 0x04, // Usage Maximum (A)
+        0x15, 0x00, // Logical Minimum (0)
+        0x25, 0x01, // Logical Maximum (1)
+        0x75, 0x01, // Report Size (1)
+        0x95, 0x01, // Report Count (1)
+        0x81, 0x02, // Input (Data, Var, Abs)
+        0xC0, // End Collection (Application)
+    ]);
+
+    let map = CompiledReportMap::from_descriptor(&desc);
+    let fields = map.input_fields_for(0);
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].top_usage, (0x01, 0x06));
+    assert_eq!(fields[0].parent_usage, (0x01, 0x06));
+}
+
+#[test]
+fn hid_state_tracker_truncated_array_and_drain_releases_are_sound() {
+    // 1 variable button + 2-slot keyboard array (3 bytes total).
+    let desc: &[u8] = &[
+        0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, //
+        0x05, 0x09, 0x19, 0x01, 0x29, 0x01, 0x15, 0x00, 0x25, 0x01, 0x75, 0x08, 0x95, 0x01, 0x81,
+        0x02, // 1-byte variable button (page 0x09, usage 1)
+        0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x15, 0x00, 0x25, 0x65, 0x75, 0x08, 0x95, 0x02, 0x81,
+        0x00, // 2-byte array (page 0x07)
+        0xC0,
+    ];
+    let map = CompiledReportMap::from_descriptor(desc);
+    let mut tracker = HidStateTracker::new();
+
+    // Full report: button 1 pressed, keys 0x04 and 0x05 pressed.
+    let ev1 = tracker.process_report(&map, &[0x01, 0x04, 0x05]);
+    assert!(ev1.contains(&HidEvent::Button {
+        page: 0x09,
+        usage: 1,
+        pressed: true
+    }));
+    assert!(ev1.contains(&HidEvent::Button {
+        page: 0x07,
+        usage: 0x04,
+        pressed: true
+    }));
+    assert!(ev1.contains(&HidEvent::Button {
+        page: 0x07,
+        usage: 0x05,
+        pressed: true
+    }));
+
+    // Truncated report missing the 2nd array byte: MUST NOT release key 0x05!
+    let ev2 = tracker.process_report(&map, &[0x01, 0x04]);
+    assert!(
+        !ev2.contains(&HidEvent::Button {
+            page: 0x07,
+            usage: 0x05,
+            pressed: false
+        }),
+        "truncated report spuriously released held array key: {ev2:?}"
+    );
+
+    // Disconnect drain_releases MUST release button 1 and both keys 0x04 & 0x05.
+    let mut releases = Vec::new();
+    tracker.drain_releases(&map, &mut releases);
+    assert!(releases.contains(&HidEvent::Button {
+        page: 0x09,
+        usage: 1,
+        pressed: false
+    }));
+    assert!(releases.contains(&HidEvent::Button {
+        page: 0x07,
+        usage: 0x04,
+        pressed: false
+    }));
+    assert!(releases.contains(&HidEvent::Button {
+        page: 0x07,
+        usage: 0x05,
+        pressed: false
+    }));
+
+    // Second drain_releases is idempotent (emits nothing).
+    let mut second = Vec::new();
+    tracker.drain_releases(&map, &mut second);
+    assert!(second.is_empty());
+}
+
+#[test]
+fn zone_resample_extreme_dimensions_never_overflow_or_panic() {
+    for (rows, cols) in [
+        (0usize, 10usize),
+        (10, 0),
+        (16_777_217, 1),
+        (1, 16_777_217),
+        (65_536, 65_537),
+        (usize::MAX, 2),
+    ] {
+        let plan = ResamplePlan::compile(rows, cols, &ZoneGeometry::Matrix { rows: 2, cols: 2 });
+        let mut out = Vec::new();
+        plan.apply(&[], &mut out);
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
+fn hid_sensor_constant_zero_lux_with_zero_threshold_is_stable() {
+    let mut tracker = HidSensorTracker::new(HidSensorConfig {
+        dark_lux: 0.0,
+        bright_lux: 100.0,
+        hysteresis_lux: 0.0,
+    });
+    assert_eq!(
+        tracker.update(HidSensorReading::IlluminanceLux(0.0)),
+        Some(HidSensorEdge::AmbientBand(AmbientBand::Dark))
+    );
+    // Repeated 0.0 lux samples must never oscillate or emit duplicate edges.
+    for _ in 0..10 {
+        assert_eq!(tracker.update(HidSensorReading::IlluminanceLux(0.0)), None);
+    }
+}
+
+#[test]
+fn cross_vendor_serial_collision_stays_separated_in_resolver() {
+    let links = vec![
+        TransportLink {
+            kind: TransportLinkKind::WiredUsb,
+            vid: 0x1532,
+            pid: 0x0084,
+            serial: Some("0001".into()),
+            bt_mac: None,
+            pnp_id: None,
+            os_unit_key: "razer-0".into(),
+            os_battery: None,
+        },
+        TransportLink {
+            kind: TransportLinkKind::WiredUsb,
+            vid: 0x046D,
+            pid: 0xC548,
+            serial: Some("0001".into()),
+            bt_mac: None,
+            pnp_id: None,
+            os_unit_key: "logi-0".into(),
+            os_battery: None,
+        },
+    ];
+    let units = PhysicalUnitResolver::resolve(&links);
+    assert_eq!(units.len(), 2);
+    let keys: Vec<&str> = units.iter().map(|u| u.canonical_key.as_str()).collect();
+    assert_eq!(keys, vec!["serial:046d:0001", "serial:1532:0001"]);
+}
+
+#[test]
+fn explicit_blackout_succeeds_even_when_workplace_policy_revokes_lighting() {
+    let rx = UdpSocket::bind("127.0.0.1:0").expect("bind loopback receiver");
+    rx.set_read_timeout(Some(Duration::from_millis(250)))
+        .expect("set read timeout");
+    let addr = rx.local_addr().expect("local addr");
+    let tx = UdpSocket::bind("127.0.0.1:0").expect("bind loopback sender");
+    let backend = WledBackend::new(
+        "test-wled",
+        addr,
+        ZoneGeometry::Linear { count: 3 },
+        WledProtocol::Drgb { timeout_secs: 2 },
+    );
+
+    let mut runtime = UniversalRuntime::new(Engine::new(Vec::new()));
+    runtime.add_sink(DeskLightingSink::Wled {
+        backend,
+        socket: tx,
+    });
+
+    // Revoke lighting policy: normal pushes MUST fail, but explicit blackout MUST still send [0,0,0].
+    let _guard = SessionPolicyResetGuard;
+    let mut denied_policy = WorkplacePolicy::default();
+    denied_policy.allow_lighting = false;
+    set_session_workplace_policy(denied_policy);
+
+    let report = runtime.blackout_all_sinks_with_budget(Duration::from_secs(1), false);
+    assert_eq!(report.confirmed, 1);
+    assert!(report.failed.is_empty());
+
+    let mut buf = [0u8; 64];
+    let n = rx.recv(&mut buf).expect("receive DRGB blackout frame");
+    // DRGB header is [0x02, timeout], followed by 3 * [0, 0, 0].
+    assert_eq!(n, 2 + 9);
+    assert_eq!(buf[0], 0x02);
+    assert_eq!(&buf[2..11], &[0u8; 9]);
+}

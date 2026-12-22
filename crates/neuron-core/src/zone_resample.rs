@@ -218,7 +218,12 @@ impl ResamplePlan {
         let Some(expected) = src_rows.checked_mul(src_cols) else {
             return Self::Empty;
         };
-        if expected == 0 {
+        const MAX_Q8_AXIS: usize = (u32::MAX as usize / 256) + 1;
+        if expected == 0
+            || src_rows > MAX_Q8_AXIS
+            || src_cols > MAX_Q8_AXIS
+            || u32::try_from(expected).is_err()
+        {
             return Self::Empty;
         }
         match dst {

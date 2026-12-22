@@ -1128,26 +1128,35 @@ fn wooting_collection_tiebreak(usage_page: u16) -> u8 {
     }
 }
 
-type CandidateRank = (u8, u8, u16, u16, u16, u16, u16);
+type CandidateRank<'a> = (
+    u8,
+    u8,
+    bool,
+    u16,
+    u16,
+    u16,
+    u16,
+    u16,
+    std::cmp::Reverse<&'a str>,
+);
 
-
-type EndpointGroupKey = (u8, String);
+type EndpointGroupKey = (u8, u16, String);
 
 fn endpoint_group_key(link: &TransportLink) -> EndpointGroupKey {
-    (link.kind as u8, PhysicalUnitResolver::canonical_key(link))
+    (link.kind as u8, link.vid, PhysicalUnitResolver::canonical_key(link))
 }
 
-struct EndpointGroup {
+struct EndpointGroup<'a> {
     best_idx: usize,
-    best_rank: CandidateRank,
-    fallback_os_battery: Option<BatteryInfo>,
+    best_rank: CandidateRank<'a>,
+    fallback_os_battery: Option<(&'a str, BatteryInfo)>,
     members: Vec<usize>,
 }
 
 struct GroupIndex<'a> {
     permitted: Vec<&'a CandidateEndpoint>,
     hints_by_idx: Vec<Vec<DescriptorProbeHint>>,
-    groups: BTreeMap<EndpointGroupKey, EndpointGroup>,
+    groups: BTreeMap<EndpointGroupKey, EndpointGroup<'a>>,
 }
 
 impl<'a> GroupIndex<'a> {
@@ -1158,7 +1167,7 @@ impl<'a> GroupIndex<'a> {
             .filter(|c| policy.permits_vid(c.link.vid))
             .collect();
         let mut hints_by_idx = Vec::with_capacity(permitted.len());
-        let mut groups: BTreeMap<EndpointGroupKey, EndpointGroup> = BTreeMap::new();
+        let mut groups: BTreeMap<EndpointGroupKey, EndpointGroup<'a>> = BTreeMap::new();
         for (idx, c) in permitted.iter().enumerate() {
             let hints = classify_candidate(c);
             let best_hint = hints
@@ -1166,21 +1175,33 @@ impl<'a> GroupIndex<'a> {
                 .map(|h| h.priority())
                 .max()
                 .unwrap_or(0);
-            let rank: CandidateRank = (
+            let rank: CandidateRank<'a> = (
                 best_hint,
                 wooting_collection_tiebreak(c.usage_page),
+                c.report_map.is_some(),
                 c.feature_len,
                 c.output_len,
                 c.input_len,
                 c.usage_page,
                 c.usage,
+                std::cmp::Reverse(c.link.os_unit_key.as_str()),
             );
             hints_by_idx.push(hints);
             let key = endpoint_group_key(&c.link);
             match groups.get_mut(&key) {
                 Some(g) => {
-                    if g.fallback_os_battery.is_none() {
-                        g.fallback_os_battery = c.link.os_battery;
+                    if let Some(bat) = c.link.os_battery {
+                        let cand_key = c.link.os_unit_key.as_str();
+                        let replace = match g.fallback_os_battery {
+                            None => true,
+                            Some((prev_key, prev_bat)) => {
+                                cand_key < prev_key
+                                    || (cand_key == prev_key && bat.percent > prev_bat.percent)
+                            }
+                        };
+                        if replace {
+                            g.fallback_os_battery = Some((cand_key, bat));
+                        }
                     }
                     if rank > g.best_rank {
                         g.best_idx = idx;
@@ -1194,7 +1215,10 @@ impl<'a> GroupIndex<'a> {
                         EndpointGroup {
                             best_idx: idx,
                             best_rank: rank,
-                            fallback_os_battery: c.link.os_battery,
+                            fallback_os_battery: c
+                                .link
+                                .os_battery
+                                .map(|b| (c.link.os_unit_key.as_str(), b)),
                             members: vec![idx],
                         },
                     );
@@ -1214,7 +1238,7 @@ impl<'a> GroupIndex<'a> {
             .map(|g| {
                 let mut link = self.permitted[g.best_idx].link.clone();
                 if link.os_battery.is_none() {
-                    link.os_battery = g.fallback_os_battery;
+                    link.os_battery = g.fallback_os_battery.map(|(_, b)| b);
                 }
                 link
             })
@@ -1225,7 +1249,8 @@ impl<'a> GroupIndex<'a> {
         let Some(g) = self.groups.get(group_key) else {
             return Vec::new();
         };
-        g.members
+        let mut sibling_idxs: Vec<usize> = g
+            .members
             .iter()
             .copied()
             .filter(|&idx| idx != g.best_idx)
@@ -1236,6 +1261,27 @@ impl<'a> GroupIndex<'a> {
                         .iter()
                         .any(|h| *h != DescriptorProbeHint::GenericHid)
             })
+            .collect();
+        sibling_idxs.sort_by(|&a, &b| {
+            let ca = self.permitted[a];
+            let cb = self.permitted[b];
+            let ha = self.hints_by_idx[a].iter().map(|h| h.priority()).max().unwrap_or(0);
+            let hb = self.hints_by_idx[b].iter().map(|h| h.priority()).max().unwrap_or(0);
+            (
+                std::cmp::Reverse(ha),
+                ca.usage_page,
+                ca.usage,
+                ca.link.os_unit_key.as_str(),
+            )
+                .cmp(&(
+                    std::cmp::Reverse(hb),
+                    cb.usage_page,
+                    cb.usage,
+                    cb.link.os_unit_key.as_str(),
+                ))
+        });
+        sibling_idxs
+            .into_iter()
             .map(|idx| self.permitted[idx].clone())
             .collect()
     }

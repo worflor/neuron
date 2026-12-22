@@ -241,7 +241,7 @@ impl PhysicalUnitResolver {
             }
         }
 
-        let mut by_serial: BTreeMap<String, usize> = BTreeMap::new();
+        let mut by_serial: BTreeMap<(u16, String), usize> = BTreeMap::new();
         let mut by_mac: BTreeMap<String, usize> = BTreeMap::new();
         let mut by_os: BTreeMap<&str, usize> = BTreeMap::new();
 
@@ -251,10 +251,11 @@ impl PhysicalUnitResolver {
             let mut has_strong = false;
             if let Some(s) = serial {
                 has_strong = true;
-                if let Some(&prev) = by_serial.get(&s) {
+                let key = (link.vid, s);
+                if let Some(&prev) = by_serial.get(&key) {
                     union(&mut parent, prev, i);
                 } else {
-                    by_serial.insert(s, i);
+                    by_serial.insert(key, i);
                 }
             }
             if let Some(m) = mac {
@@ -281,19 +282,37 @@ impl PhysicalUnitResolver {
         }
 
         // Elect one deterministic canonical key per component: strongest tier (`serial:` < `bt:` < `os:`),
-        // then lexicographic order.
+        // then lexicographic order. When two distinct vendors share the same serial string, disambiguate
+        // with the component's minimum VID (`serial:<vid:04x>:<serial>`) so they never re-merge.
+        let comp_list: Vec<Vec<usize>> = components.into_values().collect();
+        let mut serial_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let comp_meta: Vec<(Option<String>, Option<String>, u16)> = comp_list
+            .iter()
+            .map(|idxs| {
+                let best_serial = idxs
+                    .iter()
+                    .filter_map(|&i| links[i].serial.as_deref().and_then(normalize_serial))
+                    .min();
+                let best_mac = idxs
+                    .iter()
+                    .filter_map(|&i| links[i].bt_mac.as_deref().and_then(normalize_mac))
+                    .min();
+                let min_vid = idxs.iter().map(|&i| links[i].vid).min().unwrap_or(0);
+                if let Some(ref s) = best_serial {
+                    *serial_counts.entry(s.clone()).or_insert(0) += 1;
+                }
+                (best_serial, best_mac, min_vid)
+            })
+            .collect();
+
         let mut groups: BTreeMap<String, Vec<TransportLink>> = BTreeMap::new();
-        for idxs in components.into_values() {
-            let best_serial = idxs
-                .iter()
-                .filter_map(|&i| links[i].serial.as_deref().and_then(normalize_serial))
-                .min();
-            let best_mac = idxs
-                .iter()
-                .filter_map(|&i| links[i].bt_mac.as_deref().and_then(normalize_mac))
-                .min();
+        for (idxs, (best_serial, best_mac, min_vid)) in comp_list.into_iter().zip(comp_meta) {
             let canonical_key = if let Some(s) = best_serial {
-                format!("serial:{s}")
+                if serial_counts.get(&s).copied().unwrap_or(0) > 1 {
+                    format!("serial:{min_vid:04x}:{s}")
+                } else {
+                    format!("serial:{s}")
+                }
             } else if let Some(m) = best_mac {
                 format!("bt:{m}")
             } else {

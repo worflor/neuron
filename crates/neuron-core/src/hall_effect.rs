@@ -589,9 +589,12 @@ impl AnalogSwitchTracker {
                         trough_um = travel_um;
                     }
                     let triggered = if let Some(rtp) = rt_press_um {
-                        travel_um >= act_um || travel_um.saturating_sub(trough_um) >= rtp
+                        // Rapid Trigger only re-actuates on genuine upward travel from the trough,
+                        // never while the user is still lifting the key above `act_um`.
+                        travel_um.saturating_sub(trough_um) >= rtp
                     } else {
                         travel_um >= act_um
+                            && trough_um < act_um.saturating_sub(NON_RT_HYSTERESIS_UM).max(REST_DEADBAND_UM)
                     };
                     if triggered {
                         entry.phase = KeyRtPhase::Pressed { peak_um: travel_um };

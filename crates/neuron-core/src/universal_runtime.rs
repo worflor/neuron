@@ -238,7 +238,7 @@ impl DeskLightingSink {
         let mut scratch_rgb = Vec::new();
         let mut controlled = false;
         let policy = crate::ambient_workplace::active_workplace_policy_arc();
-        self.push_resampled_cached(pixels, &mut scratch_rgb, &mut controlled, &policy)
+        self.push_resampled_cached(pixels, &mut scratch_rgb, &mut controlled, &policy, false)
     }
 
     fn push_resampled_cached(
@@ -247,8 +247,9 @@ impl DeskLightingSink {
         scratch_rgb: &mut Vec<Rgb>,
         razer_controlled: &mut bool,
         policy: &crate::ambient_workplace::WorkplacePolicy,
+        is_explicit_blackout: bool,
     ) -> Result<()> {
-        if !policy.allow_lighting {
+        if !is_explicit_blackout && !policy.allow_lighting {
             anyhow::bail!("workplace policy denied lighting sink '{}'", self.label());
         }
         let usb_vid = match self {
@@ -263,7 +264,12 @@ impl DeskLightingSink {
             _ => None,
         };
         if let Some(vid) = usb_vid {
-            if let Err(denial) = policy.enforce_lighting(vid) {
+            let check = if is_explicit_blackout {
+                policy.enforce_vid(vid)
+            } else {
+                policy.enforce_lighting(vid)
+            };
+            if let Err(denial) = check {
                 anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
             }
         }
@@ -517,6 +523,7 @@ impl UniversalRuntime {
                 &mut self.scratch_rgb,
                 &mut cached.razer_controlled,
                 &policy,
+                false,
             ) {
                 Ok(()) => {
                     cached.consecutive_failures = 0;
@@ -564,9 +571,6 @@ impl UniversalRuntime {
     ) -> BlackoutReport {
         let mut report = BlackoutReport::default();
         let policy = crate::ambient_workplace::active_workplace_policy_arc();
-        if !policy.allow_lighting {
-            return report;
-        }
         if self.sink_cache.len() < self.sinks.len() {
             self.sink_cache.resize_with(self.sinks.len(), || None);
         }
@@ -597,6 +601,7 @@ impl UniversalRuntime {
                 &mut self.scratch_rgb,
                 &mut rc,
                 &policy,
+                true,
             ) {
                 Ok(()) => {
                     // Invalidate cached state only after confirmed blackout so resume repaints cleanly.
