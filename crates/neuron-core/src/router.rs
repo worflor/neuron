@@ -976,14 +976,20 @@ impl CapabilityBackend for RazerBackend {
     }
 
     fn write_dpi(&self, x: u16, y: u16) -> Result<DpiInfo> {
+        crate::ambient_workplace::active_workplace_policy_arc()
+            .enforce_hardware_write(0x1532)?;
         capability::set_dpi(&self.0, x, y, Store::Volatile, Cause::Momentary)?;
         let (rx, ry) = capability::dpi(&self.0)?;
+        let stages = crate::writes::read_persisted_dpi_stages(&self.0)
+            .into_iter()
+            .map(|s| (s, s))
+            .collect();
         Ok(DpiInfo {
             x: rx,
             y: ry,
             default_x: None,
             default_y: None,
-            stages: Vec::new(),
+            stages,
         })
     }
 
@@ -994,6 +1000,8 @@ impl CapabilityBackend for RazerBackend {
     }
 
     fn write_polling_hz(&self, hz: u16) -> Result<u16> {
+        crate::ambient_workplace::active_workplace_policy_arc()
+            .enforce_hardware_write(0x1532)?;
         let actual = if self.0.def.has_command("polling2") {
             capability::set_polling_hz_hires(&self.0, u32::from(hz))?
         } else {
@@ -1007,6 +1015,8 @@ impl CapabilityBackend for RazerBackend {
     }
 
     fn write_brightness_percent(&self, percent: u8) -> Result<u8> {
+        crate::ambient_workplace::active_workplace_policy_arc()
+            .enforce_lighting(0x1532)?;
         capability::set_brightness(&self.0, percent, Store::Volatile)?;
         capability::brightness_percent(&self.0)
     }
@@ -1020,6 +1030,8 @@ impl CapabilityBackend for RazerBackend {
     }
 
     fn write_game_mode(&self, on: bool) -> Result<bool> {
+        crate::ambient_workplace::active_workplace_policy_arc()
+            .enforce_hardware_write(0x1532)?;
         capability::set_game_mode(&self.0, on)?;
         capability::game_mode(&self.0)
     }

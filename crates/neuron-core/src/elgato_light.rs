@@ -140,6 +140,7 @@ pub struct ElgatoBatteryInfo {
 
 /// Build an HTTP/1.1 request without an `Origin` header (avoiding Elgato's `403` CSRF guard).
 fn http_request(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String)> {
+    crate::ambient_workplace::validate_lan_socket_addr(addr)?;
     let mut stream = TcpStream::connect_timeout(&addr, HTTP_TIMEOUT)?;
     let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(HTTP_TIMEOUT))?;
@@ -217,6 +218,12 @@ fn http_request(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) 
             }
         }
     }
+    if expected_total.is_none() && raw.len() >= MAX_HTTP_RESPONSE_BYTES {
+        let mut probe = [0u8; 1];
+        if matches!(stream.read(&mut probe), Ok(1..)) {
+            bail!("Elgato HTTP response exceeded {MAX_HTTP_RESPONSE_BYTES} bytes");
+        }
+    }
     let text = String::from_utf8_lossy(&raw);
     let Some((head, resp_body)) = text.split_once("\r\n\r\n") else {
         bail!("malformed HTTP response from Elgato light at {addr}");
@@ -261,7 +268,32 @@ impl ElgatoLightBackend {
     }
 
     pub fn put_light(&self, state: ElgatoLightState) -> Result<ElgatoLightsPayload> {
-        if !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting {
+        self.put_light_inner(state, false)
+    }
+
+    /// Explicit blackout (`on: 0, brightness: 0`): allowed even when workplace policy revokes lighting.
+    pub fn blackout(&self) -> Result<ElgatoLightsPayload> {
+        self.put_light_inner(
+            ElgatoLightState {
+                on: Some(0),
+                brightness: Some(0),
+                temperature: None,
+                hue: None,
+                saturation: None,
+                duration_ms: None,
+            },
+            true,
+        )
+    }
+
+    fn put_light_inner(
+        &self,
+        state: ElgatoLightState,
+        is_explicit_blackout: bool,
+    ) -> Result<ElgatoLightsPayload> {
+        if !is_explicit_blackout
+            && !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting
+        {
             anyhow::bail!("workplace policy denied Elgato lighting write");
         }
         let payload = ElgatoLightsPayload {

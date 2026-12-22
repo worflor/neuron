@@ -1156,8 +1156,12 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
             }
             let resolved = String::from_utf16_lossy(&buf[..len as usize]);
             let norm = |s: &str| -> String {
-                let s = s.strip_prefix(r"\\?\").unwrap_or(s);
-                s.trim_end_matches('\\').to_ascii_lowercase()
+                let stripped = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                    format!(r"\\{rest}")
+                } else {
+                    s.strip_prefix(r"\\?\").unwrap_or(s).to_string()
+                };
+                stripped.trim_end_matches('\\').to_ascii_lowercase()
             };
             let expected_str = expected.to_string_lossy();
             if norm(&resolved) != norm(&expected_str) {
@@ -1343,7 +1347,11 @@ pub fn parse_workplace_policy_toml(toml_src: &str) -> anyhow::Result<WorkplacePo
                     );
                     match parse_vid_allowlist(trimmed)? {
                         VidPolicy::AllowList(vids) => out.extend(vids),
-                        VidPolicy::AllowAll => {}
+                        VidPolicy::AllowAll => {
+                            anyhow::bail!(
+                                "wildcard '{item}' cannot appear inside a VID allowlist array; use vid_allowlist = \"*\""
+                            );
+                        }
                     }
                 }
                 out.sort_unstable();
@@ -1609,6 +1617,90 @@ fn windows_known_program_data_path() -> std::path::PathBuf {
 fn is_io_not_found(err: &anyhow::Error) -> bool {
     err.downcast_ref::<std::io::Error>()
         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Load and lock the system-deployed organization IT workplace policy if present.
+/// Returns `Ok(true)` if an org policy was loaded and locked, `Ok(false)` if no org policy
+/// file/registry key is deployed, and `Err` (fail-closed) if a deployed policy fails ACL or
+/// TOML/registry validation.
+pub fn init_org_workplace_policy_from_system() -> anyhow::Result<bool> {
+    if let Some(policy) = load_org_workplace_policy()? {
+        set_organization_workplace_policy(policy);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Validate a target LAN/local `SocketAddr` before transmitting network frames or credentials.
+///
+/// Rejects port `0`, unspecified (`0.0.0.0`/`::`), multicast, broadcast (`255.255.255.255`),
+/// cloud-metadata endpoints (`169.254.0.0/16`, `fd00:ec2::254`), unscoped IPv6 link-local
+/// (`fe80::/10` with `scope_id == 0`), and public Internet routable addresses. Permits loopback,
+/// RFC 1918 private IPv4, IPv6 ULA (`fc00::/7` excluding AWS IMDS), and scoped IPv6 link-local.
+pub fn validate_lan_socket_addr(addr: std::net::SocketAddr) -> anyhow::Result<()> {
+    anyhow::ensure!(addr.port() != 0, "LAN target port must be non-zero");
+    let check_v4 = |v4: std::net::Ipv4Addr| -> anyhow::Result<()> {
+        anyhow::ensure!(!v4.is_unspecified(), "LAN target IP must not be unspecified ({v4})");
+        anyhow::ensure!(!v4.is_multicast(), "LAN target IP must not be multicast ({v4})");
+        anyhow::ensure!(!v4.is_broadcast(), "LAN target IP must not be broadcast ({v4})");
+        anyhow::ensure!(
+            !v4.is_link_local(),
+            "LAN target IP must not target link-local metadata range 169.254.0.0/16 ({v4})"
+        );
+        anyhow::ensure!(
+            v4.is_loopback() || v4.is_private(),
+            "LAN target IP must be loopback or RFC 1918 private LAN (got public/non-LAN {v4})"
+        );
+        Ok(())
+    };
+    match addr {
+        std::net::SocketAddr::V4(s4) => check_v4(*s4.ip()),
+        std::net::SocketAddr::V6(s6) => {
+            let v6 = *s6.ip();
+            anyhow::ensure!(!v6.is_unspecified(), "LAN target IP must not be unspecified ({v6})");
+            anyhow::ensure!(!v6.is_multicast(), "LAN target IP must not be multicast ({v6})");
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return check_v4(v4);
+            }
+            // Reject AWS IPv6 IMDS fd00:ec2::254.
+            let segs = v6.segments();
+            anyhow::ensure!(
+                !(segs[0] == 0xfd00 && segs[1] == 0x0ec2 && segs[2..7] == [0, 0, 0, 0, 0] && segs[7] == 0x0254),
+                "LAN target IP must not target IPv6 cloud metadata endpoint ({v6})"
+            );
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            if is_link_local {
+                anyhow::ensure!(
+                    s6.scope_id() != 0,
+                    "LAN target IPv6 link-local address must specify a non-zero interface scope_id ({v6})"
+                );
+                return Ok(());
+            }
+            anyhow::ensure!(
+                v6.is_loopback() || is_ula,
+                "LAN target IPv6 address must be loopback, ULA (fc00::/7), or scoped link-local (got {v6})"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Resolve `host:port` once and verify every returned IP against [`validate_lan_socket_addr`],
+/// returning a pinned `SocketAddr` to prevent DNS rebinding onto non-LAN or metadata targets.
+pub fn resolve_and_validate_lan(host: &str, port: u16) -> anyhow::Result<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs as _;
+    anyhow::ensure!(!host.trim().is_empty(), "LAN target hostname must not be empty");
+    let addrs: Vec<std::net::SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| anyhow::anyhow!("failed to resolve LAN host '{host}:{port}': {e}"))?
+        .collect();
+    anyhow::ensure!(!addrs.is_empty(), "LAN host '{host}:{port}' resolved to no addresses");
+    for addr in &addrs {
+        validate_lan_socket_addr(*addr)?;
+    }
+    Ok(addrs[0])
 }
 
 pub fn load_org_workplace_policy() -> anyhow::Result<Option<WorkplacePolicy>> {

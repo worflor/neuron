@@ -332,9 +332,34 @@ impl DualSenseBackend {
     /// Transmit an output state update (adaptive triggers, rumble, lightbar, player LEDs).
     /// On Bluetooth, automatically sends `lightbar_fade_out = true` on the first lightbar RGB
     /// write so Sony's BT startup animation yields control to host RGB frames.
-    pub fn write_state(&self, mut state: DualSenseOutputState) -> Result<()> {
+    /// Explicit lightbar blackout (`[0, 0, 0]`): allowed even when workplace policy revokes
+    /// lighting (still enforces VID allowlist).
+    pub fn blackout(&self) -> Result<()> {
+        self.write_state_inner(
+            DualSenseOutputState {
+                lightbar_rgb: Some([0, 0, 0]),
+                ..DualSenseOutputState::default()
+            },
+            true,
+        )
+    }
+
+    pub fn write_state(&self, state: DualSenseOutputState) -> Result<()> {
+        self.write_state_inner(state, false)
+    }
+
+    fn write_state_inner(
+        &self,
+        mut state: DualSenseOutputState,
+        is_explicit_blackout: bool,
+    ) -> Result<()> {
         if state.lightbar_rgb.is_some() || state.player_leds.is_some() || state.mute_led.is_some() {
-            crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_SONY)?;
+            let policy = crate::ambient_workplace::active_workplace_policy_arc();
+            if is_explicit_blackout {
+                policy.enforce_vid(VID_SONY)?;
+            } else {
+                policy.enforce_lighting(VID_SONY)?;
+            }
         }
         match self.bus {
             DualSenseBus::Usb => {

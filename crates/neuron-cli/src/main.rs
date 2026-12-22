@@ -1170,6 +1170,7 @@ fn run() -> Result<()> {
     out::set_json(cli.json);
     out::set_verbose(cli.verbose);
     live::set_skip(cli.no_live);
+    neuron::ambient_workplace::init_org_workplace_policy_from_system()?;
     // Compatibility export/replay must work even with broken app config and must never migrate it.
     let command = match cli.cmd {
         Cmd::Universal { action } => return universal_cmd::run(action),

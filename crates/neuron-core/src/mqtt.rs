@@ -515,6 +515,7 @@ pub struct MqttClient {
     io_timeout: Duration,
     next_packet_id: u16,
     pending_publishes: std::collections::VecDeque<MqttPacket>,
+    poisoned: bool,
 }
 
 impl MqttClient {
@@ -528,6 +529,7 @@ impl MqttClient {
         will: Option<MqttWill<'_>>,
         timeout: Duration,
     ) -> Result<Self> {
+        crate::ambient_workplace::validate_lan_socket_addr(addr)?;
         let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
         let _ = stream.set_nodelay(true);
         stream.set_read_timeout(Some(timeout))?;
@@ -541,6 +543,7 @@ impl MqttClient {
             io_timeout: timeout,
             next_packet_id: 1,
             pending_publishes: std::collections::VecDeque::new(),
+            poisoned: false,
         };
         match client.read_packet()? {
             MqttPacket::ConnAck {
@@ -609,34 +612,80 @@ impl MqttClient {
         self.pending_publishes.pop_front()
     }
 
+    fn poison(&mut self) {
+        self.poisoned = true;
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+
+    fn ensure_healthy(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.poisoned,
+            "mqtt connection was closed after a prior timeout or framing error; reconnect required"
+        );
+        Ok(())
+    }
+
     pub fn publish_qos1(&mut self, topic: &str, payload: &[u8], retain: bool) -> Result<u16> {
+        self.ensure_healthy()?;
         let pid = self.alloc_packet_id();
         let pkt = encode_publish(topic, payload, MqttQos::AtLeastOnce, retain, Some(pid))?;
-        self.stream.write_all(&pkt)?;
-        match self.read_until_control()? {
-            MqttPacket::PubAck { packet_id } if packet_id == pid => Ok(pid),
-            other => bail!("expected mqtt PUBACK({pid}), got {other:?}"),
+        if let Err(e) = self.stream.write_all(&pkt) {
+            self.poison();
+            return Err(e.into());
+        }
+        match self.read_until_control() {
+            Ok(MqttPacket::PubAck { packet_id }) if packet_id == pid => Ok(pid),
+            Ok(other) => {
+                self.poison();
+                bail!("expected mqtt PUBACK({pid}), got {other:?}")
+            }
+            Err(e) => {
+                self.poison();
+                Err(e)
+            }
         }
     }
 
     pub fn subscribe(&mut self, topic_filter: &str, qos: MqttQos) -> Result<Vec<u8>> {
+        self.ensure_healthy()?;
         let pid = self.alloc_packet_id();
         let pkt = encode_subscribe(pid, topic_filter, qos)?;
-        self.stream.write_all(&pkt)?;
-        match self.read_until_control()? {
-            MqttPacket::SubAck {
+        if let Err(e) = self.stream.write_all(&pkt) {
+            self.poison();
+            return Err(e.into());
+        }
+        match self.read_until_control() {
+            Ok(MqttPacket::SubAck {
                 packet_id,
                 return_codes,
-            } if packet_id == pid => Ok(return_codes),
-            other => bail!("expected mqtt SUBACK({pid}), got {other:?}"),
+            }) if packet_id == pid => Ok(return_codes),
+            Ok(other) => {
+                self.poison();
+                bail!("expected mqtt SUBACK({pid}), got {other:?}")
+            }
+            Err(e) => {
+                self.poison();
+                Err(e)
+            }
         }
     }
 
     pub fn ping(&mut self) -> Result<()> {
-        self.stream.write_all(&MQTT_PINGREQ_PACKET)?;
-        match self.read_until_control()? {
-            MqttPacket::PingResp => Ok(()),
-            other => bail!("expected mqtt PINGRESP, got {other:?}"),
+        self.ensure_healthy()?;
+        if let Err(e) = self.stream.write_all(&MQTT_PINGREQ_PACKET) {
+            self.poison();
+            return Err(e.into());
+        }
+        match self.read_until_control() {
+            Ok(MqttPacket::PingResp) => Ok(()),
+            Ok(other) => {
+                self.poison();
+                bail!("expected mqtt PINGRESP, got {other:?}")
+            }
+            Err(e) => {
+                self.poison();
+                Err(e)
+            }
         }
     }
 
@@ -865,6 +914,29 @@ impl HomeAssistantBridge {
         password: Option<&str>,
         timeout: Duration,
     ) -> Result<Self> {
+        let client_id = format!("neuron-{node_id}-{}", std::process::id());
+        Self::connect_with_client_id(
+            addr,
+            node_id,
+            &client_id,
+            keep_alive_secs,
+            username,
+            password,
+            timeout,
+        )
+    }
+
+    /// Connect using an explicit MQTT `client_id` (preventing broker eviction when multiple
+    /// processes share a logical `node_id`).
+    pub fn connect_with_client_id(
+        addr: SocketAddr,
+        node_id: &str,
+        client_id: &str,
+        keep_alive_secs: u16,
+        username: Option<&str>,
+        password: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Self> {
         if !is_valid_ha_segment(node_id) {
             bail!("invalid Home Assistant node_id '{node_id}'");
         }
@@ -877,7 +949,7 @@ impl HomeAssistantBridge {
         };
         let mut client = MqttClient::connect_with_will(
             addr,
-            node_id,
+            client_id,
             keep_alive_secs,
             username,
             password,

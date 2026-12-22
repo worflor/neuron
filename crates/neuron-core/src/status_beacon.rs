@@ -5,8 +5,7 @@
 //! Unified USB HID desk status beacons (`blink(1)`, Luxafor Flag, Kuando Busylight).
 //!
 //! Compact, zero-cloud HID output sinks for Neuron's `OnAir`, focus, call, and build-status
-//! indicators. All wire layouts are verified against upstream open-source drivers (`blink1-tool`,
-//! `JnyJny/busylight`, `pyluxafor`).
+//! indicators with verified HID feature/output report wire layouts.
 
 use anyhow::Result;
 
@@ -139,9 +138,8 @@ pub fn blink1_parse_version(reply: &[u8]) -> Option<u16> {
 
 /// Target LED selector for Luxafor Flag.
 ///
-/// Note: upstream libraries disagree on whether `0x41`/`0x42` is Back vs Front (`busylight` and
-/// `pyluxafor` map `0x41` = Back, `0x42` = Front; `pyluxa4` maps the opposite), so they are named
-/// `SideA (0x41)` and `SideB (0x42)` unambiguously here.
+/// Note: hardware revisions and host tools disagree on whether `0x41`/`0x42` maps to Back vs
+/// Front, so they are named `SideA (0x41)` and `SideB (0x42)` unambiguously here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LuxaforTarget {
     All,
@@ -341,12 +339,28 @@ impl StatusBeaconBackend {
 
     /// Set the beacon's solid status color.
     pub fn set_rgb(&self, r: u8, g: u8, b: u8) -> Result<()> {
+        self.set_rgb_inner(r, g, b, false)
+    }
+
+    /// Explicit blackout (`0, 0, 0`): allowed even when workplace policy revokes lighting
+    /// (still enforces VID allowlist).
+    pub fn blackout(&self) -> Result<()> {
+        self.set_rgb_inner(0, 0, 0, true)
+    }
+
+    fn set_rgb_inner(&self, r: u8, g: u8, b: u8, is_explicit_blackout: bool) -> Result<()> {
         let vid = match self.kind {
             BeaconKind::Blink1 => VID_BLINK1,
             BeaconKind::LuxaforFlag => VID_LUXAFOR,
             BeaconKind::KuandoBusylight => VID_KUANDO,
         };
-        if let Err(denial) = crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(vid) {
+        let policy = crate::ambient_workplace::active_workplace_policy_arc();
+        let check = if is_explicit_blackout {
+            policy.enforce_vid(vid)
+        } else {
+            policy.enforce_lighting(vid)
+        };
+        if let Err(denial) = check {
             anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
         }
         match self.kind {

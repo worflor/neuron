@@ -140,7 +140,29 @@ impl NzxtHue2Backend {
         pixels: &[[u8; 3]],
         policy: &crate::ambient_workplace::WorkplacePolicy,
     ) -> Result<()> {
-        if let Err(denial) = policy.enforce_lighting(VID_NZXT) {
+        self.push_rgb_frame_inner(pixels, policy, false)
+    }
+
+    pub(crate) fn blackout_with_policy(
+        &self,
+        pixels: &[[u8; 3]],
+        policy: &crate::ambient_workplace::WorkplacePolicy,
+    ) -> Result<()> {
+        self.push_rgb_frame_inner(pixels, policy, true)
+    }
+
+    fn push_rgb_frame_inner(
+        &self,
+        pixels: &[[u8; 3]],
+        policy: &crate::ambient_workplace::WorkplacePolicy,
+        is_explicit_blackout: bool,
+    ) -> Result<()> {
+        let check = if is_explicit_blackout {
+            policy.enforce_vid(VID_NZXT)
+        } else {
+            policy.enforce_lighting(VID_NZXT)
+        };
+        if let Err(denial) = check {
             anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
         }
         let wire = self.transport.wire_lock();

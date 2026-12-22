@@ -1713,7 +1713,7 @@ pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
             };
             let os_unit_key = container_id
                 .map(|id| format!("win-container:{id}"))
-                .unwrap_or(path_str);
+                .unwrap_or_else(|| path_str.clone());
 
             out.push(CandidateEndpoint {
                 link: TransportLink {

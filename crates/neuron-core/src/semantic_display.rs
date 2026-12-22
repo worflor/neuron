@@ -29,38 +29,13 @@ pub struct EnrolledLanDevice {
 }
 
 impl EnrolledLanDevice {
-    /// Reject unspecified (`0.0.0.0`/`::`), multicast, cloud-metadata link-local (`169.254.0.0/16`),
+    /// Reject unspecified (`0.0.0.0`/`::`), multicast, broadcast, cloud-metadata link-local
+    /// (`169.254.0.0/16`, `fd00:ec2::254`), unscoped IPv6 link-local, public Internet IPs,
     /// and port `0` addresses before transmitting over a corporate LAN.
     pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.port != 0, "enrolled LAN device port must be non-zero");
-        let ip = self.ip;
-        anyhow::ensure!(!ip.is_unspecified(), "enrolled LAN device IP must not be unspecified");
-        anyhow::ensure!(!ip.is_multicast(), "enrolled LAN device IP must not be multicast");
-        match ip {
-            std::net::IpAddr::V4(v4) => {
-                anyhow::ensure!(
-                    !v4.is_link_local(),
-                    "enrolled LAN device IP must not target link-local metadata range 169.254.0.0/16"
-                );
-                anyhow::ensure!(!v4.is_broadcast(), "enrolled LAN device IP must not be broadcast");
-            }
-            std::net::IpAddr::V6(v6) => {
-                if let Some(v4) = v6.to_ipv4_mapped() {
-                    anyhow::ensure!(
-                        !v4.is_unspecified()
-                            && !v4.is_multicast()
-                            && !v4.is_link_local()
-                            && !v4.is_broadcast(),
-                        "enrolled LAN device IPv4-mapped IPv6 address targets disallowed range"
-                    );
-                }
-                anyhow::ensure!(
-                    (v6.segments()[0] & 0xffc0) != 0xfe80,
-                    "enrolled LAN device IP must not target IPv6 link-local fe80::/10"
-                );
-            }
-        }
-        Ok(())
+        crate::ambient_workplace::validate_lan_socket_addr(std::net::SocketAddr::new(
+            self.ip, self.port,
+        ))
     }
 }
 
@@ -123,17 +98,7 @@ impl SemanticDisplayFrame {
 /// Minimal strict JSON string escaper (zero external deps, rejects control chars cleanly).
 #[must_use]
 pub fn escape_json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' | '\r' | '\t' => out.push(' '),
-            c if (c as u32) < 0x20 => {}
-            c => out.push(c),
-        }
-    }
-    out
+    crate::open_desk::escape_json_str(s)
 }
 
 /// Encode an **Ulanzi TC001 / AWTRIX 3** notification JSON payload (`POST /api/notify` or MQTT
