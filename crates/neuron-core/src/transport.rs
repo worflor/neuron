@@ -294,8 +294,12 @@ static WIRE_LOCKS: LazyLock<Mutex<HashMap<DevicePath, Arc<WireLock>>>> =
 /// each other's request/reply conversations (see the module-level locking contract).
 pub(crate) fn wire_lock_for(path: &DevicePath) -> Arc<WireLock> {
     let mut locks = WIRE_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    #[cfg(windows)]
+    let key = DevicePath(OsString::from(path.0.to_string_lossy().to_ascii_lowercase()));
+    #[cfg(not(windows))]
+    let key = path.clone();
     locks
-        .entry(path.clone())
+        .entry(key)
         .or_insert_with(|| Arc::new(WireLock::for_path(path)))
         .clone()
 }

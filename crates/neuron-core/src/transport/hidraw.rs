@@ -148,6 +148,9 @@ fn parse_hid_id(uevent: &str) -> Option<(u16, u16, u16)> {
             let bus = u16::from_str_radix(parts.next()?, 16).ok()?;
             let vid = u16::from_str_radix(parts.next()?, 16).ok()?;
             let pid = u16::from_str_radix(parts.next()?, 16).ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
             return Some((bus, vid, pid));
         }
     }
@@ -169,7 +172,7 @@ fn encode_path(canonical_sysfs_path: &str, col_index: u32) -> DevicePath {
 fn decode_path(raw: &str) -> Option<(&str, u32)> {
     let idx = raw.rfind("#col")?;
     let digits = raw.get(idx + 4..)?;
-    if digits.len() != 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if digits.len() < 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     Some((&raw[..idx], digits.parse().ok()?))
@@ -373,10 +376,10 @@ pub fn enumerate_candidates_in(
             continue;
         };
         let canonical_str = canonical.to_string_lossy().into_owned();
-        let (usb_prod, usb_ser) = if uevent.bus == HidBusType::Bluetooth {
-            (None, None)
-        } else {
+        let (usb_prod, usb_ser) = if uevent.bus == HidBusType::Usb {
             usb_product_and_serial(&canonical)
+        } else {
+            (None, None)
         };
         let name = usb_prod.or_else(|| (!uevent.name.is_empty()).then_some(uevent.name.clone()));
         let (serial, bt_mac) = match uevent.bus {
@@ -472,6 +475,9 @@ fn poll_read(fd: RawFd, buf: &mut [u8], timeout_ms: i32) -> Result<Option<usize>
         {
             bail!("hidraw device disconnected (POLLERR/POLLHUP)");
         }
+        if buf.is_empty() {
+            return Ok(Some(0));
+        }
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
         if n < 0 {
             let err = last_os_error();
@@ -504,6 +510,9 @@ fn poll_write(fd: RawFd, buf: &[u8], timeout_ms: i32) -> Result<usize> {
         let err = last_os_error();
         let errno = errno_of(&err);
         if errno == libc::EINTR {
+            if Instant::now() >= deadline {
+                bail!("write(2) (output report) timed out after {timeout_ms} ms");
+            }
             continue;
         }
         if errno != libc::EAGAIN && errno != libc::EWOULDBLOCK {
@@ -541,7 +550,7 @@ fn poll_write(fd: RawFd, buf: &[u8], timeout_ms: i32) -> Result<usize> {
     }
 }
 
-fn verify_char_device_fd(fd: &OwnedFd, dev_node: &str) -> Result<()> {
+fn verify_char_device_fd(fd: &OwnedFd, dev_node: &str, expected_sysfs: Option<&str>) -> Result<()> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
         let err = last_os_error();
@@ -566,12 +575,20 @@ fn verify_char_device_fd(fd: &OwnedFd, dev_node: &str) -> Result<()> {
             if actual_maj != maj || actual_min != min {
                 bail!("{dev_node} device major:minor changed during open (TOCTOU)");
             }
+            if let Some(sysfs) = expected_sysfs {
+                let char_link = format!("/sys/dev/char/{actual_maj}:{actual_min}");
+                let resolved = std::fs::canonicalize(&char_link)
+                    .map_err(|e| anyhow::anyhow!("cannot verify {char_link}: {e}"))?;
+                if resolved != Path::new(sysfs) {
+                    bail!("{dev_node} was reassigned to a different physical device during open (TOCTOU)");
+                }
+            }
         }
     }
     Ok(())
 }
 
-fn open_rdwr(dev_node: &str) -> Result<OwnedFd> {
+fn open_rdwr(dev_node: &str, expected_sysfs: Option<&str>) -> Result<OwnedFd> {
     let cpath = CString::new(dev_node).map_err(|_| anyhow::anyhow!("device node path has an embedded NUL"))?;
     let raw = unsafe {
         libc::open(
@@ -591,7 +608,7 @@ fn open_rdwr(dev_node: &str) -> Result<OwnedFd> {
     }
     // SAFETY: `raw` is a freshly opened file descriptor owned exclusively here.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    verify_char_device_fd(&fd, dev_node)?;
+    verify_char_device_fd(&fd, dev_node, expected_sysfs)?;
     Ok(fd)
 }
 
@@ -621,7 +638,8 @@ pub struct HidRaw {
 impl HidRaw {
     pub fn open(path: &DevicePath) -> Result<Self> {
         let dev_node = current_dev_node(path)?;
-        let fd = open_rdwr(&dev_node)?;
+        let expected_sysfs = decode_path(&path.as_os_str().to_string_lossy()).map(|(s, _)| s.to_string());
+        let fd = open_rdwr(&dev_node, expected_sysfs.as_deref())?;
         let (input_len, input_reports, output_reports) = decode_path(&path.as_os_str().to_string_lossy())
             .and_then(|(sysfs_path, col)| {
                 let dev_dir = Path::new(sysfs_path).join("device");
@@ -767,7 +785,8 @@ impl HidRawReader {
         }
         // SAFETY: `raw` is a freshly opened read-only descriptor owned exclusively here.
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        verify_char_device_fd(&fd, &dev_node)?;
+        let expected_sysfs = decode_path(&path.as_os_str().to_string_lossy()).map(|(s, _)| s.to_string());
+        verify_char_device_fd(&fd, &dev_node, expected_sysfs.as_deref())?;
         Ok(HidRawReader { fd })
     }
 }

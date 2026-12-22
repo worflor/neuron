@@ -620,7 +620,8 @@ impl OsWireMutex {
     /// (and it needs no privilege, unlike `Global\`).
     pub(super) fn for_path(path: &DevicePath) -> Option<OsWireMutex> {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for unit in path.to_wide_nul() {
+        let canonical = path.as_os_str().to_string_lossy().to_ascii_lowercase();
+        for unit in canonical.encode_utf16().chain(std::iter::once(0)) {
             for b in unit.to_le_bytes() {
                 h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
             }
@@ -640,7 +641,7 @@ impl OsWireMutex {
             }
             let mut needed: u32 = 0;
             let _ = GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &raw mut needed);
-            if needed == 0 || needed > 4096 {
+            if (needed as usize) < std::mem::size_of::<TOKEN_USER>() || needed > 4096 {
                 CloseHandle(token);
                 return None;
             }
@@ -1016,7 +1017,7 @@ unsafe fn place_feature_fields(pp: isize) -> Result<super::FeatureLayout> {
                 let mut d = HIDP_DATA { DataIndex: data_index, Reserved: 0, Anonymous: std::mem::zeroed() };
                 d.Anonymous.RawValue = if ones { mask } else { 0 };
                 let mut count = 1u32;
-                HidP_SetData(HidP_Feature, &raw mut d, &raw mut count, pp, buf.as_ptr(), len as u32) == HIDP_OK && count == 1
+                HidP_SetData(HidP_Feature, &raw mut d, &raw mut count, pp, buf.as_mut_ptr().cast_const(), len as u32) == HIDP_OK && count == 1
             })
         };
         if v.IsRange != 0 {
@@ -1178,7 +1179,7 @@ unsafe fn probe_report_map(
                                 &raw mut d,
                                 &raw mut count,
                                 pp,
-                                buf.as_ptr(),
+                                buf.as_mut_ptr().cast_const(),
                                 byte_len as u32,
                             ) == HIDP_OK
                                 && count == 1
@@ -1270,7 +1271,7 @@ unsafe fn probe_report_map(
                                 &raw mut d,
                                 &raw mut count,
                                 pp,
-                                buf.as_ptr(),
+                                buf.as_mut_ptr().cast_const(),
                                 byte_len as u32,
                             ) == HIDP_OK
                                 && count == 1

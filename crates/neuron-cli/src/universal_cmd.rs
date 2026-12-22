@@ -480,7 +480,12 @@ fn run_capture(vid_filter: Option<&str>, pid_filter: Option<&str>) -> Result<()>
         .transpose()?;
 
     let candidates = transport::enumerate_candidates()?;
-    let probed = UniversalDeviceRouter::route(&candidates, |_, _| None);
+    let primary_by_unit = std::cell::RefCell::new(std::collections::HashMap::new());
+    let probed = UniversalDeviceRouter::route(&candidates, |c, _| {
+        primary_by_unit.borrow_mut().entry((c.link.kind as u8, c.link.vid, c.link.os_unit_key.clone())).or_insert_with(|| c.clone());
+        None
+    });
+    let primary_by_unit = primary_by_unit.into_inner();
 
     let mut devices = Vec::new();
     for dev in &probed {
@@ -489,9 +494,13 @@ fn run_capture(vid_filter: Option<&str>, pid_filter: Option<&str>) -> Result<()>
             continue;
         }
         let desc = dev.backend.describe();
-        let primary = candidates
-            .iter()
-            .find(|c| c.link.kind == link.kind && c.link.os_unit_key == link.os_unit_key);
+        let primary = primary_by_unit
+            .get(&(link.kind as u8, link.vid, link.os_unit_key.clone()))
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .find(|c| c.link.kind == link.kind && c.link.vid == link.vid && c.link.os_unit_key == link.os_unit_key)
+            });
         let (usage_page, usage, input_len, output_len, feature_len, report_map) = match primary {
             Some(c) => (
                 c.usage_page,

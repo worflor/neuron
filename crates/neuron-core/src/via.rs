@@ -83,7 +83,10 @@ fn await_reply(t: &dyn Transport, echo: &[u8]) -> Answer {
         let mut buf = [0u8; WIRE_LEN];
         let n = match t.read_input(&mut buf, READ_WINDOW_MS) {
             Ok(n) if n <= WIRE_LEN => n,
-            Ok(_) => continue,
+            Ok(_) => {
+                foreign += 1;
+                continue;
+            }
             Err(_) => {
                 silent += 1;
                 continue;
@@ -944,6 +947,13 @@ fn ask_vial_raw(t: &dyn Transport, subcmd: u8, args: &[u8]) -> Option<[u8; DATA_
             }
             continue;
         };
+        if n > WIRE_LEN {
+            foreign += 1;
+            if foreign >= MAX_FOREIGN_FRAMES {
+                return None;
+            }
+            continue;
+        }
         let Some(data) = data_of(&buf[..n]) else {
             foreign += 1;
             if foreign >= MAX_FOREIGN_FRAMES {
