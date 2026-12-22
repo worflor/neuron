@@ -243,8 +243,6 @@ impl VendorPipeFingerprint {
 pub struct CompiledReportMap {
     /// All compiled fields (Input, Output, Feature) keyed by `(ReportKind, report_id)`.
     pub fields: BTreeMap<(ReportKind, u8), Vec<BitField>>,
-    /// Convenience mirror of Input fields keyed by `report_id` (`0` = unnumbered).
-    pub input_fields: BTreeMap<u8, Vec<BitField>>,
     /// Byte lengths (payload bytes excluding Report ID) per `(ReportKind, report_id)`.
     pub report_bytes: BTreeMap<(ReportKind, u8), u16>,
     /// Discovered vendor-defined (`>= 0xFF00`) pipes for automatic protocol fingerprinting.
@@ -807,8 +805,10 @@ struct ReportSlotState {
 /// with O(1) slot indexing and zero steady-state heap allocations.
 #[derive(Debug, Clone)]
 pub struct HidStateTracker {
-    /// Direct lookup from `report_id` to index in `reports` (`u16::MAX` = unseen).
-    report_lut: [u16; 256],
+    /// Direct lookup from `report_id` to index in `reports` (`u8::MAX` = unseen).
+    /// A single HID Input report map has either unnumbered report `0` (1 ID) or numbered
+    /// reports `1..=255` (at most 255 IDs), so `0..255` fits every valid slot index in 1 byte.
+    report_lut: [u8; 256],
     reports: Vec<ReportSlotState>,
 }
 
@@ -822,13 +822,13 @@ impl HidStateTracker {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            report_lut: [u16::MAX; 256],
+            report_lut: [u8::MAX; 256],
             reports: Vec::new(),
         }
     }
 
     pub fn reset(&mut self) {
-        self.report_lut.fill(u16::MAX);
+        self.report_lut.fill(u8::MAX);
         self.reports.clear();
     }
 
@@ -836,7 +836,7 @@ impl HidStateTracker {
     /// (e.g., on device disconnect), then clear all tracked state.
     pub fn drain_releases(&mut self, map: &CompiledReportMap, events: &mut Vec<HidEvent>) {
         for (rid, &slot_idx) in self.report_lut.iter().enumerate() {
-            if slot_idx == u16::MAX {
+            if slot_idx == u8::MAX {
                 continue;
             }
             let Some(r_state) = self.reports.get(usize::from(slot_idx)) else {
@@ -905,8 +905,13 @@ impl HidStateTracker {
         }
         let r_idx = {
             let entry = &mut self.report_lut[usize::from(report_id)];
-            if *entry == u16::MAX {
-                let idx = self.reports.len() as u16;
+            if *entry == u8::MAX {
+                let Ok(idx) = u8::try_from(self.reports.len()) else {
+                    return;
+                };
+                if idx == u8::MAX {
+                    return;
+                }
                 self.reports.push(ReportSlotState::default());
                 *entry = idx;
             }

@@ -89,7 +89,7 @@ fn make_candidate(
             os_battery: None,
         },
         name: Some(key.to_string()),
-        report_map,
+        report_map: report_map.map(std::sync::Arc::new),
         usage_page,
         usage,
         input_len,
@@ -419,7 +419,7 @@ fn universal_bridge_dispatches_all_fringe_peripherals_through_single_engine_spin
 
     // 2. Stream Deck Plus XL dial 6 CW -> Engine match
     let sd_triggers = project_to_triggers(
-        &UniversalInputEvent::StreamDeck(StreamDeckInput::DialTurn(vec![0, 0, 0, 0, 0, 1])),
+        &UniversalInputEvent::StreamDeck(Box::new(StreamDeckInput::DialTurn(vec![0, 0, 0, 0, 0, 1]))),
         None,
     );
     assert_eq!(sd_triggers.len(), 1);

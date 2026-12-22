@@ -519,7 +519,7 @@ fn explicit_blackout_succeeds_even_when_workplace_policy_revokes_lighting() {
 
     let mut runtime = UniversalRuntime::new(Engine::new(Vec::new()));
     runtime.add_sink(DeskLightingSink::Wled {
-        backend,
+        backend: Box::new(backend),
         socket: tx,
     });
 
@@ -1001,19 +1001,19 @@ fn blackout_succeeds_under_revoked_allow_lighting_across_lan_and_beacon_sinks() 
     // UniversalRuntime::blackout_all_sinks_with_budget across ArtNet, WLED, LIFX, and Govee.
     let mut rt = UniversalRuntime::new(neuron::engine::Engine::new(Vec::new()));
     rt.add_sink(DeskLightingSink::ArtNet {
-        backend: ArtNetBackend::try_new("ArtNet0", dst, 0, ZoneGeometry::Single).expect("u0"),
+        backend: Box::new(ArtNetBackend::try_new("ArtNet0", dst, 0, ZoneGeometry::Single).expect("u0")),
         socket: UdpSocket::bind("127.0.0.1:0").expect("s1"),
     });
     rt.add_sink(DeskLightingSink::Wled {
-        backend: WledBackend::new("WLED", dst, ZoneGeometry::Single, WledProtocol::Ddp),
+        backend: Box::new(WledBackend::new("WLED", dst, ZoneGeometry::Single, WledProtocol::Ddp)),
         socket: UdpSocket::bind("127.0.0.1:0").expect("s2"),
     });
     rt.add_sink(DeskLightingSink::Lifx {
-        backend: LifxBackend::new("LIFX", dst, [0; 6]),
+        backend: Box::new(LifxBackend::new("LIFX", dst, [0; 6])),
         socket: UdpSocket::bind("127.0.0.1:0").expect("s3"),
     });
     rt.add_sink(DeskLightingSink::Govee {
-        backend: GoveeLanBackend::new("Govee", dst),
+        backend: Box::new(GoveeLanBackend::new("Govee", dst)),
         socket: UdpSocket::bind("127.0.0.1:0").expect("s4"),
     });
     let report = rt.blackout_all_sinks_with_budget(std::time::Duration::from_secs(2), false);

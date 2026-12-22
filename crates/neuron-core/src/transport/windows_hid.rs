@@ -1742,7 +1742,7 @@ pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
                     os_battery: None,
                 },
                 name: (!info.product.is_empty()).then_some(info.product),
-                report_map,
+                report_map: report_map.map(std::sync::Arc::new),
                 usage_page: info.usage_page,
                 usage: info.usage,
                 input_len: info.input_len,

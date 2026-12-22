@@ -241,15 +241,25 @@ impl PhysicalUnitResolver {
             }
         }
 
-        let mut by_serial: BTreeMap<(u16, String), usize> = BTreeMap::new();
-        let mut by_mac: BTreeMap<String, usize> = BTreeMap::new();
+        // Normalize each link's serial and Bluetooth MAC once, then borrow `&str` across
+        // union-find maps and component election to eliminate redundant per-link allocations.
+        let normalized: Vec<(Option<String>, Option<String>)> = links
+            .iter()
+            .map(|link| {
+                (
+                    link.serial.as_deref().and_then(normalize_serial),
+                    link.bt_mac.as_deref().and_then(normalize_mac),
+                )
+            })
+            .collect();
+
+        let mut by_serial: BTreeMap<(u16, &str), usize> = BTreeMap::new();
+        let mut by_mac: BTreeMap<&str, usize> = BTreeMap::new();
         let mut by_os: BTreeMap<(u16, &str), usize> = BTreeMap::new();
 
-        for (i, link) in links.iter().enumerate() {
-            let serial = link.serial.as_deref().and_then(normalize_serial);
-            let mac = link.bt_mac.as_deref().and_then(normalize_mac);
+        for (i, (link, (serial, mac))) in links.iter().zip(&normalized).enumerate() {
             let mut has_strong = false;
-            if let Some(s) = serial {
+            if let Some(s) = serial.as_deref() {
                 has_strong = true;
                 let key = (link.vid, s);
                 if let Some(&prev) = by_serial.get(&key) {
@@ -258,9 +268,9 @@ impl PhysicalUnitResolver {
                     by_serial.insert(key, i);
                 }
             }
-            if let Some(m) = mac {
+            if let Some(m) = mac.as_deref() {
                 has_strong = true;
-                if let Some(&prev) = by_mac.get(&m) {
+                if let Some(&prev) = by_mac.get(m) {
                     union(&mut parent, prev, i);
                 } else {
                     by_mac.insert(m, i);
@@ -286,21 +296,21 @@ impl PhysicalUnitResolver {
         // then lexicographic order. When two distinct vendors share the same serial string, disambiguate
         // with the component's minimum VID (`serial:<vid:04x>:<serial>`) so they never re-merge.
         let comp_list: Vec<Vec<usize>> = components.into_values().collect();
-        let mut serial_counts: BTreeMap<String, usize> = BTreeMap::new();
-        let comp_meta: Vec<(Option<String>, Option<String>, u16)> = comp_list
+        let mut serial_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        let comp_meta: Vec<(Option<&str>, Option<&str>, u16)> = comp_list
             .iter()
             .map(|idxs| {
                 let best_serial = idxs
                     .iter()
-                    .filter_map(|&i| links[i].serial.as_deref().and_then(normalize_serial))
+                    .filter_map(|&i| normalized[i].0.as_deref())
                     .min();
                 let best_mac = idxs
                     .iter()
-                    .filter_map(|&i| links[i].bt_mac.as_deref().and_then(normalize_mac))
+                    .filter_map(|&i| normalized[i].1.as_deref())
                     .min();
                 let min_vid = idxs.iter().map(|&i| links[i].vid).min().unwrap_or(0);
-                if let Some(ref s) = best_serial {
-                    *serial_counts.entry(s.clone()).or_insert(0) += 1;
+                if let Some(s) = best_serial {
+                    *serial_counts.entry(s).or_insert(0) += 1;
                 }
                 (best_serial, best_mac, min_vid)
             })
@@ -309,7 +319,7 @@ impl PhysicalUnitResolver {
         let mut groups: BTreeMap<String, Vec<TransportLink>> = BTreeMap::new();
         for (idxs, (best_serial, best_mac, min_vid)) in comp_list.into_iter().zip(comp_meta) {
             let canonical_key = if let Some(s) = best_serial {
-                if serial_counts.get(&s).copied().unwrap_or(0) > 1 {
+                if serial_counts.get(s).copied().unwrap_or(0) > 1 {
                     format!("serial:{min_vid:04x}:{s}")
                 } else {
                     format!("serial:{s}")
@@ -353,11 +363,12 @@ pub(crate) fn normalize_serial(raw: &str) -> Option<String> {
     if trimmed.len() < 4 {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let compact: String = lower
-        .chars()
-        .filter(|&c| c != '-' && c != '_' && c != ':' && !c.is_whitespace())
-        .collect();
+    let mut compact = String::with_capacity(trimmed.len());
+    for c in trimmed.chars() {
+        if c != '-' && c != '_' && c != ':' && !c.is_whitespace() {
+            compact.push(c.to_ascii_lowercase());
+        }
+    }
     if compact.len() < 4 {
         return None;
     }
@@ -419,23 +430,25 @@ pub fn is_known_wireless_dongle(vid: u16, pid: u16) -> bool {
 }
 
 fn normalize_mac(raw: &str) -> Option<String> {
-    let hex: String = raw
-        .chars()
-        .filter(char::is_ascii_hexdigit)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if hex.len() != 12 || hex.bytes().all(|b| b == b'0') || hex.bytes().all(|b| b == b'f') {
+    let mut hex = [0u8; 12];
+    let mut len = 0usize;
+    for b in raw.bytes() {
+        if b.is_ascii_hexdigit() {
+            if len == 12 {
+                return None;
+            }
+            hex[len] = b.to_ascii_lowercase();
+            len += 1;
+        }
+    }
+    if len != 12 || hex.iter().all(|&b| b == b'0') || hex.iter().all(|&b| b == b'f') {
         return None;
     }
-    Some(format!(
-        "{}:{}:{}:{}:{}:{}",
-        &hex[0..2],
-        &hex[2..4],
-        &hex[4..6],
-        &hex[6..8],
-        &hex[8..10],
-        &hex[10..12]
-    ))
+    let formatted = [
+        hex[0], hex[1], b':', hex[2], hex[3], b':', hex[4], hex[5], b':', hex[6], hex[7], b':',
+        hex[8], hex[9], b':', hex[10], hex[11],
+    ];
+    std::str::from_utf8(&formatted).ok().map(str::to_owned)
 }
 
 /// Read a Linux kernel `power_supply` directory (e.g. `/sys/class/power_supply/hid-*-battery`)

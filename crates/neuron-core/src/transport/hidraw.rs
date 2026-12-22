@@ -430,7 +430,7 @@ pub fn enumerate_candidates_in(
                 os_battery,
             },
             name,
-            report_map: Some(report_map),
+            report_map: Some(std::sync::Arc::new(report_map)),
             usage_page,
             usage,
             input_len,

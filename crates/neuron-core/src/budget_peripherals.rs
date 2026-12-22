@@ -381,39 +381,59 @@ pub const fn build_bragi_open_lighting_handle() -> [u8; 64] {
     pkt
 }
 
+/// Zero-allocation streaming Corsair Bragi `0x06` (write) / `0x07` (continue) 64-byte RGB encoder.
+/// Streams RGB bytes directly into a stack `[u8; 64]` buffer with zero heap allocations per frame.
+pub fn for_each_bragi_rgb_packet<E>(
+    pixels: &[[u8; 3]],
+    mut emit: impl FnMut(&[u8; 64]) -> Result<(), E>,
+) -> Result<(), E> {
+    let total_bytes = pixels.len().saturating_mul(3);
+    if total_bytes == 0 {
+        return Ok(());
+    }
+    let total_len = (total_bytes as u32).to_le_bytes();
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0x08;
+    pkt[1] = 0x06;
+    pkt[2] = 0x00;
+    pkt[3..7].copy_from_slice(&total_len);
+    let mut pos = 8usize;
+    for &[r, g, b] in pixels {
+        for byte in [r, g, b] {
+            pkt[pos] = byte;
+            pos += 1;
+            if pos == 64 {
+                emit(&pkt)?;
+                pkt = [0u8; 64];
+                pkt[0] = 0x08;
+                pkt[1] = 0x07;
+                pkt[2] = 0x00;
+                pos = 4;
+            }
+        }
+    }
+    // Emit trailing partial packet (for first packet when total_bytes < 56, or continue packet
+    // when remaining bytes > 0).
+    let start_pos = if pkt[1] == 0x06 { 8 } else { 4 };
+    if pos > start_pos {
+        emit(&pkt)?;
+    }
+    Ok(())
+}
+
 /// Chunk an RGB pixel slice into Corsair Bragi `0x06` (write) / `0x07` (continue) 64-byte packets.
 #[must_use]
 pub fn build_bragi_rgb_packets(pixels: &[[u8; 3]]) -> Vec<[u8; 64]> {
-    let mut flat = Vec::with_capacity(pixels.len().saturating_mul(3));
-    for &[r, g, b] in pixels {
-        flat.push(r);
-        flat.push(g);
-        flat.push(b);
-    }
-    if flat.is_empty() {
+    let total_bytes = pixels.len().saturating_mul(3);
+    if total_bytes == 0 {
         return Vec::new();
     }
-    let total_len = (flat.len() as u32).to_le_bytes();
-    let mut out = Vec::new();
-    let first_take = flat.len().min(56);
-    let mut p0 = [0u8; 64];
-    p0[0] = 0x08;
-    p0[1] = 0x06;
-    p0[2] = 0x00;
-    p0[3..7].copy_from_slice(&total_len);
-    p0[8..8 + first_take].copy_from_slice(&flat[..first_take]);
-    out.push(p0);
-    let mut off = first_take;
-    while off < flat.len() {
-        let take = (flat.len() - off).min(60);
-        let mut p = [0u8; 64];
-        p[0] = 0x08;
-        p[1] = 0x07;
-        p[2] = 0x00;
-        p[4..4 + take].copy_from_slice(&flat[off..off + take]);
-        out.push(p);
-        off += take;
-    }
+    let pkt_count = 1 + total_bytes.saturating_sub(56).div_ceil(60);
+    let mut out = Vec::with_capacity(pkt_count);
+    let _ = for_each_bragi_rgb_packet(pixels, |pkt| -> Result<(), std::convert::Infallible> {
+        out.push(*pkt);
+        Ok(())
+    });
     out
 }
 
@@ -425,15 +445,23 @@ impl BragiBackend {
         self.transport.write_output(&pkt)
     }
 
-    /// Push a volatile RAM-only RGB frame over Corsair Bragi `0x06`/`0x07`.
-    pub fn push_rgb_frame(&self, pixels: &[[u8; 3]]) -> anyhow::Result<()> {
-        crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_CORSAIR)?;
+    /// Push a volatile RAM-only RGB frame over Corsair Bragi `0x06`/`0x07` using a pre-loaded policy
+    /// (zero heap allocations per frame).
+    pub fn push_rgb_frame_with_policy(
+        &self,
+        pixels: &[[u8; 3]],
+        policy: &crate::ambient_workplace::WorkplacePolicy,
+    ) -> anyhow::Result<()> {
+        policy.enforce_lighting(VID_CORSAIR)?;
         let open = build_bragi_open_lighting_handle();
         self.transport.write_output(&open)?;
-        for pkt in build_bragi_rgb_packets(pixels) {
-            self.transport.write_output(&pkt)?;
-        }
-        Ok(())
+        for_each_bragi_rgb_packet(pixels, |pkt| self.transport.write_output(pkt))
+    }
+
+    /// Push a volatile RAM-only RGB frame over Corsair Bragi `0x06`/`0x07`.
+    pub fn push_rgb_frame(&self, pixels: &[[u8; 3]]) -> anyhow::Result<()> {
+        let policy = crate::ambient_workplace::active_workplace_policy_arc();
+        self.push_rgb_frame_with_policy(pixels, &policy)
     }
 }
 

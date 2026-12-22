@@ -188,10 +188,26 @@ pub fn resample_canvas_to_zone(
 }
 
 /// One precompiled fixed-point Q8 bilinear tap (`w00 + w10 + w01 + w11 == 65536`).
+/// Stores fractional `(tx, ty)` in `0..=255` instead of four `u32` weights (20 B vs 32 B,
+/// −37.5% heap & L1 cache footprint per output pixel) while reconstructing exact Q8 weights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BilinearTapQ8 {
     pub idx: [u32; 4],
-    pub w: [u32; 4],
+    pub tx: u8,
+    pub ty: u8,
+}
+
+impl BilinearTapQ8 {
+    /// Reconstruct the four exact fixed-point Q8 bilinear weights (`sum == 65536`).
+    #[inline]
+    #[must_use]
+    pub const fn weights(&self) -> [u32; 4] {
+        let tx = self.tx as u32;
+        let ty = self.ty as u32;
+        let itx = 256 - tx;
+        let ity = 256 - ty;
+        [itx * ity, tx * ity, itx * ty, tx * ty]
+    }
 }
 
 /// Precompiled resampling plan for a fixed `(src_rows, src_cols, ZoneGeometry)` tuple.
@@ -217,10 +233,6 @@ impl ResamplePlan {
         let y0 = (fy >> 8) as usize;
         let x1 = (x0 + 1).min(src_cols - 1);
         let y1 = (y0 + 1).min(src_rows - 1);
-        let tx = fx & 0xFF;
-        let ty = fy & 0xFF;
-        let itx = 256 - tx;
-        let ity = 256 - ty;
         BilinearTapQ8 {
             idx: [
                 (y0 * src_cols + x0) as u32,
@@ -228,7 +240,8 @@ impl ResamplePlan {
                 (y1 * src_cols + x0) as u32,
                 (y1 * src_cols + x1) as u32,
             ],
-            w: [itx * ity, tx * ity, itx * ty, tx * ty],
+            tx: (fx & 0xFF) as u8,
+            ty: (fy & 0xFF) as u8,
         }
     }
 
@@ -340,7 +353,7 @@ impl ResamplePlan {
                     let p10 = src[tap.idx[1] as usize];
                     let p01 = src[tap.idx[2] as usize];
                     let p11 = src[tap.idx[3] as usize];
-                    let [w00, w10, w01, w11] = tap.w;
+                    let [w00, w10, w01, w11] = tap.weights();
                     let mut rgb = [0u8; 3];
                     for ch in 0..3 {
                         let sum = u32::from(p00[ch]) * w00

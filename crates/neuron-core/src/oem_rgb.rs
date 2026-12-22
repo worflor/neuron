@@ -206,20 +206,42 @@ pub fn encode_evision_packet(cmd: u8, addr: u16, payload: &[u8]) -> [u8; 64] {
     pkt
 }
 
+/// Zero-allocation streaming encoder for volatile EVision RAM direct per-key RGB packets (`cmd = 0x11`).
+pub fn for_each_evision_per_key_frame<E>(
+    pixels: &[[u8; 3]],
+    mut emit: impl FnMut(&[u8; 64]) -> Result<(), E>,
+) -> Result<(), E> {
+    for (idx, chunk) in pixels.chunks(18).enumerate() {
+        let mut pkt = [0u8; 64];
+        let addr = (idx * 54) as u16;
+        pkt[0] = 0x04;
+        pkt[3] = 0x11;
+        pkt[4] = (chunk.len() * 3) as u8;
+        pkt[5..7].copy_from_slice(&addr.to_le_bytes());
+        for (i, &[r, g, b]) in chunk.iter().enumerate() {
+            let off = 8 + i * 3;
+            pkt[off] = r;
+            pkt[off + 1] = g;
+            pkt[off + 2] = b;
+        }
+        let mut chk: u16 = 0;
+        for &b in &pkt[3..] {
+            chk = chk.wrapping_add(u16::from(b));
+        }
+        pkt[1..3].copy_from_slice(&chk.to_le_bytes());
+        emit(&pkt)?;
+    }
+    Ok(())
+}
+
 /// Chunk an RGB pixel slice into volatile EVision RAM direct per-key RGB packets (`cmd = 0x11`).
 #[must_use]
 pub fn encode_evision_per_key_frames(pixels: &[[u8; 3]]) -> Vec<[u8; 64]> {
-    let mut out = Vec::new();
-    for (idx, chunk) in pixels.chunks(18).enumerate() {
-        let mut buf = [0u8; 54];
-        for (i, &[r, g, b]) in chunk.iter().enumerate() {
-            buf[i * 3] = r;
-            buf[i * 3 + 1] = g;
-            buf[i * 3 + 2] = b;
-        }
-        let addr = (idx * 54) as u16;
-        out.push(encode_evision_packet(0x11, addr, &buf[..chunk.len() * 3]));
-    }
+    let mut out = Vec::with_capacity(pixels.len().div_ceil(18));
+    let _ = for_each_evision_per_key_frame(pixels, |pkt| -> Result<(), std::convert::Infallible> {
+        out.push(*pkt);
+        Ok(())
+    });
     out
 }
 
@@ -292,12 +314,18 @@ pub const fn encode_legion7_restore_firmware() -> [u8; 192] {
     pkt
 }
 
-/// Encode Royal Kludge / Sinowealth (`0x258A`) Feature Report `0x0A` multi-packet RAM per-key RGB.
-#[must_use]
-pub fn encode_rk_per_key_rgb_packets(pixels: &[[u8; 3]]) -> Vec<[u8; 65]> {
-    let total_pkts = pixels.len().div_ceil(20).max(1) as u8;
-    let mut out = Vec::with_capacity(usize::from(total_pkts));
-    for (idx, chunk) in pixels.chunks(20).enumerate() {
+/// Zero-allocation streaming encoder for Royal Kludge / Sinowealth (`0x258A`) Feature Report `0x0A`
+/// multi-packet RAM per-key RGB (capped at 255 packets / 5100 LEDs to prevent `u8` count wrap).
+pub fn for_each_rk_per_key_rgb_packet<E>(
+    pixels: &[[u8; 3]],
+    mut emit: impl FnMut(&[u8; 65]) -> Result<(), E>,
+) -> Result<(), E> {
+    if pixels.is_empty() {
+        return Ok(());
+    }
+    let capped = &pixels[..pixels.len().min(255 * 20)];
+    let total_pkts = capped.len().div_ceil(20) as u8;
+    for (idx, chunk) in capped.chunks(20).enumerate() {
         let mut pkt = [0u8; 65];
         pkt[0] = 0x0A;
         pkt[1] = total_pkts;
@@ -309,8 +337,23 @@ pub fn encode_rk_per_key_rgb_packets(pixels: &[[u8; 3]]) -> Vec<[u8; 65]> {
             pkt[off + 1] = g;
             pkt[off + 2] = b;
         }
-        out.push(pkt);
+        emit(&pkt)?;
     }
+    Ok(())
+}
+
+/// Encode Royal Kludge / Sinowealth (`0x258A`) Feature Report `0x0A` multi-packet RAM per-key RGB.
+#[must_use]
+pub fn encode_rk_per_key_rgb_packets(pixels: &[[u8; 3]]) -> Vec<[u8; 65]> {
+    if pixels.is_empty() {
+        return Vec::new();
+    }
+    let capped_len = pixels.len().min(255 * 20);
+    let mut out = Vec::with_capacity(capped_len.div_ceil(20));
+    let _ = for_each_rk_per_key_rgb_packet(pixels, |pkt| -> Result<(), std::convert::Infallible> {
+        out.push(*pkt);
+        Ok(())
+    });
     out
 }
 
@@ -377,19 +420,35 @@ impl OemKeyboardRgbBackend {
         }
     }
 
+    /// Push a volatile RAM-only RGB frame using a pre-loaded policy (zero heap allocations
+    /// across all 7 OEM RGB families).
+    pub fn push_rgb_frame_with_policy(
+        &self,
+        pixels: &[[u8; 3]],
+        policy: &crate::ambient_workplace::WorkplacePolicy,
+    ) -> anyhow::Result<()> {
+        self.push_rgb_inner(pixels, policy, false)
+    }
+
     /// Push a volatile RAM-only RGB frame (policy-gated by `enforce_lighting(self.vid)`).
     pub fn push_rgb_frame(&self, pixels: &[[u8; 3]]) -> anyhow::Result<()> {
-        self.push_rgb_inner(pixels, false)
+        let policy = crate::ambient_workplace::active_workplace_policy_arc();
+        self.push_rgb_inner(pixels, &policy, false)
     }
 
     /// Explicit `[0, 0, 0]` blackout (allowed even when workplace policy revokes lighting;
     /// still enforces VID allowlist).
     pub fn blackout(&self) -> anyhow::Result<()> {
-        self.push_rgb_inner(&[[0, 0, 0]], true)
+        let policy = crate::ambient_workplace::active_workplace_policy_arc();
+        self.push_rgb_inner(&[[0, 0, 0]], &policy, true)
     }
 
-    fn push_rgb_inner(&self, pixels: &[[u8; 3]], is_explicit_blackout: bool) -> anyhow::Result<()> {
-        let policy = crate::ambient_workplace::active_workplace_policy_arc();
+    fn push_rgb_inner(
+        &self,
+        pixels: &[[u8; 3]],
+        policy: &crate::ambient_workplace::WorkplacePolicy,
+        is_explicit_blackout: bool,
+    ) -> anyhow::Result<()> {
         let check = if is_explicit_blackout {
             policy.enforce_vid(self.vid)
         } else {
@@ -398,9 +457,9 @@ impl OemKeyboardRgbBackend {
         if let Err(denial) = check {
             anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
         }
-        let mean = crate::universal_bridge::mean_rgb(pixels);
         match self.family {
             OemRgbFamily::AlienFxElc => {
+                let mean = crate::universal_bridge::mean_rgb(pixels);
                 if let Some(tx) = encode_alienfx_elc_transaction(0, mean[0], mean[1], mean[2]) {
                     for pkt in &tx {
                         self.transport.write_output(pkt)?;
@@ -408,24 +467,28 @@ impl OemKeyboardRgbBackend {
                 }
             }
             OemRgbFamily::LenovoLegion4Zone => {
+                let mean = crate::universal_bridge::mean_rgb(pixels);
                 let z = (mean[0], mean[1], mean[2]);
                 let pkt = encode_legion_4zone_static([z, z, z, z], 2);
                 self.transport.set_feature(&pkt)?;
             }
             OemRgbFamily::LenovoLegion7 => {
-                let entries: Vec<(u16, [u8; 3])> = pixels
-                    .iter()
-                    .take(46)
-                    .enumerate()
-                    .map(|(i, &rgb)| (i as u16, rgb))
-                    .collect();
-                let pkt = encode_legion7_per_key_frame(&entries);
+                let mut pkt = [0u8; 192];
+                pkt[0] = LEGION7_RAM_HOST_PREFIX[0];
+                pkt[1] = LEGION7_RAM_HOST_PREFIX[1];
+                let take = pixels.len().min(46);
+                pkt[2] = take as u8;
+                for (i, &[r, g, b]) in pixels.iter().take(take).enumerate() {
+                    let off = 4 + i * 4;
+                    pkt[off] = i as u8;
+                    pkt[off + 1] = r;
+                    pkt[off + 2] = g;
+                    pkt[off + 3] = b;
+                }
                 self.transport.set_feature(&pkt)?;
             }
             OemRgbFamily::EvisionPerKey => {
-                for pkt in encode_evision_per_key_frames(pixels) {
-                    self.transport.write_output(&pkt)?;
-                }
+                for_each_evision_per_key_frame(pixels, |pkt| self.transport.write_output(pkt))?;
             }
             OemRgbFamily::HyperXAlloy => {
                 for pkt in encode_hyperx_alloy_direct_frames(pixels) {
@@ -433,15 +496,14 @@ impl OemKeyboardRgbBackend {
                 }
             }
             OemRgbFamily::AsusAura => {
+                let mean = crate::universal_bridge::mean_rgb(pixels);
                 let pkt = encode_asus_aura_direct_rgb(0, mean);
                 self.transport.set_feature(&pkt)?;
                 let apply = encode_asus_aura_apply();
                 self.transport.set_feature(&apply)?;
             }
             OemRgbFamily::RoyalKludge => {
-                for pkt in encode_rk_per_key_rgb_packets(pixels) {
-                    self.transport.set_feature(&pkt)?;
-                }
+                for_each_rk_per_key_rgb_packet(pixels, |pkt| self.transport.set_feature(pkt))?;
             }
         }
         Ok(())

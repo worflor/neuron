@@ -627,7 +627,7 @@ fn run_capture(vid_filter: Option<&str>, pid_filter: Option<&str>) -> Result<()>
                 c.input_len,
                 c.output_len,
                 c.feature_len,
-                c.report_map.as_ref().map(summarize_report_map),
+                c.report_map.as_deref().map(summarize_report_map),
             ),
             None => (0, 0, 0, 0, 0, None),
         };

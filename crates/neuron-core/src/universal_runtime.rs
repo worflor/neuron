@@ -161,11 +161,11 @@ impl Drop for AsyncElgatoSink {
 /// One physical lighting destination on a heterogeneous desk.
 pub enum DeskLightingSink {
     Wled {
-        backend: WledBackend,
+        backend: Box<WledBackend>,
         socket: UdpSocket,
     },
     ArtNet {
-        backend: ArtNetBackend,
+        backend: Box<ArtNetBackend>,
         socket: UdpSocket,
     },
     StatusBeacon(StatusBeaconBackend),
@@ -183,12 +183,12 @@ pub enum DeskLightingSink {
     AsyncElgato(AsyncElgatoSink),
     /// LIFX LAN smart light over UDP 56700.
     Lifx {
-        backend: crate::lan_lights::LifxBackend,
+        backend: Box<crate::lan_lights::LifxBackend>,
         socket: UdpSocket,
     },
     /// Govee LAN smart light over UDP 4003.
     Govee {
-        backend: crate::lan_lights::GoveeLanBackend,
+        backend: Box<crate::lan_lights::GoveeLanBackend>,
         socket: UdpSocket,
     },
     /// NZXT Hue 2 / Smart Device V2 / Kraken 2024 Elite direct RAM-only GRB ARGB channel.
@@ -675,21 +675,21 @@ mod tests {
 
         let mut rt = UniversalRuntime::new(Engine::from_rules(Vec::new()));
         rt.add_sink(DeskLightingSink::Wled {
-            backend: WledBackend::new(
+            backend: Box::new(WledBackend::new(
                 "Desk Strip",
                 wled_rx.local_addr()?,
                 ZoneGeometry::Linear { count: 4 },
                 WledProtocol::Ddp,
-            ),
+            )),
             socket: UdpSocket::bind("127.0.0.1:0")?,
         });
         rt.add_sink(DeskLightingSink::ArtNet {
-            backend: ArtNetBackend::try_new(
+            backend: Box::new(ArtNetBackend::try_new(
                 "Stage DMX",
                 artnet_rx.local_addr()?,
                 1,
                 ZoneGeometry::Linear { count: 2 },
-            )?,
+            )?),
             socket: UdpSocket::bind("127.0.0.1:0")?,
         });
         rt.add_sink(DeskLightingSink::LaunchpadX {

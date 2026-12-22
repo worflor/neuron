@@ -34,19 +34,34 @@ use crate::transport::Transport;
 // Used by Aquacomputer HID control reports and OBSBOT UVC XU Channel 1 packets.
 // ============================================================================
 
-/// Compute CRC-16/USB (`poly = 0x8005` reflected `0xA001`, `init = 0xFFFF`, `xorout = 0xFFFF`).
-#[must_use]
-pub fn crc16_usb(data: &[u8]) -> u16 {
-    let mut crc = 0xFFFFu16;
-    for &b in data {
-        crc ^= u16::from(b);
-        for _ in 0..8 {
+const CRC16_USB_TABLE: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u16;
+        let mut bit = 0u8;
+        while bit < 8 {
             if (crc & 1) != 0 {
                 crc = (crc >> 1) ^ 0xA001;
             } else {
                 crc >>= 1;
             }
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// Compute CRC-16/USB (`poly = 0x8005` reflected `0xA001`, `init = 0xFFFF`, `xorout = 0xFFFF`)
+/// via a branchless 256-entry `.rodata` lookup table (512 B static, zero heap).
+#[must_use]
+pub fn crc16_usb(data: &[u8]) -> u16 {
+    let mut crc = 0xFFFFu16;
+    for &b in data {
+        let idx = ((crc ^ u16::from(b)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC16_USB_TABLE[idx];
     }
     !crc
 }
@@ -226,22 +241,40 @@ pub const fn encode_shure_mv7_plus_telephony(off_hook: bool, mute_led: bool) -> 
     ([0x05, if off_hook { 1 } else { 0 }], [0x06, if mute_led { 1 } else { 0 }])
 }
 
-/// Encode up to 108 RGB triples for HyperX QuadCast 2 S (`03F0:02B5`, IF1 `0xFF13:0xFF00`,
-/// Report ID `0`, 64-byte volatile RAM reports — 21 RGB triples per 64-byte packet).
-#[must_use]
-pub fn encode_hyperx_quadcast2s_rgb_packets(pixels: &[[u8; 3]]) -> Vec<[u8; 64]> {
-    let mut out = Vec::new();
-    for chunk in pixels.iter().take(108).collect::<Vec<_>>().chunks(21) {
+/// Zero-allocation streaming encoder for HyperX QuadCast 2 S (`03F0:02B5`, IF1 `0xFF13:0xFF00`,
+/// Report ID `0`, 64-byte volatile RAM reports — 21 RGB triples per packet, capped at 108 LEDs).
+pub fn for_each_hyperx_quadcast2s_rgb_packet<E>(
+    pixels: &[[u8; 3]],
+    mut emit: impl FnMut(&[u8; 64]) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    let capped = &pixels[..pixels.len().min(108)];
+    for chunk in capped.chunks(21) {
         let mut pkt = [0u8; 64];
         pkt[0] = 0x00;
-        for (i, &&[r, g, b]) in chunk.iter().enumerate() {
+        for (i, &[r, g, b]) in chunk.iter().enumerate() {
             let off = 1 + i * 3;
             pkt[off] = r;
             pkt[off + 1] = g;
             pkt[off + 2] = b;
         }
-        out.push(pkt);
+        emit(&pkt)?;
     }
+    Ok(())
+}
+
+/// Encode up to 108 RGB triples for HyperX QuadCast 2 S (`03F0:02B5`, IF1 `0xFF13:0xFF00`,
+/// Report ID `0`, 64-byte volatile RAM reports — 21 RGB triples per 64-byte packet).
+#[must_use]
+pub fn encode_hyperx_quadcast2s_rgb_packets(pixels: &[[u8; 3]]) -> Vec<[u8; 64]> {
+    let capped_len = pixels.len().min(108);
+    let mut out = Vec::with_capacity(capped_len.div_ceil(21));
+    let _ = for_each_hyperx_quadcast2s_rgb_packet(
+        pixels,
+        |pkt| -> std::result::Result<(), std::convert::Infallible> {
+            out.push(*pkt);
+            Ok(())
+        },
+    );
     out
 }
 
@@ -319,17 +352,25 @@ impl DeskAudioBackend {
         }
     }
 
-    /// Push volatile RGB frames on HyperX QuadCast 2 S (policy-gated).
-    pub fn push_rgb_frame(&self, pixels: &[[u8; 3]]) -> Result<()> {
-        crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(self.vid)?;
+    /// Push volatile RGB frames on HyperX QuadCast 2 S using a pre-loaded policy
+    /// (zero heap allocations per frame).
+    pub fn push_rgb_frame_with_policy(
+        &self,
+        pixels: &[[u8; 3]],
+        policy: &crate::ambient_workplace::WorkplacePolicy,
+    ) -> Result<()> {
+        policy.enforce_lighting(self.vid)?;
         ensure!(
             self.family == DeskAudioFamily::HyperXQuadCast2S,
             "RGB frames are only supported on HyperX QuadCast 2 S"
         );
-        for pkt in encode_hyperx_quadcast2s_rgb_packets(pixels) {
-            self.transport.set_feature(&pkt)?;
-        }
-        Ok(())
+        for_each_hyperx_quadcast2s_rgb_packet(pixels, |pkt| self.transport.set_feature(pkt))
+    }
+
+    /// Push volatile RGB frames on HyperX QuadCast 2 S (policy-gated).
+    pub fn push_rgb_frame(&self, pixels: &[[u8; 3]]) -> Result<()> {
+        let policy = crate::ambient_workplace::active_workplace_policy_arc();
+        self.push_rgb_frame_with_policy(pixels, &policy)
     }
 }
 
@@ -525,31 +566,44 @@ pub const fn classify_cooling_hub(vid: u16, pid: u16) -> Option<CoolingHubFamily
 /// Preserves physical probe slot identity: disconnected (`0x7FFF`) or missing probes decode as
 /// `None` so downstream automation never confuses Probe 3 with Probe 2. Returns an empty `Vec`
 /// when `report` does not begin with Report ID `0x01` or is truncated before the probe block.
+/// Zero-allocation variant of [`decode_aquacomputer_temps_c`] writing into a fixed 4-probe
+/// stack buffer and returning the number of populated physical probe slots (`0..=4`).
 #[must_use]
-pub fn decode_aquacomputer_temps_c(family: CoolingHubFamily, report: &[u8]) -> Vec<Option<f32>> {
+pub fn decode_aquacomputer_temps_c_into(
+    family: CoolingHubFamily,
+    report: &[u8],
+    out: &mut [Option<f32>; 4],
+) -> usize {
+    *out = [None; 4];
     if report.first() != Some(&0x01) {
-        return Vec::new();
+        return 0;
     }
     let (start, count) = match family {
         CoolingHubFamily::AquacomputerQuadro => (0x34usize, 4usize),
         CoolingHubFamily::AquacomputerOcto => (0x3Dusize, 4usize),
         CoolingHubFamily::AquacomputerD5Next => (0x57usize, 1usize),
-        _ => return Vec::new(),
+        _ => return 0,
     };
     if report.len() < start + count * 2 {
-        return Vec::new();
+        return 0;
     }
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
+    for (i, slot) in out.iter_mut().take(count).enumerate() {
         let off = start + i * 2;
         let raw = i16::from_be_bytes([report[off], report[off + 1]]);
-        if raw == 0x7FFF {
-            out.push(None);
+        *slot = if raw == 0x7FFF {
+            None
         } else {
-            out.push(Some(f32::from(raw) / 100.0));
-        }
+            Some(f32::from(raw) / 100.0)
+        };
     }
-    out
+    count
+}
+
+#[must_use]
+pub fn decode_aquacomputer_temps_c(family: CoolingHubFamily, report: &[u8]) -> Vec<Option<f32>> {
+    let mut buf = [None; 4];
+    let n = decode_aquacomputer_temps_c_into(family, report, &mut buf);
+    buf[..n].to_vec()
 }
 
 /// Build a direct `hidraw` Lian Li UNI FAN (`0x0CF2`) channel mode output report.
@@ -602,24 +656,34 @@ impl CoolingHubBackend {
         }
     }
 
-    /// Read one temperature telemetry snapshot while preserving physical probe slot indices
-    /// (`None` = disconnected or unavailable probe).
-    pub fn read_temps_c(&self) -> Result<Vec<Option<f32>>> {
+    /// Zero-allocation temperature telemetry poll writing into a fixed 4-probe stack buffer and
+    /// returning the count of valid physical probe slots (`0..=4`).
+    pub fn read_temps_c_into(&self, out: &mut [Option<f32>; 4]) -> Result<usize> {
+        *out = [None; 4];
         match self.family {
             CoolingHubFamily::AquacomputerQuadro
             | CoolingHubFamily::AquacomputerOcto
             | CoolingHubFamily::AquacomputerD5Next => {
                 let mut buf = [0u8; 256];
                 let n = self.transport.read_input(&mut buf, 100)?;
-                Ok(decode_aquacomputer_temps_c(self.family, &buf[..n]))
+                Ok(decode_aquacomputer_temps_c_into(self.family, &buf[..n], out))
             }
             CoolingHubFamily::CorsairIcueLinkHub => {
                 let mut buf = [0u8; 512];
                 let n = self.transport.read_input(&mut buf, 100)?;
-                Ok(vec![decode_icue_link_coolant_temp_c(&buf[..n])])
+                out[0] = decode_icue_link_coolant_temp_c(&buf[..n]);
+                Ok(1)
             }
-            _ => Ok(Vec::new()),
+            _ => Ok(0),
         }
+    }
+
+    /// Read one temperature telemetry snapshot while preserving physical probe slot indices
+    /// (`None` = disconnected or unavailable probe).
+    pub fn read_temps_c(&self) -> Result<Vec<Option<f32>>> {
+        let mut buf = [None; 4];
+        let n = self.read_temps_c_into(&mut buf)?;
+        Ok(buf[..n].to_vec())
     }
 }
 

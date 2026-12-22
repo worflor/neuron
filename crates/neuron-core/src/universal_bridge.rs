@@ -53,7 +53,8 @@ pub enum UniversalInputEvent {
     /// Standard HID 1.11 / BLE HOGP `(usage_page, usage)` press.
     HidUsage { page: u16, usage: u16 },
     /// Stream Deck key press (`0..key_count`), dial push (`0x0100 + dial`), dial CW/CCW (`0x0200` / `0x0300`), or touch (`0x0400..0x0402`).
-    StreamDeck(StreamDeckInput),
+    /// Boxed so `UniversalInputEvent` stays 16 bytes for every 8 kHz mouse/keyboard/HID event.
+    StreamDeck(Box<StreamDeckInput>),
     /// TourBox button press or rotary CW/CCW tick.
     TourBox(TourBoxEvent),
     /// SpaceMouse button press (`0..31`).
@@ -114,7 +115,7 @@ pub fn visit_triggers(
                 pid,
             });
         }
-        UniversalInputEvent::StreamDeck(sd) => match sd {
+        UniversalInputEvent::StreamDeck(sd) => match sd.as_ref() {
             StreamDeckInput::Keys(keys) => {
                 for (i, &pressed) in keys.iter().take(256).enumerate() {
                     if pressed {
@@ -540,7 +541,7 @@ mod tests {
         assert_eq!(tb, vec![Trigger::Input { page: PAGE_TOURBOX, usage: 0x00, pid: None }]);
 
         let sd = project_to_triggers(
-            &UniversalInputEvent::StreamDeck(StreamDeckInput::DialTurn(vec![0, -1, 2, 0])),
+            &UniversalInputEvent::StreamDeck(Box::new(StreamDeckInput::DialTurn(vec![0, -1, 2, 0]))),
             None,
         );
         assert_eq!(
