@@ -219,9 +219,15 @@ pub fn decode_razer_analog_report_07(report: &[u8]) -> Vec<AnalogKeySample> {
 // ============================================================================
 
 /// Zero-allocation variant of [`decode_wooting_analog_v1`] appending into `out`.
+/// Strips a leading `0x00` Report-ID prefix when `report.len() % 3 == 1` (Windows `hidapi`).
 pub fn decode_wooting_analog_v1_into(report: &[u8], out: &mut Vec<AnalogKeySample>) {
     out.clear();
-    for chunk in report.chunks_exact(3) {
+    let payload = if report.len() % 3 == 1 && report.first() == Some(&0x00) {
+        &report[1..]
+    } else {
+        report
+    };
+    for chunk in payload.chunks_exact(3) {
         let scancode = u16::from_be_bytes([chunk[0], chunk[1]]);
         if scancode == 0 {
             break;
@@ -245,9 +251,15 @@ pub fn decode_wooting_analog_v1(report: &[u8]) -> Vec<AnalogKeySample> {
 }
 
 /// Zero-allocation variant of [`decode_wooting_analog_v2`] appending into `out`.
+/// Strips a leading `0x00` Report-ID prefix when `report.len() % 4 == 1` (Windows `hidapi`).
 pub fn decode_wooting_analog_v2_into(report: &[u8], out: &mut Vec<AnalogKeySample>) {
     out.clear();
-    for chunk in report.chunks_exact(4) {
+    let payload = if report.len() % 4 == 1 && report.first() == Some(&0x00) {
+        &report[1..]
+    } else {
+        report
+    };
+    for chunk in payload.chunks_exact(4) {
         let matrix_pos = chunk[0];
         let scancode_lo = chunk[1];
         let packed = chunk[2];

@@ -48,6 +48,28 @@ impl TrmnlModel {
     }
 }
 
+/// Validated TRMNL BYOS `/api/display` JSON response builder: rejects non-`http(s)://` URLs
+/// and path-traversal characters (`/` / `\` / `..`) in `filename`.
+pub fn build_trmnl_byos_display_json_checked(
+    image_url: &str,
+    filename: &str,
+    refresh_rate_secs: u32,
+) -> Result<String> {
+    let lower = image_url.to_ascii_lowercase();
+    anyhow::ensure!(
+        lower.starts_with("http://") || lower.starts_with("https://"),
+        "TRMNL image_url must use http:// or https:// scheme"
+    );
+    anyhow::ensure!(
+        !filename.is_empty()
+            && !filename.contains('/')
+            && !filename.contains('\\')
+            && !filename.contains(".."),
+        "TRMNL filename must not contain path separators or traversal"
+    );
+    Ok(build_trmnl_byos_display_json(image_url, filename, refresh_rate_secs))
+}
+
 /// Build a TRMNL BYOS `/api/display` JSON response payload pointing the badge at a local image URL.
 /// `refresh_rate_secs` is clamped to `60..=86400` to protect e-ink battery life.
 #[must_use]

@@ -1113,18 +1113,7 @@ pub fn parse_balance_board_ext(ext: &[u8]) -> Option<BalanceBoardRaw> {
 
 /// Standard IEEE 802.3 CRC-32 (`0xEDB88320`) used by the Balance Board calibration block.
 pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    !crc
+    !crate::dualsense::crc32_update(0xFFFF_FFFFu32, data)
 }
 
 /// Protocol-agnostic `CapabilityBackend` for Wiimote, Wii U Pro, and Balance Board.
@@ -1167,6 +1156,8 @@ impl WiimoteBackend {
         let p1 = wiimote_register_write(WIIMOTE_REG_EXT_INIT_1, &[0x55], rumble)?;
         let p2 = wiimote_register_write(WIIMOTE_REG_EXT_INIT_2, &[0x00], rumble)?;
         self.transport.write_output(&p1)?;
+        // Older RVL-CNT-01 Wiimotes over BlueZ/Windows BT HID can drop back-to-back 0x16 writes.
+        std::thread::sleep(std::time::Duration::from_millis(15));
         self.transport.write_output(&p2)
     }
 

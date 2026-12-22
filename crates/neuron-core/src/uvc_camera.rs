@@ -101,26 +101,38 @@ impl CameraControl {
     }
 
     /// Windows `PROPSETID_VIDCAP_VIDEOPROCAMP` (false) or `PROPSETID_VIDCAP_CAMERACONTROL` (true)
-    /// property ID.
+    /// property ID. For auto-vs-manual flag distinction, see [`Self::windows_ks_property_flags`].
     #[must_use]
     pub const fn windows_ks_property(self) -> (bool, u32) {
+        let (is_cam, prop, _) = self.windows_ks_property_flags();
+        (is_cam, prop)
+    }
+
+    /// Windows KS property mapping returning `(is_camera_control, property_id, is_auto_flag)`.
+    /// When `is_auto_flag` is `true`, the KS `Flags` field toggles `KSPROPERTY_*_FLAGS_AUTO` (`0x01`)
+    /// vs `MANUAL` (`0x02`) rather than writing a scalar value directly.
+    #[must_use]
+    pub const fn windows_ks_property_flags(self) -> (bool, u32, bool) {
         match self {
-            Self::Brightness => (false, 0),
-            Self::Contrast => (false, 1),
-            Self::Hue => (false, 2),
-            Self::Saturation => (false, 3),
-            Self::Sharpness => (false, 4),
-            Self::Gamma => (false, 5),
-            Self::WhiteBalanceTemperature | Self::WhiteBalanceAuto => (false, 7),
-            Self::BacklightCompensation => (false, 8),
-            Self::Gain => (false, 9),
-            Self::PowerLineFrequency => (false, 13),
-            Self::PanAbsolute => (true, 0),
-            Self::TiltAbsolute => (true, 1),
-            Self::ZoomAbsolute => (true, 3),
-            Self::ExposureAbsolute | Self::ExposureAuto => (true, 4),
-            Self::FocusAbsolute | Self::FocusAuto => (true, 6),
-            Self::Privacy => (true, 18),
+            Self::Brightness => (false, 0, false),
+            Self::Contrast => (false, 1, false),
+            Self::Hue => (false, 2, false),
+            Self::Saturation => (false, 3, false),
+            Self::Sharpness => (false, 4, false),
+            Self::Gamma => (false, 5, false),
+            Self::WhiteBalanceTemperature => (false, 7, false),
+            Self::WhiteBalanceAuto => (false, 7, true),
+            Self::BacklightCompensation => (false, 8, false),
+            Self::Gain => (false, 9, false),
+            Self::PowerLineFrequency => (false, 13, false),
+            Self::PanAbsolute => (true, 0, false),
+            Self::TiltAbsolute => (true, 1, false),
+            Self::ZoomAbsolute => (true, 3, false),
+            Self::ExposureAbsolute => (true, 4, false),
+            Self::ExposureAuto => (true, 4, true),
+            Self::FocusAbsolute => (true, 6, false),
+            Self::FocusAuto => (true, 6, true),
+            Self::Privacy => (true, 18, false),
         }
     }
 
@@ -157,9 +169,18 @@ pub struct ControlRange {
 }
 
 impl ControlRange {
+    /// Returns `true` when `min <= max` and `step >= 1`.
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        self.min <= self.max && self.step >= 1
+    }
+
     /// Clamp `value` to `[min, max]` and snap it to the nearest valid hardware step grid point.
     #[must_use]
     pub const fn clamp_and_quantize(self, value: i32) -> i32 {
+        if self.min >= self.max {
+            return self.min;
+        }
         let clamped = if value < self.min {
             self.min
         } else if value > self.max {
@@ -223,10 +244,25 @@ impl CameraPreset {
         }
     }
 
-    /// Resolve the exact write sequence for this preset:
-    /// 1. Inserts any missing manual-mode prerequisites (e.g. disabling Auto-Exposure before
-    ///    setting `ExposureAbsolute`) unless explicitly overridden in the preset.
-    /// 2. Orders auto-mode switches ahead of dependent manual controls.
+    /// Validated write sequence that rejects presets pairing a manual-only control with an
+    /// incompatible auto-mode value (which real V4L2/UVC firmware rejects with `EBUSY`).
+    pub fn ordered_writes_checked(&self) -> anyhow::Result<Vec<(CameraControl, i32)>> {
+        for &(ctrl, _) in &self.settings {
+            if let Some((auto_ctrl, manual_val)) = ctrl.manual_prerequisite() {
+                if let Some(&(_, auto_val)) = self.settings.iter().find(|&&(c, _)| c == auto_ctrl) {
+                    anyhow::ensure!(
+                        auto_val == manual_val,
+                        "camera preset '{}' pairs {:?} with incompatible {:?}={auto_val} (requires {manual_val})",
+                        self.name,
+                        ctrl,
+                        auto_ctrl
+                    );
+                }
+            }
+        }
+        Ok(self.ordered_writes())
+    }
+
     #[must_use]
     pub fn ordered_writes(&self) -> Vec<(CameraControl, i32)> {
         let mut out: Vec<(CameraControl, i32)> = Vec::with_capacity(self.settings.len() + 3);

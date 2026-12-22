@@ -159,9 +159,9 @@ const ALL_DESCRIPTOR_HINTS: &[DescriptorProbeHint] = &[
 ];
 
 const CAPABILITY_MATRIX: &[CapabilityEvidenceRow] = &[
-    CapabilityEvidenceRow { protocol: "opentrack", tier: EvidenceTier::EndToEnd, router_hint: false, live_backend: true, lighting_sink: false, input_bridge: true, cli_wired: true },
-    CapabilityEvidenceRow { protocol: "razer", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: true, input_bridge: true, cli_wired: true },
-    CapabilityEvidenceRow { protocol: "dualsense", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: true, input_bridge: false, cli_wired: false },
+    CapabilityEvidenceRow { protocol: "opentrack", tier: EvidenceTier::BackendRouted, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: true, cli_wired: true },
+    CapabilityEvidenceRow { protocol: "razer", tier: EvidenceTier::EndToEnd, router_hint: true, live_backend: true, lighting_sink: true, input_bridge: true, cli_wired: true },
+    CapabilityEvidenceRow { protocol: "dualsense", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: true, input_bridge: true, cli_wired: false },
     CapabilityEvidenceRow { protocol: "status_beacon", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: true, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "streamdeck", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: true, cli_wired: false },
     CapabilityEvidenceRow { protocol: "hall_effect", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: true, cli_wired: false },
@@ -172,9 +172,9 @@ const CAPABILITY_MATRIX: &[CapabilityEvidenceRow] = &[
     CapabilityEvidenceRow { protocol: "compx_mouse", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "corsair_bragi", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "steelseries", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
-    CapabilityEvidenceRow { protocol: "xkeys", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
+    CapabilityEvidenceRow { protocol: "xkeys", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: true, cli_wired: false },
     CapabilityEvidenceRow { protocol: "flight_panels", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
-    CapabilityEvidenceRow { protocol: "hid_pos_scanner", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
+    CapabilityEvidenceRow { protocol: "hid_pos_scanner", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: true, cli_wired: false },
     CapabilityEvidenceRow { protocol: "hid_ups", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "hid_telephony", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "hid_haptics", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
@@ -227,8 +227,14 @@ const CAPABILITY_MATRIX: &[CapabilityEvidenceRow] = &[
     CapabilityEvidenceRow { protocol: "patlite_lr6", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "trmnl_byos", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "openrgb_sdk", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
-    CapabilityEvidenceRow { protocol: "ha_mqtt_discovery", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
+    CapabilityEvidenceRow { protocol: "ha_mqtt_discovery", tier: EvidenceTier::BackendRouted, router_hint: false, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "hue_clip_v2", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
+    CapabilityEvidenceRow { protocol: "midi", tier: EvidenceTier::BackendRouted, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: true, cli_wired: true },
+    CapabilityEvidenceRow { protocol: "midi_transport", tier: EvidenceTier::BackendRouted, router_hint: false, live_backend: true, lighting_sink: false, input_bridge: true, cli_wired: true },
+    CapabilityEvidenceRow { protocol: "physical_world", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
+    CapabilityEvidenceRow { protocol: "remote_control", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
+    CapabilityEvidenceRow { protocol: "env_desk", tier: EvidenceTier::BackendRouted, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: true, cli_wired: false },
+    CapabilityEvidenceRow { protocol: "uvc_camera", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "nerve_stub", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
 ];
 

@@ -107,7 +107,7 @@ pub fn sha1(msg: &[u8]) -> [u8; 20] {
         0x1032_5476,
         0xC3D2_E1F0,
     ];
-    let bit_len = (msg.len() as u64) * 8;
+    let bit_len = (msg.len() as u64).wrapping_mul(8);
     let mut padded = Vec::with_capacity(msg.len() + 9 + 64);
     padded.extend_from_slice(msg);
     padded.push(0x80);

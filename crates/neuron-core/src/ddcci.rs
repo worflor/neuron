@@ -572,6 +572,15 @@ impl WindowsDxva2DdcTransport {
 
 #[cfg(target_os = "windows")]
 impl DdcTransport for WindowsDxva2DdcTransport {
+    fn set_vcp_with_host(&self, host_addr: u8, vcp: u8, value: u16) -> Result<()> {
+        if host_addr != DDC_HOST_ADDR {
+            anyhow::bail!(
+                "Windows DXVA2 DDC/CI does not support custom host address 0x{host_addr:02X} (only standard 0x51)"
+            );
+        }
+        self.set_vcp(vcp, value)
+    }
+
     fn get_vcp(&self, vcp: u8) -> Result<VcpReply> {
         let _guard = self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let h = *_guard;

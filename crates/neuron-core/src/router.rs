@@ -931,9 +931,6 @@ impl CapabilityBackend for RazerBackend {
         if self.0.def.has_command("lod") {
             capabilities.push("lod");
         }
-        if self.0.def.has_command("snap_tap") {
-            capabilities.push("snap-tap");
-        }
         let mut zones = Vec::new();
         if let Some(light) = &self.0.def.lighting {
             capabilities.push("lighting");

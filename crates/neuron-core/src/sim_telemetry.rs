@@ -80,6 +80,12 @@ pub fn decode_forza_packet(packet: &[u8]) -> Option<SimTelemetrySample> {
     let speed_mps = read_f32_le(packet, 244 + dash_gap)?;
     let power_watts = read_f32_le(packet, 252 + dash_gap)?;
     let torque_nm = read_f32_le(packet, 256 + dash_gap)?;
+    if ![max_rpm, idle_rpm, rpm, speed_mps, power_watts, torque_nm]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return None;
+    }
     let gear = packet.get(307 + dash_gap).copied();
 
     Some(SimTelemetrySample {

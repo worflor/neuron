@@ -965,3 +965,164 @@ fn windows_bt_mac_extractor_handles_hogp_classic_and_ignores_base_uuid() {
     let usb = r"\\?\hid#vid_1532&pid_0084&mi_00#7&a1b2c3d4e5f6&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
     assert_eq!(extract_windows_bt_mac(usb), None);
 }
+
+
+#[test]
+fn blackout_succeeds_under_revoked_allow_lighting_across_lan_and_beacon_sinks() {
+    use std::net::UdpSocket;
+    use neuron::ambient_workplace::{VidPolicy, WorkplacePolicy};
+    use neuron::artnet::ArtNetBackend;
+    use neuron::facet::ZoneGeometry;
+    use neuron::lan_lights::{GoveeLanBackend, LifxBackend};
+    use neuron::universal_runtime::{DeskLightingSink, UniversalRuntime};
+    use neuron::wled::{WledBackend, WledProtocol};
+
+    let rx = UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+    let dst = rx.local_addr().expect("local_addr");
+
+    let revoked = WorkplacePolicy {
+        allow_lighting: false,
+        allow_hardware_writes: false,
+        vid_policy: VidPolicy::AllowAll,
+        ..WorkplacePolicy::default()
+    };
+
+    // Direct non-blackout writes must be denied when allow_lighting == false.
+    let lifx = LifxBackend::new("LIFX", dst, [0; 6]);
+    let govee = GoveeLanBackend::new("Govee", dst);
+    let tx = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+    assert!(lifx.send_rgb_with_policy(&tx, [255, 0, 0], 0, &revoked).is_err());
+    assert!(govee.send_rgb_with_policy(&tx, [255, 0, 0], &revoked).is_err());
+
+    // Explicit blackout via blackout_with_policy must succeed even when allow_lighting == false.
+    assert!(lifx.blackout_with_policy(&tx, &revoked).is_ok());
+    assert!(govee.blackout_with_policy(&tx, &revoked).is_ok());
+
+    // UniversalRuntime::blackout_all_sinks_with_budget across ArtNet, WLED, LIFX, and Govee.
+    let mut rt = UniversalRuntime::new(neuron::engine::Engine::new(Vec::new()));
+    rt.add_sink(DeskLightingSink::ArtNet {
+        backend: ArtNetBackend::try_new("ArtNet0", dst, 0, ZoneGeometry::Single).expect("u0"),
+        socket: UdpSocket::bind("127.0.0.1:0").expect("s1"),
+    });
+    rt.add_sink(DeskLightingSink::Wled {
+        backend: WledBackend::new("WLED", dst, ZoneGeometry::Single, WledProtocol::Ddp),
+        socket: UdpSocket::bind("127.0.0.1:0").expect("s2"),
+    });
+    rt.add_sink(DeskLightingSink::Lifx {
+        backend: LifxBackend::new("LIFX", dst, [0; 6]),
+        socket: UdpSocket::bind("127.0.0.1:0").expect("s3"),
+    });
+    rt.add_sink(DeskLightingSink::Govee {
+        backend: GoveeLanBackend::new("Govee", dst),
+        socket: UdpSocket::bind("127.0.0.1:0").expect("s4"),
+    });
+    let report = rt.blackout_all_sinks_with_budget(std::time::Duration::from_secs(2), false);
+    assert_eq!(report.confirmed, 4, "all 4 LAN sinks must confirm blackout: {:?}", report.failed);
+    assert!(report.failed.is_empty());
+}
+
+#[test]
+fn lan_addr_validator_and_toml_vid_wildcard_invariants() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+    use neuron::ambient_workplace::{parse_workplace_policy_toml, validate_lan_socket_addr};
+
+    // Allowed: loopback, RFC 1918, IPv6 loopback, ULA, scoped link-local
+    assert!(validate_lan_socket_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080)).is_ok());
+    assert!(validate_lan_socket_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 9123)).is_ok());
+    assert!(validate_lan_socket_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 1883)).is_ok());
+    assert!(validate_lan_socket_addr(SocketAddr::V6(SocketAddrV6::new(
+        Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+        9123,
+        0,
+        2,
+    ))).is_ok());
+
+    // Rejected: port 0, public IP, AWS metadata, broadcast, multicast, unscoped fe80::
+    assert!(validate_lan_socket_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).is_err());
+    assert!(validate_lan_socket_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 80)).is_err());
+    assert!(validate_lan_socket_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 80)).is_err());
+    assert!(validate_lan_socket_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), 6454)).is_err());
+    assert!(validate_lan_socket_addr(SocketAddr::V6(SocketAddrV6::new(
+        Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+        9123,
+        0,
+        0,
+    ))).is_err());
+
+    // vid_allowlist = ["*"] must be rejected rather than silently becoming deny-all.
+    assert!(parse_workplace_policy_toml("vid_allowlist = [\"*\"]\n").is_err());
+    assert!(parse_workplace_policy_toml("vid_allowlist = \"*\"\n").is_ok());
+}
+
+#[test]
+fn dualsense_input_and_protocol_hardening_regressions() {
+    use neuron::dualsense::{parse_bt_input_report, parse_usb_input_report};
+    use neuron::hid_pos_scanner::PosScanAssembler;
+    use neuron::mcu_surface::{encode_channel_led_checked, McuChannelButton, McuLedState};
+    use neuron::osc::decode_osc_packet;
+    use neuron::pos_rhythm_scales::{parse_usb_scale_report, ScaleUnit};
+    use neuron::sim_telemetry::decode_forza_packet;
+    use neuron::universal_bridge::{project_to_triggers, UniversalInputEvent, PAGE_DUALSENSE};
+    use neuron::uvc_camera::{CameraControl, CameraPreset};
+
+    // DualSense USB (0x01) & BT (0x31) input decoding + bridge projection
+    let mut usb = [0u8; 64];
+    usb[0] = 0x01;
+    usb[1] = 128; // lx
+    usb[2] = 127; // ly
+    usb[8] = 0x28; // Cross (bit 1 of face nibble -> 0x20) + dpad released (8)
+    usb[53] = 0x17; // charging (1), level 7 -> 75%
+    let ds = parse_usb_input_report(&usb).expect("usb input");
+    assert_eq!(ds.lx, 128);
+    assert_eq!(ds.dpad, 8);
+    assert_eq!(ds.buttons & 0x02, 0x02);
+    assert!(ds.charging);
+    assert_eq!(ds.battery_percent, 75);
+    let mut bt = [0u8; 78];
+    bt[0] = 0x31;
+    bt[2..65].copy_from_slice(&usb[1..64]);
+    assert_eq!(parse_bt_input_report(&bt), Some(ds));
+    let trigs = project_to_triggers(&UniversalInputEvent::DualSenseButtons { button_mask: ds.buttons }, None);
+    assert_eq!(trigs.len(), 1);
+    assert!(matches!(trigs[0], neuron::engine::Trigger::Input { page: PAGE_DUALSENSE, usage: 1, .. }));
+
+    // HID POS scanner AIM-header inclusive length (n = 8 = 3 AIM + 5 barcode, zero-padded)
+    let mut asm = PosScanAssembler::default();
+    let mut rpt = [0u8; 65];
+    rpt[0] = 0x02;
+    rpt[1] = 8; // includes 3B "]C1" + "12345"
+    rpt[2..10].copy_from_slice(b"]C112345");
+    let scan = asm.push_report(&rpt).expect("barcode");
+    assert_eq!(scan.payload.as_str(), "12345");
+
+    // Forza telemetry rejects NaN/Inf
+    let mut forza = [0u8; 323];
+    forza[8..12].copy_from_slice(&f32::INFINITY.to_le_bytes());
+    assert!(decode_forza_packet(&forza).is_none());
+
+    // OSC rejects NaN float
+    let mut osc_nan = Vec::new();
+    osc_nan.extend_from_slice(b"/x\0\0,f\0\0");
+    osc_nan.extend_from_slice(&f32::NAN.to_be_bytes());
+    assert!(decode_osc_packet(&osc_nan).is_err());
+
+    // UVC preset rejects contradictory ExposureAuto=3 + ExposureAbsolute
+    let bad_preset = CameraPreset::new(
+        "bad",
+        vec![
+            (CameraControl::ExposureAuto, 3),
+            (CameraControl::ExposureAbsolute, 166),
+        ],
+    );
+    assert!(bad_preset.ordered_writes_checked().is_err());
+
+    // ScaleUnit::TroyOunce converts to grams
+    let scale_rpt = [0x03, 0x04, 0x0A, 0x00, 0x01, 0x00]; // 1 troy oz
+    let reading = parse_usb_scale_report(&scale_rpt).expect("troy oz");
+    assert_eq!(reading.unit, ScaleUnit::TroyOunce);
+    assert!((reading.grams.expect("grams") - 31.103_476_8).abs() < 1e-6);
+
+    // MCU channel LED checked rejects master channel 8
+    assert!(encode_channel_led_checked(8, McuChannelButton::Mute, McuLedState::Solid).is_none());
+    assert!(encode_channel_led_checked(7, McuChannelButton::Mute, McuLedState::Solid).is_some());
+}

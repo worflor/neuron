@@ -91,6 +91,18 @@ pub fn encode_alienfx_elc_static(zone: u8, r: u8, g: u8, b: u8) -> Option<[u8; 3
     Some(pkt)
 }
 
+/// Build the complete 3-packet volatile AlienFX AW-ELC static color transaction
+/// (`StartNew` -> `StaticColor` -> `FinishPlay`) so callers cannot leave a transaction open.
+#[must_use]
+pub fn encode_alienfx_elc_transaction(zone: u8, r: u8, g: u8, b: u8) -> Option<[[u8; 33]; 3]> {
+    let static_pkt = encode_alienfx_elc_static(zone, r, g, b)?;
+    Some([
+        encode_alienfx_elc_start_new(),
+        static_pkt,
+        encode_alienfx_elc_finish_play(),
+    ])
+}
+
 // ============================================================================
 // 3. Lenovo Legion ITE RGB HID (VID 0x048D, RAM-only)
 // ============================================================================

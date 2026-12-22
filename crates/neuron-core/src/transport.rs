@@ -378,6 +378,10 @@ impl WireLock {
         let os_held = self.os.as_ref().is_some_and(windows_hid::OsWireMutex::acquire);
         #[cfg(unix)]
         let os_held = self.os.as_ref().is_some_and(|m| m.acquire());
+        #[cfg(any(windows, unix))]
+        if self.os.is_some() && !os_held {
+            OS_LOCK_DEGRADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         WireGuard {
             _local: local,
             #[cfg(windows)]
@@ -801,9 +805,18 @@ pub use hidraw::{enumerate_candidates, enumerate_candidates_in};
 #[cfg(windows)]
 pub use windows_hid::enumerate_candidates;
 
+static OS_LOCK_DEGRADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Number of times cross-process `WireLock` acquisition timed out or degraded to in-process-only
+/// serialization (observable diagnostic for external lock contention or permission failures).
+#[must_use]
+pub fn os_lock_degraded_count() -> u64 {
+    OS_LOCK_DEGRADED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
-    Ok(Vec::new())
+    anyhow::bail!("HID candidate enumeration is not implemented on this platform")
 }
 
 // Compiled on every platform — see the module doc for why (its tests should run in Windows CI

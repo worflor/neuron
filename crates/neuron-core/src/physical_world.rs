@@ -624,7 +624,7 @@ pub struct GrblStatus {
     pub state: String,
     pub substate: Option<u8>,
     pub pos_is_machine: bool,
-    pub pos: [f64; 3],
+    pub pos: Option<[f64; 3]>,
     pub feed_rate: Option<f64>,
     pub spindle_rpm: Option<f64>,
     pub pins: String,
@@ -641,7 +641,7 @@ pub fn parse_grbl_status(line: &str) -> Option<GrblStatus> {
         None => (state_part.to_string(), None),
     };
     let mut pos_is_machine = true;
-    let mut pos = [0.0; 3];
+    let mut pos: Option<[f64; 3]> = None;
     let mut feed_rate = None;
     let mut spindle_rpm = None;
     let mut pins = String::new();
@@ -657,7 +657,7 @@ pub fn parse_grbl_status(line: &str) -> Option<GrblStatus> {
             if let (Some(x), Some(y), Some(z)) = (parse_next(), parse_next(), parse_next()) {
                 if it.all(|v| v.parse::<f64>().ok().is_some_and(f64::is_finite)) {
                     pos_is_machine = is_machine;
-                    pos = [x, y, z];
+                    pos = Some([x, y, z]);
                 }
             }
         } else if let Some(rest) = field.strip_prefix("FS:") {
@@ -799,7 +799,7 @@ mod tests {
 
         let g = parse_grbl_status("<Run|MPos:12.500,-3.250,0.000|FS:800,12000|Pn:P>").unwrap();
         assert_eq!(g.state, "Run");
-        assert_eq!(g.pos, [12.5, -3.25, 0.0]);
+        assert_eq!(g.pos, Some([12.5, -3.25, 0.0]));
         assert_eq!((g.feed_rate, g.spindle_rpm), (Some(800.0), Some(12000.0)));
         assert_eq!(g.pins, "P");
 
@@ -856,10 +856,10 @@ mod tests {
             Some(Obd2Reading::EngineRpm(1726.0))
         );
 
-        // GRBL malformed WPos does not flip pos_is_machine or shift axes
+        // GRBL malformed WPos leaves pos as None (unknown, never silent zero)
         let bad_g = parse_grbl_status("<Run|WPos:err,10.0,20.0>").unwrap();
         assert!(bad_g.pos_is_machine);
-        assert_eq!(bad_g.pos, [0.0, 0.0, 0.0]);
+        assert_eq!(bad_g.pos, None);
 
         // Victron VE.Direct rejects concatenated double-blocks even when total sum == 0
         let mut b1 = b"\r\nV\t13000\r\nChecksum\t".to_vec();

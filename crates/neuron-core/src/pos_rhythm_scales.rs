@@ -308,6 +308,7 @@ pub fn parse_usb_scale_report(report: &[u8]) -> Option<ScaleReading> {
         ScaleUnit::Gram => Some(value),
         ScaleUnit::Kilogram => Some(value * 1000.0),
         ScaleUnit::Ounce => Some(value * 28.349_523_125),
+        ScaleUnit::TroyOunce => Some(value * 31.103_476_8),
         ScaleUnit::Pound => Some(value * 453.592_37),
         _ => None,
     };

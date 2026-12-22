@@ -13,8 +13,8 @@
 //!    state, temperature °C, and mV telemetry (`0x50 0x02` / `0x52 0x01`) + [`HyperXWirelessBackend`].
 //! 3. **ASUS ROG Wireless Mice / Keyboards / OMNI Receiver / Pelta & Delta II (`0x0B05`)**:
 //!    battery %, charging, mV, and `FF AA` wake-NAK detection + [`AsusRogWirelessBackend`].
-//! 4. **NZXT Lift Elite Wireless (`0x1E71:2101/2129`)** battery + **Corsair Commander Pro /
-//!    Lighting Node Pro (`0x1B1C`)** temp/voltage/fan RPM telemetry & `0x33` LED commit.
+//! 4. **Corsair Commander Pro / Lighting Node Pro (`0x1B1C`)** temp/voltage/fan RPM decoder &
+//!    `0x33` LED commit framing.
 
 use anyhow::Result;
 

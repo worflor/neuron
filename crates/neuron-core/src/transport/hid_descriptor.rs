@@ -30,6 +30,7 @@ pub struct CollectionCaps {
     pub output_len: u16,
     pub input_reports: BTreeMap<u8, u16>,
     pub output_reports: BTreeMap<u8, u16>,
+    pub feature_reports: BTreeMap<u8, u16>,
 }
 
 // Main item tags (bType = 0b00).
@@ -249,7 +250,10 @@ pub fn parse(desc: &[u8]) -> Vec<CollectionCaps> {
                     entries[idx].output_len = len;
                     entries[idx].output_reports = map;
                 }
-                _ => entries[idx].feature_len = len,
+                _ => {
+                    entries[idx].feature_len = len;
+                    entries[idx].feature_reports = map;
+                }
             }
         }
     }

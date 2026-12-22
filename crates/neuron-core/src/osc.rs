@@ -166,6 +166,7 @@ fn decode_packet_depth(buf: &[u8], depth: usize, out: &mut Vec<OscMessage>) -> R
             b'f' => {
                 ensure!(off + 4 <= buf.len(), "truncated OSC float32");
                 let v = f32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+                ensure!(v.is_finite(), "non-finite OSC float32");
                 off += 4;
                 args.push(OscArg::Float(v));
             }

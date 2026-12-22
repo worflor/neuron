@@ -395,10 +395,11 @@ pub fn decode_kasa_tcp_frame(frame: &[u8]) -> Result<String> {
 #[must_use]
 pub fn tasmota_power_path(relay: u8, on: bool) -> String {
     let state = if on { "On" } else { "Off" };
-    if relay == 0 {
+    let r = relay.min(8);
+    if r == 0 {
         format!("/cm?cmnd=Power0%20{state}")
     } else {
-        format!("/cm?cmnd=Power{relay}%20{state}")
+        format!("/cm?cmnd=Power{r}%20{state}")
     }
 }
 

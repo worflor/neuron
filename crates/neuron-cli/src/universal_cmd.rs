@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use neuron::midi_transport;
 use neuron::opentrack::{self, OpenTrackTracker, OpenTrackTriggerConfig, OPENTRACK_DEFAULT_PORT};
-use neuron::router::{DescriptorProbeHint, UniversalDeviceRouter};
+use neuron::router::{DescriptorProbeHint, UniversalDeviceRouter, UniversalSession};
 use neuron::transport;
 use neuron::universal_bridge::{project_to_triggers, UniversalInputEvent};
 
@@ -26,7 +26,11 @@ use crate::out;
 #[derive(Subcommand)]
 pub enum UniversalCmd {
     /// Discover and classify all connected USB/BLE/I2C HID peripherals through the universal spine
-    List,
+    List {
+        /// Open live HID backends via UniversalSession::reconcile and expand Logitech HID++ receivers
+        #[arg(long)]
+        live: bool,
+    },
     /// Show all built-in universal & fringe peripheral protocol families supported by this build
     Protocols,
     /// List connected OS-native USB-MIDI ports and inferred controller profiles
@@ -166,7 +170,7 @@ const SUPPORTED_FAMILIES: &[ProtocolFamilyRow] = &[
 
 pub fn run(action: UniversalCmd) -> Result<()> {
     match action {
-        UniversalCmd::List => run_list(),
+        UniversalCmd::List { live } => run_list(live),
         UniversalCmd::Protocols => run_protocols(),
         UniversalCmd::Midi => run_midi(),
         UniversalCmd::Watch { opentrack_port, duration_secs } => run_watch(opentrack_port, duration_secs),
@@ -176,10 +180,114 @@ pub fn run(action: UniversalCmd) -> Result<()> {
     }
 }
 
-fn run_list() -> Result<()> {
+fn run_list(live: bool) -> Result<()> {
     let candidates = transport::enumerate_candidates()?;
-    // Strictly read-only discovery: classify & deduplicate without issuing hardware writes.
-    let probed = UniversalDeviceRouter::route(&candidates, |_, _| None);
+    let mut session = UniversalSession::default();
+    let probed: Vec<_> = if live {
+        let os_devices = transport::enumerate().unwrap_or_default();
+        let open_for_cand = |cand: &neuron::router::CandidateEndpoint| {
+            os_devices
+                .iter()
+                .find(|d| {
+                    d.vid == cand.link.vid
+                        && d.pid == cand.link.pid
+                        && d.usage_page == cand.usage_page
+                        && d.usage == cand.usage
+                })
+                .and_then(|d| transport::open_path(&d.path).ok())
+        };
+        let mut out = Vec::new();
+        let diff = session.reconcile(&candidates, |c, hints| {
+            UniversalDeviceRouter::open_live_backend(c, hints, open_for_cand)
+        });
+        for key in &diff.added {
+            let Some(unit) = session.unit(key) else {
+                continue;
+            };
+            let Some(backend) = session.backend(key) else {
+                continue;
+            };
+            let desc = backend.describe();
+            let hints = session.hints(key).unwrap_or(&[]);
+            out.push(UniversalDeviceRow {
+                name: desc.name.unwrap_or_else(|| {
+                    format!("{:04x}:{:04x}", unit.active_link.vid, unit.active_link.pid)
+                }),
+                vid: format!("{:#06x}", unit.active_link.vid),
+                pid: format!("{:#06x}", unit.active_link.pid),
+                transport: format!("{:?}", unit.active_link.kind),
+                dialect: desc.dialect,
+                hints: hints.iter().copied().map(hint_label).collect(),
+                capabilities: desc.capabilities,
+                battery_percent: session.read_battery(key).map(|b| b.percent),
+                standby_links: unit.standby_links.len(),
+            });
+            // Expand any Logitech Bolt/Unifying/Lightspeed receiver paired child slots.
+            if unit.active_link.vid == neuron::hidpp::HIDPP_VID
+                && neuron::hidpp::is_receiver_pid(unit.active_link.pid)
+            {
+                if let Some(d) = os_devices.iter().find(|d| {
+                    d.vid == unit.active_link.vid
+                        && d.pid == unit.active_link.pid
+                        && (d.usage_page == 0xFF00 || d.usage_page == 0xFF43)
+                }) {
+                    if let Ok(t) = transport::open_path(&d.path) {
+                        for child in UniversalDeviceRouter::expand_hidpp_receiver(t, unit) {
+                            let cdesc = child.backend.describe();
+                            out.push(UniversalDeviceRow {
+                                name: cdesc.name.unwrap_or_else(|| {
+                                    format!(
+                                        "{:04x}:{:04x}",
+                                        child.unit.active_link.vid, child.unit.active_link.pid
+                                    )
+                                }),
+                                vid: format!("{:#06x}", child.unit.active_link.vid),
+                                pid: format!("{:#06x}", child.unit.active_link.pid),
+                                transport: format!("{:?}", child.unit.active_link.kind),
+                                dialect: cdesc.dialect,
+                                hints: child.hints.iter().copied().map(hint_label).collect(),
+                                capabilities: cdesc.capabilities,
+                                battery_percent: child.backend.read_battery().map(|b| b.percent),
+                                standby_links: child.unit.standby_links.len(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        return out::emit(&out, || {
+            if out.is_empty() {
+                println!("No universal HID/BLE peripherals discovered.");
+                return;
+            }
+            for row in &out {
+                let batt = row
+                    .battery_percent
+                    .map(|p| format!("  battery={p}%"))
+                    .unwrap_or_default();
+                let standby = if row.standby_links > 0 {
+                    format!("  (+{} standby)", row.standby_links)
+                } else {
+                    String::new()
+                };
+                println!(
+                    "{} ({}:{})  [{}]  dialect={}  hints=[{}]  caps=[{}]{}{}",
+                    row.name,
+                    row.vid,
+                    row.pid,
+                    row.transport,
+                    row.dialect,
+                    row.hints.join(","),
+                    row.capabilities.join(","),
+                    batt,
+                    standby,
+                );
+            }
+        });
+    } else {
+        // Strictly read-only discovery: classify & deduplicate without issuing hardware writes.
+        UniversalDeviceRouter::route(&candidates, |_, _| None)
+    };
 
     let rows: Vec<UniversalDeviceRow> = probed
         .iter()
@@ -480,9 +588,19 @@ fn run_capture(vid_filter: Option<&str>, pid_filter: Option<&str>) -> Result<()>
         .transpose()?;
 
     let candidates = transport::enumerate_candidates()?;
-    let primary_by_unit = std::cell::RefCell::new(std::collections::HashMap::new());
-    let probed = UniversalDeviceRouter::route(&candidates, |c, _| {
-        primary_by_unit.borrow_mut().entry((c.link.kind as u8, c.link.vid, c.link.os_unit_key.clone())).or_insert_with(|| c.clone());
+    let primary_by_unit = std::cell::RefCell::new(
+        std::collections::HashMap::<(u8, u16, String), (u8, neuron::router::CandidateEndpoint)>::new(),
+    );
+    let probed = UniversalDeviceRouter::route(&candidates, |c, hints| {
+        let prio = hints.iter().map(|h| h.priority()).max().unwrap_or(0);
+        let key = (c.link.kind as u8, c.link.vid, c.link.os_unit_key.clone());
+        let mut map = primary_by_unit.borrow_mut();
+        match map.get(&key) {
+            Some((existing_prio, _)) if *existing_prio >= prio => {}
+            _ => {
+                map.insert(key, (prio, c.clone()));
+            }
+        }
         None
     });
     let primary_by_unit = primary_by_unit.into_inner();
@@ -496,6 +614,7 @@ fn run_capture(vid_filter: Option<&str>, pid_filter: Option<&str>) -> Result<()>
         let desc = dev.backend.describe();
         let primary = primary_by_unit
             .get(&(link.kind as u8, link.vid, link.os_unit_key.clone()))
+            .map(|(_, c)| c)
             .or_else(|| {
                 candidates
                     .iter()
@@ -675,11 +794,13 @@ fn run_pair_ds3(host_mac: &str) -> Result<()> {
         );
     }
     let ds3 = matches[0];
+    neuron::ambient_workplace::active_workplace_policy_arc()
+        .enforce_hardware_write(ds3.vid)?;
     let dev = transport::open_path(&ds3.path)?;
     let backend = neuron::retro_adapters::DualShock3Backend::new(dev.into());
     backend.pair_to_host_bt_mac(mac)?;
     let res = PairDs3Result {
-        path: format!("{:?}", ds3.path),
+        path: ds3.path.as_os_str().to_string_lossy().into_owned(),
         host_mac: host_mac.to_ascii_uppercase(),
         report_id: "0xF5",
         status: "written",
