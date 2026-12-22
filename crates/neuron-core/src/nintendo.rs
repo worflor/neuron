@@ -1130,13 +1130,15 @@ impl WiimoteBackend {
 
     pub fn set_player_leds(&self, led_mask: u8) -> Result<()> {
         crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_NINTENDO)?;
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let pkt = wiimote_led_report(led_mask, self.rumble_active.load(Ordering::Relaxed));
         self.transport.write_output(&pkt)
     }
 
     pub fn set_rumble(&self, on: bool) -> Result<()> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         self.transport.write_output(&[WIIMOTE_OUT_RUMBLE, u8::from(on)])?;
         self.rumble_active.store(on, Ordering::Relaxed);
         Ok(())
@@ -1144,7 +1146,8 @@ impl WiimoteBackend {
 
     /// Initialize attached extension controller in unencrypted mode (`0x55` -> `0xF0`, `0x00` -> `0xFB`).
     pub fn init_extension_unencrypted(&self) -> Result<()> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let rumble = self.rumble_active.load(Ordering::Relaxed);
         let p1 = wiimote_register_write(WIIMOTE_REG_EXT_INIT_1, &[0x55], rumble)?;
         let p2 = wiimote_register_write(WIIMOTE_REG_EXT_INIT_2, &[0x00], rumble)?;
@@ -1153,7 +1156,8 @@ impl WiimoteBackend {
     }
 
     pub fn set_data_reporting_mode(&self, continuous: bool, mode: u8) -> Result<()> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let pkt = wiimote_data_mode_report(
             continuous,
             mode,
@@ -1187,7 +1191,8 @@ impl CapabilityBackend for WiimoteBackend {
     }
 
     fn read_battery(&self) -> Option<BatteryInfo> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let req = wiimote_status_request(self.rumble_active.load(Ordering::Relaxed));
         self.transport.write_output(&req).ok()?;
         let mut buf = [0u8; 32];
@@ -1406,7 +1411,8 @@ impl SwitchControllerBackend {
 
     /// Run the 4-step USB `0x80` init handshake (for USB-connected Switch Pro / NSO controllers).
     pub fn usb_handshake(&self) -> Result<()> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         for pkt in SWITCH_USB_HANDSHAKE_SEQ {
             self.transport.write_output(&pkt)?;
         }
@@ -1414,7 +1420,8 @@ impl SwitchControllerBackend {
     }
 
     pub fn set_input_mode_full(&self) -> Result<()> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let pkt = build_switch_subcommand(
             self.next_counter(),
             SWITCH_NEUTRAL_RUMBLE,
@@ -1425,7 +1432,8 @@ impl SwitchControllerBackend {
     }
 
     pub fn set_imu_enabled(&self, enabled: bool) -> Result<()> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let pkt = build_switch_subcommand(
             self.next_counter(),
             SWITCH_NEUTRAL_RUMBLE,
@@ -1436,7 +1444,8 @@ impl SwitchControllerBackend {
     }
 
     pub fn set_vibration_enabled(&self, enabled: bool) -> Result<()> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let pkt = build_switch_subcommand(
             self.next_counter(),
             SWITCH_NEUTRAL_RUMBLE,
@@ -1448,7 +1457,8 @@ impl SwitchControllerBackend {
 
     pub fn set_player_leds(&self, solid_mask: u8, flash_mask: u8) -> Result<()> {
         crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_NINTENDO)?;
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let byte = (solid_mask & 0x0F) | ((flash_mask & 0x0F) << 4);
         let pkt = build_switch_subcommand(
             self.next_counter(),
@@ -1460,7 +1470,8 @@ impl SwitchControllerBackend {
     }
 
     pub fn send_hd_rumble(&self, left_hz: f32, left_amp: f32, right_hz: f32, right_amp: f32) -> Result<()> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let l = encode_hd_rumble_side(left_hz, left_amp);
         let r = encode_hd_rumble_side(right_hz, right_amp);
         let rumble = [l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]];
@@ -1491,7 +1502,8 @@ impl CapabilityBackend for SwitchControllerBackend {
     }
 
     fn read_battery(&self) -> Option<BatteryInfo> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let mut buf = [0u8; 64];
         for _ in 0..4 {
             let n = self.transport.read_input(&mut buf, 50).ok()?;

@@ -96,6 +96,9 @@ impl CecFrame {
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        if self.initiator > 0x0F || self.destination > 0x0F {
+            bail!("HDMI-CEC logical addresses must be 0..=15");
+        }
         if self.opcode.is_none() && !self.operands.is_empty() {
             bail!("HDMI-CEC frame with operands must specify an opcode");
         }
@@ -232,8 +235,8 @@ pub fn decode_nec_bytes(raw: [u8; 4]) -> Option<IrScancode> {
 
 /// Decode a 14-bit Philips RC-5 / RC-5X frame (`S1 S2 T A4..A0 C5..C0`).
 pub fn decode_rc5_frame(bits14: u16) -> Option<IrScancode> {
-    if (bits14 & (1 << 13)) == 0 {
-        return None; // S1 start bit must be 1
+    if (bits14 & !0x3FFF) != 0 || (bits14 & (1 << 13)) == 0 {
+        return None; // 14-bit frame only; S1 start bit must be 1
     }
     let s2 = (bits14 & (1 << 12)) != 0;
     let toggle = (bits14 & (1 << 11)) != 0;
@@ -339,9 +342,16 @@ impl AppleIrBackend {
     }
 
     pub fn poll_event(&self, timeout_ms: u32) -> Result<Option<AppleIrEvent>> {
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let mut buf = [0u8; 8];
         let n = self.transport.read_input(&mut buf, timeout_ms)?;
-        Ok(parse_apple_ir_report(&buf[..n]))
+        let slice = if n == 6 && buf[0] == 0x00 {
+            &buf[1..6]
+        } else {
+            &buf[..n]
+        };
+        Ok(parse_apple_ir_report(slice))
     }
 }
 
@@ -491,5 +501,12 @@ mod tests {
             parse_apple_ir_report(&[0x26, 0x00, 0x00, 0x00, 0x00]),
             Some(AppleIrEvent::Repeat)
         );
+    }
+
+    #[test]
+    fn cec_rejects_out_of_range_addresses_and_rc5_rejects_upper_bits() {
+        let bad = CecFrame { initiator: 0x10, destination: 0x00, opcode: None, operands: vec![] };
+        assert!(bad.to_bytes().is_err());
+        assert!(decode_rc5_frame(0xF000).is_none());
     }
 }

@@ -139,12 +139,14 @@ impl SpaceMouseBackend {
 
     pub fn set_led(&self, on: bool) -> Result<()> {
         crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(self.vid)?;
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         self.transport.write_output(&spacemouse_led_report(on))
     }
 
     pub fn poll_event(&self, timeout_ms: u32) -> Result<Option<SpaceMouseEvent>> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let mut buf = [0u8; 16];
         let n = self.transport.read_input(&mut buf, timeout_ms)?;
         Ok(parse_spacemouse_report(&buf[..n]))
@@ -231,7 +233,8 @@ impl PowerMateBackend {
     /// Set static LED brightness (`0..=255`) via Interrupt OUT (safe on Windows & Linux).
     pub fn set_brightness(&self, brightness: u8) -> Result<()> {
         crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_GRIFFIN)?;
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         if crate::transport::hid_schema::prefix_zero_for_unnumbered_platform() {
             self.transport.write_output(&[0x00, brightness])
         } else {
@@ -240,7 +243,8 @@ impl PowerMateBackend {
     }
 
     pub fn poll_event(&self, timeout_ms: u32) -> Result<Option<PowerMateEvent>> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let mut buf = [0u8; 8];
         let n = self.transport.read_input(&mut buf, timeout_ms)?;
         let payload = if crate::transport::hid_schema::prefix_zero_for_unnumbered_platform()
@@ -364,7 +368,8 @@ impl ContourShuttleBackend {
     }
 
     pub fn poll_state(&self, timeout_ms: u32) -> Result<Option<ContourShuttleState>> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let mut buf = [0u8; 8];
         let n = self.transport.read_input(&mut buf, timeout_ms)?;
         let payload = if crate::transport::hid_schema::prefix_zero_for_unnumbered_platform()
@@ -565,7 +570,8 @@ impl SteamControllerBackend {
     }
 
     pub fn disable_lizard_mode(&self) -> Result<()> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let clear = build_steam_feature(&[STEAM_CMD_CLEAR_DIGITAL_MAPPINGS]);
         let trackpads_off = build_steam_feature(&[
             STEAM_CMD_SET_SETTINGS,
@@ -584,7 +590,8 @@ impl SteamControllerBackend {
 
     /// Restore default lizard mode on clean shutdown.
     pub fn restore_lizard_mode(&self) -> Result<()> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         self.send_feature_framed(&build_steam_feature(&[STEAM_CMD_SET_DEFAULT_DIGITAL_MAPPINGS]))?;
         std::thread::sleep(std::time::Duration::from_millis(10));
         self.send_feature_framed(&build_steam_feature(&[STEAM_CMD_LOAD_DEFAULT_SETTINGS]))
@@ -592,7 +599,8 @@ impl SteamControllerBackend {
 
     /// Enable IMU streaming (`mask`: bit 2 = quaternion, bit 3 = accel, bit 4 = gyro).
     pub fn set_imu_mode(&self, mask: u16) -> Result<()> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let m = mask.to_le_bytes();
         let pkt = build_steam_feature(&[STEAM_CMD_SET_SETTINGS, 0x03, STEAM_SETTING_IMU_MODE, m[0], m[1]]);
         self.send_feature_framed(&pkt)
@@ -607,7 +615,8 @@ impl SteamControllerBackend {
         gain_db: i8,
     ) -> Result<()> {
         let pkt = build_steam_haptic_pulse(actuator, duration_us, interval_us, count, gain_db)?;
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         self.send_feature_framed(&pkt)
     }
 }
@@ -637,7 +646,8 @@ impl CapabilityBackend for SteamControllerBackend {
     }
 
     fn read_battery(&self) -> Option<BatteryInfo> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let mut buf = [0u8; 65];
         let mut fallback: Option<BatteryInfo> = None;
         for _ in 0..8 {

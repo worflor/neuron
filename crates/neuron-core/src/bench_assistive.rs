@@ -131,13 +131,15 @@ impl UsbHidRelayBackend {
             bail!("relay channel {channel} out of bounds (1..={})", self.channels);
         }
         let pkt = build_hid_relay_cmd(self.flavor, channel, on)?;
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         self.write_relay_feature(&pkt)
     }
 
     /// Safely switch all channels by looping per channel (avoids firmware-dependent `0xFE`/`0xFC`).
     pub fn set_all(&self, on: bool) -> Result<()> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         for ch in 1..=self.channels {
             let pkt = build_hid_relay_cmd(self.flavor, ch, on)?;
             self.write_relay_feature(&pkt)?;
@@ -149,7 +151,8 @@ impl UsbHidRelayBackend {
         if self.flavor != HidRelayFlavor::DctTech {
             bail!("HIDRelay (ucreatefun) boards do not support HID feature state readback");
         }
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let mut buf = [0u8; 9];
         buf[0] = 0x00;
         let n = self.transport.get_feature(&mut buf)?;
@@ -309,7 +312,8 @@ impl FnirsiPowerMeterBackend {
     }
 
     pub fn init_stream(&self) -> Result<()> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let third = if self.model.uses_dual_82_init() { 0x82 } else { 0x83 };
         for cmd in [0x81u8, 0x82, third] {
             let raw = build_fnirsi_cmd(cmd);
@@ -325,7 +329,8 @@ impl FnirsiPowerMeterBackend {
     }
 
     pub fn send_keepalive(&self) -> Result<()> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let raw = build_fnirsi_cmd(0x83);
         if crate::transport::hid_schema::prefix_zero_for_unnumbered_platform() {
             let mut pkt = [0u8; 65];
@@ -337,7 +342,8 @@ impl FnirsiPowerMeterBackend {
     }
 
     pub fn poll_samples(&self, timeout_ms: u32) -> Result<Option<[FnirsiSample; 4]>> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let mut buf = [0u8; 65];
         let n = self.transport.read_input(&mut buf, timeout_ms)?;
         let slice = if n == 65 && buf[0] == 0x00 { &buf[1..65] } else { &buf[..n] };
@@ -752,7 +758,8 @@ impl BrailleDisplayBackend {
         let copy_len = cells.len().min(self.cell_count);
         pkt.extend_from_slice(&cells[..copy_len]);
         pkt.resize(total, 0x00);
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         self.transport.write_output(&pkt)
     }
 }

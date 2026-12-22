@@ -134,7 +134,8 @@ impl GhlGuitarBackend {
 
     /// Send the periodic magic wake/keepalive packet to unlock the strum bar.
     pub fn send_magic_wake(&self) -> Result<()> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let payload: &[u8] = if self.is_ps4 {
             &GHL_PS4_MAGIC_WAKE
         } else {
@@ -335,7 +336,8 @@ impl UsbScaleBackend {
 
     /// Discard the potentially stale buffered first report and read a fresh weight sample.
     pub fn read_fresh_weight(&self, timeout_ms: u32) -> Result<Option<ScaleReading>> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let mut buf = [0u8; 8];
         let drained = self
             .transport
@@ -350,7 +352,8 @@ impl UsbScaleBackend {
 
     /// Send USB-IF Scale Control Feature Report (`0x02`) to re-zero/tare the scale.
     pub fn zero_scale(&self) -> Result<()> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         self.transport.set_feature(&[0x02, 0x02])
     }
 }
@@ -464,7 +467,8 @@ impl PcSensorFootSwitchBackend {
 
     pub fn read_pedal_binding(&self, pedal_1based: u8) -> Result<Option<PcSensorPedalBinding>> {
         let query = pcsensor_read_pedal_cmd(pedal_1based)?;
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         if crate::transport::hid_schema::prefix_zero_for_unnumbered_platform() {
             let mut framed = [0u8; 9];
             framed[1..9].copy_from_slice(&query);

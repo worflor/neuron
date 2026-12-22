@@ -167,7 +167,8 @@ impl GameCubeAdapterBackend {
     }
 
     pub fn init_streaming(&self) -> Result<()> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         if crate::transport::hid_schema::prefix_zero_for_unnumbered_platform() {
             self.transport.write_output(&[0x00, GC_CMD_INIT])
         } else {
@@ -176,7 +177,8 @@ impl GameCubeAdapterBackend {
     }
 
     pub fn poll_ports(&self, timeout_ms: u32) -> Result<Option<[GameCubePortState; 4]>> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let mut buf = [0u8; 40];
         let n = self.transport.read_input(&mut buf, timeout_ms)?;
         Ok(parse_gamecube_adapter_report(&buf[..n]))
@@ -184,7 +186,8 @@ impl GameCubeAdapterBackend {
 
     pub fn set_rumble(&self, requested: [bool; 4], ports: &[GameCubePortState; 4]) -> Result<()> {
         let pkt = build_gamecube_rumble(requested, ports);
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         if crate::transport::hid_schema::prefix_zero_for_unnumbered_platform() {
             let framed = [0x00, pkt[0], pkt[1], pkt[2], pkt[3], pkt[4]];
             self.transport.write_output(&framed)
@@ -320,12 +323,14 @@ impl DualShock3Backend {
     }
 
     pub fn wake_usb(&self) -> Result<()> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         self.transport.set_feature(&DS3_FEATURE_WAKE_USB)
     }
 
     pub fn pair_to_host_bt_mac(&self, host_mac: [u8; 6]) -> Result<()> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         self.transport.set_feature(&ds3_pair_host_mac_feature(host_mac))
     }
 
@@ -341,7 +346,8 @@ impl DualShock3Backend {
             crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_SONY)?;
         }
         let pkt = build_dualshock3_output(right_on, right_duration, left_force, left_duration, led_mask);
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         self.transport.write_output(&pkt)
     }
 }
@@ -367,7 +373,8 @@ impl CapabilityBackend for DualShock3Backend {
     }
 
     fn read_battery(&self) -> Option<BatteryInfo> {
-        let _lock = self.transport.wire_lock();
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
         let mut buf = [0u8; 64];
         for _ in 0..8 {
             let Ok(n) = self.transport.read_input(&mut buf, 25) else {

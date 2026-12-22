@@ -112,6 +112,7 @@ impl Ps2Set2Decoder {
         match byte {
             0xE0 => {
                 self.extended = true;
+                self.release = false;
                 None
             }
             0xF0 => {
@@ -438,11 +439,16 @@ pub fn patch_elecom_descriptor(rdesc: &mut [u8], nbuttons: u8) -> bool {
         return false;
     }
     let n = nbuttons;
-    if rdesc[12] == 0x95 && rdesc[13] < n
+    if rdesc[12] == 0x95
+        && rdesc[13] < n
         && rdesc[14] == 0x75
         && rdesc[15] == 0x01
         && rdesc[20] == 0x29
+        && rdesc[21] == rdesc[13]
+        && rdesc[28] == 0x95
+        && rdesc[29] == 0x01
         && rdesc[30] == 0x75
+        && rdesc[31] == 8 - rdesc[13]
     {
         rdesc[13] = n;
         rdesc[21] = n;
@@ -541,6 +547,8 @@ mod tests {
         desc[15] = 0x01;
         desc[20] = 0x29;
         desc[21] = 5;
+        desc[28] = 0x95;
+        desc[29] = 0x01;
         desc[30] = 0x75;
         desc[31] = 3;
         assert!(patch_elecom_descriptor(&mut desc, 8));
@@ -558,5 +566,16 @@ mod tests {
             assert_eq!(kbd.push_byte(b), None);
         }
         assert!(kbd.push_byte(PS2_SET2_PAUSE_SEQ[7]).unwrap().is_pause);
+    }
+
+    #[test]
+    fn ps2_set2_e0_clears_stale_release_flag() {
+        let mut dec = Ps2Set2Decoder::new();
+        // Stray 0xF0 followed by 0xE0 0x75 (Up Arrow make) must emit pressed=true
+        assert!(dec.push_byte(0xF0).is_none());
+        assert!(dec.push_byte(0xE0).is_none());
+        let ev = dec.push_byte(0x75).unwrap();
+        assert!(ev.extended);
+        assert!(ev.pressed);
     }
 }
