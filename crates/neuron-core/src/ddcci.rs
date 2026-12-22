@@ -18,6 +18,8 @@ pub const DDCCI_I2C_ADDR: u8 = 0x37;
 pub const DDCCI_WRITE_ADDR: u8 = 0x6E;
 /// Host source address byte (first payload byte written to `i2c-dev`).
 pub const DDCCI_HOST_ADDR: u8 = 0x51;
+/// LG private DDC/CI host source address used for vendor-specific input switching (`VCP 0xF4`).
+pub const DDCCI_LG_HOST_ADDR: u8 = 0x50;
 /// Implicit destination address verified on inbound DDC/CI XOR checksums.
 pub const DDCCI_REPLY_XOR_TARGET: u8 = 0x50;
 
@@ -37,6 +39,8 @@ pub const VCP_AUDIO_VOLUME: u8 = 0x62;
 pub const VCP_AUDIO_MUTE: u8 = 0x8D;
 pub const VCP_POWER_MODE: u8 = 0xD6;
 pub const VCP_MCCS_VERSION: u8 = 0xDF;
+/// LG private input-source VCP code (used with `DDCCI_LG_HOST_ADDR = 0x50` on LG UltraGear/UltraFine panels).
+pub const VCP_LG_INPUT_SOURCE: u8 = 0xF4;
 
 /// Standard MCCS `0x60` Input Source values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,11 +127,11 @@ pub const fn build_get_vcp(vcp: u8) -> [u8; 5] {
     [body[0], body[1], body[2], body[3], ddcci_write_checksum(&body)]
 }
 
-/// Build a 7-byte `Set VCP Feature` (`0x03`) frame ready for `i2c-dev` `write()`.
+/// Build a 7-byte `Set VCP Feature` (`0x03`) frame with an explicit host source address.
 #[must_use]
-pub const fn build_set_vcp(vcp: u8, value: u16) -> [u8; 7] {
+pub const fn build_set_vcp_with_host(host_addr: u8, vcp: u8, value: u16) -> [u8; 7] {
     let [hi, lo] = value.to_be_bytes();
-    let body = [DDCCI_HOST_ADDR, 0x84, OP_SET_VCP, vcp, hi, lo];
+    let body = [host_addr, 0x84, OP_SET_VCP, vcp, hi, lo];
     [
         body[0],
         body[1],
@@ -137,6 +141,89 @@ pub const fn build_set_vcp(vcp: u8, value: u16) -> [u8; 7] {
         body[5],
         ddcci_write_checksum(&body),
     ]
+}
+
+/// Build a 7-byte `Set VCP Feature` (`0x03`) frame ready for `i2c-dev` `write()`.
+#[must_use]
+pub const fn build_set_vcp(vcp: u8, value: u16) -> [u8; 7] {
+    build_set_vcp_with_host(DDCCI_HOST_ADDR, vcp, value)
+}
+
+/// Build an LG private input-switch frame (`host 0x50`, `VCP 0xF4`, checksum seeded with `0x6E`).
+#[must_use]
+pub const fn build_lg_set_input(value: u16) -> [u8; 7] {
+    build_set_vcp_with_host(DDCCI_LG_HOST_ADDR, VCP_LG_INPUT_SOURCE, value)
+}
+
+/// Named monitor input entry for one-hotkey software-KVM switching.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MonitorInputSlot {
+    pub label: String,
+    pub vcp_code: u8,
+    pub value: u16,
+    /// When true, uses `DDCCI_LG_HOST_ADDR` (`0x50`) on raw I2C transports (required by many LG panels).
+    pub use_lg_private_host: bool,
+}
+
+impl MonitorInputSlot {
+    /// Standard MCCS `0x60` input slot.
+    #[must_use]
+    pub fn standard(label: impl Into<String>, source: MonitorInputSource) -> Self {
+        Self {
+            label: label.into(),
+            vcp_code: VCP_INPUT_SOURCE,
+            value: source.to_vcp_value(),
+            use_lg_private_host: false,
+        }
+    }
+
+    /// LG private `0xF4` (host `0x50`) input slot.
+    #[must_use]
+    pub fn lg_private(label: impl Into<String>, value: u16) -> Self {
+        Self {
+            label: label.into(),
+            vcp_code: VCP_LG_INPUT_SOURCE,
+            value,
+            use_lg_private_host: true,
+        }
+    }
+}
+
+/// Ordered list of named monitor inputs for cyclic 1-hotkey software-KVM switching.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MonitorInputProfile {
+    pub slots: Vec<MonitorInputSlot>,
+}
+
+impl MonitorInputProfile {
+    #[must_use]
+    pub fn new(slots: Vec<MonitorInputSlot>) -> Self {
+        Self { slots }
+    }
+
+    /// Case-insensitive lookup by user-assigned label (e.g. `"Work Mac"`, `"Gaming PC"`).
+    #[must_use]
+    pub fn find_by_label(&self, label: &str) -> Option<&MonitorInputSlot> {
+        self.slots.iter().find(|s| s.label.eq_ignore_ascii_case(label))
+    }
+
+    /// Return the next input slot after `(current_vcp, current_value)` (wrapping around).
+    /// If the current input is not in the profile, returns the first slot.
+    #[must_use]
+    pub fn next_after(&self, current_vcp: u8, current_value: u16) -> Option<&MonitorInputSlot> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let idx = self
+            .slots
+            .iter()
+            .position(|s| s.vcp_code == current_vcp && (s.value & 0xFF) == (current_value & 0xFF));
+        let next_idx = match idx {
+            Some(i) => (i + 1) % self.slots.len(),
+            None => 0,
+        };
+        self.slots.get(next_idx)
+    }
 }
 
 /// Build a 4-byte `Save Current Settings` (`0x0C`) frame.
@@ -278,6 +365,12 @@ const _: () = assert!(
 const _: () = assert!(
     core::mem::size_of::<PhysicalMonitorW>() == 260
         && core::mem::align_of::<PhysicalMonitorW>() == 4
+);
+
+#[cfg(target_os = "windows")]
+const _: () = assert!(
+    core::mem::size_of::<PhysicalMonitorW>()
+        == core::mem::size_of::<*mut core::ffi::c_void>() + 256
 );
 
 #[cfg(target_os = "windows")]
@@ -443,7 +536,8 @@ fn is_permanent_dxva2_error(err: &std::io::Error) -> bool {
 impl WindowsDxva2DdcTransport {
     /// Query the monitor's MCCS capabilities string via DXVA2 (bounded to 16 KiB).
     pub fn get_capabilities_string(&self) -> Result<String> {
-        let h = *self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let h = *_guard;
         let mut last_err = None;
         for attempt in 0..3 {
             let mut len: u32 = 0;
@@ -490,7 +584,8 @@ impl WindowsDxva2DdcTransport {
 #[cfg(target_os = "windows")]
 impl DdcTransport for WindowsDxva2DdcTransport {
     fn get_vcp(&self, vcp: u8) -> Result<VcpReply> {
-        let h = *self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let h = *_guard;
         let mut vct: u32 = 0;
         let mut cur: u32 = 0;
         let mut max: u32 = 0;
@@ -527,7 +622,8 @@ impl DdcTransport for WindowsDxva2DdcTransport {
     }
 
     fn set_vcp(&self, vcp: u8, value: u16) -> Result<()> {
-        let h = *self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let h = *_guard;
         let mut last_err = None;
         for attempt in 0..3 {
             // SAFETY: `h` is a serialized, non-null DXVA2 physical monitor handle.
@@ -558,6 +654,11 @@ impl DdcTransport for WindowsDxva2DdcTransport {
 pub trait DdcTransport: Send + Sync {
     fn get_vcp(&self, vcp: u8) -> Result<VcpReply>;
     fn set_vcp(&self, vcp: u8, value: u16) -> Result<()>;
+    /// Write a VCP feature using an explicit DDC/CI host source address (e.g. `0x50` for LG `0xF4`).
+    /// Transports without raw host-address control (such as Windows DXVA2) default to `set_vcp`.
+    fn set_vcp_with_host(&self, _host_addr: u8, vcp: u8, value: u16) -> Result<()> {
+        self.set_vcp(vcp, value)
+    }
 }
 
 /// Linux `/dev/i2c-*` DDC/CI transport (`I2C_SLAVE = 0x0703`, addr `0x37`, 50 ms settle wait).
@@ -575,7 +676,7 @@ impl LinuxI2cState {
             let settle = std::time::Duration::from_millis(50);
             let elapsed = last.elapsed();
             if elapsed < settle {
-                std::thread::sleep(settle - elapsed);
+                std::thread::sleep(settle.saturating_sub(elapsed));
             }
         }
     }
@@ -601,6 +702,10 @@ impl LinuxI2cDdcTransport {
         if !file.metadata()?.file_type().is_char_device() {
             anyhow::bail!("DDC/CI path '{}' is not a character device", path.display());
         }
+        const I2C_RETRIES: libc::c_ulong = 0x0701;
+        const I2C_TIMEOUT: libc::c_ulong = 0x0702;
+        let _ = unsafe { libc::ioctl(file.as_raw_fd(), I2C_TIMEOUT as _, 20 as libc::c_ulong) }; // 200 ms kernel timeout
+        let _ = unsafe { libc::ioctl(file.as_raw_fd(), I2C_RETRIES as _, 2 as libc::c_ulong) };
         loop {
             // SAFETY: `file` is a valid open `/dev/i2c-*` char fd and `I2C_SLAVE` takes a 7-bit address.
             let rc = unsafe {
@@ -704,6 +809,12 @@ impl DdcTransport for LinuxI2cDdcTransport {
             st.wait_settle();
             if let Err(e) = st.file.write_all(&req) {
                 st.last_io = Some(std::time::Instant::now());
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENODEV | libc::ENXIO | libc::EACCES | libc::EPERM | libc::EBADF)
+                ) {
+                    anyhow::bail!("DDC/CI Get VCP {vcp:#04x} fatal I2C error: {e}");
+                }
                 last_err = Some(e);
                 continue;
             }
@@ -719,6 +830,12 @@ impl DdcTransport for LinuxI2cDdcTransport {
                 }
                 Err(e) => {
                     st.last_io = Some(std::time::Instant::now());
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ENODEV | libc::ENXIO | libc::EACCES | libc::EPERM | libc::EBADF)
+                    ) {
+                        anyhow::bail!("DDC/CI Get VCP {vcp:#04x} fatal I2C read error: {e}");
+                    }
                     last_err = Some(e);
                 }
             }
@@ -730,12 +847,16 @@ impl DdcTransport for LinuxI2cDdcTransport {
     }
 
     fn set_vcp(&self, vcp: u8, value: u16) -> Result<()> {
+        self.set_vcp_with_host(DDCCI_HOST_ADDR, vcp, value)
+    }
+
+    fn set_vcp_with_host(&self, host_addr: u8, vcp: u8, value: u16) -> Result<()> {
         use std::io::Write as _;
         let mut st = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let req = build_set_vcp(vcp, value);
+        let req = build_set_vcp_with_host(host_addr, vcp, value);
         let mut last_err = None;
         for _ in 0..3 {
             st.wait_settle();
@@ -746,6 +867,12 @@ impl DdcTransport for LinuxI2cDdcTransport {
                 }
                 Err(e) => {
                     st.last_io = Some(std::time::Instant::now());
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ENODEV | libc::ENXIO | libc::EACCES | libc::EPERM | libc::EBADF)
+                    ) {
+                        return Err(e.into());
+                    }
                     last_err = Some(e);
                 }
             }
@@ -818,6 +945,57 @@ impl DdcMonitorBackend {
     /// Switch monitor active input source (VCP `0x60`, e.g. HDMI-1 / DP-1 / USB-C).
     pub fn set_input_source(&self, input: MonitorInputSource) -> Result<()> {
         self.transport.set_vcp(VCP_INPUT_SOURCE, input.to_vcp_value())
+    }
+
+    /// Switch input on LG monitors requiring private VCP `0xF4` with host source address `0x50`.
+    pub fn set_lg_private_input(&self, value: u16) -> Result<()> {
+        self.transport
+            .set_vcp_with_host(DDCCI_LG_HOST_ADDR, VCP_LG_INPUT_SOURCE, value)
+    }
+
+    /// Switch to a named [`MonitorInputSlot`] (standard `0x60` or LG private `0xF4`).
+    pub fn set_input_slot(&self, slot: &MonitorInputSlot) -> Result<()> {
+        if slot.use_lg_private_host {
+            self.transport
+                .set_vcp_with_host(DDCCI_LG_HOST_ADDR, slot.vcp_code, slot.value)
+        } else {
+            self.transport.set_vcp(slot.vcp_code, slot.value)
+        }
+    }
+
+    /// Cycle to the next input in `profile` based on the monitor's currently reported input VCP.
+    /// Returns the newly selected slot's label, or `None` if `profile` is empty.
+    pub fn cycle_input(&self, profile: &MonitorInputProfile) -> Result<Option<String>> {
+        let Some(first) = profile.slots.first() else {
+            return Ok(None);
+        };
+        let mut matched_next = None;
+        let mut probed_vcps = [0u8; 8];
+        let mut probed_count = 0usize;
+        for slot in &profile.slots {
+            if probed_vcps[..probed_count].contains(&slot.vcp_code) {
+                continue;
+            }
+            if probed_count < probed_vcps.len() {
+                probed_vcps[probed_count] = slot.vcp_code;
+                probed_count += 1;
+            }
+            if let Ok(reply) = self.transport.get_vcp(slot.vcp_code) {
+                let exact = profile.slots.iter().any(|s| {
+                    s.vcp_code == slot.vcp_code && (s.value & 0xFF) == (reply.current & 0xFF)
+                });
+                if exact {
+                    matched_next = profile.next_after(slot.vcp_code, reply.current);
+                    break;
+                }
+            }
+        }
+        let next = matched_next.or(Some(first));
+        let Some(slot) = next else {
+            return Ok(None);
+        };
+        self.set_input_slot(slot)?;
+        Ok(Some(slot.label.clone()))
     }
 
     /// Set monitor speaker volume (`0..=100%`), scaled cleanly against the panel's reported `max`.
@@ -925,5 +1103,75 @@ mod tests {
         // Must not match `myvcp(` or accept `+10`.
         assert!(parse_capabilities_vcp_codes("(myvcp(10 12))").is_empty());
         assert_eq!(parse_capabilities_vcp_codes("(vcp(+10 12))"), vec![0x12]);
+    }
+
+    #[test]
+    fn lg_private_input_frame_and_cyclic_kvm_switching() {
+        let lg = build_lg_set_input(0x0090);
+        assert_eq!(lg[0], DDCCI_LG_HOST_ADDR);
+        assert_eq!(lg[1], 0x84);
+        assert_eq!(lg[2], OP_SET_VCP);
+        assert_eq!(lg[3], VCP_LG_INPUT_SOURCE);
+        assert_eq!(lg[4..6], [0x00, 0x90]);
+        assert_eq!(lg[6], ddcci_write_checksum(&lg[..6]));
+
+        let profile = MonitorInputProfile::new(vec![
+            MonitorInputSlot::standard("Gaming PC", MonitorInputSource::DisplayPort1),
+            MonitorInputSlot::standard("Work Mac", MonitorInputSource::UsbC),
+            MonitorInputSlot::lg_private("Console", 0x0090),
+        ]);
+        assert_eq!(profile.find_by_label("work mac").map(|s| s.value), Some(0x1B));
+        assert_eq!(
+            profile.next_after(VCP_INPUT_SOURCE, 0x0F).map(|s| s.label.as_str()),
+            Some("Work Mac")
+        );
+        assert_eq!(
+            profile.next_after(VCP_INPUT_SOURCE, 0x1B).map(|s| s.label.as_str()),
+            Some("Console")
+        );
+        assert_eq!(
+            profile.next_after(VCP_LG_INPUT_SOURCE, 0x90).map(|s| s.label.as_str()),
+            Some("Gaming PC")
+        );
+
+        struct MockDdc {
+            cur: std::sync::Mutex<u16>,
+            writes: std::sync::Mutex<Vec<(u8, u8, u16)>>,
+        }
+        impl DdcTransport for MockDdc {
+            fn get_vcp(&self, vcp: u8) -> Result<VcpReply> {
+                let c = *self.cur.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(VcpReply { vcp, vcp_type: 0, max: 0xFF, current: c })
+            }
+            fn set_vcp(&self, vcp: u8, value: u16) -> Result<()> {
+                self.set_vcp_with_host(DDCCI_HOST_ADDR, vcp, value)
+            }
+            fn set_vcp_with_host(&self, host: u8, vcp: u8, value: u16) -> Result<()> {
+                *self.cur.lock().unwrap_or_else(|e| e.into_inner()) = value;
+                self.writes.lock().unwrap_or_else(|e| e.into_inner()).push((host, vcp, value));
+                Ok(())
+            }
+        }
+
+        let mock = std::sync::Arc::new(MockDdc {
+            cur: std::sync::Mutex::new(0x0F),
+            writes: std::sync::Mutex::new(Vec::new()),
+        });
+        struct ArcWrap(std::sync::Arc<MockDdc>);
+        impl DdcTransport for ArcWrap {
+            fn get_vcp(&self, vcp: u8) -> Result<VcpReply> { self.0.get_vcp(vcp) }
+            fn set_vcp(&self, vcp: u8, value: u16) -> Result<()> { self.0.set_vcp(vcp, value) }
+            fn set_vcp_with_host(&self, h: u8, vcp: u8, val: u16) -> Result<()> {
+                self.0.set_vcp_with_host(h, vcp, val)
+            }
+        }
+        let mon = DdcMonitorBackend::new("LG UltraGear", Box::new(ArcWrap(std::sync::Arc::clone(&mock))));
+        assert_eq!(mon.cycle_input(&profile).expect("cycle 1").as_deref(), Some("Work Mac"));
+        assert_eq!(mon.cycle_input(&profile).expect("cycle 2").as_deref(), Some("Console"));
+        let writes = mock.writes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(writes, vec![
+            (DDCCI_HOST_ADDR, VCP_INPUT_SOURCE, 0x1B),
+            (DDCCI_LG_HOST_ADDR, VCP_LG_INPUT_SOURCE, 0x90),
+        ]);
     }
 }

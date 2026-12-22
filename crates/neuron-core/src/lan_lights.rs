@@ -211,23 +211,25 @@ impl LifxBackend {
 
     /// Transmit an RGB color to the LIFX light (zero heap allocations).
     pub fn send_rgb(&self, socket: &UdpSocket, rgb: [u8; 3], duration_ms: u32) -> Result<()> {
-        if !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting {
+        let policy = crate::ambient_workplace::active_workplace_policy_arc();
+        self.send_rgb_with_policy(socket, rgb, duration_ms, &policy)
+    }
+
+    /// Zero-allocation LIFX RGB send using a caller-verified workplace policy.
+    pub fn send_rgb_with_policy(
+        &self,
+        socket: &UdpSocket,
+        rgb: [u8; 3],
+        duration_ms: u32,
+        policy: &crate::ambient_workplace::WorkplacePolicy,
+    ) -> Result<()> {
+        if !policy.allow_lighting {
             anyhow::bail!("workplace policy denied LIFX lighting write");
         }
         let (h, s, b) = rgb_to_lifx_hsb(rgb);
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let pkt = build_lifx_set_color(self.source, self.target_mac, seq, false, h, s, b, 3500, duration_ms);
-        let sent = loop {
-            match socket.send_to(&pkt, self.addr) {
-                Ok(n) => break n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
-            }
-        };
-        if sent != pkt.len() {
-            bail!("short LIFX UDP send: {sent}/{}", pkt.len());
-        }
-        Ok(())
+        send_udp_exact(socket, self.addr, &pkt, "LIFX")
     }
 }
 
@@ -240,6 +242,20 @@ impl CapabilityBackend for LifxBackend {
             zones: vec![ZoneGeometry::Single],
         }
     }
+}
+
+fn send_udp_exact(socket: &UdpSocket, addr: SocketAddr, payload: &[u8], label: &str) -> Result<()> {
+    let sent = loop {
+        match socket.send_to(payload, addr) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    if sent != payload.len() {
+        bail!("short {label} UDP send: {sent}/{}", payload.len());
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -299,22 +315,32 @@ impl GoveeLanBackend {
         }
     }
 
+    /// Transmit an RGB color to the Govee LAN light (zero heap allocations).
     pub fn send_rgb(&self, socket: &UdpSocket, rgb: [u8; 3]) -> Result<()> {
-        if !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting {
+        let policy = crate::ambient_workplace::active_workplace_policy_arc();
+        self.send_rgb_with_policy(socket, rgb, &policy)
+    }
+
+    /// Zero-allocation Govee LAN RGB send using a caller-verified workplace policy.
+    pub fn send_rgb_with_policy(
+        &self,
+        socket: &UdpSocket,
+        rgb: [u8; 3],
+        policy: &crate::ambient_workplace::WorkplacePolicy,
+    ) -> Result<()> {
+        use std::io::Write as _;
+        if !policy.allow_lighting {
             anyhow::bail!("workplace policy denied Govee lighting write");
         }
-        let json = build_govee_rgb(rgb);
-        let sent = loop {
-            match socket.send_to(json.as_bytes(), self.addr) {
-                Ok(n) => break n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
-            }
-        };
-        if sent != json.len() {
-            bail!("short Govee UDP send: {sent}/{}", json.len());
-        }
-        Ok(())
+        let mut buf = [0u8; 128];
+        let mut cur = std::io::Cursor::new(&mut buf[..]);
+        write!(
+            cur,
+            r#"{{"msg":{{"cmd":"colorwc","data":{{"color":{{"r":{},"g":{},"b":{}}},"colorTemInKelvin":0}}}}}}"#,
+            rgb[0], rgb[1], rgb[2]
+        )?;
+        let len = cur.position() as usize;
+        send_udp_exact(socket, self.addr, &buf[..len], "Govee")
     }
 }
 

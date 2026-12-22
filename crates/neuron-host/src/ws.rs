@@ -98,17 +98,24 @@ impl WsStream {
         sock.write_all(req.as_bytes())?;
 
         // Read response headers up to the blank line.
-        let hs_deadline = Instant::now() + Duration::from_millis(750);
+        let hs_start = Instant::now();
+        let hs_deadline = hs_start + Duration::from_millis(750);
+        sock.set_read_timeout(Some(Duration::from_millis(750))).ok();
+        let mut last_timeout_update = hs_start;
         let mut head = Vec::new();
         let mut b = [0u8; 1];
         while !head.ends_with(b"\r\n\r\n") {
-            let Some(rem) = hs_deadline.checked_duration_since(Instant::now()) else {
+            let now = Instant::now();
+            let Some(rem) = hs_deadline.checked_duration_since(now) else {
                 return Err(io::Error::new(
                     ErrorKind::TimedOut,
                     "websocket handshake exceeded total wall-clock deadline",
                 ));
             };
-            sock.set_read_timeout(Some(rem.max(Duration::from_millis(1)))).ok();
+            if now.saturating_duration_since(last_timeout_update) >= Duration::from_millis(15) {
+                sock.set_read_timeout(Some(rem.max(Duration::from_millis(1)))).ok();
+                last_timeout_update = now;
+            }
             let n = match sock.read(&mut b) {
                 Ok(n) => n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -125,12 +132,12 @@ impl WsStream {
         let head = String::from_utf8_lossy(&head);
         let lower = head.to_ascii_lowercase();
         let expected_accept = crate::crypto::ws_accept_key(&key);
-        let accept_ok = match head.lines().find(|l| {
-            l.len() >= 21 && l[..21].eq_ignore_ascii_case("sec-websocket-accept:")
-        }) {
-            Some(line) => line[21..].trim() == expected_accept,
-            None => false,
-        };
+        let accept_ok = head.lines().any(|l| {
+            l.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("sec-websocket-accept")
+                    && v.trim() == expected_accept
+            })
+        });
         let ok = lower.starts_with("http/1.1 101")
             && lower.contains("upgrade: websocket")
             && accept_ok;
@@ -275,7 +282,7 @@ impl WsStream {
                 }
             }
             if len > MAX_FRAME {
-                return Err(io::Error::new(ErrorKind::InvalidData, "frame too large"));
+                self.partial.clear(); self.fragments_seen = 0; self.msg_deadline = None; return Err(io::Error::new(ErrorKind::InvalidData, "frame too large"));
             }
             // Incremental chunked allocation prevents a stalled peer from pinning MAX_FRAME upfront.
             let mut payload = Vec::with_capacity(len.min(64 * 1024));
@@ -482,7 +489,6 @@ fn os_random_16() -> io::Result<[u8; 16]> {
     os_random_fill(&mut out)?;
     Ok(out)
 }
-
 
 fn encode_text_frame(payload: &[u8], mask: u32) -> Vec<u8> {
     encode_frame(0x1, payload, mask)

@@ -41,17 +41,17 @@ use super::{wire_lock_for, DevicePath, HidDeviceInfo, InputReader, Transport, Wi
 use anyhow::{bail, Result};
 use std::collections::BTreeMap;
 use std::ffi::CString;
-use std::os::unix::io::RawFd;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86", target_arch = "arm", target_arch = "riscv32", target_arch = "riscv64", target_arch = "loongarch64")))]
 compile_error!(
     "neuron's hidraw backend only derives ioctl numbers for the generic asm-generic/ioctl.h \
-     encoding (x86_64, aarch64). Other architectures (mips/sparc/powerpc/alpha/...) define a \
+     encoding (x86_64, aarch64, x86, arm, riscv32, riscv64, loongarch64). Other architectures (mips/sparc/powerpc/alpha/...) define a \
      different dir/size bit layout and would silently get the WRONG ioctl number here rather \
      than a compile error — add and verify that architecture's encoding before enabling it."
 );
@@ -148,6 +148,9 @@ fn parse_hid_id(uevent: &str) -> Option<(u16, u16, u16)> {
             let bus = u16::from_str_radix(parts.next()?, 16).ok()?;
             let vid = u16::from_str_radix(parts.next()?, 16).ok()?;
             let pid = u16::from_str_radix(parts.next()?, 16).ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
             return Some((bus, vid, pid));
         }
     }
@@ -169,7 +172,7 @@ fn encode_path(canonical_sysfs_path: &str, col_index: u32) -> DevicePath {
 fn decode_path(raw: &str) -> Option<(&str, u32)> {
     let idx = raw.rfind("#col")?;
     let digits = raw.get(idx + 4..)?;
-    if digits.len() != 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if digits.len() < 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     Some((&raw[..idx], digits.parse().ok()?))
@@ -245,18 +248,24 @@ fn find_usb_device_dir(canonical_hidraw_path: &Path) -> Option<std::path::PathBu
     None
 }
 
-fn usb_product_string(canonical_hidraw_path: &Path) -> Option<String> {
-    let dev_dir = find_usb_device_dir(canonical_hidraw_path)?;
-    let s = std::fs::read_to_string(dev_dir.join("product")).ok()?;
+fn read_trimmed_attr(dir: &Path, name: &str) -> Option<String> {
+    let s = std::fs::read_to_string(dir.join(name)).ok()?;
     let s = s.trim();
     (!s.is_empty()).then(|| s.to_string())
 }
 
-fn usb_serial_string(canonical_hidraw_path: &Path) -> Option<String> {
-    let dev_dir = find_usb_device_dir(canonical_hidraw_path)?;
-    let s = std::fs::read_to_string(dev_dir.join("serial")).ok()?;
-    let s = s.trim();
-    (!s.is_empty()).then(|| s.to_string())
+fn usb_product_and_serial(canonical_hidraw_path: &Path) -> (Option<String>, Option<String>) {
+    let Some(dev_dir) = find_usb_device_dir(canonical_hidraw_path) else {
+        return (None, None);
+    };
+    (
+        read_trimmed_attr(&dev_dir, "product"),
+        read_trimmed_attr(&dev_dir, "serial"),
+    )
+}
+
+fn usb_product_string(canonical_hidraw_path: &Path) -> Option<String> {
+    usb_product_and_serial(canonical_hidraw_path).0
 }
 
 /// Enumerate every present `/dev/hidrawN` interface, emitting one [`HidDeviceInfo`] per top-level
@@ -367,20 +376,19 @@ pub fn enumerate_candidates_in(
             continue;
         };
         let canonical_str = canonical.to_string_lossy().into_owned();
-        let name = if uevent.bus == HidBusType::Bluetooth {
-            (!uevent.name.is_empty()).then_some(uevent.name.clone())
+        let (usb_prod, usb_ser) = if uevent.bus == HidBusType::Usb {
+            usb_product_and_serial(&canonical)
         } else {
-            usb_product_string(&canonical)
-                .or_else(|| (!uevent.name.is_empty()).then_some(uevent.name.clone()))
+            (None, None)
         };
+        let name = usb_prod.or_else(|| (!uevent.name.is_empty()).then_some(uevent.name.clone()));
         let (serial, bt_mac) = match uevent.bus {
             HidBusType::Bluetooth => (
                 None,
                 (!uevent.uniq.is_empty()).then_some(uevent.uniq.clone()),
             ),
             HidBusType::Usb => (
-                usb_serial_string(&canonical)
-                    .or_else(|| (!uevent.uniq.is_empty()).then_some(uevent.uniq.clone())),
+                usb_ser.or_else(|| (!uevent.uniq.is_empty()).then_some(uevent.uniq.clone())),
                 None,
             ),
             _ => ((!uevent.uniq.is_empty()).then_some(uevent.uniq.clone()), None),
@@ -404,7 +412,11 @@ pub fn enumerate_candidates_in(
         out.push(CandidateEndpoint {
             link: TransportLink {
                 kind: if uevent.bus == HidBusType::Usb && uevent.vid == 0x046D && crate::hidpp::is_receiver_pid(uevent.pid) { crate::ble_hid::TransportLinkKind::ProprietaryDongle } else { uevent.bus.to_transport_kind() },
-                os_unit_key: canonical_str,
+                os_unit_key: if uevent.bus == HidBusType::Usb {
+                crate::transport::path_instance(&canonical_str)
+            } else {
+                canonical_str
+            },
                 vid: uevent.vid,
                 pid: uevent.pid,
                 serial,
@@ -468,6 +480,9 @@ fn poll_read(fd: RawFd, buf: &mut [u8], timeout_ms: i32) -> Result<Option<usize>
         {
             bail!("hidraw device disconnected (POLLERR/POLLHUP)");
         }
+        if buf.is_empty() {
+            return Ok(Some(0));
+        }
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
         if n < 0 {
             let err = last_os_error();
@@ -476,6 +491,9 @@ fn poll_read(fd: RawFd, buf: &mut [u8], timeout_ms: i32) -> Result<Option<usize>
                 continue; // spurious wakeup on O_NONBLOCK fd; re-poll remaining budget
             }
             return Err(device_err("read(2)", &err));
+        }
+        if n == 0 {
+            bail!("hidraw device disconnected (EOF)");
         }
         return Ok(Some(n as usize));
     }
@@ -497,6 +515,9 @@ fn poll_write(fd: RawFd, buf: &[u8], timeout_ms: i32) -> Result<usize> {
         let err = last_os_error();
         let errno = errno_of(&err);
         if errno == libc::EINTR {
+            if Instant::now() >= deadline {
+                bail!("write(2) (output report) timed out after {timeout_ms} ms");
+            }
             continue;
         }
         if errno != libc::EAGAIN && errno != libc::EWOULDBLOCK {
@@ -534,29 +555,53 @@ fn poll_write(fd: RawFd, buf: &[u8], timeout_ms: i32) -> Result<usize> {
     }
 }
 
-fn verify_char_device_fd(fd: RawFd, dev_node: &str) -> Result<()> {
+fn verify_char_device_fd(fd: &OwnedFd, dev_node: &str, expected_sysfs: Option<&str>) -> Result<()> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
         let err = last_os_error();
-        unsafe { libc::close(fd) };
         bail!("fstat {dev_node} failed: {err}");
     }
     if (st.st_mode & libc::S_IFMT) != libc::S_IFCHR {
-        unsafe { libc::close(fd) };
         bail!("{dev_node} is not a character device");
+    }
+    if let Some(name) = dev_node.strip_prefix("/dev/") {
+        if name.starts_with("hidraw") {
+            let dev_attr = format!("/sys/class/hidraw/{name}/dev");
+            let raw = std::fs::read_to_string(&dev_attr)
+                .map_err(|e| anyhow::anyhow!("cannot verify {dev_attr}: {e}"))?;
+            let Some((maj_s, min_s)) = raw.trim().split_once(':') else {
+                bail!("malformed major:minor in {dev_attr}");
+            };
+            let (Ok(maj), Ok(min)) = (maj_s.parse::<u32>(), min_s.parse::<u32>()) else {
+                bail!("non-numeric major:minor in {dev_attr}");
+            };
+            let actual_maj = libc::major(st.st_rdev);
+            let actual_min = libc::minor(st.st_rdev);
+            if actual_maj != maj || actual_min != min {
+                bail!("{dev_node} device major:minor changed during open (TOCTOU)");
+            }
+            if let Some(sysfs) = expected_sysfs {
+                let char_link = format!("/sys/dev/char/{actual_maj}:{actual_min}");
+                let resolved = std::fs::canonicalize(&char_link)
+                    .map_err(|e| anyhow::anyhow!("cannot verify {char_link}: {e}"))?;
+                if resolved != Path::new(sysfs) {
+                    bail!("{dev_node} was reassigned to a different physical device during open (TOCTOU)");
+                }
+            }
+        }
     }
     Ok(())
 }
 
-fn open_rdwr(dev_node: &str) -> Result<RawFd> {
+fn open_rdwr(dev_node: &str, expected_sysfs: Option<&str>) -> Result<OwnedFd> {
     let cpath = CString::new(dev_node).map_err(|_| anyhow::anyhow!("device node path has an embedded NUL"))?;
-    let fd = unsafe {
+    let raw = unsafe {
         libc::open(
             cpath.as_ptr(),
             libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
         )
     };
-    if fd < 0 {
+    if raw < 0 {
         let err = last_os_error();
         let errno = errno_of(&err);
         if errno == libc::EACCES || errno == libc::EPERM {
@@ -566,7 +611,9 @@ fn open_rdwr(dev_node: &str) -> Result<RawFd> {
         }
         bail!("open {dev_node} failed: {err}");
     }
-    verify_char_device_fd(fd, dev_node)?;
+    // SAFETY: `raw` is a freshly opened file descriptor owned exclusively here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    verify_char_device_fd(&fd, dev_node, expected_sysfs)?;
     Ok(fd)
 }
 
@@ -575,7 +622,7 @@ fn open_rdwr(dev_node: &str) -> Result<RawFd> {
 /// `O_RDWR | O_CLOEXEC` — unlike Windows, hidraw has no separate "protected collection" access
 /// tier to work around, so there's no fallback-to-access-0 story here.
 pub struct HidRaw {
-    fd: RawFd,
+    fd: OwnedFd,
     /// Several top-level collections share ONE `/dev/hidrawN` node (see the module doc), so two
     /// `HidRaw`s on different collections of the SAME interface each open their OWN fd rather than
     /// sharing one — Linux offers no per-collection handle, so per-collection isolation the way
@@ -596,7 +643,8 @@ pub struct HidRaw {
 impl HidRaw {
     pub fn open(path: &DevicePath) -> Result<Self> {
         let dev_node = current_dev_node(path)?;
-        let fd = open_rdwr(&dev_node)?;
+        let expected_sysfs = decode_path(&path.as_os_str().to_string_lossy()).map(|(s, _)| s.to_string());
+        let fd = open_rdwr(&dev_node, expected_sysfs.as_deref())?;
         let (input_len, input_reports, output_reports) = decode_path(&path.as_os_str().to_string_lossy())
             .and_then(|(sysfs_path, col)| {
                 let dev_dir = Path::new(sysfs_path).join("device");
@@ -621,13 +669,6 @@ impl HidRaw {
     }
 }
 
-impl Drop for HidRaw {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.fd);
-        }
-    }
-}
 
 impl Transport for HidRaw {
     fn input_report_max_len(&self) -> usize {
@@ -667,9 +708,10 @@ impl Transport for HidRaw {
             anyhow::bail!("HIDIOCSFEATURE buffer length {} exceeds 14-bit ioctl size limit", buf.len());
         }
         let req = feature_ioctl(HIDIOCSFEATURE_NR, buf.len());
-        let ret = retry_eintr(|| unsafe { libc::ioctl(self.fd, req as _, buf.as_ptr()) } as isize);
-        if let Err(err) = ret {
-            return Err(device_err("HIDIOCSFEATURE", &err));
+        let sent = retry_eintr(|| unsafe { libc::ioctl(self.fd.as_raw_fd(), req as _, buf.as_ptr()) } as isize)
+            .map_err(|err| device_err("HIDIOCSFEATURE", &err))?;
+        if (sent as usize) != buf.len() {
+            bail!("HIDIOCSFEATURE short write: sent {sent} of {} bytes", buf.len());
         }
         Ok(())
     }
@@ -682,7 +724,7 @@ impl Transport for HidRaw {
             anyhow::bail!("HIDIOCGFEATURE buffer length {} exceeds 14-bit ioctl size limit", buf.len());
         }
         let req = feature_ioctl(HIDIOCGFEATURE_NR, buf.len());
-        let ret = match retry_eintr(|| unsafe { libc::ioctl(self.fd, req as _, buf.as_mut_ptr()) } as isize) {
+        let ret = match retry_eintr(|| unsafe { libc::ioctl(self.fd.as_raw_fd(), req as _, buf.as_mut_ptr()) } as isize) {
             Ok(n) => n,
             Err(err) => return Err(device_err("HIDIOCGFEATURE", &err)),
         };
@@ -692,7 +734,7 @@ impl Transport for HidRaw {
     }
 
     fn write_output(&self, buf: &[u8]) -> Result<()> {
-        let n = poll_write(self.fd, buf, 500)?;
+        let n = poll_write(self.fd.as_raw_fd(), buf, 500)?;
         // An output report is a single fixed-size frame — a real HID device never accepts a
         // partial one, so a short write here means the report did NOT land as sent. `write(2)` on
         // a character device can return fewer bytes than requested without erroring; trust the
@@ -707,7 +749,7 @@ impl Transport for HidRaw {
         // Request/reply contract: a timeout here IS the caller's answer, not a spurious wakeup to
         // loop past — so `poll_read`'s `Ok(None)` becomes an honest error, mirroring
         // `WinHid::read_input`.
-        match poll_read(self.fd, buf, timeout_ms.min(i32::MAX as u32) as i32)? {
+        match poll_read(self.fd.as_raw_fd(), buf, timeout_ms.min(i32::MAX as u32) as i32)? {
             Some(n) => Ok(n),
             None => bail!("read_input timed out after {timeout_ms} ms"),
         }
@@ -722,7 +764,7 @@ const READER_POLL_TIMEOUT_MS: i32 = 400;
 /// [`HidRaw`], opened `O_RDONLY`, so a long-lived listener thread never contends the control fd's
 /// feature-report conversations.
 pub struct HidRawReader {
-    fd: RawFd,
+    fd: OwnedFd,
 }
 
 impl HidRawReader {
@@ -730,13 +772,13 @@ impl HidRawReader {
         let dev_node = current_dev_node(path)?;
         let cpath = CString::new(dev_node.clone())
             .map_err(|_| anyhow::anyhow!("device node path has an embedded NUL"))?;
-        let fd = unsafe {
+        let raw = unsafe {
             libc::open(
                 cpath.as_ptr(),
                 libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
             )
         };
-        if fd < 0 {
+        if raw < 0 {
             let err = last_os_error();
             let errno = errno_of(&err);
             if errno == libc::EACCES || errno == libc::EPERM {
@@ -746,22 +788,18 @@ impl HidRawReader {
             }
             bail!("open {dev_node} (read) failed: {err}");
         }
-        verify_char_device_fd(fd, &dev_node)?;
+        // SAFETY: `raw` is a freshly opened read-only descriptor owned exclusively here.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let expected_sysfs = decode_path(&path.as_os_str().to_string_lossy()).map(|(s, _)| s.to_string());
+        verify_char_device_fd(&fd, &dev_node, expected_sysfs.as_deref())?;
         Ok(HidRawReader { fd })
     }
 }
 
-impl Drop for HidRawReader {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.fd);
-        }
-    }
-}
 
 impl InputReader for HidRawReader {
     fn read(&self, buf: &mut [u8]) -> Result<Option<usize>> {
-        poll_read(self.fd, buf, READER_POLL_TIMEOUT_MS)
+        poll_read(self.fd.as_raw_fd(), buf, READER_POLL_TIMEOUT_MS)
     }
 }
 

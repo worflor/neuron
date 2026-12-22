@@ -146,19 +146,19 @@ pub const fn expire_stale_signals(
     now_ms: u64,
     ttl: SignalFreshnessPolicy,
 ) -> WorkplaceSignals {
-    if now_ms.saturating_sub(ts.mic_ms) > ttl.mic_ttl_ms {
+    if now_ms < ts.mic_ms || now_ms - ts.mic_ms > ttl.mic_ttl_ms {
         signals.mic = MicMuteState::Unknown;
         signals.speaking_while_muted = false;
     }
-    if now_ms.saturating_sub(ts.presence_ms) > ttl.presence_ttl_ms {
+    if now_ms < ts.presence_ms || now_ms - ts.presence_ms > ttl.presence_ttl_ms {
         signals.presence = PresenceState::Unknown;
         signals.meeting_ending_soon = false;
         signals.hand_raised = false;
     }
-    if now_ms.saturating_sub(ts.agent_ms) > ttl.agent_ttl_ms {
+    if now_ms < ts.agent_ms || now_ms - ts.agent_ms > ttl.agent_ttl_ms {
         signals.agent = AgentSignal::Idle;
     }
-    if now_ms.saturating_sub(ts.power_ms) > ttl.power_ttl_ms {
+    if now_ms < ts.power_ms || now_ms - ts.power_ms > ttl.power_ttl_ms {
         signals.power_alert = None;
     }
     signals
@@ -457,9 +457,18 @@ impl VidPolicy {
     #[must_use]
     pub fn intersect(&self, other: &Self) -> Self {
         match (self, other) {
-            (Self::AllowAll, x) | (x, Self::AllowAll) => x.clone(),
+            (Self::AllowAll, Self::AllowAll) => Self::AllowAll,
+            (Self::AllowAll, Self::AllowList(xs)) | (Self::AllowList(xs), Self::AllowAll) => {
+                let mut out = xs.clone();
+                out.sort_unstable();
+                out.dedup();
+                Self::AllowList(out)
+            }
             (Self::AllowList(a), Self::AllowList(b)) => {
-                Self::AllowList(a.iter().copied().filter(|v| b.contains(v)).collect())
+                let mut out: Vec<u16> = a.iter().copied().filter(|v| b.contains(v)).collect();
+                out.sort_unstable();
+                out.dedup();
+                Self::AllowList(out)
             }
         }
     }
@@ -472,6 +481,17 @@ pub struct PolicyDenial {
     pub reason: &'static str,
     pub vid: Option<u16>,
 }
+
+impl core::fmt::Display for PolicyDenial {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.vid {
+            Some(v) => write!(f, "workplace policy denied {} (vid={v:#06x}): {}", self.boundary, self.reason),
+            None => write!(f, "workplace policy denied {}: {}", self.boundary, self.reason),
+        }
+    }
+}
+
+impl std::error::Error for PolicyDenial {}
 
 /// Offline, Intune/GPO-friendly administrator policy for managed workplace deployments.
 ///
@@ -828,7 +848,7 @@ pub fn verify_unix_policy_file_acl(path: &std::path::Path) -> anyhow::Result<Str
         libc::openat(
             std::os::fd::AsRawFd::as_raw_fd(&dir_fd),
             leaf.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
     if file_raw < 0 {
@@ -880,7 +900,6 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
 
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 0x1;
     const OPEN_EXISTING: u32 = 3;
@@ -945,7 +964,6 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
         fn CreateFileW(
             lp_file_name: *const u16,
             dw_desired_access: u32,
@@ -959,6 +977,12 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
             h_file: *mut core::ffi::c_void,
             lp_file_information: *mut ByHandleFileInfo,
         ) -> i32;
+        fn GetFinalPathNameByHandleW(
+            h_file: *mut core::ffi::c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
         fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     }
 
@@ -997,23 +1021,201 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
         p.as_os_str().encode_wide().chain(core::iter::once(0)).collect()
     };
 
-    // Walk every ancestor directory and reject NTFS junctions / symlinks.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const FILE_DELETE_CHILD: u32 = 0x0000_0040;
+    // Shared OS-root ancestors (e.g. C:\ProgramData) legitimately grant Users append/create on
+    // stock Windows, but must never grant non-admins delete, delete-child, or ACL takeover.
+    const ANCESTOR_ROOT_UNTRUSTED_MASK: u32 =
+        0x0001_0000 | 0x0004_0000 | 0x0008_0000 | 0x1000_0000 | FILE_DELETE_CHILD;
+
+    let is_trusted_sid = |sid: *mut core::ffi::c_void| -> bool {
+        !sid.is_null()
+            && unsafe {
+                IsValidSid(sid) != 0
+                    && (IsWellKnownSid(sid, WIN_LOCAL_SYSTEM_SID) != 0
+                        || IsWellKnownSid(sid, WIN_BUILTIN_ADMINISTRATORS_SID) != 0)
+            }
+    };
+
+    let verify_handle_owner_and_dacl =
+        |handle: *mut core::ffi::c_void, label: &str, untrusted_mask: u32| -> anyhow::Result<()> {
+            let mut owner_sid: *mut core::ffi::c_void = core::ptr::null_mut();
+            let mut dacl: *mut core::ffi::c_void = core::ptr::null_mut();
+            let mut sd: *mut core::ffi::c_void = core::ptr::null_mut();
+            let sec_err = unsafe {
+                GetSecurityInfo(
+                    handle,
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    &mut owner_sid,
+                    core::ptr::null_mut(),
+                    &mut dacl,
+                    core::ptr::null_mut(),
+                    &mut sd,
+                )
+            };
+            if sec_err != 0 || owner_sid.is_null() || dacl.is_null() {
+                if !sd.is_null() {
+                    unsafe { LocalFree(sd) };
+                }
+                anyhow::bail!(
+                    "failed to query Windows owner/DACL security info (or NULL DACL) for {label} (error {sec_err})"
+                );
+            }
+            let owner_ok = is_trusted_sid(owner_sid);
+            let mut dacl_err: Option<&'static str> = None;
+            if owner_ok {
+                let mut acl_info: AclSizeInformation = unsafe { core::mem::zeroed() };
+                let ok = unsafe {
+                    GetAclInformation(
+                        dacl,
+                        (&raw mut acl_info).cast(),
+                        core::mem::size_of::<AclSizeInformation>() as u32,
+                        ACL_SIZE_INFORMATION_CLASS,
+                    )
+                };
+                if ok == 0 {
+                    dacl_err = Some("GetAclInformation failed for DACL");
+                } else {
+                    for idx in 0..acl_info.ace_count {
+                        let mut ace_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+                        if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                            dacl_err = Some("GetAce failed while inspecting DACL");
+                            break;
+                        }
+                        let header = unsafe { &*(ace_ptr.cast::<AceHeader>()) };
+                        const INHERIT_ONLY_ACE: u8 = 0x08;
+                        if (header.ace_flags & INHERIT_ONLY_ACE) != 0 {
+                            continue;
+                        }
+                        match header.ace_type {
+                            ACCESS_ALLOWED_ACE_TYPE => {
+                                let ace_size = usize::from(header.ace_size);
+                                if ace_size < core::mem::size_of::<AccessAllowedAce>() {
+                                    dacl_err = Some("DACL contains truncated ACCESS_ALLOWED_ACE");
+                                    break;
+                                }
+                                let ace = unsafe { &*(ace_ptr.cast::<AccessAllowedAce>()) };
+                                if (ace.mask & untrusted_mask) != 0 {
+                                    let sid_ptr = core::ptr::addr_of!(ace.sid_start)
+                                        .cast_mut()
+                                        .cast::<core::ffi::c_void>();
+                                    let sid_avail = ace_size.saturating_sub(core::mem::offset_of!(
+                                        AccessAllowedAce,
+                                        sid_start
+                                    ));
+                                    let sid_valid = unsafe { IsValidSid(sid_ptr) } != 0
+                                        && (unsafe { GetLengthSid(sid_ptr) } as usize) <= sid_avail;
+                                    if !sid_valid || !is_trusted_sid(sid_ptr) {
+                                        dacl_err = Some(
+                                            "DACL grants write/delete/ACL permission to invalid or non-admin SID",
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                            ACCESS_ALLOWED_COMPOUND_ACE_TYPE
+                            | ACCESS_ALLOWED_OBJECT_ACE_TYPE
+                            | ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+                            | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE => {
+                                dacl_err = Some("DACL contains unsupported allow ACE type");
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if !sd.is_null() {
+                unsafe { LocalFree(sd) };
+            }
+            if !owner_ok {
+                anyhow::bail!("{label} owner SID is neither SYSTEM nor Administrators");
+            }
+            if let Some(reason) = dacl_err {
+                anyhow::bail!("{label}: {reason}");
+            }
+            Ok(())
+        };
+
+    let verify_final_path =
+        |handle: *mut core::ffi::c_void, expected: &std::path::Path, label: &str| -> anyhow::Result<()> {
+            let mut buf = vec![0u16; 512];
+            let mut len = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+            if len == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            if len as usize >= buf.len() {
+                buf.resize(len as usize + 1, 0);
+                len = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+                if len == 0 || len as usize >= buf.len() {
+                    anyhow::bail!("GetFinalPathNameByHandleW failed for {label}");
+                }
+            }
+            let resolved = String::from_utf16_lossy(&buf[..len as usize]);
+            let norm = |s: &str| -> String {
+                let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+                s.trim_end_matches('\\').to_ascii_lowercase()
+            };
+            let expected_str = expected.to_string_lossy();
+            if norm(&resolved) != norm(&expected_str) {
+                anyhow::bail!(
+                    "{label} resolved path '{}' does not match expected '{}' (reparse/redirect detected)",
+                    resolved,
+                    expected.display()
+                );
+            }
+            Ok(())
+        };
+
+    // Walk every ancestor directory by opening handles directly (no-reparse), verifying
+    // directory attributes, canonical final path, owner SID, and DACL.
     let mut anc = path.parent();
+    let mut depth = 0usize;
     while let Some(dir) = anc {
         if dir.as_os_str().is_empty() {
             break;
         }
         let wide = to_wide(dir);
-        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
-        if attrs == INVALID_FILE_ATTRIBUTES {
+        let dir_handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                core::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                core::ptr::null_mut(),
+            )
+        };
+        if dir_handle.is_null() || dir_handle == (-1isize) as *mut core::ffi::c_void {
             return Err(std::io::Error::last_os_error().into());
         }
-        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        let _dir_file = unsafe { std::fs::File::from_raw_handle(dir_handle) };
+        let mut dir_info: ByHandleFileInfo = unsafe { core::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(dir_handle, &mut dir_info) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if (dir_info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             anyhow::bail!("policy ancestor '{}' is a reparse point / symlink", dir.display());
         }
-        if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        if (dir_info.file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
             anyhow::bail!("policy ancestor '{}' is not a directory", dir.display());
         }
+        let label = format!("policy ancestor '{}'", dir.display());
+        verify_final_path(dir_handle, dir, &label)?;
+        // Enforce strict write-mask on the immediate policy parent directory; on higher shared
+        // OS directories (e.g. C:\ProgramData, C:\), enforce owner SID + no non-admin delete/ACL takeover.
+        let mask = if depth == 0 {
+            UNTRUSTED_WRITE_MASK
+        } else {
+            ANCESTOR_ROOT_UNTRUSTED_MASK
+        };
+        verify_handle_owner_and_dacl(dir_handle, &label, mask)?;
+        depth += 1;
         anc = dir.parent();
     }
 
@@ -1026,7 +1228,7 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
             FILE_SHARE_READ,
             core::ptr::null(),
             OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
             core::ptr::null_mut(),
         )
     };
@@ -1049,104 +1251,8 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
     if file_size > MAX_POLICY_FILE_BYTES {
         anyhow::bail!("policy file exceeds max size ({file_size} > {MAX_POLICY_FILE_BYTES})");
     }
-
-    // Verify owner SID is SYSTEM or Built-in Administrators AND DACL denies non-admin writes.
-    let mut owner_sid: *mut core::ffi::c_void = core::ptr::null_mut();
-    let mut dacl: *mut core::ffi::c_void = core::ptr::null_mut();
-    let mut sd: *mut core::ffi::c_void = core::ptr::null_mut();
-    let sec_err = unsafe {
-        GetSecurityInfo(
-            raw_handle,
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner_sid,
-            core::ptr::null_mut(),
-            &mut dacl,
-            core::ptr::null_mut(),
-            &mut sd,
-        )
-    };
-    if sec_err != 0 || owner_sid.is_null() || dacl.is_null() {
-        if !sd.is_null() {
-            unsafe { LocalFree(sd) };
-        }
-        anyhow::bail!(
-            "failed to query Windows owner/DACL security info (or NULL DACL) for policy file (error {sec_err})"
-        );
-    }
-    let is_trusted_sid = |sid: *mut core::ffi::c_void| -> bool {
-        unsafe {
-            IsWellKnownSid(sid, WIN_LOCAL_SYSTEM_SID) != 0
-                || IsWellKnownSid(sid, WIN_BUILTIN_ADMINISTRATORS_SID) != 0
-        }
-    };
-    let owner_ok = is_trusted_sid(owner_sid);
-    let mut dacl_err: Option<&'static str> = None;
-    if owner_ok {
-        let mut acl_info: AclSizeInformation = unsafe { core::mem::zeroed() };
-        let ok = unsafe {
-            GetAclInformation(
-                dacl,
-                (&raw mut acl_info).cast(),
-                core::mem::size_of::<AclSizeInformation>() as u32,
-                ACL_SIZE_INFORMATION_CLASS,
-            )
-        };
-        if ok == 0 {
-            dacl_err = Some("GetAclInformation failed for policy file DACL");
-        } else {
-            for idx in 0..acl_info.ace_count {
-                let mut ace_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
-                if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
-                    dacl_err = Some("GetAce failed while inspecting policy file DACL");
-                    break;
-                }
-                let header = unsafe { &*(ace_ptr.cast::<AceHeader>()) };
-                match header.ace_type {
-                    ACCESS_ALLOWED_ACE_TYPE => {
-                        let ace_size = usize::from(header.ace_size);
-                        if ace_size < core::mem::size_of::<AccessAllowedAce>() {
-                            dacl_err = Some("policy file DACL contains truncated ACCESS_ALLOWED_ACE");
-                            break;
-                        }
-                        let ace = unsafe { &*(ace_ptr.cast::<AccessAllowedAce>()) };
-                        if (ace.mask & UNTRUSTED_WRITE_MASK) != 0 {
-                            let sid_ptr = core::ptr::addr_of!(ace.sid_start)
-                                .cast_mut()
-                                .cast::<core::ffi::c_void>();
-                            let sid_avail =
-                                ace_size.saturating_sub(core::mem::offset_of!(AccessAllowedAce, sid_start));
-                            let sid_valid = unsafe { IsValidSid(sid_ptr) } != 0
-                                && (unsafe { GetLengthSid(sid_ptr) } as usize) <= sid_avail;
-                            if !sid_valid || !is_trusted_sid(sid_ptr) {
-                                dacl_err = Some(
-                                    "policy file DACL grants write/delete/ACL permission to invalid or non-admin SID",
-                                );
-                                break;
-                            }
-                        }
-                    }
-                    ACCESS_ALLOWED_COMPOUND_ACE_TYPE
-                    | ACCESS_ALLOWED_OBJECT_ACE_TYPE
-                    | ACCESS_ALLOWED_CALLBACK_ACE_TYPE
-                    | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE => {
-                        dacl_err = Some("policy file DACL contains unsupported allow ACE type");
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    if !sd.is_null() {
-        unsafe { LocalFree(sd) };
-    }
-    if !owner_ok {
-        anyhow::bail!("policy file owner SID is neither SYSTEM nor Administrators");
-    }
-    if let Some(reason) = dacl_err {
-        anyhow::bail!("{reason}");
-    }
+    verify_final_path(raw_handle, path, "policy file")?;
+    verify_handle_owner_and_dacl(raw_handle, "policy file", UNTRUSTED_WRITE_MASK)?;
 
     let mut content = String::new();
     file.take(MAX_POLICY_FILE_BYTES + 1).read_to_string(&mut content)?;
@@ -1227,7 +1333,24 @@ pub fn parse_workplace_policy_toml(toml_src: &str) -> anyhow::Result<WorkplacePo
     if let Some(vl) = raw.vid_allowlist {
         policy.vid_policy = match vl {
             RawVidAllowlist::Str(s) => parse_vid_allowlist(&s)?,
-            RawVidAllowlist::List(items) => parse_vid_allowlist(&items.join(","))?,
+            RawVidAllowlist::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in &items {
+                    let trimmed = item.trim();
+                    anyhow::ensure!(
+                        !trimmed.is_empty()
+                            && !trimmed.contains(|c: char| c == ',' || c == ';' || c.is_whitespace()),
+                        "invalid VID allowlist element '{item}'"
+                    );
+                    match parse_vid_allowlist(trimmed)? {
+                        VidPolicy::AllowList(vids) => out.extend(vids),
+                        VidPolicy::AllowAll => {}
+                    }
+                }
+                out.sort_unstable();
+                out.dedup();
+                VidPolicy::AllowList(out)
+            }
             RawVidAllowlist::Nums(mut vids) => {
                 vids.sort_unstable();
                 vids.dedup();
@@ -1242,8 +1365,7 @@ pub fn parse_workplace_policy_toml(toml_src: &str) -> anyhow::Result<WorkplacePo
 /// using `KEY_READ | KEY_WOW64_64KEY` and an RAII `RegCloseKey` guard. Returns `None` when the key
 /// does not exist or contains no recognized policy values (so an empty key never shadows `%ProgramData%`).
 #[cfg(target_os = "windows")]
-#[must_use]
-pub fn read_windows_hklm_workplace_policy() -> Option<WorkplacePolicy> {
+pub fn read_windows_hklm_workplace_policy() -> anyhow::Result<Option<WorkplacePolicy>> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
@@ -1272,12 +1394,17 @@ pub fn read_windows_hklm_workplace_policy() -> Option<WorkplacePolicy> {
             &mut hkey,
         )
     };
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_MORE_DATA: u32 = 234;
+    if rc == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
     if rc != ERROR_SUCCESS || hkey.is_null() {
-        return None;
+        anyhow::bail!("HKLM workplace policy key could not be opened (rc={rc})");
     }
     let _guard = OwnedRegKey(hkey);
 
-    let read_dword = |name: &str| -> Option<u32> {
+    let read_dword = |name: &str| -> anyhow::Result<Option<u32>> {
         let wname = to_wide(name);
         let mut ty: u32 = 0;
         let mut val: u32 = 0;
@@ -1292,10 +1419,19 @@ pub fn read_windows_hklm_workplace_policy() -> Option<WorkplacePolicy> {
                 &mut len,
             )
         };
-        (r == ERROR_SUCCESS && ty == REG_DWORD && len == 4).then_some(val)
+        if r == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if r != ERROR_SUCCESS {
+            anyhow::bail!("HKLM policy value '{name}' could not be read (rc={r})");
+        }
+        if ty != REG_DWORD || len != 4 {
+            anyhow::bail!("HKLM policy value '{name}' must be REG_DWORD (ty={ty}, len={len})");
+        }
+        Ok(Some(val))
     };
 
-    let read_str = |name: &str| -> Option<String> {
+    let read_str = |name: &str| -> anyhow::Result<Option<String>> {
         let wname = to_wide(name);
         let mut ty: u32 = 0;
         let mut bytes: u32 = 0;
@@ -1309,27 +1445,51 @@ pub fn read_windows_hklm_workplace_policy() -> Option<WorkplacePolicy> {
                 &mut bytes,
             )
         };
-        if r0 != ERROR_SUCCESS
-            || (ty != REG_SZ && ty != REG_MULTI_SZ)
-            || u64::from(bytes) > MAX_POLICY_FILE_BYTES
-        {
-            return None;
+        if r0 == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
         }
-        let units = (bytes as usize).div_ceil(2);
-        let mut buf = vec![0u16; units];
-        let mut len = (buf.len() * 2) as u32;
-        let r1 = unsafe {
-            RegQueryValueExW(
-                hkey,
-                wname.as_ptr(),
-                core::ptr::null(),
-                &mut ty,
-                buf.as_mut_ptr().cast::<u8>(),
-                &mut len,
-            )
-        };
-        if r1 != ERROR_SUCCESS {
-            return None;
+        if r0 != ERROR_SUCCESS {
+            anyhow::bail!("HKLM policy value '{name}' could not be queried (rc={r0})");
+        }
+        if ty != REG_SZ && ty != REG_MULTI_SZ {
+            anyhow::bail!("HKLM policy value '{name}' must be REG_SZ/REG_MULTI_SZ (ty={ty})");
+        }
+        if u64::from(bytes) > MAX_POLICY_FILE_BYTES {
+            anyhow::bail!("HKLM policy value '{name}' exceeds max size ({bytes} > {MAX_POLICY_FILE_BYTES})");
+        }
+        let mut req_bytes = bytes;
+        let mut buf: Vec<u16> = Vec::new();
+        let mut len: u32 = 0;
+        let mut ok = false;
+        for _ in 0..2 {
+            if u64::from(req_bytes) > MAX_POLICY_FILE_BYTES {
+                anyhow::bail!("HKLM policy value '{name}' exceeds max size");
+            }
+            let units = (req_bytes as usize).div_ceil(2);
+            buf.resize(units, 0);
+            len = (buf.len() * 2) as u32;
+            let r1 = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    wname.as_ptr(),
+                    core::ptr::null(),
+                    &mut ty,
+                    buf.as_mut_ptr().cast::<u8>(),
+                    &mut len,
+                )
+            };
+            if r1 == ERROR_SUCCESS {
+                ok = true;
+                break;
+            }
+            if r1 == ERROR_MORE_DATA {
+                req_bytes = len;
+                continue;
+            }
+            anyhow::bail!("HKLM policy value '{name}' read failed (rc={r1})");
+        }
+        if !ok || !len.is_multiple_of(2) {
+            anyhow::bail!("HKLM policy value '{name}' returned invalid UTF-16 byte length ({len})");
         }
         let valid_units = (len as usize) / 2;
         let slice = &buf[..valid_units.min(buf.len())];
@@ -1339,81 +1499,144 @@ pub fn read_windows_hklm_workplace_policy() -> Option<WorkplacePolicy> {
                 .filter(|seg| !seg.is_empty())
                 .map(String::from_utf16_lossy)
                 .collect();
-            Some(parts.join(","))
+            Ok(Some(parts.join(",")))
         } else {
             let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-            Some(String::from_utf16_lossy(&slice[..end]))
+            Ok(Some(String::from_utf16_lossy(&slice[..end])))
         }
     };
 
     let mut any_set = false;
-    let mut policy = match read_str("preset").as_deref() {
+    let mut policy = match read_str("preset")?.as_deref() {
+        None => WorkplacePolicy::default(),
         Some("default") => {
             any_set = true;
             WorkplacePolicy::default()
         }
-        Some(_) => {
+        Some("enterprise_restricted") => {
             any_set = true;
             WorkplacePolicy::enterprise_restricted()
         }
-        None => WorkplacePolicy::default(),
+        Some(other) => anyhow::bail!("unknown HKLM workplace policy preset '{other}'"),
     };
-    if let Some(v) = read_dword("allow_script_macros") {
+    if let Some(v) = read_dword("allow_script_macros")? {
         policy.allow_script_macros = v != 0;
         any_set = true;
     }
-    if let Some(v) = read_dword("allow_hardware_writes") {
+    if let Some(v) = read_dword("allow_hardware_writes")? {
         policy.allow_hardware_writes = v != 0;
         any_set = true;
     }
-    if let Some(v) = read_dword("allow_lighting") {
+    if let Some(v) = read_dword("allow_lighting")? {
         policy.allow_lighting = v != 0;
         any_set = true;
     }
-    if let Some(v) = read_dword("require_signed_bundles") {
+    if let Some(v) = read_dword("require_signed_bundles")? {
         policy.require_signed_bundles = v != 0;
         any_set = true;
     }
-    if let Some(raw_vids) = read_str("vid_allowlist") {
+    if let Some(raw_vids) = read_str("vid_allowlist")? {
         any_set = true;
-        policy.vid_policy = parse_vid_allowlist(&raw_vids)
-            .unwrap_or_else(|_| VidPolicy::AllowList(Vec::new()));
+        policy.vid_policy = parse_vid_allowlist(&raw_vids)?;
     }
-    any_set.then_some(policy)
+    Ok(any_set.then_some(policy))
 }
 
 /// Unified cross-OS organization IT policy loader:
-/// - **Windows**: `HKLM\SOFTWARE\Policies\WofloLabs\Neuron` > verified `%ProgramData%\WofloLabs\Neuron\policy.toml`
+/// - **Windows**: `HKLM\SOFTWARE\Policies\WofloLabs\Neuron` intersected with verified `%ProgramData%\WofloLabs\Neuron\policy.toml` (stricter wins)
 /// - **macOS**: verified `/Library/Application Support/WofloLabs/Neuron/policy.toml`
 /// - **Linux / BSD**: verified `/etc/neuron/policy.toml`
 ///
 /// Returns `Ok(None)` when no org policy is deployed, and fails closed (`Err`) if a deployed
 /// policy file fails ACL/symlink verification or TOML validation.
+#[cfg(target_os = "windows")]
+fn windows_known_program_data_path() -> std::path::PathBuf {
+    use std::os::windows::ffi::OsStringExt as _;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+    // FOLDERID_ProgramData = {62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}
+    const FOLDERID_PROGRAM_DATA: Guid = Guid {
+        data1: 0x62AB_5D82,
+        data2: 0xFDC1,
+        data3: 0x4DC3,
+        data4: [0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97],
+    };
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            dw_flags: u32,
+            h_token: *mut core::ffi::c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut core::ffi::c_void);
+    }
+
+    let mut raw: *mut u16 = core::ptr::null_mut();
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_PROGRAM_DATA,
+            0,
+            core::ptr::null_mut(),
+            &mut raw,
+        )
+    };
+    if hr == 0 && !raw.is_null() {
+        let mut len = 0usize;
+        while len < 32_768 && unsafe { *raw.add(len) } != 0 {
+            len += 1;
+        }
+        let slice = unsafe { core::slice::from_raw_parts(raw, len) };
+        let os = std::ffi::OsString::from_wide(slice);
+        unsafe { CoTaskMemFree(raw.cast()) };
+        let p = std::path::PathBuf::from(os);
+        if p.is_absolute() {
+            return p.join("WofloLabs").join("Neuron").join("policy.toml");
+        }
+    }
+    std::path::PathBuf::from(WINDOWS_ORG_POLICY_PATH)
+}
+
+fn is_io_not_found(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 pub fn load_org_workplace_policy() -> anyhow::Result<Option<WorkplacePolicy>> {
     #[cfg(target_os = "windows")]
     {
-        if let Some(hklm) = read_windows_hklm_workplace_policy() {
-            return Ok(Some(hklm));
-        }
-        let path = std::env::var_os("ProgramData")
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .map(|p| p.join("WofloLabs").join("Neuron").join("policy.toml"))
-            .unwrap_or_else(|| std::path::PathBuf::from(WINDOWS_ORG_POLICY_PATH));
-        if !path.try_exists().unwrap_or(false) {
-            return Ok(None);
-        }
-        let content = verify_windows_policy_file_acl(&path)?;
-        Ok(Some(parse_workplace_policy_toml(&content)?))
+        let hklm = read_windows_hklm_workplace_policy()?;
+        let path = windows_known_program_data_path();
+        let file_policy = match verify_windows_policy_file_acl(&path) {
+            Ok(content) => Some(parse_workplace_policy_toml(&content)?),
+            Err(e) if is_io_not_found(&e) => None,
+            Err(e) => return Err(e),
+        };
+        Ok(match (hklm, file_policy) {
+            (Some(a), Some(b)) => Some(a.intersect(&b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        })
     }
     #[cfg(unix)]
     {
         let path = std::path::Path::new(default_org_policy_path());
-        if !path.try_exists().unwrap_or(false) {
-            return Ok(None);
+        match verify_unix_policy_file_acl(path) {
+            Ok(content) => Ok(Some(parse_workplace_policy_toml(&content)?)),
+            Err(e) if is_io_not_found(&e) => Ok(None),
+            Err(e) => Err(e),
         }
-        let content = verify_unix_policy_file_acl(path)?;
-        Ok(Some(parse_workplace_policy_toml(&content)?))
     }
     #[cfg(not(any(target_os = "windows", unix)))]
     {

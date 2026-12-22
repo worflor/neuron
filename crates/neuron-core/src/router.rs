@@ -5,6 +5,8 @@
 //! Protocol-agnostic universal device router (`UniversalDeviceRouter`) and stateful hotplug
 //! reconciler (`UniversalSession`).
 //!
+//! *"As it is, there are many parts, yet one body."* — 1 Corinthians 12:20
+//!
 //! Unifies descriptor-driven protocol classification (`CompiledReportMap` on Linux, `HIDP_CAPS`
 //! fallback on Windows), multi-transport physical unit deduplication (`PhysicalUnitResolver`:
 //! `WiredUsb > ProprietaryDongle > Bluetooth`), live `CapabilityBackend` attachment
@@ -111,6 +113,42 @@ pub enum DescriptorProbeHint {
     CorsairBragi,
     /// SteelSeries Aerox/Prime/Rival vendor HID (`VID 0x1038`, `0xFFC0:0x0001`).
     SteelSeries,
+    /// Mirabox / HotSpot / Stream Dock `"CRT"` LCD macro deck (`Usage Page 0xFFA0`, 512B/1024B).
+    StreamDock,
+    /// VEC Infinity (`0x05F3:0x00FF`) & 3-pedal USB HID foot switches.
+    FootPedal,
+    /// Nintendo Wii Remote / Wii U Pro / Balance Board (`VID 0x057E`, `PID 0x0306`/`0x0330`).
+    NintendoWii,
+    /// Nintendo Switch Pro / Joy-Con / NSO controllers (`VID 0x057E`, `PID 0x2006..=0x201E`).
+    NintendoSwitch,
+    /// 3DConnexion SpaceMouse / SpaceNavigator 6-DOF CAD pucks (`VID 0x046D`/`0x256F`).
+    SpaceMouse,
+    /// Griffin PowerMate rotary USB dial (`0x077D:0x0410`/`0x04AA`).
+    PowerMate,
+    /// Contour ShuttlePRO v1/v2 & ShuttleXpress jog/shuttle decks (`VID 0x0B33`).
+    ContourShuttle,
+    /// Valve Steam Controller (`0x28DE:0x1102`/`0x1142`) raw HID + haptics.
+    SteamController,
+    /// FNIRSI USB-C PD inline power meters (`FNB48`/`C1`/`FNB58`/`FNB48S`).
+    FnirsiPowerMeter,
+    /// Classic USB HID trackballs (Kensington Expert/SlimBlade/Orbit, Elecom EX-G/DEFT/HUGE).
+    ClassicTrackball,
+    /// Apple IR USB receiver (`0x05AC:0x8240..=0x8243`/`0x1440`).
+    AppleIr,
+    /// Flirc USB IR receiver & Logitech R400/R500/R800/Spotlight wireless presenters.
+    MediaRemote,
+    /// Nintendo GameCube 4-Port USB Adapter (`0x057E:0x0337`).
+    GameCubeAdapter,
+    /// Sony PlayStation 3 DualShock 3 / SIXAXIS (`0x054C:0x0268`).
+    DualShock3,
+    /// Guitar Hero Live PS3/Wii U (`0x12BA:0x074B`) & PS4 (`0x1430:0x07BB`) 6-fret dongles.
+    GhlGuitar,
+    /// HORI Taiko no Tatsujin Switch Tatacon Drum (`0x0F0D:0x00F0`).
+    TaikoDrum,
+    /// USB-IF HID Weighing Scales (Usage Page `0x8D`: DYMO/Stamps.com/Mettler Toledo).
+    UsbScale,
+    /// PCsensor / RDing programmable USB foot switches (`0x0C45:0x7403`/`7404`, `0x413D:0x2107`, `0x1A86:0xE026`).
+    PcSensorFootSwitch,
     /// Standard self-describing USB HID 1.11 / BLE HOGP peripheral.
     GenericHid,
 }
@@ -152,6 +190,24 @@ impl DescriptorProbeHint {
             Self::DctRelay => 33,
             Self::DelcomIndicator => 33,
             Self::XKeys => 37,
+            Self::StreamDock => 38,
+            Self::FootPedal => 31,
+            Self::NintendoWii => 36,
+            Self::NintendoSwitch => 36,
+            Self::SteamController => 36,
+            Self::SpaceMouse => 35,
+            Self::ContourShuttle => 34,
+            Self::PowerMate => 34,
+            Self::FnirsiPowerMeter => 34,
+            Self::GameCubeAdapter => 36,
+            Self::DualShock3 => 36,
+            Self::ClassicTrackball => 34,
+            Self::AppleIr => 33,
+            Self::MediaRemote => 32,
+            Self::GhlGuitar => 35,
+            Self::TaikoDrum => 34,
+            Self::UsbScale => 34,
+            Self::PcSensorFootSwitch => 33,
             Self::PosScanner => 29,
             Self::GenericHid => 10,
         }
@@ -261,6 +317,13 @@ pub fn classify_descriptor(
         });
         if has_sensor {
             hints.push(DescriptorProbeHint::HidSensor);
+        }
+
+        let has_stream_dock = m.vendor_pipes.iter().any(|p| {
+            p.usage_page == crate::desk_rescue::USAGE_PAGE_STREAM_DOCK && p.output_bytes >= 512
+        });
+        if has_stream_dock {
+            hints.push(DescriptorProbeHint::StreamDock);
         }
 
         let has_ups = m.fields.values().flatten().any(|f| {
@@ -701,6 +764,151 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         hints.push(DescriptorProbeHint::SteelSeries);
     }
 
+    if (crate::desk_rescue::is_known_stream_dock(vid, pid)
+        || (candidate.usage_page == crate::desk_rescue::USAGE_PAGE_STREAM_DOCK
+            && candidate.output_len >= 512))
+        && (candidate.usage_page == crate::desk_rescue::USAGE_PAGE_STREAM_DOCK
+            || candidate.output_len >= 512)
+        && !hints.contains(&DescriptorProbeHint::StreamDock)
+    {
+        hints.push(DescriptorProbeHint::StreamDock);
+    }
+
+    if vid == crate::desk_rescue::VID_VEC_INFINITY
+        && pid == crate::desk_rescue::PID_VEC_INFINITY_FOOT_PEDAL
+        && !hints.contains(&DescriptorProbeHint::FootPedal)
+    {
+        hints.push(DescriptorProbeHint::FootPedal);
+    }
+
+    if crate::nintendo::is_known_wiimote_family(vid, pid)
+        && ((candidate.usage_page == 0x0001 && matches!(candidate.usage, 0x0004 | 0x0005))
+            || candidate.usage_page >= 0xFF00)
+        && !hints.contains(&DescriptorProbeHint::NintendoWii)
+    {
+        hints.push(DescriptorProbeHint::NintendoWii);
+    }
+
+    if crate::nintendo::is_known_switch_family(vid, pid)
+        && ((candidate.usage_page == 0x0001 && matches!(candidate.usage, 0x0004 | 0x0005))
+            || candidate.usage_page >= 0xFF00)
+        && !hints.contains(&DescriptorProbeHint::NintendoSwitch)
+    {
+        hints.push(DescriptorProbeHint::NintendoSwitch);
+    }
+
+    if crate::legacy_surfaces::is_known_spacemouse(vid, pid)
+        && ((candidate.usage_page == 0x0001 && candidate.usage == 0x0008)
+            || candidate.usage_page >= 0xFF00)
+        && !hints.contains(&DescriptorProbeHint::SpaceMouse)
+    {
+        hints.push(DescriptorProbeHint::SpaceMouse);
+    }
+
+    if crate::legacy_surfaces::is_known_powermate(vid, pid)
+        && (matches!(candidate.usage_page, 0x0001 | 0x000C) || candidate.usage_page >= 0xFF00)
+        && (candidate.input_len >= 2 || candidate.output_len >= 1)
+        && !hints.contains(&DescriptorProbeHint::PowerMate)
+    {
+        hints.push(DescriptorProbeHint::PowerMate);
+    }
+
+    if crate::legacy_surfaces::is_known_contour_shuttle(vid, pid)
+        && (matches!(candidate.usage_page, 0x0001 | 0x000C) || candidate.usage_page >= 0xFF00)
+        && candidate.input_len >= 5
+        && !hints.contains(&DescriptorProbeHint::ContourShuttle)
+    {
+        hints.push(DescriptorProbeHint::ContourShuttle);
+    }
+
+    if crate::legacy_surfaces::is_known_steam_controller(vid, pid)
+        && (candidate.feature_len >= 64 || candidate.input_len >= 64)
+        && !hints.contains(&DescriptorProbeHint::SteamController)
+    {
+        hints.push(DescriptorProbeHint::SteamController);
+    }
+
+    if crate::bench_assistive::is_known_fnirsi_meter(vid, pid)
+        && candidate.usage_page >= 0xFF00
+        && (candidate.input_len >= 64 || candidate.output_len >= 64)
+        && !hints.contains(&DescriptorProbeHint::FnirsiPowerMeter)
+    {
+        hints.push(DescriptorProbeHint::FnirsiPowerMeter);
+    }
+
+    if crate::retro_bus::is_known_classic_trackball(vid, pid)
+        && ((candidate.usage_page == 0x0001 && candidate.usage == 0x0002)
+            || candidate.usage_page >= 0xFF00)
+        && !hints.contains(&DescriptorProbeHint::ClassicTrackball)
+    {
+        hints.push(DescriptorProbeHint::ClassicTrackball);
+    }
+
+    if crate::remote_control::is_known_apple_ir(vid, pid)
+        && ((candidate.usage_page == 0x000C && candidate.usage == 0x0001)
+            || candidate.usage_page >= 0xFF00)
+        && !hints.contains(&DescriptorProbeHint::AppleIr)
+    {
+        hints.push(DescriptorProbeHint::AppleIr);
+    }
+
+    if crate::remote_control::is_known_media_remote(vid, pid)
+        && !(vid == VID_LOGITECH && candidate.usage_page == 0xFF00)
+        && ((candidate.usage_page == 0x000C && candidate.usage == 0x0001)
+            || (vid == VID_LOGITECH
+                && candidate.usage_page == 0x0001
+                && candidate.usage == 0x0006))
+        && !hints.contains(&DescriptorProbeHint::MediaRemote)
+    {
+        hints.push(DescriptorProbeHint::MediaRemote);
+    }
+
+    if crate::retro_adapters::is_known_gamecube_adapter(vid, pid)
+        && (candidate.usage_page >= 0xFF00 || candidate.input_len >= 37)
+        && !hints.contains(&DescriptorProbeHint::GameCubeAdapter)
+    {
+        hints.push(DescriptorProbeHint::GameCubeAdapter);
+    }
+
+    if crate::retro_adapters::is_known_dualshock3(vid, pid)
+        && ((candidate.usage_page == 0x0001 && matches!(candidate.usage, 0x0004 | 0x0005))
+            || candidate.input_len >= 49)
+        && !hints.contains(&DescriptorProbeHint::DualShock3)
+    {
+        hints.push(DescriptorProbeHint::DualShock3);
+    }
+
+    if crate::pos_rhythm_scales::is_known_ghl_dongle(vid, pid)
+        && ((candidate.usage_page == 0x0001 && matches!(candidate.usage, 0x0004 | 0x0005))
+            || candidate.usage_page >= 0xFF00)
+        && !hints.contains(&DescriptorProbeHint::GhlGuitar)
+    {
+        hints.push(DescriptorProbeHint::GhlGuitar);
+    }
+
+    if crate::pos_rhythm_scales::is_known_taiko_drum(vid, pid)
+        && ((candidate.usage_page == 0x0001 && matches!(candidate.usage, 0x0004 | 0x0005))
+            || candidate.usage_page >= 0xFF00)
+        && !hints.contains(&DescriptorProbeHint::TaikoDrum)
+    {
+        hints.push(DescriptorProbeHint::TaikoDrum);
+    }
+
+    if (candidate.usage_page == crate::pos_rhythm_scales::USAGE_PAGE_WEIGHING_SCALE
+        || (crate::pos_rhythm_scales::is_known_usb_scale(vid, pid)
+            && (candidate.usage_page >= 0xFF00 || candidate.input_len >= 6)))
+        && !hints.contains(&DescriptorProbeHint::UsbScale)
+    {
+        hints.push(DescriptorProbeHint::UsbScale);
+    }
+
+    if crate::pos_rhythm_scales::is_known_pcsensor_footswitch(vid, pid)
+        && candidate.usage_page >= 0xFF00
+        && !hints.contains(&DescriptorProbeHint::PcSensorFootSwitch)
+    {
+        hints.push(DescriptorProbeHint::PcSensorFootSwitch);
+    }
+
     if let Some(beacon) = BeaconKind::from_vid_pid(vid, pid) {
         let beacon_shape = match beacon {
             BeaconKind::Blink1 => candidate.usage_page >= 0xFF00 || candidate.feature_len >= 8,
@@ -718,6 +926,8 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         if hints.len() > 1 {
             hints.retain(|h| *h != DescriptorProbeHint::GenericHid);
         }
+        hints.sort_by_key(|h| std::cmp::Reverse(h.priority()));
+        hints.dedup();
         return hints;
     }
     let mut push_hint = |h: DescriptorProbeHint| {
@@ -817,7 +1027,11 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
     }
     if hints.is_empty() {
         hints.push(DescriptorProbeHint::GenericHid);
+    } else if hints.len() > 1 {
+        hints.retain(|h| *h != DescriptorProbeHint::GenericHid);
     }
+    hints.sort_by_key(|h| std::cmp::Reverse(h.priority()));
+    hints.dedup();
     hints
 }
 
@@ -888,28 +1102,33 @@ fn generic_backend(
 }
 
 impl CapabilityBackend for GenericHidBackend {
+    fn dialect(&self) -> &'static str {
+        "hid-generic"
+    }
     fn describe(&self) -> HardwareDescriptor {
-        let mut capabilities = Vec::new();
+        let mut has_input = false;
+        let mut has_output = false;
+        let mut has_feature = false;
         if let Some(m) = &self.report_map {
-            if m.fields.keys().any(|(k, _)| *k == ReportKind::Input) {
-                capabilities.push("hid-input");
-            }
-            if m.fields.keys().any(|(k, _)| *k == ReportKind::Output) {
-                capabilities.push("hid-output");
-            }
-            if m.fields.keys().any(|(k, _)| *k == ReportKind::Feature) {
-                capabilities.push("hid-feature");
-            }
-        } else if let Some(meta) = &self.hid_meta {
-            if meta.fields.iter().any(|f| f.kind == MetaReportKind::Input) {
-                capabilities.push("hid-input");
-            }
-            if meta.fields.iter().any(|f| f.kind == MetaReportKind::Output) {
-                capabilities.push("hid-output");
-            }
-            if meta.fields.iter().any(|f| f.kind == MetaReportKind::Feature) {
-                capabilities.push("hid-feature");
-            }
+            has_input |= m.fields.keys().any(|(k, _)| *k == ReportKind::Input);
+            has_output |= m.fields.keys().any(|(k, _)| *k == ReportKind::Output);
+            has_feature |= m.fields.keys().any(|(k, _)| *k == ReportKind::Feature);
+        }
+        // Union HidP_* metadata when present so caps that HidP_SetData cannot place still surface.
+        if let Some(meta) = &self.hid_meta {
+            has_input |= meta.fields.iter().any(|f| f.kind == MetaReportKind::Input);
+            has_output |= meta.fields.iter().any(|f| f.kind == MetaReportKind::Output);
+            has_feature |= meta.fields.iter().any(|f| f.kind == MetaReportKind::Feature);
+        }
+        let mut capabilities = Vec::new();
+        if has_input {
+            capabilities.push("hid-input");
+        }
+        if has_output {
+            capabilities.push("hid-output");
+        }
+        if has_feature {
+            capabilities.push("hid-feature");
         }
         if self.has_haptics {
             capabilities.push("hid-haptics");
@@ -947,6 +1166,9 @@ impl RazerBackend {
 }
 
 impl CapabilityBackend for RazerBackend {
+    fn dialect(&self) -> &'static str {
+        "razer"
+    }
     fn describe(&self) -> HardwareDescriptor {
         let mut capabilities = Vec::new();
         if self.0.def.has_command("battery") || self.0.def.has_command("battery_level") {
@@ -1180,29 +1402,37 @@ fn wooting_collection_tiebreak(usage_page: u16) -> u8 {
     }
 }
 
-type CandidateRank = (u8, u8, u16, u16, u16, u16, u16);
+type CandidateRank<'a> = (
+    u8,
+    u8,
+    bool,
+    u16,
+    u16,
+    u16,
+    u16,
+    u16,
+    std::cmp::Reverse<&'a str>,
+);
 
-fn candidate_rank(c: &CandidateEndpoint) -> CandidateRank {
-    let best_hint = classify_candidate(c)
-        .into_iter()
-        .map(DescriptorProbeHint::priority)
-        .max()
-        .unwrap_or(0);
+type EndpointGroupKey = (u8, u16, String);
+
+fn endpoint_group_key(link: &TransportLink) -> EndpointGroupKey {
+    (link.kind as u8, link.vid, PhysicalUnitResolver::canonical_key(link))
+}
+
+fn rank_with_hints<'a>(c: &'a CandidateEndpoint, hints: &[DescriptorProbeHint]) -> CandidateRank<'a> {
+    let best_hint = hints.iter().map(|h| h.priority()).max().unwrap_or(0);
     (
         best_hint,
         wooting_collection_tiebreak(c.usage_page),
+        c.report_map.is_some(),
         c.feature_len,
         c.output_len,
         c.input_len,
         c.usage_page,
         c.usage,
+        std::cmp::Reverse(c.link.os_unit_key.as_str()),
     )
-}
-
-type EndpointGroupKey = (u8, String);
-
-fn endpoint_group_key(link: &TransportLink) -> EndpointGroupKey {
-    (link.kind as u8, PhysicalUnitResolver::canonical_key(link))
 }
 
 /// Select the highest-ranked candidate matching `link` using the exact ranking order of
@@ -1217,42 +1447,136 @@ pub fn select_best_candidate_for<'a>(
     candidates
         .iter()
         .filter(|c| endpoint_group_key(&c.link) == target_key)
-        .max_by_key(|c| candidate_rank(c))
+        .max_by_key(|c| {
+            let hints = classify_candidate(c);
+            rank_with_hints(c, &hints)
+        })
 }
 
-fn index_best_candidates(candidates: &[CandidateEndpoint]) -> BTreeMap<EndpointGroupKey, usize> {
-    let mut by_key: BTreeMap<EndpointGroupKey, (usize, CandidateRank)> = BTreeMap::new();
-    for (idx, c) in candidates.iter().enumerate() {
-        let key = endpoint_group_key(&c.link);
-        let rank = candidate_rank(c);
-        match by_key.get(&key) {
-            Some(&(_, prev_rank)) if prev_rank >= rank => {}
-            _ => {
-                by_key.insert(key, (idx, rank));
+struct EndpointGroup<'a> {
+    best_idx: usize,
+    best_rank: CandidateRank<'a>,
+    fallback_os_battery: Option<(&'a str, BatteryInfo)>,
+    members: Vec<usize>,
+}
+
+struct GroupIndex<'a> {
+    permitted: Vec<&'a CandidateEndpoint>,
+    hints_by_idx: Vec<Vec<DescriptorProbeHint>>,
+    groups: BTreeMap<EndpointGroupKey, EndpointGroup<'a>>,
+}
+
+impl<'a> GroupIndex<'a> {
+    fn build(candidates: &'a [CandidateEndpoint]) -> Self {
+        let policy = crate::ambient_workplace::active_workplace_policy();
+        let permitted: Vec<&'a CandidateEndpoint> = candidates
+            .iter()
+            .filter(|c| policy.permits_vid(c.link.vid))
+            .collect();
+        let mut hints_by_idx = Vec::with_capacity(permitted.len());
+        let mut groups: BTreeMap<EndpointGroupKey, EndpointGroup<'a>> = BTreeMap::new();
+        for (idx, c) in permitted.iter().enumerate() {
+            let hints = classify_candidate(c);
+            let rank = rank_with_hints(c, &hints);
+            hints_by_idx.push(hints);
+            let key = endpoint_group_key(&c.link);
+            match groups.get_mut(&key) {
+                Some(g) => {
+                    if let Some(bat) = c.link.os_battery {
+                        let cand_key = c.link.os_unit_key.as_str();
+                        let replace = match g.fallback_os_battery {
+                            None => true,
+                            Some((prev_key, prev_bat)) => {
+                                cand_key < prev_key
+                                    || (cand_key == prev_key && bat.percent > prev_bat.percent)
+                            }
+                        };
+                        if replace {
+                            g.fallback_os_battery = Some((cand_key, bat));
+                        }
+                    }
+                    if rank > g.best_rank {
+                        g.best_idx = idx;
+                        g.best_rank = rank;
+                    }
+                    g.members.push(idx);
+                }
+                None => {
+                    groups.insert(
+                        key,
+                        EndpointGroup {
+                            best_idx: idx,
+                            best_rank: rank,
+                            fallback_os_battery: c
+                                .link
+                                .os_battery
+                                .map(|b| (c.link.os_unit_key.as_str(), b)),
+                            members: vec![idx],
+                        },
+                    );
+                }
             }
         }
+        Self {
+            permitted,
+            hints_by_idx,
+            groups,
+        }
     }
-    by_key.into_iter().map(|(k, (idx, _))| (k, idx)).collect()
-}
 
-fn collect_sibling_endpoints(
-    candidates: &[CandidateEndpoint],
-    active_link: &TransportLink,
-    active_idx: Option<usize>,
-) -> Vec<CandidateEndpoint> {
-    let target_key = endpoint_group_key(active_link);
-    candidates
-        .iter()
-        .enumerate()
-        .filter(|(idx, c)| endpoint_group_key(&c.link) == target_key && Some(*idx) != active_idx)
-        .filter(|(_, c)| {
-            c.usage_page >= 0xFF00
-                || classify_candidate(c)
-                    .iter()
-                    .any(|h| *h != DescriptorProbeHint::GenericHid)
-        })
-        .map(|(_, c)| c.clone())
-        .collect()
+    fn resolved_links(&self) -> Vec<TransportLink> {
+        self.groups
+            .values()
+            .map(|g| {
+                let mut link = self.permitted[g.best_idx].link.clone();
+                if link.os_battery.is_none() {
+                    link.os_battery = g.fallback_os_battery.map(|(_, b)| b);
+                }
+                link
+            })
+            .collect()
+    }
+
+    fn siblings_for(&self, group_key: &EndpointGroupKey) -> Vec<CandidateEndpoint> {
+        let Some(g) = self.groups.get(group_key) else {
+            return Vec::new();
+        };
+        let mut sibling_idxs: Vec<usize> = g
+            .members
+            .iter()
+            .copied()
+            .filter(|&idx| idx != g.best_idx)
+            .filter(|&idx| {
+                let c = self.permitted[idx];
+                c.usage_page >= 0xFF00
+                    || self.hints_by_idx[idx]
+                        .iter()
+                        .any(|h| *h != DescriptorProbeHint::GenericHid)
+            })
+            .collect();
+        sibling_idxs.sort_by(|&a, &b| {
+            let ca = self.permitted[a];
+            let cb = self.permitted[b];
+            let ha = self.hints_by_idx[a].iter().map(|h| h.priority()).max().unwrap_or(0);
+            let hb = self.hints_by_idx[b].iter().map(|h| h.priority()).max().unwrap_or(0);
+            (
+                std::cmp::Reverse(ha),
+                ca.usage_page,
+                ca.usage,
+                ca.link.os_unit_key.as_str(),
+            )
+                .cmp(&(
+                    std::cmp::Reverse(hb),
+                    cb.usage_page,
+                    cb.usage,
+                    cb.link.os_unit_key.as_str(),
+                ))
+        });
+        sibling_idxs
+            .into_iter()
+            .map(|idx| self.permitted[idx].clone())
+            .collect()
+    }
 }
 
 /// Stateless orchestrator that deduplicates multi-transport endpoints via [`PhysicalUnitResolver`],
@@ -1261,71 +1585,23 @@ fn collect_sibling_endpoints(
 /// automatically layers [`FallbackBatteryBackend`].
 pub struct UniversalDeviceRouter;
 
-fn open_auxiliary_backends<F>(
-    sibling_endpoints: &[CandidateEndpoint],
-    primary_dialect: &str,
-    primary_top_hint: Option<DescriptorProbeHint>,
-    open_backend: &F,
-) -> Vec<Box<dyn CapabilityBackend>>
-where
-    F: Fn(&CandidateEndpoint, &[DescriptorProbeHint]) -> Option<Box<dyn CapabilityBackend>>,
-{
-    let mut auxiliary_backends: Vec<Box<dyn CapabilityBackend>> = Vec::new();
-    for sib in sibling_endpoints {
-        let sib_hints = classify_candidate(sib);
-        if sib_hints.first().copied() == primary_top_hint {
-            continue;
-        }
-        if let Some(sib_backend) = open_backend(sib, &sib_hints) {
-            let sib_dialect = sib_backend.describe().dialect;
-            if sib_dialect != primary_dialect
-                && !auxiliary_backends
-                    .iter()
-                    .any(|b| b.describe().dialect == sib_dialect)
-            {
-                auxiliary_backends.push(sib_backend);
-            }
-        }
-    }
-    auxiliary_backends
-}
-
 impl UniversalDeviceRouter {
     pub fn route<F>(candidates: &[CandidateEndpoint], open_backend: F) -> Vec<ProbedDevice>
     where
         F: Fn(&CandidateEndpoint, &[DescriptorProbeHint]) -> Option<Box<dyn CapabilityBackend>>,
     {
-        let policy = crate::ambient_workplace::active_workplace_policy();
-        let permitted: Vec<CandidateEndpoint> = candidates
-            .iter()
-            .filter(|c| policy.permits_vid(c.link.vid))
-            .cloned()
-            .collect();
-        let candidates = permitted.as_slice();
-        let by_key = index_best_candidates(candidates);
-        let links: Vec<TransportLink> = by_key
-            .iter()
-            .map(|(key, &best_idx)| {
-                let mut link = candidates[best_idx].link.clone();
-                if link.os_battery.is_none() {
-                    link.os_battery = candidates
-                        .iter()
-                        .filter(|c| endpoint_group_key(&c.link) == *key)
-                        .find_map(|c| c.link.os_battery);
-                }
-                link
-            })
-            .collect();
+        let index = GroupIndex::build(candidates);
+        let links = index.resolved_links();
         let resolved = PhysicalUnitResolver::resolve(&links);
 
         let mut out = Vec::with_capacity(resolved.len());
         for unit in resolved {
-            let active_idx = by_key.get(&endpoint_group_key(&unit.active_link)).copied();
-            let active_candidate = active_idx.map(|i| &candidates[i]);
-            let hints = match active_candidate {
-                Some(c) => classify_candidate(c),
-                None => vec![DescriptorProbeHint::GenericHid],
-            };
+            let group_key = endpoint_group_key(&unit.active_link);
+            let active_idx = index.groups.get(&group_key).map(|g| g.best_idx);
+            let active_candidate = active_idx.map(|i| index.permitted[i]);
+            let hints = active_idx
+                .map(|i| index.hints_by_idx[i].clone())
+                .unwrap_or_else(|| vec![DescriptorProbeHint::GenericHid]);
             let schema_source = match active_candidate {
                 Some(c) if c.report_map.is_some() => SchemaSource::RawDescriptorMap,
                 Some(c) if c.hid_meta.is_some() => SchemaSource::WindowsHidParser,
@@ -1334,12 +1610,11 @@ impl UniversalDeviceRouter {
             let raw_backend = active_candidate
                 .and_then(|c| open_backend(c, &hints))
                 .unwrap_or_else(|| generic_backend(active_candidate, &hints));
-            let sibling_endpoints = collect_sibling_endpoints(candidates, &unit.active_link, active_idx);
-            let primary_dialect = raw_backend.describe().dialect;
-            let auxiliary_backends = open_auxiliary_backends(
-                &sibling_endpoints,
-                primary_dialect,
+            let sibling_endpoints = index.siblings_for(&group_key);
+            let auxiliary_backends = collect_auxiliary_backends(
+                raw_backend.dialect(),
                 hints.first().copied(),
+                &sibling_endpoints,
                 &open_backend,
             );
             let backend = compose_with_os_battery(raw_backend, &unit);
@@ -1418,259 +1693,515 @@ impl UniversalDeviceRouter {
             | DescriptorProbeHint::Co2Mini
             | DescriptorProbeHint::DctRelay
             | DescriptorProbeHint::DelcomIndicator
-            | DescriptorProbeHint::PosScanner => true,
+            | DescriptorProbeHint::PosScanner
+            | DescriptorProbeHint::StreamDock
+            | DescriptorProbeHint::NintendoWii
+            | DescriptorProbeHint::NintendoSwitch
+            | DescriptorProbeHint::SpaceMouse
+            | DescriptorProbeHint::PowerMate
+            | DescriptorProbeHint::ContourShuttle
+            | DescriptorProbeHint::SteamController
+            | DescriptorProbeHint::FnirsiPowerMeter
+            | DescriptorProbeHint::HidBraille
+            | DescriptorProbeHint::ClassicTrackball
+            | DescriptorProbeHint::AppleIr
+            | DescriptorProbeHint::MediaRemote
+            | DescriptorProbeHint::GameCubeAdapter
+            | DescriptorProbeHint::DualShock3
+            | DescriptorProbeHint::GhlGuitar
+            | DescriptorProbeHint::TaikoDrum
+            | DescriptorProbeHint::UsbScale
+            | DescriptorProbeHint::PcSensorFootSwitch => true,
             DescriptorProbeHint::HidUps
             | DescriptorProbeHint::HidTelephony => candidate.report_map.is_some(),
-            _ => false,
+            // Explicitly classified non-wire / descriptor-only / passive hints (no wildcard arm so
+            // any new `DescriptorProbeHint` fails to compile until wired here):
+            DescriptorProbeHint::Razer
+            | DescriptorProbeHint::RazerAudio
+            | DescriptorProbeHint::HidHaptics
+            | DescriptorProbeHint::PloverSteno
+            | DescriptorProbeHint::MultiAxis
+            | DescriptorProbeHint::RadialController
+            | DescriptorProbeHint::HidSensor
+            | DescriptorProbeHint::HidDigitizer
+            | DescriptorProbeHint::FootPedal
+            | DescriptorProbeHint::GenericHid => false,
         });
         if needs_wire {
             if let Some(transport) = open_transport(candidate) {
-        if hints.contains(&DescriptorProbeHint::LampArray) {
-            if let Ok(b) = LampArrayBackend::from_transport(transport.as_ref(), candidate.name.clone())
-            {
-                return Some(Box::new(b));
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::HallEffect) {
-            let wooting_proto = match candidate.usage_page {
-                USAGE_PAGE_WOOTING_ANALOG_V2 => Some(HallEffectProtocol::WootingV2),
-                USAGE_PAGE_WOOTING_ANALOG_V1 => Some(HallEffectProtocol::WootingV1),
-                USAGE_PAGE_WOOTING_ARM_CFG => Some(HallEffectProtocol::WootingArmCfg),
-                _ => candidate.report_map.as_ref().and_then(|m| {
-                    if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ANALOG_V2) {
-                        Some(HallEffectProtocol::WootingV2)
-                    } else if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ARM_CFG) {
-                        Some(HallEffectProtocol::WootingArmCfg)
-                    } else if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ANALOG_V1) {
-                        Some(HallEffectProtocol::WootingV1)
-                    } else {
-                        None
+                // Zero-alloc stack sort for the common case (<= 8 hints per endpoint).
+                let mut stack_buf = [DescriptorProbeHint::GenericHid; 8];
+                let mut heap_buf = Vec::new();
+                let sorted_slice: &mut [DescriptorProbeHint] = if hints.len() <= stack_buf.len() {
+                    stack_buf[..hints.len()].copy_from_slice(hints);
+                    &mut stack_buf[..hints.len()]
+                } else {
+                    heap_buf.extend_from_slice(hints);
+                    &mut heap_buf[..]
+                };
+                sorted_slice.sort_unstable_by_key(|h| std::cmp::Reverse(h.priority()));
+                let mut prev_hint: Option<DescriptorProbeHint> = None;
+                for &hint in sorted_slice.iter() {
+                    if prev_hint == Some(hint) {
+                        continue;
                     }
-                }),
-            };
-            if let Some(proto) = wooting_proto {
-                return Some(Box::new(HallEffectBackend::new_wooting(
-                    proto,
-                    candidate.name.clone(),
-                    transport,
-                )));
-            }
-            if hall_effect::is_razer_analog(candidate.link.vid, candidate.link.pid) {
-                return Some(Box::new(HallEffectBackend::new_wooting(
-                    HallEffectProtocol::RazerAnalog,
-                    candidate.name.clone(),
-                    transport,
-                )));
-            }
-            if matches!(candidate.link.vid, hall_effect::VID_KEYCHRON | hall_effect::VID_LEMOKEY) {
-                if let Some((am_version, supports_bulk_travel)) =
-                    hall_effect::probe_keychron_he_version(transport.as_ref())
-                {
-                    return Some(Box::new(HallEffectBackend::new_keychron_he(
-                        am_version,
-                        supports_bulk_travel,
-                        candidate.name.clone(),
-                        transport,
-                    )));
+                    prev_hint = Some(hint);
+                    match hint {
+                        DescriptorProbeHint::LampArray => {
+                            if let Ok(b) = LampArrayBackend::from_transport(
+                                transport.as_ref(),
+                                candidate.name.clone(),
+                            ) {
+                                return Some(Box::new(b));
+                            }
+                        }
+                        DescriptorProbeHint::HallEffect => {
+                            let wooting_proto = match candidate.usage_page {
+                                USAGE_PAGE_WOOTING_ANALOG_V2 => Some(HallEffectProtocol::WootingV2),
+                                USAGE_PAGE_WOOTING_ANALOG_V1 => Some(HallEffectProtocol::WootingV1),
+                                USAGE_PAGE_WOOTING_ARM_CFG => Some(HallEffectProtocol::WootingArmCfg),
+                                _ => candidate.report_map.as_ref().and_then(|m| {
+                                    if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ANALOG_V2) {
+                                        Some(HallEffectProtocol::WootingV2)
+                                    } else if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ARM_CFG) {
+                                        Some(HallEffectProtocol::WootingArmCfg)
+                                    } else if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ANALOG_V1) {
+                                        Some(HallEffectProtocol::WootingV1)
+                                    } else {
+                                        None
+                                    }
+                                }),
+                            };
+                            if let Some(proto) = wooting_proto {
+                                return Some(Box::new(HallEffectBackend::new_wooting(
+                                    proto,
+                                    candidate.name.clone(),
+                                    transport,
+                                )));
+                            }
+                            if hall_effect::is_razer_analog(candidate.link.vid, candidate.link.pid) {
+                                return Some(Box::new(HallEffectBackend::new_wooting(
+                                    HallEffectProtocol::RazerAnalog,
+                                    candidate.name.clone(),
+                                    transport,
+                                )));
+                            }
+                            if matches!(candidate.link.vid, hall_effect::VID_KEYCHRON | hall_effect::VID_LEMOKEY) {
+                                if let Some((am_version, supports_bulk_travel)) =
+                                    hall_effect::probe_keychron_he_version(transport.as_ref())
+                                {
+                                    return Some(Box::new(HallEffectBackend::new_keychron_he(
+                                        am_version,
+                                        supports_bulk_travel,
+                                        candidate.name.clone(),
+                                        transport,
+                                    )));
+                                }
+                            }
+                        }
+                        DescriptorProbeHint::ViaVial => {
+                            if let Some(b) = ViaBackend::from_transport(
+                                transport.as_ref(),
+                                candidate.name.clone(),
+                            ) {
+                                return Some(Box::new(b));
+                            }
+                        }
+                        DescriptorProbeHint::Hidpp20 => {
+                            if !hidpp::is_receiver_pid(candidate.link.pid) {
+                                if let Some(features) = hidpp::enumerate_features(transport.as_ref(), 0xFF) {
+                                    return Some(Box::new(OwnedHidppBackend {
+                                        transport,
+                                        index: 0xFF,
+                                        name: candidate.name.clone(),
+                                        features,
+                                        sensor: 0,
+                                    }));
+                                }
+                            }
+                        }
+                        DescriptorProbeHint::CompxMouse => {
+                            return Some(Box::new(crate::budget_peripherals::CompxMouseBackend::new(
+                                candidate.name.clone(),
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::CorsairBragi => {
+                            let uses_ids = transport.output_report_len(0x01).is_some()
+                                || candidate
+                                    .report_map
+                                    .as_ref()
+                                    .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
+                            let report_id = if uses_ids { 0x01 } else { 0x00 };
+                            return Some(Box::new(crate::budget_peripherals::BragiBackend::new(
+                                candidate.name.clone(),
+                                report_id,
+                                crate::budget_peripherals::BRAGI_TARGET_DIRECT,
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::Ch57xMacroPad => {
+                            return Some(Box::new(crate::budget_peripherals::Ch57xMacroPadBackend::new(
+                                candidate.name.clone(),
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::SteelSeries => {
+                            let wireless = candidate.link.kind != TransportLinkKind::WiredUsb;
+                            return Some(Box::new(crate::budget_peripherals::SteelSeriesBackend::new(
+                                candidate.name.clone(),
+                                wireless,
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::AsusRogWireless => {
+                            let uses_ids = transport.output_report_len(0x03).is_some()
+                                || candidate
+                                    .report_map
+                                    .as_ref()
+                                    .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
+                            let report_id = if uses_ids { 0x03 } else { 0x00 };
+                            return Some(Box::new(crate::argb_ecosystem::AsusRogWirelessBackend::new(
+                                candidate.name.clone(),
+                                report_id,
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::StreamDeck => {
+                            if let Some(model) = StreamDeckModel::from_vid_pid(candidate.link.vid, candidate.link.pid) {
+                                let max_out = (candidate.output_len > 0).then_some(usize::from(candidate.output_len));
+                                return Some(Box::new(StreamDeckBackend::new(
+                                    model,
+                                    max_out,
+                                    candidate.name.clone(),
+                                    transport,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::SpeedEditor => {
+                            return Some(Box::new(crate::studio_control::SpeedEditorBackend::new(
+                                candidate.name.clone(),
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::StreamDock => {
+                            if let Some(proto) = crate::desk_rescue::StreamDockProtocol::detect(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                                candidate.output_len,
+                            ) {
+                                return Some(Box::new(crate::desk_rescue::StreamDockBackend::new(
+                                    candidate.name.clone().unwrap_or_else(|| "Stream Dock".to_string()),
+                                    candidate.link.vid,
+                                    proto,
+                                    transport,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::XKeys => {
+                            if let Some(model) =
+                                crate::xkeys::XKeysModelInfo::from_vid_pid(candidate.link.vid, candidate.link.pid)
+                            {
+                                return Some(Box::new(crate::xkeys::XKeysBackend::new(
+                                    model,
+                                    candidate.name.clone(),
+                                    transport,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::NzxtHue2 => {
+                            return Some(Box::new(crate::argb_ecosystem::NzxtHue2Backend::new(
+                                candidate.name.clone().unwrap_or_else(|| "NZXT Hue 2".to_string()),
+                                0,
+                                24,
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::HyperXWireless => {
+                            return Some(Box::new(crate::argb_ecosystem::HyperXWirelessBackend::new(
+                                candidate.name.clone(),
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::DualSense => {
+                            let bus = if candidate.link.kind == TransportLinkKind::Bluetooth {
+                                DualSenseBus::Bluetooth
+                            } else {
+                                DualSenseBus::Usb
+                            };
+                            return Some(Box::new(DualSenseBackend::new(
+                                candidate.name.clone(),
+                                bus,
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::NintendoWii => {
+                            if let Some(model) = crate::nintendo::NintendoModel::detect(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                                candidate.name.as_deref(),
+                            ) {
+                                return Some(Box::new(crate::nintendo::WiimoteBackend::new(
+                                    transport.into(),
+                                    model,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::NintendoSwitch => {
+                            if let Some(model) = crate::nintendo::NintendoModel::detect(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                                candidate.name.as_deref(),
+                            ) {
+                                return Some(Box::new(crate::nintendo::SwitchControllerBackend::new(
+                                    transport.into(),
+                                    model,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::SteamController => {
+                            let wireless =
+                                candidate.link.pid == crate::legacy_surfaces::PID_STEAM_CONTROLLER_DONGLE;
+                            return Some(Box::new(crate::legacy_surfaces::SteamControllerBackend::new(
+                                transport.into(),
+                                wireless,
+                            )));
+                        }
+                        DescriptorProbeHint::GameCubeAdapter => {
+                            return Some(Box::new(
+                                crate::retro_adapters::GameCubeAdapterBackend::new(transport.into()),
+                            ));
+                        }
+                        DescriptorProbeHint::DualShock3 => {
+                            return Some(Box::new(crate::retro_adapters::DualShock3Backend::new(
+                                transport.into(),
+                            )));
+                        }
+                        DescriptorProbeHint::FlightPanel => {
+                            if let Some(model) = crate::flight_panels::FlightPanelModel::from_vid_pid(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                            ) {
+                                return Some(Box::new(crate::flight_panels::FlightPanelBackend::new(
+                                    model,
+                                    candidate.name.clone(),
+                                    transport,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::SpaceMouse => {
+                            return Some(Box::new(crate::legacy_surfaces::SpaceMouseBackend::new(
+                                transport.into(),
+                                candidate.link.vid,
+                                candidate
+                                    .name
+                                    .clone()
+                                    .unwrap_or_else(|| "3DConnexion SpaceMouse".to_string()),
+                            )));
+                        }
+                        DescriptorProbeHint::GhlGuitar => {
+                            let is_ps4 = candidate.link.vid == crate::pos_rhythm_scales::VID_GHL_REDOCTANE
+                                && candidate.link.pid == crate::pos_rhythm_scales::PID_GHL_PS4;
+                            return Some(Box::new(crate::pos_rhythm_scales::GhlGuitarBackend::new(
+                                transport.into(),
+                                is_ps4,
+                            )));
+                        }
+                        DescriptorProbeHint::StatusBeacon => {
+                            if let Some(kind) = BeaconKind::from_vid_pid(candidate.link.vid, candidate.link.pid) {
+                                return Some(Box::new(StatusBeaconBackend::new(
+                                    kind,
+                                    candidate.name.clone(),
+                                    transport,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::PowerMate => {
+                            return Some(Box::new(crate::legacy_surfaces::PowerMateBackend::new(
+                                transport.into(),
+                            )));
+                        }
+                        DescriptorProbeHint::ContourShuttle => {
+                            if let Some(model) = crate::legacy_surfaces::ContourShuttleModel::detect(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                            ) {
+                                return Some(Box::new(crate::legacy_surfaces::ContourShuttleBackend::new(
+                                    transport.into(),
+                                    model,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::FnirsiPowerMeter => {
+                            if let Some(model) = crate::bench_assistive::FnirsiModel::detect(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                            ) {
+                                return Some(Box::new(
+                                    crate::bench_assistive::FnirsiPowerMeterBackend::new(
+                                        transport.into(),
+                                        model,
+                                    ),
+                                ));
+                            }
+                        }
+                        DescriptorProbeHint::ClassicTrackball => {
+                            if let Some(model) = crate::retro_bus::ClassicTrackballModel::detect(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                            ) {
+                                return Some(Box::new(crate::retro_bus::TrackballBackend::new(
+                                    transport.into(),
+                                    model,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::TaikoDrum => {
+                            return Some(Box::new(crate::pos_rhythm_scales::TaikoDrumBackend::new(
+                                transport.into(),
+                            )));
+                        }
+                        DescriptorProbeHint::UsbScale => {
+                            return Some(Box::new(crate::pos_rhythm_scales::UsbScaleBackend::new(
+                                transport.into(),
+                                candidate
+                                    .name
+                                    .clone()
+                                    .unwrap_or_else(|| "USB HID Weighing Scale".to_string()),
+                            )));
+                        }
+                        DescriptorProbeHint::Co2Mini => {
+                            return Some(Box::new(crate::env_desk::Co2MiniBackend::new(
+                                candidate.name.clone(),
+                                false,
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::DctRelay => {
+                            if let Some(crate::bench_assistive::HidRelayFlavor::Ucreatefun) =
+                                crate::bench_assistive::HidRelayFlavor::detect(
+                                    candidate.link.vid,
+                                    candidate.link.pid,
+                                    candidate.name.as_deref(),
+                                )
+                            {
+                                return Some(Box::new(crate::bench_assistive::UsbHidRelayBackend::new(
+                                    transport.into(),
+                                    crate::bench_assistive::HidRelayFlavor::Ucreatefun,
+                                    8,
+                                )));
+                            }
+                            return Some(Box::new(crate::eink_industrial::DctRelayBackend::new(
+                                candidate.name.clone(),
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::DelcomIndicator => {
+                            return Some(Box::new(crate::eink_industrial::DelcomIndicatorBackend::new(
+                                candidate.name.clone(),
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::AppleIr => {
+                            return Some(Box::new(crate::remote_control::AppleIrBackend::new(
+                                transport.into(),
+                            )));
+                        }
+                        DescriptorProbeHint::PcSensorFootSwitch => {
+                            return Some(Box::new(
+                                crate::pos_rhythm_scales::PcSensorFootSwitchBackend::new(
+                                    transport.into(),
+                                ),
+                            ));
+                        }
+                        DescriptorProbeHint::MediaRemote => {
+                            if let Some(kind) = crate::remote_control::MediaRemoteKind::detect(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                            ) {
+                                return Some(Box::new(crate::remote_control::MediaRemoteBackend::new(
+                                    transport.into(),
+                                    kind,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::HidHaptics => {
+                            if let Some(map) = &candidate.report_map {
+                                if let Some(ctrl) =
+                                    SimpleHapticsController::discover(map, candidate.name.clone())
+                                {
+                                    return Some(Box::new(ctrl));
+                                }
+                            }
+                        }
+                        DescriptorProbeHint::PosScanner => {
+                            return Some(Box::new(crate::hid_pos_scanner::PosScannerBackend::new(
+                                candidate.name.clone(),
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::HidBraille => {
+                            let uses_ids = candidate
+                                .report_map
+                                .as_ref()
+                                .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
+                            let report_id = if uses_ids { 0x01 } else { 0x00 };
+                            let cells = if uses_ids {
+                                candidate.output_len.saturating_sub(1)
+                            } else {
+                                candidate.output_len
+                            }
+                            .clamp(1, 128);
+                            return Some(Box::new(
+                                crate::bench_assistive::BrailleDisplayBackend::new(
+                                    transport.into(),
+                                    usize::from(cells),
+                                    report_id,
+                                    candidate
+                                        .name
+                                        .clone()
+                                        .unwrap_or_else(|| "HID Braille Display".to_string()),
+                                ),
+                            ));
+                        }
+                        DescriptorProbeHint::HidUps => {
+                            if let Some(map) = &candidate.report_map {
+                                if let Some(parser) = crate::hid_ups::HidUpsParser::discover(map) {
+                                    return Some(Box::new(crate::hid_ups::HidUpsBackend::new(
+                                        candidate.name.clone(),
+                                        parser,
+                                        transport,
+                                    )));
+                                }
+                            }
+                        }
+                        DescriptorProbeHint::HidTelephony => {
+                            if let Some(map) = &candidate.report_map {
+                                if let Some(ctrl) =
+                                    crate::hid_telephony::HidTelephonyController::discover(map)
+                                {
+                                    return Some(Box::new(
+                                        crate::hid_telephony::HidTelephonyBackend::new(
+                                            candidate.name.clone(),
+                                            ctrl,
+                                            transport,
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        // Exhaustive no-wire / passive hints (no `_ =>` wildcard):
+                        DescriptorProbeHint::Razer
+                        | DescriptorProbeHint::RazerAudio
+                        | DescriptorProbeHint::PloverSteno
+                        | DescriptorProbeHint::MultiAxis
+                        | DescriptorProbeHint::RadialController
+                        | DescriptorProbeHint::HidSensor
+                        | DescriptorProbeHint::HidDigitizer
+                        | DescriptorProbeHint::FootPedal
+                        | DescriptorProbeHint::GenericHid => {}
+                    }
                 }
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::ViaVial) {
-            if let Some(b) = ViaBackend::from_transport(transport.as_ref(), candidate.name.clone())
-            {
-                return Some(Box::new(b));
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::Hidpp20) && !hidpp::is_receiver_pid(candidate.link.pid) {
-            if let Some(features) = hidpp::enumerate_features(transport.as_ref(), 0xFF) {
-                return Some(Box::new(OwnedHidppBackend {
-                    transport,
-                    index: 0xFF,
-                    name: candidate.name.clone(),
-                    features,
-                    sensor: 0,
-                }));
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::StreamDeck) {
-            if let Some(model) = StreamDeckModel::from_vid_pid(candidate.link.vid, candidate.link.pid) {
-                let max_out = (candidate.output_len > 0).then_some(usize::from(candidate.output_len));
-                return Some(Box::new(StreamDeckBackend::new(
-                    model,
-                    max_out,
-                    candidate.name.clone(),
-                    transport,
-                )));
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::DualSense) {
-            let bus = if candidate.link.kind == TransportLinkKind::Bluetooth {
-                DualSenseBus::Bluetooth
-            } else {
-                DualSenseBus::Usb
-            };
-            return Some(Box::new(DualSenseBackend::new(
-                candidate.name.clone(),
-                bus,
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::StatusBeacon) {
-            if let Some(kind) = BeaconKind::from_vid_pid(candidate.link.vid, candidate.link.pid) {
-                return Some(Box::new(StatusBeaconBackend::new(
-                    kind,
-                    candidate.name.clone(),
-                    transport,
-                )));
-            }
-        }
-        // Vendor-specific backends (priority 39..37) run BEFORE generic class backends
-        // (Haptics 30, PosScanner 29, HidUps 25, HidTelephony 25) so composite devices never
-        // get hijacked by a lower-priority class collection.
-        if hints.contains(&DescriptorProbeHint::CompxMouse) {
-            return Some(Box::new(crate::budget_peripherals::CompxMouseBackend::new(
-                candidate.name.clone(),
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::CorsairBragi) {
-            let uses_ids = transport.output_report_len(0x01).is_some()
-                || candidate
-                    .report_map
-                    .as_ref()
-                    .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
-            let report_id = if uses_ids { 0x01 } else { 0x00 };
-            return Some(Box::new(crate::budget_peripherals::BragiBackend::new(
-                candidate.name.clone(),
-                report_id,
-                crate::budget_peripherals::BRAGI_TARGET_DIRECT,
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::Ch57xMacroPad) {
-            return Some(Box::new(crate::budget_peripherals::Ch57xMacroPadBackend::new(
-                candidate.name.clone(),
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::SteelSeries) {
-            let wireless = candidate.link.kind != TransportLinkKind::WiredUsb;
-            return Some(Box::new(crate::budget_peripherals::SteelSeriesBackend::new(
-                candidate.name.clone(),
-                wireless,
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::XKeys) {
-            if let Some(model) =
-                crate::xkeys::XKeysModelInfo::from_vid_pid(candidate.link.vid, candidate.link.pid)
-            {
-                return Some(Box::new(crate::xkeys::XKeysBackend::new(
-                    model,
-                    candidate.name.clone(),
-                    transport,
-                )));
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::FlightPanel) {
-            if let Some(model) =
-                crate::flight_panels::FlightPanelModel::from_vid_pid(candidate.link.vid, candidate.link.pid)
-            {
-                return Some(Box::new(crate::flight_panels::FlightPanelBackend::new(
-                    model,
-                    candidate.name.clone(),
-                    transport,
-                )));
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::SpeedEditor) {
-            return Some(Box::new(crate::studio_control::SpeedEditorBackend::new(
-                candidate.name.clone(),
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::NzxtHue2) {
-            return Some(Box::new(crate::argb_ecosystem::NzxtHue2Backend::new(
-                candidate.name.clone().unwrap_or_else(|| "NZXT Hue 2".to_string()),
-                0,
-                24,
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::HyperXWireless) {
-            return Some(Box::new(crate::argb_ecosystem::HyperXWirelessBackend::new(
-                candidate.name.clone(),
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::AsusRogWireless) {
-            let uses_ids = transport.output_report_len(0x03).is_some()
-                || candidate
-                    .report_map
-                    .as_ref()
-                    .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
-            let report_id = if uses_ids { 0x03 } else { 0x00 };
-            return Some(Box::new(crate::argb_ecosystem::AsusRogWirelessBackend::new(
-                candidate.name.clone(),
-                report_id,
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::Co2Mini) {
-            return Some(Box::new(crate::env_desk::Co2MiniBackend::new(
-                candidate.name.clone(),
-                false,
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::DctRelay) {
-            return Some(Box::new(crate::eink_industrial::DctRelayBackend::new(
-                candidate.name.clone(),
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::DelcomIndicator) {
-            return Some(Box::new(crate::eink_industrial::DelcomIndicatorBackend::new(
-                candidate.name.clone(),
-                transport,
-            )));
-        }
-        // Lower-priority HUTRR 63 Haptics (priority 30) runs before PosScanner (29) / UPS (25) / Telephony (25).
-        if hints.contains(&DescriptorProbeHint::HidHaptics) {
-            if let Some(map) = &candidate.report_map {
-                if let Some(ctrl) = SimpleHapticsController::discover(map, candidate.name.clone()) {
-                    return Some(Box::new(ctrl));
-                }
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::PosScanner) {
-            return Some(Box::new(crate::hid_pos_scanner::PosScannerBackend::new(
-                candidate.name.clone(),
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::HidUps) {
-            if let Some(map) = &candidate.report_map {
-                if let Some(parser) = crate::hid_ups::HidUpsParser::discover(map) {
-                    return Some(Box::new(crate::hid_ups::HidUpsBackend::new(
-                        candidate.name.clone(),
-                        parser,
-                        transport,
-                    )));
-                }
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::HidTelephony) {
-            if let Some(map) = &candidate.report_map {
-                if let Some(ctrl) = crate::hid_telephony::HidTelephonyController::discover(map) {
-                    return Some(Box::new(crate::hid_telephony::HidTelephonyBackend::new(
-                        candidate.name.clone(),
-                        ctrl,
-                        transport,
-                    )));
-                }
-            }
-        }
             }
         }
         // Fallback when only HidHaptics matched (needs_wire == false).
@@ -1707,6 +2238,8 @@ impl UniversalDeviceRouter {
             slot_unit.canonical_key =
                 format!("hidpp-slot:{}:{}", receiver_unit.canonical_key, paired.slot);
             slot_unit.active_link.kind = TransportLinkKind::ProprietaryDongle;
+            slot_unit.active_link.os_battery = None;
+            slot_unit.standby_links.clear();
             let raw: Box<dyn CapabilityBackend> = Box::new(OwnedHidppBackend {
                 transport: Box::new(shared.clone()),
                 index: paired.slot,
@@ -1766,32 +2299,40 @@ pub struct UniversalSession {
     entries: BTreeMap<String, SessionEntry>,
 }
 
+fn collect_auxiliary_backends<F>(
+    primary_dialect: &'static str,
+    primary_top_hint: Option<DescriptorProbeHint>,
+    sibling_endpoints: &[CandidateEndpoint],
+    open_backend: &F,
+) -> Vec<Box<dyn CapabilityBackend>>
+where
+    F: Fn(&CandidateEndpoint, &[DescriptorProbeHint]) -> Option<Box<dyn CapabilityBackend>>,
+{
+    let mut auxiliary_backends = Vec::new();
+    let mut seen_dialects = vec![primary_dialect];
+    for sib in sibling_endpoints {
+        let sib_hints = classify_candidate(sib);
+        if primary_dialect != "hid-generic" && sib_hints.first().copied() == primary_top_hint {
+            continue;
+        }
+        if let Some(sb) = open_backend(sib, &sib_hints) {
+            let sd = sb.dialect();
+            if !seen_dialects.contains(&sd) {
+                seen_dialects.push(sd);
+                auxiliary_backends.push(sb);
+            }
+        }
+    }
+    auxiliary_backends
+}
+
 impl UniversalSession {
     pub fn reconcile<F>(&mut self, candidates: &[CandidateEndpoint], open_backend: F) -> SessionDiff
     where
         F: Fn(&CandidateEndpoint, &[DescriptorProbeHint]) -> Option<Box<dyn CapabilityBackend>>,
     {
-        let policy = crate::ambient_workplace::active_workplace_policy();
-        let permitted: Vec<CandidateEndpoint> = candidates
-            .iter()
-            .filter(|c| policy.permits_vid(c.link.vid))
-            .cloned()
-            .collect();
-        let candidates = permitted.as_slice();
-        let by_key = index_best_candidates(candidates);
-        let links: Vec<TransportLink> = by_key
-            .iter()
-            .map(|(key, &best_idx)| {
-                let mut link = candidates[best_idx].link.clone();
-                if link.os_battery.is_none() {
-                    link.os_battery = candidates
-                        .iter()
-                        .filter(|c| endpoint_group_key(&c.link) == *key)
-                        .find_map(|c| c.link.os_battery);
-                }
-                link
-            })
-            .collect();
+        let index = GroupIndex::build(candidates);
+        let links = index.resolved_links();
         let resolved: BTreeMap<String, ResolvedUnit> = PhysicalUnitResolver::resolve(&links)
             .into_iter()
             .map(|u| (u.canonical_key.clone(), u))
@@ -1813,21 +2354,37 @@ impl UniversalSession {
 
         // 2. Add new units or reconcile/promote existing units
         for (key, unit) in resolved {
-            let active_idx = by_key.get(&endpoint_group_key(&unit.active_link)).copied();
-            let active_candidate = active_idx.map(|i| &candidates[i]);
-            let sibling_endpoints =
-                collect_sibling_endpoints(candidates, &unit.active_link, active_idx);
+            let group_key = endpoint_group_key(&unit.active_link);
+            let active_idx = index.groups.get(&group_key).map(|g| g.best_idx);
+            let active_candidate = active_idx.map(|i| index.permitted[i]);
+            let sibling_endpoints = index.siblings_for(&group_key);
 
             if let Some(existing) = self.entries.get_mut(&key) {
-                let hints = match active_candidate {
-                    Some(c) => classify_candidate(c),
-                    None => vec![DescriptorProbeHint::GenericHid],
-                };
+                let hints = active_idx
+                    .map(|i| index.hints_by_idx[i].clone())
+                    .unwrap_or_else(|| vec![DescriptorProbeHint::GenericHid]);
                 let same_active = existing.unit.active_link.kind == unit.active_link.kind
                     && existing.unit.active_link.os_unit_key == unit.active_link.os_unit_key;
                 if same_active && existing.hints == hints {
+                    let siblings_changed = existing.sibling_endpoints.len() != sibling_endpoints.len()
+                        || existing.sibling_endpoints.iter().zip(&sibling_endpoints).any(|(a, b)| {
+                            a.link.os_unit_key != b.link.os_unit_key
+                                || a.usage_page != b.usage_page
+                                || a.usage != b.usage
+                                || a.input_len != b.input_len
+                                || a.output_len != b.output_len
+                                || a.feature_len != b.feature_len
+                        });
                     existing.unit = unit;
                     existing.sibling_endpoints = sibling_endpoints;
+                    if siblings_changed {
+                        existing.auxiliary_backends = collect_auxiliary_backends(
+                            existing.raw_backend.dialect(),
+                            existing.hints.first().copied(),
+                            &existing.sibling_endpoints,
+                            &open_backend,
+                        );
+                    }
                     continue;
                 }
                 if !same_active {
@@ -1842,11 +2399,10 @@ impl UniversalSession {
                 let raw_backend = active_candidate
                     .and_then(|c| open_backend(c, &hints))
                     .unwrap_or_else(|| generic_backend(active_candidate, &hints));
-                let primary_dialect = raw_backend.describe().dialect;
-                let auxiliary_backends = open_auxiliary_backends(
-                    &sibling_endpoints,
-                    primary_dialect,
+                let auxiliary_backends = collect_auxiliary_backends(
+                    raw_backend.dialect(),
                     hints.first().copied(),
+                    &sibling_endpoints,
                     &open_backend,
                 );
                 existing.unit = unit;
@@ -1855,18 +2411,16 @@ impl UniversalSession {
                 existing.sibling_endpoints = sibling_endpoints;
                 existing.auxiliary_backends = auxiliary_backends;
             } else {
-                let hints = match active_candidate {
-                    Some(c) => classify_candidate(c),
-                    None => vec![DescriptorProbeHint::GenericHid],
-                };
+                let hints = active_idx
+                    .map(|i| index.hints_by_idx[i].clone())
+                    .unwrap_or_else(|| vec![DescriptorProbeHint::GenericHid]);
                 let raw_backend = active_candidate
                     .and_then(|c| open_backend(c, &hints))
                     .unwrap_or_else(|| generic_backend(active_candidate, &hints));
-                let primary_dialect = raw_backend.describe().dialect;
-                let auxiliary_backends = open_auxiliary_backends(
-                    &sibling_endpoints,
-                    primary_dialect,
+                let auxiliary_backends = collect_auxiliary_backends(
+                    raw_backend.dialect(),
                     hints.first().copied(),
+                    &sibling_endpoints,
                     &open_backend,
                 );
                 self.entries.insert(

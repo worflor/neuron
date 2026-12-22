@@ -333,6 +333,9 @@ impl DualSenseBackend {
     /// On Bluetooth, automatically sends `lightbar_fade_out = true` on the first lightbar RGB
     /// write so Sony's BT startup animation yields control to host RGB frames.
     pub fn write_state(&self, mut state: DualSenseOutputState) -> Result<()> {
+        if state.lightbar_rgb.is_some() || state.player_leds.is_some() || state.mute_led.is_some() {
+            crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_SONY)?;
+        }
         match self.bus {
             DualSenseBus::Usb => {
                 let pkt = build_usb_output_report(state);

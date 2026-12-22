@@ -241,9 +241,9 @@ impl PhysicalUnitResolver {
             }
         }
 
-        let mut by_serial: BTreeMap<String, usize> = BTreeMap::new();
+        let mut by_serial: BTreeMap<(u16, String), usize> = BTreeMap::new();
         let mut by_mac: BTreeMap<String, usize> = BTreeMap::new();
-        let mut by_os: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut by_os: BTreeMap<(u16, &str), usize> = BTreeMap::new();
 
         for (i, link) in links.iter().enumerate() {
             let serial = link.serial.as_deref().and_then(normalize_serial);
@@ -251,10 +251,11 @@ impl PhysicalUnitResolver {
             let mut has_strong = false;
             if let Some(s) = serial {
                 has_strong = true;
-                if let Some(&prev) = by_serial.get(&s) {
+                let key = (link.vid, s);
+                if let Some(&prev) = by_serial.get(&key) {
                     union(&mut parent, prev, i);
                 } else {
-                    by_serial.insert(s, i);
+                    by_serial.insert(key, i);
                 }
             }
             if let Some(m) = mac {
@@ -266,10 +267,11 @@ impl PhysicalUnitResolver {
                 }
             }
             if !has_strong {
-                if let Some(&prev) = by_os.get(link.os_unit_key.as_str()) {
+                let os_key = (link.vid, link.os_unit_key.as_str());
+                if let Some(&prev) = by_os.get(&os_key) {
                     union(&mut parent, prev, i);
                 } else {
-                    by_os.insert(link.os_unit_key.as_str(), i);
+                    by_os.insert(os_key, i);
                 }
             }
         }
@@ -281,19 +283,37 @@ impl PhysicalUnitResolver {
         }
 
         // Elect one deterministic canonical key per component: strongest tier (`serial:` < `bt:` < `os:`),
-        // then lexicographic order.
+        // then lexicographic order. When two distinct vendors share the same serial string, disambiguate
+        // with the component's minimum VID (`serial:<vid:04x>:<serial>`) so they never re-merge.
+        let comp_list: Vec<Vec<usize>> = components.into_values().collect();
+        let mut serial_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let comp_meta: Vec<(Option<String>, Option<String>, u16)> = comp_list
+            .iter()
+            .map(|idxs| {
+                let best_serial = idxs
+                    .iter()
+                    .filter_map(|&i| links[i].serial.as_deref().and_then(normalize_serial))
+                    .min();
+                let best_mac = idxs
+                    .iter()
+                    .filter_map(|&i| links[i].bt_mac.as_deref().and_then(normalize_mac))
+                    .min();
+                let min_vid = idxs.iter().map(|&i| links[i].vid).min().unwrap_or(0);
+                if let Some(ref s) = best_serial {
+                    *serial_counts.entry(s.clone()).or_insert(0) += 1;
+                }
+                (best_serial, best_mac, min_vid)
+            })
+            .collect();
+
         let mut groups: BTreeMap<String, Vec<TransportLink>> = BTreeMap::new();
-        for idxs in components.into_values() {
-            let best_serial = idxs
-                .iter()
-                .filter_map(|&i| links[i].serial.as_deref().and_then(normalize_serial))
-                .min();
-            let best_mac = idxs
-                .iter()
-                .filter_map(|&i| links[i].bt_mac.as_deref().and_then(normalize_mac))
-                .min();
+        for (idxs, (best_serial, best_mac, min_vid)) in comp_list.into_iter().zip(comp_meta) {
             let canonical_key = if let Some(s) = best_serial {
-                format!("serial:{s}")
+                if serial_counts.get(&s).copied().unwrap_or(0) > 1 {
+                    format!("serial:{min_vid:04x}:{s}")
+                } else {
+                    format!("serial:{s}")
+                }
             } else if let Some(m) = best_mac {
                 format!("bt:{m}")
             } else {
@@ -556,6 +576,39 @@ pub fn is_windows_bluetooth_hid_path(path_or_instance: &str) -> bool {
     upper.contains("BTHLEDEVICE")
         || upper.contains("BTHENUM")
         || upper.contains("00001812-0000-1000-8000-00805F9B34FB")
+        || upper.contains("00001124-0000-1000-8000-00805F9B34FB")
+}
+
+/// Extract a normalized `xx:xx:xx:xx:xx:xx` Bluetooth MAC address from a Windows HOGP or
+/// classic `BTHENUM` HID device path or PnP instance ID.
+///
+/// Strips `{...}` GUID blocks first so the Bluetooth Base UUID suffix `00805f9b34fb` (12 hex
+/// digits) is never misidentified as a device MAC.
+#[must_use]
+pub fn extract_windows_bt_mac(path_or_instance: &str) -> Option<String> {
+    if !is_windows_bluetooth_hid_path(path_or_instance) {
+        return None;
+    }
+    let mut stripped = String::with_capacity(path_or_instance.len());
+    let mut in_braces = false;
+    for ch in path_or_instance.chars() {
+        match ch {
+            '{' => in_braces = true,
+            '}' => in_braces = false,
+            _ if !in_braces => stripped.push(ch),
+            _ => {}
+        }
+    }
+    for segment in stripped.split(['#', '\\', '&']) {
+        for token in segment.split('_') {
+            if token.len() == 12 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if let Some(mac) = normalize_mac(token) {
+                    return Some(mac);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn parse_windows_bthle_instance_id(instance_id: &str) -> Option<(u8, u16, u16)> {

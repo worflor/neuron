@@ -508,7 +508,7 @@ impl HidSensorTracker {
                 let h = self.cfg.hysteresis_lux;
                 let next = match self.last_band {
                     None => {
-                        if lux < self.cfg.dark_lux {
+                        if lux < self.cfg.dark_lux || (self.cfg.dark_lux == 0.0 && lux == 0.0) {
                             AmbientBand::Dark
                         } else if lux < self.cfg.bright_lux {
                             AmbientBand::Dim

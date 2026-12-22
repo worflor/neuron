@@ -134,9 +134,17 @@ impl PosScanAssembler {
     /// Drops any incomplete prior scan that stalled longer than `timeout_ms`.
     pub fn push_report_at(&mut self, raw: &[u8], now_ms: u64) -> Option<BarcodeScanEvent> {
         if let Some(prev) = self.last_packet_ms {
-            if now_ms.saturating_sub(prev) > self.timeout_ms {
+            if now_ms < prev || now_ms - prev > self.timeout_ms {
                 self.reset();
             }
+        }
+        let data = if raw.first().copied() == Some(0x02) && (raw.len() == 55 || raw.len() == 65) {
+            &raw[1..]
+        } else {
+            raw
+        };
+        if data.len() != 54 && data.len() < 63 {
+            return None;
         }
         self.last_packet_ms = Some(now_ms);
         self.push_report(raw)
@@ -152,6 +160,9 @@ impl PosScanAssembler {
         } else {
             raw
         };
+        if data.len() != 54 && data.len() < 63 {
+            return None;
+        }
 
         self.packets += 1;
         if self.packets > MAX_SCAN_PACKETS {
@@ -256,7 +267,7 @@ impl PosScannerBackend {
     /// Poll one HID POS packet from the scanner and return a completed [`BarcodeScanEvent`] when
     /// the final packet of a scan arrives.
     pub fn poll_scan(&self, timeout_ms: u32) -> anyhow::Result<Option<BarcodeScanEvent>> {
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 65];
         let n = self.transport.read_input(&mut buf, timeout_ms)?;
         if n == 0 {
             return Ok(None);

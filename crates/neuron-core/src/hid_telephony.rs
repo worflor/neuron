@@ -235,10 +235,11 @@ impl HidTelephonyBackend {
     }
 
     pub fn write_leds(&self, state: TelephonyLedState) -> anyhow::Result<()> {
-        #[cfg(windows)]
-        let pkt = self.controller.encode_leds_hid(state);
-        #[cfg(not(windows))]
-        let pkt = self.controller.encode_leds(state);
+        let pkt = if crate::transport::hid_schema::prefix_zero_for_unnumbered_platform() {
+            self.controller.encode_leds_hid(state)
+        } else {
+            self.controller.encode_leds(state)
+        };
         if let Some(pkt) = pkt {
             self.transport.write_output(&pkt)?;
         }
@@ -247,7 +248,7 @@ impl HidTelephonyBackend {
 
     /// Read and decode one live HID Telephony input report (hook-switch, mute, flash, redial).
     pub fn read_input(&self, timeout_ms: u32) -> anyhow::Result<Option<TelephonyInputState>> {
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 65];
         let n = self.transport.read_input(&mut buf, timeout_ms)?;
         if n == 0 {
             return Ok(None);

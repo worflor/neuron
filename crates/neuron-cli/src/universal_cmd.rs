@@ -49,6 +49,17 @@ pub enum UniversalCmd {
         #[arg(long)]
         pid: Option<String>,
     },
+    /// Headlessly pair a Nintendo Wii Remote / Wii U Pro / Balance Board via reversed-MAC binary PIN
+    PairWiimote {
+        /// Use temporary 1+2 guest pairing instead of red Sync button permanent bonding
+        #[arg(long)]
+        guest: bool,
+    },
+    /// Write a Bluetooth host MAC (AA:BB:CC:DD:EE:FF) to a USB-connected Sony DualShock 3 (0xF5)
+    PairDs3 {
+        /// Host Bluetooth adapter MAC address (e.g. AA:BB:CC:DD:EE:FF)
+        host_mac: String,
+    },
 }
 
 #[derive(Serialize)]
@@ -90,7 +101,7 @@ const SUPPORTED_FAMILIES: &[ProtocolFamilyRow] = &[
     ProtocolFamilyRow { id: "hall-effect", transport: "USB HID (0xFF53/54/55, 0xA9)", status: EXP_MOCK, coverage: "Wooting V1/V2 analog & ARM actuation; Keychron/Lemokey HE VIA" },
     ProtocolFamilyRow { id: "streamdeck", transport: "USB HID (0x0FD9)", status: EXP_MOCK, coverage: "Elgato Stream Deck Mini/Orig/V2/MK.2/XL/Plus/Plus XL/Neo/Pedal" },
     ProtocolFamilyRow { id: "elgato-light", transport: "LAN HTTP JSON (:9123)", status: EXP_MOCK, coverage: "Elgato Key Light, Key Light Air/Mini, Ring Light, Light Strip" },
-    ProtocolFamilyRow { id: "ddcci", transport: "VESA DDC/CI (I2C 0x37)", status: EXP_MOCK, coverage: "Universal monitor brightness, contrast, KVM input source (0x60), volume & power" },
+    ProtocolFamilyRow { id: "ddcci", transport: "VESA DDC/CI (I2C 0x37)", status: EXP_MOCK, coverage: "Universal monitor brightness, contrast, KVM input (0x60 & LG 0xF4/0x50), volume & power" },
     ProtocolFamilyRow { id: "ch57x-macropad", transport: "USB HID (0x1189/0x514C)", status: EXP_MOCK, coverage: "CH57x/WCH 3/6/12-key + rotary-knob programmable macro pads" },
     ProtocolFamilyRow { id: "compx", transport: "USB HID (0xFF02:0x0002)", status: EXP_MOCK, coverage: "Compx 17B 0x08 wireless mice (Pulsar X2, VGN, ATK/VXE, Zaopin, LAMZU, Ajazz, Redragon)" },
     ProtocolFamilyRow { id: "corsair-bragi", transport: "USB HID (0x1B1C FF42)", status: EXP_MOCK, coverage: "Corsair Bragi unified USB & Slipstream multi-slot mice, keyboards & headsets" },
@@ -119,7 +130,7 @@ const SUPPORTED_FAMILIES: &[ProtocolFamilyRow] = &[
     ProtocolFamilyRow { id: "visca-ip", transport: "LAN UDP (:52381 / :1259)", status: EXP_MOCK, coverage: "Sony VISCA-over-IP & raw PTZ camera pan/tilt/zoom/presets (studio & conference rooms)" },
     ProtocolFamilyRow { id: "sim-telemetry", transport: "LAN / Loopback UDP", status: EXP_MOCK, coverage: "Forza Data Out (311/323/331B), F1 24/25 (:20777) & Logitech G29/G920 7B HID shift LEDs" },
     ProtocolFamilyRow { id: "flight-panel", transport: "USB HID (0x06A3)", status: EXP_MOCK, coverage: "Logitech/Saitek Pro Flight Switch, Multi (12B) & Radio (22B) panels + 7-seg LCDs" },
-    ProtocolFamilyRow { id: "standing-desk", transport: "UART 9600 8N1 (5V)", status: EXP_MOCK, coverage: "Jiecang / Fully Jarvis / Uplift desks: exact mm height (0x1B), presets & emergency stop" },
+    ProtocolFamilyRow { id: "standing-desk", transport: "UART / BLE GATT", status: EXP_MOCK, coverage: "Jiecang/Jarvis UART + Linak/Idasen & Uplift V3 BLE desks: mm height, presets & safety bounds" },
     ProtocolFamilyRow { id: "scpi", transport: "LAN TCP (:5025 ASCII)", status: EXP_MOCK, coverage: "SCPI lab bench PSUs & meters with software OVP/OCP guardrails (Rigol/Siglent/Keysight)" },
     ProtocolFamilyRow { id: "shelly-rpc", transport: "LAN HTTP (:80 JSON-RPC)", status: EXP_MOCK, coverage: "Shelly Gen2/3/4 smart plugs & relays: wattage/temp telemetry & relay control" },
     ProtocolFamilyRow { id: "pulse8-cec", transport: "USB-CDC 38400 (0x2548:0x1002)", status: EXP_MOCK, coverage: "Pulse-Eight HDMI-CEC bridge: conference-room TV remote input, wake & standby" },
@@ -149,7 +160,18 @@ const SUPPORTED_FAMILIES: &[ProtocolFamilyRow] = &[
     ProtocolFamilyRow { id: "delcom-indicator", transport: "USB HID (0x0FC5:0xB080)", status: EXP_MOCK, coverage: "Delcom USB HID visual status indicators (policy-gated)" },
     ProtocolFamilyRow { id: "patlite-lr6", transport: "USB HID (0x191A:0x8003)", status: EXP_MOCK, coverage: "Patlite LR6-USB 5-tier industrial signal tower + buzzer" },
     ProtocolFamilyRow { id: "trmnl-byos", transport: "Local HTTP BYOS", status: EXP_MOCK, coverage: "TRMNL OG/X e-ink desk badges & always-readable room status signs" },
-    ProtocolFamilyRow { id: "open-desk", transport: "TCP (:6742) / MQTT / HTTPS", status: EXP_MOCK, coverage: "Clean-room OpenRGB SDK framing, HA MQTT Discovery, Hue CLIP v2, circadian & WCAG 3 Hz limiter" },
+    ProtocolFamilyRow { id: "open-desk", transport: "TCP (:6742) / MQTT / HTTPS", status: EXP_MOCK, coverage: "Clean-room OpenRGB SDK, HA MQTT Discovery, Hue CLIP v2, circadian, polling policy & WCAG 3 Hz" },
+    ProtocolFamilyRow { id: "stream-dock-crt", transport: "USB HID (0xFFA0 512/1024B)", status: EXP_MOCK, coverage: "Mirabox / HotSpot / Stream Dock CRT LCD decks (wake, brightness, clear, keepalive, key events)" },
+    ProtocolFamilyRow { id: "foot-pedal", transport: "USB HID (0x05F3:0x00FF)", status: EXP_MOCK, coverage: "VEC Infinity & 3-pedal USB foot switches (zero-alloc edge tracker + UVC/Audio/ChatMix rescue)" },
+    ProtocolFamilyRow { id: "nintendo-wii", transport: "BT HID + Win32 Binary PIN", status: EXP_MOCK, coverage: "Wii Remote (RVL-CNT-01/TR), Wii U Pro (0x0120), Balance Board 3-pt calibration & headless pairing" },
+    ProtocolFamilyRow { id: "nintendo-switch", transport: "USB 0x80 / BT HID 0x01/0x30", status: EXP_MOCK, coverage: "Switch Pro, Joy-Con L/R, NSO SNES/N64/Genesis: 6-axis IMU, SPI calibration & HD Rumble" },
+    ProtocolFamilyRow { id: "legacy-surfaces", transport: "USB HID", status: EXP_MOCK, coverage: "3DConnexion SpaceMouse (split/combined 6-DoF), Griffin PowerMate, Contour ShuttlePRO/Xpress, Steam Controller" },
+    ProtocolFamilyRow { id: "retro-bus", transport: "PS/2 / RS-232 / USB HID", status: EXP_MOCK, coverage: "PS/2 Set 2 & IntelliMouse/Explorer/TrackPoint, Microsoft/MSC serial mice, Kensington & Elecom 8-btn trackballs" },
+    ProtocolFamilyRow { id: "remote-control", transport: "HDMI-CEC / IR / USB HID", status: EXP_MOCK, coverage: "Pulse-Eight USB-CEC framing, NEC/RC-5/RC-6 MCE IR, Apple IR receiver, Flirc & Logitech presenters" },
+    ProtocolFamilyRow { id: "retro-adapters", transport: "USB HID Multi-Port / 0xF5", status: EXP_MOCK, coverage: "GameCube 4-Port USB Adapter (WUP-028/Mayflash), DualShock 3 USB-to-BT pairing & SIXAXIS, dongle-chain normalizer" },
+    ProtocolFamilyRow { id: "bench-fitness", transport: "USB HID / BLE GATT", status: EXP_MOCK, coverage: "FNIRSI FNB48/C1/FNB58 USB-C PD meters, DCTTech/HIDRelay, BLE FTMS/HR/Cycling Power, legacy Wacom" },
+    ProtocolFamilyRow { id: "pos-rhythm-scales", transport: "USB HID / ESC-POS / VFD", status: EXP_MOCK, coverage: "GHL 6-fret wake/HID, HORI Taiko drum, USB-IF 0x8D scales, PCsensor foot pedals, ESC/POS printers & 2x20 VFDs" },
+    ProtocolFamilyRow { id: "physical-world", transport: "BLE Adv / GATT / Serial / CAN", status: EXP_MOCK, coverage: "Kitchen scales (Decent), BTHome v2, RuuviTag RAWv2, BLE ESS, OBD-II ELM327, GRBL v1.1, Victron VE.Direct & RGB threshold engine" },
 ];
 
 pub fn run(action: UniversalCmd) -> Result<()> {
@@ -159,6 +181,8 @@ pub fn run(action: UniversalCmd) -> Result<()> {
         UniversalCmd::Midi => run_midi(),
         UniversalCmd::Watch { opentrack_port, duration_secs } => run_watch(opentrack_port, duration_secs),
         UniversalCmd::Capture { vid, pid } => run_capture(vid.as_deref(), pid.as_deref()),
+        UniversalCmd::PairWiimote { guest } => run_pair_wiimote(guest),
+        UniversalCmd::PairDs3 { host_mac } => run_pair_ds3(&host_mac),
     }
 }
 
@@ -626,5 +650,128 @@ fn run_capture(vid_filter: Option<&str>, pid_filter: Option<&str>) -> Result<()>
                 d.hints.join(","),
             );
         }
+    })
+}
+
+
+#[derive(Serialize)]
+struct PairWiimoteRow {
+    device_name: String,
+    mac: String,
+    bonded: bool,
+    hid_service_enabled: bool,
+}
+
+fn run_pair_wiimote(guest: bool) -> Result<()> {
+    let mode = if guest {
+        neuron::nintendo::WiimotePairMode::GuestOneTwo
+    } else {
+        neuron::nintendo::WiimotePairMode::BondSync
+    };
+    let outcomes = neuron::nintendo::pair_wiimote_headless(mode)?;
+    let rows: Vec<PairWiimoteRow> = outcomes
+        .into_iter()
+        .map(|o| PairWiimoteRow {
+            device_name: o.device_name,
+            mac: format!(
+                "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                o.device_mac_msb[0],
+                o.device_mac_msb[1],
+                o.device_mac_msb[2],
+                o.device_mac_msb[3],
+                o.device_mac_msb[4],
+                o.device_mac_msb[5],
+            ),
+            bonded: o.bonded,
+            hid_service_enabled: o.hid_service_enabled,
+        })
+        .collect();
+    out::emit(&rows, || {
+        if rows.is_empty() {
+            println!("No discoverable Nintendo Wii/Wii U controllers found. Press the red Sync button and retry.");
+            return;
+        }
+        for r in &rows {
+            println!(
+                "{} ({}) bonded={} hid_service={}",
+                r.device_name, r.mac, r.bonded, r.hid_service_enabled
+            );
+        }
+    })?;
+    let failed = rows.iter().filter(|r| !r.bonded || !r.hid_service_enabled).count();
+    if failed > 0 {
+        anyhow::bail!("{failed} of {} discovered Nintendo controller(s) failed to complete pairing or HID service activation", rows.len());
+    }
+    Ok(())
+}
+
+fn parse_mac_hex(input: &str) -> Result<[u8; 6]> {
+    let sep = if input.contains(':') && !input.contains('-') {
+        ':'
+    } else if input.contains('-') && !input.contains(':') {
+        '-'
+    } else {
+        anyhow::bail!("expected 6-byte MAC address (AA:BB:CC:DD:EE:FF or AA-BB-CC-DD-EE-FF), got '{input}'");
+    };
+    let parts: Vec<&str> = input.split(sep).collect();
+    if parts.len() != 6 {
+        anyhow::bail!("expected 6-byte MAC address (AA:BB:CC:DD:EE:FF), got '{input}'");
+    }
+    let mut mac = [0u8; 6];
+    for (slot, part) in mac.iter_mut().zip(parts) {
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            anyhow::bail!("invalid 2-digit hex octet '{part}' in MAC '{input}'");
+        }
+        *slot = u8::from_str_radix(part, 16)
+            .map_err(|_| anyhow::anyhow!("invalid hex octet '{part}' in MAC '{input}'"))?;
+    }
+    Ok(mac)
+}
+
+#[derive(Serialize)]
+struct PairDs3Result {
+    path: String,
+    host_mac: String,
+    report_id: &'static str,
+    status: &'static str,
+}
+
+fn run_pair_ds3(host_mac: &str) -> Result<()> {
+    let mac = parse_mac_hex(host_mac)?;
+    let devices = transport::enumerate()?;
+    let mut matches: Vec<_> = devices
+        .iter()
+        .filter(|d| neuron::retro_adapters::is_known_dualshock3(d.vid, d.pid))
+        .collect();
+    if matches.is_empty() {
+        anyhow::bail!("no USB-connected DualShock 3 (0x054C:0x0268) found");
+    }
+    // Prefer interfaces that actually expose HID Feature reports (`0xF5`), and reject
+    // ambiguous multi-controller setups rather than silently writing to the wrong controller.
+    let with_feature: Vec<_> = matches.iter().copied().filter(|d| d.feature_len > 0).collect();
+    if !with_feature.is_empty() {
+        matches = with_feature;
+    }
+    if matches.len() > 1 {
+        anyhow::bail!(
+            "found {} USB-connected DualShock 3 interfaces; disconnect extra controllers so only one is attached during pairing",
+            matches.len()
+        );
+    }
+    let ds3 = matches[0];
+    let dev = transport::open_path(&ds3.path)?;
+    let backend = neuron::retro_adapters::DualShock3Backend::new(dev.into());
+    backend.pair_to_host_bt_mac(mac)?;
+    let res = PairDs3Result {
+        path: format!("{:?}", ds3.path),
+        host_mac: host_mac.to_ascii_uppercase(),
+        report_id: "0xF5",
+        status: "written",
+    };
+    out::emit(&res, || {
+        println!(
+            "Wrote Bluetooth host MAC {} to DualShock 3 ({}) via Feature Report 0xF5.",
+            res.host_mac, res.path
+        );
     })
 }

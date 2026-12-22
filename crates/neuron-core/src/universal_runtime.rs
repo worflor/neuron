@@ -71,6 +71,9 @@ impl AsyncElgatoSink {
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
                         if guard.stop {
+                            if let Some(rgb) = guard.pending_rgb.take() {
+                                break rgb;
+                            }
                             return;
                         }
                         if let Some(until) = backoff_until {
@@ -241,7 +244,7 @@ impl DeskLightingSink {
         let mut scratch_rgb = Vec::new();
         let mut controlled = false;
         let policy = crate::ambient_workplace::active_workplace_policy_arc();
-        self.push_resampled_cached(pixels, &mut scratch_rgb, &mut controlled, &policy)
+        self.push_resampled_cached(pixels, &mut scratch_rgb, &mut controlled, &policy, false)
     }
 
     fn push_resampled_cached(
@@ -250,8 +253,9 @@ impl DeskLightingSink {
         scratch_rgb: &mut Vec<Rgb>,
         razer_controlled: &mut bool,
         policy: &crate::ambient_workplace::WorkplacePolicy,
+        is_explicit_blackout: bool,
     ) -> Result<()> {
-        if !policy.allow_lighting {
+        if !is_explicit_blackout && !policy.allow_lighting {
             anyhow::bail!("workplace policy denied lighting sink '{}'", self.label());
         }
         let usb_vid = match self {
@@ -266,7 +270,12 @@ impl DeskLightingSink {
             _ => None,
         };
         if let Some(vid) = usb_vid {
-            if let Err(denial) = policy.enforce_lighting(vid) {
+            let check = if is_explicit_blackout {
+                policy.enforce_vid(vid)
+            } else {
+                policy.enforce_lighting(vid)
+            };
+            if let Err(denial) = check {
                 anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
             }
         }
@@ -329,11 +338,11 @@ impl DeskLightingSink {
             }
             Self::Lifx { backend, socket } => {
                 let rgb = mean_rgb(pixels);
-                backend.send_rgb(socket, rgb, 0)
+                backend.send_rgb_with_policy(socket, rgb, 0, policy)
             }
             Self::Govee { backend, socket } => {
                 let rgb = mean_rgb(pixels);
-                backend.send_rgb(socket, rgb)
+                backend.send_rgb_with_policy(socket, rgb, policy)
             }
             Self::NzxtHue2(nzxt) => nzxt.push_rgb_frame_with_policy(pixels, policy),
         }
@@ -344,6 +353,15 @@ impl DeskLightingSink {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PaintReport {
     pub succeeded: usize,
+    pub failed: Vec<(String, String)>,
+}
+
+/// Summary of a bounded sleep/lock/shutdown blackout pass across attached sinks.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BlackoutReport {
+    pub confirmed: usize,
+    pub preserved: usize,
+    pub skipped_budget: Vec<String>,
     pub failed: Vec<(String, String)>,
 }
 
@@ -511,6 +529,7 @@ impl UniversalRuntime {
                 &mut self.scratch_rgb,
                 &mut cached.razer_controlled,
                 &policy,
+                false,
             ) {
                 Ok(()) => {
                     cached.consecutive_failures = 0;
@@ -525,6 +544,80 @@ impl UniversalRuntime {
                     let backoff_ms = 250u64 << shift;
                     cached.backoff_until =
                         Some(frame_now + std::time::Duration::from_millis(backoff_ms));
+                    report.failed.push((sink.label().to_string(), e.to_string()));
+                }
+            }
+        }
+        report
+    }
+
+    /// Immediately blank attached lighting sinks to `[0, 0, 0]` within a default `500 ms` total
+    /// shutdown/suspend budget (delegates to [`Self::blackout_all_sinks_with_budget`]).
+    pub fn blackout_all_sinks(&mut self) -> PaintReport {
+        let b = self.blackout_all_sinks_with_budget(
+            std::time::Duration::from_millis(500),
+            false,
+        );
+        PaintReport {
+            succeeded: b.confirmed,
+            failed: b.failed,
+        }
+    }
+
+    /// Blank attached lighting sinks to `[0, 0, 0]` for OS sleep, lock-screen, or shutdown hooks
+    /// with a strict total wall-clock `budget` so an unreachable network light never stalls suspend.
+    ///
+    /// When `preserve_safety_beacons` is `true`, dedicated `StatusBeacon` sinks (e.g. mic-mute or
+    /// on-air safety indicators) are left intact instead of being blacked out.
+    /// Clears cached resample/backoff/accessibility state so resume repaints cleanly.
+    pub fn blackout_all_sinks_with_budget(
+        &mut self,
+        budget: std::time::Duration,
+        preserve_safety_beacons: bool,
+    ) -> BlackoutReport {
+        let mut report = BlackoutReport::default();
+        let policy = crate::ambient_workplace::active_workplace_policy_arc();
+        if self.sink_cache.len() < self.sinks.len() {
+            self.sink_cache.resize_with(self.sinks.len(), || None);
+        }
+        let start = std::time::Instant::now();
+        for (sink, slot) in self.sinks.iter_mut().zip(self.sink_cache.iter_mut()) {
+            if preserve_safety_beacons && matches!(sink, DeskLightingSink::StatusBeacon(_)) {
+                report.preserved += 1;
+                continue;
+            }
+            if start.elapsed() >= budget {
+                report.skipped_budget.push(sink.label().to_string());
+                continue;
+            }
+            let count = match sink.geometry_ref().as_ref() {
+                ZoneGeometry::Single => 1,
+                ZoneGeometry::Linear { count } => usize::from(*count).max(1),
+                ZoneGeometry::Matrix { rows, cols } => {
+                    (usize::from(*rows) * usize::from(*cols)).max(1)
+                }
+                ZoneGeometry::Spatial3D { positions_um, .. } => positions_um.len().max(1),
+            };
+            self.scratch_pixels.clear();
+            self.scratch_pixels.resize(count, [0, 0, 0]);
+            let razer_controlled = slot.as_ref().is_some_and(|c| c.razer_controlled);
+            let mut rc = razer_controlled;
+            match sink.push_resampled_cached(
+                &self.scratch_pixels,
+                &mut self.scratch_rgb,
+                &mut rc,
+                &policy,
+                true,
+            ) {
+                Ok(()) => {
+                    // Invalidate cached state only after confirmed blackout so resume repaints cleanly.
+                    *slot = None;
+                    report.confirmed += 1;
+                }
+                Err(e) => {
+                    if let Some(cached) = slot.as_mut() {
+                        cached.razer_controlled = rc;
+                    }
                     report.failed.push((sink.label().to_string(), e.to_string()));
                 }
             }
@@ -596,6 +689,14 @@ mod tests {
         // Verify Launchpad X received 64-pad SysEx frame
         let lp_pkts = lp_captured.lock().map(|g| g.len()).unwrap_or(0);
         assert_eq!(lp_pkts, 1);
+
+        // Sleep/lock blackout must zero every attached sink cleanly
+        let b_rep = rt.blackout_all_sinks();
+        assert_eq!(b_rep.succeeded, 3);
+        assert!(b_rep.failed.is_empty());
+        let (n3, _) = wled_rx.recv_from(&mut buf)?;
+        assert_eq!(n3, 10 + 12);
+        assert_eq!(&buf[10..22], &[0u8; 12]);
         Ok(())
     }
 }

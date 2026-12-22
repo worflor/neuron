@@ -766,7 +766,7 @@ impl Dialect for HidppDialect {
                     if charging_error {
                         bail!("HID++ battery charging error flags {flags:#04x} for feature {feature_idx:#06x}");
                     }
-                    if !((3300..=4500).contains(&mv)
+                    if !((2500..=4500).contains(&mv)
                         || (mv > 0 && ((full && mv >= 3000) || (critical && mv >= 2500))))
                     {
                         bail!("HID++ battery voltage {mv} mV out of range for feature {feature_idx:#06x}");
@@ -1522,8 +1522,8 @@ pub struct BatteryReading {
 pub fn read_battery(t: &dyn Transport, index: u8, table: &FeatureTable) -> Option<BatteryReading> {
     if let Some(fidx) = table.index_of(FEATURE_UNIFIED_BATTERY) {
         let rep = call(t, index, fidx, FN_UNIFIED_GET_STATUS, &[]).ok()?;
-        // UnifiedBattery status (byte 6): 0=discharging, 1..=4=charging/full/slow, >=5=error
-        if rep[6] > 4 {
+        // UnifiedBattery status (byte 6): 0=discharging, 1..=3=charging/slow/full, >=4=error
+        if rep[6] > 3 {
             return None;
         }
         let pct = if (1..=100).contains(&rep[4]) {
@@ -1540,7 +1540,7 @@ pub fn read_battery(t: &dyn Transport, index: u8, table: &FeatureTable) -> Optio
         } else {
             return None;
         };
-        let charging = matches!(rep[6], 1..=4);
+        let charging = matches!(rep[6], 1..=3);
         return Some(BatteryReading {
             percent: pct,
             charging,
@@ -1565,7 +1565,7 @@ pub fn read_battery(t: &dyn Transport, index: u8, table: &FeatureTable) -> Optio
         let mv = be16(rep[4], rep[5]);
         let flags = rep[6];
         let charging_error = (flags & 0x80) != 0 && (flags & 0x07) == 7;
-        if charging_error || !(3300..=4500).contains(&mv) {
+        if charging_error || !(2500..=4500).contains(&mv) {
             return None;
         }
         // voltage_percent already returns 0..=100 (never double-scale by 100/255).
@@ -1602,7 +1602,7 @@ pub fn read_dpi(
         let def_x = be16(rep[7], rep[8]);
         let y = be16(rep[9], rep[10]);
         let def_y = be16(rep[11], rep[12]);
-        if x == 0 {
+        if matches!(x, 0 | u16::MAX) || y == u16::MAX {
             return None;
         }
         let y = if y == 0 { x } else { y };
@@ -1617,7 +1617,7 @@ pub fn read_dpi(
         let rep = call(t, index, fidx, FN_GET_SENSOR_DPI, &[sensor]).ok()?;
         let dpi = be16(rep[5], rep[6]);
         let def = be16(rep[7], rep[8]);
-        if dpi == 0 {
+        if matches!(dpi, 0 | u16::MAX) {
             return None;
         }
         return Some(DpiReading {
@@ -2342,11 +2342,14 @@ impl OwnedHidppBackend {
     /// Switch Easy-Switch host (`0x1814` `ChangeHost`) after failing closed on missing `0x1815`
     /// host metadata, out-of-range host index, or unpaired target slot (prevents user lockout).
     pub fn change_host_checked(&self, host: u8) -> Result<()> {
+        if !self.features.supports(FEATURE_HOSTS_INFO) {
+            anyhow::bail!("refusing Easy-Switch change_host({host}): device does not expose 0x1815 HostsInfo");
+        }
         let Some((_, slots)) = self.read_hosts_info() else {
             anyhow::bail!("refusing Easy-Switch change_host({host}): device did not report 0x1815 HostsInfo");
         };
-        let Some(slot) = slots.get(usize::from(host)) else {
-            anyhow::bail!("host index {host} out of range (device has {} hosts)", slots.len());
+        let Some(slot) = slots.iter().find(|s| s.index == host) else {
+            anyhow::bail!("host index {host} not present in 0x1815 HostsInfo");
         };
         if !slot.paired {
             anyhow::bail!("refusing Easy-Switch change_host({host}): target host slot is not paired");

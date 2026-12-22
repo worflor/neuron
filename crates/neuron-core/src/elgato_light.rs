@@ -156,15 +156,22 @@ fn http_request(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) 
     };
     stream.write_all(req.as_bytes())?;
 
-    let deadline = std::time::Instant::now() + HTTP_TIMEOUT;
+    let start = std::time::Instant::now();
+    let deadline = start + HTTP_TIMEOUT;
+    let mut last_timeout_update = start;
     let mut raw = Vec::with_capacity(512);
-    let mut header_end = None;
+    let mut expected_total: Option<usize> = None;
+    let mut headers_parsed = false;
     let mut chunk = [0u8; 512];
     while raw.len() < MAX_HTTP_RESPONSE_BYTES {
-        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+        let now = std::time::Instant::now();
+        let Some(remaining) = deadline.checked_duration_since(now) else {
             bail!("Elgato HTTP response exceeded total wall-clock deadline from {addr}");
         };
-        let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
+        if now.saturating_duration_since(last_timeout_update) >= Duration::from_millis(15) {
+            let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
+            last_timeout_update = now;
+        }
         let n = match stream.read(&mut chunk) {
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -175,35 +182,38 @@ fn http_request(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) 
         }
         let take_n = n.min(MAX_HTTP_RESPONSE_BYTES - raw.len());
         raw.extend_from_slice(&chunk[..take_n]);
-        if header_end.is_none() {
+        if !headers_parsed {
             if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                header_end = Some(pos + 4);
+                let he = pos + 4;
+                headers_parsed = true;
+                let head_str = String::from_utf8_lossy(&raw[..he]);
+                for line in head_str.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let key = k.trim();
+                        if key.eq_ignore_ascii_case("transfer-encoding")
+                            && v.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked"))
+                        {
+                            bail!("unsupported Transfer-Encoding: chunked from Elgato light at {addr}");
+                        }
+                        if key.eq_ignore_ascii_case("content-length") {
+                            if let Ok(cl) = v.trim().parse::<usize>() {
+                                let Some(total) = he.checked_add(cl) else {
+                                    bail!("Elgato HTTP Content-Length overflow from {addr}");
+                                };
+                                if total > MAX_HTTP_RESPONSE_BYTES {
+                                    bail!("Elgato HTTP response exceeds limit ({total} > {MAX_HTTP_RESPONSE_BYTES})");
+                                }
+                                expected_total = Some(total);
+                            }
+                        }
+                    }
+                }
             }
         }
-        if let Some(he) = header_end {
-            let head_str = String::from_utf8_lossy(&raw[..he]);
-            if head_str.lines().any(|l| {
-                l.split_once(':').is_some_and(|(k, v)| {
-                    k.trim().eq_ignore_ascii_case("transfer-encoding")
-                        && v.to_ascii_lowercase().contains("chunked")
-                })
-            }) {
-                bail!("unsupported Transfer-Encoding: chunked from Elgato light at {addr}");
-            }
-            if let Some(cl) = head_str.lines().find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
-            }) {
-                let Some(total) = he.checked_add(cl) else {
-                    bail!("Elgato HTTP Content-Length overflow from {addr}");
-                };
-                if total > MAX_HTTP_RESPONSE_BYTES {
-                    bail!("Elgato HTTP response exceeds limit ({total} > {MAX_HTTP_RESPONSE_BYTES})");
-                }
-                if raw.len() >= total {
-                    raw.truncate(total);
-                    break;
-                }
+        if let Some(total) = expected_total {
+            if raw.len() >= total {
+                raw.truncate(total);
+                break;
             }
         }
     }
@@ -251,6 +261,9 @@ impl ElgatoLightBackend {
     }
 
     pub fn put_light(&self, state: ElgatoLightState) -> Result<ElgatoLightsPayload> {
+        if !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting {
+            anyhow::bail!("workplace policy denied Elgato lighting write");
+        }
         let payload = ElgatoLightsPayload {
             number_of_lights: 1,
             lights: vec![state],
@@ -288,6 +301,9 @@ impl ElgatoLightBackend {
 
     /// Blink/flash the light for physical identification (`POST /elgato/identify`).
     pub fn identify(&self) -> Result<()> {
+        if !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting {
+            anyhow::bail!("workplace policy denied Elgato lighting identify");
+        }
         let (status, _) = http_request(self.addr, "POST", "/elgato/identify", None)?;
         ensure!(status == 200, "Elgato POST /elgato/identify returned HTTP {status}");
         Ok(())

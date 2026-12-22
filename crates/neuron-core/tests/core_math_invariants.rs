@@ -1,0 +1,971 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+//! Property-based mathematical, algebraic, and state-machine invariant tests for the
+//! Universal Capability Spine core modules (`hid_schema`, `zone_resample`, `hall_effect`,
+//! `fringe_hid`, `ble_hid`, `router`, and `universal_runtime`).
+
+use neuron::ambient_workplace::{
+    expire_stale_signals, parse_workplace_policy_toml, set_session_workplace_policy,
+    AccessibilityPrefs, MicMuteState, SignalFreshnessPolicy, SignalTimestampsMs, VidPolicy,
+    WorkplacePolicy, WorkplaceSignals,
+};
+use neuron::hid_digitizer::DigitizerFieldMap;
+use neuron::hid_pos_scanner::PosScanAssembler;
+use neuron::midi::MidiStreamParser;
+use neuron::open_desk::{
+    circadian_kelvin_and_brightness, circadian_target_with_prefs, is_saturated_red_flash,
+    AccessibilityLightingGuard, FlashRateLimiter,
+};
+use neuron::osc::{decode_osc_packet, encode_osc_message, OscArg};
+use neuron::ble_hid::{extract_windows_bt_mac, PhysicalUnitResolver, TransportLink, TransportLinkKind};
+use neuron::engine::Engine;
+use neuron::facet::{BatteryInfo, SwitchTuning, ZoneGeometry};
+use neuron::fringe_hid::{
+    AmbientBand, HidSensorConfig, HidSensorEdge, HidSensorReading, HidSensorTracker,
+};
+use neuron::hall_effect::{AnalogKeySample, AnalogSwitchTracker};
+use neuron::router::{CandidateEndpoint, UniversalDeviceRouter, UniversalSession};
+use neuron::transport::hid_schema::{
+    BitField, CompiledReportMap, HidEvent, HidStateTracker, ReportKind,
+};
+use neuron::universal_runtime::{DeskLightingSink, UniversalRuntime};
+use neuron::wled::{WledBackend, WledProtocol};
+use neuron::zone_resample::ResamplePlan;
+use proptest::prelude::*;
+use std::net::UdpSocket;
+use std::time::Duration;
+
+#[allow(clippy::too_many_arguments)]
+fn make_candidate(
+    kind: TransportLinkKind,
+    vid: u16,
+    pid: u16,
+    serial: Option<&str>,
+    bt_mac: Option<&str>,
+    os_unit_key: &str,
+    usage_page: u16,
+    usage: u16,
+    feature_len: u16,
+    os_battery: Option<u8>,
+) -> CandidateEndpoint {
+    CandidateEndpoint {
+        link: TransportLink {
+            kind,
+            vid,
+            pid,
+            serial: serial.map(str::to_string),
+            bt_mac: bt_mac.map(str::to_string),
+            pnp_id: None,
+            os_unit_key: os_unit_key.to_string(),
+            os_battery: os_battery.map(|percent| BatteryInfo {
+                percent,
+                charging: false,
+                voltage_mv: None,
+                source: "os-sysfs",
+            }),
+        },
+        name: Some(format!("dev-{os_unit_key}")),
+        usage_page,
+        usage,
+        feature_len,
+        output_len: 0,
+        input_len: 64,
+        report_map: None,
+        hid_meta: None,
+    }
+}
+
+struct SessionPolicyResetGuard;
+impl Drop for SessionPolicyResetGuard {
+    fn drop(&mut self) {
+        set_session_workplace_policy(WorkplacePolicy::default());
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// Arbitrary hostile HID descriptors never panic `CompiledReportMap::from_descriptor`, and
+    /// every compiled field produces finite normalized/physical values across the full `i32` domain.
+    #[test]
+    fn hid_schema_arbitrary_descriptors_never_panic_and_stay_finite(
+        raw_desc in prop::collection::vec(any::<u8>(), 0..=256),
+        sample_val in any::<i32>(),
+    ) {
+        let map = CompiledReportMap::from_descriptor(&raw_desc);
+        for field in map.iter_input_fields() {
+            prop_assert!(field.bit_size <= 32);
+            let norm = field.normalize(sample_val);
+            prop_assert!(norm.is_finite());
+            prop_assert!((-1.0..=1.0).contains(&norm));
+            if let Some(phys) = field.to_physical(sample_val) {
+                prop_assert!(phys.is_finite());
+            }
+        }
+    }
+
+    /// `BitField::normalize` and `to_physical` handle extreme `i64::MIN..=i64::MAX` bounds
+    /// without signed-subtraction overflow.
+    #[test]
+    fn hid_schema_bitfield_full_i64_span_is_overflow_free(
+        raw in any::<i32>(),
+    ) {
+        let f = BitField {
+            report_id: 0,
+            kind: ReportKind::Input,
+            usage_page: 0x01,
+            usage: 0x30,
+            bit_offset: 0,
+            bit_size: 32,
+            logical_min: i64::MIN,
+            logical_max: i64::MAX,
+            physical_min: i64::MIN,
+            physical_max: i64::MAX,
+            unit_exponent: 0,
+            unit: 0,
+            constant: false,
+            variable: true,
+            relative: false,
+            null_state: false,
+            signed: true,
+            collection_type: 0x01,
+            top_usage: (0x01, 0x05),
+            parent_usage: (0x01, 0x05),
+        };
+        let n = f.normalize(raw);
+        prop_assert!(n.is_finite());
+        prop_assert!((-1.0..=1.0).contains(&n));
+        if let Some(p) = f.to_physical(raw) {
+            prop_assert!(p.is_finite());
+        }
+    }
+
+    /// Q8 `ResamplePlan` strictly conserves constant color fields (`f(c, ..., c) == c`) with
+    /// zero LSB drift across `Single`, `Linear`, `Matrix`, and `Spatial3D` geometries.
+    #[test]
+    fn zone_resample_conserves_constant_fields_exactly(
+        src_rows in 1usize..=8,
+        src_cols in 1usize..=16,
+        dst_rows in 1u16..=6,
+        dst_cols in 1u16..=12,
+        r in any::<u8>(),
+        g in any::<u8>(),
+        b in any::<u8>(),
+    ) {
+        let color = [r, g, b];
+        let src = vec![color; src_rows * src_cols];
+        let mut out = Vec::new();
+
+        for geom in [
+            ZoneGeometry::Single,
+            ZoneGeometry::Linear { count: dst_cols },
+            ZoneGeometry::Matrix { rows: dst_rows, cols: dst_cols },
+            ZoneGeometry::Spatial3D {
+                bounds_um: (1_000_000, 1_000_000, 1_000),
+                positions_um: vec![(0, 0, 0), (500_000, 500_000, 0), (1_000_000, 1_000_000, 0)],
+            },
+        ] {
+            let plan = ResamplePlan::compile(src_rows, src_cols, &geom);
+            plan.apply(&src, &mut out);
+            prop_assert!(!out.is_empty());
+            for px in &out {
+                prop_assert_eq!(*px, color);
+            }
+        }
+    }
+
+    /// Once Rapid Trigger releases a key (`ReleasedRtArmed`), monotonically lifting the key
+    /// further toward rest must NEVER emit a spurious re-press, even while `travel_um >= act_um`.
+    #[test]
+    fn rapid_trigger_monotonic_lift_never_spurious_represses(
+        act_um in 400u16..=2800,
+        rtp in 100u16..=600,
+        rtr in 100u16..=600,
+        steps in prop::collection::vec(1u16..=300, 3..=25),
+    ) {
+        let tuning = SwitchTuning {
+            actuation_um: Some(act_um),
+            rapid_trigger_press_um: Some(rtp),
+            rapid_trigger_release_um: Some(rtr),
+            socd: None,
+        };
+        let mut tracker = AnalogSwitchTracker::new(tuning);
+
+        // Press all the way to bottom-out (travel = 1.0 -> 4000 um).
+        let pressed = tracker.update(&[AnalogKeySample {
+            scancode: 0x04,
+            matrix_pos: None,
+            travel: 1.0,
+            firmware_actuated: None,
+        }]);
+        prop_assert_eq!(pressed.len(), 1);
+        prop_assert!(pressed[0].pressed);
+
+        // Lift monotonically by `steps`, tracking when RT release fires.
+        let mut travel_um: u16 = 4000;
+        let mut released_once = false;
+        for delta in steps {
+            travel_um = travel_um.saturating_sub(delta);
+            let edges = tracker.update(&[AnalogKeySample {
+                scancode: 0x04,
+                matrix_pos: None,
+                travel: f32::from(travel_um) / 4000.0,
+                firmware_actuated: None,
+            }]);
+            if released_once {
+                let any_press = edges.iter().any(|e| e.pressed);
+                prop_assert!(
+                    !any_press,
+                    "spurious re-press at travel_um={} (act_um={}, rtp={}, rtr={})",
+                    travel_um,
+                    act_um,
+                    rtp,
+                    rtr
+                );
+            } else if edges.iter().any(|e| !e.pressed) {
+                released_once = true;
+            }
+        }
+    }
+
+    /// `UniversalDeviceRouter::route` is strictly permutation-invariant over candidate order:
+    /// canonical keys, active links, fallback OS batteries, hints, and sibling ordering are
+    /// identical for any permutation of the input slice.
+    #[test]
+    fn router_is_permutation_invariant(
+        seed in any::<u64>(),
+    ) {
+        let base = vec![
+            make_candidate(
+                TransportLinkKind::WiredUsb,
+                0x1532,
+                0x02A0,
+                Some("UNIT-ALPHA"),
+                None,
+                "usb-if0",
+                0x0001,
+                0x0006,
+                0,
+                Some(88),
+            ),
+            make_candidate(
+                TransportLinkKind::WiredUsb,
+                0x1532,
+                0x02A0,
+                Some("UNIT-ALPHA"),
+                None,
+                "usb-if1",
+                0xFF00,
+                0x0001,
+                91,
+                None,
+            ),
+            make_candidate(
+                TransportLinkKind::WiredUsb,
+                0x1532,
+                0x02A0,
+                Some("UNIT-ALPHA"),
+                None,
+                "usb-if2",
+                0xFF01,
+                0x0002,
+                64,
+                Some(72),
+            ),
+            make_candidate(
+                TransportLinkKind::Bluetooth,
+                0x1532,
+                0x02A0,
+                Some("unit-alpha"),
+                Some("AA:BB:CC:DD:EE:FF"),
+                "bt-0",
+                0xFF00,
+                0x0001,
+                64,
+                Some(65),
+            ),
+            make_candidate(
+                TransportLinkKind::WiredUsb,
+                0x046D,
+                0xC548,
+                Some("UNIT-ALPHA"), // Same serial on a different vendor!
+                None,
+                "logi-if0",
+                0xFF00,
+                0x0001,
+                20,
+                None,
+            ),
+        ];
+
+        // Deterministic Fisher-Yates shuffle driven by `seed`.
+        let mut perm = base.clone();
+        let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        for i in (1..perm.len()).rev() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let j = (state as usize) % (i + 1);
+            perm.swap(i, j);
+        }
+
+        let r1 = UniversalDeviceRouter::route(&base, |_, _| None);
+        let r2 = UniversalDeviceRouter::route(&perm, |_, _| None);
+
+        prop_assert_eq!(r1.len(), r2.len());
+        // Cross-vendor serial collision MUST stay 2 separate devices!
+        prop_assert_eq!(r1.len(), 2);
+
+        for (d1, d2) in r1.iter().zip(r2.iter()) {
+            prop_assert_eq!(&d1.unit.canonical_key, &d2.unit.canonical_key);
+            prop_assert_eq!(&d1.unit.active_link.os_unit_key, &d2.unit.active_link.os_unit_key);
+            prop_assert_eq!(d1.unit.active_link.os_battery, d2.unit.active_link.os_battery);
+            prop_assert_eq!(&d1.hints, &d2.hints);
+            let s1: Vec<&str> = d1
+                .sibling_endpoints
+                .iter()
+                .map(|c| c.link.os_unit_key.as_str())
+                .collect();
+            let s2: Vec<&str> = d2
+                .sibling_endpoints
+                .iter()
+                .map(|c| c.link.os_unit_key.as_str())
+                .collect();
+            prop_assert_eq!(s1, s2);
+        }
+    }
+}
+
+#[test]
+fn hid_schema_deep_collection_nesting_preserves_enclosing_metadata() {
+    // Build a descriptor with 40 nested collections (exceeding MAX_COLLECTION_DEPTH = 32),
+    // then pop back to the outer Application collection (Usage Page 0x01, Usage 0x06) and emit a field.
+    let mut desc = vec![
+        0x05, 0x01, // Usage Page (Generic Desktop)
+        0x09, 0x06, // Usage (Keyboard)
+        0xA1, 0x01, // Collection (Application) — depth 1
+    ];
+    for _ in 0..38 {
+        desc.extend_from_slice(&[0x05, 0x09, 0x09, 0x01, 0xA1, 0x00]); // Nested Physical
+    }
+    desc.extend(std::iter::repeat_n(0xC0, 38)); // End Collection
+    // Now back at depth 1 (Application: Generic Desktop / Keyboard).
+    desc.extend_from_slice(&[
+        0x05, 0x07, // Usage Page (Keyboard)
+        0x19, 0x04, // Usage Minimum (A)
+        0x29, 0x04, // Usage Maximum (A)
+        0x15, 0x00, // Logical Minimum (0)
+        0x25, 0x01, // Logical Maximum (1)
+        0x75, 0x01, // Report Size (1)
+        0x95, 0x01, // Report Count (1)
+        0x81, 0x02, // Input (Data, Var, Abs)
+        0xC0, // End Collection (Application)
+    ]);
+
+    let map = CompiledReportMap::from_descriptor(&desc);
+    let fields = map.input_fields_for(0);
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].top_usage, (0x01, 0x06));
+    assert_eq!(fields[0].parent_usage, (0x01, 0x06));
+}
+
+#[test]
+fn hid_state_tracker_truncated_array_and_drain_releases_are_sound() {
+    // 1 variable button + 2-slot keyboard array (3 bytes total).
+    let desc: &[u8] = &[
+        0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, //
+        0x05, 0x09, 0x19, 0x01, 0x29, 0x01, 0x15, 0x00, 0x25, 0x01, 0x75, 0x08, 0x95, 0x01, 0x81,
+        0x02, // 1-byte variable button (page 0x09, usage 1)
+        0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x15, 0x00, 0x25, 0x65, 0x75, 0x08, 0x95, 0x02, 0x81,
+        0x00, // 2-byte array (page 0x07)
+        0xC0,
+    ];
+    let map = CompiledReportMap::from_descriptor(desc);
+    let mut tracker = HidStateTracker::new();
+
+    // Full report: button 1 pressed, keys 0x04 and 0x05 pressed.
+    let ev1 = tracker.process_report(&map, &[0x01, 0x04, 0x05]);
+    assert!(ev1.contains(&HidEvent::Button {
+        page: 0x09,
+        usage: 1,
+        pressed: true
+    }));
+    assert!(ev1.contains(&HidEvent::Button {
+        page: 0x07,
+        usage: 0x04,
+        pressed: true
+    }));
+    assert!(ev1.contains(&HidEvent::Button {
+        page: 0x07,
+        usage: 0x05,
+        pressed: true
+    }));
+
+    // Truncated report missing the 2nd array byte: MUST NOT release key 0x05!
+    let ev2 = tracker.process_report(&map, &[0x01, 0x04]);
+    assert!(
+        !ev2.contains(&HidEvent::Button {
+            page: 0x07,
+            usage: 0x05,
+            pressed: false
+        }),
+        "truncated report spuriously released held array key: {ev2:?}"
+    );
+
+    // Disconnect drain_releases MUST release button 1 and both keys 0x04 & 0x05.
+    let mut releases = Vec::new();
+    tracker.drain_releases(&map, &mut releases);
+    assert!(releases.contains(&HidEvent::Button {
+        page: 0x09,
+        usage: 1,
+        pressed: false
+    }));
+    assert!(releases.contains(&HidEvent::Button {
+        page: 0x07,
+        usage: 0x04,
+        pressed: false
+    }));
+    assert!(releases.contains(&HidEvent::Button {
+        page: 0x07,
+        usage: 0x05,
+        pressed: false
+    }));
+
+    // Second drain_releases is idempotent (emits nothing).
+    let mut second = Vec::new();
+    tracker.drain_releases(&map, &mut second);
+    assert!(second.is_empty());
+}
+
+#[test]
+fn zone_resample_extreme_dimensions_never_overflow_or_panic() {
+    for (rows, cols) in [
+        (0usize, 10usize),
+        (10, 0),
+        (16_777_217, 1),
+        (1, 16_777_217),
+        (65_536, 65_537),
+        (usize::MAX, 2),
+    ] {
+        let plan = ResamplePlan::compile(rows, cols, &ZoneGeometry::Matrix { rows: 2, cols: 2 });
+        let mut out = Vec::new();
+        plan.apply(&[], &mut out);
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
+fn hid_sensor_constant_zero_lux_with_zero_threshold_is_stable() {
+    let mut tracker = HidSensorTracker::new(HidSensorConfig {
+        dark_lux: 0.0,
+        bright_lux: 100.0,
+        hysteresis_lux: 0.0,
+    });
+    assert_eq!(
+        tracker.update(HidSensorReading::IlluminanceLux(0.0)),
+        Some(HidSensorEdge::AmbientBand(AmbientBand::Dark))
+    );
+    // Repeated 0.0 lux samples must never oscillate or emit duplicate edges.
+    for _ in 0..10 {
+        assert_eq!(tracker.update(HidSensorReading::IlluminanceLux(0.0)), None);
+    }
+}
+
+#[test]
+fn cross_vendor_serial_collision_stays_separated_in_resolver() {
+    let links = vec![
+        TransportLink {
+            kind: TransportLinkKind::WiredUsb,
+            vid: 0x1532,
+            pid: 0x0084,
+            serial: Some("0001".into()),
+            bt_mac: None,
+            pnp_id: None,
+            os_unit_key: "razer-0".into(),
+            os_battery: None,
+        },
+        TransportLink {
+            kind: TransportLinkKind::WiredUsb,
+            vid: 0x046D,
+            pid: 0xC548,
+            serial: Some("0001".into()),
+            bt_mac: None,
+            pnp_id: None,
+            os_unit_key: "logi-0".into(),
+            os_battery: None,
+        },
+    ];
+    let units = PhysicalUnitResolver::resolve(&links);
+    assert_eq!(units.len(), 2);
+    let keys: Vec<&str> = units.iter().map(|u| u.canonical_key.as_str()).collect();
+    assert_eq!(keys, vec!["serial:046d:0001", "serial:1532:0001"]);
+}
+
+#[test]
+fn explicit_blackout_succeeds_even_when_workplace_policy_revokes_lighting() {
+    let rx = UdpSocket::bind("127.0.0.1:0").expect("bind loopback receiver");
+    rx.set_read_timeout(Some(Duration::from_millis(250)))
+        .expect("set read timeout");
+    let addr = rx.local_addr().expect("local addr");
+    let tx = UdpSocket::bind("127.0.0.1:0").expect("bind loopback sender");
+    let backend = WledBackend::new(
+        "test-wled",
+        addr,
+        ZoneGeometry::Linear { count: 3 },
+        WledProtocol::Drgb { timeout_secs: 2 },
+    );
+
+    let mut runtime = UniversalRuntime::new(Engine::new(Vec::new()));
+    runtime.add_sink(DeskLightingSink::Wled {
+        backend,
+        socket: tx,
+    });
+
+    // Revoke lighting policy: normal pushes MUST fail, but explicit blackout MUST still send [0,0,0].
+    let _guard = SessionPolicyResetGuard;
+    let denied_policy = WorkplacePolicy {
+        allow_lighting: false,
+        ..WorkplacePolicy::default()
+    };
+    set_session_workplace_policy(denied_policy);
+
+    let report = runtime.blackout_all_sinks_with_budget(Duration::from_secs(1), false);
+    assert_eq!(report.confirmed, 1);
+    assert!(report.failed.is_empty());
+
+    let mut buf = [0u8; 64];
+    let n = rx.recv(&mut buf).expect("receive DRGB blackout frame");
+    // DRGB header is [0x02, timeout], followed by 3 * [0, 0, 0].
+    assert_eq!(n, 2 + 9);
+    assert_eq!(buf[0], 0x02);
+    assert_eq!(&buf[2..11], &[0u8; 9]);
+}
+
+fn arb_vid_policy() -> impl Strategy<Value = VidPolicy> {
+    prop_oneof![
+        Just(VidPolicy::AllowAll),
+        prop::collection::vec(0x0001u16..=0x0010u16, 0..=8).prop_map(VidPolicy::AllowList),
+    ]
+}
+
+fn arb_workplace_policy() -> impl Strategy<Value = WorkplacePolicy> {
+    (
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        arb_vid_policy(),
+    )
+        .prop_map(|(m, w, l, s, vp)| WorkplacePolicy {
+            allow_script_macros: m,
+            allow_hardware_writes: w,
+            allow_lighting: l,
+            require_signed_bundles: s,
+            vid_policy: vp,
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// `WorkplacePolicy::intersect` satisfies the full meet-semilattice laws:
+    /// commutativity, associativity, idempotence (after canonicalization), and monotonicity.
+    #[test]
+    fn workplace_policy_is_a_meet_semilattice(
+        a in arb_workplace_policy(),
+        b in arb_workplace_policy(),
+        c in arb_workplace_policy(),
+        probe_vid in 0x0001u16..=0x0012u16,
+    ) {
+        let ab = a.intersect(&b);
+        let ba = b.intersect(&a);
+        prop_assert_eq!(&ab, &ba, "commutativity failed");
+
+        let ab_c = ab.intersect(&c);
+        let a_bc = a.intersect(&b.intersect(&c));
+        prop_assert_eq!(&ab_c, &a_bc, "associativity failed");
+
+        let aa = a.intersect(&a);
+        prop_assert_eq!(aa.intersect(&aa), aa, "idempotence failed");
+
+        prop_assert_eq!(
+            ab.permits_vid(probe_vid),
+            a.permits_vid(probe_vid) && b.permits_vid(probe_vid),
+            "VID monotonicity failed"
+        );
+    }
+
+    /// `MidiStreamParser` is strictly chunk-boundary invariant: feeding arbitrary bytes in one
+    /// slice yields the exact same event stream as feeding 1 byte at a time.
+    #[test]
+    fn midi_parser_is_chunk_boundary_invariant(
+        bytes in prop::collection::vec(any::<u8>(), 0..=256),
+    ) {
+        let mut p_bulk = MidiStreamParser::new();
+        let mut ev_bulk = Vec::new();
+        p_bulk.push_bytes_into(&bytes, &mut ev_bulk);
+
+        let mut p_byte = MidiStreamParser::new();
+        let mut ev_byte = Vec::new();
+        for &b in &bytes {
+            p_byte.push_bytes_into(&[b], &mut ev_byte);
+        }
+        prop_assert_eq!(ev_bulk, ev_byte);
+    }
+
+    /// OSC 1.0 `encode_osc_message` -> `decode_osc_packet` is a faithful round-trip.
+    #[test]
+    fn osc_encode_decode_roundtrip(
+        suffix in "[a-zA-Z0-9_/]{1,24}",
+        i_val in any::<i32>(),
+        b_val in any::<bool>(),
+        s_val in "[a-zA-Z0-9 _-]{0,16}",
+        blob in prop::collection::vec(any::<u8>(), 0..=16),
+    ) {
+        let addr = format!("/{suffix}");
+        let args = vec![
+            OscArg::Int(i_val),
+            OscArg::Bool(b_val),
+            OscArg::Str(s_val),
+            OscArg::Blob(blob),
+        ];
+        let encoded = encode_osc_message(&addr, &args).expect("encode osc");
+        let decoded = decode_osc_packet(&encoded).expect("decode osc");
+        prop_assert_eq!(decoded.len(), 1);
+        prop_assert_eq!(&decoded[0].address, &addr);
+        prop_assert_eq!(&decoded[0].args, &args);
+    }
+}
+
+#[test]
+fn expire_stale_signals_fails_closed_on_future_timestamps() {
+    let signals = WorkplaceSignals {
+        mic: MicMuteState::Muted,
+        ..WorkplaceSignals::default()
+    };
+    let ts = SignalTimestampsMs {
+        mic_ms: 100_000,
+        presence_ms: 100_000,
+        agent_ms: 100_000,
+        power_ms: 100_000,
+    };
+    let expired = expire_stale_signals(signals, ts, 50_000, SignalFreshnessPolicy::default());
+    assert_eq!(expired.mic, MicMuteState::Unknown);
+}
+
+#[test]
+fn parse_workplace_policy_toml_rejects_empty_and_delimited_list_items() {
+    assert!(parse_workplace_policy_toml(r#"vid_allowlist = ["0x046D", ""]"#).is_err());
+    assert!(parse_workplace_policy_toml(r#"vid_allowlist = ["0x046D,0x1532"]"#).is_err());
+    let ok = parse_workplace_policy_toml(r#"vid_allowlist = ["0x1532", "0x046D"]"#)
+        .expect("valid list");
+    assert_eq!(ok.vid_policy, VidPolicy::AllowList(vec![0x046D, 0x1532]));
+}
+
+#[test]
+fn wcag_red_flash_retrograde_limiter_and_ramp_guard_hold() {
+    // Saturated dark-red -> bright-red transition MUST be flagged.
+    assert!(is_saturated_red_flash([128, 0, 0], [255, 0, 0]));
+    assert!(is_saturated_red_flash([255, 0, 0], [128, 0, 0]));
+
+    // Retrograde timestamp during warm-up must be rejected, not corrupt ring-buffer head.
+    let mut limiter = FlashRateLimiter::default();
+    assert!(limiter.allow_flash(5000));
+    assert!(!limiter.allow_flash(100));
+    assert!(limiter.allow_flash(5100));
+    assert!(limiter.allow_flash(5200));
+    assert!(!limiter.allow_flash(5300));
+    assert!(limiter.allow_flash(6000));
+
+    // Sub-threshold step-wise ramping toward saturated red under reduced_motion MUST be blocked.
+    let mut guard = AccessibilityLightingGuard::default();
+    let prefs = AccessibilityPrefs {
+        reduced_motion: true,
+        max_brightness_pct: 100,
+        ..Default::default()
+    };
+    let mut blocked_any = false;
+    for step in 0u8..=8 {
+        let target = [step.saturating_mul(31), 0, 0];
+        let mut frame = [target];
+        guard.filter_frame(&mut frame, prefs, u64::from(step) * 16);
+        if frame[0] != target {
+            blocked_any = true;
+        }
+    }
+    assert!(
+        blocked_any,
+        "sub-threshold step-wise ramp bypassed AccessibilityLightingGuard"
+    );
+
+    // Non-finite circadian hour matches circadian_target_with_prefs fallback (midday).
+    assert_eq!(
+        circadian_kelvin_and_brightness(f32::NAN),
+        circadian_target_with_prefs(f32::NAN, 100, 0)
+    );
+    assert_eq!(circadian_kelvin_and_brightness(f32::INFINITY), (6500, 100));
+}
+
+#[test]
+fn osc_rejects_trailing_garbage_and_nonzero_padding() {
+    // Trailing 4 bytes after valid message
+    assert!(decode_osc_packet(b"/a\x00\x00,\x00\x00\x00\xDE\xAD\xBE\xEF").is_err());
+    // Non-zero byte in string padding
+    assert!(decode_osc_packet(b"/a\x00\xFF,\x00\x00\x00").is_err());
+    // Non-zero byte in blob padding
+    assert!(decode_osc_packet(b"/b\x00\x00,b\x00\x00\x00\x00\x00\x01x\xFF\xFF\xFF").is_err());
+}
+
+#[test]
+fn hid_digitizer_signed_axes_sign_extend_properly() {
+    // Digitizer pen descriptor with signed 16-bit X (-1000..=1000).
+    let desc: &[u8] = &[
+        0x05, 0x0D, // Usage Page (Digitizer)
+        0x09, 0x02, // Usage (Pen)
+        0xA1, 0x01, // Collection (Application)
+        0x05, 0x01, // Usage Page (Generic Desktop)
+        0x09, 0x30, // Usage (X)
+        0x16, 0x18, 0xFC, // Logical Minimum (-1000)
+        0x26, 0xE8, 0x03, // Logical Maximum (1000)
+        0x75, 0x10, // Report Size (16)
+        0x95, 0x01, // Report Count (1)
+        0x81, 0x02, // Input (Data, Var, Abs)
+        0xC0, // End Collection
+    ];
+    let map = CompiledReportMap::from_descriptor(desc);
+    let parser = DigitizerFieldMap::from_report_map(&map).expect("discover signed digitizer");
+    // X = -500 (0xFE0C LE) -> (-500 - (-1000)) / 2000 = 0.25
+    let raw = (-500i16).to_le_bytes();
+    let sample = parser.decode(&raw).expect("decode sample");
+    assert!(
+        (sample.x_norm - 0.25).abs() < 1e-4,
+        "expected x_norm ~ 0.25, got {}",
+        sample.x_norm
+    );
+}
+
+#[test]
+fn hid_pos_scanner_malformed_frames_do_not_refresh_timeout() {
+    let mut asm = PosScanAssembler::default();
+    let mut partial = [0u8; 54];
+    partial[0..3].copy_from_slice(b"]C0");
+    partial[3..7].copy_from_slice(b"PART");
+    partial[53] = 0x01; // continued = true
+    assert!(asm.push_report_at(&partial, 0).is_none());
+
+    // Malformed 1-byte frame at t=1000ms must NOT refresh last_packet_ms.
+    assert!(asm.push_report_at(&[0xFF], 1000).is_none());
+
+    // Final packet at t=2000ms (> 1500ms timeout since t=0) must NOT carry stale "PART" prefix.
+    let mut final_pkt = [0u8; 54];
+    final_pkt[0..3].copy_from_slice(b"]C0");
+    final_pkt[3..8].copy_from_slice(b"FRESH");
+    final_pkt[53] = 0x00;
+    let ev = asm.push_report_at(&final_pkt, 2000).expect("completed fresh scan");
+    assert_eq!(ev.payload.as_str(), "FRESH");
+}
+
+#[derive(Debug, Clone)]
+enum HotplugOp {
+    /// Toggle link (unit_idx in 0..3, slot in 0..4: 0=USB, 1=Dongle, 2=BT, 3=USB-Sibling)
+    Toggle { unit: u8, slot: u8, present: bool, battery: Option<u8> },
+}
+
+fn arb_hotplug_op() -> impl Strategy<Value = HotplugOp> {
+    (0u8..3, 0u8..4, any::<bool>(), prop::option::of(1u8..=100)).prop_map(
+        |(unit, slot, present, battery)| HotplugOp::Toggle {
+            unit,
+            slot,
+            present,
+            battery,
+        },
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Stateful model-based fuzzing of `UniversalSession::reconcile`:
+    /// arbitrary sequences of plug, unplug, transport promotion/demotion (USB > Dongle > BT),
+    /// sibling hotplug, and OS battery updates must match the reference model at every step
+    /// with zero ghost entries, exact sorted diffs, and strict transport precedence.
+    #[test]
+    fn universal_session_stateful_hotplug_matches_reference_model(
+        ops in prop::collection::vec(arb_hotplug_op(), 1..=20),
+    ) {
+        let mut session = UniversalSession::default();
+        // Reference state: 3 physical units, each with 4 link slots [USB, Dongle, BT, USB-Sibling]
+        let mut present = [[false; 4]; 3];
+        let mut batteries: [[Option<u8>; 4]; 3] = [[None; 4]; 3];
+        let mut prev_active: std::collections::BTreeMap<String, (TransportLinkKind, String)> =
+            std::collections::BTreeMap::new();
+
+        let unit_serials = ["UNIT-A", "UNIT-B", "UNIT-C"];
+        let unit_keys = ["serial:unita", "serial:unitb", "serial:unitc"];
+
+        for op in ops {
+            match op {
+                HotplugOp::Toggle { unit, slot, present: is_on, battery } => {
+                    let u = usize::from(unit);
+                    let s = usize::from(slot);
+                    present[u][s] = is_on;
+                    batteries[u][s] = if is_on { battery } else { None };
+                }
+            }
+
+            let mut candidates = Vec::new();
+            let mut expected_active: std::collections::BTreeMap<String, (TransportLinkKind, String)> =
+                std::collections::BTreeMap::new();
+
+            for u in 0..3 {
+                let ser = unit_serials[u];
+                let key = unit_keys[u].to_string();
+                let mut best: Option<(u8, TransportLinkKind, String)> = None;
+
+                if present[u][0] {
+                    let os_key = format!("u{u}-usb-main");
+                    candidates.push(make_candidate(
+                        TransportLinkKind::WiredUsb,
+                        0x1532,
+                        0x02A0 + u as u16,
+                        Some(ser),
+                        None,
+                        &os_key,
+                        0xFF00,
+                        0x0001,
+                        91,
+                        batteries[u][0],
+                    ));
+                    best = Some((3, TransportLinkKind::WiredUsb, os_key));
+                }
+                if present[u][3] {
+                    // Vendor sibling on WiredUsb with lower feature_len (64 < 91)
+                    let os_key = format!("u{u}-usb-sib");
+                    candidates.push(make_candidate(
+                        TransportLinkKind::WiredUsb,
+                        0x1532,
+                        0x02A0 + u as u16,
+                        Some(ser),
+                        None,
+                        &os_key,
+                        0xFF01,
+                        0x0002,
+                        64,
+                        batteries[u][3],
+                    ));
+                    if best.is_none() {
+                        best = Some((3, TransportLinkKind::WiredUsb, os_key));
+                    }
+                }
+                if present[u][1] {
+                    let os_key = format!("u{u}-dongle");
+                    candidates.push(make_candidate(
+                        TransportLinkKind::ProprietaryDongle,
+                        0x1532,
+                        0x02A0 + u as u16,
+                        Some(ser),
+                        None,
+                        &os_key,
+                        0xFF00,
+                        0x0001,
+                        64,
+                        batteries[u][1],
+                    ));
+                    if best.as_ref().is_none_or(|b| b.0 < 2) {
+                        best = Some((2, TransportLinkKind::ProprietaryDongle, os_key));
+                    }
+                }
+                if present[u][2] {
+                    let os_key = format!("u{u}-bt");
+                    candidates.push(make_candidate(
+                        TransportLinkKind::Bluetooth,
+                        0x1532,
+                        0x02A0 + u as u16,
+                        Some(ser),
+                        Some(&format!("AA:BB:CC:DD:EE:{:02X}", 0x10 + u)),
+                        &os_key,
+                        0xFF00,
+                        0x0001,
+                        64,
+                        batteries[u][2],
+                    ));
+                    if best.as_ref().is_none_or(|b| b.0 < 1) {
+                        best = Some((1, TransportLinkKind::Bluetooth, os_key));
+                    }
+                }
+
+                if let Some((_, kind, os_key)) = best {
+                    expected_active.insert(key, (kind, os_key));
+                }
+            }
+
+            let diff = session.reconcile(&candidates, |_, _| None);
+
+            // 1. Exact added / removed / promoted transitions match reference model
+            let exp_added: Vec<String> = expected_active
+                .keys()
+                .filter(|k| !prev_active.contains_key(*k))
+                .cloned()
+                .collect();
+            let exp_removed: Vec<String> = prev_active
+                .keys()
+                .filter(|k| !expected_active.contains_key(*k))
+                .cloned()
+                .collect();
+            let exp_promoted: Vec<String> = expected_active
+                .iter()
+                .filter_map(|(k, v)| {
+                    prev_active
+                        .get(k)
+                        .filter(|prev| *prev != v)
+                        .map(|_| k.clone())
+                })
+                .collect();
+
+            prop_assert_eq!(&diff.added, &exp_added);
+            prop_assert_eq!(&diff.removed, &exp_removed);
+            let got_promoted: Vec<String> = diff
+                .promoted
+                .iter()
+                .map(|p| p.canonical_key.clone())
+                .collect();
+            prop_assert_eq!(got_promoted, exp_promoted);
+
+            // 2. Active session device count equals reference model (zero ghost entries)
+            prop_assert_eq!(session.len(), expected_active.len());
+
+            prev_active = expected_active;
+        }
+    }
+}
+
+#[test]
+fn windows_bt_mac_extractor_handles_hogp_classic_and_ignores_base_uuid() {
+    // HOGP with 12-hex MAC before &col01
+    let hogp = r"\\?\hid#{00001812-0000-1000-8000-00805f9b34fb}_dev_vid&02046d_pid&b034_rev&0f01_e7a6d6b9f4a2&col01#a&2c4d0d6&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    assert_eq!(
+        extract_windows_bt_mac(hogp).as_deref(),
+        Some("e7:a6:d6:b9:f4:a2")
+    );
+
+    // HOGP WITHOUT MAC: MUST return None (never misparse base UUID suffix `00805f9b34fb`!)
+    let hogp_no_mac = r"\\?\hid#{00001812-0000-1000-8000-00805f9b34fb}_dev_vid&02046d_pid&b034&col01#9&1234";
+    assert_eq!(extract_windows_bt_mac(hogp_no_mac), None);
+
+    // Classic BTHENUM without MAC: MUST return None
+    let classic_no_mac = r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002046d_pid&b00d&col01#8&1b0e1f3&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    assert_eq!(extract_windows_bt_mac(classic_no_mac), None);
+
+    // Classic BTHENUM with 12-hex MAC
+    let classic_mac = r"BTHENUM\{00001124-0000-1000-8000-00805f9b34fb}_VID&0002046d_PID&b00d\8&1b0e1f3&0&A1B2C3D4E5F6_C00000000";
+    assert_eq!(
+        extract_windows_bt_mac(classic_mac).as_deref(),
+        Some("a1:b2:c3:d4:e5:f6")
+    );
+
+    // Non-BT USB path: MUST return None even if a 12-hex token appears
+    let usb = r"\\?\hid#vid_1532&pid_0084&mi_00#7&a1b2c3d4e5f6&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    assert_eq!(extract_windows_bt_mac(usb), None);
+}

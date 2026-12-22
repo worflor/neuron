@@ -83,7 +83,10 @@ fn await_reply(t: &dyn Transport, echo: &[u8]) -> Answer {
         let mut buf = [0u8; WIRE_LEN];
         let n = match t.read_input(&mut buf, READ_WINDOW_MS) {
             Ok(n) if n <= WIRE_LEN => n,
-            Ok(_) => continue,
+            Ok(_) => {
+                foreign += 1;
+                continue;
+            }
             Err(_) => {
                 silent += 1;
                 continue;
@@ -656,7 +659,11 @@ impl ColourLink {
                         i += 1;
                         continue;
                     }
-                    let end = (i + FASTSET_LEDS).min(want.len());
+                    let max_end = (i + FASTSET_LEDS).min(want.len());
+                    let mut end = i + 1;
+                    while end < max_end && colours[end - 1].0.checked_add(1) == Some(colours[end].0) {
+                        end += 1;
+                    }
                     let count = end - i;
                     let first = (colours[i].0).to_le_bytes();
                     let mut data = [0u8; 3 + FASTSET_LEDS * 3];
@@ -940,6 +947,13 @@ fn ask_vial_raw(t: &dyn Transport, subcmd: u8, args: &[u8]) -> Option<[u8; DATA_
             }
             continue;
         };
+        if n > WIRE_LEN {
+            foreign += 1;
+            if foreign >= MAX_FOREIGN_FRAMES {
+                return None;
+            }
+            continue;
+        }
         let Some(data) = data_of(&buf[..n]) else {
             foreign += 1;
             if foreign >= MAX_FOREIGN_FRAMES {
@@ -1004,7 +1018,7 @@ pub fn probe_vial(t: &dyn Transport) -> Option<VialInfo> {
 }
 
 /// Download the raw firmware-embedded Vial definition payload (`0xFE/0x02`) in 32-byte pages
-/// (capped at 64 KiB against runaway replies).
+/// (capped at 512 KiB against runaway replies).
 pub fn vial_get_definition_raw(t: &dyn Transport, size: u32) -> Result<Vec<u8>> {
     let total = size as usize;
     if total == 0 || total > MAX_VIAL_DEF_BYTES {

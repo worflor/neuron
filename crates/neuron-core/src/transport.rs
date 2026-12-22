@@ -294,8 +294,12 @@ static WIRE_LOCKS: LazyLock<Mutex<HashMap<DevicePath, Arc<WireLock>>>> =
 /// each other's request/reply conversations (see the module-level locking contract).
 pub(crate) fn wire_lock_for(path: &DevicePath) -> Arc<WireLock> {
     let mut locks = WIRE_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    #[cfg(windows)]
+    let key = DevicePath(OsString::from(path.0.to_string_lossy().to_ascii_lowercase()));
+    #[cfg(not(windows))]
+    let key = path.clone();
     locks
-        .entry(path.clone())
+        .entry(key)
         .or_insert_with(|| Arc::new(WireLock::for_path(path)))
         .clone()
 }
@@ -388,6 +392,7 @@ impl WireLock {
 /// also guarantees the kernel mutex is released by the thread that acquired it — a Win32
 /// `ReleaseMutex` requirement (and, on Unix, keeps `flock`'s acquire/release on the one thread
 /// that logically owns the conversation, even though `flock` itself has no such requirement).
+#[must_use = "dropping WireGuard releases the cross-process wire lock immediately"]
 pub struct WireGuard<'a> {
     _local: std::sync::MutexGuard<'a, ()>,
     #[cfg(windows)]
@@ -478,6 +483,7 @@ pub trait Transport {
     /// which couldn't keep the pair atomic. Cross-PROCESS too on Windows: [`WireLock`] layers a
     /// named kernel mutex under the process-local one, so a `neuron-cli` write serializes against
     /// the app's writer as well (bounded wait + graceful local-only degradation — see `WireLock`).
+    #[must_use = "WireLock must be acquired via .acquire() or transport::with_wire_lock()"]
     fn wire_lock(&self) -> Option<Arc<WireLock>> {
         None
     }
@@ -488,6 +494,14 @@ pub trait Transport {
     fn feature_layout(&self) -> Result<FeatureLayout> {
         anyhow::bail!("transport does not expose its report layout")
     }
+}
+
+/// Execute `f` while holding `t`'s cross-process [`WireLock`] (when present).
+/// Prevents silently binding `Option<Arc<WireLock>>` without calling `.acquire()`.
+pub fn with_wire_lock<R>(t: &dyn Transport, f: impl FnOnce(&dyn Transport) -> R) -> R {
+    let lock = t.wire_lock();
+    let _guard = lock.as_deref().map(WireLock::acquire);
+    f(t)
 }
 
 /// One feature-report data element: its report id, the usage of the collection around it, its own

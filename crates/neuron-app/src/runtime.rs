@@ -2400,7 +2400,10 @@ pub fn read_perf_snapshot(pid: u16, unit: &str, dialect: &str) -> PerfSnapshot {
         None
     };
     if snap.lod_async.is_none() {
-        snap.lod_level = neuron::writes::lift_off_distance(&d).ok().map(|l| l.min(2));
+        match neuron::writes::lift_off_distance(&d) {
+            Ok(l) => snap.lod_level = Some(l.min(2)),
+            Err(e) => eprintln!("[perf] lift_off_distance read failed on PID {pid:04x}: {e}"),
+        }
     }
     // FIRMWARE GAME MODE (the Win-key kill) — same one-open sweep, best-effort. A device with
     // no game_mode command (every mouse) errors before any I/O, so `.ok()` = None for free.

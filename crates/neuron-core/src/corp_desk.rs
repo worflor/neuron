@@ -205,8 +205,8 @@ pub fn decode_cec_frame(frame: &[u8], out: &mut [u8; 32]) -> Option<usize> {
 pub const PAGE_BRAILLE: u16 = 0x0041;
 pub const USAGE_BRAILLE_DISPLAY: u16 = 0x0001;
 pub const USAGE_BRAILLE_ROW: u16 = 0x0002;
-pub const USAGE_BRAILLE_6DOT_CELL: u16 = 0x0003;
-pub const USAGE_BRAILLE_8DOT_CELL: u16 = 0x0004;
+pub const USAGE_BRAILLE_8DOT_CELL: u16 = 0x0003;
+pub const USAGE_BRAILLE_6DOT_CELL: u16 = 0x0004;
 pub const USAGE_BRAILLE_ROUTER_KEY: u16 = 0x0100;
 pub const USAGE_BRAILLE_DOT_1: u16 = 0x0201;
 pub const USAGE_BRAILLE_DOT_8: u16 = 0x0208;

@@ -2403,7 +2403,7 @@ mod win_mouse {
                     mouseData: mouse_data as u32,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: super::ACTION_SYNTH_SIG,
                 },
             },
         }

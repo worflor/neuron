@@ -25,22 +25,30 @@ pub struct FlashRateLimiter {
     timestamps_ms: [u64; 3],
     head: usize,
     count: usize,
+    last_ms: Option<u64>,
 }
 
 impl FlashRateLimiter {
     /// Returns `true` and records `now_ms` if another flash transition is safe; returns `false`
-    /// if 3 transitions have already occurred within the trailing `1000 ms`.
-    /// Callers must pass monotonically non-decreasing timestamps (e.g. from `Instant`).
+    /// if 3 transitions have already occurred within the trailing `1000 ms` or if `now_ms`
+    /// moves backward relative to the last recorded flash.
     pub fn allow_flash(&mut self, now_ms: u64) -> bool {
+        if let Some(last) = self.last_ms {
+            if now_ms < last {
+                return false;
+            }
+        }
         if self.count < 3 {
             self.timestamps_ms[self.count] = now_ms;
             self.count += 1;
+            self.last_ms = Some(now_ms);
             return true;
         }
         let oldest = self.timestamps_ms[self.head];
         if now_ms.saturating_sub(oldest) >= 1000 {
             self.timestamps_ms[self.head] = now_ms;
             self.head = (self.head + 1) % 3;
+            self.last_ms = Some(now_ms);
             true
         } else {
             false
@@ -59,17 +67,20 @@ pub fn is_saturated_red_flash(prev: [u8; 3], next: [u8; 3]) -> bool {
         let sum = r + g + b;
         sum > 0 && r * 10 >= sum * 8 && r >= 128
     };
-    is_sat_red(prev) != is_sat_red(next)
+    (is_sat_red(prev) || is_sat_red(next))
         && prev[0].abs_diff(next[0]) >= 64
 }
 
 /// Zero-allocation per-sink lighting accessibility guard enforcing:
 /// - `AccessibilityPrefs::max_brightness_pct` luminance ceiling,
 /// - WCAG 2.3.1 Level A `<= 3 Hz` flash rate limit ([`FlashRateLimiter`]),
-/// - saturated-red flash blocking when `reduced_motion` is enabled.
+/// - saturated-red flash blocking when `reduced_motion` is enabled,
+/// - anchor-based sub-threshold ramping detection so multi-step high-rate ramps cannot bypass the limiter.
 #[derive(Debug, Default, Clone)]
 pub struct AccessibilityLightingGuard {
     prev_mean: Option<[u8; 3]>,
+    anchor_mean: Option<[u8; 3]>,
+    anchor_ms: u64,
     limiter: FlashRateLimiter,
 }
 
@@ -96,20 +107,35 @@ impl AccessibilityLightingGuard {
         }
         let next = crate::universal_bridge::mean_rgb(pixels);
         if let Some(prev) = self.prev_mean {
-            let lum_delta = prev[0]
-                .abs_diff(next[0])
-                .max(prev[1].abs_diff(next[1]))
-                .max(prev[2].abs_diff(next[2]));
-            let red_hazard = is_saturated_red_flash(prev, next);
-            let is_flash = lum_delta >= 32 || red_hazard;
-            let blocked = is_flash
-                && ((prefs.reduced_motion && red_hazard) || !self.limiter.allow_flash(now_ms));
-            if blocked {
-                for px in pixels.iter_mut() {
-                    *px = prev;
-                }
-                return;
+            if now_ms >= self.anchor_ms && now_ms - self.anchor_ms >= 1000 {
+                self.anchor_mean = Some(prev);
+                self.anchor_ms = now_ms;
             }
+            let anchor = self.anchor_mean.unwrap_or(prev);
+            let delta = |a: [u8; 3], b: [u8; 3]| {
+                a[0].abs_diff(b[0])
+                    .max(a[1].abs_diff(b[1]))
+                    .max(a[2].abs_diff(b[2]))
+            };
+            let lum_delta = delta(prev, next).max(delta(anchor, next));
+            let red_hazard = is_saturated_red_flash(prev, next)
+                || is_saturated_red_flash(anchor, next);
+            let is_flash = lum_delta >= 32 || red_hazard;
+            if is_flash {
+                let blocked =
+                    (prefs.reduced_motion && red_hazard) || !self.limiter.allow_flash(now_ms);
+                if blocked {
+                    for px in pixels.iter_mut() {
+                        *px = prev;
+                    }
+                    return;
+                }
+                self.anchor_mean = Some(next);
+                self.anchor_ms = now_ms;
+            }
+        } else {
+            self.anchor_mean = Some(next);
+            self.anchor_ms = now_ms;
         }
         self.prev_mean = Some(next);
     }
@@ -121,9 +147,14 @@ impl AccessibilityLightingGuard {
 
 /// Compute a smooth circadian `(kelvin, brightness_pct)` target from `hour_of_day` (`0.0..24.0`).
 /// Peaks at `6500 K / 100%` midday and warms down to `2700 K / 35%` overnight.
+/// Non-finite hours fall back safely to midday (`13.0`).
 #[must_use]
 pub fn circadian_kelvin_and_brightness(hour_of_day: f32) -> (u16, u8) {
-    let h = hour_of_day.rem_euclid(24.0);
+    let h = if hour_of_day.is_finite() {
+        hour_of_day.rem_euclid(24.0)
+    } else {
+        13.0
+    };
     // Smooth cosine curve peaking at 13:00 (0.0 -> trough at 01:00).
     let phase = ((h - 13.0) / 24.0) * core::f32::consts::TAU;
     let level = ((phase.cos() + 1.0) * 0.5).clamp(0.0, 1.0);
@@ -206,7 +237,7 @@ pub fn ha_mqtt_discovery_topic(
     )
 }
 
-fn escape_json_str(s: &str) -> String {
+pub(crate) fn escape_json_str(s: &str) -> String {
     use core::fmt::Write as _;
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -259,6 +290,192 @@ pub fn hue_clip_v2_light_path(light_id: &str) -> String {
     format!("/clip/v2/resource/light/{safe}")
 }
 
+// ============================================================================
+// 6. Adaptive Wireless Polling-Rate Policy (Desktop <-> Game <-> Low-Battery)
+// ============================================================================
+
+/// Standard USB/wireless mouse polling rates in ascending order.
+pub const STANDARD_POLLING_RATES_HZ: [u16; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
+
+/// Snap any requested polling rate down to the highest standard rate `<= target` (minimum `125 Hz`).
+#[must_use]
+pub const fn snap_polling_rate_hz(target_hz: u16) -> u16 {
+    let mut best = 125u16;
+    let mut i = 0;
+    while i < STANDARD_POLLING_RATES_HZ.len() {
+        let r = STANDARD_POLLING_RATES_HZ[i];
+        if r <= target_hz {
+            best = r;
+        }
+        i += 1;
+    }
+    best
+}
+
+/// Adaptive polling-rate policy that preserves wireless mouse battery on the desktop while
+/// stepping up to high-Hz polling in games and falling back automatically on low battery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PollingRatePolicy {
+    pub desktop_hz: u16,
+    pub game_hz: u16,
+    pub low_battery_hz: u16,
+    /// Battery percentage at or below which `low_battery_hz` applies (when not charging).
+    pub low_battery_threshold_pct: u8,
+}
+
+impl Default for PollingRatePolicy {
+    fn default() -> Self {
+        Self {
+            desktop_hz: 1000,
+            game_hz: 4000,
+            low_battery_hz: 500,
+            low_battery_threshold_pct: 20,
+        }
+    }
+}
+
+/// Live context fed into [`PollingRatePolicy::resolve_hz`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PollingRateContext {
+    pub game_active: bool,
+    pub battery_pct: Option<u8>,
+    pub charging: bool,
+    /// Maximum polling rate supported by the attached mouse/dongle (e.g. `1000`, `4000`, `8000`).
+    pub max_supported_hz: u16,
+}
+
+impl PollingRatePolicy {
+    /// Resolve the target polling rate in Hz, clamped to `ctx.max_supported_hz` and snapped to a
+    /// standard HID polling rate.
+    #[must_use]
+    pub const fn resolve_hz(&self, ctx: PollingRateContext) -> u16 {
+        let low_bat = if let Some(pct) = ctx.battery_pct {
+            !ctx.charging && pct <= self.low_battery_threshold_pct
+        } else {
+            false
+        };
+        let desired = if low_bat {
+            self.low_battery_hz
+        } else if ctx.game_active {
+            self.game_hz
+        } else {
+            self.desktop_hz
+        };
+        let cap = if ctx.max_supported_hz == 0 {
+            1000
+        } else {
+            ctx.max_supported_hz
+        };
+        let clamped = if desired < cap { desired } else { cap };
+        snap_polling_rate_hz(clamped)
+    }
+}
+
+/// Stateful adaptive polling-rate controller with:
+/// - **Battery hysteresis** (`low_battery_threshold_pct + battery_hysteresis_pct` to exit low-battery mode),
+/// - **Focus-loss step-down dwell** (`step_down_dwell_ms` before dropping from game Hz back to desktop Hz),
+/// - **Explicit user override** (`manual_override_hz` preserved until cleared),
+/// - **Change-only emission** (returns `Some(hz)` only when the target rate actually changes).
+#[derive(Debug, Clone)]
+pub struct PollingRateController {
+    pub policy: PollingRatePolicy,
+    /// Additional percentage points above `low_battery_threshold_pct` required to exit low-battery mode.
+    pub battery_hysteresis_pct: u8,
+    /// Milliseconds a game must remain unfocused before stepping down from `game_hz` to `desktop_hz`.
+    pub step_down_dwell_ms: u64,
+    /// Explicit user override; when set, takes precedence over context switching until cleared.
+    pub manual_override_hz: Option<u16>,
+    low_battery_latched: bool,
+    pending_step_down_since_ms: Option<u64>,
+    last_applied_hz: Option<u16>,
+}
+
+impl PollingRateController {
+    #[must_use]
+    pub fn new(policy: PollingRatePolicy) -> Self {
+        Self {
+            policy,
+            battery_hysteresis_pct: 5,
+            step_down_dwell_ms: 2000,
+            manual_override_hz: None,
+            low_battery_latched: false,
+            pending_step_down_since_ms: None,
+            last_applied_hz: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn last_applied_hz(&self) -> Option<u16> {
+        self.last_applied_hz
+    }
+
+    /// Evaluate the current context at monotonic timestamp `now_ms`.
+    /// Returns `Some(hz)` **only** when the hardware polling rate should actually be written.
+    pub fn evaluate(&mut self, ctx: PollingRateContext, now_ms: u64) -> Option<u16> {
+        let cap = if ctx.max_supported_hz == 0 {
+            1000
+        } else {
+            ctx.max_supported_hz
+        };
+
+        if let Some(override_hz) = self.manual_override_hz {
+            let target = snap_polling_rate_hz(override_hz.min(cap));
+            self.pending_step_down_since_ms = None;
+            return self.commit_if_changed(target);
+        }
+
+        // Battery Schmitt trigger (hysteresis prevents thrashing around threshold).
+        if ctx.charging {
+            self.low_battery_latched = false;
+        } else if let Some(pct) = ctx.battery_pct {
+            if pct <= self.policy.low_battery_threshold_pct {
+                self.low_battery_latched = true;
+            } else {
+                let exit = self
+                    .policy
+                    .low_battery_threshold_pct
+                    .saturating_add(self.battery_hysteresis_pct)
+                    .min(100);
+                if pct >= exit {
+                    self.low_battery_latched = false;
+                }
+            }
+        }
+
+        let target = if self.low_battery_latched {
+            self.pending_step_down_since_ms = None;
+            snap_polling_rate_hz(self.policy.low_battery_hz.min(cap))
+        } else if ctx.game_active {
+            // Immediate step-up when entering a game.
+            self.pending_step_down_since_ms = None;
+            snap_polling_rate_hz(self.policy.game_hz.min(cap))
+        } else {
+            let desk = snap_polling_rate_hz(self.policy.desktop_hz.min(cap));
+            let exceeds_cap = self.last_applied_hz.is_some_and(|prev| prev > cap);
+            let stepping_down = self.last_applied_hz.is_some_and(|prev| prev > desk);
+            if !exceeds_cap && stepping_down && self.step_down_dwell_ms > 0 {
+                let since = *self.pending_step_down_since_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) < self.step_down_dwell_ms {
+                    return None;
+                }
+            }
+            self.pending_step_down_since_ms = None;
+            desk
+        };
+
+        self.commit_if_changed(target)
+    }
+
+    fn commit_if_changed(&mut self, target: u16) -> Option<u16> {
+        if self.last_applied_hz == Some(target) {
+            None
+        } else {
+            self.last_applied_hz = Some(target);
+            Some(target)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,5 +521,75 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&cfg).expect("valid escaped JSON");
         assert_eq!(parsed["name"].as_str(), Some("Desk \"CO2\"\u{0007}"));
         assert_eq!(parsed["unique_id"].as_str(), Some("neuron_desk\"1_co2\\x"));
+    }
+
+    #[test]
+    fn adaptive_polling_rate_policy_switches_cleanly() {
+        let policy = PollingRatePolicy {
+            desktop_hz: 1000,
+            game_hz: 8000,
+            low_battery_hz: 500,
+            low_battery_threshold_pct: 20,
+        };
+        // Desktop normal
+        assert_eq!(
+            policy.resolve_hz(PollingRateContext {
+                game_active: false,
+                battery_pct: Some(85),
+                charging: false,
+                max_supported_hz: 8000,
+            }),
+            1000
+        );
+        // Fullscreen game on 4 kHz cap dongle
+        assert_eq!(
+            policy.resolve_hz(PollingRateContext {
+                game_active: true,
+                battery_pct: Some(85),
+                charging: false,
+                max_supported_hz: 4000,
+            }),
+            4000
+        );
+        // Low battery overrides game_active unless charging
+        assert_eq!(
+            policy.resolve_hz(PollingRateContext {
+                game_active: true,
+                battery_pct: Some(15),
+                charging: false,
+                max_supported_hz: 8000,
+            }),
+            500
+        );
+        assert_eq!(
+            policy.resolve_hz(PollingRateContext {
+                game_active: true,
+                battery_pct: Some(15),
+                charging: true,
+                max_supported_hz: 8000,
+            }),
+            8000
+        );
+
+        // Stateful controller: hysteresis + dwell + manual override + change-only emission
+        let mut ctrl = PollingRateController::new(policy);
+        let game = PollingRateContext { game_active: true, battery_pct: Some(80), charging: false, max_supported_hz: 8000 };
+        let desk = PollingRateContext { game_active: false, battery_pct: Some(80), charging: false, max_supported_hz: 8000 };
+        assert_eq!(ctrl.evaluate(game, 0), Some(8000));
+        assert_eq!(ctrl.evaluate(game, 100), None); // no redundant write
+        assert_eq!(ctrl.evaluate(desk, 500), None); // within 2000ms dwell
+        assert_eq!(ctrl.evaluate(desk, 2499), None);
+        assert_eq!(ctrl.evaluate(desk, 2500), Some(1000)); // dwell elapsed -> step down
+        // Battery Schmitt trigger: latch at 20%, stay latched at 22%, clear at 25%
+        let b20 = PollingRateContext { game_active: true, battery_pct: Some(20), charging: false, max_supported_hz: 8000 };
+        let b22 = PollingRateContext { game_active: true, battery_pct: Some(22), charging: false, max_supported_hz: 8000 };
+        let b25 = PollingRateContext { game_active: true, battery_pct: Some(25), charging: false, max_supported_hz: 8000 };
+        assert_eq!(ctrl.evaluate(b20, 3000), Some(500));
+        assert_eq!(ctrl.evaluate(b22, 3100), None);
+        assert_eq!(ctrl.evaluate(b25, 3200), Some(8000));
+        // User manual override wins until cleared
+        ctrl.manual_override_hz = Some(2000);
+        assert_eq!(ctrl.evaluate(b20, 3300), Some(2000));
+        assert_eq!(ctrl.evaluate(b20, 3400), None);
     }
 }

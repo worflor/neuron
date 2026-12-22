@@ -178,8 +178,11 @@ impl BitField {
         }
         let v = if self.signed { i64::from(value) } else { i64::from(value as u32) };
         let clamped = v.clamp(self.logical_min, self.logical_max);
-        let span = (self.logical_max - self.logical_min) as f64;
-        let frac = (clamped - self.logical_min) as f64 / span;
+        let span = (self.logical_max as f64) - (self.logical_min as f64);
+        if !span.is_finite() || span <= 0.0 {
+            return 0.0;
+        }
+        let frac = (((clamped as f64) - (self.logical_min as f64)) / span).clamp(0.0, 1.0);
         if self.logical_min < 0 {
             (frac * 2.0 - 1.0) as f32
         } else {
@@ -196,9 +199,13 @@ impl BitField {
             return None;
         }
         let v = if self.signed { i64::from(value) } else { i64::from(value as u32) };
-        let l_span = (self.logical_max - self.logical_min) as f64;
-        let p_span = (self.physical_max - self.physical_min) as f64;
-        let base = (self.physical_min as f64) + ((v - self.logical_min) as f64) * (p_span / l_span);
+        let l_span = (self.logical_max as f64) - (self.logical_min as f64);
+        let p_span = (self.physical_max as f64) - (self.physical_min as f64);
+        if !l_span.is_finite() || l_span <= 0.0 || !p_span.is_finite() {
+            return None;
+        }
+        let delta = (v as f64) - (self.logical_min as f64);
+        let base = (self.physical_min as f64) + delta * (p_span / l_span);
         let scaled = base * 10.0_f64.powi(i32::from(self.unit_exponent));
         scaled.is_finite().then_some(scaled)
     }
@@ -281,6 +288,7 @@ impl CompiledReportMap {
         let mut g = Globals::default();
         let mut stack: Vec<Globals> = Vec::new();
         let mut col_stack: Vec<CollectionFrame> = Vec::new();
+        let mut overflow_col_depth: usize = 0;
         let mut usages: Vec<(u16, u16)> = Vec::new();
         let mut usage_min: Option<(u16, u16)> = None;
         let mut in_delimiter = false;
@@ -421,11 +429,17 @@ impl CompiledReportMap {
                                     usage,
                                     top_usage,
                                 });
+                            } else {
+                                overflow_col_depth = overflow_col_depth.saturating_add(1);
                             }
                         }
                         0xC => {
                             // End Collection
-                            col_stack.pop();
+                            if overflow_col_depth > 0 {
+                                overflow_col_depth -= 1;
+                            } else {
+                                col_stack.pop();
+                            }
                         }
                         0x8 | 0x9 | 0xB => {
                             let kind = match b_tag {
@@ -542,11 +556,6 @@ impl CompiledReportMap {
             i = data_end;
         }
 
-        for (&(kind, rid), list) in &map.fields {
-            if kind == ReportKind::Input {
-                map.input_fields.insert(rid, list.clone());
-            }
-        }
 
         map.vendor_pipes = vendor_sizes
             .into_iter()
@@ -574,6 +583,13 @@ impl CompiledReportMap {
     #[must_use]
     pub fn input_fields_for(&self, report_id: u8) -> &[BitField] {
         self.fields_for(ReportKind::Input, report_id)
+    }
+
+    /// Iterate over every Input [`BitField`] across all report IDs with zero heap allocation.
+    pub fn iter_input_fields(&self) -> impl Iterator<Item = &BitField> {
+        self.fields
+            .range((ReportKind::Input, 0)..=(ReportKind::Input, u8::MAX))
+            .flat_map(|(_, v)| v.iter())
     }
 
     #[must_use]
@@ -775,6 +791,7 @@ struct ArrayPageState {
     seen: Vec<u16>,
     touched: bool,
     rollover: bool,
+    truncated: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -811,6 +828,51 @@ impl HidStateTracker {
     pub fn reset(&mut self) {
         self.report_lut.fill(u16::MAX);
         self.reports.clear();
+    }
+
+    /// Emit release events for all currently held variable buttons, array keys, and active hats
+    /// (e.g., on device disconnect), then clear all tracked state.
+    pub fn drain_releases(&mut self, map: &CompiledReportMap, events: &mut Vec<HidEvent>) {
+        for (rid, &slot_idx) in self.report_lut.iter().enumerate() {
+            if slot_idx == u16::MAX {
+                continue;
+            }
+            let Some(r_state) = self.reports.get(usize::from(slot_idx)) else {
+                continue;
+            };
+            let fields = map.fields_for(ReportKind::Input, rid as u8);
+            for (field_idx, slot) in r_state.slots.iter().enumerate() {
+                let Some(f) = fields.get(field_idx) else {
+                    continue;
+                };
+                match *slot {
+                    TrackerSlot::Button(true) => {
+                        events.push(HidEvent::Button {
+                            page: f.usage_page,
+                            usage: f.usage,
+                            pressed: false,
+                        });
+                    }
+                    TrackerSlot::Hat(Some(_)) => {
+                        events.push(HidEvent::Hat {
+                            value: -1,
+                            deg: None,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            for arr in &r_state.arrays {
+                for &u in &arr.prev {
+                    events.push(HidEvent::Button {
+                        page: arr.page,
+                        usage: u,
+                        pressed: false,
+                    });
+                }
+            }
+        }
+        self.reset();
     }
 
     #[must_use]
@@ -856,17 +918,15 @@ impl HidStateTracker {
             arr.seen.clear();
             arr.touched = false;
             arr.rollover = false;
+            arr.truncated = false;
         }
 
         let mut any_array_touched = false;
         for (field_idx, f) in fields.iter().enumerate() {
             if !f.variable {
                 // Array field (e.g. USB boot keyboard 6-key rollover): non-zero values are active usages.
-                // Only record the page if extraction succeeds so a truncated report never releases held keys.
-                let Some(code) = extract_bits_le(payload, f.bit_offset as usize, f.bit_size) else {
-                    continue;
-                };
-                any_array_touched = true;
+                // If any slot on this page is truncated, mark the whole page truncated so held keys
+                // are never spuriously released on a short read.
                 let arr_idx = match r_state.arrays.iter().position(|a| a.page == f.usage_page) {
                     Some(i) => i,
                     None => {
@@ -877,11 +937,17 @@ impl HidStateTracker {
                             seen: Vec::new(),
                             touched: false,
                             rollover: false,
+                            truncated: false,
                         });
                         i
                     }
                 };
                 let arr = &mut r_state.arrays[arr_idx];
+                let Some(code) = extract_bits_le(payload, f.bit_offset as usize, f.bit_size) else {
+                    arr.truncated = true;
+                    continue;
+                };
+                any_array_touched = true;
                 arr.touched = true;
                 // USB HID Usage Tables §10: Keyboard page 0x07 codes 0x01..=0x03
                 // (ErrorRollOver, POSTFail, ErrorUndefined) invalidate the entire frame.
@@ -908,14 +974,14 @@ impl HidStateTracker {
                     && v >= f.logical_min
                     && v <= f.logical_max;
                 let deg = if in_range {
-                    let span = (f.logical_max - f.logical_min) as u64;
-                    let idx = (v - f.logical_min) as u64;
+                    let span = (i128::from(f.logical_max) - i128::from(f.logical_min)) as u128;
+                    let idx = (i128::from(v) - i128::from(f.logical_min)) as u128;
                     if span == 7 {
                         Some((idx * 45) as u16)
                     } else if span == 3 {
                         Some((idx * 90) as u16)
                     } else if span > 0 {
-                        Some(((idx * 360) / (span + 1)) as u16)
+                        Some(((idx.saturating_mul(360)) / (span.saturating_add(1))) as u16)
                     } else {
                         None
                     }
@@ -983,7 +1049,7 @@ impl HidStateTracker {
         // Diff Array usage sets in-place (retaining Vec capacities across frames).
         if any_array_touched {
             for arr in &mut r_state.arrays {
-                if !arr.touched || arr.rollover {
+                if !arr.touched || arr.rollover || arr.truncated {
                     continue;
                 }
                 arr.seen.sort_unstable();
@@ -1256,9 +1322,6 @@ impl CompiledReportMap {
 
         for ((kind, rid), list) in &mut map.fields {
             list.sort_by_key(|f| (f.bit_offset, f.usage_page, f.usage));
-            if *kind == ReportKind::Input {
-                map.input_fields.insert(*rid, list.clone());
-            }
             let bytes = map.report_bytes.get(&(*kind, *rid)).copied().unwrap_or(0);
             for f in list.iter() {
                 let page = if f.usage_page >= 0xFF00 {
@@ -1296,20 +1359,18 @@ impl CompiledReportMap {
 
 /// Returns whether the current OS HID write layer expects a leading `0x00` Report ID byte
 /// ahead of unnumbered (`report_id == 0`) reports:
-/// - **Windows** (`WriteFile` / `HidD_SetFeature` / `hidapi`): `true` (byte 0 must be `0x00`).
-/// - **Linux** (`hidraw`): `false` for unnumbered output reports (or handled per-ioctl).
+/// - **Windows** (`WriteFile` / `HidD_SetFeature`): `true` (byte 0 must be `0x00`).
+/// - **Linux** (`hidraw` `write(2)` / `HIDIOCSFEATURE` / `HIDIOCGFEATURE`): `true` (the kernel `hidraw` driver always consumes byte 0 as the report number, `0x00` for unnumbered reports).
 /// - **macOS** (`IOHIDDeviceSetReport`): `false` (`reportID` is passed out-of-band as a separate parameter).
 #[must_use]
 pub const fn prefix_zero_for_unnumbered_platform() -> bool {
-    cfg!(windows)
+    cfg!(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))
 }
 
 /// Shared HID write framing contract across Linux `hidraw`, macOS IOKit, and Windows `hidapi`:
 /// - When `report_id != 0`, byte 0 is `report_id` and `payload` starts at byte 1.
-/// - When `report_id == 0` and `prefix_zero_for_unnumbered` is true (Windows convention),
-///   byte 0 is `0x00` and `payload` starts at byte 1.
-/// - When `report_id == 0` and `prefix_zero_for_unnumbered` is false (Linux/macOS IOKit),
-///   `payload` starts at byte 0 with no synthetic prefix.
+/// - When `report_id == 0` and `prefix_zero_for_unnumbered` is true (Windows / Linux / FreeBSD `hidraw`), byte 0 is `0x00` and `payload` starts at byte 1.
+/// - When `report_id == 0` and `prefix_zero_for_unnumbered` is false (macOS IOKit), `payload` starts at byte 0 with no synthetic prefix.
 /// - Pads with trailing zeros up to `expected_wire_len` (when non-zero).
 ///
 /// Zero-allocation variant of [`frame_hid_write`] writing into caller-provided `out`.
@@ -1340,6 +1401,28 @@ pub fn frame_hid_write_into(
         out[body_end..total].fill(0);
     }
     Some(total)
+}
+
+/// Strip a synthetic leading `0x00` Report ID byte from an unnumbered HID input report
+/// when the buffer length is at least `min_prefixed_len` and `buf[0] == 0x00`.
+#[must_use]
+pub fn strip_unnumbered_report_id(buf: &[u8], min_prefixed_len: usize) -> &[u8] {
+    if buf.len() >= min_prefixed_len && buf.first() == Some(&0x00) {
+        &buf[1..]
+    } else {
+        buf
+    }
+}
+
+/// Platform-aware variant of [`strip_unnumbered_report_id`] that strips a leading `0x00`
+/// only when [`prefix_zero_for_unnumbered_platform()`] is `true`.
+#[must_use]
+pub fn strip_unnumbered_report_id_platform(buf: &[u8], min_prefixed_len: usize) -> &[u8] {
+    if prefix_zero_for_unnumbered_platform() {
+        strip_unnumbered_report_id(buf, min_prefixed_len)
+    } else {
+        buf
+    }
 }
 
 #[must_use]
