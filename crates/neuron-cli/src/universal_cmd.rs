@@ -49,6 +49,17 @@ pub enum UniversalCmd {
         #[arg(long)]
         pid: Option<String>,
     },
+    /// Headlessly pair a Nintendo Wii Remote / Wii U Pro / Balance Board via reversed-MAC binary PIN
+    PairWiimote {
+        /// Use temporary 1+2 guest pairing instead of red Sync button permanent bonding
+        #[arg(long)]
+        guest: bool,
+    },
+    /// Write a Bluetooth host MAC (AA:BB:CC:DD:EE:FF) to a USB-connected Sony DualShock 3 (0xF5)
+    PairDs3 {
+        /// Host Bluetooth adapter MAC address (e.g. AA:BB:CC:DD:EE:FF)
+        host_mac: String,
+    },
 }
 
 #[derive(Serialize)]
@@ -142,6 +153,15 @@ const SUPPORTED_FAMILIES: &[ProtocolFamilyRow] = &[
     ProtocolFamilyRow { id: "open-desk", transport: "TCP (:6742) / MQTT / HTTPS", coverage: "Clean-room OpenRGB SDK, HA MQTT Discovery, Hue CLIP v2, circadian, polling policy & WCAG 3 Hz" },
     ProtocolFamilyRow { id: "stream-dock-crt", transport: "USB HID (0xFFA0 512/1024B)", coverage: "Mirabox / HotSpot / Stream Dock CRT LCD decks (wake, brightness, clear, keepalive, key events)" },
     ProtocolFamilyRow { id: "foot-pedal", transport: "USB HID (0x05F3:0x00FF)", coverage: "VEC Infinity & 3-pedal USB foot switches (zero-alloc edge tracker + UVC/Audio/ChatMix rescue)" },
+    ProtocolFamilyRow { id: "nintendo-wii", transport: "BT HID + Win32 Binary PIN", coverage: "Wii Remote (RVL-CNT-01/TR), Wii U Pro (0x0120), Balance Board 3-pt calibration & headless pairing" },
+    ProtocolFamilyRow { id: "nintendo-switch", transport: "USB 0x80 / BT HID 0x01/0x30", coverage: "Switch Pro, Joy-Con L/R, NSO SNES/N64/Genesis: 6-axis IMU, SPI calibration & HD Rumble" },
+    ProtocolFamilyRow { id: "legacy-surfaces", transport: "USB HID", coverage: "3DConnexion SpaceMouse (split/combined 6-DoF), Griffin PowerMate, Contour ShuttlePRO/Xpress, Steam Controller" },
+    ProtocolFamilyRow { id: "retro-bus", transport: "PS/2 / RS-232 / USB HID", coverage: "PS/2 Set 2 & IntelliMouse/Explorer/TrackPoint, Microsoft/MSC serial mice, Kensington & Elecom 8-btn trackballs" },
+    ProtocolFamilyRow { id: "remote-control", transport: "HDMI-CEC / IR / USB HID", coverage: "Pulse-Eight USB-CEC framing, NEC/RC-5/RC-6 MCE IR, Apple IR receiver, Flirc & Logitech presenters" },
+    ProtocolFamilyRow { id: "retro-adapters", transport: "USB HID Multi-Port / 0xF5", coverage: "GameCube 4-Port USB Adapter (WUP-028/Mayflash), DualShock 3 USB-to-BT pairing & SIXAXIS, dongle-chain normalizer" },
+    ProtocolFamilyRow { id: "bench-fitness", transport: "USB HID / BLE GATT", coverage: "FNIRSI FNB48/C1/FNB58 USB-C PD meters, DCTTech/HIDRelay, BLE FTMS/HR/Cycling Power, legacy Wacom" },
+    ProtocolFamilyRow { id: "pos-rhythm-scales", transport: "USB HID / ESC-POS / VFD", coverage: "GHL 6-fret wake/HID, HORI Taiko drum, USB-IF 0x8D scales, PCsensor foot pedals, ESC/POS printers & 2x20 VFDs" },
+    ProtocolFamilyRow { id: "physical-world", transport: "BLE Adv / GATT / Serial / CAN", coverage: "Kitchen scales (Decent), BTHome v2, RuuviTag RAWv2, BLE ESS, OBD-II ELM327, GRBL v1.1, Victron VE.Direct & RGB threshold engine" },
 ];
 
 pub fn run(action: UniversalCmd) -> Result<()> {
@@ -151,6 +171,8 @@ pub fn run(action: UniversalCmd) -> Result<()> {
         UniversalCmd::Midi => run_midi(),
         UniversalCmd::Watch { opentrack_port, duration_secs } => run_watch(opentrack_port, duration_secs),
         UniversalCmd::Capture { vid, pid } => run_capture(vid.as_deref(), pid.as_deref()),
+        UniversalCmd::PairWiimote { guest } => run_pair_wiimote(guest),
+        UniversalCmd::PairDs3 { host_mac } => run_pair_ds3(&host_mac),
     }
 }
 
@@ -535,5 +557,102 @@ fn run_capture(vid_filter: Option<&str>, pid_filter: Option<&str>) -> Result<()>
                 d.hints.join(","),
             );
         }
+    })
+}
+
+
+#[derive(Serialize)]
+struct PairWiimoteRow {
+    device_name: String,
+    mac: String,
+    bonded: bool,
+    hid_service_enabled: bool,
+}
+
+fn run_pair_wiimote(guest: bool) -> Result<()> {
+    let mode = if guest {
+        neuron::nintendo::WiimotePairMode::GuestOneTwo
+    } else {
+        neuron::nintendo::WiimotePairMode::BondSync
+    };
+    let outcomes = neuron::nintendo::pair_wiimote_headless(mode)?;
+    let rows: Vec<PairWiimoteRow> = outcomes
+        .into_iter()
+        .map(|o| PairWiimoteRow {
+            device_name: o.device_name,
+            mac: format!(
+                "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                o.device_mac_msb[0],
+                o.device_mac_msb[1],
+                o.device_mac_msb[2],
+                o.device_mac_msb[3],
+                o.device_mac_msb[4],
+                o.device_mac_msb[5],
+            ),
+            bonded: o.bonded,
+            hid_service_enabled: o.hid_service_enabled,
+        })
+        .collect();
+    out::emit(&rows, || {
+        if rows.is_empty() {
+            println!("No discoverable Nintendo Wii/Wii U controllers found. Press the red Sync button and retry.");
+            return;
+        }
+        for r in &rows {
+            println!(
+                "{} ({}) bonded={} hid_service={}",
+                r.device_name, r.mac, r.bonded, r.hid_service_enabled
+            );
+        }
+    })
+}
+
+fn parse_mac_hex(input: &str) -> Result<[u8; 6]> {
+    let sep = if input.contains(':') && !input.contains('-') {
+        ':'
+    } else if input.contains('-') && !input.contains(':') {
+        '-'
+    } else {
+        anyhow::bail!("expected 6-byte MAC address (AA:BB:CC:DD:EE:FF or AA-BB-CC-DD-EE-FF), got '{input}'");
+    };
+    let parts: Vec<&str> = input.split(sep).collect();
+    if parts.len() != 6 {
+        anyhow::bail!("expected 6-byte MAC address (AA:BB:CC:DD:EE:FF), got '{input}'");
+    }
+    let mut mac = [0u8; 6];
+    for (slot, part) in mac.iter_mut().zip(parts) {
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            anyhow::bail!("invalid 2-digit hex octet '{part}' in MAC '{input}'");
+        }
+        *slot = u8::from_str_radix(part, 16)
+            .map_err(|_| anyhow::anyhow!("invalid hex octet '{part}' in MAC '{input}'"))?;
+    }
+    Ok(mac)
+}
+
+#[derive(Serialize)]
+struct PairDs3Result {
+    host_mac: String,
+    report_id: &'static str,
+    status: &'static str,
+}
+
+fn run_pair_ds3(host_mac: &str) -> Result<()> {
+    let mac = parse_mac_hex(host_mac)?;
+    let devices = transport::enumerate()?;
+    let ds3 = devices
+        .iter()
+        .find(|d| neuron::retro_adapters::is_known_dualshock3(d.vid, d.pid))
+        .ok_or_else(|| anyhow::anyhow!("no USB-connected DualShock 3 (0x054C:0x0268) found"))?;
+    let dev = transport::open_path(&ds3.path)?;
+    let backend = neuron::retro_adapters::DualShock3Backend::new(dev.into());
+    backend.pair_to_host_bt_mac(mac)?;
+    let res = PairDs3Result {
+        host_mac: host_mac.to_ascii_uppercase(),
+        report_id: "0xF5",
+        status: "written",
+    };
+    out::emit(&res, || {
+        println!("Wrote Bluetooth host MAC {} to DualShock 3 via Feature Report 0xF5.", res.host_mac);
     })
 }

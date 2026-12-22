@@ -112,6 +112,38 @@ pub enum DescriptorProbeHint {
     StreamDock,
     /// VEC Infinity (`0x05F3:0x00FF`) & 3-pedal USB HID foot switches.
     FootPedal,
+    /// Nintendo Wii Remote / Wii U Pro / Balance Board (`VID 0x057E`, `PID 0x0306`/`0x0330`).
+    NintendoWii,
+    /// Nintendo Switch Pro / Joy-Con / NSO controllers (`VID 0x057E`, `PID 0x2006..=0x201E`).
+    NintendoSwitch,
+    /// 3DConnexion SpaceMouse / SpaceNavigator 6-DOF CAD pucks (`VID 0x046D`/`0x256F`).
+    SpaceMouse,
+    /// Griffin PowerMate rotary USB dial (`0x077D:0x0410`/`0x04AA`).
+    PowerMate,
+    /// Contour ShuttlePRO v1/v2 & ShuttleXpress jog/shuttle decks (`VID 0x0B33`).
+    ContourShuttle,
+    /// Valve Steam Controller (`0x28DE:0x1102`/`0x1142`) raw HID + haptics.
+    SteamController,
+    /// FNIRSI USB-C PD inline power meters (`FNB48`/`C1`/`FNB58`/`FNB48S`).
+    FnirsiPowerMeter,
+    /// Classic USB HID trackballs (Kensington Expert/SlimBlade/Orbit, Elecom EX-G/DEFT/HUGE).
+    ClassicTrackball,
+    /// Apple IR USB receiver (`0x05AC:0x8240..=0x8243`/`0x1440`).
+    AppleIr,
+    /// Flirc USB IR receiver & Logitech R400/R500/R800/Spotlight wireless presenters.
+    MediaRemote,
+    /// Nintendo GameCube 4-Port USB Adapter (`0x057E:0x0337`).
+    GameCubeAdapter,
+    /// Sony PlayStation 3 DualShock 3 / SIXAXIS (`0x054C:0x0268`).
+    DualShock3,
+    /// Guitar Hero Live PS3/Wii U (`0x12BA:0x074B`) & PS4 (`0x1430:0x07BB`) 6-fret dongles.
+    GhlGuitar,
+    /// HORI Taiko no Tatsujin Switch Tatacon Drum (`0x0F0D:0x00F0`).
+    TaikoDrum,
+    /// USB-IF HID Weighing Scales (Usage Page `0x8D`: DYMO/Stamps.com/Mettler Toledo).
+    UsbScale,
+    /// PCsensor / RDing programmable USB foot switches (`0x0C45:0x7403`/`7404`, `0x413D:0x2107`, `0x1A86:0xE026`).
+    PcSensorFootSwitch,
     /// Standard self-describing USB HID 1.11 / BLE HOGP peripheral.
     GenericHid,
 }
@@ -154,6 +186,22 @@ impl DescriptorProbeHint {
             Self::XKeys => 37,
             Self::StreamDock => 38,
             Self::FootPedal => 31,
+            Self::NintendoWii => 36,
+            Self::NintendoSwitch => 36,
+            Self::SteamController => 36,
+            Self::SpaceMouse => 35,
+            Self::ContourShuttle => 34,
+            Self::PowerMate => 34,
+            Self::FnirsiPowerMeter => 34,
+            Self::GameCubeAdapter => 36,
+            Self::DualShock3 => 36,
+            Self::ClassicTrackball => 34,
+            Self::AppleIr => 33,
+            Self::MediaRemote => 32,
+            Self::GhlGuitar => 35,
+            Self::TaikoDrum => 34,
+            Self::UsbScale => 34,
+            Self::PcSensorFootSwitch => 33,
             Self::PosScanner => 29,
             Self::GenericHid => 10,
         }
@@ -503,6 +551,107 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         && !hints.contains(&DescriptorProbeHint::FootPedal)
     {
         hints.push(DescriptorProbeHint::FootPedal);
+    }
+
+    if crate::nintendo::is_known_wiimote_family(vid, pid)
+        && !hints.contains(&DescriptorProbeHint::NintendoWii)
+    {
+        hints.push(DescriptorProbeHint::NintendoWii);
+    }
+
+    if crate::nintendo::is_known_switch_family(vid, pid)
+        && !hints.contains(&DescriptorProbeHint::NintendoSwitch)
+    {
+        hints.push(DescriptorProbeHint::NintendoSwitch);
+    }
+
+    if crate::legacy_surfaces::is_known_spacemouse(vid, pid)
+        && ((candidate.usage_page == 0x0001 && candidate.usage == 0x0008)
+            || candidate.usage_page >= 0xFF00)
+        && !hints.contains(&DescriptorProbeHint::SpaceMouse)
+    {
+        hints.push(DescriptorProbeHint::SpaceMouse);
+    }
+
+    if crate::legacy_surfaces::is_known_powermate(vid, pid)
+        && !hints.contains(&DescriptorProbeHint::PowerMate)
+    {
+        hints.push(DescriptorProbeHint::PowerMate);
+    }
+
+    if crate::legacy_surfaces::is_known_contour_shuttle(vid, pid)
+        && !hints.contains(&DescriptorProbeHint::ContourShuttle)
+    {
+        hints.push(DescriptorProbeHint::ContourShuttle);
+    }
+
+    if crate::legacy_surfaces::is_known_steam_controller(vid, pid)
+        && (candidate.feature_len >= 64 || candidate.input_len >= 64)
+        && !hints.contains(&DescriptorProbeHint::SteamController)
+    {
+        hints.push(DescriptorProbeHint::SteamController);
+    }
+
+    if crate::bench_assistive::is_known_fnirsi_meter(vid, pid)
+        && !hints.contains(&DescriptorProbeHint::FnirsiPowerMeter)
+    {
+        hints.push(DescriptorProbeHint::FnirsiPowerMeter);
+    }
+
+    if crate::retro_bus::is_known_classic_trackball(vid, pid)
+        && !hints.contains(&DescriptorProbeHint::ClassicTrackball)
+    {
+        hints.push(DescriptorProbeHint::ClassicTrackball);
+    }
+
+    if crate::remote_control::is_known_apple_ir(vid, pid)
+        && !hints.contains(&DescriptorProbeHint::AppleIr)
+    {
+        hints.push(DescriptorProbeHint::AppleIr);
+    }
+
+    if crate::remote_control::is_known_media_remote(vid, pid)
+        && !hints.contains(&DescriptorProbeHint::MediaRemote)
+    {
+        hints.push(DescriptorProbeHint::MediaRemote);
+    }
+
+    if crate::retro_adapters::is_known_gamecube_adapter(vid, pid)
+        && !hints.contains(&DescriptorProbeHint::GameCubeAdapter)
+    {
+        hints.push(DescriptorProbeHint::GameCubeAdapter);
+    }
+
+    if crate::retro_adapters::is_known_dualshock3(vid, pid)
+        && !hints.contains(&DescriptorProbeHint::DualShock3)
+    {
+        hints.push(DescriptorProbeHint::DualShock3);
+    }
+
+    if crate::pos_rhythm_scales::is_known_ghl_dongle(vid, pid)
+        && !hints.contains(&DescriptorProbeHint::GhlGuitar)
+    {
+        hints.push(DescriptorProbeHint::GhlGuitar);
+    }
+
+    if crate::pos_rhythm_scales::is_known_taiko_drum(vid, pid)
+        && !hints.contains(&DescriptorProbeHint::TaikoDrum)
+    {
+        hints.push(DescriptorProbeHint::TaikoDrum);
+    }
+
+    if (crate::pos_rhythm_scales::is_known_usb_scale(vid, pid)
+        || candidate.usage_page == crate::pos_rhythm_scales::USAGE_PAGE_WEIGHING_SCALE)
+        && !hints.contains(&DescriptorProbeHint::UsbScale)
+    {
+        hints.push(DescriptorProbeHint::UsbScale);
+    }
+
+    if crate::pos_rhythm_scales::is_known_pcsensor_footswitch(vid, pid)
+        && candidate.usage_page >= 0xFF00
+        && !hints.contains(&DescriptorProbeHint::PcSensorFootSwitch)
+    {
+        hints.push(DescriptorProbeHint::PcSensorFootSwitch);
     }
 
     if let Some(beacon) = BeaconKind::from_vid_pid(vid, pid) {
@@ -1174,6 +1323,23 @@ impl UniversalDeviceRouter {
             | DescriptorProbeHint::DelcomIndicator
             | DescriptorProbeHint::PosScanner
             | DescriptorProbeHint::StreamDock
+            | DescriptorProbeHint::NintendoWii
+            | DescriptorProbeHint::NintendoSwitch
+            | DescriptorProbeHint::SpaceMouse
+            | DescriptorProbeHint::PowerMate
+            | DescriptorProbeHint::ContourShuttle
+            | DescriptorProbeHint::SteamController
+            | DescriptorProbeHint::FnirsiPowerMeter
+            | DescriptorProbeHint::HidBraille
+            | DescriptorProbeHint::ClassicTrackball
+            | DescriptorProbeHint::AppleIr
+            | DescriptorProbeHint::MediaRemote
+            | DescriptorProbeHint::GameCubeAdapter
+            | DescriptorProbeHint::DualShock3
+            | DescriptorProbeHint::GhlGuitar
+            | DescriptorProbeHint::TaikoDrum
+            | DescriptorProbeHint::UsbScale
+            | DescriptorProbeHint::PcSensorFootSwitch
             | DescriptorProbeHint::HidUps
             | DescriptorProbeHint::HidTelephony => true,
             _ => false,
@@ -1372,6 +1538,158 @@ impl UniversalDeviceRouter {
                 )));
             }
         }
+        if hints.contains(&DescriptorProbeHint::NintendoWii) {
+            if let Some(model) = crate::nintendo::NintendoModel::detect(
+                candidate.link.vid,
+                candidate.link.pid,
+                candidate.name.as_deref(),
+            ) {
+                return Some(Box::new(crate::nintendo::WiimoteBackend::new(
+                    transport.into(), model,
+                )));
+            }
+        }
+        if hints.contains(&DescriptorProbeHint::NintendoSwitch) {
+            if let Some(model) = crate::nintendo::NintendoModel::detect(
+                candidate.link.vid,
+                candidate.link.pid,
+                candidate.name.as_deref(),
+            ) {
+                return Some(Box::new(crate::nintendo::SwitchControllerBackend::new(
+                    transport.into(), model,
+                )));
+            }
+        }
+        if hints.contains(&DescriptorProbeHint::SpaceMouse) {
+            return Some(Box::new(crate::legacy_surfaces::SpaceMouseBackend::new(
+                transport.into(),
+                candidate.link.vid,
+                candidate
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| "3DConnexion SpaceMouse".to_string()),
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::PowerMate) {
+            return Some(Box::new(crate::legacy_surfaces::PowerMateBackend::new(
+                transport.into(),
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::ContourShuttle) {
+            if let Some(model) = crate::legacy_surfaces::ContourShuttleModel::detect(
+                candidate.link.vid,
+                candidate.link.pid,
+            ) {
+                return Some(Box::new(crate::legacy_surfaces::ContourShuttleBackend::new(
+                    transport.into(), model,
+                )));
+            }
+        }
+        if hints.contains(&DescriptorProbeHint::SteamController) {
+            let wireless =
+                candidate.link.pid == crate::legacy_surfaces::PID_STEAM_CONTROLLER_DONGLE;
+            return Some(Box::new(crate::legacy_surfaces::SteamControllerBackend::new(
+                transport.into(), wireless,
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::FnirsiPowerMeter) {
+            if let Some(model) = crate::bench_assistive::FnirsiModel::detect(
+                candidate.link.vid,
+                candidate.link.pid,
+            ) {
+                return Some(Box::new(
+                    crate::bench_assistive::FnirsiPowerMeterBackend::new(transport.into(), model),
+                ));
+            }
+        }
+        if hints.contains(&DescriptorProbeHint::HidBraille) {
+            let uses_ids = candidate
+                .report_map
+                .as_ref()
+                .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
+            let report_id = if uses_ids { 0x01 } else { 0x00 };
+            let cells = if uses_ids {
+                candidate.output_len.saturating_sub(1)
+            } else {
+                candidate.output_len
+            }
+            .clamp(1, 128);
+            return Some(Box::new(
+                crate::bench_assistive::BrailleDisplayBackend::new(
+                    transport.into(),
+                    usize::from(cells),
+                    report_id,
+                    candidate
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| "HID Braille Display".to_string()),
+                ),
+            ));
+        }
+        if hints.contains(&DescriptorProbeHint::ClassicTrackball) {
+            if let Some(model) = crate::retro_bus::ClassicTrackballModel::detect(
+                candidate.link.vid,
+                candidate.link.pid,
+            ) {
+                return Some(Box::new(crate::retro_bus::TrackballBackend::new(
+                    transport.into(),
+                    model,
+                )));
+            }
+        }
+        if hints.contains(&DescriptorProbeHint::AppleIr) {
+            return Some(Box::new(crate::remote_control::AppleIrBackend::new(
+                transport.into(),
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::MediaRemote) {
+            if let Some(kind) = crate::remote_control::MediaRemoteKind::detect(
+                candidate.link.vid,
+                candidate.link.pid,
+            ) {
+                return Some(Box::new(crate::remote_control::MediaRemoteBackend::new(
+                    transport.into(),
+                    kind,
+                )));
+            }
+        }
+        if hints.contains(&DescriptorProbeHint::GameCubeAdapter) {
+            return Some(Box::new(
+                crate::retro_adapters::GameCubeAdapterBackend::new(transport.into()),
+            ));
+        }
+        if hints.contains(&DescriptorProbeHint::DualShock3) {
+            return Some(Box::new(crate::retro_adapters::DualShock3Backend::new(
+                transport.into(),
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::GhlGuitar) {
+            let is_ps4 = candidate.link.vid == crate::pos_rhythm_scales::VID_GHL_REDOCTANE
+                && candidate.link.pid == crate::pos_rhythm_scales::PID_GHL_PS4;
+            return Some(Box::new(crate::pos_rhythm_scales::GhlGuitarBackend::new(
+                transport.into(),
+                is_ps4,
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::TaikoDrum) {
+            return Some(Box::new(crate::pos_rhythm_scales::TaikoDrumBackend::new(
+                transport.into(),
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::UsbScale) {
+            return Some(Box::new(crate::pos_rhythm_scales::UsbScaleBackend::new(
+                transport.into(),
+                candidate
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| "USB HID Weighing Scale".to_string()),
+            )));
+        }
+        if hints.contains(&DescriptorProbeHint::PcSensorFootSwitch) {
+            return Some(Box::new(
+                crate::pos_rhythm_scales::PcSensorFootSwitchBackend::new(transport.into()),
+            ));
+        }
         if hints.contains(&DescriptorProbeHint::AsusRogWireless) {
             let uses_ids = transport.output_report_len(0x03).is_some()
                 || candidate
@@ -1393,6 +1711,19 @@ impl UniversalDeviceRouter {
             )));
         }
         if hints.contains(&DescriptorProbeHint::DctRelay) {
+            if let Some(crate::bench_assistive::HidRelayFlavor::Ucreatefun) =
+                crate::bench_assistive::HidRelayFlavor::detect(
+                    candidate.link.vid,
+                    candidate.link.pid,
+                    candidate.name.as_deref(),
+                )
+            {
+                return Some(Box::new(crate::bench_assistive::UsbHidRelayBackend::new(
+                    transport.into(),
+                    crate::bench_assistive::HidRelayFlavor::Ucreatefun,
+                    8,
+                )));
+            }
             return Some(Box::new(crate::eink_industrial::DctRelayBackend::new(
                 candidate.name.clone(),
                 transport,

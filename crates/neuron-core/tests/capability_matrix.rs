@@ -371,3 +371,75 @@ fn desk_rescue_routing_and_community_pain_point_codecs() {
     );
     assert_eq!(chatmix_gains(0), (1.0, 1.0));
 }
+
+
+#[test]
+fn all_expanded_niche_and_retro_backends_route_cleanly() {
+    use neuron::ble_hid::{TransportLink, TransportLinkKind};
+    use neuron::router::{CandidateEndpoint, DescriptorProbeHint, UniversalDeviceRouter};
+    use neuron::transport::Transport;
+
+    struct DummyHid;
+    impl Transport for DummyHid {
+        fn set_feature(&self, _buf: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        fn get_feature(&self, _buf: &mut [u8]) -> anyhow::Result<usize> { Ok(0) }
+        fn write_output(&self, _buf: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        fn read_input(&self, _buf: &mut [u8], _timeout_ms: u32) -> anyhow::Result<usize> { Ok(0) }
+    }
+
+    let specs: &[(&str, u16, u16, u16, u16, u16, u16, DescriptorProbeHint, &str)] = &[
+        ("Nintendo RVL-CNT-01-UC", 0x057E, 0x0330, 0x0001, 0x0005, 22, 22, DescriptorProbeHint::NintendoWii, "nintendo-wii"),
+        ("Pro Controller", 0x057E, 0x2009, 0x0001, 0x0005, 64, 64, DescriptorProbeHint::NintendoSwitch, "nintendo-switch"),
+        ("SpaceMouse Compact", 0x256F, 0xC635, 0x0001, 0x0008, 13, 2, DescriptorProbeHint::SpaceMouse, "3dconnexion-spacemouse"),
+        ("Griffin PowerMate", 0x077D, 0x0410, 0x0001, 0x0000, 6, 1, DescriptorProbeHint::PowerMate, "griffin-powermate"),
+        ("ShuttlePRO v2", 0x0B33, 0x0030, 0x000C, 0x0001, 5, 0, DescriptorProbeHint::ContourShuttle, "contour-shuttle"),
+        ("Steam Controller", 0x28DE, 0x1142, 0xFF00, 0x0001, 64, 64, DescriptorProbeHint::SteamController, "valve-steam-controller"),
+        ("FNIRSI FNB58", 0x2E3C, 0x5558, 0xFF00, 0x0001, 64, 64, DescriptorProbeHint::FnirsiPowerMeter, "fnirsi-power-meter"),
+        ("Focus 40 Blue", 0x0F4E, 0x0114, 0x0041, 0x0001, 41, 41, DescriptorProbeHint::HidBraille, "hid-braille"),
+        ("Elecom HUGE", 0x056E, 0x010C, 0x0001, 0x0002, 8, 0, DescriptorProbeHint::ClassicTrackball, "classic-trackball"),
+        ("Apple IR", 0x05AC, 0x8242, 0x000C, 0x0001, 5, 0, DescriptorProbeHint::AppleIr, "apple-ir"),
+        ("Flirc USB", 0x20A0, 0x0006, 0x000C, 0x0001, 8, 0, DescriptorProbeHint::MediaRemote, "media-remote"),
+        ("WUP-028 GC Adapter", 0x057E, 0x0337, 0xFF00, 0x0001, 37, 5, DescriptorProbeHint::GameCubeAdapter, "gamecube-adapter"),
+        ("PLAYSTATION(R)3 Controller", 0x054C, 0x0268, 0x0001, 0x0005, 49, 48, DescriptorProbeHint::DualShock3, "sony-dualshock3"),
+        ("Guitar Hero Live", 0x12BA, 0x074B, 0x0001, 0x0005, 27, 8, DescriptorProbeHint::GhlGuitar, "ghl-guitar"),
+        ("HORI Taiko Controller", 0x0F0D, 0x00F0, 0x0001, 0x0005, 8, 0, DescriptorProbeHint::TaikoDrum, "hori-taiko-drum"),
+        ("DYMO M25 Scale", 0x0922, 0x8004, 0x008D, 0x0001, 6, 0, DescriptorProbeHint::UsbScale, "usb-hid-scale"),
+        ("RDing FootSwitch", 0x0C45, 0x7403, 0xFF00, 0x0001, 8, 8, DescriptorProbeHint::PcSensorFootSwitch, "pcsensor-footswitch"),
+    ];
+
+    let candidates: Vec<CandidateEndpoint> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, &(name, vid, pid, up, u, in_len, out_len, _, _))| CandidateEndpoint {
+            link: TransportLink {
+                vid,
+                pid,
+                serial: Some(format!("SIM-{i:02}")),
+                os_unit_key: format!("/dev/hidraw{}", 100 + i),
+                bt_mac: None,
+                pnp_id: None,
+                kind: TransportLinkKind::WiredUsb,
+                os_battery: None,
+            },
+            name: Some(name.into()),
+            report_map: None,
+            usage_page: up,
+            usage: u,
+            input_len: in_len,
+            output_len: out_len,
+            feature_len: out_len,
+        })
+        .collect();
+
+    let probed = UniversalDeviceRouter::route(&candidates, |cand, hints| {
+        UniversalDeviceRouter::open_live_backend(cand, hints, |_| Some(Box::new(DummyHid)))
+    });
+    assert_eq!(probed.len(), specs.len(), "every distinct hardware family should route cleanly");
+    for &(_, _, _, _, _, _, _, expected_hint, expected_dialect) in specs {
+        let matched = probed
+            .iter()
+            .find(|d| d.hints.contains(&expected_hint))
+            .unwrap_or_else(|| panic!("missing routed device for hint {expected_hint:?}"));
+        assert_eq!(matched.backend.dialect(), expected_dialect);
+    }
+}
