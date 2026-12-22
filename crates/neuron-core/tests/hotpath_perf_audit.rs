@@ -10,7 +10,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
 use std::time::Instant;
 
 use neuron::artnet::ArtNetBackend;
@@ -33,14 +33,23 @@ use neuron::zone_resample::{resample_canvas_to_zone, ResamplePlan};
 
 struct CountingAlloc;
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+#[inline]
+fn record_thread_alloc() {
+    let _ = COUNTING.try_with(|active| {
+        if active.get() {
+            let _ = ALLOC_COUNT.try_with(|c| c.set(c.get().saturating_add(1)));
+        }
+    });
+}
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_thread_alloc();
         unsafe { System.alloc(layout) }
     }
 
@@ -49,9 +58,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_thread_alloc();
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -59,17 +66,21 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
-/// Measure exact heap allocations inside `f` (single-threaded test runner via `--test-threads=1`
-/// or serialized lock).
-static ALLOC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+/// Measure exact heap allocations performed by the calling thread inside `f`
+/// (thread-local so parallel test threads never cross-contaminate counts).
 fn count_allocs<R>(f: impl FnOnce() -> R) -> (R, usize) {
-    let _guard = ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    COUNTING.store(true, Ordering::SeqCst);
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            COUNTING.with(|active| active.set(false));
+        }
+    }
+    ALLOC_COUNT.with(|c| c.set(0));
+    COUNTING.with(|active| active.set(true));
+    let guard = ResetGuard;
     let r = f();
-    COUNTING.store(false, Ordering::SeqCst);
-    let n = ALLOC_COUNT.load(Ordering::SeqCst);
+    drop(guard);
+    let n = ALLOC_COUNT.with(Cell::get);
     (r, n)
 }
 
