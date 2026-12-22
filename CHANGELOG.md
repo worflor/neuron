@@ -1,5 +1,24 @@
 # changelog
 
+## 0.2.5 · 2026-12-21
+cleaner clicks, sharper Audio Meter, steadier whiteboard. HyperShift swallows mouse buttons and wheel properly, macros stop looping back into Raw Input, Audio Meter gets a 24-band overhaul, and whiteboard drops its cursor/lifecycle freezes.
+
+### new
+- **Audio Meter 24-band overhaul.** adds 24-band spectrum and spectral-flux onset detection with EQ, mirror, bands, pulse, and peak-hold modes, plus gravity peak caps, pulse wavefronts, focus spotlight, and feathered bands (unit/CI-tested; live WASAPI loopback + keyboard output experimental).
+
+### better
+- **hardening and performance.** tighter RAWINPUT bounds and wheel reads, blocked HTTPS redirect downgrades in the updater, hardened WebSocket/OBS/Chroma parsing and DNS concurrency bounds, `engram::stability` Schur-coordinate solver with NaN guards, `macro_host` poison recovery, non-finite shader guards, and reused `RenderScratch` / `WriterCore` buffers.
+
+### fixed
+- **HyperShift mouse and wheel swallowing.** Right Click now claims conditionally behind HyperShift, software-latched layers swallow mouse, wheel, and key binds like physical holds, and teardown clears latched state atomically. (#38, #48)
+- **duplicate macro keys.** stamped synthetic `SendInput` mouse events and Python macro outputs, and filtered `hdev == 0` / synthetic events out of Raw Input so macros no longer loop back or poison mouse attribution. (#38, #48)
+- **lift-off distance readout.** unselected (`—`) when unread instead of showing `LOW`, with any saved intent beside the dash (`— (saved: medium)`), plus error logging on read failures. (#38, #48)
+- **DPI flash custom colour.** replaced the bare hex field with the shared colour picker (swatches, prism wheel, inline hex validation). (#38, #48)
+- **whiteboard.** prevents cursor lockup and stuck-hold freezes on activation, makes `WB_STATE` lifecycle and overlay teardown atomic, offloads `board.toml` saves off the mutex, pumps thread messages, syncs palette hover/active/veiled state, hoists ichor preview, and centers preset labels.
+
+### thanks
+thanks to @bettmitkasten-cell (#38, #48) for testing v0.2.4 on the Basilisk V3 X HyperSpeed and reporting the HyperShift swallowing, duplicate macro key, lift-off readout, and colour picker bugs.
+
 ## 0.2.4 · 2026-12-18
 plays nice with more. neuron can now drive an external OpenRGB server, flash a colour cue when your DPI changes, learn the wired Basilisk V3, and keep wireless mice, Logitech, and QMK/VIA boards behaving properly.
 ![hand-drawn release art titled "Neuron wow!!" with an amazed stick figure labelled "You" next to a smug thumbs-up neuron cube](docs/media/release-v0.2.4-wow.jpg)

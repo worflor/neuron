@@ -15,7 +15,7 @@ beyond settings: layered lighting, an offline palette AI ([Luma-T](#luma-t-autoc
 
 | | |
 |---|---|
-| **status** | Windows beta, daily-driven on the Naga V2 Pro and BlackWidow Chroma V2. this README tracks `main`; latest download is [v0.2.4](https://github.com/worflor/neuron/releases/latest). [device status →](docs/STATUS.md) |
+| **status** | Windows beta, daily-driven on the Naga V2 Pro and BlackWidow Chroma V2. this README tracks `main`; latest download is [v0.2.5](https://github.com/worflor/neuron/releases/latest). [device status →](docs/STATUS.md) |
 | **platforms** | Windows 10/11 download. Linux builds from source and hasn't run on real hardware yet. no macOS backend |
 | **under the hood** | single `trigger → action` spine; cross-brand HID dialects + protocol hub, offline ML ([Luma-T](#luma-t-autocomplete-for-the-colour-picker)), [spellweaving](crates/neuron-core/src/spellweaving.rs) eigenmotion gestures built on [engram](https://github.com/worflor/engram) oscillator math ([integration brief](https://github.com/worflor/engram/blob/main/docs/AGENT-INTEGRATION.md)); [evidence ledger](crates/neuron-core/protocol/ledger.toml) |
 | **docs** | [features (GDD)](docs/GDD.md) · [architecture (TDD)](docs/TDD.md) · [project status](docs/STATUS.md) · [Luma-T model card](https://huggingface.co/woflo/Luma-T) |
