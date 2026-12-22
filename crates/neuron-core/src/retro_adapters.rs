@@ -168,7 +168,11 @@ impl GameCubeAdapterBackend {
 
     pub fn init_streaming(&self) -> Result<()> {
         let _lock = self.transport.wire_lock();
-        self.transport.write_output(&[GC_CMD_INIT])
+        if crate::transport::hid_schema::prefix_zero_for_unnumbered_platform() {
+            self.transport.write_output(&[0x00, GC_CMD_INIT])
+        } else {
+            self.transport.write_output(&[GC_CMD_INIT])
+        }
     }
 
     pub fn poll_ports(&self, timeout_ms: u32) -> Result<Option<[GameCubePortState; 4]>> {
@@ -181,7 +185,12 @@ impl GameCubeAdapterBackend {
     pub fn set_rumble(&self, requested: [bool; 4], ports: &[GameCubePortState; 4]) -> Result<()> {
         let pkt = build_gamecube_rumble(requested, ports);
         let _lock = self.transport.wire_lock();
-        self.transport.write_output(&pkt)
+        if crate::transport::hid_schema::prefix_zero_for_unnumbered_platform() {
+            let framed = [0x00, pkt[0], pkt[1], pkt[2], pkt[3], pkt[4]];
+            self.transport.write_output(&framed)
+        } else {
+            self.transport.write_output(&pkt)
+        }
     }
 }
 
@@ -273,7 +282,7 @@ pub fn parse_dualshock3_report(report: &[u8]) -> Option<DualShock3State> {
     })
 }
 
-/// Build a 48-byte DualShock 3 `0x01` output report (rumble + 4 player LEDs).
+/// Build a 49-byte DualShock 3 Interrupt OUT report (`0x01` Report ID + 48-byte payload).
 /// `led_mask`: bit 0 = LED1 .. bit 3 = LED4 (mapped to wire bits `0x02..=0x10` at byte 10).
 pub fn build_dualshock3_output(
     right_on: bool,
@@ -281,8 +290,8 @@ pub fn build_dualshock3_output(
     left_force: u8,
     left_duration: u8,
     led_mask: u8,
-) -> [u8; 48] {
-    let mut pkt = [0u8; 48];
+) -> [u8; 49] {
+    let mut pkt = [0u8; 49];
     pkt[0] = 0x01;
     pkt[2] = right_duration;
     pkt[3] = u8::from(right_on);
@@ -360,24 +369,31 @@ impl CapabilityBackend for DualShock3Backend {
     fn read_battery(&self) -> Option<BatteryInfo> {
         let _lock = self.transport.wire_lock();
         let mut buf = [0u8; 64];
-        let n = self.transport.read_input(&mut buf, 50).ok()?;
-        let st = parse_dualshock3_report(&buf[..n])?;
-        let charging = st.charge_byte == 0x02 || st.power_byte == 0xEE;
-        let percent = match st.power_byte {
-            0xEF | 0x05 => 100,
-            0x04 => 80,
-            0x03 => 60,
-            0x02 => 40,
-            0x01 => 20,
-            0xEE => 50,
-            _ => 0,
-        };
-        Some(BatteryInfo {
-            percent,
-            charging,
-            voltage_mv: None,
-            source: "dualshock3-0x01",
-        })
+        for _ in 0..8 {
+            let Ok(n) = self.transport.read_input(&mut buf, 25) else {
+                continue;
+            };
+            let Some(st) = parse_dualshock3_report(&buf[..n]) else {
+                continue;
+            };
+            let charging = st.charge_byte == 0x02 || st.power_byte == 0xEE;
+            let percent = match st.power_byte {
+                0xEF | 0x05 => 100,
+                0x04 => 80,
+                0x03 => 60,
+                0x02 => 40,
+                0x01 => 20,
+                0xEE => 50,
+                _ => 0,
+            };
+            return Some(BatteryInfo {
+                percent,
+                charging,
+                voltage_mv: None,
+                source: "dualshock3-0x01",
+            });
+        }
+        None
     }
 }
 

@@ -443,3 +443,133 @@ fn all_expanded_niche_and_retro_backends_route_cleanly() {
         assert_eq!(matched.backend.dialect(), expected_dialect);
     }
 }
+
+#[test]
+fn composite_devices_respect_priority_and_shape_guards() {
+    use neuron::ble_hid::{TransportLink, TransportLinkKind};
+    use neuron::router::{classify_candidate, CandidateEndpoint, DescriptorProbeHint, UniversalDeviceRouter};
+    use neuron::transport::Transport;
+
+    struct DummyHid;
+    impl Transport for DummyHid {
+        fn set_feature(&self, _buf: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        fn get_feature(&self, _buf: &mut [u8]) -> anyhow::Result<usize> { Ok(0) }
+        fn write_output(&self, _buf: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        fn read_input(&self, _buf: &mut [u8], _timeout_ms: u32) -> anyhow::Result<usize> { Ok(0) }
+    }
+
+    // 1. Logitech R500 presenter (0x046D:0xC53E): 0xFF00 HID++ pipe must NOT get MediaRemote,
+    // while its Keyboard/Consumer interface DOES get MediaRemote.
+    let r500_hidpp = CandidateEndpoint {
+        link: TransportLink {
+            vid: 0x046D,
+            pid: 0xC53E,
+            serial: Some("R500-1".into()),
+            os_unit_key: "/dev/hidraw200".into(),
+            bt_mac: None,
+            pnp_id: None,
+            kind: TransportLinkKind::WiredUsb,
+            os_battery: None,
+        },
+        name: Some("Logitech R500".into()),
+        report_map: None,
+        usage_page: 0xFF00,
+        usage: 0x0001,
+        input_len: 20,
+        output_len: 20,
+        feature_len: 0,
+    };
+    let h_hidpp = classify_candidate(&r500_hidpp);
+    assert_eq!(h_hidpp.first().copied(), Some(DescriptorProbeHint::Hidpp20));
+    assert!(!h_hidpp.contains(&DescriptorProbeHint::MediaRemote));
+
+    let r500_kb = CandidateEndpoint {
+        link: TransportLink {
+            os_unit_key: "/dev/hidraw201".into(),
+            ..r500_hidpp.link.clone()
+        },
+        usage_page: 0x0001,
+        usage: 0x0006,
+        input_len: 8,
+        output_len: 1,
+        feature_len: 0,
+        ..r500_hidpp.clone()
+    };
+    let h_kb = classify_candidate(&r500_kb);
+    assert_eq!(h_kb.first().copied(), Some(DescriptorProbeHint::MediaRemote));
+
+    // 2. Flirc USB (0x20A0:0x0006): Keyboard collection must NOT steal MediaRemote from Consumer 0x0C:0x01.
+    let flirc_kb = CandidateEndpoint {
+        link: TransportLink {
+            vid: 0x20A0,
+            pid: 0x0006,
+            serial: Some("FLIRC-1".into()),
+            os_unit_key: "/dev/hidraw202".into(),
+            bt_mac: None,
+            pnp_id: None,
+            kind: TransportLinkKind::WiredUsb,
+            os_battery: None,
+        },
+        name: Some("Flirc".into()),
+        report_map: None,
+        usage_page: 0x0001,
+        usage: 0x0006,
+        input_len: 8,
+        output_len: 1,
+        feature_len: 0,
+    };
+    assert!(!classify_candidate(&flirc_kb).contains(&DescriptorProbeHint::MediaRemote));
+
+    // 3. SpaceMouse (0x256F:0xC635): hints must be sorted by descending priority (SpaceMouse > MultiAxis)
+    let sm = CandidateEndpoint {
+        link: TransportLink {
+            vid: 0x256F,
+            pid: 0xC635,
+            serial: Some("SM-1".into()),
+            os_unit_key: "/dev/hidraw203".into(),
+            bt_mac: None,
+            pnp_id: None,
+            kind: TransportLinkKind::WiredUsb,
+            os_battery: None,
+        },
+        name: Some("SpaceMouse Compact".into()),
+        report_map: None,
+        usage_page: 0x0001,
+        usage: 0x0008,
+        input_len: 13,
+        output_len: 2,
+        feature_len: 0,
+    };
+    let sm_hints = classify_candidate(&sm);
+    assert_eq!(sm_hints.first().copied(), Some(DescriptorProbeHint::SpaceMouse));
+    assert!(sm_hints.windows(2).all(|w| w[0].priority() >= w[1].priority()));
+
+    // 4. Priority-order dispatch invariant: HidBraille (27) passed before NintendoSwitch (36)
+    // must STILL dispatch NintendoSwitch because open_live_backend sorts by descending priority().
+    let sw = CandidateEndpoint {
+        link: TransportLink {
+            vid: 0x057E,
+            pid: 0x2009,
+            serial: Some("SW-1".into()),
+            os_unit_key: "/dev/hidraw204".into(),
+            bt_mac: None,
+            pnp_id: None,
+            kind: TransportLinkKind::WiredUsb,
+            os_battery: None,
+        },
+        name: Some("Pro Controller".into()),
+        report_map: None,
+        usage_page: 0x0001,
+        usage: 0x0005,
+        input_len: 64,
+        output_len: 64,
+        feature_len: 0,
+    };
+    let backend = UniversalDeviceRouter::open_live_backend(
+        &sw,
+        &[DescriptorProbeHint::HidBraille, DescriptorProbeHint::NintendoSwitch],
+        |_| Some(Box::new(DummyHid)),
+    )
+    .expect("should dispatch highest-priority backend");
+    assert_eq!(backend.dialect(), "nintendo-switch");
+}

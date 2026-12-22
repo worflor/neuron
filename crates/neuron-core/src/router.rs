@@ -554,12 +554,16 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
     }
 
     if crate::nintendo::is_known_wiimote_family(vid, pid)
+        && ((candidate.usage_page == 0x0001 && matches!(candidate.usage, 0x0004 | 0x0005))
+            || candidate.usage_page >= 0xFF00)
         && !hints.contains(&DescriptorProbeHint::NintendoWii)
     {
         hints.push(DescriptorProbeHint::NintendoWii);
     }
 
     if crate::nintendo::is_known_switch_family(vid, pid)
+        && ((candidate.usage_page == 0x0001 && matches!(candidate.usage, 0x0004 | 0x0005))
+            || candidate.usage_page >= 0xFF00)
         && !hints.contains(&DescriptorProbeHint::NintendoSwitch)
     {
         hints.push(DescriptorProbeHint::NintendoSwitch);
@@ -574,12 +578,16 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
     }
 
     if crate::legacy_surfaces::is_known_powermate(vid, pid)
+        && (matches!(candidate.usage_page, 0x0001 | 0x000C) || candidate.usage_page >= 0xFF00)
+        && (candidate.input_len >= 2 || candidate.output_len >= 1)
         && !hints.contains(&DescriptorProbeHint::PowerMate)
     {
         hints.push(DescriptorProbeHint::PowerMate);
     }
 
     if crate::legacy_surfaces::is_known_contour_shuttle(vid, pid)
+        && (matches!(candidate.usage_page, 0x0001 | 0x000C) || candidate.usage_page >= 0xFF00)
+        && candidate.input_len >= 5
         && !hints.contains(&DescriptorProbeHint::ContourShuttle)
     {
         hints.push(DescriptorProbeHint::ContourShuttle);
@@ -593,55 +601,74 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
     }
 
     if crate::bench_assistive::is_known_fnirsi_meter(vid, pid)
+        && candidate.usage_page >= 0xFF00
+        && (candidate.input_len >= 64 || candidate.output_len >= 64)
         && !hints.contains(&DescriptorProbeHint::FnirsiPowerMeter)
     {
         hints.push(DescriptorProbeHint::FnirsiPowerMeter);
     }
 
     if crate::retro_bus::is_known_classic_trackball(vid, pid)
+        && ((candidate.usage_page == 0x0001 && candidate.usage == 0x0002)
+            || candidate.usage_page >= 0xFF00)
         && !hints.contains(&DescriptorProbeHint::ClassicTrackball)
     {
         hints.push(DescriptorProbeHint::ClassicTrackball);
     }
 
     if crate::remote_control::is_known_apple_ir(vid, pid)
+        && ((candidate.usage_page == 0x000C && candidate.usage == 0x0001)
+            || candidate.usage_page >= 0xFF00)
         && !hints.contains(&DescriptorProbeHint::AppleIr)
     {
         hints.push(DescriptorProbeHint::AppleIr);
     }
 
     if crate::remote_control::is_known_media_remote(vid, pid)
+        && !(vid == VID_LOGITECH && candidate.usage_page == 0xFF00)
+        && ((candidate.usage_page == 0x000C && candidate.usage == 0x0001)
+            || (vid == VID_LOGITECH
+                && candidate.usage_page == 0x0001
+                && candidate.usage == 0x0006))
         && !hints.contains(&DescriptorProbeHint::MediaRemote)
     {
         hints.push(DescriptorProbeHint::MediaRemote);
     }
 
     if crate::retro_adapters::is_known_gamecube_adapter(vid, pid)
+        && (candidate.usage_page >= 0xFF00 || candidate.input_len >= 37)
         && !hints.contains(&DescriptorProbeHint::GameCubeAdapter)
     {
         hints.push(DescriptorProbeHint::GameCubeAdapter);
     }
 
     if crate::retro_adapters::is_known_dualshock3(vid, pid)
+        && ((candidate.usage_page == 0x0001 && matches!(candidate.usage, 0x0004 | 0x0005))
+            || candidate.input_len >= 49)
         && !hints.contains(&DescriptorProbeHint::DualShock3)
     {
         hints.push(DescriptorProbeHint::DualShock3);
     }
 
     if crate::pos_rhythm_scales::is_known_ghl_dongle(vid, pid)
+        && ((candidate.usage_page == 0x0001 && matches!(candidate.usage, 0x0004 | 0x0005))
+            || candidate.usage_page >= 0xFF00)
         && !hints.contains(&DescriptorProbeHint::GhlGuitar)
     {
         hints.push(DescriptorProbeHint::GhlGuitar);
     }
 
     if crate::pos_rhythm_scales::is_known_taiko_drum(vid, pid)
+        && ((candidate.usage_page == 0x0001 && matches!(candidate.usage, 0x0004 | 0x0005))
+            || candidate.usage_page >= 0xFF00)
         && !hints.contains(&DescriptorProbeHint::TaikoDrum)
     {
         hints.push(DescriptorProbeHint::TaikoDrum);
     }
 
-    if (crate::pos_rhythm_scales::is_known_usb_scale(vid, pid)
-        || candidate.usage_page == crate::pos_rhythm_scales::USAGE_PAGE_WEIGHING_SCALE)
+    if (candidate.usage_page == crate::pos_rhythm_scales::USAGE_PAGE_WEIGHING_SCALE
+        || (crate::pos_rhythm_scales::is_known_usb_scale(vid, pid)
+            && (candidate.usage_page >= 0xFF00 || candidate.input_len >= 6)))
         && !hints.contains(&DescriptorProbeHint::UsbScale)
     {
         hints.push(DescriptorProbeHint::UsbScale);
@@ -671,6 +698,8 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         if hints.len() > 1 {
             hints.retain(|h| *h != DescriptorProbeHint::GenericHid);
         }
+        hints.sort_by_key(|h| std::cmp::Reverse(h.priority()));
+        hints.dedup();
         return hints;
     }
     if candidate.usage_page == 0x0059 && candidate.usage == 0x01 && candidate.feature_len > 1 {
@@ -756,7 +785,11 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
     }
     if hints.is_empty() {
         hints.push(DescriptorProbeHint::GenericHid);
+    } else if hints.len() > 1 {
+        hints.retain(|h| *h != DescriptorProbeHint::GenericHid);
     }
+    hints.sort_by_key(|h| std::cmp::Reverse(h.priority()));
+    hints.dedup();
     hints
 }
 
@@ -1346,431 +1379,457 @@ impl UniversalDeviceRouter {
         });
         if needs_wire {
             if let Some(transport) = open_transport(candidate) {
-        if hints.contains(&DescriptorProbeHint::LampArray) {
-            if let Ok(b) = LampArrayBackend::from_transport(transport.as_ref(), candidate.name.clone())
-            {
-                return Some(Box::new(b));
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::HallEffect) {
-            let wooting_proto = match candidate.usage_page {
-                USAGE_PAGE_WOOTING_ANALOG_V2 => Some(HallEffectProtocol::WootingV2),
-                USAGE_PAGE_WOOTING_ANALOG_V1 => Some(HallEffectProtocol::WootingV1),
-                USAGE_PAGE_WOOTING_ARM_CFG => Some(HallEffectProtocol::WootingArmCfg),
-                _ => candidate.report_map.as_ref().and_then(|m| {
-                    if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ANALOG_V2) {
-                        Some(HallEffectProtocol::WootingV2)
-                    } else if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ARM_CFG) {
-                        Some(HallEffectProtocol::WootingArmCfg)
-                    } else if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ANALOG_V1) {
-                        Some(HallEffectProtocol::WootingV1)
-                    } else {
-                        None
+                let mut ordered_hints: Vec<DescriptorProbeHint> = hints.to_vec();
+                ordered_hints.sort_by_key(|h| std::cmp::Reverse(h.priority()));
+                ordered_hints.dedup();
+                for hint in ordered_hints {
+                    match hint {
+                        DescriptorProbeHint::LampArray => {
+                            if let Ok(b) = LampArrayBackend::from_transport(
+                                transport.as_ref(),
+                                candidate.name.clone(),
+                            ) {
+                                return Some(Box::new(b));
+                            }
+                        }
+                        DescriptorProbeHint::HallEffect => {
+                            let wooting_proto = match candidate.usage_page {
+                                USAGE_PAGE_WOOTING_ANALOG_V2 => Some(HallEffectProtocol::WootingV2),
+                                USAGE_PAGE_WOOTING_ANALOG_V1 => Some(HallEffectProtocol::WootingV1),
+                                USAGE_PAGE_WOOTING_ARM_CFG => Some(HallEffectProtocol::WootingArmCfg),
+                                _ => candidate.report_map.as_ref().and_then(|m| {
+                                    if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ANALOG_V2) {
+                                        Some(HallEffectProtocol::WootingV2)
+                                    } else if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ARM_CFG) {
+                                        Some(HallEffectProtocol::WootingArmCfg)
+                                    } else if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ANALOG_V1) {
+                                        Some(HallEffectProtocol::WootingV1)
+                                    } else {
+                                        None
+                                    }
+                                }),
+                            };
+                            if let Some(proto) = wooting_proto {
+                                return Some(Box::new(HallEffectBackend::new_wooting(
+                                    proto,
+                                    candidate.name.clone(),
+                                    transport,
+                                )));
+                            }
+                            if hall_effect::is_razer_analog(candidate.link.vid, candidate.link.pid) {
+                                return Some(Box::new(HallEffectBackend::new_wooting(
+                                    HallEffectProtocol::RazerAnalog,
+                                    candidate.name.clone(),
+                                    transport,
+                                )));
+                            }
+                            if matches!(candidate.link.vid, hall_effect::VID_KEYCHRON | hall_effect::VID_LEMOKEY) {
+                                if let Some((am_version, supports_bulk_travel)) =
+                                    hall_effect::probe_keychron_he_version(transport.as_ref())
+                                {
+                                    return Some(Box::new(HallEffectBackend::new_keychron_he(
+                                        am_version,
+                                        supports_bulk_travel,
+                                        candidate.name.clone(),
+                                        transport,
+                                    )));
+                                }
+                            }
+                        }
+                        DescriptorProbeHint::ViaVial => {
+                            if let Some(b) = ViaBackend::from_transport(
+                                transport.as_ref(),
+                                candidate.name.clone(),
+                            ) {
+                                return Some(Box::new(b));
+                            }
+                        }
+                        DescriptorProbeHint::Hidpp20 => {
+                            if !hidpp::is_receiver_pid(candidate.link.pid) {
+                                if let Some(features) = hidpp::enumerate_features(transport.as_ref(), 0xFF) {
+                                    return Some(Box::new(OwnedHidppBackend {
+                                        transport,
+                                        index: 0xFF,
+                                        name: candidate.name.clone(),
+                                        features,
+                                        sensor: 0,
+                                    }));
+                                }
+                            }
+                        }
+                        DescriptorProbeHint::CompxMouse => {
+                            return Some(Box::new(crate::budget_peripherals::CompxMouseBackend::new(
+                                candidate.name.clone(),
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::CorsairBragi => {
+                            let uses_ids = transport.output_report_len(0x01).is_some()
+                                || candidate
+                                    .report_map
+                                    .as_ref()
+                                    .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
+                            let report_id = if uses_ids { 0x01 } else { 0x00 };
+                            return Some(Box::new(crate::budget_peripherals::BragiBackend::new(
+                                candidate.name.clone(),
+                                report_id,
+                                crate::budget_peripherals::BRAGI_TARGET_DIRECT,
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::Ch57xMacroPad => {
+                            return Some(Box::new(crate::budget_peripherals::Ch57xMacroPadBackend::new(
+                                candidate.name.clone(),
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::SteelSeries => {
+                            let wireless = candidate.link.kind != TransportLinkKind::WiredUsb;
+                            return Some(Box::new(crate::budget_peripherals::SteelSeriesBackend::new(
+                                candidate.name.clone(),
+                                wireless,
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::AsusRogWireless => {
+                            let uses_ids = transport.output_report_len(0x03).is_some()
+                                || candidate
+                                    .report_map
+                                    .as_ref()
+                                    .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
+                            let report_id = if uses_ids { 0x03 } else { 0x00 };
+                            return Some(Box::new(crate::argb_ecosystem::AsusRogWirelessBackend::new(
+                                candidate.name.clone(),
+                                report_id,
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::StreamDeck => {
+                            if let Some(model) = StreamDeckModel::from_vid_pid(candidate.link.vid, candidate.link.pid) {
+                                let max_out = (candidate.output_len > 0).then_some(usize::from(candidate.output_len));
+                                return Some(Box::new(StreamDeckBackend::new(
+                                    model,
+                                    max_out,
+                                    candidate.name.clone(),
+                                    transport,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::SpeedEditor => {
+                            return Some(Box::new(crate::studio_control::SpeedEditorBackend::new(
+                                candidate.name.clone(),
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::StreamDock => {
+                            if let Some(proto) = crate::desk_rescue::StreamDockProtocol::detect(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                                candidate.output_len,
+                            ) {
+                                return Some(Box::new(crate::desk_rescue::StreamDockBackend::new(
+                                    candidate.name.clone().unwrap_or_else(|| "Stream Dock".to_string()),
+                                    candidate.link.vid,
+                                    proto,
+                                    transport,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::XKeys => {
+                            if let Some(model) =
+                                crate::xkeys::XKeysModelInfo::from_vid_pid(candidate.link.vid, candidate.link.pid)
+                            {
+                                return Some(Box::new(crate::xkeys::XKeysBackend::new(
+                                    model,
+                                    candidate.name.clone(),
+                                    transport,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::NzxtHue2 => {
+                            return Some(Box::new(crate::argb_ecosystem::NzxtHue2Backend::new(
+                                candidate.name.clone().unwrap_or_else(|| "NZXT Hue 2".to_string()),
+                                0,
+                                24,
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::HyperXWireless => {
+                            return Some(Box::new(crate::argb_ecosystem::HyperXWirelessBackend::new(
+                                candidate.name.clone(),
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::DualSense => {
+                            let bus = if candidate.link.kind == TransportLinkKind::Bluetooth {
+                                DualSenseBus::Bluetooth
+                            } else {
+                                DualSenseBus::Usb
+                            };
+                            return Some(Box::new(DualSenseBackend::new(
+                                candidate.name.clone(),
+                                bus,
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::NintendoWii => {
+                            if let Some(model) = crate::nintendo::NintendoModel::detect(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                                candidate.name.as_deref(),
+                            ) {
+                                return Some(Box::new(crate::nintendo::WiimoteBackend::new(
+                                    transport.into(),
+                                    model,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::NintendoSwitch => {
+                            if let Some(model) = crate::nintendo::NintendoModel::detect(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                                candidate.name.as_deref(),
+                            ) {
+                                return Some(Box::new(crate::nintendo::SwitchControllerBackend::new(
+                                    transport.into(),
+                                    model,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::SteamController => {
+                            let wireless =
+                                candidate.link.pid == crate::legacy_surfaces::PID_STEAM_CONTROLLER_DONGLE;
+                            return Some(Box::new(crate::legacy_surfaces::SteamControllerBackend::new(
+                                transport.into(),
+                                wireless,
+                            )));
+                        }
+                        DescriptorProbeHint::GameCubeAdapter => {
+                            return Some(Box::new(
+                                crate::retro_adapters::GameCubeAdapterBackend::new(transport.into()),
+                            ));
+                        }
+                        DescriptorProbeHint::DualShock3 => {
+                            return Some(Box::new(crate::retro_adapters::DualShock3Backend::new(
+                                transport.into(),
+                            )));
+                        }
+                        DescriptorProbeHint::FlightPanel => {
+                            if let Some(model) = crate::flight_panels::FlightPanelModel::from_vid_pid(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                            ) {
+                                return Some(Box::new(crate::flight_panels::FlightPanelBackend::new(
+                                    model,
+                                    candidate.name.clone(),
+                                    transport,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::SpaceMouse => {
+                            return Some(Box::new(crate::legacy_surfaces::SpaceMouseBackend::new(
+                                transport.into(),
+                                candidate.link.vid,
+                                candidate
+                                    .name
+                                    .clone()
+                                    .unwrap_or_else(|| "3DConnexion SpaceMouse".to_string()),
+                            )));
+                        }
+                        DescriptorProbeHint::GhlGuitar => {
+                            let is_ps4 = candidate.link.vid == crate::pos_rhythm_scales::VID_GHL_REDOCTANE
+                                && candidate.link.pid == crate::pos_rhythm_scales::PID_GHL_PS4;
+                            return Some(Box::new(crate::pos_rhythm_scales::GhlGuitarBackend::new(
+                                transport.into(),
+                                is_ps4,
+                            )));
+                        }
+                        DescriptorProbeHint::StatusBeacon => {
+                            if let Some(kind) = BeaconKind::from_vid_pid(candidate.link.vid, candidate.link.pid) {
+                                return Some(Box::new(StatusBeaconBackend::new(
+                                    kind,
+                                    candidate.name.clone(),
+                                    transport,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::PowerMate => {
+                            return Some(Box::new(crate::legacy_surfaces::PowerMateBackend::new(
+                                transport.into(),
+                            )));
+                        }
+                        DescriptorProbeHint::ContourShuttle => {
+                            if let Some(model) = crate::legacy_surfaces::ContourShuttleModel::detect(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                            ) {
+                                return Some(Box::new(crate::legacy_surfaces::ContourShuttleBackend::new(
+                                    transport.into(),
+                                    model,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::FnirsiPowerMeter => {
+                            if let Some(model) = crate::bench_assistive::FnirsiModel::detect(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                            ) {
+                                return Some(Box::new(
+                                    crate::bench_assistive::FnirsiPowerMeterBackend::new(
+                                        transport.into(),
+                                        model,
+                                    ),
+                                ));
+                            }
+                        }
+                        DescriptorProbeHint::ClassicTrackball => {
+                            if let Some(model) = crate::retro_bus::ClassicTrackballModel::detect(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                            ) {
+                                return Some(Box::new(crate::retro_bus::TrackballBackend::new(
+                                    transport.into(),
+                                    model,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::TaikoDrum => {
+                            return Some(Box::new(crate::pos_rhythm_scales::TaikoDrumBackend::new(
+                                transport.into(),
+                            )));
+                        }
+                        DescriptorProbeHint::UsbScale => {
+                            return Some(Box::new(crate::pos_rhythm_scales::UsbScaleBackend::new(
+                                transport.into(),
+                                candidate
+                                    .name
+                                    .clone()
+                                    .unwrap_or_else(|| "USB HID Weighing Scale".to_string()),
+                            )));
+                        }
+                        DescriptorProbeHint::Co2Mini => {
+                            return Some(Box::new(crate::env_desk::Co2MiniBackend::new(
+                                candidate.name.clone(),
+                                false,
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::DctRelay => {
+                            if let Some(crate::bench_assistive::HidRelayFlavor::Ucreatefun) =
+                                crate::bench_assistive::HidRelayFlavor::detect(
+                                    candidate.link.vid,
+                                    candidate.link.pid,
+                                    candidate.name.as_deref(),
+                                )
+                            {
+                                return Some(Box::new(crate::bench_assistive::UsbHidRelayBackend::new(
+                                    transport.into(),
+                                    crate::bench_assistive::HidRelayFlavor::Ucreatefun,
+                                    8,
+                                )));
+                            }
+                            return Some(Box::new(crate::eink_industrial::DctRelayBackend::new(
+                                candidate.name.clone(),
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::DelcomIndicator => {
+                            return Some(Box::new(crate::eink_industrial::DelcomIndicatorBackend::new(
+                                candidate.name.clone(),
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::AppleIr => {
+                            return Some(Box::new(crate::remote_control::AppleIrBackend::new(
+                                transport.into(),
+                            )));
+                        }
+                        DescriptorProbeHint::PcSensorFootSwitch => {
+                            return Some(Box::new(
+                                crate::pos_rhythm_scales::PcSensorFootSwitchBackend::new(
+                                    transport.into(),
+                                ),
+                            ));
+                        }
+                        DescriptorProbeHint::MediaRemote => {
+                            if let Some(kind) = crate::remote_control::MediaRemoteKind::detect(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                            ) {
+                                return Some(Box::new(crate::remote_control::MediaRemoteBackend::new(
+                                    transport.into(),
+                                    kind,
+                                )));
+                            }
+                        }
+                        DescriptorProbeHint::HidHaptics => {
+                            if let Some(map) = &candidate.report_map {
+                                if let Some(ctrl) =
+                                    SimpleHapticsController::discover(map, candidate.name.clone())
+                                {
+                                    return Some(Box::new(ctrl));
+                                }
+                            }
+                        }
+                        DescriptorProbeHint::PosScanner => {
+                            return Some(Box::new(crate::hid_pos_scanner::PosScannerBackend::new(
+                                candidate.name.clone(),
+                                transport,
+                            )));
+                        }
+                        DescriptorProbeHint::HidBraille => {
+                            let uses_ids = candidate
+                                .report_map
+                                .as_ref()
+                                .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
+                            let report_id = if uses_ids { 0x01 } else { 0x00 };
+                            let cells = if uses_ids {
+                                candidate.output_len.saturating_sub(1)
+                            } else {
+                                candidate.output_len
+                            }
+                            .clamp(1, 128);
+                            return Some(Box::new(
+                                crate::bench_assistive::BrailleDisplayBackend::new(
+                                    transport.into(),
+                                    usize::from(cells),
+                                    report_id,
+                                    candidate
+                                        .name
+                                        .clone()
+                                        .unwrap_or_else(|| "HID Braille Display".to_string()),
+                                ),
+                            ));
+                        }
+                        DescriptorProbeHint::HidUps => {
+                            if let Some(map) = &candidate.report_map {
+                                if let Some(parser) = crate::hid_ups::HidUpsParser::discover(map) {
+                                    return Some(Box::new(crate::hid_ups::HidUpsBackend::new(
+                                        candidate.name.clone(),
+                                        parser,
+                                        transport,
+                                    )));
+                                }
+                            }
+                        }
+                        DescriptorProbeHint::HidTelephony => {
+                            if let Some(map) = &candidate.report_map {
+                                if let Some(ctrl) =
+                                    crate::hid_telephony::HidTelephonyController::discover(map)
+                                {
+                                    return Some(Box::new(
+                                        crate::hid_telephony::HidTelephonyBackend::new(
+                                            candidate.name.clone(),
+                                            ctrl,
+                                            transport,
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                }),
-            };
-            if let Some(proto) = wooting_proto {
-                return Some(Box::new(HallEffectBackend::new_wooting(
-                    proto,
-                    candidate.name.clone(),
-                    transport,
-                )));
-            }
-            if hall_effect::is_razer_analog(candidate.link.vid, candidate.link.pid) {
-                return Some(Box::new(HallEffectBackend::new_wooting(
-                    HallEffectProtocol::RazerAnalog,
-                    candidate.name.clone(),
-                    transport,
-                )));
-            }
-            if matches!(candidate.link.vid, hall_effect::VID_KEYCHRON | hall_effect::VID_LEMOKEY) {
-                if let Some((am_version, supports_bulk_travel)) =
-                    hall_effect::probe_keychron_he_version(transport.as_ref())
-                {
-                    return Some(Box::new(HallEffectBackend::new_keychron_he(
-                        am_version,
-                        supports_bulk_travel,
-                        candidate.name.clone(),
-                        transport,
-                    )));
                 }
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::ViaVial) {
-            if let Some(b) = ViaBackend::from_transport(transport.as_ref(), candidate.name.clone())
-            {
-                return Some(Box::new(b));
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::Hidpp20) && !hidpp::is_receiver_pid(candidate.link.pid) {
-            if let Some(features) = hidpp::enumerate_features(transport.as_ref(), 0xFF) {
-                return Some(Box::new(OwnedHidppBackend {
-                    transport,
-                    index: 0xFF,
-                    name: candidate.name.clone(),
-                    features,
-                    sensor: 0,
-                }));
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::StreamDeck) {
-            if let Some(model) = StreamDeckModel::from_vid_pid(candidate.link.vid, candidate.link.pid) {
-                let max_out = (candidate.output_len > 0).then_some(usize::from(candidate.output_len));
-                return Some(Box::new(StreamDeckBackend::new(
-                    model,
-                    max_out,
-                    candidate.name.clone(),
-                    transport,
-                )));
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::DualSense) {
-            let bus = if candidate.link.kind == TransportLinkKind::Bluetooth {
-                DualSenseBus::Bluetooth
-            } else {
-                DualSenseBus::Usb
-            };
-            return Some(Box::new(DualSenseBackend::new(
-                candidate.name.clone(),
-                bus,
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::StatusBeacon) {
-            if let Some(kind) = BeaconKind::from_vid_pid(candidate.link.vid, candidate.link.pid) {
-                return Some(Box::new(StatusBeaconBackend::new(
-                    kind,
-                    candidate.name.clone(),
-                    transport,
-                )));
-            }
-        }
-        // Vendor-specific backends (priority 39..37) run BEFORE generic class backends
-        // (Haptics 30, PosScanner 29, HidUps 25, HidTelephony 25) so composite devices never
-        // get hijacked by a lower-priority class collection.
-        if hints.contains(&DescriptorProbeHint::CompxMouse) {
-            return Some(Box::new(crate::budget_peripherals::CompxMouseBackend::new(
-                candidate.name.clone(),
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::CorsairBragi) {
-            let uses_ids = transport.output_report_len(0x01).is_some()
-                || candidate
-                    .report_map
-                    .as_ref()
-                    .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
-            let report_id = if uses_ids { 0x01 } else { 0x00 };
-            return Some(Box::new(crate::budget_peripherals::BragiBackend::new(
-                candidate.name.clone(),
-                report_id,
-                crate::budget_peripherals::BRAGI_TARGET_DIRECT,
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::Ch57xMacroPad) {
-            return Some(Box::new(crate::budget_peripherals::Ch57xMacroPadBackend::new(
-                candidate.name.clone(),
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::SteelSeries) {
-            let wireless = candidate.link.kind != TransportLinkKind::WiredUsb;
-            return Some(Box::new(crate::budget_peripherals::SteelSeriesBackend::new(
-                candidate.name.clone(),
-                wireless,
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::XKeys) {
-            if let Some(model) =
-                crate::xkeys::XKeysModelInfo::from_vid_pid(candidate.link.vid, candidate.link.pid)
-            {
-                return Some(Box::new(crate::xkeys::XKeysBackend::new(
-                    model,
-                    candidate.name.clone(),
-                    transport,
-                )));
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::FlightPanel) {
-            if let Some(model) =
-                crate::flight_panels::FlightPanelModel::from_vid_pid(candidate.link.vid, candidate.link.pid)
-            {
-                return Some(Box::new(crate::flight_panels::FlightPanelBackend::new(
-                    model,
-                    candidate.name.clone(),
-                    transport,
-                )));
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::SpeedEditor) {
-            return Some(Box::new(crate::studio_control::SpeedEditorBackend::new(
-                candidate.name.clone(),
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::NzxtHue2) {
-            return Some(Box::new(crate::argb_ecosystem::NzxtHue2Backend::new(
-                candidate.name.clone().unwrap_or_else(|| "NZXT Hue 2".to_string()),
-                0,
-                24,
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::HyperXWireless) {
-            return Some(Box::new(crate::argb_ecosystem::HyperXWirelessBackend::new(
-                candidate.name.clone(),
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::StreamDock) {
-            if let Some(proto) = crate::desk_rescue::StreamDockProtocol::detect(
-                candidate.link.vid,
-                candidate.link.pid,
-                candidate.output_len,
-            ) {
-                return Some(Box::new(crate::desk_rescue::StreamDockBackend::new(
-                    candidate.name.clone().unwrap_or_else(|| "Stream Dock".to_string()),
-                    candidate.link.vid,
-                    proto,
-                    transport,
-                )));
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::NintendoWii) {
-            if let Some(model) = crate::nintendo::NintendoModel::detect(
-                candidate.link.vid,
-                candidate.link.pid,
-                candidate.name.as_deref(),
-            ) {
-                return Some(Box::new(crate::nintendo::WiimoteBackend::new(
-                    transport.into(), model,
-                )));
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::NintendoSwitch) {
-            if let Some(model) = crate::nintendo::NintendoModel::detect(
-                candidate.link.vid,
-                candidate.link.pid,
-                candidate.name.as_deref(),
-            ) {
-                return Some(Box::new(crate::nintendo::SwitchControllerBackend::new(
-                    transport.into(), model,
-                )));
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::SpaceMouse) {
-            return Some(Box::new(crate::legacy_surfaces::SpaceMouseBackend::new(
-                transport.into(),
-                candidate.link.vid,
-                candidate
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| "3DConnexion SpaceMouse".to_string()),
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::PowerMate) {
-            return Some(Box::new(crate::legacy_surfaces::PowerMateBackend::new(
-                transport.into(),
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::ContourShuttle) {
-            if let Some(model) = crate::legacy_surfaces::ContourShuttleModel::detect(
-                candidate.link.vid,
-                candidate.link.pid,
-            ) {
-                return Some(Box::new(crate::legacy_surfaces::ContourShuttleBackend::new(
-                    transport.into(), model,
-                )));
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::SteamController) {
-            let wireless =
-                candidate.link.pid == crate::legacy_surfaces::PID_STEAM_CONTROLLER_DONGLE;
-            return Some(Box::new(crate::legacy_surfaces::SteamControllerBackend::new(
-                transport.into(), wireless,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::FnirsiPowerMeter) {
-            if let Some(model) = crate::bench_assistive::FnirsiModel::detect(
-                candidate.link.vid,
-                candidate.link.pid,
-            ) {
-                return Some(Box::new(
-                    crate::bench_assistive::FnirsiPowerMeterBackend::new(transport.into(), model),
-                ));
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::HidBraille) {
-            let uses_ids = candidate
-                .report_map
-                .as_ref()
-                .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
-            let report_id = if uses_ids { 0x01 } else { 0x00 };
-            let cells = if uses_ids {
-                candidate.output_len.saturating_sub(1)
-            } else {
-                candidate.output_len
-            }
-            .clamp(1, 128);
-            return Some(Box::new(
-                crate::bench_assistive::BrailleDisplayBackend::new(
-                    transport.into(),
-                    usize::from(cells),
-                    report_id,
-                    candidate
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| "HID Braille Display".to_string()),
-                ),
-            ));
-        }
-        if hints.contains(&DescriptorProbeHint::ClassicTrackball) {
-            if let Some(model) = crate::retro_bus::ClassicTrackballModel::detect(
-                candidate.link.vid,
-                candidate.link.pid,
-            ) {
-                return Some(Box::new(crate::retro_bus::TrackballBackend::new(
-                    transport.into(),
-                    model,
-                )));
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::AppleIr) {
-            return Some(Box::new(crate::remote_control::AppleIrBackend::new(
-                transport.into(),
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::MediaRemote) {
-            if let Some(kind) = crate::remote_control::MediaRemoteKind::detect(
-                candidate.link.vid,
-                candidate.link.pid,
-            ) {
-                return Some(Box::new(crate::remote_control::MediaRemoteBackend::new(
-                    transport.into(),
-                    kind,
-                )));
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::GameCubeAdapter) {
-            return Some(Box::new(
-                crate::retro_adapters::GameCubeAdapterBackend::new(transport.into()),
-            ));
-        }
-        if hints.contains(&DescriptorProbeHint::DualShock3) {
-            return Some(Box::new(crate::retro_adapters::DualShock3Backend::new(
-                transport.into(),
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::GhlGuitar) {
-            let is_ps4 = candidate.link.vid == crate::pos_rhythm_scales::VID_GHL_REDOCTANE
-                && candidate.link.pid == crate::pos_rhythm_scales::PID_GHL_PS4;
-            return Some(Box::new(crate::pos_rhythm_scales::GhlGuitarBackend::new(
-                transport.into(),
-                is_ps4,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::TaikoDrum) {
-            return Some(Box::new(crate::pos_rhythm_scales::TaikoDrumBackend::new(
-                transport.into(),
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::UsbScale) {
-            return Some(Box::new(crate::pos_rhythm_scales::UsbScaleBackend::new(
-                transport.into(),
-                candidate
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| "USB HID Weighing Scale".to_string()),
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::PcSensorFootSwitch) {
-            return Some(Box::new(
-                crate::pos_rhythm_scales::PcSensorFootSwitchBackend::new(transport.into()),
-            ));
-        }
-        if hints.contains(&DescriptorProbeHint::AsusRogWireless) {
-            let uses_ids = transport.output_report_len(0x03).is_some()
-                || candidate
-                    .report_map
-                    .as_ref()
-                    .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
-            let report_id = if uses_ids { 0x03 } else { 0x00 };
-            return Some(Box::new(crate::argb_ecosystem::AsusRogWirelessBackend::new(
-                candidate.name.clone(),
-                report_id,
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::Co2Mini) {
-            return Some(Box::new(crate::env_desk::Co2MiniBackend::new(
-                candidate.name.clone(),
-                false,
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::DctRelay) {
-            if let Some(crate::bench_assistive::HidRelayFlavor::Ucreatefun) =
-                crate::bench_assistive::HidRelayFlavor::detect(
-                    candidate.link.vid,
-                    candidate.link.pid,
-                    candidate.name.as_deref(),
-                )
-            {
-                return Some(Box::new(crate::bench_assistive::UsbHidRelayBackend::new(
-                    transport.into(),
-                    crate::bench_assistive::HidRelayFlavor::Ucreatefun,
-                    8,
-                )));
-            }
-            return Some(Box::new(crate::eink_industrial::DctRelayBackend::new(
-                candidate.name.clone(),
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::DelcomIndicator) {
-            return Some(Box::new(crate::eink_industrial::DelcomIndicatorBackend::new(
-                candidate.name.clone(),
-                transport,
-            )));
-        }
-        // Lower-priority HUTRR 63 Haptics (priority 30) runs before PosScanner (29) / UPS (25) / Telephony (25).
-        if hints.contains(&DescriptorProbeHint::HidHaptics) {
-            if let Some(map) = &candidate.report_map {
-                if let Some(ctrl) = SimpleHapticsController::discover(map, candidate.name.clone()) {
-                    return Some(Box::new(ctrl));
-                }
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::PosScanner) {
-            return Some(Box::new(crate::hid_pos_scanner::PosScannerBackend::new(
-                candidate.name.clone(),
-                transport,
-            )));
-        }
-        if hints.contains(&DescriptorProbeHint::HidUps) {
-            if let Some(map) = &candidate.report_map {
-                if let Some(parser) = crate::hid_ups::HidUpsParser::discover(map) {
-                    return Some(Box::new(crate::hid_ups::HidUpsBackend::new(
-                        candidate.name.clone(),
-                        parser,
-                        transport,
-                    )));
-                }
-            }
-        }
-        if hints.contains(&DescriptorProbeHint::HidTelephony) {
-            if let Some(map) = &candidate.report_map {
-                if let Some(ctrl) = crate::hid_telephony::HidTelephonyController::discover(map) {
-                    return Some(Box::new(crate::hid_telephony::HidTelephonyBackend::new(
-                        candidate.name.clone(),
-                        ctrl,
-                        transport,
-                    )));
-                }
-            }
-        }
             }
         }
         // Fallback when only HidHaptics matched (needs_wire == false).
@@ -1931,7 +1990,15 @@ impl UniversalSession {
                 let same_active = existing.unit.active_link.kind == unit.active_link.kind
                     && existing.unit.active_link.os_unit_key == unit.active_link.os_unit_key;
                 if same_active && existing.hints == hints {
-                    let siblings_changed = existing.sibling_endpoints.len() != sibling_endpoints.len();
+                    let siblings_changed = existing.sibling_endpoints.len() != sibling_endpoints.len()
+                        || existing.sibling_endpoints.iter().zip(&sibling_endpoints).any(|(a, b)| {
+                            a.link.os_unit_key != b.link.os_unit_key
+                                || a.usage_page != b.usage_page
+                                || a.usage != b.usage
+                                || a.input_len != b.input_len
+                                || a.output_len != b.output_len
+                                || a.feature_len != b.feature_len
+                        });
                     existing.unit = unit;
                     existing.sibling_endpoints = sibling_endpoints;
                     if siblings_changed {

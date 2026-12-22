@@ -144,6 +144,7 @@ impl SpaceMouseBackend {
     }
 
     pub fn poll_event(&self, timeout_ms: u32) -> Result<Option<SpaceMouseEvent>> {
+        let _lock = self.transport.wire_lock();
         let mut buf = [0u8; 16];
         let n = self.transport.read_input(&mut buf, timeout_ms)?;
         Ok(parse_spacemouse_report(&buf[..n]))
@@ -239,9 +240,18 @@ impl PowerMateBackend {
     }
 
     pub fn poll_event(&self, timeout_ms: u32) -> Result<Option<PowerMateEvent>> {
+        let _lock = self.transport.wire_lock();
         let mut buf = [0u8; 8];
         let n = self.transport.read_input(&mut buf, timeout_ms)?;
-        Ok(parse_powermate_report(&buf[..n]))
+        let payload = if crate::transport::hid_schema::prefix_zero_for_unnumbered_platform()
+            && n >= 3
+            && buf[0] == 0x00
+        {
+            &buf[1..n]
+        } else {
+            &buf[..n]
+        };
+        Ok(parse_powermate_report(payload))
     }
 }
 
@@ -354,9 +364,18 @@ impl ContourShuttleBackend {
     }
 
     pub fn poll_state(&self, timeout_ms: u32) -> Result<Option<ContourShuttleState>> {
+        let _lock = self.transport.wire_lock();
         let mut buf = [0u8; 8];
         let n = self.transport.read_input(&mut buf, timeout_ms)?;
-        Ok(parse_contour_shuttle_report(self.model, &buf[..n]))
+        let payload = if crate::transport::hid_schema::prefix_zero_for_unnumbered_platform()
+            && n >= 6
+            && buf[0] == 0x00
+        {
+            &buf[1..n]
+        } else {
+            &buf[..n]
+        };
+        Ok(parse_contour_shuttle_report(self.model, payload))
     }
 }
 
@@ -619,12 +638,18 @@ impl CapabilityBackend for SteamControllerBackend {
 
     fn read_battery(&self) -> Option<BatteryInfo> {
         let _lock = self.transport.wire_lock();
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 65];
+        let mut fallback: Option<BatteryInfo> = None;
         for _ in 0..8 {
             let Ok(n) = self.transport.read_input(&mut buf, 25) else {
                 continue;
             };
-            if let Some(st) = parse_steam_controller_status(&buf[..n]) {
+            let payload = if n == 65 && buf[0] == 0x00 {
+                &buf[1..n]
+            } else {
+                &buf[..n]
+            };
+            if let Some(st) = parse_steam_controller_status(payload) {
                 return Some(BatteryInfo {
                     percent: st.battery_percent,
                     charging: false,
@@ -632,8 +657,21 @@ impl CapabilityBackend for SteamControllerBackend {
                     source: "steam-controller-status",
                 });
             }
+            if fallback.is_none() {
+                if let Some(state) = parse_steam_controller_state(payload) {
+                    if state.battery_mv > 0 {
+                        let pct = ((state.battery_mv.saturating_sub(2000)) / 10).min(100) as u8;
+                        fallback = Some(BatteryInfo {
+                            percent: pct,
+                            charging: false,
+                            voltage_mv: Some(state.battery_mv),
+                            source: "steam-controller-state",
+                        });
+                    }
+                }
+            }
         }
-        None
+        fallback
     }
 }
 

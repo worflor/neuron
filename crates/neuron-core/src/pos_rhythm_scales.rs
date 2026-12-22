@@ -297,9 +297,11 @@ pub fn parse_usb_scale_report(report: &[u8]) -> Option<ScaleReading> {
     let status = ScaleStatus::from_byte(report[1])?;
     let unit = ScaleUnit::from_byte(report[2])?;
     let exponent = report[3] as i8;
+    if !(-12..=12).contains(&exponent) {
+        return None;
+    }
     let raw_value = u16::from_le_bytes([report[4], report[5]]);
-    let clamped_exp = i32::from(exponent.clamp(-12, 12));
-    let value = f64::from(raw_value) * 10f64.powi(clamped_exp);
+    let value = f64::from(raw_value) * 10f64.powi(i32::from(exponent));
     let grams = match unit {
         ScaleUnit::Milligram => Some(value * 0.001),
         ScaleUnit::Gram => Some(value),
@@ -586,6 +588,9 @@ impl EscPosBuilder {
         if bitmap.len() != expected {
             bail!("raster bitmap length {} does not match {}x{} ({expected})", bitmap.len(), width_bytes, height_rows);
         }
+        if width_bytes == 0 || height_rows == 0 {
+            return Ok(self);
+        }
         let wb = usize::from(width_bytes);
         let mut row = 0usize;
         let total = usize::from(height_rows);
@@ -751,7 +756,7 @@ mod tests {
 
         // Printer command injection is stripped cleanly
         let mut inj = EscPosBuilder::new();
-        inj.text_line("SAFE@V TEXT");
+        inj.text_line("SAFE\x1B@\x1DV\x00\x7FTEXT");
         let out = inj.finish();
         assert!(!out[2..].contains(&0x1B));
         assert!(!out[2..].contains(&0x1D));
@@ -762,5 +767,15 @@ mod tests {
         vfd_u.render_two_lines("25°C OK", "100%");
         let vu = vfd_u.finish();
         assert!(vu.windows(7).any(|w| w == b"25 C OK"));
+    }
+
+    #[test]
+    fn usb_scale_rejects_out_of_range_exponent_and_empty_raster_is_noop() {
+        // Exponent = -128 (0x80) must be rejected so value == raw * 10^exponent always holds
+        assert!(parse_usb_scale_report(&[0x03, 0x04, 0x02, 0x80, 0x64, 0x00]).is_none());
+        let mut p = EscPosBuilder::new();
+        p.raster_image_banded(0, 10, &[]).unwrap();
+        p.raster_image_banded(4, 0, &[]).unwrap();
+        assert_eq!(p.finish(), vec![0x1B, 0x40]);
     }
 }

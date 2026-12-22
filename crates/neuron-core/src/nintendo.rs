@@ -410,7 +410,10 @@ pub mod win_bt_pair {
         ) -> BOOL,
     >;
 
+    const ERROR_NO_MORE_ITEMS: u32 = 259;
+
     type FnFindFirstRadio = unsafe extern "system" fn(*const BluetoothFindRadioParams, *mut HANDLE) -> isize;
+    type FnFindNextRadio = unsafe extern "system" fn(isize, *mut HANDLE) -> BOOL;
     type FnFindRadioClose = unsafe extern "system" fn(isize) -> BOOL;
     type FnGetRadioInfo = unsafe extern "system" fn(HANDLE, *mut BluetoothRadioInfo) -> u32;
     type FnFindFirstDevice =
@@ -436,22 +439,86 @@ pub mod win_bt_pair {
         i32,
     ) -> u32;
 
+    #[derive(Clone, Copy)]
     struct AuthContext {
-        h_radio: HANDLE,
+        h_radio_raw: usize,
+        target_addr: [u8; 6],
         pin_bytes: [u8; 6],
         send_response: FnSendAuthResponseEx,
     }
 
+    /// Static callback slot eliminates any stack-frame UAF if Windows delivers a late
+    /// authentication callback after `BluetoothUnregisterAuthentication`.
+    static ACTIVE_AUTH_CTX: std::sync::Mutex<Option<AuthContext>> = std::sync::Mutex::new(None);
+
+    struct LibGuard(HMODULE);
+    impl Drop for LibGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { FreeLibrary(self.0) };
+            }
+        }
+    }
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    struct RadioFindGuard(isize, FnFindRadioClose);
+    impl Drop for RadioFindGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe { (self.1)(self.0) };
+            }
+        }
+    }
+
+    struct DeviceFindGuard(isize, FnFindDeviceClose);
+    impl Drop for DeviceFindGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe { (self.1)(self.0) };
+            }
+        }
+    }
+
+    struct AuthRegGuard(isize, FnUnregisterAuth);
+    impl Drop for AuthRegGuard {
+        fn drop(&mut self) {
+            if let Ok(mut slot) = ACTIVE_AUTH_CTX.lock() {
+                *slot = None;
+            }
+            if self.0 != 0 {
+                let _ = unsafe { (self.1)(self.0) };
+            }
+        }
+    }
+
     unsafe extern "system" fn legacy_pin_callback(
-        pv_param: *const c_void,
+        _pv_param: *const c_void,
         p_auth_params: *const BluetoothAuthCallbackParams,
     ) -> BOOL {
-        if pv_param.is_null() || p_auth_params.is_null() {
+        if p_auth_params.is_null() {
             return 0;
         }
-        let ctx = &*(pv_param as *const AuthContext);
+        let ctx = match ACTIVE_AUTH_CTX.lock() {
+            Ok(guard) => match *guard {
+                Some(c) => c,
+                None => return 0,
+            },
+            Err(_) => return 0,
+        };
         let params = &*p_auth_params;
         if params.authentication_method != BLUETOOTH_AUTHENTICATION_METHOD_LEGACY {
+            return 0;
+        }
+        let remote_rg = params.device_info.address.inner.rg_bytes;
+        if remote_rg != ctx.target_addr {
             return 0;
         }
         let mut pin = BluetoothPinInfo {
@@ -465,7 +532,7 @@ pub mod win_bt_pair {
             inner: BluetoothAuthResponseInner { pin_info: pin },
             negative_response: 0,
         };
-        let status = (ctx.send_response)(ctx.h_radio, &resp);
+        let status = (ctx.send_response)(ctx.h_radio_raw as HANDLE, &resp);
         if status == ERROR_SUCCESS { 1 } else { 0 }
     }
 
@@ -478,71 +545,84 @@ pub mod win_bt_pair {
         String::from_utf16_lossy(&buf[..len])
     }
 
-    /// Discover nearby Nintendo Wii/Wii U controllers in Sync/1+2 mode and pair them
-    /// headlessly using reversed binary MAC PINs.
+    /// Discover nearby Nintendo Wii/Wii U controllers in Sync/1+2 mode across all local
+    /// Bluetooth radios and pair them headlessly using reversed binary MAC PINs.
     pub fn pair_wiimote_headless(mode: WiimotePairMode) -> Result<Vec<WiimotePairOutcome>> {
         let dll_bt = utf16_z("BluetoothAPIs.dll");
         let dll_bthprops = utf16_z("bthprops.cpl");
-        let h_bt = unsafe { LoadLibraryW(dll_bt.as_ptr()) };
-        if h_bt.is_null() {
+        let h_bt = LibGuard(unsafe { LoadLibraryW(dll_bt.as_ptr()) });
+        if h_bt.0.is_null() {
             bail!("failed to load BluetoothAPIs.dll");
         }
-        let h_bthprops = unsafe { LoadLibraryW(dll_bthprops.as_ptr()) };
-        if h_bthprops.is_null() {
-            unsafe { FreeLibrary(h_bt) };
+        let h_bthprops = LibGuard(unsafe { LoadLibraryW(dll_bthprops.as_ptr()) });
+        if h_bthprops.0.is_null() {
             bail!("failed to load bthprops.cpl");
         }
 
-        let result = (|| -> Result<Vec<WiimotePairOutcome>> {
-            macro_rules! load_fn {
-                ($mod_h:expr, $name:literal, $ty:ty) => {{
-                    let sym = unsafe { GetProcAddress($mod_h, concat!($name, "\0").as_ptr()) };
-                    match sym {
-                        Some(p) => unsafe { std::mem::transmute::<_, $ty>(p) },
-                        None => bail!("missing Bluetooth export {}", $name),
-                    }
-                }};
-            }
-
-            let find_first_radio: FnFindFirstRadio = load_fn!(h_bt, "BluetoothFindFirstRadio", FnFindFirstRadio);
-            let find_radio_close: FnFindRadioClose = load_fn!(h_bt, "BluetoothFindRadioClose", FnFindRadioClose);
-            let get_radio_info: FnGetRadioInfo = load_fn!(h_bt, "BluetoothGetRadioInfo", FnGetRadioInfo);
-            let find_first_dev: FnFindFirstDevice = load_fn!(h_bt, "BluetoothFindFirstDevice", FnFindFirstDevice);
-            let find_next_dev: FnFindNextDevice = load_fn!(h_bt, "BluetoothFindNextDevice", FnFindNextDevice);
-            let find_dev_close: FnFindDeviceClose = load_fn!(h_bt, "BluetoothFindDeviceClose", FnFindDeviceClose);
-            let register_auth: FnRegisterAuthEx =
-                load_fn!(h_bt, "BluetoothRegisterForAuthenticationEx", FnRegisterAuthEx);
-            let unregister_auth: FnUnregisterAuth =
-                load_fn!(h_bt, "BluetoothUnregisterAuthentication", FnUnregisterAuth);
-            let send_auth_resp: FnSendAuthResponseEx =
-                load_fn!(h_bt, "BluetoothSendAuthenticationResponseEx", FnSendAuthResponseEx);
-            let set_service_state: FnSetServiceState =
-                load_fn!(h_bt, "BluetoothSetServiceState", FnSetServiceState);
-            let authenticate_dev: FnAuthenticateDeviceEx =
-                load_fn!(h_bthprops, "BluetoothAuthenticateDeviceEx", FnAuthenticateDeviceEx);
-
-            let radio_params = BluetoothFindRadioParams {
-                dw_size: size_of::<BluetoothFindRadioParams>() as u32,
-            };
-            let mut h_radio: HANDLE = null_mut();
-            let h_find_radio = unsafe { find_first_radio(&radio_params, &mut h_radio) };
-            if h_find_radio == 0 || h_radio.is_null() {
-                if h_find_radio != 0 {
-                    unsafe { find_radio_close(h_find_radio) };
+        macro_rules! load_fn {
+            ($mod_h:expr, $name:literal, $ty:ty) => {{
+                let sym = unsafe { GetProcAddress($mod_h, concat!($name, "\0").as_ptr()) };
+                match sym {
+                    Some(p) => unsafe { std::mem::transmute::<_, $ty>(p) },
+                    None => bail!("missing Bluetooth export {}", $name),
                 }
-                if !h_radio.is_null() {
-                    unsafe { CloseHandle(h_radio) };
-                }
-                bail!("no local Bluetooth radio found");
-            }
-            unsafe { find_radio_close(h_find_radio) };
+            }};
+        }
 
+        let find_first_radio: FnFindFirstRadio = load_fn!(h_bt.0, "BluetoothFindFirstRadio", FnFindFirstRadio);
+        let find_next_radio: FnFindNextRadio = load_fn!(h_bt.0, "BluetoothFindNextRadio", FnFindNextRadio);
+        let find_radio_close: FnFindRadioClose = load_fn!(h_bt.0, "BluetoothFindRadioClose", FnFindRadioClose);
+        let get_radio_info: FnGetRadioInfo = load_fn!(h_bt.0, "BluetoothGetRadioInfo", FnGetRadioInfo);
+        let find_first_dev: FnFindFirstDevice = load_fn!(h_bt.0, "BluetoothFindFirstDevice", FnFindFirstDevice);
+        let find_next_dev: FnFindNextDevice = load_fn!(h_bt.0, "BluetoothFindNextDevice", FnFindNextDevice);
+        let find_dev_close: FnFindDeviceClose = load_fn!(h_bt.0, "BluetoothFindDeviceClose", FnFindDeviceClose);
+        let register_auth: FnRegisterAuthEx =
+            load_fn!(h_bt.0, "BluetoothRegisterForAuthenticationEx", FnRegisterAuthEx);
+        let unregister_auth: FnUnregisterAuth =
+            load_fn!(h_bt.0, "BluetoothUnregisterAuthentication", FnUnregisterAuth);
+        let send_auth_resp: FnSendAuthResponseEx =
+            load_fn!(h_bt.0, "BluetoothSendAuthenticationResponseEx", FnSendAuthResponseEx);
+        let set_service_state: FnSetServiceState =
+            load_fn!(h_bt.0, "BluetoothSetServiceState", FnSetServiceState);
+        let authenticate_dev: FnAuthenticateDeviceEx =
+            load_fn!(h_bthprops.0, "BluetoothAuthenticateDeviceEx", FnAuthenticateDeviceEx);
+
+        let radio_params = BluetoothFindRadioParams {
+            dw_size: size_of::<BluetoothFindRadioParams>() as u32,
+        };
+        let mut first_radio: HANDLE = null_mut();
+        let h_find_radio = unsafe { find_first_radio(&radio_params, &mut first_radio) };
+        if h_find_radio == 0 || first_radio.is_null() {
+            if h_find_radio != 0 {
+                unsafe { find_radio_close(h_find_radio) };
+            }
+            if !first_radio.is_null() {
+                unsafe { CloseHandle(first_radio) };
+            }
+            bail!("no local Bluetooth radio found");
+        }
+        let _radio_find_guard = RadioFindGuard(h_find_radio, find_radio_close);
+
+        let mut radios: Vec<HandleGuard> = vec![HandleGuard(first_radio)];
+        loop {
+            let mut next_radio: HANDLE = null_mut();
+            if unsafe { find_next_radio(h_find_radio, &mut next_radio) } == 0 {
+                break;
+            }
+            if !next_radio.is_null() {
+                radios.push(HandleGuard(next_radio));
+            }
+        }
+
+        let mut outcomes = Vec::new();
+        let mut seen_macs: Vec<[u8; 6]> = Vec::new();
+
+        for radio in &radios {
+            let h_radio = radio.0;
             let mut radio_info: BluetoothRadioInfo = unsafe { zeroed() };
             radio_info.dw_size = size_of::<BluetoothRadioInfo>() as u32;
-            let info_err = unsafe { get_radio_info(h_radio, &mut radio_info) };
-            if info_err != ERROR_SUCCESS {
-                unsafe { CloseHandle(h_radio) };
-                bail!("BluetoothGetRadioInfo failed with Win32 error {info_err}");
+            if unsafe { get_radio_info(h_radio, &mut radio_info) } != ERROR_SUCCESS {
+                continue;
             }
             // Win32 `rgBytes` is already stored LSB-first (reversed relative to AA:BB:CC:DD:EE:FF).
             let host_rg_bytes = unsafe { radio_info.address.inner.rg_bytes };
@@ -561,91 +641,96 @@ pub mod win_bt_pair {
             let mut dev_info: BluetoothDeviceInfo = unsafe { zeroed() };
             dev_info.dw_size = size_of::<BluetoothDeviceInfo>() as u32;
             let h_find_dev = unsafe { find_first_dev(&search_params, &mut dev_info) };
-            let mut outcomes = Vec::new();
+            if h_find_dev == 0 {
+                continue;
+            }
+            let _dev_find_guard = DeviceFindGuard(h_find_dev, find_dev_close);
 
-            if h_find_dev != 0 {
-                loop {
-                    let name = decode_wide_name(&dev_info.sz_name);
-                    if is_nintendo_legacy_bt_name(&name)
-                        && !(mode == WiimotePairMode::GuestOneTwo && name.contains("RVL-CNT-01-UC"))
-                    {
-                        let dev_rg_bytes = unsafe { dev_info.address.inner.rg_bytes };
-                        let pin_bytes = match mode {
-                            WiimotePairMode::BondSync => host_rg_bytes,
-                            WiimotePairMode::GuestOneTwo => dev_rg_bytes,
-                        };
-                        let ctx = AuthContext {
-                            h_radio,
+            loop {
+                let name = decode_wide_name(&dev_info.sz_name);
+                let dev_rg_bytes = unsafe { dev_info.address.inner.rg_bytes };
+                let device_mac_msb = [
+                    dev_rg_bytes[5],
+                    dev_rg_bytes[4],
+                    dev_rg_bytes[3],
+                    dev_rg_bytes[2],
+                    dev_rg_bytes[1],
+                    dev_rg_bytes[0],
+                ];
+                if !seen_macs.contains(&device_mac_msb)
+                    && is_nintendo_legacy_bt_name(&name)
+                    && !(mode == WiimotePairMode::GuestOneTwo && name.contains("RVL-CNT-01-UC"))
+                {
+                    seen_macs.push(device_mac_msb);
+                    let pin_bytes = match mode {
+                        WiimotePairMode::BondSync => host_rg_bytes,
+                        WiimotePairMode::GuestOneTwo => dev_rg_bytes,
+                    };
+                    if let Ok(mut slot) = ACTIVE_AUTH_CTX.lock() {
+                        *slot = Some(AuthContext {
+                            h_radio_raw: h_radio as usize,
+                            target_addr: dev_rg_bytes,
                             pin_bytes,
                             send_response: send_auth_resp,
-                        };
-                        let mut reg_handle: isize = 0;
-                        let reg_err = unsafe {
-                            register_auth(
-                                &dev_info,
-                                &mut reg_handle,
-                                Some(legacy_pin_callback),
-                                (&ctx as *const AuthContext).cast(),
-                            )
-                        };
-                        let bonded = if reg_err == ERROR_SUCCESS {
-                            let auth_err = unsafe {
-                                authenticate_dev(
-                                    null_mut(),
-                                    h_radio,
-                                    &mut dev_info,
-                                    null(),
-                                    MITM_PROTECTION_NOT_REQUIRED,
-                                )
-                            };
-                            unsafe { unregister_auth(reg_handle) };
-                            auth_err == ERROR_SUCCESS
-                        } else {
-                            false
-                        };
-                        let hid_ok = if bonded {
-                            unsafe {
-                                set_service_state(
-                                    h_radio,
-                                    &dev_info,
-                                    &HID_SERVICE_GUID,
-                                    BLUETOOTH_SERVICE_ENABLE,
-                                ) == ERROR_SUCCESS
-                            }
-                        } else {
-                            false
-                        };
-                        let device_mac_msb = [
-                            dev_rg_bytes[5],
-                            dev_rg_bytes[4],
-                            dev_rg_bytes[3],
-                            dev_rg_bytes[2],
-                            dev_rg_bytes[1],
-                            dev_rg_bytes[0],
-                        ];
-                        outcomes.push(WiimotePairOutcome {
-                            device_name: name,
-                            device_mac_msb,
-                            bonded,
-                            hid_service_enabled: hid_ok,
                         });
                     }
-                    if unsafe { find_next_dev(h_find_dev, &mut dev_info) } == 0 {
-                        break;
-                    }
+                    let mut reg_handle: isize = 0;
+                    let reg_err = unsafe {
+                        register_auth(
+                            &dev_info,
+                            &mut reg_handle,
+                            Some(legacy_pin_callback),
+                            null(),
+                        )
+                    };
+                    let bonded = if reg_err == ERROR_SUCCESS {
+                        let _auth_guard = AuthRegGuard(reg_handle, unregister_auth);
+                        let auth_err = unsafe {
+                            authenticate_dev(
+                                null_mut(),
+                                h_radio,
+                                &mut dev_info,
+                                null(),
+                                MITM_PROTECTION_NOT_REQUIRED,
+                            )
+                        };
+                        auth_err == ERROR_SUCCESS
+                            || auth_err == ERROR_NO_MORE_ITEMS
+                            || dev_info.f_authenticated != 0
+                    } else {
+                        if let Ok(mut slot) = ACTIVE_AUTH_CTX.lock() {
+                            *slot = None;
+                        }
+                        dev_info.f_authenticated != 0
+                    };
+                    let hid_ok = if bonded {
+                        unsafe {
+                            set_service_state(
+                                h_radio,
+                                &dev_info,
+                                &HID_SERVICE_GUID,
+                                BLUETOOTH_SERVICE_ENABLE,
+                            ) == ERROR_SUCCESS
+                        }
+                    } else {
+                        false
+                    };
+                    outcomes.push(WiimotePairOutcome {
+                        device_name: name,
+                        device_mac_msb,
+                        bonded,
+                        hid_service_enabled: hid_ok,
+                    });
                 }
-                unsafe { find_dev_close(h_find_dev) };
+                dev_info = unsafe { zeroed() };
+                dev_info.dw_size = size_of::<BluetoothDeviceInfo>() as u32;
+                if unsafe { find_next_dev(h_find_dev, &mut dev_info) } == 0 {
+                    break;
+                }
             }
-
-            unsafe { CloseHandle(h_radio) };
-            Ok(outcomes)
-        })();
-
-        unsafe {
-            FreeLibrary(h_bthprops);
-            FreeLibrary(h_bt);
         }
-        result
+
+        Ok(outcomes)
     }
 }
 
@@ -920,10 +1005,18 @@ impl BalanceBoardCalibration {
                 u16::from_be_bytes([cal24[off + 6], cal24[off + 7]]),
             ]
         };
+        let kg_0 = read4(0);
+        let kg_17 = read4(8);
+        let kg_34 = read4(16);
+        for i in 0..4 {
+            if !(kg_0[i] < kg_17[i] && kg_17[i] < kg_34[i]) {
+                return None;
+            }
+        }
         Some(Self {
-            kg_0: read4(0),
-            kg_17: read4(8),
-            kg_34: read4(16),
+            kg_0,
+            kg_17,
+            kg_34,
             ref_temp,
         })
     }
@@ -947,6 +1040,9 @@ impl BalanceBoardCalibration {
         else {
             return 0.0;
         };
+        if !(raw0 < raw17 && raw17 < raw34) {
+            return 0.0;
+        }
         let c0 = raw0 as f32;
         let c17 = raw17 as f32;
         let c34 = raw34 as f32;
@@ -1495,12 +1591,26 @@ mod tests {
         assert!(!w.rumble_active.load(Ordering::Relaxed));
 
         let mut cal28 = [0u8; 28];
-        cal28[0..2].copy_from_slice(&1000u16.to_be_bytes());
+        for i in 0..4 {
+            cal28[i * 2..i * 2 + 2].copy_from_slice(&1000u16.to_be_bytes());
+            cal28[8 + i * 2..10 + i * 2].copy_from_slice(&2700u16.to_be_bytes());
+            cal28[16 + i * 2..18 + i * 2].copy_from_slice(&4400u16.to_be_bytes());
+        }
         let crc = crc32_ieee(&cal28[..24]);
         cal28[24..28].copy_from_slice(&crc.to_be_bytes());
         let parsed = BalanceBoardCalibration::from_bytes_verified(&cal28, None).unwrap();
         assert_eq!(parsed.corner_kg(99, 2000), 0.0);
         cal28[27] ^= 0x01;
         assert!(BalanceBoardCalibration::from_bytes_verified(&cal28, None).is_none());
+    }
+
+    #[test]
+    fn balance_board_rejects_non_monotonic_calibration() {
+        let mut bad = [0u8; 24];
+        // kg_0 = 2000, kg_17 = 1000 (non-monotonic!)
+        bad[0..2].copy_from_slice(&2000u16.to_be_bytes());
+        bad[8..10].copy_from_slice(&1000u16.to_be_bytes());
+        bad[16..18].copy_from_slice(&3000u16.to_be_bytes());
+        assert!(BalanceBoardCalibration::from_bytes(&bad, None).is_none());
     }
 }

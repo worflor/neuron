@@ -604,7 +604,12 @@ fn run_pair_wiimote(guest: bool) -> Result<()> {
                 r.device_name, r.mac, r.bonded, r.hid_service_enabled
             );
         }
-    })
+    })?;
+    let failed = rows.iter().filter(|r| !r.bonded || !r.hid_service_enabled).count();
+    if failed > 0 {
+        anyhow::bail!("{failed} of {} discovered Nintendo controller(s) failed to complete pairing or HID service activation", rows.len());
+    }
+    Ok(())
 }
 
 fn parse_mac_hex(input: &str) -> Result<[u8; 6]> {
@@ -632,6 +637,7 @@ fn parse_mac_hex(input: &str) -> Result<[u8; 6]> {
 
 #[derive(Serialize)]
 struct PairDs3Result {
+    path: String,
     host_mac: String,
     report_id: &'static str,
     status: &'static str,
@@ -640,19 +646,39 @@ struct PairDs3Result {
 fn run_pair_ds3(host_mac: &str) -> Result<()> {
     let mac = parse_mac_hex(host_mac)?;
     let devices = transport::enumerate()?;
-    let ds3 = devices
+    let mut matches: Vec<_> = devices
         .iter()
-        .find(|d| neuron::retro_adapters::is_known_dualshock3(d.vid, d.pid))
-        .ok_or_else(|| anyhow::anyhow!("no USB-connected DualShock 3 (0x054C:0x0268) found"))?;
+        .filter(|d| neuron::retro_adapters::is_known_dualshock3(d.vid, d.pid))
+        .collect();
+    if matches.is_empty() {
+        anyhow::bail!("no USB-connected DualShock 3 (0x054C:0x0268) found");
+    }
+    // Prefer interfaces that actually expose HID Feature reports (`0xF5`), and reject
+    // ambiguous multi-controller setups rather than silently writing to the wrong controller.
+    let with_feature: Vec<_> = matches.iter().copied().filter(|d| d.feature_len > 0).collect();
+    if !with_feature.is_empty() {
+        matches = with_feature;
+    }
+    if matches.len() > 1 {
+        anyhow::bail!(
+            "found {} USB-connected DualShock 3 interfaces; disconnect extra controllers so only one is attached during pairing",
+            matches.len()
+        );
+    }
+    let ds3 = matches[0];
     let dev = transport::open_path(&ds3.path)?;
     let backend = neuron::retro_adapters::DualShock3Backend::new(dev.into());
     backend.pair_to_host_bt_mac(mac)?;
     let res = PairDs3Result {
+        path: format!("{:?}", ds3.path),
         host_mac: host_mac.to_ascii_uppercase(),
         report_id: "0xF5",
         status: "written",
     };
     out::emit(&res, || {
-        println!("Wrote Bluetooth host MAC {} to DualShock 3 via Feature Report 0xF5.", res.host_mac);
+        println!(
+            "Wrote Bluetooth host MAC {} to DualShock 3 ({}) via Feature Report 0xF5.",
+            res.host_mac, res.path
+        );
     })
 }

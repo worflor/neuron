@@ -119,7 +119,10 @@ impl ThresholdRuleEngine {
             return Vec::new();
         }
         if let Some(ts) = now_ms {
-            self.last_seen_ms.insert(metric.to_string(), ts);
+            self.last_seen_ms
+                .entry(metric.to_string())
+                .and_modify(|prev| *prev = (*prev).max(ts))
+                .or_insert(ts);
         }
         let mut events = Vec::new();
         for rule in &self.rules {
@@ -130,35 +133,47 @@ impl ThresholdRuleEngine {
             let was_active = prev == ThresholdState::Active;
             let now_active = match rule.kind {
                 ThresholdKind::CrossedAbove { threshold, hysteresis } => {
-                    if !threshold.is_finite() || !hysteresis.is_finite() {
+                    if !threshold.is_finite() || !hysteresis.is_finite() || hysteresis < 0.0 {
                         continue;
                     }
-                    let h = hysteresis.abs();
                     if was_active {
-                        if h == 0.0 { value >= threshold } else { value > threshold - h }
+                        value >= threshold || (hysteresis > 0.0 && (threshold - value) < hysteresis)
                     } else {
                         value >= threshold
                     }
                 }
                 ThresholdKind::CrossedBelow { threshold, hysteresis } => {
-                    if !threshold.is_finite() || !hysteresis.is_finite() {
+                    if !threshold.is_finite() || !hysteresis.is_finite() || hysteresis < 0.0 {
                         continue;
                     }
-                    let h = hysteresis.abs();
                     if was_active {
-                        if h == 0.0 { value <= threshold } else { value < threshold + h }
+                        value <= threshold || (hysteresis > 0.0 && (value - threshold) < hysteresis)
                     } else {
                         value <= threshold
                     }
                 }
                 ThresholdKind::TargetWindow { target, tolerance, hysteresis } => {
-                    if !target.is_finite() || !tolerance.is_finite() || !hysteresis.is_finite() {
+                    if !target.is_finite()
+                        || !tolerance.is_finite()
+                        || !hysteresis.is_finite()
+                        || tolerance < 0.0
+                        || hysteresis < 0.0
+                    {
                         continue;
                     }
-                    let tol = tolerance.abs();
-                    let h = hysteresis.abs();
                     let dist = (value - target).abs();
-                    if was_active { dist <= tol + h } else { dist <= tol }
+                    if !dist.is_finite() {
+                        false
+                    } else if was_active {
+                        let bound = tolerance + hysteresis;
+                        if bound.is_finite() {
+                            dist <= bound
+                        } else {
+                            dist <= tolerance || (dist - tolerance) <= hysteresis
+                        }
+                    } else {
+                        dist <= tolerance
+                    }
                 }
             };
             let next_state = if now_active {
@@ -167,9 +182,9 @@ impl ThresholdRuleEngine {
                 ThresholdState::Inactive
             };
             // On first reading (`Unknown -> Inactive`) do not emit a spurious deactivation edge;
-            // emit whenever active toggles or recovering from `Stale -> Active`.
+            // emit whenever active toggles OR when recovering from `Stale` (`Stale -> Active/Inactive`).
             self.states.insert(rule.id.clone(), next_state);
-            if now_active != was_active {
+            if now_active != was_active || prev == ThresholdState::Stale {
                 events.push(ThresholdEvent {
                     rule_id: rule.id.clone(),
                     metric: rule.metric.clone(),
@@ -187,14 +202,19 @@ impl ThresholdRuleEngine {
 /// `[0..target)` cools blue → amber, `[target - tol ..= target + tol]` locks to green,
 /// and `> target + tol` shifts to red (ideal for kitchen scales, espresso yields, or shift lights).
 pub fn target_progress_rgb(value: f64, target: f64, tolerance: f64) -> [u8; 3] {
-    if !value.is_finite() || !target.is_finite() || target <= 0.0 {
+    if !value.is_finite()
+        || !target.is_finite()
+        || !tolerance.is_finite()
+        || target <= 0.0
+        || tolerance < 0.0
+    {
         return [0, 0, 0];
     }
-    let tol = tolerance.abs();
-    if (value - target).abs() <= tol {
+    let delta = value - target;
+    if delta.is_finite() && delta.abs() <= tolerance {
         return [0, 255, 64]; // Locked on target: vibrant green
     }
-    if value > target + tol {
+    if value > target {
         return [255, 32, 0]; // Over target: alert red
     }
     let ratio = (value / target).clamp(0.0, 1.0);
@@ -578,10 +598,10 @@ pub fn parse_grbl_status(line: &str) -> Option<GrblStatus> {
             }
         } else if let Some(rest) = field.strip_prefix("FS:") {
             let mut it = rest.split(',');
-            feed_rate = it.next().and_then(|v| v.parse::<f64>().ok());
-            spindle_rpm = it.next().and_then(|v| v.parse::<f64>().ok());
+            feed_rate = it.next().and_then(|v| v.parse::<f64>().ok().filter(|n| n.is_finite()));
+            spindle_rpm = it.next().and_then(|v| v.parse::<f64>().ok().filter(|n| n.is_finite()));
         } else if let Some(rest) = field.strip_prefix("F:") {
-            feed_rate = rest.parse::<f64>().ok();
+            feed_rate = rest.parse::<f64>().ok().filter(|n| n.is_finite());
         } else if let Some(rest) = field.strip_prefix("Pn:") {
             pins = rest.to_string();
         }
@@ -784,5 +804,54 @@ mod tests {
         let mut dbl = b1.clone();
         dbl.extend_from_slice(&b1);
         assert!(parse_victron_vedirect_block(&dbl).is_none());
+    }
+
+    #[test]
+    fn threshold_engine_mathematical_and_monotonic_invariants() {
+        let mut eng = ThresholdRuleEngine::new(vec![ThresholdRule {
+            id: "bad-hyst".into(),
+            metric: "m".into(),
+            kind: ThresholdKind::CrossedAbove { threshold: 10.0, hysteresis: -5.0 },
+        }]);
+        assert!(eng.evaluate("m", 20.0).is_empty());
+
+        // Extreme f64::MAX TargetWindow distance / tolerance+hysteresis overflow must not latch (+inf <= +inf)
+        let mut ext = ThresholdRuleEngine::new(vec![ThresholdRule {
+            id: "max-win".into(),
+            metric: "x".into(),
+            kind: ThresholdKind::TargetWindow { target: -1.0e308, tolerance: 1.0e308, hysteresis: 1.0e308 },
+        }]);
+        assert_eq!(ext.evaluate("x", -1.0e308).len(), 1);
+        assert_eq!(ext.state("max-win"), ThresholdState::Active);
+        assert_eq!(ext.evaluate("x", 1.0e308).len(), 1);
+        assert_eq!(ext.state("max-win"), ThresholdState::Inactive);
+
+        // Monotonic timestamp & Stale -> Inactive recovery event
+        let mut stale_eng = ThresholdRuleEngine::new(vec![ThresholdRule {
+            id: "scale".into(),
+            metric: "g".into(),
+            kind: ThresholdKind::CrossedAbove { threshold: 100.0, hysteresis: 5.0 },
+        }]);
+        assert!(stale_eng.evaluate_at("g", 50.0, 2_000).is_empty());
+        // Out-of-order older timestamp must NOT regress last_seen_ms
+        assert!(stale_eng.evaluate_at("g", 50.0, 500).is_empty());
+        assert!(stale_eng.expire_stale(2_500, 1_000).is_empty());
+        let stale_ev = stale_eng.expire_stale(3_500, 1_000);
+        assert_eq!(stale_ev.len(), 1);
+        assert_eq!(stale_ev[0].state, ThresholdState::Stale);
+        // Recovering from Stale -> Inactive must emit a recovery event
+        let rec_ev = stale_eng.evaluate_at("g", 50.0, 4_000);
+        assert_eq!(rec_ev.len(), 1);
+        assert_eq!(rec_ev[0].state, ThresholdState::Inactive);
+
+        // target_progress_rgb rejects NaN/negative tolerance and handles huge targets safely
+        assert_eq!(target_progress_rgb(100.0, 100.0, f64::NAN), [0, 0, 0]);
+        assert_eq!(target_progress_rgb(100.0, 100.0, -1.0), [0, 0, 0]);
+        assert_eq!(target_progress_rgb(f64::MAX, f64::MAX, 1.0), [0, 255, 64]);
+
+        // GRBL rejects non-finite FS:/F:
+        let grbl = parse_grbl_status("<Run|MPos:1.0,2.0,3.0|FS:NaN,inf>").unwrap();
+        assert_eq!(grbl.feed_rate, None);
+        assert_eq!(grbl.spindle_rpm, None);
     }
 }
