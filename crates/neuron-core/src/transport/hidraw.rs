@@ -412,7 +412,11 @@ pub fn enumerate_candidates_in(
         out.push(CandidateEndpoint {
             link: TransportLink {
                 kind: if uevent.bus == HidBusType::Usb && uevent.vid == 0x046D && crate::hidpp::is_receiver_pid(uevent.pid) { crate::ble_hid::TransportLinkKind::ProprietaryDongle } else { uevent.bus.to_transport_kind() },
-                os_unit_key: canonical_str,
+                os_unit_key: if uevent.bus == HidBusType::Usb {
+                crate::transport::path_instance(&canonical_str)
+            } else {
+                canonical_str
+            },
                 vid: uevent.vid,
                 pid: uevent.pid,
                 serial,

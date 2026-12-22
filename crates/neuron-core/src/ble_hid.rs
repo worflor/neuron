@@ -576,6 +576,39 @@ pub fn is_windows_bluetooth_hid_path(path_or_instance: &str) -> bool {
     upper.contains("BTHLEDEVICE")
         || upper.contains("BTHENUM")
         || upper.contains("00001812-0000-1000-8000-00805F9B34FB")
+        || upper.contains("00001124-0000-1000-8000-00805F9B34FB")
+}
+
+/// Extract a normalized `xx:xx:xx:xx:xx:xx` Bluetooth MAC address from a Windows HOGP or
+/// classic `BTHENUM` HID device path or PnP instance ID.
+///
+/// Strips `{...}` GUID blocks first so the Bluetooth Base UUID suffix `00805f9b34fb` (12 hex
+/// digits) is never misidentified as a device MAC.
+#[must_use]
+pub fn extract_windows_bt_mac(path_or_instance: &str) -> Option<String> {
+    if !is_windows_bluetooth_hid_path(path_or_instance) {
+        return None;
+    }
+    let mut stripped = String::with_capacity(path_or_instance.len());
+    let mut in_braces = false;
+    for ch in path_or_instance.chars() {
+        match ch {
+            '{' => in_braces = true,
+            '}' => in_braces = false,
+            _ if !in_braces => stripped.push(ch),
+            _ => {}
+        }
+    }
+    for segment in stripped.split(['#', '\\', '&']) {
+        for token in segment.split('_') {
+            if token.len() == 12 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if let Some(mac) = normalize_mac(token) {
+                    return Some(mac);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn parse_windows_bthle_instance_id(instance_id: &str) -> Option<(u8, u16, u16)> {

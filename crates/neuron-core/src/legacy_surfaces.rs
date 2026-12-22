@@ -118,8 +118,8 @@ pub fn parse_spacemouse_report(report: &[u8]) -> Option<SpaceMouseEvent> {
 }
 
 /// Build Report ID `0x04` LED control packet for wired SpaceNavigator / SpaceMouse models.
-pub fn spacemouse_led_report(on: bool) -> [u8; 2] {
-    [0x04, u8::from(on)]
+pub const fn spacemouse_led_report(on: bool) -> [u8; 2] {
+    crate::fringe_hid::spacemouse_led_report(on)
 }
 
 pub struct SpaceMouseBackend {

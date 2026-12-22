@@ -899,7 +899,6 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
 
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 0x1;
     const OPEN_EXISTING: u32 = 3;
@@ -964,7 +963,6 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
         fn CreateFileW(
             lp_file_name: *const u16,
             dw_desired_access: u32,
@@ -978,6 +976,12 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
             h_file: *mut core::ffi::c_void,
             lp_file_information: *mut ByHandleFileInfo,
         ) -> i32;
+        fn GetFinalPathNameByHandleW(
+            h_file: *mut core::ffi::c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
         fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     }
 
@@ -1016,30 +1020,207 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
         p.as_os_str().encode_wide().chain(core::iter::once(0)).collect()
     };
 
-    // Walk every ancestor directory and reject NTFS junctions / symlinks.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const FILE_DELETE_CHILD: u32 = 0x0000_0040;
+    // Shared OS-root ancestors (e.g. C:\ProgramData) legitimately grant Users append/create on
+    // stock Windows, but must never grant non-admins delete, delete-child, or ACL takeover.
+    const ANCESTOR_ROOT_UNTRUSTED_MASK: u32 =
+        0x0001_0000 | 0x0004_0000 | 0x0008_0000 | 0x1000_0000 | FILE_DELETE_CHILD;
+
+    let is_trusted_sid = |sid: *mut core::ffi::c_void| -> bool {
+        !sid.is_null()
+            && unsafe {
+                IsValidSid(sid) != 0
+                    && (IsWellKnownSid(sid, WIN_LOCAL_SYSTEM_SID) != 0
+                        || IsWellKnownSid(sid, WIN_BUILTIN_ADMINISTRATORS_SID) != 0)
+            }
+    };
+
+    let verify_handle_owner_and_dacl =
+        |handle: *mut core::ffi::c_void, label: &str, untrusted_mask: u32| -> anyhow::Result<()> {
+            let mut owner_sid: *mut core::ffi::c_void = core::ptr::null_mut();
+            let mut dacl: *mut core::ffi::c_void = core::ptr::null_mut();
+            let mut sd: *mut core::ffi::c_void = core::ptr::null_mut();
+            let sec_err = unsafe {
+                GetSecurityInfo(
+                    handle,
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    &mut owner_sid,
+                    core::ptr::null_mut(),
+                    &mut dacl,
+                    core::ptr::null_mut(),
+                    &mut sd,
+                )
+            };
+            if sec_err != 0 || owner_sid.is_null() || dacl.is_null() {
+                if !sd.is_null() {
+                    unsafe { LocalFree(sd) };
+                }
+                anyhow::bail!(
+                    "failed to query Windows owner/DACL security info (or NULL DACL) for {label} (error {sec_err})"
+                );
+            }
+            let owner_ok = is_trusted_sid(owner_sid);
+            let mut dacl_err: Option<&'static str> = None;
+            if owner_ok {
+                let mut acl_info: AclSizeInformation = unsafe { core::mem::zeroed() };
+                let ok = unsafe {
+                    GetAclInformation(
+                        dacl,
+                        (&raw mut acl_info).cast(),
+                        core::mem::size_of::<AclSizeInformation>() as u32,
+                        ACL_SIZE_INFORMATION_CLASS,
+                    )
+                };
+                if ok == 0 {
+                    dacl_err = Some("GetAclInformation failed for DACL");
+                } else {
+                    for idx in 0..acl_info.ace_count {
+                        let mut ace_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+                        if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                            dacl_err = Some("GetAce failed while inspecting DACL");
+                            break;
+                        }
+                        let header = unsafe { &*(ace_ptr.cast::<AceHeader>()) };
+                        const INHERIT_ONLY_ACE: u8 = 0x08;
+                        if (header.ace_flags & INHERIT_ONLY_ACE) != 0 {
+                            continue;
+                        }
+                        match header.ace_type {
+                            ACCESS_ALLOWED_ACE_TYPE => {
+                                let ace_size = usize::from(header.ace_size);
+                                if ace_size < core::mem::size_of::<AccessAllowedAce>() {
+                                    dacl_err = Some("DACL contains truncated ACCESS_ALLOWED_ACE");
+                                    break;
+                                }
+                                let ace = unsafe { &*(ace_ptr.cast::<AccessAllowedAce>()) };
+                                if (ace.mask & untrusted_mask) != 0 {
+                                    let sid_ptr = core::ptr::addr_of!(ace.sid_start)
+                                        .cast_mut()
+                                        .cast::<core::ffi::c_void>();
+                                    let sid_avail = ace_size.saturating_sub(core::mem::offset_of!(
+                                        AccessAllowedAce,
+                                        sid_start
+                                    ));
+                                    let sid_valid = unsafe { IsValidSid(sid_ptr) } != 0
+                                        && (unsafe { GetLengthSid(sid_ptr) } as usize) <= sid_avail;
+                                    if !sid_valid || !is_trusted_sid(sid_ptr) {
+                                        dacl_err = Some(
+                                            "DACL grants write/delete/ACL permission to invalid or non-admin SID",
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                            ACCESS_ALLOWED_COMPOUND_ACE_TYPE
+                            | ACCESS_ALLOWED_OBJECT_ACE_TYPE
+                            | ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+                            | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE => {
+                                dacl_err = Some("DACL contains unsupported allow ACE type");
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if !sd.is_null() {
+                unsafe { LocalFree(sd) };
+            }
+            if !owner_ok {
+                anyhow::bail!("{label} owner SID is neither SYSTEM nor Administrators");
+            }
+            if let Some(reason) = dacl_err {
+                anyhow::bail!("{label}: {reason}");
+            }
+            Ok(())
+        };
+
+    let verify_final_path =
+        |handle: *mut core::ffi::c_void, expected: &std::path::Path, label: &str| -> anyhow::Result<()> {
+            let mut buf = vec![0u16; 512];
+            let mut len = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+            if len == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            if len as usize >= buf.len() {
+                buf.resize(len as usize + 1, 0);
+                len = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+                if len == 0 || len as usize >= buf.len() {
+                    anyhow::bail!("GetFinalPathNameByHandleW failed for {label}");
+                }
+            }
+            let resolved = String::from_utf16_lossy(&buf[..len as usize]);
+            let norm = |s: &str| -> String {
+                let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+                s.trim_end_matches('\\').to_ascii_lowercase()
+            };
+            let expected_str = expected.to_string_lossy();
+            if norm(&resolved) != norm(&expected_str) {
+                anyhow::bail!(
+                    "{label} resolved path '{}' does not match expected '{}' (reparse/redirect detected)",
+                    resolved,
+                    expected.display()
+                );
+            }
+            Ok(())
+        };
+
+    // Walk every ancestor directory by opening handles directly (no-reparse), verifying
+    // directory attributes, canonical final path, owner SID, and DACL.
     let mut anc = path.parent();
+    let mut depth = 0usize;
     while let Some(dir) = anc {
         if dir.as_os_str().is_empty() {
             break;
         }
         let wide = to_wide(dir);
-        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
-        if attrs == INVALID_FILE_ATTRIBUTES {
+        let dir_handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                core::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                core::ptr::null_mut(),
+            )
+        };
+        if dir_handle.is_null() || dir_handle == (-1isize) as *mut core::ffi::c_void {
             return Err(std::io::Error::last_os_error().into());
         }
-        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        let _dir_file = unsafe { std::fs::File::from_raw_handle(dir_handle) };
+        let mut dir_info: ByHandleFileInfo = unsafe { core::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(dir_handle, &mut dir_info) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if (dir_info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             anyhow::bail!("policy ancestor '{}' is a reparse point / symlink", dir.display());
         }
-        if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        if (dir_info.file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
             anyhow::bail!("policy ancestor '{}' is not a directory", dir.display());
         }
+        let label = format!("policy ancestor '{}'", dir.display());
+        verify_final_path(dir_handle, dir, &label)?;
+        // Enforce strict write-mask on the immediate policy parent directory; on higher shared
+        // OS directories (e.g. C:\ProgramData, C:\), enforce owner SID + no non-admin delete/ACL takeover.
+        let mask = if depth == 0 {
+            UNTRUSTED_WRITE_MASK
+        } else {
+            ANCESTOR_ROOT_UNTRUSTED_MASK
+        };
+        verify_handle_owner_and_dacl(dir_handle, &label, mask)?;
+        depth += 1;
         anc = dir.parent();
     }
 
     // Open without following reparse points and immediately wrap in File for RAII close.
     let wide = to_wide(path);
     let raw_handle = unsafe {
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         CreateFileW(
             wide.as_ptr(),
             GENERIC_READ,
@@ -1069,109 +1250,8 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
     if file_size > MAX_POLICY_FILE_BYTES {
         anyhow::bail!("policy file exceeds max size ({file_size} > {MAX_POLICY_FILE_BYTES})");
     }
-
-    // Verify owner SID is SYSTEM or Built-in Administrators AND DACL denies non-admin writes.
-    let mut owner_sid: *mut core::ffi::c_void = core::ptr::null_mut();
-    let mut dacl: *mut core::ffi::c_void = core::ptr::null_mut();
-    let mut sd: *mut core::ffi::c_void = core::ptr::null_mut();
-    let sec_err = unsafe {
-        GetSecurityInfo(
-            raw_handle,
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner_sid,
-            core::ptr::null_mut(),
-            &mut dacl,
-            core::ptr::null_mut(),
-            &mut sd,
-        )
-    };
-    if sec_err != 0 || owner_sid.is_null() || dacl.is_null() {
-        if !sd.is_null() {
-            unsafe { LocalFree(sd) };
-        }
-        anyhow::bail!(
-            "failed to query Windows owner/DACL security info (or NULL DACL) for policy file (error {sec_err})"
-        );
-    }
-    let is_trusted_sid = |sid: *mut core::ffi::c_void| -> bool {
-        !sid.is_null() && unsafe {
-            IsValidSid(sid) != 0
-                && (IsWellKnownSid(sid, WIN_LOCAL_SYSTEM_SID) != 0
-                    || IsWellKnownSid(sid, WIN_BUILTIN_ADMINISTRATORS_SID) != 0)
-        }
-    };
-    let owner_ok = is_trusted_sid(owner_sid);
-    let mut dacl_err: Option<&'static str> = None;
-    if owner_ok {
-        let mut acl_info: AclSizeInformation = unsafe { core::mem::zeroed() };
-        let ok = unsafe {
-            GetAclInformation(
-                dacl,
-                (&raw mut acl_info).cast(),
-                core::mem::size_of::<AclSizeInformation>() as u32,
-                ACL_SIZE_INFORMATION_CLASS,
-            )
-        };
-        if ok == 0 {
-            dacl_err = Some("GetAclInformation failed for policy file DACL");
-        } else {
-            for idx in 0..acl_info.ace_count {
-                let mut ace_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
-                if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
-                    dacl_err = Some("GetAce failed while inspecting policy file DACL");
-                    break;
-                }
-                let header = unsafe { &*(ace_ptr.cast::<AceHeader>()) };
-                const INHERIT_ONLY_ACE: u8 = 0x08;
-                if (header.ace_flags & INHERIT_ONLY_ACE) != 0 {
-                    continue;
-                }
-                match header.ace_type {
-                    ACCESS_ALLOWED_ACE_TYPE => {
-                        let ace_size = usize::from(header.ace_size);
-                        if ace_size < core::mem::size_of::<AccessAllowedAce>() {
-                            dacl_err = Some("policy file DACL contains truncated ACCESS_ALLOWED_ACE");
-                            break;
-                        }
-                        let ace = unsafe { &*(ace_ptr.cast::<AccessAllowedAce>()) };
-                        if (ace.mask & UNTRUSTED_WRITE_MASK) != 0 {
-                            let sid_ptr = core::ptr::addr_of!(ace.sid_start)
-                                .cast_mut()
-                                .cast::<core::ffi::c_void>();
-                            let sid_avail =
-                                ace_size.saturating_sub(core::mem::offset_of!(AccessAllowedAce, sid_start));
-                            let sid_valid = unsafe { IsValidSid(sid_ptr) } != 0
-                                && (unsafe { GetLengthSid(sid_ptr) } as usize) <= sid_avail;
-                            if !sid_valid || !is_trusted_sid(sid_ptr) {
-                                dacl_err = Some(
-                                    "policy file DACL grants write/delete/ACL permission to invalid or non-admin SID",
-                                );
-                                break;
-                            }
-                        }
-                    }
-                    ACCESS_ALLOWED_COMPOUND_ACE_TYPE
-                    | ACCESS_ALLOWED_OBJECT_ACE_TYPE
-                    | ACCESS_ALLOWED_CALLBACK_ACE_TYPE
-                    | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE => {
-                        dacl_err = Some("policy file DACL contains unsupported allow ACE type");
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    if !sd.is_null() {
-        unsafe { LocalFree(sd) };
-    }
-    if !owner_ok {
-        anyhow::bail!("policy file owner SID is neither SYSTEM nor Administrators");
-    }
-    if let Some(reason) = dacl_err {
-        anyhow::bail!("{reason}");
-    }
+    verify_final_path(raw_handle, path, "policy file")?;
+    verify_handle_owner_and_dacl(raw_handle, "policy file", UNTRUSTED_WRITE_MASK)?;
 
     let mut content = String::new();
     file.take(MAX_POLICY_FILE_BYTES + 1).read_to_string(&mut content)?;

@@ -19,14 +19,14 @@ use neuron::open_desk::{
     AccessibilityLightingGuard, FlashRateLimiter,
 };
 use neuron::osc::{decode_osc_packet, encode_osc_message, OscArg};
-use neuron::ble_hid::{PhysicalUnitResolver, TransportLink, TransportLinkKind};
+use neuron::ble_hid::{extract_windows_bt_mac, PhysicalUnitResolver, TransportLink, TransportLinkKind};
 use neuron::engine::Engine;
 use neuron::facet::{BatteryInfo, SwitchTuning, ZoneGeometry};
 use neuron::fringe_hid::{
     AmbientBand, HidSensorConfig, HidSensorEdge, HidSensorReading, HidSensorTracker,
 };
 use neuron::hall_effect::{AnalogKeySample, AnalogSwitchTracker};
-use neuron::router::{CandidateEndpoint, UniversalDeviceRouter};
+use neuron::router::{CandidateEndpoint, UniversalDeviceRouter, UniversalSession};
 use neuron::transport::hid_schema::{
     BitField, CompiledReportMap, HidEvent, HidStateTracker, ReportKind,
 };
@@ -761,4 +761,207 @@ fn hid_pos_scanner_malformed_frames_do_not_refresh_timeout() {
     final_pkt[53] = 0x00;
     let ev = asm.push_report_at(&final_pkt, 2000).expect("completed fresh scan");
     assert_eq!(ev.payload.as_str(), "FRESH");
+}
+
+#[derive(Debug, Clone)]
+enum HotplugOp {
+    /// Toggle link (unit_idx in 0..3, slot in 0..4: 0=USB, 1=Dongle, 2=BT, 3=USB-Sibling)
+    Toggle { unit: u8, slot: u8, present: bool, battery: Option<u8> },
+}
+
+fn arb_hotplug_op() -> impl Strategy<Value = HotplugOp> {
+    (0u8..3, 0u8..4, any::<bool>(), prop::option::of(1u8..=100)).prop_map(
+        |(unit, slot, present, battery)| HotplugOp::Toggle {
+            unit,
+            slot,
+            present,
+            battery,
+        },
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Stateful model-based fuzzing of `UniversalSession::reconcile`:
+    /// arbitrary sequences of plug, unplug, transport promotion/demotion (USB > Dongle > BT),
+    /// sibling hotplug, and OS battery updates must match the reference model at every step
+    /// with zero ghost entries, exact sorted diffs, and strict transport precedence.
+    #[test]
+    fn universal_session_stateful_hotplug_matches_reference_model(
+        ops in prop::collection::vec(arb_hotplug_op(), 1..=20),
+    ) {
+        let mut session = UniversalSession::default();
+        // Reference state: 3 physical units, each with 4 link slots [USB, Dongle, BT, USB-Sibling]
+        let mut present = [[false; 4]; 3];
+        let mut batteries: [[Option<u8>; 4]; 3] = [[None; 4]; 3];
+        let mut prev_active: std::collections::BTreeMap<String, (TransportLinkKind, String)> =
+            std::collections::BTreeMap::new();
+
+        let unit_serials = ["UNIT-A", "UNIT-B", "UNIT-C"];
+        let unit_keys = ["serial:unita", "serial:unitb", "serial:unitc"];
+
+        for op in ops {
+            match op {
+                HotplugOp::Toggle { unit, slot, present: is_on, battery } => {
+                    let u = usize::from(unit);
+                    let s = usize::from(slot);
+                    present[u][s] = is_on;
+                    batteries[u][s] = if is_on { battery } else { None };
+                }
+            }
+
+            let mut candidates = Vec::new();
+            let mut expected_active: std::collections::BTreeMap<String, (TransportLinkKind, String)> =
+                std::collections::BTreeMap::new();
+
+            for u in 0..3 {
+                let ser = unit_serials[u];
+                let key = unit_keys[u].to_string();
+                let mut best: Option<(u8, TransportLinkKind, String)> = None;
+
+                if present[u][0] {
+                    let os_key = format!("u{u}-usb-main");
+                    candidates.push(make_candidate(
+                        TransportLinkKind::WiredUsb,
+                        0x1532,
+                        0x02A0 + u as u16,
+                        Some(ser),
+                        None,
+                        &os_key,
+                        0xFF00,
+                        0x0001,
+                        91,
+                        batteries[u][0],
+                    ));
+                    best = Some((3, TransportLinkKind::WiredUsb, os_key));
+                }
+                if present[u][3] {
+                    // Vendor sibling on WiredUsb with lower feature_len (64 < 91)
+                    let os_key = format!("u{u}-usb-sib");
+                    candidates.push(make_candidate(
+                        TransportLinkKind::WiredUsb,
+                        0x1532,
+                        0x02A0 + u as u16,
+                        Some(ser),
+                        None,
+                        &os_key,
+                        0xFF01,
+                        0x0002,
+                        64,
+                        batteries[u][3],
+                    ));
+                    if best.is_none() {
+                        best = Some((3, TransportLinkKind::WiredUsb, os_key));
+                    }
+                }
+                if present[u][1] {
+                    let os_key = format!("u{u}-dongle");
+                    candidates.push(make_candidate(
+                        TransportLinkKind::ProprietaryDongle,
+                        0x1532,
+                        0x02A0 + u as u16,
+                        Some(ser),
+                        None,
+                        &os_key,
+                        0xFF00,
+                        0x0001,
+                        64,
+                        batteries[u][1],
+                    ));
+                    if best.as_ref().is_none_or(|b| b.0 < 2) {
+                        best = Some((2, TransportLinkKind::ProprietaryDongle, os_key));
+                    }
+                }
+                if present[u][2] {
+                    let os_key = format!("u{u}-bt");
+                    candidates.push(make_candidate(
+                        TransportLinkKind::Bluetooth,
+                        0x1532,
+                        0x02A0 + u as u16,
+                        Some(ser),
+                        Some(&format!("AA:BB:CC:DD:EE:{:02X}", 0x10 + u)),
+                        &os_key,
+                        0xFF00,
+                        0x0001,
+                        64,
+                        batteries[u][2],
+                    ));
+                    if best.as_ref().is_none_or(|b| b.0 < 1) {
+                        best = Some((1, TransportLinkKind::Bluetooth, os_key));
+                    }
+                }
+
+                if let Some((_, kind, os_key)) = best {
+                    expected_active.insert(key, (kind, os_key));
+                }
+            }
+
+            let diff = session.reconcile(&candidates, |_, _| None);
+
+            // 1. Exact added / removed / promoted transitions match reference model
+            let exp_added: Vec<String> = expected_active
+                .keys()
+                .filter(|k| !prev_active.contains_key(*k))
+                .cloned()
+                .collect();
+            let exp_removed: Vec<String> = prev_active
+                .keys()
+                .filter(|k| !expected_active.contains_key(*k))
+                .cloned()
+                .collect();
+            let exp_promoted: Vec<String> = expected_active
+                .iter()
+                .filter_map(|(k, v)| {
+                    prev_active
+                        .get(k)
+                        .filter(|prev| *prev != v)
+                        .map(|_| k.clone())
+                })
+                .collect();
+
+            prop_assert_eq!(&diff.added, &exp_added);
+            prop_assert_eq!(&diff.removed, &exp_removed);
+            let got_promoted: Vec<String> = diff
+                .promoted
+                .iter()
+                .map(|p| p.canonical_key.clone())
+                .collect();
+            prop_assert_eq!(got_promoted, exp_promoted);
+
+            // 2. Active session device count equals reference model (zero ghost entries)
+            prop_assert_eq!(session.len(), expected_active.len());
+
+            prev_active = expected_active;
+        }
+    }
+}
+
+#[test]
+fn windows_bt_mac_extractor_handles_hogp_classic_and_ignores_base_uuid() {
+    // HOGP with 12-hex MAC before &col01
+    let hogp = r"\\?\hid#{00001812-0000-1000-8000-00805f9b34fb}_dev_vid&02046d_pid&b034_rev&0f01_e7a6d6b9f4a2&col01#a&2c4d0d6&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    assert_eq!(
+        extract_windows_bt_mac(hogp).as_deref(),
+        Some("e7:a6:d6:b9:f4:a2")
+    );
+
+    // HOGP WITHOUT MAC: MUST return None (never misparse base UUID suffix `00805f9b34fb`!)
+    let hogp_no_mac = r"\\?\hid#{00001812-0000-1000-8000-00805f9b34fb}_dev_vid&02046d_pid&b034&col01#9&1234";
+    assert_eq!(extract_windows_bt_mac(hogp_no_mac), None);
+
+    // Classic BTHENUM without MAC: MUST return None
+    let classic_no_mac = r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002046d_pid&b00d&col01#8&1b0e1f3&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    assert_eq!(extract_windows_bt_mac(classic_no_mac), None);
+
+    // Classic BTHENUM with 12-hex MAC
+    let classic_mac = r"BTHENUM\{00001124-0000-1000-8000-00805f9b34fb}_VID&0002046d_PID&b00d\8&1b0e1f3&0&A1B2C3D4E5F6_C00000000";
+    assert_eq!(
+        extract_windows_bt_mac(classic_mac).as_deref(),
+        Some("a1:b2:c3:d4:e5:f6")
+    );
+
+    // Non-BT USB path: MUST return None even if a 12-hex token appears
+    let usb = r"\\?\hid#vid_1532&pid_0084&mi_00#7&a1b2c3d4e5f6&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    assert_eq!(extract_windows_bt_mac(usb), None);
 }

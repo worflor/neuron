@@ -1624,7 +1624,7 @@ unsafe fn query_serial(h: HANDLE) -> Option<String> {
 /// (`BTHLEDEVICE` / `BTHENUM` / HIDS UUID `00001812-...`), and `HIDP_CAPS` report lengths for
 /// direct consumption by [`crate::router::UniversalDeviceRouter`].
 pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
-    use crate::ble_hid::{is_windows_bluetooth_hid_path, TransportLink, TransportLinkKind};
+    use crate::ble_hid::{extract_windows_bt_mac, is_windows_bluetooth_hid_path, TransportLink, TransportLinkKind};
     use crate::router::CandidateEndpoint;
 
     let mut out = Vec::new();
@@ -1722,7 +1722,14 @@ pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
                     vid: info.vid,
                     pid: info.pid,
                     serial,
-                    bt_mac: None,
+                    bt_mac: if is_bt {
+                    instance_id
+                        .as_deref()
+                        .and_then(extract_windows_bt_mac)
+                        .or_else(|| extract_windows_bt_mac(&path_str))
+                } else {
+                    None
+                },
                     pnp_id: None,
                     os_battery: None,
                 },

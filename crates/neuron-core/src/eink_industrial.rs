@@ -65,24 +65,7 @@ pub fn build_trmnl_byos_display_json(
     )
 }
 
-fn escape_json_str(s: &str) -> String {
-    use core::fmt::Write as _;
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
+use crate::open_desk::escape_json_str;
 
 // ============================================================================
 // 2. DCT Tech USB HID Relay Boards (0x16C0:0x05DF, 1..=8 channels)

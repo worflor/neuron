@@ -237,7 +237,7 @@ pub fn ha_mqtt_discovery_topic(
     )
 }
 
-fn escape_json_str(s: &str) -> String {
+pub(crate) fn escape_json_str(s: &str) -> String {
     use core::fmt::Write as _;
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
