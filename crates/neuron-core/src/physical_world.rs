@@ -119,10 +119,11 @@ impl ThresholdRuleEngine {
             return Vec::new();
         }
         if let Some(ts) = now_ms {
-            self.last_seen_ms
-                .entry(metric.to_string())
-                .and_modify(|prev| *prev = (*prev).max(ts))
-                .or_insert(ts);
+            if let Some(prev) = self.last_seen_ms.get_mut(metric) {
+                *prev = (*prev).max(ts);
+            } else {
+                self.last_seen_ms.insert(metric.to_string(), ts);
+            }
         }
         let mut events = Vec::new();
         for rule in &self.rules {
@@ -478,33 +479,49 @@ pub enum Obd2Reading {
     ControlModuleVolts(f64),
 }
 
-/// Parse an ELM327 Mode `01` ASCII hex response (e.g. `"41 0C 1A F8"` or `"410C1AF8"`).
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parse an ELM327 Mode `01` ASCII hex response (e.g. `"41 0C 1A F8"` or `"410C1AF8"`)
+/// with zero heap allocations.
 pub fn parse_elm327_mode01_response(raw: &str) -> Option<Obd2Reading> {
-    let mut bytes = Vec::new();
+    let mut bytes_buf = [0u8; 16];
+    let mut bytes_len = 0usize;
     for seg in raw.split(['\r', '\n']) {
         let trimmed = seg.trim().trim_matches('>').trim();
         if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit() || b == b' ') {
             continue;
         }
-        let hex: String = trimmed.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-        if hex.len() < 6 || (hex.len() % 2) != 0 {
-            continue;
-        }
-        bytes.clear();
-        let mut ok = true;
-        for pair in hex.as_bytes().chunks_exact(2) {
-            if let Some(v) = std::str::from_utf8(pair).ok().and_then(|p| u8::from_str_radix(p, 16).ok()) {
-                bytes.push(v);
-            } else {
-                ok = false;
-                break;
+        bytes_len = 0;
+        let mut hi: Option<u8> = None;
+        let mut overflow = false;
+        for b in trimmed.bytes() {
+            if let Some(n) = hex_nibble(b) {
+                if let Some(h) = hi.take() {
+                    if bytes_len < bytes_buf.len() {
+                        bytes_buf[bytes_len] = (h << 4) | n;
+                        bytes_len += 1;
+                    } else {
+                        overflow = true;
+                        break;
+                    }
+                } else {
+                    hi = Some(n);
+                }
             }
         }
-        if ok && bytes.first() == Some(&0x41) {
+        if hi.is_none() && !overflow && bytes_len >= 3 && bytes_buf[0] == 0x41 {
             break;
         }
-        bytes.clear();
+        bytes_len = 0;
     }
+    let bytes = &bytes_buf[..bytes_len];
     if bytes.len() < 3 || bytes[0] != 0x41 {
         return None;
     }
@@ -533,6 +550,45 @@ pub const GRBL_CMD_FEED_HOLD: u8 = b'!';
 pub const GRBL_CMD_CYCLE_START: u8 = b'~';
 pub const GRBL_CMD_SOFT_RESET: u8 = 0x18;
 
+/// Guaranteed finite `f64` scalar (never `NaN` or `±Inf`), making non-finite physical readings
+/// unrepresentable at compile time once parsed.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct FiniteF64(f64);
+
+impl FiniteF64 {
+    #[must_use]
+    pub fn new(v: f64) -> Option<Self> {
+        v.is_finite().then_some(Self(v))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+/// Guaranteed finite non-negative `f64` scalar (`>= 0.0`, never `NaN`/`Inf`), for hysteresis & tolerance.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct NonNegFiniteF64(f64);
+
+impl NonNegFiniteF64 {
+    #[must_use]
+    pub fn new(v: f64) -> Option<Self> {
+        (v.is_finite() && v >= 0.0).then_some(Self(v))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+/// Unforgeable (non-`Default`) capability token granting permission to issue motion/control
+/// commands to machinery. Only minted via [`MachineryControlPolicy::grant_motion_permit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub struct MotionControlPermit(());
+
 /// Observational-by-default safety gate for CNC / laser / machinery control commands.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MachineryControlPolicy {
@@ -540,6 +596,16 @@ pub struct MachineryControlPolicy {
 }
 
 impl MachineryControlPolicy {
+    /// Mint a [`MotionControlPermit`] capability token only when motion control is explicitly enabled.
+    #[must_use]
+    pub const fn grant_motion_permit(self) -> Option<MotionControlPermit> {
+        if self.allow_motion_control {
+            Some(MotionControlPermit(()))
+        } else {
+            None
+        }
+    }
+
     /// Authorize a GRBL real-time byte: `?` (status query) is always allowed;
     /// motion/reset commands (`!`, `~`, `0x18`) require explicit opt-in.
     pub const fn allows_grbl_realtime(self, cmd: u8) -> bool {
@@ -586,14 +652,12 @@ pub fn parse_grbl_status(line: &str) -> Option<GrblStatus> {
             .map(|r| (true, r))
             .or_else(|| field.strip_prefix("WPos:").map(|r| (false, r)));
         if let Some((is_machine, rest)) = coord_field {
-            let parsed: Option<Vec<f64>> = rest
-                .split(',')
-                .map(|v| v.parse::<f64>().ok().filter(|n| n.is_finite()))
-                .collect();
-            if let Some(nums) = parsed {
-                if nums.len() >= 3 {
+            let mut it = rest.split(',');
+            let mut parse_next = || it.next().and_then(|v| v.parse::<f64>().ok().filter(|n| n.is_finite()));
+            if let (Some(x), Some(y), Some(z)) = (parse_next(), parse_next(), parse_next()) {
+                if it.all(|v| v.parse::<f64>().ok().is_some_and(f64::is_finite)) {
                     pos_is_machine = is_machine;
-                    pos = [nums[0], nums[1], nums[2]];
+                    pos = [x, y, z];
                 }
             }
         } else if let Some(rest) = field.strip_prefix("FS:") {

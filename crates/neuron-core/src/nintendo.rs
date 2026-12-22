@@ -272,7 +272,9 @@ pub mod win_bt_pair {
     use std::ptr::{null, null_mut};
 
     use anyhow::{bail, Result};
-    use windows_sys::Win32::Foundation::{CloseHandle, BOOL, ERROR_SUCCESS, HANDLE, HWND, SYSTEMTIME};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, BOOL, ERROR_SUCCESS, HANDLE, HMODULE, HWND, SYSTEMTIME,
+    };
     use windows_sys::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW};
 
     use super::{is_nintendo_legacy_bt_name, WiimotePairMode, WiimotePairOutcome};
@@ -447,6 +449,10 @@ pub mod win_bt_pair {
         send_response: FnSendAuthResponseEx,
     }
 
+    /// Process-wide serialization lock preventing concurrent `pair_wiimote_headless` calls
+    /// from clobbering the shared authentication callback slot.
+    static PAIRING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Static callback slot eliminates any stack-frame UAF if Windows delivers a late
     /// authentication callback after `BluetoothUnregisterAuthentication`.
     static ACTIVE_AUTH_CTX: std::sync::Mutex<Option<AuthContext>> = std::sync::Mutex::new(None);
@@ -506,18 +512,24 @@ pub mod win_bt_pair {
         if p_auth_params.is_null() {
             return 0;
         }
-        let ctx = match ACTIVE_AUTH_CTX.lock() {
-            Ok(guard) => match *guard {
-                Some(c) => c,
-                None => return 0,
-            },
+        // Hold `ACTIVE_AUTH_CTX` for the entire duration of `send_response` so `AuthRegGuard::drop`
+        // cannot proceed to `CloseHandle(h_radio)` or `FreeLibrary(h_bt)` while a callback is in flight.
+        let guard = match ACTIVE_AUTH_CTX.lock() {
+            Ok(g) => g,
             Err(_) => return 0,
         };
-        let params = &*p_auth_params;
-        if params.authentication_method != BLUETOOTH_AUTHENTICATION_METHOD_LEGACY {
+        let Some(ctx) = *guard else {
+            return 0;
+        };
+        // Read FFI struct fields by value via `read_unaligned` instead of holding `&*p_auth_params`
+        // across the re-entrant Win32 `send_response` call.
+        let auth_method = std::ptr::addr_of!((*p_auth_params).authentication_method).read_unaligned();
+        if auth_method != BLUETOOTH_AUTHENTICATION_METHOD_LEGACY {
             return 0;
         }
-        let remote_rg = params.device_info.address.inner.rg_bytes;
+        let remote_addr =
+            std::ptr::addr_of!((*p_auth_params).device_info.address).read_unaligned();
+        let remote_rg = remote_addr.inner.rg_bytes;
         if remote_rg != ctx.target_addr {
             return 0;
         }
@@ -527,7 +539,7 @@ pub mod win_bt_pair {
         };
         pin.pin[..6].copy_from_slice(&ctx.pin_bytes);
         let resp = BluetoothAuthenticateResponse {
-            bth_address_remote: params.device_info.address,
+            bth_address_remote: remote_addr,
             auth_method: BLUETOOTH_AUTHENTICATION_METHOD_LEGACY,
             inner: BluetoothAuthResponseInner { pin_info: pin },
             negative_response: 0,
@@ -548,6 +560,9 @@ pub mod win_bt_pair {
     /// Discover nearby Nintendo Wii/Wii U controllers in Sync/1+2 mode across all local
     /// Bluetooth radios and pair them headlessly using reversed binary MAC PINs.
     pub fn pair_wiimote_headless(mode: WiimotePairMode) -> Result<Vec<WiimotePairOutcome>> {
+        let _pairing_guard = PAIRING_LOCK
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Bluetooth pairing lock poisoned"))?;
         let dll_bt = utf16_z("BluetoothAPIs.dll");
         let dll_bthprops = utf16_z("bthprops.cpl");
         let h_bt = LibGuard(unsafe { LoadLibraryW(dll_bt.as_ptr()) });
@@ -1197,7 +1212,7 @@ impl CapabilityBackend for WiimoteBackend {
         self.transport.write_output(&req).ok()?;
         let mut buf = [0u8; 32];
         for _ in 0..8 {
-            let n = self.transport.read_input(&mut buf, 60).ok()?;
+            let n = self.transport.read_input(&mut buf, 60).ok()?.min(buf.len());
             if let Some(status) = parse_wiimote_status(&buf[..n]) {
                 return Some(BatteryInfo {
                     percent: status.battery_percent,
@@ -1506,7 +1521,7 @@ impl CapabilityBackend for SwitchControllerBackend {
         let _wire = wire.as_ref().map(|w| w.acquire());
         let mut buf = [0u8; 64];
         for _ in 0..4 {
-            let n = self.transport.read_input(&mut buf, 50).ok()?;
+            let n = self.transport.read_input(&mut buf, 50).ok()?.min(buf.len());
             if let Some(rep) = parse_switch_standard_report(&buf[..n]) {
                 return Some(BatteryInfo {
                     percent: rep.battery_percent,

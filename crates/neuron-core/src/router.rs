@@ -1375,14 +1375,37 @@ impl UniversalDeviceRouter {
             | DescriptorProbeHint::PcSensorFootSwitch
             | DescriptorProbeHint::HidUps
             | DescriptorProbeHint::HidTelephony => true,
-            _ => false,
+            // Explicitly classified non-wire / descriptor-only / passive hints (no wildcard arm so
+            // any new `DescriptorProbeHint` fails to compile until wired here):
+            DescriptorProbeHint::Razer
+            | DescriptorProbeHint::HidHaptics
+            | DescriptorProbeHint::PloverSteno
+            | DescriptorProbeHint::MultiAxis
+            | DescriptorProbeHint::RadialController
+            | DescriptorProbeHint::HidSensor
+            | DescriptorProbeHint::HidDigitizer
+            | DescriptorProbeHint::FootPedal
+            | DescriptorProbeHint::GenericHid => false,
         });
         if needs_wire {
             if let Some(transport) = open_transport(candidate) {
-                let mut ordered_hints: Vec<DescriptorProbeHint> = hints.to_vec();
-                ordered_hints.sort_by_key(|h| std::cmp::Reverse(h.priority()));
-                ordered_hints.dedup();
-                for hint in ordered_hints {
+                // Zero-alloc stack sort for the common case (<= 8 hints per endpoint).
+                let mut stack_buf = [DescriptorProbeHint::GenericHid; 8];
+                let mut heap_buf = Vec::new();
+                let sorted_slice: &mut [DescriptorProbeHint] = if hints.len() <= stack_buf.len() {
+                    stack_buf[..hints.len()].copy_from_slice(hints);
+                    &mut stack_buf[..hints.len()]
+                } else {
+                    heap_buf.extend_from_slice(hints);
+                    &mut heap_buf[..]
+                };
+                sorted_slice.sort_unstable_by_key(|h| std::cmp::Reverse(h.priority()));
+                let mut prev_hint: Option<DescriptorProbeHint> = None;
+                for &hint in sorted_slice.iter() {
+                    if prev_hint == Some(hint) {
+                        continue;
+                    }
+                    prev_hint = Some(hint);
                     match hint {
                         DescriptorProbeHint::LampArray => {
                             if let Ok(b) = LampArrayBackend::from_transport(
@@ -1827,7 +1850,15 @@ impl UniversalDeviceRouter {
                                 }
                             }
                         }
-                        _ => {}
+                        // Exhaustive no-wire / passive hints (no `_ =>` wildcard):
+                        DescriptorProbeHint::Razer
+                        | DescriptorProbeHint::PloverSteno
+                        | DescriptorProbeHint::MultiAxis
+                        | DescriptorProbeHint::RadialController
+                        | DescriptorProbeHint::HidSensor
+                        | DescriptorProbeHint::HidDigitizer
+                        | DescriptorProbeHint::FootPedal
+                        | DescriptorProbeHint::GenericHid => {}
                     }
                 }
             }

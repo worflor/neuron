@@ -148,7 +148,7 @@ impl SpaceMouseBackend {
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         let mut buf = [0u8; 16];
-        let n = self.transport.read_input(&mut buf, timeout_ms)?;
+        let n = self.transport.read_input(&mut buf, timeout_ms)?.min(buf.len());
         Ok(parse_spacemouse_report(&buf[..n]))
     }
 }
@@ -246,15 +246,8 @@ impl PowerMateBackend {
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         let mut buf = [0u8; 8];
-        let n = self.transport.read_input(&mut buf, timeout_ms)?;
-        let payload = if crate::transport::hid_schema::prefix_zero_for_unnumbered_platform()
-            && n >= 3
-            && buf[0] == 0x00
-        {
-            &buf[1..n]
-        } else {
-            &buf[..n]
-        };
+        let n = self.transport.read_input(&mut buf, timeout_ms)?.min(buf.len());
+        let payload = crate::transport::hid_schema::strip_unnumbered_report_id_platform(&buf[..n], 3);
         Ok(parse_powermate_report(payload))
     }
 }
@@ -371,15 +364,8 @@ impl ContourShuttleBackend {
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         let mut buf = [0u8; 8];
-        let n = self.transport.read_input(&mut buf, timeout_ms)?;
-        let payload = if crate::transport::hid_schema::prefix_zero_for_unnumbered_platform()
-            && n >= 6
-            && buf[0] == 0x00
-        {
-            &buf[1..n]
-        } else {
-            &buf[..n]
-        };
+        let n = self.transport.read_input(&mut buf, timeout_ms)?.min(buf.len());
+        let payload = crate::transport::hid_schema::strip_unnumbered_report_id_platform(&buf[..n], 6);
         Ok(parse_contour_shuttle_report(self.model, payload))
     }
 }
@@ -654,11 +640,8 @@ impl CapabilityBackend for SteamControllerBackend {
             let Ok(n) = self.transport.read_input(&mut buf, 25) else {
                 continue;
             };
-            let payload = if n == 65 && buf[0] == 0x00 {
-                &buf[1..n]
-            } else {
-                &buf[..n]
-            };
+            let n = n.min(buf.len());
+            let payload = crate::transport::hid_schema::strip_unnumbered_report_id(&buf[..n], 65);
             if let Some(st) = parse_steam_controller_status(payload) {
                 return Some(BatteryInfo {
                     percent: st.battery_percent,

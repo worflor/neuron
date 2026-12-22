@@ -1339,6 +1339,28 @@ pub fn frame_hid_write_into(
     Some(total)
 }
 
+/// Strip a synthetic leading `0x00` Report ID byte from an unnumbered HID input report
+/// when the buffer length is at least `min_prefixed_len` and `buf[0] == 0x00`.
+#[must_use]
+pub fn strip_unnumbered_report_id(buf: &[u8], min_prefixed_len: usize) -> &[u8] {
+    if buf.len() >= min_prefixed_len && buf.first() == Some(&0x00) {
+        &buf[1..]
+    } else {
+        buf
+    }
+}
+
+/// Platform-aware variant of [`strip_unnumbered_report_id`] that strips a leading `0x00`
+/// only when [`prefix_zero_for_unnumbered_platform()`] is `true`.
+#[must_use]
+pub fn strip_unnumbered_report_id_platform(buf: &[u8], min_prefixed_len: usize) -> &[u8] {
+    if prefix_zero_for_unnumbered_platform() {
+        strip_unnumbered_report_id(buf, min_prefixed_len)
+    } else {
+        buf
+    }
+}
+
 #[must_use]
 pub fn frame_hid_write(
     report_id: u8,

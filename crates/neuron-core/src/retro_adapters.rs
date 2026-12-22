@@ -180,7 +180,7 @@ impl GameCubeAdapterBackend {
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         let mut buf = [0u8; 40];
-        let n = self.transport.read_input(&mut buf, timeout_ms)?;
+        let n = self.transport.read_input(&mut buf, timeout_ms)?.min(buf.len());
         Ok(parse_gamecube_adapter_report(&buf[..n]))
     }
 
@@ -380,6 +380,7 @@ impl CapabilityBackend for DualShock3Backend {
             let Ok(n) = self.transport.read_input(&mut buf, 25) else {
                 continue;
             };
+            let n = n.min(buf.len());
             let Some(st) = parse_dualshock3_report(&buf[..n]) else {
                 continue;
             };

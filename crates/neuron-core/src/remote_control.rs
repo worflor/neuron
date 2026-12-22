@@ -52,8 +52,25 @@ pub enum CecUiCommand {
     Pause = 0x46,
 }
 
+/// Validated 4-bit HDMI-CEC logical address (`0..=15`), making out-of-range addresses unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CecAddress(u8);
+
+impl CecAddress {
+    #[must_use]
+    pub const fn new(raw: u8) -> Option<Self> {
+        if raw <= 0x0F { Some(Self(raw)) } else { None }
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
 impl CecUiCommand {
-    pub fn from_byte(b: u8) -> Option<Self> {
+    #[must_use]
+    pub const fn from_byte(b: u8) -> Option<Self> {
         match b {
             0x00 => Some(Self::Select),
             0x01 => Some(Self::Up),
@@ -345,12 +362,8 @@ impl AppleIrBackend {
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         let mut buf = [0u8; 8];
-        let n = self.transport.read_input(&mut buf, timeout_ms)?;
-        let slice = if n == 6 && buf[0] == 0x00 {
-            &buf[1..6]
-        } else {
-            &buf[..n]
-        };
+        let n = self.transport.read_input(&mut buf, timeout_ms)?.min(buf.len());
+        let slice = crate::transport::hid_schema::strip_unnumbered_report_id(&buf[..n], 6);
         Ok(parse_apple_ir_report(slice))
     }
 }

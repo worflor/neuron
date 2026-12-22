@@ -221,14 +221,71 @@ pub fn encode_connect(
     encode_connect_with_will(client_id, keep_alive_secs, username, password, None)
 }
 
-/// Validate an MQTT 3.1.1 subscription topic filter (`§4.7.1`).
+/// Non-zero MQTT 3.1.1 Packet Identifier (`§2.3.1`), making `0` unrepresentable at compile time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PacketId(std::num::NonZeroU16);
+
+impl PacketId {
+    #[must_use]
+    pub const fn new(raw: u16) -> Option<Self> {
+        match std::num::NonZeroU16::new(raw) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u16 {
+        self.0.get()
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match std::num::NonZeroU16::new(self.0.get().wrapping_add(1)) {
+            Some(v) => Self(v),
+            None => match std::num::NonZeroU16::new(1) {
+                Some(one) => Self(one),
+                None => self,
+            },
+        }
+    }
+}
+
+/// Validated MQTT 3.1.1 authentication state (`§3.1.2.9`), making password-without-username unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MqttAuth<'a> {
+    Anonymous,
+    UsernameOnly(&'a str),
+    UsernamePassword { username: &'a str, password: &'a str },
+}
+
+/// Validated Home Assistant MQTT Discovery path segment (`[a-zA-Z0-9_-]`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HaSegment(String);
+
+impl HaSegment {
+    pub fn new(raw: impl Into<String>) -> Result<Self> {
+        let s = raw.into();
+        if !is_valid_ha_segment(&s) {
+            bail!("invalid Home Assistant discovery segment '{s}' (allowed: non-empty [a-zA-Z0-9_-])");
+        }
+        Ok(Self(s))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Validate an MQTT 3.1.1 subscription topic filter (`§4.7.1`) with zero heap allocations.
 pub fn validate_topic_filter(filter: &str) -> Result<()> {
     if filter.is_empty() || filter.as_bytes().contains(&0) {
         bail!("invalid empty or NUL mqtt subscribe topic filter");
     }
-    let levels: Vec<&str> = filter.split('/').collect();
-    for (i, &lvl) in levels.iter().enumerate() {
-        if lvl.contains('#') && (lvl != "#" || i + 1 != levels.len()) {
+    let mut it = filter.split('/').peekable();
+    while let Some(lvl) = it.next() {
+        if lvl.contains('#') && (lvl != "#" || it.peek().is_some()) {
             bail!("invalid '#' wildcard placement in mqtt filter '{filter}' (§4.7.1.2)");
         }
         if lvl.contains('+') && lvl != "+" {
@@ -530,7 +587,9 @@ impl MqttClient {
 
     fn read_until_control(&mut self) -> Result<MqttPacket> {
         let budget = self.io_timeout.max(std::time::Duration::from_millis(50));
-        let deadline = std::time::Instant::now() + budget;
+        let deadline = std::time::Instant::now()
+            .checked_add(budget)
+            .ok_or_else(|| anyhow::anyhow!("mqtt io timeout overflows Instant"))?;
         for _ in 0..64 {
             let pkt = self.read_packet_raw_until(deadline)?;
             if matches!(pkt, MqttPacket::Publish { .. }) {
@@ -592,7 +651,10 @@ impl MqttClient {
             return Ok(pkt);
         }
         let budget = self.io_timeout.max(std::time::Duration::from_millis(50));
-        self.read_packet_raw_until(std::time::Instant::now() + budget)
+        let deadline = std::time::Instant::now()
+            .checked_add(budget)
+            .ok_or_else(|| anyhow::anyhow!("mqtt io timeout overflows Instant"))?;
+        self.read_packet_raw_until(deadline)
     }
 
     fn read_packet_raw_until(&mut self, deadline: std::time::Instant) -> Result<MqttPacket> {
@@ -897,9 +959,34 @@ impl HomeAssistantBridge {
                     HA_PAYLOAD_AVAILABLE.as_bytes(),
                     true,
                 )?;
-                let formatted = format!("{v:.3}");
-                self.client
-                    .publish_qos1(&entity.state_topic, formatted.as_bytes(), true)?;
+                struct StackFmt<const N: usize> {
+                    buf: [u8; N],
+                    len: usize,
+                }
+                impl<const N: usize> std::fmt::Write for StackFmt<N> {
+                    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                        let b = s.as_bytes();
+                        if self.len + b.len() > N {
+                            return Err(std::fmt::Error);
+                        }
+                        self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+                        self.len += b.len();
+                        Ok(())
+                    }
+                }
+                let mut fmt_buf = StackFmt::<48> { buf: [0u8; 48], len: 0 };
+                use std::fmt::Write as _;
+                if write!(&mut fmt_buf, "{v:.3}").is_ok() {
+                    self.client.publish_qos1(
+                        &entity.state_topic,
+                        &fmt_buf.buf[..fmt_buf.len],
+                        true,
+                    )?;
+                } else {
+                    let formatted = format!("{v:.3}");
+                    self.client
+                        .publish_qos1(&entity.state_topic, formatted.as_bytes(), true)?;
+                }
             }
             _ => {
                 self.client.publish_qos1(

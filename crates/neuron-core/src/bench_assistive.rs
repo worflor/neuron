@@ -155,7 +155,7 @@ impl UsbHidRelayBackend {
         let _wire = wire.as_ref().map(|w| w.acquire());
         let mut buf = [0u8; 9];
         buf[0] = 0x00;
-        let n = self.transport.get_feature(&mut buf)?;
+        let n = self.transport.get_feature(&mut buf)?.min(buf.len());
         parse_dcttech_feature_state(&buf[..n])
             .ok_or_else(|| anyhow::anyhow!("short DCTTech feature report ({n} bytes)"))
     }
@@ -345,8 +345,8 @@ impl FnirsiPowerMeterBackend {
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         let mut buf = [0u8; 65];
-        let n = self.transport.read_input(&mut buf, timeout_ms)?;
-        let slice = if n == 65 && buf[0] == 0x00 { &buf[1..65] } else { &buf[..n] };
+        let n = self.transport.read_input(&mut buf, timeout_ms)?.min(buf.len());
+        let slice = crate::transport::hid_schema::strip_unnumbered_report_id(&buf[..n], 65);
         Ok(parse_fnirsi_data_packet(slice))
     }
 }
@@ -751,16 +751,19 @@ impl BrailleDisplayBackend {
         let include_id =
             self.report_id != 0 || crate::transport::hid_schema::prefix_zero_for_unnumbered_platform();
         let total = self.cell_count + usize::from(include_id);
-        let mut pkt = Vec::with_capacity(total);
-        if include_id {
-            pkt.push(self.report_id);
-        }
         let copy_len = cells.len().min(self.cell_count);
-        pkt.extend_from_slice(&cells[..copy_len]);
-        pkt.resize(total, 0x00);
+        let mut pkt = [0u8; 129];
+        let written = crate::transport::hid_schema::frame_hid_write_into(
+            self.report_id,
+            &cells[..copy_len],
+            total,
+            crate::transport::hid_schema::prefix_zero_for_unnumbered_platform(),
+            &mut pkt,
+        )
+        .ok_or_else(|| anyhow::anyhow!("braille cell buffer exceeds 128-cell stack cap"))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
-        self.transport.write_output(&pkt)
+        self.transport.write_output(&pkt[..written])
     }
 }
 
