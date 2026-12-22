@@ -710,16 +710,12 @@ fn main() {
         // thread maps each into a `Note::Confirm`, so the core never learns the engine's enum.
         let (note_tx, note_rx) = std::sync::mpsc::sync_channel::<notifs::Note>(notifs::NOTE_QUEUE_CAP);
         notifs::set_note_sink(note_tx.clone()); // backs post_macro / post_ask / clear_ask
-        let (conf_tx, conf_rx) = std::sync::mpsc::channel::<neuron::confirm::Confirmation>();
-        neuron::confirm::set_sink(Some(conf_tx));
-        crate::worker::spawn_detached("neuron-notif-fwd", move || {
-            while let Ok(c) = conf_rx.recv() {
-                match note_tx.try_send(notifs::Note::Confirm(c)) {
-                    Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
-                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break, // the engine went away
-                }
+        let note_tx = std::sync::Mutex::new(note_tx);
+        neuron::confirm::set_callback(Some(std::sync::Arc::new(move |c| {
+            if let Ok(tx) = note_tx.lock() {
+                let _ = tx.try_send(notifs::Note::Confirm(c));
             }
-        });
+        })));
         crate::worker::spawn_detached("neuron-notif-engine", move || notifs::run(note_rx));
     }
 

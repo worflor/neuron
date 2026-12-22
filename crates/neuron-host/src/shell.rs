@@ -339,16 +339,28 @@ fn serve(
     seed: &mut Vec<(Option<SourceId>, SurfaceInfo)>,
     revoked_owners: &mut std::collections::HashSet<SourceId>,
 ) -> Flow {
-    let mut last_sweep = Instant::now();
     loop {
-        match rx.recv_timeout(SWEEP_PERIOD) {
+        let next_expiry = kernel.arbiter.next_expiry();
+        let recv_res = match next_expiry {
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(deadline) => {
+                let wait = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(SWEEP_PERIOD);
+                if wait.is_zero() {
+                    Err(RecvTimeoutError::Timeout)
+                } else {
+                    rx.recv_timeout(wait)
+                }
+            }
+        };
+        match recv_res {
             Ok(Cmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => return Flow::Stop,
             Ok(cmd) => apply(kernel, seed, revoked_owners, cmd),
             Err(RecvTimeoutError::Timeout) => {}
         }
-        let now = Instant::now();
-        if now.duration_since(last_sweep) >= SWEEP_PERIOD {
-            last_sweep = now;
+        if kernel.arbiter.next_expiry().is_some() {
+            let now = Instant::now();
             for r in kernel.arbiter.sweep(now) {
                 kernel.bus.publish(
                     "host.layer.released",

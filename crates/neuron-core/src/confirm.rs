@@ -246,16 +246,42 @@ fn cell() -> &'static Mutex<Option<Sender<Confirmation>>> {
 /// Register (or, with `None`, detach) the consumer of confirmations. The app's notification engine
 /// passes the producing end of its channel here; a bring-up log sink does the same. Replaces any
 /// prior sink.
+type ConfirmCallback = std::sync::Arc<dyn Fn(Confirmation) + Send + Sync>;
+
+fn callback_cell() -> &'static Mutex<Option<ConfirmCallback>> {
+    static CB: OnceLock<Mutex<Option<ConfirmCallback>>> = OnceLock::new();
+    CB.get_or_init(|| Mutex::new(None))
+}
+
 pub fn set_sink(tx: Option<Sender<Confirmation>>) {
     if let Ok(mut g) = cell().lock() {
         *g = tx;
     }
+    if let Ok(mut g) = callback_cell().lock() {
+        *g = None;
+    }
 }
 
-/// Deliver a confirmation to the registered sink, if any. The `Sender` is cloned out from under the
-/// lock before sending, so no consumer code ever runs while the lock is held. No-op when no sink is
-/// registered. This is the single emission path; everything above it is a typed constructor.
+/// Register a direct zero-hop callback sink for confirmations, avoiding an intermediate
+/// forwarding thread when the consumer maps `Confirmation` into its own channel enum.
+pub fn set_callback(cb: Option<ConfirmCallback>) {
+    if let Ok(mut g) = callback_cell().lock() {
+        *g = cb;
+    }
+    if let Ok(mut g) = cell().lock() {
+        *g = None;
+    }
+}
+
+/// Deliver a confirmation to the registered sink, if any. The `Sender` / callback `Arc` is cloned
+/// out from under the lock before invoking, so no consumer code ever runs while the lock is held.
+/// No-op when no sink is registered. This is the single emission path; everything above it is a
+/// typed constructor.
 pub fn emit(c: Confirmation) {
+    if let Some(cb) = callback_cell().lock().ok().and_then(|g| g.clone()) {
+        cb(c);
+        return;
+    }
     let tx = cell().lock().ok().and_then(|g| g.clone());
     if let Some(tx) = tx {
         let _ = tx.send(c);

@@ -238,6 +238,24 @@ pub fn is_hold_key(rule: &Rule) -> bool {
     rule.action == crate::action::Action::Noop
 }
 
+/// Zero-allocation case-insensitive substring check for ASCII strings (process names, titles),
+/// falling back to full Unicode lowercasing only when non-ASCII bytes are present.
+#[inline]
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        return h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
 impl Engine {
     /// Build an engine from a base rule set (no layers).
     #[must_use]
@@ -441,12 +459,12 @@ impl Engine {
                 rp == fp && ru == fu && rpid.is_none_or(|p| Some(p) == *fpid)
             }
             (Trigger::AppFocus { app: needle }, Trigger::AppFocus { app }) => {
-                app.to_lowercase().contains(&needle.to_lowercase())
+                contains_ignore_case(app, needle)
             }
             (
                 Trigger::GameLight { app: needle, effect: want },
                 Trigger::GameLight { app, effect },
-            ) => app.to_lowercase().contains(&needle.to_lowercase()) && want.eq_ignore_ascii_case(effect),
+            ) => contains_ignore_case(app, needle) && want.eq_ignore_ascii_case(effect),
             (a, b) => a == b,
         }
     }
@@ -519,7 +537,23 @@ impl Engine {
     /// tier the first listed rule wins.
     #[must_use]
     pub fn resolve_top(&self, fired: &Trigger) -> Option<&Rule> {
-        self.resolve(fired).into_iter().next()
+        let is_game_light = matches!(fired, Trigger::GameLight { .. });
+        let allowed = |r: &&Rule| {
+            Self::matches(&r.trigger, fired) && (!is_game_light || r.action.is_feedback())
+        };
+        for layer in self.held.iter().map(String::as_str).chain(
+            self.latched
+                .values()
+                .map(String::as_str)
+                .filter(|l| !self.held.contains(*l)),
+        ) {
+            if let Some(rules) = self.layers.get(layer) {
+                if let Some(hit) = rules.iter().find(allowed) {
+                    return Some(hit);
+                }
+            }
+        }
+        self.rules.iter().find(allowed)
     }
 
     // --- dispatch ------------------------------------------------------------------------
@@ -1260,6 +1294,37 @@ mod tests {
                 )
                 .len(),
             0
+        );
+    }
+
+    #[test]
+    fn contains_ignore_case_handles_ascii_unicode_and_resolve_top_matches_resolve() {
+        assert!(contains_ignore_case("Visual Studio Code.exe", "code.EXE"));
+        assert!(contains_ignore_case("Valorant", ""));
+        assert!(!contains_ignore_case("abc", "abcd"));
+        assert!(contains_ignore_case("CaféPress", "café"));
+        assert!(!contains_ignore_case("firefox.exe", "chrome"));
+
+        let trig = Trigger::AppFocus { app: "code".into() };
+        let mut eng = Engine::from_rules(vec![
+            Rule {
+                trigger: trig.clone(),
+                action: Action::Noop,
+                layer: None,
+                pass_through: false,
+            },
+            Rule {
+                trigger: trig,
+                action: Action::Noop,
+                layer: Some("work".into()),
+                pass_through: false,
+            },
+        ]);
+        eng.hold("work");
+        let fired = Trigger::AppFocus { app: "VSCode.exe".into() };
+        assert_eq!(
+            eng.resolve_top(&fired).and_then(|r| r.layer.as_deref()),
+            eng.resolve(&fired).first().and_then(|r| r.layer.as_deref()),
         );
     }
 }

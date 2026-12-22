@@ -282,10 +282,11 @@ pub fn path_instance(path: &str) -> String {
         .join("#")
 }
 
-/// Process-global `DevicePath` → wire-lock registry. Strong Arcs, never evicted: the set of
-/// control pipes on one machine in one boot is tiny (a handful), and a stable Arc means two
-/// opens at any two times always share the same lock.
-static WIRE_LOCKS: LazyLock<Mutex<HashMap<DevicePath, Arc<WireLock>>>> =
+/// Process-global `DevicePath` → wire-lock registry using `Weak<WireLock>`.
+/// Any two concurrent opens of the same control pipe always upgrade to the IDENTICAL `Arc<WireLock>`,
+/// while departed USB/Bluetooth paths are automatically reclaimed once their last handle drops
+/// (preventing unbounded OS mutex/flock handle leaks over long daemon uptime).
+static WIRE_LOCKS: LazyLock<Mutex<HashMap<DevicePath, std::sync::Weak<WireLock>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Resolve (creating on first sight) the shared wire lock for `path`. Every backend's `open()`
@@ -294,10 +295,13 @@ static WIRE_LOCKS: LazyLock<Mutex<HashMap<DevicePath, Arc<WireLock>>>> =
 /// each other's request/reply conversations (see the module-level locking contract).
 pub(crate) fn wire_lock_for(path: &DevicePath) -> Arc<WireLock> {
     let mut locks = WIRE_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
-    locks
-        .entry(path.clone())
-        .or_insert_with(|| Arc::new(WireLock::for_path(path)))
-        .clone()
+    if let Some(existing) = locks.get(path).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    locks.retain(|_, w| w.strong_count() > 0);
+    let arc = Arc::new(WireLock::for_path(path));
+    locks.insert(path.clone(), Arc::downgrade(&arc));
+    arc
 }
 
 /// The per-pipe wire lock: a process-local `Mutex` (fast path, poison-recovered) LAYERED over a
@@ -1190,5 +1194,20 @@ mod tests {
         assert_eq!(data_hits, 1, "the single real report must be counted");
         assert_eq!(idle_hits, 3, "every timeout must be treated as idle, not an error");
         assert!(stopped, "the Err outcome must terminate the loop");
+    }
+
+    #[test]
+    fn wire_locks_share_live_arc_and_evict_dead_entries() {
+        let p1 = DevicePath("/dev/hidraw-weak-test-1".into());
+        let p2 = DevicePath("/dev/hidraw-weak-test-2".into());
+        let a = wire_lock_for(&p1);
+        let b = wire_lock_for(&p1);
+        assert!(Arc::ptr_eq(&a, &b), "concurrent opens must share identical Arc<WireLock>");
+        drop(a);
+        drop(b);
+        // Opening another path prunes dead Weak entries from WIRE_LOCKS.
+        let _c = wire_lock_for(&p2);
+        let locks = WIRE_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(!locks.contains_key(&p1), "dropped path must be evicted from WIRE_LOCKS");
     }
 }

@@ -192,7 +192,6 @@ impl OrgbServer {
         self_slot: Option<SelfAddrSlot>,
     ) -> std::io::Result<OrgbServer> {
         let listener = TcpListener::bind(addr)?;
-        listener.set_nonblocking(true)?;
         let local = listener.local_addr()?;
         if let Some(slot) = &self_slot {
             slot.set(local);
@@ -238,9 +237,25 @@ impl OrgbServer {
     }
 }
 
+/// Unblock a kernel-blocking `TcpListener::accept()` on shutdown by initiating a
+/// short loopback self-connect (eliminates 50 ms idle polling sleeps).
+fn wake_blocking_accept(addr: SocketAddr) {
+    let target = match addr {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+            SocketAddr::from(([127, 0, 0, 1], v4.port()))
+        }
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], v6.port()))
+        }
+        other => other,
+    };
+    let _ = TcpStream::connect_timeout(&target, Duration::from_millis(100));
+}
+
 impl Drop for OrgbServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        wake_blocking_accept(self.addr);
         if let Some(t) = self.accept.take() {
             crate::worker::join_bounded(t, ORGB_SERVER_DROP_DEADLINE, "neuron-orgb-accept");
         }
@@ -260,9 +275,13 @@ fn accept_loop(
     let mut conns: Vec<thread::JoinHandle<()>> = Vec::new();
     let mut next_conn: u64 = 1;
     let slots = ClientSlots::new();
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _peer)) => {
+                if stop.load(Ordering::Acquire) {
+                    drop(stream);
+                    break;
+                }
                 let Some(slot) = slots.reserve() else {
                     drop(stream);
                     continue;
@@ -309,7 +328,7 @@ fn serve_conn(
     // 500ms is generous for any real local client and keeps the connection's worst-case exit
     // inside `ORGB_SERVER_DROP_DEADLINE`.
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_nodelay(true);
     let mut conn = OrgbConn::new(&mut handle, policy);
@@ -421,7 +440,6 @@ impl ChromaHttpServer {
         policy: Arc<PaintPolicy>,
     ) -> std::io::Result<ChromaHttpServer> {
         let listener = TcpListener::bind(addr)?;
-        listener.set_nonblocking(true)?;
         let local = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
@@ -456,7 +474,8 @@ impl ChromaHttpServer {
 
 impl Drop for ChromaHttpServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        wake_blocking_accept(self.addr);
         if let Some(t) = self.accept.take() {
             crate::worker::join_bounded(t, CHROMA_SERVER_DROP_DEADLINE, "neuron-chroma-accept");
         }
@@ -471,9 +490,13 @@ fn chroma_accept_loop(
 ) {
     let mut conns: Vec<thread::JoinHandle<()>> = Vec::new();
     let slots = ClientSlots::new();
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _peer)) => {
+                if stop.load(Ordering::Acquire) {
+                    drop(stream);
+                    break;
+                }
                 let Some(slot) = slots.reserve() else {
                     drop(stream);
                     continue;
@@ -510,7 +533,7 @@ fn serve_chroma_conn(
     // the stop flag honored between requests, and the write timeout keeps `write_http_response`
     // below from blocking forever on a client that stopped draining its receive buffer.
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_nodelay(true);
     let mut buf: Vec<u8> = Vec::new();

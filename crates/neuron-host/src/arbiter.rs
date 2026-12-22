@@ -821,6 +821,21 @@ impl Arbiter {
         alive.into_iter().map(|l| (l.owner, l.priority)).collect()
     }
 
+    /// Earliest upcoming `Lease::Heartbeat` deadline across all surfaces, or `None` when
+    /// no heartbeat-leased layers exist (allowing the kernel actor to sleep indefinitely
+    /// with zero idle wakeups).
+    #[must_use]
+    pub fn next_expiry(&self) -> Option<Instant> {
+        self.surfaces
+            .values()
+            .flat_map(|s| s.layers.iter())
+            .filter_map(|l| match l.lease {
+                Lease::Pinned => None,
+                Lease::Heartbeat { deadline, .. } => Some(deadline),
+            })
+            .min()
+    }
+
     /// Prune expired leases and report them. Callable at any cadence — resolve
     /// already ignores expired layers, so sweep frequency affects only how soon
     /// the lapse is *reported*, never what gets painted.
@@ -1369,5 +1384,18 @@ mod model_props {
                 }
             }
         }
+    }
+
+    #[test]
+    fn next_expiry_tracks_only_heartbeat_leases() {
+        let mut a = Arbiter::new();
+        a.declare_surface("k", 1);
+        assert_eq!(a.next_expiry(), None);
+        let t0 = Instant::now();
+        a.claim("k", SourceId(1), band::BASE, Lease::Pinned, Content::Fill(Rgb(1, 2, 3))).unwrap();
+        assert_eq!(a.next_expiry(), None, "pinned leases must not schedule idle wakeups");
+        a.claim("k", SourceId(2), band::SESSION, Lease::heartbeat(Duration::from_secs(5), t0), Content::Fill(Rgb(4, 5, 6))).unwrap();
+        a.claim("k", SourceId(3), band::SESSION + 1, Lease::heartbeat(Duration::from_secs(2), t0), Content::Fill(Rgb(7, 8, 9))).unwrap();
+        assert_eq!(a.next_expiry(), Some(t0 + Duration::from_secs(2)));
     }
 }
