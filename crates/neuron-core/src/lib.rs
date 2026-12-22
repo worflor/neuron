@@ -185,7 +185,7 @@ pub mod fringe_corp_input;
 pub mod env_desk;
 pub mod studio_control;
 pub mod argb_ecosystem;
-pub mod nerve;
+pub mod signal;
 pub mod eink_industrial;
 pub mod open_desk;
 pub mod oem_rgb;
