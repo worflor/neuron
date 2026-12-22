@@ -96,7 +96,11 @@ impl DigitizerFieldMap {
 
         let norm_field = |bf: &Option<BitField>| -> Option<f32> {
             let f = bf.as_ref()?;
-            let v = f.extract_u32(payload)? as f64;
+            let v = if f.signed {
+                f64::from(f.extract(payload)?)
+            } else {
+                f64::from(f.extract_u32(payload)?)
+            };
             let lo = f.logical_min as f64;
             let span = (f.logical_max as f64) - lo;
             if span <= 0.0 {

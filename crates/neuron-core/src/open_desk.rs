@@ -25,22 +25,30 @@ pub struct FlashRateLimiter {
     timestamps_ms: [u64; 3],
     head: usize,
     count: usize,
+    last_ms: Option<u64>,
 }
 
 impl FlashRateLimiter {
     /// Returns `true` and records `now_ms` if another flash transition is safe; returns `false`
-    /// if 3 transitions have already occurred within the trailing `1000 ms`.
-    /// Callers must pass monotonically non-decreasing timestamps (e.g. from `Instant`).
+    /// if 3 transitions have already occurred within the trailing `1000 ms` or if `now_ms`
+    /// moves backward relative to the last recorded flash.
     pub fn allow_flash(&mut self, now_ms: u64) -> bool {
+        if let Some(last) = self.last_ms {
+            if now_ms < last {
+                return false;
+            }
+        }
         if self.count < 3 {
             self.timestamps_ms[self.count] = now_ms;
             self.count += 1;
+            self.last_ms = Some(now_ms);
             return true;
         }
         let oldest = self.timestamps_ms[self.head];
         if now_ms.saturating_sub(oldest) >= 1000 {
             self.timestamps_ms[self.head] = now_ms;
             self.head = (self.head + 1) % 3;
+            self.last_ms = Some(now_ms);
             true
         } else {
             false
@@ -59,17 +67,20 @@ pub fn is_saturated_red_flash(prev: [u8; 3], next: [u8; 3]) -> bool {
         let sum = r + g + b;
         sum > 0 && r * 10 >= sum * 8 && r >= 128
     };
-    is_sat_red(prev) != is_sat_red(next)
+    (is_sat_red(prev) || is_sat_red(next))
         && prev[0].abs_diff(next[0]) >= 64
 }
 
 /// Zero-allocation per-sink lighting accessibility guard enforcing:
 /// - `AccessibilityPrefs::max_brightness_pct` luminance ceiling,
 /// - WCAG 2.3.1 Level A `<= 3 Hz` flash rate limit ([`FlashRateLimiter`]),
-/// - saturated-red flash blocking when `reduced_motion` is enabled.
+/// - saturated-red flash blocking when `reduced_motion` is enabled,
+/// - anchor-based sub-threshold ramping detection so multi-step high-rate ramps cannot bypass the limiter.
 #[derive(Debug, Default, Clone)]
 pub struct AccessibilityLightingGuard {
     prev_mean: Option<[u8; 3]>,
+    anchor_mean: Option<[u8; 3]>,
+    anchor_ms: u64,
     limiter: FlashRateLimiter,
 }
 
@@ -96,20 +107,35 @@ impl AccessibilityLightingGuard {
         }
         let next = crate::universal_bridge::mean_rgb(pixels);
         if let Some(prev) = self.prev_mean {
-            let lum_delta = prev[0]
-                .abs_diff(next[0])
-                .max(prev[1].abs_diff(next[1]))
-                .max(prev[2].abs_diff(next[2]));
-            let red_hazard = is_saturated_red_flash(prev, next);
-            let is_flash = lum_delta >= 32 || red_hazard;
-            let blocked = is_flash
-                && ((prefs.reduced_motion && red_hazard) || !self.limiter.allow_flash(now_ms));
-            if blocked {
-                for px in pixels.iter_mut() {
-                    *px = prev;
-                }
-                return;
+            if now_ms >= self.anchor_ms && now_ms - self.anchor_ms >= 1000 {
+                self.anchor_mean = Some(prev);
+                self.anchor_ms = now_ms;
             }
+            let anchor = self.anchor_mean.unwrap_or(prev);
+            let delta = |a: [u8; 3], b: [u8; 3]| {
+                a[0].abs_diff(b[0])
+                    .max(a[1].abs_diff(b[1]))
+                    .max(a[2].abs_diff(b[2]))
+            };
+            let lum_delta = delta(prev, next).max(delta(anchor, next));
+            let red_hazard = is_saturated_red_flash(prev, next)
+                || is_saturated_red_flash(anchor, next);
+            let is_flash = lum_delta >= 32 || red_hazard;
+            if is_flash {
+                let blocked =
+                    (prefs.reduced_motion && red_hazard) || !self.limiter.allow_flash(now_ms);
+                if blocked {
+                    for px in pixels.iter_mut() {
+                        *px = prev;
+                    }
+                    return;
+                }
+                self.anchor_mean = Some(next);
+                self.anchor_ms = now_ms;
+            }
+        } else {
+            self.anchor_mean = Some(next);
+            self.anchor_ms = now_ms;
         }
         self.prev_mean = Some(next);
     }
@@ -121,9 +147,14 @@ impl AccessibilityLightingGuard {
 
 /// Compute a smooth circadian `(kelvin, brightness_pct)` target from `hour_of_day` (`0.0..24.0`).
 /// Peaks at `6500 K / 100%` midday and warms down to `2700 K / 35%` overnight.
+/// Non-finite hours fall back safely to midday (`13.0`).
 #[must_use]
 pub fn circadian_kelvin_and_brightness(hour_of_day: f32) -> (u16, u8) {
-    let h = hour_of_day.rem_euclid(24.0);
+    let h = if hour_of_day.is_finite() {
+        hour_of_day.rem_euclid(24.0)
+    } else {
+        13.0
+    };
     // Smooth cosine curve peaking at 13:00 (0.0 -> trough at 01:00).
     let phase = ((h - 13.0) / 24.0) * core::f32::consts::TAU;
     let level = ((phase.cos() + 1.0) * 0.5).clamp(0.0, 1.0);

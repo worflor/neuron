@@ -146,19 +146,19 @@ pub const fn expire_stale_signals(
     now_ms: u64,
     ttl: SignalFreshnessPolicy,
 ) -> WorkplaceSignals {
-    if now_ms.saturating_sub(ts.mic_ms) > ttl.mic_ttl_ms {
+    if now_ms < ts.mic_ms || now_ms - ts.mic_ms > ttl.mic_ttl_ms {
         signals.mic = MicMuteState::Unknown;
         signals.speaking_while_muted = false;
     }
-    if now_ms.saturating_sub(ts.presence_ms) > ttl.presence_ttl_ms {
+    if now_ms < ts.presence_ms || now_ms - ts.presence_ms > ttl.presence_ttl_ms {
         signals.presence = PresenceState::Unknown;
         signals.meeting_ending_soon = false;
         signals.hand_raised = false;
     }
-    if now_ms.saturating_sub(ts.agent_ms) > ttl.agent_ttl_ms {
+    if now_ms < ts.agent_ms || now_ms - ts.agent_ms > ttl.agent_ttl_ms {
         signals.agent = AgentSignal::Idle;
     }
-    if now_ms.saturating_sub(ts.power_ms) > ttl.power_ttl_ms {
+    if now_ms < ts.power_ms || now_ms - ts.power_ms > ttl.power_ttl_ms {
         signals.power_alert = None;
     }
     signals
@@ -457,9 +457,18 @@ impl VidPolicy {
     #[must_use]
     pub fn intersect(&self, other: &Self) -> Self {
         match (self, other) {
-            (Self::AllowAll, x) | (x, Self::AllowAll) => x.clone(),
+            (Self::AllowAll, Self::AllowAll) => Self::AllowAll,
+            (Self::AllowAll, Self::AllowList(xs)) | (Self::AllowList(xs), Self::AllowAll) => {
+                let mut out = xs.clone();
+                out.sort_unstable();
+                out.dedup();
+                Self::AllowList(out)
+            }
             (Self::AllowList(a), Self::AllowList(b)) => {
-                Self::AllowList(a.iter().copied().filter(|v| b.contains(v)).collect())
+                let mut out: Vec<u16> = a.iter().copied().filter(|v| b.contains(v)).collect();
+                out.sort_unstable();
+                out.dedup();
+                Self::AllowList(out)
             }
         }
     }
@@ -1243,7 +1252,24 @@ pub fn parse_workplace_policy_toml(toml_src: &str) -> anyhow::Result<WorkplacePo
     if let Some(vl) = raw.vid_allowlist {
         policy.vid_policy = match vl {
             RawVidAllowlist::Str(s) => parse_vid_allowlist(&s)?,
-            RawVidAllowlist::List(items) => parse_vid_allowlist(&items.join(","))?,
+            RawVidAllowlist::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in &items {
+                    let trimmed = item.trim();
+                    anyhow::ensure!(
+                        !trimmed.is_empty()
+                            && !trimmed.contains(|c: char| c == ',' || c == ';' || c.is_whitespace()),
+                        "invalid VID allowlist element '{item}'"
+                    );
+                    match parse_vid_allowlist(trimmed)? {
+                        VidPolicy::AllowList(vids) => out.extend(vids),
+                        VidPolicy::AllowAll => {}
+                    }
+                }
+                out.sort_unstable();
+                out.dedup();
+                VidPolicy::AllowList(out)
+            }
             RawVidAllowlist::Nums(mut vids) => {
                 vids.sort_unstable();
                 vids.dedup();

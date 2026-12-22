@@ -1943,6 +1943,8 @@ impl UniversalDeviceRouter {
             slot_unit.canonical_key =
                 format!("hidpp-slot:{}:{}", receiver_unit.canonical_key, paired.slot);
             slot_unit.active_link.kind = TransportLinkKind::ProprietaryDongle;
+            slot_unit.active_link.os_battery = None;
+            slot_unit.standby_links.clear();
             let raw: Box<dyn CapabilityBackend> = Box::new(OwnedHidppBackend {
                 transport: Box::new(shared.clone()),
                 index: paired.slot,
@@ -2013,7 +2015,7 @@ where
     let mut seen_dialects = vec![primary_dialect];
     for sib in sibling_endpoints {
         let sib_hints = classify_candidate(sib);
-        if sib_hints.first().copied() == primary_top_hint {
+        if primary_dialect != "hid-generic" && sib_hints.first().copied() == primary_top_hint {
             continue;
         }
         if let Some(sb) = open_backend(sib, &sib_hints) {

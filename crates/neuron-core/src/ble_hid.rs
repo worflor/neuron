@@ -243,7 +243,7 @@ impl PhysicalUnitResolver {
 
         let mut by_serial: BTreeMap<(u16, String), usize> = BTreeMap::new();
         let mut by_mac: BTreeMap<String, usize> = BTreeMap::new();
-        let mut by_os: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut by_os: BTreeMap<(u16, &str), usize> = BTreeMap::new();
 
         for (i, link) in links.iter().enumerate() {
             let serial = link.serial.as_deref().and_then(normalize_serial);
@@ -267,10 +267,11 @@ impl PhysicalUnitResolver {
                 }
             }
             if !has_strong {
-                if let Some(&prev) = by_os.get(link.os_unit_key.as_str()) {
+                let os_key = (link.vid, link.os_unit_key.as_str());
+                if let Some(&prev) = by_os.get(&os_key) {
                     union(&mut parent, prev, i);
                 } else {
-                    by_os.insert(link.os_unit_key.as_str(), i);
+                    by_os.insert(os_key, i);
                 }
             }
         }

@@ -108,6 +108,10 @@ fn read_osc_str(buf: &[u8], off: &mut usize) -> Result<String> {
     let s = std::str::from_utf8(&buf[start..start + rel_nul])?.to_string();
     let next = start + osc_padded_str_len(rel_nul);
     ensure!(next <= buf.len(), "truncated OSC string padding");
+    ensure!(
+        buf[start + rel_nul..next].iter().all(|&b| b == 0),
+        "non-zero OSC string padding byte"
+    );
     *off = next;
     Ok(s)
 }
@@ -179,6 +183,10 @@ fn decode_packet_depth(buf: &[u8], depth: usize, out: &mut Vec<OscMessage>) -> R
                     .checked_add(padded)
                     .ok_or_else(|| anyhow::anyhow!("OSC blob offset overflow"))?;
                 ensure!(end <= buf.len(), "truncated OSC blob payload");
+                ensure!(
+                    buf[off + len..end].iter().all(|&b| b == 0),
+                    "non-zero OSC blob padding byte"
+                );
                 args.push(OscArg::Blob(buf[off..off + len].to_vec()));
                 off = end;
             }
@@ -187,6 +195,7 @@ fn decode_packet_depth(buf: &[u8], depth: usize, out: &mut Vec<OscMessage>) -> R
             other => bail!("unsupported OSC type tag '{}'", char::from(other)),
         }
     }
+    ensure!(off == buf.len(), "trailing bytes after OSC message");
     out.push(OscMessage { address, args });
     Ok(())
 }

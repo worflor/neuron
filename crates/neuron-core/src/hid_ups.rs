@@ -282,7 +282,7 @@ impl CapabilityBackend for HidUpsBackend {
         }
         let mut snap = UpsSnapshot::default();
         for (rid, min_len) in reports {
-            let mut buf = vec![0u8; min_len.clamp(2, 64)];
+            let mut buf = vec![0u8; min_len.clamp(2, 65)];
             buf[0] = rid;
             if let Ok(n) = self.transport.get_feature(&mut buf) {
                 if n > 0 {

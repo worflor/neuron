@@ -6,7 +6,19 @@
 //! Universal Capability Spine core modules (`hid_schema`, `zone_resample`, `hall_effect`,
 //! `fringe_hid`, `ble_hid`, `router`, and `universal_runtime`).
 
-use neuron::ambient_workplace::{set_session_workplace_policy, WorkplacePolicy};
+use neuron::ambient_workplace::{
+    expire_stale_signals, parse_workplace_policy_toml, set_session_workplace_policy,
+    AccessibilityPrefs, MicMuteState, SignalFreshnessPolicy, SignalTimestampsMs, VidPolicy,
+    WorkplacePolicy, WorkplaceSignals,
+};
+use neuron::hid_digitizer::DigitizerFieldMap;
+use neuron::hid_pos_scanner::PosScanAssembler;
+use neuron::midi::MidiStreamParser;
+use neuron::open_desk::{
+    circadian_kelvin_and_brightness, circadian_target_with_prefs, is_saturated_red_flash,
+    AccessibilityLightingGuard, FlashRateLimiter,
+};
+use neuron::osc::{decode_osc_packet, encode_osc_message, OscArg};
 use neuron::ble_hid::{PhysicalUnitResolver, TransportLink, TransportLinkKind};
 use neuron::engine::Engine;
 use neuron::facet::{BatteryInfo, SwitchTuning, ZoneGeometry};
@@ -527,4 +539,226 @@ fn explicit_blackout_succeeds_even_when_workplace_policy_revokes_lighting() {
     assert_eq!(n, 2 + 9);
     assert_eq!(buf[0], 0x02);
     assert_eq!(&buf[2..11], &[0u8; 9]);
+}
+
+fn arb_vid_policy() -> impl Strategy<Value = VidPolicy> {
+    prop_oneof![
+        Just(VidPolicy::AllowAll),
+        prop::collection::vec(0x0001u16..=0x0010u16, 0..=8).prop_map(VidPolicy::AllowList),
+    ]
+}
+
+fn arb_workplace_policy() -> impl Strategy<Value = WorkplacePolicy> {
+    (
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        arb_vid_policy(),
+    )
+        .prop_map(|(m, w, l, s, vp)| WorkplacePolicy {
+            allow_script_macros: m,
+            allow_hardware_writes: w,
+            allow_lighting: l,
+            require_signed_bundles: s,
+            vid_policy: vp,
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// `WorkplacePolicy::intersect` satisfies the full meet-semilattice laws:
+    /// commutativity, associativity, idempotence (after canonicalization), and monotonicity.
+    #[test]
+    fn workplace_policy_is_a_meet_semilattice(
+        a in arb_workplace_policy(),
+        b in arb_workplace_policy(),
+        c in arb_workplace_policy(),
+        probe_vid in 0x0001u16..=0x0012u16,
+    ) {
+        let ab = a.intersect(&b);
+        let ba = b.intersect(&a);
+        prop_assert_eq!(&ab, &ba, "commutativity failed");
+
+        let ab_c = ab.intersect(&c);
+        let a_bc = a.intersect(&b.intersect(&c));
+        prop_assert_eq!(&ab_c, &a_bc, "associativity failed");
+
+        let aa = a.intersect(&a);
+        prop_assert_eq!(aa.intersect(&aa), aa, "idempotence failed");
+
+        prop_assert_eq!(
+            ab.permits_vid(probe_vid),
+            a.permits_vid(probe_vid) && b.permits_vid(probe_vid),
+            "VID monotonicity failed"
+        );
+    }
+
+    /// `MidiStreamParser` is strictly chunk-boundary invariant: feeding arbitrary bytes in one
+    /// slice yields the exact same event stream as feeding 1 byte at a time.
+    #[test]
+    fn midi_parser_is_chunk_boundary_invariant(
+        bytes in prop::collection::vec(any::<u8>(), 0..=256),
+    ) {
+        let mut p_bulk = MidiStreamParser::new();
+        let mut ev_bulk = Vec::new();
+        p_bulk.push_bytes_into(&bytes, &mut ev_bulk);
+
+        let mut p_byte = MidiStreamParser::new();
+        let mut ev_byte = Vec::new();
+        for &b in &bytes {
+            p_byte.push_bytes_into(&[b], &mut ev_byte);
+        }
+        prop_assert_eq!(ev_bulk, ev_byte);
+    }
+
+    /// OSC 1.0 `encode_osc_message` -> `decode_osc_packet` is a faithful round-trip.
+    #[test]
+    fn osc_encode_decode_roundtrip(
+        suffix in "[a-zA-Z0-9_/]{1,24}",
+        i_val in any::<i32>(),
+        b_val in any::<bool>(),
+        s_val in "[a-zA-Z0-9 _-]{0,16}",
+        blob in prop::collection::vec(any::<u8>(), 0..=16),
+    ) {
+        let addr = format!("/{suffix}");
+        let args = vec![
+            OscArg::Int(i_val),
+            OscArg::Bool(b_val),
+            OscArg::Str(s_val),
+            OscArg::Blob(blob),
+        ];
+        let encoded = encode_osc_message(&addr, &args).expect("encode osc");
+        let decoded = decode_osc_packet(&encoded).expect("decode osc");
+        prop_assert_eq!(decoded.len(), 1);
+        prop_assert_eq!(&decoded[0].address, &addr);
+        prop_assert_eq!(&decoded[0].args, &args);
+    }
+}
+
+#[test]
+fn expire_stale_signals_fails_closed_on_future_timestamps() {
+    let mut signals = WorkplaceSignals::default();
+    signals.mic = MicMuteState::Muted;
+    let ts = SignalTimestampsMs {
+        mic_ms: 100_000,
+        presence_ms: 100_000,
+        agent_ms: 100_000,
+        power_ms: 100_000,
+    };
+    let expired = expire_stale_signals(signals, ts, 50_000, SignalFreshnessPolicy::default());
+    assert_eq!(expired.mic, MicMuteState::Unknown);
+}
+
+#[test]
+fn parse_workplace_policy_toml_rejects_empty_and_delimited_list_items() {
+    assert!(parse_workplace_policy_toml(r#"vid_allowlist = ["0x046D", ""]"#).is_err());
+    assert!(parse_workplace_policy_toml(r#"vid_allowlist = ["0x046D,0x1532"]"#).is_err());
+    let ok = parse_workplace_policy_toml(r#"vid_allowlist = ["0x1532", "0x046D"]"#)
+        .expect("valid list");
+    assert_eq!(ok.vid_policy, VidPolicy::AllowList(vec![0x046D, 0x1532]));
+}
+
+#[test]
+fn wcag_red_flash_retrograde_limiter_and_ramp_guard_hold() {
+    // Saturated dark-red -> bright-red transition MUST be flagged.
+    assert!(is_saturated_red_flash([128, 0, 0], [255, 0, 0]));
+    assert!(is_saturated_red_flash([255, 0, 0], [128, 0, 0]));
+
+    // Retrograde timestamp during warm-up must be rejected, not corrupt ring-buffer head.
+    let mut limiter = FlashRateLimiter::default();
+    assert!(limiter.allow_flash(5000));
+    assert!(!limiter.allow_flash(100));
+    assert!(limiter.allow_flash(5100));
+    assert!(limiter.allow_flash(5200));
+    assert!(!limiter.allow_flash(5300));
+    assert!(limiter.allow_flash(6000));
+
+    // Sub-threshold step-wise ramping toward saturated red under reduced_motion MUST be blocked.
+    let mut guard = AccessibilityLightingGuard::default();
+    let prefs = AccessibilityPrefs {
+        reduced_motion: true,
+        max_brightness_pct: 100,
+        ..Default::default()
+    };
+    let mut blocked_any = false;
+    for step in 0u8..=8 {
+        let target = [step.saturating_mul(31), 0, 0];
+        let mut frame = [target];
+        guard.filter_frame(&mut frame, prefs, u64::from(step) * 16);
+        if frame[0] != target {
+            blocked_any = true;
+        }
+    }
+    assert!(
+        blocked_any,
+        "sub-threshold step-wise ramp bypassed AccessibilityLightingGuard"
+    );
+
+    // Non-finite circadian hour matches circadian_target_with_prefs fallback (midday).
+    assert_eq!(
+        circadian_kelvin_and_brightness(f32::NAN),
+        circadian_target_with_prefs(f32::NAN, 100, 0)
+    );
+    assert_eq!(circadian_kelvin_and_brightness(f32::INFINITY), (6500, 100));
+}
+
+#[test]
+fn osc_rejects_trailing_garbage_and_nonzero_padding() {
+    // Trailing 4 bytes after valid message
+    assert!(decode_osc_packet(b"/a\x00\x00,\x00\x00\x00\xDE\xAD\xBE\xEF").is_err());
+    // Non-zero byte in string padding
+    assert!(decode_osc_packet(b"/a\x00\xFF,\x00\x00\x00").is_err());
+    // Non-zero byte in blob padding
+    assert!(decode_osc_packet(b"/b\x00\x00,b\x00\x00\x00\x00\x00\x01x\xFF\xFF\xFF").is_err());
+}
+
+#[test]
+fn hid_digitizer_signed_axes_sign_extend_properly() {
+    // Digitizer pen descriptor with signed 16-bit X (-1000..=1000).
+    let desc: &[u8] = &[
+        0x05, 0x0D, // Usage Page (Digitizer)
+        0x09, 0x02, // Usage (Pen)
+        0xA1, 0x01, // Collection (Application)
+        0x05, 0x01, // Usage Page (Generic Desktop)
+        0x09, 0x30, // Usage (X)
+        0x16, 0x18, 0xFC, // Logical Minimum (-1000)
+        0x26, 0xE8, 0x03, // Logical Maximum (1000)
+        0x75, 0x10, // Report Size (16)
+        0x95, 0x01, // Report Count (1)
+        0x81, 0x02, // Input (Data, Var, Abs)
+        0xC0, // End Collection
+    ];
+    let map = CompiledReportMap::from_descriptor(desc);
+    let parser = DigitizerFieldMap::from_report_map(&map).expect("discover signed digitizer");
+    // X = -500 (0xFE0C LE) -> (-500 - (-1000)) / 2000 = 0.25
+    let raw = (-500i16).to_le_bytes();
+    let sample = parser.decode(&raw).expect("decode sample");
+    assert!(
+        (sample.x_norm - 0.25).abs() < 1e-4,
+        "expected x_norm ~ 0.25, got {}",
+        sample.x_norm
+    );
+}
+
+#[test]
+fn hid_pos_scanner_malformed_frames_do_not_refresh_timeout() {
+    let mut asm = PosScanAssembler::default();
+    let mut partial = [0u8; 54];
+    partial[0..3].copy_from_slice(b"]C0");
+    partial[3..7].copy_from_slice(b"PART");
+    partial[53] = 0x01; // continued = true
+    assert!(asm.push_report_at(&partial, 0).is_none());
+
+    // Malformed 1-byte frame at t=1000ms must NOT refresh last_packet_ms.
+    assert!(asm.push_report_at(&[0xFF], 1000).is_none());
+
+    // Final packet at t=2000ms (> 1500ms timeout since t=0) must NOT carry stale "PART" prefix.
+    let mut final_pkt = [0u8; 54];
+    final_pkt[0..3].copy_from_slice(b"]C0");
+    final_pkt[3..8].copy_from_slice(b"FRESH");
+    final_pkt[53] = 0x00;
+    let ev = asm.push_report_at(&final_pkt, 2000).expect("completed fresh scan");
+    assert_eq!(ev.payload.as_str(), "FRESH");
 }
