@@ -1870,8 +1870,11 @@ pub fn preset(surface: Surface) -> Material {
 /// material the SAME shape to shade, so the gallery is an honest side-by-side. The selected tile can
 /// pass the LIVE material so its swatch reflects the user's knob edits in real time.
 pub fn material_preview_rgba(m: &Material, w: usize, h: usize, t: f32) -> Vec<u8> {
+    let Some(byte_len) = w.checked_mul(h).and_then(|px| px.checked_mul(4)) else {
+        return Vec::new();
+    };
     let grid = preview_field_grid(w, h, t);
-    let mut out = vec![0u8; w * h * 4];
+    let mut out = vec![0u8; byte_len];
     shade_preview_into(m, w, h, t, drift_phase_at(t), &grid, &mut out);
     out
 }
@@ -1902,8 +1905,12 @@ pub fn material_previews_with<T>(
 
 /// Render the gallery's materials against one shared moving field. The shape is identical in
 /// every card; only the material recipe differs.
+#[cfg(test)]
 pub fn material_previews_rgba(mats: &[Material], w: usize, h: usize, t: f32) -> Vec<Vec<u8>> {
-    material_previews_with(mats, w, h, t, || vec![0u8; w * h * 4], Vec::as_mut_slice)
+    let Some(byte_len) = w.checked_mul(h).and_then(|px| px.checked_mul(4)) else {
+        return Vec::new();
+    };
+    material_previews_with(mats, w, h, t, || vec![0u8; byte_len], Vec::as_mut_slice)
 }
 
 fn preview_field_grid(w: usize, h: usize, t: f32) -> Vec<f32> {

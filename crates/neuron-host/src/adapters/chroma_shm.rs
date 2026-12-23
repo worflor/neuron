@@ -913,7 +913,7 @@ pub fn sections() -> Vec<(&'static str, usize)> {
 #[cfg(all(windows, feature = "bridge"))]
 #[allow(unsafe_code)]
 pub mod server {
-    use super::{u32_at, u64_at, SECURITY_SDDL, OBJECTS, Origin, Kind, APP_REGISTRY, device_section, decode_device, fit_cells, DeviceClass, DeviceFrame, Effect, AppEntry, parse_app_registry, SessionTable, SESSION_TABLE, parse_session_table, rz_mutex_name, APP_REGISTRY_RECORD0, client_objects};
+    use super::{u32_at, u64_at, SECURITY_SDDL, OBJECTS, Origin, Kind, APP_REGISTRY, device_section, decode_device_record, fit_cells, RECORD0, RING_DEPTH, DeviceClass, DeviceFrame, Effect, AppEntry, parse_app_registry, SessionTable, SESSION_TABLE, parse_session_table, rz_mutex_name, APP_REGISTRY_RECORD0, client_objects};
     use std::io;
     use windows_sys::Win32::Foundation::{
         CloseHandle, LocalFree, HANDLE, INVALID_HANDLE_VALUE,
@@ -1280,7 +1280,7 @@ pub mod server {
         /// `class.layout().stride` bytes instead of all `RING_DEPTH` slots).
         fn device_record_bytes(&self, class: DeviceClass) -> Option<Vec<u8>> {
             let l = class.layout();
-            let min_size = super::RECORD0 + super::RING_DEPTH * l.stride;
+            let min_size = RECORD0 + RING_DEPTH * l.stride;
             let s = self.sections.iter().find(|s| s.guid == class.section())?;
             if s.size < min_size {
                 return None;
@@ -1290,10 +1290,10 @@ pub mod server {
             // 32-bit volatile load avoids a torn `head` on concurrent ring wrap without forming
             // any Rust reference into shared memory.
             let head_raw = unsafe { std::ptr::read_volatile(s.view.cast::<u32>()) };
-            let head = u32::from_le(head_raw) as usize % super::RING_DEPTH;
-            let off = super::RECORD0 + ((head + super::RING_DEPTH - 1) % super::RING_DEPTH) * l.stride;
+            let head = u32::from_le(head_raw) as usize % RING_DEPTH;
+            let off = RECORD0 + ((head + RING_DEPTH - 1) % RING_DEPTH) * l.stride;
             let mut rec = vec![0u8; l.stride];
-            // SAFETY: `off + l.stride <= super::RECORD0 + super::RING_DEPTH * l.stride <= s.size`.
+            // SAFETY: `off + l.stride <= RECORD0 + RING_DEPTH * l.stride <= s.size`.
             unsafe {
                 for (i, b) in rec.iter_mut().enumerate() {
                     *b = std::ptr::read_volatile(s.view.add(off + i));
@@ -1305,7 +1305,7 @@ pub mod server {
         /// The newest frame a game wrote for `class`, if any.
         #[must_use]
         pub fn device_frame(&self, class: DeviceClass) -> Option<DeviceFrame> {
-            super::decode_device_record(&self.device_record_bytes(class)?, class)
+            decode_device_record(&self.device_record_bytes(class)?, class)
         }
 
         /// The newest frame of every class a game has written.

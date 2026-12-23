@@ -244,10 +244,16 @@ unsafe fn product_flat_avx2(
     rows: usize,
 ) {
     use std::arch::x86_64::{__m256d, _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd};
-    if panels.len() != out.div_ceil(PANEL) * PANEL * inputs
+    let expected_panels = out
+        .div_ceil(PANEL)
+        .checked_mul(PANEL)
+        .and_then(|v| v.checked_mul(inputs));
+    let expected_xs = rows.checked_mul(inputs);
+    let expected_ys = rows.checked_mul(out);
+    if expected_panels != Some(panels.len())
         || bias.len() != out
-        || xs.len() != rows * inputs
-        || ys.len() != rows * out
+        || expected_xs != Some(xs.len())
+        || expected_ys != Some(ys.len())
     {
         product_flat_portable(panels, bias, inputs, out, xs, ys, rows);
         return;
@@ -964,8 +970,12 @@ impl Learned {
         let part = width / self.heads;
         let root = (part as f64).sqrt();
         let bias_stride = self.bias[1].bias.len();
-        let has_bias = bias_stride >= self.blocks.len() * self.heads
-            && bias.len() >= n * n * bias_stride;
+        let need_bias_heads = self.blocks.len().checked_mul(self.heads);
+        let need_bias_len = n
+            .checked_mul(n)
+            .and_then(|nn| nn.checked_mul(bias_stride));
+        let has_bias = need_bias_heads.is_some_and(|need| bias_stride >= need)
+            && need_bias_len.is_some_and(|need| bias.len() >= need);
         let biased_heads = if has_bias {
             self.heads.saturating_sub(self.open_heads)
         } else {
@@ -1717,7 +1727,15 @@ fn norm(x: &[f64], scale: &Linear) -> Vec<f64> {
 
 /// Layer normalisation into a flat `[rows * width]` scratch buffer (zero per-row allocations).
 fn norm_flat(xs: &[f64], rows: usize, width: usize, scale: &Linear, out: &mut Vec<f64>) {
-    out.resize(rows * width, 0.0);
+    let Some(total) = rows.checked_mul(width) else {
+        out.clear();
+        return;
+    };
+    if total == 0 || xs.len() < total {
+        out.clear();
+        return;
+    }
+    out.resize(total, 0.0);
     for r in 0..rows {
         let x = &xs[r * width..(r + 1) * width];
         let y = &mut out[r * width..(r + 1) * width];

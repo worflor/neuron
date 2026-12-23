@@ -140,7 +140,14 @@ pub fn fit_all(z_c: &[Complex64], t: usize, p: usize) -> FitAllResult {
     let n = t - 2;
 
     // Single contiguous SoA accumulator slab (9 * p) — 1 allocation instead of 9.
-    let mut acc = vec![0.0_f64; 9 * p];
+    let Some(acc_len) = p.checked_mul(9) else {
+        return FitAllResult {
+            k: Vec::new(),
+            g: Vec::new(),
+            mean_rms: 0.0,
+        };
+    };
+    let mut acc = vec![0.0_f64; acc_len];
     let (s_aa, rest) = acc.split_at_mut(p);
     let (s_bb, rest) = rest.split_at_mut(p);
     let (s_tt, rest) = rest.split_at_mut(p);
