@@ -95,6 +95,7 @@ pub fn report_now() -> String {
 pub fn start() {
     let root = neuron::runroot::run_root();
     let log = root.join(LOG_FILE);
+    let flag = root.join(FLAG_FILE);
     if env_enabled() {
         eprintln!("[latency] NEURON_LATENCY set — per-stage input latency -> {}", log.display());
     }
@@ -102,7 +103,7 @@ pub fn start() {
         let mut was_on = false;
         loop {
             std::thread::sleep(TICK);
-            let on = logging_on();
+            let on = env_enabled() || flag.exists();
             if on && !was_on {
                 // Startup and idle samples (config loads, device enumeration, the first paint) are not
                 // input latency, and would sit in every percentile for the rest of the capture. Clear

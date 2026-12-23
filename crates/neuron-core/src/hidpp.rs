@@ -318,14 +318,15 @@ fn await_reply(t: &dyn Transport, index: u8, feature_idx: u8, fn_id: u8) -> Answ
         .filter(|&l| (LONG_LEN..=MAX_HIDPP_RX_LEN).contains(&l))
         .or_else(|| (max_len > LONG_LEN && max_len <= MAX_HIDPP_RX_LEN).then_some(max_len));
     let mut silent = 0;
-    let mut buf = vec![0u8; rx_len];
+    let mut buf = [0u8; MAX_HIDPP_RX_LEN];
+    let buf = &mut buf[..rx_len];
     while silent < MAX_SILENT_WINDOWS {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             break;
         }
         let window = (left.as_millis() as u32).clamp(1, READ_WINDOW_MS);
-        let n = match t.read_input(&mut buf, window) {
+        let n = match t.read_input(buf, window) {
             Ok(n) => n,
             Err(_) => {
                 silent += 1;

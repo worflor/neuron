@@ -115,7 +115,10 @@ impl Linear {
                 }
             }
         }
-        Linear { weight, bias, panels, inputs }
+        // Dense layers keep only the panel-packed layout (dropping the duplicate row-major
+        // `weight` Vec saves ~4.6 MB of resident RAM on the colour model while keeping
+        // bit-identical in-order f64 dot products in `apply` and `apply_all`).
+        Linear { weight: Vec::new(), bias, panels, inputs }
     }
 
     /// A normalisation's per-channel gain and offset.
@@ -124,7 +127,26 @@ impl Linear {
     }
 
     fn apply(&self, x: &[f64]) -> Vec<f64> {
-        self.bias.iter().zip(self.weight.chunks_exact(x.len())).map(|(b, row)| b + dot(row, x)).collect()
+        let out = self.bias.len();
+        if self.inputs == 0 || x.len() != self.inputs {
+            return self.bias.iter().zip(self.weight.chunks_exact(x.len())).map(|(b, row)| b + dot(row, x)).collect();
+        }
+        let mut y = vec![0.0; out];
+        for (panel_idx, panel) in self.panels.chunks_exact(self.inputs * PANEL).enumerate() {
+            let base = panel_idx * PANEL;
+            let count = PANEL.min(out - base);
+            let mut acc = [0.0f64; PANEL];
+            for (i, &xi) in x.iter().enumerate() {
+                let w = &panel[i * PANEL..(i + 1) * PANEL];
+                for lane in 0..PANEL {
+                    acc[lane] += w[lane] * xi;
+                }
+            }
+            for lane in 0..count {
+                y[base + lane] = self.bias[base + lane] + acc[lane];
+            }
+        }
+        y
     }
 
     /// [`Linear::apply`] to every row of `xs`, as one matrix product over the packed panels: each

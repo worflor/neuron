@@ -298,7 +298,7 @@ export component LoadingRim inherits Rectangle {
     property <int> step: 0;
     Timer {
         interval: 40ms;
-        running: root.perimeter > 0px;
+        running: root.perimeter > 0px && State.window-shown;
         triggered => { root.step += 1; }
     }
     // position at distance `d` along the perimeter, walking clockwise from the top-left corner.

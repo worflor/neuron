@@ -11732,9 +11732,15 @@ fn refresh_light_owner(app: &AppWindow, sh: &SharedRt) {
         Suppressed(name) => (false, true, name),
     };
     let st = app.global::<State>();
-    st.set_light_foreign(painting);
-    st.set_light_suppressed(suppressed);
-    st.set_light_foreign_app(name.into());
+    if st.get_light_foreign() != painting {
+        st.set_light_foreign(painting);
+    }
+    if st.get_light_suppressed() != suppressed {
+        st.set_light_suppressed(suppressed);
+    }
+    if st.get_light_foreign_app().as_str() != name {
+        st.set_light_foreign_app(name.into());
+    }
 }
 
 fn install_saved_catalog(app: &AppWindow, result: Result<crate::light_metadata::SavedCatalog, String>) {

@@ -116,16 +116,29 @@ impl Rgb {
     }
 
     /// Convert linear light float channels [0.0..=1.0] back to sRGB 8-bit bytes.
+    /// Uses an exact 255-threshold monotonic lookup table (8 comparisons, zero `powf` calls per channel).
     #[must_use]
     pub fn from_linear(linear: [f32; 3]) -> Self {
-        let srgb = |v: f32| {
-            let v = v.clamp(0.0, 1.0);
-            let c = if v <= 0.0031308 {
-                12.92 * v
-            } else {
-                1.055 * v.powf(1.0 / 2.4) - 0.055
-            };
-            (c * 255.0).round().clamp(0.0, 255.0) as u8
+        static THRESHOLDS: std::sync::OnceLock<[f32; 255]> = std::sync::OnceLock::new();
+        let thresh = THRESHOLDS.get_or_init(|| {
+            std::array::from_fn(|k| {
+                let c = (k as f64 + 0.5) / 255.0;
+                let v = if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                };
+                v as f32
+            })
+        });
+        let srgb = |v: f32| -> u8 {
+            if !(v > 0.0) {
+                return 0;
+            }
+            if v >= 1.0 {
+                return 255;
+            }
+            thresh.partition_point(|&t| v >= t) as u8
         };
         Rgb::new(srgb(linear[0]), srgb(linear[1]), srgb(linear[2]))
     }

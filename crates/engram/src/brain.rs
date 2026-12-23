@@ -168,6 +168,17 @@ impl Brain {
         self.global_centroid_cache = None;
     }
 
+    fn ensure_centroid_cache(&mut self) {
+        if self.centroid_cache.is_none() {
+            self.centroid_cache = Some(
+                self.wells
+                    .iter()
+                    .map(|(name, well)| (name.clone(), well.centroid()))
+                    .collect(),
+            );
+        }
+    }
+
     /// Get all well centroids (cached).
     pub fn well_centroids(&mut self) -> &HashMap<String, Vec<Complex64>> {
         self.centroid_cache.get_or_insert_with(|| {
@@ -181,7 +192,8 @@ impl Brain {
             return (centroid.len() == self.pairs).then(|| centroid.clone());
         }
 
-        let centroids = self.well_centroids().clone();
+        self.ensure_centroid_cache();
+        let centroids = self.centroid_cache.as_ref()?;
         if centroids.is_empty() || centroids.values().any(|c| c.len() != self.pairs) {
             return None;
         }
@@ -205,7 +217,10 @@ impl Brain {
     /// Find the nearest well to an observation centroid.
     /// Returns (`well_name`, `rms_distance`), or the unknown result if no compatible well exists.
     pub fn nearest_well(&mut self, obs_centroid: &[Complex64]) -> (String, f64) {
-        let centroids = self.well_centroids().clone();
+        self.ensure_centroid_cache();
+        let Some(centroids) = self.centroid_cache.as_ref() else {
+            return ("unknown".into(), 50.0);
+        };
         if obs_centroid.len() != self.pairs || centroids.is_empty()
             || centroids.values().any(|c| c.len() != self.pairs)
         {
@@ -216,7 +231,7 @@ impl Brain {
         let mut best_name = String::new();
         let mut best_dist = f64::MAX;
 
-        for (name, centroid) in &centroids {
+        for (name, centroid) in centroids {
             let mut sum_sq = 0.0;
             for j in 0..p {
                 let diff = obs_centroid[j] - centroid[j];
@@ -240,9 +255,12 @@ impl Brain {
         if obs_centroid.len() != p {
             return profile;
         }
-        let centroids = self.well_centroids().clone();
+        self.ensure_centroid_cache();
+        let Some(centroids) = self.centroid_cache.as_ref() else {
+            return profile;
+        };
 
-        for (name, centroid) in &centroids {
+        for (name, centroid) in centroids {
             if centroid.len() == p && self
                 .wells
                 .get(name)
@@ -430,17 +448,18 @@ impl Brain {
         let (nearest, dist) = self.nearest_well(obs_centroid);
 
         // Only established wells (>= MIN_WELL_BLOCKS) set the gap threshold
-        let established: Vec<(String, Vec<Complex64>)> = {
-            let centroids = self.well_centroids().clone();
-            centroids
-                .into_iter()
-                .filter(|(name, _)| {
-                    self.wells
-                        .get(name)
-                        .is_some_and(|w| w.count >= MIN_WELL_BLOCKS)
-                })
-                .collect()
-        };
+        self.ensure_centroid_cache();
+        let established: Vec<(&String, &Vec<Complex64>)> = self
+            .centroid_cache
+            .as_ref()
+            .into_iter()
+            .flat_map(|m| m.iter())
+            .filter(|(name, _)| {
+                self.wells
+                    .get(*name)
+                    .is_some_and(|w| w.count >= MIN_WELL_BLOCKS)
+            })
+            .collect();
 
         if established.len() < 2 {
             return (nearest, false);

@@ -4723,6 +4723,7 @@ pub struct RenderScratch {
     pub output: Vec<Rgb>,
     layer: Vec<Rgb>,
     duck: Vec<f32>,
+    region_mask: Vec<bool>,
 }
 
 impl RenderScratch {
@@ -4731,6 +4732,7 @@ impl RenderScratch {
     pub fn retained_bytes(&self) -> usize {
         (self.output.capacity() + self.layer.capacity()) * std::mem::size_of::<Rgb>()
             + self.duck.capacity() * std::mem::size_of::<f32>()
+            + self.region_mask.capacity()
     }
 }
 
@@ -4788,8 +4790,8 @@ impl Compositor {
     pub fn render_into(&mut self, rows: u8, cols: u8, t: Duration, scratch: &mut RenderScratch) {
         let n = rows as usize * cols as usize;
         let out = &mut scratch.output;
+        out.clear();
         out.resize(n, Rgb::BLACK);
-        out.fill(Rgb::BLACK);
         for (index, layer) in self.layers.iter_mut().enumerate() {
             if !layer.enabled {
                 continue;
@@ -4811,13 +4813,43 @@ impl Compositor {
                 &mut scratch.layer,
             );
             let px = &scratch.layer;
-            if layer.duck {
-                crate::effects::duck_weights(px, |i| layer.covers(i), rows as usize, cols as usize, &mut scratch.duck);
-            }
-            for i in 0..n {
-                if layer.covers(i) {
-                    let under = if layer.duck { crate::effects::duck_px(out[i], scratch.duck[i], layer.opacity) } else { out[i] };
-                    out[i] = crate::effects::blend_px_opacity(under, px[i], layer.blend, layer.opacity);
+            if layer.region.is_empty() {
+                if layer.duck {
+                    crate::effects::duck_weights(px, |_| true, rows as usize, cols as usize, &mut scratch.duck);
+                    for i in 0..n {
+                        let under = crate::effects::duck_px(out[i], scratch.duck[i], layer.opacity);
+                        out[i] = crate::effects::blend_px_opacity(under, px[i], layer.blend, layer.opacity);
+                    }
+                } else {
+                    for i in 0..n {
+                        out[i] = crate::effects::blend_px_opacity(out[i], px[i], layer.blend, layer.opacity);
+                    }
+                }
+            } else {
+                if layer.duck {
+                    scratch.region_mask.clear();
+                    scratch.region_mask.resize(n, false);
+                    for &idx in &layer.region {
+                        if let Some(slot) = scratch.region_mask.get_mut(idx as usize) {
+                            *slot = true;
+                        }
+                    }
+                    let mask = &scratch.region_mask;
+                    crate::effects::duck_weights(px, |i| mask[i], rows as usize, cols as usize, &mut scratch.duck);
+                    for &idx in &layer.region {
+                        let i = idx as usize;
+                        if i < n {
+                            let under = crate::effects::duck_px(out[i], scratch.duck[i], layer.opacity);
+                            out[i] = crate::effects::blend_px_opacity(under, px[i], layer.blend, layer.opacity);
+                        }
+                    }
+                } else {
+                    for &idx in &layer.region {
+                        let i = idx as usize;
+                        if i < n {
+                            out[i] = crate::effects::blend_px_opacity(out[i], px[i], layer.blend, layer.opacity);
+                        }
+                    }
                 }
             }
         }
