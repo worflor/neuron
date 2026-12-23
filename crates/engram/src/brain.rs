@@ -229,7 +229,7 @@ impl Brain {
 
         let p = self.pairs;
         let mut best_name = String::new();
-        let mut best_dist = f64::MAX;
+        let mut best_sq = f64::MAX;
 
         for (name, centroid) in centroids {
             let mut sum_sq = 0.0;
@@ -237,14 +237,55 @@ impl Brain {
                 let diff = obs_centroid[j] - centroid[j];
                 sum_sq += diff.norm_sqr();
             }
-            let dist = (sum_sq / p as f64).sqrt();
-            if dist < best_dist {
-                best_dist = dist;
+            if sum_sq < best_sq {
+                best_sq = sum_sq;
                 best_name.clone_from(name);
             }
         }
 
-        (best_name, best_dist)
+        (best_name, (best_sq / p as f64).sqrt())
+    }
+
+    /// Single-pass fused equivalent of `nearest_well` + `well_profile`: computes each well's
+    /// complex RMS distance once instead of twice.
+    fn measure_wells(&mut self, obs_centroid: &[Complex64]) -> (String, f64, HashMap<String, f64>) {
+        self.ensure_centroid_cache();
+        let p = self.pairs;
+        let Some(centroids) = self.centroid_cache.as_ref() else {
+            return ("unknown".into(), 50.0, HashMap::new());
+        };
+        if obs_centroid.len() != p {
+            return ("unknown".into(), 50.0, HashMap::new());
+        }
+        let all_compatible = !centroids.is_empty() && centroids.values().all(|c| c.len() == p);
+        let mut best_name = String::new();
+        let mut best_sq = f64::MAX;
+        let mut profile = HashMap::new();
+        let inv_p = 1.0 / p as f64;
+
+        for (name, centroid) in centroids {
+            if centroid.len() != p {
+                continue;
+            }
+            let mut sum_sq = 0.0;
+            for j in 0..p {
+                let diff = obs_centroid[j] - centroid[j];
+                sum_sq += diff.norm_sqr();
+            }
+            if all_compatible && sum_sq < best_sq {
+                best_sq = sum_sq;
+                best_name.clone_from(name);
+            }
+            if self.wells.get(name).is_some_and(|w| w.count >= MIN_WELL_BLOCKS) {
+                profile.insert(name.clone(), (sum_sq * inv_p).sqrt());
+            }
+        }
+
+        if all_compatible {
+            (best_name, (best_sq * inv_p).sqrt(), profile)
+        } else {
+            ("unknown".into(), 50.0, profile)
+        }
     }
 
     /// Distance from an observation centroid to every established well.
@@ -465,27 +506,28 @@ impl Brain {
             return (nearest, false);
         }
 
-        // Median nearest-neighbor gap among established wells
+        // Median nearest-neighbor gap among established wells (symmetric upper-triangle scan)
         let p = self.pairs;
-        let mut nn_dists = Vec::with_capacity(established.len());
-        for (i, (_, ci)) in established.iter().enumerate() {
-            let mut best = f64::MAX;
-            for (j, (_, cj)) in established.iter().enumerate() {
-                if i == j {
-                    continue;
-                }
+        let mut min_sq = vec![f64::MAX; established.len()];
+        for i in 0..established.len() {
+            let ci = established[i].1;
+            for j in (i + 1)..established.len() {
+                let cj = established[j].1;
                 let mut sq = 0.0;
                 for k in 0..p {
                     let d = ci[k] - cj[k];
                     sq += d.norm_sqr();
                 }
-                let d = (sq / p as f64).sqrt();
-                if d < best {
-                    best = d;
+                if sq < min_sq[i] {
+                    min_sq[i] = sq;
+                }
+                if sq < min_sq[j] {
+                    min_sq[j] = sq;
                 }
             }
-            nn_dists.push(best);
         }
+        let inv_p = 1.0 / p as f64;
+        let mut nn_dists: Vec<f64> = min_sq.into_iter().map(|sq| (sq * inv_p).sqrt()).collect();
 
         nn_dists.sort_by(f64::total_cmp);
         let typical_gap = if nn_dists.len() % 2 == 0 {
@@ -636,8 +678,7 @@ impl Brain {
             *c *= inv;
         }
 
-        let (nearest_well, well_distance) = self.nearest_well(&obs_centroid);
-        let profile = self.well_profile(&obs_centroid);
+        let (nearest_well, well_distance, profile) = self.measure_wells(&obs_centroid);
 
         // Drift: normalized by global centroid scale
         let drift = if let Some(gc) = self.global_centroid() {

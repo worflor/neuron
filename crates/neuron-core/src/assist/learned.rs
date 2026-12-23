@@ -149,69 +149,101 @@ impl Linear {
         y
     }
 
-    /// [`Linear::apply`] to every row of `xs`, as one matrix product over the packed panels: each
-    /// panel is read once, in order, for all the rows. Every output is the bias plus the in-order
-    /// sum over the inputs that the one-row product makes.
-    fn apply_all(&self, xs: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    /// [`Linear::apply`] to every row of a flat contiguous `[rows * inputs]` matrix `xs`, writing
+    /// `[rows * out]` into `ys` with fused bias addition and zero per-row heap allocations.
+    fn apply_all_flat(&self, xs: &[f64], rows: usize, ys: &mut Vec<f64>) {
         let out = self.bias.len();
-        // every caller hands rows the layer's own width; a mismatch is a wiring bug, not data
-        debug_assert!(self.inputs == 0 || xs.iter().all(|x| x.len() == self.inputs), "rows of another width");
-        if self.inputs == 0 || xs.iter().any(|x| x.len() != self.inputs) {
-            return xs.iter().map(|x| self.apply(x)).collect();
+        ys.resize(rows * out, 0.0);
+        if rows == 0 || out == 0 {
+            return;
         }
-        let mut ys: Vec<Vec<f64>> = xs.iter().map(|_| vec![0.0; out]).collect();
-        product(&self.panels, self.inputs, out, xs, &mut ys);
-        for y in &mut ys {
-            for (v, b) in y.iter_mut().zip(&self.bias) {
-                *v += b;
+        debug_assert!(self.inputs == 0 || xs.len() == rows * self.inputs, "flat rows of another width");
+        if self.inputs == 0 || xs.len() != rows * self.inputs {
+            let in_w = xs.len() / rows;
+            for r in 0..rows {
+                let row = self.apply(&xs[r * in_w..(r + 1) * in_w]);
+                ys[r * out..(r + 1) * out].copy_from_slice(&row);
             }
+            return;
         }
-        ys
+        product_flat(&self.panels, &self.bias, self.inputs, out, xs, ys, rows);
     }
 }
 
-/// `ys[t] = W · xs[t]` for every row `t`, from `W` packed as [`Linear::panels`]. Every row of
-/// `xs` is `inputs` long and every row of `ys` `out` long.
-fn product(panels: &[f64], inputs: usize, out: usize, xs: &[Vec<f64>], ys: &mut [Vec<f64>]) {
+/// `ys[t * out .. (t + 1) * out] = W · xs[t * inputs .. (t + 1) * inputs] + bias` for every row `t`,
+/// from `W` packed as [`Linear::panels`] on flat contiguous buffers.
+fn product_flat(
+    panels: &[f64],
+    bias: &[f64],
+    inputs: usize,
+    out: usize,
+    xs: &[f64],
+    ys: &mut [f64],
+    rows: usize,
+) {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: the processor reports AVX2, the only feature `product_avx2` is compiled for.
-        unsafe { product_avx2(panels, inputs, out, xs, ys) };
+        // SAFETY: the processor reports AVX2, the only feature `product_flat_avx2` is compiled for.
+        unsafe { product_flat_avx2(panels, bias, inputs, out, xs, ys, rows) };
         return;
     }
-    product_portable(panels, inputs, out, xs, ys);
+    product_flat_portable(panels, bias, inputs, out, xs, ys, rows);
 }
 
-/// The portable product: a panel at a time, each row's eight outputs summed over the inputs in
-/// order from zero.
-fn product_portable(panels: &[f64], inputs: usize, out: usize, xs: &[Vec<f64>], ys: &mut [Vec<f64>]) {
+/// The portable flat product: a panel at a time, each row's eight outputs summed over the inputs
+/// in order from zero with fused bias add at store time.
+fn product_flat_portable(
+    panels: &[f64],
+    bias: &[f64],
+    inputs: usize,
+    out: usize,
+    xs: &[f64],
+    ys: &mut [f64],
+    rows: usize,
+) {
     for (p, panel) in panels.chunks_exact(inputs * PANEL).enumerate() {
         let (at, width) = (p * PANEL, PANEL.min(out - p * PANEL));
-        for (x, y) in xs.iter().zip(ys.iter_mut()) {
+        for t in 0..rows {
+            let x = &xs[t * inputs..(t + 1) * inputs];
+            let y = &mut ys[t * out + at..t * out + at + width];
             let mut acc = [0.0f64; PANEL];
             for (a, w) in x.iter().zip(panel.chunks_exact(PANEL)) {
                 for (v, w) in acc.iter_mut().zip(w) {
                     *v += a * w;
                 }
             }
-            y[at..at + width].copy_from_slice(&acc[..width]);
+            for lane in 0..width {
+                y[lane] = acc[lane] + bias[at + lane];
+            }
         }
     }
 }
 
-/// The product with AVX2: four rows by a panel's eight outputs in eight registers while the
-/// input passes, then one row at a time for the rows left. A multiply then an add per term
-/// (never fused), so every output rounds exactly as [`product_portable`] rounds it.
+/// The flat product with AVX2: four contiguous rows by a panel's eight outputs in eight registers
+/// while the input passes, then one row at a time for the rows left. A multiply then an add per
+/// term (never fused), with fused bias add at store time so every output rounds identically to
+/// [`product_flat_portable`].
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn product_avx2(panels: &[f64], inputs: usize, out: usize, xs: &[Vec<f64>], ys: &mut [Vec<f64>]) {
+unsafe fn product_flat_avx2(
+    panels: &[f64],
+    bias: &[f64],
+    inputs: usize,
+    out: usize,
+    xs: &[f64],
+    ys: &mut [f64],
+    rows: usize,
+) {
     use std::arch::x86_64::{__m256d, _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd};
-    if panels.len() != out.div_ceil(PANEL) * PANEL * inputs || xs.len() != ys.len() || ys.iter().any(|y| y.len() != out) {
-        product_portable(panels, inputs, out, xs, ys);
+    if panels.len() != out.div_ceil(PANEL) * PANEL * inputs
+        || bias.len() != out
+        || xs.len() != rows * inputs
+        || ys.len() != rows * out
+    {
+        product_flat_portable(panels, bias, inputs, out, xs, ys, rows);
         return;
     }
-    // A finished tile row: its eight outputs, of which the panel's last may hold fewer.
-    let keep = |y: &mut [f64], at: usize, lo: __m256d, hi: __m256d| {
+    let keep = |y_row: &mut [f64], at: usize, lo: __m256d, hi: __m256d| {
         let mut lanes = [0.0f64; PANEL];
         // SAFETY: `lanes` holds eight values, the two stores four each.
         unsafe {
@@ -219,20 +251,30 @@ unsafe fn product_avx2(panels: &[f64], inputs: usize, out: usize, xs: &[Vec<f64>
             _mm256_storeu_pd(lanes.as_mut_ptr().add(4), hi);
         }
         let width = PANEL.min(out - at);
-        y[at..at + width].copy_from_slice(&lanes[..width]);
+        for lane in 0..width {
+            y_row[at + lane] = lanes[lane] + bias[at + lane];
+        }
     };
-    let rows = xs.len();
+    let x_base = xs.as_ptr();
     for p in 0..out.div_ceil(PANEL) {
         // SAFETY: panel `p` starts `p * inputs * PANEL` into `panels`, whose length was checked.
         let panel = unsafe { panels.as_ptr().add(p * inputs * PANEL) };
         let at = p * PANEL;
         let mut t = 0;
         while t + 4 <= rows {
-            let x = [xs[t].as_ptr(), xs[t + 1].as_ptr(), xs[t + 2].as_ptr(), xs[t + 3].as_ptr()];
+            // SAFETY: `(t + 3) * inputs + inputs <= rows * inputs == xs.len()`.
+            let x = unsafe {
+                [
+                    x_base.add(t * inputs),
+                    x_base.add((t + 1) * inputs),
+                    x_base.add((t + 2) * inputs),
+                    x_base.add((t + 3) * inputs),
+                ]
+            };
             let mut acc = [_mm256_setzero_pd(); 8];
             for i in 0..inputs {
                 // SAFETY: `i < inputs`: the loads lie in the panel (`inputs * PANEL` long) and each
-                // `x[r].add(i)` in a row `inputs` long (checked by `Linear::apply_all`).
+                // `x[r].add(i)` lies inside `xs`.
                 let (lo, hi, a) = unsafe {
                     let w = panel.add(i * PANEL);
                     (_mm256_loadu_pd(w), _mm256_loadu_pd(w.add(4)), [*x[0].add(i), *x[1].add(i), *x[2].add(i), *x[3].add(i)])
@@ -244,12 +286,13 @@ unsafe fn product_avx2(panels: &[f64], inputs: usize, out: usize, xs: &[Vec<f64>
                 }
             }
             for r in 0..4 {
-                keep(&mut ys[t + r], at, acc[2 * r], acc[2 * r + 1]);
+                keep(&mut ys[(t + r) * out..(t + r + 1) * out], at, acc[2 * r], acc[2 * r + 1]);
             }
             t += 4;
         }
         for t in t..rows {
-            let x = xs[t].as_ptr();
+            // SAFETY: `t < rows`, so `t * inputs + inputs <= xs.len()`.
+            let x = unsafe { x_base.add(t * inputs) };
             let (mut lo_acc, mut hi_acc) = (_mm256_setzero_pd(), _mm256_setzero_pd());
             for i in 0..inputs {
                 // SAFETY: as above.
@@ -260,7 +303,7 @@ unsafe fn product_avx2(panels: &[f64], inputs: usize, out: usize, xs: &[Vec<f64>
                 lo_acc = _mm256_add_pd(lo_acc, _mm256_mul_pd(a, lo));
                 hi_acc = _mm256_add_pd(hi_acc, _mm256_mul_pd(a, hi));
             }
-            keep(&mut ys[t], at, lo_acc, hi_acc);
+            keep(&mut ys[t * out..(t + 1) * out], at, lo_acc, hi_acc);
         }
     }
 }
@@ -860,11 +903,22 @@ impl Learned {
         (tokens, pair)
     }
 
-    /// What the pair geometry adds to attention, per pair `i * n + j` and per block and head: a
+    /// What the pair geometry adds to attention, packed flat as `[n * n * (blocks * heads)]`: a
     /// function of where the stops sit and which show a colour, never of the colours.
-    fn pair_bias(&self, pair: &[Vec<[f64; PAIR]>]) -> Vec<Vec<f64>> {
-        let pairs: Vec<Vec<f64>> = pair.iter().flatten().map(|p| p.to_vec()).collect();
-        self.bias[1].apply_all(&self.bias[0].apply_all(&pairs).into_iter().map(gelu).collect::<Vec<_>>())
+    fn pair_bias(&self, pair: &[Vec<[f64; PAIR]>]) -> Vec<f64> {
+        let rows: usize = pair.iter().map(Vec::len).sum();
+        let mut flat_pairs = Vec::with_capacity(rows * PAIR);
+        for row in pair {
+            for p in row {
+                flat_pairs.extend_from_slice(p);
+            }
+        }
+        let mut mid = Vec::new();
+        self.bias[0].apply_all_flat(&flat_pairs, rows, &mut mid);
+        gelu_in_place(&mut mid);
+        let mut out = Vec::new();
+        self.bias[1].apply_all_flat(&mid, rows, &mut out);
+        out
     }
 
     /// The network: tokens and pair geometry in, one mixture per stop out.
@@ -873,56 +927,116 @@ impl Learned {
     }
 
     /// [`Learned::forward`] with the pair geometry's attention bias already made
-    /// ([`Learned::pair_bias`]).
-    fn forward_with(&self, tokens: &[Vec<f64>], bias: &[Vec<f64>]) -> Vec<Mixture> {
+    /// ([`Learned::pair_bias`]), using flat contiguous scratch buffers across all blocks.
+    fn forward_with(&self, tokens: &[Vec<f64>], bias: &[f64]) -> Vec<Mixture> {
         let k = self.components;
         let n = tokens.len();
-        // every layer runs over all the tokens at once: see `Linear::apply_all`
-        let mut x: Vec<Vec<f64>> = self.embed[1].apply_all(&self.embed[0].apply_all(tokens).into_iter().map(gelu).collect::<Vec<_>>());
-        let width = x.first().map_or(0, Vec::len);
+        if n == 0 {
+            return Vec::new();
+        }
+        let tok_w = tokens[0].len();
+        let mut tok_flat = Vec::with_capacity(n * tok_w);
+        for t in tokens {
+            tok_flat.extend_from_slice(t);
+        }
+
+        // Reusable flat activation scratch buffers — zero jagged `Vec<Vec<f64>>` allocations.
+        let mut scratch_a = Vec::new();
+        let mut x = Vec::new();
+        self.embed[0].apply_all_flat(&tok_flat, n, &mut scratch_a);
+        gelu_in_place(&mut scratch_a);
+        self.embed[1].apply_all_flat(&scratch_a, n, &mut x);
+
+        let width = self.embed[1].bias.len();
         let part = width / self.heads;
         let root = (part as f64).sqrt();
+        let biased_heads = self.heads.saturating_sub(self.open_heads);
+        let bias_stride = self.bias[1].bias.len();
+        let qkv_w = 3 * width;
+
+        let mut norm_buf = vec![0.0; n * width];
+        let mut qkv = Vec::with_capacity(n * qkv_w);
+        let mut mixed = vec![0.0; n * width];
+        let mut delta = Vec::with_capacity(n * width);
+        let mut wide = Vec::new();
         let mut weight = vec![0.0; n];
+
         for (b, block) in self.blocks.iter().enumerate() {
+            norm_flat(&x, n, width, &block.norm1, &mut norm_buf);
             // queries, keys and values, each a third of the row; a head owns `part` of each third
-            let qkv = block.qkv.apply_all(&x.iter().map(|row| norm(row, &block.norm1)).collect::<Vec<_>>());
-            let mixed: Vec<Vec<f64>> = (0..n).map(|i| {
-                let mut mixed = vec![0.0; width];
-                for head in 0..self.heads {
+            block.qkv.apply_all_flat(&norm_buf, n, &mut qkv);
+            mixed.fill(0.0);
+
+            for i in 0..n {
+                let qkv_i = &qkv[i * qkv_w..(i + 1) * qkv_w];
+                let mixed_i = &mut mixed[i * width..(i + 1) * width];
+                // Split biased vs open heads to keep the branch out of the inner `j` loop.
+                for head in 0..biased_heads {
                     let (q, kk, v) = (head * part, width + head * part, 2 * width + head * part);
-                    let biased = head < self.heads - self.open_heads;
-                    let query = &qkv[i][q..q + part];
-                    // the softmax of the scores, as `softmax` makes it, in a reused buffer
-                    for (j, (w, other)) in weight.iter_mut().zip(&qkv).enumerate() {
-                        *w = dot(query, &other[kk..kk + part]) / root + if biased { bias[i * n + j][b * self.heads + head] } else { 0.0 };
+                    let query = &qkv_i[q..q + part];
+                    let bias_head = b * self.heads + head;
+                    for (j, w) in weight.iter_mut().enumerate() {
+                        let other = &qkv[j * qkv_w..(j + 1) * qkv_w];
+                        *w = dot(query, &other[kk..kk + part]) / root
+                            + bias[(i * n + j) * bias_stride + bias_head];
                     }
                     let top = weight.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                     for w in &mut weight {
                         *w = (*w - top).exp();
                     }
                     let total: f64 = weight.iter().sum();
-                    let out = &mut mixed[head * part..(head + 1) * part];
-                    for (other, w) in qkv.iter().zip(&weight) {
+                    let out = &mut mixed_i[head * part..(head + 1) * part];
+                    for (j, &w) in weight.iter().enumerate() {
                         let w = w / total;
-                        for (m, v) in out.iter_mut().zip(&other[v..v + part]) {
-                            *m += w * v;
+                        let other_v = &qkv[j * qkv_w + v..j * qkv_w + v + part];
+                        for (m, &vv) in out.iter_mut().zip(other_v) {
+                            *m += w * vv;
                         }
                     }
                 }
-                mixed
-            }).collect();
-            for (row, change) in x.iter_mut().zip(block.proj.apply_all(&mixed)) {
-                add(row, &change);
+                for head in biased_heads..self.heads {
+                    let (q, kk, v) = (head * part, width + head * part, 2 * width + head * part);
+                    let query = &qkv_i[q..q + part];
+                    for (j, w) in weight.iter_mut().enumerate() {
+                        let other = &qkv[j * qkv_w..(j + 1) * qkv_w];
+                        *w = dot(query, &other[kk..kk + part]) / root;
+                    }
+                    let top = weight.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    for w in &mut weight {
+                        *w = (*w - top).exp();
+                    }
+                    let total: f64 = weight.iter().sum();
+                    let out = &mut mixed_i[head * part..(head + 1) * part];
+                    for (j, &w) in weight.iter().enumerate() {
+                        let w = w / total;
+                        let other_v = &qkv[j * qkv_w + v..j * qkv_w + v + part];
+                        for (m, &vv) in out.iter_mut().zip(other_v) {
+                            *m += w * vv;
+                        }
+                    }
+                }
             }
-            let wide = block.wide.apply_all(&x.iter().map(|row| norm(row, &block.norm2)).collect::<Vec<_>>());
-            for (row, change) in x.iter_mut().zip(block.narrow.apply_all(&wide.into_iter().map(gelu).collect::<Vec<_>>())) {
-                add(row, &change);
-            }
+
+            block.proj.apply_all_flat(&mixed, n, &mut delta);
+            add(&mut x, &delta);
+
+            norm_flat(&x, n, width, &block.norm2, &mut norm_buf);
+            block.wide.apply_all_flat(&norm_buf, n, &mut wide);
+            gelu_in_place(&mut wide);
+            block.narrow.apply_all_flat(&wide, n, &mut delta);
+            add(&mut x, &delta);
         }
+
         let (low, high) = (self.sigma[0].ln(), self.sigma[1].ln());
         let widen = self.spread_factor(n);
-        let outs = self.head[1].apply_all(&self.head[0].apply_all(&x.iter().map(|row| norm(row, &self.norm)).collect::<Vec<_>>()).into_iter().map(gelu).collect::<Vec<_>>());
-        outs.into_iter().zip(tokens).map(|(out, token)| {
+        norm_flat(&x, n, width, &self.norm, &mut norm_buf);
+        self.head[0].apply_all_flat(&norm_buf, n, &mut scratch_a);
+        gelu_in_place(&mut scratch_a);
+        let mut outs = Vec::new();
+        self.head[1].apply_all_flat(&scratch_a, n, &mut outs);
+        let out_w = self.head[1].bias.len();
+
+        outs.chunks_exact(out_w).zip(tokens).map(|(out, token)| {
             // a stop without a colour starts from what its neighbours imply
             let from = if token[8] > 0.0 { 0 } else { 10 };
             let base: Lab = std::array::from_fn(|d| token[from + d] / SCALE[d] + SHIFT[d]);
@@ -1552,11 +1666,17 @@ fn add(into: &mut [f64], from: &[f64]) {
     }
 }
 
+/// The tanh approximation, which is the one the model was trained with (in-place on flat slices).
+fn gelu_in_place(x: &mut [f64]) {
+    let k = (2.0 / std::f64::consts::PI).sqrt();
+    for v in x {
+        *v = 0.5 * *v * (1.0 + tanh(k * (*v + 0.044715 * v.powi(3))));
+    }
+}
+
 /// The tanh approximation, which is the one the model was trained with.
 fn gelu(mut x: Vec<f64>) -> Vec<f64> {
-    for v in &mut x {
-        *v = 0.5 * *v * (1.0 + tanh((2.0 / std::f64::consts::PI).sqrt() * (*v + 0.044715 * v.powi(3))));
-    }
+    gelu_in_place(&mut x);
     x
 }
 
@@ -1575,6 +1695,20 @@ fn norm(x: &[f64], scale: &Linear) -> Vec<f64> {
     let mean = x.iter().sum::<f64>() / x.len() as f64;
     let spread = (x.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / x.len() as f64 + 1e-5).sqrt();
     x.iter().zip(scale.weight.iter().zip(&scale.bias)).map(|(v, (w, b))| (v - mean) / spread * w + b).collect()
+}
+
+/// Layer normalisation into a flat `[rows * width]` scratch buffer (zero per-row allocations).
+fn norm_flat(xs: &[f64], rows: usize, width: usize, scale: &Linear, out: &mut Vec<f64>) {
+    out.resize(rows * width, 0.0);
+    for r in 0..rows {
+        let x = &xs[r * width..(r + 1) * width];
+        let y = &mut out[r * width..(r + 1) * width];
+        let mean = x.iter().sum::<f64>() / width as f64;
+        let spread = (x.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / width as f64 + 1e-5).sqrt();
+        for ((dst, &v), (&w, &b)) in y.iter_mut().zip(x).zip(scale.weight.iter().zip(&scale.bias)) {
+            *dst = (v - mean) / spread * w + b;
+        }
+    }
 }
 
 fn softmax(logits: &[f64]) -> Vec<f64> {

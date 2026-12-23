@@ -1874,15 +1874,34 @@ pub fn material_preview_rgba(m: &Material, w: usize, h: usize, t: f32) -> Vec<u8
     shade_preview_from_grid(m, w, h, t, drift_phase_at(t), &grid)
 }
 
-/// Render the gallery's materials against one shared moving field. The shape is identical in
-/// every card; only the material recipe differs.
-pub fn material_previews_rgba(mats: &[Material], w: usize, h: usize, t: f32) -> Vec<Vec<u8>> {
+/// Render the gallery's materials directly into caller-allocated RGBA8 buffers against one shared
+/// moving field, avoiding intermediate `Vec<u8>` allocations and copies.
+pub fn material_previews_with<T>(
+    mats: &[Material],
+    w: usize,
+    h: usize,
+    t: f32,
+    mut make_buf: impl FnMut() -> T,
+    mut as_mut_rgba: impl FnMut(&mut T) -> &mut [u8],
+) -> Vec<T> {
     if mats.is_empty() {
         return Vec::new();
     }
     let grid = preview_field_grid(w, h, t);
     let drift_phase = drift_phase_at(t);
-    mats.iter().map(|m| shade_preview_from_grid(m, w, h, t, drift_phase, &grid)).collect()
+    mats.iter()
+        .map(|m| {
+            let mut buf = make_buf();
+            shade_preview_into(m, w, h, t, drift_phase, &grid, as_mut_rgba(&mut buf));
+            buf
+        })
+        .collect()
+}
+
+/// Render the gallery's materials against one shared moving field. The shape is identical in
+/// every card; only the material recipe differs.
+pub fn material_previews_rgba(mats: &[Material], w: usize, h: usize, t: f32) -> Vec<Vec<u8>> {
+    material_previews_with(mats, w, h, t, || vec![0u8; w * h * 4], Vec::as_mut_slice)
 }
 
 fn preview_field_grid(w: usize, h: usize, t: f32) -> Vec<f32> {
@@ -1934,7 +1953,18 @@ fn preview_field_grid(w: usize, h: usize, t: f32) -> Vec<f32> {
     grid
 }
 
-fn shade_preview_from_grid(m: &Material, w: usize, h: usize, t: f32, drift_phase: f32, grid: &[f32]) -> Vec<u8> {
+fn shade_preview_into(
+    m: &Material,
+    w: usize,
+    h: usize,
+    t: f32,
+    drift_phase: f32,
+    grid: &[f32],
+    out: &mut [u8],
+) {
+    if out.len() < w * h * 4 {
+        return;
+    }
     let (gw, gh) = (w + 2, h + 2);
     let glass_taps = m.n_layers == 0;
     // integer-lattice read at field coords (x, y) ∈ [-1, w] × [-1, h], clamped
@@ -1953,7 +1983,6 @@ fn shade_preview_from_grid(m: &Material, w: usize, h: usize, t: f32, drift_phase
         top + (bot - top) * ty
     };
     let bg = 6.0 / 255.0; // the tile's near-void ground
-    let mut out = vec![0u8; w * h * 4];
     for yy in 0..h {
         for xx in 0..w {
             let (x, y) = (xx as f32, yy as f32);
@@ -2006,7 +2035,6 @@ fn shade_preview_from_grid(m: &Material, w: usize, h: usize, t: f32, drift_phase
             out[i + 3] = 255;
         }
     }
-    out
 }
 
 // ── the curtain static — the user's material as a procedural "signal cut" ────────────────────────

@@ -793,14 +793,14 @@ fn render_material_bufs(
     let t = t * 0.5;
     // HQ: render ABOVE the display size (tiles ~168px) so the swatch downsamples crisp, not blurry.
     let (w, h) = (220usize, 132usize); // 5:3 aspect
-    crate::weave::material_previews_rgba(mats, w, h, t)
-        .into_iter()
-        .map(|rgba| {
-            let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w as u32, h as u32);
-            buf.make_mut_bytes().copy_from_slice(&rgba);
-            buf
-        })
-        .collect()
+    crate::weave::material_previews_with(
+        mats,
+        w,
+        h,
+        t,
+        || SharedPixelBuffer::<Rgba8Pixel>::new(w as u32, h as u32),
+        SharedPixelBuffer::make_mut_bytes,
+    )
 }
 
 /// Upload rendered swatches into the gallery rows IN PLACE (UI thread). Row

@@ -231,10 +231,8 @@ pub fn encode_block(
         let sub_z = to_complex(&sub_ext, sub_ext_len, dim);
         let sub_fit = fit_all(&sub_z, sub_ext_len, p);
 
-        // Predict micro
-        let ms1_c = to_complex(&ms1, 1, dim);
-        let ms2_c = to_complex(&ms2, 1, dim);
-        let mp_c = predict_all(&ms1_c, &ms2_c, &sub_fit.k, &sub_fit.g, sl);
+        // Predict micro — row 0 of `sub_z` is `ms2`, row 1 is `ms1`
+        let mp_c = predict_all(&sub_z[p..2 * p], &sub_z[..p], &sub_fit.k, &sub_fit.g, sl);
         let mp = from_complex(&mp_c, sl, p);
 
         micro_pred[ss * dim..se * dim].copy_from_slice(&mp);

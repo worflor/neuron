@@ -139,16 +139,16 @@ pub fn fit_all(z_c: &[Complex64], t: usize, p: usize) -> FitAllResult {
 
     let n = t - 2;
 
-    // SoA accumulators: one value per pair, contiguous for SIMD
-    let mut s_aa = vec![0.0_f64; p];
-    let mut s_bb = vec![0.0_f64; p];
-    let mut s_tt = vec![0.0_f64; p];
-    let mut s_ab_re = vec![0.0_f64; p];
-    let mut s_ab_im = vec![0.0_f64; p];
-    let mut s_ta_re = vec![0.0_f64; p];
-    let mut s_ta_im = vec![0.0_f64; p];
-    let mut s_tb_re = vec![0.0_f64; p];
-    let mut s_tb_im = vec![0.0_f64; p];
+    // Single contiguous SoA accumulator slab (9 * p) — 1 allocation instead of 9.
+    let mut acc = vec![0.0_f64; 9 * p];
+    let (s_aa, rest) = acc.split_at_mut(p);
+    let (s_bb, rest) = rest.split_at_mut(p);
+    let (s_tt, rest) = rest.split_at_mut(p);
+    let (s_ab_re, rest) = rest.split_at_mut(p);
+    let (s_ab_im, rest) = rest.split_at_mut(p);
+    let (s_ta_re, rest) = rest.split_at_mut(p);
+    let (s_ta_im, rest) = rest.split_at_mut(p);
+    let (s_tb_re, s_tb_im) = rest.split_at_mut(p);
 
     // OUTER LOOP: time. INNER LOOP: all pairs (SIMD-vectorized by LLVM).
     // at each timestep, process all P pairs simultaneously.

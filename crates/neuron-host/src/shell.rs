@@ -344,9 +344,7 @@ fn serve(
         let recv_res = match next_expiry {
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             Some(deadline) => {
-                let wait = deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(SWEEP_PERIOD);
+                let wait = deadline.saturating_duration_since(Instant::now());
                 if wait.is_zero() {
                     Err(RecvTimeoutError::Timeout)
                 } else {

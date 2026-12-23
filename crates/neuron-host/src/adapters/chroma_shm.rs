@@ -797,6 +797,16 @@ pub fn newest_record(section: &[u8], class: DeviceClass) -> Option<usize> {
 pub fn decode_device(section: &[u8], class: DeviceClass) -> Option<DeviceFrame> {
     let l = class.layout();
     let rec = &section[newest_record(section, class)?..][..l.stride];
+    decode_device_record(rec, class)
+}
+
+/// Decode one `class.layout().stride`-byte ring record snapshot.
+#[must_use]
+pub fn decode_device_record(rec: &[u8], class: DeviceClass) -> Option<DeviceFrame> {
+    let l = class.layout();
+    if rec.len() < l.stride {
+        return None;
+    }
     let devmask = u32_at(rec, 0)?;
     if (devmask >> 16) as u8 != class.bit() {
         return None;
@@ -1266,10 +1276,39 @@ pub mod server {
             })
         }
 
+        /// Volatile snapshot of ONLY the newest ring record for `class` (4-byte head +
+        /// `class.layout().stride` bytes instead of all `RING_DEPTH` slots).
+        fn device_record_bytes(&self, class: DeviceClass) -> Option<Vec<u8>> {
+            let l = class.layout();
+            let min_size = RECORD0 + RING_DEPTH * l.stride;
+            let s = self.sections.iter().find(|s| s.guid == class.section())?;
+            if s.size < min_size {
+                return None;
+            }
+            let mut hdr = [0u8; 4];
+            // SAFETY: `s.view` is a live `s.size`-byte mapping for `self`'s lifetime and
+            // `min_size >= 4`. Volatile byte reads form no Rust reference into the page.
+            unsafe {
+                for (i, b) in hdr.iter_mut().enumerate() {
+                    *b = std::ptr::read_volatile(s.view.add(i));
+                }
+            }
+            let head = u32::from_le_bytes(hdr) as usize % RING_DEPTH;
+            let off = RECORD0 + ((head + RING_DEPTH - 1) % RING_DEPTH) * l.stride;
+            let mut rec = vec![0u8; l.stride];
+            // SAFETY: `off + l.stride <= RECORD0 + RING_DEPTH * l.stride <= s.size`.
+            unsafe {
+                for (i, b) in rec.iter_mut().enumerate() {
+                    *b = std::ptr::read_volatile(s.view.add(off + i));
+                }
+            }
+            Some(rec)
+        }
+
         /// The newest frame a game wrote for `class`, if any.
         #[must_use]
         pub fn device_frame(&self, class: DeviceClass) -> Option<DeviceFrame> {
-            decode_device(&self.section_bytes(class.section())?, class)
+            decode_device_record(&self.device_record_bytes(class)?, class)
         }
 
         /// The newest frame of every class a game has written.
@@ -1535,12 +1574,16 @@ pub mod server {
     /// slot so a subsequent [`wear_mask`] can claim it.
     pub struct MaskGuard {
         held: Vec<SendHandle>,
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
     impl Drop for MaskGuard {
         fn drop(&mut self) {
-            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            {
+                let mut stopped = self.stop.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                *stopped = true;
+            }
+            self.stop.1.notify_all();
             if let Some(t) = self.thread.take() {
                 crate::worker::join_bounded(t, MASK_GUARD_DROP_DEADLINE, "chroma-arbiter");
             }
@@ -1592,7 +1635,7 @@ pub mod server {
             }
             held.push(SendHandle(h));
         }
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let stop_thread = std::sync::Arc::clone(&stop);
         let thread = crate::worker::spawn_named("chroma-arbiter", move || {
             arbiter_loop(appreg, sessinfo, keyboard, stop_thread);
@@ -1656,12 +1699,14 @@ pub mod server {
         appreg: (usize, usize),
         sessinfo: (usize, usize),
         _keyboard: (usize, usize),
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     ) {
-        use std::sync::atomic::Ordering;
         let mut activated: Option<u32> = None; // the PID we've activated
         let mut discovery = ClientDiscovery::armed(std::time::Instant::now());
-        while !stop.load(Ordering::Relaxed) {
+        loop {
+            if *stop.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                break;
+            }
             if let Some(pid) = activated {
                 // Activated: the only ongoing work is a cheap liveness check. A dead PID
                 // (game closed) → drop it so a relaunch is picked up. Nothing is re-poked.
@@ -1681,7 +1726,14 @@ pub mod server {
                     }
                 }
             }
-            std::thread::sleep(ARBITER_TICK);
+            let guard = stop.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (guard, _) = stop
+                .1
+                .wait_timeout_while(guard, ARBITER_TICK, |stopped| !*stopped)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *guard {
+                break;
+            }
         }
     }
 

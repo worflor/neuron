@@ -1192,28 +1192,39 @@ pub struct Broadcast {
     pub recording: bool,
 }
 
-fn broadcast_slot() -> &'static Mutex<Option<Broadcast>> {
-    static B: OnceLock<Mutex<Option<Broadcast>>> = OnceLock::new();
-    B.get_or_init(|| Mutex::new(None))
-}
+// Lock-free bit-packed broadcast state: 0 = None; bit 7 = Some, bits 0..2 = flags.
+static BROADCAST_BITS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const BROADCAST_SOME: u8 = 0x80;
 
 /// Publish the freshest broadcast state for the `onair` pattern to visualise. The app's OBS
 /// follower calls this on every announced change, and pushes a disconnected default when the
 /// connection tears down — so the pattern can never render a stale "live".
 pub fn publish_broadcast(b: Broadcast) {
-    *broadcast_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(b);
+    let bits = BROADCAST_SOME
+        | u8::from(b.connected)
+        | (u8::from(b.streaming) << 1)
+        | (u8::from(b.recording) << 2);
+    BROADCAST_BITS.store(bits, std::sync::atomic::Ordering::Release);
 }
 
 /// The most recently published broadcast state (`None` before the first publish — renders dark,
 /// honest). `pub(crate)` — only the pattern pulls it; the app is the writer.
 pub(crate) fn latest_broadcast() -> Option<Broadcast> {
-    *broadcast_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    let bits = BROADCAST_BITS.load(std::sync::atomic::Ordering::Acquire);
+    if bits & BROADCAST_SOME == 0 {
+        return None;
+    }
+    Some(Broadcast {
+        connected: bits & 1 != 0,
+        streaming: bits & 2 != 0,
+        recording: bits & 4 != 0,
+    })
 }
 
 /// Test-only reset, mirroring [`clear_vitals`].
 #[cfg(test)]
 pub(crate) fn clear_broadcast() {
-    *broadcast_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    BROADCAST_BITS.store(0, std::sync::atomic::Ordering::Release);
 }
 
 // ── the live GAME feed: the Chroma lab pushes, the `gamelight` pattern pulls ──────────────
@@ -1275,26 +1286,33 @@ pub struct HoldState {
     pub sniper: bool,
 }
 
-fn hold_slot() -> &'static Mutex<Option<HoldState>> {
-    static H: OnceLock<Mutex<Option<HoldState>>> = OnceLock::new();
-    H.get_or_init(|| Mutex::new(None))
-}
+// Lock-free bit-packed hold state: 0 = None; bit 7 = Some, bits 0..1 = flags.
+static HOLD_BITS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const HOLD_SOME: u8 = 0x80;
 
 /// Publish the current hold state — the dispatch loop calls this on edges (and cheaply per
-/// tick: one lock, one copy).
+/// tick: one lock-free atomic store).
 pub fn publish_hold(h: HoldState) {
-    *hold_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(h);
+    let bits = HOLD_SOME | u8::from(h.layer) | (u8::from(h.sniper) << 1);
+    HOLD_BITS.store(bits, std::sync::atomic::Ordering::Release);
 }
 
 /// The latest hold state (`None` before the live loop first publishes — renders dark).
 pub(crate) fn latest_hold() -> Option<HoldState> {
-    *hold_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    let bits = HOLD_BITS.load(std::sync::atomic::Ordering::Acquire);
+    if bits & HOLD_SOME == 0 {
+        return None;
+    }
+    Some(HoldState {
+        layer: bits & 1 != 0,
+        sniper: bits & 2 != 0,
+    })
 }
 
 /// Test-only reset, mirroring [`clear_vitals`].
 #[cfg(test)]
 pub(crate) fn clear_hold() {
-    *hold_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    HOLD_BITS.store(0, std::sync::atomic::Ordering::Release);
 }
 
 // ── the SIGNAL channels: macros write, the `signal` pattern pulls ────────────────────────

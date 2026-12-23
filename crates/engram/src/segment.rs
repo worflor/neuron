@@ -59,22 +59,27 @@ pub fn derive_pairing(w: &[f32], t: usize, dim: usize) -> Vec<i32> {
         }
     }
     for n in &mut norms {
-        *n = n.sqrt().max(1e-30);
+        *n = 1.0 / n.sqrt().max(1e-30);
     }
 
     // 3. Correlation matrix: |corr[i][j]| = |Σ centered_i · centered_j / (norm_i · norm_j · (T-1))|
-    //    Only upper triangle needed, symmetric.
+    //    Only upper triangle needed, symmetric. Normalize each row once into a flat scratch slice
+    //    so the O(T * D^2) inner loop is pure contiguous FMA with zero divisions.
     let inv_tm1 = 1.0 / (t as f64 - 1.0).max(1.0);
     let mut corr = vec![0.0_f64; dim * dim];
+    let mut row_norm = vec![0.0_f64; dim];
 
     for row in 0..t {
         let base = row * dim;
+        for d in 0..dim {
+            row_norm[d] = (f64::from(w[base + d]) - means[d]) * norms[d];
+        }
         for i in 0..dim {
-            let vi = (f64::from(w[base + i]) - means[i]) / norms[i];
+            let vi = row_norm[i];
+            let corr_row = &mut corr[i * dim..(i + 1) * dim];
             // self-correlation = 1.0, skip it (we zero diagonal below)
             for j in (i + 1)..dim {
-                let vj = (f64::from(w[base + j]) - means[j]) / norms[j];
-                corr[i * dim + j] = vi.mul_add(vj, corr[i * dim + j]);
+                corr_row[j] = vi.mul_add(row_norm[j], corr_row[j]);
             }
         }
     }
