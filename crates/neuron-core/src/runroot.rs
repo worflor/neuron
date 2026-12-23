@@ -115,24 +115,13 @@ const PORTABLE_MARKER: &str = "portable.flag";
 /// the exact bug this module exists to prevent. Even the last-resort arm prefers the per-user
 /// dir, which both binaries at least agree on.
 pub fn run_root() -> PathBuf {
-    #[cfg(test)]
-    {
-        if let Some(dir) = std::env::var_os("NEURON_RUN_DIR") {
-            if !dir.is_empty() {
-                return PathBuf::from(dir);
-            }
+    if let Some(dir) = std::env::var_os("NEURON_RUN_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
         }
     }
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
-    ROOT.get_or_init(|| {
-        if let Some(dir) = std::env::var_os("NEURON_RUN_DIR") {
-            if !dir.is_empty() {
-                return PathBuf::from(dir);
-            }
-        }
-        resolve_root()
-    })
-    .clone()
+    ROOT.get_or_init(resolve_root).clone()
 }
 
 /// The exe's directory, or `None` if the platform won't tell us.
