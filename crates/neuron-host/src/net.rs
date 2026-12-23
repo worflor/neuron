@@ -302,7 +302,7 @@ fn accept_loop(
                 // server doesn't accumulate handles.
                 conns.retain(|t| !t.is_finished());
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {},
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
             }
@@ -513,7 +513,7 @@ fn chroma_accept_loop(
                 }
                 conns.retain(|t| !t.is_finished());
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {},
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
             }

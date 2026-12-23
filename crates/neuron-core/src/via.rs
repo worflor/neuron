@@ -83,7 +83,10 @@ fn await_reply(t: &dyn Transport, echo: &[u8]) -> Answer {
         let mut buf = [0u8; WIRE_LEN];
         let n = match t.read_input(&mut buf, READ_WINDOW_MS) {
             Ok(n) if n <= WIRE_LEN => n,
-            Ok(_) => continue,
+            Ok(_) => {
+                foreign += 1;
+                continue;
+            }
             Err(_) => {
                 silent += 1;
                 continue;
@@ -112,9 +115,11 @@ fn ask(t: &dyn Transport, command: u8, data: &[u8]) -> Answer {
     if t.write_output(&request(command, data)).is_err() {
         return Answer::Silent;
     }
-    let mut echo = vec![command];
-    echo.extend_from_slice(data);
-    await_reply(t, &echo)
+    let mut echo = [0u8; DATA_LEN];
+    echo[0] = command;
+    let take = data.len().min(DATA_LEN - 1);
+    echo[1..1 + take].copy_from_slice(&data[..take]);
+    await_reply(t, &echo[..1 + take])
 }
 
 /// The VIA protocol version a board reports, or `None` when it doesn't speak VIA.
@@ -252,35 +257,48 @@ fn ask_echo(t: &dyn Transport, command: u8, data: &[u8], echo_len: usize) -> Ans
     if t.write_output(&request(command, data)).is_err() {
         return Answer::Silent;
     }
-    let mut echo = vec![command];
-    echo.extend_from_slice(&data[..echo_len.min(data.len())]);
-    await_reply(t, &echo)
+    let mut echo = [0u8; DATA_LEN];
+    echo[0] = command;
+    let copy_len = echo_len.min(data.len()).min(DATA_LEN - 1);
+    echo[1..1 + copy_len].copy_from_slice(&data[..copy_len]);
+    await_reply(t, &echo[..1 + copy_len])
 }
 
 /// Read `n` bytes of a lighting value addressed by `prefix` (channel and value id, or a flat id).
 /// `None` when the board doesn't handle it, including the silent echo of an id it doesn't know.
 fn read_value(t: &dyn Transport, prefix: &[u8], n: usize) -> Option<Vec<u8>> {
-    let mut answers = Vec::with_capacity(2);
-    for filler in FILLERS {
-        let mut data = prefix.to_vec();
-        data.extend(std::iter::repeat_n(filler, n));
-        match ask_echo(t, CMD_CUSTOM_GET_VALUE, &data, prefix.len()) {
-            Answer::Reply(r) => answers.push(r.get(1 + prefix.len()..1 + prefix.len() + n)?.to_vec()),
+    if prefix.len() + n >= DATA_LEN {
+        return None;
+    }
+    let mut replies = [[0u8; DATA_LEN]; 2];
+    let mut data = [0u8; DATA_LEN];
+    data[..prefix.len()].copy_from_slice(prefix);
+    let req_len = prefix.len() + n;
+    for (idx, filler) in FILLERS.into_iter().enumerate() {
+        data[prefix.len()..req_len].fill(filler);
+        match ask_echo(t, CMD_CUSTOM_GET_VALUE, &data[..req_len], prefix.len()) {
+            Answer::Reply(r) => {
+                let slice = r.get(1 + prefix.len()..1 + req_len)?;
+                replies[idx][..n].copy_from_slice(slice);
+            }
             Answer::Unhandled | Answer::Silent => return None,
         }
     }
     let echoed = |v: &[u8], f: u8| v.iter().all(|&b| b == f);
-    if echoed(&answers[0], FILLERS[0]) && echoed(&answers[1], FILLERS[1]) {
+    if echoed(&replies[0][..n], FILLERS[0]) && echoed(&replies[1][..n], FILLERS[1]) {
         return None;
     }
-    answers.pop()
+    Some(replies[1][..n].to_vec())
 }
 
 /// Write a lighting value (RAM only: every value neuron sets goes through QMK's `_noeeprom` path).
 fn write_value(t: &dyn Transport, prefix: &[u8], data: &[u8]) -> Result<()> {
-    let mut req = prefix.to_vec();
-    req.extend_from_slice(data);
-    match ask(t, CMD_CUSTOM_SET_VALUE, &req) {
+    let mut req = [0u8; DATA_LEN];
+    let p_len = prefix.len().min(DATA_LEN);
+    req[..p_len].copy_from_slice(&prefix[..p_len]);
+    let d_len = data.len().min(DATA_LEN - p_len);
+    req[p_len..p_len + d_len].copy_from_slice(&data[..d_len]);
+    match ask(t, CMD_CUSTOM_SET_VALUE, &req[..p_len + d_len]) {
         Answer::Reply(_) => Ok(()),
         Answer::Unhandled => bail!("the board doesn't handle that lighting value"),
         Answer::Silent => bail!("the board didn't answer"),
@@ -500,12 +518,12 @@ fn vialrgb(t: &dyn Transport, version: u16) -> Option<crate::lighting::LightingD
         return None;
     }
     let count = vialrgb_get(t, VIALRGB_GET_NUMBER_LEDS, &[]).map(|r| u16::from_le_bytes([r[2], r[3]]))?;
-    if count == 0 || count > 256 {
+    if count == 0 || count > 512 {
         return None;
     }
     let mut leds = Vec::with_capacity(usize::from(count));
     for i in 0..count {
-        let r = vialrgb_get(t, VIALRGB_GET_LED_INFO, &[i as u8, 0])?;
+        let r = vialrgb_get(t, VIALRGB_GET_LED_INFO, &i.to_le_bytes())?;
         leds.push((i, r[2], r[3], r[5], r[6]));
     }
     let keyed = leds.iter().filter(|l| l.3 != NOT_A_KEY && l.4 != NOT_A_KEY);
@@ -654,13 +672,23 @@ impl ColourLink {
                         i += 1;
                         continue;
                     }
-                    let end = (i + FASTSET_LEDS).min(want.len());
-                    let first = (colours[i].0).to_le_bytes();
-                    let mut data = vec![first[0], first[1], (end - i) as u8];
-                    for hsv in &want[i..end] {
-                        data.extend_from_slice(hsv);
+                    let max_end = (i + FASTSET_LEDS).min(want.len());
+                    let mut end = i + 1;
+                    while end < max_end && colours[end - 1].0.checked_add(1) == Some(colours[end].0) {
+                        end += 1;
                     }
-                    r = write_value(t, &[VIALRGB_DIRECT_FASTSET], &data);
+                    let count = end - i;
+                    let first = (colours[i].0).to_le_bytes();
+                    let mut data = [0u8; 3 + FASTSET_LEDS * 3];
+                    data[0] = first[0];
+                    data[1] = first[1];
+                    data[2] = count as u8;
+                    let mut off = 3;
+                    for hsv in &want[i..end] {
+                        data[off..off + 3].copy_from_slice(hsv);
+                        off += 3;
+                    }
+                    r = write_value(t, &[VIALRGB_DIRECT_FASTSET], &data[..off]);
                     if r.is_ok() {
                         for (slot, hsv) in sent[i..end].iter_mut().zip(&want[i..end]) {
                             *slot = Some(*hsv);
@@ -765,10 +793,11 @@ impl Dialect for ViaDialect {
     /// The raw HID collection, sized for 32-byte reports in both directions. Any vendor: QMK
     /// boards carry their maker's VID.
     fn claims(&self, info: &HidDeviceInfo) -> bool {
+        let valid_len = |len: u16| matches!(usize::from(len), 32 | WIRE_LEN);
         info.usage_page == RAW_USAGE_PAGE
             && info.usage == RAW_USAGE
-            && usize::from(info.output_len) == WIRE_LEN
-            && usize::from(info.input_len) == WIRE_LEN
+            && valid_len(info.output_len)
+            && valid_len(info.input_len)
     }
 
     fn matches_control(&self, def: &crate::registry::DeviceDef, info: &HidDeviceInfo) -> bool {
@@ -869,10 +898,13 @@ impl Dialect for ViaDialect {
     /// reshape tag, `args[1..]` = the rest of the request data.
     fn exec(&self, t: &dyn Transport, _tx: u8, spec_class: u8, spec_id: u8, _size: u8, args: &[u8]) -> Result<[u8; 80]> {
         let tag = args.first().copied().unwrap_or(RESHAPE_NONE);
-        let mut data = vec![spec_id];
-        data.extend_from_slice(args.get(1..).unwrap_or(&[]));
-        match ask(t, spec_class, &data) {
-            Answer::Reply(r) => match r.get(1 + data.len()..) {
+        let tail_args = args.get(1..).unwrap_or(&[]);
+        let mut data = [0u8; DATA_LEN];
+        data[0] = spec_id;
+        let d_len = 1 + tail_args.len().min(DATA_LEN - 1);
+        data[1..d_len].copy_from_slice(&tail_args[..d_len - 1]);
+        match ask(t, spec_class, &data[..d_len]) {
+            Answer::Reply(r) => match r.get(1 + d_len..) {
                 Some(tail) => Ok(reshape(tag, tail)),
                 None => bail!("VIA command {spec_class:#04x}/{spec_id:#04x} asked for more than a report holds"),
             },
@@ -884,6 +916,266 @@ impl Dialect for ViaDialect {
     /// No streamed writes in this dialect.
     fn exec_fast(&self, _t: &dyn Transport, _tx: u8, _class: u8, _id: u8, _size: u8, _args: &[u8], _wait: u64) -> crate::dialect::Sent {
         crate::dialect::Sent::Lost
+    }
+}
+
+
+// ── Read-Only Vial Extended Discovery & Protocol-Agnostic ViaBackend ─────────────────────────
+
+pub const CMD_GET_LAYER_COUNT: u8 = 0x11;
+pub const VIAL_GET_SIZE: u8 = 0x01;
+pub const VIAL_GET_DEF: u8 = 0x02;
+pub const VIAL_GET_ENCODER: u8 = 0x03;
+pub const VIAL_GET_UNLOCK_STATUS: u8 = 0x05;
+const MAX_VIAL_DEF_BYTES: usize = 512 * 1024;
+
+/// Read-only Vial metadata discovered over the `0xFE` prefix on Usage Page `0xFF60/0x61`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VialInfo {
+    pub protocol: u32,
+    pub uid: [u8; 8],
+    pub has_vialrgb: bool,
+    pub def_size: u32,
+    pub layer_count: Option<u8>,
+    pub unlocked: Option<bool>,
+    pub unlock_in_progress: Option<bool>,
+}
+
+/// Send a Vial `0xFE` subcommand (which overwrites `msg[0..]` directly without echoing `0xFE`)
+/// and read one 32-byte reply frame, rejecting `UNHANDLED` (`0xFF`) echoes.
+fn ask_vial_raw(t: &dyn Transport, subcmd: u8, args: &[u8]) -> Option<[u8; DATA_LEN]> {
+    if args.len() > DATA_LEN - 2 {
+        return None;
+    }
+    let wire = t.wire_lock();
+    let _wire = wire.as_ref().map(|w| w.acquire());
+    let mut payload = [0u8; DATA_LEN];
+    payload[0] = subcmd;
+    let p_len = 1 + args.len();
+    payload[1..p_len].copy_from_slice(args);
+    t.write_output(&request(CMD_VIAL, &payload[..p_len])).ok()?;
+    let mut buf = [0u8; 256];
+    let mut silent = 0u32;
+    let mut foreign = 0u32;
+    loop {
+        let Ok(n) = t.read_input(&mut buf, READ_WINDOW_MS) else {
+            silent += 1;
+            if silent >= MAX_SILENT_WINDOWS {
+                return None;
+            }
+            continue;
+        };
+        if n > WIRE_LEN {
+            foreign += 1;
+            if foreign >= MAX_FOREIGN_FRAMES {
+                return None;
+            }
+            continue;
+        }
+        let Some(data) = data_of(&buf[..n]) else {
+            foreign += 1;
+            if foreign >= MAX_FOREIGN_FRAMES {
+                return None;
+            }
+            continue;
+        };
+        // Only treat as QMK `id_unhandled` when the entire echoed request shape matches
+        // `[0xFF, subcmd, args.., 0, 0, ...]` — prevents false rejection of legitimate 32B LZMA
+        // definition chunks whose payload happens to begin with `[0xFF, 0x02]`.
+        let arg_end = (2 + args.len()).min(DATA_LEN);
+        let is_unhandled_echo = (data[0] == UNHANDLED || data[0] == CMD_VIAL)
+            && data[1] == subcmd
+            && data[2..arg_end] == args[..arg_end - 2]
+            && data[arg_end..].iter().all(|&b| b == 0);
+        if is_unhandled_echo {
+            return None;
+        }
+        let mut out = [0u8; DATA_LEN];
+        out.copy_from_slice(data);
+        return Some(out);
+    }
+}
+
+/// Read-only Vial probe: queries keyboard ID (`0xFE/0x00`), definition byte size (`0xFE/0x01`),
+/// unlock status (`0xFE/0x05`), and VIA layer count (`0x11`). Never mutates EEPROM or unlock state.
+pub fn probe_vial(t: &dyn Transport) -> Option<VialInfo> {
+    let id = ask_vial_raw(t, VIAL_GET_KEYBOARD_ID, &[])?;
+    let protocol = u32::from_le_bytes([id[0], id[1], id[2], id[3]]);
+    if !(1..=0x7F).contains(&protocol)
+        || (id[12] & !0x01) != 0
+        || !id[13..].iter().all(|&b| b == 0)
+    {
+        return None;
+    }
+    let mut uid = [0u8; 8];
+    uid.copy_from_slice(&id[4..12]);
+    let has_vialrgb = (id[12] & 0x01) != 0;
+
+    let def_size = ask_vial_raw(t, VIAL_GET_SIZE, &[])
+        .map(|r| u32::from_le_bytes([r[0], r[1], r[2], r[3]]))
+        .filter(|&sz| sz as usize <= MAX_VIAL_DEF_BYTES)
+        .unwrap_or(0);
+    let (unlocked, unlock_in_progress) = match vial_get_unlock_status(t) {
+        Some(u) => (Some(u.unlocked), Some(u.in_progress)),
+        None => (None, None),
+    };
+    let layer_count = match ask(t, CMD_GET_LAYER_COUNT, &[]) {
+        Answer::Reply(r) => Some(r[1]),
+        _ => None,
+    };
+
+    Some(VialInfo {
+        protocol,
+        uid,
+        has_vialrgb,
+        def_size,
+        layer_count,
+        unlocked,
+        unlock_in_progress,
+    })
+}
+
+/// Download the raw firmware-embedded Vial definition payload (`0xFE/0x02`) in 32-byte pages
+/// (capped at 512 KiB against runaway replies).
+pub fn vial_get_definition_raw(t: &dyn Transport, size: u32) -> Result<Vec<u8>> {
+    let total = size as usize;
+    if total == 0 || total > MAX_VIAL_DEF_BYTES {
+        bail!("invalid Vial definition size {total} (must be 1..={MAX_VIAL_DEF_BYTES})");
+    }
+    let pages = total.div_ceil(DATA_LEN);
+    let mut out = Vec::with_capacity(total);
+    for page in 0..pages {
+        let [lo, hi] = (page as u16).to_le_bytes();
+        let chunk = ask_vial_raw(t, VIAL_GET_DEF, &[lo, hi])
+            .ok_or_else(|| anyhow::anyhow!("Vial definition read failed at page {page}"))?;
+        let need = (total - out.len()).min(DATA_LEN);
+        out.extend_from_slice(&chunk[..need]);
+    }
+    Ok(out)
+}
+
+/// Read one rotary encoder's `(cw_keycode, ccw_keycode)` pair (big-endian QMK keycodes) via
+/// `0xFE/0x03`.
+pub fn vial_get_encoder(t: &dyn Transport, layer: u8, idx: u8) -> Option<(u16, u16)> {
+    let r = ask_vial_raw(t, VIAL_GET_ENCODER, &[layer, idx])?;
+    let cw = u16::from_be_bytes([r[0], r[1]]);
+    let ccw = u16::from_be_bytes([r[2], r[3]]);
+    Some((cw, ccw))
+}
+
+
+/// Verified XZ container magic bytes (`FORMAT_XZ`) produced by `vial_generate_definition.py`.
+pub const VIAL_XZ_MAGIC: [u8; 6] = [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00];
+const VIAL_DYNAMIC_ENTRY_OP: u8 = 0x0D;
+const VIAL_DYNAMIC_GET_COUNTS: u8 = 0x00;
+
+/// Returns `true` if `bytes` begins with the standard XZ container header (`FD 37 7A 58 5A 00`).
+#[must_use]
+pub fn is_valid_xz_header(bytes: &[u8]) -> bool {
+    bytes.len() >= VIAL_XZ_MAGIC.len() && bytes[..VIAL_XZ_MAGIC.len()] == VIAL_XZ_MAGIC
+}
+
+/// Decoded `0xFE/0x05` (`vial_get_unlock_status`) reply including required `(row, col)` hold keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VialUnlockStatus {
+    pub unlocked: bool,
+    pub in_progress: bool,
+    pub keys: Vec<(u8, u8)>,
+}
+
+/// Query Vial unlock state and required matrix hold keys (`0xFE/0x05`).
+/// Rejects non-boolean status bytes (`> 1`, e.g. `0xFF` fill) fail-closed.
+pub fn vial_get_unlock_status(t: &dyn Transport) -> Option<VialUnlockStatus> {
+    let r = ask_vial_raw(t, VIAL_GET_UNLOCK_STATUS, &[])?;
+    if r[0] > 1 || r[1] > 1 {
+        return None;
+    }
+    let mut keys = Vec::new();
+    for pair in r[2..30].chunks_exact(2) {
+        if pair[0] == 0xFF && pair[1] == 0xFF {
+            break;
+        }
+        keys.push((pair[0], pair[1]));
+    }
+    Some(VialUnlockStatus {
+        unlocked: r[0] == 1,
+        in_progress: r[1] == 1,
+        keys,
+    })
+}
+
+/// Decoded `0xFE/0x0D/0x00` (`dynamic_vial_get_number_of_entries`) capability counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VialDynamicCounts {
+    pub tap_dance: u8,
+    pub combo: u8,
+    pub key_override: u8,
+    pub alt_repeat_key: u8,
+    pub caps_word: bool,
+    pub layer_lock: bool,
+}
+
+/// Query dynamic Vial feature entry counts (`0xFE/0x0D/0x00`).
+pub fn vial_get_dynamic_counts(t: &dyn Transport) -> Option<VialDynamicCounts> {
+    let r = ask_vial_raw(t, VIAL_DYNAMIC_ENTRY_OP, &[VIAL_DYNAMIC_GET_COUNTS])?;
+    if r[0..4].iter().all(|&b| b == 0xFF) {
+        return None;
+    }
+    // Per vial-kb/vial-gui#302, r[3] holds feature flags (bit 0 = caps_word, bit 1 = layer_lock);
+    // keep r[31] OR-fallback for older custom forks that pack flags at the tail byte.
+    let flags = r[3] | r[31];
+    Some(VialDynamicCounts {
+        tap_dance: r[0],
+        combo: r[1],
+        key_override: r[2],
+        alt_repeat_key: r[4],
+        caps_word: (flags & 0x01) != 0,
+        layer_lock: (flags & 0x02) != 0,
+    })
+}
+
+/// Protocol-agnostic [`crate::facet::CapabilityBackend`] adapter over a VIA / Vial keyboard.
+pub struct ViaBackend {
+    pub name: Option<String>,
+    pub via_protocol: u16,
+    pub vial: Option<VialInfo>,
+    pub zones: Vec<crate::facet::ZoneGeometry>,
+}
+
+impl ViaBackend {
+    pub fn from_transport(t: &dyn Transport, name: Option<String>) -> Option<Self> {
+        let via_protocol = protocol_version(t)?;
+        let vial = probe_vial(t);
+        Some(Self {
+            name,
+            via_protocol,
+            vial,
+            zones: Vec::new(),
+        })
+    }
+}
+
+impl crate::facet::CapabilityBackend for ViaBackend {
+    fn describe(&self) -> crate::facet::HardwareDescriptor {
+        let mut capabilities = vec!["via"];
+        if let Some(v) = &self.vial {
+            capabilities.push("vial");
+            if v.has_vialrgb {
+                capabilities.push("vialrgb");
+            }
+            if v.def_size > 0 {
+                capabilities.push("vial-definition");
+            }
+            if v.layer_count.is_some_and(|n| n > 0) {
+                capabilities.push("dynamic-keymap");
+            }
+        }
+        crate::facet::HardwareDescriptor {
+            dialect: "via",
+            name: self.name.clone(),
+            capabilities,
+            zones: self.zones.clone(),
+        }
     }
 }
 

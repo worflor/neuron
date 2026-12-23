@@ -61,7 +61,7 @@ const UPDATE_COMPLETE: u32 = 0x01;
 /// LampArrayKind 1.
 const KIND_KEYBOARD: u32 = 1;
 /// Lamps asked at adoption. LampId is 16 bits; a device past this is not a peripheral.
-pub(crate) const MAX_LAMPS: u16 = 1024;
+pub(crate) const MAX_LAMPS: u16 = 4096;
 /// The longest neuron waits between frames for a device's MinUpdateInterval.
 const MAX_FRAME_WAIT: Duration = Duration::from_millis(250);
 /// The keyboard frame a keyboard's lamps are placed on: the same grid every keyboard paints.
@@ -89,7 +89,9 @@ impl Report {
         }
         fields.sort_by_key(|f| f.bit);
         let len = *layout.report_len.get(&id)?;
-        let bits = fields.iter().map(|f| f.bit + u32::from(f.bits)).max().unwrap_or(0);
+        let bits = fields.iter().try_fold(0u32, |acc, f| {
+            f.bit.checked_add(u32::from(f.bits)).map(|end| acc.max(end))
+        })?;
         (len > bits.div_ceil(8) as usize).then_some(Report { id, len, fields })
     }
 
@@ -135,22 +137,22 @@ fn field_max(f: &FeatureField) -> u32 {
 }
 
 /// Fields are little-endian, bit 0 of the first data byte first (HID 1.11 §5.8).
+#[inline]
 fn read_bits(buf: &[u8], f: &FeatureField) -> u32 {
-    (0..u32::from(f.bits.min(32))).fold(0u32, |v, i| {
-        let at = (f.bit + i) as usize;
-        let on = buf.get(1 + at / 8).is_some_and(|b| b & (1 << (at % 8)) != 0);
-        v | (u32::from(on) << i)
-    })
+    let Some(payload) = buf.get(1..) else { return 0 };
+    crate::transport::hid_schema::extract_bits_le(payload, f.bit as usize, f.bits.min(32) as u8)
+        .unwrap_or(0)
 }
 
+#[inline]
 fn write_bits(buf: &mut [u8], f: &FeatureField, value: u32) {
-    for i in 0..u32::from(f.bits.min(32)) {
-        let at = (f.bit + i) as usize;
-        if let Some(b) = buf.get_mut(1 + at / 8) {
-            let mask = 1u8 << (at % 8);
-            if value >> i & 1 != 0 { *b |= mask } else { *b &= !mask }
-        }
-    }
+    let Some(payload) = buf.get_mut(1..) else { return };
+    let _ = crate::transport::hid_schema::write_bits_le(
+        payload,
+        f.bit as usize,
+        f.bits.min(32) as u8,
+        value,
+    );
 }
 
 /// The collection's reports. Attributes, the lamp interrogation pair and one update report are
@@ -236,7 +238,13 @@ pub fn kind_name(kind: u32) -> &'static str {
 fn get(t: &dyn Transport, r: &Report) -> Result<Vec<u8>> {
     let mut buf = r.blank();
     let n = t.get_feature(&mut buf).with_context(|| format!("reading feature report {}", r.id))?;
-    let bits = r.fields.iter().map(|f| f.bit + u32::from(f.bits)).max().unwrap_or(0);
+    let bits = r
+        .fields
+        .iter()
+        .try_fold(0u32, |acc, f| {
+            f.bit.checked_add(u32::from(f.bits)).map(|end| acc.max(end))
+        })
+        .ok_or_else(|| anyhow::anyhow!("feature report {} field bit offset overflow", r.id))?;
     anyhow::ensure!(n > bits.div_ceil(8) as usize, "feature report {} came back short ({n} bytes)", r.id);
     anyhow::ensure!(buf[0] == r.id, "asked for feature report {}, got {}", r.id, buf[0]);
     Ok(buf)
@@ -617,6 +625,56 @@ fn whole_range(all: &[(u16, Rgb)]) -> Option<(u16, u16)> {
     ids.dedup();
     let (lo, hi) = (ids[0], *ids.last()?);
     (usize::from(hi - lo) + 1 == ids.len()).then_some((lo, hi))
+}
+
+
+/// Protocol-agnostic [`crate::facet::CapabilityBackend`] adapter over a surveyed HUTRR 84
+/// LampArray device, exposing exact 3D micrometre lamp coordinates via
+/// [`crate::facet::ZoneGeometry::Spatial3D`].
+pub struct LampArrayBackend {
+    pub name: Option<String>,
+    pub survey: Survey,
+}
+
+impl LampArrayBackend {
+    pub fn from_transport(t: &dyn Transport, name: Option<String>) -> Result<Self> {
+        let survey = survey(t)?;
+        Ok(Self { name, survey })
+    }
+}
+
+impl crate::facet::CapabilityBackend for LampArrayBackend {
+    fn describe(&self) -> crate::facet::HardwareDescriptor {
+        let positions_um: Vec<_> = self
+            .survey
+            .lamps
+            .iter()
+            .map(|l| (l.position[0], l.position[1], l.position[2]))
+            .collect();
+        let b = self.survey.array.bounds;
+        let mut capabilities = vec!["lamparray"];
+        if !positions_um.is_empty() {
+            capabilities.push("spatial-3d");
+        }
+        if self.survey.has_control {
+            capabilities.push("autonomous-control");
+        }
+        if self.survey.multi_slots > 0 {
+            capabilities.push("multi-update");
+        }
+        if self.survey.has_range {
+            capabilities.push("range-update");
+        }
+        crate::facet::HardwareDescriptor {
+            dialect: "lamparray",
+            name: self.name.clone(),
+            capabilities,
+            zones: vec![crate::facet::ZoneGeometry::Spatial3D {
+                positions_um,
+                bounds_um: (b[0], b[1], b[2]),
+            }],
+        }
+    }
 }
 
 #[cfg(test)]

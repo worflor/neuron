@@ -14,20 +14,28 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Security::{
-    InitializeSecurityDescriptor, SetSecurityDescriptorDacl, ACL, SECURITY_ATTRIBUTES,
-    SECURITY_DESCRIPTOR,
+    AddAccessAllowedAce, CreateWellKnownSid, GetLengthSid, GetTokenInformation, InitializeAcl,
+    InitializeSecurityDescriptor, IsValidSid, SetSecurityDescriptorDacl, TokenUser,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
 };
-use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, GetCurrentProcess, OpenProcessToken, ReleaseMutex, ResetEvent,
+    MUTEX_ALL_ACCESS,
+};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
-    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+    SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO,
+    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
 };
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid,
-    HidD_GetPreparsedData, HidD_GetProductString, HidD_SetFeature, HidP_GetButtonCaps,
-    HidP_GetCaps, HidP_GetValueCaps, HidP_Input, HidP_Output, HIDD_ATTRIBUTES, HIDP_BUTTON_CAPS,
-    HIDP_CAPS, HIDP_VALUE_CAPS,
+    HidD_GetPreparsedData, HidD_GetProductString, HidD_GetSerialNumberString, HidD_SetFeature,
+    HidP_GetButtonCaps, HidP_GetCaps, HidP_GetValueCaps, HidP_Input, HidP_Output,
+    HIDD_ATTRIBUTES, HIDP_BUTTON_CAPS, HIDP_CAPS, HIDP_VALUE_CAPS,
+};
+use windows_sys::Win32::Devices::Properties::{
+    DEVPKEY_Device_ContainerId, DEVPKEY_Device_InstanceId, DEVPROP_TYPE_GUID,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -80,12 +88,6 @@ extern "system" {
         written: *mut u32,
         overlapped: *mut c_void,
     ) -> i32;
-    fn CreateEventW(
-        attrs: *const c_void,
-        manual_reset: i32,
-        initial_state: i32,
-        name: *const u16,
-    ) -> HANDLE;
     fn WaitForSingleObject(handle: HANDLE, ms: u32) -> u32;
     fn CancelIo(handle: HANDLE) -> i32;
     fn GetOverlappedResult(
@@ -130,11 +132,15 @@ extern "system" {
 /// (Rust doesn't skip drops/cleanup here — there IS no separate cleanup to skip, since this
 /// function contains no early-return before the cancel-and-reap sequence completes; the only heap
 /// object involved, `ev`, is a plain `HANDLE` closed on every exit, including the timeout path).
-unsafe fn overlapped_read_timed(handle: HANDLE, buf: &mut [u8], timeout_ms: u32) -> Result<Option<usize>> {
-    // Manual-reset, initially non-signaled event for the overlapped completion.
-    let ev = CreateEventW(ptr::null(), 1, 0, ptr::null());
-    if ev.is_null() {
-        bail!("CreateEvent for overlapped read failed");
+unsafe fn overlapped_read_timed(
+    handle: HANDLE,
+    ev: HANDLE,
+    buf: &mut [u8],
+    timeout_ms: u32,
+) -> Result<Option<usize>> {
+    if ResetEvent(ev) == 0 {
+        let err = GetLastError();
+        bail!("ResetEvent for overlapped read failed: {err}");
     }
     let mut ov: Overlapped = std::mem::zeroed();
     ov.h_event = ev;
@@ -150,39 +156,45 @@ unsafe fn overlapped_read_timed(handle: HANDLE, buf: &mut [u8], timeout_ms: u32)
     if started == 0 {
         let err = GetLastError();
         if err != ERROR_IO_PENDING {
-            CloseHandle(ev);
             bail!("ReadFile (overlapped) failed: {err}");
         }
         // In flight: wait the caller's bounded patience.
-        if WaitForSingleObject(ev, timeout_ms) != WAIT_OBJECT_0 {
-            // Timed out. Cancel and REAP the op (so `buf`/`ov` are safe to drop) before returning —
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        let wait_rc = WaitForSingleObject(ev, timeout_ms);
+        if wait_rc != WAIT_OBJECT_0 {
+            let wait_err = if wait_rc != WAIT_TIMEOUT {
+                Some(GetLastError())
+            } else {
+                None
+            };
+            // Cancel and REAP the op (so `buf`/`ov` are safe to drop) before returning —
             // a dangling overlapped read into this buffer is a use-after-free. `GetOverlappedResult`
             // with `wait=TRUE` blocks until the kernel confirms the cancellation actually landed.
             CancelIo(handle);
             let _ = GetOverlappedResult(handle, ov_ptr, &raw mut got, 1 /* bWait */);
-            CloseHandle(ev);
+            if let Some(code) = wait_err {
+                bail!("WaitForSingleObject (overlapped read) failed: rc={wait_rc:#x}, err={code}");
+            }
             return Ok(None);
         }
         if GetOverlappedResult(handle, ov_ptr, &raw mut got, 0) == 0 {
-            CloseHandle(ev);
-            bail!("GetOverlappedResult (overlapped read) failed");
+            let err = GetLastError();
+            bail!("GetOverlappedResult (overlapped read) failed: {err}");
         }
     }
-    CloseHandle(ev);
     Ok(Some(got as usize))
 }
 
-unsafe fn wide_from_ptr(p: *const u16) -> Vec<u16> {
+unsafe fn wide_from_ptr(p: *const u16, max_units: usize) -> Vec<u16> {
     let mut v = Vec::new();
-    let mut i = 0isize;
-    loop {
-        let c = *p.offset(i);
+    for i in 0..max_units {
+        let c = *p.add(i);
         v.push(c);
         if c == 0 {
-            break;
+            return v;
         }
-        i += 1;
     }
+    v.push(0);
     v
 }
 
@@ -222,7 +234,21 @@ unsafe fn collect_report_ids(pp: isize, caps: &HIDP_CAPS) -> (BTreeMap<u8, u16>,
     (input_reports, output_reports)
 }
 
+struct QueriedHidDevice {
+    info: HidDeviceInfo,
+    serial: Option<String>,
+    hid_meta: Option<super::research::Metadata>,
+    report_map: Option<super::hid_schema::CompiledReportMap>,
+}
+
 unsafe fn query(path: &[u16]) -> Option<HidDeviceInfo> {
+    query_with_serial_meta_and_map(path, false).map(|q| q.info)
+}
+
+unsafe fn query_with_serial_meta_and_map(
+    path: &[u16],
+    want_extras: bool,
+) -> Option<QueriedHidDevice> {
     let h = CreateFileW(
         path.as_ptr(),
         0, // query only — works on protected mouse/keyboard collections
@@ -245,7 +271,7 @@ unsafe fn query(path: &[u16]) -> Option<HidDeviceInfo> {
             if HidP_GetCaps(pp, &raw mut caps) == HIDP_OK {
                 // Product string (IOCTL_HID_GET_PRODUCT_STRING is FILE_ANY_ACCESS, so it works
                 // on this access-0 handle like Get/SetFeature). Best-effort: empty on failure.
-                let mut prod = [0u16; 127];
+                let mut prod = [0u16; 256];
                 let product = if HidD_GetProductString(
                     h,
                     prod.as_mut_ptr().cast::<c_void>(),
@@ -258,22 +284,39 @@ unsafe fn query(path: &[u16]) -> Option<HidDeviceInfo> {
                     String::new()
                 };
                 let (input_reports, output_reports) = collect_report_ids(pp, &caps);
-                info = Some(HidDeviceInfo {
-                    vid: attr.VendorID,
-                    pid: attr.ProductID,
-                    usage_page: caps.UsagePage,
-                    usage: caps.Usage,
-                    feature_len: caps.FeatureReportByteLength,
-                    // The second wire surface's shape, from the SAME HIDP_CAPS the feature len comes
-                    // from — a HID++ family recognizes its 7/20-byte output/input reports by these.
-                    input_len: caps.InputReportByteLength,
-                    output_len: caps.OutputReportByteLength,
-                    input_reports,
-                    output_reports,
-                    // `path` is the NUL-terminated wide buffer from `wide_from_ptr`; store it as the
-                    // opaque key (NUL stripped) — `WinHid::open` re-adds it via `to_wide_nul`.
-                    path: DevicePath::from_wide(path),
-                    product,
+                let serial = query_serial(h);
+                let (hid_meta, report_map) = if want_extras {
+                    // Read kernel-cached preparsed HID caps/usages/collections (zero device I/O).
+                    let mut meta = super::research::Metadata::unavailable();
+                    let _ = super::research::windows::describe_preparsed(pp, &mut meta);
+                    let m = (meta.source == super::research::DescriptorSource::WindowsHidParser)
+                        .then_some(meta);
+                    let rm = probe_report_map(pp, &caps);
+                    (m, rm)
+                } else {
+                    (None, None)
+                };
+                info = Some(QueriedHidDevice {
+                    info: HidDeviceInfo {
+                        vid: attr.VendorID,
+                        pid: attr.ProductID,
+                        usage_page: caps.UsagePage,
+                        usage: caps.Usage,
+                        feature_len: caps.FeatureReportByteLength,
+                        // The second wire surface's shape, from the SAME HIDP_CAPS the feature len comes
+                        // from — a HID++ family recognizes its 7/20-byte output/input reports by these.
+                        input_len: caps.InputReportByteLength,
+                        output_len: caps.OutputReportByteLength,
+                        input_reports,
+                        output_reports,
+                        // `path` is the NUL-terminated wide buffer from `wide_from_ptr`; store it as the
+                        // opaque key (NUL stripped) — `WinHid::open` re-adds it via `to_wide_nul`.
+                        path: DevicePath::from_wide(path),
+                        product,
+                    },
+                    serial,
+                    hid_meta,
+                    report_map,
                 });
             }
             HidD_FreePreparsedData(pp);
@@ -285,19 +328,23 @@ unsafe fn query(path: &[u16]) -> Option<HidDeviceInfo> {
 
 pub fn enumerate() -> Result<Vec<HidDeviceInfo>> {
     let mut out = Vec::new();
+    // SAFETY: All Win32 structs are zero-initialized with cbSize set before calls, buffers are
+    // sized and aligned to SetupAPI requirements, and handles/HDEVINFO are released on all paths.
     unsafe {
         let mut guid: GUID = std::mem::zeroed();
         HidD_GetHidGuid(&raw mut guid);
-        let set = SetupDiGetClassDevsW(
+        let set_raw = SetupDiGetClassDevsW(
             &raw const guid,
             ptr::null(),
             ptr::null_mut(),
             DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
         );
-        if set == -1 {
+        if set_raw == -1 {
             // HDEVINFO is an isize here; failure is INVALID_HANDLE_VALUE (-1).
             bail!("SetupDiGetClassDevs failed");
         }
+        let set_guard = DevInfoSet(set_raw);
+        let set = set_guard.0;
         let mut idx = 0u32;
         loop {
             let mut ifa: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
@@ -316,10 +363,10 @@ pub fn enumerate() -> Result<Vec<HidDeviceInfo>> {
                 &raw mut req,
                 ptr::null_mut(),
             );
-            if req == 0 {
+            if (req as usize) < std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() {
                 continue;
             }
-            let mut buf = vec![0u8; req as usize];
+            let mut buf = vec![0u32; (req as usize).div_ceil(std::mem::size_of::<u32>())];
             let detail = buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
             // cbSize is the size of the fixed header: 8 on 64-bit, 6 on 32-bit.
             (*detail).cbSize = if cfg!(target_pointer_width = "64") {
@@ -333,12 +380,14 @@ pub fn enumerate() -> Result<Vec<HidDeviceInfo>> {
                 continue;
             }
             let path_ptr = ptr::addr_of!((*detail).DevicePath).cast::<u16>();
-            let path = wide_from_ptr(path_ptr);
+            let header_bytes = (path_ptr as usize).saturating_sub(detail as usize);
+            let max_units = (req as usize).saturating_sub(header_bytes) / std::mem::size_of::<u16>();
+            let path = wide_from_ptr(path_ptr, max_units);
             if let Some(info) = query(&path) {
                 out.push(info);
             }
         }
-        SetupDiDestroyDeviceInfoList(set);
+        drop(set_guard);
     }
     Ok(out)
 }
@@ -353,6 +402,7 @@ pub struct WinHid {
     /// are zero-padded up to this length before `WriteFile`, as Windows requires on padded collections.
     output_len: usize,
     input_len: usize,
+    feature_len: usize,
     input_reports: BTreeMap<u8, u16>,
     output_reports: BTreeMap<u8, u16>,
     /// Kept so `read_input` can lazily open its OWN overlapped read handle on first use (the trait
@@ -361,7 +411,7 @@ pub struct WinHid {
     /// Lazily-opened `GENERIC_READ` + `FILE_FLAG_OVERLAPPED` handle for `read_input`. `Mutex` gives the
     /// interior mutability the `&self` trait method needs; `WinHid` is single-threaded per `Device`
     /// so the lock is uncontended. `None` until the first `read_input`.
-    read_handle: Mutex<Option<HANDLE>>,
+    read_handle: Mutex<Option<(HANDLE, HANDLE)>>,
     /// Set once `write_output` has tried to pre-open `read_handle`, so a collection that refuses
     /// read access costs one failed open, not one per output report.
     read_preopened: std::sync::atomic::AtomicBool,
@@ -406,10 +456,12 @@ impl WinHid {
                 );
             }
             if h == INVALID_HANDLE_VALUE {
-                bail!("CreateFile on control interface failed");
+                let err = std::io::Error::last_os_error();
+                bail!("CreateFileW on control interface failed: {err}");
             }
             let mut output_len = 0usize;
             let mut input_len = 0usize;
+            let mut feature_len = 0usize;
             let mut input_reports = BTreeMap::new();
             let mut output_reports = BTreeMap::new();
             let mut pp = 0isize;
@@ -418,6 +470,7 @@ impl WinHid {
                 if HidP_GetCaps(pp, &raw mut caps) == HIDP_OK {
                     output_len = usize::from(caps.OutputReportByteLength);
                     input_len = usize::from(caps.InputReportByteLength);
+                    feature_len = usize::from(caps.FeatureReportByteLength);
                     (input_reports, output_reports) = collect_report_ids(pp, &caps);
                 }
                 HidD_FreePreparsedData(pp);
@@ -427,6 +480,7 @@ impl WinHid {
                 can_write,
                 output_len,
                 input_len,
+                feature_len,
                 input_reports,
                 output_reports,
                 path: path.clone(),
@@ -440,14 +494,14 @@ impl WinHid {
 
 impl WinHid {
     /// The overlapped read handle `read_input` waits on, opened on first use and cached.
-    fn read_handle(&self) -> Result<HANDLE> {
+    fn ensure_read_handle(&self) -> Result<(HANDLE, HANDLE)> {
         let mut slot = self.read_handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(rh) = *slot {
-            return Ok(rh);
+        if let Some(pair) = *slot {
+            return Ok(pair);
         }
         let wide = self.path.to_wide_nul();
         // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call; the returned
-        // handle is owned by `self.read_handle` and closed in `Drop`.
+        // handles are owned by `self.read_handle` and closed in `Drop`.
         let rh = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -462,8 +516,13 @@ impl WinHid {
         if rh == INVALID_HANDLE_VALUE {
             bail!("CreateFile (overlapped input read) failed — collection is OS-protected or busy");
         }
-        *slot = Some(rh);
-        Ok(rh)
+        let ev = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if ev.is_null() {
+            unsafe { CloseHandle(rh) };
+            bail!("CreateEventW (overlapped input read) failed");
+        }
+        *slot = Some((rh, ev));
+        Ok((rh, ev))
     }
 }
 
@@ -471,8 +530,9 @@ impl Drop for WinHid {
     fn drop(&mut self) {
         unsafe {
             CloseHandle(self.handle);
-            // Close the lazily-opened overlapped read handle too, if `read_input` ever opened one.
-            if let Some(rh) = *self.read_handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            // Close the lazily-opened overlapped read handle and reusable event too.
+            if let Some((rh, ev)) = *self.read_handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                CloseHandle(ev);
                 CloseHandle(rh);
             }
         }
@@ -490,6 +550,7 @@ impl Drop for WinHid {
 /// own schedule to re-issue the read (see `overlapped_read_timed`'s cancellation contract).
 pub struct WinHidReader {
     handle: HANDLE,
+    event: HANDLE,
 }
 
 // The handle is a raw OS pointer; we own it solely here and close it on drop, so it's safe to move
@@ -517,7 +578,12 @@ impl WinHidReader {
             if h == INVALID_HANDLE_VALUE {
                 bail!("CreateFile (read) failed — collection is OS-protected or busy");
             }
-            Ok(WinHidReader { handle: h })
+            let ev = CreateEventW(ptr::null(), 1, 0, ptr::null());
+            if ev.is_null() {
+                CloseHandle(h);
+                bail!("CreateEventW (reader) failed");
+            }
+            Ok(WinHidReader { handle: h, event: ev })
         }
     }
 }
@@ -527,7 +593,7 @@ impl super::InputReader for WinHidReader {
         // One bounded overlapped read; see `overlapped_read_timed` for the cancellation/lifetime
         // contract. `Ok(None)` (timeout) is NOT an error — the caller's loop is expected to spin
         // back around and call `read` again, which is exactly what re-issues the ReadFile.
-        unsafe { overlapped_read_timed(self.handle, buf, READER_POLL_TIMEOUT_MS) }
+        unsafe { overlapped_read_timed(self.handle, self.event, buf, READER_POLL_TIMEOUT_MS) }
     }
 }
 
@@ -537,6 +603,7 @@ impl Drop for WinHidReader {
         // own timeout before returning — see `overlapped_read_timed`), so there is nothing to
         // cancel here; a plain close is safe.
         unsafe {
+            CloseHandle(self.event);
             CloseHandle(self.handle);
         }
     }
@@ -565,7 +632,8 @@ impl OsWireMutex {
     /// (and it needs no privilege, unlike `Global\`).
     pub(super) fn for_path(path: &DevicePath) -> Option<OsWireMutex> {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for unit in path.to_wide_nul() {
+        let canonical = path.as_os_str().to_string_lossy().to_ascii_lowercase();
+        for unit in canonical.encode_utf16().chain(std::iter::once(0)) {
             for b in unit.to_le_bytes() {
                 h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
             }
@@ -573,19 +641,87 @@ impl OsWireMutex {
         Self::open_named(&format!("Local\\neuron-wire-{h:016x}"))
     }
 
-    /// Create or open the named mutex with an explicit NULL DACL so local Neuron processes with
-    /// different tokens can share the transport lock. A hostile process can delay this public
-    /// mutex, so acquisition is bounded to two seconds before falling back to the process lock.
+    /// Create or open the named mutex with an explicit DACL granting `MUTEX_ALL_ACCESS` only to
+    /// the current token's user SID, Built-in Administrators, and Local SYSTEM — allowing standard
+    /// and elevated Neuron processes for the same user to share the lock while blocking other users
+    /// from squatting on the mutex.
     pub(super) fn open_named(name: &str) -> Option<OsWireMutex> {
         unsafe {
+            let mut token: HANDLE = ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) == 0 || token.is_null() {
+                return None;
+            }
+            let mut needed: u32 = 0;
+            let _ = GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &raw mut needed);
+            if (needed as usize) < std::mem::size_of::<TOKEN_USER>() || needed > 4096 {
+                CloseHandle(token);
+                return None;
+            }
+            let mut token_buf = vec![0u64; (needed as usize).div_ceil(8)];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                token_buf.as_mut_ptr().cast::<c_void>(),
+                (token_buf.len() * 8) as u32,
+                &raw mut needed,
+            );
+            CloseHandle(token);
+            if ok == 0 {
+                return None;
+            }
+            let user_sid = (*token_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            if user_sid.is_null() || IsValidSid(user_sid) == 0 {
+                return None;
+            }
+
+            let mut admin_sid_buf = [0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(4)];
+            let mut admin_len = (admin_sid_buf.len() * 4) as u32;
+            let admin_sid = admin_sid_buf.as_mut_ptr().cast::<c_void>();
+            if CreateWellKnownSid(
+                WinBuiltinAdministratorsSid,
+                ptr::null_mut(),
+                admin_sid,
+                &raw mut admin_len,
+            ) == 0
+            {
+                return None;
+            }
+
+            let mut sys_sid_buf = [0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(4)];
+            let mut sys_len = (sys_sid_buf.len() * 4) as u32;
+            let sys_sid = sys_sid_buf.as_mut_ptr().cast::<c_void>();
+            if CreateWellKnownSid(
+                WinLocalSystemSid,
+                ptr::null_mut(),
+                sys_sid,
+                &raw mut sys_len,
+            ) == 0
+            {
+                return None;
+            }
+
+            let sids = [user_sid, admin_sid, sys_sid];
+            let ace_hdr = std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>();
+            let acl_bytes = std::mem::size_of::<ACL>()
+                + sids.len() * ace_hdr
+                + sids.iter().map(|&s| GetLengthSid(s) as usize).sum::<usize>();
+            let mut acl_buf = vec![0u32; acl_bytes.div_ceil(4)];
+            let pacl = acl_buf.as_mut_ptr().cast::<ACL>();
+            if InitializeAcl(pacl, (acl_buf.len() * 4) as u32, ACL_REVISION) == 0 {
+                return None;
+            }
+            for &sid in &sids {
+                if AddAccessAllowedAce(pacl, ACL_REVISION, MUTEX_ALL_ACCESS, sid) == 0 {
+                    return None;
+                }
+            }
+
             let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
             let psd = (&raw mut sd).cast::<c_void>();
             if InitializeSecurityDescriptor(psd, SECURITY_DESCRIPTOR_REVISION) == 0 {
                 return None;
             }
-            // present=TRUE + dacl=NULL is the documented "NULL DACL" (allow everyone) shape —
-            // distinct from "no DACL present", which would fall back to the default DACL.
-            if SetSecurityDescriptorDacl(psd, 1, ptr::null::<ACL>(), 0) == 0 {
+            if SetSecurityDescriptorDacl(psd, 1, pacl, 0) == 0 {
                 return None;
             }
             let sa = SECURITY_ATTRIBUTES {
@@ -673,14 +809,62 @@ impl Transport for WinHid {
     }
 
     fn set_feature(&self, buf: &[u8]) -> Result<()> {
+        if buf.is_empty() {
+            bail!("HidD_SetFeature called with empty buffer");
+        }
+        let target_len = if self.feature_len > buf.len() {
+            self.feature_len
+        } else {
+            buf.len()
+        };
+        let mut scratch = [0u8; 256];
+        let (ptr, len): (*const u8, usize) = if target_len == buf.len() {
+            (buf.as_ptr(), buf.len())
+        } else if target_len <= scratch.len() {
+            scratch[..buf.len()].copy_from_slice(buf);
+            (scratch.as_ptr(), target_len)
+        } else {
+            let mut heap = vec![0u8; target_len];
+            heap[..buf.len()].copy_from_slice(buf);
+            unsafe {
+                if HidD_SetFeature(self.handle, heap.as_ptr().cast::<c_void>(), heap.len() as u32) == 0 {
+                    let err = std::io::Error::last_os_error();
+                    bail!("HidD_SetFeature failed: {err}");
+                }
+            }
+            return Ok(());
+        };
         unsafe {
-            if HidD_SetFeature(self.handle, buf.as_ptr().cast::<c_void>(), buf.len() as u32) == 0 {
-                bail!("HidD_SetFeature failed");
+            if HidD_SetFeature(self.handle, ptr.cast::<c_void>(), len as u32) == 0 {
+                let err = std::io::Error::last_os_error();
+                bail!("HidD_SetFeature failed: {err}");
             }
         }
         Ok(())
     }
     fn get_feature(&self, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() {
+            bail!("HidD_GetFeature called with empty buffer");
+        }
+        if self.feature_len > buf.len() {
+            let mut stack_tmp = [0u8; 256];
+            let mut heap_tmp = Vec::new();
+            let tmp: &mut [u8] = if self.feature_len <= stack_tmp.len() {
+                &mut stack_tmp[..self.feature_len]
+            } else {
+                heap_tmp.resize(self.feature_len, 0);
+                &mut heap_tmp
+            };
+            tmp[0] = buf[0];
+            unsafe {
+                if HidD_GetFeature(self.handle, tmp.as_mut_ptr().cast::<c_void>(), tmp.len() as u32) == 0 {
+                    let err = std::io::Error::last_os_error();
+                    bail!("HidD_GetFeature failed: {err}");
+                }
+            }
+            buf.copy_from_slice(&tmp[..buf.len()]);
+            return Ok(buf.len());
+        }
         unsafe {
             if HidD_GetFeature(
                 self.handle,
@@ -688,14 +872,10 @@ impl Transport for WinHid {
                 buf.len() as u32,
             ) == 0
             {
-                bail!("HidD_GetFeature failed");
+                let err = std::io::Error::last_os_error();
+                bail!("HidD_GetFeature failed: {err}");
             }
         }
-        // HidD_GetFeature is all-or-nothing at this layer: the driver either transfers the whole
-        // report the collection declares (which is what `buf` is sized to) or fails. So a success
-        // means `buf.len()` bytes — the honest count for this API. A transport whose wire CAN
-        // deliver a partial frame (the phantom, a future backend) reports its real count, and the
-        // dialects reject anything short of a full frame.
         Ok(buf.len())
     }
 
@@ -709,14 +889,26 @@ impl Transport for WinHid {
         // Windows queues input reports per open handle, from the moment it opens. Open the reply
         // handle before the request goes out, or a fast reply lands before it exists and is lost.
         // Without it a request has no reply path, so a failure is returned before anything is written.
-        if !self.read_preopened.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            if let Err(e) = self.read_handle() {
+        if self.input_len > 0 && !self.read_preopened.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            if let Err(e) = self.ensure_read_handle() {
                 self.read_preopened.store(false, std::sync::atomic::Ordering::Relaxed);
                 return Err(e);
             }
         }
-        let mut scratch = Vec::new();
-        let wire = pad_output_report(buf, self.output_len, &mut scratch)?;
+        let mut stack_scratch = [0u8; 256];
+        let mut heap_scratch = Vec::new();
+        let wire: &[u8] = if self.output_len > 0
+            && buf.len() < self.output_len
+            && self.output_len <= stack_scratch.len()
+        {
+            if buf.is_empty() {
+                bail!("output report cannot be empty");
+            }
+            stack_scratch[..buf.len()].copy_from_slice(buf);
+            &stack_scratch[..self.output_len]
+        } else {
+            pad_output_report(buf, self.output_len, &mut heap_scratch)?
+        };
         unsafe {
             let mut written: u32 = 0;
             if WriteFile(
@@ -743,11 +935,15 @@ impl Transport for WinHid {
         // GENERIC_READ + FILE_FLAG_OVERLAPPED and enforce the timeout with WaitForSingleObject +
         // CancelIo. Opened lazily on first use (many devices never speak the output/input surface)
         // and cached in `read_handle`. Contained here — the proven feature-report path never sees it.
-        let rh = self.read_handle()?;
+        let _ = self.ensure_read_handle()?;
+        let guard = self.read_handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((rh, ev)) = *guard else {
+            bail!("overlapped read handle unavailable");
+        };
         // `read_input`'s contract (unlike `InputReader::read`) is request/reply: "did the reply
         // arrive in the window" — a timeout here IS the caller's answer, not a spurious wakeup to
         // loop past. So the shared helper's `Ok(None)` is turned back into an honest error.
-        match unsafe { overlapped_read_timed(rh, buf, timeout_ms) }? {
+        match unsafe { overlapped_read_timed(rh, ev, buf, timeout_ms) }? {
             Some(n) => Ok(n),
             None => bail!("read_input timed out after {timeout_ms} ms"),
         }
@@ -792,6 +988,9 @@ unsafe fn place_feature_fields(pp: isize) -> Result<super::FeatureLayout> {
     }
     let len = usize::from(caps.FeatureReportByteLength);
     let mut n = caps.NumberFeatureValueCaps;
+    if len == 0 {
+        return Ok(super::FeatureLayout::default());
+    }
     let mut values: Vec<HIDP_VALUE_CAPS> = vec![std::mem::zeroed(); usize::from(n)];
     if n > 0 && (HidP_GetValueCaps(HidP_Feature, values.as_mut_ptr(), &raw mut n, pp) != HIDP_OK || n as usize > values.len()) {
         bail!("HidP_GetValueCaps failed");
@@ -830,13 +1029,13 @@ unsafe fn place_feature_fields(pp: isize) -> Result<super::FeatureLayout> {
                 let mut d = HIDP_DATA { DataIndex: data_index, Reserved: 0, Anonymous: std::mem::zeroed() };
                 d.Anonymous.RawValue = if ones { mask } else { 0 };
                 let mut count = 1u32;
-                HidP_SetData(HidP_Feature, &raw mut d, &raw mut count, pp, buf.as_ptr(), len as u32) == HIDP_OK && count == 1
+                HidP_SetData(HidP_Feature, &raw mut d, &raw mut count, pp, buf.as_mut_ptr().cast_const(), len as u32) == HIDP_OK && count == 1
             })
         };
         if v.IsRange != 0 {
             let r = v.Anonymous.Range;
             for k in 0..=r.DataIndexMax.saturating_sub(r.DataIndexMin) {
-                let (bit, bits) = place(r.DataIndexMin + k).ok_or_else(|| anyhow::anyhow!("Windows would not place a field of report {id}"))?;
+                let (bit, bits) = place(r.DataIndexMin.saturating_add(k)).ok_or_else(|| anyhow::anyhow!("Windows would not place a field of report {id}"))?;
                 anyhow::ensure!(bits == size, "report {id}: a {size}-bit field spans {bits} bits");
                 let usage = r.UsageMin.saturating_add(k).min(r.UsageMax);
                 layout.fields.push(super::FeatureField { report_id: id, link, usage: (v.UsagePage, usage), bit, bits: size as u16 });
@@ -850,9 +1049,11 @@ unsafe fn place_feature_fields(pp: isize) -> Result<super::FeatureLayout> {
             let u = v.Anonymous.NotRange;
             let count = u32::from(v.ReportCount);
             let bytes = (size * count).div_ceil(8) as usize;
+            let bytes_u16 = u16::try_from(bytes)
+                .map_err(|_| anyhow::anyhow!("report {id}: array byte length {bytes} exceeds u16"))?;
             let (bit, bits) = span(id, &|buf, ones| {
                 let value = vec![if ones { 0xFF } else { 0 }; bytes];
-                HidP_SetUsageValueArray(HidP_Feature, v.UsagePage, v.LinkCollection, u.Usage, value.as_ptr(), bytes as u16, pp, buf.as_mut_ptr(), len as u32) == HIDP_OK
+                HidP_SetUsageValueArray(HidP_Feature, v.UsagePage, v.LinkCollection, u.Usage, value.as_ptr(), bytes_u16, pp, buf.as_mut_ptr(), len as u32) == HIDP_OK
             })
             .ok_or_else(|| anyhow::anyhow!("Windows would not place an array of report {id}"))?;
             anyhow::ensure!(bits == size * count, "report {id}: a {count}x{size}-bit array spans {bits} bits");
@@ -864,6 +1065,522 @@ unsafe fn place_feature_fields(pp: isize) -> Result<super::FeatureLayout> {
     }
     layout.fields.sort_by_key(|f| (f.report_id, f.bit));
     Ok(layout)
+}
+
+/// Synthesize a full [`super::hid_schema::CompiledReportMap`] from a live Windows
+/// `PHIDP_PREPARSED_DATA` block across `HidP_Input`, `HidP_Output`, and `HidP_Feature`
+/// (value caps, variable button caps, and link collection nodes).
+///
+/// # Safety
+/// `pp` must be a live preparsed-data block from `HidD_GetPreparsedData`.
+unsafe fn probe_report_map(
+    pp: isize,
+    caps: &HIDP_CAPS,
+) -> Option<super::hid_schema::CompiledReportMap> {
+    use super::hid_schema::{
+        decode_unit_exponent, CompiledReportMap, PreparsedField, PreparsedLinkNode, ReportKind,
+    };
+    use windows_sys::Win32::Devices::HumanInterfaceDevice::{
+        HidP_Feature, HidP_GetLinkCollectionNodes, HidP_InitializeReportForID, HidP_SetData,
+        HidP_SetUsageValueArray, HIDP_DATA, HIDP_LINK_COLLECTION_NODE,
+    };
+
+    const MAX_SLOTS_PER_CAP: u16 = 256;
+
+    let mut link_nodes = Vec::new();
+    let mut link_count = u32::from(caps.NumberLinkCollectionNodes);
+    if link_count > 0 && link_count <= 512 {
+        let mut raw_links: Vec<HIDP_LINK_COLLECTION_NODE> =
+            vec![std::mem::zeroed(); link_count as usize];
+        if HidP_GetLinkCollectionNodes(raw_links.as_mut_ptr(), &raw mut link_count, pp) == HIDP_OK
+            && (link_count as usize) <= raw_links.len()
+        {
+            raw_links.truncate(link_count as usize);
+            for node in raw_links {
+                let usage_page = node.LinkUsagePage;
+                let usage = node.LinkUsage;
+                let parent = node.Parent;
+                let bf = node._bitfield;
+                link_nodes.push(PreparsedLinkNode {
+                    usage_page,
+                    usage,
+                    parent,
+                    collection_type: (bf & 0xFF) as u8,
+                    is_alias: (bf & 0x100) != 0,
+                });
+            }
+        }
+    }
+
+    let mut fields: Vec<PreparsedField> = Vec::new();
+    let specs = [
+        (
+            HidP_Input,
+            ReportKind::Input,
+            usize::from(caps.InputReportByteLength),
+            caps.NumberInputButtonCaps,
+            caps.NumberInputValueCaps,
+        ),
+        (
+            HidP_Output,
+            ReportKind::Output,
+            usize::from(caps.OutputReportByteLength),
+            caps.NumberOutputButtonCaps,
+            caps.NumberOutputValueCaps,
+        ),
+        (
+            HidP_Feature,
+            ReportKind::Feature,
+            usize::from(caps.FeatureReportByteLength),
+            caps.NumberFeatureButtonCaps,
+            caps.NumberFeatureValueCaps,
+        ),
+    ];
+
+    for (report_type, kind, byte_len, num_buttons, num_values) in specs {
+        if byte_len <= 1 || byte_len > 4096 {
+            continue;
+        }
+        let span = |id: u8, write: &dyn Fn(&mut [u8], bool) -> bool| -> Option<(u32, u32)> {
+            let mut pair = [vec![0u8; byte_len], vec![0u8; byte_len]];
+            for (buf, ones) in pair.iter_mut().zip([false, true]) {
+                if HidP_InitializeReportForID(
+                    report_type,
+                    id,
+                    pp,
+                    buf.as_mut_ptr(),
+                    byte_len as u32,
+                ) != HIDP_OK
+                {
+                    buf.fill(0);
+                    buf[0] = id;
+                }
+                if !write(buf, ones) {
+                    return None;
+                }
+            }
+            let differs = |bit: usize| {
+                (pair[0][1 + bit / 8] ^ pair[1][1 + bit / 8]) & (1 << (bit % 8)) != 0
+            };
+            let bits = (byte_len - 1) * 8;
+            let first = (0..bits).find(|&b| differs(b))?;
+            let last = (0..bits).rev().find(|&b| differs(b))?;
+            Some((first as u32, (last - first + 1) as u32))
+        };
+
+        if num_buttons > 0 {
+            let mut n = num_buttons;
+            let mut bcs: Vec<HIDP_BUTTON_CAPS> = vec![std::mem::zeroed(); usize::from(n)];
+            if HidP_GetButtonCaps(report_type, bcs.as_mut_ptr(), &raw mut n, pp) == HIDP_OK
+                && usize::from(n) <= bcs.len()
+            {
+                bcs.truncate(usize::from(n));
+                for b in bcs.iter().filter(|b| b.IsAlias == 0 && (b.BitField & 0x02) != 0) {
+                    let id = b.ReportID;
+                    let place_btn = |data_index: u16| -> Option<u32> {
+                        let (bit, width) = span(id, &|buf, ones| {
+                            // Windows HidP_SetData rejects On = 0 with HIDP_STATUS_BUTTON_NOT_PRESSED
+                            // (0xC011000F); keep the initialized baseline buffer for the released pass.
+                            if !ones {
+                                return true;
+                            }
+                            let mut d = HIDP_DATA {
+                                DataIndex: data_index,
+                                Reserved: 0,
+                                Anonymous: std::mem::zeroed(),
+                            };
+                            d.Anonymous.On = 1;
+                            let mut count = 1u32;
+                            HidP_SetData(
+                                report_type,
+                                &raw mut d,
+                                &raw mut count,
+                                pp,
+                                buf.as_mut_ptr().cast_const(),
+                                byte_len as u32,
+                            ) == HIDP_OK
+                                && count == 1
+                        })?;
+                        (width == 1).then_some(bit)
+                    };
+                    if b.IsRange != 0 {
+                        let r = b.Anonymous.Range;
+                        let span_n = r
+                            .DataIndexMax
+                            .saturating_sub(r.DataIndexMin)
+                            .min(MAX_SLOTS_PER_CAP);
+                        for k in 0..=span_n {
+                            if let Some(bit_offset) = place_btn(r.DataIndexMin.saturating_add(k)) {
+                                let usage = r.UsageMin.saturating_add(k).min(r.UsageMax);
+                                fields.push(PreparsedField {
+                                    kind,
+                                    report_id: id,
+                                    usage_page: b.UsagePage,
+                                    usage,
+                                    bit_offset,
+                                    bit_size: 1,
+                                    logical_min: 0,
+                                    logical_max: 1,
+                                    physical_min: 0,
+                                    physical_max: 0,
+                                    unit_exponent: 0,
+                                    unit: 0,
+                                    bit_field: b.BitField,
+                                    link_collection: b.LinkCollection,
+                                });
+                            }
+                        }
+                    } else {
+                        let u = b.Anonymous.NotRange;
+                        if let Some(bit_offset) = place_btn(u.DataIndex) {
+                            fields.push(PreparsedField {
+                                kind,
+                                report_id: id,
+                                usage_page: b.UsagePage,
+                                usage: u.Usage,
+                                bit_offset,
+                                bit_size: 1,
+                                logical_min: 0,
+                                logical_max: 1,
+                                physical_min: 0,
+                                physical_max: 0,
+                                unit_exponent: 0,
+                                unit: 0,
+                                bit_field: b.BitField,
+                                link_collection: b.LinkCollection,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if num_values > 0 {
+            let mut n = num_values;
+            let mut vcs: Vec<HIDP_VALUE_CAPS> = vec![std::mem::zeroed(); usize::from(n)];
+            if HidP_GetValueCaps(report_type, vcs.as_mut_ptr(), &raw mut n, pp) == HIDP_OK
+                && usize::from(n) <= vcs.len()
+            {
+                vcs.truncate(usize::from(n));
+                for v in vcs.iter().filter(|v| v.IsAlias == 0) {
+                    let size = u32::from(v.BitSize);
+                    if !(1..=32).contains(&size) {
+                        continue;
+                    }
+                    let id = v.ReportID;
+                    let mask = if size == 32 { u32::MAX } else { (1u32 << size) - 1 };
+                    let unit_exponent = decode_unit_exponent(v.UnitsExp);
+                    let logical_min = i64::from(v.LogicalMin);
+                    let logical_max = if v.LogicalMin >= 0 && v.LogicalMax < 0 {
+                        i64::from(v.LogicalMax as u32)
+                    } else {
+                        i64::from(v.LogicalMax)
+                    };
+                    let physical_min = i64::from(v.PhysicalMin);
+                    let physical_max = if v.PhysicalMin >= 0 && v.PhysicalMax < 0 {
+                        i64::from(v.PhysicalMax as u32)
+                    } else {
+                        i64::from(v.PhysicalMax)
+                    };
+                    let place_val = |data_index: u16| -> Option<u32> {
+                        let (bit, width) = span(id, &|buf, ones| {
+                            let mut d = HIDP_DATA {
+                                DataIndex: data_index,
+                                Reserved: 0,
+                                Anonymous: std::mem::zeroed(),
+                            };
+                            d.Anonymous.RawValue = if ones { mask } else { 0 };
+                            let mut count = 1u32;
+                            HidP_SetData(
+                                report_type,
+                                &raw mut d,
+                                &raw mut count,
+                                pp,
+                                buf.as_mut_ptr().cast_const(),
+                                byte_len as u32,
+                            ) == HIDP_OK
+                                && count == 1
+                        })?;
+                        (width == size).then_some(bit)
+                    };
+
+                    if v.IsRange != 0 {
+                        let r = v.Anonymous.Range;
+                        let span_n = r
+                            .DataIndexMax
+                            .saturating_sub(r.DataIndexMin)
+                            .min(MAX_SLOTS_PER_CAP);
+                        for k in 0..=span_n {
+                            if let Some(bit_offset) = place_val(r.DataIndexMin.saturating_add(k)) {
+                                let usage = r.UsageMin.saturating_add(k).min(r.UsageMax);
+                                fields.push(PreparsedField {
+                                    kind,
+                                    report_id: id,
+                                    usage_page: v.UsagePage,
+                                    usage,
+                                    bit_offset,
+                                    bit_size: size as u8,
+                                    logical_min,
+                                    logical_max,
+                                    physical_min,
+                                    physical_max,
+                                    unit_exponent,
+                                    unit: v.Units,
+                                    bit_field: v.BitField,
+                                    link_collection: v.LinkCollection,
+                                });
+                            }
+                        }
+                    } else if v.ReportCount <= 1 {
+                        let u = v.Anonymous.NotRange;
+                        if let Some(bit_offset) = place_val(u.DataIndex) {
+                            fields.push(PreparsedField {
+                                kind,
+                                report_id: id,
+                                usage_page: v.UsagePage,
+                                usage: u.Usage,
+                                bit_offset,
+                                bit_size: size as u8,
+                                logical_min,
+                                logical_max,
+                                physical_min,
+                                physical_max,
+                                unit_exponent,
+                                unit: v.Units,
+                                bit_field: v.BitField,
+                                link_collection: v.LinkCollection,
+                            });
+                        }
+                    } else {
+                        let u = v.Anonymous.NotRange;
+                        let count = u32::from(v.ReportCount.min(MAX_SLOTS_PER_CAP));
+                        let bytes = (size * count).div_ceil(8) as usize;
+                        let Ok(bytes_u16) = u16::try_from(bytes) else {
+                            continue;
+                        };
+                        if let Some((bit, width)) = span(id, &|buf, ones| {
+                            let value = vec![if ones { 0xFF } else { 0 }; bytes];
+                            HidP_SetUsageValueArray(
+                                report_type,
+                                v.UsagePage,
+                                v.LinkCollection,
+                                u.Usage,
+                                value.as_ptr(),
+                                bytes_u16,
+                                pp,
+                                buf.as_mut_ptr(),
+                                byte_len as u32,
+                            ) == HIDP_OK
+                        }) {
+                            if width == size * count {
+                                for k in 0..count {
+                                    fields.push(PreparsedField {
+                                        kind,
+                                        report_id: id,
+                                        usage_page: v.UsagePage,
+                                        usage: u.Usage,
+                                        bit_offset: bit + k * size,
+                                        bit_size: size as u8,
+                                        logical_min,
+                                        logical_max,
+                                        physical_min,
+                                        physical_max,
+                                        unit_exponent,
+                                        unit: v.Units,
+                                        bit_field: v.BitField,
+                                        link_collection: v.LinkCollection,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if fields.is_empty() {
+        None
+    } else {
+        Some(CompiledReportMap::from_preparsed_records(&link_nodes, &fields))
+    }
+}
+
+struct DevInfoSet(HDEVINFO);
+impl Drop for DevInfoSet {
+    fn drop(&mut self) {
+        if self.0 != -1 {
+            // SAFETY: self.0 is a valid HDEVINFO returned by SetupDiGetClassDevsW and owned uniquely by DevInfoSet.
+            unsafe {
+                SetupDiDestroyDeviceInfoList(self.0);
+            }
+        }
+    }
+}
+
+/// # Safety
+/// `h` must be a valid open HID device `HANDLE`.
+unsafe fn query_serial(h: HANDLE) -> Option<String> {
+    let mut buf = [0u16; 127];
+    // HidD_GetSerialNumberString takes byte length, not u16 element count.
+    if HidD_GetSerialNumberString(
+        h,
+        buf.as_mut_ptr().cast::<c_void>(),
+        (buf.len() * std::mem::size_of::<u16>()) as u32,
+    ) == 0
+    {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Enumerate live Windows HID interfaces enriched with `HidD_GetSerialNumberString`,
+/// `DEVPKEY_Device_ContainerId` (filtering `NULL_GUID`), Bluetooth HOGP/Classic classification
+/// (`BTHLEDEVICE` / `BTHENUM` / HIDS UUID `00001812-...`), `HIDP_CAPS` report lengths, and
+/// synthesized `CompiledReportMap` + `HidP_*` metadata for direct consumption by
+/// [`crate::router::UniversalDeviceRouter`].
+pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
+    use crate::ble_hid::{extract_windows_bt_mac, is_windows_bluetooth_hid_path, TransportLink, TransportLinkKind};
+    use crate::router::CandidateEndpoint;
+
+    let mut out = Vec::new();
+    unsafe {
+        let mut guid: GUID = std::mem::zeroed();
+        HidD_GetHidGuid(&raw mut guid);
+        let raw_set = SetupDiGetClassDevsW(
+            &raw const guid,
+            ptr::null(),
+            ptr::null_mut(),
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        );
+        if raw_set == -1 {
+            bail!("SetupDiGetClassDevs failed");
+        }
+        let set = DevInfoSet(raw_set);
+
+        let mut idx = 0u32;
+        loop {
+            let mut ifa: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
+            ifa.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+            if SetupDiEnumDeviceInterfaces(set.0, ptr::null_mut(), &raw const guid, idx, &raw mut ifa)
+                == 0
+            {
+                break;
+            }
+            idx += 1;
+
+            let mut node: SP_DEVINFO_DATA = std::mem::zeroed();
+            node.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
+            let mut req = 0u32;
+            SetupDiGetDeviceInterfaceDetailW(
+                set.0,
+                &raw const ifa,
+                ptr::null_mut(),
+                0,
+                &raw mut req,
+                &raw mut node,
+            );
+            if (req as usize) < std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() {
+                continue;
+            }
+            let mut buf = vec![0u32; (req as usize).div_ceil(std::mem::size_of::<u32>())];
+            let detail = buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+            // SAFETY: `buf` is u32-aligned (>= align_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>())
+            // and at least `size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>()` bytes long.
+            (*detail).cbSize = if cfg!(target_pointer_width = "64") { 8 } else { 6 };
+            if SetupDiGetDeviceInterfaceDetailW(
+                set.0,
+                &raw const ifa,
+                detail,
+                req,
+                &raw mut req,
+                &raw mut node,
+            ) == 0
+            {
+                continue;
+            }
+
+            let path_ptr = ptr::addr_of!((*detail).DevicePath).cast::<u16>();
+            let header_bytes = (path_ptr as usize).saturating_sub(detail as usize);
+            let max_units = (req as usize).saturating_sub(header_bytes) / std::mem::size_of::<u16>();
+            let path = wide_from_ptr(path_ptr, max_units);
+            let Some(QueriedHidDevice {
+                info,
+                serial,
+                hid_meta,
+                report_map,
+            }) = query_with_serial_meta_and_map(&path, true)
+            else {
+                continue;
+            };
+
+            let path_str = info.path.as_os_str().to_string_lossy().into_owned();
+            let instance_id = (node.DevInst != 0)
+                .then(|| super::research::windows::string_property(set.0, &node, &DEVPKEY_Device_InstanceId))
+                .flatten();
+            let container_id = (node.DevInst != 0)
+                .then(|| {
+                    super::research::windows::property(
+                        set.0,
+                        &node,
+                        &DEVPKEY_Device_ContainerId,
+                        DEVPROP_TYPE_GUID,
+                    )
+                    .and_then(|bytes| super::research::windows::format_non_null_guid(&bytes))
+                })
+                .flatten();
+
+            let is_bt = is_windows_bluetooth_hid_path(&path_str)
+                || instance_id
+                    .as_deref()
+                    .is_some_and(is_windows_bluetooth_hid_path);
+            let kind = match crate::registry::builtin_link_mode(info.vid, info.pid) {
+                Some("bluetooth") => TransportLinkKind::Bluetooth,
+                Some("dongle") => TransportLinkKind::ProprietaryDongle,
+                Some("wired") => TransportLinkKind::WiredUsb,
+                _ if is_bt => TransportLinkKind::Bluetooth,
+                _ if crate::ble_hid::is_known_wireless_dongle(info.vid, info.pid) => {
+                    TransportLinkKind::ProprietaryDongle
+                }
+                _ => TransportLinkKind::WiredUsb,
+            };
+            let bt_mac = if is_bt {
+                instance_id
+                    .as_deref()
+                    .and_then(extract_windows_bt_mac)
+                    .or_else(|| extract_windows_bt_mac(&path_str))
+            } else {
+                None
+            };
+            let os_unit_key = container_id
+                .map(|id| format!("win-container:{id}"))
+                .unwrap_or(path_str);
+
+            out.push(CandidateEndpoint {
+                link: TransportLink {
+                    kind,
+                    os_unit_key,
+                    vid: info.vid,
+                    pid: info.pid,
+                    serial,
+                    bt_mac,
+                    pnp_id: None,
+                    os_battery: None,
+                },
+                name: (!info.product.is_empty()).then_some(info.product),
+                report_map: report_map.map(std::sync::Arc::new),
+                hid_meta: hid_meta.map(std::sync::Arc::new),
+                usage_page: info.usage_page,
+                usage: info.usage,
+                input_len: info.input_len,
+                output_len: info.output_len,
+                feature_len: info.feature_len,
+            });
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

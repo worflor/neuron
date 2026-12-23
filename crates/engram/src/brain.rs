@@ -536,7 +536,7 @@ impl Brain {
         let mut nn_dists: Vec<f64> = min_sq.into_iter().map(|sq| (sq / p as f64).sqrt()).collect();
 
         nn_dists.sort_by(f64::total_cmp);
-        let typical_gap = if nn_dists.len() % 2 == 0 {
+        let typical_gap = if nn_dists.len().is_multiple_of(2) {
             f64::midpoint(nn_dists[nn_dists.len() / 2 - 1], nn_dists[nn_dists.len() / 2])
         } else {
             nn_dists[nn_dists.len() / 2]

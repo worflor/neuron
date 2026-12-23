@@ -74,6 +74,67 @@ use anyhow::{bail, Result};
 /// Logitech's USB vendor id.
 pub const HIDPP_VID: u16 = 0x046D;
 
+/// Logitech Logi Dock USB PID (`0x046D:0x0ACC`, HID Telephony + Vendor `0xFFA0`/`0xFFA1`).
+pub const LOGI_DOCK_PID: u16 = 0x0ACC;
+
+/// Logi Bolt (`0x046D:0xC548`) HID++ 1.0 receiver registers.
+pub const REG_BOLT_UNIQUE_ID: u8 = 0xFB;
+pub const REG_PAIRING_INFO: u8 = 0xB5;
+pub const SUB_BOLT_PAIRING_INFO_BASE: u8 = 0x50;
+pub const SUB_BOLT_DEVICE_NAME_BASE: u8 = 0x60;
+pub const REG_BOLT_DISCOVERY: u8 = 0xC0;
+pub const REG_BOLT_PAIRING: u8 = 0xC1;
+pub const NOTIF_DEVICE_CONNECTION: u8 = 0x41;
+
+/// Logi Bolt `0x41` connection-notification device kind nibble (differs from Unifying on `0x07..=0x09`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoltDeviceKind {
+    Unknown,
+    Keyboard,
+    Mouse,
+    Numpad,
+    Presenter,
+    Remote,
+    Trackball,
+    Touchpad,
+}
+
+impl BoltDeviceKind {
+    #[must_use]
+    pub const fn from_bolt_nibble(nibble: u8) -> Self {
+        match nibble & 0x0F {
+            0x01 => Self::Keyboard,
+            0x02 => Self::Mouse,
+            0x03 => Self::Numpad,
+            0x04 => Self::Presenter,
+            0x07 => Self::Remote,
+            0x08 => Self::Trackball,
+            0x09 => Self::Touchpad,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Extract little-endian wireless PID (WPID) from a Logi Bolt `0xB5 / 0x5N` long-register reply.
+#[must_use]
+pub const fn parse_bolt_pairing_wpid_le(params: &[u8]) -> Option<u16> {
+    if params.len() < 4 {
+        return None;
+    }
+    Some(u16::from_le_bytes([params[2], params[3]]))
+}
+
+/// Returns `true` if `report` is a Logi Dock (`0x0ACC`) 30-second keepalive ping
+/// (`04 02 01 02`) rather than a real video-button press (`04 02 01 01` / `00`).
+#[must_use]
+pub const fn is_logi_dock_keepalive(report: &[u8]) -> bool {
+    report.len() >= 4
+        && report[0] == 0x04
+        && report[1] == 0x02
+        && report[2] == 0x01
+        && report[3] == 0x02
+}
+
 /// Known Logitech USB RECEIVER product ids (Unifying / Bolt / Nano / Lightspeed / EX100 families).
 /// The receiver itself at [`DEVICE_INDEX`] `0xFF` speaks HID++ 1.0 registers; the devices paired to it
 /// answer the 2.0 feature protocol on pairing slots `1..=6` ([`PAIRING_SLOTS`]), so a receiver is
@@ -91,7 +152,7 @@ const RECEIVER_PIDS: &[u16] = &[
 ];
 
 /// Is `pid` one of the [`RECEIVER_PIDS`]?
-fn is_receiver_pid(pid: u16) -> bool {
+pub fn is_receiver_pid(pid: u16) -> bool {
     RECEIVER_PIDS.contains(&pid)
 }
 
@@ -318,8 +379,8 @@ fn await_reply(t: &dyn Transport, index: u8, feature_idx: u8, fn_id: u8) -> Answ
         .filter(|&l| (LONG_LEN..=MAX_HIDPP_RX_LEN).contains(&l))
         .or_else(|| (max_len > LONG_LEN && max_len <= MAX_HIDPP_RX_LEN).then_some(max_len));
     let mut silent = 0;
-    let mut buf = [0u8; MAX_HIDPP_RX_LEN];
-    let buf = &mut buf[..rx_len];
+    let mut raw_buf = [0u8; MAX_HIDPP_RX_LEN];
+    let buf = &mut raw_buf[..rx_len];
     while silent < MAX_SILENT_WINDOWS {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
@@ -520,7 +581,7 @@ impl Dialect for HidppDialect {
         } else {
             info.input_len == SHORT_LEN
                 || info.input_len == LONG_LEN as u16
-                || info.input_len == VERY_LONG_LEN as u16
+                || (VERY_LONG_LEN as u16..=MAX_HIDPP_RX_LEN as u16).contains(&info.input_len)
         };
         info.vid == HIDPP_VID
             && !is_webcam_pid(info.pid)
@@ -705,7 +766,7 @@ impl Dialect for HidppDialect {
                     if charging_error {
                         bail!("HID++ battery charging error flags {flags:#04x} for feature {feature_idx:#06x}");
                     }
-                    if !((3300..=4500).contains(&mv)
+                    if !((2500..=4500).contains(&mv)
                         || (mv > 0 && ((full && mv >= 3000) || (critical && mv >= 2500))))
                     {
                         bail!("HID++ battery voltage {mv} mV out of range for feature {feature_idx:#06x}");
@@ -996,12 +1057,16 @@ fn key_id_cell(id: u16) -> Option<(u8, u8)> {
 /// Each 0x8070 zone's index of the fixed-colour effect, or `None` for a zone without one.
 /// Each 0x8070 zone's effect ids, by index, and the device's extended capabilities.
 fn zone_effects(t: &dyn Transport, index: u8, feature: u8) -> Option<(Vec<Vec<u16>>, u16)> {
+    const MAX_8070_ZONES: u8 = 64;
+    const MAX_8070_EFFECTS_PER_ZONE: u8 = 64;
     let info = call(t, index, feature, FN_8070_GET_INFO, &[]).ok()?;
-    let zones = info[4];
+    let zones = info[4].min(MAX_8070_ZONES);
     let ext = be16(info[7], info[8]);
-    let mut effects = Vec::new();
+    let mut effects = Vec::with_capacity(usize::from(zones));
     for zone in 0..zones {
-        let count = call(t, index, feature, FN_8070_GET_ZONE_INFO, &[zone]).map_or(0, |r| r[7]);
+        let count = call(t, index, feature, FN_8070_GET_ZONE_INFO, &[zone])
+            .map_or(0, |r| r[7])
+            .min(MAX_8070_EFFECTS_PER_ZONE);
         let ids = (0..count)
             .map_while(|i| call(t, index, feature, FN_8070_GET_EFFECT_INFO, &[zone, i]).ok().map(|r| be16(r[6], r[7])))
             .collect();
@@ -1082,7 +1147,10 @@ enum Held {
 pub(crate) struct ColourLink {
     index: u8,
     held: Held,
-    sent: std::collections::HashMap<u16, crate::lighting::Rgb>,
+    /// Direct 1-cycle cache for key/zone IDs `0..=255` (eliminates SipHash per LED per frame).
+    sent: [Option<crate::lighting::Rgb>; 256],
+    /// Reusable per-frame delta scratch buffer (zero heap allocation after first frame).
+    changed_scratch: Vec<(u16, crate::lighting::Rgb)>,
     onboard: Option<(u8, u8)>,
     verified: bool,
     /// The first frame after a claim goes out twice: a device may drop it while it leaves onboard
@@ -1153,7 +1221,7 @@ pub(crate) fn take_lighting(t: &dyn Transport, def: &crate::registry::DeviceDef)
     }
     // only per-key frames are reported dropped after a claim
     let replayed = matches!(held, Held::Zones { .. });
-    Ok(ColourLink { index, held, sent: std::collections::HashMap::new(), onboard, verified: false, replayed })
+    Ok(ColourLink { index, held, sent: [None; 256], changed_scratch: Vec::new(), onboard, verified: false, replayed })
 }
 
 impl ColourLink {
@@ -1161,22 +1229,32 @@ impl ColourLink {
     /// frames commit with frameEnd; a zone's first colour is read back where the device can.
     pub(crate) fn paint(&mut self, t: &dyn Transport, colours: &[(u16, crate::lighting::Rgb)]) -> crate::dialect::Sent {
         use crate::dialect::Sent;
-        let changed: Vec<(u16, crate::lighting::Rgb)> =
-            colours.iter().copied().filter(|(id, c)| self.sent.get(id) != Some(c)).collect();
-        if changed.is_empty() {
+        self.changed_scratch.clear();
+        for &(id, c) in colours {
+            let cached = self.sent.get(usize::from(id)).copied().flatten();
+            if cached != Some(c) {
+                self.changed_scratch.push((id, c));
+            }
+        }
+        if self.changed_scratch.is_empty() {
             return Sent::Taken;
         }
         let verdict = match &self.held {
             Held::PerKey { keys, .. } => {
                 let keys = *keys;
                 let mut verdict = Sent::Taken;
-                for chunk in changed.chunks(KEYS_PER_REPORT) {
+                for chunk in self.changed_scratch.chunks(KEYS_PER_REPORT) {
                     // a short report repeats its last key, so no slot reads as key 0
                     let last = chunk[chunk.len() - 1];
-                    let params: Vec<u8> = (0..KEYS_PER_REPORT)
-                        .map(|i| chunk.get(i).copied().unwrap_or(last))
-                        .flat_map(|(id, c)| [id as u8, c.r, c.g, c.b])
-                        .collect();
+                    let mut params = [0u8; KEYS_PER_REPORT * 4];
+                    for i in 0..KEYS_PER_REPORT {
+                        let (id, c) = chunk.get(i).copied().unwrap_or(last);
+                        let off = i * 4;
+                        params[off] = id as u8;
+                        params[off + 1] = c.r;
+                        params[off + 2] = c.g;
+                        params[off + 3] = c.b;
+                    }
                     verdict = worst(verdict, sent_of(call(t, self.index, keys, FN_8081_SET_INDIVIDUAL, &params)));
                     if verdict == Sent::Lost {
                         break;
@@ -1190,7 +1268,7 @@ impl ColourLink {
             Held::Zones { feature, effects, readback, .. } => {
                 let (feature, readback) = (*feature, *readback);
                 let mut verdict = Sent::Taken;
-                for &(zone, c) in &changed {
+                for &(zone, c) in &self.changed_scratch {
                     let Some(effect) = effects.get(usize::from(zone)).and_then(|ids| fixed_index(ids)) else { continue };
                     let mut params = [0u8; 13];
                     params[0] = zone as u8;
@@ -1210,14 +1288,18 @@ impl ColourLink {
             }
         };
         if verdict != Sent::Taken {
-            self.sent.clear();
+            self.sent.fill(None);
             return verdict;
         }
         if !self.replayed {
             self.replayed = true;
             return self.paint(t, colours);
         }
-        self.sent.extend(changed);
+        for &(id, c) in &self.changed_scratch {
+            if let Some(slot) = self.sent.get_mut(usize::from(id)) {
+                *slot = Some(c);
+            }
+        }
         verdict
     }
 
@@ -1274,6 +1356,1090 @@ fn worst(a: crate::dialect::Sent, b: crate::dialect::Sent) -> crate::dialect::Se
         (Sent::Lost, _) | (_, Sent::Lost) => Sent::Lost,
         (Sent::Unconfirmed, _) | (_, Sent::Unconfirmed) => Sent::Unconfirmed,
         _ => Sent::Taken,
+    }
+}
+
+
+// ── Universal HID++ 2.0 Dynamic Feature Discovery & Typed Capability Facets ───────────────────
+
+/// IFeatureSet (0x0001): enumerates every HID++ 2.0 feature on a device dynamically with zero
+/// hardcoded PID tables (Solaar `hidpp20.py` / Logitech cpg-docs `0x0001-IFeatureSet.rst`).
+pub const FEATURE_SET: u16 = 0x0001;
+pub const FEATURE_REPORT_RATE: u16 = 0x8060;
+pub const FEATURE_SMARTSHIFT: u16 = 0x2110;
+pub const FEATURE_SMARTSHIFT_ENHANCED: u16 = 0x2111;
+pub const FEATURE_REPROG_CONTROLS_V4: u16 = 0x1B04;
+pub const FEATURE_PERSISTENT_REMAP: u16 = 0x1C00;
+pub const FEATURE_SUPERSTRIKE_TUNING: u16 = 0x1B0C;
+pub const FEATURE_WIRELESS_STATUS: u16 = 0x1D4B;
+pub const FEATURE_CHANGE_HOST: u16 = 0x1814;
+pub const FEATURE_HOSTS_INFO: u16 = 0x1815;
+pub const FEATURE_HIRES_WHEEL: u16 = 0x2121;
+
+const FN_FEATURE_SET_COUNT: u8 = 0x00;
+const FN_FEATURE_SET_ID: u8 = 0x01;
+const FN_SET_SENSOR_DPI: u8 = 0x03; // 0x2201 setSensorDpi(sensor, dpi_hi, dpi_lo)
+const FN_EXTENDED_SET_SENSOR_DPI: u8 = 0x06; // 0x2202 setSensorDpi(sensor, x_hi, x_lo, y_hi, y_lo)
+const FN_REPORT_RATE_GET: u8 = 0x01; // 0x8060 getReportRate → [ms, ..]
+const FN_REPORT_RATE_SET: u8 = 0x02; // 0x8060 setReportRate(ms)
+
+/// One discovered entry in a device's dynamic HID++ 2.0 feature table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureEntry {
+    pub id: u16,
+    pub index: u8,
+    pub flags: u8,
+    pub version: u8,
+}
+
+/// Complete runtime feature table discovered via `IRoot` (0x0000) → `IFeatureSet` (0x0001).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FeatureTable {
+    pub entries: Vec<FeatureEntry>,
+}
+
+impl FeatureTable {
+    #[must_use]
+    pub fn entry(&self, id: u16) -> Option<&FeatureEntry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    #[must_use]
+    pub fn index_of(&self, id: u16) -> Option<u8> {
+        self.entry(id).map(|e| e.index)
+    }
+
+    #[must_use]
+    pub fn supports(&self, id: u16) -> bool {
+        self.index_of(id).is_some()
+    }
+
+    /// Human-readable capability summary for diagnostics and UI capability badges.
+    #[must_use]
+    pub fn known_summary(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for &(id, label) in &[
+            (FEATURE_UNIFIED_BATTERY, "unified-battery"),
+            (FEATURE_BATTERY, "battery-level"),
+            (FEATURE_BATTERY_VOLTAGE, "battery-voltage"),
+            (FEATURE_EXTENDED_DPI, "extended-dpi-xy"),
+            (FEATURE_ADJUSTABLE_DPI, "adjustable-dpi"),
+            (FEATURE_REPORT_RATE, "report-rate"),
+            (FEATURE_ONBOARD_PROFILES, "onboard-profiles"),
+            (FEATURE_SMARTSHIFT_ENHANCED, "smartshift-enhanced"),
+            (FEATURE_SMARTSHIFT, "smartshift"),
+            (FEATURE_REPROG_CONTROLS_V4, "reprog-controls-v4"),
+            (FEATURE_PERSISTENT_REMAP, "persistent-remap"),
+            (FEATURE_SUPERSTRIKE_TUNING, "superstrike-actuation"),
+            (FEATURE_WIRELESS_STATUS, "wireless-status"),
+            (FEATURE_CHANGE_HOST, "multi-host"),
+            (FEATURE_HOSTS_INFO, "hosts-info"),
+            (FEATURE_HIRES_WHEEL, "hires-wheel"),
+        ] {
+            if self.supports(id) {
+                out.push(label);
+            }
+        }
+        out
+    }
+}
+
+/// Enumerate every HID++ 2.0 feature exposed by the device at `index` using `IFeatureSet` (0x0001).
+pub fn enumerate_features(t: &dyn Transport, index: u8) -> Option<FeatureTable> {
+    let set_idx = get_feature_index(t, index, FEATURE_SET)?;
+    let count_reply = call(t, index, set_idx, FN_FEATURE_SET_COUNT, &[]).ok()?;
+    let count = count_reply[4];
+    let mut entries = Vec::with_capacity(usize::from(count) + 1);
+    entries.push(FeatureEntry {
+        id: 0x0000,
+        index: 0,
+        flags: 0,
+        version: 0,
+    });
+    let capped = count.min(0xFE); // 0xFF is reserved for HID++ 2.0 error sentinel
+    let mut consecutive_timeouts = 0u8;
+    for slot in 1..=capped {
+        let rep = match call(t, index, set_idx, FN_FEATURE_SET_ID, &[slot]) {
+            Ok(r) => {
+                consecutive_timeouts = 0;
+                r
+            }
+            Err(None) => {
+                consecutive_timeouts += 1;
+                if consecutive_timeouts >= 4 {
+                    break;
+                }
+                continue;
+            }
+            Err(Some(_)) => {
+                consecutive_timeouts = 0;
+                continue;
+            }
+        };
+        let id = be16(rep[4], rep[5]);
+        if id == 0 || entries.iter().any(|e| e.id == id) {
+            continue;
+        }
+        entries.push(FeatureEntry {
+            id,
+            index: slot,
+            flags: rep[6],
+            version: rep[7],
+        });
+    }
+    Some(FeatureTable { entries })
+}
+
+/// One live paired device discovered on a Logitech Unifying / Bolt / Lightspeed receiver.
+#[derive(Debug, Clone)]
+pub struct PairedSlot {
+    pub slot: u8,
+    pub major: u8,
+    pub minor: u8,
+    pub name: Option<String>,
+    pub features: Option<FeatureTable>,
+}
+
+/// Probe all 6 pairing slots (`1..=6`) on a Logitech receiver and return every responding HID++ 2.0
+/// device along with its name and dynamically enumerated feature table.
+pub fn enumerate_receiver_slots(t: &dyn Transport) -> Vec<PairedSlot> {
+    let mut out = Vec::new();
+    for slot in PAIRING_SLOTS {
+        let Some((major, minor)) = ping(t, slot) else {
+            continue;
+        };
+        let name = device_name(t, slot);
+        let features = enumerate_features(t, slot);
+        out.push(PairedSlot {
+            slot,
+            major,
+            minor,
+            name,
+            features,
+        });
+    }
+    out
+}
+
+/// Typed battery reading decoupled from Razer's 0..255 reply reshaping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatteryReading {
+    pub percent: u8,
+    pub charging: bool,
+    pub voltage_mv: Option<u16>,
+}
+
+/// Read battery natively using the highest-fidelity battery feature in `table`
+/// (`UnifiedBattery` 0x1004 → `BatteryLevelStatus` 0x1000 → `BatteryVoltage` 0x1001).
+pub fn read_battery(t: &dyn Transport, index: u8, table: &FeatureTable) -> Option<BatteryReading> {
+    if let Some(fidx) = table.index_of(FEATURE_UNIFIED_BATTERY) {
+        let rep = call(t, index, fidx, FN_UNIFIED_GET_STATUS, &[]).ok()?;
+        // UnifiedBattery status (byte 6): 0=discharging, 1..=3=charging/slow/full, >=4=error
+        if rep[6] > 3 {
+            return None;
+        }
+        let pct = if (1..=100).contains(&rep[4]) {
+            rep[4]
+        } else if rep[4] == 0 {
+            // Coarse-level fallback (Solaar UnifiedBattery: bit 3=full 90%, 2=good 50%, 1=low 20%, 0=critical 5%)
+            match rep[5] {
+                f if f & 0x08 != 0 => 90,
+                f if f & 0x04 != 0 => 50,
+                f if f & 0x02 != 0 => 20,
+                f if f & 0x01 != 0 => 5,
+                _ => return None,
+            }
+        } else {
+            return None;
+        };
+        let charging = matches!(rep[6], 1..=3);
+        return Some(BatteryReading {
+            percent: pct,
+            charging,
+            voltage_mv: None,
+        });
+    }
+    if let Some(fidx) = table.index_of(FEATURE_BATTERY) {
+        let rep = call(t, index, fidx, FN_GET_BATTERY_STATUS, &[]).ok()?;
+        if !(1..=100).contains(&rep[4]) || rep[6] >= 5 {
+            return None;
+        }
+        let pct = rep[4];
+        let charging = matches!(rep[6], 1..=4);
+        return Some(BatteryReading {
+            percent: pct,
+            charging,
+            voltage_mv: None,
+        });
+    }
+    if let Some(fidx) = table.index_of(FEATURE_BATTERY_VOLTAGE) {
+        let rep = call(t, index, fidx, FN_VOLTAGE_GET_STATUS, &[]).ok()?;
+        let mv = be16(rep[4], rep[5]);
+        let flags = rep[6];
+        let charging_error = (flags & 0x80) != 0 && (flags & 0x07) == 7;
+        if charging_error || !(2500..=4500).contains(&mv) {
+            return None;
+        }
+        // voltage_percent already returns 0..=100 (never double-scale by 100/255).
+        let pct = voltage_percent(mv, flags).min(100) as u8;
+        let charging = (flags & 0x80) != 0;
+        return Some(BatteryReading {
+            percent: pct,
+            charging,
+            voltage_mv: Some(mv),
+        });
+    }
+    None
+}
+
+/// Typed DPI reading decoupled from Razer's reply reshaping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DpiReading {
+    pub x: u16,
+    pub y: u16,
+    pub default_x: Option<u16>,
+    pub default_y: Option<u16>,
+}
+
+/// Read sensor DPI natively using `ExtendedAdjustableDPI` (0x2202) or `AdjustableDPI` (0x2201).
+pub fn read_dpi(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+    sensor: u8,
+) -> Option<DpiReading> {
+    if let Some(fidx) = table.index_of(FEATURE_EXTENDED_DPI) {
+        let rep = call(t, index, fidx, FN_EXTENDED_GET_SENSOR_DPI, &[sensor]).ok()?;
+        let x = be16(rep[5], rep[6]);
+        let def_x = be16(rep[7], rep[8]);
+        let y = be16(rep[9], rep[10]);
+        let def_y = be16(rep[11], rep[12]);
+        if matches!(x, 0 | u16::MAX) || y == u16::MAX {
+            return None;
+        }
+        let y = if y == 0 { x } else { y };
+        return Some(DpiReading {
+            x,
+            y,
+            default_x: (def_x > 0).then_some(def_x),
+            default_y: (def_y > 0).then_some(def_y),
+        });
+    }
+    if let Some(fidx) = table.index_of(FEATURE_ADJUSTABLE_DPI) {
+        let rep = call(t, index, fidx, FN_GET_SENSOR_DPI, &[sensor]).ok()?;
+        let dpi = be16(rep[5], rep[6]);
+        let def = be16(rep[7], rep[8]);
+        if matches!(dpi, 0 | u16::MAX) {
+            return None;
+        }
+        return Some(DpiReading {
+            x: dpi,
+            y: dpi,
+            default_x: (def > 0).then_some(def),
+            default_y: (def > 0).then_some(def),
+        });
+    }
+    None
+}
+
+/// Write sensor DPI natively (`0x2202` or `0x2201`) and read back to verify hardware acceptance.
+pub fn write_dpi(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+    sensor: u8,
+    dpi_x: u16,
+    dpi_y: u16,
+) -> Result<DpiReading> {
+    if dpi_x == 0 || dpi_y == 0 || dpi_x == u16::MAX || dpi_y == u16::MAX {
+        bail!("DPI must be in 1..=65534 (got ({dpi_x}, {dpi_y}))");
+    }
+    if let Some(fidx) = table.index_of(FEATURE_EXTENDED_DPI) {
+        let [xh, xl] = dpi_x.to_be_bytes();
+        let [yh, yl] = dpi_y.to_be_bytes();
+        call(t, index, fidx, FN_EXTENDED_SET_SENSOR_DPI, &[sensor, xh, xl, yh, yl])
+            .map_err(|e| refused("setSensorDpi(0x2202)", e))?;
+    } else if let Some(fidx) = table.index_of(FEATURE_ADJUSTABLE_DPI) {
+        if dpi_x != dpi_y {
+            bail!("AdjustableDPI (0x2201) does not support independent X/Y DPI ({dpi_x} != {dpi_y})");
+        }
+        let [xh, xl] = dpi_x.to_be_bytes();
+        call(t, index, fidx, FN_SET_SENSOR_DPI, &[sensor, xh, xl])
+            .map_err(|e| refused("setSensorDpi(0x2201)", e))?;
+    } else {
+        bail!("device exposes neither 0x2201 nor 0x2202 DPI feature");
+    }
+    let readback = read_dpi(t, index, table, sensor)
+        .ok_or_else(|| anyhow::anyhow!("DPI write succeeded but read-back returned no valid value"))?;
+    if readback.x != dpi_x || readback.y != dpi_y {
+        bail!(
+            "HID++ DPI read-back mismatch: requested ({dpi_x}, {dpi_y}), hardware reported ({}, {})",
+            readback.x,
+            readback.y
+        );
+    }
+    Ok(readback)
+}
+
+/// Read USB/wireless report rate in Hz via `ReportRate` (0x8060).
+pub fn read_report_rate_hz(t: &dyn Transport, index: u8, table: &FeatureTable) -> Option<u16> {
+    let fidx = table.index_of(FEATURE_REPORT_RATE)?;
+    let rep = call(t, index, fidx, FN_REPORT_RATE_GET, &[]).ok()?;
+    let ms = rep[4];
+    (ms > 0 && 1000u16.is_multiple_of(u16::from(ms))).then(|| 1000u16 / u16::from(ms))
+}
+
+/// Write report rate in Hz (`125`, `250`, `500`, `1000`) via `ReportRate` (0x8060) and verify by
+/// reading back the active interval.
+pub fn write_report_rate_hz(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+    hz: u16,
+) -> Result<u16> {
+    let ms: u8 = match hz {
+        1000 => 1,
+        500 => 2,
+        250 => 4,
+        125 => 8,
+        _ => bail!("HID++ 0x8060 report rate must be 125, 250, 500, or 1000 Hz (got {hz})"),
+    };
+    let fidx = table
+        .index_of(FEATURE_REPORT_RATE)
+        .ok_or_else(|| anyhow::anyhow!("device does not expose ReportRate (0x8060)"))?;
+    call(t, index, fidx, FN_REPORT_RATE_SET, &[ms])
+        .map_err(|e| refused("setReportRate(0x8060)", e))?;
+    let verified = read_report_rate_hz(t, index, table)
+        .ok_or_else(|| anyhow::anyhow!("report rate write succeeded but read-back failed"))?;
+    if verified != hz {
+        bail!("report rate read-back mismatch: requested {hz} Hz, device reported {verified} Hz");
+    }
+    Ok(verified)
+}
+
+
+/// Protocol-agnostic [`crate::facet::CapabilityBackend`] adapter over a live HID++ 2.0 transport
+/// and its dynamically discovered [`FeatureTable`] — zero `RESHAPE_*` tags, automatic read-back
+/// verification via the trait contract.
+pub struct HidppBackend<'a> {
+    pub transport: &'a dyn Transport,
+    pub index: u8,
+    pub name: Option<String>,
+    pub features: FeatureTable,
+    pub sensor: u8,
+}
+
+impl crate::facet::CapabilityBackend for HidppBackend<'_> {
+    fn describe(&self) -> crate::facet::HardwareDescriptor {
+        crate::facet::HardwareDescriptor {
+            dialect: "hidpp",
+            name: self.name.clone(),
+            capabilities: self.features.known_summary(),
+            zones: Vec::new(),
+        }
+    }
+
+    fn read_battery(&self) -> Option<crate::facet::BatteryInfo> {
+        let r = read_battery(self.transport, self.index, &self.features)?;
+        Some(crate::facet::BatteryInfo {
+            percent: r.percent,
+            charging: r.charging,
+            voltage_mv: r.voltage_mv,
+            source: "hidpp20",
+        })
+    }
+
+    fn read_dpi(&self) -> Option<crate::facet::DpiInfo> {
+        let r = read_dpi(self.transport, self.index, &self.features, self.sensor)?;
+        Some(crate::facet::DpiInfo {
+            x: r.x,
+            y: r.y,
+            default_x: r.default_x,
+            default_y: r.default_y,
+            stages: Vec::new(),
+        })
+    }
+
+    fn write_dpi(&self, x: u16, y: u16) -> Result<crate::facet::DpiInfo> {
+        let r = write_dpi(self.transport, self.index, &self.features, self.sensor, x, y)?;
+        Ok(crate::facet::DpiInfo {
+            x: r.x,
+            y: r.y,
+            default_x: r.default_x,
+            default_y: r.default_y,
+            stages: Vec::new(),
+        })
+    }
+
+    fn read_polling_hz(&self) -> Option<u16> {
+        read_report_rate_hz(self.transport, self.index, &self.features)
+    }
+
+    fn write_polling_hz(&self, hz: u16) -> Result<u16> {
+        write_report_rate_hz(self.transport, self.index, &self.features, hz)
+    }
+}
+
+
+
+// ── Next-tier HID++ 2.0 Features (0x1B04, 0x2110/0x2111, 0x2121, 0x1814/0x1815) ─────────────
+
+/// `0x1B04` (`ReprogControlsV4`) Control ID descriptor returned by `getCidInfo` (`fn 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CidInfo {
+    pub cid: u16,
+    pub tid: u16,
+    pub flags1: u8,
+    pub pos: u8,
+    pub group: u8,
+    pub gmask: u8,
+    pub flags2: u8,
+}
+
+impl CidInfo {
+    pub fn can_reprogram(&self) -> bool { (self.flags1 & 0x10) != 0 }
+    pub fn can_divert(&self) -> bool { (self.flags1 & 0x20) != 0 }
+    pub fn can_persist(&self) -> bool { (self.flags1 & 0x40) != 0 }
+    pub fn is_virtual(&self) -> bool { (self.flags1 & 0x80) != 0 }
+    pub fn can_raw_xy(&self) -> bool { (self.flags2 & 0x01) != 0 }
+}
+
+/// Current reporting state for one CID from `0x1B04` `getCidReporting` (`fn 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CidReporting {
+    pub cid: u16,
+    pub divert: bool,
+    pub persist: bool,
+    pub raw_xy: bool,
+    pub force_raw_xy: bool,
+    pub remap: u16,
+}
+
+/// Partial update for `0x1B04` `setCidReporting` (`fn 3`). Only `Some(..)` fields set their
+/// corresponding `*valid` mask bit (`dvalid`/`pvalid`/`rvalid`); byte `[5]` is intentionally
+/// omitted for firmware compatibility with older Logitech receivers/mice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CidReportingPatch {
+    pub divert: Option<bool>,
+    pub persist: Option<bool>,
+    pub raw_xy: Option<bool>,
+    pub remap: Option<u16>,
+}
+
+pub fn read_cid_count(t: &dyn Transport, index: u8, table: &FeatureTable) -> Option<u8> {
+    let fidx = table.index_of(FEATURE_REPROG_CONTROLS_V4)?;
+    let r = call(t, index, fidx, 0x00, &[]).ok()?;
+    Some(r[4])
+}
+
+pub fn read_cid_info(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+    slot: u8,
+) -> Option<CidInfo> {
+    let fidx = table.index_of(FEATURE_REPROG_CONTROLS_V4)?;
+    let r = call(t, index, fidx, 0x01, &[slot]).ok()?;
+    let p = &r[4..];
+    Some(CidInfo {
+        cid: u16::from_be_bytes([p[0], p[1]]),
+        tid: u16::from_be_bytes([p[2], p[3]]),
+        flags1: p[4],
+        pos: p[5],
+        group: p[6],
+        gmask: p[7],
+        flags2: p[8],
+    })
+}
+
+pub fn read_cid_reporting(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+    cid: u16,
+) -> Option<CidReporting> {
+    let fidx = table.index_of(FEATURE_REPROG_CONTROLS_V4)?;
+    let [hi, lo] = cid.to_be_bytes();
+    let r = call(t, index, fidx, 0x02, &[hi, lo]).ok()?;
+    let p = &r[4..];
+    Some(CidReporting {
+        cid: u16::from_be_bytes([p[0], p[1]]),
+        divert: (p[2] & 0x01) != 0,
+        persist: (p[2] & 0x04) != 0,
+        raw_xy: (p[2] & 0x10) != 0,
+        force_raw_xy: (p[2] & 0x40) != 0,
+        remap: u16::from_be_bytes([p[3], p[4]]),
+    })
+}
+
+pub fn write_cid_reporting(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+    cid: u16,
+    patch: CidReportingPatch,
+) -> Result<()> {
+    let fidx = table
+        .index_of(FEATURE_REPROG_CONTROLS_V4)
+        .ok_or_else(|| anyhow::anyhow!("device does not expose ReprogControlsV4 (0x1B04)"))?;
+    let mut flags: u8 = 0;
+    if let Some(d) = patch.divert {
+        flags |= 0x02 | u8::from(d); // bit 1 = dvalid, bit 0 = divert
+    }
+    if let Some(p) = patch.persist {
+        flags |= 0x08 | (u8::from(p) << 2); // bit 3 = pvalid, bit 2 = persist
+    }
+    if let Some(rxy) = patch.raw_xy {
+        flags |= 0x20 | (u8::from(rxy) << 4); // bit 5 = rvalid, bit 4 = rawXY
+    }
+    let [cid_hi, cid_lo] = cid.to_be_bytes();
+    let [rm_hi, rm_lo] = patch.remap.unwrap_or(0).to_be_bytes();
+    call(t, index, fidx, 0x03, &[cid_hi, cid_lo, flags, rm_hi, rm_lo])
+        .map_err(|e| refused("setCidReporting(0x1B04)", e))?;
+    Ok(())
+}
+
+/// Parse `0x1B04` `ev 0` (`divertedButtonsEvent`): up to 4 pressed BE `u16` CIDs, zero-terminated.
+#[must_use]
+pub fn parse_diverted_buttons_event(payload: &[u8]) -> Vec<u16> {
+    let mut out = Vec::new();
+    for chunk in payload.chunks_exact(2).take(4) {
+        let cid = u16::from_be_bytes([chunk[0], chunk[1]]);
+        if cid == 0 {
+            break;
+        }
+        out.push(cid);
+    }
+    out
+}
+
+/// Parse `0x1B04` `ev 1` (`divertedRawMouseXYEvent`): signed BE `i16` `(dx, dy)`.
+#[must_use]
+pub fn parse_diverted_raw_xy_event(payload: &[u8]) -> Option<(i16, i16)> {
+    if payload.len() < 4 {
+        return None;
+    }
+    Some((
+        i16::from_be_bytes([payload[0], payload[1]]),
+        i16::from_be_bytes([payload[2], payload[3]]),
+    ))
+}
+
+/// Scroll wheel ratchet mode for `0x2110` (`SmartShift`) and `0x2111` (`SmartShiftEnhanced`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WheelMode {
+    Freespin = 1,
+    Ratchet = 2,
+}
+
+impl WheelMode {
+    pub fn from_wire(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::Freespin),
+            2 => Some(Self::Ratchet),
+            _ => None,
+        }
+    }
+}
+
+/// Capabilities reported by `0x2111` (`SmartShiftEnhanced`) `fn 0` (`getCapabilities`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmartShiftCapabilities {
+    pub tunable_torque: bool,
+    pub auto_disengage_default: u8,
+    pub default_tunable_torque: u8,
+    pub max_force_gf: u8,
+}
+
+/// Current wheel ratchet state for `0x2110` or `0x2111`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmartShiftState {
+    pub wheel_mode: WheelMode,
+    pub auto_disengage: u8,
+    pub tunable_torque: Option<u8>,
+    pub enhanced: bool,
+}
+
+pub fn read_smartshift_capabilities(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+) -> Option<SmartShiftCapabilities> {
+    let fidx = table.index_of(FEATURE_SMARTSHIFT_ENHANCED)?;
+    let r = call(t, index, fidx, 0x00, &[]).ok()?;
+    let p = &r[4..];
+    Some(SmartShiftCapabilities {
+        tunable_torque: (p[0] & 0x01) != 0,
+        auto_disengage_default: p[1],
+        default_tunable_torque: p[2],
+        max_force_gf: p[3],
+    })
+}
+
+pub fn read_smartshift(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+) -> Option<SmartShiftState> {
+    if let Some(fidx) = table.index_of(FEATURE_SMARTSHIFT_ENHANCED) {
+        let r = call(t, index, fidx, 0x01, &[]).ok()?;
+        let p = &r[4..];
+        let wheel_mode = WheelMode::from_wire(p[0])?;
+        return Some(SmartShiftState {
+            wheel_mode,
+            auto_disengage: p[1],
+            tunable_torque: Some(p[2]),
+            enhanced: true,
+        });
+    }
+    if let Some(fidx) = table.index_of(FEATURE_SMARTSHIFT) {
+        let r = call(t, index, fidx, 0x00, &[]).ok()?;
+        let p = &r[4..];
+        let wheel_mode = WheelMode::from_wire(p[0])?;
+        return Some(SmartShiftState {
+            wheel_mode,
+            auto_disengage: p[1],
+            tunable_torque: None,
+            enhanced: false,
+        });
+    }
+    None
+}
+
+/// Write `SmartShift` (`0x2110` `fn 1`) or `SmartShiftEnhanced` (`0x2111` `fn 2`).
+/// When setting `tunable_torque` on `0x2111` without an explicit `wheel_mode`, reads the current
+/// `wheel_mode` first so MX Master 4-class firmware applies the torque update cleanly.
+pub fn write_smartshift(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+    wheel_mode: Option<WheelMode>,
+    auto_disengage: Option<u8>,
+    tunable_torque: Option<u8>,
+) -> Result<()> {
+    if auto_disengage == Some(0) {
+        bail!("SmartShift auto_disengage must be 1..=255 (0 is the wire 'keep' sentinel)");
+    }
+    if let Some(tq) = tunable_torque {
+        if !(1..=100).contains(&tq) {
+            bail!("SmartShift tunable_torque must be 1..=100 (got {tq})");
+        }
+    }
+    if let Some(fidx) = table.index_of(FEATURE_SMARTSHIFT_ENHANCED) {
+        let mode_byte = match wheel_mode {
+            Some(m) => m as u8,
+            None if tunable_torque.is_some() => read_smartshift(t, index, table)
+                .map_or(0, |s| s.wheel_mode as u8),
+            None => 0,
+        };
+        call(
+            t,
+            index,
+            fidx,
+            0x02,
+            &[mode_byte, auto_disengage.unwrap_or(0), tunable_torque.unwrap_or(0)],
+        )
+        .map_err(|e| refused("setRatchetControlMode(0x2111)", e))?;
+        return Ok(());
+    }
+    if let Some(fidx) = table.index_of(FEATURE_SMARTSHIFT) {
+        if tunable_torque.is_some() {
+            bail!("SmartShift (0x2110) does not support tunable_torque (requires 0x2111)");
+        }
+        let mode_byte = wheel_mode.map_or(0, |m| m as u8);
+        call(
+            t,
+            index,
+            fidx,
+            0x01,
+            &[mode_byte, auto_disengage.unwrap_or(0), 0],
+        )
+        .map_err(|e| refused("setRatchetControlMode(0x2110)", e))?;
+        return Ok(());
+    }
+    bail!("device does not expose SmartShift (0x2110/0x2111)")
+}
+
+/// `0x2121` (`HiResWheel`) capability struct (`fn 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HiResWheelCapability {
+    pub multiplier: u8,
+    pub has_priority: bool,
+    pub has_rate: bool,
+    pub has_switch: bool,
+    pub has_invert: bool,
+    pub ratchets_per_rotation: u8,
+    pub diameter_mm: u8,
+}
+
+/// `0x2121` (`HiResWheel`) mode byte (`fn 1` / `fn 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HiResWheelMode {
+    pub target_hidpp: bool,
+    pub high_res: bool,
+    pub invert: bool,
+    pub analytics: bool,
+    pub priority: u8,
+    pub rate: u8,
+}
+
+/// `0x2121` `ev 0` (`wheelMovement`) decoded delta event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HiResWheelEvent {
+    pub high_res: bool,
+    pub periods: u8,
+    pub delta_v: i16,
+    pub delta_h: i16,
+}
+
+pub fn read_hires_wheel_capability(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+) -> Option<HiResWheelCapability> {
+    let fidx = table.index_of(FEATURE_HIRES_WHEEL)?;
+    let r = call(t, index, fidx, 0x00, &[]).ok()?;
+    let p = &r[4..];
+    Some(HiResWheelCapability {
+        multiplier: p[0],
+        has_priority: (p[1] & 0x01) != 0,
+        has_rate: (p[1] & 0x02) != 0,
+        has_switch: (p[1] & 0x04) != 0,
+        has_invert: (p[1] & 0x08) != 0,
+        ratchets_per_rotation: p[2],
+        diameter_mm: p[3],
+    })
+}
+
+pub fn read_hires_wheel_mode(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+) -> Option<HiResWheelMode> {
+    let fidx = table.index_of(FEATURE_HIRES_WHEEL)?;
+    let r = call(t, index, fidx, 0x01, &[]).ok()?;
+    let p = &r[4..];
+    Some(HiResWheelMode {
+        target_hidpp: (p[0] & 0x01) != 0,
+        high_res: (p[0] & 0x02) != 0,
+        invert: (p[0] & 0x04) != 0,
+        analytics: (p[0] & 0x08) != 0,
+        priority: p[1],
+        rate: p[2],
+    })
+}
+
+pub fn write_hires_wheel_mode(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+    mode: HiResWheelMode,
+) -> Result<()> {
+    let fidx = table
+        .index_of(FEATURE_HIRES_WHEEL)
+        .ok_or_else(|| anyhow::anyhow!("device does not expose HiResWheel (0x2121)"))?;
+    let b0 = u8::from(mode.target_hidpp)
+        | (u8::from(mode.high_res) << 1)
+        | (u8::from(mode.invert) << 2)
+        | (u8::from(mode.analytics) << 3);
+    call(t, index, fidx, 0x02, &[b0, mode.priority, mode.rate])
+        .map_err(|e| refused("setWheelMode(0x2121)", e))?;
+    Ok(())
+}
+
+#[must_use]
+pub fn parse_hires_wheel_event(payload: &[u8]) -> Option<HiResWheelEvent> {
+    if payload.len() < 5 {
+        return None;
+    }
+    Some(HiResWheelEvent {
+        high_res: (payload[0] & 0x10) != 0,
+        periods: payload[0] & 0x0F,
+        delta_v: i16::from_be_bytes([payload[1], payload[2]]),
+        delta_h: i16::from_be_bytes([payload[3], payload[4]]),
+    })
+}
+
+/// Easy-Switch host bus type from `0x1815` (`HostsInfo`) `fn 1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostBusType {
+    Unknown(u8),
+    Unifying,
+    Usb,
+    BluetoothClassic,
+    Ble,
+    LogiBolt,
+}
+
+impl HostBusType {
+    pub fn from_wire(b: u8) -> Self {
+        match b {
+            1 => Self::Unifying,
+            2 => Self::Usb,
+            3 => Self::BluetoothClassic,
+            4 => Self::Ble,
+            5 => Self::LogiBolt,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+/// Easy-Switch host OS type from `0x1815` (`HostsInfo`) `fn 7`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostOsType {
+    Unknown(u8),
+    Windows,
+    WinEmbedded,
+    Linux,
+    ChromeOs,
+    Android,
+    MacOs,
+    Ios,
+    WebOs,
+    Tizen,
+}
+
+impl HostOsType {
+    pub fn from_wire(b: u8) -> Self {
+        match b {
+            1 => Self::Windows,
+            2 => Self::WinEmbedded,
+            3 => Self::Linux,
+            4 => Self::ChromeOs,
+            5 => Self::Android,
+            6 => Self::MacOs,
+            7 => Self::Ios,
+            8 => Self::WebOs,
+            9 => Self::Tizen,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+/// One paired or empty Easy-Switch host slot from `0x1815` (`HostsInfo`) / `0x1814` (`ChangeHost`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostSlotInfo {
+    pub index: u8,
+    pub paired: bool,
+    pub bus: HostBusType,
+    pub name: Option<String>,
+    pub os: Option<HostOsType>,
+}
+
+/// Query Easy-Switch host slots via `0x1815` (`HostsInfo`), returning `(current_host, slots)`.
+pub fn read_hosts_info(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+) -> Option<(u8, Vec<HostSlotInfo>)> {
+    if let Some(fidx) = table.index_of(FEATURE_HOSTS_INFO) {
+        let info_frame = call(t, index, fidx, 0x00, &[]).ok()?;
+        let info = &info_frame[4..];
+        let can_get_name = (info[0] & 0x01) != 0;
+        let host_count = info[2].min(16);
+        let current_host = info[3];
+        let mut slots = Vec::with_capacity(usize::from(host_count));
+        for h in 0..host_count {
+            let Ok(slot_frame) = call(t, index, fidx, 0x01, &[h]) else {
+                continue;
+            };
+            let slot = &slot_frame[4..];
+            let paired = slot[1] != 0;
+            let bus = HostBusType::from_wire(slot[2]);
+            let name_len = usize::from(slot[4]);
+            let name = if paired && can_get_name && name_len > 0 {
+                let mut raw = Vec::with_capacity(name_len);
+                let mut off = 0usize;
+                while off < name_len && off < 252 {
+                    let Ok(chunk_frame) = call(t, index, fidx, 0x03, &[h, off as u8]) else {
+                        break;
+                    };
+                    let chunk = &chunk_frame[4..];
+                    let take = (name_len - raw.len()).min(chunk.len() - 2).min(14);
+                    raw.extend_from_slice(&chunk[2..2 + take]);
+                    off += 14;
+                }
+                while raw.last() == Some(&0) {
+                    raw.pop();
+                }
+                let s: String = String::from_utf8_lossy(&raw).chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string();
+                (!s.is_empty()).then_some(s)
+            } else {
+                None
+            };
+            let os = if paired {
+                call(t, index, fidx, 0x07, &[h])
+                    .ok()
+                    .map(|r| HostOsType::from_wire(r[5]))
+            } else {
+                None
+            };
+            slots.push(HostSlotInfo {
+                index: h,
+                paired,
+                bus,
+                name,
+                os,
+            });
+        }
+        return Some((current_host, slots));
+    }
+    if let Some(fidx) = table.index_of(FEATURE_CHANGE_HOST) {
+        let info_frame = call(t, index, fidx, 0x00, &[]).ok()?;
+        let info = &info_frame[4..];
+        let host_count = info[0].min(16);
+        let current_host = info[1];
+        let slots = (0..host_count)
+            .map(|h| HostSlotInfo {
+                index: h,
+                paired: true,
+                bus: HostBusType::Unknown(0),
+                name: None,
+                os: None,
+            })
+            .collect();
+        return Some((current_host, slots));
+    }
+    None
+}
+
+/// Switch Easy-Switch active host via `0x1814` `fn 1` (`setCurrentHost`).
+/// Fire-and-forget: the device immediately switches radio link and sends no reply.
+pub fn change_host(
+    t: &dyn Transport,
+    index: u8,
+    table: &FeatureTable,
+    host: u8,
+) -> Result<()> {
+    let fidx = table
+        .index_of(FEATURE_CHANGE_HOST)
+        .ok_or_else(|| anyhow::anyhow!("device does not expose ChangeHost (0x1814)"))?;
+    let wire = t.wire_lock();
+    let _wire = wire.as_ref().map(|w| w.acquire());
+    let frame = build_long(index, fidx, 0x01, &[host]);
+    t.write_output(&frame)?;
+    Ok(())
+}
+
+/// Owned [`crate::facet::CapabilityBackend`] adapter over a boxed HID++ 2.0 transport so
+/// `UniversalDeviceRouter` can store it in `Box<dyn CapabilityBackend>`.
+pub struct OwnedHidppBackend {
+    pub transport: Box<dyn Transport>,
+    pub index: u8,
+    pub name: Option<String>,
+    pub features: FeatureTable,
+    pub sensor: u8,
+}
+
+impl OwnedHidppBackend {
+    pub fn as_borrowed(&self) -> HidppBackend<'_> {
+        HidppBackend {
+            transport: self.transport.as_ref(),
+            index: self.index,
+            name: self.name.clone(),
+            features: self.features.clone(),
+            sensor: self.sensor,
+        }
+    }
+}
+
+impl OwnedHidppBackend {
+    /// Read paired Easy-Switch host table (`0x1815` `HostsInfo`), returning `(current_host, slots)`.
+    #[must_use]
+    pub fn read_hosts_info(&self) -> Option<(u8, Vec<HostSlotInfo>)> {
+        read_hosts_info(self.transport.as_ref(), self.index, &self.features)
+    }
+
+    /// Switch Easy-Switch host (`0x1814` `ChangeHost`) after failing closed on missing `0x1815`
+    /// host metadata, out-of-range host index, or unpaired target slot (prevents user lockout).
+    pub fn change_host_checked(&self, host: u8) -> Result<()> {
+        if !self.features.supports(FEATURE_HOSTS_INFO) {
+            anyhow::bail!("refusing Easy-Switch change_host({host}): device does not expose 0x1815 HostsInfo");
+        }
+        let Some((_, slots)) = self.read_hosts_info() else {
+            anyhow::bail!("refusing Easy-Switch change_host({host}): device did not report 0x1815 HostsInfo");
+        };
+        let Some(slot) = slots.iter().find(|s| s.index == host) else {
+            anyhow::bail!("host index {host} not present in 0x1815 HostsInfo");
+        };
+        if !slot.paired {
+            anyhow::bail!("refusing Easy-Switch change_host({host}): target host slot is not paired");
+        }
+        change_host(self.transport.as_ref(), self.index, &self.features, host)
+    }
+
+    /// Update SmartShift (`0x2110` / `0x2111`) ratchet/freespin mode & torque.
+    pub fn write_smartshift(
+        &self,
+        wheel_mode: Option<WheelMode>,
+        auto_disengage: Option<u8>,
+        tunable_torque: Option<u8>,
+    ) -> Result<()> {
+        write_smartshift(
+            self.transport.as_ref(),
+            self.index,
+            &self.features,
+            wheel_mode,
+            auto_disengage,
+            tunable_torque,
+        )
+    }
+
+    /// Update Hi-Res wheel (`0x2121`) resolution/invert/HID++ reporting flags.
+    pub fn write_hires_wheel_mode(&self, mode: HiResWheelMode) -> Result<()> {
+        write_hires_wheel_mode(self.transport.as_ref(), self.index, &self.features, mode)
+    }
+
+    /// Divert or restore a Control ID (`0x1B04` `ReprogControlsV4`).
+    pub fn write_cid_reporting(&self, cid: u16, patch: CidReportingPatch) -> Result<()> {
+        write_cid_reporting(self.transport.as_ref(), self.index, &self.features, cid, patch)
+    }
+}
+
+impl crate::facet::CapabilityBackend for OwnedHidppBackend {
+    fn describe(&self) -> crate::facet::HardwareDescriptor {
+        crate::facet::HardwareDescriptor {
+            dialect: "hidpp",
+            name: self.name.clone(),
+            capabilities: self.features.known_summary(),
+            zones: Vec::new(),
+        }
+    }
+    fn read_battery(&self) -> Option<crate::facet::BatteryInfo> {
+        let r = read_battery(self.transport.as_ref(), self.index, &self.features)?;
+        Some(crate::facet::BatteryInfo {
+            percent: r.percent,
+            charging: r.charging,
+            voltage_mv: r.voltage_mv,
+            source: "hidpp20",
+        })
+    }
+    fn read_dpi(&self) -> Option<crate::facet::DpiInfo> {
+        let r = read_dpi(self.transport.as_ref(), self.index, &self.features, self.sensor)?;
+        Some(crate::facet::DpiInfo {
+            x: r.x,
+            y: r.y,
+            default_x: r.default_x,
+            default_y: r.default_y,
+            stages: Vec::new(),
+        })
+    }
+    fn write_dpi(&self, x: u16, y: u16) -> Result<crate::facet::DpiInfo> {
+        let r = write_dpi(self.transport.as_ref(), self.index, &self.features, self.sensor, x, y)?;
+        Ok(crate::facet::DpiInfo {
+            x: r.x,
+            y: r.y,
+            default_x: r.default_x,
+            default_y: r.default_y,
+            stages: Vec::new(),
+        })
+    }
+    fn read_polling_hz(&self) -> Option<u16> {
+        read_report_rate_hz(self.transport.as_ref(), self.index, &self.features)
+    }
+    fn write_polling_hz(&self, hz: u16) -> Result<u16> {
+        write_report_rate_hz(self.transport.as_ref(), self.index, &self.features, hz)
     }
 }
 
@@ -2088,6 +3254,130 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    #[allow(clippy::vec_init_then_push)]
+    fn enumerate_features_builds_complete_table_and_reads_typed_facets() {
+        #[allow(clippy::vec_init_then_push)]
+        let mut replies = Vec::new();
+        // 1. IRoot.getFeature(0x0001 FEATURE_SET) -> index 1
+        replies.push(build_long(DEVICE_INDEX, IROOT_FEATURE, IROOT_FN_GET_FEATURE, &[1, 0, 0]));
+        // 2. IFeatureSet.getCount() -> 4 features
+        replies.push(build_long(DEVICE_INDEX, 1, FN_FEATURE_SET_COUNT, &[4]));
+        // 3..6. IFeatureSet.getFeatureID(1..=4)
+        replies.push(build_long(DEVICE_INDEX, 1, FN_FEATURE_SET_ID, &[0x00, 0x01, 0x00, 0x01]));
+        replies.push(build_long(DEVICE_INDEX, 1, FN_FEATURE_SET_ID, &[0x10, 0x04, 0x00, 0x01]));
+        replies.push(build_long(DEVICE_INDEX, 1, FN_FEATURE_SET_ID, &[0x22, 0x01, 0x00, 0x02]));
+        replies.push(build_long(DEVICE_INDEX, 1, FN_FEATURE_SET_ID, &[0x80, 0x60, 0x00, 0x00]));
+        // 7. UnifiedBattery getStatus -> 82%, charging=1
+        replies.push(build_long(DEVICE_INDEX, 2, FN_UNIFIED_GET_STATUS, &[82, 4, 1]));
+        // 8. AdjustableDPI setSensorDpi(0, 1600) ack
+        replies.push(build_long(DEVICE_INDEX, 3, FN_SET_SENSOR_DPI, &[0, 0x06, 0x40]));
+        // 9. AdjustableDPI read-back getSensorDpi(0) -> 1600 (default 800)
+        replies.push(build_long(DEVICE_INDEX, 3, FN_GET_SENSOR_DPI, &[0, 0x06, 0x40, 0x03, 0x20]));
+        // 10. ReportRate setReportRate(1ms = 1000Hz) ack
+        replies.push(build_long(DEVICE_INDEX, 4, FN_REPORT_RATE_SET, &[1]));
+        // 11. ReportRate read-back getReportRate -> 1ms
+        replies.push(build_long(DEVICE_INDEX, 4, FN_REPORT_RATE_GET, &[1]));
+
+        let mock = MockHidpp { writes: Mutex::new(Vec::new()), inbox: Mutex::new(replies.into_iter().map(|r| r.to_vec()).collect()), padded: false };
+        let table = enumerate_features(&mock, DEVICE_INDEX).expect("feature table");
+        assert_eq!(table.index_of(FEATURE_UNIFIED_BATTERY), Some(2));
+        assert_eq!(table.index_of(FEATURE_ADJUSTABLE_DPI), Some(3));
+        assert_eq!(table.index_of(FEATURE_REPORT_RATE), Some(4));
+        assert!(table.known_summary().contains(&"unified-battery"));
+        assert!(table.known_summary().contains(&"report-rate"));
+
+        let batt = read_battery(&mock, DEVICE_INDEX, &table).expect("battery");
+        assert_eq!(batt, BatteryReading { percent: 82, charging: true, voltage_mv: None });
+
+        let dpi = write_dpi(&mock, DEVICE_INDEX, &table, 0, 1600, 1600).expect("write dpi");
+        assert_eq!(dpi, DpiReading { x: 1600, y: 1600, default_x: Some(800), default_y: Some(800) });
+
+        let hz = write_report_rate_hz(&mock, DEVICE_INDEX, &table, 1000).expect("write hz");
+        assert_eq!(hz, 1000);
+    }
+
+    #[test]
+    #[allow(clippy::vec_init_then_push)]
+    fn enumerate_receiver_slots_discovers_multiple_paired_devices() {
+        let err_for_slot = |slot: u8| {
+            let mut f = [0u8; LONG_LEN];
+            f[0] = REPORT_ID_LONG;
+            f[1] = slot;
+            f[2] = ERR_HIDPP10;
+            f[3] = IROOT_FEATURE;
+            f[4] = func_swid(IROOT_FN_GET_PROTOCOL);
+            f[5] = 0x09; // RESOURCE_ERROR (empty slot)
+            f.to_vec()
+        };
+        #[allow(clippy::vec_init_then_push)]
+        let mut replies: Vec<Vec<u8>> = Vec::new();
+        // Slot 1: live HID++ 4.5 device, no name feature, 1 feature (UnifiedBattery)
+        replies.push(build_long(1, IROOT_FEATURE, IROOT_FN_GET_PROTOCOL, &[4, 5, PING_TOKEN]).to_vec());
+        replies.push(build_long(1, IROOT_FEATURE, IROOT_FN_GET_FEATURE, &[0]).to_vec()); // no name
+        replies.push(build_long(1, IROOT_FEATURE, IROOT_FN_GET_FEATURE, &[1]).to_vec()); // FEATURE_SET at 1
+        replies.push(build_long(1, 1, FN_FEATURE_SET_COUNT, &[1]).to_vec());
+        replies.push(build_long(1, 1, FN_FEATURE_SET_ID, &[0x10, 0x04, 0, 1]).to_vec());
+        // Slot 2: empty
+        replies.push(err_for_slot(2));
+        // Slot 3: live HID++ 4.2 device, no name, no FEATURE_SET
+        replies.push(build_long(3, IROOT_FEATURE, IROOT_FN_GET_PROTOCOL, &[4, 2, PING_TOKEN]).to_vec());
+        replies.push(build_long(3, IROOT_FEATURE, IROOT_FN_GET_FEATURE, &[0]).to_vec());
+        replies.push(build_long(3, IROOT_FEATURE, IROOT_FN_GET_FEATURE, &[0]).to_vec());
+        // Slots 4, 5, 6: empty
+        replies.push(err_for_slot(4));
+        replies.push(err_for_slot(5));
+        replies.push(err_for_slot(6));
+
+        let mock = MockHidpp { writes: Mutex::new(Vec::new()), inbox: Mutex::new(replies.into()), padded: false };
+        let paired = enumerate_receiver_slots(&mock);
+        assert_eq!(paired.len(), 2);
+        assert_eq!(paired[0].slot, 1);
+        assert_eq!((paired[0].major, paired[0].minor), (4, 5));
+        assert!(paired[0].features.as_ref().is_some_and(|f| f.supports(FEATURE_UNIFIED_BATTERY)));
+        assert_eq!(paired[1].slot, 3);
+        assert_eq!((paired[1].major, paired[1].minor), (4, 2));
+    }
+    #[test]
+    fn hidpp_backend_drives_protocol_agnostic_capability_trait() {
+        use crate::facet::CapabilityBackend;
+        let replies = vec![
+            // UnifiedBattery getStatus -> 91%, not charging
+            build_long(DEVICE_INDEX, 2, FN_UNIFIED_GET_STATUS, &[91, 4, 0]).to_vec(),
+            // ExtendedAdjustableDPI setSensorDpi(0, 1200, 1600) ack + read-back
+            build_long(DEVICE_INDEX, 3, FN_EXTENDED_SET_SENSOR_DPI, &[0, 0x04, 0xB0, 0x06, 0x40]).to_vec(),
+            build_long(DEVICE_INDEX, 3, FN_EXTENDED_GET_SENSOR_DPI, &[0, 0x04, 0xB0, 0x03, 0x20, 0x06, 0x40, 0x03, 0x20]).to_vec(),
+            // ReportRate setReportRate(2ms = 500Hz) ack + read-back
+            build_long(DEVICE_INDEX, 4, FN_REPORT_RATE_SET, &[2]).to_vec(),
+            build_long(DEVICE_INDEX, 4, FN_REPORT_RATE_GET, &[2]).to_vec(),
+        ];
+        let mock = MockHidpp::with_replies(replies);
+        let backend = HidppBackend {
+            transport: &mock,
+            index: DEVICE_INDEX,
+            name: Some("Logitech G PRO X SUPERLIGHT".into()),
+            features: FeatureTable {
+                entries: vec![
+                    FeatureEntry { id: FEATURE_UNIFIED_BATTERY, index: 2, flags: 0, version: 1 },
+                    FeatureEntry { id: FEATURE_EXTENDED_DPI, index: 3, flags: 0, version: 0 },
+                    FeatureEntry { id: FEATURE_REPORT_RATE, index: 4, flags: 0, version: 0 },
+                ],
+            },
+            sensor: 0,
+        };
+        let dyn_dev: &dyn CapabilityBackend = &backend;
+        let desc = dyn_dev.describe();
+        assert_eq!(desc.dialect, "hidpp");
+        assert!(desc.capabilities.contains(&"extended-dpi-xy"));
+        let batt = dyn_dev.read_battery().expect("battery");
+        assert_eq!((batt.percent, batt.charging), (91, false));
+        let dpi = dyn_dev.write_dpi_verified(1200, 1600).expect("verified X/Y DPI");
+        assert_eq!((dpi.x, dpi.y), (1200, 1600));
+        assert_eq!(dyn_dev.write_polling_verified(500).expect("verified 500Hz"), 500);
+    }
+
+
 }
 
 #[cfg(test)]
