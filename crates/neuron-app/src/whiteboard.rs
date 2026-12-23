@@ -271,6 +271,167 @@ fn luma_model() -> &'static neuron::assist::learned::Learned {
     })
 }
 
+/// Invisible Luma-T backend color fanning: given ONE picked ink color, Luma-T derives a
+/// deterministic, taste-aware companion triad (`base`, `deep`, `accent`) in OKLab conditioned on
+/// the user's `picker-sessions.jsonl` taste head and Neuron's saved lighting palette library.
+///
+/// - `base`: exact picked color (never altered; `Brush::Marker` stays 100% pure `base`).
+/// - `deep`: learned darker/richer companion tone for Watercolour capillary wet-edge + pooling
+///   and subtle Crayon/Chalk paper-tooth valley depth (avoids flat `0.84x` muddy scaling).
+/// - `accent`: learned harmonic companion for Ping outer ripples, Ping wheel lit halo, Laser
+///   comet tail, and Ichor secondary edge fire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct InkTriad {
+    base: u32,
+    deep: u32,
+    accent: u32,
+}
+
+/// Linear-light interpolation between two `0x00RRGGBB` sRGB colors (zero muddy sRGB midpoints).
+#[inline]
+#[cfg_attr(not(windows), allow(dead_code))]
+fn lerp_linear_u32(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return a & 0x00FF_FFFF;
+    }
+    if t >= 1.0 {
+        return b & 0x00FF_FFFF;
+    }
+    let la = neuron::lighting::Rgb::new(
+        ((a >> 16) & 0xFF) as u8,
+        ((a >> 8) & 0xFF) as u8,
+        (a & 0xFF) as u8,
+    )
+    .to_linear();
+    let lb = neuron::lighting::Rgb::new(
+        ((b >> 16) & 0xFF) as u8,
+        ((b >> 8) & 0xFF) as u8,
+        (b & 0xFF) as u8,
+    )
+    .to_linear();
+    let out = neuron::lighting::Rgb::from_linear([
+        la[0] + (lb[0] - la[0]) * t,
+        la[1] + (lb[1] - la[1]) * t,
+        la[2] + (lb[2] - la[2]) * t,
+    ]);
+    (u32::from(out.r) << 16) | (u32::from(out.g) << 8) | u32::from(out.b)
+}
+
+/// Pure, deterministic Luma-T triad derivation for `base` given Neuron's saved palette `library`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn compute_ink_triad(base: u32, library: &[Vec<neuron::lighting::Rgb>]) -> InkTriad {
+    let base = base & 0x00FF_FFFF;
+    let to_rgb = |c: u32| {
+        neuron::lighting::Rgb::new(
+            ((c >> 16) & 0xFF) as u8,
+            ((c >> 8) & 0xFF) as u8,
+            (c & 0xFF) as u8,
+        )
+    };
+    let to_u32 = |c: neuron::lighting::Rgb| {
+        (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b)
+    };
+    let base_rgb = to_rgb(base);
+    let (l0, a0, b0) = neuron::spectrum::rgb_to_oklab(base_rgb);
+    let chroma0 = a0.hypot(b0);
+    let oklab_dist = |c: neuron::lighting::Rgb| -> (f32, f32, f32) {
+        let (l, a, b) = neuron::spectrum::rgb_to_oklab(c);
+        let d = ((l - l0).powi(2) + (a - a0).powi(2) + (b - b0).powi(2)).sqrt();
+        (d, l, a.hypot(b))
+    };
+
+    let model = luma_model();
+    let pair = [
+        neuron::spectrum::Stop { at: 0.0, col: base_rgb },
+        neuron::spectrum::Stop { at: 1.0, col: base_rgb },
+    ];
+    let cands = model.fill(&pair, 1, library);
+
+    // 1. Harmonic accent companion: highest-ranked Luma-T candidate distinct from `base`.
+    let raw_accent = cands
+        .iter()
+        .copied()
+        .find(|&c| {
+            let (d, l, ch) = oklab_dist(c);
+            d >= 0.08 && l >= 0.28 && ch >= 0.04
+        })
+        .or_else(|| cands.first().copied())
+        .map_or(base, to_u32);
+
+    // 2. Deep companion: highest-ranked Luma-T candidate darker than `base` in OKLab; if all
+    //    5 modes came back lighter, query a 3-stop shadow slot anchored on `base` + `accent`.
+    let raw_deep = cands
+        .iter()
+        .copied()
+        .find(|&c| {
+            let (d, l, _) = oklab_dist(c);
+            d >= 0.06 && l < l0 - 0.05
+        })
+        .or_else(|| {
+            let shadow_seed = to_rgb(lerp_linear_u32(base, 0x0C0D10, 0.55));
+            let triad_stops = [
+                neuron::spectrum::Stop { at: 0.0, col: shadow_seed },
+                neuron::spectrum::Stop { at: 0.5, col: base_rgb },
+                neuron::spectrum::Stop { at: 1.0, col: to_rgb(raw_accent) },
+            ];
+            let dark_cands = model.fill(&triad_stops, 0, library);
+            dark_cands
+                .into_iter()
+                .min_by(|&x, &y| {
+                    let lx = neuron::spectrum::rgb_to_oklab(x).0;
+                    let ly = neuron::spectrum::rgb_to_oklab(y).0;
+                    lx.total_cmp(&ly)
+                })
+        })
+        .map_or_else(|| lerp_linear_u32(base, 0x10141C, 0.35), to_u32);
+
+    // Restrained neutral handling: White & Graphite stay crisp studio neutrals with only a subtle
+    // whisper of Luma-T's learned studio companion instead of turning rainbow.
+    if chroma0 < 0.035 {
+        return InkTriad {
+            base,
+            deep: lerp_linear_u32(base, raw_deep, 0.24),
+            accent: lerp_linear_u32(base, raw_accent, 0.22),
+        };
+    }
+
+    InkTriad {
+        base,
+        deep: raw_deep,
+        accent: raw_accent,
+    }
+}
+
+/// Cached O(1) lookup for a pen color's Luma-T `InkTriad` (bounded at 256 entries, zero per-pixel
+/// inference cost).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ink_triad(base: u32) -> InkTriad {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<u32, InkTriad>>> = OnceLock::new();
+    let key = base & 0x00FF_FFFF;
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&hit) = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+    {
+        return hit;
+    }
+    let library = crate::glue::colorsense::saved_palettes();
+    let triad = compute_ink_triad(key, &library);
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= 256 {
+        guard.clear();
+    }
+    guard.insert(key, triad);
+    triad
+}
+
 /// Curate the 6 chromatic whiteboard swatches deterministically through Luma-T's learned model
 /// (`Learned::open` — reading the user's real `picker-sessions.jsonl` taste head and Neuron's
 /// saved lighting palette `library`).
@@ -954,6 +1115,12 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
     let tx = &tx;
     // the board REMEMBERS — restore the last pen, presets, and Luma-T swatches (board.toml).
     let (pen, presets, swatches) = board_load();
+    // Pre-warm Luma-T backend color triad for the active pen off-thread so the very first stroke
+    // hits the O(1) cache with 0ms latency.
+    let warm_color = pen.color;
+    let _ = crate::worker::spawn_detached("neuron-wb-luma", move || {
+        let _ = ink_triad(warm_color);
+    });
     let state = std::sync::Arc::new(std::sync::Mutex::new(BoardState {
         pen,
         presets,
@@ -3750,6 +3917,12 @@ mod imp {
             // THIS stroke's signed-distance field (the same kind of field the overlay's glow buffer is;
             // here it's analytic). Density, gradient, dispersion taps and facet all come from the SDF, so
             // the whiteboard ink IS the spellweaving material, not a hardcoded imitation of it.
+            // Invisible Luma-T backend color triad (cached O(1) per color; Marker stays pure flat).
+            let triad = if !s.ghost && s.brush != Brush::Marker {
+                Some(super::ink_triad(s.color))
+            } else {
+                None
+            };
             let material_mat = if s.brush == Brush::DirectedIntent && !s.ghost {
                 let mut m = crate::weave::live_material();
                 let c = s.color;
@@ -3803,7 +3976,7 @@ mod imp {
                                 };
                                 ((dr2 - dl) * 0.5, (dd2 - du) * 0.5)
                             };
-                            material_core(
+                            let (mc, ma) = material_core(
                                 d,
                                 rad,
                                 gx,
@@ -3813,7 +3986,20 @@ mod imp {
                                 mt,
                                 drift_phase,
                                 m,
-                            )
+                            );
+                            // Subtle Luma-T harmonic accent along Ichor's outer prismatic flank.
+                            let mc = if let Some(tr) = triad {
+                                let dn = (d / rad).clamp(0.0, 1.0);
+                                if dn > 0.55 {
+                                    let flank = ((dn - 0.55) / 0.45).clamp(0.0, 1.0);
+                                    super::lerp_linear_u32(mc, tr.accent, 0.24 * flank)
+                                } else {
+                                    mc
+                                }
+                            } else {
+                                mc
+                            };
+                            (mc, ma)
                         }
                         _ => {
                             let a = if d <= rad + 2.0 {
@@ -3821,21 +4007,35 @@ mod imp {
                             } else {
                                 0
                             };
-                            // Capillary wet-edge darkening on Watercolour: uses the exact same
-                            // domain-warped distance `dw` as `brush_alpha` so pigment concentrates
-                            // cleanly along the wobbled drying meniscus (outer 22%).
-                            let col = if s.brush == Brush::Water && !s.ghost && a > 0 {
-                                let dw = water_warp(sa, d, rad, s.seed);
-                                let dnw = (dw.max(0.0) / rad).clamp(0.0, 1.0);
-                                if dnw > 0.78 {
-                                    let t = ((dnw - 0.78) / 0.22).clamp(0.0, 1.0);
-                                    let scale = 1.0 - 0.16 * t;
-                                    let rr = ((((s.color >> 16) & 0xFF) as f32) * scale) as u32;
-                                    let gg = ((((s.color >> 8) & 0xFF) as f32) * scale) as u32;
-                                    let bb = (((s.color & 0xFF) as f32) * scale) as u32;
-                                    (rr << 16) | (gg << 8) | bb
-                                } else {
-                                    s.color
+                            // Luma-T backend pigment richness:
+                            // - Watercolour shifts its wobbled capillary wet-edge (outer 24%) and
+                            //   interior pools toward Luma-T's learned `deep` companion (yellow ->
+                            //   warm ochre/coral, cyan -> indigo, never muddy 0.84x scaling).
+                            // - Crayon & Chalk get a restrained 18% mineral depth whisper in
+                            //   paper-tooth valleys (`a < 180`).
+                            // - Marker stays 100% pure flat `s.color`.
+                            let col = if let Some(tr) = triad.filter(|_| a > 0) {
+                                match s.brush {
+                                    Brush::Water => {
+                                        let dw = water_warp(sa, d, rad, s.seed);
+                                        let dnw = (dw.max(0.0) / rad).clamp(0.0, 1.0);
+                                        if dnw > 0.76 {
+                                            let edge_t = ((dnw - 0.76) / 0.24).clamp(0.0, 1.0);
+                                            super::lerp_linear_u32(s.color, tr.deep, 0.44 * edge_t)
+                                        } else {
+                                            let pool = vnoise(sa * 0.025, dw * 0.14, s.seed ^ 0x5A);
+                                            super::lerp_linear_u32(s.color, tr.deep, 0.14 * pool)
+                                        }
+                                    }
+                                    Brush::Crayon | Brush::Chalk => {
+                                        if a < 180 {
+                                            let valley = (1.0 - a as f32 / 180.0).clamp(0.0, 1.0);
+                                            super::lerp_linear_u32(s.color, tr.deep, 0.18 * valley)
+                                        } else {
+                                            s.color
+                                        }
+                                    }
+                                    Brush::Marker | Brush::DirectedIntent => s.color,
                                 }
                             } else {
                                 s.color
@@ -4457,13 +4657,30 @@ mod imp {
                     }
                     continue;
                 }
+                let triad = super::ink_triad(pen.color);
                 let mut prev: Option<(f32, f32, f32)> = None;
                 for &(x, y, born) in trail {
                     let life = life_of(born);
                     if let Some((px0, py0, pl)) = prev {
-                        // the segment's fade tracks its two endpoints' lives (head bright → tail gone)
-                        let amp = life.max(pl).powi(3);
-                        laser_segment(px, (px0, py0), (x, y), rad, amp, pen, material_mat.as_ref());
+                        // Head stays exact `pen.color`; fading comet tail shifts smoothly into
+                        // Luma-T's learned harmonic `accent` companion.
+                        let seg_life = life.max(pl);
+                        let amp = seg_life.powi(3);
+                        let seg_col = super::lerp_linear_u32(
+                            pen.color,
+                            triad.accent,
+                            (1.0 - seg_life) * 0.60,
+                        );
+                        laser_segment(
+                            px,
+                            (px0, py0),
+                            (x, y),
+                            rad,
+                            amp,
+                            seg_col,
+                            pen,
+                            material_mat.as_ref(),
+                        );
                     }
                     prev = Some((x, y, life));
                 }
@@ -4488,6 +4705,7 @@ mod imp {
         b: (f32, f32),
         rad: f32,
         amp: f32,
+        seg_col: u32,
         pen: &super::Pen,
         material_mat: Option<&crate::weave::Material>,
     ) {
@@ -4523,7 +4741,7 @@ mod imp {
                     // the along-stroke streak doesn't vary on a transient pointer; the across/
                     // tooth grain via d,x,y still reads, so crayon/chalk look like themselves.)
                     let al = brush_alpha(pen.brush, false, 0x1A5E, d, rad, 0.0, xx, yy);
-                    (pen.color, al)
+                    (seg_col, al)
                 };
                 let al = (al as f32 * amp) as u32;
                 if al == 0 {
@@ -4702,14 +4920,17 @@ mod imp {
             if life <= 0.0 {
                 return;
             }
-            // the LIVE material, accent = the pen colour: every ripple is the real spellweaving ink
+            // Hero glyph stays exact `color`; expanding material ripples shift into Luma-T's
+            // learned harmonic `accent` companion for natural two-tone depth.
+            let triad = super::ink_triad(color);
+            let ring_col = super::lerp_linear_u32(color, triad.accent, 0.65);
             let mut m = crate::weave::live_material();
             m.accent = (
-                ((color >> 16) & 0xFF) as f32 / 255.0,
-                ((color >> 8) & 0xFF) as f32 / 255.0,
-                (color & 0xFF) as f32 / 255.0,
+                ((ring_col >> 16) & 0xFF) as f32 / 255.0,
+                ((ring_col >> 8) & 0xFF) as f32 / 255.0,
+                (ring_col & 0xFF) as f32 / 255.0,
             );
-            m.accent_hue = crate::weave::hue_u32(color);
+            m.accent_hue = crate::weave::hue_u32(ring_col);
             let ent = (age_ms / 180.0).clamp(0.0, 1.0); // the entrance window
             let big = 18.0; // the symbol is the hero now (it was lost in the bloom before)
             let amask = (235.0 * life) as u32; // the symbol's alpha as the ping ages out
@@ -4840,10 +5061,12 @@ mod imp {
         let breathe = 0.82 + 0.18 * ((frame as f32) * 0.12).sin();
         // the MENU wears the PEN's colour (it IS the stroke you're about to drop) — the six kinds
         // are told apart by their SYMBOL, not a hue; the aimed one goes white-hot to lead the eye.
+        let triad = super::ink_triad(color);
         let phos = color;
+        let lit_halo = triad.accent;
         // Subtle dark translucent backing disc so wheel glyphs stay legible over light slides/docs.
         splat_soft(px, cx as f32, cy as f32, rr + 22.0, 0x0C0D10, 140);
-        splat_soft(px, cx as f32, cy as f32, 4.5, phos, (95.0 * breathe) as u32);
+        splat_soft(px, cx as f32, cy as f32, 4.5, lit_halo, (95.0 * breathe) as u32);
         for (k, kind) in PingKind::WHEEL.iter().enumerate() {
             let a = k as f32 / n as f32 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2; // N, clockwise
             let (dx, dy) = (a.cos(), a.sin());
@@ -4860,7 +5083,7 @@ mod imp {
             // the option's SYMBOL at the rim — the aimed one bigger + crisp over a soft halo
             let (ox, oy) = ((cx as f32 + dx * rr) as i32, (cy as f32 + dy * rr) as i32);
             if lit {
-                splat_soft(px, ox as f32, oy as f32, 15.0, phos, (75.0 * breathe) as u32);
+                splat_soft(px, ox as f32, oy as f32, 15.0, lit_halo, (85.0 * breathe) as u32);
             }
             draw_ping_glyph(
                 px,
@@ -6570,6 +6793,27 @@ mod wb_state_tests {
         assert_eq!(a[1], SWATCH_WHITE, "slot 1 stays pinned to White");
         assert_eq!(a[2], SWATCH_GRAPHITE, "slot 2 stays pinned to Graphite");
         assert_eq!(a[3], presets[0].color, "parked preset color stays pinned");
+    }
+
+    #[test]
+    fn luma_ink_triad_is_deterministic_fans_chromatic_ink_and_keeps_neutrals_restrained() {
+        // Chromatic ink fans into distinct, deterministic deep + accent companions.
+        let t1 = compute_ink_triad(0x4AF2B0, &[]);
+        let t2 = compute_ink_triad(0x4AF2B0, &[]);
+        assert_eq!(t1, t2, "InkTriad derivation must be 100% deterministic");
+        assert_eq!(t1.base, 0x4AF2B0);
+        assert_ne!(t1.accent, t1.base, "chromatic ink should gain a distinct Luma-T accent");
+        assert_ne!(t1.deep, t1.base, "chromatic ink should gain a distinct Luma-T deep companion");
+
+        // Neutral White stays restrained (near-white, never turned into a saturated rainbow).
+        let w = compute_ink_triad(SWATCH_WHITE, &[]);
+        let (wl, wa, wb) = neuron::spectrum::rgb_to_oklab(neuron::lighting::Rgb::new(
+            ((w.accent >> 16) & 0xFF) as u8,
+            ((w.accent >> 8) & 0xFF) as u8,
+            (w.accent & 0xFF) as u8,
+        ));
+        assert!(wl > 0.75, "White triad accent must stay light/restrained, got L={wl}");
+        assert!(wa.hypot(wb) < 0.12, "White triad accent must stay low-chroma, got C={}", wa.hypot(wb));
     }
 
     #[test]
