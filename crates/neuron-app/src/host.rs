@@ -644,7 +644,15 @@ fn game_device_scope(bridge: &Bridge) -> Vec<GameDeviceScope> {
 /// Re-apply the per-protocol gates while running: bind a newly-enabled server,
 /// drop a newly-disabled one, connect/disconnect OBS. No-op when connections
 /// are closed.
+/// Serializes native Chroma SHM (`ShmServer` / `MaskGuard` / `WyvrnPump`) teardown and creation
+/// outside `HOST` so a rapid OFF -> ON toggle or `heartbeat()` retry never races `MaskGuard::drop`
+/// and falsely reports `AlreadyServing`. Lock order: ALWAYS `SHM_LIFECYCLE` before `HOST`.
+static SHM_LIFECYCLE: Mutex<()> = Mutex::new(());
+
 pub fn apply_protocol_prefs() {
+    let _shm_lifecycle = SHM_LIFECYCLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut retired_clients: Vec<OrgbClientConn> = Vec::new();
     let mut retired_shm = None;
     let mut g = guard();
@@ -1081,6 +1089,7 @@ impl WyvrnPump {
             }
 
             let mut adapter = WyvrnAdapter::with_policy(catalog, policy);
+            adapter.set_cancel_flag(Arc::clone(&stop_flag));
             let mut reader = EventRingReader::new();
             let mut pad_gamut = neuron::haptics::HapticGamutState::default();
             let mut wb_gamut = neuron::haptics::HapticGamutState::default();
@@ -1095,6 +1104,9 @@ impl WyvrnPump {
                 let now = Instant::now();
                 let now_secs = now.saturating_duration_since(pump_origin).as_secs_f64();
                 for rec in server.poll_wyvrn_events(&mut reader) {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
                     adapter.handle_wire_line(&rec, &mut host, now);
                 }
 
@@ -1726,11 +1738,16 @@ fn native_chroma_status(
                     // wins NOWHERE, and a surface the game never touches can't flip that verdict
                     // (it can only ever ADD a foreign winner, never remove the game's own win
                     // elsewhere).
+                    let wyvrn_id = shm.wyvrn_owner.load(Ordering::Acquire);
                     let tops: Vec<(SourceId, Option<String>)> = shm
                         .layers
                         .iter()
                         .filter_map(|l| {
-                            handle.claims(&l.key, now).into_iter().next().map(|c| (c.owner, c.label))
+                            handle
+                                .claims(&l.key, now)
+                                .into_iter()
+                                .find(|c| wyvrn_id == 0 || c.owner != SourceId(wyvrn_id))
+                                .map(|c| (c.owner, c.label))
                         })
                         .collect();
                     let covered_by = covered_by_decision(&tops, shm.src, base_owner);
@@ -2420,11 +2437,15 @@ pub fn any_lighting() -> bool {
 /// rebirth in progress makes the probe block until the reborn kernel answers —
 /// the same brief, once-per-fault stall any host call sees during rebirth.
 pub fn heartbeat() {
+    // Try-lock SHM_LIFECYCLE before HOST so a retry tick skips cleanly when an OFF teardown is
+    // in flight, without ever blocking the UI heartbeat or inverting lock order.
+    let _shm_lifecycle = SHM_LIFECYCLE.try_lock().ok();
     let mut g = guard();
     let Some(s) = g.as_mut() else { return };
     let now = Instant::now();
     #[cfg(windows)]
-    if crate::prefs::host_chroma()
+    if _shm_lifecycle.is_some()
+        && crate::prefs::host_chroma()
         && s.chroma_shm.is_none()
         && now >= s.chroma_native_retry_at
     {

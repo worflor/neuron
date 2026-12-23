@@ -297,7 +297,7 @@ impl Default for HapticTargeting {
     }
 }
 
-/// Top-level `.haps` JSON file (`m_version == "5"`).
+/// Top-level `.haps` JSON file (Interhaptics v5 and v6).
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct HapsFile {
     #[serde(default)]
@@ -330,12 +330,29 @@ fn de_bool_or_i32<'de, D>(de: D) -> Result<i32, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let v = serde_json::Value::deserialize(de)?;
-    Ok(match v {
-        serde_json::Value::Bool(b) => i32::from(b),
-        serde_json::Value::Number(n) => n.as_i64().unwrap_or(0) as i32,
-        _ => 0,
-    })
+    struct BoolOrI32;
+    impl serde::de::Visitor<'_> for BoolOrI32 {
+        type Value = i32;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a boolean or number")
+        }
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(i32::from(v))
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(v.min(i32::MAX as u64) as i32)
+        }
+        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(if v.is_finite() { v.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32 } else { 0 })
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(0)
+        }
+    }
+    de.deserialize_any(BoolOrI32)
 }
 
 /// Interhaptics v6 frequency range mapping normalized pitch `[0.0..=1.0]` to Hz.

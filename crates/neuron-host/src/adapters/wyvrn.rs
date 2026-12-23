@@ -1060,14 +1060,14 @@ where
 {
     let v = serde_json::Value::deserialize(de)?;
     let mut out = Vec::new();
-    let Some(items) = v.as_array() else { return Ok(out) };
+    let serde_json::Value::Array(items) = v else { return Ok(out) };
     for item in items {
         if out.len() >= MAX_EVENTS_PER_COMMAND {
             break;
         }
         match item {
             serde_json::Value::Object(_) => {
-                if let Ok(ev) = serde_json::from_value::<RawHapticEvent>(item.clone()) {
+                if let Ok(ev) = serde_json::from_value::<RawHapticEvent>(item) {
                     out.push(ev);
                 }
             }
@@ -1076,7 +1076,7 @@ where
                     if out.len() >= MAX_EVENTS_PER_COMMAND {
                         break;
                     }
-                    if let Ok(ev) = serde_json::from_value::<RawHapticEvent>(sub.clone()) {
+                    if let Ok(ev) = serde_json::from_value::<RawHapticEvent>(sub) {
                         out.push(ev);
                     }
                 }
@@ -2367,12 +2367,15 @@ impl HapticCatalog {
 
     /// Merge `overlay` on top of `self` (user-authored local game packs override vendor packs).
     pub fn merge_overlay(&mut self, overlay: Self) {
+        for (k, v) in overlay.game_dirs {
+            // Evict any earlier vendor pack for `k` so the user overlay directory takes precedence.
+            self.games.remove(&k);
+            self.lazy_loaded.remove(&k);
+            self.game_dirs.insert(k, v);
+        }
         for (k, v) in overlay.games {
             self.lazy_loaded.remove(&k);
             self.games.insert(k, v);
-        }
-        for (k, v) in overlay.game_dirs {
-            self.game_dirs.insert(k, v);
         }
         if let Some(g) = overlay.generic {
             self.generic = Some(g);
@@ -2759,6 +2762,7 @@ fn walk_assets(
 
 #[derive(Clone, Debug)]
 struct PlayingAnim {
+    playback_id: u64,
     command_id: String,
     effect_stem: String,
     anim: ChromaAnimation,
@@ -2800,14 +2804,16 @@ const WYVRN_PROJECTION_PRIORITY: i32 = band::SESSION - 1;
 /// Lightweight fingerprint of the last frame written to a `SurfaceClaim`.
 /// When unchanged on a 30 Hz tick (e.g. static/idle or <30 FPS animation between frames),
 /// `paint_all_surfaces` skips resampling, allocations, and locking `cells`, only refreshing the lease.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RenderKey {
-    source_stem: String,
+    playback_id: u64,
     frame_idx: usize,
     is_projected: bool,
     crossfade_active: bool,
     hotkey_gen: u64,
     has_hotkeys: bool,
+    grid: Option<(usize, usize)>,
+    matrix_map_len: usize,
 }
 
 /// Claimed PolicyLayer handle + shared pixel buffer per surface.
@@ -2832,6 +2838,8 @@ pub struct WyvrnAdapter {
     categories: HashMap<ChromaCategory, CategoryState>,
     hotkeys: HashMap<(usize, usize), ActiveHotkey>,
     hotkey_gen: u64,
+    next_playback_id: u64,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     scratch_rgb: Vec<Rgb>,
     scratch_from: Vec<Rgb>,
     cooldown_accum_secs: f32,
@@ -2862,6 +2870,8 @@ impl WyvrnAdapter {
             categories: HashMap::new(),
             hotkeys: HashMap::new(),
             hotkey_gen: 0,
+            next_playback_id: 1,
+            cancel: None,
             scratch_rgb: Vec::new(),
             scratch_from: Vec::new(),
             cooldown_accum_secs: 0.0,
@@ -2903,6 +2913,18 @@ impl WyvrnAdapter {
     /// Replace or hot-reload the backing [`HapticCatalog`].
     pub fn set_catalog(&mut self, catalog: HapticCatalog) {
         self.catalog = catalog;
+    }
+
+    /// Wire an optional cancellation flag (e.g. `WyvrnPump`'s `stop_flag`) so lazy game loads
+    /// abort immediately during host shutdown instead of blocking teardown.
+    pub fn set_cancel_flag(&mut self, cancel: Arc<std::sync::atomic::AtomicBool>) {
+        self.cancel = Some(cancel);
+    }
+
+    fn alloc_playback_id(&mut self) -> u64 {
+        let id = self.next_playback_id;
+        self.next_playback_id = self.next_playback_id.wrapping_add(1).max(1);
+        id
     }
 
     /// Process a raw wire record string from `Global\{280F4D44-...}` or `ChromaFakeClientData.txt`.
@@ -3005,7 +3027,22 @@ impl WyvrnAdapter {
         now_secs: f64,
     ) {
         self.unload_game(host);
-        let _ = self.catalog.ensure_game_loaded(game_name, None);
+        if self
+            .cancel
+            .as_deref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return;
+        }
+        let _ = self.catalog.ensure_game_loaded(game_name, self.cancel.as_deref());
+        if self
+            .cancel
+            .as_deref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            self.catalog.evict_lazy(game_name);
+            return;
+        }
         let owner = host.next_source();
         host.label_source(owner, &format!("wyvrn: {game_name}"));
         self.owner = Some(owner);
@@ -3271,7 +3308,9 @@ impl WyvrnAdapter {
                 };
                 match cooldown {
                     Some(n) if n <= 0 => {
-                        self.hotkeys.remove(&coord);
+                        if self.hotkeys.remove(&coord).is_some() {
+                            self.hotkey_gen = self.hotkey_gen.wrapping_add(1);
+                        }
                     }
                     Some(n) => {
                         self.hotkey_gen = self.hotkey_gen.wrapping_add(1);
@@ -3329,8 +3368,10 @@ impl WyvrnAdapter {
             let Some(anim) = self.lookup_chroma(&ce.chroma_effect, is_generic).cloned() else {
                 return;
             };
+            let playback_id = self.alloc_playback_id();
             let st = self.categories.entry(cat).or_default();
             st.idle = Some(PlayingAnim {
+                playback_id,
                 command_id: command_id.to_string(),
                 effect_stem: ce.chroma_effect.clone(),
                 anim,
@@ -3370,6 +3411,7 @@ impl WyvrnAdapter {
         let Some(anim) = self.lookup_chroma(&ce.chroma_effect, is_generic).cloned() else {
             return;
         };
+        let next_playback_id = self.alloc_playback_id();
         let st = self.categories.entry(cat).or_default();
 
         // Capture current frame at its NATIVE dimensions for single-pass crossfade.
@@ -3393,6 +3435,7 @@ impl WyvrnAdapter {
         }
 
         st.active = Some(PlayingAnim {
+            playback_id: next_playback_id,
             command_id: command_id.to_string(),
             effect_stem: ce.chroma_effect.clone(),
             anim,
@@ -3563,7 +3606,7 @@ impl WyvrnAdapter {
         });
         for surface in &surfaces {
             let cat = surface_kind_to_category(surface.kind);
-            let Some((render_key, is_projected)) = self.render_key_for_surface(cat) else {
+            let Some((render_key, is_projected)) = self.render_key_for_surface(cat, surface) else {
                 if let Some(claim) = self.layers.remove(&surface.key) {
                     host.release(claim.id);
                 }
@@ -3606,7 +3649,7 @@ impl WyvrnAdapter {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone_from(&cells);
-                    claim.last_key = Some(render_key.clone());
+                    claim.last_key = Some(render_key);
                     if host.refresh(claim.id, now) {
                         continue;
                     }
@@ -3699,18 +3742,24 @@ impl WyvrnAdapter {
         (st, current, has_hotkeys, is_projected)
     }
 
-    fn render_key_for_surface(&self, cat: ChromaCategory) -> Option<(RenderKey, bool)> {
+    fn render_key_for_surface(
+        &self,
+        cat: ChromaCategory,
+        surface: &SurfaceInfo,
+    ) -> Option<(RenderKey, bool)> {
         let (st, current, has_hotkeys, is_projected) = self.resolve_surface_source(cat);
         if current.is_none() && !has_hotkeys {
             return None;
         }
         let key = RenderKey {
-            source_stem: current.map_or_else(String::new, |p| p.effect_stem.clone()),
+            playback_id: current.map_or(0, |p| p.playback_id),
             frame_idx: current.map_or(0, |p| p.last_frame_idx),
             is_projected,
             crossfade_active: st.is_some_and(|s| s.crossfade.is_some()),
             hotkey_gen: if has_hotkeys { self.hotkey_gen } else { 0 },
             has_hotkeys,
+            grid: surface.grid.map(|g| (g.rows, g.cols)),
+            matrix_map_len: surface.matrix_map.as_ref().map_or(0, Vec::len),
         };
         Some((key, is_projected))
     }
@@ -4622,12 +4671,38 @@ mod tests {
             head.left.frequency_hz
         );
 
-        adapter.handle_wire_line(
-            r#"v1;play;AdamWarlock_AvatarLifeStream_Off;{"name":"Marvel Rivals","pid":7777}"#,
-            &mut kernel,
-            t1 + Duration::from_millis(33),
-        );
-        adapter.tick(&mut kernel, t1 + Duration::from_millis(66));
+        // Execute ALL 1,150 real Marvel Rivals ExternalCommands end-to-end!
+        let mr_cmds: Vec<String> = adapter
+            .catalog
+            .game("Marvel Rivals")
+            .unwrap()
+            .config
+            .external_commands
+            .values()
+            .map(|c| c.id.clone())
+            .collect();
+        let mut t_sim = t1;
+        let mut lit_cmds = 0usize;
+        let mut hap_cmds = 0usize;
+        for cmd_id in &mr_cmds {
+            t_sim += Duration::from_millis(33);
+            let line = format!(r#"v1;play;{cmd_id};{{"name":"Marvel Rivals","pid":7777}}"#);
+            adapter.handle_wire_line(&line, &mut kernel, t_sim);
+            adapter.tick(&mut kernel, t_sim);
+            if adapter.has_lighting_claims() {
+                lit_cmds += 1;
+            }
+            let h = adapter.sample_haptics(HapticTarget::Head, t_sim);
+            let b = adapter.sample_body_haptics(t_sim);
+            assert!(h.left.amplitude.is_finite() && h.left.frequency_hz.is_finite());
+            assert!(b.left.amplitude.is_finite() && b.left.frequency_hz.is_finite());
+            if h.left.amplitude > 0.0 || h.left.transient > 0.0 || b.left.amplitude > 0.0 || b.left.transient > 0.0 {
+                hap_cmds += 1;
+            }
+        }
+        assert_eq!(mr_cmds.len(), 1150);
+        assert!(lit_cmds > 1000 && hap_cmds > 100, "lit={lit_cmds}, hap={hap_cmds}");
+        eprintln!("ALL 1,150 MARVEL RIVALS COMMANDS EXECUTED CLEANLY: lit_ticks={lit_cmds}, haptic_ticks={hap_cmds}");
         adapter.unload_game(&mut kernel);
         assert!(!adapter.has_lighting_claims());
         eprintln!(

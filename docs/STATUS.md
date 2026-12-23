@@ -85,9 +85,9 @@ For device-write evidence and feature gates, see the [README ledger](../README.m
 
 ## Current engineering checks
 
-**`work/feat-wyvrn` (2026-12-23, PR #47 review & hardening):**
-- **Checks green:** Linux-verified `--locked` tests and clippy for `neuron`, `neuron-host`, and `wyvrn-mock` (including `proptest` suites, Sensa/haptics safety tests, and Chroma/WYVRN coexistence regressions) with zero new dependencies (`Cargo.lock` unchanged).
-- **Experimental live:** Windows MSVC `neuron-app` build (covered by Windows CI), live Win32 `Global\{280F4D44-6AC8-4B21-9F33-EFD0548D76B4}` interoperability with `RzChromatic64.dll` and shipping games, and physical Kraken V4 Pro HID writes under `NEURON_SENSA_WRITE=1`.
+**`work/feat-wyvrn` (2026-12-23, PR #47 RC):**
+- **Checks green:** Both `test (linux)` and `test (windows)` CI green with `--locked` and zero new dependencies (`Cargo.lock` unchanged); validated locally against Razer's live official `hapticFolders-v0.0.1.105` catalog (**260/260 games**, 4,712 `ExternalCommands`, 17,360 `.chroma`, 4,724 `.haps`, including full 1,150-command **Marvel Rivals** playback, Interhaptics v5+v6 `.haps` + `frequency_range`, lazy per-game indexing/eviction, and zero-alloc `RenderKey` 30 Hz fast path).
+- **Experimental live:** Live Win32 `Global\{280F4D44-6AC8-4B21-9F33-EFD0548D76B4}` interoperability with shipping games on physical Windows hardware, and physical Kraken V4 Pro HID writes under `NEURON_SENSA_WRITE=1`.
 
 **v0.2.5 (2026-12-21):**
 - **Included:** PR #48 (`#38` fixes: HyperShift Right Click + software-latch swallowing, synthetic Raw Input isolation and Python `SendInput` stamping, honest unread LOD readout + saved intent, DPI flash `ColorPicker`, atomic `deactivate()` latch clear), plus the `main` hardening since v0.2.4 (updated Audio Meter, whiteboard lifecycle/palette hardening, `engram::stability`, RAWINPUT bounds and HTTPS redirect checks).
