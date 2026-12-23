@@ -219,9 +219,15 @@ pub fn decode_razer_analog_report_07(report: &[u8]) -> Vec<AnalogKeySample> {
 // ============================================================================
 
 /// Zero-allocation variant of [`decode_wooting_analog_v1`] appending into `out`.
+/// Strips a leading `0x00` Report-ID prefix when `report.len() % 3 == 1` (Windows `hidapi`).
 pub fn decode_wooting_analog_v1_into(report: &[u8], out: &mut Vec<AnalogKeySample>) {
     out.clear();
-    for chunk in report.chunks_exact(3) {
+    let payload = if report.len() % 3 == 1 && report.first() == Some(&0x00) {
+        &report[1..]
+    } else {
+        report
+    };
+    for chunk in payload.chunks_exact(3) {
         let scancode = u16::from_be_bytes([chunk[0], chunk[1]]);
         if scancode == 0 {
             break;
@@ -235,6 +241,48 @@ pub fn decode_wooting_analog_v1_into(report: &[u8], out: &mut Vec<AnalogKeySampl
     }
 }
 
+/// Pack 8-bit sRGB `(r, g, b)` into Wooting's 16-bit RGB565 wire format (`RRRRRGGG GGGBBBBB`).
+#[must_use]
+pub const fn rgb888_to_rgb565(r: u8, g: u8, b: u8) -> u16 {
+    (((r as u16) & 0xF8) << 8) | (((g as u16) & 0xFC) << 3) | ((b as u16) >> 3)
+}
+
+/// Build an 8-byte volatile Wooting direct single-key RGB Feature report (`0xD0 0xDA 0x1E`,
+/// pure RAM, zero flash wear) for `(row, col)`.
+#[must_use]
+pub const fn encode_wooting_single_key_rgb(row: u8, col: u8, rgb: [u8; 3]) -> [u8; 8] {
+    let c565 = rgb888_to_rgb565(rgb[0], rgb[1], rgb[2]);
+    [0x00, 0xD0, 0xDA, 0x1E, row, col, (c565 & 0xFF) as u8, (c565 >> 8) as u8]
+}
+
+/// Build an 8-byte Wooting `ResetAll` Feature report (`0xD0 0xDA 0x1F`) restoring onboard RGB.
+#[must_use]
+pub const fn encode_wooting_reset_all_rgb() -> [u8; 8] {
+    [0x00, 0xD0, 0xDA, 0x1F, 0x00, 0x00, 0x00, 0x00]
+}
+
+/// Encode up to 126 keys (6x21 matrix) into Wooting's 4x65-byte volatile USB HID direct RGB565
+/// frame reports (`0x00, 0xD0, 0xDA, 0x0B` header in packet 0, pure RAM).
+#[must_use]
+pub fn encode_wooting_direct_matrix_packets(matrix: &[[u8; 3]]) -> [[u8; 65]; 4] {
+    let mut pkts = [[0u8; 65]; 4];
+    pkts[0][1] = 0xD0;
+    pkts[0][2] = 0xDA;
+    pkts[0][3] = 0x0B;
+    let mut raw = [0u8; 252];
+    for (i, &[r, g, b]) in matrix.iter().take(126).enumerate() {
+        let c = rgb888_to_rgb565(r, g, b).to_le_bytes();
+        raw[i * 2] = c[0];
+        raw[i * 2 + 1] = c[1];
+    }
+    // Packet 0 carries 60 payload bytes (bytes 5..65); packets 1..3 carry 64 bytes each (bytes 1..65).
+    pkts[0][5..65].copy_from_slice(&raw[0..60]);
+    pkts[1][1..65].copy_from_slice(&raw[60..124]);
+    pkts[2][1..65].copy_from_slice(&raw[124..188]);
+    pkts[3][1..65].copy_from_slice(&raw[188..252]);
+    pkts
+}
+
 /// Decode a Wooting Analog Read V1 (`0xFF54`) Input Report (repeating 3B `[hi, lo, u8]`,
 /// terminated by `scancode == 0x0000`).
 #[must_use]
@@ -245,9 +293,15 @@ pub fn decode_wooting_analog_v1(report: &[u8]) -> Vec<AnalogKeySample> {
 }
 
 /// Zero-allocation variant of [`decode_wooting_analog_v2`] appending into `out`.
+/// Strips a leading `0x00` Report-ID prefix when `report.len() % 4 == 1` (Windows `hidapi`).
 pub fn decode_wooting_analog_v2_into(report: &[u8], out: &mut Vec<AnalogKeySample>) {
     out.clear();
-    for chunk in report.chunks_exact(4) {
+    let payload = if report.len() % 4 == 1 && report.first() == Some(&0x00) {
+        &report[1..]
+    } else {
+        report
+    };
+    for chunk in payload.chunks_exact(4) {
         let matrix_pos = chunk[0];
         let scancode_lo = chunk[1];
         let packed = chunk[2];

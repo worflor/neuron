@@ -138,9 +138,19 @@ impl WsStream {
                     && v.trim() == expected_accept
             })
         });
-        let ok = lower.starts_with("http/1.1 101")
-            && lower.contains("upgrade: websocket")
-            && accept_ok;
+        let upgrade_ok = head.lines().any(|l| {
+            l.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("upgrade")
+                    && v.trim().eq_ignore_ascii_case("websocket")
+            })
+        });
+        let connection_ok = head.lines().any(|l| {
+            l.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("connection")
+                    && v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+            })
+        });
+        let ok = lower.starts_with("http/1.1 101") && upgrade_ok && connection_ok && accept_ok;
         if !ok {
             return Err(io::Error::new(
                 ErrorKind::ConnectionRefused,
@@ -211,7 +221,10 @@ impl WsStream {
             self.sock.set_read_timeout(Some(wait))?;
             let mut b0 = [0u8; 1];
             match self.sock.read(&mut b0) {
-                Ok(0) => return Ok(WsIn::Closed),
+                Ok(0) => {
+                    self.reset_partial();
+                    return Ok(WsIn::Closed);
+                }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e)
                     if matches!(
@@ -249,6 +262,7 @@ impl WsStream {
             self.read_exact_until(&mut b1, frame_deadline)?;
             let masked = b1[0] & 0x80 != 0;
             if masked {
+                self.reset_partial();
                 return Err(io::Error::new(
                     ErrorKind::InvalidData,
                     "RFC 6455 §5.1 forbids masked server-to-client frames",
@@ -257,6 +271,7 @@ impl WsStream {
             let len = self.read_len((b1[0] & 0x7f) as usize, frame_deadline)?;
             if is_control {
                 if !fin || len > 125 {
+                    self.reset_partial();
                     return Err(io::Error::new(
                         ErrorKind::InvalidData,
                         "RFC 6455 §5.5 requires control frames to have FIN=1 and len <= 125",
@@ -275,6 +290,7 @@ impl WsStream {
             } else if opcode == 0x0 || (opcode == 0x1 && !fin) {
                 self.fragments_seen += 1;
                 if self.fragments_seen > MAX_FRAGMENTS_PER_MSG {
+                    self.reset_partial();
                     return Err(io::Error::new(
                         ErrorKind::InvalidData,
                         "too many WebSocket fragments in a single message",
@@ -327,11 +343,16 @@ impl WsStream {
                         ));
                     }
                     if fin {
-                        let msg = String::from_utf8_lossy(&self.partial).into_owned();
-                        self.partial.clear();
-                    self.fragments_seen = 0;
-                    self.msg_deadline = None;
-                        return Ok(WsIn::Text(msg));
+                        let msg = std::str::from_utf8(&self.partial)
+                            .map(str::to_owned)
+                            .map_err(|_| {
+                                io::Error::new(
+                                    ErrorKind::InvalidData,
+                                    "RFC 6455 §5.6 requires valid UTF-8 in text frames",
+                                )
+                            });
+                        self.reset_partial();
+                        return Ok(WsIn::Text(msg?));
                     }
                     // more fragments to come — keep reading, within the message budget.
                     self.msg_deadline.get_or_insert_with(|| Instant::now() + frame_budget.saturating_mul(10));
@@ -377,6 +398,12 @@ impl WsStream {
         }
     }
 
+    fn reset_partial(&mut self) {
+        self.partial.clear();
+        self.fragments_seen = 0;
+        self.msg_deadline = None;
+    }
+
     fn read_exact_until(&mut self, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
         while !buf.is_empty() {
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -388,7 +415,10 @@ impl WsStream {
             }
             self.sock.set_read_timeout(Some(rem))?;
             match self.sock.read(buf) {
-                Ok(0) => return Err(io::Error::new(ErrorKind::UnexpectedEof, "eof mid-frame")),
+                Ok(0) => {
+                    self.reset_partial();
+                    return Err(io::Error::new(ErrorKind::UnexpectedEof, "eof mid-frame"));
+                }
                 Ok(n) => buf = &mut buf[n..],
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {

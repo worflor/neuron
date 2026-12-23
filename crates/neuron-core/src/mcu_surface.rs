@@ -98,7 +98,21 @@ pub const fn encode_motor_fader(channel: u8, value_14bit: u16) -> [u8; 3] {
     [0xE0 | ch, lsb, msb]
 }
 
-/// Encode a 3-byte MIDI Note On message to drive an MCU channel button LED.
+/// Encode a 3-byte MIDI Note On message to drive an MCU channel button LED (`channel` `0..=7`),
+/// returning `None` if `channel >= 8` (preventing master channel `8` from aliasing track `0`).
+#[must_use]
+pub const fn encode_channel_led_checked(
+    channel: u8,
+    button: McuChannelButton,
+    state: McuLedState,
+) -> Option<[u8; 3]> {
+    if channel >= 8 {
+        return None;
+    }
+    Some(encode_channel_led(channel, button, state))
+}
+
+/// Encode a 3-byte MIDI Note On message to drive an MCU channel button LED (`channel` `0..=7`).
 #[must_use]
 pub const fn encode_channel_led(channel: u8, button: McuChannelButton, state: McuLedState) -> [u8; 3] {
     let ch = channel & 0x07;
@@ -287,7 +301,8 @@ impl HuiDecoder {
             return Some(HuiEvent::Ping);
         }
         if msg[0] == 0xB0 && msg[1] == 0x0F {
-            self.active_zone = Some(msg[2] & 0x7F);
+            let zone = msg[2] & 0x7F;
+            self.active_zone = if zone <= 0x1F { Some(zone) } else { None };
             return None;
         }
         if msg[0] == 0xB0 && msg[1] == 0x2F {

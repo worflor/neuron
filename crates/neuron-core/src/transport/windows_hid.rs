@@ -1266,9 +1266,17 @@ unsafe fn probe_report_map(
                     let mask = if size == 32 { u32::MAX } else { (1u32 << size) - 1 };
                     let unit_exponent = decode_unit_exponent(v.UnitsExp);
                     let logical_min = i64::from(v.LogicalMin);
-                    let logical_max = i64::from(v.LogicalMax);
+                    let logical_max = if v.LogicalMin >= 0 && v.LogicalMax < 0 {
+                        i64::from(v.LogicalMax as u32)
+                    } else {
+                        i64::from(v.LogicalMax)
+                    };
                     let physical_min = i64::from(v.PhysicalMin);
-                    let physical_max = i64::from(v.PhysicalMax);
+                    let physical_max = if v.PhysicalMin >= 0 && v.PhysicalMax < 0 {
+                        i64::from(v.PhysicalMax as u32)
+                    } else {
+                        i64::from(v.PhysicalMax)
+                    };
                     let place_val = |data_index: u16| -> Option<u32> {
                         let (bit, width) = span(id, &|buf, ones| {
                             let mut d = HIDP_DATA {
@@ -1528,7 +1536,7 @@ pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
                 Some("dongle") => TransportLinkKind::ProprietaryDongle,
                 Some("wired") => TransportLinkKind::WiredUsb,
                 _ if is_bt => TransportLinkKind::Bluetooth,
-                _ if info.vid == crate::hidpp::HIDPP_VID && crate::hidpp::is_receiver_pid(info.pid) => {
+                _ if crate::ble_hid::is_known_wireless_dongle(info.vid, info.pid) => {
                     TransportLinkKind::ProprietaryDongle
                 }
                 _ => TransportLinkKind::WiredUsb,
@@ -1557,8 +1565,8 @@ pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
                     os_battery: None,
                 },
                 name: (!info.product.is_empty()).then_some(info.product),
-                report_map,
-                hid_meta,
+                report_map: report_map.map(std::sync::Arc::new),
+                hid_meta: hid_meta.map(std::sync::Arc::new),
                 usage_page: info.usage_page,
                 usage: info.usage,
                 input_len: info.input_len,

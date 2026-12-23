@@ -357,6 +357,114 @@ impl BragiBackend {
     }
 }
 
+/// Build a 64-byte Corsair Bragi mode switch packet (`software_mode = true` enters RAM-only
+/// host RGB control `0x02`; `false` restores hardware lighting `0x01`).
+#[must_use]
+pub const fn build_bragi_set_mode(software_mode: bool) -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0x08;
+    pkt[1] = 0x01;
+    pkt[2] = 0x03;
+    pkt[3] = 0x00;
+    pkt[4] = if software_mode { 0x02 } else { 0x01 };
+    pkt
+}
+
+/// Build a 64-byte Corsair Bragi packet opening lighting endpoint handle `0x00` for resource `0x01`.
+#[must_use]
+pub const fn build_bragi_open_lighting_handle() -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0x08;
+    pkt[1] = 0x0D;
+    pkt[2] = 0x00;
+    pkt[3] = 0x01;
+    pkt
+}
+
+/// Zero-allocation streaming Corsair Bragi `0x06` (write) / `0x07` (continue) 64-byte RGB encoder.
+/// Streams RGB bytes directly into a stack `[u8; 64]` buffer with zero heap allocations per frame.
+pub fn for_each_bragi_rgb_packet<E>(
+    pixels: &[[u8; 3]],
+    mut emit: impl FnMut(&[u8; 64]) -> Result<(), E>,
+) -> Result<(), E> {
+    let total_bytes = pixels.len().saturating_mul(3);
+    if total_bytes == 0 {
+        return Ok(());
+    }
+    let total_len = (total_bytes as u32).to_le_bytes();
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0x08;
+    pkt[1] = 0x06;
+    pkt[2] = 0x00;
+    pkt[3..7].copy_from_slice(&total_len);
+    let mut pos = 8usize;
+    for &[r, g, b] in pixels {
+        for byte in [r, g, b] {
+            pkt[pos] = byte;
+            pos += 1;
+            if pos == 64 {
+                emit(&pkt)?;
+                pkt = [0u8; 64];
+                pkt[0] = 0x08;
+                pkt[1] = 0x07;
+                pkt[2] = 0x00;
+                pos = 4;
+            }
+        }
+    }
+    // Emit trailing partial packet (for first packet when total_bytes < 56, or continue packet
+    // when remaining bytes > 0).
+    let start_pos = if pkt[1] == 0x06 { 8 } else { 4 };
+    if pos > start_pos {
+        emit(&pkt)?;
+    }
+    Ok(())
+}
+
+/// Chunk an RGB pixel slice into Corsair Bragi `0x06` (write) / `0x07` (continue) 64-byte packets.
+#[must_use]
+pub fn build_bragi_rgb_packets(pixels: &[[u8; 3]]) -> Vec<[u8; 64]> {
+    let total_bytes = pixels.len().saturating_mul(3);
+    if total_bytes == 0 {
+        return Vec::new();
+    }
+    let pkt_count = 1 + total_bytes.saturating_sub(56).div_ceil(60);
+    let mut out = Vec::with_capacity(pkt_count);
+    let _ = for_each_bragi_rgb_packet(pixels, |pkt| -> Result<(), std::convert::Infallible> {
+        out.push(*pkt);
+        Ok(())
+    });
+    out
+}
+
+impl BragiBackend {
+    /// Switch Bragi device between volatile software RGB mode and onboard hardware mode.
+    pub fn set_software_lighting_mode(&self, software: bool) -> anyhow::Result<()> {
+        crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_CORSAIR)?;
+        let pkt = build_bragi_set_mode(software);
+        self.transport.write_output(&pkt)
+    }
+
+    /// Push a volatile RAM-only RGB frame over Corsair Bragi `0x06`/`0x07` using a pre-loaded policy
+    /// (zero heap allocations per frame).
+    pub fn push_rgb_frame_with_policy(
+        &self,
+        pixels: &[[u8; 3]],
+        policy: &crate::ambient_workplace::WorkplacePolicy,
+    ) -> anyhow::Result<()> {
+        policy.enforce_lighting(VID_CORSAIR)?;
+        let open = build_bragi_open_lighting_handle();
+        self.transport.write_output(&open)?;
+        for_each_bragi_rgb_packet(pixels, |pkt| self.transport.write_output(pkt))
+    }
+
+    /// Push a volatile RAM-only RGB frame over Corsair Bragi `0x06`/`0x07`.
+    pub fn push_rgb_frame(&self, pixels: &[[u8; 3]]) -> anyhow::Result<()> {
+        let policy = crate::ambient_workplace::active_workplace_policy_arc();
+        self.push_rgb_frame_with_policy(pixels, &policy)
+    }
+}
+
 impl CapabilityBackend for BragiBackend {
     fn describe(&self) -> HardwareDescriptor {
         HardwareDescriptor {
@@ -465,13 +573,19 @@ pub const fn build_steelseries_rival110_polling_hid(hz: u16) -> Option<[u8; 33]>
 /// Live [`CapabilityBackend`] for CH57x/WCH budget programmable macro pads.
 pub struct Ch57xMacroPadBackend {
     pub name: Option<String>,
+    pub vid: u16,
     transport: Box<dyn Transport>,
 }
 
 impl Ch57xMacroPadBackend {
     #[must_use]
     pub fn new(name: Option<String>, transport: Box<dyn Transport>) -> Self {
-        Self { name, transport }
+        Self::with_vid(name, VID_CH57X_ALT, transport)
+    }
+
+    #[must_use]
+    pub fn with_vid(name: Option<String>, vid: u16, transport: Box<dyn Transport>) -> Self {
+        Self { name, vid, transport }
     }
 
     /// Program a key/knob binding on the CH57x pad and commit to flash.
@@ -486,7 +600,7 @@ impl Ch57xMacroPadBackend {
 
     /// Set the CH57x pad onboard LED mode & color and commit.
     pub fn set_led_mode(&self, layer: u8, color: Ch57xLedColor, mode: Ch57xLedMode) -> anyhow::Result<()> {
-        crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_CH57X_ALT)?;
+        crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(self.vid)?;
         let pkt = build_ch57x_led_record(layer, color, mode);
         self.transport.write_output(&pkt)?;
         for commit in build_ch57x_commit() {
@@ -518,6 +632,58 @@ impl SteelSeriesBackend {
     #[must_use]
     pub fn new(name: Option<String>, wireless: bool, transport: Box<dyn Transport>) -> Self {
         Self { name, wireless, transport }
+    }
+}
+
+/// Build a 64-byte SteelSeries Apex/Prism volatile per-key RGB packet (`0x21`, up to 15 keys).
+#[must_use]
+pub fn build_steelseries_apex_per_key_packet(entries: &[(u8, [u8; 3])]) -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    let take = entries.len().min(15);
+    pkt[0] = 0x00;
+    pkt[1] = 0x21;
+    pkt[2] = take as u8;
+    for (i, &(key_id, [r, g, b])) in entries.iter().take(take).enumerate() {
+        let off = 3 + i * 4;
+        pkt[off] = key_id;
+        pkt[off + 1] = r;
+        pkt[off + 2] = g;
+        pkt[off + 3] = b;
+    }
+    pkt
+}
+
+/// Build a 64-byte SteelSeries Prism/Apex zone RGB packet (`0x22`, RAM-only).
+#[must_use]
+pub const fn build_steelseries_zone_rgb_packet(zone: u8, rgb: [u8; 3]) -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0x00;
+    pkt[1] = 0x22;
+    pkt[2] = zone;
+    pkt[3] = rgb[0];
+    pkt[4] = rgb[1];
+    pkt[5] = rgb[2];
+    pkt
+}
+
+impl SteelSeriesBackend {
+    /// Push volatile per-key RGB updates to a SteelSeries Apex/Prism keyboard.
+    pub fn push_per_key_rgb(&self, entries: &[(u8, [u8; 3])]) -> anyhow::Result<()> {
+        crate::ambient_workplace::active_workplace_policy_arc()
+            .enforce_lighting(VID_STEELSERIES)?;
+        for chunk in entries.chunks(15) {
+            let pkt = build_steelseries_apex_per_key_packet(chunk);
+            self.transport.set_feature(&pkt)?;
+        }
+        Ok(())
+    }
+
+    /// Push a volatile zone RGB color to a SteelSeries Apex/Prism device.
+    pub fn set_zone_rgb(&self, zone: u8, rgb: [u8; 3]) -> anyhow::Result<()> {
+        crate::ambient_workplace::active_workplace_policy_arc()
+            .enforce_lighting(VID_STEELSERIES)?;
+        let pkt = build_steelseries_zone_rgb_packet(zone, rgb);
+        self.transport.set_feature(&pkt)
     }
 }
 

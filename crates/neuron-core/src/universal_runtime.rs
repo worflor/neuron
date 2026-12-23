@@ -38,7 +38,7 @@ pub type SysExWriter = Box<dyn FnMut(&[u8]) -> Result<()>>;
 /// The worker re-checks `active_workplace_policy_arc().allow_lighting` immediately before every
 /// wire transmission so an IT policy revocation cancels queued writes immediately.
 struct ElgatoMailbox {
-    pending_rgb: Option<[u8; 3]>,
+    pending_rgb: Option<([u8; 3], bool)>,
     stop: bool,
 }
 
@@ -66,13 +66,13 @@ impl AsyncElgatoSink {
             // Bounded <= 4 s circuit-breaker backoff (uses monotonic Instant; pauses across macOS sleep).
             let mut backoff_until: Option<std::time::Instant> = None;
             loop {
-                let rgb = {
+                let (rgb, is_blackout) = {
                     let (lock, cv) = &*mb;
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
                         if guard.stop {
-                            if let Some(rgb) = guard.pending_rgb.take() {
-                                break rgb;
+                            if let Some((rgb, true)) = guard.pending_rgb.take() {
+                                break (rgb, true);
                             }
                             return;
                         }
@@ -87,17 +87,22 @@ impl AsyncElgatoSink {
                             }
                             backoff_until = None;
                         }
-                        if let Some(rgb) = guard.pending_rgb.take() {
-                            break rgb;
+                        if let Some(item) = guard.pending_rgb.take() {
+                            break item;
                         }
                         guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                     }
                 };
                 // Revocation-consistent policy check immediately before hitting the wire.
-                if !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting {
+                if !is_blackout && !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting {
                     continue;
                 }
-                match backend.set_rgb(rgb) {
+                let res = if is_blackout {
+                    backend.blackout()
+                } else {
+                    backend.set_rgb(rgb)
+                };
+                match res {
                     Ok(_) => {
                         failures = 0;
                         backoff_until = None;
@@ -128,11 +133,20 @@ impl AsyncElgatoSink {
 
     /// Submit the latest RGB frame non-blockingly (coalesces/overwrites any unsent prior frame).
     pub fn submit_rgb(&self, rgb: [u8; 3]) {
+        let _ = self.submit_rgb_checked(rgb, false);
+    }
+
+    /// Submit a frame and fail if the background worker thread could not be spawned.
+    pub fn submit_rgb_checked(&self, rgb: [u8; 3], is_blackout: bool) -> Result<()> {
+        if self.worker.is_none() {
+            anyhow::bail!("AsyncElgatoSink '{}' background worker is not running", self.name);
+        }
         let (lock, cv) = &*self.mailbox;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.pending_rgb.replace(rgb).is_none() {
+        if guard.pending_rgb.replace((rgb, is_blackout)).is_none() {
             cv.notify_one();
         }
+        Ok(())
     }
 }
 
@@ -153,11 +167,11 @@ impl Drop for AsyncElgatoSink {
 /// One physical lighting destination on a heterogeneous desk.
 pub enum DeskLightingSink {
     Wled {
-        backend: WledBackend,
+        backend: Box<WledBackend>,
         socket: UdpSocket,
     },
     ArtNet {
-        backend: ArtNetBackend,
+        backend: Box<ArtNetBackend>,
         socket: UdpSocket,
     },
     StatusBeacon(StatusBeaconBackend),
@@ -175,12 +189,12 @@ pub enum DeskLightingSink {
     AsyncElgato(AsyncElgatoSink),
     /// LIFX LAN smart light over UDP 56700.
     Lifx {
-        backend: crate::lan_lights::LifxBackend,
+        backend: Box<crate::lan_lights::LifxBackend>,
         socket: UdpSocket,
     },
     /// Govee LAN smart light over UDP 4003.
     Govee {
-        backend: crate::lan_lights::GoveeLanBackend,
+        backend: Box<crate::lan_lights::GoveeLanBackend>,
         socket: UdpSocket,
     },
     /// NZXT Hue 2 / Smart Device V2 / Kraken 2024 Elite direct RAM-only GRB ARGB channel.
@@ -281,23 +295,31 @@ impl DeskLightingSink {
         }
         match self {
             Self::Wled { backend, socket } => {
-                let _ = backend.send_frame(socket, pixels)?;
+                let _ = backend.send_frame_with_policy(socket, pixels, policy, is_explicit_blackout)?;
                 Ok(())
             }
             Self::ArtNet { backend, socket } => {
-                let _ = backend.send_frame(socket, pixels)?;
+                let _ = backend.send_frame_with_policy(socket, pixels, policy, is_explicit_blackout)?;
                 Ok(())
             }
             Self::StatusBeacon(beacon) => {
-                let [r, g, b] = mean_rgb(pixels);
-                beacon.set_rgb(r, g, b)
+                if is_explicit_blackout {
+                    beacon.blackout()
+                } else {
+                    let [r, g, b] = mean_rgb(pixels);
+                    beacon.set_rgb(r, g, b)
+                }
             }
             Self::DualSense(ds) => {
-                let rgb = mean_rgb(pixels);
-                ds.write_state(DualSenseOutputState {
-                    lightbar_rgb: Some(rgb),
-                    ..DualSenseOutputState::default()
-                })
+                if is_explicit_blackout {
+                    ds.blackout()
+                } else {
+                    let rgb = mean_rgb(pixels);
+                    ds.write_state(DualSenseOutputState {
+                        lightbar_rgb: Some(rgb),
+                        ..DualSenseOutputState::default()
+                    })
+                }
             }
             Self::Razer(dev) => {
                 let Some(ldef) = dev.def.lighting.as_ref() else {
@@ -328,23 +350,40 @@ impl DeskLightingSink {
                 write_sysex(&pkt)
             }
             Self::ElgatoLight(elgato) => {
-                let rgb = mean_rgb(pixels);
-                let _ = elgato.set_rgb(rgb)?;
+                if is_explicit_blackout {
+                    let _ = elgato.blackout()?;
+                } else {
+                    let rgb = mean_rgb(pixels);
+                    let _ = elgato.set_rgb(rgb)?;
+                }
                 Ok(())
             }
             Self::AsyncElgato(elgato) => {
-                elgato.submit_rgb(mean_rgb(pixels));
-                Ok(())
+                elgato.submit_rgb_checked(mean_rgb(pixels), is_explicit_blackout)
             }
             Self::Lifx { backend, socket } => {
-                let rgb = mean_rgb(pixels);
-                backend.send_rgb_with_policy(socket, rgb, 0, policy)
+                if is_explicit_blackout {
+                    backend.blackout_with_policy(socket, policy)
+                } else {
+                    let rgb = mean_rgb(pixels);
+                    backend.send_rgb_with_policy(socket, rgb, 0, policy)
+                }
             }
             Self::Govee { backend, socket } => {
-                let rgb = mean_rgb(pixels);
-                backend.send_rgb_with_policy(socket, rgb, policy)
+                if is_explicit_blackout {
+                    backend.blackout_with_policy(socket, policy)
+                } else {
+                    let rgb = mean_rgb(pixels);
+                    backend.send_rgb_with_policy(socket, rgb, policy)
+                }
             }
-            Self::NzxtHue2(nzxt) => nzxt.push_rgb_frame_with_policy(pixels, policy),
+            Self::NzxtHue2(nzxt) => {
+                if is_explicit_blackout {
+                    nzxt.blackout_with_policy(pixels, policy)
+                } else {
+                    nzxt.push_rgb_frame_with_policy(pixels, policy)
+                }
+            }
         }
     }
 }
@@ -642,21 +681,21 @@ mod tests {
 
         let mut rt = UniversalRuntime::new(Engine::from_rules(Vec::new()));
         rt.add_sink(DeskLightingSink::Wled {
-            backend: WledBackend::new(
+            backend: Box::new(WledBackend::new(
                 "Desk Strip",
                 wled_rx.local_addr()?,
                 ZoneGeometry::Linear { count: 4 },
                 WledProtocol::Ddp,
-            ),
+            )),
             socket: UdpSocket::bind("127.0.0.1:0")?,
         });
         rt.add_sink(DeskLightingSink::ArtNet {
-            backend: ArtNetBackend::try_new(
+            backend: Box::new(ArtNetBackend::try_new(
                 "Stage DMX",
                 artnet_rx.local_addr()?,
                 1,
                 ZoneGeometry::Linear { count: 2 },
-            )?,
+            )?),
             socket: UdpSocket::bind("127.0.0.1:0")?,
         });
         rt.add_sink(DeskLightingSink::LaunchpadX {

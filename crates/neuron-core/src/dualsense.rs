@@ -32,6 +32,86 @@ pub const DUALSENSE_USB_REPORT_LEN: usize = 63;
 
 pub const DUALSENSE_BT_REPORT_ID: u8 = 0x31;
 pub const DUALSENSE_BT_REPORT_LEN: usize = 78;
+
+/// DualSense USB standard input report (`0x01`, 64 bytes).
+pub const DS_USB_IN_REPORT_ID: u8 = 0x01;
+/// DualSense Bluetooth full input report (`0x31`, 78 bytes).
+pub const DS_BT_IN_REPORT_ID: u8 = 0x31;
+
+/// Decoded DualSense input state (sticks, analog triggers, D-pad, buttons, battery).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DualSenseInputState {
+    pub lx: u8,
+    pub ly: u8,
+    pub rx: u8,
+    pub ry: u8,
+    pub l2: u8,
+    pub r2: u8,
+    /// D-pad hat value (`0` = N, `1` = NE, ..., `7` = NW, `8` = released).
+    pub dpad: u8,
+    /// Packed button bitmask (bits 0..3: Square/Cross/Circle/Triangle, bits 4..11: L1/R1/L2/R2/Create/Options/L3/R3, bits 12..14: PS/Touchpad/Mute).
+    pub buttons: u16,
+    /// Battery percentage (`0..=100`, 10% hardware steps).
+    pub battery_percent: u8,
+    pub charging: bool,
+}
+
+fn decode_input_payload(p: &[u8]) -> Option<DualSenseInputState> {
+    if p.len() < 54 {
+        return None;
+    }
+    let lx = p[0];
+    let ly = p[1];
+    let rx = p[2];
+    let ry = p[3];
+    let l2 = p[4];
+    let r2 = p[5];
+    let b0 = p[7];
+    let b1 = p[8];
+    let b2 = p[9];
+    let dpad = b0 & 0x0F;
+    let face = u16::from((b0 >> 4) & 0x0F);
+    let buttons = face | (u16::from(b1) << 4) | (u16::from(b2 & 0x07) << 12);
+    let batt_raw = p[52];
+    let level_nib = batt_raw & 0x0F;
+    let status_nib = (batt_raw >> 4) & 0x0F;
+    let charging = matches!(status_nib, 0x01 | 0x02);
+    let battery_percent = if status_nib == 0x02 {
+        100
+    } else {
+        (level_nib.saturating_mul(10).saturating_add(5)).min(100)
+    };
+    Some(DualSenseInputState {
+        lx,
+        ly,
+        rx,
+        ry,
+        l2,
+        r2,
+        dpad,
+        buttons,
+        battery_percent,
+        charging,
+    })
+}
+
+/// Parse a DualSense USB input report (Report ID `0x01`, >= 55 bytes).
+#[must_use]
+pub fn parse_usb_input_report(report: &[u8]) -> Option<DualSenseInputState> {
+    if report.first() != Some(&DS_USB_IN_REPORT_ID) || report.len() < 55 {
+        return None;
+    }
+    decode_input_payload(&report[1..])
+}
+
+/// Parse a DualSense Bluetooth full input report (Report ID `0x31`, >= 56 bytes).
+#[must_use]
+pub fn parse_bt_input_report(report: &[u8]) -> Option<DualSenseInputState> {
+    if report.first() != Some(&DS_BT_IN_REPORT_ID) || report.len() < 56 {
+        return None;
+    }
+    decode_input_payload(&report[2..])
+}
 const DUALSENSE_BT_OUTPUT_TAG: u8 = 0x10;
 const PS_OUTPUT_CRC32_SEED: u8 = 0xA2;
 
@@ -283,7 +363,7 @@ const CRC32_TABLE: [u32; 256] = {
 };
 
 #[inline]
-fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+pub(crate) fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     for &byte in data {
         crc = CRC32_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
     }
@@ -332,9 +412,34 @@ impl DualSenseBackend {
     /// Transmit an output state update (adaptive triggers, rumble, lightbar, player LEDs).
     /// On Bluetooth, automatically sends `lightbar_fade_out = true` on the first lightbar RGB
     /// write so Sony's BT startup animation yields control to host RGB frames.
-    pub fn write_state(&self, mut state: DualSenseOutputState) -> Result<()> {
+    /// Explicit lightbar blackout (`[0, 0, 0]`): allowed even when workplace policy revokes
+    /// lighting (still enforces VID allowlist).
+    pub fn blackout(&self) -> Result<()> {
+        self.write_state_inner(
+            DualSenseOutputState {
+                lightbar_rgb: Some([0, 0, 0]),
+                ..DualSenseOutputState::default()
+            },
+            true,
+        )
+    }
+
+    pub fn write_state(&self, state: DualSenseOutputState) -> Result<()> {
+        self.write_state_inner(state, false)
+    }
+
+    fn write_state_inner(
+        &self,
+        mut state: DualSenseOutputState,
+        is_explicit_blackout: bool,
+    ) -> Result<()> {
         if state.lightbar_rgb.is_some() || state.player_leds.is_some() || state.mute_led.is_some() {
-            crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_SONY)?;
+            let policy = crate::ambient_workplace::active_workplace_policy_arc();
+            if is_explicit_blackout {
+                policy.enforce_vid(VID_SONY)?;
+            } else {
+                policy.enforce_lighting(VID_SONY)?;
+            }
         }
         match self.bus {
             DualSenseBus::Usb => {

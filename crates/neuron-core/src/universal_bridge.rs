@@ -39,6 +39,13 @@ pub const PAGE_AIR_QUALITY: u16 = 0xFF8A;
 pub const PAGE_MIC_MUTE: u16 = 0xFF8B;
 pub const PAGE_SPEED_EDITOR: u16 = 0xFF8C;
 pub const PAGE_KVM_SWITCH: u16 = 0xFF8D;
+pub const PAGE_DUALSENSE: u16 = 0xFF8E;
+pub const PAGE_NINTENDO: u16 = 0xFF8F;
+pub const PAGE_MCU_SURFACE: u16 = 0xFF90;
+pub const PAGE_XKEYS: u16 = 0xFF91;
+pub const PAGE_POS_SCANNER: u16 = 0xFF92;
+pub const PAGE_FRINGE_CORP: u16 = 0xFF93;
+pub const PAGE_FOOT_SWITCH: u16 = 0xFF94;
 
 /// Unified edge event emitted by any universal peripheral decoder before spine projection.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,7 +53,8 @@ pub enum UniversalInputEvent {
     /// Standard HID 1.11 / BLE HOGP `(usage_page, usage)` press.
     HidUsage { page: u16, usage: u16 },
     /// Stream Deck key press (`0..key_count`), dial push (`0x0100 + dial`), dial CW/CCW (`0x0200` / `0x0300`), or touch (`0x0400..0x0402`).
-    StreamDeck(StreamDeckInput),
+    /// Boxed so `UniversalInputEvent` stays 16 bytes for every 8 kHz mouse/keyboard/HID event.
+    StreamDeck(Box<StreamDeckInput>),
     /// TourBox button press or rotary CW/CCW tick.
     TourBox(TourBoxEvent),
     /// SpaceMouse button press (`0..31`).
@@ -75,6 +83,20 @@ pub enum UniversalInputEvent {
     SpeedEditor(SpeedEditorEvent),
     /// Hardware KVM active port switch (TESMart TCP/RS-232, 1-based port `1..=16`).
     KvmPortChanged { port: u8 },
+    /// DualSense button press bitmask (`0..15` mapped to `PAGE_DUALSENSE`).
+    DualSenseButtons { button_mask: u16 },
+    /// Nintendo controller button bitmask (`PAGE_NINTENDO`).
+    NintendoButtons { button_mask: u32 },
+    /// Mackie Control Universal surface event (`PAGE_MCU_SURFACE`).
+    McuSurfaceButton { note: u8 },
+    /// X-keys programmable keypad button index (`PAGE_XKEYS`).
+    XKeysButton { button_idx: u16 },
+    /// HID POS barcode scan hash (`PAGE_POS_SCANNER`).
+    PosBarcodeScan { hash: u16 },
+    /// Contour Shuttle / Olympus / fringe corporate input button mask (`PAGE_FRINGE_CORP`).
+    FringeCorpButton { button_idx: u16 },
+    /// USB foot switch / pedal bitmask (`PAGE_FOOT_SWITCH`).
+    FootSwitchPedal { pedal_mask: u8 },
 }
 
 /// Project any [`UniversalInputEvent`] onto Neuron's single [`Trigger::Input`] spine.
@@ -93,7 +115,7 @@ pub fn visit_triggers(
                 pid,
             });
         }
-        UniversalInputEvent::StreamDeck(sd) => match sd {
+        UniversalInputEvent::StreamDeck(sd) => match sd.as_ref() {
             StreamDeckInput::Keys(keys) => {
                 for (i, &pressed) in keys.iter().take(256).enumerate() {
                     if pressed {
@@ -293,7 +315,16 @@ pub fn visit_triggers(
                 RazerPushEvent::DockState { docked: true } => 0x0101,
                 RazerPushEvent::DockState { docked: false } => 0x0100,
                 RazerPushEvent::DockNearbyScan => 0x0102,
-                RazerPushEvent::DualLinkConnected { .. } => 0x0200,
+                RazerPushEvent::DualLinkConnected { device_type, .. } => {
+                    use crate::razer_universal::DualLinkDeviceType;
+                    let code = match device_type {
+                        DualLinkDeviceType::Mouse => 1u8,
+                        DualLinkDeviceType::Keyboard => 2u8,
+                        DualLinkDeviceType::Headset => 3u8,
+                        DualLinkDeviceType::GameController(c) | DualLinkDeviceType::Unknown(c) => *c,
+                    };
+                    0x0200 | u16::from(code)
+                }
                 RazerPushEvent::CommandDialPress => 0x0300,
             };
             emit(Trigger::Input {
@@ -368,6 +399,67 @@ pub fn visit_triggers(
                 usage: u16::from(*port),
                 pid,
             });
+        }
+        UniversalInputEvent::DualSenseButtons { button_mask } => {
+            for bit in 0..16u16 {
+                if (button_mask & (1u16 << bit)) != 0 {
+                    emit(Trigger::Input {
+                        page: PAGE_DUALSENSE,
+                        usage: bit,
+                        pid,
+                    });
+                }
+            }
+        }
+        UniversalInputEvent::NintendoButtons { button_mask } => {
+            for bit in 0..32u16 {
+                if (button_mask & (1u32 << bit)) != 0 {
+                    emit(Trigger::Input {
+                        page: PAGE_NINTENDO,
+                        usage: bit,
+                        pid,
+                    });
+                }
+            }
+        }
+        UniversalInputEvent::McuSurfaceButton { note } => {
+            emit(Trigger::Input {
+                page: PAGE_MCU_SURFACE,
+                usage: u16::from(*note),
+                pid,
+            });
+        }
+        UniversalInputEvent::XKeysButton { button_idx } => {
+            emit(Trigger::Input {
+                page: PAGE_XKEYS,
+                usage: *button_idx,
+                pid,
+            });
+        }
+        UniversalInputEvent::PosBarcodeScan { hash } => {
+            emit(Trigger::Input {
+                page: PAGE_POS_SCANNER,
+                usage: *hash,
+                pid,
+            });
+        }
+        UniversalInputEvent::FringeCorpButton { button_idx } => {
+            emit(Trigger::Input {
+                page: PAGE_FRINGE_CORP,
+                usage: *button_idx,
+                pid,
+            });
+        }
+        UniversalInputEvent::FootSwitchPedal { pedal_mask } => {
+            for bit in 0..8u16 {
+                if (pedal_mask & (1u8 << bit)) != 0 {
+                    emit(Trigger::Input {
+                        page: PAGE_FOOT_SWITCH,
+                        usage: bit,
+                        pid,
+                    });
+                }
+            }
         }
         _ => {}
     }
@@ -449,7 +541,7 @@ mod tests {
         assert_eq!(tb, vec![Trigger::Input { page: PAGE_TOURBOX, usage: 0x00, pid: None }]);
 
         let sd = project_to_triggers(
-            &UniversalInputEvent::StreamDeck(StreamDeckInput::DialTurn(vec![0, -1, 2, 0])),
+            &UniversalInputEvent::StreamDeck(Box::new(StreamDeckInput::DialTurn(vec![0, -1, 2, 0]))),
             None,
         );
         assert_eq!(

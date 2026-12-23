@@ -99,7 +99,11 @@ proptest! {
             prop_assert!(field.bit_size <= 32);
             let norm = field.normalize(sample_val);
             prop_assert!(norm.is_finite());
-            prop_assert!((-1.0..=1.0).contains(&norm));
+            if field.relative {
+                prop_assert_eq!(norm, sample_val as f32);
+            } else {
+                prop_assert!((-1.0..=1.0).contains(&norm));
+            }
             if let Some(phys) = field.to_physical(sample_val) {
                 prop_assert!(phys.is_finite());
             }
@@ -519,7 +523,7 @@ fn explicit_blackout_succeeds_even_when_workplace_policy_revokes_lighting() {
 
     let mut runtime = UniversalRuntime::new(Engine::new(Vec::new()));
     runtime.add_sink(DeskLightingSink::Wled {
-        backend,
+        backend: Box::new(backend),
         socket: tx,
     });
 
@@ -968,4 +972,345 @@ fn windows_bt_mac_extractor_handles_hogp_classic_and_ignores_base_uuid() {
     // Non-BT USB path: MUST return None even if a 12-hex token appears
     let usb = r"\\?\hid#vid_1532&pid_0084&mi_00#7&a1b2c3d4e5f6&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
     assert_eq!(extract_windows_bt_mac(usb), None);
+}
+
+
+#[test]
+fn blackout_succeeds_under_revoked_allow_lighting_across_lan_and_beacon_sinks() {
+    use std::net::UdpSocket;
+    use neuron::ambient_workplace::{VidPolicy, WorkplacePolicy};
+    use neuron::artnet::ArtNetBackend;
+    use neuron::facet::ZoneGeometry;
+    use neuron::lan_lights::{GoveeLanBackend, LifxBackend};
+    use neuron::universal_runtime::{DeskLightingSink, UniversalRuntime};
+    use neuron::wled::{WledBackend, WledProtocol};
+
+    let rx = UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+    let dst = rx.local_addr().expect("local_addr");
+
+    let revoked = WorkplacePolicy {
+        allow_lighting: false,
+        allow_hardware_writes: false,
+        vid_policy: VidPolicy::AllowAll,
+        ..WorkplacePolicy::default()
+    };
+
+    // Direct non-blackout writes must be denied when allow_lighting == false.
+    let lifx = LifxBackend::new("LIFX", dst, [0; 6]);
+    let govee = GoveeLanBackend::new("Govee", dst);
+    let tx = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+    assert!(lifx.send_rgb_with_policy(&tx, [255, 0, 0], 0, &revoked).is_err());
+    assert!(govee.send_rgb_with_policy(&tx, [255, 0, 0], &revoked).is_err());
+
+    // Explicit blackout via blackout_with_policy must succeed even when allow_lighting == false.
+    assert!(lifx.blackout_with_policy(&tx, &revoked).is_ok());
+    assert!(govee.blackout_with_policy(&tx, &revoked).is_ok());
+
+    // UniversalRuntime::blackout_all_sinks_with_budget across ArtNet, WLED, LIFX, and Govee.
+    let mut rt = UniversalRuntime::new(neuron::engine::Engine::new(Vec::new()));
+    rt.add_sink(DeskLightingSink::ArtNet {
+        backend: Box::new(ArtNetBackend::try_new("ArtNet0", dst, 0, ZoneGeometry::Single).expect("u0")),
+        socket: UdpSocket::bind("127.0.0.1:0").expect("s1"),
+    });
+    rt.add_sink(DeskLightingSink::Wled {
+        backend: Box::new(WledBackend::new("WLED", dst, ZoneGeometry::Single, WledProtocol::Ddp)),
+        socket: UdpSocket::bind("127.0.0.1:0").expect("s2"),
+    });
+    rt.add_sink(DeskLightingSink::Lifx {
+        backend: Box::new(LifxBackend::new("LIFX", dst, [0; 6])),
+        socket: UdpSocket::bind("127.0.0.1:0").expect("s3"),
+    });
+    rt.add_sink(DeskLightingSink::Govee {
+        backend: Box::new(GoveeLanBackend::new("Govee", dst)),
+        socket: UdpSocket::bind("127.0.0.1:0").expect("s4"),
+    });
+    let report = rt.blackout_all_sinks_with_budget(std::time::Duration::from_secs(2), false);
+    assert_eq!(report.confirmed, 4, "all 4 LAN sinks must confirm blackout: {:?}", report.failed);
+    assert!(report.failed.is_empty());
+}
+
+#[test]
+fn lan_addr_validator_and_toml_vid_wildcard_invariants() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+    use neuron::ambient_workplace::{parse_workplace_policy_toml, validate_lan_socket_addr};
+
+    // Allowed: loopback, RFC 1918, IPv6 loopback, ULA, scoped link-local
+    assert!(validate_lan_socket_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080)).is_ok());
+    assert!(validate_lan_socket_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 9123)).is_ok());
+    assert!(validate_lan_socket_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 1883)).is_ok());
+    assert!(validate_lan_socket_addr(SocketAddr::V6(SocketAddrV6::new(
+        Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+        9123,
+        0,
+        2,
+    ))).is_ok());
+
+    // Rejected: port 0, public IP, AWS metadata, broadcast, multicast, unscoped fe80::
+    assert!(validate_lan_socket_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).is_err());
+    assert!(validate_lan_socket_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 80)).is_err());
+    assert!(validate_lan_socket_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 80)).is_err());
+    assert!(validate_lan_socket_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), 6454)).is_err());
+    assert!(validate_lan_socket_addr(SocketAddr::V6(SocketAddrV6::new(
+        Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+        9123,
+        0,
+        0,
+    ))).is_err());
+
+    // vid_allowlist = ["*"] must be rejected rather than silently becoming deny-all.
+    assert!(parse_workplace_policy_toml("vid_allowlist = [\"*\"]\n").is_err());
+    assert!(parse_workplace_policy_toml("vid_allowlist = \"*\"\n").is_ok());
+}
+
+#[test]
+fn dualsense_input_and_protocol_hardening_regressions() {
+    use neuron::dualsense::{parse_bt_input_report, parse_usb_input_report};
+    use neuron::hid_pos_scanner::PosScanAssembler;
+    use neuron::mcu_surface::{encode_channel_led_checked, McuChannelButton, McuLedState};
+    use neuron::osc::decode_osc_packet;
+    use neuron::pos_rhythm_scales::{parse_usb_scale_report, ScaleUnit};
+    use neuron::sim_telemetry::decode_forza_packet;
+    use neuron::universal_bridge::{project_to_triggers, UniversalInputEvent, PAGE_DUALSENSE};
+    use neuron::uvc_camera::{CameraControl, CameraPreset};
+
+    // DualSense USB (0x01) & BT (0x31) input decoding + bridge projection
+    let mut usb = [0u8; 64];
+    usb[0] = 0x01;
+    usb[1] = 128; // lx
+    usb[2] = 127; // ly
+    usb[8] = 0x28; // Cross (bit 1 of face nibble -> 0x20) + dpad released (8)
+    usb[53] = 0x17; // charging (1), level 7 -> 75%
+    let ds = parse_usb_input_report(&usb).expect("usb input");
+    assert_eq!(ds.lx, 128);
+    assert_eq!(ds.dpad, 8);
+    assert_eq!(ds.buttons & 0x02, 0x02);
+    assert!(ds.charging);
+    assert_eq!(ds.battery_percent, 75);
+    let mut bt = [0u8; 78];
+    bt[0] = 0x31;
+    bt[2..65].copy_from_slice(&usb[1..64]);
+    assert_eq!(parse_bt_input_report(&bt), Some(ds));
+    let trigs = project_to_triggers(&UniversalInputEvent::DualSenseButtons { button_mask: ds.buttons }, None);
+    assert_eq!(trigs.len(), 1);
+    assert!(matches!(trigs[0], neuron::engine::Trigger::Input { page: PAGE_DUALSENSE, usage: 1, .. }));
+
+    // HID POS scanner AIM-header inclusive length (n = 8 = 3 AIM + 5 barcode, zero-padded)
+    let mut asm = PosScanAssembler::default();
+    let mut rpt = [0u8; 65];
+    rpt[0] = 0x02;
+    rpt[1] = 8; // includes 3B "]C1" + "12345"
+    rpt[2..10].copy_from_slice(b"]C112345");
+    let scan = asm.push_report(&rpt).expect("barcode");
+    assert_eq!(scan.payload.as_str(), "12345");
+
+    // Forza telemetry rejects NaN/Inf
+    let mut forza = [0u8; 323];
+    forza[8..12].copy_from_slice(&f32::INFINITY.to_le_bytes());
+    assert!(decode_forza_packet(&forza).is_none());
+
+    // OSC rejects NaN float
+    let mut osc_nan = Vec::new();
+    osc_nan.extend_from_slice(b"/x\0\0,f\0\0");
+    osc_nan.extend_from_slice(&f32::NAN.to_be_bytes());
+    assert!(decode_osc_packet(&osc_nan).is_err());
+
+    // UVC preset rejects contradictory ExposureAuto=3 + ExposureAbsolute
+    let bad_preset = CameraPreset::new(
+        "bad",
+        vec![
+            (CameraControl::ExposureAuto, 3),
+            (CameraControl::ExposureAbsolute, 166),
+        ],
+    );
+    assert!(bad_preset.ordered_writes_checked().is_err());
+
+    // ScaleUnit::TroyOunce converts to grams
+    let scale_rpt = [0x03, 0x04, 0x0A, 0x00, 0x01, 0x00]; // 1 troy oz
+    let reading = parse_usb_scale_report(&scale_rpt).expect("troy oz");
+    assert_eq!(reading.unit, ScaleUnit::TroyOunce);
+    assert!((reading.grams.expect("grams") - 31.103_476_8).abs() < 1e-6);
+
+    // MCU channel LED checked rejects master channel 8
+    assert!(encode_channel_led_checked(8, McuChannelButton::Mute, McuLedState::Solid).is_none());
+    assert!(encode_channel_led_checked(7, McuChannelButton::Mute, McuLedState::Solid).is_some());
+}
+
+
+#[test]
+fn amazon_keyboard_rgb_protocols_and_redteam_regressions() {
+    use neuron::ambient_workplace::AccessibilityPrefs;
+    use neuron::ble_hid::{is_known_wireless_dongle, PhysicalUnitResolver, TransportLink, TransportLinkKind};
+    use neuron::budget_peripherals::{
+        build_bragi_rgb_packets, build_bragi_set_mode, build_steelseries_apex_per_key_packet,
+        build_steelseries_zone_rgb_packet,
+    };
+    use neuron::facet::ZoneGeometry;
+    use neuron::hall_effect::{
+        encode_wooting_direct_matrix_packets, encode_wooting_reset_all_rgb,
+        encode_wooting_single_key_rgb, rgb888_to_rgb565,
+    };
+    use neuron::oem_rgb::{
+        classify_oem_rgb, encode_asus_aura_apply, encode_asus_aura_direct_rgb,
+        encode_evision_per_key_frames, encode_hyperx_alloy_direct_frames,
+        encode_legion7_per_key_frame, encode_legion7_restore_firmware,
+        encode_rk_per_key_rgb_packets, OemRgbFamily, VID_EVISION, VID_KINGSTON_HYPERX,
+        VID_SINOWEALTH_RK,
+    };
+    use neuron::open_desk::AccessibilityLightingGuard;
+    use neuron::zone_resample::{resample_canvas_to_zone, ResamplePlan};
+
+    // 1. Wooting RGB565 + single-key + 4x65B direct matrix + reset-all
+    assert_eq!(rgb888_to_rgb565(255, 0, 0), 0xF800);
+    assert_eq!(rgb888_to_rgb565(0, 255, 0), 0x07E0);
+    assert_eq!(rgb888_to_rgb565(0, 0, 255), 0x001F);
+    let w_single = encode_wooting_single_key_rgb(1, 2, [255, 0, 0]);
+    assert_eq!(&w_single[..6], &[0x00, 0xD0, 0xDA, 0x1E, 1, 2]);
+    assert_eq!(encode_wooting_reset_all_rgb()[3], 0x1F);
+    let w_mat = encode_wooting_direct_matrix_packets(&[[255, 0, 0]; 126]);
+    assert_eq!(&w_mat[0][1..4], &[0xD0, 0xDA, 0x0B]);
+
+    // 2. Corsair Bragi & SteelSeries Apex/Prism direct RGB
+    assert_eq!(build_bragi_set_mode(true)[4], 0x02);
+    assert_eq!(build_bragi_set_mode(false)[4], 0x01);
+    let bragi_pkts = build_bragi_rgb_packets(&[[10, 20, 30]; 30]);
+    assert_eq!(bragi_pkts.len(), 2); // 90B -> 56B in p0 + 34B in p1
+    assert_eq!(bragi_pkts[0][1], 0x06);
+    assert_eq!(bragi_pkts[1][1], 0x07);
+    let ss_pk = build_steelseries_apex_per_key_packet(&[(4, [255, 128, 0])]);
+    assert_eq!(&ss_pk[1..7], &[0x21, 1, 4, 255, 128, 0]);
+    let ss_z = build_steelseries_zone_rgb_packet(2, [0, 255, 64]);
+    assert_eq!(&ss_z[1..6], &[0x22, 2, 0, 255, 64]);
+
+    // 3. EVision/Redragon, HyperX Alloy, ASUS Aura, Legion 7, Royal Kludge
+    assert_eq!(classify_oem_rgb(VID_EVISION, 0x5004), Some(OemRgbFamily::EvisionPerKey));
+    assert_eq!(classify_oem_rgb(VID_KINGSTON_HYPERX, 0x16E5), Some(OemRgbFamily::HyperXAlloy));
+    assert_eq!(classify_oem_rgb(VID_SINOWEALTH_RK, 0x0049), Some(OemRgbFamily::RoyalKludge));
+    let ev = encode_evision_per_key_frames(&[[1, 2, 3]; 20]);
+    assert_eq!(ev.len(), 2);
+    assert_eq!(ev[0][0], 0x04);
+    assert_eq!(ev[0][3], 0x11);
+    let hx = encode_hyperx_alloy_direct_frames(&[[255, 0, 0]; 84]);
+    assert_eq!(&hx[0][1..3], &[0x04, 0xF2]);
+    assert_eq!(&hx[1][1..4], &[255, 0, 0]);
+    assert_eq!(&encode_asus_aura_direct_rgb(0, [10, 20, 30])[..7], &[0x5D, 0xB3, 0, 0, 10, 20, 30]);
+    assert_eq!(&encode_asus_aura_apply()[..2], &[0x5D, 0xB5]);
+    let l7 = encode_legion7_per_key_frame(&[(7, [1, 2, 3])]);
+    assert_eq!(&l7[..3], &[0x07, 0xB2, 1]);
+    assert_eq!(&encode_legion7_restore_firmware()[..2], &[0x07, 0xB1]);
+    let rk = encode_rk_per_key_rgb_packets(&[[9, 8, 7]; 25]);
+    assert_eq!(rk.len(), 2);
+    assert_eq!(&rk[0][..4], &[0x0A, 2, 1, 0x01]);
+
+    // 4. Spatial3D vertical bar (bounds_um.0 == 0) no longer drops to empty
+    let geom = ZoneGeometry::Spatial3D {
+        positions_um: vec![(0, 0, 0), (0, 50_000, 0), (0, 100_000, 0)],
+        bounds_um: (0, 100_000, 0),
+    };
+    let canvas = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
+    let out = resample_canvas_to_zone(&canvas, 2, 2, &geom);
+    assert_eq!(out.len(), 3);
+    let plan = ResamplePlan::compile(2, 2, &geom);
+    let mut plan_out = Vec::new();
+    plan.apply(&canvas, &mut plan_out);
+    assert_eq!(plan_out.len(), 3);
+
+    // 5. Spatial checkerboard strobe with constant global mean is caught by AccessibilityLightingGuard
+    let mut guard = AccessibilityLightingGuard::default();
+    let prefs = AccessibilityPrefs::default();
+    let mut blocked_count = 0usize;
+    for step in 0..10u64 {
+        let mut frame = if step % 2 == 0 {
+            vec![[255, 255, 255], [0, 0, 0], [255, 255, 255], [0, 0, 0]]
+        } else {
+            vec![[0, 0, 0], [255, 255, 255], [0, 0, 0], [255, 255, 255]]
+        };
+        guard.filter_frame(&mut frame, prefs, step * 50);
+        if step > 0 && frame[0] == frame[1] {
+            blocked_count += 1;
+        }
+    }
+    assert!(blocked_count >= 3, "spatial checkerboard strobe must be throttled, blocked={blocked_count}");
+
+    // 6. Placeholder serial denylist & non-Logitech 2.4 GHz dongle classification
+    for placeholder in ["SN0001", "Keychron", "20240101"] {
+        let links = vec![
+            TransportLink {
+                kind: TransportLinkKind::WiredUsb,
+                os_unit_key: "usb:1-1".into(),
+                vid: 0x3434,
+                pid: 0x0101,
+                serial: Some(placeholder.into()),
+                bt_mac: None,
+                pnp_id: None,
+                os_battery: None,
+            },
+            TransportLink {
+                kind: TransportLinkKind::WiredUsb,
+                os_unit_key: "usb:1-2".into(),
+                vid: 0x3434,
+                pid: 0x0101,
+                serial: Some(placeholder.into()),
+                bt_mac: None,
+                pnp_id: None,
+                os_battery: None,
+            },
+        ];
+        assert_eq!(
+            PhysicalUnitResolver::resolve(&links).len(),
+            2,
+            "placeholder serial '{placeholder}' must not merge two distinct keyboards"
+        );
+    }
+    assert!(is_known_wireless_dongle(0x1532, 0x00B3));
+    assert!(is_known_wireless_dongle(0x1B1C, 0x1B7A));
+    assert!(is_known_wireless_dongle(0x3434, 0xD030));
+    assert!(!is_known_wireless_dongle(0x1532, 0x0266));
+}
+
+
+#[test]
+fn uvc_xu_descriptor_discovery_and_vendor_payloads() {
+    use neuron::desk_hardware::crc16_usb;
+    use neuron::uvc_camera::{
+        encode_dell_wb7022_fov, encode_elgato_facecam_noise_reduction,
+        encode_elgato_facecam_shutter, encode_insta360_ai_tracking, encode_kiyo_pro_hdr,
+        encode_logitech_brio_fov, encode_logitech_brio_show_mode, encode_obsbot_ch1_frame,
+        encode_obsbot_ch2_ai_mode, find_xu_unit_id, LogitechBrioFov, XU_GUID_LOGITECH_BRIO,
+    };
+
+    // Synthetic USB config descriptor:
+    // 1. Audio/vendor decoy interface (class 0x01, subclass 0x01) with identical GUID (bUnitID 0x77) MUST be ignored.
+    // 2. Real VideoControl interface (class 0x0E, subclass 0x01) with bUnitID 0x09 MUST match.
+    let mut desc = vec![0x09, 0x02, 0x50, 0x00, 0x02, 0x01, 0x00, 0x80, 0xFA];
+    // Decoy Audio interface
+    desc.extend_from_slice(&[0x09, 0x04, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00]);
+    desc.extend_from_slice(&[24, 0x24, 0x06, 0x77]);
+    desc.extend_from_slice(&XU_GUID_LOGITECH_BRIO);
+    desc.extend_from_slice(&[0x0D, 0x01, 0x01, 0x00]);
+    assert_eq!(find_xu_unit_id(&desc, &XU_GUID_LOGITECH_BRIO), None, "must ignore non-VideoControl interface");
+    // Real VideoControl interface
+    desc.extend_from_slice(&[0x09, 0x04, 0x01, 0x00, 0x01, 0x0E, 0x01, 0x00, 0x00]);
+    desc.extend_from_slice(&[24, 0x24, 0x06, 0x09]);
+    desc.extend_from_slice(&XU_GUID_LOGITECH_BRIO);
+    desc.extend_from_slice(&[0x0D, 0x01, 0x01, 0x00]);
+    assert_eq!(find_xu_unit_id(&desc, &XU_GUID_LOGITECH_BRIO), Some(0x09));
+
+    assert_eq!(encode_logitech_brio_fov(LogitechBrioFov::Narrow65), (0x05, [0x02]));
+    assert_eq!(encode_logitech_brio_show_mode(true), (0x0D, [0x01]));
+    assert_eq!(encode_elgato_facecam_shutter(60), (20, 333u32.to_le_bytes()));
+    assert_eq!(encode_elgato_facecam_noise_reduction(true), (18, [0x01]));
+    assert_eq!(encode_insta360_ai_tracking(true), (0x02, [0x01]));
+    assert_eq!(encode_kiyo_pro_hdr(true), [0xFF, 0x02, 0x01, 0, 0, 0, 0, 0]);
+    assert_eq!(encode_dell_wb7022_fov(78), [0xFF, 0x10, 0x01, 78, 0, 0, 0, 0]);
+
+    // OBSBOT Channel 1 frame: verify exact header & body CRC-16/USB
+    let frame = encode_obsbot_ch1_frame(7, 0x02, 0xC2A0, &1u32.to_le_bytes());
+    assert_eq!(frame[0], 0xAA);
+    assert_eq!(frame[1], 0x25);
+    let mut hdr_zero = [0u8; 12];
+    hdr_zero.copy_from_slice(&frame[0..12]);
+    hdr_zero[6] = 0;
+    hdr_zero[7] = 0;
+    assert_eq!(u16::from_le_bytes([frame[6], frame[7]]), crc16_usb(&hdr_zero));
+    assert_eq!(encode_obsbot_ch2_ai_mode(2)[..4], [0x16, 0x02, 0x02, 0x00]);
 }

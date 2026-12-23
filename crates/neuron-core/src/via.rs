@@ -257,35 +257,48 @@ fn ask_echo(t: &dyn Transport, command: u8, data: &[u8], echo_len: usize) -> Ans
     if t.write_output(&request(command, data)).is_err() {
         return Answer::Silent;
     }
-    let mut echo = vec![command];
-    echo.extend_from_slice(&data[..echo_len.min(data.len())]);
-    await_reply(t, &echo)
+    let mut echo = [0u8; DATA_LEN];
+    echo[0] = command;
+    let copy_len = echo_len.min(data.len()).min(DATA_LEN - 1);
+    echo[1..1 + copy_len].copy_from_slice(&data[..copy_len]);
+    await_reply(t, &echo[..1 + copy_len])
 }
 
 /// Read `n` bytes of a lighting value addressed by `prefix` (channel and value id, or a flat id).
 /// `None` when the board doesn't handle it, including the silent echo of an id it doesn't know.
 fn read_value(t: &dyn Transport, prefix: &[u8], n: usize) -> Option<Vec<u8>> {
-    let mut answers = Vec::with_capacity(2);
-    for filler in FILLERS {
-        let mut data = prefix.to_vec();
-        data.extend(std::iter::repeat_n(filler, n));
-        match ask_echo(t, CMD_CUSTOM_GET_VALUE, &data, prefix.len()) {
-            Answer::Reply(r) => answers.push(r.get(1 + prefix.len()..1 + prefix.len() + n)?.to_vec()),
+    if prefix.len() + n >= DATA_LEN {
+        return None;
+    }
+    let mut replies = [[0u8; DATA_LEN]; 2];
+    let mut data = [0u8; DATA_LEN];
+    data[..prefix.len()].copy_from_slice(prefix);
+    let req_len = prefix.len() + n;
+    for (idx, filler) in FILLERS.into_iter().enumerate() {
+        data[prefix.len()..req_len].fill(filler);
+        match ask_echo(t, CMD_CUSTOM_GET_VALUE, &data[..req_len], prefix.len()) {
+            Answer::Reply(r) => {
+                let slice = r.get(1 + prefix.len()..1 + req_len)?;
+                replies[idx][..n].copy_from_slice(slice);
+            }
             Answer::Unhandled | Answer::Silent => return None,
         }
     }
     let echoed = |v: &[u8], f: u8| v.iter().all(|&b| b == f);
-    if echoed(&answers[0], FILLERS[0]) && echoed(&answers[1], FILLERS[1]) {
+    if echoed(&replies[0][..n], FILLERS[0]) && echoed(&replies[1][..n], FILLERS[1]) {
         return None;
     }
-    answers.pop()
+    Some(replies[1][..n].to_vec())
 }
 
 /// Write a lighting value (RAM only: every value neuron sets goes through QMK's `_noeeprom` path).
 fn write_value(t: &dyn Transport, prefix: &[u8], data: &[u8]) -> Result<()> {
-    let mut req = prefix.to_vec();
-    req.extend_from_slice(data);
-    match ask(t, CMD_CUSTOM_SET_VALUE, &req) {
+    let mut req = [0u8; DATA_LEN];
+    let p_len = prefix.len().min(DATA_LEN);
+    req[..p_len].copy_from_slice(&prefix[..p_len]);
+    let d_len = data.len().min(DATA_LEN - p_len);
+    req[p_len..p_len + d_len].copy_from_slice(&data[..d_len]);
+    match ask(t, CMD_CUSTOM_SET_VALUE, &req[..p_len + d_len]) {
         Answer::Reply(_) => Ok(()),
         Answer::Unhandled => bail!("the board doesn't handle that lighting value"),
         Answer::Silent => bail!("the board didn't answer"),
@@ -505,12 +518,12 @@ fn vialrgb(t: &dyn Transport, version: u16) -> Option<crate::lighting::LightingD
         return None;
     }
     let count = vialrgb_get(t, VIALRGB_GET_NUMBER_LEDS, &[]).map(|r| u16::from_le_bytes([r[2], r[3]]))?;
-    if count == 0 || count > 256 {
+    if count == 0 || count > 512 {
         return None;
     }
     let mut leds = Vec::with_capacity(usize::from(count));
     for i in 0..count {
-        let r = vialrgb_get(t, VIALRGB_GET_LED_INFO, &[i as u8, 0])?;
+        let r = vialrgb_get(t, VIALRGB_GET_LED_INFO, &i.to_le_bytes())?;
         leds.push((i, r[2], r[3], r[5], r[6]));
     }
     let keyed = leds.iter().filter(|l| l.3 != NOT_A_KEY && l.4 != NOT_A_KEY);
@@ -780,10 +793,11 @@ impl Dialect for ViaDialect {
     /// The raw HID collection, sized for 32-byte reports in both directions. Any vendor: QMK
     /// boards carry their maker's VID.
     fn claims(&self, info: &HidDeviceInfo) -> bool {
+        let valid_len = |len: u16| matches!(usize::from(len), 32 | WIRE_LEN);
         info.usage_page == RAW_USAGE_PAGE
             && info.usage == RAW_USAGE
-            && usize::from(info.output_len) == WIRE_LEN
-            && usize::from(info.input_len) == WIRE_LEN
+            && valid_len(info.output_len)
+            && valid_len(info.input_len)
     }
 
     fn matches_control(&self, def: &crate::registry::DeviceDef, info: &HidDeviceInfo) -> bool {
@@ -884,10 +898,13 @@ impl Dialect for ViaDialect {
     /// reshape tag, `args[1..]` = the rest of the request data.
     fn exec(&self, t: &dyn Transport, _tx: u8, spec_class: u8, spec_id: u8, _size: u8, args: &[u8]) -> Result<[u8; 80]> {
         let tag = args.first().copied().unwrap_or(RESHAPE_NONE);
-        let mut data = vec![spec_id];
-        data.extend_from_slice(args.get(1..).unwrap_or(&[]));
-        match ask(t, spec_class, &data) {
-            Answer::Reply(r) => match r.get(1 + data.len()..) {
+        let tail_args = args.get(1..).unwrap_or(&[]);
+        let mut data = [0u8; DATA_LEN];
+        data[0] = spec_id;
+        let d_len = 1 + tail_args.len().min(DATA_LEN - 1);
+        data[1..d_len].copy_from_slice(&tail_args[..d_len - 1]);
+        match ask(t, spec_class, &data[..d_len]) {
+            Answer::Reply(r) => match r.get(1 + d_len..) {
                 Some(tail) => Ok(reshape(tag, tail)),
                 None => bail!("VIA command {spec_class:#04x}/{spec_id:#04x} asked for more than a report holds"),
             },
@@ -932,10 +949,11 @@ fn ask_vial_raw(t: &dyn Transport, subcmd: u8, args: &[u8]) -> Option<[u8; DATA_
     }
     let wire = t.wire_lock();
     let _wire = wire.as_ref().map(|w| w.acquire());
-    let mut payload = Vec::with_capacity(1 + args.len());
-    payload.push(subcmd);
-    payload.extend_from_slice(args);
-    t.write_output(&request(CMD_VIAL, &payload)).ok()?;
+    let mut payload = [0u8; DATA_LEN];
+    payload[0] = subcmd;
+    let p_len = 1 + args.len();
+    payload[1..p_len].copy_from_slice(args);
+    t.write_output(&request(CMD_VIAL, &payload[..p_len])).ok()?;
     let mut buf = [0u8; 256];
     let mut silent = 0u32;
     let mut foreign = 0u32;

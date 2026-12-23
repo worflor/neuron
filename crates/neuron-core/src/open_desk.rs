@@ -23,9 +23,8 @@
 #[derive(Debug, Default, Clone)]
 pub struct FlashRateLimiter {
     timestamps_ms: [u64; 3],
-    head: usize,
-    count: usize,
-    last_ms: Option<u64>,
+    head: u8,
+    count: u8,
 }
 
 impl FlashRateLimiter {
@@ -33,22 +32,26 @@ impl FlashRateLimiter {
     /// if 3 transitions have already occurred within the trailing `1000 ms` or if `now_ms`
     /// moves backward relative to the last recorded flash.
     pub fn allow_flash(&mut self, now_ms: u64) -> bool {
-        if let Some(last) = self.last_ms {
-            if now_ms < last {
+        if self.count > 0 {
+            let newest_idx = if self.count < 3 {
+                usize::from(self.count - 1)
+            } else {
+                (usize::from(self.head) + 2) % 3
+            };
+            if now_ms < self.timestamps_ms[newest_idx] {
                 return false;
             }
         }
         if self.count < 3 {
-            self.timestamps_ms[self.count] = now_ms;
+            self.timestamps_ms[usize::from(self.count)] = now_ms;
             self.count += 1;
-            self.last_ms = Some(now_ms);
             return true;
         }
-        let oldest = self.timestamps_ms[self.head];
+        let head = usize::from(self.head);
+        let oldest = self.timestamps_ms[head];
         if now_ms.saturating_sub(oldest) >= 1000 {
-            self.timestamps_ms[self.head] = now_ms;
+            self.timestamps_ms[head] = now_ms;
             self.head = (self.head + 1) % 3;
-            self.last_ms = Some(now_ms);
             true
         } else {
             false
@@ -79,6 +82,8 @@ pub fn is_saturated_red_flash(prev: [u8; 3], next: [u8; 3]) -> bool {
 #[derive(Debug, Default, Clone)]
 pub struct AccessibilityLightingGuard {
     prev_mean: Option<[u8; 3]>,
+    prev_even_mean: Option<[u8; 3]>,
+    prev_odd_mean: Option<[u8; 3]>,
     anchor_mean: Option<[u8; 3]>,
     anchor_ms: u64,
     limiter: FlashRateLimiter,
@@ -97,15 +102,52 @@ impl AccessibilityLightingGuard {
             return;
         }
         let max_pct = prefs.max_brightness_pct.clamp(10, 100);
-        if max_pct < 100 {
-            let pct = u16::from(max_pct);
-            for px in pixels.iter_mut() {
+        // Single fused pass: optional brightness scaling + global mean + even/odd spatial means
+        // (catches checkerboard / half-strip strobes whose global mean stays constant).
+        let (next, next_even, next_odd) = if pixels.len() == 1 {
+            if max_pct < 100 {
+                let pct = u16::from(max_pct);
+                let px = &mut pixels[0];
                 px[0] = ((u16::from(px[0]) * pct + 50) / 100) as u8;
                 px[1] = ((u16::from(px[1]) * pct + 50) / 100) as u8;
                 px[2] = ((u16::from(px[2]) * pct + 50) / 100) as u8;
             }
-        }
-        let next = crate::universal_bridge::mean_rgb(pixels);
+            let p = pixels[0];
+            (p, p, p)
+        } else {
+            let (mut er, mut eg, mut eb, mut ec) = (0u64, 0u64, 0u64, 0u64);
+            let (mut or, mut og, mut ob, mut oc) = (0u64, 0u64, 0u64, 0u64);
+            let pct = u16::from(max_pct);
+            for (i, px) in pixels.iter_mut().enumerate() {
+                if max_pct < 100 {
+                    px[0] = ((u16::from(px[0]) * pct + 50) / 100) as u8;
+                    px[1] = ((u16::from(px[1]) * pct + 50) / 100) as u8;
+                    px[2] = ((u16::from(px[2]) * pct + 50) / 100) as u8;
+                }
+                if (i & 1) == 0 {
+                    er += u64::from(px[0]);
+                    eg += u64::from(px[1]);
+                    eb += u64::from(px[2]);
+                    ec += 1;
+                } else {
+                    or += u64::from(px[0]);
+                    og += u64::from(px[1]);
+                    ob += u64::from(px[2]);
+                    oc += 1;
+                }
+            }
+            let total = ec + oc;
+            let next = [
+                ((er + or) / total) as u8,
+                ((eg + og) / total) as u8,
+                ((eb + ob) / total) as u8,
+            ];
+            let avg = |r: u64, g: u64, b: u64, c: u64| match (r.checked_div(c), g.checked_div(c), b.checked_div(c)) {
+                (Some(rr), Some(gg), Some(bb)) => [rr as u8, gg as u8, bb as u8],
+                _ => next,
+            };
+            (next, avg(er, eg, eb, ec), avg(or, og, ob, oc))
+        };
         if let Some(prev) = self.prev_mean {
             if now_ms >= self.anchor_ms && now_ms - self.anchor_ms >= 1000 {
                 self.anchor_mean = Some(prev);
@@ -117,7 +159,11 @@ impl AccessibilityLightingGuard {
                     .max(a[1].abs_diff(b[1]))
                     .max(a[2].abs_diff(b[2]))
             };
-            let lum_delta = delta(prev, next).max(delta(anchor, next));
+            let spatial_delta = self
+                .prev_even_mean
+                .map_or(0, |pe| delta(pe, next_even))
+                .max(self.prev_odd_mean.map_or(0, |po| delta(po, next_odd)));
+            let lum_delta = delta(prev, next).max(delta(anchor, next)).max(spatial_delta);
             let red_hazard = is_saturated_red_flash(prev, next)
                 || is_saturated_red_flash(anchor, next);
             let is_flash = lum_delta >= 32 || red_hazard;
@@ -138,6 +184,8 @@ impl AccessibilityLightingGuard {
             self.anchor_ms = now_ms;
         }
         self.prev_mean = Some(next);
+        self.prev_even_mean = Some(next_even);
+        self.prev_odd_mean = Some(next_odd);
     }
 }
 

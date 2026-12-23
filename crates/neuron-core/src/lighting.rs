@@ -482,7 +482,7 @@ impl LightingDef {
                     // breathing (single colour): [BREATHING, type=0x01, r, g, b], data_size 0x08.
                     Effect::Breathing => (vec![id, 0x01, c.r, c.g, c.b], 0x08),
                     // starlight (single colour): [STARLIGHT, type=0x01, speed, r, g, b, 0,0,0].
-                    Effect::Starlight => (vec![id, 0x01, 0x01, c.r, c.g, c.b, 0x00, 0x00, 0x00], 0x01),
+                    Effect::Starlight => (vec![id, 0x01, 0x01, c.r, c.g, c.b, 0x00, 0x00, 0x00], 0x09),
                 };
                 // Honour any TOML prefix (normally empty for legacy) by prepending it verbatim.
                 if !self.effect.args.is_empty() {

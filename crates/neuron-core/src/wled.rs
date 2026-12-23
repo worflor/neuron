@@ -187,6 +187,21 @@ impl WledBackend {
     /// Transmit an encoded RGB frame over UDP to `self.addr` using a single stack buffer
     /// (zero heap allocations per frame).
     pub fn send_frame(&self, socket: &UdpSocket, pixels: &[[u8; 3]]) -> Result<usize> {
+        let policy = crate::ambient_workplace::active_workplace_policy_arc();
+        self.send_frame_with_policy(socket, pixels, &policy, false)
+    }
+
+    pub(crate) fn send_frame_with_policy(
+        &self,
+        socket: &UdpSocket,
+        pixels: &[[u8; 3]],
+        policy: &crate::ambient_workplace::WorkplacePolicy,
+        is_explicit_blackout: bool,
+    ) -> Result<usize> {
+        if !is_explicit_blackout && !policy.allow_lighting {
+            bail!("workplace policy denied WLED lighting write");
+        }
+        crate::ambient_workplace::validate_lan_socket_addr(self.addr)?;
         if pixels.is_empty() {
             return Ok(0);
         }
@@ -247,6 +262,9 @@ impl WledBackend {
                         self.addr,
                     );
                 }
+                if is_explicit_blackout {
+                    let _ = self.send_drgb_release(socket);
+                }
                 Ok(sent)
             }
         }
@@ -254,6 +272,7 @@ impl WledBackend {
 
     /// Release WLED DRGB realtime control cleanly so onboard effects resume immediately.
     pub fn send_drgb_release(&self, socket: &UdpSocket) -> Result<()> {
+        crate::ambient_workplace::validate_lan_socket_addr(self.addr)?;
         let pkt = build_drgb_release();
         let sent = socket.send_to(&pkt, self.addr)?;
         if sent != pkt.len() {

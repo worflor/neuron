@@ -42,8 +42,8 @@ pub fn build_artdmx_packet(
     dmx_data: &[u8],
 ) -> Result<Vec<u8>> {
     ensure!(
-        (1..=0x7FFF).contains(&port_address),
-        "Art-Net 4 Port-Address must be in 1..=32767 (got {port_address})"
+        port_address <= 0x7FFF,
+        "Art-Net 4 Port-Address must be in 0..=32767 (got {port_address})"
     );
     ensure!(
         !dmx_data.is_empty() && dmx_data.len() <= 512,
@@ -93,8 +93,8 @@ pub fn build_artnet_rgb_packets(
     pixels: &[[u8; 3]],
 ) -> Result<Vec<Vec<u8>>> {
     ensure!(
-        (1..=0x7FFF).contains(&start_port_address),
-        "Art-Net 4 Port-Address must be in 1..=32767 (got {start_port_address})"
+        start_port_address <= 0x7FFF,
+        "Art-Net 4 Port-Address must be in 0..=32767 (got {start_port_address})"
     );
     if pixels.is_empty() {
         return Ok(Vec::new());
@@ -134,16 +134,10 @@ impl ArtNetBackend {
         start_port_address: u16,
         geometry: ZoneGeometry,
     ) -> Result<Self> {
+        crate::ambient_workplace::validate_lan_socket_addr(addr)?;
         ensure!(
-            !addr.ip().is_unspecified() && !addr.ip().is_multicast(),
-            "Art-Net 4 ArtDmx requires a unicast IP address (got {addr})"
-        );
-        if let std::net::IpAddr::V4(v4) = addr.ip() {
-            ensure!(!v4.is_broadcast(), "Art-Net 4 ArtDmx forbids broadcast ({addr})");
-        }
-        ensure!(
-            (1..=0x7FFF).contains(&start_port_address),
-            "Art-Net 4 Port-Address must be in 1..=32767"
+            start_port_address <= 0x7FFF,
+            "Art-Net 4 Port-Address must be in 0..=32767"
         );
         Ok(Self {
             name: name.into(),
@@ -158,6 +152,21 @@ impl ArtNetBackend {
     /// Encode and unicast an RGB frame over Art-Net 4 using a single 530-byte stack buffer
     /// (zero heap allocations per frame, emitting `ArtSync` when spanning >1 universe).
     pub fn send_frame(&self, socket: &UdpSocket, pixels: &[[u8; 3]]) -> Result<usize> {
+        let policy = crate::ambient_workplace::active_workplace_policy_arc();
+        self.send_frame_with_policy(socket, pixels, &policy, false)
+    }
+
+    pub(crate) fn send_frame_with_policy(
+        &self,
+        socket: &UdpSocket,
+        pixels: &[[u8; 3]],
+        policy: &crate::ambient_workplace::WorkplacePolicy,
+        is_explicit_blackout: bool,
+    ) -> Result<usize> {
+        if !is_explicit_blackout && !policy.allow_lighting {
+            anyhow::bail!("workplace policy denied Art-Net lighting write");
+        }
+        crate::ambient_workplace::validate_lan_socket_addr(self.addr)?;
         if pixels.is_empty() {
             return Ok(0);
         }
@@ -278,7 +287,9 @@ mod tests {
 
     #[test]
     fn artnet_loopback_udp_roundtrip_and_port_address_validation() -> Result<()> {
-        assert!(ArtNetBackend::try_new("Bad", "127.0.0.1:6454".parse()?, 0, ZoneGeometry::Single).is_err());
+        assert!(ArtNetBackend::try_new("Universe0", "127.0.0.1:6454".parse()?, 0, ZoneGeometry::Single).is_ok());
+        assert!(ArtNetBackend::try_new("OutOfRange", "127.0.0.1:6454".parse()?, 0x8000, ZoneGeometry::Single).is_err());
+        assert!(ArtNetBackend::try_new("PublicIp", "8.8.8.8:6454".parse()?, 0, ZoneGeometry::Single).is_err());
 
         let rx = UdpSocket::bind("127.0.0.1:0")?;
         let dst = rx.local_addr()?;

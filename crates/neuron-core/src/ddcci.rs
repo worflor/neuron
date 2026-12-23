@@ -295,30 +295,37 @@ pub fn parse_capabilities_vcp_codes(caps: &str) -> Vec<u8> {
     let bytes = &raw[start..];
     let mut depth = 1usize;
     let mut codes = Vec::new();
-    let mut tok = String::new();
-    let flush_tok = |tok: &mut String, codes: &mut Vec<u8>| {
-        if !tok.is_empty() {
-            if tok.len() <= 2 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
-                if let Ok(code) = u8::from_str_radix(tok, 16) {
-                    if !codes.contains(&code) {
-                        codes.push(code);
+    let mut seen = [false; 256];
+    let mut tok = [0u8; 2];
+    let mut tok_len = 0usize;
+    let mut tok_overflow = false;
+    let flush_tok = |tok: &[u8; 2], tok_len: &mut usize, tok_overflow: &mut bool, seen: &mut [bool; 256], codes: &mut Vec<u8>| {
+        if *tok_len > 0 {
+            if !*tok_overflow && tok[..*tok_len].iter().all(u8::is_ascii_hexdigit) {
+                if let Ok(s) = std::str::from_utf8(&tok[..*tok_len]) {
+                    if let Ok(code) = u8::from_str_radix(s, 16) {
+                        if !seen[usize::from(code)] {
+                            seen[usize::from(code)] = true;
+                            codes.push(code);
+                        }
                     }
                 }
             }
-            tok.clear();
+            *tok_len = 0;
+            *tok_overflow = false;
         }
     };
     for &b in bytes {
         match b {
             b'(' => {
                 if depth == 1 {
-                    flush_tok(&mut tok, &mut codes);
+                    flush_tok(&tok, &mut tok_len, &mut tok_overflow, &mut seen, &mut codes);
                 }
                 depth += 1;
             }
             b')' => {
                 if depth == 1 {
-                    flush_tok(&mut tok, &mut codes);
+                    flush_tok(&tok, &mut tok_len, &mut tok_overflow, &mut seen, &mut codes);
                 }
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
@@ -327,12 +334,17 @@ pub fn parse_capabilities_vcp_codes(caps: &str) -> Vec<u8> {
             }
             c if c.is_ascii_whitespace() => {
                 if depth == 1 {
-                    flush_tok(&mut tok, &mut codes);
+                    flush_tok(&tok, &mut tok_len, &mut tok_overflow, &mut seen, &mut codes);
                 }
             }
             c => {
                 if depth == 1 {
-                    tok.push(c as char);
+                    if tok_len < 2 {
+                        tok[tok_len] = c;
+                        tok_len += 1;
+                    } else {
+                        tok_overflow = true;
+                    }
                 }
             }
         }
@@ -583,6 +595,15 @@ impl WindowsDxva2DdcTransport {
 
 #[cfg(target_os = "windows")]
 impl DdcTransport for WindowsDxva2DdcTransport {
+    fn set_vcp_with_host(&self, host_addr: u8, vcp: u8, value: u16) -> Result<()> {
+        if host_addr != DDCCI_HOST_ADDR {
+            anyhow::bail!(
+                "Windows DXVA2 DDC/CI does not support custom host address 0x{host_addr:02X} (only standard 0x51)"
+            );
+        }
+        self.set_vcp(vcp, value)
+    }
+
     fn get_vcp(&self, vcp: u8) -> Result<VcpReply> {
         let _guard = self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let h = *_guard;

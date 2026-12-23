@@ -127,7 +127,7 @@ impl MidiStreamParser {
             return None;
         }
 
-        // Data byte (0x00..=0x7F)
+        // Data byte (0x00..=0x7F): reserve 1 byte for terminating 0xF7 so total <= MAX_SYSEX_LEN.
         if self.in_sysex {
             if self.sysex_buf.len() + 1 < MAX_SYSEX_LEN {
                 self.sysex_buf.push(b);

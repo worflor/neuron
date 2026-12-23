@@ -1243,7 +1243,7 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
                 os_battery: None,
             },
             name: Some("Dual-Mode Mouse".into()),
-            report_map: Some(ff00_map),
+            report_map: Some(std::sync::Arc::new(ff00_map)),
             hid_meta: None,
             usage_page: 0xFF00,
             usage: 0x02,

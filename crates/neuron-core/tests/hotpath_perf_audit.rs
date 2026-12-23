@@ -238,12 +238,12 @@ fn customs_resample_plan_invalidates_on_resize_and_geometry_change() {
     let tx_sock = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
     let mut rt = UniversalRuntime::new(Engine::from_rules(Vec::new()));
     rt.add_sink(DeskLightingSink::Wled {
-        backend: WledBackend::new(
+        backend: Box::new(WledBackend::new(
             "Strip",
             wled_rx.local_addr().expect("addr"),
             ZoneGeometry::Linear { count: 4 },
             WledProtocol::Drgb { timeout_secs: 2 },
-        ),
+        )),
         socket: tx_sock,
     });
 
@@ -461,4 +461,209 @@ fn verify_zero_alloc_hotpaths_and_measure_latency() {
          [HOTPATH LATENCY] Q8 ResamplePlan (8x16 -> 8x8):                     p50={q50}ns p95={q95}ns p99={q99}ns (0 allocs)\n\
          [HOTPATH LATENCY] f64 reference resample (8x16 -> 8x8):              p50={f50}ns p95={f95}ns p99={f99}ns"
     );
+}
+
+// ============================================================================
+// 7. Memory Layout Budgets & Extended Zero-Alloc / Math Invariant Proofs
+// ============================================================================
+
+struct ZeroAllocMockTransport {
+    aquacomputer_report: [u8; 64],
+}
+
+impl ZeroAllocMockTransport {
+    fn new() -> Self {
+        let mut r = [0u8; 64];
+        r[0] = 0x01; // Report ID 1
+        // Quadro probe 0..3 at 0x34..0x3C: 25.00 C, 0x7FFF (disconnected), 31.25 C, 28.50 C
+        r[0x34..0x36].copy_from_slice(&2500i16.to_be_bytes());
+        r[0x36..0x38].copy_from_slice(&0x7FFFi16.to_be_bytes());
+        r[0x38..0x3A].copy_from_slice(&3125i16.to_be_bytes());
+        r[0x3A..0x3C].copy_from_slice(&2850i16.to_be_bytes());
+        Self {
+            aquacomputer_report: r,
+        }
+    }
+}
+
+impl neuron::transport::Transport for ZeroAllocMockTransport {
+    fn set_feature(&self, _data: &[u8]) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn get_feature(&self, _buf: &mut [u8]) -> anyhow::Result<usize> {
+        Ok(0)
+    }
+    fn write_output(&self, _data: &[u8]) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn read_input(&self, buf: &mut [u8], _timeout_ms: u32) -> anyhow::Result<usize> {
+        let n = self.aquacomputer_report.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.aquacomputer_report[..n]);
+        Ok(n)
+    }
+}
+
+#[test]
+fn memory_layout_budgets_and_universal_spine_zero_alloc_proofs() {
+    use std::mem::size_of;
+    use neuron::ambient_workplace::{AccessibilityPrefs, WorkplacePolicy};
+    use neuron::budget_peripherals::BragiBackend;
+    use neuron::desk_hardware::{
+        crc16_usb, CoolingHubBackend, CoolingHubFamily, DeskAudioBackend, DeskAudioFamily,
+        VID_AQUACOMPUTER, VID_HP_HYPERX,
+    };
+    use neuron::oem_rgb::{
+        encode_rk_per_key_rgb_packets, OemKeyboardRgbBackend, OemRgbFamily,
+    };
+    use neuron::open_desk::{AccessibilityLightingGuard, FlashRateLimiter};
+    use neuron::router::{CandidateEndpoint, DescriptorProbeHint};
+    use neuron::zone_resample::BilinearTapQ8;
+
+    // 1. Compiler-verified struct & enum memory footprint budgets (LP64).
+    #[cfg(target_pointer_width = "64")]
+    {
+        let sz_map = size_of::<CompiledReportMap>();
+        let sz_tracker = size_of::<HidStateTracker>();
+        let sz_tap = size_of::<BilinearTapQ8>();
+        let sz_limiter = size_of::<FlashRateLimiter>();
+        let sz_event = size_of::<UniversalInputEvent>();
+        let sz_sink = size_of::<DeskLightingSink>();
+        let sz_cand = size_of::<CandidateEndpoint>();
+        let sz_hint = size_of::<DescriptorProbeHint>();
+        let sz_oem = size_of::<OemKeyboardRgbBackend>();
+        let sz_audio = size_of::<DeskAudioBackend>();
+        let sz_cool = size_of::<CoolingHubBackend>();
+
+        eprintln!(
+            "\n[MEMORY LAYOUTS (LP64)]\n             CompiledReportMap={sz_map}B  HidStateTracker={sz_tracker}B  BilinearTapQ8={sz_tap}B\n             FlashRateLimiter={sz_limiter}B  UniversalInputEvent={sz_event}B  DeskLightingSink={sz_sink}B\n             CandidateEndpoint={sz_cand}B  DescriptorProbeHint={sz_hint}B\n             OemKeyboardRgbBackend={sz_oem}B  DeskAudioBackend={sz_audio}B  CoolingHubBackend={sz_cool}B"
+        );
+
+        assert!(sz_map <= 80, "CompiledReportMap regressed: {sz_map}B > 80B");
+        assert!(sz_tracker <= 280, "HidStateTracker regressed: {sz_tracker}B > 280B");
+        assert!(sz_tap <= 20, "BilinearTapQ8 regressed: {sz_tap}B > 20B");
+        assert!(sz_limiter <= 32, "FlashRateLimiter regressed: {sz_limiter}B > 32B");
+        assert!(sz_event <= 24, "UniversalInputEvent regressed: {sz_event}B > 24B");
+        assert!(sz_sink <= 72, "DeskLightingSink regressed: {sz_sink}B > 72B");
+        // Includes +8B for Option<Arc<research::Metadata>> (`hid_meta`) carried on Windows.
+        assert!(sz_cand <= 168, "CandidateEndpoint regressed: {sz_cand}B > 168B");
+        assert_eq!(sz_hint, 1, "DescriptorProbeHint must stay 1B");
+        assert!(sz_oem <= 48, "OemKeyboardRgbBackend regressed: {sz_oem}B > 48B");
+        assert!(sz_audio <= 48, "DeskAudioBackend regressed: {sz_audio}B > 48B");
+        assert!(sz_cool <= 48, "CoolingHubBackend regressed: {sz_cool}B > 48B");
+    }
+
+    // 2. Exhaustive Q8 BilinearTapQ8 weight conservation proof (all 65,536 (tx, ty) pairs).
+    for tx in 0..=255u8 {
+        for ty in 0..=255u8 {
+            let tap = BilinearTapQ8 {
+                idx: [0, 1, 2, 3],
+                tx,
+                ty,
+            };
+            let [w00, w10, w01, w11] = tap.weights();
+            assert_eq!(w00 + w10 + w01 + w11, 65_536);
+        }
+    }
+
+    // 3. CRC-16/USB LUT exact equivalence against bit-by-bit reference + standard check vector.
+    assert_eq!(crc16_usb(b"123456789"), 0xB4C8);
+    let mut all_bytes = [0u8; 256];
+    for (i, b) in all_bytes.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let ref_crc = {
+        let mut crc = 0xFFFFu16;
+        for &b in &all_bytes {
+            crc ^= u16::from(b);
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xA001;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    };
+    assert_eq!(crc16_usb(&all_bytes), ref_crc);
+
+    // 4. Royal Kludge encoder empty & overflow boundary proof.
+    assert!(encode_rk_per_key_rgb_packets(&[]).is_empty());
+    let huge = vec![[1u8, 2, 3]; 5200];
+    let rk_pkts = encode_rk_per_key_rgb_packets(&huge);
+    assert_eq!(rk_pkts.len(), 255);
+    assert_eq!(rk_pkts[0][1], 255);
+    assert_eq!(rk_pkts[254][2], 255);
+
+    // 5. Zero-allocation hot-path proofs across all new universal-spine encoders & telemetry polls.
+    let policy = WorkplacePolicy::default();
+    let pixels_108: [[u8; 3]; 108] = [[0x44, 0x88, 0xCC]; 108];
+
+    // 5a. All 7 OEM Keyboard RGB families -> 0 allocs/frame
+    for family in [
+        OemRgbFamily::AlienFxElc,
+        OemRgbFamily::LenovoLegion4Zone,
+        OemRgbFamily::LenovoLegion7,
+        OemRgbFamily::EvisionPerKey,
+        OemRgbFamily::HyperXAlloy,
+        OemRgbFamily::AsusAura,
+        OemRgbFamily::RoyalKludge,
+    ] {
+        let backend = OemKeyboardRgbBackend::new(
+            None,
+            0x048D,
+            family,
+            Box::new(ZeroAllocMockTransport::new()),
+        );
+        let (res, allocs) = count_allocs(|| backend.push_rgb_frame_with_policy(&pixels_108, &policy));
+        assert!(res.is_ok(), "OEM RGB family {family:?} push failed: {res:?}");
+        assert_eq!(allocs, 0, "OEM RGB family {family:?} must do 0 heap allocs per frame");
+    }
+
+    // 5b. Corsair Bragi multi-packet RGB -> 0 allocs/frame
+    let bragi = BragiBackend::new(None, 0x08, 0x00, Box::new(ZeroAllocMockTransport::new()));
+    let (res, bragi_allocs) = count_allocs(|| bragi.push_rgb_frame_with_policy(&pixels_108, &policy));
+    assert!(res.is_ok());
+    assert_eq!(bragi_allocs, 0, "BragiBackend::push_rgb_frame_with_policy must do 0 heap allocs");
+
+    // 5c. HyperX QuadCast 2 S RGB -> 0 allocs/frame
+    let qc2s = DeskAudioBackend::new(
+        None,
+        VID_HP_HYPERX,
+        DeskAudioFamily::HyperXQuadCast2S,
+        Box::new(ZeroAllocMockTransport::new()),
+    );
+    let (res, qc_allocs) = count_allocs(|| qc2s.push_rgb_frame_with_policy(&pixels_108, &policy));
+    assert!(res.is_ok());
+    assert_eq!(qc_allocs, 0, "DeskAudioBackend::push_rgb_frame_with_policy must do 0 heap allocs");
+
+    // 5d. Aquacomputer Quadro zero-alloc stack temperature poll -> 0 allocs/poll
+    let quadro = CoolingHubBackend::new(
+        None,
+        VID_AQUACOMPUTER,
+        CoolingHubFamily::AquacomputerQuadro,
+        Box::new(ZeroAllocMockTransport::new()),
+    );
+    let mut temps = [None; 4];
+    let (count_res, cool_allocs) = count_allocs(|| quadro.read_temps_c_into(&mut temps));
+    assert_eq!(count_res.expect("poll"), 4);
+    assert_eq!(temps[0], Some(25.0));
+    assert_eq!(temps[1], None);
+    assert_eq!(temps[2], Some(31.25));
+    assert_eq!(temps[3], Some(28.5));
+    assert_eq!(cool_allocs, 0, "CoolingHubBackend::read_temps_c_into must do 0 heap allocs");
+
+    // 5e. Single-pass fused AccessibilityLightingGuard::filter_frame -> 0 allocs/frame
+    let mut guard = AccessibilityLightingGuard::default();
+    let prefs = AccessibilityPrefs {
+        reduced_motion: true,
+        max_brightness_pct: 80,
+        colorblind_safe: false,
+    };
+    let mut buf108 = pixels_108;
+    let (_, guard_allocs) = count_allocs(|| {
+        guard.filter_frame(&mut buf108, prefs, 1_000);
+        guard.filter_frame(&mut buf108, prefs, 1_016);
+    });
+    assert_eq!(guard_allocs, 0, "AccessibilityLightingGuard::filter_frame must do 0 heap allocs");
 }

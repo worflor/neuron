@@ -402,7 +402,12 @@ pub fn enumerate_candidates_in(
         let parsed_caps = hid_descriptor::parse(&desc_patched);
         let best_cap = parsed_caps
             .iter()
-            .max_by_key(|c| (c.usage_page >= 0xFF00 || matches!(c.usage_page, 0x59 | 0x0E | 0x0F), c.feature_len, c.output_len));
+            .max_by_key(|c| (
+                c.usage_page == 0xFF60 || c.usage_page == 0x59,
+                c.usage_page >= 0xFF00 || matches!(c.usage_page, 0x0E | 0x0F),
+                c.feature_len,
+                c.output_len,
+            ));
         let (usage_page, usage, input_len, output_len, feature_len) = match best_cap {
             Some(c) => (c.usage_page, c.usage, c.input_len, c.output_len, c.feature_len),
             None => (0, 0, 0, 0, 0),
@@ -411,7 +416,7 @@ pub fn enumerate_candidates_in(
 
         out.push(CandidateEndpoint {
             link: TransportLink {
-                kind: if uevent.bus == HidBusType::Usb && uevent.vid == 0x046D && crate::hidpp::is_receiver_pid(uevent.pid) { crate::ble_hid::TransportLinkKind::ProprietaryDongle } else { uevent.bus.to_transport_kind() },
+                kind: if uevent.bus == HidBusType::Usb && crate::ble_hid::is_known_wireless_dongle(uevent.vid, uevent.pid) { crate::ble_hid::TransportLinkKind::ProprietaryDongle } else { uevent.bus.to_transport_kind() },
                 os_unit_key: if uevent.bus == HidBusType::Usb {
                 crate::transport::path_instance(&canonical_str)
             } else {
@@ -425,7 +430,7 @@ pub fn enumerate_candidates_in(
                 os_battery,
             },
             name,
-            report_map: Some(report_map),
+            report_map: Some(std::sync::Arc::new(report_map)),
             hid_meta: None,
             usage_page,
             usage,

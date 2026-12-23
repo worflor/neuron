@@ -185,8 +185,22 @@ impl PosScanAssembler {
                 1
             };
             let max_end = data.len().saturating_sub(4).min(57);
-            let payload_len = if aim_off == 4 && n >= 3 && aim_off.saturating_add(n) > max_end {
-                n - 3
+            // Honeywell/Youjie 64B HID POS reports include the 3-byte AIM prefix (`]C1`, etc.)
+            // in byte 0's length `n` when `aim_off == 4` and the remaining bytes after `4 + (n - 3)`
+            // are zero-padded. Distinguish inclusive vs exclusive `n` so we never copy 3 trailing
+            // zero/padding bytes into the decoded barcode.
+            let payload_len = if aim_off == 4 && n >= 3 {
+                let excl_end = aim_off.saturating_add(n);
+                let incl_end = aim_off + (n - 3);
+                if excl_end > max_end
+                    || data
+                        .get(incl_end..excl_end.min(max_end))
+                        .is_some_and(|tail| !tail.is_empty() && tail.iter().all(|&b| b == 0))
+                {
+                    n - 3
+                } else {
+                    n
+                }
             } else {
                 n
             };

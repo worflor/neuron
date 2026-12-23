@@ -10,7 +10,7 @@
 # Every anticipated dependency is already declared.
 [package]
 name = "neuron"
-description = "Open, lightweight control for Razer devices. The anti-Synapse."
+description = "Local-first, zero-telemetry peripheral and physical-world interaction engine."
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
