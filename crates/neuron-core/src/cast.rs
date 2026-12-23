@@ -122,7 +122,7 @@ impl ModeSlot {
         } else {
             match self.action {
                 Action::Teleport => 1,
-                Action::Whiteboard => 2,
+                Action::Whiteboard => crate::glyph::WHITEBOARD_CAPTURE_ID,
                 _ => 100 + u32::from(self.taps),
             }
         }
@@ -717,7 +717,7 @@ gestures = "nope"
             .find(|s| s.action == Action::Whiteboard)
             .expect("whiteboard");
         assert_eq!(wb.taps, 2, "tap-tap-hold = 2 taps then hold");
-        assert_eq!(wb.capture_id(), 2, "whiteboard keeps its dedicated capture id");
+        assert_eq!(wb.capture_id(), crate::glyph::WHITEBOARD_CAPTURE_ID, "whiteboard keeps its dedicated capture id");
     }
 
     /// Any action can ride a rhythm — a rhythm bound to a NON-instrument action becomes a generic

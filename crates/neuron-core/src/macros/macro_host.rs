@@ -333,7 +333,7 @@ impl Shared {
             if now >= deadline {
                 break;
             }
-            let (next, _) = self.cv.wait_timeout(state, deadline - now).unwrap();
+            let (next, _) = self.cv.wait_timeout(state, deadline - now).unwrap_or_else(std::sync::PoisonError::into_inner);
             state = next;
         }
         !state.dead && state.arm_ack_generation.is_some_and(|ack| ack >= generation)
@@ -2498,7 +2498,7 @@ fn spawn_session(
             if now >= deadline {
                 break;
             }
-            let (g, _) = shared.cv.wait_timeout(st, deadline - now).unwrap();
+            let (g, _) = shared.cv.wait_timeout(st, deadline - now).unwrap_or_else(std::sync::PoisonError::into_inner);
             st = g;
         }
         if !st.warm {

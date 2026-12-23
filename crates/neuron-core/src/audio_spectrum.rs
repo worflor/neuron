@@ -54,7 +54,7 @@ use imp::Sampler;
 use stub::Sampler;
 
 /// How many log-spaced bands the loudness is summed over — the weighting's frequency resolution.
-const BANDS: usize = 24;
+pub const BANDS: usize = 24;
 
 /// FFT length — 2^11. At 48kHz that's a ~43ms window (23.4Hz bins): tight enough to feel live,
 /// long enough that the lowest band still spans real bins.
@@ -130,8 +130,12 @@ const REGION_BANDS: [(usize, usize); REGIONS] = [(0, BANDS), (0, 8), (8, 16), (1
 const ZERO_BITS: AtomicU32 = AtomicU32::new(0);
 /// The published per-region loudness levels (0.0..=1.0 each; mix, bass, mids, highs) as f32 bits.
 static LEVEL_BITS: [AtomicU32; REGIONS] = [ZERO_BITS; REGIONS];
+/// The published 24 log-spaced band levels (0.0..=1.0 each; 45Hz..16kHz) as f32 bits.
+static BAND_BITS: [AtomicU32; BANDS] = [ZERO_BITS; BANDS];
 /// The published tone (0.0 = bass … 1.0 = treble; the smoothed spectral centroid) as f32 bits.
 static TONE_BITS: AtomicU32 = AtomicU32::new(0);
+/// The published spectral-flux beat/onset transient (0.0..=1.0) as f32 bits.
+static ONSET_BITS: AtomicU32 = AtomicU32::new(0);
 /// Is a real PCM stream feeding the analysis? `false` → consumers fall back to the peak meter.
 static LIVE: AtomicBool = AtomicBool::new(false);
 /// Millis since the process epoch of the last [`signal`] read — drives the idle auto-stop.
@@ -194,10 +198,23 @@ pub fn ensure(source: &str) {
 /// One published analysis frame: the per-region loudness levels (0.0..=1.0 each; indexed mix /
 /// bass / mids / highs — a consumer's `focus` knob picks one) and the tone (0.0 = bass … 1.0 =
 /// treble; the smoothed spectral centroid).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Signal {
     pub levels: [f32; REGIONS],
+    pub bands: [f32; BANDS],
     pub tone: f32,
+    pub onset: f32,
+}
+
+impl Default for Signal {
+    fn default() -> Self {
+        Self {
+            levels: [0.0; REGIONS],
+            bands: [0.0; BANDS],
+            tone: 0.0,
+            onset: 0.0,
+        }
+    }
 }
 
 /// The latest [`Signal`], or `None` when no real PCM stream is live (fall back to the peak meter).
@@ -207,24 +224,34 @@ pub fn signal() -> Option<Signal> {
     if crate::pattern::may_start_provider() {
         LAST_ACCESS_MS.store(now_ms(), Ordering::Relaxed);
     }
-    LIVE.load(Ordering::Relaxed).then(|| {
+    LIVE.load(Ordering::Acquire).then(|| {
         let mut levels = [0f32; REGIONS];
         for (l, bits) in levels.iter_mut().zip(LEVEL_BITS.iter()) {
             *l = f32::from_bits(bits.load(Ordering::Relaxed));
         }
+        let mut bands = [0f32; BANDS];
+        for (b, bits) in bands.iter_mut().zip(BAND_BITS.iter()) {
+            *b = f32::from_bits(bits.load(Ordering::Relaxed));
+        }
         Signal {
             levels,
+            bands,
             tone: f32::from_bits(TONE_BITS.load(Ordering::Relaxed)),
+            onset: f32::from_bits(ONSET_BITS.load(Ordering::Relaxed)),
         }
     })
 }
 
-fn publish(levels: [f32; REGIONS], tone: f32, live: bool) {
-    for (l, bits) in levels.iter().zip(LEVEL_BITS.iter()) {
+fn publish(sig: Signal, live: bool) {
+    for (l, bits) in sig.levels.iter().zip(LEVEL_BITS.iter()) {
         bits.store(l.to_bits(), Ordering::Relaxed);
     }
-    TONE_BITS.store(tone.to_bits(), Ordering::Relaxed);
-    LIVE.store(live, Ordering::Relaxed);
+    for (b, bits) in sig.bands.iter().zip(BAND_BITS.iter()) {
+        bits.store(b.to_bits(), Ordering::Relaxed);
+    }
+    TONE_BITS.store(sig.tone.to_bits(), Ordering::Relaxed);
+    ONSET_BITS.store(sig.onset.to_bits(), Ordering::Relaxed);
+    LIVE.store(live, Ordering::Release);
 }
 
 /// The analyser loop — PLATFORM-NEUTRAL. Drain PCM through the [`Sampler`] seam, decimate toward
@@ -247,7 +274,7 @@ fn run(mut my_gen: u64, mut source: String) {
             if idle > IDLE_STOP_MS {
                 // `running` is cleared by the spawn's release, not here — see `ensure`.
                 drop(st);
-                publish([0.0; REGIONS], 0.0, false);
+                publish(Signal::default(), false);
                 return;
             }
             repoint = if st.gen == my_gen {
@@ -291,9 +318,9 @@ fn run(mut my_gen: u64, mut source: String) {
                     ring.drain(..overflow);
                 }
                 let sig = analyze(&ring, eff_rate, SAMPLE_INTERVAL.as_secs_f32(), &mut loudness);
-                publish(sig.levels, sig.tone, true);
+                publish(sig, true);
             }
-            _ => publish([0.0; REGIONS], 0.0, false), // no handle this tick (sampler keeps retrying)
+            _ => publish(Signal::default(), false), // no handle this tick (sampler keeps retrying)
         }
 
         thread::sleep(SAMPLE_INTERVAL);
@@ -536,9 +563,20 @@ impl Chan {
 }
 
 /// The full measurement state: one [`Chan`] per region + the smoothed TONE. One per analyser thread.
+/// Per-band fast integration time (seconds) — snappier than the 150ms VU mix so EQ bars track
+/// individual instruments cleanly without per-window jitter.
+const BAND_INTEG_TAU_S: f32 = 0.065;
+/// Spectral-flux onset baseline EMA time constant and decay rate.
+const ONSET_EMA_TAU_S: f32 = 0.35;
+const ONSET_DECAY_PER_S: f32 = 8.0;
+
 struct Loudness {
     chans: [Chan; REGIONS],
+    band_energy: [f32; BANDS],
+    prev_band_db: [f32; BANDS],
     tone: f32,
+    onset_ema: f32,
+    onset: f32,
     /// Reused FFT work buffers for [`tilted_band_dbs`] — see [`ScratchBufs`].
     scratch: ScratchBufs,
 }
@@ -547,7 +585,11 @@ impl Loudness {
     fn new() -> Loudness {
         Loudness {
             chans: [Chan::new(), Chan::new(), Chan::new(), Chan::new()],
+            band_energy: [0.0; BANDS],
+            prev_band_db: [GATE_DB; BANDS],
             tone: 0.0,
+            onset_ema: 0.0,
+            onset: 0.0,
             scratch: ScratchBufs::new(),
         }
     }
@@ -574,34 +616,97 @@ fn analyze(ring: &[f32], rate: u32, dt: f32, st: &mut Loudness) -> Signal {
     let dbs = tilted_band_dbs(ring, rate, &mut st.scratch);
     let max_db = dbs.iter().copied().fold(f32::MIN, f32::max);
     let live_signal = max_db >= GATE_DB;
-    let dt = dt.max(0.0);
+    let dt = if dt.is_finite() { dt.clamp(0.0, 1.0) } else { 0.0 };
 
     let mut region_energy = [0f32; REGIONS];
+    let mut inst_band_e = [0f32; BANDS];
+    let mut flux = 0.0f32;
     if live_signal {
-        // tilted energies power everything: the region sums (loudness) and the centroid (tone).
+        // tilted energies power everything: region sums (loudness), per-band EQ, centroid (tone),
+        // and positive dB spectral flux (beat/onset).
         let mut weighted = 0.0f32;
-        for (i, d) in dbs.iter().enumerate() {
+        for (i, &d) in dbs.iter().enumerate() {
             let e = 10f32.powf(d / 10.0);
+            inst_band_e[i] = e;
             weighted += e * i as f32 / (BANDS - 1) as f32;
             for (r, &(lo, hi)) in REGION_BANDS.iter().enumerate() {
                 if i >= lo && i < hi {
                     region_energy[r] += e;
                 }
             }
+            if i < 16 {
+                let cur_db = d.max(GATE_DB);
+                let rise = (cur_db - st.prev_band_db[i]).max(0.0);
+                flux += rise;
+                st.prev_band_db[i] = cur_db;
+            }
         }
         let centroid = weighted / region_energy[0].max(1e-12); // region 0 = the full mix
         let stretched = ((centroid - TONE_LO) / (TONE_HI - TONE_LO)).clamp(0.0, 1.0);
         let kt = 1.0 - (-dt / TONE_TAU_S).exp();
         st.tone += (stretched - st.tone) * kt;
+    } else {
+        st.prev_band_db.fill(GATE_DB);
     }
 
     let mut levels = [0f32; REGIONS];
     for (r, chan) in st.chans.iter_mut().enumerate() {
         levels[r] = chan.step(region_energy[r], dt);
     }
+
+    // Per-band EQ normalization: integrate each band's linear energy quickly (~65ms) and frame it
+    // against its parent region's AGC ceiling (offset by ~4dB since a single band holds a fraction
+    // of its 8-band region's sum). Dead bands drain cleanly to 0 without amplifying noise.
+    let kb = 1.0 - (-dt / BAND_INTEG_TAU_S).exp();
+    let mix_ceil = st.chans[0].agc.ceil_db;
+    let c_bass = st.chans[1].agc.ceil_db;
+    let c_mids = st.chans[2].agc.ceil_db;
+    let c_high = st.chans[3].agc.ceil_db;
+    let mut bands = [0f32; BANDS];
+    for i in 0..BANDS {
+        st.band_energy[i] += (inst_band_e[i] - st.band_energy[i]) * kb;
+        if !st.band_energy[i].is_finite() || st.band_energy[i] < 1e-11 {
+            st.band_energy[i] = 0.0;
+            continue;
+        }
+        // Smoothly interpolate parent region AGC ceilings across band centers (3.5, 11.5, 19.5)
+        // so there is no stepped visual ledge at the 7->8 or 15->16 boundaries.
+        let pos = i as f32;
+        let reg_ceil = if pos <= 3.5 {
+            c_bass
+        } else if pos <= 11.5 {
+            let t = (pos - 3.5) / 8.0;
+            c_bass + (c_mids - c_bass) * t
+        } else if pos <= 19.5 {
+            let t = (pos - 11.5) / 8.0;
+            c_mids + (c_high - c_mids) * t
+        } else {
+            c_high
+        };
+        let band_ceil = (reg_ceil.max(mix_ceil - 10.0) - 4.0).max(AGC_MIN_CEIL_DB);
+        let db = 10.0 * st.band_energy[i].log10();
+        bands[i] = ((db - (band_ceil - (RANGE_DB + 6.0))) / (RANGE_DB + 6.0)).clamp(0.0, 1.0);
+    }
+
+    // Spectral-flux beat/onset transient (average dB rise across bass + mids, relative to EMA).
+    let avg_flux = flux / 16.0;
+    let ke = 1.0 - (-dt / ONSET_EMA_TAU_S).exp();
+    st.onset_ema += (avg_flux - st.onset_ema) * ke;
+    if !st.onset_ema.is_finite() || st.onset_ema < 1e-6 {
+        st.onset_ema = 0.0;
+    }
+    let excess = (avg_flux - st.onset_ema * 1.35 - 1.5).max(0.0);
+    let trig = (excess / 12.0).clamp(0.0, 1.0);
+    st.onset = (st.onset * (-ONSET_DECAY_PER_S * dt).exp()).max(trig);
+    if !st.onset.is_finite() || st.onset < 1e-4 {
+        st.onset = 0.0;
+    }
+
     Signal {
         levels,
+        bands,
         tone: st.tone.clamp(0.0, 1.0),
+        onset: st.onset.clamp(0.0, 1.0),
     }
 }
 
@@ -1218,5 +1323,50 @@ mod tests {
                 prop_assert!(sig.tone.is_nan() || (0.0..=1.0).contains(&sig.tone), "tone out of bounds: {}", sig.tone);
             }
         }
+    }
+
+    #[test]
+    fn bands_separate_low_and_high_sines_and_detect_onset() {
+        let rate = 48_000u32;
+        let sine = |hz: f32, amp: f32| -> Vec<f32> {
+            (0..FFT_N)
+                .map(|i| amp * (2.0 * std::f32::consts::PI * hz * i as f32 / rate as f32).sin())
+                .collect()
+        };
+
+        let mut st = Loudness::new();
+        let low = sine(100.0, 0.4);
+        let mut sig = Signal::default();
+        for _ in 0..20 {
+            sig = analyze(&low, rate, 0.016, &mut st);
+        }
+        let low_peak = sig.bands[0..6].iter().copied().fold(0.0f32, f32::max);
+        let high_peak = sig.bands[16..BANDS].iter().copied().fold(0.0f32, f32::max);
+        assert!(low_peak > 0.5, "100 Hz sine should strongly light low bands: {low_peak}");
+        assert!(high_peak < 0.05, "100 Hz sine should not leak into high bands: {high_peak}");
+
+        // Silence drains all 24 bands cleanly to dark.
+        let quiet = vec![0.0f32; FFT_N];
+        for _ in 0..120 {
+            sig = analyze(&quiet, rate, 0.016, &mut st);
+        }
+        assert!(sig.bands.iter().all(|&b| b < 0.01), "silence must drain all bands");
+
+        // Sudden transient burst triggers onset.
+        let burst = sine(180.0, 0.6);
+        let hit = analyze(&burst, rate, 0.016, &mut st);
+        assert!(hit.onset > 0.25, "sudden burst should trigger onset: {}", hit.onset);
+
+        // High sine peaks in upper bands.
+        let mut st_hi = Loudness::new();
+        let high = sine(6000.0, 0.4);
+        let mut sig_hi = Signal::default();
+        for _ in 0..20 {
+            sig_hi = analyze(&high, rate, 0.016, &mut st_hi);
+        }
+        let hi_low = sig_hi.bands[0..6].iter().copied().fold(0.0f32, f32::max);
+        let hi_top = sig_hi.bands[16..BANDS].iter().copied().fold(0.0f32, f32::max);
+        assert!(hi_top > 0.5, "6 kHz sine should light high bands: {hi_top}");
+        assert!(hi_low < 0.05, "6 kHz sine should not leak into low bands: {hi_low}");
     }
 }

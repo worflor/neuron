@@ -185,9 +185,24 @@ pub fn fit(z: &[C]) -> Option<GlyphFit> {
 }
 
 fn finalize(z: &[C], k: C, g: C, kq: (i32, i32), gq: (i32, i32)) -> GlyphFit {
+    // Cancellation-free Vieta root pair: pick the sign aligned with `k` for the dominant root
+    // and compute the minor root as `g / lambda1` so small-|g| strokes don't lose precision.
     let disc = k.mul(k).sub(g.scale(4.0)).sqrt();
-    let lambda1 = k.add(disc).scale(0.5);
-    let lambda2 = k.sub(disc).scale(0.5);
+    let dot = k.re * disc.re + k.im * disc.im;
+    let lambda1 = if dot >= 0.0 {
+        k.add(disc).scale(0.5)
+    } else {
+        k.sub(disc).scale(0.5)
+    };
+    let n2 = lambda1.re * lambda1.re + lambda1.im * lambda1.im;
+    let lambda2 = if n2 > 0.0 {
+        C::new(
+            (g.re * lambda1.re + g.im * lambda1.im) / n2,
+            (g.im * lambda1.re - g.re * lambda1.im) / n2,
+        )
+    } else {
+        C::new(0.0, 0.0)
+    };
     let mut err = 0.0;
     let mut cnt = 0usize;
     for j in 2..z.len() {
@@ -1060,6 +1075,9 @@ pub fn capture_phrase_until_stamped(
     (Vec::new(), Vec::new())
 }
 
+/// Dedicated [`CaptureSlot::id`] for the whiteboard session toggle.
+pub const WHITEBOARD_CAPTURE_ID: u32 = 2;
+
 /// One activation slot the multi-instrument watcher listens for: `id` is returned on activation,
 /// `ctl` is the control (page/usage/pid — device-aware), `taps` is how many quick taps precede
 /// the final hold (0 = plain hold).
@@ -1699,15 +1717,16 @@ mod raw_input {
                     usage: 0,
                     pid: None,
                 }, |s| s.ctl);
-            // cursor pinned for the stroke, exactly like every other weave.
-            let _cursor = super::cursor_lock::CursorLock::engage();
+            // cursor pinned for stroke-drawing weaves; whiteboard (id == 2) opens its own
+            // session after release and must not pin/hide the cursor while waiting for key-up.
+            let _cursor = (id != super::WHITEBOARD_CAPTURE_ID).then(super::cursor_lock::CursorLock::engage);
             on_activated(id);
             on_progress(&pts);
 
-            // ── hold capture + coyote tail.
+            // ── hold capture + coyote tail (ESC always bails out immediately).
             let hold_start = Instant::now();
             while super::control_down(ctl) {
-                if stop() || hold_start.elapsed() > Duration::from_secs(30) {
+                if stop() || super::key_down(0x1B) || hold_start.elapsed() > Duration::from_secs(30) {
                     return None;
                 }
                 if drain_source(&mut source, &mut acc, &mut pts, &mut Vec::new(), false).0 {
@@ -1720,7 +1739,7 @@ mod raw_input {
             }
             let tail_end = Instant::now() + Duration::from_millis(cfg.coyote_ms);
             while Instant::now() < tail_end {
-                if super::control_down(ctl) {
+                if super::control_down(ctl) || super::key_down(0x1B) {
                     break;
                 }
                 if drain_source(&mut source, &mut acc, &mut pts, &mut Vec::new(), false).0 {

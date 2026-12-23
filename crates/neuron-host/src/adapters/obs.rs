@@ -407,7 +407,10 @@ fn parse_u_escape(b: &[u8], i: &mut usize) -> Option<char> {
 
 /// Four hex digits at `*i` → code unit; advances past them on success.
 fn hex4(b: &[u8], i: &mut usize) -> Option<u32> {
-    let hex = b.get(*i..*i + 4)?;
+    let hex = b.get(*i..)?.get(..4)?;
+    if !hex.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
     let cp = u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
     *i += 4;
     Some(cp)
@@ -460,7 +463,14 @@ fn json_bool(v: &Json, key: &str) -> Option<bool> {
 
 fn json_u64(v: &Json, key: &str) -> Option<u64> {
     match json_get(v, key)? {
-        Json::Num(n) => Some(*n as u64),
+        Json::Num(n)
+            if n.is_finite()
+                && *n >= 0.0
+                && n.fract() == 0.0
+                && *n < 18_446_744_073_709_551_616.0 =>
+        {
+            Some(*n as u64)
+        }
         _ => None,
     }
 }
@@ -907,5 +917,68 @@ mod tests {
 
             prop_assert_eq!(step.events, expected);
         }
+    }
+
+    #[test]
+    fn hex4_rejects_non_hex_signs_whitespace_and_short_inputs() {
+        for bad in [
+            "+123", "-123", " 123", "123 ", "12 3", "", "1", "12", "123", "123g", "zzzz",
+            "0x12", "éé",
+        ] {
+            let mut i = 0;
+            assert_eq!(hex4(bad.as_bytes(), &mut i), None, "accepted {bad:?}");
+            assert_eq!(i, 0, "must not advance cursor on failure for {bad:?}");
+        }
+        let mut overflow = usize::MAX;
+        assert_eq!(hex4(b"1234", &mut overflow), None);
+    }
+
+    #[test]
+    fn hex4_decodes_valid_lower_upper_and_stops_at_four_digits() {
+        for (input, expected, consumed) in [
+            ("0000", 0x0000, 4),
+            ("00dc", 0x00DC, 4),
+            ("00DC", 0x00DC, 4),
+            ("aBcD", 0xABCD, 4),
+            ("ffff", 0xFFFF, 4),
+            ("FFFF", 0xFFFF, 4),
+            ("12345", 0x1234, 4),
+        ] {
+            let mut i = 0;
+            assert_eq!(hex4(input.as_bytes(), &mut i), Some(expected), "input {input:?}");
+            assert_eq!(i, consumed, "cursor after {input:?}");
+        }
+    }
+
+    #[test]
+    fn json_u64_edge_cases() {
+        let obj = |n: f64| Json::Obj(vec![("op".into(), Json::Num(n))]);
+
+        assert_eq!(json_u64(&obj(0.0), "op"), Some(0));
+        assert_eq!(json_u64(&obj(-0.0), "op"), Some(0));
+        assert_eq!(json_u64(&obj(7.0), "op"), Some(7));
+        assert_eq!(json_u64(&obj(9_007_199_254_740_992.0), "op"), Some(9_007_199_254_740_992));
+        // Largest IEEE-754 f64 strictly less than 2^64 (2^64 - 2048)
+        assert_eq!(
+            json_u64(&obj(18_446_744_073_709_549_568.0_f64), "op"),
+            Some(18_446_744_073_709_549_568)
+        );
+
+        assert_eq!(json_u64(&obj(-1.0), "op"), None);
+        assert_eq!(json_u64(&obj(1.5), "op"), None);
+        assert_eq!(json_u64(&obj(0.0001), "op"), None);
+        assert_eq!(json_u64(&obj(f64::NAN), "op"), None);
+        assert_eq!(json_u64(&obj(f64::INFINITY), "op"), None);
+        assert_eq!(json_u64(&obj(f64::NEG_INFINITY), "op"), None);
+        assert_eq!(json_u64(&obj(18_446_744_073_709_551_616.0), "op"), None);
+        // u64::MAX as f64 rounds UP to 2^64 in IEEE-754, so it must be rejected
+        assert_eq!(json_u64(&obj(u64::MAX as f64), "op"), None);
+        assert_eq!(json_u64(&obj(1e20), "op"), None);
+
+        assert_eq!(
+            json_u64(&Json::Obj(vec![("op".into(), Json::Str("1".into()))]), "op"),
+            None
+        );
+        assert_eq!(json_u64(&Json::Obj(vec![]), "op"), None);
     }
 }

@@ -1,8 +1,6 @@
 # Palettes: saving, sharing, serialization
 
-Status: design in flight, not built. Everything below is a target or a finding, not a
-shipped capability. Line references are to `main` at commit `8fc580c` with a dirty
-working tree; nothing was compiled or run when this was written.
+Status: largely built (`crates/neuron-core/src/palettes.rs`, `neuron palette` in `docs/reference/CLI.md`, `docs/TDD.md` §5.7). Original design note kept as a record; line references below are to `main` at commit `8fc580c`.
 
 ## Scope
 

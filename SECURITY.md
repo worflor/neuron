@@ -6,7 +6,7 @@ neuron changes device settings, sends input and runs code you choose. that's rea
 
 **input is arm-gated.** the process starts disarmed. a normal GUI or daemon launch arms Neuron's live binds once dispatch starts; `--safe` does not. turning input off is immediate, and manually turning it back on requires confirmation. tests can't arm real input. this gate applies to Neuron-managed actions, not unrestricted RAW Python or other programs running under your account.
 
-**device settings are checked against hardware.** supported setters with matching getters (such as DPI and polling) read back the result and fail on a mismatch. live lighting frames validate protocol replies, not the physical colour of every LED. unverified writes are gated or named as exceptions in the protocol ledger. settings are volatile by default where supported; `scroll` stores its stage onboard unless you use `--volatile`. Neuron needs no Razer SDK or additional kernel driver for these controls.
+**device settings are checked against hardware.** supported setters with matching getters (such as DPI and polling) read back the result and fail on a mismatch. live lighting frames validate protocol replies, not the physical colour of every LED. unverified writes are gated or named as exceptions in the [protocol ledger](crates/neuron-core/protocol/ledger.toml). settings are volatile by default where supported; `scroll` stores its stage onboard unless you use `--volatile`. Neuron needs no vendor SDK or additional kernel driver for these controls.
 
 **neuron-host opens local surfaces, and every one of them is reachable by anything already running on your machine.** here's the complete list:
 

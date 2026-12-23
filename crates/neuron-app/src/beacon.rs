@@ -858,7 +858,7 @@ fn live_weave(
                     overlay.begin(s.map_mode());
                     snap.replace(Some(s));
                 }
-                2 => {} // whiteboard enters its session AFTER the activation release
+                neuron::glyph::WHITEBOARD_CAPTURE_ID => {} // whiteboard enters its session AFTER the activation release
                 3 => {
                     // drop any wheel ticks the idle wait gathered so a stray scroll doesn't jump the
                     // output device on entry (scroll-to-switch-device is live in the step below).
@@ -1143,7 +1143,7 @@ fn live_weave(
         }
         // ── WHITEBOARD: the rhythm TOGGLES the session (open ⇄ close), which runs on its own
         // thread — the weave service goes right back to watching for everything else. ──
-        2 => {
+        neuron::glyph::WHITEBOARD_CAPTURE_ID => {
             overlay.end();
             crate::whiteboard::toggle(weak);
         }

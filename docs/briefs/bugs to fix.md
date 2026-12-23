@@ -1,5 +1,7 @@
 # Bugs to fix
 
+> **Status:** incident notes from v0.1.4; single-instance enforcement landed via `shutdown::Instance` (see [`docs/TDD.md`](../TDD.md)). Retained as historical context.
+
 ## Multiple running instances and lighting state
 
 Observed on Windows on 2026-10-04, with the owner's BlackWidow keyboard and two processes running the official Neuron v0.1.4 build. These are user-reported hardware observations; the exact failure sequence has not been reproduced or profiled yet.

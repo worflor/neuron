@@ -101,15 +101,18 @@ impl Rgb {
     /// Convert sRGB 8-bit channels to linear light floats in 0.0..=1.0.
     #[must_use]
     pub fn to_linear(self) -> [f32; 3] {
-        let lin = |v: u8| {
-            let c = f32::from(v) / 255.0;
-            if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        [lin(self.r), lin(self.g), lin(self.b)]
+        static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+        let lut = LUT.get_or_init(|| {
+            std::array::from_fn(|i| {
+                let c = i as f32 / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            })
+        });
+        [lut[usize::from(self.r)], lut[usize::from(self.g)], lut[usize::from(self.b)]]
     }
 
     /// Convert linear light float channels [0.0..=1.0] back to sRGB 8-bit bytes.
@@ -344,6 +347,23 @@ impl LightingDef {
     /// The command to DISPLAY a written custom frame (CUSTOMFRAME effect). Legacy keyboards
     /// take `[custom_id, varstore]` (effect-first, `OpenRazer` standard: `0x03/0x0A` args `05 00`,
     /// `data_size` 0x02); matrix takes the prefix then the id.
+    /// Convert this lighting definition's `(rows, cols)` into Neuron's canonical [`crate::facet::ZoneGeometry`].
+    #[must_use]
+    pub fn zone_geometry(&self) -> crate::facet::ZoneGeometry {
+        if self.rows == 1 && self.cols > 0 {
+            crate::facet::ZoneGeometry::Linear {
+                count: u16::from(self.cols),
+            }
+        } else if self.rows > 0 && self.cols > 0 {
+            crate::facet::ZoneGeometry::Matrix {
+                rows: u16::from(self.rows),
+                cols: u16::from(self.cols),
+            }
+        } else {
+            crate::facet::ZoneGeometry::Single
+        }
+    }
+
     #[must_use]
     pub fn custom_display_report(&self) -> Report {
         let (args, size) = match self.protocol {
@@ -462,7 +482,7 @@ impl LightingDef {
                     // breathing (single colour): [BREATHING, type=0x01, r, g, b], data_size 0x08.
                     Effect::Breathing => (vec![id, 0x01, c.r, c.g, c.b], 0x08),
                     // starlight (single colour): [STARLIGHT, type=0x01, speed, r, g, b, 0,0,0].
-                    Effect::Starlight => (vec![id, 0x01, 0x01, c.r, c.g, c.b, 0x00, 0x00, 0x00], 0x01),
+                    Effect::Starlight => (vec![id, 0x01, 0x01, c.r, c.g, c.b, 0x00, 0x00, 0x00], 0x09),
                 };
                 // Honour any TOML prefix (normally empty for legacy) by prepending it verbatim.
                 if !self.effect.args.is_empty() {
@@ -1575,6 +1595,45 @@ impl<'a> Lights<'a> {
         self.paint_px(frame)
     }
 
+    /// Paint a Razer custom-frame slice directly from a borrowed [`LightingDef`] with caller-held
+    /// memoized control state (avoids cloning `LightingDef` and repeating `device_mode` HID reads
+    /// every frame in `UniversalRuntime::paint_canvas`).
+    pub(crate) fn paint_razer_borrowed(
+        dev: &crate::device::Device,
+        def: &LightingDef,
+        px: &[Rgb],
+        controlled: &mut bool,
+    ) -> anyhow::Result<()> {
+        if !*controlled {
+            if dev.def.custody() == crate::registry::Custody::Firmware
+                || crate::writes::refuses_mode_writes(&dev.def)
+            {
+                crate::writes::ensure_custody(dev);
+            } else if dev
+                .run("device_mode")
+                .ok()
+                .and_then(|m| m.first().copied())
+                .unwrap_or(0)
+                != 0x03
+            {
+                crate::writes::set_device_mode(dev, 0x03)?;
+            }
+            *controlled = true;
+        }
+        let send = (|| -> anyhow::Result<()> {
+            for r in def.frame_reports(px) {
+                dev.apply_lighting(&r)?;
+            }
+            dev.apply_lighting(&def.custom_display_report())?;
+            Ok(())
+        })();
+        if send.is_err() {
+            // Re-check mode on the next paint in case the device slept, reset, or disconnected.
+            *controlled = false;
+        }
+        send
+    }
+
     /// Paint a raw frame onto a non-Razer family device (`HID++`, `VIA`, `LampArray`),
     /// returning write confirmation fidelity (`Taken`, `Unconfirmed`, `Lost`).
     pub fn paint_family_frame(&self, frame: &[Rgb]) -> anyhow::Result<crate::dialect::Sent> {
@@ -1627,9 +1686,16 @@ impl<'a> Lights<'a> {
         secs: u64,
         stop: impl FnMut() -> bool,
     ) -> anyhow::Result<()> {
+        let mut scratch = crate::pattern::RenderScratch::default();
         self.animate_frames(fps, |now, rate| {
             update_comp(comp);
-            Ok(comp.render_at_time(self.def.rows, self.def.cols, crate::pattern::quantized_time(now, rate)).into())
+            comp.render_into(
+                self.def.rows,
+                self.def.cols,
+                crate::pattern::quantized_time(now, rate),
+                &mut scratch,
+            );
+            Ok(std::sync::Arc::from(scratch.output.as_slice()))
         }, secs, stop)
     }
 

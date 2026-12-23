@@ -1,5 +1,36 @@
 # changelog
 
+## Unreleased
+wider hardware spine (draft notes for PR #46; not cut as a release yet).
+
+### new
+- **universal capability spine (`neuron universal`).** protocol-agnostic HID 1.11 schema compiler (`CompiledReportMap`), `CapabilityBackend`, `UniversalDeviceRouter` / `UniversalSession`, and `UniversalRuntime` multi-sink lighting (`DeskLightingSink` for Razer, WLED DDP/DRGB, Art-Net 4, Elgato Key Light, LIFX, Govee, NZXT Hue 2, status beacons, DualSense, Launchpad X), plus `neuron universal list [--live]`, `protocols` (79 built-in families), `midi`, `watch`, `capture`, `pair-wiimote`, and `pair-ds3`. Non-Razer families are experimental (mock-tested or source-derived; not yet run on real hardware). (#46)
+- **broad peripheral codec and protocol coverage (experimental, not yet run on real hardware).** adds support modules for Logitech HID++, QMK VIA/Vial/VialRGB, HID LampArray, Hall-effect keyboards (Wooting/Keychron/Lemokey), Stream Deck / Stream Dock CRT, Compx/Corsair Bragi/SteelSeries/HyperX/ASUS ROG mice, Sony DualSense/DualShock 3, Nintendo Wii/Switch/GameCube, 3Dconnexion SpaceMouse/PowerMate/Contour Shuttle/Steam Controller, X-keys/flight panels/foot pedals, HID UPS/Telephony/Digitizer/Braille/POS scanners, DDC/CI monitors, OSC/MQTT 3.1.1/Home Assistant Auto-Discovery, standing desks, OEM/Amazon keyboard RGB, desk audio/cooling hubs, Linux V4L2/UVC XU cameras (Windows KS transport pending), and Windows WinMM MIDI I/O. (#46)
+- **org workplace policy and safety guardrails.** adds fail-closed Windows HKLM + `%ProgramData%` and Unix `/etc/neuron/policy.toml` ACL verification (`WorkplacePolicy`), meet-semilattice policy intersection, WCAG 3 Hz flash limiting, LAN/SSRF guards, and blackout-under-revoked-lighting support. (#46)
+
+### fixed
+- **Windows `HidP_*` button placement, split telephony LEDs, and schema provenance.** `probe_report_map` no longer passes `On = 0` to `HidP_SetData` (which Windows rejects with `0xC011000F`, dropping every button and LED cap on devices like `0x1532:0x0529`), `HidTelephonyController` now encodes split multi-report-ID LED descriptors (e.g. `0x0529`'s report IDs `9/23/26/33`, live read-only discovery verified; LED writes not yet run) and reports honest input/LED capability flags, `GenericHidBackend::describe()` unions `report_map` with `hid_meta`, and `CompiledReportMap::origin` reports `windows-hidp` honestly instead of `raw-map` for `HidP_*`-synthesized maps. (#46)
+- **routing and hardening.** `Arc`-backed `CompiledReportMap` and `hid_meta` keep `CandidateEndpoint` compact (`168B`), `family::Link::Hidpp` is boxed, `universal list --live` refuses ambiguous identical-VID:PID opens when exact path/instance keys are unavailable, and a 4,096-case `proptest` pass confirmed descriptor/router/hotplug/OSC/MIDI invariants. (#46)
+
+## 0.2.5 · 2026-12-21
+cleaner clicks, sharper Audio Meter, steadier whiteboard. HyperShift swallows mouse buttons and wheel properly, macros stop looping back into Raw Input, Audio Meter gets a 24-band overhaul, and whiteboard drops its cursor/lifecycle freezes.
+
+### new
+- **Audio Meter 24-band overhaul.** adds 24-band spectrum and spectral-flux onset detection with EQ, mirror, bands, pulse, and peak-hold modes, plus gravity peak caps, pulse wavefronts, focus spotlight, and feathered bands (unit/CI-tested; live WASAPI loopback + keyboard output experimental).
+
+### better
+- **hardening and performance.** tighter RAWINPUT bounds and wheel reads, blocked HTTPS redirect downgrades in the updater, hardened WebSocket/OBS/Chroma parsing and DNS concurrency bounds, `engram::stability` Schur-coordinate solver with NaN guards, `macro_host` poison recovery, non-finite shader guards, and reused `RenderScratch` / `WriterCore` buffers.
+
+### fixed
+- **HyperShift mouse and wheel swallowing.** Right Click now claims conditionally behind HyperShift, software-latched layers swallow mouse, wheel, and key binds like physical holds, and teardown clears latched state atomically. (#38, #48)
+- **duplicate macro keys.** stamped synthetic `SendInput` mouse events and Python macro outputs, and filtered `hdev == 0` / synthetic events out of Raw Input so macros no longer loop back or poison mouse attribution. (#38, #48)
+- **lift-off distance readout.** unselected (`—`) when unread instead of showing `LOW`, with any saved intent beside the dash (`— (saved: medium)`), plus error logging on read failures. (#38, #48)
+- **DPI flash custom colour.** replaced the bare hex field with the shared colour picker (swatches, prism wheel, inline hex validation). (#38, #48)
+- **whiteboard.** prevents cursor lockup and stuck-hold freezes on activation, makes `WB_STATE` lifecycle and overlay teardown atomic, offloads `board.toml` saves off the mutex, pumps thread messages, syncs palette hover/active/veiled state, hoists ichor preview, and centers preset labels.
+
+### thanks
+thanks to @bettmitkasten-cell (#38, #48) for testing v0.2.4 on the Basilisk V3 X HyperSpeed and reporting the HyperShift swallowing, duplicate macro key, lift-off readout, and colour picker bugs.
+
 ## 0.2.4 · 2026-12-18
 plays nice with more. neuron can now drive an external OpenRGB server, flash a colour cue when your DPI changes, learn the wired Basilisk V3, and keep wireless mice, Logitech, and QMK/VIA boards behaving properly.
 ![hand-drawn release art titled "Neuron wow!!" with an amazed stick figure labelled "You" next to a smug thumbs-up neuron cube](docs/media/release-v0.2.4-wow.jpg)

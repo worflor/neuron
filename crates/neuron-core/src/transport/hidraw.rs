@@ -41,15 +41,17 @@ use super::{wire_lock_for, DevicePath, HidDeviceInfo, InputReader, Transport, Wi
 use anyhow::{bail, Result};
 use std::collections::BTreeMap;
 use std::ffi::CString;
-use std::os::unix::io::RawFd;
-use std::path::{Path, PathBuf};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86", target_arch = "arm", target_arch = "riscv32", target_arch = "riscv64", target_arch = "loongarch64")))]
 compile_error!(
     "neuron's hidraw backend only derives ioctl numbers for the generic asm-generic/ioctl.h \
-     encoding (x86_64, aarch64). Other architectures (mips/sparc/powerpc/alpha/...) define a \
+     encoding (x86_64, aarch64, x86, arm, riscv32, riscv64, loongarch64). Other architectures (mips/sparc/powerpc/alpha/...) define a \
      different dir/size bit layout and would silently get the WRONG ioctl number here rather \
      than a compile error — add and verify that architecture's encoding before enabling it."
 );
@@ -146,6 +148,9 @@ fn parse_hid_id(uevent: &str) -> Option<(u16, u16, u16)> {
             let bus = u16::from_str_radix(parts.next()?, 16).ok()?;
             let vid = u16::from_str_radix(parts.next()?, 16).ok()?;
             let pid = u16::from_str_radix(parts.next()?, 16).ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
             return Some((bus, vid, pid));
         }
     }
@@ -154,18 +159,6 @@ fn parse_hid_id(uevent: &str) -> Option<(u16, u16, u16)> {
 
 const BUS_USB: u16 = 0x0003;
 const BUS_BLUETOOTH: u16 = 0x0005;
-
-/// FNV-1a over raw bytes — used both for the wire-lock file name (below) and available here for
-/// anything else that needs a short, stable, cross-process-reproducible tag from a path. Not
-/// `DefaultHasher`: its SipHash keys are randomized per process, so two processes (the CLI and the
-/// app) would derive two different names for the identical device and never share a lock.
-fn stable_hash(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
 
 /// Encode a `DevicePath` for one top-level collection: the hidraw node's canonical sysfs path,
 /// plus a 1-based 2-digit collection index. `col_index` must be 1-99.
@@ -179,7 +172,7 @@ fn encode_path(canonical_sysfs_path: &str, col_index: u32) -> DevicePath {
 fn decode_path(raw: &str) -> Option<(&str, u32)> {
     let idx = raw.rfind("#col")?;
     let digits = raw.get(idx + 4..)?;
-    if digits.len() != 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if digits.len() < 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     Some((&raw[..idx], digits.parse().ok()?))
@@ -187,6 +180,16 @@ fn decode_path(raw: &str) -> Option<(&str, u32)> {
 
 /// The `/dev/hidrawN` node a `DevicePath` opens to — the basename of the sysfs path component
 /// before `#colNN` (the canonical sysfs path ends in `.../hidraw/hidrawN`).
+fn read_bounded_descriptor(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut desc = Vec::new();
+    std::fs::File::open(path)?
+        .take(65_537)
+        .read_to_end(&mut desc)?;
+    anyhow::ensure!(desc.len() <= 65_536, "descriptor exceeds 64 KiB");
+    Ok(desc)
+}
+
 fn hidraw_dev_node(path: &DevicePath) -> Result<String> {
     let raw = path.as_os_str().to_string_lossy();
     let (sysfs_path, _col) = decode_path(&raw)
@@ -194,7 +197,10 @@ fn hidraw_dev_node(path: &DevicePath) -> Result<String> {
     let basename = sysfs_path
         .rsplit('/')
         .next()
-        .filter(|s| !s.is_empty())
+        .filter(|s| {
+            s.strip_prefix("hidraw")
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        })
         .ok_or_else(|| anyhow::anyhow!("malformed hidraw sysfs path: {sysfs_path:?}"))?;
     Ok(format!("/dev/{basename}"))
 }
@@ -206,10 +212,10 @@ fn current_dev_node(path: &DevicePath) -> Result<String> {
     let node = hidraw_dev_node(path)?;
     let raw = path.as_os_str().to_string_lossy();
     if let (Some((sysfs_path, _)), Some(name)) = (decode_path(&raw), node.strip_prefix("/dev/")) {
-        if let Ok(now) = std::fs::canonicalize(format!("/sys/class/hidraw/{name}")) {
-            if now.to_string_lossy() != sysfs_path {
-                bail!("{node} now belongs to another device (replugged); rescan");
-            }
+        let now = std::fs::canonicalize(format!("/sys/class/hidraw/{name}"))
+            .map_err(|e| anyhow::anyhow!("{node} sysfs identity unavailable (unplugged?): {e}"))?;
+        if now.to_string_lossy() != sysfs_path {
+            bail!("{node} now belongs to another device (replugged); rescan");
         }
     }
     Ok(node)
@@ -220,18 +226,46 @@ fn current_dev_node(path: &DevicePath) -> Result<String> {
 /// only on a `usb_device`, never on a `usb_interface` or a `hid` bus device, so the first hit while
 /// walking up IS the physical USB device's own string, whatever the exact nesting depth). Bounded
 /// so a Bluetooth device (no such ancestor) or an unexpected layout can't walk indefinitely.
-fn usb_product_string(canonical_hidraw_path: &Path) -> Option<String> {
+/// Locate the immediate owning USB device directory for a `hidraw` sysfs node, stopping at the
+/// FIRST `DEVTYPE=usb_device` (or `idVendor` / `product` sibling) ancestor so we NEVER climb past
+/// the peripheral onto a parent USB hub or xHCI root hub (whose `serial` is the PCI bus address!).
+fn find_usb_device_dir(canonical_hidraw_path: &Path) -> Option<std::path::PathBuf> {
     let mut dir = canonical_hidraw_path.to_path_buf();
-    for _ in 0..8 {
+    for _ in 0..6 {
         dir = dir.parent()?.to_path_buf();
-        if let Ok(s) = std::fs::read_to_string(dir.join("product")) {
-            let s = s.trim();
-            if !s.is_empty() {
-                return Some(s.to_string());
-            }
+        let is_usb_dev_uevent = std::fs::read_to_string(dir.join("uevent"))
+            .ok()
+            .is_some_and(|u| u.lines().any(|l| l.trim() == "DEVTYPE=usb_device"));
+        if is_usb_dev_uevent || dir.join("idVendor").exists() || dir.join("bDeviceClass").exists() {
+            return Some(dir);
+        }
+        // Synthetic test trees without `uevent`/`idVendor`: stop at the first ancestor that
+        // carries `product` (never walk past it into a grandparent hub!).
+        if dir.join("product").exists() {
+            return Some(dir);
         }
     }
     None
+}
+
+fn read_trimmed_attr(dir: &Path, name: &str) -> Option<String> {
+    let s = std::fs::read_to_string(dir.join(name)).ok()?;
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+fn usb_product_and_serial(canonical_hidraw_path: &Path) -> (Option<String>, Option<String>) {
+    let Some(dev_dir) = find_usb_device_dir(canonical_hidraw_path) else {
+        return (None, None);
+    };
+    (
+        read_trimmed_attr(&dev_dir, "product"),
+        read_trimmed_attr(&dev_dir, "serial"),
+    )
+}
+
+fn usb_product_string(canonical_hidraw_path: &Path) -> Option<String> {
+    usb_product_and_serial(canonical_hidraw_path).0
 }
 
 /// Enumerate every present `/dev/hidrawN` interface, emitting one [`HidDeviceInfo`] per top-level
@@ -267,7 +301,7 @@ fn enumerate_in(class_root: &Path) -> Result<Vec<HidDeviceInfo>> {
         if bus != BUS_USB && bus != BUS_BLUETOOTH {
             continue;
         }
-        let Ok(desc_bytes) = std::fs::read(device_dir.join("report_descriptor")) else {
+        let Ok(desc_bytes) = read_bounded_descriptor(&device_dir.join("report_descriptor")) else {
             continue;
         };
         let Ok(canonical) = std::fs::canonicalize(entry.path()) else {
@@ -282,7 +316,8 @@ fn enumerate_in(class_root: &Path) -> Result<Vec<HidDeviceInfo>> {
             usb_product_string(&canonical).unwrap_or_default()
         };
 
-        for (i, caps) in hid_descriptor::parse(&desc_bytes).into_iter().enumerate() {
+        let desc_patched = crate::fringe_hid::apply_descriptor_quirks(vid, pid, &desc_bytes);
+        for (i, caps) in hid_descriptor::parse(&desc_patched).into_iter().enumerate() {
             out.push(HidDeviceInfo {
                 vid,
                 pid,
@@ -297,6 +332,112 @@ fn enumerate_in(class_root: &Path) -> Result<Vec<HidDeviceInfo>> {
                 product: product.clone(),
             });
         }
+    }
+    Ok(out)
+}
+
+/// Enumerate live Linux `/sys/class/hidraw` endpoints enriched with `HID_ID` bus type,
+/// `HID_UNIQ` / USB `serial`, compiled USB HID 1.11 report maps, and `/sys/class/power_supply`
+/// battery correlation for direct consumption by [`crate::router::UniversalDeviceRouter`].
+pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
+    enumerate_candidates_in(Path::new("/sys/class/hidraw"), Path::new("/sys/class/power_supply"))
+}
+
+/// Testable sysfs walk backing [`enumerate_candidates`] over arbitrary hidraw and power_supply roots.
+pub fn enumerate_candidates_in(
+    hidraw_root: &Path,
+    power_supply_root: &Path,
+) -> Result<Vec<crate::router::CandidateEndpoint>> {
+    use crate::ble_hid::{
+        find_power_supply_battery_for_uniq, parse_hid_uevent, HidBusType, TransportLink,
+    };
+    use crate::router::CandidateEndpoint;
+    use crate::transport::hid_schema::CompiledReportMap;
+
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(hidraw_root) else {
+        return Ok(out);
+    };
+    for entry in entries.flatten() {
+        let device_dir = entry.path().join("device");
+        let Ok(uevent_raw) = std::fs::read_to_string(device_dir.join("uevent")) else {
+            continue;
+        };
+        let Some(uevent) = parse_hid_uevent(&uevent_raw) else {
+            continue;
+        };
+        if !matches!(uevent.bus, HidBusType::Usb | HidBusType::Bluetooth | HidBusType::I2c) {
+            continue;
+        }
+        let Ok(desc_bytes) = read_bounded_descriptor(&device_dir.join("report_descriptor")) else {
+            continue;
+        };
+        let Ok(canonical) = std::fs::canonicalize(entry.path()) else {
+            continue;
+        };
+        let canonical_str = canonical.to_string_lossy().into_owned();
+        let (usb_prod, usb_ser) = if uevent.bus == HidBusType::Usb {
+            usb_product_and_serial(&canonical)
+        } else {
+            (None, None)
+        };
+        let name = usb_prod.or_else(|| (!uevent.name.is_empty()).then_some(uevent.name.clone()));
+        let (serial, bt_mac) = match uevent.bus {
+            HidBusType::Bluetooth => (
+                None,
+                (!uevent.uniq.is_empty()).then_some(uevent.uniq.clone()),
+            ),
+            HidBusType::Usb => (
+                usb_ser.or_else(|| (!uevent.uniq.is_empty()).then_some(uevent.uniq.clone())),
+                None,
+            ),
+            _ => ((!uevent.uniq.is_empty()).then_some(uevent.uniq.clone()), None),
+        };
+        let os_battery = if !uevent.uniq.is_empty() {
+            find_power_supply_battery_for_uniq(power_supply_root, &uevent.uniq)
+        } else {
+            None
+        };
+        let desc_patched = crate::fringe_hid::apply_descriptor_quirks(uevent.vid, uevent.pid, &desc_bytes);
+        let parsed_caps = hid_descriptor::parse(&desc_patched);
+        let best_cap = parsed_caps
+            .iter()
+            .max_by_key(|c| (
+                c.usage_page == 0xFF60 || c.usage_page == 0x59,
+                c.usage_page >= 0xFF00 || matches!(c.usage_page, 0x0E | 0x0F),
+                c.feature_len,
+                c.output_len,
+            ));
+        let (usage_page, usage, input_len, output_len, feature_len) = match best_cap {
+            Some(c) => (c.usage_page, c.usage, c.input_len, c.output_len, c.feature_len),
+            None => (0, 0, 0, 0, 0),
+        };
+        let report_map = CompiledReportMap::from_descriptor(&desc_patched);
+
+        out.push(CandidateEndpoint {
+            link: TransportLink {
+                kind: if uevent.bus == HidBusType::Usb && crate::ble_hid::is_known_wireless_dongle(uevent.vid, uevent.pid) { crate::ble_hid::TransportLinkKind::ProprietaryDongle } else { uevent.bus.to_transport_kind() },
+                os_unit_key: if uevent.bus == HidBusType::Usb {
+                crate::transport::path_instance(&canonical_str)
+            } else {
+                canonical_str
+            },
+                vid: uevent.vid,
+                pid: uevent.pid,
+                serial,
+                bt_mac,
+                pnp_id: None,
+                os_battery,
+            },
+            name,
+            report_map: Some(std::sync::Arc::new(report_map)),
+            hid_meta: None,
+            usage_page,
+            usage,
+            input_len,
+            output_len,
+            feature_len,
+        });
     }
     Ok(out)
 }
@@ -318,11 +459,13 @@ fn poll_read(fd: RawFd, buf: &mut [u8], timeout_ms: i32) -> Result<Option<usize>
     };
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let remaining_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
-        if remaining_ms == 0 && Instant::now() >= deadline {
-            return Ok(None); // deadline exhausted, possibly across several EINTR retries
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None); // deadline exhausted, possibly across EINTR / EAGAIN retries
         }
+        let remaining = deadline.saturating_duration_since(now);
+        let remaining_ms = remaining.as_millis().max(1).min(i32::MAX as u128) as i32;
+        pfd.revents = 0;
         let ret = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
         if ret < 0 {
             let err = last_os_error();
@@ -334,28 +477,148 @@ fn poll_read(fd: RawFd, buf: &mut [u8], timeout_ms: i32) -> Result<Option<usize>
         if ret == 0 {
             return Ok(None); // timed out, nothing to read
         }
-        break;
-    }
-    loop {
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            bail!("hidraw descriptor invalid (POLLNVAL)");
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0
+            && (pfd.revents & libc::POLLIN) == 0
+        {
+            bail!("hidraw device disconnected (POLLERR/POLLHUP)");
+        }
+        if buf.is_empty() {
+            return Ok(Some(0));
+        }
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
         if n < 0 {
             let err = last_os_error();
             let errno = errno_of(&err);
-            if errno == libc::EINTR {
-                continue;
+            if errno == libc::EINTR || errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
+                continue; // spurious wakeup on O_NONBLOCK fd; re-poll remaining budget
             }
             return Err(device_err("read(2)", &err));
+        }
+        if n == 0 {
+            bail!("hidraw device disconnected (EOF)");
         }
         return Ok(Some(n as usize));
     }
 }
 
-fn open_rdwr(dev_node: &str) -> Result<RawFd> {
-    let cpath = CString::new(dev_node).map_err(|_| anyhow::anyhow!("device node path has an embedded NUL"))?;
-    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-    if fd < 0 {
-        bail!("open {dev_node} failed: {}", last_os_error());
+/// Bounded non-blocking `write(2)` via `poll(POLLOUT)` for `O_NONBLOCK` hidraw descriptors.
+fn poll_write(fd: RawFd, buf: &[u8], timeout_ms: i32) -> Result<usize> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
+    loop {
+        let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let err = last_os_error();
+        let errno = errno_of(&err);
+        if errno == libc::EINTR {
+            if Instant::now() >= deadline {
+                bail!("write(2) (output report) timed out after {timeout_ms} ms");
+            }
+            continue;
+        }
+        if errno != libc::EAGAIN && errno != libc::EWOULDBLOCK {
+            return Err(device_err("write(2) (output report)", &err));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            bail!("write(2) (output report) timed out after {timeout_ms} ms");
+        }
+        let remaining_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .max(1)
+            .min(i32::MAX as u128) as i32;
+        pfd.revents = 0;
+        let ret = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
+        if ret < 0 {
+            let perr = last_os_error();
+            if errno_of(&perr) == libc::EINTR {
+                continue;
+            }
+            bail!("poll(POLLOUT) failed: {perr}");
+        }
+        if ret == 0 {
+            bail!("write(2) (output report) timed out after {timeout_ms} ms");
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            bail!("hidraw descriptor invalid (POLLNVAL)");
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0
+            && (pfd.revents & libc::POLLOUT) == 0
+        {
+            bail!("hidraw device disconnected (POLLERR/POLLHUP)");
+        }
     }
+}
+
+fn verify_char_device_fd(fd: &OwnedFd, dev_node: &str, expected_sysfs: Option<&str>) -> Result<()> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        let err = last_os_error();
+        bail!("fstat {dev_node} failed: {err}");
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFCHR {
+        bail!("{dev_node} is not a character device");
+    }
+    if let Some(name) = dev_node.strip_prefix("/dev/") {
+        if name.starts_with("hidraw") {
+            let dev_attr = format!("/sys/class/hidraw/{name}/dev");
+            let raw = std::fs::read_to_string(&dev_attr)
+                .map_err(|e| anyhow::anyhow!("cannot verify {dev_attr}: {e}"))?;
+            let Some((maj_s, min_s)) = raw.trim().split_once(':') else {
+                bail!("malformed major:minor in {dev_attr}");
+            };
+            let (Ok(maj), Ok(min)) = (maj_s.parse::<u32>(), min_s.parse::<u32>()) else {
+                bail!("non-numeric major:minor in {dev_attr}");
+            };
+            let actual_maj = libc::major(st.st_rdev);
+            let actual_min = libc::minor(st.st_rdev);
+            if actual_maj != maj || actual_min != min {
+                bail!("{dev_node} device major:minor changed during open (TOCTOU)");
+            }
+            if let Some(sysfs) = expected_sysfs {
+                let char_link = format!("/sys/dev/char/{actual_maj}:{actual_min}");
+                let resolved = std::fs::canonicalize(&char_link)
+                    .map_err(|e| anyhow::anyhow!("cannot verify {char_link}: {e}"))?;
+                if resolved != Path::new(sysfs) {
+                    bail!("{dev_node} was reassigned to a different physical device during open (TOCTOU)");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn open_rdwr(dev_node: &str, expected_sysfs: Option<&str>) -> Result<OwnedFd> {
+    let cpath = CString::new(dev_node).map_err(|_| anyhow::anyhow!("device node path has an embedded NUL"))?;
+    let raw = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
+    if raw < 0 {
+        let err = last_os_error();
+        let errno = errno_of(&err);
+        if errno == libc::EACCES || errno == libc::EPERM {
+            bail!(
+                r#"open {dev_node} failed: {err} (check udev rule: TAG+="uaccess" or GROUP="plugdev", MODE="0660")"#
+            );
+        }
+        bail!("open {dev_node} failed: {err}");
+    }
+    // SAFETY: `raw` is a freshly opened file descriptor owned exclusively here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    verify_char_device_fd(&fd, dev_node, expected_sysfs)?;
     Ok(fd)
 }
 
@@ -364,7 +627,7 @@ fn open_rdwr(dev_node: &str) -> Result<RawFd> {
 /// `O_RDWR | O_CLOEXEC` — unlike Windows, hidraw has no separate "protected collection" access
 /// tier to work around, so there's no fallback-to-access-0 story here.
 pub struct HidRaw {
-    fd: RawFd,
+    fd: OwnedFd,
     /// Several top-level collections share ONE `/dev/hidrawN` node (see the module doc), so two
     /// `HidRaw`s on different collections of the SAME interface each open their OWN fd rather than
     /// sharing one — Linux offers no per-collection handle, so per-collection isolation the way
@@ -385,11 +648,18 @@ pub struct HidRaw {
 impl HidRaw {
     pub fn open(path: &DevicePath) -> Result<Self> {
         let dev_node = current_dev_node(path)?;
-        let fd = open_rdwr(&dev_node)?;
+        let expected_sysfs = decode_path(&path.as_os_str().to_string_lossy()).map(|(s, _)| s.to_string());
+        let fd = open_rdwr(&dev_node, expected_sysfs.as_deref())?;
         let (input_len, input_reports, output_reports) = decode_path(&path.as_os_str().to_string_lossy())
             .and_then(|(sysfs_path, col)| {
-                let desc = std::fs::read(Path::new(sysfs_path).join("device").join("report_descriptor")).ok()?;
-                let caps = hid_descriptor::parse(&desc).into_iter().nth((col as usize).saturating_sub(1))?;
+                let dev_dir = Path::new(sysfs_path).join("device");
+                let desc = read_bounded_descriptor(&dev_dir.join("report_descriptor")).ok()?;
+                let (vid, pid) = std::fs::read_to_string(dev_dir.join("uevent"))
+                    .ok()
+                    .and_then(|u| crate::ble_hid::parse_hid_uevent(&u))
+                    .map_or((0, 0), |u| (u.vid, u.pid));
+                let patched = crate::fringe_hid::apply_descriptor_quirks(vid, pid, &desc);
+                let caps = hid_descriptor::parse(&patched).into_iter().nth((col as usize).saturating_sub(1))?;
                 Some((usize::from(caps.input_len), caps.input_reports, caps.output_reports))
             })
             .unwrap_or_default();
@@ -404,13 +674,6 @@ impl HidRaw {
     }
 }
 
-impl Drop for HidRaw {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.fd);
-        }
-    }
-}
 
 impl Transport for HidRaw {
     fn input_report_max_len(&self) -> usize {
@@ -432,36 +695,51 @@ impl Transport for HidRaw {
     fn feature_layout(&self) -> Result<super::FeatureLayout> {
         let raw = self.path.as_os_str().to_string_lossy();
         let (sysfs_path, col) = decode_path(&raw).ok_or_else(|| anyhow::anyhow!("not a hidraw DevicePath: {raw:?}"))?;
-        let desc = std::fs::read(std::path::Path::new(sysfs_path).join("device").join("report_descriptor"))?;
-        anyhow::ensure!(desc.len() <= 65_536, "descriptor exceeds 64 KiB");
-        Ok(super::FeatureLayout::from_descriptor(&desc, (col as usize).saturating_sub(1)))
+        let dev_dir = std::path::Path::new(sysfs_path).join("device");
+        let desc = read_bounded_descriptor(&dev_dir.join("report_descriptor"))?;
+        let (vid, pid) = std::fs::read_to_string(dev_dir.join("uevent"))
+            .ok()
+            .and_then(|u| crate::ble_hid::parse_hid_uevent(&u))
+            .map_or((0, 0), |u| (u.vid, u.pid));
+        let patched = crate::fringe_hid::apply_descriptor_quirks(vid, pid, &desc);
+        Ok(super::FeatureLayout::from_descriptor(&patched, (col as usize).saturating_sub(1)))
     }
 
     fn set_feature(&self, buf: &[u8]) -> Result<()> {
+        if buf.is_empty() {
+            anyhow::bail!("HIDIOCSFEATURE buffer must include a report ID byte");
+        }
+        if buf.len() > IOC_SIZEMASK as usize {
+            anyhow::bail!("HIDIOCSFEATURE buffer length {} exceeds 14-bit ioctl size limit", buf.len());
+        }
         let req = feature_ioctl(HIDIOCSFEATURE_NR, buf.len());
-        let ret = retry_eintr(|| unsafe { libc::ioctl(self.fd, req as _, buf.as_ptr()) } as isize);
-        if let Err(err) = ret {
-            return Err(device_err("HIDIOCSFEATURE", &err));
+        let sent = retry_eintr(|| unsafe { libc::ioctl(self.fd.as_raw_fd(), req as _, buf.as_ptr()) } as isize)
+            .map_err(|err| device_err("HIDIOCSFEATURE", &err))?;
+        if (sent as usize) != buf.len() {
+            bail!("HIDIOCSFEATURE short write: sent {sent} of {} bytes", buf.len());
         }
         Ok(())
     }
 
     fn get_feature(&self, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() {
+            anyhow::bail!("HIDIOCGFEATURE buffer must include a report ID byte");
+        }
+        if buf.len() > IOC_SIZEMASK as usize {
+            anyhow::bail!("HIDIOCGFEATURE buffer length {} exceeds 14-bit ioctl size limit", buf.len());
+        }
         let req = feature_ioctl(HIDIOCGFEATURE_NR, buf.len());
-        let ret = match retry_eintr(|| unsafe { libc::ioctl(self.fd, req as _, buf.as_mut_ptr()) } as isize) {
+        let ret = match retry_eintr(|| unsafe { libc::ioctl(self.fd.as_raw_fd(), req as _, buf.as_mut_ptr()) } as isize) {
             Ok(n) => n,
             Err(err) => return Err(device_err("HIDIOCGFEATURE", &err)),
         };
         // The hidraw driver's GFEATURE ioctl returns the number of bytes actually transferred —
         // the real short-read count, same contract as `HidD_GetFeature`'s length on Windows.
-        Ok(ret as usize)
+        Ok((ret as usize).min(buf.len()))
     }
 
     fn write_output(&self, buf: &[u8]) -> Result<()> {
-        let n = match retry_eintr(|| unsafe { libc::write(self.fd, buf.as_ptr().cast(), buf.len()) }) {
-            Ok(n) => n,
-            Err(err) => return Err(device_err("write(2) (output report)", &err)),
-        };
+        let n = poll_write(self.fd.as_raw_fd(), buf, 500)?;
         // An output report is a single fixed-size frame — a real HID device never accepts a
         // partial one, so a short write here means the report did NOT land as sent. `write(2)` on
         // a character device can return fewer bytes than requested without erroring; trust the
@@ -476,7 +754,7 @@ impl Transport for HidRaw {
         // Request/reply contract: a timeout here IS the caller's answer, not a spurious wakeup to
         // loop past — so `poll_read`'s `Ok(None)` becomes an honest error, mirroring
         // `WinHid::read_input`.
-        match poll_read(self.fd, buf, timeout_ms.min(i32::MAX as u32) as i32)? {
+        match poll_read(self.fd.as_raw_fd(), buf, timeout_ms.min(i32::MAX as u32) as i32)? {
             Some(n) => Ok(n),
             None => bail!("read_input timed out after {timeout_ms} ms"),
         }
@@ -491,7 +769,7 @@ const READER_POLL_TIMEOUT_MS: i32 = 400;
 /// [`HidRaw`], opened `O_RDONLY`, so a long-lived listener thread never contends the control fd's
 /// feature-report conversations.
 pub struct HidRawReader {
-    fd: RawFd,
+    fd: OwnedFd,
 }
 
 impl HidRawReader {
@@ -499,120 +777,40 @@ impl HidRawReader {
         let dev_node = current_dev_node(path)?;
         let cpath = CString::new(dev_node.clone())
             .map_err(|_| anyhow::anyhow!("device node path has an embedded NUL"))?;
-        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if fd < 0 {
-            bail!("open {dev_node} (read) failed: {}", last_os_error());
+        let raw = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            )
+        };
+        if raw < 0 {
+            let err = last_os_error();
+            let errno = errno_of(&err);
+            if errno == libc::EACCES || errno == libc::EPERM {
+                bail!(
+                    r#"open {dev_node} (read) failed: {err} (check udev rule: TAG+="uaccess" or GROUP="plugdev", MODE="0660")"#
+                );
+            }
+            bail!("open {dev_node} (read) failed: {err}");
         }
+        // SAFETY: `raw` is a freshly opened read-only descriptor owned exclusively here.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let expected_sysfs = decode_path(&path.as_os_str().to_string_lossy()).map(|(s, _)| s.to_string());
+        verify_char_device_fd(&fd, &dev_node, expected_sysfs.as_deref())?;
         Ok(HidRawReader { fd })
     }
 }
 
-impl Drop for HidRawReader {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.fd);
-        }
-    }
-}
 
 impl InputReader for HidRawReader {
     fn read(&self, buf: &mut [u8]) -> Result<Option<usize>> {
-        poll_read(self.fd, buf, READER_POLL_TIMEOUT_MS)
+        poll_read(self.fd.as_raw_fd(), buf, READER_POLL_TIMEOUT_MS)
     }
 }
 
-// ── cross-process wire lock (flock) ───────────────────────────────────────────────────────────
-
-/// Bounded wait for the cross-process flock — mirrors `windows_hid::WIRE_OS_WAIT_MS` and the same
-/// reasoning: a legitimate conversation holds far less than this, so timing out means the foreign
-/// holder is wedged and degrading to process-local-only is the safe choice.
-const WIRE_FLOCK_WAIT_MS: u32 = 2000;
-/// Poll interval while waiting for the flock — `flock(2)` has no built-in timeout, so the bounded
-/// wait above is implemented as a short-sleep retry loop.
-const WIRE_FLOCK_POLL_INTERVAL: Duration = Duration::from_millis(5);
-
-fn lock_dir() -> PathBuf {
-    match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        Some(rt) => PathBuf::from(rt).join("neuron"),
-        None => std::env::temp_dir().join("neuron"),
-    }
-}
-
-/// The KERNEL half of a [`WireLock`] on Linux: an `flock(2)` on a well-known file under
-/// `$XDG_RUNTIME_DIR/neuron/` (falling back to the system temp dir), named from a stable hash of
-/// the `DevicePath` so every neuron process opening the same control pipe locks the same file.
-/// `flock` locks are per OPEN FILE DESCRIPTION, not per process, so two processes (or two
-/// independently-`open()`ed fds in one process — see the test below) contend the SAME lock exactly
-/// the way `OsWireMutex`'s named kernel mutex does on Windows.
-pub(super) struct OsWireFlock {
-    fd: RawFd,
-}
-
-impl OsWireFlock {
-    pub(super) fn for_path(path: &DevicePath) -> Option<OsWireFlock> {
-        let hash = stable_hash(path.as_os_str().to_string_lossy().as_bytes());
-        let dir = lock_dir();
-        std::fs::create_dir_all(&dir).ok()?;
-        Self::open_named(&dir.join(format!("wire-{hash:016x}.lock")))
-    }
-
-    /// Create-or-open the lock file and hold its fd (the flock is taken/released per conversation
-    /// by [`acquire`](Self::acquire)/[`release`](Self::release), not for the fd's whole lifetime).
-    /// `None` on any failure (unwritable runtime dir, exotic filesystem) — the caller degrades to
-    /// process-local-only, never worse than the pre-cross-process behavior.
-    pub(super) fn open_named(file: &Path) -> Option<OsWireFlock> {
-        let cpath = CString::new(file.as_os_str().to_string_lossy().into_owned()).ok()?;
-        let fd = unsafe {
-            libc::open(
-                cpath.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC,
-                0o600,
-            )
-        };
-        if fd < 0 {
-            None
-        } else {
-            Some(OsWireFlock { fd })
-        }
-    }
-
-    /// Bounded acquire; `true` = held.
-    pub(super) fn acquire(&self) -> bool {
-        self.acquire_for(WIRE_FLOCK_WAIT_MS)
-    }
-
-    /// [`acquire`](Self::acquire) with an explicit wait budget — the production path always uses
-    /// `WIRE_FLOCK_WAIT_MS`; tests use short budgets to prove blocking without stalling the suite.
-    pub(super) fn acquire_for(&self, ms: u32) -> bool {
-        let deadline = Instant::now() + Duration::from_millis(ms as u64);
-        loop {
-            let ret = unsafe { libc::flock(self.fd, libc::LOCK_EX | libc::LOCK_NB) };
-            if ret == 0 {
-                return true;
-            }
-            // Only contention is worth waiting out; any other failure won't clear by retrying.
-            let errno = errno_of(&last_os_error());
-            if (errno != libc::EWOULDBLOCK && errno != libc::EINTR) || Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(WIRE_FLOCK_POLL_INTERVAL);
-        }
-    }
-
-    pub(super) fn release(&self) {
-        unsafe {
-            libc::flock(self.fd, libc::LOCK_UN);
-        }
-    }
-}
-
-impl Drop for OsWireFlock {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.fd);
-        }
-    }
-}
+// Cross-process `flock(2)` wire lock lives in `transport/unix_lock.rs` (shared across Linux, macOS, and BSDs).
+#[cfg(test)]
+use super::unix_lock::{stable_hash, OsWireFlock, WIRE_FLOCK_WAIT_MS};
 
 #[cfg(test)]
 mod tests {
@@ -1015,5 +1213,43 @@ mod tests {
             }
             Err(e) => println!("enumerate() failed: {e}"),
         }
+    }
+
+    #[test]
+    fn enumerate_candidates_applies_spacemouse_rel_to_abs_quirk() -> Result<()> {
+        let base = std::env::temp_dir().join(format!("neuron_hidraw_quirk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let hidraw_root = base.join("hidraw");
+        let ps_root = base.join("power_supply");
+        std::fs::create_dir_all(hidraw_root.join("hidraw0/device"))?;
+        std::fs::create_dir_all(&ps_root)?;
+        std::fs::write(
+            hidraw_root.join("hidraw0/device/uevent"),
+            "HID_ID=0003:0000046D:0000C626\nHID_NAME=3Dconnexion SpaceNavigator\nHID_UNIQ=SN001\n",
+        )?;
+        let desc: Vec<u8> = vec![
+            0x05, 0x01, 0x09, 0x08, 0xA1, 0x01, 0xA1, 0x00, 0x85, 0x01,
+            0x16, 0xA2, 0xFE, 0x26, 0x5E, 0x01, 0x36, 0x88, 0xFA, 0x46, 0x78, 0x05, 0x55, 0x0C, 0x65, 0x11,
+            0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x75, 0x10, 0x95, 0x03, 0x81, 0x06,
+            0xC0, 0xA1, 0x00, 0x85, 0x02,
+            0x09, 0x33, 0x09, 0x34, 0x09, 0x35, 0x75, 0x10, 0x95, 0x03, 0x81, 0x06,
+            0xC0, 0xC0,
+        ];
+        std::fs::write(hidraw_root.join("hidraw0/device/report_descriptor"), &desc)?;
+
+        let candidates = enumerate_candidates_in(&hidraw_root, &ps_root)?;
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(candidates.len(), 1);
+        let map = candidates[0].report_map.as_ref();
+        assert!(map.is_some());
+        if let Some(m) = map {
+            let id1 = m
+                .fields
+                .get(&(crate::transport::hid_schema::ReportKind::Input, 1))
+                .map_or(&[][..], Vec::as_slice);
+            assert_eq!(id1.len(), 3);
+            assert!(id1.iter().all(|f| !f.relative));
+        }
+        Ok(())
     }
 }

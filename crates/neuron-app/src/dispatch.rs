@@ -995,6 +995,7 @@ fn run_worker(
     LAYER_HELD.store(false, Ordering::Relaxed);
     SNIPER_HELD.store(false, Ordering::Relaxed);
     push_hold_state();
+    neuron::intercept::set_layer_latched("hypershift", false);
     neuron::intercept::deactivate(); // uninstall the remap-shim hook; the desktop returns to normal
     crate::buttonfw::stop(); // and every firmware-performed bind returns to its factory key
     drop(ctx); // the hook (among everything else) drops here (uninstalls)
@@ -1318,6 +1319,7 @@ fn live_tick(ctx: &mut LiveCtx) -> Duration {
         ctx.rt
             .borrow_mut()
             .latch_layer("hypershift", ctx.hypershift_latch);
+        neuron::intercept::set_layer_latched("hypershift", ctx.hypershift_latch);
         ctx.applied_hypershift_latch = ctx.hypershift_latch;
         publish_held(&ctx.rt, &ctx.status, &ctx.weak);
     }
@@ -1905,8 +1907,13 @@ fn run_intent_recording(
             return "teleport primed \u{2014} hold the trigger and drag the ghost".into();
         }
         Intent::Whiteboard => {
+            let closing = crate::whiteboard::active();
             crate::beacon::request_instrument(2);
-            return "whiteboard opening".into();
+            return if closing {
+                "whiteboard closing \u{2014} ink stays until you clear it".into()
+            } else {
+                "whiteboard opening".into()
+            };
         }
         Intent::Knockback => {
             crate::beacon::request_instrument(5);

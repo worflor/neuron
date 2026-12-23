@@ -16,9 +16,10 @@ If you only take three things away, take these:
 
 ## What this is, in four lines
 
-neuron is a tray-resident replacement for Razer Synapse: an app and CLI over one
-core that speaks `razer_report` HID directly. Experimental Logitech HID++ and QMK VIA
-dialects adopt devices too, not yet run on real hardware. No account, no cloud, no telemetry,
+neuron is a tray-resident hardware control layer: daily-driven as a Razer Synapse
+replacement, expanding across Logitech HID++, QMK VIA, and Windows Dynamic Lighting
+(LampArray) dialects (those three not yet run on real hardware), plus OpenRGB
+(server and client) and Chroma SDK. No account, no cloud, no telemetry,
 no kernel driver, no vendor SDK. Windows ships the app and CLI. Linux
 builds both from source, with a GUI and hidraw transport; its release is deferred
 while live input, overlays, audio, and hardware behavior are verified. Runtime
@@ -48,7 +49,7 @@ code; device wiring lives in data.**
 | `crates/neuron-app` | The Slint GUI and live driver. Windows is the release target; Linux has a partial source-build runtime. |
 | `crates/neuron-cli` | A thin front-end over core, plus a headless daemon run path. |
 | `crates/neuron-host` | The protocol hub: ownership arbiter, signal bus, and the OpenRGB / Chroma adapters other apps drive neuron through. |
-| `crates/engram` | Woflo Labs trajectory codec — the eigenmotion math behind gesture recognition. Its own license; see `LICENSE.md`. |
+| `crates/engram` | [Woflo Labs trajectory codec](https://github.com/worflor/engram) ([integration brief](https://github.com/worflor/engram/blob/main/docs/AGENT-INTEGRATION.md)): shares the complex oscillator recurrence with `glyph.rs` eigenmotion and directly backs trajectory coding (`rhythm`/`twin`, `strokelab`). Its own license; see `LICENSE.md`. |
 | `crates/neuron-testkit` | Shared test scaffolding: mock transport, fault injection. |
 
 The cargo package of `neuron-core` is named `neuron` (`cargo test -p neuron`); the
@@ -105,7 +106,7 @@ the existing seam, and read a neighbouring example before writing yours.
 |---|---|---|
 | a trigger or action | `Trigger` in `neuron-core/src/engine.rs`; `Action` and `Intent` in `action.rs`; the picker list `ACTION_PALETTE` in `authoring.rs`; app and window intents in `neuron-app/src/dispatch.rs`. Never a second dispatch path. | engine/executor tests; any input synthesis or device write is `risky` |
 | a device or opcode | a curated TOML in `crates/neuron-core/devices/` (or let `synth.rs` write an auto one); a new opcode needs its entry in `protocol/ledger.toml` | `tests/protocol_ledger.rs`; then a hardware read-back and the diagnostics bench, naming the device |
-| a lighting pattern or preset | one entry in `REGISTRY` (pattern) or `presets()` in `neuron-core/src/pattern.rs`; factory, knobs and tile derive from it | the suite, then look at it in the running app; real-keyboard behavior stays "unverified" until run |
+| a lighting pattern or preset | one entry in `REGISTRY` (pattern) or `presets()` in `neuron-core/src/pattern.rs`; factory, knobs and tile derive from it | the suite, then look at it in the running app; real-keyboard behavior stays "experimental" until run |
 | a GUI page or control | `.slint` under `neuron-app/ui/panels` and `ui/widgets`; callbacks in `src/glue.rs`; a how-to entry is a `GuideEntry` in `ui/guides.slint` plus a `GuideButton` | `uilint.rs`, `uifit.rs`, a frame in `apptest.rs`, then launch it |
 | a CLI verb | `crates/neuron-cli/src`; authoring logic stays in core (`authoring.rs`) so the GUI shares it; document it in `docs/reference/CLI.md` | CLI tests (a test keeps the `--help` groups in step with the command tree) |
 | a macro helper | `neuron-core/src/macros`; update `docs/reference/MACROS.md` and `skills/neuron-macros` | the `tests/macro_*` suites; BOUND vs RAW authority is `risky` |
@@ -291,7 +292,9 @@ When you change code, update its home in the same change:
 - A new worker, config file, or dispatch source: TDD.
 - What a capability actually does on hardware, or what you tested it on: STATUS and, for
   a device write, the ledger and the README table. Never upgrade a grade without
-  dated evidence; say what is unverified.
+  dated evidence; keep maturity and evidence separate: use `experimental` as the
+  user-facing maturity label for support not yet run on real hardware, paired with
+  the actual evidence (`mock-tested`, `source-derived`, `not yet run on real hardware`).
 - A new opcode: its ledger entry, or `tests/protocol_ledger.rs` fails.
 
 Docs follow the same rules as comments. Write what is true now: no "used to", no what
@@ -330,8 +333,9 @@ So:
   the SYSTEM page (nine probes) are read-only against real hardware and always safe.
   They are the "prove it works" surface. Name the hardware you tested on.
 - **Things you genuinely cannot verify** (audio output, a device you don't own, a
-  platform you're not on): say so explicitly. An honest "unverified on hardware" is
-  useful. A confident claim that turns out to have been a compile check is not.
+  platform you're not on): label it `experimental` and name the actual evidence
+  (for example, "experimental, mock-tested; not yet run on hardware"). A confident
+  claim that turns out to have been a compile check is not.
 
 ## If you are an AI agent
 

@@ -1379,8 +1379,8 @@ pub fn held_registry_live() -> bool {
 
 /// Request any surviving Raw Input pump to re-register its device classes and wake up.
 /// Used when a standalone Raw Input listener tears down.
+#[cfg(windows)]
 pub(crate) fn rearm_raw_input() {
-    #[cfg(windows)]
     win::rearm_and_wake();
 }
 
@@ -3607,8 +3607,8 @@ pub(crate) mod win {
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::Input::{
-        GetRawInputData, GetRawInputDeviceInfoW, RegisterRawInputDevices, HRAWINPUT, RAWINPUT,
-        RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDI_DEVICENAME, RIDI_PREPARSEDDATA,
+        GetRawInputData, GetRawInputDeviceInfoW, RegisterRawInputDevices, HRAWINPUT, RAWHID, RAWINPUT,
+        RAWINPUTDEVICE, RAWINPUTHEADER, RAWKEYBOARD, RAWMOUSE, RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDI_DEVICENAME, RIDI_PREPARSEDDATA,
         RID_INPUT, RIM_TYPEHID, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -4134,31 +4134,55 @@ pub(crate) mod win {
                                 &raw mut size,
                                 header,
                             );
-                            if got != u32::MAX && got > 0 {
-                                let ri = &*buf.as_ptr().cast::<RAWINPUT>();
-                                let hdev = ri.header.hDevice as isize;
-                                match ri.header.dwType {
+                            if got != u32::MAX && got >= header {
+                                // Use read_unaligned on the 1-byte-aligned Vec<u8> buffer and
+                                // never form a &RAWINPUT reference to unaligned bytes.
+                                let ri_hdr = std::ptr::read_unaligned(
+                                    buf.as_ptr().cast::<RAWINPUTHEADER>(),
+                                );
+                                let hdev = ri_hdr.hDevice as isize;
+                                let data_off = std::mem::offset_of!(RAWINPUT, data);
+                                match ri_hdr.dwType {
                                     // ── ANY HID device: gamepad, multi-button mouse, the headset knob,
                                     // an oddball controller. No vendor filter, every probed page decoded.
                                     RIM_TYPEHID => 'hid: {
                                         n_hid += 1;
                                         let path = hid_paths.entry(hdev).or_insert_with(|| device_path(hdev)).clone();
-                                        let n =
-                                            (ri.data.hid.dwSizeHid * ri.data.hid.dwCount) as usize;
+                                        let size_off = data_off + std::mem::offset_of!(RAWHID, dwSizeHid);
+                                        let count_off = data_off + std::mem::offset_of!(RAWHID, dwCount);
+                                        let raw_off = data_off + std::mem::offset_of!(RAWHID, bRawData);
+                                        if (got as usize) < raw_off {
+                                            break 'hid;
+                                        }
+                                        let dw_size_hid = u32::from_ne_bytes([
+                                            buf[size_off],
+                                            buf[size_off + 1],
+                                            buf[size_off + 2],
+                                            buf[size_off + 3],
+                                        ]);
+                                        let dw_count = u32::from_ne_bytes([
+                                            buf[count_off],
+                                            buf[count_off + 1],
+                                            buf[count_off + 2],
+                                            buf[count_off + 3],
+                                        ]);
+                                        let Some(n_u32) = dw_size_hid.checked_mul(dw_count) else {
+                                            break 'hid;
+                                        };
+                                        let n = n_u32 as usize;
+                                        if raw_off.checked_add(n).is_none_or(|end| end > got as usize) {
+                                            break 'hid;
+                                        }
+                                        let raw_slice = &buf[raw_off..raw_off + n];
                                         if dbg {
-                                            let bytes = std::slice::from_raw_parts(
-                                                ri.data.hid.bRawData.as_ptr(),
-                                                n.min(16),
-                                            );
-                                            let hex: String =
-                                                bytes.iter().map(|b| format!("{b:02X} ")).collect();
+                                            let hex: String = raw_slice
+                                                .iter()
+                                                .take(16)
+                                                .map(|b| format!("{b:02X} "))
+                                                .collect();
                                             eprintln!("    [dbg] HID ev {n}B  {hex}  dev={path}");
                                         }
-                                        let mut report = std::slice::from_raw_parts(
-                                            ri.data.hid.bRawData.as_ptr(),
-                                            n,
-                                        )
-                                        .to_vec();
+                                        let mut report = raw_slice.to_vec();
                                         // An XInput-compatible HID shadow ("IG_" in its path) is
                                         // withheld from background Raw Input, and GameInput serves
                                         // it; so does any pad GameInput already delivers.
@@ -4242,14 +4266,22 @@ pub(crate) mod win {
                                     // never the VKey) → a HID 0x07 usage, and emit the device's full
                                     // currently-down set (the edge detector diffs snapshots).
                                     RIM_TYPEKEYBOARD => {
-                                        let kb = &ri.data.keyboard;
-                                        // skip Windows' synthetic shim events (key-overrun / the fake
-                                        // shift injected around the numpad) — no real key behind them —
-                                        // and neuron's own action output, which is never a trigger.
-                                        if kb.VKey != 0xFF
-                                            && kb.MakeCode != 0
-                                            && kb.ExtraInformation as usize != crate::action::ACTION_SYNTH_SIG
-                                        {
+                                        if (got as usize) < data_off + std::mem::size_of::<RAWKEYBOARD>() {
+                                            continue;
+                                        }
+                                        let kb = std::ptr::read_unaligned(
+                                            buf.as_ptr().add(data_off).cast::<RAWKEYBOARD>(),
+                                        );
+                                        // Skip synthetic SendInput events (`hdev == 0`), Windows'
+                                        // synthetic shim events (key-overrun / fake numpad shift),
+                                        // and neuron's own action/remap output so macros and remaps
+                                        // never loop back into dispatch or double-fire.
+                                        if super::accept_raw_keyboard(
+                                            hdev,
+                                            kb.VKey,
+                                            kb.MakeCode,
+                                            kb.ExtraInformation as usize,
+                                        ) {
                                             let e0 = (kb.Flags & RI_KEY_E0) != 0;
                                             let up = (kb.Flags & RI_KEY_BREAK) != 0;
                                             let key = match scancode_to_usage(kb.MakeCode, e0) {
@@ -4260,9 +4292,7 @@ pub(crate) mod win {
                                                 ),
                                             };
                                             let path = device_path(hdev);
-                                            if hdev != 0 {
-                                                kbm_paths.insert(hdev, path.clone());
-                                            }
+                                            kbm_paths.insert(hdev, path.clone());
                                             // DEVICE-SIDE REMAP SHIM: feed every raw keyboard edge
                                             // (with its source pid) to the interceptor so it can
                                             // attribute a hook-swallowed keystroke and inject the
@@ -4328,14 +4358,18 @@ pub(crate) mod win {
                                     // ── ANY mouse: the 5 standard buttons (L/R/M + 2 side) as Button-page
                                     // usages, same down-set snapshot model as the keyboard.
                                     RIM_TYPEMOUSE => {
-                                        let flags =
-                                            ri.data.mouse.Anonymous.Anonymous.usButtonFlags;
-                                        let button_data =
-                                            ri.data.mouse.Anonymous.Anonymous.usButtonData;
+                                        if (got as usize) < data_off + std::mem::size_of::<RAWMOUSE>() {
+                                            continue;
+                                        }
+                                        let mouse = std::ptr::read_unaligned(
+                                            buf.as_ptr().add(data_off).cast::<RAWMOUSE>(),
+                                        );
+                                        let flags = mouse.Anonymous.Anonymous.usButtonFlags;
+                                        let button_data = mouse.Anonymous.Anonymous.usButtonData;
                                         if super::raw_mouse_tap_active() {
                                             super::publish_raw_mouse(super::RawMouseSample {
-                                                dx: ri.data.mouse.lLastX,
-                                                dy: ri.data.mouse.lLastY,
+                                                dx: mouse.lLastX,
+                                                dy: mouse.lLastY,
                                                 button_flags: flags,
                                                 button_data,
                                                 time_ms: msg.time,
@@ -4346,6 +4380,9 @@ pub(crate) mod win {
                                         // ignored so injected events never spoof physical mice.
                                         let now = Instant::now();
                                         if hdev != 0
+                                            && !super::is_synthetic_extra(
+                                                mouse.ulExtraInformation as usize,
+                                            )
                                             && (flags != 0
                                                 || pointer_seen.0 != hdev
                                                 || pointer_seen.1.is_none_or(|at| {
@@ -4359,7 +4396,15 @@ pub(crate) mod win {
                                             crate::intercept::on_raw_pointer_device(source);
                                             pointer_seen = (hdev, Some(now));
                                         }
-                                        if flags != 0 {
+                                        // Guard on `hdev != 0` and synthetic signatures so
+                                        // SendInput clicks/scrolls never poison `last_mouse`
+                                        // attribution (which breaks HyperShift mouse/wheel
+                                        // swallowing) or re-enter dispatch as pointer events.
+                                        if super::accept_raw_mouse(
+                                            hdev,
+                                            flags,
+                                            mouse.ulExtraInformation as usize,
+                                        ) {
                                             // (down-bit, up-bit, button number) for buttons 1..=5
                                             const BTN: [(u16, u16, u16); 5] = [
                                                 (0x0001, 0x0002, 1),
@@ -4382,7 +4427,7 @@ pub(crate) mod win {
                                                 )
                                                 .unwrap_or(0);
                                                 for &(d, u, n) in &BTN {
-                                                    if n == 1 || (3..=5).contains(&n) {
+                                                    if (1..=5).contains(&n) {
                                                         if flags & d != 0 {
                                                             crate::intercept::on_raw_mouse(
                                                                 n, true, pid,
@@ -4396,9 +4441,7 @@ pub(crate) mod win {
                                                     }
                                                 }
                                             }
-                                            if hdev != 0 {
-                                                kbm_paths.insert(hdev, path.clone());
-                                            }
+                                            kbm_paths.insert(hdev, path.clone());
                                             let (_, set) = down_sets.entry(path.clone()).or_insert((super::Stream::Pointer, Vec::new()));
                                             let pid = super::source_pid(&pid_from_path(&path));
                                             // Presses, then releases, each published on its own: a
@@ -4433,7 +4476,7 @@ pub(crate) mod win {
                                             // signed delta.
                                             const RI_MOUSE_WHEEL: u16 = 0x0400;
                                             const RI_MOUSE_HWHEEL: u16 = 0x0800;
-                                            let delta = ri.data.mouse.Anonymous.Anonymous.usButtonData as i16;
+                                            let delta = button_data as i16;
                                             let axis = if flags & RI_MOUSE_WHEEL != 0 {
                                                 Some(true)
                                             } else if flags & RI_MOUSE_HWHEEL != 0 {
@@ -4666,5 +4709,49 @@ mod sidecar_scope_tests {
         assert_eq!(rt.app_rules.rules.len(), 2, "the table rides on the Runtime");
         // and the poll stays alive even though no AppFocus RULE exists any more.
         assert!(rt.needs_periodic_poll(), "auto-switch still needs the foreground poll");
+    }
+}
+
+/// True when a Raw Input `ExtraInformation` value carries neuron's own `SendInput` signature.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_synthetic_extra(extra: usize) -> bool {
+    extra == crate::action::ACTION_SYNTH_SIG || extra == crate::intercept::INJECT_SIG
+}
+
+/// Whether a `RIM_TYPEKEYBOARD` packet represents a physical key edge (never `SendInput`
+/// `hdev == 0`, Windows' `0xFF`/zero-scancode shims, or neuron's own action/remap output).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn accept_raw_keyboard(hdev: isize, vkey: u16, make_code: u16, extra: usize) -> bool {
+    hdev != 0 && vkey != 0xFF && make_code != 0 && !is_synthetic_extra(extra)
+}
+
+/// Whether a `RIM_TYPEMOUSE` button/wheel packet represents a physical device edge (never
+/// `SendInput` `hdev == 0` or neuron's own action/remap output).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn accept_raw_mouse(hdev: isize, flags: u16, extra: usize) -> bool {
+    hdev != 0 && flags != 0 && !is_synthetic_extra(extra)
+}
+
+#[cfg(test)]
+mod raw_input_filter_tests {
+    use super::{accept_raw_keyboard, accept_raw_mouse};
+
+    #[test]
+    fn raw_keyboard_rejects_synthetic_and_shim_events() {
+        assert!(accept_raw_keyboard(1, 0x39, 0x0A, 0));
+        assert!(!accept_raw_keyboard(0, 0x39, 0x0A, 0));
+        assert!(!accept_raw_keyboard(1, 0xFF, 0x0A, 0));
+        assert!(!accept_raw_keyboard(1, 0x39, 0, 0));
+        assert!(!accept_raw_keyboard(1, 0x39, 0x0A, crate::action::ACTION_SYNTH_SIG));
+        assert!(!accept_raw_keyboard(1, 0x39, 0x0A, crate::intercept::INJECT_SIG));
+    }
+
+    #[test]
+    fn raw_mouse_rejects_synthetic_and_empty_events() {
+        assert!(accept_raw_mouse(1, 0x0001, 0));
+        assert!(!accept_raw_mouse(0, 0x0001, 0));
+        assert!(!accept_raw_mouse(1, 0, 0));
+        assert!(!accept_raw_mouse(1, 0x0001, crate::action::ACTION_SYNTH_SIG));
+        assert!(!accept_raw_mouse(1, 0x0001, crate::intercept::INJECT_SIG));
     }
 }

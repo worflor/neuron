@@ -471,8 +471,19 @@ impl Engine {
     ///
     /// Held before latched is deliberate: holding a key is an ACT, seating a plate is a STATE, and
     /// the thing the user is doing right now should win over the thing that is merely true.
-    pub fn resolve(&self, fired: &Trigger) -> Vec<&Rule> {
-        let mut out = Vec::new();
+    /// Zero-allocation core resolver invoking `visit` on every matching rule in priority order
+    /// (held layers → latched plate layers → base rules), with the `Trigger::GameLight` feedback
+    /// guard enforced inline.
+    fn try_resolve_each<'a, B>(
+        &'a self,
+        fired: &Trigger,
+        mut visit: impl FnMut(&'a Rule) -> std::ops::ControlFlow<B>,
+    ) -> std::ops::ControlFlow<B> {
+        // Fair-play barrier: game telemetry (Chroma GameLight, WYVRN, etc.) is read out of a
+        // game's own output; letting it run macros or synthesize input would turn sensory
+        // feedback into gameplay automation. Enforced here, the one resolve every dispatch path
+        // goes through, so no rule file can opt out.
+        let feedback_only = fired.is_game_event();
         for layer in self.held.iter().map(String::as_str).chain(
             self.latched
                 .values()
@@ -480,21 +491,32 @@ impl Engine {
                 .filter(|l| !self.held.contains(*l)),
         ) {
             if let Some(rules) = self.layers.get(layer) {
-                out.extend(rules.iter().filter(|r| Self::matches(&r.trigger, fired)));
+                for r in rules {
+                    if Self::matches(&r.trigger, fired) && (!feedback_only || r.action.is_feedback()) {
+                        visit(r)?;
+                    }
+                }
             }
         }
-        out.extend(
-            self.rules
-                .iter()
-                .filter(|r| Self::matches(&r.trigger, fired)),
-        );
-        // Fair-play barrier: game telemetry (Chroma GameLight, WYVRN, etc.) is read out of a
-        // game's own output; letting it run macros or synthesize input would turn sensory
-        // feedback into gameplay automation. Enforced here, the one resolve every dispatch path
-        // goes through, so no rule file can opt out.
-        if fired.is_game_event() {
-            out.retain(|r| r.action.is_feedback());
+        for r in &self.rules {
+            if Self::matches(&r.trigger, fired) && (!feedback_only || r.action.is_feedback()) {
+                visit(r)?;
+            }
         }
+        std::ops::ControlFlow::Continue(())
+    }
+
+    /// Zero-allocation visitor variant of [`Self::resolve`], calling `f` for each matching rule.
+    pub fn resolve_each<'a>(&'a self, fired: &Trigger, mut f: impl FnMut(&'a Rule)) {
+        let _ = self.try_resolve_each::<()>(fired, |r| {
+            f(r);
+            std::ops::ControlFlow::Continue(())
+        });
+    }
+
+    pub fn resolve(&self, fired: &Trigger) -> Vec<&Rule> {
+        let mut out = Vec::new();
+        self.resolve_each(fired, |r| out.push(r));
         out
     }
 
@@ -529,7 +551,10 @@ impl Engine {
     /// tier the first listed rule wins.
     #[must_use]
     pub fn resolve_top(&self, fired: &Trigger) -> Option<&Rule> {
-        self.resolve(fired).into_iter().next()
+        match self.try_resolve_each(fired, std::ops::ControlFlow::Break) {
+            std::ops::ControlFlow::Break(rule) => Some(rule),
+            std::ops::ControlFlow::Continue(()) => None,
+        }
     }
 
     // --- dispatch ------------------------------------------------------------------------

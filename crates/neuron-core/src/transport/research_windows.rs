@@ -50,7 +50,7 @@ unsafe fn describe_handle(handle: windows_sys::Win32::Foundation::HANDLE) -> Res
     Ok(result)
 }
 
-unsafe fn describe_preparsed(pp: isize, result: &mut Metadata) -> Result<()> {
+pub(crate) unsafe fn describe_preparsed(pp: isize, result: &mut Metadata) -> Result<()> {
     let mut caps: HIDP_CAPS = std::mem::zeroed();
     if HidP_GetCaps(pp, &raw mut caps) != HIDP_OK { return Ok(()); }
     result.source = DescriptorSource::WindowsHidParser;
@@ -145,9 +145,9 @@ unsafe fn pnp_metadata(path: &[u16], result: &mut Metadata) {
         // The first detail call retrieves SP_DEVINFO_DATA even when the path buffer is too small.
         if node.DevInst != 0 {
             if let Some(bytes) = property(set, &node, &DEVPKEY_Device_ContainerId, DEVPROP_TYPE_GUID) {
-                if bytes.len() == 16 && bytes.iter().any(|&b| b != 0) {
+                if let Some(id) = format_non_null_guid(&bytes) {
                     result.grouping = Grouping::WindowsContainer;
-                    result.group_key = Some(bytes.iter().map(|b| format!("{b:02x}")).collect());
+                    result.group_key = Some(id);
                 }
             }
             result.driver_version = string_property(set, &node, &DEVPKEY_Device_DriverVersion);
@@ -157,7 +157,17 @@ unsafe fn pnp_metadata(path: &[u16], result: &mut Metadata) {
     SetupDiDestroyDeviceInfoList(set);
 }
 
-unsafe fn property(set: HDEVINFO, node: &SP_DEVINFO_DATA, key: &DEVPROPKEY, expected: u32) -> Option<Vec<u8>> {
+/// Format a 16-byte Windows GUID as lowercase hex, rejecting `NULL_GUID`.
+pub(crate) fn format_non_null_guid(bytes: &[u8]) -> Option<String> {
+    (bytes.len() == 16 && bytes.iter().any(|&b| b != 0))
+        .then(|| bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Read a typed device property from a SetupAPI devinfo node (bounded to 4 KiB).
+///
+/// # Safety
+/// `set` must be a valid `HDEVINFO` and `node` must come from `set`.
+pub(crate) unsafe fn property(set: HDEVINFO, node: &SP_DEVINFO_DATA, key: &DEVPROPKEY, expected: u32) -> Option<Vec<u8>> {
     let mut ty = 0;
     let mut size = 0;
     SetupDiGetDevicePropertyW(set, node, key, &raw mut ty, ptr::null_mut(), 0, &raw mut size, 0);
@@ -169,8 +179,12 @@ unsafe fn property(set: HDEVINFO, node: &SP_DEVINFO_DATA, key: &DEVPROPKEY, expe
     Some(bytes)
 }
 
-unsafe fn string_property(set: HDEVINFO, node: &SP_DEVINFO_DATA, key: &DEVPROPKEY) -> Option<String> {
+/// Read a UTF-16 string device property from a SetupAPI devinfo node.
+///
+/// # Safety
+/// `set` must be a valid `HDEVINFO` and `node` must come from `set`.
+pub(crate) unsafe fn string_property(set: HDEVINFO, node: &SP_DEVINFO_DATA, key: &DEVPROPKEY) -> Option<String> {
     let bytes = property(set, node, key, DEVPROP_TYPE_STRING)?;
     let wide: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|&c| c != 0).collect();
-    Some(String::from_utf16_lossy(&wide))
+    (!wide.is_empty()).then(|| String::from_utf16_lossy(&wide))
 }

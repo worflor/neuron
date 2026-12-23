@@ -14,6 +14,9 @@ plugs into that primitive. That is why a drawn glyph and a button press and the
 foreground app changing are all the same kind of thing here, and why adding a new
 input source does not mean adding a new pipeline.
 
+**Tagline:** *Your hardware. Beyond its software. One control layer for your entire desk.*  
+**Alt (website / A/B):** *Different brands. One brain. What if your hardware manufacturer just made hardware? We'll handle the software.*
+
 ## contents
 
 - [the idea: `trigger → action`](#the-idea-trigger--action)
@@ -112,7 +115,7 @@ The offers come from [Luma-T](https://huggingface.co/woflo/Luma-T), a learned co
 | `wave` / `cycle` | a hue rolling in the chosen direction, or a board-wide hue cycle |
 | `cascade` / `comet` | rain and shooting streaks with real head→tail gradients (type the key a comet's head sits on to *break* it); comet's light painting leaves a long fading trail |
 | `starlight` / `reactive` / `ripple` | stars twinkling and fading, the key you pressed lighting up, rings spreading from each strike |
-| `audio meter` / `pulse` | your live output *or mic* peak, or live CPU and RAM, painted low→high |
+| `audio meter` / `pulse` | 24-band live output *or mic* spectrum (`eq`, `mirror`, `bands`, `pulse`, `tint`, optional `peak caps`), or live CPU and RAM, painted low→high |
 | `ambient` | the whole board as an ambilight, mirroring your screen |
 | `static` / `breathing` / `colorwheel` | the classics: one colour, one colour rising and falling, a hue wheel turning around the centre |
 | `vitals` | your battery and charge level, drawn as a gauge |
@@ -226,7 +229,10 @@ while you weave, the real cursor is pinned (clipped to a 1px box, hidden) so dra
 
 glyphs are recognised by **eigenmotion**. a stroke is the complex sequence `z[n] = x + iy`; each segment is fit by a damped complex oscillator, `z[n] = K·z[n-1] − G·z[n-2]`, and **the eigenvalues of that recurrence are the stroke's identity**: its natural frequency and decay, not its pixels. magnitude is damping (an open arc vs a sustained loop), and the *signed* rotation is handedness, so clockwise ≠ counter-clockwise falls out for free. the fit is on velocity and arc-length-resampled, so it's invariant to where you drew it, how big, and how fast. do wizard shit.
 
-the recognition core is its own crate, [`engram`](https://github.com/worflor/engram), a general trajectory codec. the same oscillator math also does lossy compression (a real cascaded encoder, plus a streaming mode) and will embed any byte stream, not just pen strokes. it's reused beyond gestures: it's the engine behind the rhythm familiar below, and the reason the twin knocks back *your* rhythm instead of a canned loop.
+that oscillator math shares its research lineage with [`engram`](https://github.com/worflor/engram), a general trajectory codec (full math contracts, examples, and an [agent integration brief](https://github.com/worflor/engram/blob/main/docs/AGENT-INTEGRATION.md)):
+
+- **spellweaving (`glyph.rs`):** specialized eigenmotion implementation ported from the same `z[n] = K·z[n-1] − G·z[n-2]` recurrence and Q14 stability clamping.
+- **`crates/engram`:** general-purpose crate used directly for trajectory coding and memory (such as the knockback rhythm toy below and `strokelab`).
 
 because a resolved weave is just another `Trigger`, it dispatches through the same engine as a hardware button, which is what lets it drive a whole family of **new-input instruments** off the same capture:
 
