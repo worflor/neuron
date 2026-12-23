@@ -875,8 +875,13 @@ pub fn set_weave_material(slug: &str) -> String {
 
 /// The saved interface typeface; an unknown name reads as the default.
 pub fn typeface() -> String {
-    let t = Prefs::load_cached().typeface;
-    if TYPEFACES.contains(&t.as_str()) { t } else { default_typeface() }
+    Prefs::with_cached(|p| {
+        if TYPEFACES.contains(&p.typeface.as_str()) {
+            p.typeface.clone()
+        } else {
+            default_typeface()
+        }
+    })
 }
 
 /// Persist the interface typeface, returning a user-facing status line.
@@ -895,7 +900,7 @@ pub fn set_typeface(slug: &str) -> String {
 
 /// Read the automatic update-check preference (default ON).
 pub fn update_auto() -> bool {
-    Prefs::load_cached().update_auto
+    Prefs::with_cached(|p| p.update_auto)
 }
 
 /// Persist the automatic update-check preference, returning a user-facing status line.
@@ -1481,7 +1486,7 @@ fn normalize_dpi_flash_scope(scope: &str) -> &'static str {
 }
 
 pub fn dpi_flash_enabled() -> bool {
-    Prefs::load_cached().dpi_flash_enabled
+    Prefs::with_cached(|p| p.dpi_flash_enabled)
 }
 
 pub fn set_dpi_flash_enabled(v: bool) -> String {
@@ -1495,7 +1500,7 @@ pub fn set_dpi_flash_enabled(v: bool) -> String {
 }
 
 pub fn dpi_flash_mode() -> String {
-    normalize_dpi_flash_mode(&Prefs::load_cached().dpi_flash_mode).to_string()
+    Prefs::with_cached(|p| normalize_dpi_flash_mode(&p.dpi_flash_mode).to_string())
 }
 
 pub fn set_dpi_flash_mode(v: &str) -> String {
@@ -1510,7 +1515,7 @@ pub fn set_dpi_flash_mode(v: &str) -> String {
 }
 
 pub fn dpi_flash_color() -> String {
-    normalize_hex(&Prefs::load_cached().dpi_flash_color)
+    Prefs::with_cached(|p| normalize_hex(&p.dpi_flash_color))
 }
 
 pub fn set_dpi_flash_color(hex: &str) -> String {
@@ -1529,7 +1534,7 @@ pub fn set_dpi_flash_color(hex: &str) -> String {
 }
 
 pub fn dpi_flash_ms() -> u32 {
-    Prefs::load_cached().dpi_flash_ms.clamp(100, 3000)
+    Prefs::with_cached(|p| p.dpi_flash_ms.clamp(100, 3000))
 }
 
 pub fn set_dpi_flash_ms(ms: u32) -> String {
@@ -1544,7 +1549,7 @@ pub fn set_dpi_flash_ms(ms: u32) -> String {
 }
 
 pub fn dpi_flash_scope() -> String {
-    normalize_dpi_flash_scope(&Prefs::load_cached().dpi_flash_scope).to_string()
+    Prefs::with_cached(|p| normalize_dpi_flash_scope(&p.dpi_flash_scope).to_string())
 }
 
 pub fn set_dpi_flash_scope(v: &str) -> String {
@@ -1562,7 +1567,7 @@ pub fn set_dpi_flash_scope(v: &str) -> String {
 }
 
 pub fn dpi_flash_brightness() -> u8 {
-    Prefs::load_cached().dpi_flash_brightness.clamp(10, 100)
+    Prefs::with_cached(|p| p.dpi_flash_brightness.clamp(10, 100))
 }
 
 pub fn set_dpi_flash_brightness(pct: u8) -> String {
@@ -1577,7 +1582,7 @@ pub fn set_dpi_flash_brightness(pct: u8) -> String {
 }
 
 pub fn dpi_flash_saturation() -> u8 {
-    Prefs::load_cached().dpi_flash_saturation.clamp(0, 100)
+    Prefs::with_cached(|p| p.dpi_flash_saturation.clamp(0, 100))
 }
 
 pub fn set_dpi_flash_saturation(pct: u8) -> String {

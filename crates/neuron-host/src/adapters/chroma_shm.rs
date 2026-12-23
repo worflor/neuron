@@ -1298,9 +1298,28 @@ pub mod server {
             let off = ring_record_offset(u32::from_le(head_raw), l.stride);
             let mut rec = vec![0u8; l.stride];
             // SAFETY: `off + l.stride <= RECORD0 + RING_DEPTH * l.stride <= s.size`.
+            // Read 8-byte volatile chunks when aligned (true for all current layouts:
+            // `MapViewOfFile` is page-aligned, `RECORD0 == 8`, and all strides % 8 == 0)
+            // without forming any Rust reference into shared memory.
             unsafe {
-                for (i, b) in rec.iter_mut().enumerate() {
-                    *b = std::ptr::read_volatile(s.view.add(off + i));
+                let src = s.view.add(off);
+                if (src as usize) % 8 == 0 {
+                    let mut chunks = rec.chunks_exact_mut(8);
+                    let mut chunk_idx = 0usize;
+                    for dst in chunks.by_ref() {
+                        dst.copy_from_slice(
+                            &std::ptr::read_volatile(src.cast::<u64>().add(chunk_idx)).to_ne_bytes(),
+                        );
+                        chunk_idx += 1;
+                    }
+                    let base = chunk_idx * 8;
+                    for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+                        *b = std::ptr::read_volatile(src.add(base + i));
+                    }
+                } else {
+                    for (i, b) in rec.iter_mut().enumerate() {
+                        *b = std::ptr::read_volatile(src.add(i));
+                    }
                 }
             }
             Some(rec)

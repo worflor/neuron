@@ -261,28 +261,27 @@ impl Brain {
         let mut best_name = String::new();
         let mut best_sq = f64::MAX;
         let mut profile = HashMap::new();
-        let inv_p = 1.0 / p as f64;
 
         for (name, centroid) in centroids {
             if centroid.len() != p {
                 continue;
             }
-            let mut sum_sq = 0.0;
-            for j in 0..p {
-                let diff = obs_centroid[j] - centroid[j];
-                sum_sq += diff.norm_sqr();
-            }
+            let sum_sq: f64 = obs_centroid
+                .iter()
+                .zip(centroid)
+                .map(|(&a, &b)| (a - b).norm_sqr())
+                .sum();
             if all_compatible && sum_sq < best_sq {
                 best_sq = sum_sq;
                 best_name.clone_from(name);
             }
             if self.wells.get(name).is_some_and(|w| w.count >= MIN_WELL_BLOCKS) {
-                profile.insert(name.clone(), (sum_sq * inv_p).sqrt());
+                profile.insert(name.clone(), (sum_sq / p as f64).sqrt());
             }
         }
 
         if all_compatible {
-            (best_name, (best_sq * inv_p).sqrt(), profile)
+            (best_name, (best_sq / p as f64).sqrt(), profile)
         } else {
             ("unknown".into(), 50.0, profile)
         }
@@ -528,8 +527,7 @@ impl Brain {
                 }
             }
         }
-        let inv_p = 1.0 / p as f64;
-        let mut nn_dists: Vec<f64> = min_sq.into_iter().map(|sq| (sq * inv_p).sqrt()).collect();
+        let mut nn_dists: Vec<f64> = min_sq.into_iter().map(|sq| (sq / p as f64).sqrt()).collect();
 
         nn_dists.sort_by(f64::total_cmp);
         let typical_gap = if nn_dists.len() % 2 == 0 {

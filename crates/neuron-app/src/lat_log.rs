@@ -60,6 +60,7 @@ fn env_enabled() -> bool {
 }
 
 /// Is latency logging currently on — by environment, or by the flag file existing right now?
+#[cfg(test)]
 pub fn logging_on() -> bool {
     logging_on_in(&neuron::runroot::run_root())
 }
@@ -70,6 +71,7 @@ pub fn logging_on() -> bool {
 /// the app is normally running while its own tests are, so a test that created the real flag file
 /// would silently start a latency capture on the live instance — and a test that deleted it would end
 /// a capture someone was in the middle of taking.
+#[cfg(test)]
 fn logging_on_in(root: &std::path::Path) -> bool {
     env_enabled() || root.join(FLAG_FILE).exists()
 }

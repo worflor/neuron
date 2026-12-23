@@ -59,7 +59,7 @@ pub fn derive_pairing(w: &[f32], t: usize, dim: usize) -> Vec<i32> {
         }
     }
     for n in &mut norms {
-        *n = 1.0 / n.sqrt().max(1e-30);
+        *n = n.sqrt().max(1e-30);
     }
 
     // 3. Correlation matrix: |corr[i][j]| = |Σ centered_i · centered_j / (norm_i · norm_j · (T-1))|
@@ -71,12 +71,12 @@ pub fn derive_pairing(w: &[f32], t: usize, dim: usize) -> Vec<i32> {
 
     let row_norm = &mut row_norm[..dim];
     for w_row in w.chunks_exact(dim).take(t) {
-        for ((dst, &val), (&mean, &inv_norm)) in row_norm
+        for ((dst, &val), (&mean, &norm)) in row_norm
             .iter_mut()
             .zip(w_row)
             .zip(means.iter().zip(&norms))
         {
-            *dst = (f64::from(val) - mean) * inv_norm;
+            *dst = (f64::from(val) - mean) / norm;
         }
         for i in 0..dim {
             let vi = row_norm[i];
