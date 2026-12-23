@@ -2845,6 +2845,7 @@ pub struct WyvrnAdapter {
     project_unmatched: bool,
     active_game: Option<String>,
     active_pid: Option<u32>,
+    pid_alive_probe: fn(u32) -> bool,
     owner: Option<SourceId>,
     layers: HashMap<String, SurfaceClaim>,
     categories: HashMap<ChromaCategory, CategoryState>,
@@ -2877,6 +2878,7 @@ impl WyvrnAdapter {
             project_unmatched: true,
             active_game: None,
             active_pid: None,
+            pid_alive_probe: default_pid_alive,
             owner: None,
             layers: HashMap::new(),
             categories: HashMap::new(),
@@ -2931,6 +2933,11 @@ impl WyvrnAdapter {
     /// abort immediately during host shutdown instead of blocking teardown.
     pub fn set_cancel_flag(&mut self, cancel: Arc<std::sync::atomic::AtomicBool>) {
         self.cancel = Some(cancel);
+    }
+
+    /// Override the process-liveness probe (used by tests to simulate crashed game PIDs).
+    pub fn set_pid_alive_probe(&mut self, probe: fn(u32) -> bool) {
+        self.pid_alive_probe = probe;
     }
 
     fn alloc_playback_id(&mut self) -> u64 {
@@ -3015,18 +3022,27 @@ impl WyvrnAdapter {
                         .is_some_and(|cur| cur.eq_ignore_ascii_case(g));
                     if !same_game {
                         if let (Some(cur_pid), Some(p)) = (self.active_pid, req_pid) {
-                            if cur_pid != p {
+                            if cur_pid != p && (self.pid_alive_probe)(cur_pid) {
                                 return;
                             }
                         }
                         self.load_game(g, *pid, host, now, now_secs);
                     } else if let (Some(cur_pid), Some(p)) = (self.active_pid, req_pid) {
                         if cur_pid != p {
-                            return;
+                            if (self.pid_alive_probe)(cur_pid) {
+                                return;
+                            }
+                            // Same game relaunched with a new PID after an unclean exit: reload cleanly.
+                            self.load_game(g, *pid, host, now, now_secs);
                         }
                     }
                 } else if let (Some(cur_pid), Some(p)) = (self.active_pid, req_pid) {
                     if cur_pid != p {
+                        if (self.pid_alive_probe)(cur_pid) {
+                            return;
+                        }
+                        // Dead session with no game_name to reload: unload cleanly and drop.
+                        self.unload_game(host);
                         return;
                     }
                 }
@@ -3873,6 +3889,18 @@ impl WyvrnAdapter {
             grid.resize(surface.leds, None);
             Some((grid, is_projected))
         }
+    }
+}
+
+fn default_pid_alive(pid: u32) -> bool {
+    #[cfg(all(windows, feature = "bridge"))]
+    {
+        crate::adapters::chroma_shm::server::process_alive(pid)
+    }
+    #[cfg(not(all(windows, feature = "bridge")))]
+    {
+        let _ = pid;
+        true
     }
 }
 
@@ -4795,5 +4823,57 @@ mod tests {
         assert_eq!(cfg.resolve("Zipline").unwrap().haptic_events[0].loop_count, -1);
         assert_eq!(cfg.resolve("NestedHaptic").unwrap().haptic_events.len(), 1);
         assert_eq!(cfg.resolve("NestedHaptic").unwrap().haptic_events[0].haptic_effect, "Nested");
+    }
+
+    #[test]
+    fn play_blocks_live_foreign_pid_but_evicts_crashed_pid() {
+        let mut cat = HapticCatalog::new();
+        let mut entry_a = GameCatalogEntry::default();
+        entry_a.name = "GameA".into();
+        let mut entry_b = GameCatalogEntry::default();
+        entry_b.name = "GameB".into();
+        cat.insert_game(entry_a);
+        cat.insert_game(entry_b);
+
+        let mut adapter = WyvrnAdapter::new(cat);
+        let mut k = Kernel::new();
+        let t0 = Instant::now();
+
+        adapter.handle_command(
+            &WyvrnWireCommand::Load { game_name: "GameA".into(), pid: Some(100) },
+            &mut k,
+            t0,
+        );
+        assert_eq!(adapter.active_game(), Some("GameA"));
+
+        // While PID 100 is alive, foreign PID 200 cannot hijack GameA via Play.
+        adapter.set_pid_alive_probe(|pid| pid == 100);
+        adapter.handle_command(
+            &WyvrnWireCommand::Play {
+                event_name: "Idle".into(),
+                game_name: Some("GameB".into()),
+                pid: Some(200),
+                fallback_event: None,
+                priority: None,
+            },
+            &mut k,
+            t0,
+        );
+        assert_eq!(adapter.active_game(), Some("GameA"), "live PID must not be hijacked");
+
+        // Once PID 100 dies without Unload, PID 200 cleanly takes over.
+        adapter.set_pid_alive_probe(|pid| pid == 200);
+        adapter.handle_command(
+            &WyvrnWireCommand::Play {
+                event_name: "Idle".into(),
+                game_name: Some("GameB".into()),
+                pid: Some(200),
+                fallback_event: None,
+                priority: None,
+            },
+            &mut k,
+            t0,
+        );
+        assert_eq!(adapter.active_game(), Some("GameB"), "dead PID must be evicted for new game");
     }
 }

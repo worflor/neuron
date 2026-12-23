@@ -798,6 +798,16 @@ pub fn newest_record(section: &[u8], class: DeviceClass) -> Option<usize> {
 pub fn decode_device(section: &[u8], class: DeviceClass) -> Option<DeviceFrame> {
     let l = class.layout();
     let rec = &section[newest_record(section, class)?..][..l.stride];
+    decode_device_record(rec, class)
+}
+
+/// Decode a single already-selected ring record slice (`l.stride` bytes) for `class`.
+#[must_use]
+pub fn decode_device_record(rec: &[u8], class: DeviceClass) -> Option<DeviceFrame> {
+    let l = class.layout();
+    if rec.len() < l.stride {
+        return None;
+    }
     let devmask = u32_at(rec, 0)?;
     if (devmask >> 16) as u8 != class.bit() {
         return None;
@@ -904,7 +914,7 @@ pub fn sections() -> Vec<(&'static str, usize)> {
 #[cfg(all(windows, feature = "bridge"))]
 #[allow(unsafe_code)]
 pub mod server {
-    use super::{u32_at, u64_at, SECURITY_SDDL, OBJECTS, Origin, Kind, APP_REGISTRY, device_section, decode_device, fit_cells, DeviceClass, DeviceFrame, Effect, AppEntry, parse_app_registry, SessionTable, SESSION_TABLE, parse_session_table, rz_mutex_name, APP_REGISTRY_RECORD0, client_objects};
+    use super::{u32_at, u64_at, SECURITY_SDDL, OBJECTS, Origin, Kind, APP_REGISTRY, device_section, decode_device_record, fit_cells, DeviceClass, DeviceFrame, Effect, AppEntry, parse_app_registry, SessionTable, SESSION_TABLE, parse_session_table, rz_mutex_name, APP_REGISTRY_RECORD0, APP_REGISTRY_STRIDE, RECORD0, RING_DEPTH, client_objects};
     use std::io;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, HANDLE,
@@ -1271,19 +1281,47 @@ pub mod server {
             })
         }
 
+        /// Volatile-copy a bounded `[offset .. offset + len]` slice from a mapped section.
+        /// Avoids copying full 40 KB device rings when only a single active record is needed.
+        fn section_slice(&self, guid: &str, offset: usize, len: usize) -> Option<Vec<u8>> {
+            let s = self.sections.iter().find(|s| s.guid == guid)?;
+            let end = offset.checked_add(len)?;
+            if end > s.size {
+                return None;
+            }
+            let mut buf = vec![0u8; len];
+            // SAFETY: `offset + len <= s.size`, and `s.view` stays mapped for `self`'s lifetime.
+            // Volatile byte reads snapshot without forming Rust references into shared memory.
+            unsafe {
+                for (i, b) in buf.iter_mut().enumerate() {
+                    *b = std::ptr::read_volatile(s.view.add(offset + i));
+                }
+            }
+            Some(buf)
+        }
+
         /// The newest frame a game wrote for `class`, if any.
-        /// Uses a bounded seqlock check against `frame_head` so a mid-write frame cannot pair a
-        /// new `tick_ms` keystream with stale pixel bytes.
+        /// Uses a bounded seqlock check against `frame_head` and copies only the single active
+        /// ring record (`l.stride` bytes, 13x-232x smaller than the full section).
         #[must_use]
         pub fn device_frame(&self, class: DeviceClass) -> Option<DeviceFrame> {
             let bit = class.bit();
+            let stride = class.layout().stride;
+            let min_section = RECORD0.checked_add(RING_DEPTH.checked_mul(stride)?)?;
+            let sec_size = self.sections.iter().find(|s| s.guid == class.section())?.size;
+            if sec_size < min_section {
+                return None;
+            }
             for _ in 0..3 {
                 let before = self.frame_head(bit)?;
-                let bytes = self.section_bytes(class.section())?;
+                let head_idx = (before as usize) % RING_DEPTH;
+                let slot = (head_idx + RING_DEPTH - 1) % RING_DEPTH;
+                let offset = RECORD0 + slot * stride;
+                let bytes = self.section_slice(class.section(), offset, stride)?;
                 std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
                 let after = self.frame_head(bit)?;
                 if before == after {
-                    return decode_device(&bytes, class);
+                    return decode_device_record(&bytes, class);
                 }
             }
             None
@@ -1791,6 +1829,9 @@ pub mod server {
     /// objects accelerate it, but no single event gates correctness: the first scan is
     /// immediate and a bounded idle fallback covers missed/transient SDK events. Re-activation
     /// happens only on a relaunch (a new PID appears after the old one dies).
+    /// Maximum concurrent Chroma SDK clients tracked in `APP_REGISTRY` (26,932 B holds up to 50).
+    const MAX_APP_REGISTRY_GRANTS: usize = 32;
+
     fn arbiter_loop(
         appreg: Option<Arc<MappedSection>>,
         sessinfo: Option<Arc<MappedSection>>,
@@ -1798,51 +1839,65 @@ pub mod server {
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         use std::sync::atomic::Ordering;
-        let mut activated: Option<u32> = None; // the PID we've activated
+        // Live granted PIDs, newest-first so a newly launched game takes precedence over an
+        // earlier background launcher or helper overlay.
+        let mut activated: Vec<u32> = Vec::new();
         let mut discovery = ClientDiscovery::armed(std::time::Instant::now());
         while !stop.load(Ordering::Acquire) {
-            if let Some(pid) = activated {
-                // Activated: the only ongoing work is a cheap liveness check. A dead PID
-                // (game closed) → drop it so a relaunch is picked up. Nothing is re-poked.
-                if !process_alive(pid) {
-                    let appreg_ref = appreg.as_ref().map_or((0, 0), |s| (s.view as usize, s.size));
-                    // SAFETY: `appreg_ref` is either `(0, 0)` or a live mapped `APP_REGISTRY` view
-                    // kept alive by `appreg: Arc<MappedSection>` for the duration of this thread.
+            let appreg_ref = appreg.as_ref().map_or((0, 0), |s| (s.view as usize, s.size));
+            let sessinfo_ref = sessinfo.as_ref().map_or((0, 0), |s| (s.view as usize, s.size));
+
+            // 1. Prune exited PIDs and keep APP_REGISTRY honest without pulsing events.
+            let prev_len = activated.len();
+            activated.retain(|&pid| process_alive(pid));
+            if activated.len() != prev_len {
+                if activated.is_empty() {
+                    // SAFETY: `appreg_ref` is kept alive by `appreg: Option<Arc<MappedSection>>`.
                     unsafe { clear_app_registry(appreg_ref) };
-                    activated = None;
-                    discovery.rearm(std::time::Instant::now());
+                } else {
+                    let grants: Vec<(u32, u32)> = activated.iter().map(|&p| (p, pid_session(p))).collect();
+                    // SAFETY: `appreg_ref`/`sessinfo_ref` are kept alive by their `Arc`s.
+                    unsafe { write_grants(appreg_ref, sessinfo_ref, &grants) };
                 }
-            } else {
-                // Client-owned objects are cheap positive hints; the bounded fallback catches
-                // transient hints and newer SDKs that use different objects.
-                let now = std::time::Instant::now();
-                if discovery.scan_due(now, client_transport_present()) {
-                    discovery.note_scan(now);
-                    if let Some(pid) = find_chroma_client(&stop) {
-                        if stop.load(std::sync::atomic::Ordering::Acquire) {
-                            break;
-                        }
-                        let appreg_ref = appreg.as_ref().map_or((0, 0), |s| (s.view as usize, s.size));
-                        let sessinfo_ref = sessinfo.as_ref().map_or((0, 0), |s| (s.view as usize, s.size));
-                        unsafe { activate_once(appreg_ref, sessinfo_ref, pid, pid_session(pid)) };
-                        activated = Some(pid);
+                discovery.rearm(std::time::Instant::now());
+            }
+
+            // 2. Discover newly launched Chroma clients even while an earlier client is alive.
+            // Only pulse kernel events when at least one NEW PID joins (preserves no-periodic-pulse).
+            let now = std::time::Instant::now();
+            let transport_hint = activated.is_empty() && client_transport_present();
+            if discovery.scan_due(now, transport_hint) {
+                discovery.note_scan(now);
+                let found = find_chroma_clients(&stop);
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let new_pids: Vec<u32> = found
+                    .into_iter()
+                    .filter(|p| !activated.contains(p))
+                    .collect();
+                if !new_pids.is_empty() {
+                    for pid in new_pids.into_iter().rev() {
+                        activated.insert(0, pid);
                     }
+                    activated.truncate(MAX_APP_REGISTRY_GRANTS);
+                    let grants: Vec<(u32, u32)> = activated.iter().map(|&p| (p, pid_session(p))).collect();
+                    // SAFETY: `appreg_ref`/`sessinfo_ref` are kept alive by their `Arc`s.
+                    unsafe { activate_grants(appreg_ref, sessinfo_ref, &grants) };
                 }
             }
             std::thread::park_timeout(ARBITER_TICK);
         }
     }
 
-    /// The decompile-exact ACTIVATION (mirrors the reference `activate2` sequence): register
-    /// the client in the app registry, seed one session slot, wake the session worker, then
-    /// — after a short beat — set [`SERVER_ONLINE_EVENT`]. With the PID grant in place that
-    /// completes the client's access check, and it replays its effects.
+    /// Multi-client ACTIVATION (mirrors `activate2`): register all active clients in `APP_REGISTRY`,
+    /// seed the newest session slot, wake the session worker, then set [`SERVER_ONLINE_EVENT`].
     ///
     /// # Safety
     /// `appreg`/`sessinfo` must be the live mapped views of the app-registry / `SessionInfo`
     /// sections with the given sizes; only this thread writes them.
-    unsafe fn activate_once(appreg: (usize, usize), sessinfo: (usize, usize), pid: u32, sess: u32) {
-        write_grant(appreg, sessinfo, pid, sess);
+    unsafe fn activate_grants(appreg: (usize, usize), sessinfo: (usize, usize), grants: &[(u32, u32)]) {
+        write_grants(appreg, sessinfo, grants);
         signal_event(SESSION_WORKER_EVENT);
         std::thread::sleep(std::time::Duration::from_millis(60));
         signal_event(SERVER_ONLINE_EVENT);
@@ -1876,36 +1931,67 @@ pub mod server {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     unsafe fn write_grant(appreg: (usize, usize), sessinfo: (usize, usize), pid: u32, sess: u32) {
+        write_grants(appreg, sessinfo, &[(pid, sess)]);
+    }
+
+    unsafe fn write_grants(appreg: (usize, usize), sessinfo: (usize, usize), grants: &[(u32, u32)]) {
         let (ap, ap_size) = appreg;
-        if ap != 0 && ap_size >= APP_REGISTRY_RECORD0 + 0x10 {
+        if ap != 0 && ap_size >= 4 {
             let p = ap as *mut u8;
-            if ap.is_multiple_of(std::mem::align_of::<u32>()) {
-                std::sync::atomic::AtomicU32::from_ptr(p.add(APP_REGISTRY_RECORD0 + 0x0c).cast::<u32>())
-                    .store(pid.to_le(), std::sync::atomic::Ordering::Relaxed);
+            let aligned = ap.is_multiple_of(std::mem::align_of::<u32>());
+            let mut written = 0u32;
+            for (i, &(pid, _)) in grants.iter().take(MAX_APP_REGISTRY_GRANTS).enumerate() {
+                let rec = APP_REGISTRY_RECORD0 + i * APP_REGISTRY_STRIDE;
+                if rec + 0x10 > ap_size {
+                    break;
+                }
+                let prev_pid = if aligned {
+                    u32::from_le(
+                        std::sync::atomic::AtomicU32::from_ptr(p.add(rec + 0x0c).cast::<u32>())
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                    )
+                } else {
+                    u32::from_le(std::ptr::read_unaligned(p.add(rec + 0x0c).cast::<u32>()))
+                };
+                if prev_pid != pid && rec + 0x16 <= ap_size {
+                    // Clear stale UTF-16 exe-name NUL terminator when a different PID occupies this slot.
+                    std::ptr::write_unaligned(p.add(rec + 0x14).cast::<u16>(), 0u16);
+                }
+                if aligned {
+                    std::sync::atomic::AtomicU32::from_ptr(p.add(rec + 0x0c).cast::<u32>())
+                        .store(pid.to_le(), std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    std::ptr::write_unaligned(p.add(rec + 0x0c).cast::<u32>(), pid.to_le());
+                }
+                written += 1;
+            }
+            if aligned {
                 std::sync::atomic::AtomicU32::from_ptr(p.cast::<u32>())
-                    .store(1u32.to_le(), std::sync::atomic::Ordering::Release);
+                    .store(written.to_le(), std::sync::atomic::Ordering::Release);
             } else {
-                std::ptr::write_unaligned(p.add(APP_REGISTRY_RECORD0 + 0x0c).cast::<u32>(), pid.to_le());
                 std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-                std::ptr::write_unaligned(p.cast::<u32>(), 1u32.to_le());
+                std::ptr::write_unaligned(p.cast::<u32>(), written.to_le());
             }
         }
         let (sp, sp_size) = sessinfo;
-        if sp != 0 && sp_size >= 12 {
-            let s = sp as *mut u8;
-            if sp.is_multiple_of(std::mem::align_of::<u32>()) {
-                std::sync::atomic::AtomicU32::from_ptr(s.add(4).cast::<u32>())
-                    .store(8u32.to_le(), std::sync::atomic::Ordering::Relaxed);
-                std::sync::atomic::AtomicU32::from_ptr(s.add(8).cast::<u32>())
-                    .store(sess.to_le(), std::sync::atomic::Ordering::Relaxed);
-                std::sync::atomic::AtomicU32::from_ptr(s.cast::<u32>())
-                    .store(0u32.to_le(), std::sync::atomic::Ordering::Release);
-            } else {
-                std::ptr::write_unaligned(s.add(4).cast::<u32>(), 8u32.to_le());
-                std::ptr::write_unaligned(s.add(8).cast::<u32>(), sess.to_le());
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-                std::ptr::write_unaligned(s.cast::<u32>(), 0u32.to_le());
+        if let Some(&(_, sess)) = grants.first() {
+            if sp != 0 && sp_size >= 12 {
+                let s = sp as *mut u8;
+                if sp.is_multiple_of(std::mem::align_of::<u32>()) {
+                    std::sync::atomic::AtomicU32::from_ptr(s.add(4).cast::<u32>())
+                        .store(8u32.to_le(), std::sync::atomic::Ordering::Relaxed);
+                    std::sync::atomic::AtomicU32::from_ptr(s.add(8).cast::<u32>())
+                        .store(sess.to_le(), std::sync::atomic::Ordering::Relaxed);
+                    std::sync::atomic::AtomicU32::from_ptr(s.cast::<u32>())
+                        .store(0u32.to_le(), std::sync::atomic::Ordering::Release);
+                } else {
+                    std::ptr::write_unaligned(s.add(4).cast::<u32>(), 8u32.to_le());
+                    std::ptr::write_unaligned(s.add(8).cast::<u32>(), sess.to_le());
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                    std::ptr::write_unaligned(s.cast::<u32>(), 0u32.to_le());
+                }
             }
         }
     }
@@ -1971,8 +2057,8 @@ pub mod server {
 
     #[cfg(test)]
     mod grant_tests {
-        use super::super::APP_REGISTRY_RECORD0;
-        use super::write_grant;
+        use super::super::{parse_app_registry, APP_REGISTRY_RECORD0, APP_REGISTRY_STRIDE};
+        use super::{clear_app_registry, write_grant, write_grants};
 
         fn u32_at(b: &[u8], o: usize) -> u32 {
             u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
@@ -1999,6 +2085,28 @@ pub mod server {
             assert_eq!(u32_at(&sess, 0), 0, "session head = 0");
             assert_eq!(u32_at(&sess, 4), 8, "slot0 event-type 8 (grant access)");
             assert_eq!(u32_at(&sess, 8), 1, "slot0 session id");
+        }
+
+        #[test]
+        fn write_grants_registers_multiple_clients_and_clear_zeroes_count() {
+            let mut appreg = vec![0u8; APP_REGISTRY_RECORD0 + 3 * APP_REGISTRY_STRIDE];
+            let mut sess = vec![0u8; 12];
+            // SAFETY: both pointers are into live, correctly-sized owned buffers.
+            unsafe {
+                write_grants(
+                    (appreg.as_mut_ptr() as usize, appreg.len()),
+                    (sess.as_mut_ptr() as usize, sess.len()),
+                    &[(300, 2), (200, 1), (100, 1)],
+                );
+            }
+            let apps = parse_app_registry(&appreg);
+            let pids: Vec<u32> = apps.iter().map(|a| a.id).collect();
+            assert_eq!(pids, vec![300, 200, 100]);
+            assert_eq!(u32_at(&sess, 8), 2, "newest client session id wins SessionInfo");
+
+            // SAFETY: appreg is a live owned buffer >= 4 bytes.
+            unsafe { clear_app_registry((appreg.as_mut_ptr() as usize, appreg.len())); }
+            assert!(parse_app_registry(&appreg).is_empty(), "clear_app_registry empties registry");
         }
 
         #[test]
@@ -2121,14 +2229,14 @@ pub mod server {
     ///
     /// Returns the first match (the common case is a single game); skips processes we can't
     /// snapshot (bitness / access), which is harmless.
-    fn find_chroma_client(stop: &std::sync::atomic::AtomicBool) -> Option<u32> {
+    fn find_chroma_clients(stop: &std::sync::atomic::AtomicBool) -> Vec<u32> {
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snap == INVALID_HANDLE_VALUE {
-            return None;
+            return Vec::new();
         }
         let mut pe: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
         pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut found = None;
+        let mut found = Vec::new();
         if unsafe { Process32FirstW(snap, &raw mut pe) } != 0 {
             loop {
                 if stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -2145,9 +2253,11 @@ pub mod server {
                             probe_chroma_modules(pid),
                             ModuleProbe::Found | ModuleProbe::AccessDenied
                         );
-                    if client_identity_matches(registered, module_loaded) {
-                        found = Some(pid);
-                        break;
+                    if client_identity_matches(registered, module_loaded) && !found.contains(&pid) {
+                        found.push(pid);
+                        if found.len() >= MAX_APP_REGISTRY_GRANTS {
+                            break;
+                        }
                     }
                 }
                 if unsafe { Process32NextW(snap, &raw mut pe) } == 0 {
@@ -2432,7 +2542,7 @@ pub mod server {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use super::super::{CONTROL_SECTION, parse_roster};
+        use super::super::{decode_device, CONTROL_SECTION, parse_roster};
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
         use windows_sys::Win32::System::Threading::{ReleaseMutex, WaitForSingleObject};
 

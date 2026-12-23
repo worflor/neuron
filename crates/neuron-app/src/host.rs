@@ -662,12 +662,17 @@ pub fn apply_protocol_prefs() {
     let want_orgb = crate::prefs::host_openrgb();
     match (want_chroma, s.chroma.is_some()) {
         (true, false) => {
-            s.chroma = ChromaHttpServer::bind_with_policy(
+            s.chroma = match ChromaHttpServer::bind_with_policy(
                 CHROMA_ADDR,
                 s.handle.clone(),
                 Arc::clone(&s.chroma_policy),
-            )
-            .ok();
+            ) {
+                Ok(srv) => Some(srv),
+                Err(err) => {
+                    eprintln!("neuron-host: Chroma HTTP bind failed on {CHROMA_ADDR}: {err}");
+                    None
+                }
+            };
         }
         (false, true) => {
             // Off reads as off at once: release the REST sessions' layers rather than leaving
@@ -1569,12 +1574,17 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
     // a silent green light.
     let chroma = crate::prefs::host_chroma()
         .then(|| {
-            ChromaHttpServer::bind_with_policy(
+            match ChromaHttpServer::bind_with_policy(
                 CHROMA_ADDR,
                 host.handle(),
                 Arc::clone(&chroma_policy),
-            )
-            .ok()
+            ) {
+                Ok(srv) => Some(srv),
+                Err(err) => {
+                    eprintln!("neuron-host: Chroma HTTP bind failed on {CHROMA_ADDR}: {err}");
+                    None
+                }
+            }
         })
         .flatten();
     let orgb_self_slot = SelfAddrSlot::new();

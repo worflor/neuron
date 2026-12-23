@@ -495,8 +495,19 @@ fn chroma_accept_loop(
             Err(_) => thread::sleep(Duration::from_millis(50)),
         }
     }
-    for t in conns {
-        let _ = t.join();
+    let drain_budget = CHROMA_SERVER_DROP_DEADLINE.saturating_sub(Duration::from_millis(150));
+    let deadline = Instant::now() + drain_budget;
+    let total = conns.len();
+    for (idx, t) in conns.into_iter().enumerate() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            eprintln!(
+                "neuron-host: chroma shutdown budget elapsed; detaching {} remaining connection(s)",
+                total - idx
+            );
+            break;
+        }
+        crate::worker::join_bounded(t, rem, "neuron-chroma-conn");
     }
 }
 
