@@ -1643,6 +1643,30 @@ impl<'a> GroupIndex<'a> {
 /// automatically layers [`FallbackBatteryBackend`].
 pub struct UniversalDeviceRouter;
 
+/// Derive the honest [`SchemaSource`] for `candidate` from its compiled report map provenance
+/// or Windows `HidP_*` fallback metadata.
+#[must_use]
+pub fn schema_source_for(candidate: Option<&CandidateEndpoint>) -> SchemaSource {
+    let Some(c) = candidate else {
+        return SchemaSource::CapsOnly;
+    };
+    if let Some(map) = c.report_map.as_deref() {
+        return match map.origin {
+            crate::transport::hid_schema::ReportMapOrigin::RawDescriptor => {
+                SchemaSource::RawDescriptorMap
+            }
+            crate::transport::hid_schema::ReportMapOrigin::WindowsHidParser => {
+                SchemaSource::WindowsHidParser
+            }
+        };
+    }
+    if c.hid_meta.is_some() {
+        SchemaSource::WindowsHidParser
+    } else {
+        SchemaSource::CapsOnly
+    }
+}
+
 impl UniversalDeviceRouter {
     pub fn route<F>(candidates: &[CandidateEndpoint], open_backend: F) -> Vec<ProbedDevice>
     where
@@ -1660,11 +1684,7 @@ impl UniversalDeviceRouter {
             let hints = active_idx
                 .map(|i| index.hints_by_idx[i].clone())
                 .unwrap_or_else(|| vec![DescriptorProbeHint::GenericHid]);
-            let schema_source = match active_candidate {
-                Some(c) if c.report_map.is_some() => SchemaSource::RawDescriptorMap,
-                Some(c) if c.hid_meta.is_some() => SchemaSource::WindowsHidParser,
-                _ => SchemaSource::CapsOnly,
-            };
+            let schema_source = schema_source_for(active_candidate);
             let raw_backend = active_candidate
                 .and_then(|c| open_backend(c, &hints))
                 .unwrap_or_else(|| generic_backend(active_candidate, &hints));

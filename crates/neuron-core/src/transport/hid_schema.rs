@@ -238,6 +238,16 @@ impl VendorPipeFingerprint {
     }
 }
 
+/// Provenance of a [`CompiledReportMap`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReportMapOrigin {
+    /// Compiled from raw USB HID 1.11 report descriptor bytes.
+    #[default]
+    RawDescriptor,
+    /// Synthesized from Windows userspace `HidP_*` preparsed caps/data.
+    WindowsHidParser,
+}
+
 /// Compiled bit-exact schema for every Input, Output, and Feature report in a HID Report Descriptor.
 #[derive(Debug, Clone, Default)]
 pub struct CompiledReportMap {
@@ -252,6 +262,8 @@ pub struct CompiledReportMap {
     /// Cached per-`ReportKind` flag (`[Input, Output, Feature]`) set when any report of that kind
     /// uses a non-zero Report ID.
     kind_uses_ids: [bool; 3],
+    /// Whether this map came from raw descriptor bytes or Windows `HidP_*` synthesis.
+    pub origin: ReportMapOrigin,
 }
 
 impl CompiledReportMap {
@@ -282,7 +294,10 @@ impl CompiledReportMap {
             top_usage: (u16, u16),
         }
 
-        let mut map = Self::default();
+        let mut map = Self {
+            origin: ReportMapOrigin::WindowsHidParser,
+            ..Self::default()
+        };
         let mut g = Globals::default();
         let mut stack: Vec<Globals> = Vec::new();
         let mut col_stack: Vec<CollectionFrame> = Vec::new();
@@ -1252,7 +1267,10 @@ impl CompiledReportMap {
         links: &[PreparsedLinkNode],
         fields: &[PreparsedField],
     ) -> Self {
-        let mut map = Self::default();
+        let mut map = Self {
+            origin: ReportMapOrigin::WindowsHidParser,
+            ..Self::default()
+        };
         let mut max_bits: BTreeMap<(ReportKind, u8), u32> = BTreeMap::new();
         let mut vendor_pipes_map: BTreeMap<(u16, u8), (u16, u16, u16)> = BTreeMap::new();
 
@@ -1837,6 +1855,7 @@ mod tests {
             },
         ];
         let tel_map = CompiledReportMap::from_preparsed_records(&tel_links, &tel_fields);
+        assert_eq!(tel_map.origin, ReportMapOrigin::WindowsHidParser);
         assert!(tel_map.uses_report_ids);
         assert!(tel_map.kind_uses_report_ids(ReportKind::Input));
         assert!(tel_map.kind_uses_report_ids(ReportKind::Output));

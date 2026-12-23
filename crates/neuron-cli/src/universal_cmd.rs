@@ -227,15 +227,22 @@ fn run_list(live: bool) -> Result<()> {
     let probed: Vec<_> = if live {
         let os_devices = transport::enumerate().unwrap_or_default();
         let open_for_cand = |cand: &neuron::router::CandidateEndpoint| {
-            os_devices
-                .iter()
-                .find(|d| {
+            let exact = os_devices.iter().find(|d| {
+                let path_s = d.path.as_os_str().to_string_lossy();
+                path_s == cand.link.os_unit_key
+                    || neuron::transport::path_instance(&path_s) == cand.link.os_unit_key
+            });
+            let picked = exact.or_else(|| {
+                let mut matches = os_devices.iter().filter(|d| {
                     d.vid == cand.link.vid
                         && d.pid == cand.link.pid
                         && d.usage_page == cand.usage_page
                         && d.usage == cand.usage
-                })
-                .and_then(|d| transport::open_path(&d.path).ok())
+                });
+                let first = matches.next()?;
+                matches.next().is_none().then_some(first)
+            });
+            picked.and_then(|d| transport::open_path(&d.path).ok())
         };
         let mut out = Vec::new();
         let diff = session.reconcile(&candidates, |c, hints| {
@@ -251,11 +258,7 @@ fn run_list(live: bool) -> Result<()> {
             let desc = backend.describe();
             let hints = session.hints(key).unwrap_or(&[]);
             let primary = neuron::router::select_best_candidate_for(&candidates, &unit.active_link);
-            let schema_source = match primary {
-                Some(c) if c.report_map.is_some() => SchemaSource::RawDescriptorMap,
-                Some(c) if c.hid_meta.is_some() => SchemaSource::WindowsHidParser,
-                _ => SchemaSource::CapsOnly,
-            };
+            let schema_source = neuron::router::schema_source_for(primary);
             let feature_report_bytes = primary.map(|c| c.feature_len).filter(|&n| n > 0);
             let capabilities_state =
                 capabilities_state_for(desc.dialect, hints, &desc.capabilities, schema_source);

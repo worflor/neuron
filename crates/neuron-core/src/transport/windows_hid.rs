@@ -1179,12 +1179,17 @@ unsafe fn probe_report_map(
                     let id = b.ReportID;
                     let place_btn = |data_index: u16| -> Option<u32> {
                         let (bit, width) = span(id, &|buf, ones| {
+                            // Windows HidP_SetData rejects On = 0 with HIDP_STATUS_BUTTON_NOT_PRESSED
+                            // (0xC011000F); keep the initialized baseline buffer for the released pass.
+                            if !ones {
+                                return true;
+                            }
                             let mut d = HIDP_DATA {
                                 DataIndex: data_index,
                                 Reserved: 0,
                                 Anonymous: std::mem::zeroed(),
                             };
-                            d.Anonymous.On = u8::from(ones);
+                            d.Anonymous.On = 1;
                             let mut count = 1u32;
                             HidP_SetData(
                                 report_type,
