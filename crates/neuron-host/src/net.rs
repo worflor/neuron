@@ -1893,6 +1893,7 @@ fn orgb_client_run(
         let _ = stream.set_read_timeout(Some(Duration::from_millis(12)));
         let mut resync_needed = false;
         let mut stream_failed = false;
+        let mut batch: BTreeMap<u32, (u64, Vec<Rgb>)> = BTreeMap::new();
         while !stop.load(Ordering::Relaxed) {
             let mut failed = false;
             for _ in 0..ORGB_MAX_PACKETS_PER_TICK {
@@ -1981,7 +1982,7 @@ fn orgb_client_run(
                 }
             }
 
-            let mut batch: BTreeMap<u32, (u64, Vec<Rgb>)> = BTreeMap::new();
+            batch.clear();
             match frame_rx.recv_timeout(Duration::from_millis(12)) {
                 Ok(f) => {
                     if active.values().any(|ar| ar.dev_idx == f.dev_idx && ar.gen == f.gen) {
@@ -2002,7 +2003,8 @@ fn orgb_client_run(
                 continue;
             }
 
-            for (dev_idx, (gen, cols)) in batch {
+            for (&dev_idx, (gen, cols)) in &batch {
+                let gen = *gen;
                 if let Some(ar) = active
                     .values_mut()
                     .find(|ar| ar.dev_idx == dev_idx && ar.gen == gen)

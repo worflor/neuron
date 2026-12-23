@@ -121,6 +121,10 @@ impl Tray {
     }
 
     pub fn sync(&self, _snap: &TraySnapshot, _force: bool) {}
+    pub fn sync_if_changed<F>(&self, _force: bool, _matches: F, _build: impl FnOnce() -> TraySnapshot)
+    where
+        F: FnOnce(&TraySnapshot) -> bool,
+    {}
     pub fn install_wake(&self, _wake: impl Fn() + 'static) {}
     pub fn uninstall_wake(&self) {}
 
@@ -236,6 +240,24 @@ impl Tray {
         self.icon.set_menu(Some(Box::new(menu)));
         *self.menu_map.borrow_mut() = map;
         *self.snapshot.borrow_mut() = snap.clone();
+    }
+
+    /// Zero-allocation steady-state variant of [`sync`](Self::sync): compares borrowed live state
+    /// against the cached [`TraySnapshot`] first and allocates a new snapshot only when something
+    /// changed (or `force` is set).
+    pub fn sync_if_changed<F>(&self, force: bool, matches: F, build: impl FnOnce() -> TraySnapshot)
+    where
+        F: FnOnce(&TraySnapshot) -> bool,
+    {
+        let force = force | self.menu_clicked.replace(false);
+        if !force && matches(&self.snapshot.borrow()) {
+            return;
+        }
+        let snap = build();
+        let (menu, map) = build_menu(&snap);
+        self.icon.set_menu(Some(Box::new(menu)));
+        *self.menu_map.borrow_mut() = map;
+        *self.snapshot.borrow_mut() = snap;
     }
 
     /// Drain pending tray menu + hotkey events, mapping them to `TrayAction`s.

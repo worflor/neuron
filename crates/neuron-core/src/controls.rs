@@ -898,12 +898,27 @@ impl HoldEdges {
     /// for every control that was down — no more `release_all()`-on-any-empty over-reach.
     pub fn edges(&mut self, ev: &ControlEvent) -> Vec<InputEdge> {
         let pid = ev.pid;
-        let mut now = ev.hits.clone();
-        normalize_hits(&mut now);
         // Keyed on (identity, stream): the same device's Raw-Input and deferred-button streams
         // report independently, so diffing one against the other would read a press on the grid as
         // a release of a normal button.
-        let prev = self.down.entry(ev.bucket()).or_default();
+        let bucket = ev.bucket();
+        // Fast path: if `ev.hits` is already strictly sorted (canonical) and identical to `prev`,
+        // zero transitions occurred — return immediately with 0 heap allocations.
+        if ev.hits.windows(2).all(|w| w[0] < w[1]) {
+            if let Some(prev) = self.down.get(&bucket) {
+                if *prev == ev.hits {
+                    return Vec::new();
+                }
+            } else if ev.hits.is_empty() {
+                return Vec::new();
+            }
+        }
+        let mut now = ev.hits.clone();
+        normalize_hits(&mut now);
+        let prev = self.down.entry(bucket).or_default();
+        if *prev == now {
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(now.len().saturating_add(prev.len()));
         // down edges: in `now`, not in `prev`.
         for &(p, u) in &now {
@@ -1222,12 +1237,16 @@ impl ControlObserver {
     }
 }
 
+static CONTROL_OBSERVER_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 impl Drop for ControlObserver {
     fn drop(&mut self) {
-        CONTROL_OBSERVERS
+        let mut g = CONTROL_OBSERVERS
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|(id, _)| *id != self.id);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.retain(|(id, _)| *id != self.id);
+        CONTROL_OBSERVER_COUNT.store(g.len(), std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1236,10 +1255,11 @@ impl Drop for ControlObserver {
 pub fn observe_controls() -> ControlObserver {
     let (tx, rx) = std::sync::mpsc::channel();
     let id = CONTROL_OBSERVER_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    CONTROL_OBSERVERS
+    let mut g = CONTROL_OBSERVERS
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push((id, tx));
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.push((id, tx));
+    CONTROL_OBSERVER_COUNT.store(g.len(), std::sync::atomic::Ordering::Release);
     ControlObserver { id, rx }
 }
 
@@ -1248,16 +1268,22 @@ fn publish_control_observation(
     stream: Stream,
     hits: &[(u16, u16)],
 ) {
+    // Fast path: 0 heap allocations and 0 mutex locks on every input event when no GUI capture
+    // observer is active.
+    if CONTROL_OBSERVER_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
     let ev = ControlEvent {
         pid,
         stream,
         hits: hits.to_vec(),
         raw: Vec::new(),
     };
-    CONTROL_OBSERVERS
+    let mut g = CONTROL_OBSERVERS
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|(_, tx)| tx.send(ev.clone()).is_ok());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.retain(|(_, tx)| tx.send(ev.clone()).is_ok());
+    CONTROL_OBSERVER_COUNT.store(g.len(), std::sync::atomic::Ordering::Release);
 }
 
 /// Record one input source's full current down-set (the same snapshot shape [`HoldEdges`] diffs).
@@ -1271,33 +1297,30 @@ pub(crate) fn note_held(
     let mut set = hits.to_vec();
     normalize_hits(&mut set);
     let mut g = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pos = g.iter().position(|(s, _, _)| s == source);
     if stream == Stream::Keyboard || stream == Stream::RawInput {
-        let prior = g.iter().find(|(s, _, _)| s == source).map(|(_, prior_pid, prior_hits)| (*prior_pid, prior_hits.clone()));
+        let prior = pos.map(|i| (g[i].1, g[i].2.clone()));
         for (edge_pid, page, usage, down) in held_key_edges(prior, pid, &set) {
             crate::capture::observe_key_edge(edge_pid, page, usage, down);
         }
     }
     let mut changed = false;
-    match g.iter_mut().position(|(s, _, _)| s == source) {
+    match pos {
         Some(i) if set.is_empty() => {
             g.swap_remove(i);
             changed = true;
         }
-        _ if set.is_empty() => {}
-        pos => {
-            match pos {
-                Some(i) => {
-                    if g[i].1 != pid || g[i].2 != set {
-                        g[i].1 = pid;
-                        g[i].2 = set.clone();
-                        changed = true;
-                    }
-                }
-                None => {
-                    g.push((source.to_string(), pid, set.clone()));
-                    changed = true;
-                }
+        None if set.is_empty() => {}
+        Some(i) => {
+            if g[i].1 != pid || g[i].2 != set {
+                g[i].1 = pid;
+                g[i].2 = set.clone();
+                changed = true;
             }
+        }
+        None => {
+            g.push((source.to_string(), pid, set.clone()));
+            changed = true;
         }
     }
     drop(g);
@@ -3566,28 +3589,48 @@ mod plan_wait_tests {
 /// The device VID from a device path, as a 4-hex lowercase string ("" if absent). USB paths carry
 /// `vid_XXXX`; Bluetooth paths carry `_vid&SSSSXXXX`, a 4-hex source prefix before the id; a
 /// GameInput pad's path is `gameinput#VVVV:PPPP#…`.
+/// Find the byte index right after the first ASCII case-insensitive occurrence of `tag` in `path`.
+#[inline]
+fn after_ascii_tag<'a>(path: &'a str, tag: &[u8]) -> Option<&'a str> {
+    let bytes = path.as_bytes();
+    if bytes.len() < tag.len() {
+        return None;
+    }
+    bytes
+        .windows(tag.len())
+        .position(|w| w.eq_ignore_ascii_case(tag))
+        .and_then(|i| path.get(i + tag.len()..))
+}
+
+/// Take up to `count` chars after skipping `skip` chars from `s`, ASCII-lowercased into a fresh String.
+#[inline]
+fn lower_take(s: &str, skip: usize, count: usize) -> String {
+    let mut out = String::with_capacity(count);
+    for c in s.chars().skip(skip).take(count) {
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
 pub fn vid_from_path(path: &str) -> String {
-    let p = path.to_lowercase();
-    if let Some(ids) = p.strip_prefix("gameinput#") {
-        return ids.chars().take(4).collect();
+    if let Some(ids) = path.get(..10).filter(|p| p.eq_ignore_ascii_case("gameinput#")).and_then(|_| path.get(10..)) {
+        return lower_take(ids, 0, 4);
     }
-    if let Some(s) = p.split("vid_").nth(1) {
-        return s.chars().take(4).collect();
+    if let Some(s) = after_ascii_tag(path, b"vid_") {
+        return lower_take(s, 0, 4);
     }
-    p.split("vid&").nth(1).map(|s| s.chars().skip(4).take(4).collect()).unwrap_or_default()
+    after_ascii_tag(path, b"vid&").map(|s| lower_take(s, 4, 4)).unwrap_or_default()
 }
 
 /// The device PID (`pid_XXXX`, or Bluetooth's `pid&XXXX`) from a Raw-Input device path, as a
 /// 4-hex lowercase string ("" if absent) — the same key the capture + dispatch tag triggers with.
 pub fn pid_from_path(path: &str) -> String {
-    let p = path.to_lowercase();
-    if let Some(ids) = p.strip_prefix("gameinput#") {
-        return ids.chars().skip(5).take(4).collect();
+    if let Some(ids) = path.get(..10).filter(|p| p.eq_ignore_ascii_case("gameinput#")).and_then(|_| path.get(10..)) {
+        return lower_take(ids, 5, 4);
     }
-    p.split("pid_")
-        .nth(1)
-        .or_else(|| p.split("pid&").nth(1))
-        .map(|s| s.chars().take(4).collect::<String>())
+    after_ascii_tag(path, b"pid_")
+        .or_else(|| after_ascii_tag(path, b"pid&"))
+        .map(|s| lower_take(s, 0, 4))
         .unwrap_or_default()
 }
 

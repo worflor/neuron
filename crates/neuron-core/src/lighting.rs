@@ -537,7 +537,8 @@ impl LightingDef {
         // data_size of 0x46 regardless of the painted span — short rows still ship 0x46 or
         // the firmware ACKs and ignores the frame. MATRIX (extended 0x0F/0x03) keeps the
         // length-derived data_size (Naga byte-identical).
-        let mut args = cf.args.clone();
+        let mut args = Vec::with_capacity(cf.args.len() + 3 + span.len() * 3);
+        args.extend_from_slice(&cf.args);
         args.push(row as u8);
         args.push(0);
         args.push((span.len() - 1) as u8);
@@ -1693,7 +1694,7 @@ impl<'a> Lights<'a> {
         let mut next = run_start; // deadline-pacing anchor (separate from the wall-clock phase).
         while !stop() && run_start.elapsed().as_secs_f64() < secs as f64 {
             let fps = fps().clamp(1, MAX_STREAM_FPS);
-            let dt = Duration::from_millis(1000 / u64::from(fps));
+            let dt = Duration::from_secs(1) / u32::from(fps);
             let frame = produce(crate::pattern::render_elapsed_time(), fps)?;
             anyhow::ensure!(frame.len() == usize::from(self.def.rows) * cols, "producer frame shape mismatch");
             if stop() { break; }
@@ -1772,7 +1773,7 @@ impl<'a> Lights<'a> {
         let mut next = run_start;
         while !stop() && run_start.elapsed().as_secs_f64() < secs as f64 {
             let fps = fps().clamp(1, MAX_STREAM_FPS);
-            let dt = Duration::from_millis(1000 / u64::from(fps));
+            let dt = Duration::from_secs(1) / u32::from(fps);
             let frame = produce(crate::pattern::render_elapsed_time(), fps)?;
             anyhow::ensure!(frame.len() == self.def.led_count(), "producer frame shape mismatch");
             if stop() {

@@ -669,12 +669,18 @@ pub struct Arbiter {
     surfaces: HashMap<String, Surface>,
     pub(crate) next_layer: u64,
     next_seq: u64,
+    resolve_order: Vec<usize>,
 }
 
 impl Arbiter {
     #[must_use]
     pub fn new() -> Self {
-        Arbiter { surfaces: HashMap::new(), next_layer: 1, next_seq: 1 }
+        Arbiter {
+            surfaces: HashMap::new(),
+            next_layer: 1,
+            next_seq: 1,
+            resolve_order: Vec::new(),
+        }
     }
 
     /// Idempotent: re-declaring an existing surface updates its LED count and
@@ -869,17 +875,21 @@ impl Arbiter {
     /// is single-owner (actor), so this costs nothing.
     pub fn resolve(&mut self, surface: &str, now: Instant) -> Option<Vec<Option<Rgb>>> {
         let s = self.surfaces.get_mut(surface)?;
-        let mut order: Vec<usize> = (0..s.layers.len())
-            .filter(|&i| s.layers[i].lease.alive(now))
-            .collect();
+        self.resolve_order.clear();
+        for (i, layer) in s.layers.iter().enumerate() {
+            if layer.lease.alive(now) {
+                self.resolve_order.push(i);
+            }
+        }
         // BOTTOM-UP (ascending priority, seq): each layer composites OVER the ones
         // beneath. For opaque layers this is identical to the old topmost-wins fill
         // (the highest overwrites); for a layer with `alpha < 1` it CROSSFADES over
         // the accumulated lower result — the game-fade path. Each Live layer renders
         // exactly once per resolve.
-        order.sort_by_key(|&i| (s.layers[i].priority, s.layers[i].seq));
+        self.resolve_order
+            .sort_unstable_by_key(|&i| (s.layers[i].priority, s.layers[i].seq));
         let mut frame: Vec<Option<Rgb>> = vec![None; s.leds];
-        for idx in order {
+        for &idx in &self.resolve_order {
             let rendered; // keeps a Live render alive for the cell loop below
             let (cells, alpha, mode, clear_uncovered) =
                 match &mut s.layers[idx].content {
@@ -909,8 +919,9 @@ impl Arbiter {
                 }
                 continue;
             }
-            for (i, cell) in frame.iter_mut().enumerate() {
-                let Some(over) = cells.get(i).copied().flatten() else {
+            let n = frame.len().min(cells.len());
+            for (cell, over_opt) in frame[..n].iter_mut().zip(&cells[..n]) {
+                let Some(over) = *over_opt else {
                     continue; // None cell = transparent, lower layer keeps showing
                 };
                 // Combine the layer's colour with what's beneath (black if nothing yet)

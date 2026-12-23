@@ -1031,30 +1031,91 @@ fn main() {
                 }
 
                 // Tray sync: rebuild the menu only when the truth it renders changed (or after a menu
-                // click, repairing muda's client-side check auto-toggle). Idle cost: one Vec compare.
+                // click, repairing muda's client-side check auto-toggle). Idle cost: 0 heap allocations.
                 if tray_due {
-                    let snap = {
-                        let s = shared.borrow();
-                        let device = st.get_selected_device_name().to_string();
-                        TraySnapshot {
-                            profiles: s.rt.profiles.iter().map(|p| p.name.clone()).collect(),
-                            effects: effect_names(&st),
-                            active: s.rt.active_profile.clone(),
-                            effect: usize::try_from(st.get_applied_effect()).ok(),
-                            paused: neuron::writes::writes_paused(),
-                            armed: neuron::action::input_armed(),
-                            hyper: st.get_hypershift_on(),
-                            light: st.get_sel_can_light().then(|| (device.clone(), st.get_brightness().round() as i32)),
-                            dpi: st.get_sel_can_dpi().then(|| {
-                                use slint::Model;
-                                (device.clone(), st.get_dpi().round() as i32, st.get_dpi_stage_nums().iter().collect())
-                            }),
-                            update: Some(st.get_update_phase().to_string())
-                                .filter(|p| !p.is_empty())
-                                .map(|p| (p, st.get_update_version().to_string(), (st.get_update_progress().clamp(0.0, 1.0) * 10.0).floor() as u8)),
-                        }
-                    };
-                    poll_tray.sync(&snap, acted);
+                    let s = shared.borrow();
+                    let device = st.get_selected_device_name();
+                    let device_str = device.as_str();
+                    let effect_idx = usize::try_from(st.get_applied_effect()).ok();
+                    let paused = neuron::writes::writes_paused();
+                    let armed = neuron::action::input_armed();
+                    let hyper = st.get_hypershift_on();
+                    let can_light = st.get_sel_can_light();
+                    let brightness = st.get_brightness().round() as i32;
+                    let can_dpi = st.get_sel_can_dpi();
+                    let dpi_val = st.get_dpi().round() as i32;
+                    let dpi_stages = st.get_dpi_stage_nums();
+                    let effects_model = st.get_effects();
+                    let upd_phase = st.get_update_phase();
+                    let upd_ver = st.get_update_version();
+                    let upd_step = (st.get_update_progress().clamp(0.0, 1.0) * 10.0).floor() as u8;
+                    poll_tray.sync_if_changed(
+                        acted,
+                        |cur| {
+                            use slint::Model;
+                            if cur.active != s.rt.active_profile
+                                || cur.effect != effect_idx
+                                || cur.paused != paused
+                                || cur.armed != armed
+                                || cur.hyper != hyper
+                                || cur.profiles.len() != s.rt.profiles.len()
+                                || !cur.profiles.iter().zip(&s.rt.profiles).all(|(a, b)| a == &b.name)
+                                || cur.effects.len() != effects_model.row_count()
+                                || !effects_model.iter().enumerate().all(|(i, e)| {
+                                    cur.effects.get(i).is_some_and(|n| n.as_str() == e.name.as_str())
+                                })
+                            {
+                                return false;
+                            }
+                            let light_ok = match (&cur.light, can_light) {
+                                (None, false) => true,
+                                (Some((d, b)), true) => d.as_str() == device_str && *b == brightness,
+                                _ => false,
+                            };
+                            if !light_ok {
+                                return false;
+                            }
+                            let dpi_ok = match (&cur.dpi, can_dpi) {
+                                (None, false) => true,
+                                (Some((d, v, stgs)), true) => {
+                                    d.as_str() == device_str
+                                        && *v == dpi_val
+                                        && stgs.len() == dpi_stages.row_count()
+                                        && dpi_stages.iter().zip(stgs).all(|(a, b)| a == *b)
+                                }
+                                _ => false,
+                            };
+                            if !dpi_ok {
+                                return false;
+                            }
+                            match (&cur.update, upd_phase.is_empty()) {
+                                (None, true) => true,
+                                (Some((p, v, step)), false) => {
+                                    p.as_str() == upd_phase.as_str()
+                                        && v.as_str() == upd_ver.as_str()
+                                        && *step == upd_step
+                                }
+                                _ => false,
+                            }
+                        },
+                        || {
+                            use slint::Model;
+                            TraySnapshot {
+                                profiles: s.rt.profiles.iter().map(|p| p.name.clone()).collect(),
+                                effects: effect_names(&st),
+                                active: s.rt.active_profile.clone(),
+                                effect: effect_idx,
+                                paused,
+                                armed,
+                                hyper,
+                                light: can_light.then(|| (device_str.to_string(), brightness)),
+                                dpi: can_dpi.then(|| (device_str.to_string(), dpi_val, dpi_stages.iter().collect())),
+                                update: (!upd_phase.is_empty()).then(|| {
+                                    (upd_phase.to_string(), upd_ver.to_string(), upd_step)
+                                }),
+                            }
+                        },
+                    );
                 }
             });
             if std::panic::catch_unwind(tick).is_err() {

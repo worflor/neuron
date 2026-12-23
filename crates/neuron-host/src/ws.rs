@@ -40,6 +40,7 @@ pub struct WsStream {
     /// Bytes of a message whose fragments are still arriving (see [`WsStream::poll`]). Empty
     /// between messages; a control frame may legally arrive mid-message and leaves it untouched.
     partial: Vec<u8>,
+    last_read_timeout: Option<Duration>,
 }
 
 impl WsStream {
@@ -117,6 +118,7 @@ impl WsStream {
             sock,
             mask_seed: seed,
             partial: Vec::new(),
+            last_read_timeout: Some(Duration::from_millis(750)),
         })
     }
 
@@ -149,7 +151,10 @@ impl WsStream {
                 }
                 None => idle,
             };
-            self.sock.set_read_timeout(Some(wait))?;
+            if self.last_read_timeout != Some(wait) {
+                self.sock.set_read_timeout(Some(wait))?;
+                self.last_read_timeout = Some(wait);
+            }
             let mut b0 = [0u8; 1];
             match self.sock.read(&mut b0) {
                 Ok(0) => return Ok(WsIn::Closed),
@@ -277,7 +282,10 @@ impl WsStream {
                 self.partial.clear();
                 return Err(io::Error::new(ErrorKind::TimedOut, "incomplete websocket frame"));
             }
-            self.sock.set_read_timeout(Some(rem))?;
+            if self.last_read_timeout != Some(rem) {
+                self.sock.set_read_timeout(Some(rem))?;
+                self.last_read_timeout = Some(rem);
+            }
             match self.sock.read(buf) {
                 Ok(0) => return Err(io::Error::new(ErrorKind::UnexpectedEof, "eof mid-frame")),
                 Ok(n) => buf = &mut buf[n..],
@@ -455,11 +463,9 @@ mod tests {
         let client = StdTcpStream::connect(addr).expect("connect");
         let (server, _) = listener.accept().expect("accept");
         (
-            WsStream {
-                sock: client,
+            WsStream { sock: client,
                 mask_seed: 0x1234_5678,
-                partial: Vec::new(),
-            },
+                partial: Vec::new(), last_read_timeout: None },
             server,
         )
     }
