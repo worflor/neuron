@@ -536,10 +536,17 @@ fn warm_ink_triads(colors: Vec<u32>) {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn ink_triad(base: u32) -> InkTriad {
     let key = base & 0x00FF_FFFF;
+    let live_taste = crate::glue::colorsense::taste_generation() & 0xFFFF_FFFF;
     let should_warm = {
         let mut guard = triad_cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.context_gen != 0 && (guard.context_gen & 0xFFFF_FFFF) != live_taste {
+            guard.entries.clear();
+            guard.order.clear();
+            guard.in_flight.clear();
+            guard.context_gen = (guard.context_gen & !0xFFFF_FFFF) | live_taste;
+        }
         if let Some(&hit) = guard.entries.get(&key) {
             return hit;
         }
@@ -1438,7 +1445,15 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
                 // WHEEL — the redo gesture re-cast as direct comms (resolves by release direction).
                 if held && !moved && taps == 0 && state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).laser {
                     taps = 0;
-                    state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).veiled = false;
+                    let (was_veiled, color) = {
+                        let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let was_veiled = st.veiled;
+                        st.veiled = false;
+                        (was_veiled, st.pen.color)
+                    };
+                    if was_veiled {
+                        let _ = tx.send(Cmd::Visible(true));
+                    }
                     ping_wheel(
                         weak,
                         tx,
@@ -1446,7 +1461,7 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
                         press_release_seq,
                         &done,
                         start,
-                        state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pen.color,
+                        color,
                     );
                     break;
                 }
@@ -3245,8 +3260,17 @@ mod imp {
                                 }
                                 render_stroke(&mut epx, &mut ed, &mut es, &shifted);
                             }
-                            let res = neuron::screenshot::capture_visible_rect(rect).and_then(
-                                |(clipped, mut pixels)| {
+                            let res = if !neuron::action::input_armed() {
+                                Err("disarmed")
+                            } else {
+                                if shown {
+                                    ShowWindow(hwnd, SW_HIDE);
+                                }
+                                let captured = neuron::screenshot::capture_visible_rect(rect);
+                                if shown {
+                                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                                }
+                                captured.and_then(|(clipped, mut pixels)| {
                                     super::overlay_premultiplied_bgra(
                                         &mut pixels,
                                         &export_buf,
@@ -3256,8 +3280,8 @@ mod imp {
                                         clipped.top.saturating_sub(vy.saturating_add(y0)),
                                     );
                                     neuron::screenshot::copy_pixels_to_clipboard(&pixels)
-                                },
-                            );
+                                })
+                            };
                             let _ = reply.send(res);
                         }
                         Cmd::DropLive => {
@@ -3282,9 +3306,7 @@ mod imp {
                                     (crossed_set(&strokes, &local, &selected), 0xFF453A)
                                 }
                                 Command::Tidy => {
-                                    let mut t = crossed_set(&strokes, &local, &[]);
-                                    t.retain(|i| !selected.contains(i)); // tidy ignores selection extension
-                                    (t, 0x4AF2B0)
+                                    (crossed_set(&strokes, &local, &[]), 0x4AF2B0)
                                 }
                                 Command::Lasso => (lasso_set(&strokes, &local), 0xFFFFFF),
                                 Command::None => (Vec::new(), 0),
@@ -3584,6 +3606,7 @@ mod imp {
                                     live_bbox = None;
                                     pings.clear();
                                     laser.clear();
+                                    ping_wheel = None;
                                     clean_valid = false;
                                     shown = false;
                                     full = true;
@@ -3779,7 +3802,24 @@ mod imp {
                             std::ptr::copy_nonoverlapping(clean.as_ptr(), px, count);
                         } else {
                             std::ptr::write_bytes(px, 0, count);
-                            for s in &strokes {
+                            for (i, s) in strokes.iter().enumerate() {
+                                if selected.contains(&i) {
+                                    stamp_crt_fringe(pixbuf!(px), s);
+                                }
+                                if marked.contains(&i) {
+                                    let mut prev: Option<(f32, f32)> = None;
+                                    for &p in &s.pts {
+                                        stamp_segment(
+                                            pixbuf!(px),
+                                            prev.unwrap_or(p),
+                                            p,
+                                            mark_color,
+                                            s.width + 5.0,
+                                            A_GLOW + 2,
+                                        );
+                                        prev = Some(p);
+                                    }
+                                }
                                 render_stroke(
                                     pixbuf!(px),
                                     fieldbuf!(dmin.as_mut_ptr()),
@@ -7339,7 +7379,14 @@ mod wb_state_tests {
         // Extreme i32 coordinates must never overflow or panic in classify_command.
         let extreme = [(0, 0), (50_000, 0), (50_000, 10), (0, 10), (0, 0), (1, 0)];
         let _ = classify_command(&extreme);
-        let max_span = [(i32::MIN, i32::MIN), (i32::MAX, i32::MAX), (0, 0), (i32::MIN, i32::MAX)];
+        let max_span = [
+            (i32::MIN, i32::MIN),
+            (i32::MAX, i32::MAX),
+            (0, 0),
+            (i32::MIN, i32::MAX),
+            (i32::MAX, i32::MIN),
+            (i32::MIN, i32::MIN),
+        ];
         let _ = classify_command(&max_span);
     }
 
