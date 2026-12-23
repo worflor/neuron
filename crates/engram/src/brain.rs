@@ -489,17 +489,24 @@ impl Brain {
         let (nearest, dist) = self.nearest_well(obs_centroid);
 
         // Only established wells (>= MIN_WELL_BLOCKS) set the gap threshold
+        let p = self.pairs;
+        if p == 0 {
+            return (nearest, false);
+        }
         self.ensure_centroid_cache();
-        let established: Vec<(&String, &Vec<Complex64>)> = self
+        let established: Vec<&[Complex64]> = self
             .centroid_cache
             .as_ref()
             .into_iter()
             .flat_map(|m| m.iter())
-            .filter(|(name, _)| {
-                self.wells
-                    .get(*name)
-                    .is_some_and(|w| w.count >= MIN_WELL_BLOCKS)
+            .filter(|(name, c)| {
+                c.len() == p
+                    && self
+                        .wells
+                        .get(*name)
+                        .is_some_and(|w| w.count >= MIN_WELL_BLOCKS)
             })
+            .map(|(_, c)| c.as_slice())
             .collect();
 
         if established.len() < 2 {
@@ -507,27 +514,12 @@ impl Brain {
         }
 
         // Median nearest-neighbor gap among established wells (symmetric upper-triangle scan)
-        let p = self.pairs;
-        if p == 0 {
-            return (nearest, false);
-        }
-        let established: Vec<_> = established
-            .into_iter()
-            .filter(|(_, c)| c.len() == p)
-            .collect();
-        if established.len() < 2 {
-            return (nearest, false);
-        }
         let mut min_sq = vec![f64::MAX; established.len()];
         for i in 0..established.len() {
-            let ci = established[i].1;
+            let ci = established[i];
             for j in (i + 1)..established.len() {
-                let cj = established[j].1;
-                let mut sq = 0.0;
-                for k in 0..p {
-                    let d = ci[k] - cj[k];
-                    sq += d.norm_sqr();
-                }
+                let cj = established[j];
+                let sq: f64 = ci.iter().zip(cj).map(|(&a, &b)| (a - b).norm_sqr()).sum();
                 if sq < min_sq[i] {
                     min_sq[i] = sq;
                 }

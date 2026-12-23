@@ -3123,6 +3123,7 @@ impl Flow {
                 (sx2[x], cx2[x]) = (nx * 0.7).sin_cos();
                 b1_x[x] = (nx * 1.1 - t4_tau).sin() * 0.6;
             }
+            let (sx1, cx1, sx2, cx2, b1_x) = (&sx1[..c], &cx1[..c], &sx2[..c], &cx2[..c], &b1_x[..c]);
             for y in 0..r {
                 let ny = if r > 1 { y as f32 * inv_r } else { 0.5 };
                 let (sy1, cy1) = (ny * 0.6 + t1_tau).sin_cos();
@@ -4912,13 +4913,13 @@ impl Compositor {
             if layer.region.is_empty() {
                 if layer.duck {
                     crate::effects::duck_weights(px, |_| true, rows as usize, cols as usize, &mut scratch.duck);
-                    for i in 0..n {
-                        let under = crate::effects::duck_px(out[i], scratch.duck[i], layer.opacity);
-                        out[i] = crate::effects::blend_px_opacity(under, px[i], layer.blend, layer.opacity);
+                    for ((dst, &src), &duck) in out.iter_mut().zip(px).zip(&scratch.duck) {
+                        let under = crate::effects::duck_px(*dst, duck, layer.opacity);
+                        *dst = crate::effects::blend_px_opacity(under, src, layer.blend, layer.opacity);
                     }
                 } else {
-                    for i in 0..n {
-                        out[i] = crate::effects::blend_px_opacity(out[i], px[i], layer.blend, layer.opacity);
+                    for (dst, &src) in out.iter_mut().zip(px) {
+                        *dst = crate::effects::blend_px_opacity(*dst, src, layer.blend, layer.opacity);
                     }
                 }
             } else {

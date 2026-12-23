@@ -136,14 +136,17 @@ impl Linear {
             let base = panel_idx * PANEL;
             let count = PANEL.min(out - base);
             let mut acc = [0.0f64; PANEL];
-            for (i, &xi) in x.iter().enumerate() {
-                let w = &panel[i * PANEL..(i + 1) * PANEL];
-                for lane in 0..PANEL {
-                    acc[lane] += w[lane] * xi;
+            for (&xi, w) in x.iter().zip(panel.chunks_exact(PANEL)) {
+                for (v, &wk) in acc.iter_mut().zip(w) {
+                    *v += wk * xi;
                 }
             }
-            for lane in 0..count {
-                y[base + lane] = self.bias[base + lane] + acc[lane];
+            for ((dst, &b), &a) in y[base..base + count]
+                .iter_mut()
+                .zip(&self.bias[base..base + count])
+                .zip(&acc)
+            {
+                *dst = b + a;
             }
         }
         y
@@ -153,14 +156,19 @@ impl Linear {
     /// `[rows * out]` into `ys` with fused bias addition and zero per-row heap allocations.
     fn apply_all_flat(&self, xs: &[f64], rows: usize, ys: &mut Vec<f64>) {
         let out = self.bias.len();
-        ys.resize(rows * out, 0.0);
+        let Some(total) = rows.checked_mul(out) else {
+            ys.clear();
+            return;
+        };
+        ys.resize(total, 0.0);
         if rows == 0 || out == 0 {
             return;
         }
-        debug_assert!(self.inputs == 0 || xs.len() == rows * self.inputs, "flat rows of another width");
-        if self.inputs == 0 || xs.len() != rows * self.inputs {
+        let expected_xs = rows.checked_mul(self.inputs);
+        debug_assert!(self.inputs == 0 || expected_xs == Some(xs.len()), "flat rows of another width");
+        if self.inputs == 0 || expected_xs != Some(xs.len()) {
             let in_w = xs.len() / rows;
-            if in_w == 0 || self.weight.len() < out * in_w {
+            if in_w == 0 || out.checked_mul(in_w).is_none_or(|n| self.weight.len() < n) {
                 ys.fill(0.0);
                 return;
             }
@@ -221,8 +229,8 @@ fn product_flat_portable(
                     *v += a * w;
                 }
             }
-            for lane in 0..width {
-                y[lane] = acc[lane] + bias[at + lane];
+            for ((dst, &a), &b) in y.iter_mut().zip(&acc).zip(&bias[at..at + width]) {
+                *dst = a + b;
             }
         }
     }
@@ -266,8 +274,12 @@ unsafe fn product_flat_avx2(
             _mm256_storeu_pd(lanes.as_mut_ptr().add(4), hi);
         }
         let width = PANEL.min(out - at);
-        for lane in 0..width {
-            y_row[at + lane] = lanes[lane] + bias[at + lane];
+        for ((dst, &a), &b) in y_row[at..at + width]
+            .iter_mut()
+            .zip(&lanes)
+            .zip(&bias[at..at + width])
+        {
+            *dst = a + b;
         }
     };
     let x_base = xs.as_ptr();
@@ -1003,11 +1015,10 @@ impl Learned {
                 for head in 0..biased_heads {
                     let (q, kk, v) = (head * part, width + head * part, 2 * width + head * part);
                     let query = &qkv_i[q..q + part];
-                    let bias_head = b * self.heads + head;
-                    for (j, w) in weight.iter_mut().enumerate() {
-                        let other = &qkv[j * qkv_w..(j + 1) * qkv_w];
+                    let bias_row_base = i * n * bias_stride + b * self.heads + head;
+                    for (j, (other, w)) in qkv.chunks_exact(qkv_w).zip(&mut weight).enumerate() {
                         *w = dot(query, &other[kk..kk + part]) / root
-                            + bias[(i * n + j) * bias_stride + bias_head];
+                            + bias[bias_row_base + j * bias_stride];
                     }
                     let top = weight.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                     for w in &mut weight {
@@ -1015,10 +1026,9 @@ impl Learned {
                     }
                     let total: f64 = weight.iter().sum();
                     let out = &mut mixed_i[head * part..(head + 1) * part];
-                    for (j, &w) in weight.iter().enumerate() {
+                    for (other, &w) in qkv.chunks_exact(qkv_w).zip(&weight) {
                         let w = w / total;
-                        let other_v = &qkv[j * qkv_w + v..j * qkv_w + v + part];
-                        for (m, &vv) in out.iter_mut().zip(other_v) {
+                        for (m, &vv) in out.iter_mut().zip(&other[v..v + part]) {
                             *m += w * vv;
                         }
                     }
@@ -1026,8 +1036,7 @@ impl Learned {
                 for head in biased_heads..self.heads {
                     let (q, kk, v) = (head * part, width + head * part, 2 * width + head * part);
                     let query = &qkv_i[q..q + part];
-                    for (j, w) in weight.iter_mut().enumerate() {
-                        let other = &qkv[j * qkv_w..(j + 1) * qkv_w];
+                    for (other, w) in qkv.chunks_exact(qkv_w).zip(&mut weight) {
                         *w = dot(query, &other[kk..kk + part]) / root;
                     }
                     let top = weight.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -1036,10 +1045,9 @@ impl Learned {
                     }
                     let total: f64 = weight.iter().sum();
                     let out = &mut mixed_i[head * part..(head + 1) * part];
-                    for (j, &w) in weight.iter().enumerate() {
+                    for (other, &w) in qkv.chunks_exact(qkv_w).zip(&weight) {
                         let w = w / total;
-                        let other_v = &qkv[j * qkv_w + v..j * qkv_w + v + part];
-                        for (m, &vv) in out.iter_mut().zip(other_v) {
+                        for (m, &vv) in out.iter_mut().zip(&other[v..v + part]) {
                             *m += w * vv;
                         }
                     }

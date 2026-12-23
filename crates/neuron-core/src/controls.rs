@@ -1294,35 +1294,50 @@ pub(crate) fn note_held(
     stream: Stream,
     hits: &[(u16, u16)],
 ) {
-    let mut set = hits.to_vec();
-    normalize_hits(&mut set);
+    let set = if hits.is_empty() {
+        Vec::new()
+    } else {
+        let mut v = hits.to_vec();
+        normalize_hits(&mut v);
+        v
+    };
+    let need_obs = CONTROL_OBSERVER_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0;
     let mut g = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let pos = g.iter().position(|(s, _, _)| s == source);
     if stream == Stream::Keyboard || stream == Stream::RawInput {
-        let prior = pos.map(|i| (g[i].1, g[i].2.clone()));
+        let prior = pos.map(|i| (g[i].1, g[i].2.as_slice()));
         for (edge_pid, page, usage, down) in held_key_edges(prior, pid, &set) {
             crate::capture::observe_key_edge(edge_pid, page, usage, down);
         }
     }
     let mut changed = false;
-    match pos {
+    let obs_set = match pos {
         Some(i) if set.is_empty() => {
             g.swap_remove(i);
             changed = true;
+            if need_obs { Some(set) } else { None }
         }
-        None if set.is_empty() => {}
+        None if set.is_empty() => if need_obs { Some(set) } else { None },
         Some(i) => {
             if g[i].1 != pid || g[i].2 != set {
                 g[i].1 = pid;
-                g[i].2 = set.clone();
+                let out = if need_obs { Some(set.clone()) } else { None };
+                g[i].2 = set;
                 changed = true;
+                out
+            } else if need_obs {
+                Some(set)
+            } else {
+                None
             }
         }
         None => {
-            g.push((source.to_string(), pid, set.clone()));
+            let out = if need_obs { Some(set.clone()) } else { None };
+            g.push((source.to_string(), pid, set));
             changed = true;
+            out
         }
-    }
+    };
     drop(g);
     // Publish the new held snapshot before waking capture workers. The event is an auto-reset
     // notification, so waking first could let a worker consume it, read the old state, and sleep
@@ -1330,20 +1345,22 @@ pub(crate) fn note_held(
     if changed {
         crate::capture::note_key_transition();
     }
-    publish_control_observation(pid, stream, &set);
+    if let Some(obs) = obs_set {
+        publish_control_observation(pid, stream, &obs);
+    }
 }
 
-type HeldObservationPrior = Option<(Option<crate::registry::CanonicalPid>, Vec<(u16, u16)>)>;
+type HeldObservationPrior<'a> = Option<(Option<crate::registry::CanonicalPid>, &'a [(u16, u16)])>;
 type HeldObservationEdge = (Option<crate::registry::CanonicalPid>, u16, u16, bool);
 
 fn held_key_edges(
-    prior: HeldObservationPrior,
+    prior: HeldObservationPrior<'_>,
     pid: Option<crate::registry::CanonicalPid>,
     hits: &[(u16, u16)],
 ) -> Vec<HeldObservationEdge> {
-    let old_pid = prior.as_ref().and_then(|(old_pid, _)| *old_pid);
+    let old_pid = prior.and_then(|(old_pid, _)| old_pid);
     let same_device = old_pid == pid;
-    let old = prior.as_ref().map_or_else(Vec::new, |(_, previous)| {
+    let old = prior.map_or_else(Vec::new, |(_, previous)| {
         if same_device { previous.iter().copied().filter(|(page, _)| *page == 0x07).collect() } else { Vec::new() }
     });
     let new: Vec<_> = hits.iter().copied().filter(|(page, _)| *page == 0x07).collect();
@@ -1371,9 +1388,9 @@ mod held_observation_tests {
         let pid_b = Some(crate::registry::CanonicalPid::of(0x7A72));
         let first = held_key_edges(None, pid_a, &[(0x07, 0x04), (0x09, 1)]);
         assert_eq!(first, [(pid_a, 0x07, 0x04, true)]);
-        assert!(held_key_edges(Some((pid_a, vec![(0x07, 0x04)])), pid_a, &[(0x07, 0x04)]).is_empty());
-        assert_eq!(held_key_edges(Some((pid_a, vec![(0x07, 0x04)])), pid_a, &[]), [(pid_a, 0x07, 0x04, false)]);
-        assert_eq!(held_key_edges(Some((pid_a, vec![(0x07, 0x04)])), pid_b, &[(0x07, 0x05)]), [(pid_a, 0x07, 0x04, false), (pid_b, 0x07, 0x05, true)]);
+        assert!(held_key_edges(Some((pid_a, &[(0x07, 0x04)])), pid_a, &[(0x07, 0x04)]).is_empty());
+        assert_eq!(held_key_edges(Some((pid_a, &[(0x07, 0x04)])), pid_a, &[]), [(pid_a, 0x07, 0x04, false)]);
+        assert_eq!(held_key_edges(Some((pid_a, &[(0x07, 0x04)])), pid_b, &[(0x07, 0x05)]), [(pid_a, 0x07, 0x04, false), (pid_b, 0x07, 0x05, true)]);
     }
 }
 
@@ -4274,15 +4291,20 @@ pub(crate) mod win {
                                             hits.extend(dev.observe(&pad.values(), now));
                                             crate::analog::publish_sticks(&path, dev.sticks());
                                         } else {
-                                            let pp = hid_preparsed
-                                                .entry(hdev)
-                                                .or_insert_with(|| preparsed_data(hdev));
-                                            if pp.is_empty() {
-                                                let retry = preparsed_data(hdev);
-                                                if !retry.is_empty() {
-                                                    *pp = retry;
+                                            let pp = match hid_preparsed.entry(hdev) {
+                                                std::collections::hash_map::Entry::Occupied(mut e) => {
+                                                    if e.get().is_empty() {
+                                                        let retry = preparsed_data(hdev);
+                                                        if !retry.is_empty() {
+                                                            *e.get_mut() = retry;
+                                                        }
+                                                    }
+                                                    e.into_mut()
                                                 }
-                                            }
+                                                std::collections::hash_map::Entry::Vacant(e) => {
+                                                    e.insert(preparsed_data(hdev))
+                                                }
+                                            };
                                             // The HidP usage walk across every probed page — the
                                             // only real CPU on the pump's receive path.
                                             let _t = crate::latency::start(&crate::latency::RAW_DECODE);

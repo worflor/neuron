@@ -781,14 +781,19 @@ pub fn fit_cells(class: DeviceClass, cells: &[Rgb], leds: usize) -> Vec<Rgb> {
 
 /// Byte offset of the newest complete record (`head - 1`), or `None` if the section is too
 /// short to hold the ring.
+#[inline]
+fn ring_record_offset(head_le: u32, stride: usize) -> usize {
+    let head = head_le as usize % RING_DEPTH;
+    RECORD0 + ((head + RING_DEPTH - 1) % RING_DEPTH) * stride
+}
+
 #[must_use]
 pub fn newest_record(section: &[u8], class: DeviceClass) -> Option<usize> {
     let stride = class.layout().stride;
     if section.len() < RECORD0 + RING_DEPTH * stride {
         return None;
     }
-    let head = u32_at(section, 0)? as usize % RING_DEPTH;
-    Some(RECORD0 + ((head + RING_DEPTH - 1) % RING_DEPTH) * stride)
+    Some(ring_record_offset(u32_at(section, 0)?, stride))
 }
 
 /// Decode the newest frame a section holds for `class`. `None` when the section is empty,
@@ -913,7 +918,7 @@ pub fn sections() -> Vec<(&'static str, usize)> {
 #[cfg(all(windows, feature = "bridge"))]
 #[allow(unsafe_code)]
 pub mod server {
-    use super::{u32_at, u64_at, SECURITY_SDDL, OBJECTS, Origin, Kind, APP_REGISTRY, device_section, decode_device_record, fit_cells, RECORD0, RING_DEPTH, DeviceClass, DeviceFrame, Effect, AppEntry, parse_app_registry, SessionTable, SESSION_TABLE, parse_session_table, rz_mutex_name, APP_REGISTRY_RECORD0, client_objects};
+    use super::{u32_at, u64_at, SECURITY_SDDL, OBJECTS, Origin, Kind, APP_REGISTRY, device_section, decode_device_record, fit_cells, ring_record_offset, RECORD0, RING_DEPTH, DeviceClass, DeviceFrame, Effect, AppEntry, parse_app_registry, SessionTable, SESSION_TABLE, parse_session_table, rz_mutex_name, APP_REGISTRY_RECORD0, client_objects};
     use std::io;
     use windows_sys::Win32::Foundation::{
         CloseHandle, LocalFree, HANDLE, INVALID_HANDLE_VALUE,
@@ -1290,8 +1295,7 @@ pub mod server {
             // 32-bit volatile load avoids a torn `head` on concurrent ring wrap without forming
             // any Rust reference into shared memory.
             let head_raw = unsafe { std::ptr::read_volatile(s.view.cast::<u32>()) };
-            let head = u32::from_le(head_raw) as usize % RING_DEPTH;
-            let off = RECORD0 + ((head + RING_DEPTH - 1) % RING_DEPTH) * l.stride;
+            let off = ring_record_offset(u32::from_le(head_raw), l.stride);
             let mut rec = vec![0u8; l.stride];
             // SAFETY: `off + l.stride <= RECORD0 + RING_DEPTH * l.stride <= s.size`.
             unsafe {
@@ -1700,10 +1704,10 @@ pub mod server {
     ) {
         let mut activated: Option<u32> = None; // the PID we've activated
         let mut discovery = ClientDiscovery::armed(std::time::Instant::now());
+        if *stop.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            return;
+        }
         loop {
-            if *stop.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-                break;
-            }
             if let Some(pid) = activated {
                 // Activated: the only ongoing work is a cheap liveness check. A dead PID
                 // (game closed) → drop it so a relaunch is picked up. Nothing is re-poked.
@@ -2246,7 +2250,7 @@ pub mod server {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use super::super::{CONTROL_SECTION, parse_roster};
+        use super::super::{CONTROL_SECTION, decode_device, parse_roster};
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
         use windows_sys::Win32::System::Threading::{ReleaseMutex, WaitForSingleObject};
 

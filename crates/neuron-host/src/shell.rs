@@ -357,13 +357,15 @@ fn serve(
             Ok(cmd) => apply(kernel, seed, revoked_owners, cmd),
             Err(RecvTimeoutError::Timeout) => {}
         }
-        if kernel.arbiter.next_expiry().is_some() {
+        if let Some(deadline) = kernel.arbiter.next_expiry() {
             let now = Instant::now();
-            for r in kernel.arbiter.sweep(now) {
-                kernel.bus.publish(
-                    "host.layer.released",
-                    Value::Text(format!("{}/{}", r.surface, r.owner.0)),
-                );
+            if deadline <= now {
+                for r in kernel.arbiter.sweep(now) {
+                    kernel.bus.publish(
+                        "host.layer.released",
+                        Value::Text(format!("{}/{}", r.surface, r.owner.0)),
+                    );
+                }
             }
         }
     }

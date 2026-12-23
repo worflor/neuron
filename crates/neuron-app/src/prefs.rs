@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The persisted lighting state for ONE device — the applied effect/layer stack plus the chosen stream
 /// fps. Saved per-device (keyed by pid) so a board resumes its own effect after a relaunch instead of
@@ -514,7 +514,7 @@ impl Default for Prefs {
 static PREFS_TRANSACTION: Mutex<()> = Mutex::new(());
 static LIGHTING_SNAPSHOT: OnceLock<Mutex<std::collections::BTreeMap<String, DeviceLight>>> = OnceLock::new();
 
-static PREFS_CACHE: OnceLock<Mutex<(PathBuf, Prefs)>> = OnceLock::new();
+static PREFS_CACHE: OnceLock<Mutex<(PathBuf, Arc<Prefs>)>> = OnceLock::new();
 static PREFS_DIRTY: AtomicBool = AtomicBool::new(true);
 
 impl Prefs {
@@ -628,9 +628,10 @@ impl Prefs {
         neuron::salvage::atomic_write(&path, body.as_bytes()).map_err(|e| e.to_string())?;
         *LIGHTING_SNAPSHOT.get_or_init(|| Mutex::new(BTreeMap::new()))
             .lock().unwrap_or_else(std::sync::PoisonError::into_inner) = self.lighting.clone();
-        let cell = PREFS_CACHE.get_or_init(|| Mutex::new((path.clone(), self.clone())));
+        let snap = Arc::new(self.clone());
+        let cell = PREFS_CACHE.get_or_init(|| Mutex::new((path.clone(), Arc::clone(&snap))));
         let mut guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = (path, self.clone());
+        *guard = (path, snap);
         PREFS_DIRTY.store(false, Ordering::Release);
         drop(guard);
         Ok(())
@@ -639,20 +640,21 @@ impl Prefs {
     /// Like [`load`](Self::load), but CACHED — reloads from disk only after a `save` flips the dirty
     /// flag. The notification engine reads prefs every animation tick; this stops it re-parsing
     /// app.toml ~95×/card while a card animates (idle cost stays zero — the engine blocks when empty).
-    pub fn load_cached() -> Prefs {
+    pub fn with_cached<R>(f: impl FnOnce(&Prefs) -> R) -> R {
         let path = Self::path();
         let cell = PREFS_CACHE.get_or_init(|| {
             PREFS_DIRTY.store(false, Ordering::Release);
-            Mutex::new((path.clone(), Prefs::load()))
+            Mutex::new((path.clone(), Arc::new(Prefs::load())))
         });
         let mut guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if PREFS_DIRTY.swap(false, Ordering::AcqRel) || guard.0 != path {
-            let fresh = Prefs::load();
-            *guard = (path, fresh.clone());
-            fresh
-        } else {
-            guard.1.clone()
+            *guard = (path, Arc::new(Prefs::load()));
         }
+        f(&guard.1)
+    }
+
+    pub fn load_cached() -> Prefs {
+        Self::with_cached(Prefs::clone)
     }
 
     /// The card's anchor as a fraction of the monitor work-area (0..1). A named preset resolves to
@@ -1118,7 +1120,7 @@ pub fn set_notif_panel(v: bool) -> String {
 
 /// Read the CONNECTIONS master switch (default OFF — a conscious opt-in).
 pub fn host_enabled() -> bool {
-    Prefs::load_cached().host_enabled
+    Prefs::with_cached(|p| p.host_enabled)
 }
 
 /// Persist the CONNECTIONS master switch, returning a user-facing status line.
@@ -1134,7 +1136,7 @@ pub fn set_host_enabled(v: bool) -> String {
 
 /// Read the Chroma (games) protocol gate (default ON; meaningful only while connections are open).
 pub fn host_chroma() -> bool {
-    Prefs::load_cached().host_chroma
+    Prefs::with_cached(|p| p.host_chroma)
 }
 
 /// Persist the Chroma protocol gate, returning a user-facing status line.
@@ -1150,7 +1152,7 @@ pub fn set_host_chroma(v: bool) -> String {
 
 /// Read the `OpenRGB` (tools) protocol gate (default ON; meaningful only while connections are open).
 pub fn host_openrgb() -> bool {
-    Prefs::load_cached().host_openrgb
+    Prefs::with_cached(|p| p.host_openrgb)
 }
 
 /// Persist the `OpenRGB` protocol gate, returning a user-facing status line.
@@ -1166,7 +1168,7 @@ pub fn set_host_openrgb(v: bool) -> String {
 
 /// Read the `OpenRGB` client connect gate (default OFF; meaningful while connections are open).
 pub fn host_openrgb_client() -> bool {
-    Prefs::load_cached().host_openrgb_client
+    Prefs::with_cached(|p| p.host_openrgb_client)
 }
 
 /// Persist the `OpenRGB` client connect gate, returning a user-facing status line.
@@ -1182,7 +1184,7 @@ pub fn set_host_openrgb_client(v: bool) -> String {
 
 /// Read the external `OpenRGB` server socket address (defaults to `127.0.0.1:6742`).
 pub fn host_openrgb_client_addr() -> String {
-    let raw = Prefs::load_cached().host_openrgb_client_addr;
+    let raw = Prefs::with_cached(|p| p.host_openrgb_client_addr.clone());
     if raw.trim().is_empty() {
         default_host_openrgb_client_addr()
     } else {
@@ -1208,7 +1210,7 @@ pub fn set_host_openrgb_client_addr(v: &str) -> String {
 
 /// Read the OBS connect gate (default OFF; meaningful only while connections are open).
 pub fn host_obs() -> bool {
-    Prefs::load_cached().host_obs
+    Prefs::with_cached(|p| p.host_obs)
 }
 
 /// Persist the OBS connect gate, returning a user-facing status line.
@@ -1226,14 +1228,14 @@ pub fn set_host_obs(v: bool) -> String {
 /// pref (the dev/headless escape hatch). Do NOT use this to seed the UI: an env-only secret must
 /// stay ephemeral (see [`host_obs_password_saved`]).
 pub fn host_obs_password() -> String {
-    std::env::var("NEURON_OBS_PASSWORD").unwrap_or_else(|_| Prefs::load_cached().host_obs_password)
+    std::env::var("NEURON_OBS_PASSWORD").unwrap_or_else(|_| Prefs::with_cached(|p| p.host_obs_password.clone()))
 }
 
 /// The SAVED OBS password only (never the env override) — what the settings field shows and edits.
 /// Keeping the env value out of the UI is what keeps an env-only secret from being surfaced and,
 /// one save-click later, persisted into app.toml.
 pub fn host_obs_password_saved() -> String {
-    Prefs::load_cached().host_obs_password
+    Prefs::with_cached(|p| p.host_obs_password.clone())
 }
 
 /// Persist the OBS server password, returning a user-facing status line (never echoes the secret).
@@ -1275,7 +1277,7 @@ fn paint_mode_index(mode: &str) -> i32 {
 
 // ── CHROMA (games) paint lane ──────────────────────────────────────────────
 pub fn host_chroma_paint_mode() -> String {
-    normalize_paint_mode(&Prefs::load_cached().host_chroma_paint_mode).to_string()
+    Prefs::with_cached(|p| normalize_paint_mode(&p.host_chroma_paint_mode).to_string())
 }
 
 pub fn host_chroma_paint_mode_index() -> i32 {
@@ -1294,7 +1296,7 @@ pub fn set_host_chroma_paint_mode(v: &str) -> String {
 }
 
 pub fn host_chroma_paint_strength() -> u8 {
-    Prefs::load_cached().host_chroma_paint_strength.clamp(0, 100)
+    Prefs::with_cached(|p| p.host_chroma_paint_strength.clamp(0, 100))
 }
 
 pub fn set_host_chroma_paint_strength(v: u8) -> String {
@@ -1312,7 +1314,7 @@ pub fn set_host_chroma_paint_strength(v: u8) -> String {
 }
 
 pub fn host_chroma_paint_fade_ms() -> u32 {
-    Prefs::load_cached().host_chroma_paint_fade_ms.clamp(0, 2500)
+    Prefs::with_cached(|p| p.host_chroma_paint_fade_ms.clamp(0, 2500))
 }
 
 pub fn set_host_chroma_paint_fade_ms(v: u32) -> String {
@@ -1331,12 +1333,13 @@ pub fn set_host_chroma_paint_fade_ms(v: u32) -> String {
 
 /// The Chroma lane's lens as `(hue degrees, saturation %, brightness %)`, clamped.
 pub fn host_chroma_lens() -> (i16, u8, u8) {
-    let p = Prefs::load_cached();
-    (
-        p.host_chroma_lens_hue.clamp(-180, 180),
-        p.host_chroma_lens_saturation.min(200),
-        p.host_chroma_lens_brightness.min(200),
-    )
+    Prefs::with_cached(|p| {
+        (
+            p.host_chroma_lens_hue.clamp(-180, 180),
+            p.host_chroma_lens_saturation.min(200),
+            p.host_chroma_lens_brightness.min(200),
+        )
+    })
 }
 
 pub fn set_host_chroma_lens(hue: i16, saturation: u8, brightness: u8) -> String {
@@ -1362,7 +1365,7 @@ pub fn set_host_chroma_lens(hue: i16, saturation: u8, brightness: u8) -> String 
 
 // ── OPENRGB (tools) paint lane ─────────────────────────────────────────────
 pub fn host_openrgb_paint_mode() -> String {
-    normalize_paint_mode(&Prefs::load_cached().host_openrgb_paint_mode).to_string()
+    Prefs::with_cached(|p| normalize_paint_mode(&p.host_openrgb_paint_mode).to_string())
 }
 
 pub fn host_openrgb_paint_mode_index() -> i32 {
@@ -1381,7 +1384,7 @@ pub fn set_host_openrgb_paint_mode(v: &str) -> String {
 }
 
 pub fn host_openrgb_paint_strength() -> u8 {
-    Prefs::load_cached().host_openrgb_paint_strength.clamp(0, 100)
+    Prefs::with_cached(|p| p.host_openrgb_paint_strength.clamp(0, 100))
 }
 
 pub fn set_host_openrgb_paint_strength(v: u8) -> String {
@@ -1399,7 +1402,7 @@ pub fn set_host_openrgb_paint_strength(v: u8) -> String {
 }
 
 pub fn host_openrgb_paint_fade_ms() -> u32 {
-    Prefs::load_cached().host_openrgb_paint_fade_ms.clamp(0, 2500)
+    Prefs::with_cached(|p| p.host_openrgb_paint_fade_ms.clamp(0, 2500))
 }
 
 pub fn set_host_openrgb_paint_fade_ms(v: u32) -> String {
@@ -1418,11 +1421,11 @@ pub fn set_host_openrgb_paint_fade_ms(v: u32) -> String {
 
 // ── UNIVERSAL hands-off device list (Chroma AND OpenRGB) ────────────────────
 pub fn host_paint_disabled_devices() -> Vec<String> {
-    Prefs::load_cached().host_paint_disabled_devices
+    Prefs::with_cached(|p| p.host_paint_disabled_devices.clone())
 }
 
 pub fn host_paint_device_enabled(id: &str) -> bool {
-    !Prefs::load_cached().host_paint_disabled_devices.iter().any(|x| x == id)
+    Prefs::with_cached(|p| !p.host_paint_disabled_devices.iter().any(|x| x == id))
 }
 
 pub fn set_host_paint_device(id: &str, enabled: bool) -> String {
@@ -1443,7 +1446,7 @@ pub fn set_host_paint_device(id: &str, enabled: bool) -> String {
 
 // ── my-lighting-always-wins base priority ──────────────────────────────────
 pub fn host_base_always_wins() -> bool {
-    Prefs::load_cached().host_base_always_wins
+    Prefs::with_cached(|p| p.host_base_always_wins)
 }
 
 pub fn set_host_base_always_wins(v: bool) -> String {
@@ -1706,9 +1709,10 @@ pub fn refresh_lighting_snapshot() {
     *LIGHTING_SNAPSHOT.get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock().unwrap_or_else(std::sync::PoisonError::into_inner) = fresh.lighting.clone();
     let path = Prefs::path();
-    let cell = PREFS_CACHE.get_or_init(|| Mutex::new((path.clone(), fresh.clone())));
+    let snap = Arc::new(fresh);
+    let cell = PREFS_CACHE.get_or_init(|| Mutex::new((path.clone(), Arc::clone(&snap))));
     let mut guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    *guard = (path, fresh);
+    *guard = (path, snap);
     PREFS_DIRTY.store(false, Ordering::Release);
     drop(guard);
 }

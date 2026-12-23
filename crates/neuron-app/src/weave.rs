@@ -1971,9 +1971,15 @@ fn shade_preview_into(
     grid: &[f32],
     out: &mut [u8],
 ) {
-    if out.len() < w * h * 4 {
+    if w == 0 || h == 0 {
         return;
     }
+    let Some(byte_len) = w.checked_mul(h).and_then(|px| px.checked_mul(4)) else {
+        return;
+    };
+    let Some(out) = out.get_mut(..byte_len) else {
+        return;
+    };
     let (gw, gh) = (w + 2, h + 2);
     let glass_taps = m.n_layers == 0;
     // integer-lattice read at field coords (x, y) ∈ [-1, w] × [-1, h], clamped
@@ -1992,8 +1998,8 @@ fn shade_preview_into(
         top + (bot - top) * ty
     };
     let bg = 6.0 / 255.0; // the tile's near-void ground
-    for yy in 0..h {
-        for xx in 0..w {
+    for (yy, row) in out.chunks_exact_mut(w * 4).enumerate() {
+        for (xx, dst) in row.chunks_exact_mut(4).enumerate() {
             let (x, y) = (xx as f32, yy as f32);
             let (ix, iy) = (xx as i32, yy as i32);
             let d = at(ix, iy).min(1.6);
@@ -2037,11 +2043,12 @@ fn shade_preview_into(
             b = b.min(1.0).sqrt();
             let a = lum.clamp(0.0, 1.0);
             // composite over the near-black tile → an opaque swatch
-            let i = (yy * w + xx) * 4;
-            out[i] = ((r * a + bg * (1.0 - a)) * 255.0) as u8;
-            out[i + 1] = ((g * a + bg * (1.0 - a)) * 255.0) as u8;
-            out[i + 2] = ((b * a + bg * (1.0 - a)) * 255.0) as u8;
-            out[i + 3] = 255;
+            dst.copy_from_slice(&[
+                ((r * a + bg * (1.0 - a)) * 255.0) as u8,
+                ((g * a + bg * (1.0 - a)) * 255.0) as u8,
+                ((b * a + bg * (1.0 - a)) * 255.0) as u8,
+                255,
+            ]);
         }
     }
 }

@@ -69,17 +69,21 @@ pub fn derive_pairing(w: &[f32], t: usize, dim: usize) -> Vec<i32> {
     let mut corr = vec![0.0_f64; dim * dim];
     let mut row_norm = vec![0.0_f64; dim];
 
-    for row in 0..t {
-        let base = row * dim;
-        for d in 0..dim {
-            row_norm[d] = (f64::from(w[base + d]) - means[d]) * norms[d];
+    let row_norm = &mut row_norm[..dim];
+    for w_row in w.chunks_exact(dim).take(t) {
+        for ((dst, &val), (&mean, &inv_norm)) in row_norm
+            .iter_mut()
+            .zip(w_row)
+            .zip(means.iter().zip(&norms))
+        {
+            *dst = (f64::from(val) - mean) * inv_norm;
         }
         for i in 0..dim {
             let vi = row_norm[i];
             let corr_row = &mut corr[i * dim..(i + 1) * dim];
             // self-correlation = 1.0, skip it (we zero diagonal below)
-            for j in (i + 1)..dim {
-                corr_row[j] = vi.mul_add(row_norm[j], corr_row[j]);
+            for (c, &vj) in corr_row[i + 1..].iter_mut().zip(&row_norm[i + 1..]) {
+                *c = vi.mul_add(vj, *c);
             }
         }
     }
