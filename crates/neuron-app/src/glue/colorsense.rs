@@ -258,7 +258,7 @@ fn library(sh: &SharedRt, home: Home) -> Vec<Vec<Rgb>> {
 static TASTE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn taste_generation() -> u64 {
-    TASTE_GEN.load(std::sync::atomic::Ordering::Relaxed)
+    TASTE_GEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Cached saved-effect palettes shared across UI, ColorSense, and Whiteboard threads, refreshed
@@ -303,7 +303,12 @@ pub(crate) fn saved_palettes_stamped() -> (u64, Vec<Vec<Rgb>>) {
         })
         .collect();
     let mut guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.gen == 0 || guard.stamp != stamp {
+    let newer_stamp = match (guard.stamp, stamp) {
+        (None, Some(_)) => true,
+        (Some(cur), Some(next)) => next > cur,
+        _ => guard.stamp != stamp,
+    };
+    if guard.gen == 0 || newer_stamp {
         guard.stamp = stamp;
         guard.gen = guard.gen.wrapping_add(1).max(1);
         guard.palettes = palettes;
@@ -322,7 +327,7 @@ fn learn_taste() {
     if let Some(model) = model() {
         match model.relearn(&neuron::runroot::run_root().join("models")) {
             Ok(()) => {
-                TASTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TASTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
             Err(e) => {
                 eprintln!("neuron: colour taste not refitted ({e})");

@@ -150,14 +150,15 @@ fn d_park() -> i32 {
 
 /// The palette's pin + parked position (shared between the doc and the palette thread).
 static PAL_PIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static PAL_POS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+const PAL_POS_UNSET: u64 = ((i32::MIN as u32 as u64) << 32) | (i32::MIN as u32 as u64);
+static PAL_POS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(PAL_POS_UNSET);
 
 fn pack_pos(x: i32, y: i32) -> u64 {
     (u64::from(x as u32) << 32) | u64::from(y as u32)
 }
 
 fn unpack_pos(v: u64) -> Option<(i32, i32)> {
-    (v != u64::MAX).then_some(((v >> 32) as u32 as i32, v as u32 as i32))
+    (v != PAL_POS_UNSET).then_some(((v >> 32) as u32 as i32, v as u32 as i32))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -274,20 +275,20 @@ fn luma_model() -> &'static neuron::assist::learned::Learned {
     let model = LUMA.get_or_init(|| {
         SYNCED_TASTE.store(
             crate::glue::colorsense::taste_generation(),
-            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Release,
         );
         neuron::assist::learned::Learned::open(&neuron::runroot::run_root().join("models"))
     });
     let live_gen = crate::glue::colorsense::taste_generation();
-    if SYNCED_TASTE.load(std::sync::atomic::Ordering::Relaxed) != live_gen {
+    if SYNCED_TASTE.load(std::sync::atomic::Ordering::Acquire) != live_gen {
         static RELEARN_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
         if let Ok(_guard) = RELEARN_LOCK
             .get_or_init(|| std::sync::Mutex::new(()))
             .try_lock()
         {
-            if SYNCED_TASTE.load(std::sync::atomic::Ordering::Relaxed) != live_gen {
+            if SYNCED_TASTE.load(std::sync::atomic::Ordering::Acquire) != live_gen {
                 let _ = model.relearn(&neuron::runroot::run_root().join("models"));
-                SYNCED_TASTE.store(live_gen, std::sync::atomic::Ordering::Relaxed);
+                SYNCED_TASTE.store(live_gen, std::sync::atomic::Ordering::Release);
             }
         }
     }
@@ -494,7 +495,7 @@ fn warm_ink_triads(colors: Vec<u32>) {
     let spawned = crate::worker::spawn_detached("neuron-wb-luma", move || {
         let (pal_gen, library) = crate::glue::colorsense::saved_palettes_stamped();
         let taste_gen = crate::glue::colorsense::taste_generation();
-        let ctx = (pal_gen << 32) ^ taste_gen;
+        let ctx = (pal_gen << 32) | (taste_gen & 0xFFFF_FFFF);
         for raw in colors {
             let key = raw & 0x00FF_FFFF;
             {
@@ -1455,19 +1456,25 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
                 if moved || (held && taps != 0) {
                     let t = taps;
                     taps = 0;
-                    state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).veiled = false; // a hold-action brings the ink back
                     match t {
                         // ── plain hold: laser trail (presentation), else drag a grabbed
                         //    selection, else ink ──
                         0 => {
-                            if state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).laser {
-                                let pen = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pen;
+                            let (laser, pen, was_veiled) = {
+                                let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let was_veiled = st.veiled;
+                                st.veiled = false;
+                                (st.laser, st.pen, was_veiled)
+                            };
+                            if was_veiled {
+                                let _ = tx.send(Cmd::Visible(true));
+                            }
+                            if laser {
                                 laser_trail(tx, vk, press_release_seq, &done, start, &pen);
                             } else if selection_hit(tx, start) {
                                 drag_selection(tx, vk, press_release_seq, &done, start);
                             } else {
                                 let _ = tx.send(Cmd::Deselect);
-                                let pen = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pen;
                                 draw_stroke(weak, tx, vk, press_release_seq, &done, start, &pen);
                             }
                         }
@@ -1475,7 +1482,18 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
                         //    (`taps` counts completed releases, so t==1 here means
                         //     one full click *then* this held press — the second click
                         //     of "2×click+hold" is the one being held)
-                        1 => command_stroke(weak, tx, vk, press_release_seq, &done, start),
+                        1 => {
+                            let was_veiled = {
+                                let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let was_veiled = st.veiled;
+                                st.veiled = false;
+                                was_veiled
+                            };
+                            if was_veiled {
+                                let _ = tx.send(Cmd::Visible(true));
+                            }
+                            command_stroke(weak, tx, vk, press_release_seq, &done, start);
+                        }
                         // ── over-counted clicks ending in a hold: treat as palette intent ──
                         _ => palette::show(weak.clone(), state.clone()),
                     }
@@ -1491,7 +1509,7 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
         }
         std::thread::sleep(std::time::Duration::from_millis(4));
     }
-    wb_mark_closing(&WB_STATE);
+    let _ = WB_STATE.compare_exchange(WB_OPEN, WB_CLOSING, SeqCst, SeqCst);
     // Clear active selection/overlays before leaving so canvas_thread drops out of its 30fps
     // animation loop and returns to blocking rx.recv() when idle.
     let _ = tx.send(Cmd::Deselect);
@@ -1541,8 +1559,8 @@ impl StrokeSmoother {
 
     fn new(start: (f64, f64)) -> Self {
         Self {
-            sx: start.0,
-            sy: start.1,
+            sx: if start.0.is_finite() { start.0 } else { 0.0 },
+            sy: if start.1.is_finite() { start.1 } else { 0.0 },
             vx: 0.0,
             vy: 0.0,
         }
@@ -1863,7 +1881,13 @@ fn analytical_shape_sdf(p: (f32, f32), shape: &neuron::shapes::Shape) -> (f32, f
             (d, s, nx, ny)
         }
         neuron::shapes::Shape::Ellipse { cx, cy, rx, ry } => {
+            if !cx.is_finite() || !cy.is_finite() || !rx.is_finite() || !ry.is_finite() {
+                return (0.0, 0.0, 1.0, 0.0);
+            }
             let (cx, cy, rx, ry) = (cx as f32, cy as f32, (rx as f32).max(1.0), (ry as f32).max(1.0));
+            if !rx.is_finite() || !ry.is_finite() || !(rx * rx).is_finite() || !(ry * ry).is_finite() {
+                return (0.0, 0.0, 1.0, 0.0);
+            }
             let (px, py) = (p.0 - cx, p.1 - cy);
             let theta_full = py.atan2(px).rem_euclid(std::f32::consts::TAU);
             if (rx - ry).abs() < 1e-3 {
@@ -3228,8 +3252,8 @@ mod imp {
                                         &export_buf,
                                         crop_w,
                                         crop_h,
-                                        clipped.left - (vx + x0),
-                                        clipped.top - (vy + y0),
+                                        clipped.left.saturating_sub(vx.saturating_add(x0)),
+                                        clipped.top.saturating_sub(vy.saturating_add(y0)),
                                     );
                                     neuron::screenshot::copy_pixels_to_clipboard(&pixels)
                                 },
@@ -3452,11 +3476,13 @@ mod imp {
                         }
                         Cmd::Undo => {
                             if history.undo(&mut strokes, &mut selected) {
+                                marked.clear();
                                 full = true;
                             }
                         }
                         Cmd::Redo => {
                             if history.redo(&mut strokes, &mut selected) {
+                                marked.clear();
                                 full = true;
                             }
                         }
@@ -3556,6 +3582,8 @@ mod imp {
                                     clean = vec![0u32; count];
                                     live = None;
                                     live_bbox = None;
+                                    pings.clear();
+                                    laser.clear();
                                     clean_valid = false;
                                     shown = false;
                                     full = true;
@@ -4189,12 +4217,13 @@ mod imp {
                                     super::analytical_shape_sdf((xx as f32, yy as f32), sh);
                                 (nx, ny)
                             } else {
+                                let sample = |v: f32| if v.is_finite() && v <= rad + 4.0 { v } else { d };
                                 let (dl, dr2, du, dd2) = unsafe {
                                     (
-                                        if xx > r.0 { dmin.get_unchecked(xx - 1, yy) } else { d },
-                                        if xx < r.2 { dmin.get_unchecked(xx + 1, yy) } else { d },
-                                        if yy > r.1 { dmin.get_unchecked(xx, yy - 1) } else { d },
-                                        if yy < r.3 { dmin.get_unchecked(xx, yy + 1) } else { d },
+                                        if xx > r.0 { sample(dmin.get_unchecked(xx - 1, yy)) } else { d },
+                                        if xx < r.2 { sample(dmin.get_unchecked(xx + 1, yy)) } else { d },
+                                        if yy > r.1 { sample(dmin.get_unchecked(xx, yy - 1)) } else { d },
+                                        if yy < r.3 { sample(dmin.get_unchecked(xx, yy + 1)) } else { d },
                                     )
                                 };
                                 ((dr2 - dl) * 0.5, (dd2 - du) * 0.5)
@@ -5011,7 +5040,7 @@ mod imp {
     /// brightness; `d` runs across the band, the gradient is radial, so the ring IS the ink's glass.
     #[allow(clippy::too_many_arguments)] // a raster primitive's varyings, not an API smell
     fn ping_ring(px: &mut PixelBuf, cx: i32, cy: i32, rr: f32, band: f32, amp: f32, m: &crate::weave::Material) {
-        if !amp.is_finite() || !rr.is_finite() || !band.is_finite() || amp <= 0.01 || rr <= 0.0 {
+        if !amp.is_finite() || !rr.is_finite() || !band.is_finite() || amp <= 0.01 || rr <= 0.0 || band <= 0.0 {
             return;
         }
         let (w, h) = (px.w(), px.h());
@@ -5802,6 +5831,7 @@ mod palette {
                 };
                 match cmd {
                     Some(PCmd::Show { weak, state }) => {
+                        luma_round = 0;
                         ctx = Some((weak, state));
                         // pinned: come back exactly where you parked it; unpinned: at the hand
                         let at = match unpack_pos(PAL_POS.load(SeqCst)) {
